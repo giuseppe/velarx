@@ -41,6 +41,18 @@ crates/runtime/src/container/runtime.rs (the default masked and read-only paths)
     crates/runtime/src/container/caps.rs is a list of capability names; both
     are given for attribution.  License: Apache-2.0.
 
+crates/nri-proto/proto/nri/pkg/api/v1alpha1/api.proto
+    The protobuf definition of the NRI plugin API, pkg/api/api.proto of
+    containerd/nri v0.12.5 (https://github.com/containerd/nri), unchanged
+    but for a comment that names its origin.  Copyright The containerd
+    Authors.  License: Apache-2.0.
+
+crates/ttrpc/src/message.rs
+    The messages of a ttrpc call, a transcription of request.proto of
+    containerd/ttrpc (https://github.com/containerd/ttrpc) with
+    google.rpc.Status and google.protobuf.Any.  Copyright The containerd
+    Authors.  License: Apache-2.0.
+
 vendor/zlink-core
     zlink-core 0.7.1 (https://github.com/z-galaxy/zlink), the varlink
     library, with these changes: in src/unix_utils.rs a descriptor

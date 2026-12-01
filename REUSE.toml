@@ -25,6 +25,12 @@ SPDX-FileCopyrightText = "2020 The Kubernetes Authors"
 SPDX-License-Identifier = "Apache-2.0"
 
 [[annotations]]
+path = "crates/nri-proto/proto/nri/pkg/api/v1alpha1/api.proto"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "The containerd Authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
 path = "crates/cri/src/spdy_dictionary.bin"
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2013 The Go Authors"
