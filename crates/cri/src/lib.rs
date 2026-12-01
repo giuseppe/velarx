@@ -23,6 +23,7 @@ pub mod engine;
 pub mod fuzzing;
 pub mod meta;
 pub mod peer;
+pub mod server;
 pub mod service;
 pub mod spdy;
 pub mod stream;

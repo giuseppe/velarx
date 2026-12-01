@@ -26,7 +26,7 @@ prost = "0.13"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
 futures.workspace = true
-hyper = { workspace = true, features = ["server", "http1"] }
+hyper = { workspace = true, features = ["server", "http1", "http2"] }
 hyper-util.workspace = true
 http-body-util = "0.1"
 bytes.workspace = true
@@ -56,6 +56,8 @@ tonic-build = { version = "0.12", default-features = false, features = ["prost"]
 
 [dev-dependencies]
 tempfile.workspace = true
+# a client of the gRPC server, over HTTP/2
+h2 = "0.4"
 velarx-wire = { path = "../wire", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 

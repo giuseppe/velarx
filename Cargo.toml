@@ -105,7 +105,7 @@ tokio = { version = "1", default-features = false }
 tokio-rusqlite = "0.6"
 tokio-stream = "0.1"
 toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
-tonic = { version = "0.12", default-features = false, features = ["server", "codegen", "prost"] }
+tonic = { version = "0.12", default-features = false, features = ["router", "codegen", "prost"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.20", default-features = false }
 xattr = "1.6.1"

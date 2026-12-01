@@ -202,23 +202,22 @@ fn main() -> anyhow::Result<()> {
             // and the next start replaces a socket that nobody serves)
             let incoming =
                 velarx_cri::peer::trusted_incoming(tokio::net::UnixListener::from_std(uds)?);
-            let served = tonic::transport::Server::builder()
-                .add_service(cri.runtime_server())
-                .add_service(cri.image_server())
-                .serve_with_incoming_shutdown(incoming, async {
-                    let mut term =
-                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                            .inspect_err(|e| tracing::warn!("cannot handle SIGTERM: {e}"))
-                            .ok();
-                    tokio::select! {
-                        _ = tokio::signal::ctrl_c() => {}
-                        _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
-                    }
-                });
+            let routes = tonic::service::Routes::new(cri.runtime_server())
+                .add_service(cri.image_server());
+            let served = velarx_cri::server::serve(routes, incoming, async {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .inspect_err(|e| tracing::warn!("cannot handle SIGTERM: {e}"))
+                        .ok();
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = async { match term.as_mut() { Some(t) => { t.recv().await; } None => std::future::pending().await } } => {}
+                }
+            });
             // (ending is what lets whoever runs this start it again, with
             // the engine and the confinement of the new directory)
             tokio::select! {
-                served = served => Ok(served?),
+                () = served => Ok(()),
                 () = engine_gone.notified() => {
                     anyhow::bail!("the engine can no longer be reached on {}", engine_socket.display())
                 }

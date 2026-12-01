@@ -7,4 +7,5 @@ mod internals;
 mod mock;
 mod podcheckpoint;
 mod runtime;
+mod server;
 mod streaming;
