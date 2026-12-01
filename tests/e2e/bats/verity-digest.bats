@@ -504,7 +504,9 @@ json.dump(m, open(p, "w"))' "$store/bundles/$id/rootfs.json" || exit 1
 # naming the layer and the option, and never checked less: by the create, and
 # again by every start (the record of the container or the node's setting may
 # have changed since).  The same image named by a digest, and run without any
-# of them, is a plain pinned pull.
+# of them, is refused too where the chain is held by default (the digest the
+# store recorded for a layer is no link to the manifest); with the chain off
+# (--security-opt verity=off) it is a plain pinned pull.
 
 # a container made without the option, that a writer of its row has made
 # enforce: what every start checks again
@@ -516,7 +518,8 @@ enforce_later () { # store, container id
     need_verity
     store=$VS/plain
     shs "$store" image pull --tls-verify=false "$REPO@$U" > /dev/null || exit 1
-    check_match "run without any option: a pinned pull" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$U")"
+    check_match "run without any option: held by default, refused" "$unstated, and the verity chain is held by default: nothing chains" "$(run_in "$store" "$REPO@$U")"
+    check_match "run with the chain off: a pinned pull" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$U" --security-opt verity=off)"
     out=$(run_in "$store" "$REPO@$U" --security-opt verity=enforce)
     check_match "run: the layer and the option named" "$unstated, and --security-opt verity=enforce" "$out"
     out=$(shs "$store" create --network none --security-opt verity=enforce "$REPO@$U" cat /etc/alpine-release 2>&1)
@@ -533,8 +536,8 @@ enforce_later () { # store, container id
     check_match "start without the digest" "the container was made from the digest $U, and the command gives none" "$out"
     out=$(shs "$store" restart --verify-image "$U" "$id" 2>&1)
     check_match "restart --verify-image" "$unstated, and --security-opt verity=enforce" "$out"
-    # the same container without the option starts, as a plain pinned pull
-    id2=$(shs "$store" create --network none "$REPO@$U" cat /etc/alpine-release) || exit 1
+    # the same container with the chain off starts, as a plain pinned pull
+    id2=$(shs "$store" create --network none --security-opt verity=off "$REPO@$U" cat /etc/alpine-release) || exit 1
     check_match "not enforced" '^[0-9]+\.[0-9]+' "$(shs "$store" start -a "$id2" 2>&1 < /dev/null)"
     shs "$store" rm -t 0 -f "$id" "$id2" > /dev/null 2>&1
 }
@@ -569,8 +572,8 @@ enforce_later () { # store, container id
     out=$(shs "$store" start -a --verify-image "$D" "$id" 2>&1 < /dev/null)
     check_match "start: the mount by its tag" "--mount type=image,source=[0-9a-f]{12}: .*$unstated, and --security-opt verity=enforce" "$out"
     shs "$store" rm -t 0 -f "$id" > /dev/null 2>&1
-    # (without the option the mount of the same image is a plain pinned pull)
-    out=$(shs "$store" run --rm --network none \
+    # (with the chain off the mount of the same image is a plain pinned pull)
+    out=$(shs "$store" run --rm --network none --security-opt verity=off \
         --mount "type=image,source=$REPO@$U,destination=/img" "$REPO@$D" cat /img/etc/alpine-release 2>&1)
     check_match "not enforced" '^[0-9]+\.[0-9]+' "$out"
 }
@@ -580,7 +583,8 @@ enforce_later () { # store, container id
     store=$VS/indexplain
     for root in $UX $UM; do
         shs "$store" image pull --tls-verify=false "$REPO@$root" > /dev/null || exit 1
-        check_match "$root: a pinned pull runs" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$root")"
+        check_match "$root: held by default, refused" "$unstated, and the verity chain is held by default: nothing chains" "$(run_in "$store" "$REPO@$root")"
+        check_match "$root: with the chain off a pinned pull runs" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$root" --security-opt verity=off)"
         out=$(run_in "$store" "$REPO@$root" --security-opt verity=enforce)
         check_match "$root: refused" "$unstated, and --security-opt verity=enforce" "$out"
         id=$(shs "$store" create --network none "$REPO@$root" cat /etc/alpine-release) || exit 1
@@ -603,7 +607,8 @@ enforce_later () { # store, container id
     for n in 1 2; do
         bare=$(reg digest "$REG" "$NAME" $([ $n = 1 ] && echo first-bare || echo second-bare)) || exit 1
         shs "$store" image pull --tls-verify=false "$REPO@$bare" > /dev/null || exit 1
-        check_match "layer $n bare, not enforced" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$bare")"
+        check_match "layer $n bare, held by default" "layer $n of 2 \(sha256:[0-9a-f]{64}\) states no EROFS digest \(io.containers.composefs.digest\), and the verity chain is held by default: nothing chains" "$(run_in "$store" "$REPO@$bare")"
+        check_match "layer $n bare, the chain off" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$bare" --security-opt verity=off)"
         out=$(run_in "$store" "$REPO@$bare" --security-opt verity=enforce)
         check_match "layer $n bare, enforced" "layer $n of 2 \(sha256:[0-9a-f]{64}\) states no EROFS digest \(io.containers.composefs.digest\), and --security-opt verity=enforce" "$out"
         id=$(shs "$store" create --network none "$REPO@$bare" cat /etc/alpine-release) || exit 1
@@ -645,7 +650,8 @@ enforce_later () { # store, container id
 # the values of the annotation that are not the digest of the EROFS image
 # velarx makes (another writer's: empty entries, other algorithms, words, a
 # sha256 value of another image or of a damaged one) are ignored; an image
-# with no value of its own is held to its record like an unannotated one
+# with no value of its own is held to its record like an unannotated one where
+# nothing is held, and refused where the chain is
 foreign_values () { # prints the values, one a line
     local d; d=$(printf '%064d' 5)
     printf '%s\n' "" "notadigest" "sha512:$d" "sha256:$(printf '%s' "$d" | tr 0-9 a-f | tr a-f A-F)" \
@@ -700,7 +706,7 @@ print(json.load(urllib.request.urlopen(req))["layers"][1]["annotations"]["io.con
     check "nothing pulled" 0 "$(node image ls --format '{{.ID}}' 2>&1 | grep -c .)"
 }
 
-@test "foreign values are refused when verity is enforced, naming the layer" {
+@test "foreign values are refused when verity is enforced or held by default, naming the layer" {
     need_verity
     store=$VS/foreignenforced
     n=0
@@ -710,7 +716,8 @@ print(json.load(urllib.request.urlopen(req))["layers"][1]["annotations"]["io.con
         shs "$store" image pull --tls-verify=false "$REPO@$m" > /dev/null || exit 1
         out=$(run_in "$store" "$REPO@$m" --security-opt verity=enforce)
         check_match "[$bad]: the layer and the option named" "layer 2 of 2 \(sha256:[0-9a-f]{64}\).*(states no sha256:<hex> or sha512:<hex> EROFS digest|is recorded with the fs-verity digest sha256:[0-9a-f]{64}, the manifest says).*--security-opt verity=enforce" "$out"
-        check_match "[$bad]: not enforced it runs" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$m")"
+        check_match "[$bad]: held by default, refused" "layer 2 of 2 \(sha256:[0-9a-f]{64}\).*(states no sha256:<hex> or sha512:<hex> EROFS digest|is recorded with the fs-verity digest sha256:[0-9a-f]{64}, the manifest says).*the verity chain is held by default" "$(run_in "$store" "$REPO@$m")"
+        check_match "[$bad]: with the chain off it runs" '^[0-9]+\.[0-9]+' "$(run_in "$store" "$REPO@$m" --security-opt verity=off)"
     done < <(foreign_values)
 }
 

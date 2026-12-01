@@ -193,12 +193,13 @@ lengths before allocating and verifies every digest.
   stored manifest is hashed against the image id and the layer images are
   held to the digests it states ([STORAGE.md](STORAGE.md)); where the store
   has fs-verity and the image was made from a digest or has an accepted
-  signature the chain is held by default, to the digest the engine recorded
-  where the manifest states none (a writer who edits the record and the
-  image together is not caught); with `--security-opt verity=enforce` or
-  `[storage] composefs_digests = "require"` an image without those digests
-  is refused, so the image, its record and the bundle cannot be changed
-  together and believed.  The writable layer of a container is outside
+  signature the chain is held by default, and as with `--security-opt
+  verity=enforce` or `[storage] composefs_digests = "require"` an image
+  whose manifest does not state those digests is refused (the digest the
+  engine recorded for a layer is no link: a writer could edit it with the
+  image), so the image, its record and the bundle cannot be changed
+  together and believed.  Signatures kept with the pull that no longer
+  verify refuse the start where the policy of now requires one.  The writable layer of a container is outside
   the chain in every mode and the engine never mounts it as a lower
   layer: a writer of the store can change what a container sees there,
   and `run --rm` by digest starts from the image alone.
@@ -353,8 +354,8 @@ is an error, not a file reported as linked.
 | --- | --- |
 | `[storage] fsverity = false` or a file system without it | no kernel re-check of files; integrity relies on permissions |
 | `[storage] composefs_digests = "check"` (the default) | a manifest without the digests of the EROFS images of its layers is accepted and its layers are held against their records; so is a manifest whose list has no digest of the EROFS image Velarx makes (another writer's, or one that was edited: nothing tells them apart, and the other writers' values in a list are ignored), which before failed the pull. A list that has Velarx's digest is always checked. `"require"`, and `--security-opt verity=enforce` for one container, make the start strict (see "A writer of the store") |
-| the store option `inline_threshold` (`[[store]] options`, `--storage-opt`) other than 0 | the files a layer holds in its EROFS image are covered by the digest of that image, which is verified as any image; but the image is made with that threshold, so its digest is never the one a manifest states (that is the image of the table of contents alone): such a layer is held to its record, made at the pull from content checked against the layer digests, not to the manifest, and `"require"` and `verity=enforce` fail for it.  On a file system without fs-verity (NFS) nothing is enforced by the kernel, as for objects there |
-| `[storage] verity_chain = "auto"` (the default) | the chain held by default covers changes to the **files** of the store (corruption, a writer limited to the object and layer files); it is no defence against a writer of the database, who can clear `sealed`, change the digest recorded for a layer or set `verity=off` on a container: only the node's `[storage] composefs_digests = "require"`, in a configuration file outside the store, holds against that.  `verity_chain = "require"` refuses a start that cannot be held |
+| the store option `inline_threshold` (`[[store]] options`, `--storage-opt`) other than 0 | the files a layer holds in its EROFS image are covered by the digest of that image, which is verified as any image; but the image is made with that threshold, so its digest is never the one a manifest states (that is the image of the table of contents alone): such a layer is never held to the manifest, and the chain of trust held by default (from a digest or a signature), `"require"` and `verity=enforce` refuse its start: its record, made at the pull from content checked against the layer digests, is the store's own and no link to the manifest.  On a file system without fs-verity (NFS) nothing is enforced by the kernel, as for objects there |
+| `[storage] verity_chain = "auto"` (the default) | the chain held by default covers changes to the **files** of the store (corruption, a writer limited to the object and layer files); it is no defence against a writer of the database, who can clear `sealed` or set `verity=off` on a container, and the chain is not held (a digest recorded for a layer is never believed where it is): the node's `[storage] composefs_digests = "require"` or `verity_chain = "require"`, in a configuration file outside the store, holds against that; `verity_chain = "require"` refuses a start that cannot be held |
 | `[storage] verity_chain = "off"` or `--security-opt verity=off` | the chain of trust is not held by default (the digest or signature of the image down to its files, where the store has fs-verity): an EROFS image replaced by a copy without fs-verity is mounted unmeasured; refused where the digests or signatures are required |
 | `[api] allow_unauthenticated` | an API without authentication on its TCP port (a loopback port unless another address is named) |
 | starting `velarx-p2p`, `mdns` (the settings of the p2p source) | every object of the store is served by digest to the holders of the swarm key, or the nodes with a certificate of the authority, and the pulls tell them the digests they ask for |

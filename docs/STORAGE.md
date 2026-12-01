@@ -287,8 +287,8 @@ one file each have its bytes: that is what holding is.
 
 The image of such a layer is not the one its table of contents alone makes,
 so the digest of it that a manifest states can never be the recorded one:
-`composefs_digests = "require"` and `verity=enforce` fail for it as for any
-other mismatch.  A manifest that velarx writes states the digest of the image
+`composefs_digests = "require"`, `verity=enforce` and the chain held by
+default fail for it as for any other mismatch.  A manifest that velarx writes states the digest of the image
 made from the table of contents alone.  A full `system check` reads the image
 in pieces against its record and each held file against its digest.  A check
 never fetches: a damaged image of a stored layer is the only copy of its
@@ -518,14 +518,22 @@ object name.
   of the manifest of the image (an index digest is not accepted), or when the
   image has a signature the signature policy accepts now and accepted at the
   pull; with no option.  The digest is hashed against the manifest again at every
-  start (a plain `start` goes by the digest recorded at the create), each
-  layer image is held to the digest the manifest states or, where it states
-  none of ours, to the one recorded when the engine made it, the overlay has
-  `verity=require`, and the monitor reads the mount back.  Held to the record,
-  the chain does not cover a writer of the store who edits the record and the
-  EROFS image together; a manifest that states the digests, signed or typed,
-  does, and `--security-opt verity=enforce` or `composefs_digests =
-  "require"` demand it.  An image named by a tag that no signature vouches
+  start (a plain `start` goes by the digest recorded at the create), the
+  configuration and the layers are hashed back to the manifest (the
+  manifest a signature covers too), each layer image is held to the digest
+  the manifest states (`io.containers.composefs.digest`), the overlay has
+  `verity=require`, and the monitor reads the mount back.  A layer whose
+  manifest states none of ours (no annotation, another writer's values, or
+  one the EROFS image made here does not have) is refused at the start,
+  naming the layer: the digest the store recorded when it made the image is
+  the store's own, and a writer of the store who edits it with the EROFS
+  image would be believed, as nothing chains it to the signed or typed
+  digest.  Such an image runs with `--security-opt verity=off`, or pulled
+  from a manifest that states the digests (`velarx image push` writes
+  them).  Signatures kept with the pull that no longer verify (removed,
+  or another manifest's) refuse the start where the policy of now requires
+  a signature for the image; where it accepts the image without one, it is
+  held to nothing.  An image named by a tag that no signature vouches
   for, an image that is not all in the store (a lazy pull, until it is
   complete), layers recorded when the file system had no
   fs-verity (a pull of the image, and a full `system check`, seal a layer
@@ -537,10 +545,10 @@ object name.
   `image_signature = "require"`, `signature=require`, `verity=enforce`).
   `[storage] verity_chain = "require"` makes a start whose image cannot be
   held (any of the reasons above) an error with the reason, and refuses
-  `verity=off`; an image that states no digest is fine, it is held to the
-  record.  A layer that holds small files is held to its record: its image
-  differs from the one a manifest declares (see "Files inside the image"),
-  so a manifest's digests never match it.
+  `verity=off`.  A layer that holds small files (an `inline_threshold`)
+  cannot be held: its image differs from the one a manifest declares (see
+  "Files inside the image"), so a manifest's digests never match it, and
+  its start is refused unless the chain is off for it.
   A container with an image mount holds the chain for all of its images or
   for none (the monitor enforces for the container).  Rootless, on a kernel
   without `redirect_dir=followdata`, the files of the layers above the lowest
@@ -553,9 +561,10 @@ object name.
   engine.**  The stored manifest is hashed against the image id, and each
   layer image is opened once, measured (fs-verity, constant time) and held to
   the digests the manifest states (`io.containers.composefs.digest`), or to
-  the layer's record when the manifest states none and the chain is not held
-  (`--security-opt verity=enforce` and `[storage] composefs_digests =
-  "require"` demand the manifest's own digests, strictly); the open file that
+  the layer's record when the manifest states none and nothing is held
+  (the chain held by default, `--security-opt verity=enforce` and
+  `[storage] composefs_digests = "require"` demand the manifest's own
+  digests, strictly); the open file that
   was measured is what is mounted.  A
   restart of a container by its own monitor checks nothing again.  A file
   without fs-verity, or on a file system whose blocks are smaller than 4096

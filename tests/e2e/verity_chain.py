@@ -39,8 +39,8 @@ ROOT = re.compile(rf"^root (typed|RECORDED|NONE|SIGNATURE) ({D})$")
 INDEX = re.compile(rf"^({D}) index -> ({D}) (index|manifest)$")
 CONFIG = re.compile(rf"^({D}) manifest -> ({D}) config$")
 SETTINGS = re.compile(rf"^({D}) config -> settings$")
-LAYER = re.compile(rf"^({D}) manifest -> ({D}) layer ([0-9]+) blob -> ({LISTED}) (annotation|record)$")
-MEASURED = re.compile(rf"^layer ([0-9]+) (annotation|record) ({D}) == erofs fd ({D})$")
+LAYER = re.compile(rf"^({D}) manifest -> ({D}) layer ([0-9]+) blob -> ({LISTED}) (annotation)$")
+MEASURED = re.compile(rf"^layer ([0-9]+) (annotation) ({D}) == erofs fd ({D})$")
 # (the files of the layers above the lowest are checked by the FUSE file
 # system where the overlay follows the stubs of the lowest layer only)
 OVERLAY = re.compile(

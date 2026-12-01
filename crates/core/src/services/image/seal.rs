@@ -199,9 +199,11 @@ pub enum Enforcing {
     Node,
     Container,
     /// What the engine holds by default (the image is signed, or was named
-    /// by its digest): the manifest need not state a digest, each layer is
-    /// held to the digest recorded when its EROFS image was made, or to the
-    /// manifest's where it states ours.
+    /// by its digest): as the others, each layer is held to the digest the
+    /// manifest states for it.  The digest the store recorded when it made
+    /// the EROFS image is no link: a writer of the store can change it with
+    /// the image, and nothing would chain the layer to the signed or typed
+    /// digest of the manifest.
     Record,
 }
 
@@ -220,9 +222,13 @@ impl Enforcing {
         }
     }
 
-    /// Whether a manifest must state the digests (asked for by name).
-    fn manifest(self) -> bool {
-        matches!(self, Enforcing::Node | Enforcing::Container)
+    /// What a start that holds the digests and cannot take the manifest's
+    /// is told to do instead.
+    fn remedy(self) -> &'static str {
+        match self {
+            Enforcing::Record => "pull an image whose manifest states it (`velarx image push` writes one), or start the container with --security-opt verity=off",
+            _ => "`velarx image push` with a `--compression-format` other than that of its layers writes a manifest that states them",
+        }
     }
 
     pub fn reason(self) -> &'static str {
@@ -240,9 +246,11 @@ impl Enforcing {
 /// as stored: the manifest must be the one `manifest_digest` and the image
 /// `id` name (the store, the database row or an editor may have changed
 /// it), its layers those of `layers`, and the digests a layer's record has
-/// among the ones it states.  A layer that states none is checked against
-/// its record, unless the digests are enforced: then it is an error, and so
-/// is an image that is not all in the store.
+/// among the ones it states.  Where the digests are held (asked for, or by
+/// default from a signature or a digest), a layer that states none of ours
+/// is an error, as is an image that is not all in the store: the record
+/// is the store's own, which nothing chains to the manifest.  Where nothing
+/// is held, a layer is checked against its record.
 ///
 /// The debug log of the start has a link of `chain` for each layer: the
 /// manifest, the blob of the layer and the digests its annotation states.
@@ -338,7 +346,7 @@ fn start_links(
             match (stated, record.erofs.as_ref()) {
                 (Some(stated), Some(recorded))
                     if !stated.iter().any(|d| d.plain() == *recorded)
-                        && enforcing.manifest() =>
+                        && enforcing != Enforcing::No =>
                 {
                     let stated = plain(&stated);
                     chain.broken(|| {
@@ -349,18 +357,18 @@ fn start_links(
                         )
                     });
                     Err(ImageError::ComposefsDigest(format!(
-                        "image {short}: {at}: its EROFS image is recorded with the fs-verity digest {recorded}, the manifest says {} ({LAYER_EROFS_ANNOTATION}), and {}",
+                        "image {short}: {at}: its EROFS image is recorded with the fs-verity digest {recorded}, the manifest says {} ({LAYER_EROFS_ANNOTATION}), and {}: the record is no link to the manifest; {}",
                         stated.join(", "),
-                        enforcing.reason()
+                        enforcing.reason(),
+                        enforcing.remedy()
                     )))
                 }
                 // (none of them is the digest of the image made here: they
-                // are another writer's, or tampered with, and not enforced
-                // they are not looked at)
+                // are another writer's, or tampered with, and where nothing
+                // is held, with no chain, they are not looked at)
                 (Some(stated), Some(recorded))
                     if !stated.iter().any(|d| d.plain() == *recorded) =>
                 {
-                    record_link(chain, &have, descriptor, i, recorded);
                     Ok(vec![recorded.clone()])
                 }
                 (Some(stated), _) => {
@@ -375,7 +383,7 @@ fn start_links(
                     });
                     Ok(stated)
                 }
-                (None, _) if enforcing.manifest() => {
+                (None, _) if enforcing != Enforcing::No => {
                     chain.broken(|| {
                         (
                             format!("layer {} annotation", i + 1),
@@ -388,35 +396,19 @@ fn start_links(
                         )
                     });
                     Err(ImageError::ComposefsDigest(format!(
-                        "image {short}: {at} {}, and {} (`velarx image push` with a `--compression-format` other than that of its layers writes a manifest that states them)",
+                        "image {short}: {at} {}, and {}: nothing chains the fs-verity digest of its EROFS image to the digest of the manifest ({})",
                         states_none(descriptor),
-                        enforcing.reason()
+                        enforcing.reason(),
+                        enforcing.remedy()
                     )))
                 }
-                (None, Some(recorded)) => {
-                    record_link(chain, &have, descriptor, i, recorded);
-                    Ok(vec![recorded.clone()])
-                }
+                (None, Some(recorded)) => Ok(vec![recorded.clone()]),
                 (None, None) => Err(ImageError::Storage(format!(
                     "image {short}: the EROFS image of {at} is not recorded: `velarx system check --repair` makes it again"
                 ))),
             }
         })
         .collect()
-}
-
-/// The link of layer `i` held to the digest recorded when its EROFS image
-/// was made: the manifest `have` names the blob, the engine's record the
-/// EROFS image.
-fn record_link(chain: &Chain, have: &Digest, layer: &OciDescriptor, i: usize, recorded: &str) {
-    chain.from_record(i + 1);
-    chain.link(|| {
-        format!(
-            "{have} manifest -> {} layer {} blob -> {recorded} record",
-            layer.digest,
-            i + 1
-        )
-    });
 }
 
 /// Refuse by name a manifest that states a merged EROFS digest its layers
@@ -999,15 +991,28 @@ mod tests {
         .is_err());
     }
 
-    /// Held by default, a layer is held to the digest of the manifest where
-    /// it states ours, else to the record of the engine, one link each; an
-    /// image that is not all in the store, or a layer with no record, is
-    /// refused.
+    /// Held by default, a layer is held to the digest of the manifest, one
+    /// link each; a layer that states none of ours (none, another writer's,
+    /// or one the record does not have) is refused, the record is no link;
+    /// so are an image that is not all in the store and a layer with no
+    /// record.  Where nothing is held the record is taken.
     #[test]
-    fn by_default_a_layer_is_held_to_its_record_when_the_manifest_states_none() {
+    fn by_default_a_layer_is_held_to_the_manifest_never_to_its_record() {
         let d = |c: &str| format!("sha256:{}", c.repeat(64));
         let (one, two) = (d("1"), d("2"));
-        let (digest, text, records) = stored([Some(&one), None], [Some(&one), Some(&two)]);
+        let start =
+            |(digest, text, records): &(Digest, String, Vec<LayerRecord>), lazy, enforcing| {
+                start_lists(
+                    &digest.hex(),
+                    digest,
+                    text,
+                    records,
+                    lazy,
+                    enforcing,
+                    &Chain::off(),
+                )
+            };
+        let (digest, text, records) = stored([Some(&one), Some(&two)], [Some(&one), Some(&two)]);
         let chain = Chain::off();
         let got = start_lists(
             &digest.hex(),
@@ -1020,35 +1025,25 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got, [vec![one.clone()], vec![two.clone()]]);
-        // (the manifest's link of each layer: the annotation, the record)
         assert_eq!(chain.done(), 2);
-        // a list that has none of ours is another writer's: the record
-        let (digest, text, records) =
-            stored([Some("sha512:ab,,"), Some(&one)], [Some(&two), Some(&one)]);
-        let got = start_lists(
-            &digest.hex(),
-            &digest,
-            &text,
-            &records,
-            false,
-            Enforcing::Record,
-            &Chain::off(),
-        )
-        .unwrap();
-        assert_eq!(got, [vec![two.clone()], vec![one.clone()]]);
-        // no record to go by, and not all in the store
-        let (digest, text, records) = stored([None, None], [Some(&one), None]);
+        for (stated, recorded) in [
+            (
+                [Some(one.as_str()), None],
+                [Some(one.as_str()), Some(two.as_str())],
+            ),
+            ([Some("sha512:ab,,"), Some(&one)], [Some(&two), Some(&one)]),
+            ([Some(&one), Some(&one)], [Some(&one), Some(&two)]),
+        ] {
+            let image = stored(stated, recorded);
+            let e = start(&image, false, Enforcing::Record)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("verity=off"), "{e}");
+            assert!(start(&image, false, Enforcing::No).is_ok());
+        }
+        let image = stored([None, None], [Some(&one), None]);
         for lazy in [false, true] {
-            assert!(start_lists(
-                &digest.hex(),
-                &digest,
-                &text,
-                &records,
-                lazy,
-                Enforcing::Record,
-                &Chain::off()
-            )
-            .is_err());
+            assert!(start(&image, lazy, Enforcing::Record).is_err());
         }
     }
 

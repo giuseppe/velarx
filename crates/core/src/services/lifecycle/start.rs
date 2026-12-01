@@ -145,7 +145,6 @@ fn plan_of(chain: &Chain) -> Option<crate::monitor::config::ChainPlan> {
         trail: chain.trail(),
         layers: chain.layers(),
         fuse_layers: chain.fuse_layers(),
-        record: chain.records(),
     })
 }
 
@@ -935,11 +934,27 @@ impl ContainerService {
             };
             if chain_rule::mode(&signed) == Mode::Record(Root::Signature) {
                 let (stored, tags) = self.image_service.get_with_tags(id).await?;
-                facts.signed = self
-                    .image_service
-                    .verify_stored(id, &stored, &tags, SignatureJudging::Require(SIGNED))
-                    .await
-                    .is_ok();
+                let judge = |judging| {
+                    self.image_service
+                        .verify_stored(id, &stored, &tags, judging)
+                };
+                // (signatures that do not hold the image are no root only
+                // where the policy of now accepts it without one: where it
+                // requires one, the store was modified, or the policy
+                // changed since the pull, and the start is refused, not
+                // held to nothing)
+                facts.signed = match judge(SignatureJudging::Require(SIGNED)).await {
+                    Ok(()) => true,
+                    Err(_) => {
+                        judge(SignatureJudging::Policy).await.map_err(|e| {
+                            ContainerError::InvalidArgument(format!(
+                                "container {}: {e}",
+                                config.name.as_deref().unwrap_or(&container.id)
+                            ))
+                        })?;
+                        false
+                    }
+                };
             }
             match chain_rule::mode(&facts) {
                 Mode::Record(root) => roots.push(root),
@@ -985,13 +1000,28 @@ impl ContainerService {
         let recorded = recorded.or_else(|| {
             typed.and_then(|t| t.iter().copied().find(|d| *d == image.manifest_digest))
         });
+        // (made from a tag held by its signature: the signature is over the
+        // digest of the stored manifest, which the configuration and the
+        // layers are hashed back to as to a digest typed)
+        if recorded.is_none() && ctx.signature {
+            let chain = Chain::new(scope, crate::services::links(0, 0, layers.len()));
+            chain.link(|| format!("root SIGNATURE {}", image.manifest_digest));
+            chain.add(|| image.manifest_digest.to_string());
+            crate::services::verify(
+                reference,
+                &image.manifest_digest,
+                why,
+                image,
+                layers,
+                &Default::default(),
+                &chain,
+            )?;
+            return Ok((chain, None));
+        }
         // (made from a tag: it resolves in the store, nothing to verify)
         let Some(recorded) = recorded else {
             let chain = Chain::new(scope, crate::services::links_of_tag(layers.len()));
-            chain.link(|| match ctx.signature {
-                true => format!("root SIGNATURE {}", image.manifest_digest),
-                false => format!("root NONE {}", image.manifest_digest),
-            });
+            chain.link(|| format!("root NONE {}", image.manifest_digest));
             chain.add(|| image.manifest_digest.to_string());
             return Ok((chain, None));
         };
@@ -1642,13 +1672,7 @@ impl ContainerService {
                 )
             }))
             .map(|(scope, plan)| {
-                plan.map(|p| {
-                    let chain = Chain::resume(&scope, p.total, p.done, &p.trail, &p.layers);
-                    for n in &p.record {
-                        chain.from_record(*n);
-                    }
-                    chain
-                })
+                plan.map(|p| Chain::resume(&scope, p.total, p.done, &p.trail, &p.layers))
             })
             .collect();
         let mut images = images
