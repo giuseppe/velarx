@@ -302,20 +302,44 @@ impl ContainerNetworks {
     /// Before the spec of the container ID is made: `Prepare` of the
     /// drivers of its networks that are processes of their own (SPEC, as
     /// planned): the interfaces of the host to move into it, and the name
-    /// server of the first that has one.  When one fails, those before it
-    /// are detached.
-    pub async fn prepare_remote(&self, id: &str, spec: &NetSpec) -> NetworkResult<Prepared> {
+    /// server of the first that has one.  OWN are the interface names the
+    /// engine's own networks of the container have in it.  An answer that
+    /// names an interface of the host that was there before the call, or a
+    /// name that is not valid or is another's in the container, is refused
+    /// (`Prepared::check`).  When one fails, it and those before it are
+    /// detached.
+    pub async fn prepare_remote(
+        &self,
+        id: &str,
+        spec: &NetSpec,
+        own: Vec<String>,
+    ) -> NetworkResult<Prepared> {
         let all = self.remote(id, spec)?;
         tokio::task::spawn_blocking(move || {
             let mut prepared = Prepared::default();
+            if all.is_empty() {
+                return Ok(prepared);
+            }
+            // (the interfaces of the host that are not the drivers': those
+            // there before the first call, and then those of the answers)
+            let mut host: Vec<String> = velarx_netkernel::netlink::Netlink::open()
+                .and_then(|mut nl| nl.links())
+                .map_err(|e| NetworkError::Netlink(e.to_string()))?
+                .into_iter()
+                .map(|l| l.name)
+                .collect();
+            let mut own = own;
             for (i, (driver, at)) in all.iter().enumerate() {
-                match driver.prepare(at) {
+                match driver.prepare(at, &own, &host) {
                     Ok(p) => {
+                        own.extend(p.devices.iter().map(|d| d.container.clone()));
+                        host.extend(p.devices.iter().map(|d| d.host.clone()));
                         prepared.devices.extend(p.devices);
                         prepared.dns = prepared.dns.or(p.dns);
                     }
                     Err(e) => {
-                        for (driver, at) in &all[..i] {
+                        // (this one made its interfaces, too)
+                        for (driver, at) in &all[..=i] {
                             let _ = detach(driver, None, at, NetnsFate::Released);
                         }
                         return Err(e);

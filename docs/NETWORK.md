@@ -100,6 +100,15 @@ The interface is the trait, made from its types (`crates/netkernel/src/remote.rs
 | `Attach(network, attachment)` | once the container runs, after its other networks; the network namespace is the one descriptor of the call (never a pid, which could be reused) |
 | `Detach(network, attachment, fate)` | when it ends, or when its creation fails after `Prepare`; the namespace is its descriptor when it is still there; idempotent |
 
+The interfaces `Prepare` gives are checked before they go into the spec of
+the container: a name must be one the kernel accepts for an interface (at
+most 15 bytes, a letter first, then letters, digits, `-`, `_` and `.`), not
+`lo`; an interface of the host that was there before the call (`eth0`, the
+one the host goes out by) is not the driver's to give; the name in the
+container is not one the engine's own networks of the container have
+(`eth0`...), and no name is given twice.  An answer that fails is an error of
+the driver, and its networks are detached.
+
 The engine calls them with the same blocking client the monitor of the
 container uses (`Remote`), so these networks need no engine service: a
 command of its own makes and releases them as the service does.  The first

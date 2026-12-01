@@ -95,6 +95,15 @@ pub struct Planned {
     auto_ports: Vec<usize>,
 }
 
+impl Planned {
+    /// The names the container's interfaces on the networks of the engine
+    /// have in it (`eth0`...): what an interface of a driver that is a
+    /// process of its own cannot be named.
+    pub fn own_ifnames(&self) -> Vec<String> {
+        ifnames(&self.options).unwrap_or_default()
+    }
+}
+
 /// The address a container with pasta has in its network namespace: the
 /// one `-a` gives, else the address the host goes out with (which pasta
 /// copies).

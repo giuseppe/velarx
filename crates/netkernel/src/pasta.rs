@@ -207,8 +207,6 @@ const FLAG_OPTIONS: &[&str] = &[
     "--no-ra",
     "--no-map-gw",
     "--map-gw",
-    "--no-dhcp-dns",
-    "--no-dhcp-search",
 ];
 
 /// Refuse the options of `--network pasta:OPTIONS` that are not known to be
@@ -1274,8 +1272,128 @@ mod tests {
             &["-a"],
             &["-a", "--pcap"],
             &["--no-tcp=1"],
+            // (pasta refuses these two: they are for passt mode)
+            &["--no-dhcp-dns"],
+            &["--no-dhcp-search"],
         ] {
             assert!(o(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// What the pasta found reads of NAME followed by a word: `Flag` (the
+    /// word is left alone), `Value` (it is the value), or `Unknown` (pasta
+    /// refuses the option, or refuses it in pasta mode).
+    #[derive(Debug, PartialEq)]
+    enum Reads {
+        Flag,
+        Value,
+        Unknown,
+    }
+
+    /// Run `pasta NAME --version`: when the release is printed, `--version`
+    /// was read as an option (NAME takes no value); when pasta complains
+    /// about a value, it was NAME's.  Optional arguments (`::`) would be
+    /// a flag here, so a value option that is not `Value` is caught.
+    fn reads(pasta: &Path, name: &str) -> Reads {
+        let out = Command::new(pasta)
+            .args([name, "--version"])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).to_string()
+            + &String::from_utf8_lossy(&out.stdout);
+        if said.contains("unrecognized option") || said.contains("passt mode only") {
+            Reads::Unknown
+        } else if said.starts_with("pasta ") && out.status.success() {
+            Reads::Flag
+        } else {
+            Reads::Value
+        }
+    }
+
+    /// The allowlists against the pasta of the host (those of the tier
+    /// that has one): every value option takes its value as a required
+    /// argument, so the word after it is never a command; every flag takes
+    /// none; and pasta knows every name (`--map-gw` is podman's, which
+    /// `plan` removes).
+    #[test]
+    fn the_allowlists_match_what_pasta_reads() {
+        let Some(pasta) = find_pasta() else {
+            eprintln!("no pasta: skipped");
+            return;
+        };
+        for name in VALUE_OPTIONS {
+            assert_eq!(reads(&pasta, name), Reads::Value, "{name}");
+        }
+        for name in FLAG_OPTIONS.iter().filter(|n| **n != "--map-gw") {
+            assert_eq!(reads(&pasta, name), Reads::Flag, "{name}");
+        }
+        // (and not the other way: a name pasta takes a value for is not
+        // here as a flag, a word it has no option for is not allowed)
+        assert_eq!(reads(&pasta, "--no-such-option"), Reads::Unknown);
+    }
+
+    /// Any list `check_options` accepts is read by pasta as options and
+    /// their values, with no word left over for a command.  The reading of
+    /// pasta is the one of the test above, applied to every list of up to
+    /// three words of a small alphabet.
+    #[test]
+    fn an_accepted_list_leaves_no_word_for_a_command() {
+        let words = [
+            "-4",
+            "--no-tcp",
+            "-a",
+            "--mtu",
+            "--mtu=1400",
+            "--no-tcp=1",
+            "-t",
+            "x",
+            "-1",
+            "-x",
+            "-",
+            "--",
+            "--pcap",
+            "-a=1",
+            "sh",
+            "",
+        ];
+        let reading = |list: &[&str]| -> Option<usize> {
+            // the number of words left over, or None when it is refused
+            let mut left = 0;
+            let mut it = list.iter();
+            while let Some(w) = it.next() {
+                let name = match w.split_once('=') {
+                    Some((n, _)) if n.starts_with("--") => n,
+                    _ => w,
+                };
+                if VALUE_OPTIONS.contains(&name) {
+                    if !w.contains('=') {
+                        it.next()?;
+                    }
+                } else if !FLAG_OPTIONS.contains(w) {
+                    left += 1;
+                }
+            }
+            Some(left)
+        };
+        let mut lists: Vec<Vec<&str>> = vec![vec![]];
+        for _ in 0..3 {
+            let next: Vec<_> = lists
+                .iter()
+                .flat_map(|l| {
+                    words.iter().map(move |w| {
+                        let mut l = l.clone();
+                        l.push(w);
+                        l
+                    })
+                })
+                .collect();
+            for l in &next {
+                let owned: Vec<String> = l.iter().map(|s| s.to_string()).collect();
+                if check_options(&owned).is_ok() {
+                    assert_eq!(reading(l), Some(0), "{l:?}");
+                }
+            }
+            lists = next;
         }
     }
 

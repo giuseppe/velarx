@@ -32,6 +32,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use velarx_proto::info::Info;
+use velarx_wire::addr::valid_ifname;
 use velarx_wire::varlink::{CallError, Conn, Method};
 use zlink_core::introspect::{CustomType, Type};
 
@@ -61,6 +62,54 @@ pub struct Prepared {
     pub devices: Vec<Device>,
     /// The name server of the network, for `resolv.conf`
     pub dns: Option<Ipv4Addr>,
+}
+
+impl Prepared {
+    /// Whether the answer of a driver can go into the spec of the container:
+    /// every name is one the kernel accepts for an interface and the engine
+    /// writes in a firewall rule (`valid_ifname`), and none is `lo`.  The
+    /// interfaces to move are new ones: a host interface that was there
+    /// before the call (HOST: `eth0`, the one the host goes out by) is not
+    /// the driver's to give away.  A name in the container is not one the
+    /// engine's own networks have (OWN: `eth0`...), nor another device's;
+    /// a name on the host is not another device's.  (The engine adds what
+    /// the earlier drivers gave to OWN and HOST.)
+    pub fn check(&self, own: &[String], host: &[String]) -> Result<(), String> {
+        for (i, d) in self.devices.iter().enumerate() {
+            for (what, name) in [("host", &d.host), ("container", &d.container)] {
+                if !valid_ifname(name) || name == "lo" {
+                    return Err(format!(
+                        "the {what} name of the interface `{name}` is not a valid name"
+                    ));
+                }
+            }
+            if host.contains(&d.host) {
+                return Err(format!(
+                    "the interface `{}` of the host is not the driver's to give: it was there \
+                     before the call, or another network has it",
+                    d.host
+                ));
+            }
+            if own.contains(&d.container) {
+                return Err(format!(
+                    "the interface name `{}` in the container is one of the engine's networks",
+                    d.container
+                ));
+            }
+            for other in &self.devices[..i] {
+                if other.host == d.host {
+                    return Err(format!("the interface `{}` is given twice", d.host));
+                }
+                if other.container == d.container {
+                    return Err(format!(
+                        "the interface name `{}` in the container is given twice",
+                        d.container
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The parameters of `GetInfo`.
@@ -193,15 +242,25 @@ impl Remote {
     }
 
     /// Before the spec of the container is made: the interfaces of the
-    /// host to move into it, and its name server.
-    pub fn prepare(&self, a: &Attachment) -> NetworkResult<Prepared> {
-        self.call(
+    /// host to move into it, and its name server.  The answer is
+    /// refused unless it passes [`Prepared::check`] against OWN, the
+    /// interface names the engine's own networks have in the container, and
+    /// HOST, the names of the interfaces of the host before the call.
+    pub fn prepare(
+        &self,
+        a: &Attachment,
+        own: &[String],
+        host: &[String],
+    ) -> NetworkResult<Prepared> {
+        let prepared: Prepared = self.call(
             &PrepareCall {
                 network: self.network.clone(),
                 attachment: a.clone(),
             },
             &[],
-        )
+        )?;
+        prepared.check(own, host).map_err(|e| self.error(e))?;
+        Ok(prepared)
     }
 }
 
@@ -280,7 +339,11 @@ pub mod testing {
     }
 
     /// Answer one call of a connection to DRIVER.
-    fn answer(driver: &dyn NetDriver, conn: &mut Conn) -> Option<Vec<u8>> {
+    pub(crate) fn answer(
+        driver: &dyn NetDriver,
+        prepared: &Prepared,
+        conn: &mut Conn,
+    ) -> Option<Vec<u8>> {
         let message = conn.message().ok()?;
         let fds = conn.take_fds();
         let method = parse_call(&message).ok()?.method;
@@ -318,7 +381,7 @@ pub mod testing {
                 }
                 Err(e) => failed(e),
             },
-            "Prepare" => encode_reply(&Prepared::default(), false),
+            "Prepare" => encode_reply(prepared, false),
             "Attach" => match (parameters::<AttachCall>(&message), fds.as_slice()) {
                 (Some(call), [ns]) => match driver.attach(&path_of(ns), &call.attachment) {
                     Ok(()) => encode_reply(&Empty {}, false),
@@ -343,11 +406,20 @@ pub mod testing {
 
     /// Serve DRIVER on SOCKET, made now, until the process ends.
     pub fn serve(socket: &Path, driver: Box<dyn NetDriver + Sync>) -> std::io::Result<()> {
+        serve_preparing(socket, driver, Prepared::default())
+    }
+
+    /// Serve DRIVER on SOCKET, whose `Prepare` answers PREPARED.
+    pub fn serve_preparing(
+        socket: &Path,
+        driver: Box<dyn NetDriver + Sync>,
+        prepared: Prepared,
+    ) -> std::io::Result<()> {
         let listener = UnixListener::bind(socket)?;
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let mut conn = Conn::from_stream(stream);
-                while let Some(reply) = answer(&*driver, &mut conn) {
+                while let Some(reply) = answer(&*driver, &prepared, &mut conn) {
                     if conn.send(&reply, &[]).is_err() {
                         break;
                     }
@@ -517,7 +589,7 @@ mod tests {
         let remote = Remote::new("test", &socket, "net");
         assert!(remote.words().unwrap().live);
         assert_eq!(
-            remote.prepare(&attachment("c1")).unwrap(),
+            remote.prepare(&attachment("c1"), &[], &[]).unwrap(),
             Prepared::default()
         );
         remote
@@ -531,6 +603,83 @@ mod tests {
         assert_eq!(
             *seen.lock().unwrap(),
             ["attach c1 web true true", "detach c1 Released"]
+        );
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    fn prepared(devices: &[(&str, &str)]) -> Prepared {
+        Prepared {
+            devices: devices
+                .iter()
+                .map(|(host, container)| Device {
+                    host: host.to_string(),
+                    container: container.to_string(),
+                })
+                .collect(),
+            dns: None,
+        }
+    }
+
+    /// The names a driver gives go into the spec of the container only if
+    /// they are valid, new on the host, not the engine's own in the
+    /// container, and not twice.
+    #[test]
+    fn the_interfaces_of_a_driver_are_checked() {
+        let own = names(&["eth0"]);
+        let host = names(&["lo", "eth0", "wlan0"]);
+        let ok = |d: &[(&str, &str)]| prepared(d).check(&own, &host);
+        assert_eq!(ok(&[]), Ok(()));
+        assert_eq!(ok(&[("veth1", "eth1"), ("veth2", "eth2")]), Ok(()));
+        // a host interface that was there before: the main one, the loopback
+        for taken in ["eth0", "wlan0", "lo"] {
+            let err = ok(&[(taken, "eth1")]).unwrap_err();
+            assert!(err.contains(taken), "{err}");
+        }
+        // the engine's own name in the container, and the loopback's
+        assert!(ok(&[("veth1", "eth0")]).unwrap_err().contains("engine"));
+        assert!(ok(&[("veth1", "lo")]).is_err());
+        // names the kernel refuses, or that need quoting in a firewall rule
+        let long = "a".repeat(16);
+        let longest = "a".repeat(15);
+        for bad in [
+            "", "1eth", "a b", "a/b", "a:b", ".", "..", "a;b", "a\"b", "é", &long,
+        ] {
+            assert!(ok(&[(bad, "eth1")]).is_err(), "host {bad:?}");
+            assert!(ok(&[("veth1", bad)]).is_err(), "container {bad:?}");
+        }
+        assert_eq!(ok(&[(&longest, &longest)]), Ok(()));
+        // twice: the same interface, the same name in the container
+        assert!(ok(&[("veth1", "eth1"), ("veth1", "eth2")]).is_err());
+        assert!(ok(&[("veth1", "eth1"), ("veth2", "eth1")]).is_err());
+    }
+
+    /// An answer of a driver that is refused is an error of that driver.
+    #[test]
+    fn a_driver_that_gives_the_main_interface_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("net.sock");
+        let seen = std::sync::Arc::default();
+        testing::serve_preparing(
+            &socket,
+            Box::new(Recorder(std::sync::Arc::clone(&seen))),
+            prepared(&[("eth0", "eth1")]),
+        )
+        .unwrap();
+        let remote = Remote::new("test", &socket, "net");
+        let err = remote
+            .prepare(&attachment("c1"), &[], &names(&["lo", "eth0"]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("test") && err.contains("eth0"), "{err}");
+        // (it is the host's to say: with no such interface, it is accepted)
+        assert_eq!(
+            remote
+                .prepare(&attachment("c1"), &[], &names(&["lo"]))
+                .unwrap(),
+            prepared(&[("eth0", "eth1")])
         );
     }
 

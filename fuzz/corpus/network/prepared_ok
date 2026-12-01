@@ -1,0 +1,1 @@
+{"parameters": {"devices": [{"host": "veth1", "container": "eth1"}, {"host": "veth2", "container": "eth2"}]}}

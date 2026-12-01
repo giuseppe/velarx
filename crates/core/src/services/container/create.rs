@@ -1283,7 +1283,7 @@ impl ContainerService {
         // server is the container's.
         let prepared = self
             .network
-            .prepare_remote(&container_id, &net_plan.spec)
+            .prepare_remote(&container_id, &net_plan.spec, net_plan.own_ifnames())
             .await
             .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))?;
         if !net_plan.spec.remote.is_empty() {
@@ -1629,14 +1629,51 @@ impl ContainerService {
 
 /// Add the interfaces of the network drivers that are processes of their
 /// own to the `netDevices` of the spec, next to those CDI put there: a
-/// host interface both name is refused (it can move into the container
-/// once).
+/// host interface both name, or a name in the container that another one
+/// has, is refused (an interface moves into the container once, and a
+/// name is one interface's).  The names were checked when the driver gave
+/// them (`Prepared::check`); the names of an interface that does not pass
+/// `valid_ifname` are refused here too.
 fn add_net_devices(
     spec: &mut serde_json::Value,
     devices: &[velarx_netkernel::remote::Device],
 ) -> ContainerResult<()> {
+    use velarx_wire::addr::valid_ifname;
     if devices.is_empty() {
         return Ok(());
+    }
+    // (those there already: CDI's, and the earlier ones of the drivers)
+    let mut there: Vec<(String, String)> = spec["linux"]["netDevices"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(host, d)| {
+                    let name = d.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+                    (host.clone(), name.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for d in devices {
+        if !valid_ifname(&d.host) || !valid_ifname(&d.container) {
+            return Err(ContainerError::InvalidArgument(format!(
+                "the interface {} of a network driver, named {}, has a name that is not valid",
+                d.host, d.container
+            )));
+        }
+        if there.iter().any(|(host, _)| *host == d.host) {
+            return Err(ContainerError::InvalidArgument(format!(
+                "the interface {} of a network driver is also a CDI device",
+                d.host
+            )));
+        }
+        if there.iter().any(|(_, name)| *name == d.container) {
+            return Err(ContainerError::InvalidArgument(format!(
+                "the interface {} of a network driver is named {} in the container, as another is",
+                d.host, d.container
+            )));
+        }
+        there.push((d.host.clone(), d.container.clone()));
     }
     if spec.get("linux").is_none() {
         spec["linux"] = serde_json::json!({});
@@ -1649,12 +1686,6 @@ fn add_net_devices(
         return Ok(());
     };
     for d in devices {
-        if map.contains_key(&d.host) {
-            return Err(ContainerError::InvalidArgument(format!(
-                "the interface {} of a network driver is also a CDI device",
-                d.host
-            )));
-        }
         map.insert(d.host.clone(), serde_json::json!({ "name": d.container }));
     }
     info!("Added netDevices to OCI spec: {:?}", devices);
@@ -1729,6 +1760,29 @@ mod net_device_tests {
             serde_json::json!({"eth9": {"name": "cdi0"}, "veth1": {"name": "eth1"}})
         );
         assert!(add_net_devices(&mut spec, &[device("eth9", "eth2")]).is_err());
+        // a name in the container that a CDI device or another one has
+        assert!(add_net_devices(&mut spec, &[device("veth2", "cdi0")]).is_err());
+        assert!(add_net_devices(&mut spec, &[device("veth2", "eth1")]).is_err());
+        // two of the drivers' own with a name twice, in the container or on the host
+        let mut fresh = serde_json::json!({});
+        let twice = [device("veth1", "eth1"), device("veth2", "eth1")];
+        assert!(add_net_devices(&mut fresh, &twice).is_err());
+        let twice = [device("veth1", "eth1"), device("veth1", "eth2")];
+        assert!(add_net_devices(&mut fresh, &twice).is_err());
+        assert_eq!(fresh, serde_json::json!({}));
+        // and names that are not valid
+        for bad in ["", "a b", "a/b", "1x", "0123456789abcdef"] {
+            let mut fresh = serde_json::json!({});
+            assert!(
+                add_net_devices(&mut fresh, &[device("veth1", bad)]).is_err(),
+                "{bad:?}"
+            );
+            assert!(
+                add_net_devices(&mut fresh, &[device(bad, "eth1")]).is_err(),
+                "{bad:?}"
+            );
+            assert_eq!(fresh, serde_json::json!({}));
+        }
 
         let mut bare = serde_json::json!({});
         add_net_devices(&mut bare, &[device("veth1", "eth1")]).unwrap();

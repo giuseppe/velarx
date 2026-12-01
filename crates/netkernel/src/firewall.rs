@@ -1435,4 +1435,164 @@ mod tests {
         assert_eq!(keys, vec![(1, false), (2, true), (9, false), (10, true)]);
         assert!(stale.iter().all(|e| e.data == ElemData::None));
     }
+
+    /// A small model of an nft interval set, to hold the purge to its
+    /// claim: whatever the layout of the set and whichever bridges are
+    /// live, what `stale_elements` names is what the stale intervals made
+    /// (their start and their end) and nothing of a live interval.
+    mod interval_set {
+        use super::*;
+        use rand::seq::SliceRandom;
+        use rand::{Rng, SeedableRng};
+
+        const SPACE: u8 = 48;
+
+        fn key(k: u8) -> Vec<u8> {
+            vec![10, k, 0, 0]
+        }
+
+        /// The set as nft lists it: for each interval [lo, hi) of the
+        /// chain, a start element with the jump and an end element at hi
+        /// (the last interval of the space has none).
+        struct Layout {
+            /// (lo, hi, bridge)
+            intervals: Vec<(u8, u8, usize)>,
+            listing: Vec<Elem>,
+        }
+
+        fn layout(rng: &mut rand::rngs::StdRng, bridges: usize) -> Layout {
+            let mut intervals = Vec::new();
+            let mut at = rng.gen_range(0..4);
+            while at < SPACE - 1 {
+                let hi = (at + rng.gen_range(1..8)).min(SPACE);
+                intervals.push((at, hi, rng.gen_range(0..bridges)));
+                // adjacent to the next, or a gap
+                at = hi
+                    + if rng.gen_bool(0.4) {
+                        0
+                    } else {
+                        rng.gen_range(1..5)
+                    };
+            }
+            let mut listing = Vec::new();
+            for (lo, hi, b) in &intervals {
+                listing.push(Elem::new(
+                    key(*lo),
+                    ElemData::Jump(format!("b{b}-{}", ["post", "in", "out"][b % 3])),
+                ));
+                // (an interval that reaches the end of the space has no end)
+                if *hi < SPACE {
+                    listing.push(Elem {
+                        key: key(*hi),
+                        data: ElemData::None,
+                        end: true,
+                    });
+                }
+            }
+            // The kernel (rbtree sets, checked on a real `nft --debug=netlink`)
+            // also lists an end element at 0 that no interval made, and
+            // lists the end of an interval at the key of the next one that
+            // starts there: adjacent intervals have all four elements, so
+            // an end element is never dropped.
+            listing.push(Elem {
+                key: vec![0; 4],
+                data: ElemData::None,
+                end: true,
+            });
+            if rng.gen_bool(0.5) {
+                listing.shuffle(rng);
+            }
+            Layout { intervals, listing }
+        }
+
+        /// The chain each address jumps to, as the kernel reads the
+        /// listing: the nearest element at or below the address decides
+        /// (the end at a key comes before the start at the same key).
+        fn members(set: &[Elem]) -> Vec<Option<String>> {
+            let mut sorted: Vec<&Elem> = set.iter().collect();
+            sorted.sort_by(|a, b| (&a.key, !a.end).cmp(&(&b.key, !b.end)));
+            (0..SPACE)
+                .map(|x| {
+                    sorted
+                        .iter()
+                        .rev()
+                        .find(|e| e.key <= key(x))
+                        .and_then(|e| match &e.data {
+                            ElemData::Jump(c) if !e.end => Some(c.clone()),
+                            _ => None,
+                        })
+                })
+                .collect()
+        }
+
+        fn delete(set: &[Elem], gone: &[Elem]) -> Vec<Elem> {
+            set.iter()
+                .filter(|e| !gone.iter().any(|g| g.key == e.key && g.end == e.end))
+                .cloned()
+                .collect()
+        }
+
+        #[test]
+        fn the_purge_never_deletes_a_live_interval() {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(0x6e66_7461);
+            for round in 0..3000 {
+                let bridges = rng.gen_range(1..5);
+                let live_bridge: Vec<bool> = (0..bridges).map(|_| rng.gen_bool(0.5)).collect();
+                let l = layout(&mut rng, bridges);
+                let mut dead = |c: &str| {
+                    chain_bridge(c)
+                        .and_then(|b| b[1..].parse::<usize>().ok())
+                        .is_some_and(|b| !live_bridge[b])
+                };
+                let gone = stale_elements(&l.listing, &mut dead);
+                let ranges = live_ranges(&l.listing, &mut |c| !dead(c));
+                let ctx = format!("round {round}: {:?} live {live_bridge:?}", l.intervals);
+
+                // exactly the start and the end of each stale interval
+                let mut want: Vec<(Vec<u8>, bool)> = Vec::new();
+                let mut keep: Vec<(Vec<u8>, bool)> = Vec::new();
+                let mut live_want = Vec::new();
+                for (lo, hi, b) in &l.intervals {
+                    let ends = (*hi < SPACE).then(|| (key(*hi), true));
+                    let ours = std::iter::once((key(*lo), false)).chain(ends);
+                    if live_bridge[*b] {
+                        keep.extend(ours);
+                        let top = if *hi < SPACE { key(*hi) } else { vec![0xff; 4] };
+                        live_want.push((key(*lo), top));
+                    } else {
+                        want.extend(ours);
+                    }
+                }
+                let mut got: Vec<(Vec<u8>, bool)> =
+                    gone.iter().map(|e| (e.key.clone(), e.end)).collect();
+                got.sort();
+                want.sort();
+                assert_eq!(got, want, "{ctx}");
+                assert!(gone.iter().all(|e| e.data == ElemData::None), "{ctx}");
+                assert!(!got.iter().any(|g| keep.contains(g)), "{ctx}");
+
+                // the ranges the ports are kept for are the live intervals
+                let mut ranges = ranges;
+                ranges.sort();
+                live_want.sort();
+                assert_eq!(ranges, live_want, "{ctx}");
+
+                // as the kernel reads the set after: the live addresses jump
+                // where they did, the stale ones to nothing, the gaps stay
+                let before = members(&l.listing);
+                let after = members(&delete(&l.listing, &gone));
+                for x in 0..SPACE {
+                    let bridge = before[usize::from(x)]
+                        .as_deref()
+                        .and_then(chain_bridge)
+                        .map(|b| b[1..].parse::<usize>().unwrap());
+                    let expect = match bridge {
+                        Some(b) if live_bridge[b] => before[usize::from(x)].clone(),
+                        _ => None,
+                    };
+                    assert_eq!(after[usize::from(x)], expect, "address {x}: {ctx}");
+                }
+            }
+        }
+    }
 }

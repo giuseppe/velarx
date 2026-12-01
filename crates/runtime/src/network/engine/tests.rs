@@ -526,13 +526,16 @@ impl NetDriver for Recorder {
     }
 }
 
-/// A network of a driver that is a process of its own: a container that
-/// names it has it in its plan (and no network of the engine's), and is
-/// prepared, attached and detached through the socket of the driver,
-/// which refuses `network connect` without the word `live`.
-#[tokio::test]
-async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
-    let dir = tempfile::tempdir().unwrap();
+/// The engine with a network `fnet` of a driver on a socket (in DIR) that
+/// records what it is asked and whose `Prepare` answers PREPARED, and the
+/// container `c1`, with what the driver was asked.
+async fn engine_with_a_driver(
+    dir: &std::path::Path,
+    prepared: velarx_netkernel::remote::Prepared,
+) -> (
+    ContainerNetworks,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
     let db = Database::open_in_memory().await.unwrap();
     db.conn()
         .call(|c| {
@@ -557,18 +560,19 @@ async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
     })
     .await
     .unwrap();
-    let socket = dir.path().join("fake.sock");
+    let socket = dir.join("fake.sock");
     let seen = std::sync::Arc::default();
-    velarx_netkernel::remote::testing::serve(
+    velarx_netkernel::remote::testing::serve_preparing(
         &socket,
         Box::new(Recorder(std::sync::Arc::clone(&seen))),
+        prepared,
     )
     .unwrap();
     let nets = ContainerNetworks::new(
         db.clone(),
         EngineOptions {
-            state_dir: dir.path().to_path_buf(),
-            db_path: dir.path().join("db.sqlite"),
+            state_dir: dir.to_path_buf(),
+            db_path: dir.join("db.sqlite"),
             bridge: BridgeConfig::default(),
             table: "t".into(),
             helper_exe: "velarx".into(),
@@ -577,6 +581,17 @@ async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
         },
     )
     .unwrap();
+    (nets, seen)
+}
+
+/// A network of a driver that is a process of its own: a container that
+/// names it has it in its plan (and no network of the engine's), and is
+/// prepared, attached and detached through the socket of the driver,
+/// which refuses `network connect` without the word `live`.
+#[tokio::test]
+async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, seen) = engine_with_a_driver(dir.path(), Default::default()).await;
     let planned = nets
         .plan(&NetRequest {
             name: "web".into(),
@@ -593,7 +608,10 @@ async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
             driver: "fake".into()
         }]
     );
-    let prepared = nets.prepare_remote("c1", &planned.spec).await.unwrap();
+    let prepared = nets
+        .prepare_remote("c1", &planned.spec, planned.own_ifnames())
+        .await
+        .unwrap();
     assert!(prepared.devices.is_empty() && prepared.dns.is_none());
     nets.commit("c1", &planned).await.unwrap();
     nets.attach_remote("c1", std::process::id() as i32)
@@ -613,4 +631,162 @@ async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
     );
     nets.release_remote("c1", &planned.spec).await;
     assert_eq!(*seen.lock().unwrap(), ["attach c1 web true", "detach c1"]);
+}
+
+/// What a driver that is a process of its own answers to `Prepare` goes
+/// into the spec of the container only when its names can: the main
+/// interface of the host, the name of an interface of the engine's own
+/// network and a name that is not one are refused, and the driver is
+/// detached.
+#[tokio::test]
+async fn the_interfaces_a_driver_gives_are_checked() {
+    use velarx_netkernel::remote::{Device, Prepared};
+    let device = |host: &str, container: &str| Device {
+        host: host.into(),
+        container: container.into(),
+    };
+    let prepared = |d: Device| Prepared {
+        devices: vec![d],
+        dns: None,
+    };
+    // the main interface of the host (the loopback is one of every host)
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, seen) = engine_with_a_driver(dir.path(), prepared(device("lo", "eth1"))).await;
+    let planned = nets
+        .plan(&NetRequest {
+            name: "web".into(),
+            networks: vec!["fnet".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let err = nets
+        .prepare_remote("c1", &planned.spec, planned.own_ifnames())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("lo") && err.contains("fake"), "{err}");
+    // (what it made is undone)
+    assert_eq!(*seen.lock().unwrap(), ["detach c1"]);
+
+    // a name the engine's own network of the container has, and invalid ones
+    for (host, container, own) in [
+        ("veth1", "eth0", vec!["eth0".to_string()]),
+        ("veth1", "a/b", vec![]),
+        ("veth1", "", vec![]),
+        ("a b", "eth1", vec![]),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (nets, seen) =
+            engine_with_a_driver(dir.path(), prepared(device(host, container))).await;
+        let planned = nets
+            .plan(&NetRequest {
+                name: "web".into(),
+                networks: vec!["fnet".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let err = nets
+            .prepare_remote("c1", &planned.spec, own)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("fake"), "{err}");
+        assert_eq!(*seen.lock().unwrap(), ["detach c1"], "{host} {container}");
+    }
+
+    // new names are the driver's to give
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, seen) = engine_with_a_driver(dir.path(), prepared(device("veth1", "eth1"))).await;
+    let planned = nets
+        .plan(&NetRequest {
+            name: "web".into(),
+            networks: vec!["fnet".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let got = nets
+        .prepare_remote("c1", &planned.spec, planned.own_ifnames())
+        .await
+        .unwrap();
+    assert_eq!(got.devices, [device("veth1", "eth1")]);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+/// `Prepare` of a container's networks that are processes of their own:
+/// when the second driver fails, the first one is detached again (a
+/// container that is not made leaves nothing), and the error is the
+/// failure's.
+#[tokio::test]
+async fn a_failed_prepare_detaches_the_drivers_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
+    db.conn()
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at) VALUES ('i','m','c','{}','{}','now');
+                 INSERT INTO containers (id, image_id, config, created_at) VALUES ('c1','i','{}','now');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for (n, driver) in [("fnet", "fake"), ("bnet", "dead")] {
+        db.insert_network(&NetworkRecord {
+            id: n.repeat(16),
+            name: n.into(),
+            driver: driver.into(),
+            subnet: None,
+            gateway: None,
+            options: None,
+            created_at: "now".into(),
+            subnet6: None,
+            gateway6: None,
+        })
+        .await
+        .unwrap();
+    }
+    let (live, dead) = (dir.path().join("fake.sock"), dir.path().join("dead.sock"));
+    let seen = std::sync::Arc::default();
+    velarx_netkernel::remote::testing::serve(
+        &live,
+        Box::new(Recorder(std::sync::Arc::clone(&seen))),
+    )
+    .unwrap();
+    // (a driver process that is gone: it takes the connection and drops it)
+    let listener = std::os::unix::net::UnixListener::bind(&dead).unwrap();
+    std::thread::spawn(move || for _ in listener.incoming() {});
+    let nets = ContainerNetworks::new(
+        db.clone(),
+        EngineOptions {
+            state_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("db.sqlite"),
+            bridge: BridgeConfig::default(),
+            table: "t".into(),
+            helper_exe: "velarx".into(),
+            cni: velarx_config::CniConfig::default(),
+            remote: [("fake".to_string(), live), ("dead".to_string(), dead)].into(),
+        },
+    )
+    .unwrap();
+    let planned = nets
+        .plan(&NetRequest {
+            name: "web".into(),
+            networks: vec!["fnet".into(), "bnet".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let drivers: Vec<_> = planned
+        .spec
+        .remote
+        .iter()
+        .map(|r| r.driver.as_str())
+        .collect();
+    assert_eq!(drivers, ["fake", "dead"]);
+    nets.prepare_remote("c1", &planned.spec, planned.own_ifnames())
+        .await
+        .unwrap_err();
+    assert_eq!(*seen.lock().unwrap(), ["detach c1"]);
 }

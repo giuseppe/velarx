@@ -677,11 +677,34 @@ pub fn network(data: &[u8]) {
             let _ = parameters::<DetachCall>(message);
             let _ = parameters::<PrepareCall>(message);
         }
-        let _ = parse_reply::<Prepared>(message);
+        if let Ok(reply) = parse_reply::<Prepared>(message) {
+            prepared_is_checked(&reply.parameters);
+        }
         let _ = parse_reply::<Empty>(message);
         if let Ok(info) = parse_reply::<velarx_proto::info::Info>(message) {
             let _ = velarx_proto::info::check(INTERFACE, &info.parameters, PROTO);
             let _ = Words::of(&info.parameters.capabilities);
+        }
+    }
+}
+
+/// What the engine takes of the answer of a driver to `Prepare`: when
+/// it passes the check, every name is valid and none is the loopback's, a
+/// host interface that was there is not given, the container's names are
+/// not the engine's own, and no name is given twice.
+fn prepared_is_checked(p: &velarx_netkernel::remote::Prepared) {
+    use velarx_wire::addr::valid_ifname;
+    let own = ["eth0".to_string()];
+    let host = ["lo".to_string(), "eth0".to_string(), "wlan0".to_string()];
+    if p.check(&own, &host).is_err() {
+        return;
+    }
+    for (i, d) in p.devices.iter().enumerate() {
+        assert!(valid_ifname(&d.host) && valid_ifname(&d.container));
+        assert!(d.host != "lo" && d.container != "lo");
+        assert!(!host.contains(&d.host) && !own.contains(&d.container));
+        for other in &p.devices[..i] {
+            assert!(other.host != d.host && other.container != d.container);
         }
     }
 }
