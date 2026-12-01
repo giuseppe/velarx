@@ -8,12 +8,15 @@ use crate::{GossipDiscovery, GossipMessage};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 1] = ["p2p_gossip"];
+pub const TARGETS: [&str; 4] = ["p2p_gossip", "p2p_revocations", "p2p_tunnel", "p2p_overlay"];
 
 /// Run the target `name` on `data`; false for a name that is no target.
 pub fn run(name: &str, data: &[u8]) -> bool {
     match name {
         "p2p_gossip" => gossip(data),
+        "p2p_revocations" => revocations(data),
+        "p2p_tunnel" => tunnel(data),
+        "p2p_overlay" => overlay(data),
         _ => return false,
     }
     true
@@ -24,5 +27,111 @@ pub fn gossip(data: &[u8]) {
     if let Ok(msg) = serde_json::from_slice::<GossipMessage>(data) {
         let gossip = GossipDiscovery::announcing();
         futures::executor::block_on(gossip.handle_gossip_message(libp2p::PeerId::random(), msg));
+    }
+}
+
+/// The lists of revocations that peers hand each other: a text is read as
+/// it is, and again with the signature of the authority put under its body
+/// (so that what follows a good signature is read too).  A list that is
+/// read is its own text: reading that gives the same list.
+pub fn revocations(data: &[u8]) {
+    use crate::authority::RevocationList;
+    use libp2p::identity::ed25519::{Keypair, SecretKey};
+    let ca = Keypair::from(SecretKey::try_from_bytes([7u8; 32]).expect("a key"));
+    let authorities = [ca.public().to_bytes()];
+    let text = String::from_utf8_lossy(data);
+    let body = text.rsplit_once("\nsignature ").map_or(&*text, |(b, _)| b);
+    let body = format!("{body}\n");
+    let resigned = format!(
+        "{body}signature {}\n",
+        hex::encode(ca.sign(body.as_bytes()))
+    );
+    for text in [&*text, &resigned] {
+        if let Ok(list) = RevocationList::parse(text, &authorities) {
+            assert_eq!(
+                RevocationList::parse(list.text(), &authorities).as_ref(),
+                Ok(&list)
+            );
+        }
+        let (lists, _) = RevocationList::parse_all(text, &authorities);
+        for list in lists {
+            assert!(authorities.contains(&list.issuer));
+        }
+    }
+}
+
+/// What a peer sends on the tunnel stream: the framing of a packet.  A
+/// packet that is read is no larger than the most a packet may be, and the
+/// frame of what was read is the bytes it was read from.
+pub fn tunnel(data: &[u8]) {
+    use crate::tun_tunnel::{TunPacketCodec, MAX_PACKET_SIZE, TUN_PROTOCOL};
+    use libp2p::request_response::Codec;
+    let mut codec = TunPacketCodec;
+    let read = futures::executor::block_on(
+        codec.read_request(&TUN_PROTOCOL, &mut futures::io::Cursor::new(data)),
+    );
+    if let Ok(packet) = read {
+        assert!(packet.data.len() <= MAX_PACKET_SIZE);
+        let mut framed = Vec::new();
+        futures::executor::block_on(codec.write_request(
+            &TUN_PROTOCOL,
+            &mut futures::io::Cursor::new(&mut framed),
+            packet,
+        ))
+        .expect("a frame is written");
+        assert_eq!(framed[..], data[..framed.len()]);
+    }
+}
+
+/// The overlay: the first byte says how many of the next bytes are changes
+/// of the claims (three bytes each: what, which peer, which subnet), the
+/// rest is a frame of a container, a packet of a peer and an ARP request,
+/// all the same bytes.  The routes follow the changes, and what the checks of
+/// the packets let through is what they say.
+pub fn overlay(data: &[u8]) {
+    use velarx_overlay_route_core as core;
+    use velarx_overlay_route_core::Claim;
+    let Some((&count, rest)) = data.split_first() else {
+        return;
+    };
+    let (changes, packet) = rest.split_at((count as usize * 3).min(rest.len()));
+    let mut claims = vec![Claim {
+        peer: 0,
+        subnet: 0x0ac8_0100,
+    }];
+    for change in changes.as_chunks::<3>().0 {
+        let peer = u64::from(change[1] % 8);
+        let subnet = 0x0ac8_0000 | (u32::from(change[2] % 4) << 8);
+        let before: Vec<bool> = (0..8).map(|p| core::has_route(&claims, 0, p)).collect();
+        let routed = if change[0] % 2 == 0 {
+            core::claim(&mut claims, 0, peer, subnet)
+        } else {
+            core::remove(&mut claims, 0, peer)
+        };
+        for p in 0..8u64 {
+            let after = core::has_route(&claims, 0, p);
+            assert_eq!(routed.withdrawn.contains(&p), before[p as usize] && !after);
+            assert_eq!(routed.restored.contains(&p), !before[p as usize] && after);
+            assert!(claims.iter().filter(|c| c.peer == p).count() <= 1);
+        }
+    }
+    let own = 0x0ac8_0105;
+    if let Some(dest) = core::outbound(packet, own, 0x0ac8_0101) {
+        assert!(packet.len() >= 34);
+        assert_eq!(packet[26..30], own.to_be_bytes());
+        assert_eq!(packet[30..34], dest.to_be_bytes());
+    }
+    let peer = u64::from(packet.first().copied().unwrap_or(0) % 8);
+    if let Some(dest) = core::inbound(&claims, 0, peer, packet) {
+        assert!(packet.len() >= 20 && packet[0] >> 4 == 4);
+        assert_eq!(packet[16..20], dest.to_be_bytes());
+        let src = u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]);
+        assert_eq!(core::holder(&claims, 0, core::subnet_of(src)), Some(peer));
+    }
+    let mac = [2, 0, 0, 0, 0, 1];
+    if let Some(reply) = core::arp_reply(packet, 0x0ac8_0101, mac) {
+        assert_eq!(packet[38..42], 0x0ac8_0101u32.to_be_bytes());
+        assert_eq!(reply[..6], packet[22..28]);
+        assert_eq!(reply[6..12], mac);
     }
 }

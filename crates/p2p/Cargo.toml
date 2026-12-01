@@ -47,6 +47,7 @@ velarx-storage = { path = "../storage" }
 velarx-fuse = { path = "../fuse" }
 velarx-group-core = { path = "../group-core" }
 velarx-revoke-core = { path = "../revoke-core" }
+velarx-overlay-route-core = { path = "../overlay-route-core" }
 velarx-recv-core = { path = "../recv-core" }
 velarx-request-core = { path = "../request-core" }
 

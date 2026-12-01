@@ -25,6 +25,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
+use velarx_overlay_route_core as route_core;
 
 use crate::dns_server::DnsHandler;
 use crate::overlay_helper::{Client as Helper, Reply, Request};
@@ -221,42 +222,17 @@ impl VethReader {
     }
 
     /// An IPv4 packet: one for the node itself is the kernel's (the DNS
-    /// sockets, ping), any other is forwarded to its container.
+    /// sockets, ping), any other is forwarded to its container.  This veth
+    /// is the container's alone, and the address is the one it was given: a
+    /// packet from another address is not its own (it would pass for another
+    /// container's).
     async fn ipv4(&self, packet: &[u8]) {
-        let veth_name = self.veth_name.as_str();
-        let ip_packet = &packet[14..];
-
-        if ip_packet.len() >= 20 {
-            let protocol = ip_packet[9];
-            let src_ip = Ipv4Addr::new(ip_packet[12], ip_packet[13], ip_packet[14], ip_packet[15]);
-            let dest_ip = Ipv4Addr::new(ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]);
-            debug!(
-                "IPv4 packet on {}: proto={}, src={}, dst={}, len={}",
-                veth_name,
-                protocol,
-                src_ip,
-                dest_ip,
-                ip_packet.len()
-            );
-        }
-
-        if ip_packet.len() < 20 {
-            return;
-        }
-        // This veth is the container's alone, and the address is the one it
-        // was given: a packet from another address is not its own (it would
-        // pass for another container's)
-        let src_ip = Ipv4Addr::new(ip_packet[12], ip_packet[13], ip_packet[14], ip_packet[15]);
-        if src_ip != self.overlay_ip {
-            debug!(
-                "Packet from {} on {}: the address of container {} is {}, dropped",
-                src_ip, self.veth_name, self.container_id, self.overlay_ip
-            );
-            return;
-        }
-        let dest_ip = Ipv4Addr::new(ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]);
-        if dest_ip != self.node_ip {
-            self.route(packet).await;
+        match route_core::outbound(packet, u32::from(self.overlay_ip), u32::from(self.node_ip)) {
+            Some(dest) => self.route(Ipv4Addr::from(dest), &packet[14..]).await,
+            None => debug!(
+                "Packet on {} of container {} dropped or for the node",
+                self.veth_name, self.container_id
+            ),
         }
     }
 
@@ -264,10 +240,7 @@ impl VethReader {
     /// tunnel.  One for a container of this node is the kernel's (the
     /// helper routes the address to its veth): the service does not
     /// deliver it a second time.
-    async fn route(&self, packet: &[u8]) {
-        let ip_packet = &packet[14..];
-        let dest_ip = Ipv4Addr::new(ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]);
-
+    async fn route(&self, dest_ip: Ipv4Addr, ip_packet: &[u8]) {
         if self.router.is_local_container_ip(&dest_ip).await {
             return;
         }
@@ -867,19 +840,11 @@ impl TunOverlayManager {
         peer: PeerId,
         ip_packet: &[u8],
     ) {
-        if ip_packet.len() < 20 || ip_packet[0] >> 4 != 4 {
+        // (a peer sends from the containers of its own subnet only)
+        let Some(dest) = router.inbound(&peer, ip_packet).await else {
+            debug!("Packet of {}: not one it may send, dropped", peer);
             return;
-        }
-        // a peer sends from the containers of its own subnet only
-        let src = Ipv4Addr::new(ip_packet[12], ip_packet[13], ip_packet[14], ip_packet[15]);
-        if router.lookup_route(src).await.ok() != Some(peer) {
-            debug!(
-                "Packet of {} from {}: not an address of that peer",
-                peer, src
-            );
-            return;
-        }
-        let dest = Ipv4Addr::new(ip_packet[16], ip_packet[17], ip_packet[18], ip_packet[19]);
+        };
         let target = containers
             .read()
             .await
@@ -916,79 +881,11 @@ impl TunOverlayManager {
         veth_name: &str,
         container_id: &str,
     ) -> Option<Vec<u8>> {
-        // ARP packet structure (after ethernet header):
-        // 0-1: Hardware type (0x0001 for Ethernet)
-        // 2-3: Protocol type (0x0800 for IPv4)
-        // 4: Hardware address length (6 for Ethernet)
-        // 5: Protocol address length (4 for IPv4)
-        // 6-7: Operation (1 = request, 2 = reply)
-        // 8-13: Sender hardware address
-        // 14-17: Sender protocol address
-        // 18-23: Target hardware address
-        // 24-27: Target protocol address
-
-        if packet.len() < 14 + 28 {
-            return None;
-        }
-
-        let arp = &packet[14..];
-
-        // Check it's an ARP request for IPv4 over Ethernet
-        let hw_type = u16::from_be_bytes([arp[0], arp[1]]);
-        let proto_type = u16::from_be_bytes([arp[2], arp[3]]);
-        let hw_len = arp[4];
-        let proto_len = arp[5];
-        let operation = u16::from_be_bytes([arp[6], arp[7]]);
-
-        if hw_type != 1 || proto_type != 0x0800 || hw_len != 6 || proto_len != 4 {
-            return None;
-        }
-
-        // Only respond to ARP requests
-        if operation != 1 {
-            return None;
-        }
-
-        // Get target IP (what they're looking for)
-        let target_ip = Ipv4Addr::new(arp[24], arp[25], arp[26], arp[27]);
-
-        if target_ip != node_ip {
-            return None;
-        }
-
-        let sender_mac = &arp[8..14];
-        let sender_ip = &arp[14..18];
-
+        let reply = route_core::arp_reply(packet, u32::from(node_ip), *our_mac)?.to_vec();
         info!(
             "ARP request for {} (our node IP) on {} from container {}",
             node_ip, veth_name, container_id
         );
-
-        let mut reply = Vec::with_capacity(14 + 28);
-
-        reply.extend_from_slice(sender_mac); // Destination MAC (original sender)
-        reply.extend_from_slice(our_mac); // Source MAC (us)
-        reply.push(0x08); // Ethertype: ARP
-        reply.push(0x06);
-
-        // ARP payload
-        reply.push(0x00);
-        reply.push(0x01); // Hardware type: Ethernet
-        reply.push(0x08);
-        reply.push(0x00); // Protocol type: IPv4
-        reply.push(0x06); // Hardware address length
-        reply.push(0x04); // Protocol address length
-        reply.push(0x00);
-        reply.push(0x02); // Operation: Reply
-
-        // Sender (us)
-        reply.extend_from_slice(our_mac);
-        reply.extend_from_slice(&node_ip.octets());
-
-        // Target (original sender)
-        reply.extend_from_slice(sender_mac);
-        reply.extend_from_slice(sender_ip);
-
         Some(reply)
     }
 

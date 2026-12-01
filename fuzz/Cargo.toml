@@ -273,3 +273,10 @@ path = "fuzz_targets/answer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pull_index"
+path = "fuzz_targets/pull_index.rs"
+test = false
+doc = false
+bench = false

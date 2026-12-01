@@ -5281,6 +5281,10 @@ name = "velarx-overlay-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-overlay-route-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-p2p"
 version = "0.1.0"
 dependencies = [
@@ -5326,6 +5330,7 @@ dependencies = [
  "velarx-group-core",
  "velarx-netdetach",
  "velarx-netkernel",
+ "velarx-overlay-route-core",
  "velarx-proto",
  "velarx-recv-core",
  "velarx-registry",

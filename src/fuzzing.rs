@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 31] = [
+pub const TARGETS: [&str; 32] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -43,6 +43,7 @@ pub const TARGETS: [&str; 31] = [
     "image_fetch",
     "store",
     "answer",
+    "pull_index",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -79,6 +80,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "image_fetch" => image_fetch(data),
         "store" => store(data),
         "answer" => answer(data),
+        "pull_index" => pull_index(data),
         _ => return false,
     }
     true
@@ -979,4 +981,25 @@ pub fn answer(data: &[u8]) {
             .iter()
             .all(|r| followers(r.index, r.server, r.lease, MAX_MOUNT_FDS).is_some()));
     }
+}
+
+/// The index of a layer that a peer serves, as a node pulling the layer reads
+/// it: the first byte is the cap of the TOC JSON (a power of two), the rest
+/// the index.  What `split` accepts is two parts of the index that make it
+/// again, and every reader of the index is run on it.
+pub fn pull_index(data: &[u8]) {
+    use velarx_content::pull::index;
+    let Some((&cap, data)) = data.split_first() else {
+        return;
+    };
+    let max_json = 1u64 << (cap % 40);
+    if let Ok((toc_z, tarsplit_z)) = index::split(data) {
+        assert_eq!(
+            index::encode_compressed(toc_z, tarsplit_z).as_deref(),
+            Some(data),
+            "an index is the framing of its two parts"
+        );
+    }
+    let _ = index::decode(data, max_json);
+    let _ = index::is_well_formed(data, max_json);
 }

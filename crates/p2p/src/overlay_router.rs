@@ -23,6 +23,7 @@ use std::net::Ipv4Addr;
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info};
+use velarx_overlay_route_core::{self as route_core, Claim};
 
 #[derive(Error, Debug)]
 pub enum OverlayError {
@@ -48,11 +49,12 @@ pub fn subnet_for(base: Ipv4Net, peer: &PeerId, attempt: u8) -> Ipv4Net {
     hash.update(peer.to_bytes());
     hash.update([attempt]);
     let digest = hash.finalize();
-    let free_bits = 24 - u32::from(base.prefix_len());
-    let index = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]])
-        .checked_shr(32 - free_bits)
-        .unwrap_or(0);
-    let network = u32::from(base.network()) | (index << 8);
+    let hash = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let network = route_core::subnet_network(
+        u32::from(base.network()),
+        u32::from(base.prefix_len()),
+        hash,
+    );
     Ipv4Net::new(Ipv4Addr::from(network), 24).expect("a /24 is a valid prefix")
 }
 
@@ -74,68 +76,88 @@ pub struct Routed {
     pub restored: Vec<PeerId>,
 }
 
-/// What the router knows about the subnets.
-#[derive(Default)]
+/// What the router knows about the subnets: the claims, which the
+/// overlay-route core keeps over numbers, and the number of each peer (the
+/// node itself is [`LOCAL`]).  The routes are what the core says of the claims.
 struct Table {
-    /// The subnet every peer claimed (this node included), each one a
-    /// subnet its peer id gives
-    claims: HashMap<PeerId, Ipv4Net>,
-    /// The routes: the subnets one peer only claims
-    routes: HashMap<Ipv4Net, OverlayPeerEntry>,
+    claims: Vec<Claim>,
+    numbers: HashMap<PeerId, u64>,
+    peers: HashMap<u64, PeerId>,
+    next: u64,
 }
 
+/// The number of the node itself.
+const LOCAL: u64 = 0;
+
 impl Table {
-    /// The peer the packets for `subnet` go to: the one peer that claims
-    /// it, unless that is this node.
-    fn holder(&self, subnet: &Ipv4Net, local: &PeerId) -> Option<PeerId> {
-        let mut claimants = self
-            .claims
-            .iter()
-            .filter(|(_, s)| *s == subnet)
-            .map(|(p, _)| *p);
-        match (claimants.next(), claimants.next()) {
-            (Some(peer), None) if peer != *local => Some(peer),
-            _ => None,
+    fn new(local: PeerId, subnet: Ipv4Net) -> Self {
+        Self {
+            claims: vec![Claim {
+                peer: LOCAL,
+                subnet: u32::from(subnet.network()),
+            }],
+            numbers: HashMap::from([(local, LOCAL)]),
+            peers: HashMap::from([(LOCAL, local)]),
+            next: LOCAL + 1,
         }
     }
 
-    /// The routes of `subnets`, the ones a change of the claims touched,
-    /// from the claims (no other subnet changes), and what changed for the
-    /// peers.
-    fn settle(&mut self, local: &PeerId, subnets: &[Ipv4Net]) -> Routed {
-        let mut routed = Routed::default();
-        for subnet in subnets {
-            let before = self.routes.get(subnet).map(|e| e.peer_id);
-            let after = self.holder(subnet, local);
-            if before == after {
-                continue;
-            }
-            match after {
-                Some(peer_id) => self.routes.insert(*subnet, OverlayPeerEntry { peer_id }),
-                None => self.routes.remove(subnet),
-            };
-            routed.withdrawn.extend(before);
-            routed.restored.extend(after);
+    /// The peers of the numbers the core answers.
+    fn peers_of(&self, numbers: Vec<u64>) -> Vec<PeerId> {
+        numbers
+            .into_iter()
+            .filter_map(|n| self.peers.get(&n).copied())
+            .collect()
+    }
+
+    fn routed(&self, routed: velarx_overlay_route_core::Routed) -> Routed {
+        Routed {
+            withdrawn: self.peers_of(routed.withdrawn),
+            restored: self.peers_of(routed.restored),
         }
-        // (a peer that moved from one routed subnet to another has a route)
-        let moved: Vec<PeerId> = routed
-            .withdrawn
-            .iter()
-            .filter(|p| routed.restored.contains(p))
-            .copied()
-            .collect();
-        routed.withdrawn.retain(|p| !moved.contains(p));
-        routed.restored.retain(|p| !moved.contains(p));
+    }
+
+    /// The peer the packets for `subnet` go to: the one peer that claims
+    /// it, unless that is this node.
+    fn holder(&self, subnet: u32) -> Option<PeerId> {
+        let number = route_core::holder(&self.claims, LOCAL, subnet)?;
+        self.peers.get(&number).copied()
+    }
+
+    /// `peer` claims `subnet`, in place of its previous claim.
+    fn claim(&mut self, peer: PeerId, subnet: Ipv4Net) -> Routed {
+        let number = *self.numbers.entry(peer).or_insert_with(|| {
+            self.next += 1;
+            self.next - 1
+        });
+        self.peers.insert(number, peer);
+        let routed =
+            route_core::claim(&mut self.claims, LOCAL, number, u32::from(subnet.network()));
+        self.routed(routed)
+    }
+
+    /// The claim of `peer` goes; the answer names the peers whose route
+    /// changed (`peer` too).
+    fn remove(&mut self, peer: &PeerId) -> Routed {
+        let Some(&number) = self.numbers.get(peer) else {
+            return Routed::default();
+        };
+        let routed = route_core::remove(&mut self.claims, LOCAL, number);
+        let routed = self.routed(routed);
+        if number != LOCAL {
+            self.numbers.remove(peer);
+            self.peers.remove(&number);
+        }
         routed
     }
 
     /// The peers other than `peer` that claim `subnet`.
-    fn others(&self, peer: &PeerId, subnet: &Ipv4Net) -> Vec<PeerId> {
-        self.claims
-            .iter()
-            .filter(|(p, s)| *p != peer && *s == subnet)
-            .map(|(p, _)| *p)
-            .collect()
+    fn others(&self, peer: &PeerId, subnet: Ipv4Net) -> Vec<PeerId> {
+        let Some(&number) = self.numbers.get(peer) else {
+            return Vec::new();
+        };
+        let others = route_core::others(&self.claims, number, u32::from(subnet.network()));
+        self.peers_of(others)
     }
 }
 
@@ -161,8 +183,7 @@ impl OverlayRouter {
     pub fn new(local_peer_id: PeerId, base: Ipv4Net, node_subnet: Ipv4Net) -> Self {
         // Use the first IP in the subnet as the node's gateway IP
         let node_ip = node_subnet.hosts().next().unwrap_or(node_subnet.addr());
-        let mut table = Table::default();
-        table.claims.insert(local_peer_id, node_subnet);
+        let table = Table::new(local_peer_id, node_subnet);
 
         Self {
             local_peer_id,
@@ -188,23 +209,27 @@ impl OverlayRouter {
     pub async fn lookup_route(&self, dest: Ipv4Addr) -> OverlayResult<PeerId> {
         let table = self.table.read().await;
 
-        for (subnet, entry) in table.routes.iter() {
-            if subnet.contains(&dest) {
-                return Ok(entry.peer_id);
-            }
-        }
+        table
+            .holder(route_core::subnet_of(u32::from(dest)))
+            .ok_or(OverlayError::NoRoute(dest))
+    }
 
-        Err(OverlayError::NoRoute(dest))
+    /// The address an IP packet of `peer` goes to, if the packet is one it
+    /// may send: IPv4, from the containers of its own subnet (the overlay-route
+    /// core checks it).
+    pub async fn inbound(&self, peer: &PeerId, ip_packet: &[u8]) -> Option<Ipv4Addr> {
+        let table = self.table.read().await;
+        let number = *table.numbers.get(peer)?;
+        route_core::inbound(&table.claims, LOCAL, number, ip_packet).map(Ipv4Addr::from)
     }
 
     /// Whether packets for the subnet of `peer` go to it.
     pub async fn has_route(&self, peer: &PeerId) -> bool {
-        self.table
-            .read()
-            .await
-            .routes
-            .values()
-            .any(|e| e.peer_id == *peer)
+        let table = self.table.read().await;
+        table
+            .numbers
+            .get(peer)
+            .is_some_and(|&number| route_core::has_route(&table.claims, LOCAL, number))
     }
 
     /// Add or update a route from peer gossip.
@@ -231,10 +256,8 @@ impl OverlayRouter {
         }
         let mut table = self.table.write().await;
         // One subnet per peer: its previous one goes
-        let before = table.claims.insert(peer_id, node_subnet);
-        let touched: Vec<Ipv4Net> = before.into_iter().chain([node_subnet]).collect();
-        let routed = table.settle(&self.local_peer_id, &touched);
-        let others = table.others(&peer_id, &node_subnet);
+        let routed = table.claim(peer_id, node_subnet);
+        let others = table.others(&peer_id, node_subnet);
         if !others.is_empty() {
             let named: Vec<String> = others.iter().map(|p| p.to_string()).collect();
             if others.contains(&self.local_peer_id) {
@@ -271,11 +294,8 @@ impl OverlayRouter {
         if *peer_id == self.local_peer_id {
             return Routed::default();
         }
-        let Some(subnet) = table.claims.remove(peer_id) else {
-            return Routed::default();
-        };
         debug!("Removed the overlay claim of peer {}", peer_id);
-        table.settle(&self.local_peer_id, &[subnet])
+        table.remove(peer_id)
     }
 
     /// Remove a container IP from this node's overlay
@@ -314,17 +334,20 @@ mod tests {
 
     impl OverlayRouter {
         async fn get_routes(&self) -> Vec<(Ipv4Net, OverlayPeerEntry)> {
-            self.table
-                .read()
-                .await
-                .routes
+            let table = self.table.read().await;
+            table
+                .claims
                 .iter()
-                .map(|(k, v)| (*k, v.clone()))
+                .filter_map(|c| {
+                    let peer_id = table.holder(c.subnet)?;
+                    let subnet = Ipv4Net::new(Ipv4Addr::from(c.subnet), 24).unwrap();
+                    Some((subnet, OverlayPeerEntry { peer_id }))
+                })
                 .collect()
         }
 
         async fn route_count(&self) -> usize {
-            self.table.read().await.routes.len()
+            self.get_routes().await.len()
         }
     }
 
