@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The command line of `velarx-kube`.
 
+// The doc comments are the --help text, which clap prints as written:
+// a [OPTIONAL] part stays as it is, not escaped for rustdoc.
+#![allow(rustdoc::broken_intra_doc_links)]
+
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 

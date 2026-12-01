@@ -21,27 +21,26 @@
 //! in `container`.
 
 use super::{
-    objects, Capabilities, Collected, ContainerRoots, DiffOptions, DriverError, DriverErrorKind,
-    DriverResult, FilesChecked, IdmapWay, Keep, LayerArtifact, LayerRef, LayerStore, Leftover,
-    Leftovers, Lower, Lowers, MountCaps, MountRequest, Mountable, MountsRequest, NewLayer, Planned,
-    Prefs, Problem, ProblemKind, Purpose, Remedy, Root, Roots, StagedCommit, StagedLayer,
-    StagedVerified, Swept, Unenabled, UnusedLayers, Usage, VerityAsk, VerityEnforcement, Writable,
+    objects, Capabilities, Collected, ContainerRoots, DriverError, DriverErrorKind, DriverResult,
+    FilesChecked, IdmapWay, Keep, LayerArtifact, LayerRef, LayerStore, Leftover, Leftovers, Lower,
+    Lowers, MountCaps, MountRequest, Mountable, MountsRequest, NewLayer, Planned, Prefs, Problem,
+    ProblemKind, Purpose, Remedy, Root, Roots, StagedCommit, StagedLayer, StagedVerified, Swept,
+    Unaccepted, Unenabled, UnusedLayers, Usage, VerityAsk, VerityEnforcement, Writable,
     WritableOptions, WritablePaths,
 };
 use crate::services::image::seal;
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info};
 use velarx_config::ComposefsDigests;
-use velarx_content::layer::dirtar;
 use velarx_content::pull::staged::Staging;
 use velarx_db::{Database, ImageRecord, LayerKey, LayerRecord};
 use velarx_fuse::composefs::{self as cfs};
 use velarx_fuse::erofs_tree::Stubs;
-use velarx_fuse::view::{ImageTree, ImageView};
 use velarx_graph::images::{write_layer_images_in, Durable};
 use velarx_graph::objects::{open_dir, problem, sweep};
 use velarx_storage::{FileStore, Toc, VerityMode};
@@ -395,8 +394,10 @@ fn build_layer_images(
 /// objects of `store`: never over an object that is there, unless that one is
 /// damaged ([`velarx_content::pull::commit::link_object`]).  A file the
 /// kernel measures as its name is linked as a checked object.
-fn link_put(put: &Path, store: &velarx_storage::FileStore) -> std::io::Result<()> {
+fn link_put(dir: BorrowedFd<'_>, store: &velarx_storage::FileStore) -> std::io::Result<()> {
     use rayon::prelude::*;
+    let put = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let put = put.as_path();
     let mut files = Vec::new();
     for shard in std::fs::read_dir(put)? {
         let shard = shard?;
@@ -700,8 +701,7 @@ fn image_owners(layers: &[LayerRecord]) -> (Vec<u32>, Vec<u32>) {
 struct Enforced<'a> {
     /// The fs-verity digests of the manifest for the layer: one of them.
     accepted: &'a [String],
-    /// The chain of trust of the image, if the log follows it.
-    chain: Option<&'a velarx_wire::chain::Chain>,
+    purpose: Purpose,
     /// The layer, from 1.
     layer: usize,
 }
@@ -843,17 +843,6 @@ impl ComposefsDriver {
     /// What the driver can do, whatever its options.
     pub fn capabilities_of() -> &'static Capabilities {
         &CAPABILITIES
-    }
-
-    /// The image below an upper directory, for what the overlay's `metacopy`
-    /// and `redirect` leave to it.
-    fn lower(&self, tree: Option<Arc<dyn ImageTree>>) -> Option<Arc<dirtar::Lower>> {
-        tree.map(|tree| {
-            Arc::new(dirtar::Lower {
-                tree,
-                objects: self.store.clone(),
-            })
-        })
     }
 
     /// The driver of `store` (and the staging area `staging_dir` of its pulls)
@@ -1116,7 +1105,7 @@ impl ComposefsDriver {
     /// answer is an error with its reason.
     fn mount(&self, req: &MountRequest<'_>) -> DriverResult<Root> {
         let prepared = self.mount_plan(req, true)?;
-        let (lists, chain) = match req.verity {
+        let lists = match req.verity {
             // (the engine enforces the digests where the store says so: a
             // start that does not would mount images measured against
             // nothing of the manifest)
@@ -1130,11 +1119,11 @@ impl ComposefsDriver {
                     ),
                 ))
             }
-            VerityAsk::Off => (None, None),
-            VerityAsk::Enforce { accepted, chain } if accepted.len() == req.layers.len() => {
-                (Some(accepted), chain)
+            VerityAsk::Off => None,
+            VerityAsk::Enforce { accepted } if accepted.len() == req.layers.len() => {
+                Some(accepted)
             }
-            VerityAsk::Enforce { accepted, .. } => {
+            VerityAsk::Enforce { accepted } => {
                 return Err(DriverError::storage(
                     NAME,
                     format!(
@@ -1151,7 +1140,6 @@ impl ComposefsDriver {
         let needed = velarx_base::hardening::open_files_needed(req.layers.len());
         velarx_base::hardening::ensure_open_files(needed)
             .map_err(|_| no_open_files(&req.image.id, needed))?;
-        let blobs = req.image.layer_blobs();
         // (the top layer first, as the overlay lists them)
         let measured = prepared
             .m
@@ -1163,7 +1151,7 @@ impl ComposefsDriver {
             .map(|(i, (l, record))| {
                 let enforced = lists.map(|lists| Enforced {
                     accepted: &lists[i],
-                    chain,
+                    purpose: req.purpose,
                     layer: i + 1,
                 });
                 self.measured_image(&req.image.id, needed, l, record, enforced)
@@ -1210,24 +1198,6 @@ impl ComposefsDriver {
                     )
                 })?,
         };
-        // the links of the layers, once the mounts they are for are made (a
-        // kernel mount that failed was made by the image server from the images
-        // measured here, not measured again)
-        if let Some(chain) = chain {
-            let n = req.layers.len();
-            for (k, got) in digests.iter().enumerate() {
-                let i = n - 1 - k;
-                // (a layer the manifest names by a blob: the one of its
-                // descriptor; else the layer's own key)
-                let blob = blobs
-                    .get(i)
-                    .map_or_else(|| req.layers[i].key.to_string(), Clone::clone);
-                chain.layer_measured(i + 1, &blob, got.as_deref().unwrap_or_default());
-            }
-            if lowers.stubs == Stubs::Lowest && n > 1 {
-                chain.files_by_fuse(n);
-            }
-        }
         lowers.measured = lists.map(|_| digests.into_iter().rev().flatten().collect());
         Ok(Root::Lowers(lowers))
     }
@@ -1235,8 +1205,8 @@ impl ComposefsDriver {
     /// The EROFS image `l` of the layer `record`, opened as a name that is no
     /// link and measured on that descriptor (`mount`), with the digest it
     /// measured: against the lists of the manifest when the digests are
-    /// enforced (`enforced`; the link of the layer, or the one that broke, is
-    /// said on the chain of trust), else against the digest the engine
+    /// enforced (`enforced`; an image none of them accept is an error that
+    /// says the layer, [`Unaccepted`]), else against the digest the engine
     /// recorded for it.  Strictly (an image without fs-verity is refused)
     /// when the digests are enforced or the store requires fs-verity: the
     /// overlay then requires the digests of the files the image names, which
@@ -1258,16 +1228,6 @@ impl ComposefsDriver {
                     .clone()
                     .ok_or_else(|| missing_image(image_id, &record.key, "is not recorded"))?];
                 (&recorded[..], self.fsverity == VerityMode::Require)
-            }
-        };
-        let broken = |file: Option<&std::fs::File>| {
-            if let Some(Enforced {
-                chain: Some(chain),
-                layer,
-                ..
-            }) = &enforced
-            {
-                chain.layer_broken(*layer, accepted, || file.and_then(cfs::layer_image_digest));
             }
         };
         // (no descriptor or memory left is not the image's fault: the layer
@@ -1298,18 +1258,19 @@ impl ComposefsDriver {
                 Remedy::Repair,
             )
         };
-        let file = cfs::open_layer_image(&l.image).map_err(|e| {
-            if !exhausted(&e) {
-                broken(None);
-            }
-            failed(e)
-        })?;
-        let got = cfs::measure_layer_image(&file, &l.image, accepted, strict).map_err(|e| {
-            if !exhausted(&e) {
-                broken(Some(&file));
-            }
-            failed(e)
-        })?;
+        // (the layer whose image is none of the accepted ones, with the
+        // digest it has, when the digests are enforced)
+        let refused = |e: std::io::Error, file: Option<&std::fs::File>| match &enforced {
+            Some(en) if !exhausted(&e) => failed(e).with_unaccepted(Unaccepted {
+                purpose: en.purpose,
+                layer: en.layer,
+                found: file.and_then(cfs::layer_image_digest),
+            }),
+            _ => failed(e),
+        };
+        let file = cfs::open_layer_image(&l.image).map_err(|e| refused(e, None))?;
+        let got = cfs::measure_layer_image(&file, &l.image, accepted, strict)
+            .map_err(|e| refused(e, Some(&file)))?;
         Ok((file, got))
     }
 
@@ -1588,7 +1549,7 @@ impl LayerStore for ComposefsDriver {
         ]
     }
 
-    fn put(&self, put: &Path, layers: &[NewLayer]) -> DriverResult<()> {
+    fn put(&self, put: BorrowedFd<'_>, layers: &[NewLayer]) -> DriverResult<()> {
         // (the leases of all the layers are held while each part is written:
         // room for all of them, before the first part)
         velarx_base::hardening::ensure_open_files(velarx_base::hardening::open_files_needed(
@@ -1785,11 +1746,11 @@ impl LayerStore for ComposefsDriver {
         }
     }
 
-    fn image_view(
+    fn image_files(
         &self,
         image_id: &str,
         layers: &[LayerRecord],
-    ) -> DriverResult<Arc<dyn ImageTree>> {
+    ) -> DriverResult<Vec<std::fs::File>> {
         let paths: Vec<PathBuf> = self
             .layer_images(image_id, layers)?
             .into_iter()
@@ -1801,17 +1762,21 @@ impl LayerStore for ComposefsDriver {
         let needed = velarx_base::hardening::open_files_needed(layers.len());
         velarx_base::hardening::ensure_open_files(needed)
             .map_err(|_| no_open_files(image_id, needed))?;
-        let view = ImageView::open(&paths).map_err(|e| {
-            if velarx_runtime::imagemount::out_of_descriptors(&e) {
-                return no_open_files(image_id, needed);
-            }
-            DriverError::corrupt(
-                NAME,
-                format!("the EROFS images of the layers cannot be read: {e}"),
-                Remedy::Repair,
-            )
-        })?;
-        Ok(Arc::new(view))
+        paths
+            .iter()
+            .map(|p| {
+                cfs::open_layer_image(p).map_err(|e| {
+                    if velarx_runtime::imagemount::out_of_descriptors(&e) {
+                        return no_open_files(image_id, needed);
+                    }
+                    DriverError::corrupt(
+                        NAME,
+                        format!("the EROFS images of the layers cannot be read: {e}"),
+                        Remedy::Repair,
+                    )
+                })
+            })
+            .collect()
     }
 
     async fn leftovers(
@@ -2071,7 +2036,7 @@ impl LayerStore for ComposefsDriver {
                     debug!("composefs: the layer {key} is in use: its image is locked");
                     out.in_use.insert(*key);
                 }
-                cfs::LayerUse::Unused(Some(file)) => out.hold.push(Box::new(file)),
+                cfs::LayerUse::Unused(Some(file)) => out.hold.push(file.into()),
                 cfs::LayerUse::Unused(None) => {}
             }
         }
@@ -2219,11 +2184,9 @@ pub(crate) async fn driver_for_tests(dir: &Path) -> ComposefsDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::imagecopy::TreeSource;
     use crate::storage_driver::StorageDriver;
     use std::collections::HashSet;
     use std::os::unix::fs::MetadataExt;
-    use velarx_content::layer::dirtar::Change;
     use velarx_storage::{FileStore, Toc, TocEntry, TocEntryType};
     use velarx_types::OciDescriptor;
 
@@ -2834,11 +2797,10 @@ mod tests {
     }
 
     /// An image that does not fit the digests of an enforced start is refused
-    /// where it is measured, with the link that broke said on the chain of
-    /// trust: the layer, what it may have and what it has (none: it has no
-    /// digest, or is not there).
+    /// where it is measured, with the layer said and the digest it has (none:
+    /// it has no digest, or is not there), for the chain of trust.
     #[tokio::test]
-    async fn a_layer_image_that_is_not_the_one_named_breaks_the_chain() {
+    async fn a_layer_image_that_is_not_the_one_named_says_its_layer() {
         let tmp = tempfile::tempdir().unwrap();
         let d = driver(tmp.path()).await;
         let key = LayerKey::Whole(format!("sha256:{}", "ab".repeat(32)).parse().unwrap());
@@ -2862,24 +2824,28 @@ mod tests {
             image: image.clone(),
             index: PathBuf::new(),
         };
-        let logged = velarx_wire::logcapture::capture(tracing::Level::DEBUG);
         let accepted = ["sha256:aa".to_string()];
-        let chain = velarx_wire::chain::Chain::new("", 3);
         let enforced = || {
             Some(Enforced {
                 accepted: &accepted,
-                chain: Some(&chain),
+                purpose: Purpose::Root,
                 layer: 1,
             })
         };
-        // not there: Missing, and the chain breaks with no digest found
+        // not there: Missing, and the layer is said with no digest found
         let e = d
             .measured_image("1234", 100, &layer, &record, enforced())
             .unwrap_err();
         assert!(matches!(e.kind, DriverErrorKind::Missing { .. }), "{e:?}");
         assert_eq!(e.remedy(), Some(Remedy::Repair));
+        let unaccepted = Unaccepted {
+            purpose: Purpose::Root,
+            layer: 1,
+            found: None,
+        };
+        assert_eq!(e.unaccepted.as_deref(), Some(&unaccepted));
         // a file the file system cannot measure, where the digests are
-        // enforced: Corrupt, said once
+        // enforced: Corrupt
         std::fs::write(&image, b"image").unwrap();
         let e = d
             .measured_image("1234", 100, &layer, &record, enforced())
@@ -2890,18 +2856,13 @@ mod tests {
                 && e.to_string().contains("digests are enforced"),
             "{e}"
         );
-        let log = logged.text();
-        let broken: Vec<&str> = log.lines().filter(|l| l.contains("BROKEN")).collect();
-        assert_eq!(
-            broken.len(),
-            1,
-            "a chain breaks once, at the first link that did not hold: {log}"
-        );
-        assert!(
-            broken[0]
-                .ends_with("verity chain: BROKEN layer 1 erofs fd expected sha256:aa found none"),
-            "{log}"
-        );
+        assert_eq!(e.unaccepted.as_deref(), Some(&unaccepted));
+        // not enforced: no layer is said
+        std::fs::remove_file(&image).unwrap();
+        let e = d
+            .measured_image("1234", 100, &layer, &record, None)
+            .unwrap_err();
+        assert_eq!(e.unaccepted, None);
     }
 
     /// The layer `bytes` as its image: the record, and where the driver finds
@@ -2945,7 +2906,7 @@ mod tests {
         let accepted = [digest];
         let enforced = Some(Enforced {
             accepted: &accepted,
-            chain: None,
+            purpose: Purpose::Root,
             layer: 1,
         });
         let e = d
@@ -3031,7 +2992,7 @@ mod tests {
                 &record,
                 Some(Enforced {
                     accepted: &accepted,
-                    chain: None,
+                    purpose: Purpose::Root,
                     layer: 1,
                 }),
             )
@@ -3348,245 +3309,5 @@ mod tests {
         d.writable_remove(&w).unwrap();
         assert!(!p.upper.exists() && !p.work.as_ref().unwrap().exists());
         assert!(d.writable_paths(&other).upper.is_dir());
-    }
-
-    fn set_xattr(path: &Path, name: &str, value: &[u8]) -> bool {
-        rustix::fs::lsetxattr(path, name, value, rustix::fs::XattrFlags::empty()).is_ok()
-    }
-
-    /// An upper directory with a new file, a directory, a hard link, a
-    /// sparse file and a file of the engine, and the image below it
-    /// (`etc/old`, its data in the driver's store, `etc/gone`, `opt/x`).
-    /// Where the file system has user xattrs (the second value), also the
-    /// overlay's marks: `etc/gone` deleted (a whiteout),
-    /// `opt` made again (opaque) and `etc/old` chmodded with its data left
-    /// below (`metacopy`).
-    async fn upper_with_changes(
-        tmp: &Path,
-    ) -> (Arc<dyn StorageDriver>, Writable, Arc<dyn ImageTree>, bool) {
-        let d: Arc<dyn StorageDriver> = Arc::new(driver(tmp).await);
-        let w = Writable::new("c", tmp.join("bundles/c"));
-        d.writable_create(&w, None, &WritableOptions::default(), None)
-            .unwrap();
-        let upper = d.writable_paths(&w).upper;
-        std::fs::create_dir_all(upper.join("etc/sub")).unwrap();
-        std::fs::write(upper.join("etc/new"), "new file").unwrap();
-        std::fs::write(upper.join("etc/hosts"), "engine").unwrap();
-        std::fs::write(upper.join("etc/sub/f"), "in a directory").unwrap();
-        std::fs::hard_link(upper.join("etc/new"), upper.join("etc/sub/link")).unwrap();
-        let sparse = std::fs::File::create(upper.join("sparse")).unwrap();
-        sparse.set_len(1 << 20).unwrap();
-        std::os::unix::fs::FileExt::write_at(&sparse, b"x", (1 << 20) - 1).unwrap();
-        let mut marks = true;
-        // (a whiteout is what the kernel writes: a character device 0:0,
-        // which needs no privilege)
-        marks &= rustix::fs::mknodat(
-            rustix::fs::CWD,
-            upper.join("etc/gone"),
-            rustix::fs::FileType::CharacterDevice,
-            rustix::fs::Mode::empty(),
-            rustix::fs::makedev(0, 0),
-        )
-        .is_ok();
-        std::fs::create_dir_all(upper.join("opt")).unwrap();
-        std::fs::write(upper.join("opt/y"), "y").unwrap();
-        marks &= set_xattr(&upper.join("opt"), "user.overlay.opaque", b"y");
-        std::fs::write(upper.join("etc/old"), "").unwrap();
-        std::fs::set_permissions(
-            upper.join("etc/old"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o600),
-        )
-        .unwrap();
-        marks &= set_xattr(&upper.join("etc/old"), "user.overlay.metacopy", b"");
-        if !marks {
-            for p in ["etc/gone", "etc/old", "opt/y"] {
-                let _ = std::fs::remove_file(upper.join(p));
-            }
-            std::fs::remove_dir(upper.join("opt")).unwrap();
-        }
-        // the data of etc/old is in the store the driver reads
-        let store = FileStore::new(velarx_fuse::composefs::pool_dir(tmp)).unwrap();
-        let digest = store.put(Algorithm::Sha256, b"old content").unwrap();
-        let mut old = entry("etc/old", TocEntryType::Reg);
-        (old.mode, old.size, old.fsverity) = (0o644, 11, velarx_storage::to_toc(&digest));
-        let toc = Toc {
-            version: 1,
-            entries: vec![
-                entry("etc", TocEntryType::Dir),
-                entry("opt", TocEntryType::Dir),
-                old,
-                entry("etc/gone", TocEntryType::Reg),
-                entry("opt/x", TocEntryType::Reg),
-            ],
-            tar_split_digest: None,
-        };
-        let image = velarx_fuse::layer_erofs::layer_image(&toc.entries)
-            .unwrap()
-            .image;
-        let view = ImageView::new(vec![
-            velarx_fuse::erofs_tree::Layer::open(Box::new(image)).unwrap()
-        ]);
-        (d, w, Arc::new(view), marks)
-    }
-
-    /// `diff` and `changes` give what the code they wrap gave: the same
-    /// bytes, in the same order, for the same upper directory.
-    #[tokio::test]
-    async fn diff_and_changes_are_the_walk_of_the_upper_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (d, w, lower, marks) = upper_with_changes(tmp.path()).await;
-        let opts = DiffOptions {
-            exclude: dirtar::ENGINE_FILES.iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
-        };
-        // what the walk gave before the driver: the directory, the options,
-        // the image below
-        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap());
-        let walk = opts.walk(Some(Arc::new(dirtar::Lower {
-            tree: lower.clone(),
-            objects: store,
-        })));
-        let upper = d.writable_paths(&w).upper;
-        let fd = open_dir(&upper).unwrap();
-        let mut expected = Vec::new();
-        dirtar::write(rustix::fd::AsFd::as_fd(&fd), &walk, &mut expected).unwrap();
-        let mut got = Vec::new();
-        d.diff(&w, Some(lower.clone()), &opts, &mut got).unwrap();
-        assert_eq!(got, expected);
-        let names: Vec<String> = tar::Archive::new(got.as_slice())
-            .entries()
-            .unwrap()
-            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
-            .collect();
-        assert!(names.contains(&"etc/new".to_string()));
-        assert!(names.contains(&"etc/sub/link".to_string()));
-        assert!(!names.contains(&"etc/hosts".to_string()));
-        if marks {
-            // the overlay's marks: a whiteout, an opaque directory, and the
-            // data of a metadata only file from the image below
-            assert!(names.contains(&"etc/.wh.gone".to_string()));
-            assert!(names.contains(&"opt/.wh..wh..opq".to_string()));
-            let mut a = tar::Archive::new(got.as_slice());
-            let mut old = a
-                .entries()
-                .unwrap()
-                .map(|e| e.unwrap())
-                .find(|e| e.path().unwrap().to_str() == Some("etc/old"))
-                .unwrap();
-            assert_eq!(old.header().mode().unwrap() & 0o7777, 0o600);
-            let mut data = String::new();
-            std::io::Read::read_to_string(&mut old, &mut data).unwrap();
-            assert_eq!(data, "old content");
-            // without the image below, a metadata only file is not understood
-            assert!(d.diff(&w, None, &opts, &mut Vec::new()).is_err());
-        } else {
-            // nothing needs the image below: without it, the same
-            let mut plain = Vec::new();
-            d.diff(&w, None, &opts, &mut plain).unwrap();
-            assert_eq!(plain, expected);
-        }
-
-        let list = d.changes(&w, Some(lower), &opts).unwrap();
-        let direct = dirtar::changes(rustix::fd::AsFd::as_fd(&fd), &walk).unwrap();
-        assert_eq!(list, direct);
-        assert!(list.contains(&("/etc".to_string(), Change::Modified)));
-        assert!(list.contains(&("/etc/new".to_string(), Change::Added)));
-        assert!(!list.iter().any(|(p, _)| p == "/etc/hosts"));
-        if marks {
-            assert!(list.contains(&("/etc/gone".to_string(), Change::Deleted)));
-            assert!(list.contains(&("/etc/old".to_string(), Change::Modified)));
-            assert!(list.contains(&("/opt/y".to_string(), Change::Added)));
-        }
-    }
-
-    /// What `diff` writes, `apply` writes into another layer: the same
-    /// layer comes out of it.
-    #[tokio::test]
-    async fn apply_writes_what_diff_wrote() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (d, w, lower, marks) = upper_with_changes(tmp.path()).await;
-        // (a whiteout apply makes has the time of the moment, as the
-        // overlay's whiteouts: a fixed time keeps the tars of the two from
-        // differing across a second; the times apply keeps are
-        // velarx_wire::cp's tests)
-        let opts = DiffOptions {
-            mtime: dirtar::Mtime::Fixed(1),
-            ..DiffOptions::default()
-        };
-        let mut tar = Vec::new();
-        d.diff(&w, Some(lower.clone()), &opts, &mut tar).unwrap();
-        let other = Writable::new("d", tmp.path().join("bundles/d"));
-        d.writable_create(&other, None, &WritableOptions::default(), None)
-            .unwrap();
-        d.apply(&other, &opts, &mut tar.as_slice()).unwrap();
-        let mut again = Vec::new();
-        d.diff(&other, Some(lower), &opts, &mut again).unwrap();
-        assert_eq!(again, tar);
-        let upper = d.writable_paths(&other).upper;
-        assert_eq!(std::fs::read(upper.join("etc/new")).unwrap(), b"new file");
-        if marks {
-            // the whiteout is the overlay's again, and the data came along
-            assert_eq!(
-                std::fs::read(upper.join("etc/old")).unwrap(),
-                b"old content"
-            );
-            let list = d.changes(&other, None, &opts).unwrap();
-            assert!(list.contains(&("/etc/gone".to_string(), Change::Deleted)));
-        }
-        // a layer that was never made has no changes to apply to
-        let none = Writable::new("e", tmp.path().join("bundles/e"));
-        assert!(!d.writable_exists(&none).unwrap());
-        assert!(d.apply(&none, &opts, &mut tar.as_slice()).is_err());
-    }
-
-    /// The view of a stopped container shows its upper directory over the
-    /// image.
-    #[tokio::test]
-    async fn the_view_of_a_stopped_container_reads_the_layer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let (d, w, lower, marks) = upper_with_changes(tmp.path()).await;
-        let store = FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap();
-        let translate = velarx_fuse::IdTranslate::default();
-        let layers: Vec<String> = Vec::new();
-        let view = d
-            .stopped_view(
-                &w,
-                TreeSource {
-                    tree: &*lower,
-                    layers: &layers,
-                    objects: &store,
-                    verity: store.verity(),
-                    fetcher: None,
-                    translate: &translate,
-                },
-            )
-            .unwrap();
-        let (st, _) = view.stat("/etc/new").unwrap();
-        assert_eq!(st.size, 8);
-        assert!(view.stat("/etc/sub").unwrap().0.is_dir);
-        assert!(view.stat("/nothing").is_err());
-        if marks {
-            // what the overlay would show: the whiteout hides the image's
-            // file, the opaque directory the image's directory
-            assert!(view.stat("/etc/gone").is_err());
-            assert!(view.stat("/opt/x").is_err());
-            assert!(view.stat("/opt/y").is_ok());
-        }
-        let none = Writable::new("e", tmp.path().join("bundles/e"));
-        let err = d
-            .stopped_view(
-                &none,
-                TreeSource {
-                    tree: &*lower,
-                    layers: &layers,
-                    objects: &store,
-                    verity: store.verity(),
-                    fetcher: None,
-                    translate: &translate,
-                },
-            )
-            .err()
-            .expect("no layer, no view");
-        assert!(matches!(err.kind, DriverErrorKind::Io(_)));
     }
 }

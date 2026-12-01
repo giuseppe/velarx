@@ -431,7 +431,7 @@ impl IdleExit {
 /// with none): each one that comes from a user `trusted` accepts, within
 /// the [`Limits`] of `activity`, is given to `admit` with the
 /// [`Busy`] that keeps the service from leaving while it is served; one
-/// over a limit is answered `Unavailable` ([`refuse`]).  `admit` runs the connection
+/// over a limit is answered `Unavailable` (`refuse`).  `admit` runs the connection
 /// (in a local task, as the servers of zlink are not `Send`).  Returns when
 /// the service left and every connection ended.
 pub async fn serve_loop(

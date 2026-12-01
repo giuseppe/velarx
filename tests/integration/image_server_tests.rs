@@ -104,7 +104,6 @@ impl Ask {
         MountRequest {
             verity: VerityAsk::Enforce {
                 accepted: self.verity_accepted.as_deref().expect("lists"),
-                chain: None,
             },
             ..self.request(purpose)
         }

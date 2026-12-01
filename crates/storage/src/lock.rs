@@ -98,7 +98,7 @@ impl StorageLock {
 
 /// The exclusive locks on single things (`<root>/locks/<name>`: the file
 /// being fetched, the commit of an image).  A lock file is removed once
-/// nothing holds it ([`remove_unused`]), so a holder checks after it got the
+/// nothing holds it ([`locks::remove_unused`]), so a holder checks after it got the
 /// lock that the path still names the file it holds, and takes it again if
 /// not.
 pub mod locks {

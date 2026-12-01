@@ -251,7 +251,8 @@ impl ContainerService {
         let digests: Vec<String> = layers.iter().map(|l| l.key.to_string()).collect();
         let translate = self.translation(&config.uid_mappings, &config.gid_mappings);
         let objects = self.image_service.objects();
-        let view = self.storage().stopped_view(
+        let view = velarx_graph::writable::stopped_view(
+            &**self.storage(),
             &self.writable(&container.id),
             super::super::imagecopy::TreeSource {
                 tree: &*tree,

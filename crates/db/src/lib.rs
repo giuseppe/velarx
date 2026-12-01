@@ -473,7 +473,7 @@ impl Database {
 
     /// Give the pages the removed rows freed back to the file system and
     /// empty the log: the file stays what its rows need.  The free pages go
-    /// in steps of [`SHRINK_STEP`], each its own write, so that the other
+    /// in steps of `SHRINK_STEP`, each its own write, so that the other
     /// processes of the store are never held for long.
     /// A store made before its file had `auto_vacuum` keeps its free pages
     /// (they are used again by the next rows).

@@ -2573,10 +2573,7 @@ pub async fn rootfs_plan_verity_matches_the_capability(f: &Factory) {
     let layers = records(&s, &[&base]).await;
     let img = image("img", &[&base]);
     let enforced = MountRequest {
-        verity: VerityAsk::Enforce {
-            accepted: &[],
-            chain: None,
-        },
+        verity: VerityAsk::Enforce { accepted: &[] },
         ..request(&img, &layers)
     };
     let r = plan_of(&s, &enforced).map(|r| r.plan);
@@ -2776,10 +2773,7 @@ pub async fn an_enforced_mount_carries_what_the_driver_measured(f: &Factory) {
     ) -> MountRequest<'a> {
         MountRequest {
             container: w,
-            verity: VerityAsk::Enforce {
-                accepted: lists,
-                chain: None,
-            },
+            verity: VerityAsk::Enforce { accepted: lists },
             ..request(img, layers)
         }
     }
@@ -4050,9 +4044,7 @@ fn engine_files() -> Vec<String> {
 
 fn diff_of(c: &Changed, opts: &DiffOptions) -> Vec<u8> {
     let mut out = Vec::new();
-    c.s.driver
-        .diff(&c.w, Some(c.lower.clone()), opts, &mut out)
-        .expect("diff");
+    writable::diff(&c.s.driver, &c.w, Some(c.lower.clone()), opts, &mut out).expect("diff");
     out
 }
 
@@ -4117,7 +4109,7 @@ pub async fn diff_is_the_tar_of_what_the_container_changed(f: &Factory) {
         // (and says so, as its own error) or reads the layer alone: then
         // what the container added is there all the same
         let mut out = Vec::new();
-        match c.s.driver.diff(&c.w, None, &opts, &mut out) {
+        match writable::diff(&c.s.driver, &c.w, None, &opts, &mut out) {
             Ok(()) => {
                 let alone = entries(&out);
                 assert!(alone.contains_key("etc/sub/f"), "{:?}", alone.keys());
@@ -4225,8 +4217,13 @@ pub async fn diff_applies_the_options_of_ids_and_times(f: &Factory) {
     };
     let mut out = Vec::new();
     let e = expect_err(
-        c.s.driver
-            .diff(&c.w, Some(c.lower.clone()), &unmapped, &mut out),
+        writable::diff(
+            &c.s.driver,
+            &c.w,
+            Some(c.lower.clone()),
+            &unmapped,
+            &mut out,
+        ),
         "owners the map does not cover",
     );
     assert!(matches!(e.kind, DriverErrorKind::Io(_)), "{e:?}");
@@ -4242,10 +4239,7 @@ pub async fn changes_list_what_diff_writes(f: &Factory) {
         exclude: engine_files(),
         ..Default::default()
     };
-    let list =
-        c.s.driver
-            .changes(&c.w, Some(c.lower.clone()), &opts)
-            .expect("changes");
+    let list = writable::changes(&c.s.driver, &c.w, Some(c.lower.clone()), &opts).expect("changes");
     let kinds: BTreeMap<&str, Change> = list.iter().map(|(p, k)| (p.as_str(), *k)).collect();
     assert_eq!(kinds.len(), list.len(), "a path once: {list:?}");
     assert_eq!(
@@ -4320,11 +4314,10 @@ pub async fn apply_writes_what_diff_wrote(f: &Factory) {
     let d = &c.s.driver;
     let other = Writable::new("d", c.s.dir.join("bundles/d"));
     create_over(&c.s, &other, &c.img, &c.layers);
-    d.apply(&other, &opts, &mut tar.as_slice()).expect("apply");
+    writable::apply(&**d, &other, &opts, &mut tar.as_slice()).expect("apply");
     // the same layer comes out of it
     let mut again = Vec::new();
-    d.diff(&other, Some(c.lower.clone()), &opts, &mut again)
-        .unwrap();
+    writable::diff(d, &other, Some(c.lower.clone()), &opts, &mut again).unwrap();
     let (then, now) = (entries(&tar), entries(&again));
     assert_eq!(
         then.keys().collect::<Vec<_>>(),
@@ -4390,7 +4383,7 @@ pub async fn apply_writes_what_diff_wrote(f: &Factory) {
     if c.marks {
         // the deletion and the opaque directory are what the driver reads
         // as such again
-        let list = d.changes(&other, Some(c.lower.clone()), &opts).unwrap();
+        let list = writable::changes(d, &other, Some(c.lower.clone()), &opts).unwrap();
         assert!(
             list.contains(&("/etc/gone".to_string(), Change::Deleted)),
             "{list:?}"
@@ -4413,19 +4406,20 @@ pub async fn diff_apply_and_view_of_a_layer_that_was_never_made(f: &Factory) {
     assert!(!d.writable_exists(&none).unwrap());
     let opts = DiffOptions::default();
     let e = expect_err(
-        d.diff(&none, Some(c.lower.clone()), &opts, &mut Vec::new()),
+        writable::diff(d, &none, Some(c.lower.clone()), &opts, &mut Vec::new()),
         "diff",
     );
     of_driver(&c.s, &e);
     assert!(matches!(e.kind, DriverErrorKind::Io(_)), "{e:?}");
-    assert!(d.changes(&none, Some(c.lower.clone()), &opts).is_err());
+    assert!(writable::changes(d, &none, Some(c.lower.clone()), &opts).is_err());
     let tar = diff_of(&c, &opts);
-    assert!(d.apply(&none, &opts, &mut tar.as_slice()).is_err());
+    assert!(writable::apply(&**d, &none, &opts, &mut tar.as_slice()).is_err());
     assert!(!d.writable_exists(&none).unwrap(), "apply makes no layer");
     let store = c.s.store.clone();
     let translate = velarx_fuse::IdTranslate::default();
     let layers: Vec<String> = Vec::new();
-    let Err(e) = d.stopped_view(
+    let Err(e) = writable::stopped_view(
+        &**d,
         &none,
         TreeSource {
             tree: &*c.lower,
@@ -4445,7 +4439,7 @@ pub async fn diff_apply_and_view_of_a_layer_that_was_never_made(f: &Factory) {
         .unwrap();
     let junk = vec![0xffu8; 1024];
     assert!(
-        d.apply(&here, &opts, &mut junk.as_slice()).is_err(),
+        writable::apply(&**d, &here, &opts, &mut junk.as_slice()).is_err(),
         "a tar that is not one"
     );
 }
@@ -4457,20 +4451,19 @@ pub async fn the_view_of_a_stopped_container(f: &Factory) {
     let store = c.s.store.clone();
     let translate = velarx_fuse::IdTranslate::default();
     let layers: Vec<String> = Vec::new();
-    let view =
-        c.s.driver
-            .stopped_view(
-                &c.w,
-                TreeSource {
-                    tree: &*c.lower,
-                    layers: &layers,
-                    objects: &*store,
-                    verity: store.verity(),
-                    fetcher: None,
-                    translate: &translate,
-                },
-            )
-            .expect("stopped_view");
+    let view = writable::stopped_view(
+        &*c.s.driver,
+        &c.w,
+        TreeSource {
+            tree: &*c.lower,
+            layers: &layers,
+            objects: &*store,
+            verity: store.verity(),
+            fetcher: None,
+            translate: &translate,
+        },
+    )
+    .expect("stopped_view");
     // the layer over its image
     assert_eq!(view.stat("/etc/new").unwrap().0.size, 8);
     assert!(view.stat("/etc/sub").unwrap().0.is_dir);
@@ -4604,9 +4597,7 @@ pub async fn writable_root_is_the_root_of_the_layer(f: &Factory) {
         std::fs::read(p.upper.join("via-root")).unwrap(),
         b"through the descriptor"
     );
-    let list = d
-        .changes(&w, Some(lower), &DiffOptions::default())
-        .expect("changes");
+    let list = writable::changes(d, &w, Some(lower), &DiffOptions::default()).expect("changes");
     assert!(
         list.iter()
             .any(|(p, c)| p == "/via-root" && *c == Change::Added),

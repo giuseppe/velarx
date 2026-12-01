@@ -208,7 +208,8 @@ impl Target {
             .image
             .as_ref()
             .ok_or_else(|| io::Error::other("no image"))?;
-        let view = self.driver.stopped_view(
+        let view = velarx_core::storage_driver::writable::stopped_view(
+            &*self.driver,
             &self.writable,
             TreeSource {
                 tree: &*image.tree,

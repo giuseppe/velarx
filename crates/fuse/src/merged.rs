@@ -109,7 +109,7 @@ impl MergedTree {
 
     /// Lay one more layer over those applied (`build` does it for each), as
     /// the overlay lays the image of a layer over the images below it: the
-    /// layer as its image has it ([`MergedTree::of_layer`]), whose root and
+    /// layer as its image has it (`MergedTree::of_layer`), whose root and
     /// directories take the place of those below with their attributes and
     /// merge with them unless they are opaque, whose whiteouts hide what is
     /// below, and whose other files take the place of what is below.

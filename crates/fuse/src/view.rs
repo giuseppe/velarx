@@ -13,7 +13,6 @@
 
 use super::erofs_tree::Layer;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Mutex;
 use velarx_storage::{TocEntry, TocEntryType};
 
@@ -83,13 +82,15 @@ impl ImageView {
         }
     }
 
-    /// The images of the layers at `paths`, the lowest first, mapped.
-    pub fn open(paths: &[PathBuf]) -> std::io::Result<Self> {
-        let layers = paths
-            .iter()
-            .map(|p| Layer::map(p))
+    /// The images of the layers, open (the lowest first), mapped.
+    pub fn from_files(files: Vec<std::fs::File>) -> std::io::Result<Self> {
+        let verity = files
+            .first()
+            .is_some_and(|f| velarx_storage::canonical_algorithm(f).is_some());
+        let layers = files
+            .into_iter()
+            .map(|f| Layer::of_checked_file(f, std::path::Path::new("a layer of the image")))
             .collect::<std::io::Result<Vec<_>>>()?;
-        let verity = paths.first().is_some_and(|p| layer_image_has_verity(p));
         Ok(Self {
             verity,
             ..Self::new(layers)

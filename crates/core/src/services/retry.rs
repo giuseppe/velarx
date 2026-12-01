@@ -35,7 +35,7 @@ impl Attempt {
 }
 
 /// `op`, tried again as `retry` says while it fails with what may pass
-/// ([`ImageError::is_transient`]); `told` hears of each failure (its words)
+/// ([`velarx_types::ImageError::is_transient`]); `told` hears of each failure (its words)
 /// before the wait.  The last failure is the answer when the tries are used up.
 pub async fn retried<T, F, Fut, N, NFut>(retry: &Retry, mut op: F, mut told: N) -> ImageResult<T>
 where

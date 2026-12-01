@@ -390,8 +390,8 @@ impl MountSpec {
 
     /// Parse a -v/--volume argument
     /// Formats:
-    ///   - /host/path:/container/path[:options]
-    ///   - volume_name:/container/path[:options]
+    ///   - `/host/path:/container/path[:options]`
+    ///   - `volume_name:/container/path[:options]`
     ///   - /container/path (anonymous volume)
     pub fn parse_volume_arg(arg: &str) -> VolumeResult<Self> {
         let parts: Vec<&str> = arg.split(':').collect();

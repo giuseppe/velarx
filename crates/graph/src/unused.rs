@@ -8,7 +8,8 @@
 //! limit of open files goes in turns instead of failing with `EMFILE`, and
 //! every such path answers for a layer in use the same way.
 
-use crate::{DriverResult, Hold, LayerStore};
+use crate::{DriverResult, LayerStore};
+use std::os::fd::OwnedFd;
 use velarx_db::LayerKey;
 
 /// The most layers a caller holds the lock of at once: far below the soft
@@ -25,7 +26,7 @@ pub struct UnusedBatch<T> {
     pub unused: Vec<T>,
     /// The items a mount or a server uses: the caller keeps them.
     pub in_use: Vec<T>,
-    _hold: Hold,
+    _hold: Vec<OwnedFd>,
 }
 
 /// The batches of `items`, in order ([`unused_batches`]).

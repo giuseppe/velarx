@@ -30,7 +30,7 @@ const FEATURE: &str = "overlay-datadir-every-layer";
 const CONTENT: &[u8] = b"velarx";
 
 /// The stubs the overlay of a container follows: every layer's as root, in a
-/// user namespace (`userxattr`) what the kernel does ([`followed`]).  An image
+/// user namespace (`userxattr`) what the kernel does (`followed`).  An image
 /// of one layer has no stub above the lowest: it needs no answer.
 pub fn followed_stubs(userxattr: bool, layers: usize, run: &Path) -> io::Result<Stubs> {
     match userxattr && layers > 1 {

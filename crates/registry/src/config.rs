@@ -3,7 +3,7 @@
 //!
 //! The file has the TOML format of the registries.conf of podman and CRI-O,
 //! in velarx's own directories.
-//! See: https://github.com/containers/image/blob/main/docs/containers-registries.conf.5.md
+//! See: <https://github.com/containers/image/blob/main/docs/containers-registries.conf.5.md>
 //! Where the endpoints of a name come from is `velarx-endpoint-core`; the
 //! differences from that format are in the README.
 //!

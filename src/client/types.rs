@@ -414,7 +414,7 @@ pub use velarx_proto::engine::SearchHit;
 pub struct CommitContainerRequest {
     /// Container ID or name
     pub container: String,
-    /// Image name (repository[:tag])
+    /// Image name (`repository[:tag]`)
     pub image: Option<String>,
     /// Author name
     pub author: Option<String>,

@@ -29,7 +29,7 @@ impl Window {
         }
     }
 
-    /// The window of the layer after `misses` windows: [`FIRST_KIB`], then
+    /// The window of the layer after `misses` windows: `FIRST_KIB`, then
     /// twice that for each, up to the bytes of the setting.
     pub fn grown(self, misses: u32) -> Self {
         let first = FIRST_KIB * 1024;

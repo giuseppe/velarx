@@ -94,6 +94,9 @@ impl ArtifactArgs {
     }
 }
 
+// The doc comments are the --help text, which clap prints as written:
+// a [OPTIONAL] part stays as it is, not escaped for rustdoc.
+#[allow(rustdoc::broken_intra_doc_links)]
 #[derive(Subcommand, Clone)]
 pub enum ManifestCommands {
     #[command(about = "Create a manifest list, with images")]

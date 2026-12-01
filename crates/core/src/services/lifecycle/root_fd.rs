@@ -26,7 +26,11 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::Arc;
 use velarx_fuse::plan::RootfsPlan;
-use velarx_graph::{IdmapDone, LabelDone, MountRequest, Mounts, Rootfs, VerityAsk, VerityDone};
+use velarx_graph::{
+    IdmapDone, LabelDone, MountRequest, Mounts, MountsRequest, Rootfs, Unaccepted, VerityAsk,
+    VerityDone,
+};
+use velarx_wire::chain::Chain;
 
 fn invalid(why: String) -> ContainerError {
     ContainerError::InvalidArgument(why)
@@ -489,13 +493,17 @@ pub(in crate::services) fn needs(
 /// The one call of a start: the driver's answer for `root` and `volumes` (the
 /// image mounts, in the order of their index), checked and written in the
 /// bundle, and the descriptors for the monitor.  `root` carries whether the
-/// plan of the bundle says the root is a mount.
+/// plan of the bundle says the root is a mount.  `chains` are the chains of
+/// trust of the mounts asked, the root first: the links of the layers of an
+/// enforced mount are said on them from the answer, or the layer whose image
+/// the driver did not accept.
 pub fn start_mounts(
     driver: &dyn velarx_graph::StorageDriver,
     bundle: &Path,
     container: &velarx_graph::Writable,
     root: Option<(MountRequest<'_>, bool)>,
     volumes: Vec<MountRequest<'_>>,
+    chains: &[Option<Chain>],
 ) -> ContainerResult<Accepted> {
     let root_ask = root
         .as_ref()
@@ -509,16 +517,71 @@ pub fn start_mounts(
         root: root.map(|(m, _)| m),
         volumes,
     };
-    let answer = crate::storage_driver::overlay::mounts(driver, &req)
-        .map_err(velarx_types::ImageError::from)?;
-    accept_mounts(
+    let answer = crate::storage_driver::overlay::mounts(driver, &req).map_err(|e| {
+        if let Some(u) = &e.unaccepted {
+            say_unaccepted(&req, chains, u);
+        }
+        velarx_types::ImageError::from(e)
+    })?;
+    let accepted = accept_mounts(
         bundle,
         container.id(),
         driver.name(),
         root_ask.as_ref().map(|(a, e)| (a, *e)),
         &volume_asks,
         answer,
-    )
+    )?;
+    say_measured(&req, chains, &accepted);
+    Ok(accepted)
+}
+
+/// The mounts of `req`, the root first: the order of the chains of a start.
+fn asked<'r>(req: &'r MountsRequest<'_>) -> impl Iterator<Item = &'r MountRequest<'r>> {
+    req.root.iter().chain(&req.volumes)
+}
+
+/// The link that broke on the chain of the mount whose layer `u` the driver
+/// did not accept.
+fn say_unaccepted(req: &MountsRequest<'_>, chains: &[Option<Chain>], u: &Unaccepted) {
+    let Some((m, Some(chain))) = asked(req).zip(chains).find(|(m, _)| m.purpose == u.purpose)
+    else {
+        return;
+    };
+    // (the layer is the driver's word: one the request has not is no link)
+    let VerityAsk::Enforce { accepted } = m.verity else {
+        return;
+    };
+    if let Some(accepted) = u.layer.checked_sub(1).and_then(|i| accepted.get(i)) {
+        chain.layer_broken(u.layer, accepted, || u.found.clone());
+    }
+}
+
+/// The links of the layers of each enforced mount of the accepted answer,
+/// the top layer first as the overlay lists them: the blob of each layer
+/// (the one its descriptor names, else its key) to the digest the driver
+/// measured on its image, which the check of the answer held to the
+/// manifest's.  Where the overlay follows the stubs of the lowest layer only,
+/// the files of the others are the server's to check.
+fn say_measured(req: &MountsRequest<'_>, chains: &[Option<Chain>], accepted: &Accepted) {
+    let enforced = accepted.root.iter().chain(&accepted.volumes);
+    for ((m, chain), e) in asked(req).zip(chains).zip(enforced) {
+        let Some(chain) = chain else {
+            continue;
+        };
+        if e.verity == VerityDone::None {
+            continue;
+        }
+        let blobs = m.image.layer_blobs();
+        for (i, (layer, measured)) in m.layers.iter().zip(&e.measured).enumerate().rev() {
+            let blob = blobs
+                .get(i)
+                .map_or_else(|| layer.key.to_string(), Clone::clone);
+            chain.layer_measured(i + 1, &blob, measured);
+        }
+        if e.verity == VerityDone::OnOpen {
+            chain.files_by_fuse(m.layers.len());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1035,7 +1098,7 @@ mod tests {
             let vols = (0..volumes)
                 .map(|n| self.ask(Purpose::Volume { index: n }, mapping, idmap_mount))
                 .collect();
-            start_mounts(&*self.driver, &self.bundle, &self.w, root, vols).map(|a| a.fds)
+            start_mounts(&*self.driver, &self.bundle, &self.w, root, vols, &[]).map(|a| a.fds)
         }
 
         fn plan(&self, volume: Option<u32>) -> Option<RootfsPlan> {
@@ -1268,10 +1331,7 @@ mod tests {
             vec!["sha256:b1".to_string()],
         ];
         let enforced = Ask {
-            verity: VerityAsk::Enforce {
-                accepted: &lists,
-                chain: None,
-            },
+            verity: VerityAsk::Enforce { accepted: &lists },
             ..PLAIN
         };
         let kernel = |measured: &[&str]| {
@@ -1551,6 +1611,83 @@ mod tests {
         assert_eq!(
             may_idmap_mounts(true),
             velarx_base::ids::rootful().unwrap_or(false)
+        );
+    }
+
+    /// The links of the layers of an enforced mount are said from the
+    /// driver's answer, the top layer first, each layer by its key when the
+    /// manifest names no blob; the layer the driver did not accept breaks the
+    /// chain with what it found.
+    #[test]
+    fn the_chain_says_the_layers_from_the_answer() {
+        let logged = velarx_wire::logcapture::capture(tracing::Level::DEBUG);
+        let w = Writable::new(ID, "/bundle");
+        let image = image();
+        let layer = |b: u8| velarx_db::LayerRecord {
+            key: velarx_db::LayerKey::Whole(Digest::of(Algorithm::Sha256, &[b])),
+            blob: None,
+            diff_id: None,
+            other_diff_id: None,
+            size: 1,
+            status: "ready".into(),
+            created_at: String::new(),
+            registry_ref: None,
+            erofs: None,
+            owners: None,
+            stream_size: Some(1),
+            inline: 0,
+        };
+        let layers = [layer(1), layer(2)];
+        let lists = vec![vec!["sha256:e1".to_string()], vec!["sha256:e2".to_string()]];
+        let req = MountsRequest {
+            root: Some(MountRequest {
+                container: &w,
+                purpose: Purpose::Root,
+                image: &image,
+                layers: &layers,
+                mapping: None,
+                translate: None,
+                idmap_mount: false,
+                label: None,
+                verity: VerityAsk::Enforce { accepted: &lists },
+                volatile: false,
+            }),
+            volumes: Vec::new(),
+        };
+        let chain = Chain::new("", 4);
+        let accepted = Accepted {
+            fds: Vec::new(),
+            root: Some(Enforcement {
+                verity: VerityDone::OnOpen,
+                measured: vec!["sha256:e1".into(), "sha256:e2".into()],
+            }),
+            volumes: Vec::new(),
+        };
+        let chains = [Some(chain)];
+        say_measured(&req, &chains, &accepted);
+        let chain = chains[0].as_ref().unwrap();
+        let key = |l: &velarx_db::LayerRecord| l.key.to_string();
+        assert_eq!(
+            chain.layers(),
+            vec![
+                (2, key(&layers[1]), "sha256:e2".to_string()),
+                (1, key(&layers[0]), "sha256:e1".to_string()),
+            ]
+        );
+        assert_eq!(chain.fuse_layers(), 2, "the server checks the upper layer");
+        let chains = [Some(Chain::new("", 4))];
+        let u = Unaccepted {
+            purpose: Purpose::Root,
+            layer: 2,
+            found: Some("sha256:x".into()),
+        };
+        say_unaccepted(&req, &chains, &u);
+        // (a layer the request has not says nothing)
+        say_unaccepted(&req, &chains, &Unaccepted { layer: 3, ..u });
+        let log = logged.text();
+        assert!(
+            log.contains("verity chain: BROKEN layer 2 erofs fd expected sha256:e2 found sha256:x"),
+            "{log}"
         );
     }
 }

@@ -76,6 +76,9 @@ pub struct Cli {
 
 /// The options that come before the command and are the same for all of
 /// them.
+// The doc comments are the --help text, which clap prints as written:
+// a [OPTIONAL] part stays as it is, not escaped for rustdoc.
+#[allow(rustdoc::broken_intra_doc_links)]
 #[derive(clap::Args)]
 pub struct GlobalArgs {
     /// Path to config file

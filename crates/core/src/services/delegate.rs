@@ -264,10 +264,10 @@ fn remove_tree(dir: &Path) -> io::Result<()> {
     std::fs::remove_dir(dir)
 }
 
-/// A daemon that ends makes no more of its cgroup `velarx-PID` ([`sibling`])
+/// A daemon that ends makes no more of its cgroup `velarx-PID` (`sibling`)
 /// than a directory nothing removes: it goes back into the cgroup `started`
 /// it was in before, then the tree goes.  A cgroup that is not the one
-/// [`sibling`] made (the manager's scope, a unit's cgroup the daemon
+/// `sibling` made (the manager's scope, a unit's cgroup the daemon
 /// keeps) is not touched.  The tree stays where `started` is gone (a leaf
 /// is the only cgroup a process may enter) or a container still runs in it:
 /// the kernel refuses to remove it.

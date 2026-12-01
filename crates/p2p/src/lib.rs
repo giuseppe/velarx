@@ -98,7 +98,7 @@ pub trait ChunkProvider: Send + Sync + 'static {
         Ok(None)
     }
     /// The startup profile of the image `image` (`sha256:` and its id)
-    /// ([`velarx_content::fetcher::Kind::Profile`])
+    /// (`velarx_content::fetcher::fetch::FileKind::Profile`)
     fn get_profile(&self, _image: &str) -> std::io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
@@ -1245,7 +1245,7 @@ impl P2PNode {
     }
 
     /// Why `peer` is not asked for data, when it is not: there is no QUIC
-    /// path to it ([`P2PNode::quic_path`]).
+    /// path to it (`P2PNode::quic_path`).
     pub async fn no_quic_path(&self, peer: PeerId) -> Option<String> {
         match self.quic_path(peer).await {
             Err(P2PError::NoQuicPath { reason, .. }) => Some(reason),

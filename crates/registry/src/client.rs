@@ -1324,7 +1324,7 @@ impl RegistryClient {
 
     /// The answer of `tags/list` for the repository of T: every page of the
     /// tags (the `Link` to the next one, a `tags/list` of the same
-    /// repository only, at most [`TAG_PAGES`] pages) as the JSON
+    /// repository only, at most `TAG_PAGES` pages) as the JSON
     /// `{"name", "tags"}`, at most MAX_MANIFEST_SIZE bytes of pages.
     pub async fn list_tags_raw(&self, t: &Target) -> ImageResult<Bytes> {
         let base = self.host(t)?.base_url().await?;

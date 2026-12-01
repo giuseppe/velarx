@@ -178,7 +178,7 @@ pub struct ContainerConfig {
     /// Sysctls
     #[serde(default)]
     pub sysctls: HashMap<String, String>,
-    /// Network mode: "bridge", "host", "none", or "container:<id>"
+    /// Network mode: "bridge", "host", "none", or `"container:<id>"`
     #[serde(default)]
     pub network_mode: NetworkMode,
     /// Network names to connect to (supports multiple networks)

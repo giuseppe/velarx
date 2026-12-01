@@ -25,7 +25,7 @@ pub fn write(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     write_impl(path, data, mode, false)
 }
 
-/// Like [`write`], and the data is on disk before the rename: a crash leaves
+/// Like [`write()`], and the data is on disk before the rename: a crash leaves
 /// the former file or the new one, never an empty one.
 pub fn write_durable(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     write_impl(path, data, mode, true)

@@ -1089,6 +1089,7 @@ fn a_container_starts_from_what_the_engine_asked_of_the_driver() {
                 (0..2)
                     .map(|n| mount_ask(&image, &w, Purpose::Volume { index: n }))
                     .collect(),
+                &[],
             )
             .unwrap()
             .fds;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `--cgroups`: where a container and its monitor go (podman's modes).
 //!
-//! Decision table (what [`container_cgroup`] and the monitor's start do);
+//! Decision table (what `container_cgroup` and the monitor's start do);
 //! "manager" is a systemd manager that answers, for a command that runs no
 //! server and is not in a unit (`systemd_cgroups`), or the server with
 //! `cgroup_manager = "systemd"`:
@@ -31,9 +31,9 @@
 //! container stays in the caller's cgroup (`rootless_netns::in_caller_cgroup`).
 //!
 //! A pod has a cgroup of its own where its containers are in the server's tree
-//! (`<server cgroup>/<pod>`, the parent of theirs; [`super::cgroup`]), or, in a
+//! (`<server cgroup>/<pod>`, the parent of theirs; `super::cgroup`), or, in a
 //! slice (the rows with `--cgroup-parent=X.slice`), a slice
-//! `X-velarx_pod_<id>.slice` that their scopes are in ([`super::podslice`]); the
+//! `X-velarx_pod_<id>.slice` that their scopes are in (`podslice`); the
 //! limits of a pod (`resources` of its spec) are those of that cgroup, applied
 //! when it is made and changed by `PodUpdate`.  A pod with limits where there is
 //! none is an error.
@@ -100,7 +100,7 @@ pub use velarx_wire::sdbus::{scope_manager_answers, system_manager};
 /// engine for what is not `run`/`create`: the infra containers of pods): "" is the default, `enabled`.  `split` is taken by `run` and
 /// `create` of a command, which split the caller's cgroup before the
 /// container is made; the server splits its own when it starts, and that is
-/// its default ([`ContainerService::resolve_cgroups`]).
+/// its default (`ContainerService::resolve_cgroups`).
 pub fn conf_default(conf: &str) -> CgroupsMode {
     match CgroupsMode::parse(conf) {
         Ok(m @ (CgroupsMode::Disabled | CgroupsMode::NoConmon)) => m,

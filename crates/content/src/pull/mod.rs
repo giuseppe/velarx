@@ -177,7 +177,7 @@ pub struct PullCtx {
     pub layer: Option<LayerKey>,
     /// What says whether the store has a file, when the storage driver
     /// answers it (none: the sink does, which is what an in-process
-    /// driver's answer is: [`Session::have`])
+    /// driver's answer is: `Session::have`)
     pub have: Option<Have>,
     /// The fetcher that brings the files of the layers with a
     /// table of contents into their staging directories (none: they are

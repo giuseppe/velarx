@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The events: kept in memory (the last [`HISTORY`]) and in the backend of
+//! The events: kept in memory (the last `HISTORY`) and in the backend of
 //! the configuration, and sent to the clients of `EventList` as records
 //! (velarx-shape lays out podman's and Docker's documents of them).
 

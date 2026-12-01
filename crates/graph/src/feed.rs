@@ -45,6 +45,7 @@ use crate::images::{write_layer_images_in, Durable, NewLayer};
 use crate::{LayerArtifact, LayerStore};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -770,7 +771,9 @@ async fn pull_session<R: Send + 'static>(
             write_layer_images_in(&apart, stand_in.root(), Durable::new(&stand_in))?;
         }
         if !own.is_empty() {
-            store.put(&session.put_dir(), &own)?;
+            let put = std::fs::File::open(session.put_dir())
+                .map_err(|e| ImageError::Storage(e.to_string()))?;
+            store.put(put.as_fd(), &own)?;
             store.sync()?;
         }
         let artifacts = apart

@@ -189,8 +189,10 @@ one barrier.  What the driver already has it says by plain calls
 (`holds_object`, `open_file`), so that nothing but data and descriptors cross
 the interface.  The interface is two Rust traits (`crates/graph/src/lib.rs`):
 `LayerStore`, the layers (put, read back, check, collect, usage), and `ContainerRoots`, what a
-container has (its writable layer, the mount plan of its root and of its image
-volumes, the changes of the layer).  They are apart because a container's
+container has (its writable layer and the mount plan of its root and of its
+image volumes).  The changes of a writable layer are read by the engine from
+the root the driver gives (`writable_root`), in the form of the overlay the
+engine makes (`velarx_graph::writable`).  They are apart because a container's
 root can be made in another way over the same layers.  `StorageDriver` is a
 driver that implements both; the driver, `composefs`, is in the engine's process, and the
 conformance suite of `crates/graph` is run against it.

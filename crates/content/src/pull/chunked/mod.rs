@@ -1000,9 +1000,9 @@ pub(crate) fn unclaimed(
 /// for a batch.  A server that takes fewer ranges than the batch has is
 /// asked half of them, and the limit is remembered for `host`; what arrived
 /// before an error (the chunks `claimed`) is not asked again, and the
-/// request is tried [`RETRIES`] times in a row that brought nothing, unless
+/// request is tried `RETRIES` times in a row that brought nothing, unless
 /// `stopped` says the pull is over.  A server that answers with the whole
-/// blob ([`RangesError::WholeBlob`]) is for the caller to ask once, whole.
+/// blob ([`RangesError::WholeBlob`](crate::pull::ranges::RangesError::WholeBlob)) is for the caller to ask once, whole.
 pub async fn fetch_with_tries<F, Fut>(
     batch: Batch,
     host: &str,
@@ -1861,7 +1861,7 @@ pub async fn complete_layer(
 }
 
 /// Pull `layer`, which has no table of contents: from the index of the
-/// sources and the files the store lacks ([`unpack_by_index`]; when the
+/// sources and the files the store lacks (`unpack_by_index`; when the
 /// index does not replay, once more from the index of another source), else
 /// from the origin ([`unpack_whole`]); give the files the replay used to the
 /// session: those the store has are not taken again.  Also whether the
@@ -1998,7 +1998,7 @@ pub struct Whole {
     pub diff_id: Digest,
     pub tarsplit: bytes::Bytes,
     /// The files the origin handed over, as the engine holds them
-    /// ([`Replayed::copies`])
+    /// (`Replayed::copies`)
     pub copies: HashMap<String, (PathBuf, u64, String)>,
     /// The files the replay read from the store or the pull's session, by
     /// their key: the object each is

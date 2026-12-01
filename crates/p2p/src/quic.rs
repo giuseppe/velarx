@@ -42,7 +42,7 @@
 //! ([`Quic::vias`]): made when such a request comes, with the same handshake
 //! and proofs, kept while requests use them and closed after
 //! [`Limits::extra_idle`] without one.  An extra
-//! connection names the server [`EXTRA_NAME`] in its handshake, and the server
+//! connection names the server `EXTRA_NAME` in its handshake, and the server
 //! admits one, once it proved the key, only while it holds less than half of
 //! its connections, and at most [`EXTRAS_PER_PEER`] from an address: what the
 //! swarm may take of its connections for the primary ones stays.  A lane whose extra connection
@@ -61,20 +61,20 @@
 //!   digest.  A chunk whose store file cannot be read is answered 3 before its
 //!   first piece; after it, the stream is reset with the code 3, and the peer
 //!   takes that chunk and the rest of the answer for another peer.  After the
-//!   first chunk, the answer holds at most [`MAX_RESPONSE_PAYLOAD`] bytes: the
+//!   first chunk, the answer holds at most `MAX_RESPONSE_PAYLOAD` bytes: the
 //!   rest is answered with 2.
 //! * the question whether a chunk is here ([`OP_PROBE`]): one digest, one byte
 //!   back (1, 0, or 2: no room), no data and no credit; it has places of its
-//!   own ([`Admission::probe_slot`]).
+//!   own (`Admission::probe_slot`).
 //! * the index of a layer ([`OP_INDEX`], [`velarx_content::pull::index`]): one digest,
 //!   the layer's; not named by its own digest, the puller proves it.
 //! * the startup profile of an image ([`OP_PROFILE`],
-//!   [`velarx_content::fetcher::Kind::Profile`]): as an index, by the image's id as a
+//!   `velarx_content::fetcher::fetch::FileKind::Profile`): as an index, by the image's id as a
 //!   digest, at most [`velarx_content::fetcher::fetch::PROFILE_MAX_BYTES`].
 //! * the signatures of a manifest or a name ([`OP_SIGNATURES`], the records of
 //!   a `GetFile` of signatures): as an index, with the reference as text in place of the
 //!   digest (the count of the request is its length in bytes, at most
-//!   [`MAX_REFERENCE`]).
+//!   `MAX_REFERENCE`).
 //!
 //! Resources: connections, streams per connection and requests at the same
 //! time are bounded, and what the server accepts to receive is small
@@ -733,7 +733,7 @@ impl Quic {
         Self::bind_with(addr, provider, auth, Limits::default(), Arc::default())
     }
 
-    /// [`Quic::bind`] with the limits and the admission of the node; the
+    /// `bind` with the limits and the admission of the node; the
     /// endpoint connects to any address its caller names.
     pub fn bind_with(
         addr: SocketAddr,
@@ -1272,7 +1272,7 @@ impl Quic {
     /// The connections the `lanes` lanes of a request for `bytes` bytes of
     /// `urgency` to the peer at `addr` go over, one for each lane in turn:
     /// the primary connection, and for a big request the extra ones there
-    /// are ([`extras_for`]); those that are missing are made in the
+    /// are (`extras_for`); those that are missing are made in the
     /// background for the requests that follow.  A request nobody waits for
     /// goes over the extra connections only, when there are.
     pub fn vias(

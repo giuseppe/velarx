@@ -198,7 +198,7 @@ async fn read_pipe(p: &mut Option<OneWay>) -> io::Result<Option<Vec<u8>>> {
 /// and the pipe did not take yet.  The pipe takes it at the pace of the
 /// command, which may wait for its output to be read: so the session is
 /// read while this waits ([`flush`](Self::flush) is a branch of the same
-/// `select!` as [`Session::next`]), and the client is read for more only
+/// `select!` as `Session::next`), and the client is read for more only
 /// when this is empty.
 pub struct Input {
     pipe: Option<Arc<OneWay>>,

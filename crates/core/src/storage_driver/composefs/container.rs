@@ -6,19 +6,12 @@
 //! layers.
 
 use super::{
-    ComposefsDriver, ContainerRoots, DiffOptions, DriverError, DriverErrorKind, DriverResult,
-    MountRequest, MountsRequest, Planned, Purpose, Roots, Writable, WritableOptions, WritablePaths,
-    NAME,
+    ComposefsDriver, ContainerRoots, DriverError, DriverErrorKind, DriverResult, MountRequest,
+    MountsRequest, Planned, Purpose, Roots, Writable, WritableOptions, WritablePaths, NAME,
 };
-use crate::services::cpview::StoppedView;
-use crate::services::imagecopy::TreeSource;
 use std::path::Path;
-use std::sync::Arc;
 use tracing::warn;
-use velarx_content::layer::dirtar::{self, Change};
-use velarx_content::layer::holes::HoleWrite;
 use velarx_fuse::composefs as cfs;
-use velarx_fuse::view::ImageTree;
 use velarx_graph::objects::open_dir;
 
 /// The directory of a bundle with the overlay of its container: `upper` and
@@ -156,77 +149,6 @@ impl ContainerRoots for ComposefsDriver {
 
     fn writable_exists(&self, w: &Writable) -> DriverResult<bool> {
         Ok(self.writable_paths(w).upper.is_dir())
-    }
-
-    /// The upper directory read with the overlay's meaning: whiteouts,
-    /// opaque directories, and (`metacopy`, `redirect`) what the image below
-    /// says (`dirtar`).
-    fn diff(
-        &self,
-        w: &Writable,
-        lower: Option<Arc<dyn ImageTree>>,
-        opts: &DiffOptions,
-        out: &mut dyn HoleWrite,
-    ) -> DriverResult<()> {
-        let upper = self.writable_paths(w).upper;
-        let fd = open_dir(&upper).map_err(|e| {
-            DriverError::io(
-                NAME,
-                std::io::Error::new(e.kind(), format!("open {}: {e}", upper.display())),
-            )
-        })?;
-        let walk = opts.walk(self.lower(lower));
-        dirtar::write(rustix::fd::AsFd::as_fd(&fd), &walk, out)
-            .map_err(|e| DriverError::io(NAME, e))
-    }
-
-    fn changes(
-        &self,
-        w: &Writable,
-        lower: Option<Arc<dyn ImageTree>>,
-        opts: &DiffOptions,
-    ) -> DriverResult<Vec<(String, Change)>> {
-        let fd = self.writable_root(w)?;
-        let walk = opts.walk(self.lower(lower));
-        dirtar::changes(rustix::fd::AsFd::as_fd(&fd), &walk).map_err(|e| DriverError::io(NAME, e))
-    }
-
-    /// Written into the upper directory as the overlay keeps a layer's
-    /// whiteouts (`overlay_upper`).
-    fn apply(
-        &self,
-        w: &Writable,
-        opts: &DiffOptions,
-        tar: &mut dyn std::io::Read,
-    ) -> DriverResult<()> {
-        // an owner the container does not map is the container's root,
-        // not the host's
-        let (maps, root) = (opts.id_maps(), opts.root_owner());
-        let fd = self.writable_root(w)?;
-        let ex = velarx_wire::cp::ExtractOptions {
-            archive_owners: Some(maps),
-            owner: Some(root),
-            overlay_upper: true,
-            layer: true,
-            ..Default::default()
-        };
-        velarx_wire::cp::extract(tar, rustix::fd::AsFd::as_fd(&fd), &ex)
-            .map_err(|e| DriverError::io(NAME, e))
-    }
-
-    fn stopped_view<'a>(
-        &self,
-        w: &Writable,
-        image: TreeSource<'a>,
-    ) -> DriverResult<StoppedView<'a>> {
-        let upper = rustix::fs::openat(
-            rustix::fs::CWD,
-            self.writable_paths(w).upper,
-            rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        )
-        .map_err(|e| DriverError::io(NAME, e.into()))?;
-        Ok(StoppedView::overlay(upper, image))
     }
 }
 

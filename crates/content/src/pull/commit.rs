@@ -16,7 +16,7 @@
 //! part that runs under the locks of the store: one `syncfs` of the staging
 //! file system, which makes all of it durable (one barrier when `[storage]
 //! sync` asks), the names (a file is linked into the store by its inode
-//! through [`Place`], the operation of the storage driver that keeps it: no
+//! through `Place`, the operation of the storage driver that keeps it: no
 //! copy, no second write, whatever the store's fs-verity; the staged images
 //! are renamed), and one `syncfs` of the store.  It reads no content, hashes
 //! nothing and copies nothing.  Nothing has its name in the store before its
@@ -470,7 +470,7 @@ fn image_digest(path: &Path, alg: Algorithm, store: &FileStore) -> io::Result<St
         .map_err(io::Error::other)
 }
 
-/// What the check of a layer's staged image found ([`check_image`]).
+/// What the check of a layer's staged image found (`check_image`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageChecked {
     /// It is the recorded one, still staged (to be renamed) or already in

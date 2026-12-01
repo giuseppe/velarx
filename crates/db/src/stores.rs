@@ -509,7 +509,7 @@ impl Database {
     }
 
     /// Whether an image of this store or of a read-only one holds any file
-    /// itself: when none does, [`Self::inlined_file`] has nothing to find.
+    /// itself: when none does, `inlined_file` has nothing to find.
     pub async fn has_inlined_files(&self) -> DbResult<bool> {
         if self.has_inlined_files_here().await? {
             return Ok(true);

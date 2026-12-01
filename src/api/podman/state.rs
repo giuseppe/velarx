@@ -179,7 +179,7 @@ impl PodmanState {
     }
 
     /// Keep a new session; those whose command ended more than
-    /// [`EXEC_KEEP`] ago go (podman's exit command delay: a client that did
+    /// `EXEC_KEEP` ago go (podman's exit command delay: a client that did
     /// not remove its session does not keep it forever).
     pub fn add_exec_session(&self, s: Arc<super::exec::Session>) {
         let id = s.id().to_string();

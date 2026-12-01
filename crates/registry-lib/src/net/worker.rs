@@ -2,7 +2,7 @@
 //! The pull worker: the process that talks to the registries.
 //!
 //! `velarx pull-worker` runs this.  It confines itself
-//! ([`super::sandbox`]), then answers the requests of the daemon on the
+//! ([`super::pool::Pool::confine`]), then answers the requests of the daemon on the
 //! socket it was started with: the daemon says which endpoints to use in the
 //! first message and what it wants in the next ones.  What it fetches and
 //! decompresses goes back as frames, never to a file.

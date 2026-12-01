@@ -79,7 +79,7 @@ fn end() {
     });
 }
 
-/// [`end`], at the end of the command; a command a signal ended is ended by
+/// `end`, at the end of the command; a command a signal ended is ended by
 /// the thread that took the signal.
 pub fn finish() {
     signals::wait_if_ended();

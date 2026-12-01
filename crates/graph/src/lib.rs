@@ -48,24 +48,21 @@
 //! The writable layer is named by [`Writable`] and answered by
 //! [`ContainerRoots::writable_create`], `writable_paths`, `writable_size` and
 //! `writable_remove`: the engine builds no path of the upper and work
-//! directories itself.  What a container changed in the layer is read through
-//! the driver too: [`ContainerRoots::diff`] (the tar stream of the layer, for
-//! `commit`, a build step and the rootfs diff of a checkpoint),
-//! `changes` (the list of `container diff`), `apply` (the restore of that
-//! rootfs diff), `stopped_view` (the layer over its image, for `cp`, `export`
-//! and the working directory of a stopped container) and `writable_exists`.
-//! The engine's part is [`DiffOptions`] (what to leave out, the id maps, the
-//! times) and the walk that is the same for every driver (hard links, ids,
-//! the tar); the driver's is how its layer says what changed, which for
-//! `composefs` is the overlay's whiteouts, opaque directories, metadata only
-//! files and redirects (the last two need the image below, an
-//! [`ImageTree`]).  `upper` is the directory the container's own files are in
-//! (the engine writes its `/etc/hosts` there at create, the stats measure its
-//! file system): the upper directory of an overlay.  What reads the changes
-//! as a directory, the squash of `commit --squash` and of a build, asks
-//! [`WritableDiff::directory`]: the upper directory itself.  `stopped_view`
-//! gives a [`StoppedView`] (the layer over the image); the merged tree is
-//! still the bundle's `rootfs` the engine names.
+//! directories itself.  What a container changed in the layer is read by the
+//! engine from [`ContainerRoots::writable_root`], in the form of the overlay
+//! it makes ([`writable`]: `diff`, the tar stream of the layer for `commit`, a
+//! build step and the rootfs diff of a checkpoint; `changes`, the list of
+//! `container diff`; `apply`, the restore of that rootfs diff;
+//! `stopped_view`, the layer over its image for `cp`, `export` and the
+//! working directory of a stopped container): whiteouts, opaque
+//! directories, metadata only files and redirects (the last two need the
+//! image below, an [`ImageTree`]).  [`DiffOptions`] says what to leave out,
+//! the id maps and the times.  `upper` is the directory the container's own
+//! files are in (the engine writes its `/etc/hosts` there at create, the
+//! stats measure its file system): the upper directory of an overlay.  What
+//! reads the changes as a directory, the squash of `commit --squash` and of
+//! a build, asks [`WritableDiff::directory`]: the upper directory itself.
+//! The merged tree is still the bundle's `rootfs` the engine names.
 //! The plan is the driver's: `velarx_fuse::plan::RootfsPlan`, one kind per
 //! way to make the root file system (`MountFd`), in the
 //! bundle file `rootfs.json`; [`ContainerRoots::roots`] answers the layers of
@@ -98,6 +95,7 @@
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use velarx_content::layer::dirtar::{self, Change, IdRange, Mtime};
@@ -118,6 +116,7 @@ pub mod negotiate;
 pub mod objects;
 pub mod prefs;
 pub mod unused;
+pub mod writable;
 pub use blocking::blocking;
 pub use cpview::StoppedView;
 pub use feed::{
@@ -369,10 +368,6 @@ pub struct Keep {
     pub pulls: Vec<String>,
 }
 
-/// What keeps layers from being used while they are removed
-/// ([`UnusedLayers::hold`]): dropped, it lets them go.
-pub type Hold = Vec<Box<dyn std::any::Any + Send>>;
-
 /// The answer of [`LayerStore::lock_unused_layers`]: the layers a mount or
 /// a server uses, and the hold on the others.
 #[derive(Default)]
@@ -382,9 +377,10 @@ pub struct UnusedLayers {
     /// their files.  A use the driver cannot see (a kernel mount that holds
     /// no lock) is not in it.
     pub in_use: HashSet<LayerKey>,
-    /// What keeps the other layers from being taken while they are removed;
-    /// dropped when the collection is done with them.
-    pub hold: Hold,
+    /// What keeps the other layers from being taken while they are removed:
+    /// one lease, a descriptor that holds a lock, for each of them.  Closed
+    /// when the collection is done with them.
+    pub hold: Vec<std::os::fd::OwnedFd>,
 }
 
 /// What a collection of a driver removed.
@@ -474,13 +470,11 @@ pub enum VerityAsk<'a> {
     /// request in order, the fs-verity digests the engine accepts of its
     /// EROFS image (the manifest's, checked): what a driver that measures
     /// compares its images with.
+    /// A driver that measures an image none of its digests accept refuses
+    /// the mount with the layer said ([`DriverError::unaccepted`]); the
+    /// engine says the links of the chain of trust from the answer.
     Enforce {
         accepted: &'a [Vec<String>],
-        /// The chain of trust of the image, as far as the engine checked it
-        /// (none: the debug log does not follow it): a driver that measures
-        /// the images says the link of each layer it measured, and the one
-        /// that broke, on it, where it makes the check.
-        chain: Option<&'a velarx_wire::chain::Chain>,
     },
 }
 
@@ -765,9 +759,8 @@ pub struct WritableOptions {
     pub size_limit: Option<u64>,
 }
 
-/// How the changes of a writable layer are read, whatever the driver: the
-/// generic part of what `commit`, `diff`, a build step and a checkpoint ask
-/// (what the driver adds is how the layer says what changed).
+/// How the changes of a writable layer are read ([`writable`]): what
+/// `commit`, `diff`, a build step and a checkpoint ask.
 #[derive(Debug, Clone, Default)]
 pub struct DiffOptions {
     /// Paths (`/etc/hosts`, the mount points of a RUN) that are not
@@ -785,7 +778,7 @@ pub struct DiffOptions {
 }
 
 impl From<&dirtar::Options> for DiffOptions {
-    /// The generic part of the options of a walk (`lower` is the driver's).
+    /// The options of a walk, but the image below.
     fn from(o: &dirtar::Options) -> Self {
         Self {
             exclude: o.exclude.clone(),
@@ -830,8 +823,8 @@ impl DiffOptions {
 }
 
 /// The changes of the writable layer of a container, as the engine asks for
-/// them: the driver that reads the layer, the layer, and the image below it
-/// (what the driver may need to tell what changed).  The options of a walk
+/// them: the store that has the layer, the layer, and the image below it
+/// (what tells a metadata only file or a redirect).  The options of a walk
 /// are given by each call (a build step adds its mount points, a build its
 /// times).
 #[derive(Clone)]
@@ -854,25 +847,32 @@ impl WritableDiff {
         }
     }
 
-    /// The changes as the tar stream of a layer ([`ContainerRoots::diff`]).
+    /// The changes as the tar stream of a layer ([`writable::diff`]).
     pub fn write(&self, walk: &dirtar::Options, out: &mut dyn HoleWrite) -> std::io::Result<()> {
-        self.driver
-            .diff(&self.writable, self.lower.clone(), &walk.into(), out)
-            .map_err(DriverError::into_io)
+        writable::diff(
+            &self.driver,
+            &self.writable,
+            self.lower.clone(),
+            &walk.into(),
+            out,
+        )
+        .map_err(DriverError::into_io)
     }
 
-    /// The list of the changes, sorted by path ([`ContainerRoots::changes`]).
+    /// The list of the changes, sorted by path ([`writable::changes`]).
     pub fn changes(&self, walk: &dirtar::Options) -> std::io::Result<Vec<(String, Change)>> {
-        self.driver
-            .changes(&self.writable, self.lower.clone(), &walk.into())
-            .map_err(DriverError::into_io)
+        writable::changes(
+            &self.driver,
+            &self.writable,
+            self.lower.clone(),
+            &walk.into(),
+        )
+        .map_err(DriverError::into_io)
     }
 
-    /// Write the layer `tar` into the writable layer
-    /// ([`ContainerRoots::apply`]).
+    /// Write the layer `tar` into the writable layer ([`writable::apply`]).
     pub fn apply(&self, walk: &dirtar::Options, tar: &mut dyn Read) -> std::io::Result<()> {
-        self.driver
-            .apply(&self.writable, &walk.into(), tar)
+        writable::apply(&*self.driver, &self.writable, &walk.into(), tar)
             .map_err(DriverError::into_io)
     }
 
@@ -948,7 +948,22 @@ pub struct DriverError {
     pub kind: DriverErrorKind,
     /// The layer it is about.
     pub layer: Option<String>,
+    /// The image of a layer of an enforced mount is none of the digests the
+    /// start accepts: the link of the chain of trust that broke.
+    pub unaccepted: Option<Box<Unaccepted>>,
     message: String,
+}
+
+/// The EROFS image of a layer of a mount whose digests are enforced is none
+/// of those accepted for it ([`VerityAsk::Enforce`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unaccepted {
+    pub purpose: Purpose,
+    /// The layer, counted from 1, the lowest.
+    pub layer: usize,
+    /// The fs-verity digest it has (none: it could not be opened, or has
+    /// none).
+    pub found: Option<String>,
 }
 
 /// The kinds of error of a driver.  `Contradicted`, `DigestEnforced` and
@@ -991,7 +1006,17 @@ impl DriverError {
             driver: driver.to_owned(),
             kind,
             layer: layer.map(ToString::to_string),
+            unaccepted: None,
             message,
+        }
+    }
+
+    /// The same error, about the layer whose image an enforced mount does not
+    /// accept.
+    pub fn with_unaccepted(self, unaccepted: Unaccepted) -> Self {
+        Self {
+            unaccepted: Some(Box::new(unaccepted)),
+            ..self
         }
     }
 
@@ -1174,6 +1199,15 @@ pub struct StagedCommit {
     pub refused: Vec<StagedRefusal>,
 }
 
+/// The refusal of the calls of the lazy pull by a driver that has none.
+fn not_lazy(driver: &str) -> DriverError {
+    DriverError::of(
+        driver,
+        DriverErrorKind::Unsupported,
+        "the driver has no lazy layers",
+    )
+}
+
 /// The layer part of a storage driver: pull, the layers it keeps, reading
 /// them back, checks and collection.  See the module documentation.
 ///
@@ -1199,14 +1233,14 @@ pub trait LayerStore: Send + Sync + 'static {
     // layers
 
     /// Take the layers of a pull the engine verified and made the images of:
-    /// every file of `put`, a directory laid out like the objects of a store,
-    /// is linked by its name into the store (the engine linked each there by
+    /// every file of `put`, a directory (open for reading) laid out like the
+    /// objects of a store, is linked by its name into the store (the engine linked each there by
     /// the descriptor it measured, and hands no other directory to a
     /// fetcher), and the image of each of `layers` is written.  The names
     /// and the images are durable after [`LayerStore::sync`], not before.
     /// The same files and layers put again are no harm.  Called on a thread
     /// that may block.
-    fn put(&self, put: &Path, layers: &[NewLayer]) -> DriverResult<()>;
+    fn put(&self, put: BorrowedFd<'_>, layers: &[NewLayer]) -> DriverResult<()>;
 
     /// Make durable what `put` took, with one barrier: the engine writes
     /// what it keeps beside it (the tables of contents and the tar-splits)
@@ -1261,27 +1295,39 @@ pub trait LayerStore: Send + Sync + 'static {
     async fn repair(&self, layers: &[LayerRef]) -> DriverResult<HashMap<LayerKey, LayerArtifact>>;
 
     /// Make the artifacts of the staged layers of the pull `pull` again:
-    /// they must be the ones the pull recorded.
-    async fn remake_staged(&self, pull: &str) -> DriverResult<()>;
+    /// they must be the ones the pull recorded.  A driver without
+    /// [`Capabilities::lazy`] has no staged layers: `Unsupported`.
+    async fn remake_staged(&self, pull: &str) -> DriverResult<()> {
+        let _ = pull;
+        Err(not_lazy(self.name()))
+    }
 
     /// Verify the files and the images that the completion of lazy layers
     /// staged ([`StagedLayer`]): every file is measured against its name,
     /// once, and nothing is named in the store.  Takes no lock and may read a
-    /// whole file; called on a thread that may block.
-    fn verify_staged(&self, layers: &[StagedLayer]) -> DriverResult<StagedVerified>;
+    /// whole file; called on a thread that may block.  A driver without
+    /// [`Capabilities::lazy`]: `Unsupported`.
+    fn verify_staged(&self, layers: &[StagedLayer]) -> DriverResult<StagedVerified> {
+        let _ = layers;
+        Err(not_lazy(self.name()))
+    }
 
     /// Name what [`LayerStore::verify_staged`] verified in the store, by the
     /// descriptors it measured: the files are linked, the staged images
     /// renamed into the store and the files of `done` (the table of contents
     /// and the tar-split of each layer) written, all made durable by one
     /// barrier.  The caller holds the locks of the commit; this only links,
-    /// renames and syncs.  Called on a thread that may block.
+    /// renames and syncs.  Called on a thread that may block.  A driver
+    /// without [`Capabilities::lazy`]: `Unsupported`.
     fn commit_staged(
         &self,
         layers: &[StagedLayer],
         verified: StagedVerified,
         done: &[LayerDone],
-    ) -> DriverResult<StagedCommit>;
+    ) -> DriverResult<StagedCommit> {
+        let _ = (layers, verified, done);
+        Err(not_lazy(self.name()))
+    }
 
     /// The object `key`, which the index says has `size` bytes, as a regular
     /// file that holds exactly them (what reads it with a file's calls: the
@@ -1331,13 +1377,34 @@ pub trait LayerStore: Send + Sync + 'static {
     /// read-only, when the driver has one (`fuse::profile` reads it).
     fn profile(&self, image_id: &str) -> Option<std::fs::File>;
 
+    /// The EROFS images of the layers of the image `image_id`, one for each
+    /// of `layers` in the order given, open read-only: what the engine reads
+    /// the root file system of the image from ([`LayerStore::image_view`]).
+    /// A layer that has none is `Missing` with its remedy.
+    fn image_files(
+        &self,
+        image_id: &str,
+        layers: &[LayerRecord],
+    ) -> DriverResult<Vec<std::fs::File>>;
+
     /// The root file system of the image as its containers see it, read
-    /// without mounting a lookup at a time.
+    /// without mounting a lookup at a time, from the images of its layers
+    /// ([`LayerStore::image_files`]).
     fn image_view(
         &self,
         image_id: &str,
         layers: &[LayerRecord],
-    ) -> DriverResult<Arc<dyn ImageTree>>;
+    ) -> DriverResult<Arc<dyn ImageTree>> {
+        let files = self.image_files(image_id, layers)?;
+        let view = velarx_fuse::view::ImageView::from_files(files).map_err(|e| {
+            DriverError::corrupt(
+                self.name(),
+                format!("the EROFS images of the layers cannot be read: {e}"),
+                Remedy::Repair,
+            )
+        })?;
+        Ok(Arc::new(view))
+    }
 
     // maintenance
 
@@ -1539,50 +1606,6 @@ pub trait ContainerRoots: Send + Sync + 'static {
     /// never set up has none: it has no changes, and a commit of it makes no
     /// layer).
     fn writable_exists(&self, w: &Writable) -> DriverResult<bool>;
-
-    /// The changes of the writable layer against the image `lower` below it
-    /// (none: the container was never set up with an image), as the tar
-    /// stream of a layer (`commit`, a build step, the rootfs diff of a
-    /// checkpoint): a deletion is a `.wh.` entry, a directory that hides the
-    /// image's is opaque, hard links and the ids the container sees are
-    /// resolved, the holes of the files are holes of the stream, and the
-    /// same layer gives the same stream.  Called on a thread that may block.
-    /// How the layer says what changed (the overlay's whiteouts and opaque
-    /// directories, metadata only files and redirects that need `lower`) is
-    /// the driver's.
-    fn diff(
-        &self,
-        w: &Writable,
-        lower: Option<Arc<dyn ImageTree>>,
-        opts: &DiffOptions,
-        out: &mut dyn HoleWrite,
-    ) -> DriverResult<()>;
-
-    /// The same changes as a list of paths (`container diff`, the changes
-    /// API), sorted by path; a path that is in the image `lower` is modified,
-    /// else added.
-    fn changes(
-        &self,
-        w: &Writable,
-        lower: Option<Arc<dyn ImageTree>>,
-        opts: &DiffOptions,
-    ) -> DriverResult<Vec<(String, Change)>>;
-
-    /// Write the layer `tar` (what `diff` makes: its whiteouts, opaque
-    /// directories and hard links) into the writable layer, its ids
-    /// translated to the host's by the maps of `opts` (the restore of a
-    /// checkpoint's rootfs diff).  Nothing else of `opts` is read.
-    fn apply(&self, w: &Writable, opts: &DiffOptions, tar: &mut dyn Read) -> DriverResult<()>;
-
-    /// The file system of a container that does not run, as its writable
-    /// layer over the image it reads (`cp`, `export`, the working directory
-    /// of a container): the layer is read as the driver's mount would show
-    /// it, and what is written goes to the layer.
-    fn stopped_view<'a>(
-        &self,
-        w: &Writable,
-        image: TreeSource<'a>,
-    ) -> DriverResult<StoppedView<'a>>;
 }
 
 /// A storage driver: both parts.  The engine holds one and hands each caller

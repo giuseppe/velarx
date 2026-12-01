@@ -180,7 +180,7 @@ impl VolumeFake {
 forward_storage_driver! {
     impl LayerStore for VolumeFake {
         inner: inner;
-        forward: [name graph_name status put sync holds_object has_layers repair remake_staged verify_staged commit_staged open_object remove_image image_view leftovers check collect usage lock_unused_layers open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep destroy];
+        forward: [name graph_name status put sync holds_object has_layers repair remake_staged verify_staged commit_staged open_object remove_image image_files image_view leftovers check collect usage lock_unused_layers open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep destroy];
         fn capabilities(&self) -> &Capabilities {
             &self.caps
         }
@@ -190,7 +190,7 @@ forward_storage_driver! {
 forward_storage_driver! {
     impl ContainerRoots for VolumeFake {
         inner: inner;
-        forward: [graph_data writable_paths writable_root writable_size writable_exists diff changes apply stopped_view];
+        forward: [graph_data writable_paths writable_root writable_size writable_exists];
         fn image_volume_create(&self, req: &MountRequest<'_>) -> DriverResult<Planned> {
             let index = self.index(req)?;
             // (a mapping it cannot honour is refused now, not at a start)

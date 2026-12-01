@@ -548,10 +548,7 @@ impl RootAsk {
             idmap_mount: self.idmap_mount,
             label: self.label.as_deref(),
             verity: match &self.accepted {
-                Some(accepted) => velarx_graph::VerityAsk::Enforce {
-                    accepted,
-                    chain: None,
-                },
+                Some(accepted) => velarx_graph::VerityAsk::Enforce { accepted },
                 None => velarx_graph::VerityAsk::Off,
             },
             volatile: self.volatile,

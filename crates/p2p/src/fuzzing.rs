@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The parsers of what a peer sends, each behind a function of a byte slice,
 //! for the fuzz targets of `fuzz/` and the replay of their corpora
-//! (`crates/p2p/tests/p2p/fuzz_corpus_tests.rs`).  Like [`velarx::fuzzing`]: a function
+//! (`crates/p2p/tests/p2p/fuzz_corpus_tests.rs`).  Like `velarx::fuzzing`: a function
 //! never panics, and never allocates for what the input only claims.
 
 use crate::{GossipDiscovery, GossipMessage};

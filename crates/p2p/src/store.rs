@@ -323,7 +323,7 @@ impl Appearance {
     }
 }
 
-/// [`follow_store`] on a thread of its own, until `shutdown`: the stream of
+/// `follow_store` on a thread of its own, until `shutdown`: the stream of
 /// the typed call is not `Send`, so it is read on a `LocalSet`.
 pub fn follow_store_on_thread(
     node: Arc<P2PNode>,

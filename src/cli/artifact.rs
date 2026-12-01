@@ -10,6 +10,9 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+// The doc comments are the --help text, which clap prints as written:
+// a [OPTIONAL] part stays as it is, not escaped for rustdoc.
+#[allow(rustdoc::broken_intra_doc_links)]
 #[derive(Subcommand, Clone)]
 pub enum ArtifactCommands {
     #[command(about = "Add files as an OCI artifact of the local store")]

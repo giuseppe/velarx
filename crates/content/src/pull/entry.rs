@@ -130,7 +130,7 @@ fn layer_entry(e: TocEntry) -> io::Result<TocEntry> {
     Ok(out)
 }
 
-/// Whether `a` and `b`, entries [`layer_entry`] made, describe the same
+/// Whether `a` and `b`, entries `layer_entry` made, describe the same
 /// entry of a layer, its content aside.
 pub fn same_entry(a: &TocEntry, b: &TocEntry) -> bool {
     let key = |e: &TocEntry| {
@@ -209,7 +209,7 @@ pub fn from_header(h: &Header, file_digest: Option<&str>) -> io::Result<TocEntry
 
 /// The entry a layer is stored by for `e`, an entry of the table of
 /// contents the descriptor vouches for: what that table says, kept to what
-/// a layer keeps of any entry ([`layer_entry`]), with the place of the
+/// a layer keeps of any entry (`layer_entry`), with the place of the
 /// content of a regular file in the blob.
 pub fn from_toc(e: TocEntry, alg: Algorithm) -> io::Result<TocEntry> {
     if e.entry_type == TocEntryType::Chunk {

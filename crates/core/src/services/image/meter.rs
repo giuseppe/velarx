@@ -62,7 +62,7 @@ impl TransferProgress {
 }
 
 /// The reports of one blob: `add` and `set` send the bytes done at most once
-/// per [`PERIOD`], `end` sends the last state.
+/// per `PERIOD`, `end` sends the last state.
 pub struct Meter {
     tx: Option<mpsc::Sender<TransferProgress>>,
     subject: Subject,

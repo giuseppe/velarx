@@ -4,7 +4,7 @@
 //!
 //! The function from the entries of a table of contents (and the contents
 //! of its files) to the bytes of the tar is fixed here, rule by rule.
-//! [`write`] makes the tar, [`validate`] says whether a table of contents is
+//! [`write()`] makes the tar, [`validate`] says whether a table of contents is
 //! one that has a canonical tar, and [`validate_tar`] says whether a tar is
 //! the canonical tar of what it holds.
 //!
@@ -966,7 +966,7 @@ fn zeros(r: &mut impl Read, n: u64) -> io::Result<()> {
 }
 
 /// Says whether a tar stream is canonical: that it is exactly the tar
-/// [`write`] makes for the entries it holds, and that these have a canonical
+/// [`write()`] makes for the entries it holds, and that these have a canonical
 /// tar (the rules of [`validate`] that do not need the table of contents).
 /// The content of the files is not read into memory and not checked.
 pub fn validate_tar(mut r: impl Read) -> io::Result<()> {

@@ -11,7 +11,7 @@
 //!
 //! The zlink servers are not `Send`, so the connections are served by a
 //! thread of their own (a runtime that runs one thread and a `LocalSet`);
-//! the work of a call runs on the runtime of the engine ([`Engine::run`]),
+//! the work of a call runs on the runtime of the engine (`Engine::run`),
 //! and the thread only reads and writes sockets.
 //!
 //! * Who may connect: `SO_PEERCRED` of every connection is checked (the

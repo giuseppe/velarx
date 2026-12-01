@@ -6,8 +6,8 @@
 //! The work is in two parts around the confinement of the process.  What
 //! reads files and decides what the play does ([`prepare`]: the YAML, the
 //! secrets of the engine the documents refer to, the images that are built)
-//! comes first; [`Prepared::writable`] says where the process needs to
-//! make files (the host paths Kubernetes creates), and then [`play`] makes
+//! comes first; [`Prepared::make_host_paths`] makes the files the process
+//! needs to make (the host paths Kubernetes creates), and then [`play()`] makes
 //! the pods, which needs the engine's socket and those directories only.
 
 use crate::engine::{Engine, Error, Result};

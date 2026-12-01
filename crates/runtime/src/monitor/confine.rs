@@ -237,7 +237,7 @@ pub struct Fetching {
 
 /// Confine the calling thread (and those it makes) for the requests for the
 /// files of an image that is being pulled: the file system of `reach` only,
-/// no TCP, no process, no mount, none of [`DENIED`] (it opens no socket: its
+/// no TCP, no process, no mount, none of `DENIED` (it opens no socket: its
 /// connections are made by another process).
 #[cfg(any(test, feature = "fuse"))]
 pub fn fetch_thread(reach: &Fetching) -> io::Result<()> {

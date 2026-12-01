@@ -15,7 +15,7 @@
 //!
 //! The pusher never hashes: an object is named by the digest the engine
 //! gave, and has exactly the bytes of its data file.  What it may write is
-//! what the sandbox lets it ([`velarx_sandbox::fetch::Role::DirPush`]): the
+//! what the sandbox lets it (`velarx_sandbox::fetch::Role::DirPush`): the
 //! destination directory and nothing else; for an archive, the one file.
 
 use crate::pusher::push::{

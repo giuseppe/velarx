@@ -307,7 +307,7 @@ impl<'a> Layers<'a> {
     }
 
     /// The program `command` is: the file of an absolute name, or the first
-    /// of the `PATH` directories that has it (of the first [`MAX_PATH_DIRS`]:
+    /// of the `PATH` directories that has it (of the first `MAX_PATH_DIRS`:
     /// the configuration is the image's, and each costs a lookup).
     pub fn program(&self, command: &str, path: Option<&str>) -> Option<(usize, &'a TocEntry)> {
         if command.contains('/') {

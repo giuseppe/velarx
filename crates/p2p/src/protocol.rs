@@ -90,10 +90,10 @@ impl Budget {
 
 /// Codec of the gossip protocol: a message (or its answer) is JSON in a
 /// frame.  A message may announce and be written at most `most` bytes (the
-/// revocation lists it carries, [`MAX_LISTS_BYTES`], for a node with an
-/// authority); an answer is at most [`MAX_REQUEST_BYTES`].
+/// revocation lists it carries, `MAX_LISTS_BYTES`, for a node with an
+/// authority); an answer is at most `MAX_REQUEST_BYTES`.
 ///
-/// The body of a message is read through the [`Budget`] of the node, which
+/// The body of a message is read through the `Budget` of the node, which
 /// the handshake shares: the bytes are given back when the message is
 /// parsed or the reading fails or is dropped.
 #[derive(Clone)]
@@ -104,7 +104,7 @@ pub struct GossipCodec {
 
 /// A budget and a bound of its own: for a behaviour built with
 /// `Behaviour::new`, which the tests of the liveness do.  A node takes its
-/// codec from [`GossipCodec::new`].
+/// codec from `GossipCodec::new`.
 impl Default for GossipCodec {
     fn default() -> Self {
         Self::new(Budget::new(MAX_LISTS_BYTES), MAX_LISTS_BYTES)

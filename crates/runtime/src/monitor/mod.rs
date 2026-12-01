@@ -56,7 +56,7 @@ pub struct LiveMonitor {
 }
 
 /// The monitor that runs in the run directory `dir`, from the lock it holds
-/// ([`hold_identity`]); none when there is none, or only one of a version
+/// (`hold_identity`); none when there is none, or only one of a version
 /// that took no lock (the socket tells those).  The kernel tells the pid of
 /// the holder in the pid namespace of the caller: a monitor that this
 /// process's namespace does not see (none of a container engine sees the

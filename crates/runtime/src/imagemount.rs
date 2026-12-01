@@ -56,13 +56,13 @@ fn kernel_errno(e: &io::Error) -> Option<rustix::io::Errno> {
         .or_else(|| velarx_fuse::composefs::open_errno(e))
 }
 
-/// Whether `e` ([`kernel_errno`]) is the process having no more descriptors
+/// Whether `e` (`kernel_errno`) is the process having no more descriptors
 /// (`EMFILE`: its limit of open files).
 pub fn out_of_descriptors(e: &io::Error) -> bool {
     kernel_errno(e) == Some(rustix::io::Errno::MFILE)
 }
 
-/// Whether `e` ([`kernel_errno`]) is the system having no more open files
+/// Whether `e` (`kernel_errno`) is the system having no more open files
 /// (`ENFILE`: `fs.file-max`) or no memory for one: nothing about the image.
 pub fn out_of_system_files(e: &io::Error) -> bool {
     matches!(

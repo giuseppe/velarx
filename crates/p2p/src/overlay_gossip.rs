@@ -418,7 +418,7 @@ impl OverlayGossip {
     /// Resolve a DNS name to an IP address (names are not case sensitive).
     /// Searches local records first, then the records the peers announced:
     /// a name belongs to the first peer that claimed it, and its record
-    /// answers ([`Overlay::settle`]); a member of the swarm that announces a
+    /// answers (`Overlay::settle`); a member of the swarm that announces a
     /// name another peer holds does not take it.
     pub async fn resolve_dns(&self, name: &str) -> Option<DnsRecord> {
         {

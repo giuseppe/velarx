@@ -591,10 +591,7 @@ impl ContainerService {
                         idmap_mount: crate::services::lifecycle::root_fd::may_idmap_mounts(own_ns),
                         label: label.as_deref(),
                         verity: match &accepted {
-                            Some(accepted) => velarx_graph::VerityAsk::Enforce {
-                                accepted,
-                                chain: None,
-                            },
+                            Some(accepted) => velarx_graph::VerityAsk::Enforce { accepted },
                             None => velarx_graph::VerityAsk::Off,
                         },
                         volatile: false,

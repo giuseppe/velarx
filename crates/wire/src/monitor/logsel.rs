@@ -311,7 +311,7 @@ impl Snapshot {
     /// `last_rule`: the last line of the log ends a line, whatever it is.
     /// `clean`: move the start back to where no line of any lane is begun
     /// before it (the lines of the other lane that cross it would start
-    /// with a continuation), looking back at most [`LOOKBACK`] bytes in the
+    /// with a continuation), looking back at most `LOOKBACK` bytes in the
     /// plain files (a compressed one is read forward: time, not memory); a
     /// line begun further back, or before a whole compressed file, is
     /// given from where the tail starts.

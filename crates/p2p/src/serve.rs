@@ -182,7 +182,7 @@ pub struct ServingState {
     pub admission: AdmissionState,
 }
 
-/// What an [`Admission`] holds now.
+/// What an `Admission` holds now.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AdmissionState {
     pub upload: crate::pacer::PacerState,

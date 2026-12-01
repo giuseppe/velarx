@@ -157,7 +157,7 @@ SYSTEM_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service velarx-p2p-overlay.s
 USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/user/*.service systemd/user/*.socket systemd/user/*.timer))))
 
 .DEFAULT_GOAL := all
-.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands build build-debug build-default build-engine build-kube build-quadlet build-client build-p2p \
+.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-kube build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
 	test test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests critest-root cri-kubelet test-workspace test-all \
@@ -278,6 +278,9 @@ fmt-check: ## cargo fmt --check, what CI runs
 clippy: ## cargo clippy of the workspace with the tests, and of the thin client; warnings are errors (what CI runs)
 	$(CARGO) clippy --workspace --all-targets $(CARGOFLAGS) -- -D warnings
 	$(CARGO) clippy -p velarx-bin --no-default-features --bin velarx-client $(CARGOFLAGS) -- -D warnings
+
+rustdoc-check: ## cargo doc of the workspace; a broken or private intra-doc link, a bare URL or a stray HTML tag is an error
+	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps $(CARGOFLAGS)
 
 check: ## cargo check of every target of the workspace, also with --features fuzzing, and of the thin client
 	$(CARGO) check --workspace --all-targets $(CARGOFLAGS)
@@ -403,7 +406,7 @@ test-leaks: ## fail when the library tests of a package leave a .tmp* directory 
 test-slow: ## the tests that wait (VELARX_SLOW_TESTS=1) of the whole workspace
 	VELARX_SLOW_TESTS=1 $(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
 
-test-lint: reuse issue-refs features-check patches-check deps-check docs-check ## the lint tests of the sources (licenses, issue numbers, features kept by hand, stale statements in the documents, forbidden calls: src/testing.rs)
+test-lint: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the lint tests of the sources (licenses, issue numbers, features kept by hand, stale statements in the documents, forbidden calls: src/testing.rs)
 	$(CARGO) test --lib testing:: $(CARGOFLAGS)
 
 reuse: ## fail when a tracked file has no license information (SPDX line or REUSE.toml)
@@ -559,7 +562,7 @@ audit: ## advisories, bans, sources and licenses of the dependencies (needs carg
 licenses: ## only the licenses of the dependencies against deny.toml (needs cargo-deny)
 	$(CARGO) deny --workspace check licenses
 
-ci: reuse issue-refs features-check patches-check deps-check docs-check ## the checks of a change before a merge: the lint tools, make test (fmt-check, clippy, check, debug build, unit tests, rootless bats), docs-commands
+ci: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the checks of a change before a merge: the lint tools, make test (fmt-check, clippy, check, debug build, unit tests, rootless bats), docs-commands
 	$(MAKE) test
 	$(MAKE) docs-commands VELARX_BINDIR=$(E2E_BINDIR)
 

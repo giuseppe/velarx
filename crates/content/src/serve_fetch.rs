@@ -312,7 +312,7 @@ pub trait StagingFetcher: Send + Sync + 'static {
     /// the scope names), at most `max` bytes: the manifest or index a tag
     /// or digest names (and its media type, when it is known), the startup
     /// profile of an image, or the signatures of a manifest or tag (a JSON
-    /// array of [`SignedRecord`]).
+    /// array of [`SignedRecord`](crate::fetcher::fetch::SignedRecord)).
     async fn get_file(
         &self,
         _scope: &Scope,

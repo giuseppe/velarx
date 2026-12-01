@@ -77,7 +77,7 @@ pub(crate) async fn lookup(host: &str, port: u16) -> std::io::Result<Vec<SocketA
 }
 
 /// The resolver of a client that has no policy to apply to the names it
-/// connects to (a download of a URL): [`lookup`], the process' own resolver.
+/// connects to (a download of a URL): `lookup`, the process' own resolver.
 pub struct Names;
 
 impl reqwest::dns::Resolve for Names {

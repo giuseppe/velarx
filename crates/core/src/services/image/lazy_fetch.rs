@@ -1043,7 +1043,7 @@ impl ImageService {
     /// A miss of the file `file_digest` of the staged layer `layer`: staged
     /// on demand through the funnel if neither the store nor the staging of
     /// the layer has it, then, when no fetch had it in flight, the files that
-    /// follow it in the background ([`ImageService::read_ahead`]): the file.
+    /// follow it in the background (`ImageService::read_ahead`): the file.
     pub async fn fetch_lazy_file(
         &self,
         file_digest: &str,

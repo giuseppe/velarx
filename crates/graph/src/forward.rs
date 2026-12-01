@@ -11,8 +11,6 @@
 pub mod types {
     pub use crate::*;
     pub use async_trait::async_trait;
-    pub use velarx_content::layer::dirtar::Change;
-    pub use velarx_content::layer::holes::HoleWrite;
     pub use velarx_db::{ImageRecord, LayerKey, LayerRecord};
     pub use velarx_fuse::view::ImageTree;
     pub use velarx_storage::{ChunkFile, ObjectOpener, Toc};
@@ -74,7 +72,7 @@ macro_rules! forward_storage_driver {
     (@one $tr:ident $f:ident put; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn put(
             &self,
-            put: &::std::path::Path,
+            put: ::std::os::fd::BorrowedFd<'_>,
             layers: &[$crate::NewLayer],
         ) -> $crate::DriverResult<()> {
             self.$f.put(put, layers)
@@ -155,6 +153,15 @@ macro_rules! forward_storage_driver {
             req: &$crate::forward::types::MountsRequest<'_>,
         ) -> $crate::DriverResult<$crate::forward::types::Roots> {
             self.$f.roots(req)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident image_files; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn image_files(
+            &self,
+            image_id: &str,
+            layers: &[$crate::forward::types::LayerRecord],
+        ) -> $crate::DriverResult<Vec<::std::fs::File>> {
+            self.$f.image_files(image_id, layers)
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident image_view; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
@@ -321,46 +328,6 @@ macro_rules! forward_storage_driver {
             self.$f.writable_exists(w)
         }], [$($rest)*]);
     };
-    (@one $tr:ident $f:ident diff; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn diff(
-            &self,
-            w: &$crate::forward::types::Writable,
-            lower: Option<::std::sync::Arc<dyn $crate::forward::types::ImageTree>>,
-            opts: &$crate::forward::types::DiffOptions,
-            out: &mut dyn $crate::forward::types::HoleWrite,
-        ) -> $crate::DriverResult<()> {
-            self.$f.diff(w, lower, opts, out)
-        }], [$($rest)*]);
-    };
-    (@one $tr:ident $f:ident changes; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn changes(
-            &self,
-            w: &$crate::forward::types::Writable,
-            lower: Option<::std::sync::Arc<dyn $crate::forward::types::ImageTree>>,
-            opts: &$crate::forward::types::DiffOptions,
-        ) -> $crate::DriverResult<Vec<(String, $crate::forward::types::Change)>> {
-            self.$f.changes(w, lower, opts)
-        }], [$($rest)*]);
-    };
-    (@one $tr:ident $f:ident apply; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn apply(
-            &self,
-            w: &$crate::forward::types::Writable,
-            opts: &$crate::forward::types::DiffOptions,
-            tar: &mut dyn ::std::io::Read,
-        ) -> $crate::DriverResult<()> {
-            self.$f.apply(w, opts, tar)
-        }], [$($rest)*]);
-    };
-    (@one $tr:ident $f:ident stopped_view; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn stopped_view<'a>(
-            &self,
-            w: &$crate::forward::types::Writable,
-            image: $crate::forward::types::TreeSource<'a>,
-        ) -> $crate::DriverResult<$crate::forward::types::StoppedView<'a>> {
-            self.$f.stopped_view(w, image)
-        }], [$($rest)*]);
-    };
     (@one $tr:ident $f:ident usage; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn usage(&self) -> $crate::DriverResult<$crate::forward::types::Usage> {
             self.$f.usage()
@@ -387,7 +354,7 @@ mod tests {
             forward: [
                 name graph_name status put sync holds_object has_layers
                 repair remake_staged verify_staged commit_staged open_object remove_image
-                image_view leftovers check collect destroy usage lock_unused_layers open_file open_additional holds profile
+                image_files image_view leftovers check collect destroy usage lock_unused_layers open_file open_additional holds profile
                 check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep
             ];
             fn capabilities(&self) -> &Capabilities {
@@ -401,8 +368,7 @@ mod tests {
             inner: inner;
             forward: [
                 graph_data image_volume_create roots writable_create writable_paths
-                writable_root writable_size writable_remove writable_exists diff changes
-                apply stopped_view
+                writable_root writable_size writable_remove writable_exists
             ];
         }
     }
@@ -420,7 +386,7 @@ mod tests {
     #[test]
     fn every_wrapper_forwards_or_states_every_method() {
         let source = include_str!("lib.rs");
-        for (tr, least) in [("LayerStore", 15), ("ContainerRoots", 12)] {
+        for (tr, least) in [("LayerStore", 15), ("ContainerRoots", 8)] {
             let trait_text = &source[source.find(&format!("pub trait {tr}")).unwrap()..];
             let trait_text = &trait_text[..trait_text.find("\n}\n").unwrap()];
             let methods: Vec<&str> = trait_text

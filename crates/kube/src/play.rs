@@ -1552,7 +1552,7 @@ fn pod_template<'a>(kind: &str, doc: &'a Value) -> (&'a Value, &'a Value) {
 
 /// The images of the containers a play of the documents runs, each once,
 /// the init containers of a pod first: those of the pods of
-/// [`POD_KINDS`], as [`plan`] reads them (a comment, a block scalar, a
+/// `POD_KINDS`, as [`plan`] reads them (a comment, a block scalar, a
 /// kind that is not played, an ephemeral container name none).
 pub fn container_images(docs: &[Value]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();

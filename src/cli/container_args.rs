@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// The doc comments are the --help text, which clap prints as written:
+// a [OPTIONAL] part or a <unit> stays as it is, not escaped for rustdoc.
+#![allow(rustdoc::broken_intra_doc_links, rustdoc::invalid_html_tags)]
 use super::*;
 
 /// The mounts and the user namespace of a container: `run` and `create`

@@ -167,7 +167,7 @@ impl EventLog {
     }
 }
 
-/// Where a reader of the events kept is (see [`EventLog::read_after`]).
+/// Where a reader of the events kept is (see [`read_file_after`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Position {
     /// Nothing read yet: the events from a time on.

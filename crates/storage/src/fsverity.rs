@@ -760,7 +760,7 @@ impl VerityHasher {
     }
 
     /// The same as `update`, the blocks of a piece of at least
-    /// [`WIDE_MIN`] bytes hashed on up to [`WIDE_THREADS`] threads at once.
+    /// `WIDE_MIN` bytes hashed on up to `WIDE_THREADS` threads at once.
     pub fn update_wide(&mut self, data: &[u8]) -> io::Result<()> {
         // (the block in progress is completed first)
         let at = match self.partial.is_empty() {

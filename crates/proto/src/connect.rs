@@ -74,7 +74,7 @@ impl Drop for Held {
 /// connection is for one call at a time; what the engine ends (it stops, it
 /// restarts) is found out when the connection is taken, never used.  An
 /// open connection keeps an engine that leaves when idle from leaving, so
-/// an idle one is closed after [`IDLE_FOR`].
+/// an idle one is closed after `IDLE_FOR`.
 #[derive(Clone, Default)]
 pub struct Idle(std::sync::Arc<std::sync::Mutex<Parked>>);
 
@@ -162,7 +162,7 @@ impl Idle {
     }
 }
 
-/// The arguments of a call are at most [`MAX_ARG_BYTES`] of JSON (what is
+/// The arguments of a call are at most [`crate::engine::MAX_ARG_BYTES`] of JSON (what is
 /// larger crosses as a descriptor): the message of the frontend's refusal
 /// when they are not.
 pub fn args_too_large<T: serde::Serialize + ?Sized>(method: &str, args: &T) -> Option<String> {

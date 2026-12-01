@@ -150,8 +150,8 @@ fn plan_of(chain: &Chain) -> Option<crate::monitor::config::ChainPlan> {
 }
 
 /// What enforces the digests of the mounts the driver handed over, in the
-/// configuration of the monitor, and the chain of trust each driver measured
-/// the layers of (the links it said): the monitor goes on from them, checks
+/// configuration of the monitor, and the chain of trust of each mount with
+/// the links of its layers: the monitor goes on from them, checks
 /// the mount it attaches and closes the chain.
 fn say_enforced(
     image: &mut crate::monitor::config::ImageConfig,
@@ -1606,7 +1606,7 @@ impl ContainerService {
             volatile: config.throw_away(),
         };
         // the chain of trust of each image, from where the engine's checks
-        // left it (the driver says the links of the layers it measures)
+        // left it (the links of the layers are said from the driver's answer)
         let image_config = monitor.image.as_ref();
         let chains: Vec<Option<Chain>> = ask_root
             .then(|| (String::new(), image_config.and_then(|i| i.chain.as_ref())))
@@ -1634,8 +1634,7 @@ impl ContainerService {
         let mut images = images
             .iter()
             .zip(&accepted)
-            .zip(&chains)
-            .map(|((img, acc), chain)| (img, acc.as_deref().map(|a| (a, chain.as_ref()))));
+            .map(|(img, acc)| (img, acc.as_deref()));
         let root = ask_root.then(|| {
             let (img, acc) = images.next().expect("the root's image");
             ask.mount(Purpose::Root, img, acc)
@@ -1651,6 +1650,7 @@ impl ContainerService {
             &writable,
             root.map(|r| (r, ask_root)),
             volumes,
+            &chains,
         )?;
         if let Some(image) = monitor.image.as_mut() {
             say_enforced(image, &accepted, &mut chains.into_iter());
@@ -2605,7 +2605,7 @@ impl MountAsk<'_> {
         &'b self,
         purpose: velarx_graph::Purpose,
         (image, layers): &'b (velarx_db::ImageRecord, Vec<velarx_db::LayerRecord>),
-        accepted: Option<(&'b [Vec<String>], Option<&'b Chain>)>,
+        accepted: Option<&'b [Vec<String>]>,
     ) -> velarx_graph::MountRequest<'b> {
         velarx_graph::MountRequest {
             container: self.container,
@@ -2617,7 +2617,7 @@ impl MountAsk<'_> {
             idmap_mount: self.idmap_mount,
             label: self.label,
             verity: match accepted {
-                Some((accepted, chain)) => velarx_graph::VerityAsk::Enforce { accepted, chain },
+                Some(accepted) => velarx_graph::VerityAsk::Enforce { accepted },
                 None => velarx_graph::VerityAsk::Off,
             },
             volatile: self.volatile && matches!(purpose, velarx_graph::Purpose::Root),

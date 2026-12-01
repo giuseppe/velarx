@@ -1126,7 +1126,7 @@ mod layer_tests {
     forward_storage_driver! {
         impl LayerStore for Counting {
             inner: inner;
-            forward: [name graph_name capabilities status put sync holds_object has_layers repair remake_staged verify_staged commit_staged open_object collect remove_image image_view leftovers check usage open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep destroy];
+            forward: [name graph_name capabilities status put sync holds_object has_layers repair remake_staged verify_staged commit_staged open_object collect remove_image image_files image_view leftovers check usage open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep destroy];
             fn lock_unused_layers(
                 &self,
                 layers: &[velarx_types::LayerKey],
@@ -1141,7 +1141,7 @@ mod layer_tests {
     forward_storage_driver! {
         impl ContainerRoots for Counting {
             inner: inner;
-            forward: [graph_data image_volume_create roots writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view];
+            forward: [graph_data image_volume_create roots writable_create writable_paths writable_root writable_size writable_remove writable_exists];
         }
     }
 

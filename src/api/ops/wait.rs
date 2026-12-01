@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The wait of a container for conditions ([`WaitCondition`]): the one
+//! The wait of a container for conditions ([`velarx_proto::wait::WaitCondition`]): the one
 //! implementation behind `ContainerWait`, which the command line (in this
 //! process or through the engine) and velarx-api (libpod's and Docker's
 //! routes) all call.
