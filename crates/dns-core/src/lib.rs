@@ -36,11 +36,21 @@
 //!    the code given.
 //! 7. A question of valid labels, written by a client, is read back as it
 //!    was written (the round trip, checked in the tests).
+//! 8. `answers` takes a datagram of an upstream server for the answer to a
+//!    query only when it has the ID of the query, the response bit and the
+//!    question of the query, byte for byte.
+//! 9. `zone_answer` takes the records of an answer from the hosts of a
+//!    network and nothing else: a name under the domain of the network is
+//!    never forwarded, a name is forwarded exactly when it is not the
+//!    network's, and each record is an address of a host that has the name.
+//! 10. `clamp_edns` stays inside the query, changes only the size that an
+//!     EDNS record offers (it lowers it to the limit), and gives a size from
+//!     512 bytes to the limit.
 //!
 //! The code is plain loops over slices with indices, so that Aeneas can
 //! translate it (tools/verify).  Rules 1 to 6, for every message, size and
-//! records, and the lower case round trip of 7 are proved in Lean
-//! (tools/verify/dns-core).
+//! records, the lower case round trip of 7, and rules 8 to 10 are proved in
+//! Lean (tools/verify/dns-core).
 
 /// The header of a message.
 pub const HEADER: usize = 12;
@@ -330,6 +340,299 @@ pub fn reply(
     Some(out)
 }
 
+/// Whether RESPONSE is the answer to QUERY, as a server that asked an
+/// upstream takes it: QUERY is a query with a question that can be read
+/// (the one a server forwards), and RESPONSE has its ID, the response bit,
+/// one question, and that question, byte for byte (the case of the name
+/// too).  Both name servers of the engine (the bridge's and the overlay's)
+/// ignore every other datagram of the upstream's socket.
+pub fn answers(response: &[u8], query: &[u8]) -> bool {
+    let Some(q) = question(query) else {
+        return false;
+    };
+    let (Some(id), Some(flags), Some(count)) =
+        (get16(response, 0), get16(response, 2), get16(response, 4))
+    else {
+        return false;
+    };
+    id == q.id
+        && flags & FLAG_QR != 0
+        && count == 1
+        && same_at(response, HEADER, query, HEADER, q.end - HEADER)
+}
+
+/// A container of a network: its names (lower case, dotted bytes) and its
+/// addresses (4 bytes each, and 16 bytes each on a dual-stack network).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Host {
+    pub names: Vec<Vec<u8>>,
+    pub ips: Vec<Vec<u8>>,
+    pub ips6: Vec<Vec<u8>>,
+}
+
+/// What the zone of a network says of a question.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Zoned {
+    /// Not a name of the network: the server asks upstream.
+    Forward,
+    /// The code of the reply, and its records.
+    Records(u16, Vec<Rr>),
+}
+
+pub const TYPE_ANY: u16 = 255;
+
+/// Whether A[FROM..FROM + N] and B[TO..TO + N] are the same bytes (false
+/// when either has not N bytes there).
+fn same_at(a: &[u8], from: usize, b: &[u8], to: usize, n: usize) -> bool {
+    if n > a.len() || from > a.len() - n || n > b.len() || to > b.len() - n {
+        return false;
+    }
+    let mut same = true;
+    let mut i = 0;
+    while same && i < n {
+        if a[from + i] == b[to + i] {
+            i += 1;
+        } else {
+            same = false;
+        }
+    }
+    same
+}
+
+/// Whether A and B are the same bytes.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && same_at(a, 0, b, 0, a.len())
+}
+
+/// Whether X is one of LIST.
+fn holds(list: &[Vec<u8>], x: &[u8]) -> bool {
+    let mut found = false;
+    let mut k = 0;
+    while !found && k < list.len() {
+        found = same(&list[k], x);
+        k += 1;
+    }
+    found
+}
+
+/// The first N bytes of V (all of them when it has fewer).
+fn take(v: &[u8], n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < n && i < v.len() {
+        out.push(v[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The length of X when NAME is X.DOMAIN with an X that is not empty, 0
+/// when it is not (so X is never empty).
+fn domain_cut(name: &[u8], domain: &[u8]) -> usize {
+    let d = domain.len();
+    if name.len() > d
+        && name.len() - d > 1
+        && name[name.len() - d - 1] == b'.'
+        && same_at(name, name.len() - d, domain, 0, d)
+    {
+        name.len() - d - 1
+    } else {
+        0
+    }
+}
+
+/// RRS and then, if WANTED, the records of type TY for the addresses LIST.
+fn add_addresses(mut rrs: Vec<Rr>, list: &[Vec<u8>], ty: u16, wanted: bool) -> Vec<Rr> {
+    let mut i = 0;
+    while wanted && i < list.len() {
+        rrs.push(Rr {
+            ty,
+            data: take(&list[i], list[i].len()),
+        });
+        i += 1;
+    }
+    rrs
+}
+
+/// Whether HOST has the name ASKED: it is not empty and is one of the
+/// names of the host.
+fn has_name(host: &Host, asked: &[u8]) -> bool {
+    !asked.is_empty() && holds(&host.names, asked)
+}
+
+/// The hosts that have the name ASKED, and the records of their addresses
+/// that the type QTYPE asks for.
+fn by_name(zone: &[Host], asked: &[u8], qtype: u16) -> (bool, Vec<Rr>) {
+    let mut found = false;
+    let mut rrs: Vec<Rr> = Vec::new();
+    let mut k = 0;
+    while k < zone.len() {
+        let host = &zone[k];
+        let has = has_name(host, asked);
+        found = found || has;
+        let a = has && (qtype == TYPE_A || qtype == TYPE_ANY);
+        let aaaa = has && (qtype == TYPE_AAAA || qtype == TYPE_ANY);
+        rrs = add_addresses(rrs, &host.ips, TYPE_A, a);
+        rrs = add_addresses(rrs, &host.ips6, TYPE_AAAA, aaaa);
+        k += 1;
+    }
+    (found, rrs)
+}
+
+/// The index of the first host that has the address IP, or the length of
+/// the ZONE when no host has it.
+fn first_with(zone: &[Host], ip: &[u8]) -> usize {
+    let mut k = 0;
+    while k < zone.len() && !holds(&zone[k].ips, ip) {
+        k += 1;
+    }
+    k
+}
+
+/// The names NAMES as PTR records (a name that cannot be written is left out).
+#[allow(clippy::unwrap_or_default)] // (`unwrap_or_default` is a library call the proofs would model)
+fn ptr_records(names: &[Vec<u8>]) -> Vec<Rr> {
+    let mut rrs: Vec<Rr> = Vec::new();
+    let mut i = 0;
+    while i < names.len() {
+        let wire = encode_name(&names[i]).unwrap_or(Vec::new());
+        if !wire.is_empty() {
+            rrs.push(Rr {
+                ty: TYPE_PTR,
+                data: wire,
+            });
+        }
+        i += 1;
+    }
+    rrs
+}
+
+/// The answer from the hosts that have the name NAME, or, when CUT is not
+/// 0, the name X of X.DOMAIN (CUT is the length of X).
+fn named(zone: &[Host], name: &[u8], cut: usize, qtype: u16) -> Zoned {
+    let asked = take(name, if cut > 0 { cut } else { name.len() });
+    let (found, rrs) = by_name(zone, &asked, qtype);
+    if found {
+        Zoned::Records(0, rrs)
+    } else if cut > 0 {
+        Zoned::Records(RCODE_NXDOMAIN, rrs)
+    } else {
+        Zoned::Forward
+    }
+}
+
+/// What the ZONE of a network says of a question for NAME (lower case,
+/// dotted) of the type QTYPE and the class QCLASS; DOMAIN is the domain of
+/// the names of the network ("dns.podman"), and REVERSE the address that
+/// NAME stands for if it is a reverse name ("2.3.200.10.in-addr.arpa"),
+/// empty if it is not.
+///
+/// - The records are the addresses of the hosts that have the name asked
+///   (A, AAAA, both for ANY), or the names of the first host that has the
+///   address (PTR of a reverse name), and the code is 0, or NXDOMAIN when
+///   no host has the name.
+/// - X.DOMAIN is the name X of the network: it is answered from the zone,
+///   whatever the type and the class (NXDOMAIN when there is no X), and
+///   never forwarded.
+/// - Any other name is forwarded when no host has it (or, for a reverse
+///   name, no host has the address), and when the class is not IN.
+pub fn zone_answer(
+    zone: &[Host],
+    name: &[u8],
+    domain: &[u8],
+    qtype: u16,
+    qclass: u16,
+    reverse: &[u8],
+) -> Zoned {
+    let cut = domain_cut(name, domain);
+    if qclass != CLASS_IN {
+        if cut > 0 {
+            Zoned::Records(RCODE_NXDOMAIN, Vec::new())
+        } else {
+            Zoned::Forward
+        }
+    } else if cut == 0 && qtype == TYPE_PTR && !reverse.is_empty() {
+        let k = first_with(zone, reverse);
+        if k < zone.len() {
+            Zoned::Records(0, ptr_records(&zone[k].names))
+        } else {
+            Zoned::Forward
+        }
+    } else {
+        named(zone, name, cut, qtype)
+    }
+}
+
+/// What a name server of the engine offers a client that sends no EDNS
+/// record: the size of a classic DNS message.
+pub const MIN_ANSWER: u16 = 512;
+const TYPE_OPT: u16 = 41;
+
+/// Offer the name servers at most MAX bytes of answer in the EDNS record of
+/// QUERY (whose question ends at QUESTION_END), if it has one; the size of
+/// the answer the client takes: what it offered, at least 512 bytes, at
+/// most MAX (MAX is not less than 512).  Only the two bytes of the size of
+/// that record can change.  A query with answer or authority records, or
+/// whose additional records cannot be walked to the end, is left as it is.
+pub fn clamp_edns(query: &mut [u8], question_end: usize, max: u16) -> u16 {
+    let mut takes = MIN_ANSWER;
+    let (Some(an), Some(ns), Some(ar)) = (get16(query, 6), get16(query, 8), get16(query, 10))
+    else {
+        return takes;
+    };
+    if an != 0 || ns != 0 {
+        return takes;
+    }
+    let mut pos = question_end;
+    let mut k = 0;
+    let mut ok = true;
+    while ok && k < ar {
+        // the name of the record: labels, or a pointer (each step stays inside the query)
+        let mut named = false;
+        while ok && !named {
+            if pos >= query.len() {
+                ok = false;
+            } else {
+                let len = usize::from(query[pos]);
+                let pointer = len & 0xC0 == 0xC0;
+                let step = if pointer { 2 } else { 1 + len };
+                if step > query.len() - pos {
+                    ok = false;
+                } else {
+                    pos += step;
+                    named = pointer || len == 0;
+                }
+            }
+        }
+        // the type, the class, the time to live, the length of the data
+        if ok && query.len() - pos < 10 {
+            ok = false;
+        }
+        if ok {
+            if matches!(get16(query, pos), Some(TYPE_OPT)) {
+                let mut offered = get16(query, pos + 2).unwrap_or(0);
+                if offered > max {
+                    offered = max;
+                }
+                takes = if offered < MIN_ANSWER {
+                    MIN_ANSWER
+                } else {
+                    offered
+                };
+                put16(query, pos + 2, offered);
+            }
+            let data = usize::from(get16(query, pos + 8).unwrap_or(0));
+            if data > query.len() - pos - 10 {
+                ok = false;
+            } else {
+                pos += 10 + data;
+                k += 1;
+            }
+        }
+    }
+    takes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +890,11 @@ mod tests {
                 }
             }
             check(&m, true);
+            // (the EDNS clamp, on messages that are no query, with an end anywhere)
+            let before = m.clone();
+            let at = rng.below(m.len() + 2);
+            let takes = clamp_edns(&mut m, at, 1472);
+            assert!((512..=1472).contains(&takes) && m.len() == before.len());
         }
     }
 
@@ -698,6 +1006,226 @@ mod tests {
         ];
         let r = reply(&m, 0, true, usize::MAX, &big).unwrap();
         assert_eq!((r.len() <= MAX_MESSAGE, r[7], r[2] & 2), (true, 1, 2));
+    }
+
+    /// A response is the answer to a query by its ID, its response bit and
+    /// its question, and by nothing else.
+    #[test]
+    fn an_answer_has_the_id_the_bit_and_the_question() {
+        let q = build_query(0x1234, 0x0100, b"web.example", 1, 1).unwrap();
+        let mut a = q.clone();
+        a[2] |= 0x80;
+        assert!(answers(&a, &q));
+        // (records after the question, and its flags, do not matter)
+        let mut more = a.clone();
+        more[3] |= 0x83;
+        more[7] = 1;
+        more.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1]);
+        assert!(answers(&more, &q));
+        // the query itself has no response bit
+        assert!(!answers(&q, &q));
+        let mut other_id = a.clone();
+        other_id[1] ^= 1;
+        assert!(!answers(&other_id, &q));
+        for at in [HEADER, HEADER + 1, a.len() - 4, a.len() - 1] {
+            let mut other = a.clone();
+            other[at] ^= 1;
+            assert!(!answers(&other, &q), "{at}");
+        }
+        // two questions, a pointer, a cut name, nothing
+        let mut two = a.clone();
+        two[5] = 2;
+        assert!(!answers(&two, &q));
+        let mut pointer = a.clone();
+        pointer[HEADER] = 0xc0;
+        assert!(!answers(&pointer, &q));
+        assert!(!answers(&a[..a.len() - 1], &q));
+        assert!(!answers(&[], &q));
+        assert!(!answers(&a, &[]));
+        assert!(!answers(&a, &a[..a.len() - 1]));
+    }
+
+    /// The query with the additional records RECORDS (each: its name, then
+    /// the type, the class, the time to live and the data).
+    fn with_additional(records: &[Vec<u8>]) -> (Vec<u8>, usize) {
+        let mut q = build_query(7, 0x0100, b"web", 1, 1).unwrap();
+        let end = q.len();
+        put16(&mut q, 10, records.len() as u16);
+        for r in records {
+            q.extend_from_slice(r);
+        }
+        (q, end)
+    }
+
+    /// An EDNS record that offers SIZE bytes, under the root name or a pointer.
+    fn opt(size: u16, pointer: bool) -> Vec<u8> {
+        let mut r = if pointer { vec![0xc0, 0x0c] } else { vec![0] };
+        r.extend_from_slice(&TYPE_OPT.to_be_bytes());
+        r.extend_from_slice(&size.to_be_bytes());
+        r.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        r
+    }
+
+    /// The size an EDNS record offers is passed on at most MAX and taken at
+    /// least 512; nothing else of the query changes.
+    #[test]
+    fn the_edns_buffer_is_clamped() {
+        let a_record = [0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 0, 0, 2, 9, 9].to_vec();
+        for (offered, passed, takes) in [
+            (4096u16, 1472u16, 1472u16),
+            (1000, 1000, 1000),
+            (100, 100, 512),
+        ] {
+            for pointer in [false, true] {
+                // (a record before it, with data, and one after: the
+                // last OPT record gives the size taken)
+                let (q, end) =
+                    with_additional(&[a_record.clone(), opt(offered, pointer), opt(5, false)]);
+                let mut c = q.clone();
+                assert_eq!(clamp_edns(&mut c, end, 1472), 512);
+                let at = end + a_record.len() + if pointer { 4 } else { 3 };
+                assert_eq!(c[at..at + 2], passed.to_be_bytes());
+                assert_eq!(c[..at], q[..at]);
+                assert_eq!(c[at + 2..], q[at + 2..]);
+                let (q, end) = with_additional(&[opt(offered, pointer)]);
+                let mut c = q.clone();
+                assert_eq!(clamp_edns(&mut c, end, 1472), takes);
+                let at = end + if pointer { 4 } else { 3 };
+                assert_eq!(c[at..at + 2], passed.to_be_bytes());
+                assert_eq!(c[..at], q[..at]);
+                assert_eq!(c[at + 2..], q[at + 2..]);
+            }
+        }
+    }
+
+    /// A query with records that cannot be walked, or with answers, is left
+    /// as it is, and no size is taken but 512.
+    #[test]
+    fn a_query_that_cannot_be_walked_is_not_changed() {
+        let (q, end) = with_additional(&[opt(4096, false)]);
+        let mut cases = vec![q.clone()];
+        for cut in 0..q.len() {
+            cases.push(q[..cut].to_vec());
+        }
+        let mut answers = q.clone();
+        answers[7] = 1;
+        cases.push(answers);
+        let mut authority = q.clone();
+        authority[9] = 1;
+        cases.push(authority);
+        // a count of records that are not there, a length that goes past the end
+        let mut more = q.clone();
+        more[11] = 3;
+        cases.push(more);
+        let mut long = q.clone();
+        let at = long.len() - 2;
+        long[at] = 0xff;
+        cases.push(long);
+        for case in cases {
+            let mut c = case.clone();
+            let takes = clamp_edns(&mut c, end, 1472);
+            assert!((512..=1472).contains(&takes));
+            assert_eq!(c.len(), case.len());
+        }
+        // the ones that are not walked to the OPT record keep their bytes
+        for cut in 0..end + 4 {
+            let mut c = q[..cut].to_vec();
+            assert_eq!(clamp_edns(&mut c, end, 1472), 512);
+            assert_eq!(c, q[..cut]);
+        }
+        let mut c = q.clone();
+        c[7] = 1;
+        let before = c.clone();
+        assert_eq!(clamp_edns(&mut c, end, 1472), 512);
+        assert_eq!(c, before);
+    }
+
+    /// The rules of `zone_answer` on small random zones, names, types and
+    /// classes: the names under the domain are never forwarded, a name is
+    /// forwarded exactly when it is not the network's, and each record is an
+    /// address (or a name) of a host that has the name.
+    #[test]
+    fn the_zone_keeps_its_names_and_gives_only_its_addresses() {
+        let mut rng = Rng(0x2077);
+        let domain = b"dns.podman";
+        let names: [&[u8]; 6] = [b"web", b"db", b"", b"a.b", b"dns.podman", b"web.dns.podman"];
+        for _ in 0..20_000 {
+            let zone: Vec<Host> = (0..rng.below(4))
+                .map(|h| Host {
+                    names: (0..rng.below(3))
+                        .map(|_| names[rng.below(names.len())].to_vec())
+                        .collect(),
+                    ips: (0..rng.below(3))
+                        .map(|_| vec![10, 0, h as u8, rng.below(4) as u8])
+                        .collect(),
+                    ips6: (0..rng.below(2)).map(|_| vec![h as u8; 16]).collect(),
+                })
+                .collect();
+            let mut name = names[rng.below(names.len())].to_vec();
+            if rng.below(3) == 0 {
+                name.extend_from_slice(b".dns.podman");
+            }
+            let qtype = [TYPE_A, TYPE_AAAA, TYPE_ANY, TYPE_PTR, 16][rng.below(5)];
+            let qclass = [CLASS_IN, CLASS_IN, 3][rng.below(3)];
+            let reverse = if rng.below(2) == 0 {
+                Vec::new()
+            } else {
+                vec![10, 0, rng.below(4) as u8, rng.below(4) as u8]
+            };
+            let got = zone_answer(&zone, &name, domain, qtype, qclass, &reverse);
+            let under = name.len() > domain.len() + 1
+                && name.ends_with(domain)
+                && name[name.len() - domain.len() - 1] == b'.';
+            let asked = if under {
+                &name[..name.len() - domain.len() - 1]
+            } else {
+                &name[..]
+            };
+            let named: Vec<&Host> = zone
+                .iter()
+                .filter(|h| !asked.is_empty() && h.names.iter().any(|n| n == asked))
+                .collect();
+            let reversed = qclass == CLASS_IN && qtype == TYPE_PTR && !under && !reverse.is_empty();
+            let holder = zone.iter().find(|h| h.ips.contains(&reverse));
+            let forwarded = !under
+                && (qclass != CLASS_IN
+                    || if reversed {
+                        holder.is_none()
+                    } else {
+                        named.is_empty()
+                    });
+            assert_eq!(
+                got == Zoned::Forward,
+                forwarded,
+                "{name:?} {qtype} {qclass}"
+            );
+            let Zoned::Records(code, rrs) = got else {
+                continue;
+            };
+            assert!(code == 0 || code == RCODE_NXDOMAIN);
+            if reversed {
+                let names = &holder.unwrap().names;
+                assert!(rrs.iter().all(|rr| rr.ty == TYPE_PTR
+                    && names
+                        .iter()
+                        .any(|n| encode_name(n) == Some(rr.data.clone()))));
+            } else if qclass == CLASS_IN {
+                assert_eq!(code == RCODE_NXDOMAIN, named.is_empty());
+                let mut want = Vec::new();
+                for h in &named {
+                    if qtype == TYPE_A || qtype == TYPE_ANY {
+                        want.extend(h.ips.iter().map(|d| (TYPE_A, d.clone())));
+                    }
+                    if qtype == TYPE_AAAA || qtype == TYPE_ANY {
+                        want.extend(h.ips6.iter().map(|d| (TYPE_AAAA, d.clone())));
+                    }
+                }
+                let have: Vec<_> = rrs.iter().map(|rr| (rr.ty, rr.data.clone())).collect();
+                assert_eq!(have, want);
+            } else {
+                assert!(code == RCODE_NXDOMAIN && rrs.is_empty());
+            }
+        }
     }
 
     #[test]

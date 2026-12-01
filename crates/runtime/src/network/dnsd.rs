@@ -609,6 +609,9 @@ impl Worker {
                     }
                     // (refused, unreachable: the next upstream is asked)
                     Err(_) => Step::Retry,
+                    // (what is not the answer is ignored, as the next
+                    // datagram may be it; the deadline ends the wait)
+                    Ok(n) if !dns::answers(&buf[..n], &p.query) => wait(p, Upstream::Udp(s)),
                     Ok(n) => Step::Reply(buf[..n].to_vec()),
                 }
             }
@@ -640,7 +643,13 @@ impl Worker {
                             _ => usize::MAX,
                         };
                         if got.len() >= want {
-                            Step::Reply(got[2..want].to_vec())
+                            // (a whole message that is not the answer
+                            // comes from a server that is not fit)
+                            if dns::answers(&got[2..want], &p.query) {
+                                Step::Reply(got[2..want].to_vec())
+                            } else {
+                                Step::Retry
+                            }
                         } else {
                             wait(p, Upstream::Reading(s, got))
                         }
@@ -661,11 +670,7 @@ impl Worker {
             }
             Step::Reply(r) => {
                 let mut p = self.pending.swap_remove(i);
-                if r.len() >= 12 && r[..2] == p.query[..2] {
-                    Self::send_reply(&mut p.client, &r);
-                } else {
-                    Self::fail(&mut p);
-                }
+                Self::send_reply(&mut p.client, &r);
             }
         }
     }
@@ -1340,6 +1345,57 @@ mod tests {
         assert!(!Worker::next_upstream(&mut p));
     }
 
+    /// What an upstream's socket receives that is not the answer (another
+    /// ID, no response bit, another question) is ignored: the query is not
+    /// failed, and the answer that comes after it is the one that is taken.
+    #[test]
+    fn a_datagram_that_is_not_the_answer_is_ignored() {
+        let up = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = Rc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        // (a question for the root, type A)
+        let query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+        let mut p = Pending {
+            sock: None,
+            net: 0,
+            client: Client::Udp(client, "127.0.0.1:9".parse().unwrap()),
+            query: query.clone(),
+            upstreams: vec![up.local_addr().unwrap()],
+            upstream: 0,
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        assert!(Worker::send_upstream(&mut p));
+        let mut buf = [0u8; 64];
+        up.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (n, from) = up.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &query[..]);
+        let mut answer = query.clone();
+        answer[2] |= 0x80;
+        let mut other_id = answer.clone();
+        other_id[1] ^= 1;
+        let mut other_question = answer.clone();
+        other_question[16] = 28;
+        for wrong in [&query, &other_id, &other_question, &vec![1, 2, 3]] {
+            up.send_to(wrong, from).unwrap();
+        }
+        up.send_to(&answer, from).unwrap();
+        let mut got = None;
+        let mut ignored = 0;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            match Worker::upstream_step(&mut p) {
+                Step::Reply(r) => {
+                    got = Some(r);
+                    break;
+                }
+                Step::Wait => ignored += 1,
+                Step::Retry => panic!("a datagram that is not the answer fails the query"),
+            }
+        }
+        assert_eq!(got, Some(answer));
+        // (each of the four stopped the step: a wait that kept the socket)
+        assert!(ignored >= 4);
+    }
+
     fn pending_over_tcp(upstream: SocketAddr) -> (Pending, TcpStream) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
@@ -1373,6 +1429,7 @@ mod tests {
             let mut q = vec![0u8; usize::from(u16::from_be_bytes(len))];
             s.read_exact(&mut q).unwrap();
             let mut reply = q.clone();
+            reply[2] |= 0x80;
             reply.resize(big, 7);
             let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
             framed.extend_from_slice(&reply);

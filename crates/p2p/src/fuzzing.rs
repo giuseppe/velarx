@@ -8,12 +8,13 @@ use crate::{GossipDiscovery, GossipMessage};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 5] = [
+pub const TARGETS: [&str; 6] = [
     "p2p_gossip",
     "p2p_revocations",
     "p2p_tunnel",
     "p2p_overlay",
     "p2p_dial",
+    "p2p_dns",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -24,6 +25,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "p2p_tunnel" => tunnel(data),
         "p2p_overlay" => overlay(data),
         "p2p_dial" => dial(data),
+        "p2p_dns" => dns(data),
         _ => return false,
     }
     true
@@ -198,5 +200,43 @@ pub fn dial(data: &[u8]) {
     );
     for form in [mapped, nat64, to4] {
         assert_eq!(filter.judge(IpAddr::V6(form)), alike, "{form}");
+    }
+}
+
+/// The bytes of the name server of the overlay: the first byte says how
+/// long the query is, the rest is what an upstream server answers.  The
+/// query is clamped as it is when forwarded: the size it takes is between
+/// 512 and what the veth carries, nothing before the end of its question
+/// changes, and clamping again changes nothing.  The answer is taken for
+/// the query's only when it has the ID, the response bit and the question
+/// of the query.
+pub fn dns(data: &[u8]) {
+    use velarx_netkernel::dns::{self, answers, clamp_edns};
+    let Some((&n, rest)) = data.split_first() else {
+        return;
+    };
+    let (query, response) = rest.split_at(usize::from(n).min(rest.len()));
+    if let Some(q) = dns::question(query) {
+        let mut clamped = query.to_vec();
+        let takes = clamp_edns(&mut clamped, q.end, 1472);
+        assert!((512..=1472).contains(&takes));
+        assert_eq!(clamped.len(), query.len());
+        assert_eq!(clamped[..q.end], query[..q.end]);
+        let mut again = clamped.clone();
+        assert_eq!(clamp_edns(&mut again, q.end, 1472), takes);
+        assert_eq!(again, clamped);
+        // the query with the response bit is the answer to itself
+        let mut echo = query.to_vec();
+        echo[2] |= 0x80;
+        assert!(answers(&echo, query));
+        if answers(response, query) {
+            assert_eq!(response[..2], query[..2]);
+            assert_eq!(response[12..q.end], query[12..q.end]);
+        }
+    }
+    if answers(response, query) {
+        assert!(response.len() >= 12 && query.len() >= 12);
+        assert_eq!(response[..2], query[..2]);
+        assert!(response[2] & 0x80 != 0);
     }
 }

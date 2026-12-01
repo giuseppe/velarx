@@ -13,6 +13,9 @@ import DnsCore.Parse
 import DnsCore.ErrorReply
 import DnsCore.Reply
 import DnsCore.RoundTrip
+import DnsCore.Answers
+import DnsCore.ZoneClaims
+import DnsCore.ClampEdns
 
 open Aeneas Aeneas.Std Result velarx_dns_core
 
@@ -138,6 +141,38 @@ theorem encode_name_writes_exactly_the_names_that_can_be_written : EncodeNameWri
 theorem a_question_name_is_written_back : AQuestionNameCanBeWrittenBack :=
   fun m => a_question_name_can_be_written_back m
 
+/-- What `answers` says is `IsTheAnswer` (Answers.lean). -/
+theorem answers_exactly_the_answer : AnswersExactlyTheAnswer :=
+  fun response query => answers_says_when_it_is_the_answer response query
+
+/-- What `zone_answer` answers is `ZoneSays` (Zone.lean). -/
+theorem zone_answer_is_what_it_says : ZoneAnswerIsWhatItSays :=
+  fun zone qname domain qtype qclass reverse fits =>
+    zone_answer_says zone qname domain qtype qclass reverse fits
+
+/-- The names under the domain are answered, never forwarded (ZoneClaims.lean). -/
+theorem the_network_is_never_forwarded : ZoneKeepsTheNetworkInside :=
+  fun zone qname domain qtype qclass reverse fits under =>
+    WP.spec_mono (zone_answer_says zone qname domain qtype qclass reverse fits) fun r zone_says =>
+      the_zone_does_not_forward_the_network _ _ _ _ _ _ r zone_says under
+
+/-- A name is forwarded exactly when it is foreign (ZoneClaims.lean). -/
+theorem the_foreign_is_forwarded_exactly : ZoneForwardsExactlyTheForeign :=
+  fun zone qname domain qtype qclass reverse fits =>
+    WP.spec_mono (zone_answer_says zone qname domain qtype qclass reverse fits) fun r zone_says =>
+      the_zone_forwards_the_foreign _ _ _ _ _ _ r zone_says
+
+/-- The records of an answer are the network's (ZoneClaims.lean). -/
+theorem the_records_are_the_networks : ZoneAnswersOnlyTheNetwork :=
+  fun zone qname domain qtype qclass reverse fits =>
+    WP.spec_mono (zone_answer_says zone qname domain qtype qclass reverse fits) fun r zone_says
+        code rrs is_records rr inside =>
+      the_zone_answers_only_the_network _ _ _ _ _ _ r zone_says code rrs is_records rr inside
+
+/-- What `clamp_edns` gives is `ClampedFrom` the query (ClampEdns.lean). -/
+theorem the_clamp_lowers_the_size : ClampEdnsLowersTheSize :=
+  fun query question_end max big_enough => clamp_edns_lowers_the_size query question_end max big_enough
+
 /-- `QueryWith` can be met: the query of `web`, type A, class IN, with the id 0x1234 and the bit
 of recursion desired (the 12 bytes of the header, `3 w e b 0`, the type, the class). -/
 example : QueryWith ([0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0] ++ [3, 119, 101, 98, 0] ++
@@ -163,5 +198,19 @@ example : IsTheReply
   · simp [QuestionEnd, OnWire, RecordOf, Bytes, Word]
   · intro rr is_rr
     simp [Word] at is_rr
+
+/-- `IsTheAnswer` can be met: the answer to that query (the same id, the flags 0x8180, one
+question, the question byte for byte, and a record after it, which is not looked at). -/
+example : IsTheAnswer
+    ([0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0] ++ [3, 119, 101, 98, 0, 0, 1, 0, 1] ++
+      [192, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1])
+    ([0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0] ++ [3, 119, 101, 98, 0] ++ [0, 1, 0, 1])
+    [[119, 101, 98]] [0, 1, 0, 1] := by
+  refine ⟨⟨by decide, by decide, by decide, by decide, by decide, ?_, by simp [OnWire]⟩,
+    by decide, by decide, by decide, by decide, by decide⟩
+  intro label inside
+  simp only [List.mem_singleton] at inside
+  subst inside
+  simp [GoodLabel]
 
 end DnsCore

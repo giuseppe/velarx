@@ -43,6 +43,18 @@ example : DnsCore.EncodeNameWritesTheWire :=
   DnsCore.encode_name_writes_exactly_the_names_that_can_be_written
 example : DnsCore.AQuestionNameCanBeWrittenBack :=
   DnsCore.a_question_name_is_written_back
+example : DnsCore.AnswersExactlyTheAnswer :=
+  DnsCore.answers_exactly_the_answer
+example : DnsCore.ClampEdnsLowersTheSize :=
+  DnsCore.the_clamp_lowers_the_size
+example : DnsCore.ZoneAnswerIsWhatItSays :=
+  DnsCore.zone_answer_is_what_it_says
+example : DnsCore.ZoneKeepsTheNetworkInside :=
+  DnsCore.the_network_is_never_forwarded
+example : DnsCore.ZoneForwardsExactlyTheForeign :=
+  DnsCore.the_foreign_is_forwarded_exactly
+example : DnsCore.ZoneAnswersOnlyTheNetwork :=
+  DnsCore.the_records_are_the_networks
 
 #proved DnsCore.nothing_panics
 #proved DnsCore.question_is_read_exactly_when_readable
@@ -57,3 +69,9 @@ example : DnsCore.AQuestionNameCanBeWrittenBack :=
 #proved DnsCore.reply_flags_are_as_asked
 #proved DnsCore.encode_name_writes_exactly_the_names_that_can_be_written
 #proved DnsCore.a_question_name_is_written_back
+#proved DnsCore.answers_exactly_the_answer
+#proved DnsCore.zone_answer_is_what_it_says
+#proved DnsCore.the_network_is_never_forwarded
+#proved DnsCore.the_foreign_is_forwarded_exactly
+#proved DnsCore.the_records_are_the_networks
+#proved DnsCore.the_clamp_lowers_the_size

@@ -25,12 +25,10 @@ use velarx_netkernel::dns::{self, CLASS_IN, TYPE_A, TYPE_AAAA, TYPE_PTR};
 /// (an MTU of 1500 bytes, less the IPv4 and UDP headers); a client that
 /// offers no larger buffer (EDNS) takes 512 bytes.
 const MAX_UDP_ANSWER: u16 = 1472;
-const MIN_UDP_ANSWER: u16 = 512;
 
 /// The name servers glibc reads of a `resolv.conf`, at most.
 const MAX_NAME_SERVERS: usize = 3;
 
-const DNS_TYPE_OPT: u16 = 41;
 const DNS_TC_TRUNCATED: u8 = 0x02;
 
 /// How long an upstream server has to answer a forwarded query over UDP.
@@ -194,7 +192,7 @@ impl DnsHandler {
             return None;
         }
         let mut forwarded = query.to_vec();
-        let takes = clamp_edns(&mut forwarded, q.end, MAX_UDP_ANSWER);
+        let takes = dns::clamp_edns(&mut forwarded, q.end, MAX_UDP_ANSWER);
         for upstream in &self.upstream_dns {
             debug!("Forwarding DNS query to {}", upstream);
             match ask_upstream(*upstream, &forwarded).await {
@@ -260,47 +258,6 @@ impl DnsHandler {
     }
 }
 
-/// Offer the name servers at most `max` bytes of answer in the EDNS record
-/// of `query` (whose question ends at `question_end`), if it has one; the
-/// size of the answer the client takes: what it offered (at least 512
-/// bytes), at most `max`.
-fn clamp_edns(query: &mut [u8], question_end: usize, max: u16) -> u16 {
-    let count = |at: usize| u16::from_be_bytes([query[at], query[at + 1]]);
-    let mut takes = MIN_UDP_ANSWER;
-    // (a query has nothing but its question and its additional records)
-    if count(6) != 0 || count(8) != 0 {
-        return takes;
-    }
-    let mut pos = question_end;
-    for _ in 0..count(10) {
-        // the name: labels, or a pointer
-        loop {
-            let Some(&len) = query.get(pos) else {
-                return takes;
-            };
-            if len & 0xC0 == 0xC0 {
-                pos += 2;
-                break;
-            }
-            pos += 1 + len as usize;
-            if len == 0 {
-                break;
-            }
-        }
-        let Some(fixed) = query.get_mut(pos..pos + 10) else {
-            return takes;
-        };
-        let rdlen = u16::from_be_bytes([fixed[8], fixed[9]]) as usize;
-        if u16::from_be_bytes([fixed[0], fixed[1]]) == DNS_TYPE_OPT {
-            let offered = u16::from_be_bytes([fixed[2], fixed[3]]);
-            takes = offered.clamp(MIN_UDP_ANSWER, max);
-            fixed[2..4].copy_from_slice(&offered.min(max).to_be_bytes());
-        }
-        pos += 10 + rdlen;
-    }
-    takes
-}
-
 /// Ask the name server `upstream` for `query` on a socket of its own,
 /// connected to it: the kernel hands over datagrams from that address only.
 /// What comes is taken for the answer when it carries the transaction ID and
@@ -321,7 +278,7 @@ async fn ask_upstream(upstream: SocketAddr, query: &[u8]) -> std::io::Result<Vec
         let n = timeout_at(deadline, socket.recv(&mut buf))
             .await
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-        if answers(&buf[..n], query) {
+        if dns::answers(&buf[..n], query) {
             buf.truncate(n);
             return Ok(buf);
         }
@@ -353,41 +310,13 @@ async fn ask_upstream_tcp(upstream: SocketAddr, query: &[u8]) -> std::io::Result
     let response = tokio::time::timeout(UPSTREAM_TCP_TIMEOUT, exchange)
         .await
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
-    if !answers(&response, query) {
+    if !dns::answers(&response, query) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "not the answer to the query",
         ));
     }
     Ok(response)
-}
-
-/// Whether `response` is the answer to `query`: a response with the
-/// transaction ID of the query and its question.
-fn answers(response: &[u8], query: &[u8]) -> bool {
-    let question_end = |m: &[u8]| -> Option<usize> {
-        let qdcount = u16::from_be_bytes([*m.get(4)?, *m.get(5)?]);
-        if qdcount != 1 {
-            return None;
-        }
-        let mut pos = 12;
-        loop {
-            let len = *m.get(pos)? as usize;
-            pos += 1;
-            if len == 0 {
-                break;
-            }
-            if len & 0xC0 != 0 {
-                return None;
-            }
-            pos += len;
-        }
-        (m.len() >= pos + 4).then_some(pos + 4)
-    };
-    let (Some(end), Some(asked)) = (question_end(response), question_end(query)) else {
-        return false;
-    };
-    response[..2] == query[..2] && response[2] & 0x80 != 0 && response[12..end] == query[12..asked]
 }
 
 #[cfg(test)]
@@ -748,7 +677,7 @@ mod tests {
         let end = 12 + b"\x07example\x03org\x00".len() + 4;
         let mut clamped = q.clone();
         assert_eq!(
-            clamp_edns(&mut clamped, end, MAX_UDP_ANSWER),
+            dns::clamp_edns(&mut clamped, end, MAX_UDP_ANSWER),
             MAX_UDP_ANSWER
         );
         assert_eq!(
@@ -757,11 +686,11 @@ mod tests {
             "offered at most a frame"
         );
         // no EDNS: 512 bytes
-        assert_eq!(clamp_edns(&mut query(5), end, MAX_UDP_ANSWER), 512);
+        assert_eq!(dns::clamp_edns(&mut query(5), end, MAX_UDP_ANSWER), 512);
         // a small offer is passed on as it is, and taken as 512
         let mut small = q.clone();
         small[end + 3..end + 5].copy_from_slice(&100u16.to_be_bytes());
-        assert_eq!(clamp_edns(&mut small, end, MAX_UDP_ANSWER), 512);
+        assert_eq!(dns::clamp_edns(&mut small, end, MAX_UDP_ANSWER), 512);
         assert_eq!(small[end + 3..end + 5], 100u16.to_be_bytes());
 
         let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();

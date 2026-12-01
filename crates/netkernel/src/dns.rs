@@ -4,14 +4,12 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use velarx_dns_core::{self as wire, Parsed, Rr, HEADER};
-pub use wire::{CLASS_IN, RCODE_SERVFAIL, TTL, TYPE_A, TYPE_AAAA, TYPE_PTR};
+use velarx_dns_core::{self as wire, Parsed, Zoned, HEADER};
+pub use wire::{answers, clamp_edns, CLASS_IN, RCODE_SERVFAIL, TTL, TYPE_A, TYPE_AAAA, TYPE_PTR};
 
 /// The domain of the container names.
 pub const DOMAIN: &str = "dns.podman";
 pub const UDP_SIZE: usize = 512;
-
-const TYPE_ANY: u16 = 255;
 
 /// The names and addresses of a container on a network.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -22,6 +20,17 @@ pub struct Record {
     /// On a dual-stack network.
     #[serde(default)]
     pub ips6: Vec<Ipv6Addr>,
+}
+
+impl Record {
+    /// The record as the bytes the zone is searched with.
+    fn host(&self) -> wire::Host {
+        wire::Host {
+            names: self.names.iter().map(|n| n.as_bytes().to_vec()).collect(),
+            ips: self.ips.iter().map(|ip| ip.octets().to_vec()).collect(),
+            ips6: self.ips6.iter().map(|ip| ip.octets().to_vec()).collect(),
+        }
+    }
 }
 
 pub type Zone = [Record];
@@ -40,18 +49,6 @@ pub enum Answer {
 /// The question name as the text the zone is searched with.
 fn text(name: &[u8]) -> String {
     name.iter().map(|c| char::from(*c)).collect()
-}
-
-/// Every record that has the name: containers that share an alias answer
-/// all their addresses.
-fn find_name<'a>(zone: &'a Zone, name: &str) -> Vec<&'a Record> {
-    zone.iter()
-        .filter(|r| r.names.iter().any(|n| n == name))
-        .collect()
-}
-
-fn find_ip(zone: &Zone, ip: Ipv4Addr) -> Option<&Record> {
-    zone.iter().find(|r| r.ips.contains(&ip))
 }
 
 /// `D.C.B.A.in-addr.arpa` to A.B.C.D.
@@ -110,69 +107,24 @@ pub fn answer(zone: &Zone, msg: &[u8], out_size: usize) -> Answer {
         Parsed::Refuse(rcode) => return Answer::Reply(wire::error_reply(msg, rcode)),
         Parsed::Query(q) => q,
     };
-    if q.qclass != CLASS_IN {
-        return Answer::Forward;
-    }
-    let mut name = text(&q.name);
-    let local = match name.strip_suffix(DOMAIN) {
-        Some(n) if n.ends_with('.') && n.len() > 1 => Some(n.len() - 1),
-        _ => None,
+    let reverse = match q.qtype {
+        TYPE_PTR => parse_reverse(&text(&q.name)).map_or(Vec::new(), |ip| ip.octets().to_vec()),
+        _ => Vec::new(),
     };
-    if let Some(len) = local {
-        name.truncate(len);
-    }
-    let local_only = local.is_some();
-    let mut ptr = false;
-    let recs = match (q.qtype, local_only, parse_reverse(&name)) {
-        (TYPE_PTR, false, Some(ip)) => {
-            ptr = true;
-            match find_ip(zone, ip) {
-                Some(r) => vec![r],
-                None => return Answer::Forward,
-            }
-        }
-        _ => {
-            let r = if name.is_empty() {
-                Vec::new()
-            } else {
-                find_name(zone, &name)
-            };
-            if r.is_empty() && !local_only {
-                return Answer::Forward;
-            }
-            r
-        }
-    };
-
-    let mut rrs = Vec::new();
-    if ptr {
-        for n in recs.iter().flat_map(|r| &r.names) {
-            if let Some(data) = wire::encode_name(n.as_bytes()) {
-                rrs.push(Rr { ty: TYPE_PTR, data });
-            }
-        }
-    } else if q.qtype == TYPE_A || q.qtype == TYPE_ANY {
-        for ip in recs.iter().flat_map(|r| &r.ips) {
-            rrs.push(Rr {
-                ty: TYPE_A,
-                data: ip.octets().to_vec(),
-            });
+    let hosts: Vec<wire::Host> = zone.iter().map(Record::host).collect();
+    match wire::zone_answer(
+        &hosts,
+        &q.name,
+        DOMAIN.as_bytes(),
+        q.qtype,
+        q.qclass,
+        &reverse,
+    ) {
+        Zoned::Forward => Answer::Forward,
+        Zoned::Records(rcode, rrs) => {
+            wire::reply(msg, rcode, true, out_size, &rrs).map_or(Answer::Drop, Answer::Reply)
         }
     }
-    if !ptr && (q.qtype == TYPE_AAAA || q.qtype == TYPE_ANY) {
-        for ip in recs.iter().flat_map(|r| &r.ips6) {
-            rrs.push(Rr {
-                ty: TYPE_AAAA,
-                data: ip.octets().to_vec(),
-            });
-        }
-    }
-    let rcode = if recs.is_empty() {
-        wire::RCODE_NXDOMAIN
-    } else {
-        0
-    };
-    wire::reply(msg, rcode, true, out_size, &rrs).map_or(Answer::Drop, Answer::Reply)
 }
 
 /// A SERVFAIL reply to MSG (the forwarding failed); None if it is too short.
@@ -290,6 +242,36 @@ mod tests {
             Answer::Forward
         );
         let mut q = make_query("x", 1);
+        let last = q.len() - 1;
+        q[last] = 3;
+        assert_eq!(answer(&z, &q, 512), Answer::Forward);
+    }
+
+    /// A name of the network is never asked of the upstream servers, whatever
+    /// the type and the class of the question; a name that is not of the
+    /// network is forwarded when the class is not IN.
+    #[test]
+    fn the_names_of_the_network_stay_in_it() {
+        let z = zone();
+        for qtype in [1, 12, 28, 255, 16] {
+            for qclass in [1, 2, 3, 4, 255] {
+                for name in ["web.dns.podman", "nosuch.dns.podman", "a.b.dns.podman"] {
+                    let mut q = make_query(name, qtype);
+                    let last = q.len() - 1;
+                    q[last] = qclass;
+                    let Answer::Reply(r) = answer(&z, &q, 512) else {
+                        panic!("{name} {qtype} {qclass} is forwarded");
+                    };
+                    let known = name == "web.dns.podman" && qclass == 1;
+                    assert_eq!(
+                        r[3] & 0x0f,
+                        if known { 0 } else { 3 },
+                        "{name} {qtype} {qclass}"
+                    );
+                }
+            }
+        }
+        let mut q = make_query("web", 1);
         let last = q.len() - 1;
         q[last] = 3;
         assert_eq!(answer(&z, &q, 512), Answer::Forward);

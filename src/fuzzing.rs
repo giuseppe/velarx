@@ -366,18 +366,63 @@ pub fn request_line(data: &[u8]) {
     let _ = velarx_proto::request_line::fix_request_line(data);
 }
 
-/// A DNS query to the server of the bridge networks.
+/// A DNS query to the server of the bridge networks.  The name of the
+/// network is never forwarded, and each record of a reply is an address of
+/// the zone (or the name of a host of it).
 pub fn dns(data: &[u8]) {
-    let zone = [velarx_netkernel::dns::Record {
-        names: vec!["web".into()],
-        ips: vec![std::net::Ipv4Addr::new(10, 88, 0, 2)],
-        ips6: Vec::new(),
-    }];
-    let size = data.first().map_or(512, |b| usize::from(*b) * 8);
-    let _ = velarx_netkernel::dns::answer(&zone, data, size);
-    let _ = velarx_netkernel::dns::servfail(data);
-    let _ = velarx_netkernel::dns::question(data);
-    let _ = velarx_netkernel::dns::head(data, 2);
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use velarx_netkernel::dns::{self, Answer, Record};
+    let zone = [
+        Record {
+            names: vec!["web".into(), "www".into()],
+            ips: vec![Ipv4Addr::new(10, 88, 0, 2)],
+            ips6: vec![Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)],
+        },
+        Record {
+            names: vec!["db".into(), "www".into()],
+            ips: vec![Ipv4Addr::new(10, 88, 0, 3)],
+            ips6: Vec::new(),
+        },
+    ];
+    // (the first byte is the size of the reply, in 8 bytes; the rest is the query)
+    let (size, data) = data
+        .split_first()
+        .map_or((512, data), |(b, rest)| (usize::from(*b) * 8, rest));
+    let answered = dns::answer(&zone, data, size);
+    let _ = dns::servfail(data);
+    let _ = dns::head(data, 2);
+    let Some(q) = dns::question(data) else {
+        return;
+    };
+    let under_the_domain = q
+        .name
+        .strip_suffix(".dns.podman")
+        .is_some_and(|x| !x.is_empty());
+    if under_the_domain {
+        assert!(!matches!(answered, Answer::Forward), "{:?}", q.name);
+    }
+    // the records: a pointer to the name, type, class, time, length, data
+    let Answer::Reply(r) = answered else {
+        return;
+    };
+    let mut at = q.end;
+    while r.len() >= at + 12 && r[7] != 0 {
+        let len = usize::from(u16::from_be_bytes([r[at + 10], r[at + 11]]));
+        let ty = u16::from_be_bytes([r[at + 2], r[at + 3]]);
+        let Some(data) = r.get(at + 12..at + 12 + len) else {
+            return;
+        };
+        match ty {
+            dns::TYPE_A => assert!(data == [10, 88, 0, 2] || data == [10, 88, 0, 3]),
+            dns::TYPE_AAAA => assert!(data[..2] == [0xfd, 0] && data[15] == 2),
+            dns::TYPE_PTR => assert!(matches!(
+                data,
+                b"\x03web\x00" | b"\x03www\x00" | b"\x02db\x00"
+            )),
+            _ => panic!("a record of type {ty}"),
+        }
+        at += 12 + len;
+    }
 }
 
 /// An image archive (docker save, oci-archive), opened as `load` opens it.

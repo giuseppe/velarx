@@ -1,8 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: what is proved of crates/dns-core, the DNS messages of the container name
--- server (`question` and `parse` read the question of a query that any container can send,
--- `reply` and `error_reply` build the answer, `encode_name` writes a name in wire format), in
--- words and in statements, with no proof.  This file is what a reviewer reads; Lean checks the
+-- servers (`question` and `parse` read the question of a query that any container can send,
+-- `reply` and `error_reply` build the answer, `encode_name` writes a name in wire format,
+-- `zone_answer` takes the records of the answer from the names of a network, `answers` takes an
+-- upstream datagram for the answer to a query, `clamp_edns` lowers the buffer size that a query
+-- offers), in words and in statements, with no proof.  This file is what a reviewer reads; Lean checks the
 -- rest (the proofs are in the other files of DnsCore/, the first of them Words.lean).
 --
 -- Why it is needed: the bytes come from any container of a bridge, so a query can be anything.  The
@@ -49,17 +51,28 @@
 --     EncodeNameWritesTheWire          `encode_name` writes exactly the names that can be written
 --     AQuestionNameCanBeWrittenBack    the name `question` reads is written back as the query
 --                                      had it
+--     AnswersExactlyTheAnswer          `answers`: a datagram is the answer to a query exactly when it
+--                                      has its id, the response bit and its question
+--     ZoneAnswerIsWhatItSays           `zone_answer` (the zone of a network): the code and the records
+--                                      for each kind of question, exactly
+--     ZoneKeepsTheNetworkInside        a name under the domain is never forwarded
+--     ZoneForwardsExactlyTheForeign    a name is forwarded exactly when it is not the network's
+--     ZoneAnswersOnlyTheNetwork        every record is an address (or a name) of a host of the zone
+--     ClampEdnsLowersTheSize           `clamp_edns`: stays inside the query, changes only a size that
+--                                      it lowers, gives a size from 512 to the limit
 --
 --   Trusted: Charon and Aeneas (../../pins) and Lean; nothing else (the crate calls no function of
 --   the standard library that has to be modelled by hand).
 --
---   Not claimed: anything of the shell, `velarx-netkernel` (dns): that it sets AA on the answers
---   from the zone, its Latin-1 mapping of the names it looks up, where `out_size` comes from (512
---   for UDP, the framing of TCP), the SERVFAIL path, the lookup in the zone, the forwarding to the
---   upstream servers and the moving of the datagrams; that the records are right (`reply` writes
---   them as it is given them); the additional records of a query (EDNS) and what is after the
---   question: `question` does not look at them; that a name is a good host name (it only has to
---   be readable: labels of 1 to 63 bytes with no dot and no NUL).
+--   Not claimed: anything of the shell, `velarx-netkernel` (dns) and the servers that use it: that it
+--   sets AA on the answers from the zone, where `out_size` comes from (512 for UDP, the framing of
+--   TCP), the SERVFAIL path, which zone a socket has (an internal network answers SERVFAIL for what
+--   is forwarded), the choice of the upstream servers, the reading of a reverse name
+--   (`2.3.200.10.in-addr.arpa`: the address it gives to `zone_answer`), that the zone holds the
+--   right hosts, and the moving of the datagrams; that the records are right (`reply` writes them as
+--   it is given them); the additional records of a query (EDNS) for `question` (it does not look
+--   at them: only `clamp_edns` does); that a name is a good host name (it only has to be readable:
+--   labels of 1 to 63 bytes with no dot and no NUL).
 --
 -- Notation:
 --   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic, it
@@ -415,5 +428,225 @@ def AQuestionNameCanBeWrittenBack : Prop :=
     ∀ q, r = some q → ∃ labels tail, QueryWith (Bytes m.val) labels tail ∧
       encode_name q.name.slice ⦃ w =>
         ∃ wire, w = some wire ∧ Bytes wire.val = (OnWire labels).map Lower ⦄ ⦄
+
+/-- The facts that make the message `response` the answer to the query `query` that a server
+forwarded: the query is a query with a question that can be read (`QueryWith`, of the name `labels`
+and the bytes `tail` after it), and the response has the first word of the query (its id), the
+response bit of the flags, a count of questions of 1, and, from the byte 12, the question of the
+query byte for byte (the name, the type, the class: the case of the name too).  What the response
+has after its question (its records) and the rest of its flags are not looked at. -/
+structure IsTheAnswer (response query : List Nat) (labels : List (List Nat)) (tail : List Nat) :
+    Prop where
+  query_is_a_query : QueryWith query labels tail
+  has_the_id : Word response 0 = Word query 0
+  has_the_response_bit : 32768 ≤ Word response 2
+  has_one_question : Word response 4 = 1
+  has_the_question : QuestionEnd labels ≤ response.length
+  question_is_the_same :
+    (response.drop 12).take (QuestionEnd labels - 12) = OnWire labels ++ tail.take 4
+
+/-- **`answers` says exactly when a response is the answer to a query.**  `answers` returns, for
+every response and every query, and gives `true` exactly when the response is the answer to the
+query (`IsTheAnswer`): the query is a query with a question that can be read, and the response has
+its id, the response bit, one question, and that question byte for byte.  A response that has
+another id, no response bit, another question (even in the case of a letter of the name) or a
+question that is cut is not the answer, and a query that is not a query with a question that can
+be read has no answer.  The name servers of the bridges and of the overlay take a datagram of the
+upstream for the answer only so.
+
+Not said: that the answer is right (its records), that it comes from the server asked (the socket
+is connected to it: the kernel hands over only its datagrams), or what is done with the datagram
+that is not the answer (it is ignored: the shells' tests). -/
+def AnswersExactlyTheAnswer : Prop :=
+  ∀ response query : Slice Std.U8, answers response query ⦃ r =>
+    (r = true ↔ ∃ labels tail, IsTheAnswer (Bytes response.val) (Bytes query.val) labels tail) ⦄
+
+/-- The names of a host of the zone as bytes, the addresses (4 bytes each) and the addresses of IPv6
+(16 bytes each). -/
+def NamesOf (h : Host) : List (List Nat) := h.names.val.map fun v => Bytes v.val
+def AddressesOf4 (h : Host) : List (List Nat) := h.ips.val.map fun v => Bytes v.val
+def AddressesOf6 (h : Host) : List (List Nat) := h.ips6.val.map fun v => Bytes v.val
+
+/-- The host has the name `x`: it is not empty and it is one of the host's names. -/
+def HasName (x : List Nat) (h : Host) : Prop :=
+  x ≠ [] ∧ x ∈ NamesOf h
+
+/-- The name `qname` is under the domain `domain`: it is `X.domain` for an `X` that is not empty
+(`web.dns.podman` is under `dns.podman`; the domain itself is not). -/
+def UnderTheDomain (qname domain : List Nat) : Prop :=
+  ∃ x, x ≠ [] ∧ qname = x ++ 46 :: domain
+
+/-- The name that is looked up in the zone for a question for `qname`: the `X` of `X.domain` if
+`qname` is under the domain, else the name itself. -/
+def LookedUp (qname domain asked : List Nat) : Prop :=
+  (asked ≠ [] ∧ qname = asked ++ 46 :: domain) ∨ (¬ UnderTheDomain qname domain ∧ asked = qname)
+
+/-- The question is for the names of an address: the class is IN, the type is PTR, the name is not
+under the domain, and the shell found an address in it (`reverse`, not empty). -/
+def IsAReverseQuestion (qname domain : List Nat) (qtype qclass : Nat) (reverse : List Nat) : Prop :=
+  qclass = 1 ∧ qtype = 12 ∧ ¬ UnderTheDomain qname domain ∧ reverse ≠ []
+
+open Classical in
+/-- The records of an answer from the names of the zone, as (type, data): for each host that has
+the name `x`, in the order of the zone, its A records (4 bytes each) when the type asked is A or
+ANY, and then its AAAA records (16 bytes each) when it is AAAA or ANY. -/
+noncomputable def RecordsByName (zone : List Host) (x : List Nat) (qtype : Nat) : List (Nat × List Nat) :=
+  (zone.filter fun h => decide (HasName x h)).flatMap fun h =>
+    (if qtype = 1 ∨ qtype = 255 then (AddressesOf4 h).map fun d => (1, d) else []) ++
+    (if qtype = 28 ∨ qtype = 255 then (AddressesOf6 h).map fun d => (28, d) else [])
+
+/-- The records of a reply as (type, data). -/
+def Recs (rrs : List Rr) : List (Nat × List Nat) :=
+  rrs.map fun rr => (rr.ty.val, Bytes rr.data.val)
+
+/-- The number of things a host holds: its names and its addresses (IPv4 and IPv6).  An answer from
+the zone has at most one record for each of them. -/
+def Weight (h : Host) : Nat := h.names.length + h.ips.length + h.ips6.length
+
+/-- The zone is smaller than a machine word counts: the sum of the weights of its hosts is less than
+the largest number of a machine word (`Usize.max`, at least 4294967295).  Every name and address is
+a vector of its own in memory, so no zone that exists is larger.  The claims about the answers from
+the zone need it: a vector that grows past that number panics. -/
+def FitsInAWord (zone : List Host) : Prop := (zone.map Weight).sum < Std.Usize.max
+
+/-- What the zone says, with the lengths of the vectors forgotten: nothing for a name that is
+forwarded, and for an answer its code and its records as (type, data). -/
+def Seen : Zoned → Option (Nat × List (Nat × List Nat))
+  | Zoned.Forward => none
+  | Zoned.Records code rrs => some (code.val, Recs rrs.val)
+
+/-- A record of a name: the type PTR, and the data is the wire form of a name of the list that can
+be written (`Writable`: labels of 1 to 63 bytes, 255 bytes at most on the wire). -/
+def IsAPtrOf (names : List (List Nat)) (rr : Rr) : Prop :=
+  rr.ty.val = 12 ∧ ∃ n ∈ names, ∃ labels, Writable labels ∧ n = Joined labels ∧
+    Bytes rr.data.val = OnWire labels
+
+open Classical in
+/-- What `zone_answer` says of the answer `r`, in the three cases of the question: a class other
+than IN, a question for the names of an address, and the others.  The claims of Spec.lean
+(`ZoneKeepsTheNetworkInside`, `ZoneForwardsExactlyTheForeign`, `ZoneAnswersOnlyTheNetwork`,
+`ZoneGivesAllTheAddresses`) read it. -/
+noncomputable def ZoneSays (zone : List Host) (full domain : List Nat) (qtype qclass : Nat) (reverse : List Nat)
+    (r : Zoned) : Prop :=
+  (qclass ≠ 1 → Seen r = if UnderTheDomain full domain then some (3, []) else none) ∧
+  (IsAReverseQuestion full domain qtype qclass reverse →
+    (Seen r = none ↔ ∀ h ∈ zone, reverse ∉ AddressesOf4 h) ∧
+    ∀ code rrs, r = Zoned.Records code rrs → code.val = 0 ∧ ∃ h ∈ zone,
+      reverse ∈ AddressesOf4 h ∧ ∀ rr ∈ rrs.val, IsAPtrOf (NamesOf h) rr) ∧
+  (qclass = 1 → ¬ IsAReverseQuestion full domain qtype qclass reverse →
+    ∀ asked, LookedUp full domain asked →
+      Seen r = if ∃ h ∈ zone, HasName asked h then some (0, RecordsByName zone asked qtype)
+        else if UnderTheDomain full domain then some (3, []) else none)
+
+/-- **What the zone says of a question.**  `zone_answer` returns, for every zone that fits in a
+machine word (`FitsInAWord`), every name `qname` asked, domain `domain` of the network
+(`dns.podman`), type, class and `reverse` (the address the shell read in a reverse name such as
+`2.3.200.10.in-addr.arpa`, empty if it is not one), and its answer is as `ZoneSays` describes
+(`Seen` is the answer without the lengths of the vectors: nothing for a forwarded name, else the
+code and the records):
+- for a class other than IN: NXDOMAIN with no record for a name under the domain, and the name is
+  forwarded otherwise;
+- for a question for the names of an address (class IN, type PTR, a name that is not under the domain,
+  an address read in it): the name is forwarded exactly when no host has the address; the answer
+  has the code 0 and the names of the first host that has it, each as a record written on the wire;
+- for any other question of class IN, with `asked` the name looked up (the `X` of `X.domain`, or the
+  name itself): when a host has it (it is not empty and is one of the host's names), the code 0 and,
+  for each host that has it in the order of the zone, its A records (when the type is A or ANY) and
+  then its AAAA records (when it is AAAA or ANY); when no host has it, NXDOMAIN with no record if
+  the name is under the domain, and the name is forwarded if it is not.
+
+Not said: that the names are letters (they are bytes), what `reply` makes of the records (the
+claims of the reply), that the AA bit is set (the shell does), a host that has an alias another
+host has (each of them answers: an alias is not owned), the order of the records of ANY (a host's A
+records then its AAAA, host after host), that a name that cannot be written is left out of the
+names of an address, a zone too large for a machine word (`FitsInAWord`: no such zone is in
+memory). -/
+def ZoneAnswerIsWhatItSays : Prop :=
+  ∀ (zone : Slice Host) (qname domain : Slice Std.U8) (qtype qclass : Std.U16)
+      (reverse : Slice Std.U8),
+    FitsInAWord zone.val → zone_answer zone qname domain qtype qclass reverse ⦃ r =>
+      ZoneSays zone.val (Bytes qname.val) (Bytes domain.val) qtype.val qclass.val
+        (Bytes reverse.val) r ⦄
+
+/-- **The names of the network are never forwarded.**  A name under the domain (`web.dns.podman`
+for `dns.podman`) is answered from the zone, whatever the type and the class of the question (the
+answer holds the records of the hosts that have the name, or is NXDOMAIN): `zone_answer` never
+tells the server to ask an upstream name server about it.
+
+Not said: that the shell does not forward by another way (an internal network answers SERVFAIL for
+every name that is forwarded: its tests); the domain itself (`dns.podman`) is not under it. -/
+def ZoneKeepsTheNetworkInside : Prop :=
+  ∀ (zone : Slice Host) (qname domain : Slice Std.U8) (qtype qclass : Std.U16)
+      (reverse : Slice Std.U8),
+    FitsInAWord zone.val → UnderTheDomain (Bytes qname.val) (Bytes domain.val) →
+      zone_answer zone qname domain qtype qclass reverse ⦃ r =>
+        ∃ code rrs, r = Zoned.Records code rrs ⦄
+
+/-- **A name is forwarded exactly when it is not the network's.**  `zone_answer` forwards the name
+exactly when it is not under the domain and: its class is not IN, or it is for the names of an
+address that no host has, or it is another question of class IN and no host has the name (a name
+that is empty is no host's).
+
+Not said: what the upstream servers answer, nor the shell's choice of the upstream servers. -/
+def ZoneForwardsExactlyTheForeign : Prop :=
+  ∀ (zone : Slice Host) (qname domain : Slice Std.U8) (qtype qclass : Std.U16)
+      (reverse : Slice Std.U8),
+    FitsInAWord zone.val → zone_answer zone qname domain qtype qclass reverse ⦃ r =>
+      (r = Zoned.Forward ↔ ¬ UnderTheDomain (Bytes qname.val) (Bytes domain.val) ∧
+        (qclass.val ≠ 1 ∨
+          (IsAReverseQuestion (Bytes qname.val) (Bytes domain.val) qtype.val qclass.val
+              (Bytes reverse.val) ∧ ∀ h ∈ zone.val, Bytes reverse.val ∉ AddressesOf4 h) ∨
+          (qclass.val = 1 ∧ ¬ IsAReverseQuestion (Bytes qname.val) (Bytes domain.val) qtype.val
+              qclass.val (Bytes reverse.val) ∧ ∀ h ∈ zone.val, ¬ HasName (Bytes qname.val) h))) ⦄
+
+/-- **The records of an answer are the network's.**  Every record that `zone_answer` gives is
+one of these: an A record whose data is an address of a host that has the name looked up; an AAAA
+record, likewise (an address of IPv6); or, for a question for the names of an address, a PTR record
+whose data is a name of a host that has that address, written on the wire.  So a container is never
+told an address or a name that no host of its network has.
+
+Not said: that a host that has a name is the right one (the zone is the shell's: the engine's
+records); that every address is given (`ZoneAnswerIsWhatItSays` says it). -/
+def ZoneAnswersOnlyTheNetwork : Prop :=
+  ∀ (zone : Slice Host) (qname domain : Slice Std.U8) (qtype qclass : Std.U16)
+      (reverse : Slice Std.U8),
+    FitsInAWord zone.val → zone_answer zone qname domain qtype qclass reverse ⦃ r =>
+      ∀ code rrs, r = Zoned.Records code rrs → ∀ rr ∈ rrs.val,
+        (rr.ty.val = 1 ∧ ∃ h ∈ zone.val, ∃ asked, LookedUp (Bytes qname.val) (Bytes domain.val) asked ∧
+          HasName asked h ∧ Bytes rr.data.val ∈ AddressesOf4 h) ∨
+        (rr.ty.val = 28 ∧ ∃ h ∈ zone.val, ∃ asked, LookedUp (Bytes qname.val) (Bytes domain.val) asked ∧
+          HasName asked h ∧ Bytes rr.data.val ∈ AddressesOf6 h) ∨
+        (IsAReverseQuestion (Bytes qname.val) (Bytes domain.val) qtype.val qclass.val
+            (Bytes reverse.val) ∧ ∃ h ∈ zone.val, Bytes reverse.val ∈ AddressesOf4 h ∧
+          IsAPtrOf (NamesOf h) rr) ⦄
+
+/-- The facts that make `after` the query `before` once its EDNS size has been clamped, for a
+question that ends at `question_end`, a limit `max`, and the size `takes` that the client takes:
+- `takes` is from 512 to `max`;
+- `after` is as long as `before`;
+- the bytes before `question_end` (the header and the question) are the same;
+- every byte that is not the same is one of the two bytes of a 16-bit number that is now not more
+  than `max`, and not more than it was: the size of the buffer, lowered. -/
+def ClampedFrom (before after : List Nat) (question_end max takes : Nat) : Prop :=
+  512 ≤ takes ∧ takes ≤ max ∧ after.length = before.length ∧
+  (∀ i < question_end, after[i]? = before[i]?) ∧
+  (∀ i, after[i]? ≠ before[i]? → ∃ p, p ≤ i ∧ i ≤ p + 1 ∧ Word after p ≤ max ∧
+    Word after p ≤ Word before p)
+
+/-- **`clamp_edns` lowers the size an EDNS record offers, and nothing else.**  `clamp_edns` returns,
+for every query and every place where its question ends (even one outside the query), and every
+limit of at least 512 bytes: no panic, no byte read or written outside the query, and the query
+it gives back is the query clamped (`ClampedFrom`): the size the client takes is from 512 to the
+limit, the length of the query, its header and its question are the same, and what changed is a 16-bit
+number that is lowered to at most the limit (the size that an EDNS record offers).  A query with
+answer or authority records, or with records that cannot be walked to the end, is left as it is.
+
+Not said: that the number that is lowered is the one of an EDNS record (the walk of the records is
+the code's: its tests), nor that the size taken is the one the client offered (it is when it is
+between 512 and the limit). -/
+def ClampEdnsLowersTheSize : Prop :=
+  ∀ (query : Slice Std.U8) (question_end : Std.Usize) (max : Std.U16), 512 ≤ max.val →
+    clamp_edns query question_end max ⦃ r =>
+      ClampedFrom (Bytes query.val) (Bytes r.2.val) question_end.val max.val r.1.val ⦄
 
 end DnsCore
