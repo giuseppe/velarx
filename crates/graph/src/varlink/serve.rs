@@ -839,7 +839,8 @@ fn definition() -> String {
          # RETENTION.  A store removes a file, a layer or an image only when no\n\
          # tenant retains it.  What a tenant retains is what its last Collect kept\n\
          # (`keep`), what its last Sweep named (`live`), and what it Put since: the\n\
-         # store notes a Put before it links anything.  Collect, Sweep and\n\
+         # store notes a Put (its files, its layers and every file their images\n\
+         # name) before it links anything.  Collect, Sweep and\n\
          # RemoveFiles are about the tenant of the connection: they replace what it\n\
          # declared, end what it put since, and remove what no tenant retains\n\
          # (a dry run declares nothing).  Leftovers finds the files the caller\n\

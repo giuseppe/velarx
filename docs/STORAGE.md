@@ -177,10 +177,11 @@ declared, what it put, its generation and its user.
 
 *What a store removes.*  A key (a layer, an image of the profiles, a pull in
 progress, a file of the pool) is removed only when no tenant retains it.  A
-tenant retains what its last collection kept (`Collect`), what its last
-sweep named (`Sweep`: the files its rows name) and what it put since, which
-the store notes before it links anything (`Put`).  `Collect`, `Sweep` and
-`RemoveFiles` are about the tenant that calls them: they replace what it
+tenant retains what its last collection kept (`Collect`), what its last sweep
+named (`Sweep`: the files its rows name) and what it put since, which the
+store notes before it links anything (`Put`: the files, the layers and every
+file their images name, those the store held already too).  `Collect`, `Sweep`
+and `RemoveFiles` are about the tenant that calls them: they replace what it
 declared, end its journal, and remove what no tenant retains; the driver is
 given the union of the sets of all tenants, as it is given the one set of the
 one engine of a store of this process.  A dry run declares nothing.
@@ -239,9 +240,10 @@ It runs the cases of a store that several engines use
 (`velarx_graph::conformance::tenants`) against a scratch store, each as an
 engine of a name of its own: a call before `Claim`, a second tenant, a
 tenant of another user, what one engine collects of another's, a put that
-is kept until its engine declares, the generation, the end of a tenant.  A
-case the store says it cannot do (a second tenant of a store of one) or the
-host cannot do (another user, without root) is skipped.  The cases hand the
+is kept until its engine declares (and the files its layers name), the
+generation, the end of a tenant.  A case the store says it cannot do (a
+second tenant of a store of one) or the host cannot do (another user,
+without root) is skipped.  The cases hand the
 store directories of files to link, which they make in `TMPDIR` (on another
 file system than the store, it copies them).  The status is 1 when a case
 fails, or when the store cannot be reached or speaks another version of the

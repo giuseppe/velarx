@@ -43,7 +43,8 @@
 # RETENTION.  A store removes a file, a layer or an image only when no
 # tenant retains it.  What a tenant retains is what its last Collect kept
 # (`keep`), what its last Sweep named (`live`), and what it Put since: the
-# store notes a Put before it links anything.  Collect, Sweep and
+# store notes a Put (its files, its layers and every file their images
+# name) before it links anything.  Collect, Sweep and
 # RemoveFiles are about the tenant of the connection: they replace what it
 # declared, end what it put since, and remove what no tenant retains
 # (a dry run declares nothing).  Leftovers finds the files the caller

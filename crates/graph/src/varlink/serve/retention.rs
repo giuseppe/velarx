@@ -122,7 +122,10 @@ impl Shared {
     }
 
     /// Take what a pull of `tenant` made: its journal first, then the
-    /// files and the layers.
+    /// files and the layers.  The journal has the files of `dir`, the layers
+    /// and every file their images name: the engine's rows name those the
+    /// store held already too (it did not fetch them again), which another
+    /// engine's collection must not take before this one declares them.
     pub(super) fn put(
         &self,
         tenant: &str,
@@ -133,6 +136,11 @@ impl Shared {
         let mut keys = put_files(dir).map_err(|e| self.io(e))?;
         for l in layers {
             keys.push(key(LAYER, &l.key.to_string()).map_err(|e| self.bad(e))?);
+            let index = velarx_fuse::erofs_tree::Index::from_bytes(Box::new(l.image.index.clone()))
+                .map_err(|e| self.bad(format!("the index of the layer {}: {e}", l.key)))?;
+            for (name, _) in index.files() {
+                keys.push(key(FILE, &name).map_err(|e| self.bad(e))?);
+            }
         }
         self.tenants
             .journal(tenant, &keys)

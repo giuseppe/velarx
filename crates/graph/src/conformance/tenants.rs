@@ -315,6 +315,40 @@ pub fn a_put_is_retained_until_its_tenant_declares(store: &Store) {
     assert!(!holds(&a, &x), "a file nobody names is kept");
 }
 
+/// The files a layer of a put names are retained with it, those the store
+/// held already too (the engine did not put them again): `a` puts `x`, `b`
+/// puts a layer whose image names `x` and no file; `a`'s sweep that names
+/// nothing keeps `x`, `b`'s removes it.
+pub fn the_files_a_put_layer_names_are_retained(store: &Store) {
+    several!("the_files_a_put_layer_names_are_retained", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let x = put_object(&a, b"named by a layer of b");
+    let digest = velarx_types::digest::Digest::parse_fsverity(&x.0).unwrap();
+    let image = velarx_fuse::erofs_tree::write_index(digest.alg(), [(digest, x.1, 0)]);
+    let layer = crate::NewLayer {
+        key: velarx_db::LayerKey::Toc(velarx_types::digest::Digest::of(
+            velarx_types::digest::Algorithm::Sha256,
+            b"a layer of b",
+        )),
+        image: crate::feed::MadeImage {
+            image: crate::feed::ImageBytes::Memory(b"an image".to_vec()),
+            index: image,
+        },
+        artifact: crate::LayerArtifact {
+            image_digest: String::new(),
+            owners: String::new(),
+        },
+    };
+    let empty = tempfile::tempdir().unwrap();
+    b.put(std::fs::File::open(empty.path()).unwrap().as_fd(), &[layer])
+        .unwrap();
+    b.sync().unwrap();
+    sweep(&a, &[]);
+    assert!(holds(&a, &x), "a file a layer of b names was removed");
+    sweep(&b, &[]);
+    assert!(!holds(&b, &x), "a file nobody names is kept");
+}
+
 /// A dry run of a sweep changes nothing, not what is retained either.
 pub fn a_dry_run_declares_nothing(store: &Store) {
     several!("a_dry_run_declares_nothing", store);
@@ -479,6 +513,7 @@ macro_rules! tenant_conformance_suite_with {
             a_tenant_is_bound_to_its_uid,
             a_tenant_keeps_what_another_collects,
             a_put_is_retained_until_its_tenant_declares,
+            the_files_a_put_layer_names_are_retained,
             a_dry_run_declares_nothing,
             remove_files_spares_another_tenants_file,
             leftovers_are_about_the_tenant_that_asks,
