@@ -85,16 +85,6 @@ system has fs\-verity and every layer was pulled with it
 .B off
 or
 .BR require ),
-the size up to which the regular files of a layer made here are kept in its
-EROFS image instead of as objects of the store
-.RB ( inline_threshold :
-0, the default, none;
-.BR \-1 ,
-every file; the layer keeps the value it was made with, and the EROFS image
-of a layer with files in it is not the one of its table of contents alone, so
-the digest a manifest states for it never matches and
-.B composefs_digests = require
-refuses it),
 the garbage collection and how a
 pull makes its files durable.
 .TP
@@ -119,13 +109,28 @@ the engine writes to one at most, or
 the root of another instance, read\-only),
 the
 .B options
-the kind checks (composefs has none) and the read\-only stores of other
+the kind checks (composefs has
+.BR inline_threshold :
+the size up to which the regular files of a layer made here are kept in its
+EROFS image instead of as objects of the store, 0, the default, none,
+.BR \-1 ,
+every file; the layer keeps the value it was made with, and the EROFS image
+of a layer with files in it is not the one of its table of contents alone, so
+the digest a manifest states for it never matches and
+.B composefs_digests = require
+refuses it; a name or value the kind does not take is an error;
+.B velarx \-\-storage\-opt NAME=VALUE
+sets them for one command) and the read\-only stores of other
 instances
 .RB ( additional ;
 one that another velarx runs on, or that has a leftover write\-ahead log, is
 skipped with a warning).  A marker in the directory of the store the engine
 writes to names its kind and an id the database keeps too: a store of another
-kind, or one another engine writes to, is not opened.  With no
+kind, or one another engine writes to, is not opened.  The directory of the
+store has the data of the driver, the files of the layers, the staging area
+and the locks;
+.B "[storage] root"
+keeps the database, the shared checkpoints and the work of the builds.  With no
 .B rw
 store the engine writes to a composefs store at
 .BR "[storage] root" .

@@ -250,6 +250,27 @@ pub(super) fn run_system_command(cmd: SystemCommands, inv: &Invocation<'_>) -> a
             }
             println!("Total reclaimed space: {}", format_bytes(report.reclaimed));
         }
+        SystemCommands::Reset { force } => {
+            if !force {
+                use std::io::IsTerminal;
+                if !std::io::stdin().is_terminal() {
+                    anyhow::bail!("system reset asks for confirmation on a terminal: use --force");
+                }
+                eprintln!("WARNING! This will remove:");
+                eprintln!("  - all containers and pods");
+                eprintln!("  - all networks, volumes, images, secrets and artifacts");
+                eprintln!("  - the store: its data, its database, the shared checkpoints and the work of the builds");
+                eprintln!("The configuration and the events log are kept.");
+                eprintln!("Are you sure you want to continue? [y/N] ");
+                let mut input = String::new();
+                std::io::stdin().read_line(&mut input)?;
+                if !input.trim().eq_ignore_ascii_case("y") {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+            }
+            client.system_reset()?;
+        }
         SystemCommands::Gc {
             dry_run,
             files,

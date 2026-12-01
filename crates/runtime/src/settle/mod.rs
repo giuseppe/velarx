@@ -34,7 +34,7 @@ pub type SettleResult<T> = Result<T, SettleError>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SettlePlan {
     pub id: String,
-    /// `StorageConfig::database_path()`
+    /// `StorePaths::database()`
     pub db: PathBuf,
     /// The lock of the container's start (`<state>/mon/<id>.lock`): held
     /// while the monitor records, as the engine's start and removal hold it

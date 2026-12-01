@@ -103,22 +103,42 @@ fn whole_file_lock() -> libc::flock {
 /// the pid of the holder to whoever asks ([`lock_holder`]).  Fails with
 /// `WouldBlock` when another process holds it.
 pub fn lock_for_process(fd: BorrowedFd<'_>) -> std::io::Result<()> {
-    let lock = whole_file_lock();
-    // SAFETY: F_SETLK reads the flock structure, which outlives the call.
-    let r = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETLK, &lock) };
-    if r < 0 {
-        let e = std::io::Error::last_os_error();
-        // (a held lock is EACCES or EAGAIN)
-        return Err(match e.raw_os_error() {
-            Some(libc::EACCES) => std::io::ErrorKind::WouldBlock.into(),
-            _ => e,
-        });
-    }
-    Ok(())
+    lock_file_for_process(fd, true, false)
 }
 
-/// The pid of the process that holds [`lock_for_process`] on the file of
-/// `fd`, none if it is not locked.  Asking takes nothing.  A lock of
+/// [`lock_for_process`], shared (a read lock) unless `exclusive`, and with
+/// `wait` waiting while another process holds a lock that excludes it.  A
+/// lock this process holds on the file becomes the one asked for, at once.
+pub fn lock_file_for_process(
+    fd: BorrowedFd<'_>,
+    exclusive: bool,
+    wait: bool,
+) -> std::io::Result<()> {
+    let mut lock = whole_file_lock();
+    if !exclusive {
+        lock.l_type = libc::F_RDLCK as libc::c_short;
+    }
+    let cmd = if wait { libc::F_SETLKW } else { libc::F_SETLK };
+    loop {
+        // SAFETY: F_SETLK and F_SETLKW read the flock structure, which
+        // outlives the call.
+        let r = unsafe { libc::fcntl(fd.as_raw_fd(), cmd, &lock) };
+        if r == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        // (a held lock is EACCES or EAGAIN)
+        match e.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EACCES) => return Err(std::io::ErrorKind::WouldBlock.into()),
+            _ => return Err(e),
+        }
+    }
+}
+
+/// The pid of a process that holds [`lock_for_process`] (or a shared
+/// [`lock_file_for_process`]) on the file of `fd`, none if no other process
+/// holds one.  Asking takes nothing.  A lock of
 /// another pid namespace has no pid here: an error.
 pub fn lock_holder(fd: BorrowedFd<'_>) -> std::io::Result<Option<u32>> {
     let mut lock = whole_file_lock();

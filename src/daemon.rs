@@ -784,7 +784,7 @@ async fn run_daemon(
                         info!("Running automatic garbage collection");
                         let gc_service = services::GcService::new(
                             db_clone.clone(),
-                            &config_clone.storage,
+                            &config_clone.paths(),
                             images.storage().clone(),
                         );
                         // a pull in progress makes it wait for the next time
@@ -1194,10 +1194,15 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             .create(&config.server.state_dir)?;
     }
     velarx_base::ipc::create_private_dirs(&config.server.root_dir)?;
-    velarx_base::ipc::create_private_dirs(&config.storage.root)?;
-    velarx_base::ipc::create_private_dirs(config.store_path())?;
+    let paths = config.paths();
+    velarx_base::ipc::create_private_dirs(&paths.root)?;
+    velarx_base::ipc::create_private_dirs(&paths.store)?;
+    // The store is used for as long as this process lives (a reset waits for
+    // nothing else to use it, and makes this wait).
+    let store = paths.store.clone();
+    tokio::task::spawn_blocking(move || velarx_storage::users::hold(&store)).await??;
 
-    let db = Database::open_store(&config.storage, &config.additional_stores()).await?;
+    let db = Database::open_store(&paths, &config.additional_stores()).await?;
     // A store has one run root: two engines with their monitors in two
     // directories would share its database (podman's check and words).
     let runroot = config.server.state_dir.to_string_lossy();
@@ -1210,15 +1215,14 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     }
     // Only a store of the kind the configuration says, with no other
     // writer, is opened.
-    velarx_core::storage_driver::marker::claim(config.store_path(), config.store_kind(), &db)
-        .await?;
+    velarx_core::storage_driver::marker::claim(&paths.store, config.store_kind(), &db).await?;
     let pool = Pool::open(
-        config.store_path(),
+        &paths.store,
         config.storage.sync,
         config.storage.verity_mode(),
     )?;
 
-    std::fs::create_dir_all(config.storage.staging_dir())?;
+    std::fs::create_dir_all(paths.staging())?;
     // (before the services find out what the kernel does: the storage driver
     // asks it whether it mounts an EROFS image from a file)
     velarx_core::services::boot::forget_features_of_a_new_boot(&config.server.state_dir);
@@ -1226,7 +1230,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     let mut image_service = ImageService::new(
         db.clone(),
         pool,
-        config.storage.staging_dir(),
+        paths.staging(),
         config.storage.verity_mode(),
     )?
     .with_pull_config(config.pull.clone())?
@@ -1243,7 +1247,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     .with_composefs(&config.storage.composefs)
     .with_composefs_digests(config.storage.composefs_digests)
     .with_verity_chain(config.storage.verity_chain)
-    .with_inline_threshold(config.storage.inline_threshold);
+    .with_store_options(config.composefs_options()?);
     // The fetchers of the pulls but the registry fetcher
     image_service = image_service.with_fetchers(config.sources.external.clone());
     // a lazy pull outlives the command that made it: it is the engine
@@ -1269,7 +1273,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             .map_err(|e| {
                 std::io::Error::other(format!(
                     "storage.fsverity_require is set, and the store {} cannot have the fs-verity it requires: {e}",
-                    config.store_path().display()
+                    paths.store.display()
                 ))
             })?;
     }
@@ -1366,7 +1370,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
         .with_supervision(role.supervision(
             &config,
             engine_command(config_path),
-            Some(velarx_storage::StorageLock::path(&config.storage.root)),
+            Some(velarx_storage::StorageLock::path(&paths.store)),
         )),
     );
 
@@ -1375,7 +1379,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
         db.clone(),
         network::engine::EngineOptions {
             state_dir: config.server.state_dir.clone(),
-            db_path: config.storage.database_path(),
+            db_path: paths.database(),
             bridge: config.network.bridge.clone(),
             table: "velarx".into(),
             dns_exe: std::env::current_exe().unwrap_or_else(|_| "velarx".into()),
@@ -1430,7 +1434,7 @@ fn build_rest(
         container_service.clone(),
         // Contexts and layers can be large: on the disk of the store, not
         // in the state directory (a tmpfs).
-        config.storage.root.join("build"),
+        config.paths().build(),
         build_worker,
         services::build::BuildSettings {
             limits: services::build::copy::Limits {

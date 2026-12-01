@@ -41,6 +41,7 @@ pub fn daemonless(cmd: &Commands) -> Daemonless {
         Commands::System(c) => match c {
             SystemCommands::Df { .. }
             | SystemCommands::Prune { .. }
+            | SystemCommands::Reset { .. }
             | SystemCommands::Gc { .. }
             | SystemCommands::Info { .. }
             | SystemCommands::Inspect { .. }
@@ -407,6 +408,7 @@ mod daemonless_tests {
         "system info",
         "system inspect",
         "system prune",
+        "system reset",
         "system restart",
         "unshare",
         "varlink",

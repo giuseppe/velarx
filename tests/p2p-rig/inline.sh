@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
-# inline.sh: the inline threshold (`pull --inline-threshold=N`: the files of
+# inline.sh: the inline threshold (`--storage-opt inline_threshold=N`: the files of
 # up to N bytes, -1: all of them, are held by the EROFS image of their layer)
 # in a swarm.  p2p sends no EROFS image: a peer gives the index of a layer
 # and bytes by digest, and the receiver makes its own image with its own N,
@@ -102,7 +102,7 @@ verify () {
 # pull I N [REF]: the pull of REF (default the tag) with the threshold N, its
 # log in OUT
 pull () {
-    v "$1" image pull --tls-verify=false --inline-threshold="$2" "${3:-$img}" > "$OUT/n$1-pull.log" 2>&1 ||
+    v "$1" --storage-opt inline_threshold="$2" image pull --tls-verify=false "${3:-$img}" > "$OUT/n$1-pull.log" 2>&1 ||
         bad "node $1 (N=$2): the pull fails: $(tail -2 "$OUT/n$1-pull.log")"
     log "node $1 (N=$2): $(grep -o 'Total:.*' "$OUT/n$1-pull.log")"
 }

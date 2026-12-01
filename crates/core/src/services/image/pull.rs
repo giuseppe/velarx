@@ -209,9 +209,6 @@ pub(super) struct EngineOptions {
     pub reach: LayerReach,
     /// The platform asked for; by default the one of the host.
     pub platform: Option<Platform>,
-    /// What the layers of the pull are made with, as
-    /// [`PullOptions::inline_threshold`] says
-    pub inline_threshold: Option<i64>,
 }
 
 /// An image to install: its manifest and configuration as they were
@@ -238,9 +235,6 @@ pub(super) struct Incoming {
     /// The fetchers of a pull from a registry, as
     /// [`EngineOptions::sources`] says
     pub sources: Option<Vec<String>>,
-    /// What its layers are made with: the pull's own, else the
-    /// configured one ([`ImageService::inline_threshold`])
-    pub inline_threshold: Option<i64>,
     /// How the registry is reached, to fetch files later.
     pub reach: LayerReach,
     /// An image made here: the manifest gets the digest of its merged
@@ -1167,7 +1161,6 @@ impl ImageService {
             reach,
             ref platform,
             ref sources,
-            inline_threshold,
         } = *options;
         // (an option the driver lacks is refused before anything is fetched)
         self.storage
@@ -1344,7 +1337,6 @@ impl ImageService {
             digest_names,
             lazy,
             sources: sources.clone(),
-            inline_threshold,
             reach,
             seal: false,
             states: false,
@@ -1401,7 +1393,6 @@ impl ImageService {
             digest_names,
             lazy,
             sources,
-            inline_threshold,
             reach,
             seal,
             states,
@@ -1412,7 +1403,7 @@ impl ImageService {
             recorded,
         } = incoming;
         let started_at = chrono::Utc::now().to_rfc3339();
-        let inline = inline_threshold.unwrap_or(self.inline_threshold);
+        let inline = self.storage_options.inline_threshold;
         // (an image made here is named by the digest of its configuration,
         // which holds the diff ids of its layers whatever compression the
         // push gives them; one pulled by its manifest's)

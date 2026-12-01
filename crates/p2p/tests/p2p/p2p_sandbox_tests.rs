@@ -412,7 +412,7 @@ fn stager_child(dir: &Path) {
         &conf_path,
     )
     .unwrap();
-    let layers = config.storage.staging_dir().join("layers");
+    let layers = config.paths().staging().join("layers");
     let layer = std::fs::File::open(layers.join("one")).unwrap();
     let data = b"the bytes of a file";
     let content = velarx_types::digest::Digest::of(velarx_types::digest::Algorithm::Sha256, data);
@@ -437,7 +437,7 @@ fn stager_child(dir: &Path) {
     }
     println!(
         "PROBE nothing is made next to the staging={}",
-        std::fs::write(config.storage.staging_dir().join("next"), "x").is_err()
+        std::fs::write(config.paths().staging().join("next"), "x").is_err()
     );
     println!(
         "PROBE nothing is made in the store={}",

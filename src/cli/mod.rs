@@ -130,6 +130,13 @@ pub struct GlobalArgs {
     #[arg(long, value_name = "DRIVER")]
     pub storage_driver: Option<String>,
 
+    /// An option of the driver of the store for this command, over the
+    /// `options` of its `[[store]]` (repeatable), as `inline_threshold=64`:
+    /// the files of a layer made by the command that are held in its EROFS
+    /// image, up to that many bytes (-1 every file, 0 none)
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub storage_opt: Vec<String>,
+
     /// The OCI runtime: a path, or a name looked up in PATH (default:
     /// [server] runtime of the configuration, else crun)
     #[arg(long, value_name = "NAME|PATH")]
@@ -674,6 +681,8 @@ fn engine_only_flag(global: &GlobalArgs) -> Option<&'static str> {
         Some("--tmpdir")
     } else if global.storage_driver.is_some() {
         Some("--storage-driver")
+    } else if !global.storage_opt.is_empty() {
+        Some("--storage-opt")
     } else if global.runtime.is_some() {
         Some("--runtime")
     } else if !global.runtime_flag.is_empty() {
@@ -703,6 +712,8 @@ fn engine_setting(global: &GlobalArgs) -> Option<&'static str> {
         .is_some_and(|d| !matches!(d, "" | "overlay"))
     {
         Some("--storage-driver")
+    } else if !global.storage_opt.is_empty() {
+        Some("--storage-opt")
     } else if global.runtime.is_some() {
         Some("--runtime")
     } else if !global.runtime_flag.is_empty() {
@@ -743,6 +754,9 @@ fn export_global_options(global: &GlobalArgs) {
     }
     if let Some(d) = &global.storage_driver {
         std::env::set_var(c::ENV_STORAGE_DRIVER, d);
+    }
+    if !global.storage_opt.is_empty() {
+        std::env::set_var(c::ENV_STORAGE_OPTS, global.storage_opt.join("\u{1f}"));
     }
     if let Some(dir) = &global.tmpdir {
         let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());

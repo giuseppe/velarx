@@ -263,6 +263,11 @@ macro_rules! forward_storage_driver {
             self.$f.collect(keep)
         }], [$($rest)*]);
     };
+    (@one $tr:ident $f:ident destroy; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn destroy(&self) -> $crate::DriverResult<()> {
+            self.$f.destroy()
+        }], [$($rest)*]);
+    };
     (@one $tr:ident $f:ident lock_unused_layers; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn lock_unused_layers(
             &self,
@@ -388,7 +393,7 @@ mod tests {
             forward: [
                 name graph_name status pull has_layers
                 repair remake_staged stage verify_staged commit_staged open_object remove_image
-                image_view leftovers check collect usage lock_unused_layers open_file open_additional holds profile
+                image_view leftovers check collect destroy usage lock_unused_layers open_file open_additional holds profile
                 check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep
             ];
             fn capabilities(&self) -> &Capabilities {

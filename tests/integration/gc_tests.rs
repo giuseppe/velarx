@@ -5,18 +5,18 @@
 use crate::common::*;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use velarx_config::StorageConfig;
+use velarx_config::StorePaths;
 use velarx_content::pull::holds;
 use velarx_core::services::{GcOptions, GcService};
 use velarx_db::{Database, RecordState};
 use velarx_storage::StorageLock;
 
 fn gc(e: &Env) -> GcService {
-    let storage = StorageConfig {
+    let paths = StorePaths {
         root: e._tmp.path().to_path_buf(),
-        ..Default::default()
+        store: e._tmp.path().to_path_buf(),
     };
-    GcService::new(e.db.clone(), &storage, e.service.storage().clone())
+    GcService::new(e.db.clone(), &paths, e.service.storage().clone())
 }
 
 fn layer(name: &'static str, data: &[u8]) -> Built {

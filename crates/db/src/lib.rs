@@ -407,6 +407,27 @@ impl Database {
         &self.conn
     }
 
+    /// Remove the database at `path` and the files that go with it (the
+    /// log and the shared memory of SQLite, the notice file of the
+    /// changes, the mark of a log not synced).  A file that is not there is
+    /// no error.
+    pub fn remove_files(path: &Path) -> std::io::Result<()> {
+        for suffix in ["", "-wal", "-shm", "-changes", volatile::UNSYNCED] {
+            let mut file = path.as_os_str().to_owned();
+            file.push(suffix);
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("remove {}: {e}", Path::new(&file).display()),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The size of the write-ahead log, 0 when there is none.
     pub fn wal_size(&self) -> u64 {
         let Some(path) = &self.path else {

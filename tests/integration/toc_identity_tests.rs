@@ -630,11 +630,11 @@ async fn test_lazy_and_eager_pulls_of_one_image_make_one_layer() {
         assert!(erofs.is_file());
         e.service.remove(&again.id, false).await.unwrap();
         assert!(e.db.list_layers().await.unwrap().is_empty());
-        let storage = velarx_config::StorageConfig {
+        let paths = velarx_config::StorePaths {
             root: e._tmp.path().to_path_buf(),
-            ..Default::default()
+            store: e._tmp.path().to_path_buf(),
         };
-        velarx_core::services::GcService::new(e.db.clone(), &storage, e.service.storage().clone())
+        velarx_core::services::GcService::new(e.db.clone(), &paths, e.service.storage().clone())
             .collect(Default::default())
             .await
             .unwrap();

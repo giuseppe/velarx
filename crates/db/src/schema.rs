@@ -191,8 +191,8 @@ CREATE TABLE IF NOT EXISTS layers (
     -- error, never a layer without fs-verity.  NULL on a file system without
     -- fs-verity.
     sealed INTEGER,
-    -- the threshold the EROFS image was made with (`[storage]
-    -- inline_threshold`, `pull --inline-threshold`): the regular files of 1
+    -- the threshold the EROFS image was made with (the store option
+    -- `inline_threshold`): the regular files of 1
     -- to `inline` bytes are in the image itself, -1 every file, 0 none; they
     -- are listed in `inlined_files`, not in `files`
     inline INTEGER NOT NULL DEFAULT 0,

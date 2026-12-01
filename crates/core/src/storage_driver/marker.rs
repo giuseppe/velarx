@@ -29,7 +29,7 @@ struct Marker {
 /// Check the marker of the store at `path` against `kind` and the store the
 /// database `db` fills, and write it when the store has none.
 pub async fn claim(path: &Path, kind: StoreKind, db: &Database) -> io::Result<()> {
-    let file = path.join(FILE);
+    let file = file(path);
     let found: Option<Marker> = match std::fs::read_to_string(&file) {
         Ok(text) => Some(
             toml::from_str(&text)
@@ -70,6 +70,11 @@ pub async fn claim(path: &Path, kind: StoreKind, db: &Database) -> io::Result<()
         )));
     }
     Ok(())
+}
+
+/// The file of the marker of the store at `path`.
+pub fn file(path: &Path) -> std::path::PathBuf {
+    path.join(FILE)
 }
 
 #[cfg(test)]

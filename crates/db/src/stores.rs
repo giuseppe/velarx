@@ -115,18 +115,21 @@ impl Database {
         })
     }
 
-    /// The database of the store `storage`, with those of the additional
-    /// image stores `additional` under it.  An additional store that is busy (its
+    /// The database of the engine whose files are at `paths`, which reads
+    /// the files of the layers in the store directory, with those of the
+    /// additional image stores `additional` under it.  An additional store that is busy (its
     /// database has a write-ahead log or a journal: another velarx runs on
     /// it, or one ended and left it) is skipped with a warning; one that
     /// cannot be used otherwise (absent, or of another schema version)
     /// fails the open and the error names it.
     pub async fn open_store(
-        storage: &velarx_config::StorageConfig,
+        paths: &velarx_config::StorePaths,
         additional: &[std::path::PathBuf],
     ) -> DbResult<Self> {
-        let main = Database::open(storage.database_path()).await?;
-        let own = std::fs::canonicalize(&storage.root).ok();
+        let main = Database::open(paths.database())
+            .await?
+            .with_layer_files(Arc::new(layer_files::Directory(paths.store.clone())));
+        let own = std::fs::canonicalize(&paths.root).ok();
         let mut more = Vec::new();
         for root in additional {
             if own.is_some() && std::fs::canonicalize(root).ok() == own {
@@ -712,9 +715,9 @@ mod tests {
             db.checkpoint().await.unwrap();
         }
         std::fs::create_dir_all(store("main")).unwrap();
-        let storage = velarx_config::StorageConfig {
+        let storage = velarx_config::StorePaths {
             root: store("main"),
-            ..Default::default()
+            store: store("main"),
         };
         let stores = |names: &[&str]| names.iter().map(|n| store(n)).collect::<Vec<_>>();
         let db = Database::open_store(&storage, &stores(&["old", "same"]))

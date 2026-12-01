@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
-use velarx_config::StorageConfig;
+use velarx_config::StorePaths;
 use velarx_content::pull::holds;
 use velarx_core::services::{CheckService, GcOptions, GcService};
 use velarx_db::Database;
@@ -118,11 +118,11 @@ impl Shared {
 }
 
 fn gc_of(db: &Database, root: &Path, service: &velarx_core::services::ImageService) -> GcService {
-    let storage = StorageConfig {
+    let paths = StorePaths {
         root: root.to_path_buf(),
-        ..Default::default()
+        store: root.to_path_buf(),
     };
-    GcService::new(db.clone(), &storage, service.storage().clone())
+    GcService::new(db.clone(), &paths, service.storage().clone())
 }
 
 impl Other {

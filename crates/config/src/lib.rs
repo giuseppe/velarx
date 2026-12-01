@@ -69,6 +69,10 @@ pub struct Config {
     /// The file this configuration was read from, when there was one.
     #[serde(skip)]
     pub source: Option<std::path::PathBuf>,
+    /// `--storage-opt`: options of the store the engine writes to, over
+    /// the `options` of its `[[store]]`.
+    #[serde(skip)]
+    pub storage_opts: toml::Table,
 }
 
 /// `[api]`: the keys of `velarx-api` (`crates/api/src/config.rs` reads them).
@@ -844,6 +848,8 @@ pub const ENV_CDI_SPEC_DIRS: &str = "VELARX_CDI_SPEC_DIRS";
 pub const ENV_EVENTS_LOGGER: &str = "VELARX_EVENTS_LOGGER";
 /// The driver of `--storage-driver`: only the kind of the store.
 pub const ENV_STORAGE_DRIVER: &str = "VELARX_STORAGE_DRIVER";
+/// The `NAME=VALUE` options of `--storage-opt`, separated by U+001F.
+pub const ENV_STORAGE_OPTS: &str = "VELARX_STORAGE_OPTS";
 
 /// podman's `--runtime`: a path, or a name looked up in PATH and where
 /// runtimes are installed; podman's words when there is none.
@@ -1019,12 +1025,6 @@ pub struct StorageConfig {
     /// cannot hold the chain is refused, and `--security-opt verity=off` too).
     #[serde(default)]
     pub verity_chain: VerityChain,
-    /// The regular files of 1 to this many bytes that a layer made here
-    /// (a pull, a load, a build, a commit, an import) holds in its EROFS
-    /// image instead of as objects of the store: 0 (the default) none, -1
-    /// every file.  `velarx pull --inline-threshold` sets it for one pull.
-    #[serde(default)]
-    pub inline_threshold: i64,
 }
 
 /// The `[storage] verity_chain` setting.
@@ -1063,18 +1063,52 @@ impl StoreKind {
         }
     }
 
-    /// The `options` of a store of this kind are ones it knows.
+    /// The `options` of a store of this kind are ones it knows, with values
+    /// it accepts.
     fn check_options(self, options: &toml::Table) -> Result<(), String> {
         match self {
-            // (its settings are the ones of [storage]: they are used by the
-            // images the engine makes, whatever the store)
-            Self::Composefs => match options.keys().next() {
-                None => Ok(()),
-                Some(key) => Err(format!(
-                    "the kind composefs has no option {key:?} (its settings are in [storage])"
-                )),
-            },
+            Self::Composefs => ComposefsStoreOptions::parse(options).map(drop),
         }
+    }
+}
+
+/// The `options` of a composefs store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ComposefsStoreOptions {
+    /// The regular files of 1 to this many bytes that a layer made here
+    /// (a pull, a load, a build, a commit, an import) holds in its EROFS
+    /// image instead of as objects of the store: 0 (the default) none, -1
+    /// every file.
+    pub inline_threshold: i64,
+}
+
+impl ComposefsStoreOptions {
+    /// The options in `options`: an error names the driver and the option
+    /// when it is not one of them or its value is not one.
+    pub fn parse(options: &toml::Table) -> Result<Self, String> {
+        let mut parsed = Self::default();
+        for (name, value) in options {
+            match (name.as_str(), value.as_integer()) {
+                ("inline_threshold", Some(t)) if t >= -1 => parsed.inline_threshold = t,
+                ("inline_threshold", _) => {
+                    let value = match value {
+                        toml::Value::Integer(i) => i.to_string(),
+                        toml::Value::String(s) => format!("{s:?}"),
+                        other => format!("{other:?}"),
+                    };
+                    return Err(format!(
+                        "the driver composefs: inline_threshold = {value}: -1 (every file), \
+                         0 (none) or a size in bytes"
+                    ));
+                }
+                _ => {
+                    return Err(format!(
+                        "the driver composefs has no option {name:?} (it has inline_threshold)"
+                    ))
+                }
+            }
+        }
+        Ok(parsed)
     }
 }
 
@@ -1123,11 +1157,24 @@ impl Config {
         self.own_store().map_or_else(StoreKind::default, |s| s.kind)
     }
 
-    /// The root of the store the engine writes to.
-    pub fn store_path(&self) -> &Path {
-        self.own_store()
-            .and_then(|s| s.path.as_deref())
-            .unwrap_or(&self.storage.root)
+    /// Where the engine keeps its files: see [`StorePaths`].
+    pub fn paths(&self) -> StorePaths {
+        let store = self.own_store().and_then(|s| s.path.as_deref());
+        StorePaths {
+            root: self.storage.root.clone(),
+            store: store.unwrap_or(&self.storage.root).to_path_buf(),
+        }
+    }
+
+    /// The options of the composefs store the engine writes to: those of
+    /// its `[[store]]`, and over them `--storage-opt`.
+    pub fn composefs_options(&self) -> Result<ComposefsStoreOptions, ConfigError> {
+        let mut options = self
+            .own_store()
+            .map(|s| s.options.clone())
+            .unwrap_or_default();
+        options.extend(self.storage_opts.clone());
+        ComposefsStoreOptions::parse(&options).map_err(ConfigError::Invalid)
     }
 
     /// The roots of the read-only stores: the `additional` of the entries
@@ -1225,13 +1272,32 @@ fn default_fsverity() -> bool {
     true
 }
 
-impl StorageConfig {
-    pub fn staging_dir(&self) -> PathBuf {
-        self.root.join("staging")
+/// Where the engine keeps its files, the one place every user takes them
+/// from.  The root (`[storage] root`) keeps the engine's state: the database,
+/// the shared checkpoints, the build directory.  The store directory (the
+/// `path` of the `rw` `[[store]]`, the root when it has none) keeps what the
+/// store holds: its marker, the data of the driver, the files of the layers,
+/// the staging area, the locks and the lock of the store.  The staging area
+/// is there so that what a pull stages is on the file system of the files
+/// it becomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorePaths {
+    pub root: PathBuf,
+    pub store: PathBuf,
+}
+
+impl StorePaths {
+    pub fn database(&self) -> PathBuf {
+        self.root.join("db.sqlite")
     }
 
-    pub fn database_path(&self) -> PathBuf {
-        self.root.join("db.sqlite")
+    pub fn staging(&self) -> PathBuf {
+        self.store.join("staging")
+    }
+
+    /// The directory of the work of the builds.
+    pub fn build(&self) -> PathBuf {
+        self.root.join("build")
     }
 }
 
@@ -1462,7 +1528,6 @@ impl Default for StorageConfig {
             sync: SyncMode::default(),
             composefs_digests: ComposefsDigests::default(),
             verity_chain: VerityChain::default(),
-            inline_threshold: 0,
         }
     }
 }
@@ -1524,8 +1589,8 @@ impl Config {
     /// whether it exists can't be told.
     /// What podman's global options say (`--root`, `--runroot`,
     /// `--cgroup-manager`, `--runtime-flag`, `--hooks-dir`,
-    /// `--events-backend`, which the command line gives its processes in
-    /// the environment) takes the place of the file's.
+    /// `--events-backend`, `--storage-opt`, which the command line gives
+    /// its processes in the environment) takes the place of the file's.
     pub fn load_or_default<P: AsRef<Path>>(path: P) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let mut config = if path.try_exists()? {
@@ -1604,6 +1669,9 @@ impl Config {
                 )));
             }
         }
+        if let Some(opts) = env(ENV_STORAGE_OPTS) {
+            self.apply_storage_opts(&opts.to_string_lossy())?;
+        }
         if let Some(flags) = env(ENV_RUNTIME_FLAGS) {
             self.server.runtime_args.extend(
                 flags
@@ -1616,6 +1684,24 @@ impl Config {
         Ok(())
     }
 
+    /// `--storage-opt`: the `NAME=VALUE` options in `opts`, which the driver
+    /// of the store checks.
+    fn apply_storage_opts(&mut self, opts: &str) -> Result<(), ConfigError> {
+        let invalid = |msg: String| ConfigError::Invalid(format!("--storage-opt: {msg}"));
+        for opt in opts.split('\u{1f}').filter(|o| !o.is_empty()) {
+            let (name, value) = opt
+                .split_once('=')
+                .ok_or_else(|| invalid(format!("{opt:?} is not NAME=VALUE")))?;
+            let value = value
+                .parse()
+                .map_or_else(|_| toml::Value::String(value.into()), toml::Value::Integer);
+            self.storage_opts.insert(name.into(), value);
+        }
+        self.store_kind()
+            .check_options(&self.storage_opts)
+            .map_err(invalid)
+    }
+
     /// Refuse settings that do not mean what they say.  The processes that
     /// act on them (the daemon, the services) call this after loading; the
     /// client only reads the socket and does not carry the checks.
@@ -1626,12 +1712,6 @@ impl Config {
             }
         }
         self.check_stores()?;
-        let t = self.storage.inline_threshold;
-        if t < -1 {
-            return Err(ConfigError::Invalid(format!(
-                "[storage] inline_threshold = {t}: -1 (every file), 0 (none) or a size in bytes"
-            )));
-        }
         let c = &self.containers.cgroups;
         if !c.is_empty() && !CGROUPS_MODES.contains(&c.as_str()) {
             return Err(ConfigError::Invalid(format!(
@@ -1954,7 +2034,7 @@ mod tests {
         let c = parse("[storage]\nroot = \"/s/store\"\n").unwrap();
         assert!(c.store.is_empty());
         assert_eq!(c.store_kind(), StoreKind::Composefs);
-        assert_eq!(c.store_path(), Path::new("/s/store"));
+        assert_eq!(c.paths().store, Path::new("/s/store"));
         assert!(c.additional_stores().is_empty());
     }
 
@@ -1978,7 +2058,11 @@ mode = "ro"
         )
         .unwrap();
         assert_eq!(c.store_kind(), StoreKind::Composefs);
-        assert_eq!(c.store_path(), Path::new("/s/data"));
+        // the store has its own directory, the engine's state stays at the root
+        let paths = c.paths();
+        assert_eq!(paths.store, Path::new("/s/data"));
+        assert_eq!(paths.database(), Path::new("/s/store/db.sqlite"));
+        assert_eq!(paths.staging(), Path::new("/s/data/staging"));
         assert_eq!(
             c.additional_stores(),
             [PathBuf::from("/mnt/a"), PathBuf::from("/mnt/b")]
@@ -1988,7 +2072,7 @@ mode = "ro"
             "[storage]\nroot = \"/s/store\"\n[[store]]\nname = \"s\"\nkind = \"composefs\"\n",
         )
         .unwrap();
-        assert_eq!(c.store_path(), Path::new("/s/store"));
+        assert_eq!(c.paths().store, Path::new("/s/store"));
     }
 
     #[test]
@@ -2013,9 +2097,15 @@ mode = "ro"
             assert!(e.contains(words), "{e}");
         };
         refused(
-            store("options = { inline_threshold = 1 }"),
-            "no option \"inline_threshold\"",
+            store("options = { fsverity = 1 }"),
+            "the driver composefs has no option \"fsverity\"",
         );
+        for bad in ["-2", "\"4k\"", "true"] {
+            refused(
+                store(&format!("options = {{ inline_threshold = {bad} }}")),
+                "the driver composefs: inline_threshold",
+            );
+        }
         refused(store("mode = \"ro\""), "needs a path");
         refused(
             "[[store]]\nkind = \"composefs\"\n".into(),
@@ -2032,7 +2122,7 @@ mode = "ro"
         refused(store("mode = \"rw\"\nsize = 1"), "unknown field `size`");
         // a read-only store alone: the engine writes to the one at the root
         let c = parse(&store("mode = \"ro\"\npath = \"/x\"")).unwrap();
-        assert_eq!(c.store_path(), c.storage.root);
+        assert_eq!(c.paths().store, c.storage.root);
         assert_eq!(c.additional_stores(), [PathBuf::from("/x")]);
     }
 
@@ -2296,14 +2386,54 @@ mode = "ro"
     }
 
     #[test]
-    fn inline_threshold_is_zero_unless_the_storage_says_otherwise() {
-        assert_eq!(parse("").unwrap().storage.inline_threshold, 0);
-        let get = |v: &str| parse(&format!("[storage]\ninline_threshold = {v}\n"));
-        assert_eq!(get("4096").unwrap().storage.inline_threshold, 4096);
-        assert_eq!(get("-1").unwrap().storage.inline_threshold, -1);
-        let err = get("-2").unwrap_err().to_string();
-        assert!(err.contains("inline_threshold"), "{err}");
-        assert!(get("\"4k\"").is_err());
+    fn inline_threshold_is_zero_unless_the_store_says_otherwise() {
+        let threshold = |c: &Config| c.composefs_options().unwrap().inline_threshold;
+        assert_eq!(threshold(&parse("").unwrap()), 0);
+        let get = |v: &str| {
+            parse(&format!(
+                "[[store]]\nname = \"s\"\nkind = \"composefs\"\noptions = {{ inline_threshold = {v} }}\n"
+            ))
+        };
+        assert_eq!(threshold(&get("4096").unwrap()), 4096);
+        assert_eq!(threshold(&get("-1").unwrap()), -1);
+        assert!(get("-2").is_err());
+        // the key of [storage] is gone
+        assert!(parse("[storage]\ninline_threshold = 1\n").is_err());
+    }
+
+    #[test]
+    fn storage_opt_replaces_the_options_of_the_store() {
+        let with = |text: &str, opts: &str| {
+            let mut c = parse(text).unwrap();
+            c.apply_global_options(|n| (n == ENV_STORAGE_OPTS).then(|| opts.into()))
+                .map(|()| c)
+        };
+        let threshold = |c: Config| c.composefs_options().unwrap().inline_threshold;
+        // no [[store]]: the options of the store at [storage] root
+        assert_eq!(threshold(with("", "inline_threshold=64").unwrap()), 64);
+        assert_eq!(
+            threshold(with("", "inline_threshold=64\u{1f}inline_threshold=-1").unwrap()),
+            -1
+        );
+        assert!(with("", "inline_threshold=1").unwrap().store.is_empty());
+        // over the entry's own
+        let text = "[[store]]\nname = \"s\"\nkind = \"composefs\"\npath = \"/s\"\n\
+                    options = { inline_threshold = 8 }\n";
+        let c = with(text, "inline_threshold=16").unwrap();
+        assert_eq!((c.store.len(), c.paths().store), (1, PathBuf::from("/s")));
+        assert_eq!(threshold(c), 16);
+        for (opts, words) in [
+            (
+                "fsverity=on",
+                "the driver composefs has no option \"fsverity\"",
+            ),
+            ("inline_threshold=big", "inline_threshold = \"big\""),
+            ("inline_threshold=-2", "inline_threshold = -2"),
+            ("inline_threshold", "not NAME=VALUE"),
+        ] {
+            let e = with("", opts).unwrap_err().to_string();
+            assert!(e.contains("--storage-opt") && e.contains(words), "{e}");
+        }
     }
 
     #[test]

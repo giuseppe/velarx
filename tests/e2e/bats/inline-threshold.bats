@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-# The inline threshold N: `pull --inline-threshold=N` and `[storage]
-# inline_threshold` put every regular file of 1..N bytes (-1: every file)
+# The inline threshold N: `--storage-opt inline_threshold=N` and the option
+# `inline_threshold` of a `[[store]]` put every regular file of 1..N bytes (-1: every file)
 # into the EROFS image of its layer, so that a store on NFS has fewer, bigger
 # files; the bigger files stay objects of the store and a lazy pull still
 # fetches them on demand.  What is tested: the files that are held and the
@@ -70,7 +70,7 @@ built_sums () { # image
     content_ok "$IMAGE"
 }
 
-@test "a pull without the flag and without the setting is N=0" {
+@test "a pull without --storage-opt and without the option is N=0" {
     inline_fresh default
     sh_ image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; e2e_die "the pull fails"; }
     expect_objects "$STORE" 0
@@ -133,39 +133,52 @@ built_sums () { # image
     done
 }
 
-@test "[storage] inline_threshold is the threshold of a pull, the flag the one of a pull" {
-    inline_fresh cfg4096 "inline_threshold = 4096"
+@test "the store option is the threshold of a pull, --storage-opt the one of a command" {
+    inline_fresh cfg4096 "" "" "options = { inline_threshold = 4096 }"
     sh_ image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; e2e_die "the pull fails"; }
     expect_objects "$STORE" 4096
     expect_inlined "$STORE" 4096
     content_ok "$IMAGE"
-    inline_fresh cfgflag "inline_threshold = 4096"
+    inline_fresh cfgflag "" "" "options = { inline_threshold = 4096 }"
     pull_n 0 "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; e2e_die "the pull fails"; }
     expect_objects "$STORE" 0
     expect_inlined "$STORE" 0
-    inline_fresh cfgall "inline_threshold = -1"
+    inline_fresh cfgall "" "" "options = { inline_threshold = -1 }"
     sh_ image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; e2e_die "the pull fails"; }
     expect_objects "$STORE" -1
 }
 
-@test "a threshold below -1 or that is no number is refused before anything is pulled" {
+@test "a --storage-opt that the driver does not take is refused before anything is pulled" {
     inline_fresh bad
     local out rc
     for n in -2 many 1.5; do
         out=$(pull_n "$n" "$IMAGE" 2>&1); rc=$?
-        check "--inline-threshold=$n fails" 1 "$([ $rc != 0 ] && echo 1 || echo 0)"
-        check_match "and names the flag" "inline-threshold" "$out"
+        check "inline_threshold=$n fails" 1 "$([ $rc != 0 ] && echo 1 || echo 0)"
+        check_match "and names the driver and the option" "composefs: inline_threshold = " "$out"
     done
+    out=$("$BIN/velarx" --config "$WORKDIR/bad.toml" --storage-opt fsverity=on image list 2>&1); rc=$?
+    check "an option the driver has not fails" 1 "$([ $rc != 0 ] && echo 1 || echo 0)"
+    check_match "and names the driver and the option" 'the driver composefs has no option "fsverity"' "$out"
+    # (the engine service has the options of the configuration)
+    out=$(sh_ --storage-opt inline_threshold=64 image pull --tls-verify=false "$IMAGE" 2>&1); rc=$?
+    check "with --socket it fails" 125 $rc
+    check_match "and says why" "--storage-opt: the engine has the settings of its own configuration" "$out"
+    out=$("$BIN/velarx" --config "$WORKDIR/bad.toml" --storage-opt inline_threshold=64 image pull --lazy --tls-verify=false "$IMAGE" 2>&1); rc=$?
+    check "a lazy pull with it fails" 1 "$([ $rc != 0 ] && echo 1 || echo 0)"
+    check_match "and says why" "--storage-opt: a lazy pull is made by the engine service of the store" "$out"
     check "nothing was pulled" 0 "$(objects "$STORE")"
     inline_stop
     cat > "$WORKDIR/badcfg.toml" <<EOT
 [storage]
 root = "$WORKDIR/badcfg-store"
-inline_threshold = -2
+[[store]]
+name = "main"
+kind = "composefs"
+options = { inline_threshold = -2 }
 EOT
     out=$("$BIN/velarx" --config "$WORKDIR/badcfg.toml" image list 2>&1); rc=$?
-    check "a setting below -1 fails" 1 "$([ $rc != 0 ] && echo 1 || echo 0)"
-    check_match "and names the setting" "inline_threshold" "$out"
+    check "an option below -1 fails" 1 "$([ $rc != 0 ] && echo 1 || echo 0)"
+    check_match "and names the driver and the option" "composefs: inline_threshold = -2" "$out"
 }
 
 # --- the first threshold wins --------------------------------------------------
@@ -269,8 +282,8 @@ EOT
 # --- a lazy pull ---------------------------------------------------------------
 
 @test "lazy, N=4096: the held files are read with the registry gone, a bigger one waits for it" {
-    inline_fresh lazy
-    pull_n 4096 "$IMAGE" --lazy > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; e2e_die "the lazy pull fails"; }
+    inline_fresh lazy "" "" "options = { inline_threshold = 4096 }"
+    sh_ image pull --tls-verify=false --lazy "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; e2e_die "the lazy pull fails"; }
     before=$(find "$STORE" -name '*.erofs' -printf '%i\n' | sort | tr '\n' ' ')
     [ -n "$before" ] || e2e_die "the lazy pull made no image of its layer"
     # (sh, sha256sum and their libraries are above N: one run fetches them
@@ -299,8 +312,8 @@ EOT
 }
 
 @test "lazy, N=-1: nothing is lazy, the pull is complete when it ends" {
-    inline_fresh lazyall
-    pull_n -1 "$IMAGE" --lazy > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; e2e_die "the lazy pull fails"; }
+    inline_fresh lazyall "" "" "options = { inline_threshold = -1 }"
+    sh_ image pull --tls-verify=false --lazy "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; e2e_die "the lazy pull fails"; }
     inline_registry_stop
     check "no pull is in progress" 0 "$(sh_ image pulls 2>&1 | grep -c 'thr/data')"
     expect_objects "$STORE" -1
@@ -314,7 +327,7 @@ EOT
 @test "build and commit make layers with the configured threshold" {
     local n
     for n in 4096 -1; do
-        inline_fresh "make$n" "inline_threshold = $n"
+        inline_fresh "make$n" "" "" "options = { inline_threshold = $n }"
         pull_n 0 "$IMAGE" > /dev/null 2>&1 || e2e_die "the pull fails"
         sh_ image build -q --network none --timestamp 1000000000 -t localhost/inl-built:1 -f "$WORKDIR/ctx/Containerfile" "$WORKDIR/ctx" > "$WORKDIR/build.out" 2>&1 ||
             { cat "$WORKDIR/build.out" >&2; e2e_die "the build fails with N=$n"; }
@@ -365,13 +378,13 @@ EOT
     pull_n 0 "$IMAGE" > /dev/null 2>&1 || e2e_die "the pull fails"
     sh_ image save -o "$WORKDIR/saved.tar" "$IMAGE" > /dev/null 2>&1 || e2e_die "the save fails"
     for n in 4096 -1; do
-        inline_fresh "load$n" "inline_threshold = $n"
+        inline_fresh "load$n" "" "" "options = { inline_threshold = $n }"
         sh_ image load -q -i "$WORKDIR/saved.tar" > "$WORKDIR/load.out" 2>&1 ||
             { cat "$WORKDIR/load.out" >&2; e2e_die "the load fails with N=$n"; }
         expect_objects "$STORE" "$n"
         expect_inlined "$STORE" "$n"
         content_ok "$IMAGE"
-        inline_fresh "import$n" "inline_threshold = $n"
+        inline_fresh "import$n" "" "" "options = { inline_threshold = $n }"
         sh_ image import "$WORKDIR/rootfs.tar" localhost/inl-imported:1 > "$WORKDIR/import.out" 2>&1 ||
             { cat "$WORKDIR/import.out" >&2; e2e_die "the import fails with N=$n"; }
         expect_objects "$STORE" "$n"

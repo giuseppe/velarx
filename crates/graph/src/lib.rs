@@ -1349,6 +1349,13 @@ pub trait LayerStore: Send + Sync + 'static {
     /// nothing is removed.
     fn sweep(&self, live: &HashSet<String>, dry_run: bool) -> DriverResult<Swept>;
 
+    /// Remove everything the driver keeps in the store: the files of its
+    /// layers, their images and whatever else it made.  The engine calls it
+    /// once, when it resets the store, after it removed every image and
+    /// container; the engine never removes a driver's data by itself.  The
+    /// driver is not used afterwards.
+    fn destroy(&self) -> DriverResult<()>;
+
     /// Which of `layers` something uses right now (a kernel mount of the
     /// image of the layer, an image server that serves it), found without
     /// waiting and without a race with a mount: for the others it takes

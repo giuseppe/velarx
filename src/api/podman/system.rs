@@ -1000,7 +1000,7 @@ async fn prune_unused(
 fn collector(state: &AppState) -> velarx_core::services::GcService {
     velarx_core::services::GcService::new(
         state.db.clone(),
-        &state.config.storage,
+        &state.config.paths(),
         state.image_service.storage().clone(),
     )
 }
@@ -1052,6 +1052,49 @@ pub(crate) async fn prune_of(
     })
 }
 
+/// The refusal of `SystemReset` while a container runs, or while another
+/// process uses the store; otherwise the store is this process's alone
+/// until it ends (it starts again after the reset).
+pub(crate) async fn refuse_reset_of(state: &Arc<AppState>) -> ApiResult<()> {
+    if let Some(id) = super::containers::alive_of(state).await? {
+        return Err(ApiError::conflict(format!(
+            "container {id} is running: stop it before the reset"
+        )));
+    }
+    velarx_core::services::claim_store(&state.config.paths())
+        .map_err(|e| ApiError::conflict(e.to_string()))
+}
+
+/// `SystemReset`: everything the engine keeps removed, as a prune of all
+/// with the volumes does, the secrets (their data is not in the store) and
+/// the artifacts, then what the storage driver keeps and the engine's
+/// state in the store.  The caller asked [`refuse_reset_of`] first.
+pub(crate) async fn reset_of(state: &Arc<AppState>) -> ApiResult<()> {
+    remove_all_of(state).await?;
+    velarx_core::services::reset_store(&state.config.paths(), state.image_service.storage().clone())
+        .await
+        .map_err(|e| ApiError::internal(format!("cannot reset the store: {e}")))
+}
+
+/// What a reset removes through the engine: the containers, pods,
+/// networks, volumes, images, secrets and artifacts.
+async fn remove_all_of(state: &Arc<AppState>) -> ApiResult<()> {
+    prune_of(state, true, true, true, &Filters::default()).await?;
+    // (a container that cannot be removed, or one that started since the
+    // refusal was asked, is only warned of by the prune)
+    if let Some(left) = state.db.list_containers(true).await?.first() {
+        return Err(ApiError::internal(format!(
+            "container {} cannot be removed",
+            left.id
+        )));
+    }
+    super::secrets::remove_all_of(state).await?;
+    for artifact in super::artifacts::list_of(state).await? {
+        super::artifacts::remove_one(state, artifact.name).await?;
+    }
+    Ok(())
+}
+
 /// The checker of the store; `grace` is how long a leftover must be
 /// unchanged to be taken for one (the configuration's by default).
 fn checker(
@@ -1061,7 +1104,7 @@ fn checker(
     velarx_core::services::CheckService::new(
         state.db.clone(),
         state.image_service.clone(),
-        state.config.storage.staging_dir(),
+        state.config.paths().staging(),
     )
     .with_grace(grace.unwrap_or(std::time::Duration::from_secs(
         state.config.storage.check_leftover_age_secs,
@@ -1169,7 +1212,10 @@ mod df_tests {
         let state = test_store::state_in(dir.path()).await;
         test_store::image(&state, "img-a").await;
         assert_eq!(df_collect(&state).await.unwrap().images.len(), 1);
-        test_store::alter(&state, "ALTER TABLE layers DROP COLUMN diff_id_other");
+        test_store::alter(
+            &state,
+            "ALTER TABLE layers RENAME COLUMN diff_id_other TO gone",
+        );
         let Err(e) = df_collect(&state).await else {
             panic!("the disk usage of a store of another shape must fail");
         };

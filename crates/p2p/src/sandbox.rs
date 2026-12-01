@@ -84,8 +84,8 @@ pub fn paths(role: Role, config: &Config, settings: &Settings, config_path: &Pat
     }
     let staging = (role == Role::Content).then(|| {
         config
-            .storage
-            .staging_dir()
+            .paths()
+            .staging()
             .join(velarx_content::pull::staged_fetch::LAYERS)
     });
     Paths { readable, staging }
@@ -271,8 +271,15 @@ pub fn enter_role_thread(
     // dns_sockets times the containers of the node's subnet are more than
     // the soft limit of 1024)
     velarx_base::hardening::raise_open_files().map_err(|e| format!("RLIMIT_NOFILE: {e}"))?;
-    drop_privileges()?;
     let paths = paths(role, config, settings, config_path);
+    // (the staging is kept open for good: the store is used, which a
+    // reset waits for)
+    if paths.staging.is_some() {
+        let store = config.paths().store;
+        velarx_storage::users::hold(&store)
+            .map_err(|e| format!("{}: {e}", velarx_storage::users::path(&store).display()))?;
+    }
+    drop_privileges()?;
     // (the staging of the store, private as the engine makes it, opened:
     // the rule is the descriptor's)
     let staging = match &paths.staging {

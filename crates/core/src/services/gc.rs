@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::{debug, info, warn};
-use velarx_config::StorageConfig;
+use velarx_config::StorePaths;
 use velarx_content::pull::holds;
 use velarx_content::pull::staged::{PullState, Staging};
 use velarx_db::Database;
@@ -147,14 +147,8 @@ pub struct GcService {
 }
 
 impl GcService {
-    pub fn new(db: Database, storage: &StorageConfig, driver: Arc<dyn StorageDriver>) -> Self {
-        Self {
-            storage: driver,
-            db,
-            root: storage.root.clone(),
-            staging_dir: storage.staging_dir(),
-            lock_path: StorageLock::path(&storage.root),
-        }
+    pub fn new(db: Database, paths: &StorePaths, driver: Arc<dyn StorageDriver>) -> Self {
+        Self::of_store(driver, db, &paths.store, &paths.staging())
     }
 
     /// The collector of the store whose staging directory is `staging`, with
@@ -1132,7 +1126,7 @@ mod layer_tests {
     forward_storage_driver! {
         impl LayerStore for Counting {
             inner: inner;
-            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged open_object collect remove_image image_view leftovers check usage open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep];
+            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged open_object collect remove_image image_view leftovers check usage open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep destroy];
             fn lock_unused_layers(
                 &self,
                 layers: &[velarx_types::LayerKey],

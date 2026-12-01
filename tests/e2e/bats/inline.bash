@@ -5,7 +5,8 @@
 #   load helpers
 #   load inline
 #
-# The threshold N (`pull --inline-threshold=N`, `[storage] inline_threshold`)
+# The threshold N (`--storage-opt inline_threshold=N`, the option
+# `inline_threshold` of a `[[store]]`)
 # puts every regular file of 1..N bytes (-1: every file) into the EROFS image
 # of its layer; the bigger ones stay objects of the store.  This file makes
 # the image of the tests, a registry of their own (so that a test can stop it
@@ -192,11 +193,13 @@ inline_fresh () {
 }
 sh_ () { "$BIN/velarx" --socket "$SOCK" "$@"; }
 
-# pull_n N IMAGE [ARGS...]: pull IMAGE with the threshold N
+# pull_n N IMAGE [ARGS...]: pull IMAGE with the threshold N, by a command
+# that runs in an engine of its own on the store of the daemon
 pull_n () {
     local n=$1 img=$2
     shift 2
-    sh_ image pull --tls-verify=false --inline-threshold="$n" "$@" "$img"
+    "$BIN/velarx" --config "$WORKDIR/$NAME.toml" --storage-opt inline_threshold="$n" \
+        image pull --tls-verify=false "$@" "$img"
 }
 
 # objects STORE: how many files of the store are objects, and how many of

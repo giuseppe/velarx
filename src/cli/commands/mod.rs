@@ -359,7 +359,7 @@ fn run_unshare(
     ];
     let netns_run = rootless_netns.then(|| config.server.state_dir.join("networks"));
     Err(velarx_runtime::userns::rootless::unshare(
-        &config.storage.database_path(),
+        &config.paths().database(),
         &argv,
         &env,
         netns_run.as_deref(),

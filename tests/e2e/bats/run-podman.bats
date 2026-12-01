@@ -48,8 +48,8 @@ teardown_file () {
     check "-c after the image is the container's" "c" \
         "$(sh_ run --rm --network none -e X=c "$IMAGE" sh -c 'echo $X' 2>&1)"
     out=$(sh_ --storage-opt x=y ps 2>&1)
-    check "podman's --storage-opt is refused" 125 $?
-    check_match "and says why" "global option --storage-opt is not supported" "$out"
+    check "--storage-opt of no driver option is refused" 125 $?
+    check_match "and names the driver and the option" 'the driver composefs has no option "x"' "$out"
 
 }
 

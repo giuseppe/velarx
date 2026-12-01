@@ -77,7 +77,7 @@ static CAPABILITIES: Capabilities = Capabilities {
 };
 
 /// What the configuration says of the driver (`[storage] composefs` and
-/// `composefs_digests`).
+/// `composefs_digests`, the `options` of its `[[store]]`).
 #[derive(Debug, Clone)]
 pub struct ComposefsOptions {
     /// Whether the root file systems of containers are composefs images; else
@@ -93,6 +93,10 @@ pub struct ComposefsOptions {
     pub superblock_share: bool,
     /// What the manifests must say of the EROFS images of their layers.
     pub digests: ComposefsDigests,
+    /// The regular files of 1 to this many bytes that a layer made here
+    /// holds in its EROFS image instead of as objects of the store: 0 none,
+    /// -1 every file (the option `inline_threshold`).
+    pub inline_threshold: i64,
     /// The image server that serves the layers the kernel does not mount
     /// (`velarx-monitor --image-server`).
     pub server: ImageServer,
@@ -139,6 +143,7 @@ impl ComposefsOptions {
             kernel_mount: Err("not configured".into()),
             superblock_share: false,
             digests: ComposefsDigests::default(),
+            inline_threshold: 0,
             server,
         }
     }
@@ -2368,6 +2373,21 @@ impl LayerStore for ComposefsDriver {
         pool::sweep(&self.store, live, dry_run)
     }
 
+    fn destroy(&self) -> DriverResult<()> {
+        // (the objects and the images of the layers: the directory of the
+        // driver in the store, never the store itself, nor a mount below it)
+        let dir = cfs::root_of(self.store.root()).join(cfs::DIR);
+        // (a reset that stopped half way is run again)
+        match velarx_base::tree::remove_dir_all_confined(&dir) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(DriverError::storage(
+                NAME,
+                format!("remove {}: {e}", dir.display()),
+            )),
+        }
+    }
+
     fn usage(&self) -> DriverResult<Usage> {
         let objects = self.store.root();
         let files = objects::files_usage(objects);
@@ -3411,6 +3431,30 @@ mod tests {
             &crate::storage_driver::DriverOptions::new(options_for_tests(dir.path())),
         );
         assert_eq!(velarx_config::StoreKind::Composefs.name(), made.name());
+    }
+
+    /// `destroy` removes the objects and the images of the driver, its whole
+    /// directory, and nothing of the engine's nor of an additional store; a
+    /// second call is no error.
+    #[tokio::test]
+    async fn destroy_removes_the_directory_of_the_driver_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = driver_for_tests(dir.path()).await;
+        let other = tempfile::tempdir().unwrap();
+        let theirs = cfs::pool_dir(other.path()).join("ab");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("x"), "x").unwrap();
+        d.open_additional(&[other.path().to_path_buf()]).unwrap();
+        let objects = cfs::pool_dir(dir.path());
+        std::fs::create_dir_all(objects.join("ab")).unwrap();
+        std::fs::write(objects.join("ab").join("x"), "x").unwrap();
+        std::fs::write(cfs::images_dir(&objects).join("layer.erofs"), "x").unwrap();
+        std::fs::write(dir.path().join("store.toml"), "x").unwrap();
+        d.destroy().unwrap();
+        assert!(!dir.path().join(cfs::DIR).exists());
+        assert!(dir.path().join("store.toml").exists());
+        assert!(theirs.join("x").exists());
+        d.destroy().unwrap();
     }
 
     #[tokio::test]

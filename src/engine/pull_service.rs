@@ -44,6 +44,9 @@ impl PullService {
     fn connect(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
         let socket = self.config.engine_socket();
         let mut cmd = std::process::Command::new(velarx_base::spawn::sibling("velarx"));
+        // (the service is the store's: it has the options of the
+        // configuration, not the --storage-opt of the command that starts it)
+        cmd.env_remove(velarx_config::ENV_STORAGE_OPTS);
         // (what it does after the command ended is in its log)
         cmd.arg("--config")
             .arg(&self.config_path)
@@ -194,6 +197,13 @@ fn stats_of(s: Option<TransferStats>) -> velarx_core::services::TransferStats {
 #[async_trait::async_trait]
 impl PullHandOff for PullService {
     async fn pull_lazy(&self, reference: &str, options: &PullOptions) -> ImageResult<PullResult> {
+        if !self.config.storage_opts.is_empty() {
+            return Err(ImageError::Invalid(
+                "--storage-opt: a lazy pull is made by the engine service of the store, \
+                 which has the options of the configuration ([[store]] options)"
+                    .into(),
+            ));
+        }
         let mut conn = self.conn().await?;
         let spec = PullSpec {
             source: reference.to_string(),
@@ -204,7 +214,6 @@ impl PullHandOff for PullService {
             tls_verify: options.tls_verify,
             lazy: true,
             sources: options.sources.clone(),
-            inline_threshold: options.inline_threshold,
             ..Default::default()
         };
         let (access, fds) = sealed_access(&options.access)?;

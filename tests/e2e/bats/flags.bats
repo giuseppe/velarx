@@ -72,6 +72,12 @@ teardown_file () {
     out=$("$SH" --storage-driver vfs images 2>&1)
     check "--storage-driver vfs: the store is composefs" 125 $?
     check_match "--storage-driver vfs says so" 'the storage driver "vfs" is not the store'"'"'s: the store is "composefs"' "$out"
+    out=$("$SH" --storage-opt inline_threshold=big images 2>&1)
+    check "--storage-opt with a bad value" 125 $?
+    check_match "--storage-opt names the driver and the option" 'composefs: inline_threshold = "big"' "$out"
+    out=$("$SH" --storage-opt nosuch=1 images 2>&1)
+    check "--storage-opt of an option the driver has not" 125 $?
+    check_match "--storage-opt says which" 'the driver composefs has no option "nosuch"' "$out"
     out=$("$SH" --runtime nosuchruntime $G run --rm --network none localhost/e2e-other:1 true 2>&1)
     check "--runtime that is not there" 125 $?
     check_match "--runtime says so" "nosuchruntime.*not found" "$out"

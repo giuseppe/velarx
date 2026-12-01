@@ -26,6 +26,7 @@ mod persist;
 mod pod;
 pub mod podlogs;
 pub mod procpin;
+mod reset;
 mod retry;
 pub mod scope;
 mod secrets;
@@ -57,6 +58,7 @@ pub use lifecycle::{
 pub use logs::*;
 pub use network::*;
 pub use pod::*;
+pub use reset::{claim_store, reset_store};
 pub use retry::{retried, Attempt};
 pub use secrets::*;
 pub use server::*;

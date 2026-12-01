@@ -218,9 +218,14 @@ fn private_dir(p: &Path) -> io::Result<()> {
 }
 
 impl SharedCheckpoints {
+    /// The directory of the shared checkpoints of the store `storage_root`.
+    pub fn dir(storage_root: &Path) -> PathBuf {
+        storage_root.join("shared")
+    }
+
     /// The shared checkpoints of the store `storage_root`.
     pub fn new(storage_root: &Path) -> io::Result<Self> {
-        let root = storage_root.join("shared");
+        let root = Self::dir(storage_root);
         let this = Self {
             content: root.join("content"),
             shares: root.join("shares"),

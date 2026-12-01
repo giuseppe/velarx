@@ -528,11 +528,7 @@ type PullSpec (
 	lazy: bool,
 	# The fetchers of this pull, in the order they are asked (`--sources`);
 	# absent: `[pull] sources`
-	sources: ?[]string,
-	# The regular files of this many bytes or less that the layers this pull
-	# adds hold in their EROFS image (-1: every file, 0: none), as
-	# `--inline-threshold` says; absent: `[storage] inline_threshold`
-	inline_threshold: ?int
+	sources: ?[]string
 )
 
 # A layer of an image that cannot be pulled lazily, and why: `no_toc`,
@@ -3592,6 +3588,15 @@ method SystemPrune(all: bool, volumes: bool, build: bool, filters: []Filter) -> 
 # Check the store, and repair it as `spec` asks (podman's `system
 # check`).
 method SystemCheck(spec: CheckSpec) -> (report: CheckReport)
+
+# Remove everything the store holds (`system reset`): the
+# containers, the pods, the networks, the volumes, the images, the
+# secrets and the artifacts, then what the storage driver keeps and
+# the engine's state of the store (the database, the shared
+# checkpoints, the work of the builds).  Refused while a container
+# runs or another process uses the store.  The engine starts
+# again, on a new store.
+method SystemReset() -> ()
 
 # Collect the garbage of the store: the files (`files`) and the
 # layers (`layers`) no image and no container uses, the leftovers

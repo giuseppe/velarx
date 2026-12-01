@@ -232,16 +232,6 @@ composefs_digests = "check"
 #           digest and no accepted signature) is refused with the reason, and
 #           `--security-opt verity=off` is refused
 verity_chain = "auto"
-# The regular files of 1 to this many bytes that a layer made here (a pull,
-# a load, a build, a commit, an import) holds inside its EROFS image instead
-# of as objects of the store: 0 none (the default), -1 every file.  A layer
-# that is in the store keeps the value it was made with (`velarx rmi` and a
-# pull again make it with another).  `velarx pull --inline-threshold=N`
-# sets it for one pull.  The EROFS image then differs from the one of the
-# table of contents alone, so the digest a manifest states for it never
-# matches: `composefs_digests = "require"` refuses such a layer, and one
-# that is held to its record is checked against it
-inline_threshold = 0
 
 # The stores of the images (docs/STORAGE.md).  With none, one composefs store
 # is at [storage] root: the files named by their fs-verity digest and one
@@ -250,13 +240,26 @@ inline_threshold = 0
 # writes to one `rw` store at most (with none, to the one at [storage] root);
 # its directory has a marker, store.toml, that names its kind and an id the
 # database keeps too: a store of another kind, or one another engine writes
-# to, is not opened.
+# to, is not opened.  The directory of the store has the data of the driver,
+# the files of the layers, the staging area and the locks; [storage] root
+# keeps the database, the shared checkpoints and the work of the builds.
 # [[store]]
 # name = "local"
 # kind = "composefs"            # the only kind; any other value is an error
-# path = "/var/lib/velarx"      # default: [storage] root (the same file system)
+# path = "/var/lib/velarx"      # default: [storage] root
 # mode = "rw"                   # or "ro": the root of another velarx, read-only
-# options = {}                  # what only the kind knows (composefs: none)
+# # what only the kind knows, which it checks; `velarx --storage-opt
+# # NAME=VALUE` sets them for one command.  composefs has one:
+# #   inline_threshold  the regular files of 1 to this many bytes that a
+# #     layer made here (a pull, a load, a build, a commit, an import) holds
+# #     inside its EROFS image instead of as objects of the store: 0 none
+# #     (the default), -1 every file.  A layer that is in the store keeps the
+# #     value it was made with (`velarx rmi` and a pull again make it with
+# #     another).  The EROFS image then differs from the one of the table of
+# #     contents alone, so the digest a manifest states for it never
+# #     matches: `composefs_digests = "require"` refuses such a layer, and
+# #     one that is held to its record is checked against it
+# options = { inline_threshold = 0 }
 # Read-only stores of other velarx instances (their roots): their images
 # are found and run without a pull, and nothing in them is written or
 # collected.  A store is used when its owner has closed it cleanly (its

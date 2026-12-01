@@ -2,7 +2,7 @@
 # The reason of the inline threshold: an additional image store on NFS, with
 # the files of its layers held by the few EROFS images and not by many
 # object files.  Two machines: this host (root) fills a store with
-# `pull --inline-threshold=N` and exports it read-only; the second one
+# `--storage-opt inline_threshold=N` and exports it read-only; the second one
 # (E2E_NFS_HOST, root through ssh; a VM of 3 GB: it builds nothing, it runs
 # the prebuilt binaries in E2E_NFS_BINDIR, built for its libc, default
 # /var/tmp/two-hosts/bin as tests/p2p-rig/two-hosts.sh has them) mounts it and
@@ -151,10 +151,11 @@ additional = [\"$NFSDIR/mnt\"]"
     b_config "[[store]]
 name = \"main\"
 kind = \"composefs\"
+options = { inline_threshold = 64 }
 additional = [\"$NFSDIR/mnt\"]"
     b_daemon_start
     before=$(grep -c '/blobs/' "$WORKDIR/registry.log" 2> /dev/null || true)
-    b_sh image pull --lazy --tls-verify=false --inline-threshold=64 "$A_IP:${REG##*:}/thr/data:chunked" > "$WORKDIR/blazy.out" 2>&1
+    b_sh image pull --lazy --tls-verify=false "$A_IP:${REG##*:}/thr/data:chunked" > "$WORKDIR/blazy.out" 2>&1
     check "the lazy pull works" 0 $?
     check "no layer was asked of the registry" "$before" "$(grep -c '/blobs/' "$WORKDIR/registry.log" 2> /dev/null || true)"
     check "the container reads the files" "$(cat "$WORKDIR/data.sums")" "$(content_on_b "$A_IP:${REG##*:}/thr/data:chunked")"

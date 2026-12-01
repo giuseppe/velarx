@@ -92,7 +92,7 @@ store at `[storage] root`.
     [[store]]
     name = "local"
     kind = "composefs"            # the only kind there is
-    path = "/mnt/fast/velarx"     # the root of the store; default: [storage] root
+    path = "/mnt/fast/velarx"     # the store directory; default: [storage] root
     mode = "rw"                   # rw (the default) or ro
     options = {}                  # what only the kind knows, which it checks
     additional = ["/mnt/images/store"]   # read-only roots, see below
@@ -101,13 +101,22 @@ store at `[storage] root`.
 kinds there are.  The engine writes to one `rw` store at most; with none, it
 writes to the composefs store at `[storage] root`.  A `ro` store needs a
 `path`, the root of another velarx, and is used as an additional store, as the
-roots of `additional` are.  `[storage] root` keeps the database, the staging
-directory, the volumes and the profiles whatever `path` is, so `path` must be
-on the same file system as it, and only a store whose `path` is its root can
-be the additional store of another velarx.  The settings of the composefs
-driver (`inline_threshold`, `fsverity`, ...) stay in `[storage]`: `options` of
-a composefs store has no key yet and refuses any.  `--storage-driver` and
-`VELARX_STORAGE_DRIVER` can name only the kind of the store.
+roots of `additional` are.  `path` is the store directory, `[storage] root`
+the engine's root (see below): only a store whose `path` is its root can be
+the additional store of another velarx, which reads the database there.
+`options` is what only the kind knows, and the kind checks it: a composefs
+store has `inline_threshold` (below), and any other name or a value it does
+not take is an error that names the driver and the option.  The settings
+that are not the store's (`fsverity`, ...) are in `[storage]`.
+`--storage-opt NAME=VALUE` (repeatable, the last one of a name wins) is a
+global option that sets options for one command, over those of the `rw`
+store (or of the composefs store at `[storage] root` when none is
+configured).  It is the command's own engine that takes them: with
+`--socket`, `--remote`, `--url` or `VELARX_HOST` it is refused, and so is a
+lazy pull, which the engine service of the store makes with the options of
+the configuration.
+`--storage-driver` and `VELARX_STORAGE_DRIVER` can name only the kind of the
+store.
 
 The directory of the store the engine writes to has a marker, `store.toml`,
 written at its first use and checked at every open.  It names the kind and an
@@ -117,6 +126,52 @@ engine writes to it (the error names the store and both ids; if this engine
 is its writer, remove the marker).  The id goes with the directory, so a store
 that is moved, bind mounted or reached in another mount namespace is still
 the same.  The read-only stores need no marker: nothing writes to them.
+
+### Which files live where
+
+The engine takes every path below from one place (`StorePaths` of the
+configuration), so that nothing writes a file where another part reads it
+from elsewhere.  The store directory (`path`, `[storage] root` when it is not
+said) has what the store holds:
+
+| file | what |
+|---|---|
+| `store.toml` | the marker |
+| `composefs/` | the data of the driver: the objects, the EROFS images of the layers, their indexes, the profiles |
+| `layers/` | the table of contents and the tar-split of each layer |
+| `staging/` | what pulls stage, on the file system of the objects they become |
+| `locks/` | the locks of single things (the commit of a layer, the pause image) |
+| `storage.lock` | the lock of the store (pulls shared, the collection exclusive) |
+| `users.lock` | held by every process that keeps the store open (see "Reset") |
+
+The engine's root (`[storage] root`) has the engine's state: `db.sqlite` and
+its side files (the database reads the files of `layers/` in the store
+directory), `shared/` (the shared checkpoints), `build/` (the work of the
+builds) and `run/` (the image server of a store service).  The rest of the
+state of the engine (containers, volumes, secrets, the events log) is in
+`[server] root_dir`, and what lives only while the machine runs in `[server]
+state_dir`.
+
+### Reset
+
+`velarx system reset` gives a new store: it removes the containers, pods,
+networks, volumes, images, secrets and artifacts through the engine, then
+what the driver keeps (`destroy`), then the engine's state of the store: the
+marker, the database, `layers/`, `staging/`, `locks/`, the shared checkpoints
+and the work of the builds.  The configuration files, the events log (the
+history of the engine, not of the store) and the keys of velarx-p2p stay, and
+so do `storage.lock` and `users.lock`: a process that waits for them holds
+those files.  The engine starts again on the new store.
+
+A process that keeps the store open would go on with a database and a
+staging area that are gone, so each one (an engine, a store service,
+velarx-p2p) holds `users.lock` shared for as long as it lives, with a lock of
+`fcntl`, which the kernel releases at its end and whose holder it names.  The
+reset holds it exclusive before it removes anything: while another process
+uses the store, the reset is refused, naming its pid (stop that process, then
+run the reset again), and a process that starts during the reset waits for
+the engine to start again, then opens the new store.  The engine's own store
+service is a thread of its process and starts again with it.
 
 ## The driver traits
 
@@ -139,7 +194,9 @@ holds the file), `holds` says which keys it has as files of their own,
 `leftovers` finds (and, with `--repair`, removes) what nothing accounts for,
 `remove_files` and `sweep` remove the files no layer names (the engine keeps
 the index of the files each layer names, in its database, and tells the driver
-which keys are live), and `profile` gives the startup profile of an image.  The
+which keys are live), `profile` gives the startup profile of an image, and
+`destroy` removes everything the driver keeps in the store (`system reset` calls
+it, after it removed the images and the containers).  The
 table of contents and the tar-split of each layer, the database and the
 digests that identify a layer are the engine's, and are in `<store>/layers`
 and `db.sqlite`.
@@ -155,8 +212,9 @@ says `serve_content`, and nothing otherwise).
 
 ## Files inside the image
 
-`[storage] inline_threshold` (`velarx pull --inline-threshold=N` for one
-pull) makes the EROFS image of a layer hold the regular files of 1 to N bytes
+The store option `inline_threshold` (`options = { inline_threshold = N }` of
+a `[[store]]`, `velarx --storage-opt inline_threshold=N` for one command)
+makes the EROFS image of a layer hold the regular files of 1 to N bytes
 itself (-1: every file with content, 0, the default: none), as data of the
 image: they have no object, no `files` row and no stub.  With -1 a layer is
 one self-contained image, plus its table of contents and tar-split.  Files
@@ -165,7 +223,7 @@ threshold fetches the files of at most N bytes before it makes the image of a
 layer, keeps them staged with the layer until its completion commits it, and
 the rest comes on demand (with -1 nothing is left to come and the pull is
 complete at once).  The layers a pull, a load, a build, a commit or an import
-make take the configured value; only `pull` has the flag.  A layer the store
+make take the value of the store, or the one of `--storage-opt`.  A layer the store
 has, or has staged, keeps the value it was made with, silently, even when the
 command line says another; an image can have layers of different values
 (`velarx rmi` and a pull again make a layer with another).  A file the store
@@ -208,8 +266,10 @@ images, so a read-only NFS export of it works as an additional image store
 of other machines, rootful or rootless:
 
     # on the machine that fills it (the store is the one of --root)
-    [storage]
-    inline_threshold = -1
+    [[store]]
+    name = "fill"
+    kind = "composefs"
+    options = { inline_threshold = -1 }
 
     # on the others, after mounting the export read-only
     [[store]]
@@ -256,7 +316,7 @@ p2p service of another version is refused with an error.
 ## The model of the inline threshold
 
 `tools/verify/inline-model` is a model, written by hand in Lean, of the files a
-layer image holds itself (`inline_threshold`): the rule that picks them, where
+layer image holds itself (the store option `inline_threshold`): the rule that picks them, where
 the streaming writer of `layer_image` puts each one, the rows of
 `inlined_files` and the lookup of the content of a digest in the stores.  It
 proves, for every layer and every threshold, that the extents are exactly the

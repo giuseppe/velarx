@@ -887,6 +887,20 @@ pub enum SystemCommands {
         filter: Vec<String>,
     },
 
+    #[command(
+        about = "Remove all containers, pods, networks, volumes, images, secrets and artifacts and start with a new store",
+        long_about = "Remove all containers, pods, networks, volumes, images, secrets and artifacts, \
+                      the data of the store, its database, the shared checkpoints and the work of the \
+                      builds, and start with a new store.  The configuration and the events log are \
+                      kept.  Refused while a container runs or another process (another engine of \
+                      the store, a store service, a fetcher) uses the store."
+    )]
+    Reset {
+        /// Do not prompt for confirmation
+        #[arg(long, short)]
+        force: bool,
+    },
+
     #[command(about = "Run storage garbage collection")]
     Gc {
         /// Preview what would be deleted without actually deleting

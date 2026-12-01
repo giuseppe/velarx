@@ -297,7 +297,7 @@ pub(crate) mod test_store {
     /// Runs `sql` on the database of the store through a connection of its
     /// own (the daemon's sees the change at its next statement).
     pub(crate) fn alter(state: &AppState, sql: &str) {
-        rusqlite::Connection::open(state.config.storage.database_path())
+        rusqlite::Connection::open(state.config.paths().database())
             .unwrap()
             .execute_batch(sql)
             .unwrap();

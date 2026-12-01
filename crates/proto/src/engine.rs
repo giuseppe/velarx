@@ -813,11 +813,6 @@ pub struct PullSpec {
     /// absent: `[pull] sources`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<Vec<String>>,
-    /// The regular files of this many bytes or less that the layers this pull
-    /// adds hold in their EROFS image (-1: every file, 0: none), as
-    /// `--inline-threshold` says; absent: `[storage] inline_threshold`
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline_threshold: Option<i64>,
 }
 
 /// A layer of an image that cannot be pulled lazily, and why: `no_toc`,
@@ -1711,6 +1706,15 @@ pub trait EngineProxy {
         &mut self,
         spec: CheckSpec,
     ) -> zlink::Result<Result<SystemChecked, EngineError>>;
+
+    /// Remove everything the store holds (`system reset`): the
+    /// containers, the pods, the networks, the volumes, the images, the
+    /// secrets and the artifacts, then what the storage driver keeps and
+    /// the engine's state of the store (the database, the shared
+    /// checkpoints, the work of the builds).  Refused while a container
+    /// runs or another process uses the store.  The engine starts again, on
+    /// a new store.
+    async fn system_reset(&mut self) -> zlink::Result<Result<Ack, EngineError>>;
 
     /// Collect the garbage of the store.
     async fn system_collect(

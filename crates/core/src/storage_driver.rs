@@ -123,8 +123,8 @@ pub fn serving(
     db: &velarx_db::Database,
     config: &velarx_config::Config,
 ) -> std::io::Result<Arc<dyn LayerStore>> {
-    let storage = &config.storage;
-    let pool = Pool::open(config.store_path(), storage.sync, storage.verity_mode())?;
+    let (storage, paths) = (&config.storage, config.paths());
+    let pool = Pool::open(&paths.store, storage.sync, storage.verity_mode())?;
     let server = ImageServer::new(
         velarx_base::spawn::binary(),
         storage.root.join("run"),
@@ -134,7 +134,7 @@ pub fn serving(
         DriverParts {
             db: db.clone(),
             pool,
-            staging_dir: storage.staging_dir(),
+            staging_dir: paths.staging(),
             fsverity: storage.verity_mode(),
         },
         &DriverOptions {

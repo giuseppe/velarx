@@ -169,10 +169,7 @@ impl Inputs {
         // it is the same one)
         let mut config = config.clone();
         config.pull.worker_path.get_or_insert_with(|| exe.clone());
-        let staging = config
-            .storage
-            .staging_dir()
-            .join(crate::pull::staged::LAYERS);
+        let staging = config.paths().staging().join(crate::pull::staged::LAYERS);
         velarx_base::ipc::ensure_private_dir(&staging)
             .map_err(|e| no_fetcher(&staging.display().to_string(), e))?;
         let json = serde_json::to_vec(&RegistrySettings::of(&config))

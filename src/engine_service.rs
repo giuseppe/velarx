@@ -3396,6 +3396,48 @@ mod service {
             .map(|report| SystemChecked { report })
         }
 
+        /// Remove everything the store holds (`system reset`): the
+        /// containers, the pods, the networks, the volumes, the images, the
+        /// secrets and the artifacts, then what the storage driver keeps and
+        /// the engine's state of the store (the database, the shared
+        /// checkpoints, the work of the builds).  Refused while a container
+        /// runs or another process uses the store.  The engine starts
+        /// again, on a new store.
+        async fn system_reset(&self) -> Result<Ack, EngineError> {
+            self.api(ErrorKind::None, |state| async move {
+                podman::system::refuse_reset_of(&state).await
+            })
+            .await?;
+            // No call that changes something runs during the reset: those in
+            // progress finish first, those that come are asked again of the
+            // engine that follows, on the new store.  It follows whatever
+            // the reset did, which only it takes calls again.
+            self.calls.refuse_new(true);
+            let limit =
+                std::time::Duration::from_secs(self.state.config.server.shutdown_timeout_secs);
+            let busy = self.calls.drain(limit).await;
+            // (counted: a shutdown waits for the reset and its reply)
+            let _counted = self.calls.count_always();
+            let reset = if busy > 0 {
+                Err(EngineError::failed(format!(
+                    "{busy} calls that change something did not finish in {}s: nothing was reset",
+                    limit.as_secs()
+                )))
+            } else {
+                let state = self.state.clone();
+                match self
+                    .runtime
+                    .spawn(async move { podman::system::reset_of(&state).await })
+                    .await
+                {
+                    Ok(done) => done.map_err(|e| api_error(e, ErrorKind::None)),
+                    Err(e) => Err(EngineError::failed(format!("the reset stopped: {e}"))),
+                }
+            };
+            self.restart_now(false).await;
+            reset.map(|()| Ack {})
+        }
+
         /// Collect the garbage of the store: the files (`files`) and the
         /// layers (`layers`) no image and no container uses, the leftovers
         /// of pulls that are gone; with `dry_run`, only what would go.
@@ -3745,7 +3787,6 @@ mod service {
                     lazy: spec.lazy,
                     access,
                     sources: spec.sources,
-                    inline_threshold: spec.inline_threshold,
                 };
                 podman::images::pull::pull_images(&state, args, tx).await
             });
@@ -7532,7 +7573,6 @@ mod tests {
                         access: &Default::default(),
                         retry: Default::default(),
                         sources: None,
-                        inline_threshold: None,
                     },
                     &mut |_| {},
                 )

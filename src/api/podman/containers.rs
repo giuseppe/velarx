@@ -1022,6 +1022,18 @@ pub(crate) async fn prune_of(
     Ok((removed, space))
 }
 
+/// The id of a container that runs, is paused or is stopping, if there is
+/// one.
+pub(crate) async fn alive_of(state: &Arc<AppState>) -> ApiResult<Option<String>> {
+    for rec in state.db.list_containers(true).await? {
+        let info = loaded(state, rec).await?;
+        if info.status.alive() {
+            return Ok(Some(info.rec.id));
+        }
+    }
+    Ok(None)
+}
+
 /// Change the size of the terminal of a container.
 pub async fn resize_of(state: &Arc<AppState>, name: &str, h: i64, w: i64) -> ApiResult<()> {
     let rec = lifecycle::resolve(state, name).await?;

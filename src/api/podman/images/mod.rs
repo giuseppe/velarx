@@ -933,7 +933,7 @@ mod tests {
         drop(db);
         let path = dir.path().join("db.sqlite");
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("ALTER TABLE layers DROP COLUMN diff_id_other")
+        conn.execute_batch("ALTER TABLE layers RENAME COLUMN diff_id_other TO gone")
             .unwrap();
         drop(conn);
         let db = velarx_db::Database::open(&path).await.unwrap();

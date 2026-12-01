@@ -178,7 +178,7 @@ EOT
     stop_daemon
     cp "$WORKDIR/store/db.sqlite" "$WORKDIR/db.sqlite.good"
     # a store whose layers lack a column (a build of another shape)
-    sqlite3 "$WORKDIR/store/db.sqlite" "ALTER TABLE layers DROP COLUMN diff_id_other"
+    sqlite3 "$WORKDIR/store/db.sqlite" "ALTER TABLE layers RENAME COLUMN diff_id_other TO gone"
     e2e_start_daemon
     for cmd in "image ls" "image inspect $IMG" "system df"; do
         rc=0

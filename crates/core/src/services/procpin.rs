@@ -179,7 +179,7 @@ mod tests {
     velarx_graph::forward_storage_driver! {
         impl LayerStore for CannotTell {
             inner: inner;
-            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged open_object collect remove_image image_view leftovers check usage lock_unused_layers open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep];
+            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged open_object collect remove_image image_view leftovers check usage lock_unused_layers open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep destroy];
         }
     }
 

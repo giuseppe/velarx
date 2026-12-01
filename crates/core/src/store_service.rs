@@ -449,14 +449,18 @@ impl StoreService {
     /// process commit as well).
     pub async fn open(config: &Config) -> io::Result<Self> {
         // (a store nothing has used yet, without a daemon: an empty one)
-        std::fs::create_dir_all(&config.storage.root)?;
-        std::fs::create_dir_all(config.store_path())?;
-        let db = Database::open_store(&config.storage, &config.additional_stores())
+        let paths = config.paths();
+        std::fs::create_dir_all(&paths.root)?;
+        let store = paths.store.clone();
+        tokio::task::spawn_blocking(move || velarx_storage::users::hold(&store))
+            .await
+            .map_err(io::Error::other)??;
+        let db = Database::open_store(&paths, &config.additional_stores())
             .await
             .map_err(io::Error::other)?;
-        let staging = config.storage.staging_dir();
+        let staging = paths.staging();
         std::fs::create_dir_all(&staging)?;
-        crate::storage_driver::marker::claim(config.store_path(), config.store_kind(), &db).await?;
+        crate::storage_driver::marker::claim(&paths.store, config.store_kind(), &db).await?;
         let driver = crate::storage_driver::serving(&db, config)?;
         // (read once, and again when the shares change: this service sees
         // them change)
@@ -1635,7 +1639,7 @@ mod tests {
             },
             ..Default::default()
         };
-        let staging = config.storage.staging_dir();
+        let staging = config.paths().staging();
         std::fs::create_dir_all(&staging).unwrap();
         (
             crate::storage_driver::serving(db, &config).unwrap(),

@@ -13,6 +13,7 @@ pub(super) const VALUE_OPTIONS: &[&str] = &[
     "--runroot",
     "--tmpdir",
     "--storage-driver",
+    "--storage-opt",
     "--runtime",
     "--runtime-flag",
     "--cgroup-manager",
@@ -314,10 +315,6 @@ pub fn go_operand_error(e: &clap::Error, args: &[std::ffi::OsString]) -> Option<
 /// podman's global options that velarx does not have: refused with what
 /// to do instead, rather than ignored (a unit's `GlobalArgs=`).
 pub(super) const REFUSED_OPTIONS: &[(&str, &str)] = &[
-    (
-        "--storage-opt",
-        "velarx has a store of its own, configured in [storage]",
-    ),
     ("--imagestore", "velarx has a store of its own"),
     ("--conmon", "the monitor is velarx-monitor, next to velarx"),
     (
@@ -587,11 +584,6 @@ pub(super) const REFUSED_COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("system", "renumber", "velarx has no lock numbers"),
     (
-        "system",
-        "reset",
-        "remove the store by hand, after `velarx system prune --all --volumes`",
-    ),
-    (
         "quadlet",
         "install",
         "podman's Quadlet tooling; velarx runs podman's Quadlet units: `velarx quadlet enable`",
@@ -672,9 +664,8 @@ pub fn podman_layout(mut args: Vec<std::ffi::OsString>) -> Result<Vec<std::ffi::
         }
         let name = arg.split_once('=').map_or(arg, |(n, _)| n);
         if let Some((_, why)) = REFUSED_OPTIONS.iter().find(|(o, _)| *o == name) {
-            // (podman's remote client has --storage-opt too, and the
-            // options of its connections)
-            if remote && !matches!(name, "--identity" | "--connection" | "-c" | "--storage-opt") {
+            // (podman's remote client has the options of its connections)
+            if remote && !matches!(name, "--identity" | "--connection" | "-c") {
                 return Err(format!("unknown flag: {name}"));
             }
             return Err(format!(
@@ -951,8 +942,6 @@ mod podman_layout_tests {
 
     #[test]
     fn podman_global_options_velarx_has_not_are_refused() {
-        let err = layout(&["velarx", "--storage-opt", "x", "run", "img"]).unwrap_err();
-        assert!(err.contains("--storage-opt is not supported"), "{err}");
         // a remote client has none of the options of podman's engine
         for args in [
             &["velarx", "--remote", "--conmon", "/x", "ps"][..],
@@ -962,9 +951,9 @@ mod podman_layout_tests {
             let err = layout(args).unwrap_err();
             assert!(err.starts_with("unknown flag: --"), "{args:?}: {err}");
         }
-        // but --storage-opt (podman-remote takes it) and the connections'
+        // but the connections' (podman-remote takes them)
         for args in [
-            &["velarx", "--remote", "--storage-opt", "x", "ps"][..],
+            &["velarx", "--remote", "--identity", "k", "ps"][..],
             &["velarx", "--remote", "--connection", "c", "ps"],
         ] {
             let err = layout(args).unwrap_err();

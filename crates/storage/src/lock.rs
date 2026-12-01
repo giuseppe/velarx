@@ -183,6 +183,71 @@ pub mod locks {
     }
 }
 
+/// The use of a store (`<store>/users.lock`) by the processes that keep a
+/// handle on it for as long as they live: an engine and the store service
+/// keep its database open, a fetcher of the peers its staging area.  Each holds it
+/// shared from its start, the reset of the store holds it exclusive: the
+/// reset is refused while another process uses the store, and a process
+/// that starts meanwhile waits for its end, then opens the new store.  It
+/// is a lock of `fcntl` of the process, one for each store whatever the
+/// threads, released when the process ends or executes (a restarted engine
+/// takes it again), and the kernel names its holder.
+pub mod users {
+    use super::*;
+    use std::collections::HashMap;
+    use std::os::fd::AsFd;
+    use std::sync::Mutex;
+
+    /// The files of the stores this process uses, open for as long as it
+    /// lives: closing one would let the lock go.
+    static HELD: Mutex<Option<HashMap<PathBuf, File>>> = Mutex::new(None);
+
+    pub fn path(store: &Path) -> PathBuf {
+        store.join("users.lock")
+    }
+
+    /// The lock asked for on the file of the store `store`, opened the
+    /// first time; with `again` false, nothing when this process has it
+    /// already.
+    fn take(store: &Path, exclusive: bool, again: bool) -> io::Result<()> {
+        let path = path(store);
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let files = held.get_or_insert_with(HashMap::new);
+        let file = match files.entry(path) {
+            std::collections::hash_map::Entry::Occupied(_) if !again => return Ok(()),
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let file = StorageLock::open(e.key())?;
+                e.insert(file)
+            }
+        };
+        match velarx_sys::fs::lock_file_for_process(file.as_fd(), exclusive, !exclusive) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                Err(match velarx_sys::fs::lock_holder(file.as_fd()) {
+                    Ok(Some(pid)) => {
+                        io::Error::new(e.kind(), format!("process {pid} uses the store"))
+                    }
+                    _ => io::Error::new(e.kind(), "another process uses the store"),
+                })
+            }
+            taken => taken,
+        }
+    }
+
+    /// Use the store `store` until this process ends: waits while it is
+    /// reset.  A process that uses it already keeps the lock it has.
+    pub fn hold(store: &Path) -> io::Result<()> {
+        take(store, false, false)
+    }
+
+    /// The store `store` used by this process alone until it ends: an error
+    /// of the kind `WouldBlock` that names a process that uses it too, if
+    /// one does.
+    pub fn exclusive(store: &Path) -> io::Result<()> {
+        take(store, true, true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +323,39 @@ mod tests {
         rustix::io::write(&go_w, b"g").unwrap();
         assert!(spawn.join().unwrap().success());
         assert_eq!(free, (true, true), "a lock let go stays held by the fork");
+    }
+
+    /// The store another process uses is not this one's alone, and the
+    /// refusal names that process; once it is gone, it is.
+    #[test]
+    fn a_store_another_process_uses_is_not_had_alone() {
+        let d = tempfile::tempdir().unwrap();
+        // a program that uses the store: its lock taken between its fork and
+        // its exec, on the one descriptor of the file it has, which the exec
+        // keeps (closing one would let the lock go)
+        let kept = StorageLock::open(&users::path(d.path())).unwrap();
+        let (ready_r, ready_w) = rustix::pipe::pipe().unwrap();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.arg("100");
+        velarx_sys::spawn::pre_exec(&mut cmd, move |_| {
+            rustix::io::fcntl_setfd(&kept, rustix::io::FdFlags::empty())?;
+            velarx_sys::fs::lock_file_for_process(std::os::fd::AsFd::as_fd(&kept), false, false)?;
+            rustix::io::write(&ready_w, b"r")?;
+            Ok(())
+        });
+        let mut child = cmd.spawn().unwrap();
+        rustix::io::read(&ready_r, &mut [0u8; 1]).unwrap();
+        let e = users::exclusive(d.path()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(
+            e.to_string(),
+            format!("process {} uses the store", child.id())
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        users::exclusive(d.path()).unwrap();
+        // (this process uses it already: no wait)
+        users::hold(d.path()).unwrap();
     }
 
     #[test]
