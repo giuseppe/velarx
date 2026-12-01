@@ -1252,7 +1252,7 @@ pub trait LayerStore: Send + Sync + 'static {
     fn capabilities(&self) -> &Capabilities;
 
     /// What the driver reports of itself, as (name, value) pairs.
-    fn status(&self) -> Vec<(String, String)>;
+    fn status(&self) -> DriverResult<Vec<(String, String)>>;
 
     // layers
 
@@ -1275,7 +1275,7 @@ pub trait LayerStore: Send + Sync + 'static {
     /// `size` bytes long (and with fs-verity where it keeps it): a file a
     /// pull does not fetch.  One call for one file, made for each file of a
     /// pull.
-    fn holds_object(&self, key: &str, size: u64) -> bool;
+    fn holds_object(&self, key: &str, size: u64) -> DriverResult<bool>;
 
     /// Which of `layers` the driver has: one answer for each layer asked,
     /// in the order asked (`result[i]` is about `layers[i]`, and the lengths
@@ -1385,13 +1385,15 @@ pub trait LayerStore: Send + Sync + 'static {
     /// reflinked into its own root, so that its images keep working when
     /// the other store goes away).  A layer that no root reaches any more
     /// is `Missing` with a message that names the layer and the roots.
+    /// The same roots again are no harm (each engine process a store serves
+    /// asks); other roots are an error.
     fn open_additional(&self, roots: &[PathBuf]) -> DriverResult<()>;
 
     /// Which of the files `keys` the store has as files of their own (this
     /// store or a read-only one), in the order asked: a file a layer image
     /// holds is not one, it is not fetched or copied for a lazy layer of
     /// another.  The answer is one call for many keys.
-    fn holds(&self, keys: &[String]) -> Vec<bool>;
+    fn holds(&self, keys: &[String]) -> DriverResult<Vec<bool>>;
 
     /// Forget what the driver keeps of a removed image (its startup profile;
     /// the artifacts of its layers go with the layers, at a collection).
@@ -1399,7 +1401,7 @@ pub trait LayerStore: Send + Sync + 'static {
 
     /// The startup profile of the image `image_id`: the file, opened
     /// read-only, when the driver has one (`fuse::profile` reads it).
-    fn profile(&self, image_id: &str) -> Option<std::fs::File>;
+    fn profile(&self, image_id: &str) -> DriverResult<Option<std::fs::File>>;
 
     /// The EROFS images of the layers of the image `image_id`, one for each
     /// of `layers` in the order given, open read-only: what the engine reads
@@ -1465,7 +1467,7 @@ pub trait LayerStore: Send + Sync + 'static {
         files: &[(String, u64)],
         full: bool,
         deadline: Option<std::time::Instant>,
-    ) -> FilesChecked;
+    ) -> DriverResult<FilesChecked>;
 
     /// Enable fs-verity on the files `keys`, which `check_files` found whole
     /// without it (the store is locked: nothing is being written), and say
@@ -1474,12 +1476,12 @@ pub trait LayerStore: Send + Sync + 'static {
 
     /// Which of the layers `layers` have the EROFS image of a pull in
     /// progress, in the order asked.
-    fn staged_images(&self, layers: &[LayerKey]) -> Vec<bool>;
+    fn staged_images(&self, layers: &[LayerKey]) -> DriverResult<Vec<bool>>;
 
     /// Which of `layers` have an image that the kernel measures as the
     /// fs-verity digest recorded for it, with the parameters of the image
     /// (one ioctl for each, no read): the layers to seal.  Blocking.
-    fn measure_layers(&self, layers: &[LayerRecord]) -> Vec<LayerKey>;
+    fn measure_layers(&self, layers: &[LayerRecord]) -> DriverResult<Vec<LayerKey>>;
 
     /// Whether the files of the store can have fs-verity with the hash of
     /// `alg`: Err with why not.  `required`: a file system without fs-verity
@@ -1498,7 +1500,7 @@ pub trait LayerStore: Send + Sync + 'static {
     /// Remove the files `keys`, which the engine forgot because no layer
     /// names them any more: one lookup for each, not a scan of the store.  A
     /// file that is gone is none to remove.
-    fn remove_files(&self, keys: &[String]) -> Collected;
+    fn remove_files(&self, keys: &[String]) -> DriverResult<Collected>;
 
     /// Remove the files of the store that none of the keys `live` names and
     /// the temporary files of writers that died (a dry run only counts the
@@ -1538,7 +1540,7 @@ pub trait LayerStore: Send + Sync + 'static {
 pub trait ContainerRoots: Send + Sync + 'static {
     /// What `inspect` of a container reports as `GraphDriver.Data`, as
     /// (name, value) pairs.
-    fn graph_data(&self, w: &Writable) -> Vec<(String, String)>;
+    fn graph_data(&self, w: &Writable) -> DriverResult<Vec<(String, String)>>;
 
     /// Make what the driver keeps for the image mounted in a container as
     /// its `--mount type=image` number `req.purpose` when the container is

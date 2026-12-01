@@ -261,7 +261,7 @@ pub async fn fetched_by_another(mut rx: tokio::sync::watch::Receiver<bool>) -> b
 /// Whether the store (or an earlier layer of the pull) has the file known by
 /// a key, of the size its table gives: the driver's answer to what the pull
 /// is to fetch.
-pub type Have = Arc<dyn Fn(&str, u64) -> bool + Send + Sync>;
+pub type Have = Arc<dyn Fn(&str, u64) -> std::io::Result<bool> + Send + Sync>;
 
 impl PullCtx {
     pub fn new(net: Net, sink: Arc<Session>, db: Database, limits: Limits) -> Self {
@@ -409,7 +409,7 @@ impl LayerDone {
             }
             let id = match (e.verity(), e.digest.as_deref()) {
                 (Some(id), _) => {
-                    if !self.lazy && !committed.contains_key(&id) && !held.holds(&id, e.size) {
+                    if !self.lazy && !committed.contains_key(&id) && !held.holds(&id, e.size)? {
                         return Err(ImageError::Layer(format!(
                             "`{}` ({id}) is not in the store",
                             e.name

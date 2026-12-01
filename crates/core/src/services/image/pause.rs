@@ -102,7 +102,7 @@ impl ImageService {
             return Ok(name);
         }
         // (one build at a time in the store, across processes)
-        let path = self.pool.root().join("locks").join("pause-image");
+        let path = self.store.root().join("locks").join("pause-image");
         let _build = tokio::task::spawn_blocking(move || {
             velarx_storage::locks::lock(&path, true)
                 .map(|f| f.expect("a wait gives the lock or an error"))

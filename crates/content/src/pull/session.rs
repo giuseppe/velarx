@@ -31,7 +31,7 @@ use velarx_storage::{FileStore, FsVerityManager, Object};
 pub trait Held: Send + Sync {
     /// Whether the store has the file `key` whole as an object of its own,
     /// `size` bytes long (and with fs-verity where it keeps it).
-    fn holds(&self, key: &str, size: u64) -> bool;
+    fn holds(&self, key: &str, size: u64) -> io::Result<bool>;
     /// The content of `key` wherever the store has it: its own object, the
     /// object of a read-only store, or the file in the image of a layer
     /// (`layers.inline`), as the extent of a file.
@@ -45,8 +45,8 @@ pub trait Held: Send + Sync {
 }
 
 impl Held for FileStore {
-    fn holds(&self, key: &str, size: u64) -> bool {
-        FileStore::holds(self, key, size)
+    fn holds(&self, key: &str, size: u64) -> io::Result<bool> {
+        Ok(FileStore::holds(self, key, size))
     }
 
     fn open(&self, key: &str) -> Option<velarx_storage::ChunkFile> {
@@ -328,10 +328,10 @@ impl Session {
     /// files of its own).  What is staged or stored with another size, or
     /// damaged, is not held (what the pull fetches replaces it, or is refused
     /// for not being what its table says).
-    pub fn holds(&self, digest: &str, size: u64) -> bool {
+    pub fn holds(&self, digest: &str, size: u64) -> io::Result<bool> {
         match self.staged_size(digest) {
-            Some(staged) => staged == size,
-            None => self.held.holds(digest, size) || self.stage_held(digest),
+            Some(staged) => Ok(staged == size),
+            None => Ok(self.held.holds(digest, size)? || self.stage_held(digest)),
         }
     }
 
@@ -449,7 +449,7 @@ impl Session {
 
     /// [`Session::adopt_as`] of a file that `own`s its inode or not.
     fn adopt_path(&self, temp: &Path, digest: &str, size: u64, own: bool) -> io::Result<bool> {
-        if self.staged.lock().unwrap().contains_key(digest) || self.held.holds(digest, size) {
+        if self.staged.lock().unwrap().contains_key(digest) || self.held.holds(digest, size)? {
             fs::remove_file(temp)?;
             return Ok(false);
         }
@@ -490,10 +490,10 @@ impl Session {
     /// itself (not in a read-only one: what only that has is staged from
     /// there by [`Session::have`]) or staged here: nothing needs to be
     /// written for it.
-    fn holds_object(&self, verity: &str, size: u64) -> bool {
-        self.has_staged(verity)
+    fn holds_object(&self, verity: &str, size: u64) -> io::Result<bool> {
+        Ok(self.has_staged(verity)
             || self.parent.get().is_some_and(|p| p.has_staged(verity))
-            || self.held.holds(verity, size)
+            || self.held.holds(verity, size)?)
     }
 
     /// [`Session::adopt_as`] for a file whose content was measured in both
@@ -510,7 +510,7 @@ impl Session {
         verity: &str,
         size: u64,
     ) -> io::Result<(String, bool)> {
-        if self.holds_object(verity, size) {
+        if self.holds_object(verity, size)? {
             fs::remove_file(temp)?;
             return Ok((verity.to_string(), false));
         }
@@ -529,7 +529,7 @@ impl Session {
     /// [`Session::adopt_measured`] for content in memory: a file the store or
     /// the session has is not written at all.
     pub fn put_measured(&self, key: &str, verity: &str, data: &[u8]) -> io::Result<(String, bool)> {
-        if self.holds_object(verity, data.len() as u64) {
+        if self.holds_object(verity, data.len() as u64)? {
             return Ok((verity.to_string(), false));
         }
         self.put_as(key, data).map(|added| (key.to_string(), added))
@@ -549,7 +549,7 @@ impl Session {
         verity_keyed: Option<&str>,
     ) -> io::Result<bool> {
         let size = file.metadata()?.len();
-        if self.staged.lock().unwrap().contains_key(digest) || self.held.holds(digest, size) {
+        if self.staged.lock().unwrap().contains_key(digest) || self.held.holds(digest, size)? {
             return Ok(false);
         }
         let to = self.link_temp(file)?;
@@ -616,7 +616,7 @@ impl Session {
         known: Option<Option<&str>>,
     ) -> io::Result<bool> {
         let mut staged = self.staged.lock().unwrap();
-        if staged.contains_key(digest) || self.held.holds(digest, size) {
+        if staged.contains_key(digest) || self.held.holds(digest, size)? {
             return Ok(false);
         }
         match known {
@@ -643,7 +643,7 @@ impl Session {
 
     /// Stage content that is in memory.
     pub fn put_as(&self, digest: &str, data: &[u8]) -> io::Result<bool> {
-        if self.holds(digest, data.len() as u64) {
+        if self.holds(digest, data.len() as u64)? {
             return Ok(false);
         }
         let (mut file, temp) = self.create_temp()?;
@@ -985,7 +985,7 @@ impl Session {
             || self
                 .held
                 .open(digest)
-                .is_some_and(|c| self.held.holds(digest, c.len))
+                .is_some_and(|c| self.held.holds(digest, c.len).unwrap())
             || self.stage_held(digest)
     }
 

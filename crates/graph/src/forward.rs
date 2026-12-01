@@ -62,12 +62,12 @@ macro_rules! forward_storage_driver {
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident graph_data; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn graph_data(&self, w: &$crate::forward::types::Writable) -> Vec<(String, String)> {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn graph_data(&self, w: &$crate::forward::types::Writable) -> $crate::DriverResult<Vec<(String, String)>> {
             self.$f.graph_data(w)
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident status; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn status(&self) -> Vec<(String, String)> { self.$f.status() }], [$($rest)*]);
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn status(&self) -> $crate::DriverResult<Vec<(String, String)>> { self.$f.status() }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident put; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn put(
@@ -84,7 +84,7 @@ macro_rules! forward_storage_driver {
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident holds_object; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn holds_object(&self, key: &str, size: u64) -> bool {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn holds_object(&self, key: &str, size: u64) -> $crate::DriverResult<bool> {
             self.$f.holds_object(key, size)
         }], [$($rest)*]);
     };
@@ -194,12 +194,12 @@ macro_rules! forward_storage_driver {
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident holds; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn holds(&self, keys: &[String]) -> Vec<bool> {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn holds(&self, keys: &[String]) -> $crate::DriverResult<Vec<bool>> {
             self.$f.holds(keys)
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident profile; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn profile(&self, image_id: &str) -> Option<::std::fs::File> {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn profile(&self, image_id: &str) -> $crate::DriverResult<Option<::std::fs::File>> {
             self.$f.profile(image_id)
         }], [$($rest)*]);
     };
@@ -209,7 +209,7 @@ macro_rules! forward_storage_driver {
             files: &[(String, u64)],
             full: bool,
             deadline: Option<::std::time::Instant>,
-        ) -> $crate::FilesChecked {
+        ) -> $crate::DriverResult<$crate::FilesChecked> {
             self.$f.check_files(files, full, deadline)
         }], [$($rest)*]);
     };
@@ -222,12 +222,12 @@ macro_rules! forward_storage_driver {
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident staged_images; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn staged_images(&self, layers: &[$crate::forward::types::LayerKey]) -> Vec<bool> {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn staged_images(&self, layers: &[$crate::forward::types::LayerKey]) -> $crate::DriverResult<Vec<bool>> {
             self.$f.staged_images(layers)
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident measure_layers; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn measure_layers(&self, layers: &[$crate::forward::types::LayerRecord]) -> Vec<$crate::forward::types::LayerKey> {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn measure_layers(&self, layers: &[$crate::forward::types::LayerRecord]) -> $crate::DriverResult<Vec<$crate::forward::types::LayerKey>> {
             self.$f.measure_layers(layers)
         }], [$($rest)*]);
     };
@@ -242,7 +242,7 @@ macro_rules! forward_storage_driver {
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident remove_files; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn remove_files(&self, keys: &[String]) -> $crate::Collected {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn remove_files(&self, keys: &[String]) -> $crate::DriverResult<$crate::Collected> {
             self.$f.remove_files(keys)
         }], [$($rest)*]);
     };

@@ -92,7 +92,7 @@ pub trait Incoming: Send + Sync {
     /// that.  Called on a thread that may block, each time the plan of a
     /// layer meets a file (a file only a read-only store has is copied from
     /// it to say it is held).
-    fn wants(&self, key: &str, size: u64) -> bool;
+    fn wants(&self, key: &str, size: u64) -> std::io::Result<bool>;
 
     /// The id of this pull: what the engine's hold on it is named by, the
     /// name of its staging session (`pull-` and a v4 UUID).
@@ -115,8 +115,8 @@ impl SessionIncoming {
 }
 
 impl Incoming for SessionIncoming {
-    fn wants(&self, key: &str, size: u64) -> bool {
-        !self.0.holds(key, size)
+    fn wants(&self, key: &str, size: u64) -> std::io::Result<bool> {
+        self.0.holds(key, size).map(|held| !held)
     }
 
     fn pull_id(&self) -> String {
@@ -497,7 +497,7 @@ impl PullFeed for ContentFeed {
         let ctx = self
             .context()?
             .with_sink(into.sink().clone())
-            .with_have(Arc::new(move |key: &str, size| !wants.wants(key, size)) as Have);
+            .with_have(Arc::new(move |key: &str, size| wants.wants(key, size).map(|w| !w)) as Have);
         let report = self.reporter(layer);
         let held = self
             .spooled
@@ -569,8 +569,10 @@ impl StoreHeld {
 }
 
 impl Held for StoreHeld {
-    fn holds(&self, key: &str, size: u64) -> bool {
-        self.store.holds_object(key, size)
+    fn holds(&self, key: &str, size: u64) -> std::io::Result<bool> {
+        self.store
+            .holds_object(key, size)
+            .map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     fn open(&self, key: &str) -> Option<velarx_storage::ChunkFile> {

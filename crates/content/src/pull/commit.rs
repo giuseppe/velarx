@@ -566,9 +566,12 @@ fn storage_error(store: &FileStore, what: String) -> io::Error {
 /// file the kernel measures as another object is an error of the store: a
 /// record names only the object that was measured.
 fn present(held: &dyn StoreHas, verity: &str, size: u64) -> io::Result<Held> {
-    let Some(object) = Object::new(verity, false).filter(|_| held.holds(verity, size)) else {
+    let Some(object) = Object::new(verity, false) else {
         return Ok(Held::Lacks);
     };
+    if !held.holds(verity, size)? {
+        return Ok(Held::Lacks);
+    }
     let measured = held
         .open(verity)
         .and_then(|c| measure(&c.file, object.alg()));

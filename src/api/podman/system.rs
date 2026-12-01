@@ -458,7 +458,11 @@ pub(crate) async fn system_record(state: &AppState) -> ApiResult<SystemRecord> {
     let mut store = StoreRecord {
         storage_driver: cfg.store_kind().name().to_string(),
         graph_driver: driver.graph_name().to_string(),
-        graph_status: driver.status().into_iter().collect(),
+        graph_status: driver
+            .status()
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .into_iter()
+            .collect(),
         config_file: match &cfg.source {
             Some(source) => source.clone(),
             None => velarx_config::DefaultDirs::current()?.config_file,

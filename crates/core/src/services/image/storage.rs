@@ -41,7 +41,7 @@ pub(super) fn with_image(
 impl ImageService {
     /// The mode of `[storage] composefs_digests` of this node.
     pub fn composefs_digests(&self) -> ComposefsDigests {
-        self.storage_options.digests
+        self.digests
     }
 
     /// What a start of a container of `image` (with `layers`) checks of the
@@ -99,7 +99,7 @@ impl ImageService {
         let storage = self.storage.clone();
         let measured = tokio::task::spawn_blocking(move || storage.measure_layers(&unsealed))
             .await
-            .map_err(|e| ImageError::Layer(format!("the measure task: {e}")))?;
+            .map_err(|e| ImageError::Layer(format!("the measure task: {e}")))??;
         for key in measured {
             self.db.set_layer_sealed(&key, true).await?;
         }
@@ -150,11 +150,7 @@ impl ImageService {
     /// What the node and the container (`--security-opt verity=enforce`) ask
     /// of the digests of the manifests.
     pub fn enforcing(&self, container: bool) -> seal::Enforcing {
-        seal::Enforcing::of(
-            self.verity_pull_only(),
-            self.storage_options.digests,
-            container,
-        )
+        seal::Enforcing::of(self.verity_pull_only(), self.digests, container)
     }
 
     /// The root file system of the image as its containers see it, read

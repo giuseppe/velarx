@@ -1390,7 +1390,7 @@ impl ImageService {
             recorded,
         } = incoming;
         let started_at = chrono::Utc::now().to_rfc3339();
-        let inline = self.storage_options.inline_threshold;
+        let inline = self.inline_threshold;
         // (an image made here is named by the digest of its configuration,
         // which holds the diff ids of its layers whatever compression the
         // push gives them; one pulled by its manifest's)
@@ -1414,7 +1414,7 @@ impl ImageService {
         if lazy {
             // (its files are linked into the store, never copied)
             self.staging_area()
-                .require_store_fs(self.pool.root())
+                .require_store_fs(self.store.root())
                 .map_err(|e| ImageError::Storage(e.to_string()))?;
         }
         // the key each layer is looked up by: what the caller knows it is,
@@ -1649,11 +1649,11 @@ impl ImageService {
         let parts = Pull {
             staging_dir: self.staging_dir.clone(),
             held: self
-                .pool
+                .store
                 .held(storage.clone(), self.db.has_inlined_files().await?),
             store: storage,
             fsverity: self.fsverity,
-            layers_root: self.pool.root().to_path_buf(),
+            layers_root: self.store.root().to_path_buf(),
         };
         let driven = velarx_graph::pull(&parts, &driver_feed, &to_fetch, check).await?;
         velarx_base::trace::point("pull erofs made");
@@ -2050,7 +2050,7 @@ impl ImageService {
     /// named in the store.
     pub(super) async fn stage(&self) -> ImageResult<Arc<velarx_content::pull::session::Session>> {
         let storage: Arc<dyn LayerStore> = self.storage.clone();
-        let held = self.pool.held(storage, self.db.has_inlined_files().await?);
+        let held = self.store.held(storage, self.db.has_inlined_files().await?);
         Ok(velarx_content::pull::session::Session::create(
             &self.staging_dir,
             held,
@@ -2436,15 +2436,9 @@ mod stored_tests {
         let mut service = service_of(&tmp).await;
         let stored = service.stored_layers(&keys, &config).await.unwrap();
         assert!(stored[0], "the driver of the same records has it");
-        service.storage = storage_driver::open(
-            DriverParts {
-                db: velarx_db::Database::open_in_memory().await.unwrap(),
-                pool: service.pool.clone(),
-                staging_dir: service.staging_dir.clone(),
-                fsverity: service.fsverity,
-            },
-            &service.storage_options,
-        );
+        service.storage = service
+            .composefs_driver(velarx_db::Database::open_in_memory().await.unwrap())
+            .unwrap();
         let stored = service.stored_layers(&keys, &config).await.unwrap();
         assert!(
             stored.iter().all(|ok| !ok),

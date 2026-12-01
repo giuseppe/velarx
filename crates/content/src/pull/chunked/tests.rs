@@ -153,7 +153,7 @@ fn test_plan_skips_known_and_duplicate_content() {
         reg("c", &d(2), 10, 200, 300, None),
         reg("empty", &crate::sha256_text(b""), 0, 0, 0, None),
     ]);
-    let have = |x: &str, _| x == d(2);
+    let have = |x: &str, _| Ok(x == d(2));
     let plan = make_plan(&t, Algorithm::Sha256, 1000, 1 << 20, cap(1000), &have).unwrap();
     assert_eq!(plan.jobs.len(), 1);
     assert_eq!(plan.skipped_files, 2);
@@ -171,7 +171,7 @@ fn test_plan_multi_chunk_file() {
         chunk("f", &d(3), 10, 20, 140),
     ]);
     let plan = make_plan(&t, Algorithm::Sha256, 1000, 1 << 20, cap(1000), &|_, _| {
-        false
+        Ok(false)
     })
     .unwrap();
     let c = &plan.chunks;
@@ -188,7 +188,7 @@ fn test_plan_zeros_chunks_are_holes() {
     z.chunk_type = Some("zeros".into());
     let t = toc(vec![reg("f", &d(9), 30, 100, 135, Some((&d(1), 10))), z]);
     let plan = make_plan(&t, Algorithm::Sha256, 1000, 1 << 20, cap(1000), &|_, _| {
-        false
+        Ok(false)
     })
     .unwrap();
     assert_eq!(plan.chunks.len(), 1);
@@ -207,7 +207,7 @@ fn test_plan_holes_are_not_counted_against_the_inflate_cap() {
         z,
     ]);
     let plan = make_plan(&t, Algorithm::Sha256, 1000, 1 << 20, cap(1000), &|_, _| {
-        false
+        Ok(false)
     })
     .unwrap();
     assert_eq!(plan.planned, 10);
@@ -237,7 +237,7 @@ fn test_plan_rejects_inconsistent_tocs() {
             1000,
             1 << 20,
             cap(1000),
-            &|_, _| false
+            &|_, _| Ok(false)
         )
         .is_err());
     }
@@ -256,7 +256,7 @@ fn test_plan_rejects_inconsistent_tocs() {
             1 << 30,
             1 << 20,
             cap(1 << 30),
-            &|_, _| false
+            &|_, _| Ok(false)
         )
         .is_err());
     }
@@ -272,7 +272,7 @@ fn test_plan_limits() {
             1000,
             1 << 20,
             cap(1000),
-            &|_, _| { false }
+            &|_, _| { Ok(false) }
         ),
         Err(ImageError::Layer(_))
     ));
@@ -283,7 +283,7 @@ fn test_plan_limits() {
     ]);
     assert!(
         make_plan(&t, Algorithm::Sha256, 1000, 2 << 30, cap(1000), &|_, _| {
-            false
+            Ok(false)
         })
         .is_err()
     );
@@ -294,7 +294,7 @@ fn test_plan_limits() {
         1000,
         1 << 20,
         cap(1000),
-        &|_, _| { false }
+        &|_, _| { Ok(false) }
     )
     .is_ok());
 }
@@ -307,7 +307,7 @@ fn plan_of(entries: Vec<TocEntry>, max_chunk: u64) -> ImageResult<Plan> {
         1 << 30,
         max_chunk,
         cap(1 << 30),
-        &|_, _| false,
+        &|_, _| Ok(false),
     )
 }
 
@@ -1201,7 +1201,7 @@ fn test_plan_refuses_an_fsverity_value_of_the_other_algorithm_by_name() {
         e.fsverity = velarx_types::digest::parse_toc_fsverity(v);
         toc(vec![e])
     };
-    let plan = |t: &Toc, alg| make_plan(t, alg, 1000, 1 << 20, cap(1000), &|_, _| false);
+    let plan = |t: &Toc, alg| make_plan(t, alg, 1000, 1 << 20, cap(1000), &|_, _| Ok(false));
     let sha256 = format!("sha256-12:{}", "ab".repeat(32));
     assert!(plan(&with(&sha256), Algorithm::Sha256).is_ok());
     assert!(plan(&with("sha384-12:00"), Algorithm::Sha256).is_ok());
@@ -1226,7 +1226,7 @@ fn test_plan_refuses_an_fsverity_value_of_the_other_algorithm_by_name() {
 #[test]
 fn test_plan_of_a_sha512_layer_takes_sha512_digests_only() {
     let d512 = |n: u8| format!("sha512:{}", hex::encode([n; 64]));
-    let plan = |t: &Toc, alg| make_plan(t, alg, 1000, 1 << 20, cap(1000), &|_, _| false);
+    let plan = |t: &Toc, alg| make_plan(t, alg, 1000, 1 << 20, cap(1000), &|_, _| Ok(false));
     let file = reg("f", &d512(1), 10, 0, 100, None);
     let t = toc(vec![file.clone()]);
     let p = plan(&t, Algorithm::Sha512).unwrap();

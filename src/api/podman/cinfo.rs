@@ -6,7 +6,7 @@
 //! podman's and Docker's documents of it).
 
 use super::convert::record_time_ns;
-use super::error::ApiResult;
+use super::error::{ApiError, ApiResult};
 use super::images;
 use super::lifecycle::{self, Status};
 use super::record::ApiRecord;
@@ -821,7 +821,7 @@ fn resources_of(info: &Info) -> typed::Resources {
     }
 }
 
-fn paths_of(info: &Info, state: &AppState, log_driver: &str) -> typed::ContainerPaths {
+fn paths_of(info: &Info, state: &AppState, log_driver: &str) -> ApiResult<typed::ContainerPaths> {
     use velarx_core::services::{ETC_HOSTNAME, ETC_HOSTS, ETC_RESOLV, MONITOR_PID_FILE};
     let id = &info.rec.id;
     let bundle = state
@@ -837,7 +837,7 @@ fn paths_of(info: &Info, state: &AppState, log_driver: &str) -> typed::Container
     let path = |p: std::path::PathBuf| p.to_string_lossy().into_owned();
     let driver = state.container_service.storage();
     let writable = state.container_service.writable(id);
-    typed::ContainerPaths {
+    Ok(typed::ContainerPaths {
         oci_config: file("config.json"),
         // (none for a container that keeps the one of its image)
         resolv_conf: if info
@@ -873,9 +873,13 @@ fn paths_of(info: &Info, state: &AppState, log_driver: &str) -> typed::Container
             String::new()
         },
         graph_driver: driver.graph_name().to_string(),
-        graph_data: driver.graph_data(&writable).into_iter().collect(),
+        graph_data: driver
+            .graph_data(&writable)
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .into_iter()
+            .collect(),
         bundle,
-    }
+    })
 }
 
 fn checkpoint_of(cp: &velarx_wire::wire::CheckpointRecord) -> typed::CheckpointState {
@@ -948,10 +952,7 @@ fn inspect_annotations(info: &Info) -> BTreeMap<String, String> {
 }
 
 /// The record of the container `info` is of.
-pub fn record(
-    info: &Info,
-    state: &AppState,
-) -> Result<typed::ContainerRecord, velarx_base::ids::IdsError> {
+pub fn record(info: &Info, state: &AppState) -> ApiResult<typed::ContainerRecord> {
     let cfg = &info.cfg;
     let st = &info.status;
     let alive = matches!(st.state, typed::RunState::Running | typed::RunState::Paused);
@@ -968,7 +969,7 @@ pub fn record(
         0
     };
     let host = host_of(info);
-    let paths = paths_of(info, state, &host.log_driver);
+    let paths = paths_of(info, state, &host.log_driver)?;
     let policy = cfg.restart_policy.as_ref().map(|p| p.policy.word());
     let (pod_id, pod_name, is_infra) = match &info.pod {
         Some(p) => (p.id.clone(), p.name.clone(), p.is_infra),

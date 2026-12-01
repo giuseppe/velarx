@@ -10,7 +10,9 @@ use velarx_content::pull::staged::{StagedPull, Staging};
 use velarx_content::pull::{layer_commit, LayerDone};
 use velarx_db::LayerKey;
 use velarx_fuse::LazyFileFetcher;
-use velarx_graph::{Inlining, StagedCommit, StagedLayer, StagedRefusal, StagedVerified};
+use velarx_graph::{
+    DriverResult, Inlining, StagedCommit, StagedLayer, StagedRefusal, StagedVerified,
+};
 use velarx_registry::auth::RegistryAccess;
 
 /// The files fetched together by the retrieval, at most.
@@ -107,9 +109,16 @@ impl ImageService {
         }
         let max = config.lazy_profile_files;
         let (storage, image) = (self.storage.clone(), id.to_string());
+        // (a hint of a background fetch: a store that fails to give it gives
+        // none)
         let local = tokio::task::spawn_blocking(move || stored_profile(&*storage, &image, max))
             .await
-            .unwrap_or_default();
+            .map_err(|e| e.to_string())
+            .and_then(|profile| profile.map_err(|e| e.to_string()))
+            .unwrap_or_else(|e| {
+                warn!("the startup profile of {id}: {e}");
+                Vec::new()
+            });
         if !local.is_empty() || !config.lazy_profile_peers {
             return local;
         }
@@ -338,7 +347,7 @@ impl ImageService {
             .lazy_layers(&area, &manifest, &config, &keys)
             .await?
             .into();
-        let profile = stored_profile(&*self.storage, id, self.pull_config.lazy_profile_files);
+        let profile = stored_profile(&*self.storage, id, self.pull_config.lazy_profile_files)?;
         let (groups, reused) = self.plan_groups(&layers, profile).await?;
         Ok(Some(Arc::new(Plan {
             pull,
@@ -514,7 +523,7 @@ impl ImageService {
                 tables.push(table);
             }
             let present: Vec<bool> = storage
-                .holds(&digests)
+                .holds(&digests)?
                 .into_iter()
                 .zip(&digests)
                 .zip(&owners)
@@ -777,7 +786,7 @@ impl ImageService {
     /// refused a regular file without a digest: `files` has every file.
     async fn require_covered(&self, layers: &Arc<[LazyLayer]>) -> ImageResult<()> {
         let (storage, l) = (self.storage.clone(), layers.clone());
-        let lacking = tokio::task::spawn_blocking(move || {
+        let lacking = tokio::task::spawn_blocking(move || -> ImageResult<_> {
             // (a content is asked once, in the first layer that has it)
             let mut seen = std::collections::HashSet::new();
             for layer in l.iter() {
@@ -787,19 +796,19 @@ impl ImageService {
                     .filter(|d| seen.insert(d.clone()))
                     .collect();
                 let lacking: Vec<String> = storage
-                    .holds(&objects)
+                    .holds(&objects)?
                     .into_iter()
                     .zip(objects)
                     .filter_map(|(held, d)| (!held).then_some(d))
                     .collect();
                 if let Some(first) = lacking.first() {
-                    return Some((layer.key, lacking.len(), first.clone()));
+                    return Ok(Some((layer.key, lacking.len(), first.clone())));
                 }
             }
-            None
+            Ok(None)
         })
         .await
-        .map_err(|e| ImageError::Storage(e.to_string()))?;
+        .map_err(|e| ImageError::Storage(e.to_string()))??;
         if let Some((digest, n, file)) = lacking {
             return Err(ImageError::Storage(format!(
                 "{n} files of layer {digest} are not in the store after the link \
@@ -891,12 +900,15 @@ impl ImageService {
         // asks for fails the completion, naming the fetcher that staged it)
         // (a file whose name is gone because another completion committed it
         // is in the store, and is no failure)
-        let refused: Vec<StagedRefusal> = refused
-            .into_iter()
-            .filter(|r| {
-                !(r.why == Refusal::Missing && self.storage.holds(std::slice::from_ref(&r.key))[0])
-            })
-            .collect();
+        let mut kept = Vec::new();
+        for r in refused {
+            let committed =
+                r.why == Refusal::Missing && self.storage.holds(std::slice::from_ref(&r.key))?[0];
+            if !committed {
+                kept.push(r);
+            }
+        }
+        let refused = kept;
         if let Some(StagedRefusal { at, key, why }) = refused.first() {
             let layer = &layers[*at].key;
             let by = self.lazy_fetcher_of(layer, key).await;
@@ -933,7 +945,7 @@ impl ImageService {
     /// the guard is dropped.
     async fn commit_layer_lock(&self, key: &LayerKey) -> ImageResult<velarx_sys::flock::Held> {
         let path = self
-            .pool
+            .store
             .root()
             .join("locks")
             .join(format!("commit-layer-{}", key.file_stem()));
@@ -1000,12 +1012,16 @@ fn wanted_by_staging(
 
 /// The digests of the startup profile of the image `image` the driver has,
 /// at most `max`: none when it has no profile.
-fn stored_profile(storage: &dyn StorageDriver, image: &str, max: usize) -> Vec<String> {
-    storage
-        .profile(image)
+fn stored_profile(
+    storage: &dyn StorageDriver,
+    image: &str,
+    max: usize,
+) -> DriverResult<Vec<String>> {
+    Ok(storage
+        .profile(image)?
         .and_then(|file| velarx_fuse::profile::read_from(&file))
         .map(|text| velarx_fuse::profile::parse(&text, max))
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 impl LazyFileFetcher for ImageService {
@@ -1668,7 +1684,6 @@ mod tests {
     /// is staged, it is an error, not a layer taken as stored).
     #[tokio::test]
     async fn the_layers_a_lazy_image_lacks_are_the_drivers_answer() {
-        use crate::storage_driver::{self, DriverParts};
         let tmp = tempfile::tempdir().unwrap();
         let sha = |t: &str| Digest::of(Algorithm::Sha256, t.as_bytes());
         let key = LayerKey::Whole(sha("blob"));
@@ -1728,15 +1743,9 @@ mod tests {
             .unwrap();
         assert!(lacking.is_empty(), "the driver has it");
         // a driver that keeps its records elsewhere and has none of them
-        service.storage = storage_driver::open(
-            DriverParts {
-                db: velarx_db::Database::open_in_memory().await.unwrap(),
-                pool: service.pool.clone(),
-                staging_dir: service.staging_dir.clone(),
-                fsverity: service.fsverity,
-            },
-            &service.storage_options,
-        );
+        service.storage = service
+            .composefs_driver(velarx_db::Database::open_in_memory().await.unwrap())
+            .unwrap();
         let e = service
             .lazy_layers(&area, &manifest, &config, &keys)
             .await

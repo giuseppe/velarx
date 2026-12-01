@@ -141,7 +141,9 @@ the interface is refused, naming both versions, and the options the store
 cannot do are refused up front as for any driver.  Such a store has no lazy
 layers, and its mounts have at most 240 layers (their descriptors are in one
 message).  It is the store the engine writes to: it takes no `options` and
-cannot be `ro`.
+cannot be `ro`.  The layers the engine makes for it hold no file in their
+images (`inline_threshold` 0); `[storage] composefs_digests` holds for it as
+for any store.
 
 The directory of the store the engine writes to has a marker, `store.toml`,
 written at its first use and checked at every open.  It names the kind and an

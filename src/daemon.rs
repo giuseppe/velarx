@@ -12,7 +12,7 @@ use velarx_config::Config;
 use velarx_content::activation;
 use velarx_core::services;
 use velarx_core::services::{CgroupManager, ContainerService, ImageService, ServerService};
-use velarx_core::storage_driver::Pool;
+use velarx_core::storage_driver::{Pool, StoreDir};
 use velarx_db::Database;
 use velarx_proto::connect::LISTEN_FILE_ENV;
 use velarx_runtime::container;
@@ -1187,40 +1187,42 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     // Only a store of the kind the configuration says, with no other
     // writer, is opened.
     velarx_core::storage_driver::marker::claim(&paths.store, config.store_kind(), &db).await?;
-    let pool = Pool::open(
-        &paths.store,
-        config.storage.sync,
-        config.storage.verity_mode(),
-    )?;
-
     std::fs::create_dir_all(paths.staging())?;
     // (before the services find out what the kernel does: the storage driver
     // asks it whether it mounts an EROFS image from a file)
     velarx_core::services::boot::forget_features_of_a_new_boot(&config.server.state_dir);
 
-    let mut image_service = ImageService::new(
-        db.clone(),
-        pool,
-        paths.staging(),
-        config.storage.verity_mode(),
-    )?
-    .with_pull_config(config.pull.clone())?
-    .with_push_config(config.push.clone())
-    .with_transports(config.transports.clone())
-    .with_sinks(config.sinks.external.clone())
-    .with_default_digest(config.build.digest)
-    .with_image_server(
-        velarx_base::spawn::binary(),
-        config.server.state_dir.clone(),
-        config.clone(),
-    )
-    .with_composefs(&config.storage.composefs)
-    .with_composefs_digests(config.storage.composefs_digests)
-    .with_verity_chain(config.storage.verity_chain)
-    .with_store_options(config.composefs_options()?);
-    if let Some(reach) = config.store_reach() {
-        image_service = image_service.with_remote_store(&reach)?;
-    }
+    let (sync, verity) = (config.storage.sync, config.storage.verity_mode());
+    let image_service = match config.store_reach() {
+        Some(reach) => ImageService::remote(
+            db.clone(),
+            StoreDir::new(&paths.store, sync, false),
+            &reach,
+            paths.staging(),
+            verity,
+        )?,
+        None => ImageService::new(
+            db.clone(),
+            Pool::open(&paths.store, sync, verity)?,
+            paths.staging(),
+            verity,
+        )?
+        .with_image_server(
+            velarx_base::spawn::binary(),
+            config.server.state_dir.clone(),
+            config.clone(),
+        )
+        .with_composefs(&config.storage.composefs)
+        .with_store_options(config.composefs_options()?),
+    };
+    let mut image_service = image_service
+        .with_pull_config(config.pull.clone())?
+        .with_push_config(config.push.clone())
+        .with_transports(config.transports.clone())
+        .with_sinks(config.sinks.external.clone())
+        .with_default_digest(config.build.digest)
+        .with_composefs_digests(config.storage.composefs_digests)
+        .with_verity_chain(config.storage.verity_chain);
     // The fetchers of the pulls but the registry fetcher
     image_service = image_service.with_fetchers(config.sources.external.clone());
     // a lazy pull outlives the command that made it: it is the engine

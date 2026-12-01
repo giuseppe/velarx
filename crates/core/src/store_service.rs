@@ -500,7 +500,7 @@ impl StoreService {
             driver.clone(),
             db.clone(),
         ));
-        let serves_content = crate::storage_driver::local_capabilities().serve_content;
+        let serves_content = driver.capabilities().serve_content;
         let shared = Shared::of(announcement(&db, checkpoints.as_ref()).await?);
         let (changes, _) = broadcast::channel(CHANGES_KEPT);
         Ok(Self {
@@ -814,14 +814,17 @@ impl StoreService {
         let id = id.as_str();
         let (driver, id) = (self.inner.driver.clone(), id.to_string());
         let max = max.min(velarx_content::fetcher::fetch::PROFILE_MAX_BYTES);
+        let unavailable = |e: &dyn std::fmt::Display| StoreError::Unavailable {
+            reason: e.to_string(),
+        };
         tokio::task::spawn_blocking(move || {
-            let (file, length) = read_profile(&*driver, &id)?;
-            (length <= max).then(|| (OwnedFd::from(file), length))
+            Ok(read_profile(&*driver, &id)?
+                .filter(|(_, length)| *length <= max)
+                .map(|(file, length)| (OwnedFd::from(file), length)))
         })
         .await
-        .map_err(|e| StoreError::Unavailable {
-            reason: e.to_string(),
-        })
+        .map_err(|e| unavailable(&e))?
+        .map_err(|e: velarx_graph::DriverError| unavailable(&e))
     }
 
     /// The records of the signatures kept with the pulls of `reference` (a
@@ -1093,16 +1096,25 @@ impl ShareWrites {
 /// The startup profile of the image `id` next to its record, when it is one:
 /// the file, and the number of bytes that were checked.
 #[cfg(feature = "fuse")]
-fn read_profile(driver: &dyn LayerStore, id: &str) -> Option<(std::fs::File, u64)> {
+fn read_profile(
+    driver: &dyn LayerStore,
+    id: &str,
+) -> velarx_graph::DriverResult<Option<(std::fs::File, u64)>> {
     use velarx_fuse::profile;
-    let file = driver.profile(id)?;
-    let text = profile::read_from(&file)?;
-    (!profile::parse(&text, usize::MAX).is_empty()).then_some((file, text.len() as u64))
+    let Some(file) = driver.profile(id)? else {
+        return Ok(None);
+    };
+    Ok(profile::read_from(&file).and_then(|text| {
+        (!profile::parse(&text, usize::MAX).is_empty()).then_some((file, text.len() as u64))
+    }))
 }
 
 #[cfg(not(feature = "fuse"))]
-fn read_profile(_: &dyn LayerStore, _: &str) -> Option<(std::fs::File, u64)> {
-    None
+fn read_profile(
+    _: &dyn LayerStore,
+    _: &str,
+) -> velarx_graph::DriverResult<Option<(std::fs::File, u64)>> {
+    Ok(None)
 }
 
 /// A short form of what a client sent, for an error.

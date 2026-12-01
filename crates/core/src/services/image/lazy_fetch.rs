@@ -389,7 +389,7 @@ impl ImageService {
             for (file, mut staged, fetch) in joined {
                 // (the sender goes when the fetch ended)
                 let _ = staged.wait_for(|s| *s).await;
-                if this.lazy_file(&key, &file).is_none() {
+                if this.lazy_file(&key, &file)?.is_none() {
                     fetch.await.map_err(unshared)?;
                     return Err(ImageError::Storage(format!(
                         "{file} of layer {key} was not staged"
@@ -532,7 +532,13 @@ impl ImageService {
                     .filter(|(_, files)| !files.is_empty())
                     .map(|(key, files)| this.stage_begin(key, files, Urgency::Wait));
                 futures::future::join_all(fetches).await;
-                let file_of = |(l, d): &(usize, String)| this.lazy_file(&keys[*l], d);
+                let file_of = |(l, d): &(usize, String)| match this.lazy_file(&keys[*l], d) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        debug!("{d} is not read for the start: {e}");
+                        None
+                    }
+                };
                 let programs: Vec<std::fs::File> = round.iter().filter_map(file_of).collect();
                 let cache_file = cache.first().and_then(file_of);
                 let tocs = tocs.clone();
@@ -640,7 +646,7 @@ impl ImageService {
         let (storage, staged) = (self.storage.clone(), self.staging_area().layer_files(key));
         blocking(move || {
             let staged = velarx_storage::FileStore::new(&staged).ok();
-            let held = storage.holds(&files);
+            let held = storage.holds(&files)?;
             Ok(files
                 .into_iter()
                 .zip(held)
@@ -1049,7 +1055,7 @@ impl ImageService {
         file_digest: &str,
         layer: &LayerKey,
     ) -> ImageResult<std::fs::File> {
-        if let Some(file) = self.lazy_file(layer, file_digest) {
+        if let Some(file) = self.lazy_file(layer, file_digest)? {
             return Ok(file);
         }
         let joined = self
@@ -1064,7 +1070,7 @@ impl ImageService {
         if !joined {
             self.read_ahead(layer, file_digest).await;
         }
-        self.lazy_file(layer, file_digest).ok_or_else(|| {
+        self.lazy_file(layer, file_digest)?.ok_or_else(|| {
             ImageError::Layer(format!(
                 "{file_digest} of layer {layer} was staged and is not there"
             ))
@@ -1117,9 +1123,13 @@ impl ImageService {
             return;
         };
         let staged = velarx_storage::FileStore::new(self.staging_area().layer_files(key)).ok();
-        let wanted = |d: &str| {
-            !self.storage.holds(&[d.to_string()])[0]
-                && !staged.as_ref().is_some_and(|s| s.get_path(d).is_some())
+        // (a hint: a store that cannot say what it holds gets no read ahead)
+        let wanted = |d: &str| match self.storage.holds(&[d.to_string()]) {
+            Ok(held) => !held[0] && !staged.as_ref().is_some_and(|s| s.get_path(d).is_some()),
+            Err(e) => {
+                debug!("No read ahead of {d}: {e}");
+                false
+            }
         };
         let positions = ctx
             .profile
@@ -1146,17 +1156,23 @@ impl ImageService {
     /// The file `digest` of the staged layer `key`: the store's (whole, and
     /// opened from the store that has it), or the one in the staging of the
     /// layer.
-    pub(crate) fn lazy_file(&self, key: &LayerKey, digest: &str) -> Option<std::fs::File> {
-        if self.storage.holds(&[digest.to_string()])[0] {
+    pub(crate) fn lazy_file(
+        &self,
+        key: &LayerKey,
+        digest: &str,
+    ) -> ImageResult<Option<std::fs::File>> {
+        if self.storage.holds(&[digest.to_string()])?[0] {
             // (a file that an image holds is copied out of it: a reader of
             // the descriptor gets the file, not the image around it)
-            let size = self.storage.open_file(digest).ok()?.len;
-            return self.storage.open_object(digest, size).ok();
+            let size = self.storage.open_file(digest)?.len;
+            return Ok(Some(self.storage.open_object(digest, size)?));
         }
-        velarx_storage::FileStore::new(self.staging_area().layer_files(key))
-            .ok()
-            .and_then(|s| s.get_path(digest))
-            .and_then(|path| std::fs::File::open(path).ok())
+        Ok(
+            velarx_storage::FileStore::new(self.staging_area().layer_files(key))
+                .ok()
+                .and_then(|s| s.get_path(digest))
+                .and_then(|path| std::fs::File::open(path).ok()),
+        )
     }
 }
 #[cfg(test)]
@@ -1316,7 +1332,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let held = service.lazy_file(&layer, &file).unwrap();
+        let held = service.lazy_file(&layer, &file).unwrap().unwrap();
         assert_eq!(held.metadata().unwrap().len(), 3);
         assert_eq!(std::io::read_to_string(&held).unwrap(), "abc");
     }
@@ -1443,7 +1459,7 @@ mod tests {
         let staged = || {
             keyed
                 .iter()
-                .all(|(d, _)| service.lazy_file(&key, d).is_some())
+                .all(|(d, _)| service.lazy_file(&key, d).unwrap().is_some())
         };
         for _ in 0..500 {
             if staged() {
@@ -1514,7 +1530,7 @@ mod tests {
         service
             .with_lazy_walker(&key, (desc.clone(), toc.clone()), walker)
             .await;
-        assert!(service.lazy_file(&key, &file).is_none());
+        assert!(service.lazy_file(&key, &file).unwrap().is_none());
         let profile = futures::future::ready(vec![file.clone()]);
         let toc_z = zstd::bulk::compress(&serde_json::to_vec(&toc).unwrap(), 1).unwrap();
         let layers = vec![(key, desc, Arc::new(toc), toc_z.into())];
@@ -1552,7 +1568,7 @@ mod tests {
             .stage_lazy(&key, vec![file.clone()], Urgency::OnDemand)
             .await
             .unwrap();
-        assert!(service.lazy_file(&key, &file).is_some());
+        assert!(service.lazy_file(&key, &file).unwrap().is_some());
         for _ in 0..100 {
             if service.funnel.setting.lock().unwrap().is_empty() {
                 // (the window of the layer follows the profile now)

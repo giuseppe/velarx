@@ -2,9 +2,6 @@
 //! The driver of a store in another process: each call of the traits is a
 //! call of `org.velarx.Storage`, blocking, on a connection of its own while it
 //! runs (connections are made as calls need them, and kept for the next).
-//! A call whose answer the trait cannot say failed (`holds`, `profile`,
-//! `check_files` and the like) answers what makes the engine do the safe
-//! thing (fetch again, no profile, no verdict) and logs why.
 
 use super::*;
 use crate::{
@@ -17,7 +14,6 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Mutex;
-use tracing::warn;
 use velarx_types::digest::Algorithm;
 use velarx_wire::varlink::{CallError, Conn};
 
@@ -261,15 +257,6 @@ impl Remote {
         self.call(method, parameters, &[]).map(|(r, _)| r)
     }
 
-    /// The answer of a call whose failure the trait cannot say: `or`, said
-    /// in the log.
-    fn or<R>(&self, r: DriverResult<R>, or: R) -> R {
-        r.unwrap_or_else(|e| {
-            warn!("{e}");
-            or
-        })
-    }
-
     /// The file `at` of `fds`.
     fn file(&self, fds: Vec<OwnedFd>, at: u32) -> DriverResult<std::fs::File> {
         let mut fds = Descriptors::new(fds);
@@ -365,11 +352,8 @@ impl LayerStore for Remote {
         &self.info.capabilities
     }
 
-    fn status(&self) -> Vec<(String, String)> {
-        match self.ask::<Pairs>("Status", &No {}) {
-            Ok(p) => p.into_pairs(),
-            Err(e) => vec![("error".into(), e.to_string())],
-        }
+    fn status(&self) -> DriverResult<Vec<(String, String)>> {
+        self.ask::<Pairs>("Status", &No {}).map(Pairs::into_pairs)
     }
 
     fn put(&self, put: BorrowedFd<'_>, layers: &[crate::NewLayer]) -> DriverResult<()> {
@@ -416,14 +400,14 @@ impl LayerStore for Remote {
         self.ask::<Ack>("Sync", &No {}).map(drop)
     }
 
-    fn holds_object(&self, key: &str, size: u64) -> bool {
+    fn holds_object(&self, key: &str, size: u64) -> DriverResult<bool> {
         #[derive(Serialize)]
         struct P<'a> {
             key: &'a str,
             size: u64,
         }
-        let r = self.ask::<Flag>("HoldsObject", &P { key, size });
-        self.or(r.map(|f| f.yes), false)
+        self.ask::<Flag>("HoldsObject", &P { key, size })
+            .map(|f| f.yes)
     }
 
     async fn has_layers(&self, layers: &[LayerRef]) -> DriverResult<Vec<bool>> {
@@ -470,9 +454,8 @@ impl LayerStore for Remote {
         self.ask::<Ack>("OpenAdditional", &P { roots }).map(drop)
     }
 
-    fn holds(&self, keys: &[String]) -> Vec<bool> {
-        let r = self.ask::<Flags>("Holds", &OfKeys { keys }).map(|f| f.yes);
-        self.or(r, vec![false; keys.len()])
+    fn holds(&self, keys: &[String]) -> DriverResult<Vec<bool>> {
+        self.ask::<Flags>("Holds", &OfKeys { keys }).map(|f| f.yes)
     }
 
     fn remove_image(&self, image_id: &str) -> DriverResult<()> {
@@ -480,11 +463,9 @@ impl LayerStore for Remote {
             .map(drop)
     }
 
-    fn profile(&self, image_id: &str) -> Option<std::fs::File> {
-        let r = self
-            .call::<MaybeFile>("Profile", &OfImage { image_id }, &[])
-            .and_then(|(m, fds)| m.file.map(|at| self.file(fds, at)).transpose());
-        self.or(r, None)
+    fn profile(&self, image_id: &str) -> DriverResult<Option<std::fs::File>> {
+        let (m, fds) = self.call::<MaybeFile>("Profile", &OfImage { image_id }, &[])?;
+        m.file.map(|at| self.file(fds, at)).transpose()
     }
 
     fn image_files(
@@ -564,7 +545,7 @@ impl LayerStore for Remote {
         files: &[(String, u64)],
         full: bool,
         deadline: Option<std::time::Instant>,
-    ) -> FilesChecked {
+    ) -> DriverResult<FilesChecked> {
         #[derive(Serialize)]
         struct P {
             files: Vec<FileSize>,
@@ -584,18 +565,7 @@ impl LayerStore for Remote {
                     .as_millis() as u64
             }),
         };
-        // (a check that did not happen has no verdict)
-        let unread = FilesChecked {
-            files: (0..files.len())
-                .map(|_| crate::FileCheck {
-                    unread: true,
-                    ..Default::default()
-                })
-                .collect(),
-            bytes_read: 0,
-        };
-        let r = self.ask::<FilesChecked>("CheckFiles", &p);
-        self.or(r, unread)
+        self.ask("CheckFiles", &p)
     }
 
     fn enable_verity(&self, keys: &[String]) -> DriverResult<Vec<Result<(), Unenabled>>> {
@@ -603,14 +573,14 @@ impl LayerStore for Remote {
         Ok(e.files.into_iter().map(Into::into).collect())
     }
 
-    fn staged_images(&self, layers: &[LayerKey]) -> Vec<bool> {
-        let r = self.ask::<Flags>("StagedImages", &OfLayers { layers });
-        self.or(r.map(|f| f.yes), vec![false; layers.len()])
+    fn staged_images(&self, layers: &[LayerKey]) -> DriverResult<Vec<bool>> {
+        self.ask::<Flags>("StagedImages", &OfLayers { layers })
+            .map(|f| f.yes)
     }
 
-    fn measure_layers(&self, layers: &[LayerRecord]) -> Vec<LayerKey> {
-        let r = self.ask::<Keys>("MeasureLayers", &OfLayers { layers });
-        self.or(r.map(|k| k.keys), Vec::new())
+    fn measure_layers(&self, layers: &[LayerRecord]) -> DriverResult<Vec<LayerKey>> {
+        self.ask::<Keys>("MeasureLayers", &OfLayers { layers })
+            .map(|k| k.keys)
     }
 
     fn probe_verity(&self, alg: Algorithm, required: bool) -> Result<(), String> {
@@ -649,14 +619,8 @@ impl LayerStore for Remote {
         self.ask("Collect", &P { keep })
     }
 
-    fn remove_files(&self, keys: &[String]) -> Collected {
-        match self.ask("RemoveFiles", &OfKeys { keys }) {
-            Ok(c) => c,
-            Err(e) => Collected {
-                bytes_freed: 0,
-                errors: vec![e.to_string()],
-            },
-        }
+    fn remove_files(&self, keys: &[String]) -> DriverResult<Collected> {
+        self.ask("RemoveFiles", &OfKeys { keys })
     }
 
     fn sweep(&self, live: &HashSet<String>, dry_run: bool) -> DriverResult<Swept> {
@@ -692,9 +656,9 @@ impl LayerStore for Remote {
 }
 
 impl ContainerRoots for Remote {
-    fn graph_data(&self, w: &Writable) -> Vec<(String, String)> {
-        let r = self.ask::<Pairs>("GraphData", &OfContainer::new(w));
-        self.or(r.map(Pairs::into_pairs), Vec::new())
+    fn graph_data(&self, w: &Writable) -> DriverResult<Vec<(String, String)>> {
+        self.ask::<Pairs>("GraphData", &OfContainer::new(w))
+            .map(Pairs::into_pairs)
     }
 
     fn image_volume_create(&self, req: &MountRequest<'_>) -> DriverResult<Planned> {

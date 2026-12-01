@@ -597,7 +597,7 @@ pub(crate) async fn list_of(
                 }
                 Ok(record)
             })
-            .collect::<Result<Vec<_>, velarx_base::ids::IdsError>>()
+            .collect::<ApiResult<Vec<_>>>()
     })?;
     let mut out = Vec::new();
     let mut image_sizes = HashMap::new();

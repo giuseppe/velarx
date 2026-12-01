@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::storage_driver::{self, ComposefsOptions, DriverParts, Pool, StorageDriver};
+use crate::storage_driver::{self, ComposefsOptions, DriverParts, Pool, StorageDriver, StoreDir};
 use bytes::Bytes;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -197,10 +197,22 @@ pub use push::{check_manifest_format, PathPush, PushOptions, PushResult, Transpo
 pub use search::{SearchFilter, SearchOptions};
 pub use velarx_registry::target::Platform;
 
+/// What the composefs driver of a store is made from: its files, and what
+/// `[storage]` says of it.
+#[derive(Clone)]
+struct ComposefsKind {
+    pool: Pool,
+    options: ComposefsOptions,
+    /// `[storage] composefs`, once read: the options are found out for it
+    /// (`ComposefsOptions::for_mode`) when it or the image server is set.
+    mode: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct ImageService {
     db: Database,
-    pool: Pool,
+    /// The store, whatever its kind.
+    store: StoreDir,
     staging_dir: PathBuf,
     /// Thread-safe registry client - can be cloned for parallel downloads
     resolver: Resolver,
@@ -212,16 +224,15 @@ pub struct ImageService {
     /// The storage driver: what holds the content of the images and makes
     /// the root file systems of containers (`crate::storage_driver`).
     storage: Arc<dyn StorageDriver>,
-    /// What `[storage]` says of the composefs driver (the driver is made
-    /// again from these when they change).
-    storage_options: ComposefsOptions,
-    /// The driver of a store in another process (`[[store]] kind =
-    /// "command"` or `"socket"`): the store's, whatever the options of the
-    /// composefs driver.
-    remote: Option<Arc<dyn StorageDriver>>,
-    /// `[storage] composefs`, once read: the options are found out for it
-    /// (`ComposefsOptions::for_mode`) when it or the image server is set.
-    composefs_mode: Option<String>,
+    /// What the composefs driver is made from (the driver is made again
+    /// when it changes); none for a store in another process.
+    composefs: Option<ComposefsKind>,
+    /// What the manifests must say of the EROFS images of their layers
+    /// (`[storage] composefs_digests`).
+    digests: velarx_config::ComposefsDigests,
+    /// The regular files of 1 to this many bytes that a layer made here
+    /// holds in its EROFS image (`inline_threshold`).
+    inline_threshold: i64,
     /// `[storage] verity_chain`.
     verity_chain: velarx_config::VerityChain,
     pull_config: velarx_config::PullConfig,
@@ -334,9 +345,57 @@ impl Tried {
 }
 
 impl ImageService {
+    /// The service of a store of the composefs kind, with its files in `pool`.
     pub fn new(
         db: Database,
         pool: Pool,
+        staging_dir: PathBuf,
+        fsverity: velarx_storage::VerityMode,
+    ) -> Result<Self, velarx_base::ids::IdsError> {
+        // (the image server is the engine's own, `with_image_server`)
+        let options = ComposefsOptions::new(storage_driver::ImageServer::new(
+            velarx_base::spawn::binary(),
+            staging_dir.with_file_name("run"),
+            Arc::new(velarx_config::Config::default()),
+        ));
+        let storage = storage_driver::open(
+            DriverParts {
+                db: db.clone(),
+                pool: pool.clone(),
+                staging_dir: staging_dir.clone(),
+                fsverity,
+            },
+            &options,
+        );
+        let store = pool.dir();
+        let composefs = ComposefsKind {
+            pool,
+            options,
+            mode: None,
+        };
+        Self::over(db, store, Some(composefs), storage, staging_dir, fsverity)
+    }
+
+    /// The service of a store in another process, reached as `reach` says
+    /// (`[[store]] kind = "command"` or `"socket"`).
+    pub fn remote(
+        db: Database,
+        store: StoreDir,
+        reach: &velarx_config::Reach,
+        staging_dir: PathBuf,
+        fsverity: velarx_storage::VerityMode,
+    ) -> Result<Self, velarx_base::ids::IdsError> {
+        let storage = storage_driver::remote(reach).map_err(velarx_base::ids::IdsError)?;
+        Self::over(db, store, None, storage, staging_dir, fsverity)
+    }
+
+    /// The service of the store `store` with the driver `storage`, made
+    /// from `composefs` when the store is of that kind.
+    fn over(
+        db: Database,
+        store: StoreDir,
+        composefs: Option<ComposefsKind>,
+        storage: Arc<dyn StorageDriver>,
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
     ) -> Result<Self, velarx_base::ids::IdsError> {
@@ -379,24 +438,9 @@ impl ImageService {
             Err(e) => warn!("Cannot lock the store: {e}"),
         }
 
-        // (the image server is the engine's own, `with_image_server`)
-        let storage_options = ComposefsOptions::new(storage_driver::ImageServer::new(
-            velarx_base::spawn::binary(),
-            staging_dir.with_file_name("run"),
-            Arc::new(velarx_config::Config::default()),
-        ));
-        let storage = storage_driver::open(
-            DriverParts {
-                db: db.clone(),
-                pool: pool.clone(),
-                staging_dir: staging_dir.clone(),
-                fsverity,
-            },
-            &storage_options,
-        );
         Ok(Self {
             db,
-            pool,
+            store,
             staging_dir,
             // (the registry fetcher holds the credentials: this process
             // reads no auth file)
@@ -407,9 +451,9 @@ impl ImageService {
             fsverity,
             store_verity: Arc::default(),
             storage,
-            storage_options,
-            remote: None,
-            composefs_mode: None,
+            composefs,
+            digests: velarx_config::ComposefsDigests::default(),
+            inline_threshold: 0,
             verity_chain: velarx_config::VerityChain::Auto,
             pull_config: velarx_config::PullConfig::default(),
             push_config: velarx_config::PushConfig::default(),
@@ -478,7 +522,9 @@ impl ImageService {
     /// Make the root file systems of root containers composefs images
     /// where this process can (`[storage] composefs`: "auto" or "off").
     pub fn with_composefs(mut self, mode: &str) -> Self {
-        self.composefs_mode = Some(mode.to_string());
+        if let Some(composefs) = self.composefs.as_mut() {
+            composefs.mode = Some(mode.to_string());
+        }
         self.remake_composefs();
         self
     }
@@ -493,7 +539,9 @@ impl ImageService {
         run_root: std::path::PathBuf,
         config: Arc<velarx_config::Config>,
     ) -> Self {
-        self.storage_options.server = storage_driver::ImageServer::new(program, run_root, config);
+        if let Some(composefs) = self.composefs.as_mut() {
+            composefs.options.server = storage_driver::ImageServer::new(program, run_root, config);
+        }
         self.remake_composefs();
         self
     }
@@ -501,29 +549,21 @@ impl ImageService {
     /// The options of the composefs driver again, with what the host allows
     /// (`ComposefsOptions::for_mode`) once `[storage] composefs` is known.
     fn remake_composefs(&mut self) {
-        if let Some(mode) = &self.composefs_mode {
-            let kept = self.storage_options.clone();
-            self.storage_options = ComposefsOptions {
-                digests: kept.digests,
-                inline_threshold: kept.inline_threshold,
-                ..ComposefsOptions::for_mode(mode, kept.server, self.pool.root())
-            };
+        if let Some(ComposefsKind {
+            pool,
+            options,
+            mode: Some(mode),
+        }) = self.composefs.as_mut()
+        {
+            *options = ComposefsOptions::for_mode(mode, options.server.clone(), pool.root());
         }
         self.remake_storage();
-    }
-
-    /// The store is in another process, reached as `reach` says
-    /// (`[[store]] kind = "command"` or `"socket"`).
-    pub fn with_remote_store(mut self, reach: &velarx_config::Reach) -> std::io::Result<Self> {
-        self.remote = Some(storage_driver::remote(reach)?);
-        self.remake_storage();
-        Ok(self)
     }
 
     /// What the manifests must say of the fs-verity digests of the EROFS
     /// images of their layers (`[storage] composefs_digests`).
     pub fn with_composefs_digests(mut self, mode: velarx_config::ComposefsDigests) -> Self {
-        self.storage_options.digests = mode;
+        self.digests = mode;
         self.remake_storage();
         self
     }
@@ -531,7 +571,7 @@ impl ImageService {
     /// The options of the composefs driver (`[[store]] options`,
     /// `--storage-opt`).
     pub fn with_store_options(mut self, options: velarx_config::ComposefsStoreOptions) -> Self {
-        self.storage_options.inline_threshold = options.inline_threshold;
+        self.inline_threshold = options.inline_threshold;
         self.remake_storage();
         self
     }
@@ -589,7 +629,7 @@ impl ImageService {
     fn check_request(&self, fsverity_require: bool, container: bool) -> ImageResult<()> {
         let enforced = fsverity_require
             || container
-            || self.storage_options.digests == velarx_config::ComposefsDigests::Require;
+            || self.digests == velarx_config::ComposefsDigests::Require;
         self.storage
             .capabilities()
             .refuse(
@@ -605,19 +645,29 @@ impl ImageService {
 
     /// The driver of the store, as the options of the service say.
     fn remake_storage(&mut self) {
-        self.storage = match &self.remote {
-            Some(remote) => remote.clone(),
-            None => storage_driver::open(self.parts(), &self.storage_options),
-        };
+        if let Some(driver) = self.composefs_driver(self.db.clone()) {
+            self.storage = driver;
+        }
     }
 
-    fn parts(&self) -> DriverParts {
-        DriverParts {
-            db: self.db.clone(),
-            pool: self.pool.clone(),
-            staging_dir: self.staging_dir.clone(),
-            fsverity: self.fsverity,
-        }
+    /// The composefs driver of the store over the records `db`, with the
+    /// options of the service; none for a store in another process.
+    fn composefs_driver(&self, db: Database) -> Option<Arc<dyn StorageDriver>> {
+        let composefs = self.composefs.as_ref()?;
+        let options = ComposefsOptions {
+            digests: self.digests,
+            inline_threshold: self.inline_threshold,
+            ..composefs.options.clone()
+        };
+        Some(storage_driver::open(
+            DriverParts {
+                db,
+                pool: composefs.pool.clone(),
+                staging_dir: self.staging_dir.clone(),
+                fsverity: self.fsverity,
+            },
+            &options,
+        ))
     }
 
     /// The storage driver of the store.
@@ -1241,7 +1291,7 @@ impl ImageService {
         let gc = super::GcService::of_store(
             self.storage.clone(),
             self.db.clone(),
-            self.pool.root(),
+            self.store.root(),
             &self.staging_dir,
         );
         match gc.release_unused_layers().await {
@@ -1274,7 +1324,7 @@ impl ImageService {
                 return;
             }
         };
-        let root = self.pool.root().to_path_buf();
+        let root = self.store.root().to_path_buf();
         let swept =
             tokio::task::spawn_blocking(move || velarx_db::layer_files::sweep(&root, &named)).await;
         match swept {

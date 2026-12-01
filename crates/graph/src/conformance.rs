@@ -349,8 +349,8 @@ struct Noting {
 }
 
 impl Incoming for Noting {
-    fn wants(&self, key: &str, size: u64) -> bool {
-        let wants = self.inner.wants(key, size);
+    fn wants(&self, key: &str, size: u64) -> std::io::Result<bool> {
+        let wants = self.inner.wants(key, size)?;
         if wants {
             self.meddle
                 .wanted
@@ -360,7 +360,7 @@ impl Incoming for Noting {
                 .or_default()
                 .insert(key.to_string());
         }
-        wants
+        Ok(wants)
     }
 
     fn pull_id(&self) -> String {
@@ -840,10 +840,10 @@ pub async fn capabilities_are_consistent(f: &Factory) {
 pub async fn status_is_stable_and_says_why(f: &Factory) {
     let (_tmp, s) = begin!(f, "status_is_stable_and_says_why");
     let d = &s.driver;
-    let status = d.status();
+    let status = d.status().unwrap();
     assert!(!status.is_empty());
     assert!(status.iter().all(|(k, _)| !k.is_empty()));
-    assert_eq!(status, d.status(), "status is the same each time");
+    assert_eq!(status, d.status().unwrap(), "status is the same each time");
     // a driver that can mount in the kernel is only so as root
     if status
         .iter()
@@ -2690,6 +2690,7 @@ pub async fn the_kernel_mounts_what_the_status_says(f: &Factory) {
     };
     let mounts = |d: &dyn StorageDriver| {
         d.status()
+            .unwrap()
             .iter()
             .any(|(k, v)| k == "kernel mount" && v == "yes")
     };
@@ -2697,7 +2698,7 @@ pub async fn the_kernel_mounts_what_the_status_says(f: &Factory) {
         skip!(
             "the_kernel_mounts_what_the_status_says",
             "no kernel mount here: {:?}",
-            kernel.status()
+            kernel.status().unwrap()
         );
     }
     let base = store_layer(&s, base_layer()).await;
@@ -3087,9 +3088,9 @@ pub async fn remove_image_forgets_only_the_image(f: &Factory) {
     let kept = (s.image_state)("kept");
     let marked = (s.image_state)("img");
     let before = s.driver.usage().unwrap();
-    assert_eq!(s.driver.profile("img").is_some(), marked);
+    assert_eq!(s.driver.profile("img").unwrap().is_some(), marked);
     s.driver.remove_image("img").unwrap();
-    assert!(s.driver.profile("img").is_none());
+    assert!(s.driver.profile("img").unwrap().is_none());
     if marked {
         let after = s.driver.usage().unwrap();
         assert!(
@@ -3534,7 +3535,8 @@ pub async fn a_file_is_opened_by_its_key(f: &Factory) {
     let nowhere = format!("fsverity-sha256-12:{}", "ab".repeat(32));
     assert_eq!(
         s.driver
-            .holds(&[key.clone(), nowhere.clone(), "no key".into()]),
+            .holds(&[key.clone(), nowhere.clone(), "no key".into()])
+            .unwrap(),
         [true, false, false]
     );
     let e = expect_err(s.driver.open_file(&nowhere), "a key nothing has");
@@ -3587,13 +3589,17 @@ pub async fn an_additional_root_is_read_only_and_may_vanish(f: &Factory) {
     let theirs = store_layer(&other, top_layer()).await;
     let nowhere = format!("fsverity-sha256-12:{}", "ab".repeat(32));
     let before = tree_listing(&other.dir);
-    assert!(!s.driver.holds(std::slice::from_ref(&key))[0]);
+    assert!(!s.driver.holds(std::slice::from_ref(&key)).unwrap()[0]);
     s.driver
         .open_additional(std::slice::from_ref(&other.dir))
         .expect("open_additional");
+    // (each engine process a store serves asks again)
+    s.driver
+        .open_additional(std::slice::from_ref(&other.dir))
+        .expect("the same roots again");
     // the files of the root, by key
     assert_eq!(
-        s.driver.holds(&[key.clone(), nowhere]),
+        s.driver.holds(&[key.clone(), nowhere]).unwrap(),
         [true, false],
         "a file of the additional root is held"
     );
@@ -3603,7 +3609,7 @@ pub async fn an_additional_root_is_read_only_and_may_vanish(f: &Factory) {
     assert!(got == bytes);
     let sizes = [(key.clone(), bytes.len() as u64)];
     for full in [false, true] {
-        let judged = s.driver.check_files(&sizes, full, None);
+        let judged = s.driver.check_files(&sizes, full, None).unwrap();
         assert!(judged.files.iter().all(|c| c.findings.is_empty()));
     }
     // its layer, read from the root
@@ -3663,7 +3669,7 @@ pub async fn check_files_finds_what_is_wrong_with_a_file(f: &Factory) {
         v
     };
     for full in [false, true] {
-        let ok = s.driver.check_files(&asked(&[]), full, None);
+        let ok = s.driver.check_files(&asked(&[]), full, None).unwrap();
         assert!(ok
             .files
             .iter()
@@ -3671,11 +3677,17 @@ pub async fn check_files_finds_what_is_wrong_with_a_file(f: &Factory) {
         assert_eq!(ok.bytes_read > 0, full);
     }
     // a size the table does not say, with or without a read
-    let wrong = s.driver.check_files(&[(os.clone(), 1)], false, None);
+    let wrong = s
+        .driver
+        .check_files(&[(os.clone(), 1)], false, None)
+        .unwrap();
     assert_eq!(wrong.files[0].findings[0].kind, "wrong_size");
     // a file that is gone
     let gone = format!("fsverity-sha256-12:{}", "ab".repeat(32));
-    let found = s.driver.check_files(&[(gone.clone(), 4)], true, None);
+    let found = s
+        .driver
+        .check_files(&[(gone.clone(), 4)], true, None)
+        .unwrap();
     assert!(found.files[0].missing);
     assert_eq!(found.files[0].findings[0].kind, "object_missing");
     // other bytes of the same length under the name
@@ -3686,12 +3698,14 @@ pub async fn check_files_finds_what_is_wrong_with_a_file(f: &Factory) {
     std::fs::write(&path, vec![b'x'; os_bytes.len()]).unwrap();
     let found = s
         .driver
-        .check_files(&[(os.clone(), os_bytes.len() as u64)], true, None);
+        .check_files(&[(os.clone(), os_bytes.len() as u64)], true, None)
+        .unwrap();
     assert_eq!(found.files[0].findings[0].kind, "verity_mismatch");
     assert!(!found.files[0].findings[0].mendable);
     let quick = s
         .driver
-        .check_files(&[(os.clone(), os_bytes.len() as u64)], false, None);
+        .check_files(&[(os.clone(), os_bytes.len() as u64)], false, None)
+        .unwrap();
     assert!(
         quick.files[0].findings.is_empty(),
         "a quick check does not read"
@@ -3699,7 +3713,8 @@ pub async fn check_files_finds_what_is_wrong_with_a_file(f: &Factory) {
     // a deadline that has passed judges nothing it has to read
     let late = s
         .driver
-        .check_files(&asked(&[]), true, Some(std::time::Instant::now()));
+        .check_files(&asked(&[]), true, Some(std::time::Instant::now()))
+        .unwrap();
     assert!(late.files.iter().all(|c| c.unread));
 }
 
@@ -3721,29 +3736,29 @@ pub async fn files_are_removed_by_key_and_by_sweep(f: &Factory) {
     let looked = s.driver.sweep(&rest, true).unwrap();
     assert_eq!(looked.files, 1, "{looked:?}");
     assert!(looked.bytes_freed > 0);
-    assert!(s.driver.holds(std::slice::from_ref(&big))[0]);
+    assert!(s.driver.holds(std::slice::from_ref(&big)).unwrap()[0]);
     let swept = s.driver.sweep(&rest, false).unwrap();
     assert_eq!(
         (swept.files, swept.bytes_freed),
         (looked.files, looked.bytes_freed)
     );
     assert!(swept.errors.is_empty(), "{swept:?}");
-    assert!(!s.driver.holds(std::slice::from_ref(&big))[0]);
+    assert!(!s.driver.holds(std::slice::from_ref(&big)).unwrap()[0]);
     // by key: what is there goes, what is gone is none to remove
     let one = rest.iter().next().unwrap().clone();
-    let removed = s.driver.remove_files(&[one.clone(), big.clone()]);
+    let removed = s.driver.remove_files(&[one.clone(), big.clone()]).unwrap();
     assert!(
         removed.bytes_freed > 0 && removed.errors.is_empty(),
         "{removed:?}"
     );
-    assert!(!s.driver.holds(std::slice::from_ref(&one))[0]);
+    assert!(!s.driver.holds(std::slice::from_ref(&one)).unwrap()[0]);
     // a name that is no file: refused, and nothing else goes
     let others: HashSet<String> = rest.iter().filter(|k| **k != one).cloned().collect();
     let kept = others.iter().cloned().collect::<Vec<_>>();
     let mut bad = HashSet::new();
     bad.insert("not a key".to_string());
     assert!(s.driver.sweep(&bad, false).is_err());
-    assert!(s.driver.holds(&kept).iter().all(|h| *h));
+    assert!(s.driver.holds(&kept).unwrap().iter().all(|h| *h));
 }
 
 // The writable layer
@@ -3782,7 +3797,7 @@ pub async fn writable_layer_lifecycle(f: &Factory) {
     assert!(d.writable_size(&w).unwrap() >= 5096);
     // what the driver says of the root file system is its own, with the
     // graph name of podman's `info`
-    let data = d.graph_data(&w);
+    let data = d.graph_data(&w).unwrap();
     assert!(
         data.iter().all(|(k, v)| !k.is_empty() && !v.is_empty()),
         "{data:?}"
@@ -3792,7 +3807,7 @@ pub async fn writable_layer_lifecycle(f: &Factory) {
             .any(|(k, v)| k == "UpperDir" && Path::new(v) == p.upper),
         "{data:?}"
     );
-    assert_eq!(d.graph_data(&w), data);
+    assert_eq!(d.graph_data(&w).unwrap(), data);
     // removed: gone, and removing it again is fine
     d.writable_remove(&w).expect("writable_remove");
     assert!(!d.writable_exists(&w).unwrap());

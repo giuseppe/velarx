@@ -518,6 +518,7 @@ impl CheckService {
             let checked =
                 tokio::task::spawn_blocking(move || storage.check_files(&files, full, deadline))
                     .await
+                    .map_err(|e| CheckError::Other(e.to_string()))?
                     .map_err(|e| CheckError::Other(e.to_string()))?;
             run.bytes_read += checked.bytes_read;
             let mut interrupted = false;
@@ -775,6 +776,7 @@ impl CheckService {
                 .images
                 .storage()
                 .staged_images(&with_image)
+                .map_err(|e| CheckError::Other(e.to_string()))?
                 .contains(&false);
             if remake {
                 add(

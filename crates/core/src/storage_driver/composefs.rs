@@ -1529,19 +1529,19 @@ impl LayerStore for ComposefsDriver {
         &CAPABILITIES
     }
 
-    fn status(&self) -> Vec<(String, String)> {
+    fn status(&self) -> DriverResult<Vec<(String, String)>> {
         let how = |r: &Result<(), String>| match r {
             Ok(()) => "yes".to_string(),
             Err(why) => format!("no ({why})"),
         };
-        vec![
+        Ok(vec![
             ("composefs".into(), how(&self.options.enabled)),
             ("kernel mount".into(), how(&self.options.kernel_mount)),
             (
                 "composefs digests".into(),
                 format!("{:?}", self.options.digests).to_lowercase(),
             ),
-        ]
+        ])
     }
 
     fn put(&self, put: BorrowedFd<'_>, layers: &[NewLayer]) -> DriverResult<()> {
@@ -1567,8 +1567,8 @@ impl LayerStore for ComposefsDriver {
         self.store.barrier(self.store.root()).map_err(storage_error)
     }
 
-    fn holds_object(&self, key: &str, size: u64) -> bool {
-        self.store.holds(key, size)
+    fn holds_object(&self, key: &str, size: u64) -> DriverResult<bool> {
+        Ok(self.store.holds(key, size))
     }
 
     async fn has_layers(&self, layers: &[LayerRef]) -> DriverResult<Vec<bool>> {
@@ -1713,17 +1713,26 @@ impl LayerStore for ComposefsDriver {
                 ));
             }
         }
-        self.store
-            .set_additional(roots.iter().map(|r| cfs::pool_dir(r)).collect())
-            .map_err(|_| DriverError::storage(NAME, "the additional image stores are open already"))
+        let dirs: Vec<PathBuf> = roots.iter().map(|r| cfs::pool_dir(r)).collect();
+        match self.store.set_additional(dirs) {
+            Err(dirs) if dirs != self.store.additional() => Err(DriverError::storage(
+                NAME,
+                "other additional image stores are open already",
+            )),
+            _ => Ok(()),
+        }
     }
 
-    fn holds(&self, keys: &[String]) -> Vec<bool> {
-        keys.iter().map(|k| self.store.contains(k)).collect()
+    fn holds(&self, keys: &[String]) -> DriverResult<Vec<bool>> {
+        Ok(keys.iter().map(|k| self.store.contains(k)).collect())
     }
 
-    fn profile(&self, image_id: &str) -> Option<std::fs::File> {
-        std::fs::File::open(cfs::profile_path(self.store.root(), image_id)).ok()
+    fn profile(&self, image_id: &str) -> DriverResult<Option<std::fs::File>> {
+        match std::fs::File::open(cfs::profile_path(self.store.root(), image_id)) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(DriverError::io(NAME, e)),
+        }
     }
 
     fn remove_image(&self, image_id: &str) -> DriverResult<()> {
@@ -1803,27 +1812,33 @@ impl LayerStore for ComposefsDriver {
         files: &[(String, u64)],
         full: bool,
         deadline: Option<std::time::Instant>,
-    ) -> FilesChecked {
-        pool::check(&self.store, self.fsverity, files, full, deadline)
+    ) -> DriverResult<FilesChecked> {
+        Ok(pool::check(
+            &self.store,
+            self.fsverity,
+            files,
+            full,
+            deadline,
+        ))
     }
 
     fn enable_verity(&self, keys: &[String]) -> DriverResult<Vec<Result<(), Unenabled>>> {
         pool::enable(&self.store, self.fsverity, keys)
     }
 
-    fn staged_images(&self, layers: &[LayerKey]) -> Vec<bool> {
+    fn staged_images(&self, layers: &[LayerKey]) -> DriverResult<Vec<bool>> {
         let stand_in = self.staging().objects_stand_in();
-        layers
+        Ok(layers
             .iter()
             .map(|l| cfs::layer_image_path(&stand_in, &l.file_stem()).is_file())
-            .collect()
+            .collect())
     }
 
-    fn measure_layers(&self, layers: &[LayerRecord]) -> Vec<LayerKey> {
+    fn measure_layers(&self, layers: &[LayerRecord]) -> DriverResult<Vec<LayerKey>> {
         use std::os::unix::fs::OpenOptionsExt;
         let stores = self.stores();
         let stores: Vec<&Path> = stores.iter().map(PathBuf::as_path).collect();
-        layers
+        Ok(layers
             .iter()
             .filter_map(|l| {
                 let recorded = l.erofs.clone()?;
@@ -1838,7 +1853,7 @@ impl LayerStore for ComposefsDriver {
                     .flatten()
                     .map(|_| l.key)
             })
-            .collect()
+            .collect())
     }
 
     fn probe_verity(&self, alg: Algorithm, required: bool) -> Result<(), String> {
@@ -2078,8 +2093,8 @@ impl LayerStore for ComposefsDriver {
         ))
     }
 
-    fn remove_files(&self, keys: &[String]) -> Collected {
-        pool::remove(&self.store, keys)
+    fn remove_files(&self, keys: &[String]) -> DriverResult<Collected> {
+        Ok(pool::remove(&self.store, keys))
     }
 
     fn sweep(&self, live: &HashSet<String>, dry_run: bool) -> DriverResult<Swept> {
@@ -2661,15 +2676,15 @@ mod tests {
             true,
         );
         let session = Session::create(&tmp.path().join("pulls"), held).unwrap();
-        assert!(session.holds(&key(b"abc"), 3));
+        assert!(session.holds(&key(b"abc"), 3).unwrap());
         let mut got = Vec::new();
         std::io::Read::read_to_end(&mut session.open_content(&key(b"abc")).unwrap(), &mut got)
             .unwrap();
         assert_eq!(got, b"abc");
         // (a file whose extent holds other bytes than its name says is
         // fetched)
-        assert!(!session.holds(&key(b"xyz"), 3));
-        assert!(!session.holds(&key(b"none"), 4));
+        assert!(!session.holds(&key(b"xyz"), 3).unwrap());
+        assert!(!session.holds(&key(b"none"), 4).unwrap());
     }
 
     /// What the driver says it can do, through the trait: the engine
@@ -2714,7 +2729,7 @@ mod tests {
             Err("[storage] composefs is off".to_string())
         );
         assert!(off.options.kernel_mount.is_err());
-        let status = off.status();
+        let status = off.status().unwrap();
         assert_eq!(
             status[0],
             ("composefs".into(), "no ([storage] composefs is off)".into())
@@ -3195,7 +3210,7 @@ mod tests {
         assert_eq!((d.name(), d.graph_name()), ("composefs", "overlay"));
         let w = Writable::new("c1", "/var/b/c1");
         assert_eq!(
-            d.graph_data(&w),
+            d.graph_data(&w).unwrap(),
             [
                 ("UpperDir", "/var/b/c1/overlay/upper"),
                 ("WorkDir", "/var/b/c1/overlay/work"),

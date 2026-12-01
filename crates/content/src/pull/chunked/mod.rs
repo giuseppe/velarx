@@ -907,7 +907,7 @@ pub(crate) fn make_plan(
     blob_size: i64,
     max_chunk: u64,
     cap: u64,
-    have: &dyn Fn(&str, u64) -> bool,
+    have: &dyn Fn(&str, u64) -> std::io::Result<bool>,
 ) -> ImageResult<Plan> {
     let mut plan = Plan::new(alg);
     let mut seen: HashSet<String> = HashSet::new();
@@ -949,7 +949,7 @@ pub(crate) fn make_plan(
         let d = key.as_str();
         // The content of an earlier entry, or already available.
         let first = seen.insert(key.clone());
-        let available = have(d, e.size);
+        let available = have(d, e.size)?;
         if !first || available {
             plan.skipped_files += 1;
             plan.skipped_compressed = plan
@@ -2191,7 +2191,7 @@ async fn unpack_by_index(
                 return Err(bad("a file without its digests"));
             };
             total = total.saturating_add(e.size);
-            if seen.insert(object.clone()) && !have(&object, e.size) {
+            if seen.insert(object.clone()) && !have(&object, e.size)? {
                 missing.push(object);
             }
         }

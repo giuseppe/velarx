@@ -213,8 +213,8 @@ mod service {
         }
 
         /// What the store reports of itself.
-        pub async fn status(&self) -> Pairs {
-            Pairs::of(self.driver.status())
+        pub async fn status(&self) -> Result<Pairs, StorageError> {
+            Ok(Pairs::of(self.blocking(|d| d.status()).await?))
         }
 
         /// Take the layers of a pull: every file of `put` (a directory open
@@ -264,9 +264,7 @@ mod service {
 
         /// Whether the store has the object `key` whole, `size` bytes long.
         pub async fn holds_object(&self, key: String, size: u64) -> Result<Flag, StorageError> {
-            let yes = self
-                .blocking(move |d| Ok(d.holds_object(&key, size)))
-                .await?;
+            let yes = self.blocking(move |d| d.holds_object(&key, size)).await?;
             Ok(Flag { yes })
         }
 
@@ -327,7 +325,7 @@ mod service {
 
         /// Which of the files `keys` the store has as files of their own.
         pub async fn holds(&self, keys: Vec<String>) -> Result<Flags, StorageError> {
-            let yes = self.blocking(move |d| Ok(d.holds(&keys))).await?;
+            let yes = self.blocking(move |d| d.holds(&keys)).await?;
             Ok(Flags { yes })
         }
 
@@ -345,7 +343,7 @@ mod service {
             image_id: String,
         ) -> (Result<MaybeFile, StorageError>, Vec<OwnedFd>) {
             with_fds(
-                self.blocking(move |d| Ok(d.profile(&image_id)))
+                self.blocking(move |d| d.profile(&image_id))
                     .await
                     .map(|f| match f {
                         Some(f) => (MaybeFile { file: Some(0) }, vec![f.into()]),
@@ -422,7 +420,7 @@ mod service {
             self.blocking(move |d| {
                 let files: Vec<(String, u64)> =
                     files.into_iter().map(|f| (f.key, f.size)).collect();
-                Ok(d.check_files(&files, full, deadline))
+                d.check_files(&files, full, deadline)
             })
             .await
         }
@@ -437,16 +435,14 @@ mod service {
 
         /// Which of `layers` have the EROFS image of a pull in progress.
         pub async fn staged_images(&self, layers: Vec<LayerKey>) -> Result<Flags, StorageError> {
-            let yes = self.blocking(move |d| Ok(d.staged_images(&layers))).await?;
+            let yes = self.blocking(move |d| d.staged_images(&layers)).await?;
             Ok(Flags { yes })
         }
 
         /// Which of `layers` have the image recorded for them, as the kernel
         /// measures it.
         pub async fn measure_layers(&self, layers: Vec<LayerRecord>) -> Result<Keys, StorageError> {
-            let keys = self
-                .blocking(move |d| Ok(d.measure_layers(&layers)))
-                .await?;
+            let keys = self.blocking(move |d| d.measure_layers(&layers)).await?;
             Ok(Keys { keys })
         }
 
@@ -478,7 +474,7 @@ mod service {
             &self,
             keys: Vec<String>,
         ) -> Result<crate::Collected, StorageError> {
-            self.blocking(move |d| Ok(d.remove_files(&keys))).await
+            self.blocking(move |d| d.remove_files(&keys)).await
         }
 
         /// Remove the files none of `live` names.
@@ -525,7 +521,7 @@ mod service {
         /// What `inspect` of a container reports as its graph driver's data.
         pub async fn graph_data(&self, container: Container) -> Result<Pairs, StorageError> {
             let pairs = self
-                .blocking(move |d| Ok(d.graph_data(&container.writable())))
+                .blocking(move |d| d.graph_data(&container.writable()))
                 .await?;
             Ok(Pairs::of(pairs))
         }

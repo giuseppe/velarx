@@ -19,16 +19,16 @@ use velarx_graph::objects::open_dir;
 const OVERLAY_DIR: &str = "overlay";
 
 impl ContainerRoots for ComposefsDriver {
-    fn graph_data(&self, w: &Writable) -> Vec<(String, String)> {
+    fn graph_data(&self, w: &Writable) -> DriverResult<Vec<(String, String)>> {
         let paths = self.paths(w);
-        [
+        Ok([
             ("UpperDir", Some(paths.upper)),
             ("WorkDir", paths.work),
             ("MergedDir", Some(paths.merged)),
         ]
         .into_iter()
         .filter_map(|(k, p)| Some((k.to_string(), p?.to_string_lossy().into_owned())))
-        .collect()
+        .collect())
     }
 
     /// Nothing is made for the container: the mount is made of the layers at

@@ -26,11 +26,6 @@ pub mod overlay;
 pub(crate) mod watching;
 pub use composefs::{ComposefsDriver, ComposefsOptions, ImageServer};
 
-/// What the driver can do, without opening it.
-pub fn local_capabilities() -> &'static Capabilities {
-    ComposefsDriver::capabilities_of()
-}
-
 /// The files of the composefs driver in a store, as the engine holds them: a
 /// handle it gives the driver and never looks into.
 #[derive(Clone)]
@@ -77,19 +72,53 @@ impl Pool {
         velarx_fuse::composefs::root_of(self.0.root())
     }
 
-    /// What the store `driver` of this pool has, for the staging session of
-    /// a pull.  `inlined`: an image of the store or of a read-only one holds
-    /// files itself.
+    /// What the engine knows of the store of this pool.
+    pub fn dir(&self) -> StoreDir {
+        StoreDir::new(
+            self.root(),
+            self.0.sync_mode(),
+            !self.0.additional().is_empty(),
+        )
+    }
+}
+
+/// What the engine knows of a store of any kind: its directory, what a
+/// barrier of its writes does, and whether it has read-only stores next to
+/// it.
+#[derive(Clone)]
+pub struct StoreDir {
+    root: std::path::PathBuf,
+    sync: velarx_base::sync::SyncMode,
+    additional: bool,
+}
+
+impl StoreDir {
+    pub fn new(
+        root: impl Into<std::path::PathBuf>,
+        sync: velarx_base::sync::SyncMode,
+        additional: bool,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            sync,
+            additional,
+        }
+    }
+
+    /// The directory of the store.
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// What the store `driver` has, for the staging session of a pull.
+    /// `inlined`: an image of the store or of a read-only one holds files
+    /// itself.
     pub fn held(
         &self,
         driver: Arc<dyn LayerStore>,
         inlined: bool,
     ) -> Arc<dyn velarx_content::pull::session::Held> {
-        velarx_graph::StoreHeld::new(
-            driver,
-            self.0.sync_mode(),
-            inlined || !self.0.additional().is_empty(),
-        )
+        velarx_graph::StoreHeld::new(driver, self.sync, inlined || self.additional)
     }
 }
 

@@ -335,7 +335,7 @@ impl GcService {
         }
         report.files_removed += forgotten.len();
         let storage = self.storage.clone();
-        let removed = crate::off_thread(move || Ok(storage.remove_files(&forgotten))).await?;
+        let removed = crate::off_thread(move || Ok(storage.remove_files(&forgotten))).await??;
         report.add_freed(removed.bytes_freed);
         report.errors.extend(removed.errors);
         Ok(())
