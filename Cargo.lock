@@ -5238,6 +5238,15 @@ name = "velarx-notify-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-nri-core"
+version = "0.1.0"
+dependencies = [
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "velarx-nri-proto"
 version = "0.1.0"
 dependencies = [

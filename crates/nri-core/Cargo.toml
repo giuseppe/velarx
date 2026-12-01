@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-nri-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "What NRI plugins may change in a container: the merge and ownership rules, the policy, and the application of an adjustment"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain data and functions: no dependency, no I/O.  The frontend that talks
+# the NRI protocol (`velarx-cri`) merges what the plugins answer with
+# `Merged`; the engine checks the merge with `policy::check` and applies it
+# with `apply`.
+
+[lib]
+name = "velarx_nri_core"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+# `Serialize` and `Deserialize` for the types of the model: what the engine
+# and its frontends send each other.  Without it the crate has no dependency.
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive"], optional = true }
+
+[dev-dependencies]
+rand.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -28,6 +28,7 @@ libfuzzer-sys = "0.4"
 velarx = { path = "..", features = ["fuzzing"] }
 velarx-kube = { path = "../crates/kube" }
 velarx-ttrpc = { path = "../crates/ttrpc" }
+velarx-nri-core = { path = "../crates/nri-core" }
 
 # not a member of the package above
 [workspace]
@@ -327,6 +328,20 @@ bench = false
 [[bin]]
 name = "ttrpc_trunk"
 path = "fuzz_targets/ttrpc_trunk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nri_merge"
+path = "fuzz_targets/nri_merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nri_apply"
+path = "fuzz_targets/nri_apply.rs"
 test = false
 doc = false
 bench = false
