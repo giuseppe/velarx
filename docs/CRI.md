@@ -6,7 +6,7 @@
 `crictl` can use velarx as the container runtime of a node.  It is a
 separate program (`make build-cri`; `protoc` must be installed) and a client
 of the engine's varlink interface `org.velarx.Engine` only: it needs no REST
-API and starts no process.  What the engine cannot do is an error that names
+API and starts no process but the pre-installed NRI plugins (from a helper forked before the confinement, see below).  What the engine cannot do is an error that names
 it (gRPC `Unimplemented`), never worked around.
 
 ## Running it
@@ -188,3 +188,17 @@ capability; Landlock lets it reach only the directory of the engine's socket
 (connect) and the checkpoint directory (no removal); seccomp is an allow-list
 (no `execve`, no new process, no `mount`, sockets of UNIX, IPv4 and IPv6
 only).  A kernel without Landlock does not run it.
+
+The pre-installed NRI plugins (the executable files `NN-name` of
+`--nri-plugin-dir`, `/opt/nri/plugins`) are started by a helper that is
+forked before the confinement, only when the directory has plugins.  It
+reads the list of the directory once, when it starts: its only command is
+"start plugin *i* of that list", so a compromised `velarx-cri` cannot make
+it run anything else.  A plugin gets one end of a connected socket as its
+descriptor 3 and exactly the variables `NRI_PLUGIN_NAME`, `NRI_PLUGIN_IDX`
+and `NRI_PLUGIN_SOCKET=3`, `/dev/null` for its standard streams and a
+session of its own.  Files must be regular, executable, owned by root and
+not writable by group or others, in a directory that is not either; a file
+that is not named `NN-name` is an error when `velarx-cri` starts.  The
+helper ends with `velarx-cri`, the plugins end with their connection, and
+the next `velarx-cri` starts them again and synchronizes them.

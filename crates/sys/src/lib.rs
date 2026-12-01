@@ -19,6 +19,7 @@ pub mod ffi;
 pub mod flock;
 pub mod fs;
 pub mod ioctl;
+pub mod launcher;
 pub mod mmap;
 pub mod mount;
 pub mod namespace;

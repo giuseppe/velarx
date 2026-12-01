@@ -120,6 +120,23 @@ fn bind_nri(args: &Args) -> anyhow::Result<Option<std::os::unix::net::UnixListen
     }
 }
 
+/// The helper that starts the pre-installed plugins, forked now (this
+/// process has one thread, and no `execve` once it is confined); none when
+/// the directory has no plugin.  A file that is no plugin is an error.
+fn start_launcher(args: &Args) -> anyhow::Result<Option<Arc<velarx_sys::launcher::Launcher>>> {
+    if args.no_nri {
+        return Ok(None);
+    }
+    let programs = velarx_sys::launcher::scan(&args.nri_plugin_dir)
+        .map_err(|e| anyhow::anyhow!("NRI plugins in {}: {e}", args.nri_plugin_dir.display()))?;
+    if programs.is_empty() {
+        return Ok(None);
+    }
+    let launcher = velarx_sys::launcher::Launcher::start(&args.nri_plugin_dir, programs)
+        .map_err(|e| anyhow::anyhow!("cannot start the launcher of the NRI plugins: {e}"))?;
+    Ok(Some(Arc::new(launcher)))
+}
+
 /// The socket systemd passed (`LISTEN_FDS`: the first descriptor, 3), when
 /// this process was started by a socket unit.
 fn activated(
@@ -181,6 +198,7 @@ fn main() -> anyhow::Result<()> {
     };
     // The connections to the engine come through a process forked now (one
     // thread so far): this one confines itself to look up no socket by name.
+    let launcher = start_launcher(&args)?;
     let connector = velarx_sys::connector::Connector::start(&engine_socket)
         .map_err(|e| anyhow::anyhow!("cannot start the connector to the engine: {e}"))?;
     let dial = velarx_proto::connect::Dial::Connector(Arc::new(connector), engine_socket.clone());
@@ -270,6 +288,9 @@ fn main() -> anyhow::Result<()> {
                             listener,
                         )?),
                     ));
+                }
+                if let Some(launcher) = launcher {
+                    velarx_cri::nri::start_plugins(&adaptation, launcher);
                 }
                 cri = cri.with_nri(adaptation);
             }

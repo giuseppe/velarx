@@ -40,6 +40,8 @@ rustix = { workspace = true, features = ["fs", "process", "net", "pipe", "thread
 
 [dev-dependencies]
 tempfile.workspace = true
+# (its testing::write_script; a dev-dependency may depend on this crate)
+velarx-base = { path = "../base" }
 tokio = { workspace = true, features = ["rt", "macros", "time", "net"] }
 
 [lints.rust]

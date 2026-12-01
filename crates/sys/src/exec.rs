@@ -35,6 +35,20 @@ pub fn place_fds(cmd: &mut Command, places: Vec<(RawFd, RawFd)>) {
     }
 }
 
+/// Start the program `cmd` runs in a session of its own.
+pub fn new_session(cmd: &mut Command) {
+    // SAFETY: the closure runs in the child between fork and exec and only
+    // calls setsid (async-signal-safe), which takes no argument.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Read;

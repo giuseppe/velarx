@@ -5661,6 +5661,7 @@ dependencies = [
  "seccompiler",
  "tempfile",
  "tokio",
+ "velarx-base",
  "velarx-bpf-core",
  "velarx-landlock-core",
 ]

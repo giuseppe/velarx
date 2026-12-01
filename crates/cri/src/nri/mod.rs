@@ -44,3 +44,39 @@ where
         }
     }
 }
+
+/// Start the pre-installed plugins, each in a task of its own: the helper
+/// starts the program, which registers on the socket it was given as its
+/// descriptor 3.  A plugin that cannot be started or does not register is a
+/// warning, and the others are served.
+pub fn start_plugins(
+    adaptation: &Adaptation,
+    launcher: std::sync::Arc<velarx_sys::launcher::Launcher>,
+) {
+    for (i, program) in launcher.programs().iter().enumerate() {
+        let named = Named {
+            index: program.index.clone(),
+            name: program.name.clone(),
+        };
+        let (adaptation, launcher, id) = (adaptation.clone(), launcher.clone(), program.id());
+        tokio::spawn(async move {
+            let started = tokio::task::spawn_blocking(move || launcher.launch(i)).await;
+            let stream = match started {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return tracing::warn!("NRI: the plugin {id} cannot be started: {e}"),
+                Err(e) => return tracing::warn!("NRI: the plugin {id} cannot be started: {e}"),
+            };
+            let stream = stream
+                .set_nonblocking(true)
+                .and_then(|()| tokio::net::UnixStream::from_std(stream));
+            match stream {
+                Ok(stream) => {
+                    if let Err(e) = adaptation.connect(stream, Some(named)).await {
+                        tracing::warn!("NRI: the plugin {id} is not served: {e}");
+                    }
+                }
+                Err(e) => tracing::warn!("NRI: the plugin {id}: {e}"),
+            }
+        });
+    }
+}
