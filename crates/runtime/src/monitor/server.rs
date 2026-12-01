@@ -141,12 +141,21 @@ impl Logger {
         }
     }
 
-    fn finish(&mut self) -> io::Result<()> {
+    /// End the lines a run of the container left unfinished: `exited`, the
+    /// last run.  A file keeps the last line of the last run partial, as
+    /// conmon leaves it: the kubelet reads a termination message from the
+    /// log as the container wrote it (`echo -n DONE` is `DONE`), and only a
+    /// run that follows in the same file needs its own line.
+    fn finish(&mut self, exited: bool) -> io::Result<()> {
         match self {
+            Logger::File(_) if exited => Ok(()),
             Logger::File(w) => w.finish(),
             Logger::Journal(w) => w.finish(),
             Logger::Syslog(w) => w.finish(),
-            Logger::Multi(all) => all.iter_mut().map(|l| l.finish()).fold(Ok(()), first_error),
+            Logger::Multi(all) => all
+                .iter_mut()
+                .map(|l| l.finish(exited))
+                .fold(Ok(()), first_error),
             Logger::Passthrough | Logger::None => Ok(()),
         }
     }
@@ -2922,7 +2931,7 @@ impl Monitor {
         if !super::restart::should_restart(&self.cfg.restart, &info, self.restarts.total) {
             return false;
         }
-        if let Err(e) = self.logger.finish() {
+        if let Err(e) = self.logger.finish(false) {
             diag(&format!("finish the log: {e}"));
         }
         self.answer_health_waiters();
@@ -3007,7 +3016,7 @@ impl Monitor {
     fn finalize(&mut self) {
         velarx_base::trace::point("monitor exited");
         self.answer_health_waiters();
-        if let Err(e) = self.logger.finish() {
+        if let Err(e) = self.logger.finish(true) {
             diag(&format!("finish the log: {e}"));
         }
         self.out_r = None;

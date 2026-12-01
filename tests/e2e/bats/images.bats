@@ -169,6 +169,15 @@ teardown_file () {
         "http://$REG/v2/e2e/list/manifests/$tag" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d.get("mediaType"), len(d["manifests"]))')
     check_match "the registry has the index and its instance" "index.* 1$|list.* 1$" "$mt"
     $SH manifest rm "localhost/e2e-list:$tag" > /dev/null 2>&1
+    # a pull by the tag of the index names the image by the digest of the
+    # index too (podman's): a later ask by that digest finds it
+    index=$(echo "$out" | sed -n 's/.*Digest: \(sha256:[0-9a-f]\{64\}\).*/\1/p' | tail -n 1)
+    $SH image pull -q --tls-verify=false "$REG/e2e/list:$tag" > /dev/null
+    check "pull of the index by its tag" 0 $?
+    check_match "the image is named by the digest of the index" "$REG/e2e/list@$index" "$($SH image inspect "$REG/e2e/list:$tag")"
+    $SH image inspect "$REG/e2e/list@$index" > /dev/null
+    check "and found by it" 0 $?
+    $SH image rm "$REG/e2e/list:$tag" > /dev/null
 }
 
 # The manifest digests of an OCI archive or layout, as `index.json` lists

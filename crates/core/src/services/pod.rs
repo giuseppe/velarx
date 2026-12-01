@@ -983,7 +983,9 @@ impl PodService {
             req.annotations.insert(shareable.to_string(), v.clone());
         }
         for key in crate::network::engine::CNI_POD_KEYS {
-            if let Some(v) = spec.labels.get(key) {
+            // (the identity a frontend gives, else the labels of the pod: a
+            // kubelet puts them on its pods)
+            if let Some(v) = spec.annotations.get(key).or_else(|| spec.labels.get(key)) {
                 req.annotations.insert(key.to_string(), v.clone());
             }
         }

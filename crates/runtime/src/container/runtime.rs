@@ -148,6 +148,9 @@ pub struct ContainerConfig {
     /// Capabilities in every set of the process, the ambient one too
     #[serde(default)]
     pub cap_ambient: Vec<String>,
+    /// The sets of root whatever the user (the CRI's): see the request
+    #[serde(default)]
+    pub caps_any_user: bool,
     /// Only the group of the user and `group_add`, not the groups of the
     /// image's /etc/group
     #[serde(default)]
@@ -882,7 +885,7 @@ impl OciRuntime {
             &config.cap_add,
             &config.cap_drop,
             &config.cap_ambient,
-            user.uid == 0,
+            user.uid == 0 || config.caps_any_user,
         )
         .map_err(RuntimeError::Runtime)?;
         let seccomp = super::seccomp::SeccompMode::from_security_opt(&config.security_opt.seccomp)
@@ -1026,8 +1029,24 @@ impl OciRuntime {
 
         let mut linux_builder = LinuxBuilder::default().namespaces(namespaces.clone());
 
-        if config.userns_mode == UsernsMode::Private || config.userns_mode == UsernsMode::Custom {
-            namespaces.push(build_namespace(LinuxNamespaceType::User)?);
+        let joined = matches!(
+            config.userns_mode,
+            UsernsMode::Container(_) | UsernsMode::Path(_)
+        );
+        if config.userns_mode == UsernsMode::Private
+            || config.userns_mode == UsernsMode::Custom
+            || (joined && config.userns_path.is_some())
+        {
+            // A namespace that is joined keeps its mappings (the runtime
+            // writes none); they are in the spec all the same, as CRI-O puts
+            // them: the runtime gives what it makes for the container (its
+            // cgroup) to the container's root by them.
+            namespaces.push(match (joined, &config.userns_path) {
+                (true, Some(path)) => {
+                    build_namespace_with_path(LinuxNamespaceType::User, path.clone())?
+                }
+                _ => build_namespace(LinuxNamespaceType::User)?,
+            });
 
             let uid_mappings: Vec<_> = config
                 .uid_mappings
@@ -1055,20 +1074,14 @@ impl OciRuntime {
                 .collect::<Result<Vec<_>, _>>()
                 .oci()?;
 
-            linux_builder = linux_builder
-                .namespaces(namespaces)
-                .uid_mappings(uid_mappings)
-                .gid_mappings(gid_mappings);
-        } else if let (UsernsMode::Container(_) | UsernsMode::Path(_), Some(path)) =
-            (&config.userns_mode, &config.userns_path)
-        {
-            // The mappings are those of the namespace: the runtime must not
-            // write them again.
-            namespaces.push(build_namespace_with_path(
-                LinuxNamespaceType::User,
-                path.clone(),
-            )?);
             linux_builder = linux_builder.namespaces(namespaces);
+            // (the mappings of a joined namespace that could not be read are
+            // left out, not given as none)
+            if !(joined && uid_mappings.is_empty()) {
+                linux_builder = linux_builder
+                    .uid_mappings(uid_mappings)
+                    .gid_mappings(gid_mappings);
+            }
         }
 
         let mut resources_out: Option<oci_spec::runtime::LinuxResources> = None;
@@ -2545,6 +2558,7 @@ mod tests {
                 cap_add: vec![],
                 cap_drop: vec![],
                 cap_ambient: vec![],
+                caps_any_user: false,
                 groups_strict: false,
                 userns_mode: UsernsMode::Host,
                 userns: String::new(),
@@ -2621,6 +2635,41 @@ mod tests {
                 Some(268435456),
                 "Memory reservation should be 256MB"
             );
+        }
+
+        /// Another user than root gets its added capabilities in the ambient
+        /// set (podman's), unless the sets do not depend on the user (the
+        /// CRI's): then only the ambient capabilities asked for survive its exec.
+        #[test]
+        fn test_spec_caps_of_another_user() {
+            let (runtime, temp_dir) = create_test_runtime();
+            let rootfs = temp_dir.path().to_path_buf();
+            let ambient = |any_user: bool, asked: &[&str]| {
+                let mut config = create_test_config();
+                config.user = "1000".into();
+                config.cap_add = vec!["CHOWN".into()];
+                config.cap_ambient = asked.iter().map(|c| c.to_string()).collect();
+                config.caps_any_user = any_user;
+                let spec = runtime.generate_spec(&config, &rootfs).expect("spec");
+                let caps = spec
+                    .process()
+                    .as_ref()
+                    .unwrap()
+                    .capabilities()
+                    .clone()
+                    .unwrap();
+                let mut names: Vec<String> = caps
+                    .ambient()
+                    .iter()
+                    .flatten()
+                    .map(|c| crate::container::caps::capability_name(*c))
+                    .collect();
+                names.sort();
+                names
+            };
+            assert_eq!(ambient(false, &[]), ["CAP_CHOWN"]);
+            assert!(ambient(true, &[]).is_empty());
+            assert_eq!(ambient(true, &["NET_RAW"]), ["CAP_NET_RAW"]);
         }
 
         #[test]
@@ -2762,6 +2811,40 @@ mod tests {
             assert!(!pts(&with(vec![map(0, 1000, 1)])).contains(&gid5));
             assert!(pts(&with(vec![map(0, 1000, 1), map(1, 100000, 10)])).contains(&gid5));
             assert!(!pts(&|c| c.userns_mode = UsernsMode::Container("x".into())).contains(&gid5));
+        }
+
+        /// A user namespace that is joined is named by its path, and its
+        /// mappings are in the spec too (the runtime gives the container's
+        /// cgroup to its root by them); unknown mappings are left out.
+        #[test]
+        fn test_spec_of_a_joined_user_namespace() {
+            let linux = |maps: Vec<IdMapping>| {
+                let (runtime, dir) = create_test_runtime();
+                let mut config = create_test_config();
+                config.userns_mode = UsernsMode::Container("infra".into());
+                config.userns_path = Some("/proc/7/ns/user".into());
+                config.uid_mappings = maps.clone();
+                config.gid_mappings = maps;
+                let spec = runtime.generate_spec(&config, dir.path()).unwrap();
+                spec.linux().clone().unwrap()
+            };
+            let map = IdMapping {
+                container_id: 0,
+                host_id: 100000,
+                size: 65536,
+            };
+            let l = linux(vec![map.clone()]);
+            let user = l
+                .namespaces()
+                .iter()
+                .flatten()
+                .find(|n| n.typ() == LinuxNamespaceType::User)
+                .expect("a user namespace");
+            assert_eq!(user.path().as_deref(), Some(Path::new("/proc/7/ns/user")));
+            let uid = l.uid_mappings().clone().expect("the mappings");
+            assert_eq!((uid[0].host_id(), uid[0].size()), (100000, 65536));
+            assert!(l.gid_mappings().is_some());
+            assert!(linux(vec![]).uid_mappings().is_none());
         }
 
         #[test]

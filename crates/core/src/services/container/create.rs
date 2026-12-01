@@ -924,6 +924,7 @@ impl ContainerService {
             cap_add: req.cap_add.clone(),
             cap_drop: req.cap_drop.clone(),
             cap_ambient: req.cap_ambient.clone(),
+            caps_any_user: req.caps_any_user,
             groups_strict: req.groups_strict,
             userns_mode,
             userns: userns.mode.clone(),

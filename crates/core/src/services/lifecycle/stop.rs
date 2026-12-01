@@ -177,8 +177,37 @@ impl ContainerService {
         timeout: Option<u32>,
         signal: Option<i32>,
     ) -> ContainerResult<Stop> {
+        self.hasten_stop(id, timeout, signal).await?;
         let _restarting = self.restart_lock_of(id).await?;
         self.stop_unlocked(id, timeout, signal).await
+    }
+
+    /// A stop under way holds the restart lock until the container ended:
+    /// this one's deadline is given to its monitor first, which keeps the
+    /// earlier of the two (as a kubelet asks with a second stop of a shorter
+    /// grace period), and the lock is taken once the container ended.
+    async fn hasten_stop(
+        self: &Arc<Self>,
+        key: &str,
+        timeout: Option<u32>,
+        signal: Option<i32>,
+    ) -> ContainerResult<()> {
+        let Ok(container) = self.db.get_container(key).await else {
+            return Ok(());
+        };
+        if !self.is_stopping(&container.id).await {
+            return Ok(());
+        }
+        let (default_signal, default_timeout) = stop_settings(&stored_config(&container)?);
+        let signal = signal.unwrap_or(default_signal);
+        let timeout_ms = u64::from(timeout.unwrap_or(default_timeout)) * 1000;
+        // (it answers once the container ended; the stop that held the lock
+        // records what follows)
+        self.core_call(&container.id, move |d| {
+            client::stop(d, Some(signal), Some(timeout_ms))
+        })
+        .await?;
+        Ok(())
     }
 
     /// [`Self::stop_signalled`] for a caller that holds the restart lock.

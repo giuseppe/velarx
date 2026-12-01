@@ -457,6 +457,12 @@ tmpfs" --read-only -- sh -c 'for d in /tmp /var/tmp /run; do grep " $d " /proc/s
     done
     check_match "a container of a pod is confined" ':container_t:s0:c[0-9]+,c[0-9]+$' "$label1"
     check "the containers of a pod share the label" "$label1" "$label2"
+    # one that names its type keeps it, at the level of the pod
+    id=$(api containers/create "{\"image\": \"$IMAGE\", \"command\": [\"sleep\", \"60\"], \"pod\": \"selpod\", \"selinux_opts\": [\"type:container_init_t\"]}" \
+        | sed -n 's/.*"Id":"\([0-9a-f]*\)".*/\1/p')
+    api "containers/$id/start" '' > /dev/null
+    label3=$(sc container exec "$id" cat /proc/self/attr/current | tr -d '\0')
+    check "a container of a pod that names its type" "${label1/:container_t:/:container_init_t:}" "$label3"
     curl -s --unix-socket "$SOCK" -XDELETE "http://d/v4.0.0/libpod/pods/selpod?force=true&timeout=0" > /dev/null
 }
 

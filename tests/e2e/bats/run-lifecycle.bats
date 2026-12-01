@@ -370,6 +370,56 @@ EOT
     sh_ container rm -t 0 -f sk5 sk6 > /dev/null
 }
 
+# A second stop with a shorter timeout while a long one is under way (a
+# kubelet's forced deletion after a graceful one) kills the container at
+# its own deadline: it does not wait for the first one's.
+@test "a second stop with a shorter timeout hastens the stop under way" {
+    sh_ container run -d --name sk7 --log-driver k8s-file --network none "$IMAGE" sh -c 'trap "" TERM; echo ready; while :; do sleep 0.1; done' > /dev/null
+    wait_log sk7 ready
+    sh_ container stop -t 3600 sk7 > /dev/null 2>&1 3>&- &
+    first=$!
+    wait_state sk7 stopping
+    check "the first stop is under way" 0 $?
+    start=$(now_ms)
+    sh_ container stop -t 0 sk7 > /dev/null
+    check "the second stop" 0 $?
+    elapsed=$(( $(now_ms) - start ))
+    test $elapsed -lt 10000
+    check "the second stop kills at once (${elapsed}ms)" 0 $?
+    wait "$first"
+    check "the first stop returns too" 0 $?
+    check_match "killed" "^137$" "$(sh_ container wait sk7)"
+    sh_ container rm sk7 > /dev/null
+}
+
+# The engine ends on SIGTERM after its shutdown timeout (5 s here) while a
+# stop of a long timeout waits for the monitor: the call is cut, the
+# monitor keeps its deadline.
+@test "the engine ends while a stop of a long timeout is under way" {
+    sh_ container run -d --name sk8 --log-driver k8s-file --network none "$IMAGE" sh -c 'trap "" TERM; echo ready; while :; do sleep 0.1; done' > /dev/null
+    wait_log sk8 ready
+    sh_ container stop -t 3600 sk8 > /dev/null 2>&1 3>&- &
+    stopper=$!
+    wait_state sk8 stopping
+    check "the stop is under way" 0 $?
+    if [ -s "$WORKDIR/api.pid" ]; then
+        kill "$(cat "$WORKDIR/api.pid")" 2> /dev/null
+        rm -f "$WORKDIR/api.pid" "$SOCK"
+    fi
+    kill -TERM "$DAEMON_PID"
+    e2e_wait_exit "$DAEMON_PID" 30
+    check "the engine ended" 0 $?
+    wait "$DAEMON_PID" 2> /dev/null || true
+    DAEMON_PID=
+    rm -f "$WORKDIR/daemon.pid"
+    # (the command whose call was cut is not waited for)
+    kill "$stopper" 2> /dev/null
+    wait "$stopper" 2> /dev/null
+    start_daemon
+    check "still stopping" stopping "$(state_of sk8)"
+    sh_ container rm -f -t 0 sk8 > /dev/null
+}
+
 @test "kill with a real-time signal, an unknown signal, an invalid stop signal" {
     # SIGRTMIN is 34 for the C library of the host: RTMIN+6 is 40
     sh_ container run -d --name sk7 --log-driver k8s-file --network none "$IMAGE" \

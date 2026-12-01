@@ -1252,9 +1252,16 @@ impl ImageService {
                 image_id: image_id.clone(),
             })
             .collect();
-        // (a pull by digest names the image `repository@digest`)
+        // (a pull by digest names the image `repository@digest`; a pull by
+        // a tag that an index resolved names it by the digest of the index
+        // too, as podman does: the image is found by that digest later)
         let digest_names: Vec<(String, Digest)> = match (&image_ref.tag, &image_ref.digest) {
             (None, Some(d)) => vec![(image_ref.name(), *d)],
+            (Some(_), None) => indexes
+                .first()
+                .map(|(d, _)| (image_ref.name(), *d))
+                .into_iter()
+                .collect(),
             _ => Vec::new(),
         };
         let names = PullNames {

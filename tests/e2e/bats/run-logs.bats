@@ -54,6 +54,14 @@ last" "$out"
     sh_ container logs --since garbage lg > /dev/null 2>&1
     check "logs with an invalid time fails" 125 $?
     sh_ container rm lg > /dev/null
+    # the last line of a container that exits stays partial, as conmon leaves
+    # it: the kubelet's termination message from the log is what was written
+    id=$(sh_ container run -d --name lp --network none --log-driver k8s-file "$IMAGE" printf DONE)
+    sh_ container wait lp > /dev/null
+    log=$XDG_DATA_HOME/velarx/logs/$id/container.log
+    check_match "the last record is partial" ' stdout P DONE$' "$(tail -n 1 "$log")"
+    check "logs gives it as written" "DONE|" "$(sh_ container logs lp 2>&1; echo '|')"
+    sh_ container rm lp > /dev/null
 }
 
 @test "logs -f" {

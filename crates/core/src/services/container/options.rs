@@ -365,10 +365,16 @@ impl ContainerService {
             // the settings of the target, as podman shares the label
             let rec = self.db.get_container(target).await?;
             let theirs: ContainerConfig = serde_json::from_str(&rec.config)?;
+            let named =
+                so.selinux_user.is_some() || so.selinux_role.is_some() || so.selinux_type.is_some();
             match theirs.selinux {
                 // a privileged target is not confined: the container is, with
                 // the level of the target's files (or one of its own)
                 Some(t) if !t.disable && t.level.is_none() => shared_level = t.file_level,
+                // one that names its user, role or type keeps them, at the
+                // level of the target (podman's label options over the
+                // target's; the kubelet's options of a container of a pod)
+                Some(t) if !t.disable && named => shared_level = t.level,
                 theirs => return Ok((theirs, false)),
             }
         }

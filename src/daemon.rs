@@ -167,20 +167,25 @@ pub fn run(cli: DaemonCli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<
                 .transpose()
                 .map_err(|e| anyhow::anyhow!("--lifeline-fd: {e}"))?;
             velarx_wire::proctitle::set("velarx-server");
-            let ended = tokio::runtime::Builder::new_multi_thread()
+            let runtime = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .build()?
-                .block_on(run_daemon(
-                    &cli.config,
-                    activated,
-                    time,
-                    listen,
-                    lifeline,
-                    held,
-                    listen_file,
-                ));
+                .build()?;
+            let ended = runtime.block_on(run_daemon(
+                &cli.config,
+                activated,
+                time,
+                listen,
+                lifeline,
+                held,
+                listen_file,
+            ));
+            // A blocking call that still waits (the answer of a monitor to a
+            // stop of a long timeout) is not waited for: the shutdown gave
+            // the calls their time and cut them.
+            runtime.shutdown_background();
             match ended {
-                // (the runtime and its threads are gone)
+                // (the runtime is gone; a thread of a cut blocking call does not
+                // outlive the exec of the restart)
                 Ok(Ended::Restart(listener, own, file, lifeline, holds, upgrade)) => Err(restart(
                     listener,
                     own,

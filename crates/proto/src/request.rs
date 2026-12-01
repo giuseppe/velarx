@@ -267,6 +267,12 @@ pub struct CreateContainerRequest {
     /// Capabilities in every set of the process, the ambient one too
     #[serde(default)]
     pub cap_ambient: Vec<String>,
+    /// The capability sets do not depend on the user: a process of another
+    /// user than root gets the sets of root, and its exec keeps only the
+    /// ambient ones (the CRI's, as containerd and CRI-O give them; podman
+    /// gives such a user its `cap_add` in every set)
+    #[serde(default)]
+    pub caps_any_user: bool,
     #[serde(default)]
     pub userns_mode: UsernsChoice,
     #[serde(default)]
@@ -1152,6 +1158,7 @@ impl Default for CreateContainerRequest {
             cap_add: Vec::new(),
             cap_drop: Vec::new(),
             cap_ambient: Vec::new(),
+            caps_any_user: false,
             userns_mode: UsernsChoice::Host,
             uid_mappings: Vec::new(),
             gid_mappings: Vec::new(),

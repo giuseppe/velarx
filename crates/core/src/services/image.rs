@@ -1039,16 +1039,16 @@ impl ImageService {
                     .rsplit_once(':')
                     .filter(|(_, t)| !t.contains('/'))
                     .map_or(short, |(n, _)| n);
-                // (named: by a tag, which `tags` has, or by a digest name)
-                if (tags.is_empty()
-                    && self
-                        .db
-                        .get_digest_names_for_image(&image.id)
-                        .await?
-                        .is_empty())
-                    || tags
-                        .iter()
-                        .any(|t| t.repository == name || repository_ends_with(&t.repository, short))
+                // (named: by a tag, which `tags` has, or by a digest name,
+                // the digest of an index pulled by that name: its manifest
+                // has the name of the index)
+                let digest_names = self.db.get_digest_names_for_image(&image.id).await?;
+                let named = |repository: &str| {
+                    repository == name || repository_ends_with(repository, short)
+                };
+                if (tags.is_empty() && digest_names.is_empty())
+                    || tags.iter().any(|t| named(&t.repository))
+                    || digest_names.iter().any(|(r, _)| named(r))
                 {
                     return Ok((image, Some(tags)));
                 }
@@ -1750,6 +1750,30 @@ mod tests {
         assert_eq!(n, 1);
         let (_tmp, same_digest) = service_with(&[], &["r.io/a"]).await;
         assert!(same_digest.get(&reference).await.is_ok());
+    }
+
+    /// The manifest of an index pulled by `NAME@INDEX` (the image has the
+    /// name `NAME@INDEX` and no tag) is found by `NAME@MANIFEST`, as podman
+    /// and the CRI find it, and not by another name.
+    #[tokio::test]
+    async fn the_manifest_of_an_index_pulled_by_digest_is_found_by_its_digest() {
+        let index: Digest =
+            "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+                .parse()
+                .unwrap();
+        let (_tmp, service) = service_with(&[], &[]).await;
+        let id = service.db.list_images().await.unwrap()[0].id.clone();
+        service
+            .db
+            .insert_image_digest_name("r.io/a", &index, &id)
+            .await
+            .unwrap();
+        assert!(service.get(&format!("r.io/a@{index}")).await.is_ok());
+        assert!(service.get(&format!("r.io/a@{MANIFEST}")).await.is_ok());
+        assert!(matches!(
+            service.get(&format!("r.io/b@{MANIFEST}")).await,
+            Err(ImageError::NotFound(_))
+        ));
     }
 
     /// An image named by a sha512 is found by its tag, by `NAME@sha512:D`,

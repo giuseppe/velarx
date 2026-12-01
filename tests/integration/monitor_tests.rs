@@ -31,7 +31,8 @@ fn the_exit_status_the_log_and_the_exit_file_are_recorded() {
     let on_disk: proto::ExitInfo =
         serde_json::from_slice(&std::fs::read(fx.run_dir.join(proto::EXIT_FILE)).unwrap()).unwrap();
     assert_eq!(on_disk, info);
-    // The order between the streams is the order they were read in.
+    // The order between the streams is the order they were read in; the
+    // last line stays partial (the kubelet reads it as it was written).
     let lines = fx.log_lines();
     let stream = |prefix: &str| -> Vec<String> {
         lines
@@ -40,7 +41,7 @@ fn the_exit_status_the_log_and_the_exit_file_are_recorded() {
             .cloned()
             .collect()
     };
-    assert_eq!(stream("out"), ["out F out", "out P partial", "out F "]);
+    assert_eq!(stream("out"), ["out F out", "out P partial"]);
     assert_eq!(stream("err"), ["err F err"]);
     // The runtime was told to forget the container, the socket is gone.
     assert!(std::fs::read_to_string(fx.root.join("deleted"))

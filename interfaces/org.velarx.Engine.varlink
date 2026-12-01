@@ -2761,6 +2761,11 @@ type CreateContainerRequest (
 	cap_drop: []string,
 	# Capabilities in every set of the process, the ambient one too
 	cap_ambient: []string,
+	# The capability sets do not depend on the user: a process of another
+	# user than root gets the sets of root, and its exec keeps only the
+	# ambient ones (the CRI's, as containerd and CRI-O give them; podman
+	# gives such a user its `cap_add` in every set)
+	caps_any_user: bool,
 	userns_mode: string,
 	uid_mappings: []IdMapping,
 	gid_mappings: []IdMapping,

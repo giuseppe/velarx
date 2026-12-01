@@ -22,6 +22,7 @@
 
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use velarx_base::cgroup::dir as full;
 use velarx_base::spawn::DAEMON_CGROUP;
 
@@ -281,7 +282,49 @@ pub fn release(pid: u32, started: &str) {
         _ => return,
     }
     if std::fs::write(full(started).join("cgroup.procs"), pid.to_string()).is_ok() {
-        let _ = remove_tree(&full(&own.to_string_lossy()));
+        let own = full(&own.to_string_lossy());
+        if !holds_others(&own, pid) {
+            wait_emptied(&own, Duration::from_secs(1));
+        }
+        let _ = remove_tree(&own);
+    }
+}
+
+/// Whether a process other than `pid` is in the cgroup `dir` or below it:
+/// a container that still runs.
+fn holds_others(dir: &Path, pid: u32) -> bool {
+    procs(dir).into_iter().any(|p| p != pid)
+        || std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_type().is_ok_and(|t| t.is_dir()) && holds_others(&e.path(), pid))
+}
+
+/// Wait, at most `limit`, until no task is left in the cgroup `dir`
+/// (`populated 0` in its `cgroup.events`, a change inotify tells).  A
+/// thread that was exiting when its process moved out stays in the cgroup
+/// until it is gone (the kernel moves no exiting thread), and the kernel
+/// refuses to remove a cgroup that holds one.
+fn wait_emptied(dir: &Path, limit: Duration) {
+    let events = dir.join("cgroup.events");
+    let populated =
+        || std::fs::read_to_string(&events).is_ok_and(|e| e.lines().any(|l| l == "populated 1"));
+    let Ok(watch) = velarx_sys::watch::Watch::new() else {
+        return;
+    };
+    // (watched before it is looked at: no change falls between)
+    if watch.changes_of(&events).is_err() {
+        return;
+    }
+    let start = Instant::now();
+    while populated() {
+        let Some(left) = limit.checked_sub(start.elapsed()) else {
+            return;
+        };
+        if !watch.wait(left).unwrap_or(false) {
+            return;
+        }
     }
 }
 
