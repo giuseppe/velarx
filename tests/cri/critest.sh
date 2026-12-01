@@ -199,7 +199,8 @@ in_namespace () {
     # (an interrupted run stops what it started, so it can be run again)
     trap 'finish "$w" "${ENGINE_PID:-0}"; exit 130' INT TERM
     engine "$w" || { finish "$w" "${ENGINE_PID:-0}"; return 1; }
-    setsid "$BIN/velarx-cri" --socket "$w/cri.sock" --engine-socket "$w/engine.sock" --checkpoint-dir "$w/checkpoints" > "$w/cri.log" 2>&1 &
+    setsid "$BIN/velarx-cri" --socket "$w/cri.sock" --engine-socket "$w/engine.sock" --checkpoint-dir "$w/checkpoints" \
+        --nri --nri-socket "$w/nri.sock" > "$w/cri.log" 2>&1 &
     local pid=$!
     trap 'finish "$w" "$pid"; exit 130' INT TERM
     e2e_wait_path_of "$w/cri.sock" "$pid" 60 || { echo "velarx-cri does not listen" >&2; tail "$w/cri.log" >&2; finish "$w" "$pid"; return 1; }
@@ -227,6 +228,7 @@ YAML
     # (CRITEST_ARGS: words)
     # shellcheck disable=SC2086
     critest --runtime-endpoint "unix://$w/cri.sock" --image-endpoint "unix://$w/cri.sock" \
+        --nri-socket "$w/nri.sock" \
         ${focus:+--ginkgo.focus="$focus"} --ginkgo.no-color $bench ${CRITEST_ARGS:-} > "$OUT" 2>&1
     local rc=$?
     finish "$w" "$pid"

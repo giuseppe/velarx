@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: Apache-2.0
+# The plugins of NRI against velarx-cri: the sample plugins of containerd/nri
+# (tests/cri/nri-plugins.sh builds them, NRI_PLUGINS is their directory) as
+# pre-installed plugins and as plugins that connect to the socket, what they
+# change in a container, what the engine refuses of it, and what becomes of
+# a plugin that dies.
+#
+#   NRI_PLUGINS=DIR VELARX_BINDIR=target/debug IMAGE=localhost:5000/alpine:chunked bats tests/e2e/bats/cri-nri.bats
+#
+# As root, as the CRI is tested (docs/CRI.md); skipped without root, crictl,
+# velarx-cri or the plugins.
+
+load helpers
+
+cc () { crictl --timeout 120s -r "unix://$CRISOCK" -i "unix://$CRISOCK" "$@" 2> "$WORKDIR/crictl.err"; }
+
+pods_now () { crictl --timeout 10s -r "unix://$CRISOCK" -i "unix://$CRISOCK" pods -q 2> /dev/null; }
+
+setup () {
+    set +e
+    PODS_BEFORE=" $(pods_now | tr '\n' ' ') "
+}
+teardown () {
+    [ -n "${BATS_TEST_COMPLETED:-}${BATS_TEST_SKIPPED:-}" ] && return 0
+    local p
+    for p in $(pods_now); do
+        case "$PODS_BEFORE" in
+        *" $p "*) ;;
+        *) cc stopp "$p" > /dev/null; cc rmp "$p" > /dev/null ;;
+        esac
+    done
+    return 0
+}
+
+# start_cri: velarx-cri with NRI, on the files of this test
+start_cri () {
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
+        --nri --nri-socket "$NRISOCK" --nri-plugin-dir "$WORKDIR/nri/plugins" \
+        --nri-plugin-config-dir "$WORKDIR/nri/conf.d" > "$WORKDIR/cri.log" 2>&1 3>&- &
+    echo $! > "$WORKDIR/cri.pid"
+    e2e_wait_path_of "$CRISOCK" "$(cat "$WORKDIR/cri.pid")" 60 && test -S "$CRISOCK" || { echo "velarx-cri does not start"; tail "$WORKDIR/cri.log"; exit 1; }
+}
+
+# (the pid is in a file: a test is a process of its own)
+stop_cri () {
+    local pid
+    pid=$(cat "$WORKDIR/cri.pid")
+    kill -INT "$pid" 2> /dev/null
+    e2e_wait_exit "$pid"
+    kill -KILL "$pid" 2> /dev/null
+    true
+}
+
+# plugins_now: the plugins that are connected, in the order they are called
+plugins_now () {
+    cc info | python3 -I -c 'import json, sys; print(" ".join(json.load(sys.stdin)["config"]["nriPlugins"]))'
+}
+
+# wait_plugin ID: until the plugin `NN-name` is connected (or is gone, with `gone`)
+wait_plugin () {
+    local i
+    # (a poll: the plugin registers when it likes, there is no event to wait for)
+    for _ in $(seq 100); do
+        case " $(plugins_now) " in
+        *" $1 "*) [ "${2:-}" = gone ] || return 0 ;;
+        *) [ "${2:-}" = gone ] && return 0 ;;
+        esac
+        sleep 0.2
+    done
+    echo "plugin $1 did not ${2:-connect}: $(plugins_now)" >&2
+    cat "$WORKDIR"/nri/*.out "$WORKDIR/cri.log" >&2 2> /dev/null
+    return 1
+}
+
+# external IDX PLUGIN [ARGS...]: a plugin of $NRI_PLUGINS that connects to the NRI
+# socket as a process of its own, registered as IDX-PLUGIN (its pid is in
+# $WORKDIR/nri/PLUGIN.pid)
+external () {
+    local idx=$1 plugin=$2
+    shift 2
+    # (the sample plugins do not agree on the name of the flag)
+    local socket=-socket-path
+    [ "$plugin" != ulimit-adjuster ] || socket=-socket
+    "$NRI_PLUGINS/$plugin" -idx "$idx" "$socket" "$NRISOCK" "$@" > "$WORKDIR/nri/$plugin.out" 2>&1 3>&- &
+    echo $! > "$WORKDIR/nri/$plugin.pid"
+    wait_plugin "$idx-$plugin"
+}
+
+kill_plugin () { # PLUGIN
+    kill -KILL "$(cat "$WORKDIR/nri/$1.pid")" 2> /dev/null
+    wait "$(cat "$WORKDIR/nri/$1.pid")" 2> /dev/null
+    true
+}
+
+# pod_json NAME [ANNOTATIONS-JSON]
+pod_json () {
+    cat > "$WORKDIR/$1.pod.json" <<JSON
+{"metadata": {"name": "$1", "namespace": "default", "uid": "u-$1", "attempt": 0},
+ "log_directory": "$WORKDIR/logs", "annotations": ${2:-{\}}}
+JSON
+}
+
+# ctr_json NAME: a container of the image that sleeps
+ctr_json () {
+    cat > "$WORKDIR/$1.ctr.json" <<JSON
+{"metadata": {"name": "$1"}, "image": {"image": "$IMAGE"}, "log_path": "$1.log",
+ "command": ["sleep", "300"]}
+JSON
+}
+
+# run_ctr POD-NAME CTR-NAME [ANNOTATIONS-JSON]: pod, container, started; $pod and $ctr
+run_ctr () {
+    pod_json "$1" "${3:-}"
+    ctr_json "$2"
+    pod=$(cc runp "$WORKDIR/$1.pod.json") || { cat "$WORKDIR/crictl.err" >&2; return 1; }
+    ctr=$(cc create "$pod" "$WORKDIR/$2.ctr.json" "$WORKDIR/$1.pod.json") || { cat "$WORKDIR/crictl.err" >&2; return 1; }
+    cc start "$ctr" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; return 1; }
+}
+
+setup_file () {
+    [ "$(id -u)" = 0 ] || skip "the CRI is tested as root"
+    command -v crictl > /dev/null || skip "crictl is not installed"
+    [ -x "${NRI_PLUGINS:-/nonexistent}/logger" ] || skip "the sample plugins of NRI are not built (tests/cri/nri-plugins.sh)"
+    e2e_setup_file
+    e2e_need_cri
+    export IMAGE=${IMAGE:-$E2E_REGISTRY/alpine:chunked}
+    export CRISOCK=$WORKDIR/cri.sock NRISOCK=$WORKDIR/nri.sock
+    mkdir -p "$WORKDIR/logs" "$WORKDIR/nri/plugins" "$WORKDIR/nri/conf.d"
+    chmod 700 "$XDG_RUNTIME_DIR"
+    printf '%s\n' "$E2E_REGISTRY" ${REGISTRY_INSECURE:-} | sort -u | while read -r r; do
+        printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$r"
+    done > "$XDG_CONFIG_HOME/velarx/registries.conf"
+    export VELARX_REGISTRIES_CONF=${VELARX_REGISTRIES_CONF:-$XDG_CONFIG_HOME/velarx/registries.conf}
+    # the logger starts with velarx-cri: it logs what it is told, and adds
+    # a variable and an annotation to every container
+    cp "$NRI_PLUGINS/logger" "$WORKDIR/nri/plugins/10-logger"
+    cat > "$WORKDIR/nri/conf.d/10-logger.conf" <<YAML
+logFile: $WORKDIR/logger.log
+events: [RunPodSandbox, StopPodSandbox, RemovePodSandbox, CreateContainer, PostCreateContainer, StartContainer, PostStartContainer, UpdateContainer, PostUpdateContainer, StopContainer, RemoveContainer, UpdatePodSandbox, PostUpdatePodSandbox]
+addEnv: NRI_LOGGER
+addAnnotation: nri.logger
+YAML
+    e2e_start_daemon
+    start_cri
+    cc pull "$IMAGE" > /dev/null || { cat "$WORKDIR/crictl.err"; exit 1; }
+}
+
+teardown_file () {
+    set +e
+    [ -n "${WORKDIR:-}" ] || return 0
+    . "$E2E_DIR/cleanup.sh"
+    for p in "$WORKDIR"/nri/*.pid; do [ -f "$p" ] && kill -KILL "$(cat "$p")" 2> /dev/null; done
+    stop_cri
+    e2e_remove_containers "$SH" "$ESOCK"
+    for p in $(e2e_store_processes "$WORKDIR" | awk '{ print $1 }'); do kill -INT "$p" 2> /dev/null; done
+    e2e_detach_mounts "$WORKDIR"
+    e2e_teardown_file
+}
+
+@test "a pre-installed plugin starts with the frontend, is configured and synchronized" {
+    wait_plugin 10-logger
+    e2e_wait_line "$WORKDIR/logger.log" "Synchronize"
+    # (the file it logs to is the one of its configuration: it got it)
+    check_match "the plugin was synchronized" "Synchronize" "$(cat "$WORKDIR/logger.log")"
+    # (it runs in a session of its own, with no variable but its three)
+    pid=$(pgrep -x 10-logger | head -1)
+    check "the plugin has its own session" 1 $(( $(ps -o sid= -p "$pid") == pid ? 1 : 0 ))
+    check "its environment" "NRI_PLUGIN_IDX=10 NRI_PLUGIN_NAME=logger NRI_PLUGIN_SOCKET=3" \
+        "$(tr '\0' '\n' < /proc/"$pid"/environ | sort | tr '\n' ' ' | sed 's/ $//')"
+}
+
+@test "the plugin follows a pod and a container, and changes the container" {
+    run_ctr web main
+    check "run" 0 $?
+    e2e_wait_line "$WORKDIR/logger.log" "PostStartContainer"
+    log=$(cat "$WORKDIR/logger.log")
+    for event in RunPodSandbox CreateContainer PostCreateContainer StartContainer PostStartContainer; do
+        check_match "the plugin was told $event" "$event" "$log"
+    done
+    check_match "it was told the name the kubelet gave" "web" "$log"
+    check_match "the variable it added" "^NRI_LOGGER=logger-pid-[0-9]+$" "$(cc exec -s "$ctr" env)"
+    check_match "the annotation it added" '"nri.logger": "logger-pid-[0-9]+"' "$(cc inspect "$ctr")"
+    echo "$pod" > "$WORKDIR/pod"
+    echo "$ctr" > "$WORKDIR/ctr"
+}
+
+@test "stop and remove: the plugin is told, once each" {
+    pod=$(cat "$WORKDIR/pod"); ctr=$(cat "$WORKDIR/ctr")
+    cc stop "$ctr" > /dev/null
+    cc stop "$ctr" > /dev/null
+    cc rm "$ctr" > /dev/null
+    cc stopp "$pod" > /dev/null
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    e2e_wait_line "$WORKDIR/logger.log" "RemovePodSandbox"
+    for event in StopContainer RemoveContainer StopPodSandbox RemovePodSandbox; do
+        check "$event was told once" 1 "$(grep -c "msg=\"$event: pod:" "$WORKDIR/logger.log")"
+    done
+}
+
+@test "a plugin that connects adjusts the ulimits of a container from an annotation" {
+    external 20 ulimit-adjuster
+    check "the plugins in order" "10-logger 20-ulimit-adjuster" "$(plugins_now)"
+    run_ctr ul main '{"ulimits.noderesource.dev/container.main": "- type: nofile\n  soft: 1234\n  hard: 4321\n"}'
+    check "run" 0 $?
+    check "the soft limit of the container" 1234 "$(cc exec -s "$ctr" sh -c 'ulimit -Sn')"
+    check "the hard limit of the container" 4321 "$(cc exec -s "$ctr" sh -c 'ulimit -Hn')"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+}
+
+@test "a plugin injects a device, which the container may use" {
+    external 30 device-injector
+    run_ctr dev main '{"devices.noderesource.dev/container.main": "- path: /dev/nrinull\n  type: c\n  major: 1\n  minor: 3\n  file_mode: 0666\n"}'
+    check "run" 0 $?
+    check_match "the device node" "^crw-rw-rw-.* 1, +3 .*/dev/nrinull" "$(cc exec -s "$ctr" ls -l /dev/nrinull)"
+    check "it is the null device" "" "$(cc exec -s "$ctr" sh -c 'echo x > /dev/nrinull; cat /dev/nrinull')"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    kill_plugin device-injector
+    wait_plugin 30-device-injector gone
+}
+
+@test "what the engine refuses of a plugin fails the creation with the plugin and the rule" {
+    external 41 logger -add-annotation run.oci.keep_original_groups -events CreateContainer
+    pod_json refused
+    ctr_json main
+    pod=$(cc runp "$WORKDIR/refused.pod.json")
+    cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/refused.pod.json" > /dev/null
+    check "the creation fails" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "the error names the plugin and the rule" "NRI plugin 41-logger: annotations of run.oci., io.velarx. and org.criu. cannot be adjusted" \
+        "$(cat "$WORKDIR/crictl.err")"
+    check "no container is left" "" "$(cc ps -a -q --pod "$pod")"
+    kill_plugin logger
+    wait_plugin 41-logger gone
+    # (without the plugin the creation works)
+    ctr=$(cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/refused.pod.json")
+    check "the creation without it" 0 $?
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+}
+
+@test "a plugin that dies is dropped and the containers are made without it" {
+    external 50 ulimit-adjuster
+    kill_plugin ulimit-adjuster
+    wait_plugin 50-ulimit-adjuster gone
+    run_ctr dead main
+    check "run" 0 $?
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+}
+
+@test "a pre-installed plugin is started again with the frontend, and synchronized with what there is" {
+    run_ctr again main
+    check "run" 0 $?
+    old=$(pgrep -x 10-logger | head -1)
+    stop_cri
+    start_cri
+    wait_plugin 10-logger
+    new=$(pgrep -x 10-logger | head -1)
+    check "a new plugin process" 1 $(( new != old ? 1 : 0 ))
+    # (it was synchronized with the pod and container of before)
+    e2e_wait_line "$WORKDIR/logger.log" "Synchronize"
+    check 'the plugin got the container' 1 "$(grep -c "main" "$WORKDIR/logger.log" | awk '{ print ($1 > 0) }')"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+}
+
+@test "NRI can be turned off" {
+    stop_cri
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --no-nri \
+        --nri-socket "$WORKDIR/off.sock" --nri-plugin-dir "$WORKDIR/nri/plugins" > "$WORKDIR/cri.log" 2>&1 3>&- &
+    echo $! > "$WORKDIR/cri.pid"
+    e2e_wait_path_of "$CRISOCK" "$(cat "$WORKDIR/cri.pid")" 60
+    check "no socket" 0 "$(test -e "$WORKDIR/off.sock" && echo 1 || echo 0)"
+    # (the plugin of the frontend before ends with its connection)
+    for _ in $(seq 50); do pgrep -x 10-logger > /dev/null || break; sleep 0.2; done
+    check "no plugin is started" 0 "$(pgrep -xc 10-logger)"
+    stop_cri
+    # a socket that cannot be bound is an error when NRI is asked for
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" --nri --nri-socket /proc/nri/nri.sock \
+        > "$WORKDIR/cri.log" 2>&1 3>&- &
+    pid=$!
+    wait "$pid"
+    check "--nri with a socket that cannot be bound does not start" 1 $(( $? != 0 ? 1 : 0 ))
+    start_cri
+}

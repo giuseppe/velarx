@@ -6,8 +6,9 @@
 `crictl` can use velarx as the container runtime of a node.  It is a
 separate program (`make build-cri`; `protoc` must be installed) and a client
 of the engine's varlink interface `org.velarx.Engine` only: it needs no REST
-API and starts no process but the pre-installed NRI plugins (from a helper forked before the confinement, see below).  What the engine cannot do is an error that names
-it (gRPC `Unimplemented`), never worked around.
+API and starts no process but the pre-installed NRI plugins (from a helper
+forked before the confinement, see below).  What the engine cannot do is an
+error that names it (gRPC `Unimplemented`), never worked around.
 
 ## Running it
 
@@ -164,6 +165,116 @@ port-forward session idle for `--stream-idle-timeout` seconds (1800; 0:
 never) is closed.  Only TCP is forwarded: the engine connects inside the
 pod's network namespace and passes the socket, the frontend copies.
 
+## NRI plugins
+
+`velarx-cri` is the runtime side of NRI (the Node Resource Interface of
+containerd and CRI-O, version 0.12): plugins of the node follow the pods and
+containers of the CRI and may change what a container is made with.  It is
+on by default: the socket `/var/run/nri/nri.sock` (mode `0600`: only
+the user of `velarx-cri` connects; a directory made for it is `0700`) is
+bound when `velarx-cri` starts, a missing plugin directory or configuration
+directory is no error, and a socket that cannot be bound is a warning, an
+error that ends the process only when `--nri` was given.  `--no-nri` turns it
+off: no socket, no plugin is started.  NRI is for the pods of the CRI only:
+`velarx run`, `kube play` and the REST API never see it.
+
+| flag | default | |
+|---|---|---|
+| `--nri` | | NRI is asked for: a socket that cannot be bound ends the process |
+| `--no-nri` | | turn NRI off |
+| `--nri-socket PATH` | `/var/run/nri/nri.sock` | the socket plugins connect to |
+| `--nri-plugin-dir DIR` | `/opt/nri/plugins` | pre-installed plugins (`NN-name`), started with `velarx-cri` |
+| `--nri-plugin-config-dir DIR` | `/etc/nri/conf.d` | `NN-name.conf`, else `name.conf`: the text a plugin gets when it is configured |
+| `--nri-registration-timeout SECS` | 5 | to register, be configured and synchronize |
+| `--nri-request-timeout SECS` | 2 | to answer a call |
+| `--nri-no-connections` | | only the pre-installed plugins are served |
+| `--nri-required-plugin NN-name` | | repeatable: no container is created while it is not connected |
+
+A plugin registers with a two digit index and a name of letters, digits and
+`_ . + -`; the plugins are called in the order of `index-name`, each one
+seeing the container as the plugins before it changed it.  `crictl info`
+lists the connected plugins (`config.nriPlugins`).  The sample plugins
+of the nri repository work as they are; the WASM plugins and the old JSON
+hook protocol (nri 0.1) are not supported.
+
+### What the plugins are told
+
+RunPodSandbox, UpdatePodSandbox and its post event, StopPodSandbox,
+RemovePodSandbox, CreateContainer, PostCreateContainer, StartContainer,
+PostStartContainer, UpdateContainer and its post event, StopContainer and
+RemoveContainer, and `ValidateContainerAdjustment` to the validators; a
+plugin that has no call of its own for an event gets `StateChange`.  The
+infra container of a pod is not a container of NRI.
+
+* A pod is not listed, has no status and takes no container while the plugins
+  are told it runs; if one of them fails the call, the others are told it
+  stopped and was removed and the pod is removed, so that the kubelet's retry
+  works.
+* Every plugin is told once that a pod or a container stopped, whoever stops
+  it: the kubelet, the stop of its pod (its containers first) or its own end
+  (from the events of the engine).  A container for a pod that was stopped is
+  refused with `FailedPrecondition`.
+* A container is created in two steps: the engine says what it would make
+  (a preview), the plugins answer, and the engine makes it with their answers.
+  Nothing exists meanwhile, so the container is not listed, and a failure
+  leaves nothing (the plugins are told it was stopped and removed).  What
+  the plugins asked of other containers (resources, containers to stop) is
+  done once it exists.
+* A plugin that connects is synchronized with the pods and containers there
+  are, in as many messages as they need, while no call that changes the state
+  runs, so that none is lost.
+
+### Failures
+
+* A plugin that answers a call with an error fails the call with its text
+  (create, run, update): the others are not told.  Errors at the stop, the
+  removal and the events after a change are logged only.
+* A plugin that does not answer in time or whose connection ends is dropped
+  and the call goes on without it, unless its failure policy says the request
+  fails; a plugin that keeps connected stays after a timeout.
+* Two plugins that set one field fail the creation (`plugins "a" and "b" both
+  tried to set ...`), as does a validator that rejects, and a required plugin
+  that is not connected (`FailedPrecondition`).
+* A pre-installed plugin that does not start or register is a warning.
+
+### What a plugin may change
+
+Plugins are code of the node, as OCI hooks are, and these rules are not a
+sandbox against a malicious one: they keep what `velarx` states of a
+container true after any plugin, and a plugin that breaks one fails the
+creation loudly (`InvalidArgument`: `NRI plugin 10-foo: namespaces cannot be
+adjusted`).  At a creation the engine checks the answers itself, whatever
+the frontend sends it.  The changes of a running container that a plugin
+asks for are checked by `velarx-cri`, and the engine changes only CPU,
+memory, pids and cpuset of it.  A plugin may update or evict only the
+containers of the CRI, by their whole id: not the infra container of a pod,
+not a container of another frontend.
+
+| field | rule |
+|---|---|
+| annotations | allowed, but `run.oci.`, `io.velarx.` and `org.criu.` (also removing them) |
+| environment, arguments, CDI devices, I/O priority, scheduler, rlimits, RDT groups, OOM score | allowed |
+| paths | of mounts, devices and hooks: absolute, with no NUL byte |
+| mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged |
+| OCI hooks | allowed when `[nri] allow_hooks` (default true) |
+| devices | block and character nodes with their numbers; the deny-all rule of the device cgroup stays; its rules cannot be changed |
+| resources | CPU, memory, pids, hugepages (with the `hugetlb` controller); cgroup v2 files of `cpu`, `cpuset`, `memory`, `io`, `pids`, `hugetlb`; no `blockio_class` or `rdt_class` |
+| sysctls, net devices | only those of the container's own namespaces |
+| seccomp | refused unless `[nri] allow_seccomp`; and a profile must remain: none that allows or only logs everything, none with a listener |
+| namespaces, the cgroups path | refused |
+
+NRI cannot express the root file system, the user, capabilities, SELinux and
+AppArmor labels or the masked paths at all, so no plugin touches them.  A
+running container is changed live only in what the engine can change (CPU,
+memory, pids, cpuset); a plugin that asks more (hugepages, unified files)
+gets the update in `failed`.  `config.toml`:
+
+```toml
+[nri]
+allow_hooks = true     # OCI hooks that a plugin adds
+allow_seccomp = false  # a plugin may replace the seccomp profile (never remove it)
+```
+
 ## Requests that are refused
 
 Nothing that cannot be given is ignored: it is answered with a code and a
@@ -187,7 +298,9 @@ reason.
 capability; Landlock lets it reach only the directory of the engine's socket
 (connect) and the checkpoint directory (no removal); seccomp is an allow-list
 (no `execve`, no new process, no `mount`, sockets of UNIX, IPv4 and IPv6
-only).  A kernel without Landlock does not run it.
+only; the NRI socket is bound before, and only read for the configuration
+of the plugins from `--nri-plugin-config-dir`, when that directory is there
+at start).  A kernel without Landlock does not run it.
 
 The pre-installed NRI plugins (the executable files `NN-name` of
 `--nri-plugin-dir`, `/opt/nri/plugins`) are started by a helper that is

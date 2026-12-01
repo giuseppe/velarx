@@ -33,7 +33,7 @@ P2P_FILES=(lazy-peers lazy-peers-nodaemon names-peers)
 # test what a user does and run in the rootless run).
 ROOT_FILES=(api/build-features api/checkpoint api/checkpoint-options
 api/containers api/cp api/pods api/userns cgroups cgroups-disabled cli-compat
-composefs cri cri-checkpoint engine engine-api fetcher-confine flags images
+composefs cri cri-checkpoint cri-nri engine engine-api fetcher-confine flags images
 image-server inline-nfs inline-threshold inotify keyring kube kubeadm-script
 lazy-fixtures metrics network nfs-stores pidfile pod-parity quadlet reboot run-config
 run-engine run-health run-lifecycle run-parity run-podman runtimes

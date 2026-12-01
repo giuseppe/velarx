@@ -27,3 +27,8 @@ CNI_PLUGINS_SHA256=ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1
 CRIO_VERSION=1.37.4
 CRIO_SHA256=5a27029fb59723fc3e0ea6f2143f41eed4dde8872e9d6c6f4311106bca307114
 KUBE_TEST_SHA256=52431208e408d3ce9d445d32c1504bf19d87577df1a085739d864ae8ac548447
+# the sample plugins of NRI that tests/e2e/bats/cri-nri.bats runs (built by tests/cri/nri-plugins.sh in a
+# container of the pinned image, from the pinned tag, which must be the pinned commit)
+NRI_VERSION=v0.12.5
+NRI_COMMIT=5df40b41f7a269412ea74505265b9142c4d4ecb5
+NRI_GOLANG_IMAGE=docker.io/library/golang@sha256:699337d620559a59b4a2bb298ad59611e535d2ee755a34cf2d2a98f37578dc80

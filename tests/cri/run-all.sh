@@ -6,8 +6,8 @@
 #   prereq    the tools the selected steps need, and how to get the missing ones
 #   build     the debug build of every binary (make build-debug)
 #   unit      the mapping tests with a mock engine (make test-cri); no root
-#   bats      tests/e2e/bats cri.bats and cri-checkpoint.bats: crictl against an engine, with
-#             the reference CNI plugins of tests/cri/versions (downloaded once)
+#   bats      tests/e2e/bats cri.bats, cri-checkpoint.bats and cri-nri.bats: crictl against an
+#             engine, with the reference CNI plugins of tests/cri/versions (downloaded once)
 #   mirror    the images of critest, as they are, in the registry, the ones it lacks only
 #   critest   the CRI validation suite of cri-tools, as root (tests/cri/critest.sh)
 #   kubelet   a kubelet runs a static pod on velarx-cri, as root (tests/cri/kubelet.sh)
@@ -65,8 +65,8 @@ the script is not run by root).  The steps, in this order:
   prereq   the tools the selected steps need; what is missing and how to get it
   build    the debug build of every binary (make build-debug)
   unit     the mapping tests with a mock engine (make test-cri)
-  bats     cri.bats and cri-checkpoint.bats: crictl against an engine (and the reference
-           CNI plugins of tests/cri/versions, downloaded once)
+  bats     cri.bats, cri-checkpoint.bats and cri-nri.bats: crictl against an engine (and the
+           reference CNI plugins of tests/cri/versions, downloaded once)
   mirror   copy the images of critest into the registry, the ones it lacks only
   critest  critest (cri-tools), as root, in a private mount namespace
   kubelet  a kubelet runs a static pod on velarx-cri, as root
@@ -111,7 +111,7 @@ Environment:
                        else podman with REGISTRY_IMAGE, pinned in tests/cri/versions)
 
 What runs as root (sudo -n, after one sudo -v, when not run by root): the bats step
-(tests/e2e/run-all.sh cri cri-checkpoint), tests/cri/critest.sh run-root,
+(tests/e2e/run-all.sh cri cri-checkpoint cri-nri), tests/cri/critest.sh run-root,
 tests/cri/kubelet.sh, and the kill of the process group of an interrupted step.  They
 get this PATH.
 EOF
@@ -287,8 +287,16 @@ step_bats () {
     [ "$rc" = 0 ] || [ "$rc" = 2 ] || exit 1
     mkdir -p "$LOGDIR/bats"
     cd "$TOP" || exit 1
+    # the sample plugins of NRI, built once (podman and the network; without, cri-nri skips itself)
+    local nri_plugins=$CACHE/nri-plugins
+    tests/cri/nri-plugins.sh "$CACHE" "$nri_plugins" || {
+        [ $? = 2 ] || exit 1
+        nri_plugins=
+        echo "the sample plugins of NRI cannot be built here: cri-nri skips"
+    }
     as_root env VELARX_BINDIR="$BINDIR" IMAGE="$CRI_IMAGE" REGISTRY_INSECURE="$REGISTRY" E2E_LOGDIR="$LOGDIR/bats" \
-        ${cni:+VELARX_CNI_PLUGINS="$cni"} tests/e2e/run-all.sh cri cri-checkpoint || exit 1
+        ${cni:+VELARX_CNI_PLUGINS="$cni"} ${nri_plugins:+NRI_PLUGINS="$nri_plugins"} \
+        tests/e2e/run-all.sh cri cri-checkpoint cri-nri || exit 1
 }
 
 # ensure_image: the image of bats and of the kubelet's pod, as OCI; the default one
