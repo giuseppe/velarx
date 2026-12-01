@@ -8,6 +8,10 @@ require aeneas from git
 
 package «overlay-route-core»
 
+-- The functions of the standard library written by hand (none: the
+-- functions Aeneas leaves external import it)
+lean_lib Models
+
 -- What Aeneas made of crates/overlay-route-core (../../run puts it there)
 lean_lib Extracted where
   globs := #[.submodules `Extracted]
