@@ -205,6 +205,9 @@ pub struct Capabilities {
     /// The images mounted in a container (`--mount type=image`); none: the
     /// driver has no such mount and `negotiate` refuses it up front.
     pub volume: Option<MountCaps>,
+    /// The most engines (tenants) the store keeps at once: 1 is a store of
+    /// one engine.  Only a store in another process says more than 1.
+    pub tenants: usize,
 }
 
 /// What the engine records with a layer of what the driver made of it (the
@@ -1020,6 +1023,11 @@ pub enum DriverErrorKind {
     /// The engine's own verdict (a check it handed to the driver), passed
     /// through unchanged.
     Refused(Box<ImageError>),
+    /// A call before the engine named its tenant (a bug of the client).
+    Unclaimed,
+    /// The store is another engine's: the tenant belongs to another user, or
+    /// the store keeps no more tenants.
+    Claimed,
     /// Anything else the driver could not do.
     Storage,
 }
@@ -1131,6 +1139,8 @@ impl From<DriverError> for ImageError {
             | DriverErrorKind::Unsupported
             | DriverErrorKind::Busy
             | DriverErrorKind::LabelRefused
+            | DriverErrorKind::Unclaimed
+            | DriverErrorKind::Claimed
             | DriverErrorKind::Storage => ImageError::Storage(e.message),
             DriverErrorKind::Contradicted => ImageError::Contradicted(e.message),
             DriverErrorKind::DigestEnforced => ImageError::ComposefsDigest(e.message),

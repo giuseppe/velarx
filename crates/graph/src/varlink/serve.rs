@@ -7,12 +7,28 @@ use super::*;
 use crate::{Keep, LayerRef, StorageDriver, WritableOptions, WritablePaths};
 use std::collections::HashSet;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Mutex;
 use tracing::debug;
+
+mod tenants;
+pub use tenants::Tenancy;
+use tenants::{Refusal, Tenants};
+
+/// What every connection of a store shares.
+struct Shared {
+    driver: Arc<dyn StorageDriver>,
+    tenants: Tenants,
+}
 
 /// A driver served on a connection, and the connections it handed out.
 #[derive(Clone)]
 pub struct Served {
-    driver: Arc<dyn StorageDriver>,
+    shared: Arc<Shared>,
+    /// The tenant this connection works for, once it claimed one (or was
+    /// made by a connection that had).
+    tenant: Arc<Mutex<Option<String>>>,
+    /// The user at the other end, bound to a tenant by its `Claim`.
+    uid: u32,
     /// Held while a connection lives: [`serve`] returns when none does.
     _alive: tokio::sync::mpsc::Sender<()>,
 }
@@ -20,8 +36,15 @@ pub struct Served {
 /// Serve `driver` on `connection`, and on every connection a client asks
 /// for on it (`Connect`), until they all ended: what a store started for
 /// one engine process runs (`[[store]] kind = "command"`, its descriptor 3).
-pub fn serve(connection: UnixStream, driver: Arc<dyn StorageDriver>) -> std::io::Result<()> {
-    run(driver, |served| async move { served.admit(connection) })
+/// The engines it keeps are `tenancy`'s.
+pub fn serve(
+    connection: UnixStream,
+    driver: Arc<dyn StorageDriver>,
+    tenancy: &Tenancy,
+) -> std::io::Result<()> {
+    run(driver, tenancy, |served| async move {
+        served.admit(connection, None)
+    })
 }
 
 /// Serve `driver` on the connections of `listener` until the process is
@@ -29,24 +52,28 @@ pub fn serve(connection: UnixStream, driver: Arc<dyn StorageDriver>) -> std::io:
 pub fn serve_listener(
     listener: UnixListener,
     driver: Arc<dyn StorageDriver>,
+    tenancy: &Tenancy,
 ) -> std::io::Result<()> {
-    run(driver, |served| async move {
+    run(driver, tenancy, |served| async move {
         listener.set_nonblocking(true)?;
         let listener = tokio::net::UnixListener::from_std(listener)?;
         loop {
             let (stream, _) = listener.accept().await?;
-            served.admit(stream.into_std()?)?;
+            served.admit(stream.into_std()?, None)?;
         }
     })
 }
 
-/// The `main` of a store program: serve what `make` gives on descriptor 3,
+/// The `main` of a store program: serve the driver and the tenancy `make`
+/// gives on descriptor 3,
 /// which the process that started this passed.  A connected socket (the
 /// engine's, `kind = "command"`) is served with the connections it hands
 /// out, and the process leaves at their end; a listening one (a service
 /// manager's, `kind = "socket"`) until the process is stopped.  Call it
 /// before `main` opens any file: descriptor 3 must be the one passed.
-pub fn main(make: impl FnOnce() -> std::io::Result<Arc<dyn StorageDriver>>) -> std::io::Result<()> {
+pub fn main(
+    make: impl FnOnce() -> std::io::Result<(Arc<dyn StorageDriver>, Tenancy)>,
+) -> std::io::Result<()> {
     let startup = velarx_sys::fd::Startup::take()
         .ok_or_else(|| std::io::Error::other("the descriptors of the start were taken"))?;
     let socket = startup
@@ -54,28 +81,34 @@ pub fn main(make: impl FnOnce() -> std::io::Result<Arc<dyn StorageDriver>>) -> s
         .ok_or_else(|| std::io::Error::other("no socket on descriptor 3"))?;
     // (not passed on to anything this process starts)
     rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
-    let driver = make()?;
+    let (driver, tenancy) = make()?;
     if rustix::net::sockopt::socket_acceptconn(&socket)? {
-        serve_listener(UnixListener::from(socket), driver)
+        serve_listener(UnixListener::from(socket), driver, &tenancy)
     } else {
-        serve(UnixStream::from(socket), driver)
+        serve(UnixStream::from(socket), driver, &tenancy)
     }
 }
 
 /// `serving` on a runtime of this thread (the servers of zlink are not
 /// `Send`), then until every connection it admitted ended.
-fn run<F, Fut>(driver: Arc<dyn StorageDriver>, serving: F) -> std::io::Result<()>
+fn run<F, Fut>(driver: Arc<dyn StorageDriver>, tenancy: &Tenancy, serving: F) -> std::io::Result<()>
 where
     F: FnOnce(Served) -> Fut,
     Fut: std::future::Future<Output = std::io::Result<()>>,
 {
+    let shared = Arc::new(Shared {
+        driver,
+        tenants: Tenants::open(tenancy)?,
+    });
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     tokio::task::LocalSet::new().block_on(&runtime, async move {
         let (alive, mut gone) = tokio::sync::mpsc::channel(1);
         serving(Served {
-            driver,
+            shared,
+            tenant: Arc::new(Mutex::new(None)),
+            uid: 0,
             _alive: alive,
         })
         .await?;
@@ -87,13 +120,19 @@ where
 }
 
 impl Served {
-    /// Serve the connection `stream` on this thread's set of tasks.
-    fn admit(&self, stream: UnixStream) -> std::io::Result<()> {
+    /// Serve the connection `stream` on this thread's set of tasks, for the
+    /// tenant `tenant` when a connection that claimed it made this one.
+    fn admit(&self, stream: UnixStream, tenant: Option<String>) -> std::io::Result<()> {
+        let uid = rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw();
         stream.set_nonblocking(true)?;
         let stream =
             zlink::tokio::unix::Stream::try_from(tokio::net::UnixStream::from_std(stream)?)
                 .map_err(std::io::Error::other)?;
-        let served = self.clone();
+        let served = Self {
+            tenant: Arc::new(Mutex::new(tenant)),
+            uid,
+            ..self.clone()
+        };
         tokio::task::spawn_local(async move {
             let server = zlink::Server::new(zlink::ReadyListener::new(stream), served);
             if let Err(e) = server.run().await {
@@ -103,12 +142,28 @@ impl Served {
         Ok(())
     }
 
+    /// The tenant this connection works for: every call but `GetInfo` and
+    /// `Claim` is about one.
+    fn claimed(&self) -> Result<String, StorageError> {
+        self.tenant
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                refusal(
+                    FailureKind::Unclaimed,
+                    "no tenant: the first call of a connection after GetInfo is Claim".into(),
+                )
+            })
+    }
+
     /// `f` of the driver on the blocking pool.
     async fn blocking<T: Send + 'static>(
         &self,
         f: impl FnOnce(&dyn StorageDriver) -> crate::DriverResult<T> + Send + 'static,
     ) -> Result<T, StorageError> {
-        let driver = self.driver.clone();
+        self.claimed()?;
+        let driver = self.shared.driver.clone();
         tokio::task::spawn_blocking(move || f(&*driver))
             .await
             .map_err(|e| failed(format!("the call stopped: {e}")))?
@@ -124,7 +179,8 @@ impl Served {
         T: Send + 'static,
         Fut: std::future::Future<Output = crate::DriverResult<T>> + Send + 'static,
     {
-        tokio::spawn(f(self.driver.clone()))
+        self.claimed()?;
+        tokio::spawn(f(self.shared.driver.clone()))
             .await
             .map_err(|e| failed(format!("the call stopped: {e}")))?
             .map_err(StorageError::from)
@@ -133,9 +189,14 @@ impl Served {
 
 /// A failure of the service itself (no error of the driver).
 fn failed(reason: String) -> StorageError {
+    refusal(FailureKind::Storage, reason)
+}
+
+/// The failure `kind` of the service itself, with its words.
+fn refusal(kind: FailureKind, reason: String) -> StorageError {
     StorageError::Failed {
         failure: Failure {
-            kind: FailureKind::Storage,
+            kind,
             reason,
             remedy: None,
             errno: None,
@@ -193,12 +254,49 @@ mod service {
             types = [Capabilities, MountCaps, VerityEnforcement, IdmapWay, LayerArtifact, NewLayer, Artifact, LayerRef, ImageRecord, LayerRecord, Problem, ProblemKind, Leftover, Gone, FileSize, FileCheck, FileFinding, Enabled, Mountable, Keep, Amount, Container, Owner, Ids, IdMapping, WritableOptions, MountAsk, Plan, Planning, IdmapDone, LabelDone, Enforced, Followed, Layer, Layers, Tree, Pair, FailureKind, Refused, Failure, Remedy]
         )]
         pub async fn get_info(&self) -> Info {
+            let driver = &self.shared.driver;
             Info {
-                name: self.driver.name().to_string(),
-                graph_name: self.driver.graph_name().to_string(),
+                name: driver.name().to_string(),
+                graph_name: driver.graph_name().to_string(),
                 proto: PROTO,
-                capabilities: over_the_wire(self.driver.capabilities().clone()),
+                capabilities: Capabilities {
+                    tenants: self.shared.tenants.max(),
+                    ..over_the_wire(driver.capabilities().clone())
+                },
             }
+        }
+
+        /// Name the engine this connection works for: every call after it
+        /// is about that tenant.  The first call of a connection after
+        /// `GetInfo`; any other call before it fails `unclaimed`.  A new
+        /// tenant is bound to the user at the other end of the connection,
+        /// and refused to any other (`claimed`), as it is when the store
+        /// has no room for it.
+        pub async fn claim(&self, tenant: String) -> Result<Claim, StorageError> {
+            let (shared, uid) = (self.shared.clone(), self.uid);
+            let named = tenant.clone();
+            let generation = tokio::task::spawn_blocking(move || shared.tenants.claim(&named, uid))
+                .await
+                .map_err(|e| failed(format!("the call stopped: {e}")))?
+                .map_err(|r| match r {
+                    Refusal::Claimed(why) => refusal(FailureKind::Claimed, why),
+                    Refusal::BadName(why) => bad(why),
+                    Refusal::Io(e) => failed(format!("the state of the store: {e}")),
+                })?;
+            let mut mine = self.tenant.lock().unwrap_or_else(|e| e.into_inner());
+            match mine.as_deref() {
+                Some(was) if was != tenant => {
+                    return Err(refusal(
+                        FailureKind::Claimed,
+                        format!("this connection works for the tenant {was}, not {tenant}"),
+                    ))
+                }
+                _ => *mine = Some(tenant),
+            }
+            Ok(Claim {
+                store: self.shared.tenants.id().to_string(),
+                generation,
+            })
         }
 
         /// Another connection to the store: the reply carries its
@@ -206,8 +304,10 @@ mod service {
         #[zlink(return_fds)]
         pub async fn connect(&self) -> (Result<Opened, StorageError>, Vec<OwnedFd>) {
             with_fds((|| {
+                let tenant = self.claimed()?;
                 let (ours, theirs) = UnixStream::pair().map_err(|e| failed(e.to_string()))?;
-                self.admit(ours).map_err(|e| failed(e.to_string()))?;
+                self.admit(ours, Some(tenant))
+                    .map_err(|e| failed(e.to_string()))?;
                 Ok((Opened { file: 0 }, vec![theirs.into()]))
             })())
         }
@@ -487,9 +587,18 @@ mod service {
                 .await
         }
 
-        /// Remove everything the store keeps.
+        /// Forget this tenant, and remove everything the store keeps when
+        /// it was the last.
         pub async fn destroy(&self) -> Result<Ack, StorageError> {
-            self.blocking(|d| d.destroy()).await?;
+            let tenant = self.claimed()?;
+            let shared = self.shared.clone();
+            let left = tokio::task::spawn_blocking(move || shared.tenants.forget(&tenant))
+                .await
+                .map_err(|e| failed(format!("the call stopped: {e}")))?
+                .map_err(|e| failed(format!("the state of the store: {e}")))?;
+            if left == 0 {
+                self.blocking(|d| d.destroy()).await?;
+            }
             Ok(Ack {})
         }
 
@@ -673,6 +782,20 @@ fn definition() -> String {
          # the engine negotiates options with (an option the store lacks is refused\n\
          # up front); `lazy` is false over the wire, and `max_layers` is at most\n\
          # {MAX_LAYERS}.\n\
+         #\n\
+         # TENANTS.  A store may be used by several engines, each a tenant named by\n\
+         # the id of its marker.  The first call of a connection after GetInfo is\n\
+         # Claim: every call after it is about that tenant, and a call before it\n\
+         # fails `unclaimed`.  A store binds a tenant to the user at the other end\n\
+         # of the connection (SO_PEERCRED) at its first Claim and refuses it to any\n\
+         # other user, and refuses a tenant beyond the `tenants` of its\n\
+         # capabilities: both are `claimed`.  A connection that Connect gave works\n\
+         # for the tenant of the one that asked.  The store persists what it knows\n\
+         # of its tenants; Claim answers its id and the tenant's generation.\n\
+         #\n\
+         # VERSION.  `proto` changes with every change of the shape of a call or of\n\
+         # its meaning, and with a field added to an answer: the interface has no\n\
+         # flags but the capabilities, and a store is not converted.\n\
          #\n\
          # LAYER IMAGES.  ImageFiles gives the EROFS image of each layer\n\
          # (crates/fuse/src/layer_erofs.rs is the format): the engine reads the\n\

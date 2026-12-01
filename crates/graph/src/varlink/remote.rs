@@ -29,6 +29,10 @@ enum Dial {
 /// A store reached over `org.velarx.Storage`.
 pub struct Remote {
     info: Info,
+    /// The tenant every connection claims, and what the store said at the
+    /// first claim.
+    tenant: String,
+    claim: Claim,
     dial: Dial,
     idle: Mutex<Vec<Conn>>,
     /// The process of a store started for this one (after the connections:
@@ -134,13 +138,30 @@ fn info(c: &mut Conn) -> std::io::Result<Info> {
     Ok(info)
 }
 
+/// Name `tenant` to the store on `c`: the first call after `GetInfo`.
+fn claim(c: &mut Conn, name: &str, tenant: &str) -> DriverResult<Claim> {
+    #[derive(Serialize)]
+    struct P<'a> {
+        tenant: &'a str,
+    }
+    exchange::<Claim>(c, name, "Claim", &P { tenant }, &[])
+        .map(|(claim, _)| claim)
+        .map_err(|e| match e {
+            Failed::Conn(m) => DriverError::storage(name, format!("the store {name}: {m}")),
+            Failed::Answer(e) => e,
+        })
+}
+
 impl Remote {
-    /// The store that serves on the socket `path`.
-    pub fn connect(path: &Path) -> std::io::Result<Self> {
+    /// The store that serves on the socket `path`, for the tenant `tenant`.
+    pub fn connect(path: &Path, tenant: &str) -> std::io::Result<Self> {
         let mut first = conn(UnixStream::connect(path)?);
         let info = info(&mut first)?;
+        let claimed = claim(&mut first, &info.name, tenant).map_err(DriverError::into_io)?;
         Ok(Self::with(
             info,
+            tenant,
+            claimed,
             Dial::Socket(path.to_path_buf()),
             vec![first],
             None,
@@ -148,10 +169,10 @@ impl Remote {
     }
 
     /// The store `command` (its absolute path and its arguments, no shell)
-    /// started for this process: the connection to it is its descriptor 3,
-    /// nothing is added to its arguments, its environment is empty and its
-    /// standard error is this process's.
-    pub fn start(command: &[String]) -> std::io::Result<Self> {
+    /// started for this process, for the tenant `tenant`: the connection to
+    /// it is its descriptor 3, nothing is added to its arguments, its
+    /// environment is empty and its standard error is this process's.
+    pub fn start(command: &[String], tenant: &str) -> std::io::Result<Self> {
         let (program, args) = command
             .split_first()
             .ok_or_else(|| std::io::Error::other("an empty command"))?;
@@ -171,33 +192,56 @@ impl Remote {
             .spawn()
             .map_err(|e| std::io::Error::new(e.kind(), format!("start {program}: {e}")))?;
         drop(theirs);
-        Self::on(ours, Some(child))
+        Self::on(ours, Some(child), tenant)
     }
 
     /// The store on the connected socket `stream`, the first of its
-    /// connections; `child` is its process, when it was started for this
-    /// one.
-    pub fn on(stream: UnixStream, child: Option<std::process::Child>) -> std::io::Result<Self> {
+    /// connections, for the tenant `tenant`; `child` is its process, when it
+    /// was started for this one.  The connections it hands out work for the
+    /// same tenant.
+    pub fn on(
+        stream: UnixStream,
+        child: Option<std::process::Child>,
+        tenant: &str,
+    ) -> std::io::Result<Self> {
         let mut first = conn(stream);
         let info = info(&mut first)?;
+        let claimed = claim(&mut first, &info.name, tenant).map_err(DriverError::into_io)?;
         Ok(Self::with(
             info,
+            tenant,
+            claimed,
             Dial::Connect(Mutex::new(first)),
             Vec::new(),
             child,
         ))
     }
 
-    fn with(info: Info, dial: Dial, idle: Vec<Conn>, child: Option<std::process::Child>) -> Self {
+    fn with(
+        info: Info,
+        tenant: &str,
+        claim: Claim,
+        dial: Dial,
+        idle: Vec<Conn>,
+        child: Option<std::process::Child>,
+    ) -> Self {
         Self {
             info: Info {
                 capabilities: over_the_wire(info.capabilities),
                 ..info
             },
+            tenant: tenant.to_string(),
+            claim,
             dial,
             idle: Mutex::new(idle),
             _child: child.map(Started),
         }
+    }
+
+    /// What the store said when this engine claimed its tenant: the id of
+    /// the store, and the generation of the tenant.
+    pub fn claimed(&self) -> &Claim {
+        &self.claim
     }
 
     /// A connection no call uses.
@@ -206,9 +250,23 @@ impl Remote {
             return Ok(c);
         }
         match &self.dial {
-            Dial::Socket(path) => UnixStream::connect(path)
-                .map(conn)
-                .map_err(|e| format!("connect to {}: {e}", path.display())),
+            Dial::Socket(path) => {
+                let mut c = UnixStream::connect(path)
+                    .map(conn)
+                    .map_err(|e| format!("connect to {}: {e}", path.display()))?;
+                let name = self.name();
+                let claimed = claim(&mut c, name, &self.tenant).map_err(|e| e.to_string())?;
+                if claimed.store != self.claim.store {
+                    return Err(format!(
+                        "the store at {} is another store (id {}) than the one this \
+                         engine started with (id {})",
+                        path.display(),
+                        claimed.store,
+                        self.claim.store
+                    ));
+                }
+                Ok(c)
+            }
             Dial::Connect(control) => {
                 let mut control = control.lock().unwrap_or_else(|e| e.into_inner());
                 let (_, mut fds): (Opened, _) =
@@ -786,12 +844,16 @@ mod tests {
                     writable_size_limit: false,
                     root: MountCaps { idmap: Prefs::NONE },
                     volume: None,
+                    tenants: 1,
                 },
             };
             let reply = velarx_wire::varlink::encode_reply(&info, false);
             c.send(&reply, &[]).unwrap();
         });
-        let e = Remote::on(ours, None).err().expect("refused").to_string();
+        let e = Remote::on(ours, None, "t")
+            .err()
+            .expect("refused")
+            .to_string();
         server.join().unwrap();
         assert_eq!(
             e,

@@ -1202,13 +1202,16 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
 
     let (sync, verity) = (config.storage.sync, config.storage.verity_mode());
     let image_service = match config.store_reach() {
-        Some(reach) => ImageService::remote(
-            db.clone(),
-            StoreDir::new(&paths.store, sync, false),
-            &reach,
-            paths.staging(),
-            verity,
-        )?,
+        Some(reach) => {
+            ImageService::remote(
+                db.clone(),
+                StoreDir::new(&paths.store, sync, false),
+                &reach,
+                paths.staging(),
+                verity,
+            )
+            .await?
+        }
         None => ImageService::new(
             db.clone(),
             Pool::open(&paths.store, sync, verity)?,

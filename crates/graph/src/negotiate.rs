@@ -143,6 +143,7 @@ mod tests {
                 idmap: Prefs::new(&[IdmapWay::DriverMount]),
             },
             volume: None,
+            tenants: 1,
         }
     }
 

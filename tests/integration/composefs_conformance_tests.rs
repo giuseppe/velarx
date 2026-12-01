@@ -104,10 +104,17 @@ mod suite {
 /// `driver` served as `org.velarx.Storage` by a thread of this process, on
 /// one end of a socket pair, as a store started for the engine serves its
 /// descriptor 3: the driver the engine holds of it.
-fn served(driver: Arc<dyn velarx_graph::StorageDriver>) -> Arc<dyn velarx_graph::StorageDriver> {
+fn served(
+    driver: Arc<dyn velarx_graph::StorageDriver>,
+    state_dir: &Path,
+) -> Arc<dyn velarx_graph::StorageDriver> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    std::thread::spawn(move || velarx_graph::varlink::serve(theirs, driver));
-    Arc::new(velarx_graph::varlink::Remote::on(ours, None).unwrap())
+    let tenancy = velarx_graph::varlink::Tenancy {
+        state_dir: state_dir.to_path_buf(),
+        tenants: 1,
+    };
+    std::thread::spawn(move || velarx_graph::varlink::serve(theirs, driver, &tenancy));
+    Arc::new(velarx_graph::varlink::Remote::on(ours, None, "conformance").unwrap())
 }
 
 /// The same driver and cases over the wire.
@@ -115,9 +122,10 @@ fn over_a_socket() -> Factory {
     Box::new(|dir| {
         Box::pin(async move {
             let s = factory()(dir).await;
+            let state = s.dir.join("serve");
             Subject {
-                driver: served(s.driver),
-                kernel: s.kernel.map(served),
+                driver: served(s.driver, &state),
+                kernel: s.kernel.map(|k| served(k, &state)),
                 ..s
             }
         })

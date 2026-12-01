@@ -462,7 +462,7 @@ impl StoreService {
         let staging = paths.staging();
         std::fs::create_dir_all(&staging)?;
         crate::storage_driver::marker::claim(&paths.store, config.store_kind(), &db).await?;
-        let driver = crate::storage_driver::serving(&db, config)?;
+        let driver = crate::storage_driver::serving(&db, config).await?;
         // (read once, and again when the shares change: this service sees
         // them change)
         let checkpoints = SharedCheckpoints::new(&config.storage.root)?.cached();
@@ -1644,7 +1644,7 @@ mod tests {
 
     /// What a service of the store in `dir` is made from: its driver (no
     /// container is made on it) and its staging directory.
-    fn made_of(dir: &Path, db: &Database) -> (Arc<dyn LayerStore>, PathBuf) {
+    async fn made_of(dir: &Path, db: &Database) -> (Arc<dyn LayerStore>, PathBuf) {
         let config = velarx_config::Config {
             storage: velarx_config::StorageConfig {
                 root: dir.to_path_buf(),
@@ -1655,7 +1655,7 @@ mod tests {
         let staging = config.paths().staging();
         std::fs::create_dir_all(&staging).unwrap();
         (
-            crate::storage_driver::serving(db, &config).unwrap(),
+            crate::storage_driver::serving(db, &config).await.unwrap(),
             staging,
         )
     }
@@ -1757,7 +1757,7 @@ mod tests {
         use std::os::unix::fs::FileExt;
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("db.sqlite")).await.unwrap();
-        let (driver, staging) = made_of(dir.path(), &db);
+        let (driver, staging) = made_of(dir.path(), &db).await;
         let service = StoreService::new(db.clone(), driver, staging)
             .await
             .unwrap();
@@ -1818,7 +1818,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("db.sqlite");
         let reader = Database::open(&db_path).await.unwrap();
-        let (driver, staging) = made_of(dir.path(), &reader);
+        let (driver, staging) = made_of(dir.path(), &reader).await;
         let service = StoreService::new(reader, driver, staging).await.unwrap();
         let seen = Arc::new(Seen {
             scans: std::sync::atomic::AtomicUsize::new(0),
@@ -1894,7 +1894,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let db_path = dir.path().join("db.sqlite");
                 let db = Database::open(&db_path).await.unwrap();
-                let (driver, staging) = made_of(dir.path(), &db);
+                let (driver, staging) = made_of(dir.path(), &db).await;
                 let shared = Arc::new(SharedCheckpoints::new(dir.path()).unwrap());
                 let shares = shared.shares_dir().to_path_buf();
                 let service = StoreService::with_checkpoints(db, driver, staging, shared)

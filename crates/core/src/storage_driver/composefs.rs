@@ -72,6 +72,7 @@ static CAPABILITIES: Capabilities = Capabilities {
     volume: Some(MountCaps {
         idmap: Prefs::new(&[IdmapWay::DriverMount, IdmapWay::Translate]),
     }),
+    tenants: 1,
 };
 
 /// What the configuration says of the driver (`[storage] composefs` and

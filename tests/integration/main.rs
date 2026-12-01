@@ -50,6 +50,7 @@ mod sources_tests;
 mod spec_tests;
 mod store_process_tests;
 mod store_service_tests;
+mod store_tenants_tests;
 mod store_tests;
 mod supervised_monitor_tests;
 mod toc_identity_tests;

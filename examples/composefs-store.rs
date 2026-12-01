@@ -17,10 +17,13 @@
 //! Or as a service: a socket unit (`ListenStream=`, `Accept=no`) starts it
 //! with the listening socket as descriptor 3, and the entry is
 //! `kind = "socket"` with `socket = "/run/composefs-store.sock"`.
+//!
+//! It keeps what it knows of the engines that use it in `<root>/serve`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use velarx_core::storage_driver::{self, ComposefsOptions, DriverParts, ImageServer, Pool};
+use velarx_graph::varlink::Tenancy;
 
 fn main() -> std::io::Result<()> {
     velarx_graph::varlink::main(|| {
@@ -45,6 +48,13 @@ fn main() -> std::io::Result<()> {
             staging_dir: root.join("staging"),
             fsverity: verity,
         };
-        Ok(storage_driver::open(parts, &ComposefsOptions::new(server)))
+        let tenancy = Tenancy {
+            state_dir: root.join("serve"),
+            tenants: 1,
+        };
+        Ok((
+            storage_driver::open(parts, &ComposefsOptions::new(server)),
+            tenancy,
+        ))
     })
 }

@@ -30,6 +30,20 @@
 # up front); `lazy` is false over the wire, and `max_layers` is at most
 # 240.
 #
+# TENANTS.  A store may be used by several engines, each a tenant named by
+# the id of its marker.  The first call of a connection after GetInfo is
+# Claim: every call after it is about that tenant, and a call before it
+# fails `unclaimed`.  A store binds a tenant to the user at the other end
+# of the connection (SO_PEERCRED) at its first Claim and refuses it to any
+# other user, and refuses a tenant beyond the `tenants` of its
+# capabilities: both are `claimed`.  A connection that Connect gave works
+# for the tenant of the one that asked.  The store persists what it knows
+# of its tenants; Claim answers its id and the tenant's generation.
+#
+# VERSION.  `proto` changes with every change of the shape of a call or of
+# its meaning, and with a field added to an answer: the interface has no
+# flags but the capabilities, and a store is not converted.
+#
 # LAYER IMAGES.  ImageFiles gives the EROFS image of each layer
 # (crates/fuse/src/layer_erofs.rs is the format): the engine reads the
 # root file system of an image from them, mmapped, with no call for each
@@ -79,7 +93,10 @@ type Capabilities (
 	root: MountCaps,
 	# The images mounted in a container (`--mount type=image`); none: the
 	# driver has no such mount and `negotiate` refuses it up front.
-	volume: ?MountCaps
+	volume: ?MountCaps,
+	# The most engines (tenants) the store keeps at once: 1 is a store of
+	# one engine.  Only a store in another process says more than 1.
+	tenants: int
 )
 
 # What a driver does for one purpose of a mount, a container's root or an
@@ -359,7 +376,7 @@ type Tree (plan: Plan, fd: ?int, idmap: IdmapDone, label: LabelDone, verity: Enf
 type Pair (name: string, value: string)
 
 # The kinds of failure of a store: `DriverErrorKind`.
-type FailureKind (missing, corrupt, unsupported, contradicted, digest_enforced, not_found, busy, label_refused, io, storage)
+type FailureKind (missing, corrupt, unsupported, contradicted, digest_enforced, not_found, busy, label_refused, io, storage, unclaimed, claimed)
 
 # The layer of an enforced mount whose image the store does not accept:
 # `Unaccepted`.
@@ -392,6 +409,19 @@ method GetInfo() -> (
 	# The version of the interface the store speaks: `PROTO`.
 	proto: int,
 	capabilities: Capabilities
+)
+
+# Name the engine this connection works for: every call after it
+# is about that tenant.  The first call of a connection after
+# `GetInfo`; any other call before it fails `unclaimed`.  A new
+# tenant is bound to the user at the other end of the connection,
+# and refused to any other (`claimed`), as it is when the store
+# has no room for it.
+method Claim(tenant: string) -> (
+	# The id of the store, random, written at its first start.
+	store: string,
+	# The tenant's generation: how many `Sync` made its layers durable.
+	generation: int
 )
 
 # Another connection to the store: the reply carries its
@@ -488,7 +518,8 @@ method Sweep(live: []string, dry_run: bool) -> (
 	errors: []string
 )
 
-# Remove everything the store keeps.
+# Forget this tenant, and remove everything the store keeps when
+# it was the last.
 method Destroy() -> ()
 
 # Which of `layers` something uses; a lease on each of the others,

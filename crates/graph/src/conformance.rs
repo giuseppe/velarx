@@ -79,6 +79,7 @@
 
 pub use crate::forward;
 pub mod registry;
+pub mod tenants;
 
 use super::*;
 use futures::future::BoxFuture;

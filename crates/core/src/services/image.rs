@@ -378,14 +378,17 @@ impl ImageService {
 
     /// The service of a store in another process, reached as `reach` says
     /// (`[[store]] kind = "command"` or `"socket"`).
-    pub fn remote(
+    pub async fn remote(
         db: Database,
         store: StoreDir,
         reach: &velarx_config::Reach,
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
     ) -> Result<Self, velarx_base::ids::IdsError> {
-        let storage = storage_driver::remote(reach).map_err(velarx_base::ids::IdsError)?;
+        let tenant = storage_driver::marker::id(&db)
+            .await
+            .map_err(velarx_base::ids::IdsError)?;
+        let storage = storage_driver::remote(reach, &tenant).map_err(velarx_base::ids::IdsError)?;
         Self::over(db, store, None, storage, staging_dir, fsverity)
     }
 

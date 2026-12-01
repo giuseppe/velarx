@@ -38,12 +38,12 @@ fn answers(store: &dyn StorageDriver) {
 fn a_command_store_is_started_and_answers() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_string_lossy().into_owned();
-    let store = storage_driver::remote(&Reach::Command(vec![program(), root])).unwrap();
+    let store = storage_driver::remote(&Reach::Command(vec![program(), root]), "mine").unwrap();
     answers(&*store);
     // (its drop waits for the process, which ends with its connections)
     drop(store);
     // a command that is no store is an error that says it
-    let e = storage_driver::remote(&Reach::Command(vec!["/bin/true".into()]))
+    let e = storage_driver::remote(&Reach::Command(vec!["/bin/true".into()]), "mine")
         .err()
         .expect("not a store")
         .to_string();
@@ -61,9 +61,18 @@ fn a_socket_store_answers() {
     velarx_base::spawn::pass_fds(&mut cmd, listener.as_raw_fd(), Vec::new());
     let mut child = cmd.spawn().unwrap();
     drop(listener);
-    let store = storage_driver::remote(&Reach::Socket(socket)).unwrap();
+    let store = storage_driver::remote(&Reach::Socket(socket.clone()), "mine").unwrap();
     answers(&*store);
+    // the store has one engine: the engine of another database is refused,
+    // and the first still works
+    let e = storage_driver::remote(&Reach::Socket(socket.clone()), "theirs")
+        .err()
+        .expect("a second engine")
+        .to_string();
+    assert!(e.contains("theirs") && e.contains("tenant"), "{e}");
+    store.usage().unwrap();
     drop(store);
+    storage_driver::remote(&Reach::Socket(socket), "mine").unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
 }

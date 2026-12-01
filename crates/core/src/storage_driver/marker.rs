@@ -72,6 +72,16 @@ pub async fn claim(path: &Path, kind: StoreKind, db: &Database) -> io::Result<()
     Ok(())
 }
 
+/// The id of the store the database `db` fills: the name of the engine
+/// (its tenant) for a store in another process.  The marker is checked
+/// first ([`claim`]).
+pub async fn id(db: &Database) -> io::Result<String> {
+    db.setting(SETTING)
+        .await
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("the database has no store id: the store is not claimed"))
+}
+
 /// The file of the marker of the store at `path`.
 pub fn file(path: &Path) -> std::path::PathBuf {
     path.join(FILE)

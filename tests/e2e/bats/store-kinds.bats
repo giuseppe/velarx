@@ -143,7 +143,7 @@ refused () {
     sed -i "s|^command = .*|command = [\"$python\", \"-I\", \"$E2E_DIR/future_store.py\", \"$WORKDIR/store.sock\", \"fd3\"]|" "$WORKDIR/command.toml"
     run "$BIN/velarx" --config "$WORKDIR/command.toml" image list
     [ "$status" != 0 ] || e2e_die "command: not refused: $output"
-    check_match "command: why" "the store composefs speaks org.velarx.Storage version 2, and this velarx speaks version 1" "$output"
+    check_match "command: why" "the store composefs speaks org.velarx.Storage version 3, and this velarx speaks version 2" "$output"
     ( setsid "$python" -I "$E2E_DIR/future_store.py" "$WORKDIR/store.sock" "$WORKDIR/future.sock" > "$WORKDIR/future.log" 2>&1 3>&- &
       echo $! > "$WORKDIR/future.pid" )
     e2e_wait_path "$WORKDIR/future.sock"
@@ -152,7 +152,18 @@ refused () {
     run "$BIN/velarx" --config "$WORKDIR/socket.toml" image list
     kill "$(cat "$WORKDIR/future.pid")"
     [ "$status" != 0 ] || e2e_die "socket: not refused: $output"
-    check_match "socket: why" "the store composefs speaks org.velarx.Storage version 2, and this velarx speaks version 1" "$output"
+    check_match "socket: why" "the store composefs speaks org.velarx.Storage version 3, and this velarx speaks version 2" "$output"
+}
+
+@test "a second engine on a store of one tenant is refused, naming its tenant" {
+    start_daemon socket
+    # (another database, another engine directory, the same store)
+    config socket
+    sed -e 's|/socket\([.-]\)|/second\1|g' "$WORKDIR/socket.toml" > "$WORKDIR/second.toml"
+    run "$BIN/velarx" --config "$WORKDIR/second.toml" image list
+    [ "$status" != 0 ] || e2e_die "the second engine is not refused: $output"
+    check_match "the store keeps one tenant" "the store keeps 1 tenant and the tenant .* is not it" "$output"
+    check "the first engine still works" 0 "$(sh_ system check > /dev/null 2>&1; echo $?)"
 }
 
 @test "options are refused where the kind takes none" {

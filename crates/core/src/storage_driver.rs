@@ -142,16 +142,20 @@ pub fn open(parts: DriverParts, options: &ComposefsOptions) -> Arc<dyn StorageDr
 }
 
 /// The driver of a store in another process (`[[store]] kind = "command"`
-/// or `"socket"`): the store asked who it is, and refused when it speaks
-/// another version of `org.velarx.Storage`.
-pub fn remote(reach: &velarx_config::Reach) -> std::io::Result<Arc<dyn StorageDriver>> {
+/// or `"socket"`) for the engine `tenant` (the id of its marker): the store
+/// asked who it is, and refused when it speaks another version of
+/// `org.velarx.Storage`.
+pub fn remote(
+    reach: &velarx_config::Reach,
+    tenant: &str,
+) -> std::io::Result<Arc<dyn StorageDriver>> {
     use velarx_config::Reach;
     use velarx_graph::varlink::Remote;
     let store = match reach {
-        Reach::Socket(socket) => Remote::connect(socket).map_err(|e| {
+        Reach::Socket(socket) => Remote::connect(socket, tenant).map_err(|e| {
             std::io::Error::new(e.kind(), format!("the store at {}: {e}", socket.display()))
         }),
-        Reach::Command(command) => Remote::start(command)
+        Reach::Command(command) => Remote::start(command, tenant)
             .map_err(|e| std::io::Error::new(e.kind(), format!("the store {command:?}: {e}"))),
     }?;
     Ok(Arc::new(store))
@@ -159,13 +163,13 @@ pub fn remote(reach: &velarx_config::Reach) -> std::io::Result<Arc<dyn StorageDr
 
 /// The driver of the store of `config` for what only reads its files (the
 /// store service): no container is made on it.
-pub fn serving(
+pub async fn serving(
     db: &velarx_db::Database,
     config: &velarx_config::Config,
 ) -> std::io::Result<Arc<dyn LayerStore>> {
     let (storage, paths) = (&config.storage, config.paths());
     let driver = match config.store_reach() {
-        Some(reach) => remote(&reach)?,
+        Some(reach) => remote(&reach, &marker::id(db).await?)?,
         None => {
             let pool = Pool::open(&paths.store, storage.sync, storage.verity_mode())?;
             let server = ImageServer::new(

@@ -34,14 +34,15 @@ use zlink::introspect;
 mod remote;
 mod serve;
 pub use remote::{answer, Failed, Remote};
-pub use serve::{main, serve, serve_listener, Served};
+pub use serve::{main, serve, serve_listener, Served, Tenancy};
 
 /// The interface.
 pub const INTERFACE: &str = "org.velarx.Storage";
 
 /// The version of the interface: it changes only for a deliberate break, in
-/// the same commit as every store of the tree.
-pub const PROTO: u32 = 1;
+/// the same commit as every store of the tree.  A change of the shape of a
+/// call, or of its meaning, is a break, and so is a field added to an answer.
+pub const PROTO: u32 = 2;
 
 /// The most layers of a mount of a store over the wire: the descriptors of
 /// its layers (and of its data-only layers, its server and its lease) are in
@@ -70,6 +71,16 @@ pub struct Info {
     /// The version of the interface the store speaks: `PROTO`.
     pub proto: u32,
     pub capabilities: Capabilities,
+}
+
+/// What `Claim` answers: who the store is, and how far the tenant's layers
+/// were made durable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct Claim {
+    /// The id of the store, random, written at its first start.
+    pub store: String,
+    /// The tenant's generation: how many `Sync` made its layers durable.
+    pub generation: u64,
 }
 
 /// A name and its value.
@@ -736,6 +747,8 @@ pub enum FailureKind {
     LabelRefused,
     Io,
     Storage,
+    Unclaimed,
+    Claimed,
 }
 
 /// The layer of an enforced mount whose image the store does not accept:
@@ -778,6 +791,8 @@ impl From<DriverError> for StorageError {
             DriverErrorKind::NotFound => (FailureKind::NotFound, None, None),
             DriverErrorKind::Busy => (FailureKind::Busy, None, None),
             DriverErrorKind::LabelRefused => (FailureKind::LabelRefused, None, None),
+            DriverErrorKind::Unclaimed => (FailureKind::Unclaimed, None, None),
+            DriverErrorKind::Claimed => (FailureKind::Claimed, None, None),
             DriverErrorKind::Io(io) => (FailureKind::Io, None, io.raw_os_error()),
             // (the engine's verdicts cross as their words)
             DriverErrorKind::Refused(_) | DriverErrorKind::Storage => {
@@ -813,6 +828,8 @@ impl Failure {
             (FailureKind::NotFound, _) => DriverErrorKind::NotFound,
             (FailureKind::Busy, _) => DriverErrorKind::Busy,
             (FailureKind::LabelRefused, _) => DriverErrorKind::LabelRefused,
+            (FailureKind::Unclaimed, _) => DriverErrorKind::Unclaimed,
+            (FailureKind::Claimed, _) => DriverErrorKind::Claimed,
             (FailureKind::Io, _) => DriverErrorKind::Io(match self.errno {
                 Some(errno) => std::io::Error::from_raw_os_error(errno),
                 None => std::io::Error::other(self.reason.clone()),
@@ -894,6 +911,21 @@ mod tests {
         let e = crossed(DriverError::storage("here", "no").with_unaccepted(unaccepted.clone()));
         assert!(matches!(e.kind, DriverErrorKind::Storage));
         assert_eq!(e.unaccepted.as_deref(), Some(&unaccepted));
+        for (kind, expected) in [
+            (DriverErrorKind::Unclaimed, FailureKind::Unclaimed),
+            (DriverErrorKind::Claimed, FailureKind::Claimed),
+        ] {
+            let StorageError::Failed { failure } =
+                StorageError::from(DriverError::of("here", kind, "no tenant"));
+            assert_eq!(failure.kind, expected);
+            let e = failure.into_error("there");
+            assert_eq!(e.message(), "no tenant");
+            assert!(matches!(
+                (expected, e.kind),
+                (FailureKind::Unclaimed, DriverErrorKind::Unclaimed)
+                    | (FailureKind::Claimed, DriverErrorKind::Claimed)
+            ));
+        }
         let e = crossed(DriverError::refused(
             "here",
             velarx_types::ImageError::Manifest("no".into()),
