@@ -351,7 +351,7 @@ impl ImageService {
         pool: Pool,
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
-    ) -> Result<Self, velarx_base::ids::IdsError> {
+    ) -> std::io::Result<Self> {
         // (the image server is the engine's own, `with_image_server`)
         let options = ComposefsOptions::new(storage_driver::ImageServer::new(
             velarx_base::spawn::binary(),
@@ -385,15 +385,10 @@ impl ImageService {
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
         adopt: bool,
-    ) -> Result<Self, velarx_base::ids::IdsError> {
-        let tenant = storage_driver::marker::id(&db)
-            .await
-            .map_err(velarx_base::ids::IdsError)?;
-        let (storage, claim) =
-            storage_driver::remote(reach, &tenant).map_err(velarx_base::ids::IdsError)?;
-        super::reconcile::at_start(&db, &*storage, &claim, adopt)
-            .await
-            .map_err(velarx_base::ids::IdsError)?;
+    ) -> std::io::Result<Self> {
+        let tenant = storage_driver::marker::id(&db).await?;
+        let (storage, claim) = storage_driver::remote(reach, &tenant)?;
+        super::reconcile::at_start(&db, &*storage, &claim, adopt).await?;
         Self::over(db, store, None, storage, staging_dir, fsverity)
     }
 
@@ -406,15 +401,15 @@ impl ImageService {
         storage: Arc<dyn StorageDriver>,
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
-    ) -> Result<Self, velarx_base::ids::IdsError> {
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(&staging_dir).map_err(|e| {
-            velarx_base::ids::IdsError(std::io::Error::new(
+            std::io::Error::new(
                 e.kind(),
                 format!(
                     "cannot create the staging directory {}: {e}",
                     staging_dir.display()
                 ),
-            ))
+            )
         })?;
         // Only when no one holds the lock of the store (the collection
         // sweeps otherwise), and not the holds a process has (a pull's
@@ -453,7 +448,8 @@ impl ImageService {
             // (the registry fetcher holds the credentials: this process
             // reads no auth file)
             resolver: Resolver::with_config(
-                velarx_registry::target::TransportConfig::system()?,
+                velarx_registry::target::TransportConfig::system()
+                    .map_err(std::io::Error::other)?,
                 velarx_registry::AuthConfig::default(),
             ),
             fsverity,
