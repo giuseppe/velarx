@@ -1,0 +1,398 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# The end to end tests CRI-O validates itself with, run against velarx-cri
+# (make cri-e2e).  As root, as the CRI is tested.  The steps:
+#
+#   crio-bats  the integration tests of CRI-O (test/*.bats of cri-o/cri-o at the
+#              pinned release) through a runtime-neutral shim
+#              (tests/cri/crio-bats/helpers.bash): crictl scenarios against
+#              velarx-cri and the engine, one engine and store per test, the
+#              CNI bridge of CRI-O's tests.  No binary of CRI-O is used.  The
+#              tests that configure CRI-O itself, or need what is listed with a
+#              reason, are skipped: tests/cri/crio-bats/skip.txt
+#   node-e2e   the node conformance suite of Kubernetes (e2e_node.test of the
+#              release of the kubelet, as the CRI-O job ci-node-crio-conformance
+#              runs it: focus [NodeConformance], skip [Flaky]|[Slow]|[Serial]) on a
+#              kubelet that drives velarx-cri (the kubelet's feature gate
+#              PodAndContainerStatsFromCRI: cAdvisor knows the containers of
+#              containerd and CRI-O only); the API server and etcd are the suite's
+#              own.  The specs that cannot pass on this host, and why:
+#              tests/cri/node-e2e-skip.txt
+#
+#   tests/cri/e2e.sh [--only STEP] [--bats "FILE..."] [--focus REGEXP] [--bindir DIR]
+#
+#   --only STEP     run one step (crio-bats or node-e2e)
+#   --bats FILES    crio-bats: only these files of CRI-O's test directory ("pod ctr")
+#   --focus REGEXP  crio-bats: the tests whose name matches (bats --filter);
+#                   node-e2e: replaces the focus (a ginkgo regexp)
+#   --bindir DIR    velarx, velarx-cri, velarx-monitor, velarx-registry (default $VELARX_BINDIR,
+#                   else the debug target directory)
+#
+# What is downloaded is pinned in tests/cri/versions, its sha256 verified, and kept in
+# the cache ($VELARX_TEST_CACHE, default ~/.cache/velarx-tests): the test tree of
+# CRI-O, the CNI plugins, the kubelet and the test binaries of Kubernetes.  The
+# images of the tests are pulled from their registries (registry.k8s.io, quay.io):
+# the host needs the network.  Each step runs in a private mount namespace under a
+# scratch directory that is removed at the end, and stops what it started.  The
+# results are in $CRI_E2E_LOGS (default $VELARX_TEST_CACHE/cri-e2e-logs):
+# results.tsv (suite, test, status, reason) and the TAP, junit and log files.  The
+# exit status is not 0 when a test that is not skipped failed.  Running it again
+# downloads nothing and gives the same results.
+# (the steps are called by name, step_STEP)
+# shellcheck disable=SC2329
+set -u
+set -o pipefail
+
+TOP=$(cd "$(dirname "$0")/../.." && pwd)
+CACHE=${VELARX_TEST_CACHE:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/velarx-tests}
+LOGDIR=${CRI_E2E_LOGS:-$CACHE/cri-e2e-logs}
+BINDIR=${VELARX_BINDIR:-${CARGO_TARGET_DIR:-$TOP/target}/debug}
+STEPS="crio-bats node-e2e"
+
+pin () { sed -n "s/^$1=//p" "$TOP/tests/cri/versions"; }
+die () { echo "e2e.sh: $*" >&2; exit 2; }
+sha256_of () { sha256sum "$1" | cut -d' ' -f1; }
+
+# pinned URL SHA256: the path of the file of URL in the cache, by its hash; downloaded
+# once (to a temporary name, then renamed)
+pinned () {
+    local url=$1 sum=$2 f=$CACHE/pinned/$2
+    if [ -f "$f" ] && [ "$(sha256_of "$f")" = "$sum" ]; then echo "$f"; return 0; fi
+    curl -fsSL --proto =https --proto-redir =https -m 900 -o "$f.tmp" "$url" || { rm -f "$f.tmp"; echo "cannot download $url" >&2; return 1; }
+    [ "$(sha256_of "$f.tmp")" = "$sum" ] || { echo "the sha256 of $url is $(sha256_of "$f.tmp"), not the pinned $sum" >&2; rm -f "$f.tmp"; return 1; }
+    mv -f "$f.tmp" "$f"
+    echo "downloaded $url (sha256 verified)" >&2
+    echo "$f"
+}
+
+# own_binaries: the binaries the step runs, copied into the scratch directory (a build
+# meanwhile does not change them) and, with SELinux, labelled as podman's and conmon's
+# are (tests/cri/critest.sh says why: a container opens the pipes of its output again)
+own_binaries () {
+    local b
+    mkdir -p "$RUN/bin"
+    for b in velarx velarx-cri velarx-monitor velarx-registry velarx-dir; do
+        [ -x "$BINDIR/$b" ] && { cp "$BINDIR/$b" "$RUN/bin/" || return 1; }
+    done
+    BINDIR=$RUN/bin
+    if command -v selinuxenabled > /dev/null && selinuxenabled; then
+        chcon -t container_runtime_exec_t "$BINDIR/velarx" "$BINDIR/velarx-cri" &&
+            chcon -t conmon_exec_t "$BINDIR/velarx-monitor" &&
+            chcon -t bin_t "$BINDIR/velarx-registry" || return 1
+        [ ! -e "$BINDIR/velarx-dir" ] || chcon -t bin_t "$BINDIR/velarx-dir"
+    fi
+}
+
+# ---- crio-bats
+
+# the test tree of CRI-O with the shim in place of its helpers.bash
+crio_tree () {
+    local v t
+    v=$(pin CRIO_VERSION)
+    t=$(pinned "https://github.com/cri-o/cri-o/archive/refs/tags/v$v.tar.gz" "$(pin CRIO_SHA256)") || return 1
+    mkdir -p "$RUN/crio"
+    tar -xzf "$t" -C "$RUN/crio" --strip-components=1 "cri-o-$v/test" || return 1
+    mv "$RUN/crio/test/helpers.bash" "$RUN/crio/test/crio-helpers.bash"
+    cp "$TOP/tests/cri/crio-bats/helpers.bash" "$RUN/crio/test/helpers.bash"
+}
+
+cni_plugins () {
+    local t
+    t=$(pinned "https://github.com/containernetworking/plugins/releases/download/v$(pin CNI_PLUGINS_VERSION)/cni-plugins-linux-amd64-v$(pin CNI_PLUGINS_VERSION).tgz" "$(pin CNI_PLUGINS_SHA256)") || return 1
+    mkdir -p "$RUN/cni"
+    tar -xzf "$t" -C "$RUN/cni"
+}
+
+# the store every test copies: the images of CRI-O's tests, pulled once a run.  The
+# database of a store names its root and run root: every test has its copy at these
+# same paths (bind mounts, the tests run one after the other)
+crio_template () {
+    local img
+    mkdir -p "$RUN/store" "$RUN/state"
+    cat > "$RUN/template.toml" <<TOML
+storage.root = "$RUN/store"
+[engine]
+socket = "$RUN/template-engine.sock"
+[server]
+state_dir = "$RUN/state"
+root_dir = "$RUN/store"
+TOML
+    for img in registry.k8s.io/pause:3.10.2 quay.io/crio/fedora-crio-ci:latest; do
+        "$BINDIR/velarx" --config "$RUN/template.toml" pull -q "$img" > /dev/null || { echo "cannot pull $img" >&2; return 1; }
+    done
+    mv "$RUN/store" "$RUN/template" && mkdir "$RUN/store" && rm -rf "$RUN/state" && mkdir "$RUN/state"
+}
+
+step_crio_bats () {
+    own_binaries && crio_tree && cni_plugins && crio_template || return 1
+    local files=() f all=() reason skips=$TOP/tests/cri/crio-bats/skip.txt
+    if [ -n "$BATS_FILES" ]; then
+        for f in $BATS_FILES; do all+=("$RUN/crio/test/${f%.bats}.bats"); done
+    else
+        all=("$RUN/crio/test"/*.bats)
+    fi
+    # (a file skipped as a whole is not run: not all of them call setup_test)
+    for f in "${all[@]}"; do
+        reason=$(awk -F '\t' -v f="${f##*/}" '$1 == f && $2 == "*" { print $3; exit }' "$skips")
+        if [ -n "$reason" ]; then
+            printf 'crio-bats\t%s\t*\tskip\t%s\n' "${f##*/}" "$reason" >> "$LOGDIR/results.tsv"
+        else
+            files+=("$f")
+        fi
+    done
+    mkdir -p "$RUN/tmp" "$LOGDIR/crio-bats"
+    # (from the test directory, as CRI-O runs them: its helpers load common.sh from there)
+    cd "$RUN/crio/test" || return 1
+    # the bridge of CRI-O's tests, cni0, is made by the plugin and removed here
+    TMPDIR=$RUN/tmp VELARX_TOP=$TOP VELARX_BINDIR=$BINDIR CRIO_TEMPLATE=$RUN/template CRIO_STORE=$RUN/store CRIO_STATE=$RUN/state \
+        CRIO_SKIP_LIST=$skips CONTAINER_CNI_PLUGIN_DIR=$RUN/cni \
+        CONTAINER_DEFAULT_RUNTIME=crun \
+        bats --tap ${FOCUS:+--filter "$FOCUS"} --report-formatter junit --output "$LOGDIR/crio-bats" \
+        "${files[@]}" > "$LOGDIR/crio-bats.tap" 2>&1
+    local rc=$?
+    ip link show cni0 > /dev/null 2>&1 && ip link del cni0
+    # results: suite, file, test, status, reason
+    python3 -I - "$LOGDIR/crio-bats/report.xml" >> "$LOGDIR/results.tsv" <<'PY'
+import sys, xml.etree.ElementTree as ET
+for tc in ET.parse(sys.argv[1]).getroot().iter('testcase'):
+    name, file = tc.get('name'), tc.get('classname')
+    sk, fl = tc.find('skipped'), tc.find('failure')
+    if sk is not None:
+        status, reason = 'skip', (sk.get('message') or sk.text or '').strip()
+    elif fl is not None:
+        status, reason = 'FAIL', ''
+    else:
+        status, reason = 'pass', ''
+    print(f"crio-bats\t{file}\t{name}\t{status}\t{reason}")
+PY
+    return "$rc"
+}
+
+# ---- node-e2e
+
+# The kubelet and e2e_node.test of the release (the suite runs the kubelet found next
+# to it), as ci-node-crio-conformance runs them (cgroup root /: the specs look for the
+# cgroups of the pods there), with the cgroupfs driver, a bridge of the test and
+# velarx-cri.  The cgroup `kubepods` of the host is the test's: none may be there.
+NODE_BRIDGE=vxnode0
+NODE_CGROUP=kubepods
+NODE_SUBNET=10.100.0
+
+node_binaries () {
+    local v t k
+    v=$(pin KUBELET_VERSION)
+    t=$(pinned "https://dl.k8s.io/v$v/kubernetes-test-linux-amd64.tar.gz" "$(pin KUBE_TEST_SHA256)") || return 1
+    k=$(pinned "https://dl.k8s.io/release/v$v/bin/linux/amd64/kubelet" "$(pin KUBELET_SHA256)") || return 1
+    mkdir -p "$RUN/k8s"
+    tar -xzf "$t" -C "$RUN/k8s" --strip-components=3 kubernetes/test/bin/e2e_node.test kubernetes/test/bin/ginkgo || return 1
+    install -m 0755 "$k" "$RUN/k8s/kubelet"
+}
+
+# node_skip: the --skip regexp of the suite's default and of tests/cri/node-e2e-skip.txt
+node_skip () {
+    { echo '\[Flaky\]|\[Slow\]|\[Serial\]'; grep -v -e '^#' -e '^$' "$TOP/tests/cri/node-e2e-skip.txt" | cut -f 1; } | paste -sd '|'
+}
+
+node_cleanup () {
+    local p
+    # (an interrupt does not cut the cleanup short)
+    trap '' INT TERM
+    # the suite stops its services on an interrupt: a minute for it
+    if [ -n "${NODE_E2E_PID:-}" ]; then
+        kill -INT "$NODE_E2E_PID" 2> /dev/null
+        e2e_wait_exit "$NODE_E2E_PID" 60 2> /dev/null || kill -KILL "$NODE_E2E_PID" 2> /dev/null
+        wait "$NODE_E2E_PID" 2> /dev/null
+    fi
+    # (the kubelet the suite started, if it is left)
+    for p in $(pgrep -f "^$RUN/k8s/kubelet "); do kill -TERM "$p"; done
+    if [ -n "${CRI_PID:-}" ] && [ -S "$RUN/cri.sock" ]; then
+        crictl -t 60s -r "unix://$RUN/cri.sock" rmp -fa > /dev/null 2>&1
+    fi
+    # (the scope the engine made for itself, which keeps the monitors of
+    # the containers a removal did not end)
+    local scope=
+    [ -z "${ENGINE_PID:-}" ] || scope=$(sed -n 's|^0::\(/.*/velarx-[0-9]*\.scope\)/engine$|\1|p' "/proc/$ENGINE_PID/cgroup" 2> /dev/null)
+    for p in "${CRI_PID:-}" "${ENGINE_PID:-}"; do
+        [ -n "$p" ] || continue
+        kill -INT "$p" 2> /dev/null
+        e2e_wait_exit "$p" 30 2> /dev/null || kill -KILL "$p" 2> /dev/null
+        wait "$p" 2> /dev/null
+    done
+    # shellcheck disable=SC2009
+    for p in $(ps -eo pid,args | grep -F "$RUN/" | grep -v grep | awk '{ print $1 }'); do kill -KILL "$p" 2> /dev/null; done
+    [ -z "$scope" ] || [ ! -d "/sys/fs/cgroup$scope" ] || echo 1 > "/sys/fs/cgroup$scope/cgroup.kill"
+    if [ -d "/sys/fs/cgroup/$NODE_CGROUP" ]; then
+        echo 1 > "/sys/fs/cgroup/$NODE_CGROUP/cgroup.kill"
+        sleep 1
+        find "/sys/fs/cgroup/$NODE_CGROUP" -depth -type d -exec rmdir {} + 2> /dev/null
+    fi
+    ip link show "$NODE_BRIDGE" > /dev/null 2>&1 && ip link del "$NODE_BRIDGE"
+    [ -f "$RUN/sysctls" ] && while IFS= read -r p; do sysctl -q -w "$p"; done < "$RUN/sysctls"
+    awk -v r="$RUN" 'index($2, r) == 1 { print $2 }' /proc/self/mounts | sort -r | xargs -r umount -l
+    for p in /var/lib/kubelet /var/log/pods /var/log/containers; do mountpoint -q "$p" && umount -l "$p"; done
+    for p in ${NODE_MADE:-}; do rmdir "$p"; done
+}
+
+step_node_e2e () {
+    own_binaries && node_binaries && cni_plugins || return 1
+    # shellcheck disable=SC1091
+    . "$TOP/tests/e2e/bats/wait.bash"
+    # (checked before the cleanup is armed: it removes that cgroup)
+    [ ! -e "/sys/fs/cgroup/$NODE_CGROUP" ] || { echo "/sys/fs/cgroup/$NODE_CGROUP is there: another kubelet runs" >&2; return 1; }
+    trap node_cleanup EXIT
+    local t
+    for t in vm.overcommit_memory vm.panic_on_oom kernel.panic kernel.panic_on_oops kernel.keys.root_maxkeys kernel.keys.root_maxbytes; do
+        echo "$t=$(sysctl -n "$t")"
+    done > "$RUN/sysctls"
+    # the kubelet's fixed paths are the test's (this mount namespace)
+    for t in /var/lib/kubelet /var/log/pods /var/log/containers; do
+        [ -d "$t" ] || { mkdir "$t" && NODE_MADE="${NODE_MADE:-} $t"; } || return 1
+        mkdir -p "$RUN/fixed$t" && mount --bind "$RUN/fixed$t" "$t" || return 1
+    done
+    if command -v selinuxenabled > /dev/null && selinuxenabled; then
+        # (the labels the policy gives them: a pod reads the logs as container_logreader_t)
+        chcon -t container_var_lib_t "$RUN/fixed/var/lib/kubelet" &&
+            chcon -t container_log_t "$RUN/fixed/var/log/pods" "$RUN/fixed/var/log/containers" || return 1
+    fi
+    # the suite starts the kubelet with systemd-run when it finds it, outside this
+    # namespace: hidden, the kubelet is its child
+    mount --bind /dev/null "$(command -v systemd-run)" || return 1
+    mkdir -p "$RUN/run" "$RUN/data" "$RUN/cni/net.d" "$RUN/cni-cache" "$RUN/work" "$LOGDIR/node-e2e"
+    cat > "$RUN/cni/net.d/10-node.conflist" <<JSON
+{"cniVersion": "1.0.0", "name": "velarx-node", "plugins": [
+  {"type": "bridge", "bridge": "$NODE_BRIDGE", "isGateway": true, "ipMasq": true, "hairpinMode": true,
+   "ipam": {"type": "host-local", "dataDir": "$RUN/cni/ipam", "ranges": [[{"subnet": "$NODE_SUBNET.0/24"}]],
+            "routes": [{"dst": "0.0.0.0/0"}]}},
+  {"type": "portmap", "capabilities": {"portMappings": true}}
+]}
+JSON
+    cat > "$RUN/velarx.toml" <<TOML
+storage.root = "$RUN/data"
+[engine]
+socket = "$RUN/engine.sock"
+[server]
+state_dir = "$RUN/run"
+root_dir = "$RUN/data"
+shutdown_timeout_secs = 5
+cgroup_manager = "cgroupfs"
+[network.cni]
+conf_dir = "$RUN/cni/net.d"
+bin_dirs = ["$RUN/cni"]
+cache_dir = "$RUN/cni-cache"
+# (the handler of the RuntimeClass of the specs, as CRI-O's job adds it)
+[runtimes]
+test-handler = "$(command -v crun)"
+TOML
+    E2E_SPAWN_LOG=$LOGDIR/node-e2e/engine.log e2e_spawn_ready ENGINE_PID \
+        setsid "$BINDIR/velarx" --config "$RUN/velarx.toml" varlink || { echo "the engine did not start" >&2; return 1; }
+    setsid "$BINDIR/velarx-cri" --socket "$RUN/cri.sock" --engine-socket "$RUN/engine.sock" \
+        --pod-network cni:velarx-node --sandbox-image registry.k8s.io/pause:3.10.2 \
+        --checkpoint-dir /var/lib/kubelet/checkpoints > "$LOGDIR/node-e2e/cri.log" 2>&1 &
+    CRI_PID=$!
+    e2e_wait_path_of "$RUN/cri.sock" "$CRI_PID" 60 || { echo "velarx-cri did not start" >&2; return 1; }
+    cat > "$RUN/work/kubeletconfig.yaml" <<YAML
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: cgroupfs
+cgroupRoot: /
+podCIDR: "$NODE_SUBNET.0/24"
+volumeStatsAggPeriod: 10s
+fileCheckFrequency: 10s
+evictionPressureTransitionPeriod: 30s
+evictionHard: {memory.available: 250Mi, nodefs.available: 10%, nodefs.inodesFree: 5%}
+evictionMinimumReclaim: {nodefs.available: 5%, nodefs.inodesFree: 5%}
+serializeImagePulls: false
+failSwapOn: false
+YAML
+    local focus=${FOCUS:-'\[NodeConformance\]'}
+    # (in the background: an interrupt reaches node_cleanup, which stops it)
+    cd "$RUN/work" || return 1
+    "$RUN/k8s/ginkgo" --procs="${NODE_E2E_PROCS:-8}" --timeout=4h --focus="$focus" --skip="$(node_skip)" \
+        --junit-report="$LOGDIR/node-e2e/junit.xml" --no-color "$RUN/k8s/e2e_node.test" -- \
+        --container-runtime-endpoint="unix://$RUN/cri.sock" --container-runtime-process-name="$BINDIR/velarx" \
+        --container-runtime-pid-file= --node-name="$(hostname)" --report-dir="$LOGDIR/node-e2e" \
+        --feature-gates=PodAndContainerStatsFromCRI=true \
+        --kubelet-config-file="$RUN/work/kubeletconfig.yaml" \
+        --kubelet-flags="--runtime-cgroups= --kubelet-cgroups= --system-cgroups=" \
+        > "$LOGDIR/node-e2e/ginkgo.log" 2>&1 &
+    NODE_E2E_PID=$!
+    wait "$NODE_E2E_PID"
+    local rc=$?
+    NODE_E2E_PID=
+    python3 -I - "$LOGDIR/node-e2e/junit.xml" "$TOP/tests/cri/node-e2e-skip.txt" >> "$LOGDIR/results.tsv" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+skips = [l.rstrip('\n').split('\t') for l in open(sys.argv[2]) if l.strip() and not l.startswith('#')]
+for tc in ET.parse(sys.argv[1]).getroot().iter('testcase'):
+    name = tc.get('name')
+    if name.startswith('[SynchronizedBeforeSuite]') or name.startswith('[SynchronizedAfterSuite]') or name.startswith('[ReportAfterSuite]'):
+        if tc.find('failure') is None and tc.find('error') is None:
+            continue
+    sk = tc.find('skipped')
+    if sk is not None:
+        if not re.search(r'NodeConformance', name) or re.search(r'\[(Flaky|Slow|Serial)\]', name):
+            continue
+        reason = next((r for p, r in skips if re.search(p, name)), (sk.get('message') or '').strip())
+        status = 'skip'
+    elif tc.find('failure') is not None or tc.find('error') is not None:
+        status, reason = 'FAIL', ''
+    else:
+        status, reason = 'pass', ''
+    print(f"node-e2e\te2e_node\t{name}\t{status}\t{reason}")
+PY
+    return "$rc"
+}
+
+# ---- main
+
+if [ "${1:-}" = in-namespace ]; then
+    shift
+    RUN=$1 STEP=$2 BINDIR=$3 BATS_FILES=$4 FOCUS=$5
+    # (an interrupt ends the step through its EXIT trap, which stops what it started)
+    trap 'exit 130' INT TERM
+    "step_${STEP//-/_}"
+    exit $?
+fi
+
+SELECTED=" $STEPS "
+BATS_FILES=
+FOCUS=
+while [ $# -gt 0 ]; do
+    case $1 in
+    -h | --help) sed -n '2,/^set -u/p' "$0" | sed 's/^# \{0,1\}//; /^set -u/d'; exit 0 ;;
+    --only) [ $# -ge 2 ] || die "--only needs a step"; SELECTED=" ${2//,/ } "; shift ;;
+    --bats) [ $# -ge 2 ] || die "--bats needs files"; BATS_FILES="$BATS_FILES $2"; shift ;;
+    --focus) [ $# -ge 2 ] || die "--focus needs a regexp"; FOCUS=$2; shift ;;
+    --bindir) [ $# -ge 2 ] || die "--bindir needs a directory"; BINDIR=$2; shift ;;
+    *) die "unknown option $1 (--help)" ;;
+    esac
+    shift
+done
+for s in $SELECTED; do case " $STEPS " in *" $s "*) ;; *) die "no step $s ($STEPS)" ;; esac; done
+
+[ "$(id -u)" = 0 ] || die "run as root (make cri-e2e uses sudo): the CRI is tested as root"
+BINDIR=$(realpath -m "$BINDIR")
+for b in velarx velarx-cri velarx-monitor velarx-registry; do
+    [ -x "$BINDIR/$b" ] || die "$BINDIR/$b is not built (make build-debug, or --bindir)"
+done
+for t in bats crictl crun curl jq unshare flock ip iptables python3 tar; do
+    command -v "$t" > /dev/null || die "$t is not installed"
+done
+mkdir -p "$CACHE/pinned" "$LOGDIR" || die "cannot make $CACHE"
+exec 9> "$CACHE/cri-e2e.lock" || die "cannot open $CACHE/cri-e2e.lock"
+flock -n 9 || die "another e2e.sh runs on $CACHE"
+
+FAILED=0
+: > "$LOGDIR/results.tsv"
+for s in $STEPS; do
+    case "$SELECTED" in *" $s "*) ;; *) continue ;; esac
+    RUN=$(mktemp -d "${TMPDIR:-/var/tmp}/velarx-cri-e2e.XXXXXX") || die "cannot make a scratch directory"
+    unshare -m --propagation private "$0" in-namespace "$RUN" "$s" "$BINDIR" "$BATS_FILES" "$FOCUS" > "$LOGDIR/$s.log" 2>&1
+    rc=$?
+    rm -rf --one-file-system "$RUN"
+    if [ "$rc" = 0 ]; then echo "$s ok"; else echo "$s FAILED (see $LOGDIR/$s.log)"; FAILED=1; fi
+done
+echo
+awk -F '\t' '{ n[$1" "$4]++ } END { for (k in n) print k, n[k] }' "$LOGDIR/results.tsv" | sort
+grep -P '\tFAIL\t' "$LOGDIR/results.tsv" | cut -f 2,3 | sed 's/^/FAIL /'
+echo "results: $LOGDIR/results.tsv"
+exit "$FAILED"

@@ -22,3 +22,8 @@ ETCD_VERSION=3.7.3
 ETCD_SHA256=5dfa9cc3b3ce3b4b491fbcc2057d3daa166bcc6676f743fcd20f8e5760cb9775
 CNI_PLUGINS_VERSION=1.10.0
 CNI_PLUGINS_SHA256=ce8603d6a1bd448efba5bd6dc44f38dce349f821aa57e1bb354b52628ebf1853
+# the end to end tests of CRI-O and Kubernetes (tests/cri/e2e.sh): the test tree of the CRI-O
+# release (GitHub tag archive) and the test binaries of the release of KUBELET_VERSION (dl.k8s.io)
+CRIO_VERSION=1.37.4
+CRIO_SHA256=5a27029fb59723fc3e0ea6f2143f41eed4dde8872e9d6c6f4311106bca307114
+KUBE_TEST_SHA256=52431208e408d3ce9d445d32c1504bf19d87577df1a085739d864ae8ac548447

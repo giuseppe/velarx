@@ -34,6 +34,7 @@
 #. CRI_ARGS     cri-tests: the options of tests/cri/run-all.sh (--only STEP, --skip-STEP, --focus REGEXP, --own-registry; --help)
 #. PERF_ARGS   perf-compare: the options of tools/perf-compare (--out DIR, --runs N, --big-image REF, --only REGEXP; --help)
 #. CRITEST_FOCUS critest-root: a ginkgo focus regexp
+#. CRI_E2E_ARGS cri-e2e: the options of tests/cri/e2e.sh (--only STEP, --bats "FILE...", --focus REGEXP; --help)
 #. FUZZ         fuzz: the target (see make fuzz-list); FUZZ_TIME the seconds (default 60)
 #. DISTDIR      dist: where the tarball and SHA256SUMS go (default dist); DIST_CHECK=0 skips the build from the tarball
 #. BASE         check-dco: the revision the commits are counted from (BASE=origin/main)
@@ -160,7 +161,7 @@ USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-a
 .PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-kube build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
-	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests critest-root cri-kubelet test-workspace test-all \
+	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
 	test-fuzz-corpus e2e e2e-bin e2e-rootless e2e-root e2e-p2p p2p-rig e2e-list fuzz fuzz-list fuzz-all \
 	coverage \
 	check-dco audit licenses ci bench-startup perf-compare test-perf-compare dist clean setup-env unsetup-env
@@ -497,6 +498,14 @@ test-cri: ## the CRI frontend (crates/cri), needs protoc
 # mirror). docs/CRI.md says what they prove.
 cri-tests: ## all CRI tests, idempotent: make cri-tests [CRI_ARGS="--only critest --focus regexp --own-registry"]
 	tests/cri/run-all.sh $(CRI_ARGS)
+
+# The end to end tests CRI-O validates itself with, against velarx-cri, as root
+# (tests/cri/e2e.sh --help): CRI-O's integration bats through a runtime-neutral
+# shim and the node conformance suite of Kubernetes on a kubelet; the skipped
+# tests and why are in tests/cri/crio-bats/skip.txt and tests/cri/node-e2e-skip.txt.
+# Needs the debug build of every binary (make build-debug) and the network.
+cri-e2e: ## CRI-O's integration tests and Kubernetes node conformance on velarx-cri: make cri-e2e [CRI_E2E_ARGS="--only crio-bats --bats pod"]
+	$(SUDO) env PATH="$$PATH" tests/cri/e2e.sh --bindir $(abspath $(VELARX_BINDIR)) $(CRI_E2E_ARGS)
 
 critest-root: ## critest as root, in a mount namespace of its own (SUDO=... to change how)
 	$(SUDO) env PATH="$$PATH" CRITEST_KNOWN_FAILURES=$(abspath tests/cri/critest-known-failures-root.txt) $(if $(CRITEST_OUT),CRITEST_OUT=$(CRITEST_OUT)) tests/cri/critest.sh run-root $(abspath $(VELARX_BINDIR)) "$(CRITEST_FOCUS)"

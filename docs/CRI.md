@@ -84,6 +84,33 @@ the cgroups and limits of a Guaranteed, a Burstable and a BestEffort pod
 lease or interface, and that the kubelet's eviction manager evicts a pod
 under a memory pressure threshold.
 
+## The end to end tests of CRI-O and Kubernetes: `make cri-e2e`
+
+`tests/cri/e2e.sh` (`make cri-e2e`, as root) runs against `velarx-cri` the
+tests CRI-O validates itself with, the pinned releases of
+`tests/cri/versions` downloaded once:
+
+* `crio-bats`: the integration tests of CRI-O (`test/*.bats` of
+  cri-o/cri-o) through a runtime-neutral shim,
+  `tests/cri/crio-bats/helpers.bash`: CRI-O's helpers stay, what starts and
+  configures `crio` starts the engine and `velarx-cri` instead, with a store
+  and a CNI bridge of the test.  No binary of CRI-O is used.  A test that
+  configures CRI-O itself (its configuration, its log, its commands, conmon,
+  pinns), or needs what is not in scope, is skipped with its reason in
+  `tests/cri/crio-bats/skip.txt`.
+* `node-e2e`: the node conformance suite of Kubernetes, `e2e_node.test` of the
+  release of the kubelet, as CRI-O's job `ci-node-crio-conformance` runs it
+  (focus `[NodeConformance]`, skip `[Flaky]|[Slow]|[Serial]`): the suite's API
+  server and etcd, a kubelet on `velarx-cri` (cgroupfs driver, cgroup root
+  `/`, `PodAndContainerStatsFromCRI=true`, a `test-handler` runtime handler as
+  CRI-O's job has), a CNI bridge.  The specs skipped, and why:
+  `tests/cri/node-e2e-skip.txt`.
+
+The images of the tests are pulled from their registries (the host needs the
+network); each step runs in a private mount namespace and removes what it made.
+`results.tsv` of `$CRI_E2E_LOGS` has a line per test: suite, file, test,
+status, reason.
+
 ## A single-node cluster: `contrib/velarx-kubeadm`
 
 ```

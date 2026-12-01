@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: Apache-2.0
+# The integration tests of CRI-O that are skipped against velarx-cri, with the reason:
+# FILE<TAB>TEST<TAB>REASON (TEST * = the whole file).  Read by tests/cri/crio-bats/helpers.bash.
+# A test that configures CRI-O itself (crio.conf, CONTAINER_* settings, its log, its
+# commands) checks CRI-O, not the CRI: out of scope.  Any other entry names what velarx
+# lacks or does otherwise, and whether that is in scope.
+ctr_pause_unpause.bats	*	CRI-O's HTTP inspection endpoint on its socket
+inspect.bats	*	CRI-O's HTTP inspection endpoint on its socket
+version.bats	*	the crio version command
+policy.bats	*	CRI-O's signature policy per namespace (its configuration)
+ctr_timeout.bats	*	CRI-O's create timeout (its configuration and info)
+image_remove.bats	*	needs CRI-O's copyimg, which writes CRI-O's storage
+cdi.bats	*	CRI-O's cdi_spec_dirs (velarx reads /etc/cdi and /var/run/cdi); the CRI's cdi_devices are covered by critest
+oci_artifacts.bats	*	PullImage of an OCI artifact (image volumes of artifacts, KEP 4639): velarx-cri lacks it, a feature to add, not in this scope
+timeout.bats	*	CRI-O's answer to a request repeated after the kubelet's timeout (the same sandbox or container again)
+default_mounts.bats	*	CRI-O's default mounts file (mounts.conf)
+pod_annotations_capability.bats	*	a second RunPodSandbox of a name in use: CRI-O answers with the sandbox, containerd refuses the name as velarx-cri does (the kubelet never repeats one)
+critest.bats	*	critest itself: run by make cri-tests (tests/cri/critest.sh)
+nri.bats	*	NRI plugins: velarx has no NRI (not in scope)
+status.bats	*	the crio status command
+command.bats	*	the crio command line
+config.bats	*	the configuration of crio
+crio-check.bats	*	the crio check command
+crio-wipe.bats	*	the crio wipe command
+tls_config.bats	*	the TLS settings of crio
+cert.bats	*	the TLS settings of crio
+profile.bats	*	crio's profiling endpoint
+irqbalance.bats	*	CRI-O's irqbalance handling
+hooks.bats	*	CRI-O's OCI hooks directory
+inject_gomaxprocs.bats	*	a CRI-O annotation (GOMAXPROCS injection)
+cpu_load_balancing.bats	*	CRI-O's high-performance runtime handler annotations
+exec_cpu_affinity.bats	*	CRI-O's high-performance runtime handler configuration
+workloads.bats	*	CRI-O's workload partitioning (OpenShift)
+internal_annotation_filter.bats	*	CRI-O's internal annotations
+userns_annotation.bats	*	CRI-O's io.kubernetes.cri-o.userns-mode annotation
+reload_system.bats	*	reloads the configuration of crio
+reload_config.bats	*	reloads the configuration of crio
+drop_infra.bats	*	CRI-O's drop_infra_ctr setting
+kata.bats	*	a VM runtime (Kata)
+kata-remote.bats	*	a VM runtime (Kata)
+conmonrs.bats	*	CRI-O's monitor (conmon-rs)
+conmon_track.bats	*	CRI-O's monitor (conmon)
+annotation_migration.bats	*	CRI-O's annotation names
+metrics.bats	*	CRI-O's Prometheus metrics endpoint
+inspecti.bats	*	the verbose info of ImageStatus is the runtime's own (velarx-cri: id, size, user); the kubelet reads none of it
+network_ping.bats	*	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
+runtimeconfig.bats	*	the runtime configuration of crio in crictl info
+ctr_seccomp.bats	*	CRI-O's seccomp profile (its runtime/default is the one of its configuration, without chmod); the seccomp profiles of the CRI are covered by critest
+seccomp_runtime_handler.bats	*	the seccomp profiles of CRI-O's runtime handlers (its configuration)
+seccomp_oci_artifacts.bats	*	CRI-O's seccomp profiles from OCI artifacts (an annotation of CRI-O)
+seccomp_notifier.bats	*	CRI-O's seccomp notifier (an annotation of CRI-O)
+ctr.bats	ctr logging	CRI-O's default log directory: the sandbox has no log_directory (the kubelet always gives one)
+ctr.bats	ctr logging [tty=true]	CRI-O's default log directory: the sandbox has no log_directory (the kubelet always gives one)
+ctr.bats	ctr log max with default value	CRI-O's default log directory: the sandbox has no log_directory (the kubelet always gives one)
+ctr.bats	ctr partial line logging	CRI-O's default log directory: the sandbox has no log_directory (the kubelet always gives one)
+ctr.bats	ctr log cleaned up if container create failed	the command is looked up when the container starts, not at CreateContainer, as with containerd (the kubelet reports either as the container's failure)
+ctr.bats	ctr create with non-existent command	the command is looked up when the container starts, not at CreateContainer, as with containerd (the kubelet reports either as the container's failure)
+ctr.bats	ctr create with non-existent command [tty]	the command is looked up when the container starts, not at CreateContainer, as with containerd (the kubelet reports either as the container's failure)
+ctr.bats	ctr execsync should succeed if container has a terminal	CRI-O gives an ExecSync a terminal when the container has one; containerd does not, nor velarx-cri (a probe needs none)
+ctr.bats	privileged ctr add duplicate device as host	CRI-O refuses a device at a path a privileged container gets from the host anyway; containerd and velarx-cri take it
+ctr.bats	ctr hostname env	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
+ctr.bats	ctr execsync conflicting with conmon env	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
+ctr.bats	ctr has gid in supplemental groups with Merge policy	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
+ctr.bats	ctr has only specified gid in supplemental groups with Strict policy	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
+ctr.bats	ctr with default list of capabilities from crio.conf	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr.bats	ctr with low memory configured should not be created	CRI-O's minimum memory of a container (container_min_memory, 12 MiB); containerd has none
+ctr.bats	annotations passed through	a second RunPodSandbox of a name in use: CRI-O answers with the sandbox, containerd refuses the name as velarx-cri does (the kubelet never repeats one)
+ctr.bats	ctr that fails to mount container storage as recursively read-only without readonly option	refused as by CRI-O, the test matches CRI-O's message
+ctr.bats	ctr that fails to mount container storage as recursively read-only without private propagation	refused as by CRI-O, the test matches CRI-O's message
+ctr.bats	ctr stop loop kill retry attempts	CRI-O's kill retries with a fake runtime, checked in its log
+ctr.bats	ctr HOME env actual newline byte invalid	velarx writes no $HOME into /etc/passwd (the home of an added entry is the working directory, a newline is refused): CRI-O's guard of its own entry
+ctr.bats	ctr masked defaults set if any are set	CRI-O adds its default masked paths to those given; containerd and velarx-cri take the list as given (the kubelet gives the whole list)
+ctr.bats	memory limit decrease below usage should be blocked	CRI-O's own check before UpdateContainerResources; the kubelet checks it (KEP 1287), containerd does not
+pod.bats	pod with the correct etc folder ownership	exec in a container that was created and never started: CRI-O execs in the created state; containerd refuses it as velarx-cri does, and the kubelet execs in running containers only
+pod.bats	pass pod sysctls to runtime when in userns	configures CRI-O (default_sysctls); the infra user of the pause image (65535) is not in its 65355 ids
+pod.bats	skip pod sysctls to runtime if host	CRI-O drops the sysctls of a host namespace; velarx-cri refuses them (docs/CRI.md: nothing is ignored) and so does the kubelet's validation
+pod.bats	kubernetes pod terminationGracePeriod passthru	CRI-O's crio-ID.scope of the systemd cgroup manager and its annotation
+pod.bats	pod pause image matches configured image in crio.conf	configures CRI-O (its configuration files or CONTAINER_* settings)
+pod.bats	run container with memory_limit_in_bytes -1	CRI-O's minimum memory of a container (container_min_memory)
+pod.bats	run container with memory_limit_in_bytes 12.5MiB	CRI-O's minimum memory of a container (container_min_memory)
+pod.bats	run container with container_min_memory 17.5MiB	CRI-O's minimum memory of a container (container_min_memory)
+pod.bats	run container with container_min_memory 5.5MiB	CRI-O's minimum memory of a container (container_min_memory)
+pod.bats	run container with empty container_min_memory	CRI-O's minimum memory of a container (container_min_memory)
+pod.bats	run container with default crun memory_limit_in_bytes	CRI-O's minimum memory of a container (container_min_memory)
+pod.bats	run container with default annotations	configures CRI-O (default_annotations of a runtime handler)
+image.bats	image pull and list	a Docker schema 1 image (quay.io/crio/pause): velarx refuses them, as containerd 2 does
+image.bats	image pull and list by tag and ID	a Docker schema 1 image (quay.io/crio/pause): velarx refuses them, as containerd 2 does
+image.bats	image list with filter	a Docker schema 1 image (quay.io/crio/pause): velarx refuses them, as containerd 2 does
+image.bats	image list/remove	a Docker schema 1 image (quay.io/crio/pause): velarx refuses them, as containerd 2 does
+image.bats	image status/remove	a Docker schema 1 image (quay.io/crio/pause): velarx refuses them, as containerd 2 does
+image.bats	image pull returns image ID not repo digest	a Docker schema 1 image (quay.io/crio/pause): velarx refuses them, as containerd 2 does
+image.bats	short name mode enabled should fail to pull ambiguous image	CRI-O's registries.conf (short-name-mode); velarx refuses the short name with its own message
+network.bats	CNI status grace period tolerates transient failure	checks the log of crio
+network.bats	CNI status grace period reports unhealthy after expiry	checks the log of crio
+network.bats	CNI status monitoring disabled when grace period is zero	checks the log of crio
+network.bats	netns file cleanup after CRI-O restart with invalid namespace	CRI-O's pinned network namespace files
+artifact_additional_stores.bats	should support valid additional_artifact_stores	configures CRI-O (its configuration files or CONTAINER_* settings)
+artifact_additional_stores.bats	should fail if additional_artifact_stores path is not absolute	configures CRI-O (its configuration files or CONTAINER_* settings)
+artifact_additional_stores.bats	should list artifact from additional store	configures CRI-O (its configuration files or CONTAINER_* settings)
+artifact_additional_stores.bats	should inspect artifact from additional store	configures CRI-O (its configuration files or CONTAINER_* settings)
+artifact_additional_stores.bats	should skip pull when artifact exists in additional store	configures CRI-O (its configuration files or CONTAINER_* settings)
+artifact_additional_stores.bats	should support multiple additional stores in config	configures CRI-O (its configuration files or CONTAINER_* settings)
+artifact_additional_stores.bats	should deduplicate when same artifact exists in additional and main store	configures CRI-O (its configuration files or CONTAINER_* settings)
+artifact_additional_stores.bats	should mount artifact from additional store	configures CRI-O (its configuration files or CONTAINER_* settings)
+bind_mount_prefix.bats	bind_mount_prefix regular file mount works	configures CRI-O (its configuration files or CONTAINER_* settings)
+bind_mount_prefix.bats	bind_mount_prefix symlink within scope resolves correctly	configures CRI-O (its configuration files or CONTAINER_* settings)
+bind_mount_prefix.bats	bind_mount_prefix confines symlink that escapes scope	configures CRI-O (its configuration files or CONTAINER_* settings)
+bind_mount_prefix.bats	bind_mount_prefix confines symlink with dotdot escape	configures CRI-O (its configuration files or CONTAINER_* settings)
+bind_mount_prefix.bats	bind_mount_prefix confines dotdot traversal in host_path	configures CRI-O (its configuration files or CONTAINER_* settings)
+cgroups.bats	pids limit	configures CRI-O (its configuration files or CONTAINER_* settings)
+cgroups.bats	conmon pod cgroup	CRI-O's monitor (conmon, conmon-rs)
+cgroups.bats	conmon scope has CollectMode set for automatic cleanup on failure	CRI-O's monitor (conmon, conmon-rs)
+cgroups.bats	conmon custom cgroup	CRI-O's monitor (conmon, conmon-rs)
+cgroups.bats	conmon custom cgroup with no infra container	configures CRI-O (its configuration files or CONTAINER_* settings)
+cgroups.bats	conmonrs custom cgroup with no infra container	CRI-O's monitor (conmon, conmon-rs)
+cgroups.bats	ctr swap only configured if enabled	the OCI runtime's state as CRI-O lays it out
+cgroups.bats	cpu-quota.crio.io can disable quota	configures CRI-O (its configuration files or CONTAINER_* settings)
+cgroups.bats	systemd cgroup manager uses system dbus when running as root with rootless env	CRI-O's monitor (conmon, conmon-rs)
+checkpoint.bats	checkpoint and restore one container into a new pod (drop infra:true)	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	checkpoint and restore one container into a new pod (drop infra:false)	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	checkpoint and restore one container into a new pod using --export to OCI image	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	checkpoint and restore one container into a new pod using --export to OCI image using repoDigest	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	checkpoint and restore one container into a new pod with a new name	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	checkpoint and restore: /etc/passwd uses Kubernetes run_as_user on restore	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	checkpoint_only level allows checkpoint but blocks restore	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	none level blocks checkpoint	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	deprecated enable_criu_support=false disables checkpoint and overrides checkpoint_restore field	configures CRI-O (its configuration files or CONTAINER_* settings)
+checkpoint.bats	invalid container_level_enabled fails to start crio	configures CRI-O (its configuration files or CONTAINER_* settings)
+cri-metrics.bats	empty included_pod_metrics returns always-on metrics and doesn't return any not-included metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container memory metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container memoryExtra metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	memoryExtra metrics are excluded when only memory is included	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container memory cgroupv1-specific metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container hugetlb metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container disk metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container disk io metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container process metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container last seen metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container spec metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	container pressure metrics	CRI-O's Prometheus metrics endpoint
+cri-metrics.bats	non-hostNetwork pod metrics match interfaces in the pod's network namespace	CRI-O's Prometheus metrics endpoint
+ctr.bats	ulimits	CRI-O's monitor (conmon, conmon-rs)
+ctr.bats	ctr lifecycle	checks the log of crio
+ctr.bats	ctr pod lifecycle with evented pleg enabled	checks the log of crio
+ctr.bats	ctr journald logging	CRI-O's monitor (conmon, conmon-rs)
+ctr.bats	ctr log max	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr.bats	ctr log max with minimum value	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr.bats	ctr with list of capabilities given by user in crio.conf	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr.bats	ctr with add_inheritable_capabilities has inheritable capabilities	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr.bats	ctr with default_env set in configuration	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr.bats	ctr with absent mount that should be rejected	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr.bats	ctr with node level pid namespace should not leak children	CRI-O's monitor (conmon, conmon-rs)
+ctr.bats	ctr log linking	a VM runtime (Kata)
+ctr.bats	ctr log linking both runtime and workload	a VM runtime (Kata)
+ctr.bats	ctr log linking with malicious paths	a VM runtime (Kata)
+ctr.bats	ctr log linking with invalid paths	a VM runtime (Kata)
+ctr.bats	container stops with custom SIGINT stop signal	checks the log of crio
+ctr_userns.bats	ctr_userns run container with drop_infra_ctr disabled	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr_userns.bats	ctr_userns mappings persist after crio restart with drop_infra_ctr disabled	configures CRI-O (its configuration files or CONTAINER_* settings)
+ctr_userns.bats	ctr_userns mappings persist after container kill and restart with drop_infra_ctr disabled	configures CRI-O (its configuration files or CONTAINER_* settings)
+devices.bats	additional devices support	configures CRI-O (its configuration files or CONTAINER_* settings)
+devices.bats	additional devices permissions	configures CRI-O (its configuration files or CONTAINER_* settings)
+devices.bats	annotation devices support	configures CRI-O (its configuration files or CONTAINER_* settings)
+devices.bats	annotation should not be processed if not allowed	configures CRI-O (its configuration files or CONTAINER_* settings)
+devices.bats	annotation should override configured additional_devices	configures CRI-O (its configuration files or CONTAINER_* settings)
+devices.bats	annotation should not be processed if not allowed in allowed_devices	configures CRI-O (its configuration files or CONTAINER_* settings)
+devices.bats	annotation should configure multiple devices	configures CRI-O (its configuration files or CONTAINER_* settings)
+devices.bats	annotation should fail if one device is invalid	configures CRI-O (its configuration files or CONTAINER_* settings)
+image.bats	image pull and list using imagestore	configures CRI-O (its configuration files or CONTAINER_* settings)
+image.bats	run container in pod with crun-wasm enabled	crun built with WebAssembly support
+image.bats	check if image is pinned appropriately	crun built with WebAssembly support
+image.bats	run container in pod with timezone configured	configures CRI-O (its configuration files or CONTAINER_* settings)
+image.bats	run container in pod with local timezone	configures CRI-O (its configuration files or CONTAINER_* settings)
+image.bats	pull progress timeout should trigger when being set too low	configures CRI-O (its configuration files or CONTAINER_* settings)
+image.bats	pull progress timeout should not timeout when set to 0	configures CRI-O (its configuration files or CONTAINER_* settings)
+image.bats	short name mode disabled should succeed to pull ambiguous image	configures CRI-O (its configuration files or CONTAINER_* settings)
+image.bats	image pull should not fall back to OCI artifact on network error	checks the log of crio
+image_volume.bats	image volume ignore	configures CRI-O (its configuration files or CONTAINER_* settings)
+image_volume.bats	image volume bind	configures CRI-O (its configuration files or CONTAINER_* settings)
+image_volume.bats	image volume user mkdir	configures CRI-O (its configuration files or CONTAINER_* settings)
+imagefsinfo.bats	image fs info with imagestore set should return different filesystems	configures CRI-O (its configuration files or CONTAINER_* settings)
+infra_ctr_cpuset.bats	test infra ctr cpuset	CRI-O's monitor (conmon, conmon-rs)
+logs.bats	ReopenContainerLog should not be blocked during deletion	a VM runtime (Kata)
+logs.bats	Log file rotation should work	a VM runtime (Kata)
+namespaced_auth_dir.bats	should use and remove a namespaced auth file if available	checks the log of crio
+namespaced_auth_dir.bats	should fail with invalid credentials	checks the log of crio
+namespaced_auth_dir.bats	should not use auth file if namespace does not match	checks the log of crio
+namespaced_auth_dir.bats	should fail to pull if auth file is malformed	checks the log of crio
+namespaces.bats	KUBENSMNT mount namespace	CRI-O's pinns and KUBENSMNT
+network.bats	Clean up network if pod sandbox fails	CRI-O's monitor (conmon, conmon-rs)
+network.bats	Clean up network if pod sandbox gets killed	the OCI runtime's state as CRI-O lays it out
+network.bats	Clean up network if pod netns gets destroyed	checks the log of crio
+network.bats	Network recovery after reboot with destroyed netns	checks the log of crio
+network.bats	CNI teardown called even with missing or invalid netns to prevent IP leaks	checks the log of crio
+oci_volumes.bats	OCI image volume mount with invalid sub path	checks the log of crio
+pod.bats	pass pod sysctls to runtime	configures CRI-O (its configuration files or CONTAINER_* settings)
+pod.bats	disable crypto.fips_enabled when FIPS_DISABLE is set	configures CRI-O (its configuration files or CONTAINER_* settings)
+pod.bats	fail to pass pod sysctls to runtime if invalid spaces	configures CRI-O (its configuration files or CONTAINER_* settings)
+pod.bats	invalid systemd cgroup_parent fail	configures CRI-O (its configuration files or CONTAINER_* settings)
+pod.bats	systemd cgroup_parent correctly set	configures CRI-O (its configuration files or CONTAINER_* settings)
+pod.bats	pod stop cleans up all namespaces	configures CRI-O (its configuration files or CONTAINER_* settings)
+restore.bats	crio restore with bad state	configures CRI-O (its configuration files or CONTAINER_* settings)
+restore.bats	crio restore with missing config.json	the OCI runtime's state as CRI-O lays it out
+restore.bats	crio restore first not managing then managing	configures CRI-O (its configuration files or CONTAINER_* settings)
+restore.bats	crio restore first managing then not managing	configures CRI-O (its configuration files or CONTAINER_* settings)
+restore.bats	crio restore changing managing dir	configures CRI-O (its configuration files or CONTAINER_* settings)
+restore.bats	crio restore upon exiting KUBENSMNT	CRI-O's pinns and KUBENSMNT
+selinux.bats	selinux skips relabeling if TrySkipVolumeSELinuxLabel annotation is present	configures CRI-O (its configuration files or CONTAINER_* settings)
+shm_size.bats	check /dev/shm is changed	configures CRI-O (its configuration files or CONTAINER_* settings)
+shm_size.bats	check /dev/shm fails with incorrect values	configures CRI-O (its configuration files or CONTAINER_* settings)
+umask_annotation.bats	check umask is changed	configures CRI-O (its configuration files or CONTAINER_* settings)
+cgroups.bats	cgroupv2 unified update support	needs CRI-O's updateunified test helper (a Go client of UpdateContainerResources); the unified settings of a container are covered by tests/e2e/bats/cri.bats
+ctr.bats	ctr correctly setup working directory	a working directory that is a file fails the start, as with containerd; CRI-O refuses the create (a missing one is made, as both do)
+namespaces.bats	pid namespace mode target test	a container of another pod in the PID namespace of a container of this one, and CRI-O's pinned namespaces directory: the kubelet targets a container of the same pod only
+restore.bats	crio restore upon entering KUBENSMNT	CRI-O's pinns and KUBENSMNT
+imagefsinfo.bats	image fs info with default settings should return matching container_filesystem and image_filesystem	one file system, given for the images and for the writable layers each with the bytes it holds; the kubelet compares the mount points
+logs.bats	ReopenContainerLog should succeed when the container is running	CRI-O's default log directory: the sandbox has no log_directory (the kubelet always gives one)
+oci_volumes.bats	OCI image volume mount lifecycle	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope
+oci_volumes.bats	OCI image volume SELinux	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope
+oci_volumes.bats	OCI image volume mount with sub path	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope

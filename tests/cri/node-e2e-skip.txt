@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# The node conformance specs (e2e_node.test, [NodeConformance]) skipped against velarx-cri:
+# REGEXP<TAB>REASON, the regexp a ginkgo --skip of the spec names.  Read by tests/cri/e2e.sh.
+Summary API when querying /stats/summary should report resource usage through the stats api	the bounds of the spec are a small test VM's: this host has more inodes (156 M, above 100 M) and page faults than they allow, whatever the runtime
