@@ -6,7 +6,8 @@
 #   prereq    the tools the selected steps need, and how to get the missing ones
 #   build     the debug build of every binary (make build-debug)
 #   unit      the mapping tests with a mock engine (make test-cri); no root
-#   bats      tests/e2e/bats cri.bats and cri-checkpoint.bats: crictl against an engine
+#   bats      tests/e2e/bats cri.bats and cri-checkpoint.bats: crictl against an engine, with
+#             the reference CNI plugins of tests/cri/versions (downloaded once)
 #   mirror    the images of critest, as they are, in the registry, the ones it lacks only
 #   critest   the CRI validation suite of cri-tools, as root (tests/cri/critest.sh)
 #   kubelet   a kubelet runs a static pod on velarx-cri, as root (tests/cri/kubelet.sh)
@@ -64,7 +65,8 @@ the script is not run by root).  The steps, in this order:
   prereq   the tools the selected steps need; what is missing and how to get it
   build    the debug build of every binary (make build-debug)
   unit     the mapping tests with a mock engine (make test-cri)
-  bats     cri.bats and cri-checkpoint.bats: crictl against an engine
+  bats     cri.bats and cri-checkpoint.bats: crictl against an engine (and the reference
+           CNI plugins of tests/cri/versions, downloaded once)
   mirror   copy the images of critest into the registry, the ones it lacks only
   critest  critest (cri-tools), as root, in a private mount namespace
   kubelet  a kubelet runs a static pod on velarx-cri, as root
@@ -217,7 +219,7 @@ needs () { want "$1" || [ "$SELECTED" = " prereq " ]; }
 collect_needs () {
     needs build && { need build make; [ "$BUILD_CMD" = "make build-debug" ] && need build cargo; need build protoc; }
     needs unit && { need unit make; [ "$UNIT_CMD" = "make test-cri" ] && need unit cargo; need unit protoc; }
-    needs bats && { need bats bats crictl python3 curl skopeo; need_root bats; }
+    needs bats && { need bats bats crictl python3 curl skopeo sha256sum tar tc; need_root bats; }
     needs mirror && need mirror skopeo curl
     needs critest && { need critest critest crictl crun unshare curl; need_root critest; }
     needs kubelet && { need kubelet crun crictl unshare sha256sum curl skopeo; need_root kubelet; }
@@ -234,6 +236,8 @@ hint () { # TOOL: how to get it
     curl) echo "curl: Fedora: dnf install curl; Debian/Ubuntu: apt-get install curl" ;;
     skopeo) echo "skopeo: Fedora: dnf install skopeo; Debian/Ubuntu: apt-get install skopeo" ;;
     crun) echo "crun: Fedora: dnf install crun; Debian/Ubuntu: apt-get install crun" ;;
+    tc) echo "tc: Fedora: dnf install iproute-tc; Debian/Ubuntu: apt-get install iproute2" ;;
+    tar) echo "tar: Fedora: dnf install tar; Debian/Ubuntu: apt-get install tar" ;;
     unshare | sha256sum) echo "$1: Fedora: dnf install util-linux coreutils; Debian/Ubuntu: apt-get install util-linux coreutils" ;;
     crictl) echo "crictl: Fedora: dnf install cri-tools (or the release); Debian/Ubuntu: the crictl-v$CRI_TOOLS_VERSION-linux-amd64.tar.gz of https://github.com/kubernetes-sigs/cri-tools/releases/tag/v$CRI_TOOLS_VERSION (sha256 in tests/cri/versions), crictl into the PATH" ;;
     critest) echo "critest: Fedora and Debian/Ubuntu: the critest-v$CRI_TOOLS_VERSION-linux-amd64.tar.gz of https://github.com/kubernetes-sigs/cri-tools/releases/tag/v$CRI_TOOLS_VERSION (sha256 in tests/cri/versions), critest into the PATH" ;;
@@ -275,10 +279,16 @@ step_unit () {
 step_bats () {
     have_binaries || exit 1
     ensure_image || exit 1
+    # (the test of the reference CNI plugins needs them: skipped without network)
+    local cni=$RUN/cni rc
+    cni_plugins
+    rc=$?
+    [ "$rc" = 2 ] && cni=
+    [ "$rc" = 0 ] || [ "$rc" = 2 ] || exit 1
     mkdir -p "$LOGDIR/bats"
     cd "$TOP" || exit 1
     as_root env VELARX_BINDIR="$BINDIR" IMAGE="$CRI_IMAGE" REGISTRY_INSECURE="$REGISTRY" E2E_LOGDIR="$LOGDIR/bats" \
-        tests/e2e/run-all.sh cri cri-checkpoint || exit 1
+        ${cni:+VELARX_CNI_PLUGINS="$cni"} tests/e2e/run-all.sh cri cri-checkpoint || exit 1
 }
 
 # ensure_image: the image of bats and of the kubelet's pod, as OCI; the default one
@@ -406,11 +416,22 @@ pinned_file () {
     echo "downloaded $url (sha256 verified)" >&2
 }
 
+# the reference CNI plugins of tests/cri/versions in $RUN/cni (bridge, host-local and
+# bandwidth), for the bats and the cluster steps.  Returns 2 when there is no network.
+cni_plugins () {
+    [ -x "$RUN/cni/bandwidth" ] && return 0
+    local v
+    v=$(pin CNI_PLUGINS_VERSION)
+    mkdir -p "$RUN/cni" || return 1
+    pinned_file "https://github.com/containernetworking/plugins/releases/download/v$v/cni-plugins-linux-amd64-v$v.tgz" "$(pin CNI_PLUGINS_SHA256)" cni.tgz || return $?
+    tar -xzf "$RUN/cni.tgz" -C "$RUN/cni" ./bridge ./host-local ./bandwidth
+}
+
 # the tools of the cluster step in $RUN/cluster-tools (and the CNI plugins in $RUN/cni): the
 # kubelet as kubelet_binary says, the rest of the pins of tests/cri/versions
 cluster_tools () {
     local t=$RUN/cluster-tools rel=https://dl.k8s.io/release/v$KUBELET_VERSION/bin/linux/amd64 rc n var k
-    mkdir -p "$t" "$RUN/cni" "$RUN/etcd" || return 1
+    mkdir -p "$t" "$RUN/etcd" || return 1
     k=$(kubelet_binary)
     rc=$?
     [ "$rc" = 0 ] || return "$rc"
@@ -424,9 +445,7 @@ cluster_tools () {
     v=$(pin ETCD_VERSION)
     pinned_file "https://github.com/etcd-io/etcd/releases/download/v$v/etcd-v$v-linux-amd64.tar.gz" "$(pin ETCD_SHA256)" etcd.tar.gz || return $?
     tar -xzf "$RUN/etcd.tar.gz" -C "$RUN/etcd" --strip-components=1 "etcd-v$v-linux-amd64/etcd" && ln -sf "$RUN/etcd/etcd" "$t/etcd" || return 1
-    v=$(pin CNI_PLUGINS_VERSION)
-    pinned_file "https://github.com/containernetworking/plugins/releases/download/v$v/cni-plugins-linux-amd64-v$v.tgz" "$(pin CNI_PLUGINS_SHA256)" cni.tgz || return $?
-    tar -xzf "$RUN/cni.tgz" -C "$RUN/cni" ./bridge ./host-local || return 1
+    cni_plugins
 }
 
 step_cluster () {
