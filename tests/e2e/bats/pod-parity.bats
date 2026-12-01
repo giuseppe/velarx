@@ -497,3 +497,20 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     [[ "$out" == *"without cgroups"* ]]
     check "--cgroups=disabled refuses the limit" 0 $?
 }
+
+# A member that its monitor removes (--rm) leaves no cgroup behind: the
+# removal of the pod finds the cgroup of the pod empty and does not wait.
+# (through the engine service: its monitors are in cgroups of their own)
+@test "a member removed by its monitor leaves no cgroup, pod rm does not wait" {
+    [ "$(id -u)" = 0 ] || [ -d "$XDG_RUNTIME_DIR/systemd" ] || skip "no cgroups of the engine"
+    sc pod create --name rmpod > /dev/null
+    check "a member with --rm" ok "$(sc container run --rm --pod rmpod "$IMAGE" echo ok)"
+    cg=$(sc pod inspect --format '{{.CgroupPath}}' rmpod)
+    check_match "the pod has a cgroup" "^/." "$cg"
+    check "the cgroup of the pod has the infra container's only" 1 \
+        "$(find "/sys/fs/cgroup$cg" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+    local start=$SECONDS
+    sc pod rm -t 0 -f rmpod > /dev/null
+    check "pod rm -t 0 -f does not wait for the cgroup" yes "$([ $((SECONDS - start)) -lt 5 ] && echo yes)"
+    check "the cgroup of the pod is gone" 1 "$(test -e "/sys/fs/cgroup$cg"; echo $?)"
+}

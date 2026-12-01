@@ -401,6 +401,26 @@ impl ContainerService {
         Ok(true)
     }
 
+    /// The cgroup manager and the cgroups path of a container whose
+    /// monitor the server puts in the container's own cgroups (`monitor`
+    /// next to `container`): none for the engine of a command under a
+    /// service manager, a systemd path or the engine's own scope.
+    fn server_monitor_cgroup<'a>(
+        &self,
+        config: &'a ContainerConfig,
+    ) -> Option<(Arc<crate::services::cgroup::CgroupManager>, &'a str)> {
+        match (&self.cgroup_manager, &config.cgroups_path) {
+            (Some(cm), Some(path))
+                if !self.caller_supervised
+                    && !crate::services::cgroups_mode::is_systemd_path(path)
+                    && crate::services::cgroups_mode::engine_scope_dir(path).is_none() =>
+            {
+                Some((cm.clone(), path.as_str()))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn monitor_config(
         &self,
         container: &ContainerRecord,
@@ -1906,6 +1926,13 @@ impl ContainerService {
             // a start before this one)
             let chain_from = (mc.image.as_ref().is_some_and(|i| i.debug && i.enforce))
                 .then(|| monitor_log_len(dir));
+            // The cgroups the monitor removes at its end: in its
+            // configuration, which it reads once (a container its monitor
+            // removes, `--rm`, has no engine that removes them after it).
+            let server_cgroup = self.server_monitor_cgroup(config);
+            if let (Some((cm, path)), Some(s)) = (&server_cgroup, mc.settle.as_mut()) {
+                s.cgroup = cm.plan_of(path);
+            }
             let written = mc.write(dir);
             say_unwritten(&mc, &written);
             written?;
@@ -2030,33 +2057,20 @@ impl ContainerService {
                     // `container` (`CgroupManager`); the file says which
                     // cgroups go with the container's files.
                     // (a systemd scope of `cgroup_manager = "systemd"` is the manager's)
-                    let server_monitor = match (&self.cgroup_manager, &config.cgroups_path) {
-                        (Some(cm), Some(path))
-                            if !self.caller_supervised
-                                && !crate::services::cgroups_mode::is_systemd_path(path)
-                                && crate::services::cgroups_mode::engine_scope_dir(path)
-                                    .is_none() =>
-                        {
-                            match cm.prepare_container(path) {
-                                Ok(monitor) => {
-                                    if let Err(e) = std::fs::write(dir.join(CGROUP_FILE), path) {
-                                        warn!(
-                                            "The cgroup of {} was not recorded: {e}",
-                                            container.id
-                                        );
-                                    }
-                                    if let Some(s) = mc.settle.as_mut() {
-                                        s.cgroup = cm.plan_of(path);
-                                    }
-                                    Some(monitor)
+                    let server_monitor = match &server_cgroup {
+                        Some((cm, path)) => match cm.prepare_container(path) {
+                            Ok(monitor) => {
+                                if let Err(e) = std::fs::write(dir.join(CGROUP_FILE), path) {
+                                    warn!("The cgroup of {} was not recorded: {e}", container.id);
                                 }
-                                Err(e) => {
-                                    warn!("No cgroup for the monitor of {}: {e}", container.id);
-                                    None
-                                }
+                                Some(monitor)
                             }
-                        }
-                        _ => None,
+                            Err(e) => {
+                                warn!("No cgroup for the monitor of {}: {e}", container.id);
+                                None
+                            }
+                        },
+                        None => None,
                     };
                     let own_cgroup = scope_dirs
                         .as_ref()
