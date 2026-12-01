@@ -147,6 +147,10 @@ for any store.
 A store links the files of a `Put` by their name, and copies those it
 cannot link: a directory of an engine in another mount namespace is on
 another mount.
+The service of a rootless user runs in the namespaces of the user
+(`velarx unshare /usr/libexec/my-store ...`), as the engines that use it
+do: the store owns files of the subordinate ids (the writable layers of
+the containers), and the engines mount the layers it mounts.
 
 The directory of the store the engine writes to has a marker, `store.toml`,
 written at its first use and checked at every open.  It names the kind and an

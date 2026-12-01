@@ -60,8 +60,8 @@ has_verity () { lsattr "$1" 2> /dev/null | cut -d' ' -f1 | grep -q V; }
 # one (committed); its object in the store is printed
 upper_image () {
     local marker="a file of the upper layer"
-    sh_ container run --name mk --network none "$IMAGE" sh -c "seq 1 2000 | sed 's/^/$marker /' > /upper.txt" > /dev/null 2>&1 || return 1
-    sh_ container commit mk localhost/verity-upper > /dev/null 2>&1 || return 1
+    sh_ container run --name mk --network none "$IMAGE" sh -c "seq 1 2000 | sed 's/^/$marker /' > /upper.txt" > /dev/null 2>&1 || exit 1
+    sh_ container commit mk localhost/verity-upper > /dev/null 2>&1 || exit 1
     sh_ container rm -t 0 -f mk > /dev/null 2>&1
     grep -rlxF -- "$marker 1" "$1/composefs/objects" | head -1
 }

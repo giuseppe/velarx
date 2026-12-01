@@ -106,7 +106,7 @@ EOT
     echo $! >> "$WORKDIR/pids"
     # (the service says so once it listens and serves the chunks; its control
     # socket answers then)
-    e2e_wait_line "$WORKDIR/$n.p2p.log" 'Chunk provider set' || { echo "the P2P service of node $n does not start"; cat "$WORKDIR/$n.p2p.log"; return 1; }
+    e2e_wait_line "$WORKDIR/$n.p2p.log" 'Chunk provider set' || { echo "the P2P service of node $n does not start"; cat "$WORKDIR/$n.p2p.log"; exit 1; }
 }
 # chunks_sent NODE: the chunks the P2P service of the node has sent
 chunks_sent () { p2p_ "$1" stats | grep -oE '"chunks_sent": *[0-9]+' | grep -oE '[0-9]+$'; }

@@ -55,7 +55,7 @@ refusal='velarx needs cgroup v2 and /sys/fs/cgroup is not a cgroup2 mount'
         "$BIN/velarx-monitor" --varlink-fd 3 "$WORKDIR/no-such-run-dir" 2>&1)
     check "the monitor fails, not on the cgroups" 1 $?
     case "$out" in
-        *"needs cgroup v2"*) echo "FAIL a cgroup2 mount of a cgroup namespace is refused: $out" >&2; return 1 ;;
+        *"needs cgroup v2"*) echo "FAIL a cgroup2 mount of a cgroup namespace is refused: $out" >&2; exit 1 ;;
     esac
     check_match "but on its run directory" "monitor failed" "$out"
 }

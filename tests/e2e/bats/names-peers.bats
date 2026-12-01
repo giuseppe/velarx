@@ -108,11 +108,11 @@ serve_names = ${SERVE:-false}
 dial_allow = ["127.0.0.0/8"]
 EOT
     E2E_SPAWN_LOG=$WORKDIR/$n.log e2e_spawn_ready ENGINE_PID "$BIN/velarx" --config "$WORKDIR/$n.toml" varlink ||
-        { echo "the engine of node $n does not start"; cat "$WORKDIR/$n.log"; return 1; }
+        { echo "the engine of node $n does not start"; cat "$WORKDIR/$n.log"; exit 1; }
     echo "$ENGINE_PID" >> "$WORKDIR/pids"
     RUST_LOG=debug "$BIN/velarx-p2p" --config "$WORKDIR/$n.toml" >> "$WORKDIR/$n.p2p.log" 2>&1 3>&- &
     echo $! >> "$WORKDIR/pids"
-    e2e_wait_line "$WORKDIR/$n.p2p.log" 'Chunk provider set' || { echo "the P2P service of node $n does not start"; cat "$WORKDIR/$n.p2p.log"; return 1; }
+    e2e_wait_line "$WORKDIR/$n.p2p.log" 'Chunk provider set' || { echo "the P2P service of node $n does not start"; cat "$WORKDIR/$n.p2p.log"; exit 1; }
 }
 sh_ () { local n=$1; shift; "$BIN/velarx" --socket "$WORKDIR/$n/sh.sock" "$@"; }
 p2p_ () { local n=$1; shift; "$BIN/velarx-p2p" --config "$WORKDIR/$n.toml" "$@"; }

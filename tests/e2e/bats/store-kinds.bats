@@ -17,15 +17,15 @@ load helpers
 
 sh_ () { "$BIN/velarx" --socket "$WORKDIR/$KIND.sock" "$@"; }
 images () { sh_ image list --format '{{.Repository}}:{{.Tag}}' 2>&1; }
-# the files the store made in its root
-objects () { find "$WORKDIR/$KIND-store/composefs" -type f 2> /dev/null | wc -l; }
+# the files the store made in its root (not the engine's store directory)
+objects () { find "$WORKDIR/$KIND-served/composefs" -type f 2> /dev/null | wc -l; }
 
 # config KIND [LINES]: the configuration of the daemon on a store of KIND,
 # with LINES more in its [[store]]
 config () {
     local reach
     case $1 in
-    command) reach="command = [\"$WORKDIR/storebin/composefs-store\", \"$WORKDIR/command-store\"]" ;;
+    command) reach="command = [\"$WORKDIR/storebin/composefs-store\", \"$WORKDIR/command-served\"]" ;;
     socket) reach="socket = \"$WORKDIR/store.sock\"" ;;
     esac
     cat > "$WORKDIR/$1.toml" <<EOT
@@ -65,7 +65,7 @@ start_daemon () {
     KIND=$1
     config "$1"
     E2E_SPAWN_LOG=$WORKDIR/$1.log e2e_spawn_ready DAEMON_PID \
-        "$BIN/velarx" --config "$WORKDIR/$1.toml" varlink || { cat "$WORKDIR/$1.log" >&2; return 1; }
+        in_namespaces "$BIN/velarx" --config "$WORKDIR/$1.toml" varlink || { cat "$WORKDIR/$1.log" >&2; exit 1; }
     echo "$DAEMON_PID" > "$WORKDIR/daemon.pid"
 }
 
@@ -85,12 +85,26 @@ setup_file () {
     start_service
 }
 
+# in_namespaces CMD...: exec CMD where the processes of a store service of a
+# rootless user run: in the namespaces of the user (the store owns files of
+# the subordinate ids, the writable layers of the containers, and the
+# engines that share it use the layers it mounts), here those of a store of
+# their own that no engine resets.  As root, where it is.  (It replaces the
+# process: in a background command only.)
+in_namespaces () {
+    if [ "$(id -u)" = 0 ]; then
+        exec "$@"
+    fi
+    exec "$BIN/velarx" --config "$WORKDIR/namespaces.toml" unshare "$@"
+}
+
 # start_service: the store of kind socket, a service that starts at the first
 # connection
 start_service () {
     rm -f "$WORKDIR/store.sock"
-    ( setsid systemd-socket-activate -l "$WORKDIR/store.sock" \
-        "$WORKDIR/storebin/composefs-store" "$WORKDIR/socket-store" > "$WORKDIR/service.log" 2>&1 3>&- &
+    printf '[storage]\nroot = "%s"\n' "$WORKDIR/namespaces-store" > "$WORKDIR/namespaces.toml"
+    ( in_namespaces setsid systemd-socket-activate -l "$WORKDIR/store.sock" \
+        "$WORKDIR/storebin/composefs-store" "$WORKDIR/socket-served" > "$WORKDIR/service.log" 2>&1 3>&- &
       echo $! > "$WORKDIR/service.pid" )
     e2e_wait_path "$WORKDIR/store.sock"
 }
@@ -109,7 +123,7 @@ teardown_file () {
 # a store of KIND serves what the engine asks of it, to the end
 exercise () {
     start_daemon "$1"
-    sh_ image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; return 1; }
+    sh_ image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; exit 1; }
     check_match "the image is pulled" "alpine:chunked" "$(images)"
     [ "$(objects)" -gt 0 ] || e2e_die "the store made no file of the pull"
     out=$(sh_ container run --rm --network none "$IMAGE" echo from-the-store 2>&1)
@@ -172,7 +186,7 @@ start_engine () {
     sed -e "s|/socket\([.-]\)|/$1\1|g" -e "s|$WORKDIR/$1.sock|$WORKDIR/$1-run/$1.sock|" \
         "$WORKDIR/socket.toml" > "$WORKDIR/$1.toml"
     E2E_SPAWN_LOG=$WORKDIR/$1.log e2e_spawn_ready ENGINE_PID \
-        "$BIN/velarx" --config "$WORKDIR/$1.toml" varlink || { cat "$WORKDIR/$1.log" >&2; return 1; }
+        in_namespaces "$BIN/velarx" --config "$WORKDIR/$1.toml" varlink || { cat "$WORKDIR/$1.log" >&2; exit 1; }
     echo "$ENGINE_PID" > "$WORKDIR/$1.pid"
 }
 
@@ -197,8 +211,8 @@ sh2 () { engine second "$@"; }
 @test "two engines share a store: what one removes is kept for the other" {
     start_engine first
     start_engine second
-    engine first image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; return 1; }
-    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; return 1; }
+    engine first image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; exit 1; }
+    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; exit 1; }
     check_match "both have the image" "alpine:chunked" "$(engine first image list --format '{{.Repository}}:{{.Tag}}')$(sh2 image list --format '{{.Repository}}:{{.Tag}}')"
     # the first engine removes the image and collects
     engine first image rm "$IMAGE" > /dev/null 2>&1
@@ -227,30 +241,30 @@ print(r[0] if r else "")' "$WORKDIR/$1-store/db.sqlite" "$2"
 @test "the engine records the store and its generation with the rows of a pull" {
     command -v python3 > /dev/null || skip "no python3"
     start_engine recorder
-    check "the store is recorded at the start, at the generation it said" "$(cat "$WORKDIR/socket-store/serve/store.id") 0" "$(setting recorder store.remote) $(setting recorder store.generation)"
-    engine recorder image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; return 1; }
+    check "the store is recorded at the start, at the generation it said" "$(cat "$WORKDIR/socket-served/serve/store.id") 0" "$(setting recorder store.remote) $(setting recorder store.generation)"
+    engine recorder image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; exit 1; }
     local generation
     generation=$(setting recorder store.generation)
     check_match "its generation, after a pull" "^[1-9][0-9]*$" "$generation"
-    check "the store counted it for this engine" "$generation" "$(cat "$WORKDIR/socket-store/serve/tenants/$(setting recorder store)/generation")"
+    check "the store counted it for this engine" "$generation" "$(cat "$WORKDIR/socket-served/serve/tenants/$(setting recorder store)/generation")"
     stop_engine recorder
 }
 
 @test "a store that went back since its engine wrote to it is said, and the layers it lacks are pulled again" {
     start_daemon socket
     start_second
-    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; return 1; }
+    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; exit 1; }
     stop_second
     local tenant
     tenant=$(grep '^id = ' "$WORKDIR/second-store/store.toml" | cut -d'"' -f2)
     # the store is restored from a copy made before that pull: its count of
     # the engine's syncs and its files are those of the copy
-    rm -f "$WORKDIR/socket-store/serve/tenants/$tenant/generation"
-    rm -rf "$WORKDIR/socket-store/composefs/objects"
+    rm -f "$WORKDIR/socket-served/serve/tenants/$tenant/generation"
+    rm -rf "$WORKDIR/socket-served/composefs/objects"
     start_second
     run grep -c "went back" "$WORKDIR/second.log"
     check "the engine says the store went back" 1 "$output"
-    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; return 1; }
+    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; exit 1; }
     out=$(sh2 container run --rm --network none "$IMAGE" echo pulled-again 2>&1)
     check "a container runs after the layers were pulled again" pulled-again "$out"
     stop_second
@@ -274,11 +288,11 @@ print(r[0] if r else "")' "$WORKDIR/$1-store/db.sqlite" "$2"
 @test "a store replaced since the engine wrote to it is refused until check --repair adopts it" {
     start_daemon socket
     start_second
-    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; return 1; }
+    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; exit 1; }
     stop_second
     # a new store: another id, no tenant (its service starts again)
-    pkill -f -- "composefs-store $WORKDIR/socket-store" || true
-    rm -rf "$WORKDIR/socket-store/serve"
+    pkill -f -- "composefs-store $WORKDIR/socket-served" || true
+    rm -rf "$WORKDIR/socket-served/serve"
     start_service
     run "$BIN/velarx" --config "$WORKDIR/second.toml" image list
     [ "$status" != 0 ] || e2e_die "the engine started on another store: $output"
@@ -288,21 +302,26 @@ print(r[0] if r else "")' "$WORKDIR/$1-store/db.sqlite" "$2"
     check "the repair adopts the store" 0 "$status"
     run "$BIN/velarx" --config "$WORKDIR/second.toml" image list
     check "the engine starts again" 0 "$status"
-    check "it records the new store" "$(cat "$WORKDIR/socket-store/serve/store.id")" "$(python3 -I -c 'import sqlite3, sys
+    check "it records the new store" "$(cat "$WORKDIR/socket-served/serve/store.id")" "$(python3 -I -c 'import sqlite3, sys
 print(sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True).execute("select value from store_settings where key = ?", ("store.remote",)).fetchone()[0])' "$WORKDIR/second-store/db.sqlite")"
+    # (the daemon of the file wrote to the store before it too: it adopts
+    # the new one for the tests after this one)
+    stop_daemon
+    run "$BIN/velarx" --config "$WORKDIR/socket.toml" system check --repair
+    check "the repair of the daemon of the file adopts it" 0 "$status"
 }
 
 @test "a tenant whose engine is gone for good is forgotten by the store's own command" {
     start_daemon socket
     start_second
-    sh_ image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; return 1; }
-    check "two tenants" 2 "$(ls "$WORKDIR/socket-store/serve/tenants" | wc -l)"
+    sh_ image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; exit 1; }
+    check "two tenants" 2 "$(ls "$WORKDIR/socket-served/serve/tenants" | wc -l)"
     stop_second
     local tenant
     tenant=$(grep '^id = ' "$WORKDIR/second-store/store.toml" | cut -d'"' -f2)
     check_match "the tenant is the id of its marker" "^[0-9a-f]{32}$" "$tenant"
-    "$WORKDIR/storebin/composefs-store" --forget "$tenant" "$WORKDIR/socket-store" > "$WORKDIR/forget.out" 2>&1 || { cat "$WORKDIR/forget.out" >&2; return 1; }
-    check "one tenant is left" 1 "$(ls "$WORKDIR/socket-store/serve/tenants" | wc -l)"
+    "$WORKDIR/storebin/composefs-store" --forget "$tenant" "$WORKDIR/socket-served" > "$WORKDIR/forget.out" 2>&1 || { cat "$WORKDIR/forget.out" >&2; exit 1; }
+    check "one tenant is left" 1 "$(ls "$WORKDIR/socket-served/serve/tenants" | wc -l)"
     out=$(sh_ container run --rm --network none "$IMAGE" echo first-still-runs 2>&1)
     check "a container of the first runs" first-still-runs "$out"
 }

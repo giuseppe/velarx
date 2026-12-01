@@ -99,7 +99,7 @@ start_daemon () {
     # (READY=1 when it serves: no loop of attempts on the socket)
     E2E_SPAWN_LOG=$WORKDIR/sh.log e2e_spawn_ready DAEMON_PID \
         "$BIN/velarx" --config "$WORKDIR/sh.toml" varlink || {
-        echo "the daemon does not start"; cat "$WORKDIR/sh.log"; return 1; }
+        echo "the daemon does not start"; cat "$WORKDIR/sh.log"; exit 1; }
     echo "$DAEMON_PID" > "$WORKDIR/daemon.pid"
     return 0
 }

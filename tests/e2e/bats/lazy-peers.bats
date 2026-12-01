@@ -142,13 +142,13 @@ announce_images = $announce
 dial_allow = ["127.0.0.0/8"]
 EOT
     E2E_SPAWN_LOG=$WORKDIR/$n.log e2e_spawn_ready ENGINE_PID "$BIN/velarx" --config "$WORKDIR/$n.toml" varlink ||
-        { echo "the engine of node $n does not start"; cat "$WORKDIR/$n.log"; return 1; }
+        { echo "the engine of node $n does not start"; cat "$WORKDIR/$n.log"; exit 1; }
     echo "$ENGINE_PID" >> "$WORKDIR/pids"
     RUST_LOG=$level "$BIN/velarx-p2p" --config "$WORKDIR/$n.toml" >> "$WORKDIR/$n.p2p.log" 2>&1 3>&- &
     echo $! >> "$WORKDIR/pids"
     # (the service says so once it listens and serves the chunks; its control
     # socket answers then)
-    e2e_wait_line "$WORKDIR/$n.p2p.log" 'Chunk provider set' || { echo "the P2P service of node $n does not start"; cat "$WORKDIR/$n.p2p.log"; return 1; }
+    e2e_wait_line "$WORKDIR/$n.p2p.log" 'Chunk provider set' || { echo "the P2P service of node $n does not start"; cat "$WORKDIR/$n.p2p.log"; exit 1; }
 }
 # chunks_sent NODE: the chunks the P2P service of the node has sent
 chunks_sent () { p2p_ "$1" stats | grep -oE '"chunks_sent": *[0-9]+' | grep -oE '[0-9]+$'; }
