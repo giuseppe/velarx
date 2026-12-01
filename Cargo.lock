@@ -5662,6 +5662,18 @@ name = "velarx-tarsplit-header"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-ttrpc"
+version = "0.1.0"
+dependencies = [
+ "prost 0.13.5",
+ "rand 0.8.8",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "velarx-ttrpc-core",
+]
+
+[[package]]
 name = "velarx-ttrpc-core"
 version = "0.1.0"
 

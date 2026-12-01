@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-ttrpc"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "ttrpc over a multiplexed socket, unary calls only: what NRI needs, on tokio and prost"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Our own minimal ttrpc, not the ttrpc-rust crate: NRI makes unary calls
+# only, the mux of NRI is not in ttrpc-rust, and its own client and server
+# bring a second protobuf stack, a second `nix` and their own tasks.  The
+# heads are `velarx-ttrpc-core`; the messages here are written by hand with
+# prost (a ttrpc message has five fields), so no protoc is needed.
+
+[lib]
+name = "velarx_ttrpc"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+velarx-ttrpc-core = { path = "../ttrpc-core" }
+prost = "0.13"
+tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "macros"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "macros", "test-util"] }
+rand.workspace = true
+
+[lints]
+workspace = true

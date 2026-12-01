@@ -27,6 +27,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 velarx = { path = "..", features = ["fuzzing"] }
 velarx-kube = { path = "../crates/kube" }
+velarx-ttrpc = { path = "../crates/ttrpc" }
 
 # not a member of the package above
 [workspace]
@@ -312,6 +313,20 @@ bench = false
 [[bin]]
 name = "tenants"
 path = "fuzz_targets/tenants.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ttrpc_frame"
+path = "fuzz_targets/ttrpc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ttrpc_trunk"
+path = "fuzz_targets/ttrpc_trunk.rs"
 test = false
 doc = false
 bench = false
