@@ -106,6 +106,38 @@ pub fn container(r: &ContainerRecord) -> Result<Option<p::Container>, MetaError>
     }))
 }
 
+/// The resources of a request of the CRI as the plugins know them: what the
+/// kubelet leaves at zero is not set.
+pub fn resources(r: &velarx_proto::workload::Resources) -> velarx_nri_core::Resources {
+    use velarx_nri_core::{Cpu, Hugepage, Memory};
+    let positive = |v: i64| (v > 0).then_some(v);
+    velarx_nri_core::Resources {
+        memory: Memory {
+            limit: positive(r.memory_limit),
+            swap: positive(r.memory_swap),
+            ..Default::default()
+        },
+        cpu: Cpu {
+            shares: u64::try_from(r.cpu_shares).ok().filter(|v| *v > 0),
+            quota: (r.cpu_quota != 0).then_some(r.cpu_quota),
+            period: u64::try_from(r.cpu_period).ok().filter(|v| *v > 0),
+            cpus: r.cpuset_cpus.clone(),
+            mems: r.cpuset_mems.clone(),
+            ..Default::default()
+        },
+        hugepage_limits: r
+            .hugepage_limits
+            .iter()
+            .map(|h| Hugepage {
+                page_size: h.page_size.clone(),
+                limit: h.limit,
+            })
+            .collect(),
+        unified: r.unified.clone(),
+        ..Default::default()
+    }
+}
+
 /// The container the plugins are shown before it exists: what the CRI says
 /// of it (its name, its labels and annotations) and the configuration the
 /// engine would make of it, which is `spec` (the plugins before have

@@ -10,6 +10,7 @@ mod nri_containers;
 mod nri_create;
 mod nri_plugin;
 mod nri_pods;
+mod nri_updates;
 mod podcheckpoint;
 mod runtime;
 mod server;

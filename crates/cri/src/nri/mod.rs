@@ -20,6 +20,7 @@ pub mod create;
 pub mod host;
 pub mod pods;
 pub mod state;
+pub mod updates;
 pub mod view;
 
 pub use adaptation::{

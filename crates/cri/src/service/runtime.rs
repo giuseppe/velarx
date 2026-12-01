@@ -921,6 +921,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             }
         }
         // (what the kubelet leaves at zero is not changed)
+        let asked_of_plugins = crate::nri::view::resources(&resources);
         let spec = UpdateSpec {
             memory: (resources.memory_limit > 0).then_some(resources.memory_limit),
             memory_swap: (resources.memory_swap > 0).then_some(resources.memory_swap),
@@ -931,10 +932,26 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             cpuset_mems: Some(resources.cpuset_mems).filter(|m| !m.is_empty()),
             ..Default::default()
         };
+        let _held = match &self.nri {
+            Some(n) => Some(n.adaptation.hold().await),
+            None => None,
+        };
+        // the plugins may fail the update, and ask for more
+        let asked = match &self.nri {
+            Some(n) => n
+                .container_updating(self.engine.as_ref(), &r.container_id, &asked_of_plugins)
+                .await
+                .map_err(|f| Status::internal(f.to_string()))?,
+            None => None,
+        };
         self.engine
             .container_amend(&r.container_id, spec)
             .await
             .map_err(status)?;
+        if let Some(n) = &self.nri {
+            n.container_updated(self.engine.as_ref(), &r.container_id, asked)
+                .await;
+        }
         Ok(Response::new(UpdateContainerResourcesResponse {}))
     }
 
@@ -1617,12 +1634,32 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             Some(o) => sandbox_resources_of(o, "the overhead of a pod")?,
             None => Default::default(),
         };
+        let _held = match &self.nri {
+            Some(n) => Some(n.adaptation.hold().await),
+            None => None,
+        };
+        // the plugins may fail the update: the limits are not changed then
+        let seen = match &self.nri {
+            Some(n) => n
+                .pod_updating(
+                    self.engine.as_ref(),
+                    &p.id,
+                    &crate::nri::view::resources(&overhead),
+                    &crate::nri::view::resources(&resources),
+                )
+                .await
+                .map_err(|f| Status::internal(f.to_string()))?,
+            None => None,
+        };
         // the limits of the cgroup of the pod are replaced; the OOM score of
         // the sandbox is not applied (docs/CRI.md)
         self.engine
             .pod_update(&p.id, &sandbox_limits(&resources, &overhead))
             .await
             .map_err(status)?;
+        if let Some(n) = &self.nri {
+            n.pod_updated(seen).await;
+        }
         Ok(Response::new(UpdatePodSandboxResourcesResponse {}))
     }
 }
