@@ -9,8 +9,12 @@
 //! its output capped, in `/`, with the environment of this process but
 //! its `CNI_*` variables.
 
+use crate::bridge::NetnsFate;
+use crate::driver::{self, NetDriver, Rest, Words};
+use crate::error::{NetworkError, NetworkResult};
 use base64::Engine;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -98,6 +102,100 @@ pub struct Attachment {
     pub annotations: Map<String, Value>,
     /// The CRI DNS config: `{"servers": [...], "searches": [...], "options": [...]}`.
     pub dns: Option<Value>,
+}
+
+/// What the CNI plugins are told of a container, beside the attachment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CniOptions {
+    /// The CNI network (empty: the first configuration).
+    #[serde(default)]
+    pub network: String,
+    /// `io.kubernetes.pod.name`, `.namespace` and `.uid` of the annotations
+    /// of the container.
+    #[serde(default)]
+    pub pod: BTreeMap<String, String>,
+    /// The annotations of the pod, for the bandwidth and pod annotation
+    /// capabilities of the plugins.
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
+    /// The subnets of the node's pods, for the `ipRanges` capability.
+    #[serde(default)]
+    pub ip_ranges: Vec<String>,
+}
+
+/// The CNI driver: the plugins of a configuration make the network of the
+/// container.
+pub struct Cni {
+    cfg: CniConfig,
+    options: CniOptions,
+}
+
+impl Cni {
+    pub fn new(cfg: CniConfig, options: CniOptions) -> Self {
+        Self { cfg, options }
+    }
+
+    fn attachment(&self, netns: Option<&Path>, a: &driver::Attachment) -> Attachment {
+        let o = &self.options;
+        let pod = |k: &str| o.pod.get(k).cloned().unwrap_or_default();
+        let mut port_mappings = Vec::new();
+        for p in &a.ports {
+            for i in 0..p.range.max(1) {
+                port_mappings.push(PortMapping {
+                    host_port: p.host_port + i,
+                    container_port: p.container_port + i,
+                    protocol: p.proto.as_str().to_string(),
+                    host_ip: p.host_ip.map(|ip| ip.to_string()).unwrap_or_default(),
+                });
+            }
+        }
+        Attachment {
+            container_id: a.container.clone(),
+            netns: netns.map(Path::to_path_buf),
+            ifname: a.ifname.clone(),
+            pod_name: pod("io.kubernetes.pod.name"),
+            pod_namespace: pod("io.kubernetes.pod.namespace"),
+            pod_uid: pod("io.kubernetes.pod.uid"),
+            port_mappings,
+            ip_ranges: o.ip_ranges.clone(),
+            annotations: o
+                .annotations
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect(),
+            ..Default::default()
+        }
+    }
+}
+
+impl NetDriver for Cni {
+    fn words(&self) -> Words {
+        Words {
+            ports: true,
+            shareable: false,
+        }
+    }
+
+    /// ADD of the network in NETNS.
+    fn attach(&self, netns: &Path, a: &driver::Attachment) -> NetworkResult<()> {
+        let name = Some(self.options.network.as_str()).filter(|n| !n.is_empty());
+        let net = load(&self.cfg, name).map_err(|e| NetworkError::Cni(e.to_string()))?;
+        add(&self.cfg, &net, &self.attachment(Some(netns), a))
+            .map(|_| ())
+            .map_err(|e| NetworkError::Cni(e.to_string()))
+    }
+
+    /// DEL of the network (the plugins are programs: nothing is left for
+    /// the rest); NETNS is None when the namespace is gone.
+    fn begin_detach(
+        &self,
+        netns: Option<&Path>,
+        a: &driver::Attachment,
+        _: NetnsFate,
+    ) -> NetworkResult<Rest> {
+        del(&self.cfg, &self.attachment(netns, a)).map_err(|e| NetworkError::Cni(e.to_string()))?;
+        Ok(Box::new(|| Ok(())))
+    }
 }
 
 fn invalid(msg: impl Into<String>) -> CniError {

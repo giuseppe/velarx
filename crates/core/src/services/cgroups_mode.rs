@@ -93,7 +93,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use velarx_wire::request::{CgroupMode, CgroupsMode, CreateContainerRequest, NsMode};
 
-pub use velarx_runtime::manager::{scope_manager_answers, system_manager};
+pub use velarx_wire::sdbus::{scope_manager_answers, system_manager};
 
 /// The mode a container that asks for none gets from `[containers]
 /// cgroups` of the configuration (`conf`), in the services (the server, and the

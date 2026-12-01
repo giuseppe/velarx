@@ -77,7 +77,7 @@ pub fn file_key(path: &Path) -> Option<String> {
 
 /// A new boot (or a new kernel) may do otherwise: forget what was found.
 pub fn forget(run: &Path) -> io::Result<()> {
-    match velarx_base::tree::remove_dir_all(dir(run)) {
+    match crate::tree::remove_dir_all(dir(run)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }

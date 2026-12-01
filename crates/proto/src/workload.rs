@@ -1736,7 +1736,10 @@ pub struct NetworkRoute {
     pub metric: Option<u32>,
 }
 
-/// The driver of a network.
+/// The kind of a network: the driver that makes it, or the namespace a
+/// container has without one (`host`, `none`).  Networks are stored for
+/// `bridge`, `macvlan`, `host` and `none`; `pasta` and `cni` make the
+/// network of one container, with no stored network.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
 #[serde(rename_all = "snake_case")]
@@ -1749,10 +1752,12 @@ pub enum NetworkDriver {
     Host,
     /// Only a loopback
     None,
-    /// Made by a network provider
-    Overlay,
     /// The LAN of a parent interface
     Macvlan,
+    /// User mode networking: pasta in the namespace of the container
+    Pasta,
+    /// The plugins of a CNI configuration
+    Cni,
 }
 
 impl NetworkDriver {
@@ -1762,9 +1767,24 @@ impl NetworkDriver {
             Self::Bridge => "bridge",
             Self::Host => "host",
             Self::None => "none",
-            Self::Overlay => "overlay",
             Self::Macvlan => "macvlan",
+            Self::Pasta => "pasta",
+            Self::Cni => "cni",
         }
+    }
+
+    /// The driver `name` is the word of (`as_str`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Self::Bridge,
+            Self::Host,
+            Self::None,
+            Self::Macvlan,
+            Self::Pasta,
+            Self::Cni,
+        ]
+        .into_iter()
+        .find(|d| d.as_str() == name)
     }
 }
 

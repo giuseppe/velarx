@@ -6,7 +6,6 @@ mod clients;
 pub mod config;
 pub(crate) mod confine;
 mod exec;
-pub mod features;
 pub(crate) mod image;
 mod journal;
 #[cfg(feature = "fuse")]

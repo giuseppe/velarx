@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Fail when a feature probe is kept by hand.  What the kernel and the tools of
 # this boot can do is kept as `<feature>-yes` / `<feature>-no` marker files in
-# the `features` directory of the run root, and only crates/runtime/src/
-# monitor/features.rs makes or reads them.  In the other Rust sources (their
+# the `features` directory of the run root, and only crates/base/src/
+# features.rs makes or reads them.  In the other Rust sources (their
 # code, not their comments or their `#[cfg(test)]` modules, which may name
 # the markers they check; tests/, fuzz/ and vendor/ are not looked at):
 #   - `FEATURES_DIR`, a `"features"` path component (`.join("features")`,
@@ -24,7 +24,7 @@ import sys
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(root)
 
-HELPER = "crates/runtime/src/monitor/features.rs"
+HELPER = "crates/base/src/features.rs"
 SKIP = re.compile(r"^(?:vendor|tests|fuzz)/")
 name_ok = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 by_hand = re.compile(
@@ -135,7 +135,7 @@ def check(path, text, problems, is_helper):
     if not is_helper:
         for n, line in enumerate(body.splitlines(), 1):
             if by_hand.search(line) or suffix.search(line):
-                problems.append(f"{path}:{n}: a marker by hand, use monitor::features::cached: {line.strip()[:90]}")
+                problems.append(f"{path}:{n}: a marker by hand, use velarx_base::features::cached: {line.strip()[:90]}")
     consts = dict(re.findall(r'\bconst\s+(\w+)\s*:\s*&(?:\'static\s+)?str\s*=\s*"([^"]*)"', code))
     # (another function of that name, in a file that does not use the helper)
     if "features" not in body:
@@ -170,7 +170,7 @@ def main():
         # (the helper spells the suffix and the directory; its calls are checked)
         check(path, text, problems, is_helper=path == HELPER and not explicit)
     if problems:
-        sys.exit("\n".join(problems) + "\nfeatures are kept by crates/runtime/src/monitor/features.rs only (tools/check-features)")
+        sys.exit("\n".join(problems) + "\nfeatures are kept by crates/base/src/features.rs only (tools/check-features)")
     print(f"{len(files)} Rust files, features kept by the helper only")
 
 

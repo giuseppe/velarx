@@ -721,11 +721,9 @@ pub fn has_crun_options(path: &Path) -> bool {
         })
     };
     // (kept in the run root: a command is a process of its own)
-    let kept = crate::monitor::features::run_root()
-        .zip(crate::monitor::features::file_key(path))
-        .map(|(run, key)| {
-            crate::monitor::features::cached(run, "crun-options", &key, || Ok(probe()))
-        });
+    let kept = velarx_base::features::run_root()
+        .zip(velarx_base::features::file_key(path))
+        .map(|(run, key)| velarx_base::features::cached(run, "crun-options", &key, || Ok(probe())));
     kept.unwrap_or_else(|| Ok(probe()))
         .unwrap_or_else(|_| probe())
         .unwrap_or(false)

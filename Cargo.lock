@@ -4801,6 +4801,7 @@ dependencies = [
  "velarx",
  "velarx-base",
  "velarx-core",
+ "velarx-netkernel",
  "velarx-runtime",
  "velarx-sys",
  "velarx-wire",

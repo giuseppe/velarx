@@ -75,7 +75,7 @@ const EXEMPT: &[(&str, &str)] = &[
         "ContainerRuntimeSpec",
         "the CRI frontend, not this one, calls it",
     ),
-    ("NetworkCheck", "the CRI frontend, not this one, calls it"),
+    ("CniStatus", "the CRI frontend, not this one, calls it"),
     (
         "ImageBuildAnswer",
         "the command line answers its build, not a frontend",

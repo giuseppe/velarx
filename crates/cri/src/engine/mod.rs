@@ -14,7 +14,7 @@ pub mod varlink;
 use std::collections::BTreeMap;
 use std::future::Future;
 use tokio::io::{AsyncRead, AsyncWrite};
-use velarx_proto::engine::{NetworkStatus, RuntimeInfo, StorageUsage, UpdateSpec};
+use velarx_proto::engine::{CniStatus, RuntimeInfo, StorageUsage, UpdateSpec};
 use velarx_proto::request::CreateContainerRequest;
 use velarx_proto::workload::{
     ContainerRecord, ImageRecord, MetricDescriptor, PodMetrics, PodRecord, Resources, StatsRecord,
@@ -289,7 +289,7 @@ pub trait Engine: Send + Sync + 'static {
 
     /// Whether the plugins of the CNI network NETWORK (`cni:NAME`) say it is
     /// ready (the STATUS verb); a network with no configuration is not.
-    fn network_status(&self, network: &str) -> impl Future<Output = Result<NetworkStatus>> + Send;
+    fn network_status(&self, network: &str) -> impl Future<Output = Result<CniStatus>> + Send;
 
     /// Container events from now on, until the receiver is dropped.
     fn events(

@@ -100,7 +100,7 @@ pub fn finish(a: &impl Access, plan: &SettlePlan, exiting: Exiting) -> SettleRes
     // same, the next release finishes what is left.
     let network_failure = match (&plan.network, begun) {
         (Some(detach), Some(NetworkBegun::Begun(b))) => {
-            detach.finish(a, *b, &|| {}).err().map(|e| e.to_string())
+            detach.finish(a, *b).err().map(|e| e.to_string())
         }
         (_, Some(NetworkBegun::Failed(e))) => Some(e.to_string()),
         _ => None,

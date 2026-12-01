@@ -50,7 +50,7 @@ impl ContainerService {
             events,
             pod: crate::services::pod::pod_of(self, id)
                 .map(|p| crate::services::pod::plan_of(self, &p)),
-            network: self.network_manager.engine().map(|e| e.detach().clone()),
+            network: Some(self.network.detach().clone()),
             removal: self.removal_plan(id, config),
         }
     }
@@ -137,7 +137,7 @@ impl ContainerService {
         let id = container.id.as_str();
         let config = super::super::container::stored_config(container)?;
         let plan = self.settle_plan(container, &config).await;
-        let held = self.network_manager.engine().and_then(|e| e.held(id));
+        let held = self.network.held(id);
         let (db, info_owned) = (self.db.clone(), info.clone());
         let done = tokio::task::spawn_blocking(move || -> ContainerResult<(bool, bool)> {
             let a = BlockingDb::new(&db);

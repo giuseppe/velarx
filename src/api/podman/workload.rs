@@ -9,7 +9,7 @@ use super::error::{ApiError, ApiResult};
 use super::{lifecycle, system};
 use crate::api::AppState;
 use serde_json::Value;
-use velarx_proto::engine::{NetworkStatus, RuntimeHandlerSupport, RuntimeInfo, StorageUsage};
+use velarx_proto::engine::{CniStatus, RuntimeHandlerSupport, RuntimeInfo, StorageUsage};
 
 /// The `config.json` of the bundle of a container, as the runtime was given it.
 pub(crate) async fn runtime_spec(state: &AppState, name: &str) -> ApiResult<String> {
@@ -90,12 +90,12 @@ pub(crate) async fn runtime_info(state: &AppState) -> ApiResult<RuntimeInfo> {
 }
 
 /// What the plugins of the CNI network `network` (`cni:NAME`) say of it.
-pub(crate) async fn network_status(state: &AppState, network: &str) -> ApiResult<NetworkStatus> {
+pub(crate) async fn cni_status(state: &AppState, network: &str) -> ApiResult<CniStatus> {
     let name = network.strip_prefix("cni:").ok_or_else(|| {
         ApiError::bad_request(format!("{network} is not a CNI network (`cni:NAME`)"))
     })?;
     let v = state.network_service.engine().cni_status(name).await?;
-    Ok(NetworkStatus {
+    Ok(CniStatus {
         ready: v["ready"].as_bool().unwrap_or(false),
         message: v["message"].as_str().unwrap_or("").to_string(),
     })

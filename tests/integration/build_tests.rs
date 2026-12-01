@@ -553,6 +553,21 @@ fn build_service_with(
         e.db.clone(),
         &Default::default(),
     ));
+    let net = Arc::new(
+        velarx_runtime::network::engine::ContainerNetworks::new(
+            e.db.clone(),
+            velarx_runtime::network::engine::EngineOptions {
+                state_dir: dir.join("state"),
+                db_path: dir.join("db.sqlite"),
+                bridge: Default::default(),
+                table: "velarx".into(),
+                helper_exe: "velarx".into(),
+                cni: Default::default(),
+                providers: Vec::new(),
+            },
+        )
+        .unwrap(),
+    );
     let containers = Arc::new(
         ContainerService::new(velarx_core::services::ContainerParts {
             db: e.db.clone(),
@@ -562,6 +577,7 @@ fn build_service_with(
             state_dir: dir.join("state"),
             cgroup_manager: None,
             network_providers: Default::default(),
+            network: net,
             volume_service: volumes,
         })
         .unwrap(),

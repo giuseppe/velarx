@@ -18,6 +18,10 @@ name = "velarx_netkernel"
 path = "src/lib.rs"
 doctest = false
 
+[features]
+# The helpers of the tests of the crates that use pasta (`pasta::testing`)
+test-support = []
+
 [dependencies]
 velarx-sys = { path = "../sys" }
 velarx-base = { path = "../base" }

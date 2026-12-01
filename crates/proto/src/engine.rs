@@ -484,10 +484,10 @@ pub struct StorageUsage {
     pub inodes_used: Option<u64>,
 }
 
-/// What `NetworkCheck` answers: what the plugins of a CNI network say
+/// What `CniStatus` answers: what the plugins of a CNI network say
 /// of it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, introspect::Type)]
-pub struct NetworkStatus {
+pub struct CniStatus {
     pub ready: bool,
     /// Why it is not ready
     pub message: String,
@@ -2534,10 +2534,7 @@ pub trait EngineProxy {
 
     /// Whether the plugins of the CNI network `network` (`cni:NAME`) say it
     /// is ready.
-    async fn network_check(
-        &mut self,
-        network: &str,
-    ) -> zlink::Result<Result<NetworkStatus, EngineError>>;
+    async fn cni_status(&mut self, network: &str) -> zlink::Result<Result<CniStatus, EngineError>>;
 
     /// The content of a volume, a tar archive: the reply carries the
     /// frames of a download (descriptor 0).

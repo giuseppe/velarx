@@ -793,12 +793,12 @@ impl Engine for Varlink {
         call!(self.storage_inspect())
     }
 
-    async fn network_status(&self, network: &str) -> Result<NetworkStatus> {
-        check_args("network_check", &(network,))?;
+    async fn network_status(&self, network: &str) -> Result<CniStatus> {
+        check_args("cni_status", &(network,))?;
         let mut conn = self.conn().await?;
-        match conn.network_check(network).await.map_err(protocol)? {
+        match conn.cni_status(network).await.map_err(protocol)? {
             Ok(status) => Ok(status),
-            Err(wire::EngineError::NoSuchNetwork { message, .. }) => Ok(NetworkStatus {
+            Err(wire::EngineError::NoSuchNetwork { message, .. }) => Ok(CniStatus {
                 ready: false,
                 message,
             }),

@@ -14,7 +14,7 @@
 //! file system of its own that is not attached anywhere: whatever happens
 //! to the process, nothing of the probe is left.  The answer is kept for
 //! the boot as the feature `overlay-datadir-every-layer` of the run root
-//! (`monitor::features`): yes, the kernel follows the stubs of every lower
+//! (`velarx_base::features`): yes, the kernel follows the stubs of every lower
 //! layer; no, only the lowest layer's.
 
 use crate::imagemount::{readonly_overlay, Layer};
@@ -47,9 +47,8 @@ fn followed(run: &Path) -> io::Result<Stubs> {
 }
 
 fn followed_with(run: &Path, probe: impl FnOnce() -> Option<Stubs>) -> io::Result<Stubs> {
-    let found = crate::monitor::features::cached(run, FEATURE, "", || {
-        Ok(probe().map(|s| s == Stubs::Every))
-    })?;
+    let found =
+        velarx_base::features::cached(run, FEATURE, "", || Ok(probe().map(|s| s == Stubs::Every)))?;
     // (no answer: the lowest layer's, the safe one, not kept)
     Ok(match found {
         Some(true) => Stubs::Every,

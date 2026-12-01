@@ -434,7 +434,7 @@ impl Firewall {
     fn network_chains(&self, b: &mut Batch, n: &NetDef, f: Fam) {
         let t = self.tab(f);
         let br = &n.bridge;
-        let Some((net, len)) = subnet_of(n, f).filter(|_| n.macvlan.is_none()) else {
+        let Some((net, len)) = subnet_of(n, f) else {
             return;
         };
         for (chain, _) in Self::chain_names(br) {
@@ -513,7 +513,7 @@ impl Firewall {
 
     /// The elements of the DNS server on the gateway of N: IPv4 only.
     fn dns_elems(&self, n: &NetDef, f: Fam) -> (Vec<Elem>, Vec<Elem>) {
-        if f != Fam::V4 || n.macvlan.is_some() {
+        if f != Fam::V4 {
             return (Vec::new(), Vec::new());
         }
         let gw = n.gateway.octets();
@@ -528,7 +528,7 @@ impl Firewall {
 
     /// The elements of the interval of the subnet of N, to the chain CHAIN.
     fn net_elems(n: &NetDef, f: Fam, chain: &str) -> Vec<Elem> {
-        match subnet_of(n, f).filter(|_| n.macvlan.is_none()) {
+        match subnet_of(n, f) {
             Some((net, len)) => Elem::prefix(&net, len, ElemData::Jump(chain.to_string())),
             None => Vec::new(),
         }
@@ -539,7 +539,7 @@ impl Firewall {
     /// in this one.  By set.
     fn port_elements(&self, c: &BridgeContainer, f: Fam) -> BTreeMap<String, Vec<Elem>> {
         let mut out: BTreeMap<String, Vec<Elem>> = BTreeMap::new();
-        let Some(first) = c.attachments.first().filter(|a| a.net.macvlan.is_none()) else {
+        let Some(first) = c.attachments.first() else {
             return out;
         };
         if c.ports.is_empty() {
@@ -633,7 +633,7 @@ impl Firewall {
             }
             for (a, _) in c.attachments.iter().zip(remove).filter(|(_, r)| **r) {
                 let n = &a.net;
-                if subnet_of(n, f).is_none() || n.macvlan.is_some() {
+                if subnet_of(n, f).is_none() {
                     continue;
                 }
                 let br = &n.bridge;

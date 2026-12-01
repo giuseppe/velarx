@@ -1970,7 +1970,7 @@ async fn the_pods_on_a_cni_network() {
         }
     };
     // not ready, as the plugins say (the kubelet keeps the node not ready)
-    mock.st.lock().unwrap().network = velarx_proto::engine::NetworkStatus {
+    mock.st.lock().unwrap().network = velarx_proto::engine::CniStatus {
         ready: false,
         message: "no CNI configuration file in /etc/cni/net.d".into(),
     };
@@ -1978,7 +1978,7 @@ async fn the_pods_on_a_cni_network() {
     assert!(!ok);
     assert_eq!(reason, "NetworkPluginNotReady");
     assert!(message.contains("no CNI configuration file"), "{message}");
-    mock.st.lock().unwrap().network = velarx_proto::engine::NetworkStatus {
+    mock.st.lock().unwrap().network = velarx_proto::engine::CniStatus {
         ready: true,
         message: String::new(),
     };

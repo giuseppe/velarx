@@ -22,22 +22,28 @@
 //! takes a namespace from the pool instead (see `pool`), the only
 //! namespaces that are pinned.
 
-use super::pasta;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tracing::{info, warn};
 use velarx_config::BridgeConfig;
 use velarx_db::sync::BlockingDb;
 use velarx_db::{Database, Ip6Choice, IpChoice};
 use velarx_netdetach::def::NetworkDef;
-use velarx_netdetach::spec::{parse_spec, Mode, NetSpec};
-use velarx_netdetach::teardown::{check_id, cni_attachment, Detach, CNI_IFNAME};
-use velarx_netkernel::bridge::{self, BridgeContainer, BridgeOptions, NetnsFate};
+use velarx_netdetach::input::CNI_IFNAME;
+use velarx_netdetach::spec::{parse_spec, NetSpec};
+use velarx_netdetach::teardown::{check_id, Detach};
+use velarx_netkernel::bridge::{self, Bridge, BridgeOptions, NetnsFate};
+use velarx_netkernel::cni::CniOptions;
+use velarx_netkernel::driver::{attach_all, detach_all, Attached, Drivers, OnNetwork};
 use velarx_netkernel::error::{NetworkError, NetworkResult};
 use velarx_netkernel::firewall::Firewall;
 use velarx_netkernel::netns::{Netns, Records};
+use velarx_netkernel::pasta;
+use velarx_netkernel::pasta::PastaOptions;
+use velarx_netkernel::rootless_netns::Rootless;
+use velarx_proto::workload::NetworkDriver;
 use velarx_wire::addr::{self, PortSpec, Subnet, Subnet6};
 use velarx_wire::request::NetworkMode;
 
@@ -174,7 +180,7 @@ pub struct Interface {
 /// What `setup` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkStatus {
-    pub mode: Mode,
+    pub mode: Option<NetworkDriver>,
     pub interfaces: Vec<Interface>,
     /// `prepare` pinned and configured the namespace (a shareable one,
     /// maybe from the pool) before the runtime created the container.
@@ -189,8 +195,9 @@ pub struct EngineOptions {
     pub bridge: BridgeConfig,
     /// The nftables table (`velarx`).
     pub table: String,
-    /// `velarx`, for the DNS server.
-    pub dns_exe: PathBuf,
+    /// `velarx`: the program of the helpers (the DNS server, the port
+    /// relay).
+    pub helper_exe: PathBuf,
     /// The CNI plugins and configurations.
     pub cni: velarx_config::CniConfig,
     /// The network providers of the configuration
@@ -250,12 +257,8 @@ impl<'a> ConnectRequest<'a> {
 pub struct ContainerNetworks {
     pub(super) db: Database,
     pub(super) cfg: BridgeConfig,
-    /// `<run>/networks`
-    pub(super) run: PathBuf,
-    /// The store's database
-    pub(super) db_path: PathBuf,
-    pub(super) bridge: BridgeOptions,
-    cni: velarx_netkernel::cni::CniConfig,
+    /// The drivers, the bridges where the namespace of the engine is
+    pub(super) drivers: Drivers,
     /// What releases a container's network: the engine and the monitors run it
     pub(super) detach: Detach,
     /// The links of the namespace of the engine are not its own (a rootless
@@ -267,8 +270,8 @@ pub struct ContainerNetworks {
     rootless_netns: bool,
     pasta: std::sync::Arc<pasta::Supervisor>,
     /// The pasta started before the runtime created the container
-    /// (`prepare_pasta`), by container.
-    early_pasta: std::sync::Mutex<HashMap<String, EarlyPasta>>,
+    /// (`start_pasta`), by container.
+    early_pasta: std::sync::Mutex<HashMap<String, tokio::task::JoinHandle<NetworkResult<()>>>>,
     /// The namespaces of the containers this process is setting up, held
     /// open from their creation (`prepare_netns`) until the setup is done
     /// (`release_held`): the monitor holds them after.
@@ -282,17 +285,6 @@ pub struct ContainerNetworks {
     monitors: std::sync::Mutex<HashMap<String, i32>>,
     /// The namespaces of the containers, who they are and who holds them.
     pub(super) records: Records,
-}
-
-/// A pasta that starts while the container is being created.
-struct EarlyPasta {
-    started: tokio::task::JoinHandle<std::io::Result<()>>,
-    argv: Vec<String>,
-    /// The namespace pasta was started on: `/proc/PID/fd/N` of the monitor,
-    /// which holds it for as long as it is the container's.
-    netns: PathBuf,
-    pid_file: PathBuf,
-    log_file: PathBuf,
 }
 
 /// What a container joins, from the database: its own file, or the namespace
@@ -539,7 +531,9 @@ fn ifnames(options: &[NetOptions]) -> NetworkResult<Vec<String>> {
 type NamedNet = (String, NetOptions);
 
 /// The networks of a request: the mode and the bridge networks.
-fn parse_modes(req: &NetRequest) -> NetworkResult<(Mode, Vec<NamedNet>, Vec<String>, bool)> {
+fn parse_modes(
+    req: &NetRequest,
+) -> NetworkResult<(Option<NetworkDriver>, Vec<NamedNet>, Vec<String>, bool)> {
     // `a,b` is a list of networks
     let names: Vec<NetworkMode> = if !req.networks.is_empty() {
         req.networks
@@ -564,15 +558,15 @@ fn parse_modes(req: &NetRequest) -> NetworkResult<(Mode, Vec<NamedNet>, Vec<Stri
                 // `default` is the default mode.
                 implicit = *n != NetworkMode::Bridge(None);
                 bridges.push((String::new(), NetOptions::default()));
-                Mode::Bridge
+                Some(NetworkDriver::Bridge)
             }
             // the default network, with options
             NetworkMode::Bridge(Some(options)) => {
                 bridges.push((String::new(), NetOptions::parse("bridge", options)?));
-                Mode::Bridge
+                Some(NetworkDriver::Bridge)
             }
-            NetworkMode::Host => Mode::Host,
-            NetworkMode::Off => Mode::None,
+            NetworkMode::Host => Some(NetworkDriver::Host),
+            NetworkMode::Off => Some(NetworkDriver::None),
             NetworkMode::Pasta(options) => {
                 pasta_options.extend(
                     options
@@ -581,10 +575,10 @@ fn parse_modes(req: &NetRequest) -> NetworkResult<(Mode, Vec<NamedNet>, Vec<Stri
                         .filter(|o| !o.is_empty())
                         .map(String::from),
                 );
-                Mode::Pasta
+                Some(NetworkDriver::Pasta)
             }
             NetworkMode::Provider(_) => continue,
-            NetworkMode::Container(_) | NetworkMode::Ns(_) => Mode::Other,
+            NetworkMode::Container(_) | NetworkMode::Ns(_) => None,
             NetworkMode::Network(n) if n == "slirp4netns" || n.starts_with("slirp4netns:") => {
                 return Err(NetworkError::InvalidConfig(
                     "the network mode slirp4netns is not supported: use pasta (`--network pasta`), \
@@ -603,7 +597,7 @@ fn parse_modes(req: &NetRequest) -> NetworkResult<(Mode, Vec<NamedNet>, Vec<Stri
                     )));
                 }
                 bridges.push((name.to_string(), NetOptions::default()));
-                Mode::Cni
+                Some(NetworkDriver::Cni)
             }
             // a network by name and its options (`pod` is no name of one:
             // found as a network)
@@ -620,23 +614,26 @@ fn parse_modes(req: &NetRequest) -> NetworkResult<(Mode, Vec<NamedNet>, Vec<Stri
                     )));
                 }
                 bridges.push((name.to_string(), NetOptions::parse(name, options)?));
-                Mode::Bridge
+                Some(NetworkDriver::Bridge)
             }
         };
         mode = Some(match (mode, m) {
             (None, m) => m,
             (Some(a), b) if a == b => a,
             // pasta or a bridge with an overlay: the overlay is set up apart.
-            (Some(a), Mode::Other) | (Some(Mode::Other), a) => a,
+            (Some(a), None) | (Some(None), a) => a,
             (Some(a), b) => {
+                let word = |m: Option<NetworkDriver>| m.map_or("", NetworkDriver::as_str);
                 return Err(NetworkError::InvalidConfig(format!(
-                    "the network modes {a:?} and {b:?} cannot be combined"
-                )))
+                    "the network modes {} and {} cannot be combined",
+                    word(a),
+                    word(b)
+                )));
             }
         });
     }
     // Only an overlay: not ours.
-    let mode = mode.unwrap_or(Mode::Other);
+    let mode = mode.flatten();
     Ok((
         mode,
         bridges,
@@ -649,15 +646,22 @@ impl ContainerNetworks {
     pub fn new(db: Database, opts: EngineOptions) -> Result<Self, velarx_base::ids::IdsError> {
         let run = opts.state_dir.join("networks");
         let rootless = !owns_network_namespace()?;
+        let rootless_netns = rootless && rustix::process::geteuid().is_root();
+        let pasta = std::sync::Arc::<pasta::Supervisor>::default();
         let bridge = BridgeOptions {
             state_dir: run.clone(),
             firewall: Firewall {
                 table: opts.table.clone(),
             },
-            dns_exe: opts.dns_exe.clone(),
+            helper_exe: opts.helper_exe.clone(),
             netns: None,
+            rootless: rootless_netns.then(|| Rootless {
+                run: run.clone(),
+                db: opts.db_path.clone(),
+                own_scope: false,
+                supervisor: Some(pasta.clone()),
+            }),
         };
-        let rootless_netns = rootless && rustix::process::geteuid().is_root();
         let cni = velarx_netkernel::cni::CniConfig {
             conf_dir: opts.cni.conf_dir,
             bin_dirs: opts.cni.bin_dirs,
@@ -665,29 +669,28 @@ impl ContainerNetworks {
             timeout: std::time::Duration::from_secs(opts.cni.timeout_secs),
         };
         let pool_dir = opts.state_dir.join("netns-pool");
+        let drivers = Drivers {
+            bridge,
+            cni,
+            supervisor: Some(pasta.clone()),
+        };
         let detach = Detach {
             run: run.clone(),
             pool_dir: pool_dir.clone(),
             state_dir: opts.state_dir.clone(),
             db: opts.db_path.clone(),
-            bridge: bridge.clone(),
+            drivers: drivers.clone(),
             cfg: opts.bridge.clone(),
-            cni: cni.clone(),
-            rootless,
-            rootless_netns,
             providers: opts.providers,
         };
         Ok(Self {
             db,
             cfg: opts.bridge,
-            run,
-            db_path: opts.db_path.clone(),
-            bridge,
-            cni,
+            drivers,
             detach,
             rootless,
             rootless_netns,
-            pasta: std::sync::Arc::default(),
+            pasta,
             early_pasta: std::sync::Mutex::new(HashMap::new()),
             held: std::sync::Mutex::new(HashMap::new()),
             prepared: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -715,63 +718,7 @@ impl ContainerNetworks {
             }
             pasta::require_pasta()?;
         }
-        Ok(&self.bridge)
-    }
-
-    /// `rootless_netns::keep` off the async threads: it waits for a release
-    /// under way.
-    async fn keep_rootless_netns(&self) -> NetworkResult<std::fs::File> {
-        let run = self.run.clone();
-        Ok(
-            tokio::task::spawn_blocking(move || velarx_netkernel::rootless_netns::keep(&run))
-                .await
-                .map_err(|e| NetworkError::Netlink(e.to_string()))??,
-        )
-    }
-
-    /// The rootless network namespace, made and connected to the host by
-    /// pasta if needed: the process that holds it (`rootless_netns`) and
-    /// the pasta live until the namespace is released.
-    async fn ensure_rootless_netns(&self) -> NetworkResult<PathBuf> {
-        // (a release does not take it away while its pasta is started)
-        let _keep = self.keep_rootless_netns().await?;
-        let run = self.run.clone();
-        let db = self.db_path.clone();
-        let pid_file = velarx_netkernel::rootless_netns::pasta_pid_file(&self.run);
-        let log_file = self.run.join("rootless-netns.pasta.log");
-        let (pf, lf) = (pid_file.clone(), log_file.clone());
-        let own_scope = super::rootless_netns::wants_own_scope();
-        let started = tokio::task::spawn_blocking(
-            move || -> NetworkResult<(PathBuf, Option<Vec<String>>)> {
-                std::fs::create_dir_all(&run)?;
-                let _lock = bridge::lock_networks(&run)?;
-                let (p, started) = super::rootless_netns::start(&run, &db, own_scope)?;
-                if started {
-                    // (a pasta that runs is on the holder before this one,
-                    // or on a namespace that is gone: it is waited for, its
-                    // tap device would make the next pasta fail)
-                    velarx_netkernel::pasta::stop(&pf, true);
-                }
-                velarx_netkernel::dnsrec::set_upstream(&run, pasta::PASTA_DNS)?;
-                if velarx_netkernel::pasta::is_running(&pf) {
-                    return Ok((p, None));
-                }
-                let prog = pasta::require_pasta()?;
-                let as_root = rustix::process::geteuid().is_root();
-                let plan = pasta::plan(&prog, &[], None, &[], as_root);
-                pasta::start(&plan.argv, &p, &pf, &lf)?;
-                Ok((p, Some(plan.argv)))
-            },
-        )
-        .await
-        .map_err(|e| NetworkError::Netlink(e.to_string()))??;
-        let (path, argv) = started;
-        if let Some(argv) = argv {
-            info!("the rootless network namespace is connected by pasta");
-            self.pasta
-                .watch("rootless-netns", argv, &path, &pid_file, &log_file);
-        }
-        Ok(path)
+        Ok(&self.drivers.bridge)
     }
 
     /// Before the monitor of the container `id` is started: the rootless
@@ -781,36 +728,18 @@ impl ContainerNetworks {
     /// holds it when that is killed.  None for the other modes.
     pub async fn bridge_netns_for(&self, id: &str) -> NetworkResult<Option<std::os::fd::OwnedFd>> {
         Self::check_id(id)?;
-        if !(self.rootless && self.rootless_netns) {
+        let Some(rootless) = self.drivers()?.bridge.rootless else {
             return Ok(None);
-        }
+        };
         let Some(spec) = self.spec(id).await? else {
             return Ok(None);
         };
-        if spec.mode != Mode::Bridge {
+        if spec.mode != Some(NetworkDriver::Bridge) {
             return Ok(None);
         }
-        // (a release does not take the namespace away until it is opened)
-        let _keep = self.keep_rootless_netns().await?;
-        self.ensure_rootless_netns().await?;
-        let run = self.run.clone();
-        let db = self.db_path.clone();
-        let found = tokio::task::spawn_blocking(move || {
-            velarx_netkernel::rootless_netns::locate(&run, &db, velarx_nsid::tree::members)
-        })
-        .await
-        .map_err(|e| NetworkError::Netlink(e.to_string()))??;
-        Ok(found.map(|f| f.ns))
-    }
-
-    /// The options to set up bridges with: for a rootless engine, in the
-    /// rootless network namespace.
-    pub(super) async fn opts(&self) -> NetworkResult<BridgeOptions> {
-        let mut o = self.bridge_opts()?.clone();
-        if self.rootless {
-            o.netns = Some(self.ensure_rootless_netns().await?);
-        }
-        Ok(o)
+        tokio::task::spawn_blocking(move || rootless.open())
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))?
     }
 
     /// Run `check` on a netlink socket where the bridges are: the rootless
@@ -824,22 +753,15 @@ impl ContainerNetworks {
             + Send
             + 'static,
     ) -> NetworkResult<()> {
-        let rootless = self.rootless && self.rootless_netns;
-        let _keep = if rootless {
-            Some(self.keep_rootless_netns().await?)
-        } else {
-            None
-        };
-        let run = self.run.clone();
-        let db = self.db_path.clone();
+        let rootless = self.drivers.bridge.rootless.clone();
         tokio::task::spawn_blocking(move || -> NetworkResult<()> {
             let check = move || check(&mut velarx_netkernel::netlink::Netlink::open()?);
-            let ns = if rootless {
-                velarx_netkernel::rootless_netns::path_in(&run, &db, velarx_nsid::tree::members)?
-            } else {
-                None
+            let Some(r) = rootless else {
+                return check();
             };
-            match ns {
+            // (kept from a release until the check is done)
+            let _keep = velarx_netkernel::rootless_netns::keep(&r.run)?;
+            match r.path()? {
                 None => check(),
                 Some(p) => {
                     let ns = std::fs::File::open(&p)?;
@@ -941,7 +863,7 @@ impl ContainerNetworks {
         // The default when nothing is asked: pasta when rootless (as podman,
         // bridges are asked for), the default bridge as root.
         if implicit && self.rootless {
-            mode = Mode::Pasta;
+            mode = Some(NetworkDriver::Pasta);
         }
         let shareable = req
             .annotations
@@ -949,15 +871,20 @@ impl ContainerNetworks {
             .map(String::as_str)
             == Some("true");
         let mut ports = req.ports.clone();
-        if !ports.is_empty() && !matches!(mode, Mode::Pasta | Mode::Bridge | Mode::Cni) {
+        if !ports.is_empty()
+            && !matches!(
+                mode,
+                Some(NetworkDriver::Pasta) | Some(NetworkDriver::Bridge) | Some(NetworkDriver::Cni)
+            )
+        {
             return bad("port mappings need the pasta, a bridge or a CNI network mode");
         }
-        let cni = if mode == Mode::Cni {
+        let cni = if mode == Some(NetworkDriver::Cni) {
             bridges.first().map(|b| b.0.clone()).unwrap_or_default()
         } else {
             String::new()
         };
-        if mode == Mode::Cni {
+        if mode == Some(NetworkDriver::Cni) {
             if self.rootless {
                 return bad("CNI networks need a daemon running as root");
             }
@@ -966,7 +893,7 @@ impl ContainerNetworks {
                     return bad(&format!("invalid pod CIDR `{r}`"));
                 }
             }
-            let (cfg, name) = (self.cni.clone(), cni.clone());
+            let (cfg, name) = (self.drivers.cni.clone(), cni.clone());
             let pod = |k: &str| req.annotations.get(k).cloned().unwrap_or_default();
             let asks = velarx_netkernel::cni::Attachment {
                 pod_name: pod("io.kubernetes.pod.name"),
@@ -998,7 +925,10 @@ impl ContainerNetworks {
                 let mac = addr::parse_mac(m).ok_or_else(|| {
                     NetworkError::InvalidConfig(format!("invalid MAC address `{m}`"))
                 })?;
-                if !matches!(mode, Mode::Pasta | Mode::Bridge) {
+                if !matches!(
+                    mode,
+                    Some(NetworkDriver::Pasta) | Some(NetworkDriver::Bridge)
+                ) {
                     return bad("a MAC address needs the pasta or a bridge network mode");
                 }
                 Some(addr::format_mac(&mac))
@@ -1007,7 +937,7 @@ impl ContainerNetworks {
         };
         let ip = match req.ip.as_deref().filter(|i| !i.is_empty()) {
             Some(i) => {
-                if mode != Mode::Bridge {
+                if mode != Some(NetworkDriver::Bridge) {
                     return bad("a static address needs a bridge network");
                 }
                 Some(i.parse::<Ipv4Addr>().map_err(|_| {
@@ -1018,7 +948,7 @@ impl ContainerNetworks {
         };
         let ip6 = match req.ip6.as_deref().filter(|i| !i.is_empty()) {
             Some(i) => {
-                if mode != Mode::Bridge {
+                if mode != Some(NetworkDriver::Bridge) {
                     return bad("a static address needs a bridge network");
                 }
                 Some(i.parse::<Ipv6Addr>().map_err(|_| {
@@ -1027,7 +957,7 @@ impl ContainerNetworks {
             }
             None => None,
         };
-        if mode == Mode::Bridge {
+        if mode == Some(NetworkDriver::Bridge) {
             if bridges.len() > 1 && (ip.is_some() || ip6.is_some() || mac.is_some()) {
                 return bad(
                     "--ip, --ip6 and --mac-address can only be set for a single network: give \
@@ -1048,7 +978,7 @@ impl ContainerNetworks {
             }
         }
         if shareable {
-            if mode != Mode::Bridge {
+            if mode != Some(NetworkDriver::Bridge) {
                 return bad("a shareable network namespace needs bridge networks");
             }
             if !ports.is_empty() {
@@ -1067,14 +997,14 @@ impl ContainerNetworks {
                 return bad("a shareable network namespace cannot name its interfaces");
             }
         }
-        if mode == Mode::Pasta {
+        if mode == Some(NetworkDriver::Pasta) {
             pasta::check_options(&pasta_options).map_err(NetworkError::InvalidConfig)?;
             pasta::require_pasta()?;
         }
         let mut nets = Vec::new();
         let mut options = Vec::new();
         let mut names = Vec::new();
-        if mode == Mode::Bridge {
+        if mode == Some(NetworkDriver::Bridge) {
             self.bridge_opts()?;
             for (name, o) in bridges {
                 let n = self.lookup(&name).await?;
@@ -1092,16 +1022,22 @@ impl ContainerNetworks {
                 options.push(o);
             }
             names = ifnames(&options)?;
-            if nets.iter().any(|n| n.macvlan.is_some()) {
-                if self.rootless {
-                    return bad("macvlan networks need root");
-                }
-                if shareable {
-                    return bad("a shareable network namespace cannot be on a macvlan network");
-                }
-                if !ports.is_empty() {
-                    return bad("ports cannot be published on a macvlan network");
-                }
+            // (the ports are published through the first network)
+            let words = |n: &NetworkDef| self.drivers.network(n.net_def()).words();
+            if let Some(n) = nets.iter().find(|n| shareable && !words(n).shareable) {
+                return bad(&format!(
+                    "a shareable network namespace cannot be on the network `{}`",
+                    n.name
+                ));
+            }
+            if let Some(n) = nets
+                .first()
+                .filter(|n| !ports.is_empty() && !words(n).ports)
+            {
+                return bad(&format!(
+                    "ports cannot be published on the network `{}`",
+                    n.name
+                ));
             }
             if shareable && nets.iter().any(|n| n.subnet6.is_some()) {
                 return bad("a shareable network namespace needs IPv4-only networks");
@@ -1121,7 +1057,7 @@ impl ContainerNetworks {
                     p.proto.as_str().to_string(),
                 ));
             }
-            if mode == Mode::Bridge
+            if mode == Some(NetworkDriver::Bridge)
                 && matches!(p.host_ip, Some(IpAddr::V6(_)))
                 && !nets.first().is_some_and(|n| n.subnet6.is_some())
             {
@@ -1142,14 +1078,19 @@ impl ContainerNetworks {
         if !req.name.is_empty() {
             aliases.push(req.name.clone());
         }
-        if !req.aliases.is_empty() && matches!(mode, Mode::Pasta | Mode::Host | Mode::None) {
+        if !req.aliases.is_empty()
+            && matches!(
+                mode,
+                Some(NetworkDriver::Pasta) | Some(NetworkDriver::Host) | Some(NetworkDriver::None)
+            )
+        {
             return Err(NetworkError::InvalidConfig(
                 "networks and static ip/mac address can only be used with Bridge mode networking"
                     .into(),
             ));
         }
         aliases.extend(req.aliases.iter().filter(|a| !a.is_empty()).cloned());
-        if mode == Mode::Bridge {
+        if mode == Some(NetworkDriver::Bridge) {
             for a in req.implicit_aliases.iter().filter(|a| !a.is_empty()) {
                 if !aliases.contains(a) {
                     aliases.push(a.clone());
@@ -1158,7 +1099,7 @@ impl ContainerNetworks {
         }
 
         let etc = match mode {
-            Mode::Bridge => {
+            Some(NetworkDriver::Bridge) => {
                 let dns: Vec<String> = nets
                     .iter()
                     .filter(|n| n.dns)
@@ -1187,7 +1128,7 @@ impl ContainerNetworks {
                     address: None,
                 }
             }
-            Mode::Pasta => {
+            Some(NetworkDriver::Pasta) => {
                 let p = pasta::require_pasta()?;
                 // (the options of the user: their `--dns-forward` is the
                 // name server, their `--map-guest-addr` the host)
@@ -1201,7 +1142,7 @@ impl ContainerNetworks {
                 }
             }
             // `container:`, `ns:`, `cni:`: the host's resolvers.
-            Mode::Other | Mode::Cni => EtcInfo {
+            None | Some(NetworkDriver::Cni) => EtcInfo {
                 keep_host_servers: true,
                 ..EtcInfo::default()
             },
@@ -1229,23 +1170,27 @@ impl ContainerNetworks {
                     .map(|(_, (n, name))| (n.id.clone(), name))
                     .collect(),
                 shareable,
-                pasta_options,
-                cni,
-                cni_pod: req
-                    .annotations
-                    .iter()
-                    .filter(|(k, _)| CNI_POD_KEYS.contains(&k.as_str()))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                cni_annotations: if mode == Mode::Cni {
-                    req.cni_annotations.clone()
-                } else {
-                    BTreeMap::new()
+                pasta: PastaOptions {
+                    options: pasta_options,
                 },
-                cni_ip_ranges: if mode == Mode::Cni {
-                    req.cni_ip_ranges.clone()
-                } else {
-                    Vec::new()
+                cni: CniOptions {
+                    network: cni,
+                    pod: req
+                        .annotations
+                        .iter()
+                        .filter(|(k, _)| CNI_POD_KEYS.contains(&k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    annotations: if mode == Some(NetworkDriver::Cni) {
+                        req.cni_annotations.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    ip_ranges: if mode == Some(NetworkDriver::Cni) {
+                        req.cni_ip_ranges.clone()
+                    } else {
+                        Vec::new()
+                    },
                 },
             },
             nets,
@@ -1445,12 +1390,12 @@ impl ContainerNetworks {
                 });
             }
             if out.is_empty()
-                && spec.mode == Mode::Pasta
+                && spec.mode == Some(NetworkDriver::Pasta)
                 && (alive.contains(id) || self.held(id).is_some())
             {
                 out.extend(self.pasta_interface(id).await);
             }
-            if spec.mode == Mode::Cni {
+            if spec.mode == Some(NetworkDriver::Cni) {
                 out.extend(self.cni_interfaces(id));
             }
             all.insert(id.clone(), out);
@@ -1518,7 +1463,7 @@ impl ContainerNetworks {
         Ok(match self.spec(id).await? {
             // Rootless, the forwarder holds them.
             // A port on ::1 is the forwarder's (see `setup`).
-            Some(s) if s.mode == Mode::Bridge && !self.rootless => s
+            Some(s) if s.mode == Some(NetworkDriver::Bridge) && !self.rootless => s
                 .ports
                 .into_iter()
                 .filter(|p| !p.starts_with("[::1]:"))
@@ -1705,11 +1650,11 @@ impl ContainerNetworks {
             return Ok(None);
         };
         match spec.mode {
-            Mode::Pasta => {
+            Some(NetworkDriver::Pasta) => {
                 pasta::require_pasta()?;
             }
-            Mode::Bridge if !spec.shareable => {}
-            Mode::Cni => {}
+            Some(NetworkDriver::Bridge) if !spec.shareable => {}
+            Some(NetworkDriver::Cni) => {}
             _ => return Ok(None),
         }
         // (the exit of the last run is recorded, and its network torn down,
@@ -1732,40 +1677,16 @@ impl ContainerNetworks {
         let Some(spec) = self.spec(id).await? else {
             return Ok(());
         };
-        if spec.mode != Mode::Pasta {
+        if spec.mode != Some(NetworkDriver::Pasta) {
             return Ok(());
         }
         let netns = PathBuf::from(velarx_nsid::path_in(monitor, fd));
-        let prog = pasta::require_pasta()?;
-        let plan = pasta::plan(
-            &prog,
-            &spec.port_specs()?,
-            spec.mac.as_deref(),
-            &spec.pasta_options,
-            rustix::process::geteuid().is_root(),
-        );
-        std::fs::create_dir_all(self.run.join("pasta"))?;
-        let (pid_file, log_file) = (self.pasta_file(id, "pid"), self.pasta_file(id, "log"));
-        let (argv, ns, pf, lf) = (
-            plan.argv.clone(),
-            netns.clone(),
-            pid_file.clone(),
-            log_file.clone(),
-        );
-        let started = tokio::task::spawn_blocking(move || pasta::start(&argv, &ns, &pf, &lf));
+        let all = self.attachments(id, &spec).await?;
+        let started = tokio::task::spawn_blocking(move || attach_all(&netns, &all));
         self.early_pasta
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                id.to_string(),
-                EarlyPasta {
-                    started,
-                    argv: plan.argv,
-                    netns,
-                    pid_file,
-                    log_file,
-                },
-            );
+            .insert(id.to_string(), started);
         Ok(())
     }
 
@@ -1781,11 +1702,14 @@ impl ContainerNetworks {
         let Some(spec) = self.spec(id).await? else {
             return Ok(None);
         };
-        if !matches!(spec.mode, Mode::Bridge | Mode::Cni) {
+        if !matches!(
+            spec.mode,
+            Some(NetworkDriver::Bridge) | Some(NetworkDriver::Cni)
+        ) {
             return Ok(None);
         }
-        if spec.mode == Mode::Bridge {
-            self.opts().await?;
+        if spec.mode == Some(NetworkDriver::Bridge) {
+            self.bridge_opts()?;
         }
         let Some(ns) = self.prepare_netns(id).await? else {
             return Ok(None);
@@ -1812,22 +1736,13 @@ impl ContainerNetworks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
-        if let Some(early) = early {
-            let started = early
-                .started
+        if let Some(started) = early {
+            started
                 .await
-                .map_err(|e| NetworkError::Netlink(e.to_string()))?;
+                .map_err(|e| NetworkError::Netlink(e.to_string()))??;
             velarx_base::trace::point("network pasta started");
-            started?;
-            self.pasta.watch(
-                id,
-                early.argv,
-                &early.netns,
-                &early.pid_file,
-                &early.log_file,
-            );
             return Ok(Some(NetworkStatus {
-                mode: Mode::Pasta,
+                mode: Some(NetworkDriver::Pasta),
                 interfaces: Vec::new(),
                 prepared: false,
             }));
@@ -1875,173 +1790,59 @@ impl ContainerNetworks {
         ns: &Netns,
         pid: Option<i32>,
     ) -> NetworkResult<Option<NetworkStatus>> {
-        match spec.mode {
-            Mode::Bridge => {
-                // (a release of the namespace waits for the end of the setup)
-                let _keep = if self.rootless && self.rootless_netns {
-                    Some(self.keep_rootless_netns().await?)
-                } else {
-                    None
-                };
-                let opts = self.opts().await?;
-                let pin = ns.path();
-                self.assign_missing_ips(id).await?;
-                let Some(input) = self.bridge_input(id, None).await? else {
-                    return Err(NetworkError::InvalidConfig(
-                        "the container is not attached to any network".into(),
-                    ));
-                };
-                self.bridge_setup(&opts, &pin, &input).await?;
-                // Rootless: the host ports go through a forwarder.
-                if let (Some(rootless_ns), false, Some(first)) = (
-                    opts.netns.clone(),
-                    input.ports.is_empty(),
-                    input.attachments.first(),
-                ) {
-                    std::fs::create_dir_all(self.run.join("portfwd"))?;
-                    let (exe, pid_file) = (opts.dns_exe.clone(), self.portfwd_pid(id));
-                    let (cid, ip, ports) = (id.to_string(), first.ip, input.ports.clone());
-                    let r = tokio::task::spawn_blocking(move || {
-                        let ip = IpAddr::V4(ip);
-                        super::portfwd::start(&exe, Some(&rootless_ns), &cid, ip, &ports, &pid_file)
-                    })
-                    .await
-                    .map_err(|e| NetworkError::Netlink(e.to_string()))?;
-                    if let Err(e) = r {
-                        let path = pin.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            bridge::teardown(&opts, Some(&path), &input, NetnsFate::Stays)
-                        })
-                        .await;
-                        return Err(e.into());
-                    }
-                }
-                // Rootful dual stack: the ports published on all the
-                // addresses (or on ::1) are on ::1 through a forwarder, as
-                // the firewall cannot route the loopback to a bridge.
-                let loopback6: Vec<PortSpec> = input
-                    .ports
-                    .iter()
-                    .filter(|p| {
-                        p.host_ip
-                            .is_none_or(|h| h == IpAddr::V6(Ipv6Addr::LOCALHOST))
-                    })
-                    .map(|p| PortSpec {
-                        host_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-                        ..p.clone()
-                    })
-                    .collect();
-                let first6 = input.attachments.first().and_then(|a| a.ip6);
-                if let (None, Some(ip6), false) = (&opts.netns, first6, loopback6.is_empty()) {
-                    std::fs::create_dir_all(self.run.join("portfwd"))?;
-                    let (exe, pid_file) = (opts.dns_exe.clone(), self.portfwd_pid(id));
-                    let cid = id.to_string();
-                    let r = tokio::task::spawn_blocking(move || {
-                        let ip = IpAddr::V6(ip6);
-                        super::portfwd::start(&exe, None, &cid, ip, &loopback6, &pid_file)
-                    })
-                    .await
-                    .map_err(|e| NetworkError::Netlink(e.to_string()))?;
-                    if let Err(e) = r {
-                        let path = pin.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            bridge::teardown(&opts, Some(&path), &input, NetnsFate::Stays)
-                        })
-                        .await;
-                        return Err(e.into());
-                    }
-                }
-                info!("bridge networks of {id} set up");
-                Ok(Some(NetworkStatus {
-                    mode: Mode::Bridge,
-                    interfaces: self.interfaces(id).await?,
-                    prepared: false,
-                }))
-            }
-            Mode::Pasta => {
-                // (a pasta that ended with its namespace is not to be started
-                // again)
-                self.unwatch(id).await?;
-                // Not started before the runtime: the container has a user
-                // namespace of its own, and its namespace is the process's.
-                // (a path that lasts as long as the container: its monitor's
-                // descriptor, else, a pasta ending with the process of its
-                // path, the one of its init)
-                let path = self.records.load(id).ok().and_then(|stored| {
-                    stored
-                        .holders
-                        .iter()
-                        .filter(|h| h.role == "monitor")
-                        .filter(|h| velarx_nsid::start_time(h.pid) == Some(h.start))
-                        .find_map(|h| {
-                            let at = ns.fd_in(h.pid as u32)?;
-                            Some(PathBuf::from(velarx_nsid::path_in(h.pid as u32, at)))
-                        })
-                });
-                let path = match (path, pid) {
-                    (Some(path), _) => path,
-                    (None, Some(pid)) => PathBuf::from(format!("/proc/{pid}/ns/net")),
-                    (None, None) => {
-                        return Err(NetworkError::InvalidConfig(format!(
-                            "no process for the network of {id}"
-                        )))
-                    }
-                };
-                let prog = pasta::require_pasta()?;
-                let ports = spec.port_specs()?;
-                let as_root = rustix::process::geteuid().is_root();
-                let plan = pasta::plan(
-                    &prog,
-                    &ports,
-                    spec.mac.as_deref(),
-                    &spec.pasta_options,
-                    as_root,
-                );
-                std::fs::create_dir_all(self.run.join("pasta"))?;
-                let (pid_file, log_file) = (self.pasta_file(id, "pid"), self.pasta_file(id, "log"));
-                let (argv, ns, pf, lf) = (
-                    plan.argv.clone(),
-                    path.clone(),
-                    pid_file.clone(),
-                    log_file.clone(),
-                );
-                tokio::task::spawn_blocking(move || pasta::start(&argv, &ns, &pf, &lf))
-                    .await
-                    .map_err(|e| NetworkError::Netlink(e.to_string()))??;
-                velarx_base::trace::point("network pasta started");
-                self.pasta.watch(id, plan.argv, &path, &pid_file, &log_file);
-                Ok(Some(NetworkStatus {
-                    mode: Mode::Pasta,
-                    interfaces: Vec::new(),
-                    prepared: false,
-                }))
-            }
-            Mode::Cni => {
-                self.cni_add(id, spec, &ns.path()).await?;
-                info!("CNI network of {id} set up");
-                Ok(Some(NetworkStatus {
-                    mode: Mode::Cni,
-                    interfaces: self.interfaces(id).await?,
-                    prepared: false,
-                }))
-            }
-            _ => Ok(None),
+        let path = match spec.mode {
+            Some(NetworkDriver::Bridge | NetworkDriver::Cni) => ns.path(),
+            Some(NetworkDriver::Pasta) => self.lasting_path(id, ns, pid)?,
+            _ => return Ok(None),
+        };
+        if spec.mode == Some(NetworkDriver::Bridge) {
+            self.assign_missing_ips(id).await?;
         }
+        let all = self.attachments(id, spec).await?;
+        if all.is_empty() {
+            return Err(NetworkError::InvalidConfig(
+                "the container is not attached to any network".into(),
+            ));
+        }
+        tokio::task::spawn_blocking(move || attach_all(&path, &all))
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))??;
+        info!("the network of {id} is set up");
+        Ok(Some(NetworkStatus {
+            mode: spec.mode,
+            // (pasta's: what the host has, read when asked)
+            interfaces: match spec.mode {
+                Some(NetworkDriver::Pasta) => Vec::new(),
+                _ => self.interfaces(id).await?,
+            },
+            prepared: false,
+        }))
     }
 
-    /// ADD of the CNI network of the container ID, whose namespace is pinned.
-    async fn cni_add(&self, id: &str, spec: &NetSpec, pin: &Path) -> NetworkResult<()> {
-        let (cfg, name) = (self.cni.clone(), spec.cni.clone());
-        let attachment = cni_attachment(id, spec, Some(pin))?;
-        tokio::task::spawn_blocking(move || {
-            let net =
-                velarx_netkernel::cni::load(&cfg, Some(name.as_str()).filter(|n| !n.is_empty()))?;
-            velarx_netkernel::cni::add(&cfg, &net, &attachment)
-        })
-        .await
-        .map_err(|e| NetworkError::Netlink(e.to_string()))?
-        .map(|_| ())
-        .map_err(|e| NetworkError::Cni(e.to_string()))
+    /// The path of the namespace NS of the container ID that lasts as long
+    /// as the container, for a pasta not started before the runtime (the
+    /// container has a user namespace of its own, and its namespace is the
+    /// process's): its monitor's descriptor, else, a pasta ending with the
+    /// process of its path, the one of its init PID.
+    fn lasting_path(&self, id: &str, ns: &Netns, pid: Option<i32>) -> NetworkResult<PathBuf> {
+        let path = self.records.load(id).ok().and_then(|stored| {
+            stored
+                .holders
+                .iter()
+                .filter(|h| h.role == "monitor")
+                .filter(|h| velarx_nsid::start_time(h.pid) == Some(h.start))
+                .find_map(|h| {
+                    let at = ns.fd_in(h.pid as u32)?;
+                    Some(PathBuf::from(velarx_nsid::path_in(h.pid as u32, at)))
+                })
+        });
+        match (path, pid) {
+            (Some(path), _) => Ok(path),
+            (None, Some(pid)) => Ok(PathBuf::from(format!("/proc/{pid}/ns/net"))),
+            (None, None) => Err(NetworkError::InvalidConfig(format!(
+                "no process for the network of {id}"
+            ))),
+        }
     }
 
     /// DEL of the CNI attachments the cache has for containers that do not
@@ -2063,7 +1864,7 @@ impl ContainerNetworks {
             .filter(|c| c.state.is_alive())
             .map(|c| c.id)
             .collect();
-        let cfg = self.cni.clone();
+        let cfg = self.drivers.cni.clone();
         let records = self.records.clone();
         let released = tokio::task::spawn_blocking(move || {
             velarx_netkernel::cni::gc(&cfg, &|id| cni_attachment_live(&running, &records, id))
@@ -2087,7 +1888,7 @@ impl ContainerNetworks {
                 "CNI networks need a daemon running as root".into(),
             ));
         }
-        let (cfg, name) = (self.cni.clone(), name.to_string());
+        let (cfg, name) = (self.drivers.cni.clone(), name.to_string());
         tokio::task::spawn_blocking(move || {
             let net = match velarx_netkernel::cni::load(&cfg, Some(name.as_str()).filter(|n| !n.is_empty())) {
                 Ok(net) => net,
@@ -2117,7 +1918,7 @@ impl ContainerNetworks {
             ifname: CNI_IFNAME.to_string(),
             ..Default::default()
         };
-        match velarx_netkernel::cni::cached_result(&self.cni, &a) {
+        match velarx_netkernel::cni::cached_result(&self.drivers.cni, &a) {
             Some((net, Some(result))) => cni_interface(&net.name, &result).into_iter().collect(),
             _ => Vec::new(),
         }
@@ -2154,13 +1955,11 @@ impl ContainerNetworks {
         } = *request;
         Self::check_id(id)?;
         let n = self.lookup(name).await?;
-        if n.macvlan.is_some() && self.rootless {
-            return Err(NetworkError::InvalidConfig(
-                "macvlan networks need root".into(),
-            ));
-        }
         let mut spec = self.spec(id).await?.unwrap_or_default();
-        if !matches!(spec.mode, Mode::Bridge | Mode::None) {
+        if !matches!(
+            spec.mode,
+            Some(NetworkDriver::Bridge) | Some(NetworkDriver::None)
+        ) {
             return Err(NetworkError::InvalidConfig(format!(
                 "the container `{container_name}` does not use bridge networks"
             )));
@@ -2181,7 +1980,7 @@ impl ContainerNetworks {
                 true => Err(NetworkError::AlreadyConnected),
             };
         }
-        if running && spec.mode != Mode::Bridge {
+        if running && spec.mode != Some(NetworkDriver::Bridge) {
             return Err(NetworkError::InvalidConfig(format!(
                 "the container `{container_name}` runs without bridge networks, stop it first"
             )));
@@ -2232,9 +2031,9 @@ impl ContainerNetworks {
             changed = true;
             spec.ifnames.insert(n.id.clone(), ifname);
         }
-        if spec.mode == Mode::None {
+        if spec.mode == Some(NetworkDriver::None) {
             changed = true;
-            spec.mode = Mode::Bridge;
+            spec.mode = Some(NetworkDriver::Bridge);
             if spec.name.is_empty() {
                 spec.name = container_name.to_string();
             }
@@ -2281,7 +2080,7 @@ impl ContainerNetworks {
                 n.name
             )));
         }
-        if live.is_some() && spec.mode == Mode::Bridge {
+        if live.is_some() && spec.mode == Some(NetworkDriver::Bridge) {
             // The published ports go to the address of the first network:
             // they would point to an address given back to the network.
             if !spec.ports.is_empty() && rows.first().is_some_and(|r| r.network_id == n.id) {
@@ -2303,10 +2102,10 @@ impl ContainerNetworks {
         }
         self.db.net_detach(id, &n.id).await?;
         let mut spec = spec;
-        let last = rows.len() == 1 && spec.mode == Mode::Bridge;
+        let last = rows.len() == 1 && spec.mode == Some(NetworkDriver::Bridge);
         if last {
             // (nothing to set up at the next start: the loopback only)
-            spec.mode = Mode::None;
+            spec.mode = Some(NetworkDriver::None);
         }
         let named = spec.macs.remove(&n.id).is_some() | spec.ifnames.remove(&n.id).is_some();
         if named || last {
@@ -2322,65 +2121,55 @@ impl ContainerNetworks {
     pub async fn reload(&self, id: &str) -> NetworkResult<bool> {
         Self::check_id(id)?;
         let spec = self.spec(id).await?.unwrap_or_default();
-        if spec.mode != Mode::Bridge || self.live_netns(id).await.is_none() {
+        if spec.mode != Some(NetworkDriver::Bridge) || self.live_netns(id).await.is_none() {
             return Ok(false);
         }
-        let Some(input) = self.bridge_input(id, None).await? else {
+        let on = self.networks_of(id, &spec, None).await?;
+        if on.is_empty() {
             return Ok(false);
-        };
-        let opts = self.opts().await?;
-        tokio::task::spawn_blocking(move || bridge::reload(&opts, &input))
-            .await
-            .map_err(|e| NetworkError::Netlink(e.to_string()))??;
+        }
+        let opts = self.drivers.bridge.clone();
+        tokio::task::spawn_blocking(move || {
+            // (the bridges have a host side: rules a reload takes away)
+            on.iter()
+                .filter(|n| n.net.macvlan.is_none())
+                .try_for_each(|n| Bridge::new(opts.clone(), n.net.clone()).reload(&n.at))
+        })
+        .await
+        .map_err(|e| NetworkError::Netlink(e.to_string()))??;
         Ok(true)
     }
 
     /// Set up or tear down one network of a running container.
     async fn hot_plug(&self, id: &str, network_id: &str, up: bool) -> NetworkResult<()> {
-        // (a release of the namespace waits for the end of the change)
-        let _keep = if self.rootless && self.rootless_netns {
-            Some(self.keep_rootless_netns().await?)
-        } else {
-            None
-        };
-        let opts = self.opts().await?;
-        let Some(input) = self.bridge_input(id, Some(network_id)).await? else {
+        let spec = self.spec(id).await?.unwrap_or_default();
+        let on = self.networks_of(id, &spec, Some(network_id)).await?;
+        if on.is_empty() {
             return Ok(());
-        };
+        }
         let Some(ns) = self.live_netns(id).await else {
             return Err(NetworkError::InvalidConfig(format!(
                 "the container {id} is not running"
             )));
         };
-        if up {
-            return self.bridge_setup(&opts, &ns.path(), &input).await;
-        }
-        tokio::task::spawn_blocking(move || {
-            bridge::teardown(&opts, Some(&ns.path()), &input, NetnsFate::Stays)
+        let all = self.drivers()?.on(&on);
+        tokio::task::spawn_blocking(move || match up {
+            true => attach_all(&ns.path(), &all),
+            false => detach_all(Some(&ns.path()), &all, NetnsFate::Stays),
         })
         .await
         .map_err(|e| NetworkError::Netlink(e.to_string()))?
-    }
-
-    /// `bridge::setup` off the async threads.
-    async fn bridge_setup(
-        &self,
-        opts: &BridgeOptions,
-        pin: &Path,
-        input: &bridge::BridgeContainer,
-    ) -> NetworkResult<()> {
-        let (o, p, i) = (opts.clone(), pin.to_path_buf(), input.clone());
-        tokio::task::spawn_blocking(move || bridge::setup(&o, &p, &i))
-            .await
-            .map_err(|e| NetworkError::Netlink(e.to_string()))?
     }
 
     /// The network N goes: its pooled namespaces, its bridge, rules, DNS
     /// records and attachments.
     pub async fn network_removed(&self, n: &NetworkDef) -> NetworkResult<()> {
         let def = n.net_def();
-        self.network_gone(&n.id, &n.name, move |opts| {
-            bridge::network_remove(opts, &def)
+        // (a macvlan network leaves nothing on the host)
+        let bridge = n.macvlan.is_none();
+        self.network_gone(&n.id, &n.name, move |opts| match bridge {
+            true => Bridge::new(opts, def).forget(),
+            false => Ok(()),
         })
         .await
     }
@@ -2390,10 +2179,8 @@ impl ContainerNetworks {
     /// the bridge.
     pub async fn network_removed_by_mark(&self, id: &str, name: &str) -> NetworkResult<()> {
         let mark = id.to_string();
-        self.network_gone(id, name, move |opts| {
-            bridge::network_remove_by_mark(opts, &mark)
-        })
-        .await
+        self.network_gone(id, name, move |opts| Bridge::forget_by_id(&opts, &mark))
+            .await
     }
 
     /// The network ID (NAME) goes: its pooled namespaces, what REMOVE takes
@@ -2402,23 +2189,14 @@ impl ContainerNetworks {
         &self,
         id: &str,
         name: &str,
-        remove: impl FnOnce(&BridgeOptions) -> NetworkResult<()> + Send + 'static,
+        remove: impl FnOnce(BridgeOptions) -> NetworkResult<()> + Send + 'static,
     ) -> NetworkResult<()> {
         self.pool_drain(Some(id)).await?;
-        let removed = match self.opts_if_any()? {
-            Some(opts) => tokio::task::spawn_blocking(move || remove(&opts))
-                .await
-                .map_err(|e| NetworkError::Netlink(e.to_string()))?
-                .or_else(|e| match e {
-                    // (released with the last bridge by another removal:
-                    // the bridges of the network went with it)
-                    NetworkError::RootlessNetnsGone => Ok(()),
-                    e => Err(e),
-                })
-                .map_err(|e| NetworkError::Netlink(format!("remove the network {name}: {e}"))),
-            None => Ok(()),
-        };
-        self.release_rootless_netns_if_unused().await;
+        let opts = self.drivers.bridge.clone();
+        let removed = tokio::task::spawn_blocking(move || remove(opts))
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))?
+            .map_err(|e| NetworkError::Netlink(format!("remove the network {name}: {e}")));
         self.db.net_forget_network(id).await?;
         removed
     }
@@ -2428,11 +2206,9 @@ impl ContainerNetworks {
         if !n.dns || !self.bridge_available() {
             return Ok(());
         }
-        let Some(opts) = self.opts_if_any()? else {
-            return Ok(());
-        };
+        let opts = self.drivers.bridge.clone();
         let def = n.net_def();
-        tokio::task::spawn_blocking(move || bridge::network_dns_update(&opts, &def))
+        tokio::task::spawn_blocking(move || Bridge::new(opts, def).update())
             .await
             .map_err(|e| NetworkError::Netlink(e.to_string()))?
     }
@@ -2511,20 +2287,8 @@ impl ContainerNetworks {
         &self.detach
     }
 
-    fn portfwd_pid(&self, id: &str) -> PathBuf {
-        self.detach.portfwd_pid(id)
-    }
-
-    fn pasta_file(&self, id: &str, ext: &str) -> PathBuf {
-        self.detach.pasta_file(id, ext)
-    }
-
     fn check_id(id: &str) -> NetworkResult<()> {
         check_id(id)
-    }
-
-    pub(super) fn opts_if_any(&self) -> NetworkResult<Option<BridgeOptions>> {
-        self.detach.opts_if_any()
     }
 
     pub(super) async fn network_by_id(&self, id: &str) -> NetworkResult<NetworkDef> {
@@ -2533,16 +2297,45 @@ impl ContainerNetworks {
             .await?
     }
 
-    /// The input of the bridge setup of the container: all its networks, or
-    /// ONLY one (connect/disconnect: without the published ports).
-    pub(super) async fn bridge_input(
+    /// The stored networks of the container, whose setup is SPEC: all of
+    /// them, or ONLY one (connect/disconnect: without the published ports).
+    pub(super) async fn networks_of(
         &self,
         id: &str,
+        spec: &NetSpec,
         only: Option<&str>,
-    ) -> NetworkResult<Option<BridgeContainer>> {
-        let (id, only) = (id.to_string(), only.map(String::from));
+    ) -> NetworkResult<Vec<OnNetwork>> {
+        let (id, spec, only) = (id.to_string(), spec.clone(), only.map(String::from));
         self.blocking(move |db, d| {
-            velarx_netdetach::input::bridge_input(db, &d.cfg, &id, only.as_deref())
+            velarx_netdetach::input::networks_of(db, &d.cfg, &id, &spec, only.as_deref())
+        })
+        .await?
+    }
+
+    /// The drivers, where the bridges can be set up (see `bridge_opts`):
+    /// a rootless namespace made now has its holder where the caller says
+    /// (`rootless_netns::in_caller_cgroup`).
+    fn drivers(&self) -> NetworkResult<Drivers> {
+        let mut bridge = self.bridge_opts()?.clone();
+        if let Some(r) = &mut bridge.rootless {
+            r.own_scope = super::rootless_netns::wants_own_scope();
+        }
+        Ok(Drivers {
+            bridge,
+            ..self.drivers.clone()
+        })
+    }
+
+    /// The attachments of the container ID, whose setup is SPEC, each with
+    /// its driver.
+    async fn attachments(&self, id: &str, spec: &NetSpec) -> NetworkResult<Vec<Attached>> {
+        let drivers = match spec.mode {
+            Some(NetworkDriver::Bridge) => self.drivers()?,
+            _ => self.drivers.clone(),
+        };
+        let (id, spec) = (id.to_string(), spec.clone());
+        self.blocking(move |db, d| {
+            velarx_netdetach::input::attachments(db, &d.cfg, &drivers, &id, &spec)
         })
         .await?
     }
@@ -2550,10 +2343,9 @@ impl ContainerNetworks {
     /// Give the rootless network namespace and its pasta up when no bridge
     /// in it has a port (see `Detach::release_if_unused`).
     pub async fn release_rootless_netns_if_unused(&self) {
-        let supervisor = self.pasta.clone();
-        let _ = self
-            .blocking(move |_, d| d.release_if_unused(&|| supervisor.unwatch("rootless-netns")))
-            .await;
+        if let Some(r) = self.drivers.bridge.rootless.clone() {
+            let _ = tokio::task::spawn_blocking(move || r.release_if_unused()).await;
+        }
     }
 
     /// Undo `setup` once the container stopped: stop pasta, tear the bridge
@@ -2565,8 +2357,6 @@ impl ContainerNetworks {
     /// the container ends; this is for the paths where no monitor is.
     pub async fn teardown(&self, id: &str) -> NetworkResult<()> {
         Self::check_id(id)?;
-        // (it may wait for a pasta being started: off the async threads)
-        let _ = self.unwatch(id).await;
         // A pasta started for a container that was not created: it is
         // waited for, to be stopped like the others.
         let early = self
@@ -2574,19 +2364,17 @@ impl ContainerNetworks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
-        if let Some(early) = early {
-            let _ = early.started.await;
+        if let Some(started) = early {
+            let _ = started.await;
         }
         self.prepared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
         let held = self.live_netns(id).await;
-        let (owned, supervisor) = (id.to_string(), self.pasta.clone());
+        let owned = id.to_string();
         let done = self
-            .blocking(move |db, d| {
-                d.release(db, &owned, held, &|| supervisor.unwatch("rootless-netns"))
-            })
+            .blocking(move |db, d| d.release(db, &owned, held))
             .await?;
         self.release_held(id);
         done.map(|_| ())
@@ -2677,7 +2465,7 @@ mod tests {
                 db_path: dir.path().join("db.sqlite"),
                 bridge: BridgeConfig::default(),
                 table: "t".into(),
-                dns_exe: "velarx".into(),
+                helper_exe: "velarx".into(),
                 cni: velarx_config::CniConfig::default(),
                 providers: Vec::new(),
             },
@@ -2685,7 +2473,7 @@ mod tests {
         .unwrap();
         let def = nets.lookup("n1").await.unwrap();
         let spec = NetSpec {
-            mode: Mode::Bridge,
+            mode: Some(NetworkDriver::Bridge),
             ..Default::default()
         };
         db.net_set_container_spec("c1", &serde_json::to_string(&spec).unwrap())
@@ -2700,7 +2488,10 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(nets.spec("c1").await.unwrap().unwrap().mode, Mode::None);
+        assert_eq!(
+            nets.spec("c1").await.unwrap().unwrap().mode,
+            Some(NetworkDriver::None)
+        );
     }
 
     /// A port the pick of another container has recorded is picked again:
@@ -2726,7 +2517,7 @@ mod tests {
                 db_path: dir.path().join("db.sqlite"),
                 bridge: BridgeConfig::default(),
                 table: "t".into(),
-                dns_exe: "velarx".into(),
+                helper_exe: "velarx".into(),
                 cni: velarx_config::CniConfig::default(),
                 providers: Vec::new(),
             },
@@ -2757,42 +2548,6 @@ mod tests {
         assert_eq!(three.ports, [first.to_string()]);
     }
 
-    /// The watch of the pasta of the last run of a container ends before the
-    /// next run makes its namespace (the cleanup command of the monitor,
-    /// another process, tore that run down): a watch that saw its pasta go
-    /// late could start pasta on the namespace of the next run.
-    #[tokio::test]
-    async fn the_watch_of_the_last_run_ends_before_the_next_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open_in_memory().await.unwrap();
-        let nets = ContainerNetworks::new(
-            db,
-            EngineOptions {
-                state_dir: dir.path().to_path_buf(),
-                db_path: dir.path().join("db.sqlite"),
-                bridge: BridgeConfig::default(),
-                table: "t".into(),
-                dns_exe: "velarx".into(),
-                cni: velarx_config::CniConfig::default(),
-                providers: Vec::new(),
-            },
-        )
-        .unwrap();
-        let fake = super::super::pasta::tests::FakePasta::new();
-        fake.start();
-        nets.pasta.watch(
-            "c",
-            fake.argv.clone(),
-            &fake.netns,
-            &fake.pid_file,
-            &fake.log_file,
-        );
-        nets.unwatch("c").await.unwrap();
-        assert!(!nets.pasta.is_watched("c"), "the watch outlived the run");
-        fake.kill();
-        assert!(!fake.started_now(), "pasta was started on the next run");
-    }
-
     /// A rootless engine without pasta in its `$PATH`: nothing in the
     /// default is a fallback.  The default network, `pasta` and a pod's
     /// `pasta` fail with the typed error; `none` and `host` plan as asked.
@@ -2800,7 +2555,7 @@ mod tests {
     async fn rootless_without_pasta_fails_and_does_not_fall_back() {
         let dir = tempfile::tempdir().unwrap();
         let empty = tempfile::tempdir().unwrap();
-        super::super::pasta::tests::search_in(&[empty.path()]);
+        velarx_netkernel::pasta::testing::search_in(&[empty.path()]);
         let db = Database::open_in_memory().await.unwrap();
         let mut nets = ContainerNetworks::new(
             db,
@@ -2809,7 +2564,7 @@ mod tests {
                 db_path: dir.path().join("db.sqlite"),
                 bridge: BridgeConfig::default(),
                 table: "t".into(),
-                dns_exe: "velarx".into(),
+                helper_exe: "velarx".into(),
                 cni: velarx_config::CniConfig::default(),
                 providers: Vec::new(),
             },
@@ -2834,16 +2589,16 @@ mod tests {
             assert_eq!(
                 planned.spec.mode,
                 if mode == "none" {
-                    Mode::None
+                    Some(NetworkDriver::None)
                 } else {
-                    Mode::Host
+                    Some(NetworkDriver::Host)
                 }
             );
         }
         // (with pasta, the default is pasta)
-        super::super::pasta::tests::fake_version(empty.path(), "pasta 2026_10_02.cba3570");
+        velarx_netkernel::pasta::testing::fake_version(empty.path(), "pasta 2026_10_02.cba3570");
         let planned = nets.plan(&req("", &[])).await.unwrap();
-        assert_eq!(planned.spec.mode, Mode::Pasta);
+        assert_eq!(planned.spec.mode, Some(NetworkDriver::Pasta));
     }
 
     fn req(mode: &str, nets: &[&str]) -> NetRequest {
@@ -2865,7 +2620,7 @@ mod tests {
             ("bridge", false),
         ] {
             let (m, _, _, i) = parse_modes(&req(mode, &[])).unwrap();
-            assert_eq!(m, Mode::Bridge, "{mode:?}");
+            assert_eq!(m, Some(NetworkDriver::Bridge), "{mode:?}");
             assert_eq!(i, implicit, "{mode:?}");
         }
     }
@@ -2910,15 +2665,19 @@ mod tests {
         };
         assert_eq!(
             m("", &[]).unwrap(),
-            (Mode::Bridge, vec![String::new()], true)
+            (Some(NetworkDriver::Bridge), vec![String::new()], true)
         );
         assert_eq!(
             m("bridge", &[]).unwrap(),
-            (Mode::Bridge, vec![String::new()], false)
+            (Some(NetworkDriver::Bridge), vec![String::new()], false)
         );
         assert_eq!(
             m("", &["a", "b"]).unwrap(),
-            (Mode::Bridge, vec!["a".into(), "b".into()], false)
+            (
+                Some(NetworkDriver::Bridge),
+                vec!["a".into(), "b".into()],
+                false
+            )
         );
         assert_eq!(
             m("a,b", &[]).unwrap().1,
@@ -2928,22 +2687,25 @@ mod tests {
             m("", &["a,b", "c"]).unwrap().1,
             vec!["a".to_string(), "b".into(), "c".into()]
         );
-        assert_eq!(m("host", &[]).unwrap().0, Mode::Host);
-        assert_eq!(m("none", &[]).unwrap().0, Mode::None);
+        assert_eq!(m("host", &[]).unwrap().0, Some(NetworkDriver::Host));
+        assert_eq!(m("none", &[]).unwrap().0, Some(NetworkDriver::None));
         for slirp in ["slirp4netns", "slirp4netns:allow_host_loopback=true"] {
             let err = m(slirp, &[]).unwrap_err().to_string();
             assert!(err.contains("slirp4netns is not supported"), "{err}");
         }
-        assert_eq!(m("", &["pasta", "provider:x"]).unwrap().0, Mode::Pasta);
-        assert_eq!(m("container:abc", &[]).unwrap().0, Mode::Other);
+        assert_eq!(
+            m("", &["pasta", "provider:x"]).unwrap().0,
+            Some(NetworkDriver::Pasta)
+        );
+        assert_eq!(m("container:abc", &[]).unwrap().0, None);
         assert_eq!(
             m("cni:", &[]).unwrap(),
-            (Mode::Cni, vec![String::new()], false)
+            (Some(NetworkDriver::Cni), vec![String::new()], false)
         );
         assert_eq!(m("", &["cni:k8s"]).unwrap().1, vec!["k8s".to_string()]);
         assert!(m("cni:a b", &[]).is_err());
         assert!(m("", &["cni:a", "host"]).is_err());
-        assert_eq!(m("provider:x", &[]).unwrap().0, Mode::Other);
+        assert_eq!(m("provider:x", &[]).unwrap().0, None);
         assert!(m("host", &["host", "a"]).is_err());
         assert!(m("a;b", &[]).is_err());
         // (`pod` names a network, `bridge:` takes options; the words of the
@@ -2952,11 +2714,15 @@ mod tests {
         assert!(m("bridge:x", &[]).is_err());
         assert_eq!(
             m("", &["default", " private"]).unwrap(),
-            (Mode::Bridge, vec![String::new(), String::new()], true)
+            (
+                Some(NetworkDriver::Bridge),
+                vec![String::new(), String::new()],
+                true
+            )
         );
-        assert_eq!(m(" host", &[]).unwrap().0, Mode::Host);
+        assert_eq!(m(" host", &[]).unwrap().0, Some(NetworkDriver::Host));
         let (mode, _, opts, _) = parse_modes(&req("pasta:--ipv4-only,-a,10.0.2.0", &[])).unwrap();
-        assert_eq!(mode, Mode::Pasta);
+        assert_eq!(mode, Some(NetworkDriver::Pasta));
         assert_eq!(opts, vec!["--ipv4-only", "-a", "10.0.2.0"]);
     }
 

@@ -27,7 +27,8 @@
 //! are here (the engine and the monitor of the container both run them);
 //! taking a namespace is the engine's.
 
-use crate::input::{bridge_input, network_by_id};
+use crate::input::{network_by_id, networks_of};
+use crate::spec::read_spec;
 use crate::teardown::Detach;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -35,7 +36,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 use velarx_db::sync::Access;
-use velarx_netkernel::bridge::{self, BridgeContainer, NetnsFate};
+use velarx_netkernel::bridge::{self, NetnsFate};
+use velarx_netkernel::driver::{detach_all, OnNetwork};
 use velarx_netkernel::error::{NetworkError, NetworkResult};
 
 pub const POOL_MAX: usize = 4;
@@ -44,7 +46,7 @@ pub const ID_LEN: usize = 16;
 #[derive(Serialize, Deserialize)]
 pub struct Meta {
     pub key: String,
-    pub input: BridgeContainer,
+    pub input: Vec<OnNetwork>,
 }
 
 /// The slot of an available entry `<key>-<slot>.json` (for KEY, or any).
@@ -125,13 +127,9 @@ impl Detach {
                     warn!("tear down the pooled namespace {slot}: claim unusable, skipped: {e}");
                 })
                 .ok();
-            let opts = self.opts_if_any().unwrap_or_else(|e| {
-                warn!("tear down the pooled namespace {slot}: {e}");
-                None
-            });
-            if let (Some(m), Some(opts)) = (meta, opts) {
-                if let Err(e) = bridge::teardown(&opts, Some(&path), &m.input, NetnsFate::Released)
-                {
+            if let Some(m) = meta {
+                let all = self.drivers.on(&m.input);
+                if let Err(e) = detach_all(Some(&path), &all, NetnsFate::Released) {
                     warn!("tear down the pooled namespace {slot}: {e}");
                 }
             }
@@ -183,9 +181,11 @@ impl Detach {
         {
             return Ok(false);
         }
-        let Some(input) = bridge_input(a, &self.cfg, id, None)? else {
+        let spec = read_spec(a, id)?.unwrap_or_default();
+        let input = networks_of(a, &self.cfg, id, &spec, None)?;
+        if input.is_empty() {
             return Ok(false);
-        };
+        }
         // Another container joined it (`container:`, a pod member): it is
         // not given to a stranger.  The containers whose configuration
         // refers to this one are recorded.

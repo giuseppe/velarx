@@ -14,11 +14,10 @@
 //! `route_localnet`: the firewall cannot send the loopback to a bridge).
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use velarx_base::ipc::{accept_failure, AcceptFailure, ACCEPT_WAIT};
@@ -27,58 +26,6 @@ use velarx_wire::addr::{PortSpec, Proto};
 const MAX_CONNECTIONS: usize = 1024;
 const UDP_IDLE: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Start the forwarder of the container ID and wait until its ports are
-/// bound.
-pub fn start(
-    exe: &Path,
-    netns: Option<&Path>,
-    id: &str,
-    ip: IpAddr,
-    ports: &[PortSpec],
-    pid_file: &Path,
-) -> io::Result<()> {
-    let mut cmd = Command::new(exe);
-    cmd.arg("port-forward");
-    if let Some(netns) = netns {
-        cmd.arg("--netns").arg(netns);
-    }
-    cmd.arg("--id")
-        .arg(id)
-        .arg("--ip")
-        .arg(ip.to_string())
-        .arg("--pid")
-        .arg(pid_file)
-        .args(ports.iter().map(|p| p.to_string()))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("start the port forwarder {}: {e}", exe.display()),
-        )
-    })?;
-    let mut line = String::new();
-    if let Some(out) = child.stdout.take() {
-        let _ = io::BufReader::new(out.take(4096)).read_line(&mut line);
-    }
-    // The process forks the forwarder and exits.
-    let _ = child.wait();
-    match line.trim() {
-        "ok" => {
-            if let Some(pid) = std::fs::read_to_string(pid_file)
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-            {
-                velarx_nsid::tree::register_holder(pid, "port-forward");
-            }
-            Ok(())
-        }
-        "" => Err(io::Error::other("the port forwarder did not start")),
-        e => Err(io::Error::new(io::ErrorKind::AddrInUse, e.to_string())),
-    }
-}
 
 struct Args {
     netns: Option<PathBuf>,
@@ -441,6 +388,7 @@ fn serve_udp_idle(s: UdpSocket, to: SocketAddr, idle: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     #[test]
     fn arguments() {

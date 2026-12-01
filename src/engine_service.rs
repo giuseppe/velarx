@@ -42,16 +42,16 @@ use velarx_proto::buildspec::{
 use velarx_proto::descriptors::Descriptors;
 use velarx_proto::engine::{
     Ack, ArtifactAddSpec, AttachOptions, ChangeKind, Changed, Changes, CheckpointFlags,
-    CheckpointShared, Checkpointed, CommitSpec, Compression, Condition, ContainerCreated,
-    ContainersPruned, DiffType, Document, Documents, EngineError, FileChange, Filter, Id,
-    ImportSpec, InfoReply, InstanceSpec, LayerCompression, LogOptions, LoginReply,
+    CheckpointShared, Checkpointed, CniStatus, CommitSpec, Compression, Condition,
+    ContainerCreated, ContainersPruned, DiffType, Document, Documents, EngineError, FileChange,
+    Filter, Id, ImportSpec, InfoReply, InstanceSpec, LayerCompression, LogOptions, LoginReply,
     ManifestArtifactSpec, ManifestFormat, Mounted, MountedList, Names, NetworkRemoved,
-    NetworkStatus, NotLazyLayer, PathStat, PlatformSpec, PodLogOptions, PodRan, PodRemoved,
-    Processes, PullPolicy, PullSpec, PushSpec, Removed, RemovedContainer, Restarted, RestoreFlags,
-    Restored, RuntimeInfo, SearchHit, SearchHits, SessionOpened, SessionPhase, SessionReply,
-    SessionStreams, StartedAttached, Stopped, StorageUsage, Stream, SystemdSpec, Units,
-    UpdateBlockIo, UpdateDevice, UpdateHealth, UpdateSpec, VolumeRemoved, Waited,
-    MAX_CONTAINER_SPEC, MAX_FILTERS, MAX_POD_SPEC,
+    NotLazyLayer, PathStat, PlatformSpec, PodLogOptions, PodRan, PodRemoved, Processes, PullPolicy,
+    PullSpec, PushSpec, Removed, RemovedContainer, Restarted, RestoreFlags, Restored, RuntimeInfo,
+    SearchHit, SearchHits, SessionOpened, SessionPhase, SessionReply, SessionStreams,
+    StartedAttached, Stopped, StorageUsage, Stream, SystemdSpec, Units, UpdateBlockIo,
+    UpdateDevice, UpdateHealth, UpdateSpec, VolumeRemoved, Waited, MAX_CONTAINER_SPEC, MAX_FILTERS,
+    MAX_POD_SPEC,
 };
 use velarx_proto::health::{
     Health, HealthResult, HealthStatus, Healthcheck, OnFailure, StartupHealthcheck,
@@ -3986,9 +3986,9 @@ mod service {
 
         /// Whether the plugins of the CNI network `network` (`cni:NAME`)
         /// say it is ready.
-        async fn network_check(&self, network: String) -> Result<NetworkStatus, EngineError> {
+        async fn cni_status(&self, network: String) -> Result<CniStatus, EngineError> {
             self.api(ErrorKind::Network, |state| async move {
-                podman::workload::network_status(&state, &network).await
+                podman::workload::cni_status(&state, &network).await
             })
             .await
         }
@@ -6713,7 +6713,7 @@ mod tests {
                 assert!(matches!(reply, Err(EngineError::NoSuchContainer { .. })), "{reply:?}");
                 let reply = conn.exec_inspect("nosuch").await.unwrap();
                 assert!(matches!(reply, Err(EngineError::NoSuchExecSession { .. })), "{reply:?}");
-                let reply = conn.network_check("nosuch").await.unwrap();
+                let reply = conn.cni_status("nosuch").await.unwrap();
                 assert!(matches!(reply, Err(EngineError::InvalidArgument { .. })), "{reply:?}");
                 let info = conn.runtime_inspect().await.unwrap().unwrap();
                 assert_eq!(info.name, "velarx");

@@ -1337,7 +1337,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
         runtime_args = vec!["--cgroup-manager".into(), "disabled".into()];
     }
     container::set_runtime_args(runtime_args);
-    velarx_runtime::monitor::features::keep_in(config.server.state_dir.clone());
+    velarx_base::features::keep_in(config.server.state_dir.clone());
 
     // The networks of the providers (`--network provider:NAME`) need the
     // server: it is told when the container is gone
@@ -1351,6 +1351,27 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     let volumes_dir = config.server.root_dir.join("volumes");
     let volume_service = Arc::new(services::VolumeService::new(db.clone(), volumes_dir)?);
 
+    // Bridge networks and pasta for the containers of this run root.
+    let net_engine = Arc::new(network::engine::ContainerNetworks::new(
+        db.clone(),
+        network::engine::EngineOptions {
+            state_dir: config.server.state_dir.clone(),
+            db_path: paths.database(),
+            bridge: config.network.bridge.clone(),
+            table: "velarx".into(),
+            helper_exe: std::env::current_exe().unwrap_or_else(|_| "velarx".into()),
+            cni: config.network.cni.clone(),
+            providers: config
+                .network
+                .providers
+                .iter()
+                .map(|p| velarx_netdetach::provider::ProviderRef {
+                    name: p.name.clone(),
+                    socket: p.socket.clone(),
+                })
+                .collect(),
+        },
+    )?);
     let container_service = Arc::new(
         ContainerService::new(services::ContainerParts {
             db: db.clone(),
@@ -1360,6 +1381,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             state_dir: config.server.state_dir.clone(),
             cgroup_manager,
             network_providers,
+            network: net_engine.clone(),
             volume_service: volume_service.clone(),
         })?
         .with_containers_config(config.containers.clone())
@@ -1374,30 +1396,6 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
         )),
     );
 
-    // Bridge networks and pasta for the containers of this run root.
-    let net_engine = Arc::new(network::engine::ContainerNetworks::new(
-        db.clone(),
-        network::engine::EngineOptions {
-            state_dir: config.server.state_dir.clone(),
-            db_path: paths.database(),
-            bridge: config.network.bridge.clone(),
-            table: "velarx".into(),
-            dns_exe: std::env::current_exe().unwrap_or_else(|_| "velarx".into()),
-            cni: config.network.cni.clone(),
-            providers: config
-                .network
-                .providers
-                .iter()
-                .map(|p| velarx_netdetach::provider::ProviderRef {
-                    name: p.name.clone(),
-                    socket: p.socket.clone(),
-                })
-                .collect(),
-        },
-    )?);
-    container_service
-        .network_manager()
-        .set_engine(net_engine.clone());
     Ok(Core {
         config,
         db,

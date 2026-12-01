@@ -46,7 +46,7 @@ pub fn forget_features_of_a_new_boot(state_dir: &Path) {
 }
 
 fn forget_features(state_dir: &Path) {
-    if let Err(e) = velarx_runtime::monitor::features::forget(state_dir) {
+    if let Err(e) = velarx_base::features::forget(state_dir) {
         warn!(
             "Cannot forget the features found in {}: {}",
             state_dir.display(),
@@ -299,7 +299,7 @@ mod tests {
     /// the engine found out after its start stays found.
     #[tokio::test]
     async fn a_new_boot_forgets_the_features_before_the_pass_not_in_it() {
-        use velarx_runtime::monitor::features::cached;
+        use velarx_base::features::cached;
         let d = tempfile::tempdir().unwrap();
         let ask = |answer: bool| cached(d.path(), "a-feature", "", || Ok(Some(answer))).unwrap();
         assert_eq!(ask(true), Some(true));
@@ -327,20 +327,14 @@ mod tests {
     fn a_boot_forgets_the_features_found() {
         let d = tempfile::tempdir().unwrap();
         forget_features(d.path());
-        let ask = || {
-            velarx_runtime::monitor::features::cached(d.path(), "a-feature", "", || Ok(Some(true)))
-                .unwrap()
-        };
+        let ask =
+            || velarx_base::features::cached(d.path(), "a-feature", "", || Ok(Some(true))).unwrap();
         ask();
         // (kept: not asked again)
-        let kept = velarx_runtime::monitor::features::cached(d.path(), "a-feature", "", || {
-            panic!("asked")
-        });
+        let kept = velarx_base::features::cached(d.path(), "a-feature", "", || panic!("asked"));
         assert_eq!(kept.unwrap(), Some(true));
         forget_features(d.path());
-        let again = velarx_runtime::monitor::features::cached(d.path(), "a-feature", "", || {
-            Ok(Some(false))
-        });
+        let again = velarx_base::features::cached(d.path(), "a-feature", "", || Ok(Some(false)));
         assert_eq!(again.unwrap(), Some(false));
     }
 

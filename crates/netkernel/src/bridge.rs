@@ -18,10 +18,13 @@
 //! and the DNS records are shared by the containers of a run root.
 
 use crate::dnsrec;
+use crate::driver::{self, NetDriver, Rest, Words};
 use crate::error::{NetworkError, NetworkResult};
 use crate::firewall::Firewall;
 use crate::firewalld;
 use crate::netlink::Netlink;
+use crate::portfwd;
+use crate::rootless_netns::{self, Rootless};
 use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
@@ -152,7 +155,7 @@ mod subnet6_string {
     }
 }
 
-mod ports_strings {
+pub(crate) mod ports_strings {
     use super::PortSpec;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -241,18 +244,84 @@ pub struct BridgeOptions {
     /// The lock and the DNS records (created).
     pub state_dir: PathBuf,
     pub firewall: Firewall,
-    /// `velarx`, started as the DNS server.
-    pub dns_exe: PathBuf,
-    /// Where the bridges live: the namespace of the caller when None, else
-    /// the namespace pinned there (the rootless one).
+    /// `velarx`: the program of the helpers (the DNS server, the port relay).
+    pub helper_exe: PathBuf,
+    /// Where the bridges live for a call: the namespace of the caller when
+    /// None, else the namespace at that path (the rootless one, found by
+    /// the driver)
+    #[serde(skip)]
     pub netns: Option<PathBuf>,
+    /// The bridges live in the rootless network namespace (a rootless
+    /// engine): the driver makes it, finds it and gives it up
+    pub rootless: Option<Rootless>,
+}
+
+/// The bridge driver: a network as a bridge of the host, with its firewall
+/// rules and DNS records.
+pub struct Bridge {
+    opts: BridgeOptions,
+    net: NetDef,
+}
+
+impl Bridge {
+    pub fn new(opts: BridgeOptions, net: NetDef) -> Self {
+        Self { opts, net }
+    }
+
+    /// The options of a call that makes the bridges: in the rootless
+    /// namespace, made if needed.
+    fn made(&self) -> NetworkResult<BridgeOptions> {
+        Ok(match &self.opts.rootless {
+            Some(r) => BridgeOptions {
+                netns: Some(r.ensure()?),
+                ..self.opts.clone()
+            },
+            None => self.opts.clone(),
+        })
+    }
+}
+
+/// The options of a call on the bridges that are there: None when they
+/// would be in a rootless namespace that does not live.
+fn found(opts: &BridgeOptions) -> NetworkResult<Option<BridgeOptions>> {
+    Ok(match &opts.rootless {
+        Some(r) => r.path()?.map(|netns| BridgeOptions {
+            netns: Some(netns),
+            ..opts.clone()
+        }),
+        None => Some(opts.clone()),
+    })
+}
+
+/// A container on the one network NET, as the setup and the teardown of
+/// its driver know it.
+pub(crate) fn container_on(net: &NetDef, a: &driver::Attachment) -> NetworkResult<BridgeContainer> {
+    let Some(ip) = a.ip else {
+        return Err(NetworkError::InvalidConfig(format!(
+            "the container has no address on the network `{}`",
+            net.name
+        )));
+    };
+    Ok(BridgeContainer {
+        id: a.container.clone(),
+        name: a.name.clone(),
+        attachments: vec![Attachment {
+            net: net.clone(),
+            ifname: a.ifname.clone(),
+            ip,
+            mac: a.mac,
+            aliases: a.aliases.clone(),
+            ip6: a.ip6,
+        }],
+        ports: a.ports.clone(),
+    })
 }
 
 /// Run F where the bridges of OPTS live, with the networks locked: the
 /// rootless namespace is opened under the lock, so that it cannot be
-/// released (`ContainerNetworks::release_rootless_netns_if_unused`) between
+/// released (`Rootless::release_if_unused`) between
 /// the open and F.
-fn where_bridges<T: Send + 'static>(
+pub(crate) fn where_bridges<T: Send + 'static>(
     opts: &BridgeOptions,
     f: impl FnOnce() -> NetworkResult<T> + Send + 'static,
 ) -> NetworkResult<T> {
@@ -479,7 +548,7 @@ fn setup_bridge(nl: &mut Netlink, n: &NetDef) -> io::Result<u32> {
 
 /// In the namespace of the container: the loopback, the addresses and the
 /// default route.
-fn configure_netns(c: &BridgeContainer) -> io::Result<()> {
+pub(crate) fn configure_netns(c: &BridgeContainer) -> io::Result<()> {
     let mut nl = Netlink::open()?;
     let lo = nl.link_index("lo")?;
     if lo > 0 {
@@ -533,7 +602,7 @@ fn configure_netns(c: &BridgeContainer) -> io::Result<()> {
 }
 
 /// Delete the interfaces of C in its namespace.
-fn unconfigure_netns(c: &BridgeContainer) -> io::Result<()> {
+pub(crate) fn unconfigure_netns(c: &BridgeContainer) -> io::Result<()> {
     let mut nl = Netlink::open()?;
     for a in &c.attachments {
         if let Ok(idx) = nl.link_index(&a.ifname) {
@@ -576,8 +645,9 @@ fn bridge_in_use(nl: &mut Netlink, bridge: &str) -> bool {
 }
 
 /// Remove what another network with the same bridge left behind without
-/// ports (its bridge with the address of the old subnet, the firewall
-/// rules), so that it does not get in the way of C.  The bridge of C's own
+/// ports (its bridge with the address of the old subnet, and, when the
+/// bridge of C is made now, the firewall rules), so that it does not get
+/// in the way of C.  The bridge of C's own
 /// network stays, port or not: it lives until the network goes.
 fn remove_stale(opts: &BridgeOptions, nl: &mut Netlink, c: &BridgeContainer) -> io::Result<()> {
     for a in &c.attachments {
@@ -591,6 +661,14 @@ fn remove_stale(opts: &BridgeOptions, nl: &mut Netlink, c: &BridgeContainer) -> 
                 let _ = nl.link_del(l.index);
             }
         }
+    }
+    // (rules of a bridge that is gone are in the way of a bridge made now,
+    // only: an existing bridge was there when its rules were made)
+    if c.attachments
+        .iter()
+        .all(|a| owned_bridge(nl, &a.net.bridge).is_some())
+    {
+        return Ok(());
     }
     // A bridge of velarx that is left is another engine's, maybe one that
     // is being set up and has no port yet: its rules stay.  A failure here
@@ -619,34 +697,11 @@ pub fn macvlan_mode(mode: &str) -> io::Result<u32> {
 fn do_setup(opts: &BridgeOptions, netns: &Path, c: &BridgeContainer) -> io::Result<()> {
     let ns = File::open(netns)
         .map_err(|e| io::Error::new(e.kind(), format!("open {}: {e}", netns.display())))?;
-    if c.attachments.iter().any(|a| a.net.macvlan.is_none()) {
-        write_sysctl("/proc/sys/net/ipv4/ip_forward", "1")?;
-    }
+    write_sysctl("/proc/sys/net/ipv4/ip_forward", "1")?;
     let mut nl = Netlink::open()?;
     remove_stale(opts, &mut nl, c)
         .map_err(|e| io::Error::new(e.kind(), format!("remove the stale firewall rules: {e}")))?;
     for a in &c.attachments {
-        if let Some(mode) = &a.net.macvlan {
-            let parent = nl.link_index(&a.net.bridge)?;
-            if parent == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "the parent interface `{}` of the network `{}` does not exist",
-                        a.net.bridge, a.net.name
-                    ),
-                ));
-            }
-            nl.macvlan_add(
-                parent,
-                &a.ifname,
-                macvlan_mode(mode)?,
-                a.mac,
-                a.net.mtu,
-                ns.as_fd(),
-            )?;
-            continue;
-        }
         let bridge = setup_bridge(&mut nl, &a.net)?;
         // (asked at every start: a restart of firewalld forgot it while
         // the bridge stayed; added only when it is not there)
@@ -658,12 +713,10 @@ fn do_setup(opts: &BridgeOptions, netns: &Path, c: &BridgeContainer) -> io::Resu
     let inside = c.clone();
     in_netns(ns.as_fd(), move || configure_netns(&inside))
         .map_err(|e| io::Error::new(e.kind(), format!("configure the network namespace: {e}")))?;
-    if c.attachments.iter().any(|a| a.net.macvlan.is_none()) {
-        opts.firewall
-            .setup(c)
-            .map_err(|e| io::Error::new(e.kind(), format!("set up the firewall: {e}")))?;
-    }
-    dnsrec::register(&opts.state_dir, c, &opts.dns_exe)
+    opts.firewall
+        .setup(c)
+        .map_err(|e| io::Error::new(e.kind(), format!("set up the firewall: {e}")))?;
+    dnsrec::register(&opts.state_dir, c, &opts.helper_exe)
 }
 
 /// What becomes of the network namespace of a container the interfaces of
@@ -683,8 +736,8 @@ pub enum NetnsFate {
 
 /// Undo `do_setup`, best effort: every step is tried, the error is the
 /// last one.  The bridges and the table of the firewall stay (they live
-/// until their network goes, see `network_remove`): the ports of C and its
-/// interfaces go, and the rules of a network whose bridge is gone.
+/// until their network goes, see `NetDriver::forget`): the ports of C and
+/// its interfaces go, and the rules of a network whose bridge is gone.
 fn do_teardown(
     opts: &BridgeOptions,
     netns: Option<&Path>,
@@ -715,7 +768,7 @@ fn do_teardown(
     let mut alone = false;
     if let Ok(mut nl) = Netlink::open() {
         for (i, a) in c.attachments.iter().enumerate() {
-            remove[i] = a.net.macvlan.is_none() && owned_bridge(&mut nl, &a.net.bridge).is_none();
+            remove[i] = owned_bridge(&mut nl, &a.net.bridge).is_none();
         }
         alone = no_bridge_left(&mut nl);
     }
@@ -755,158 +808,284 @@ fn teardown_firewall(
     fw.teardown(c, remove)
 }
 
-/// Connect C to its networks in the network namespace NETNS (a path): the
-/// bridges, the firewall rules and the DNS records as needed.  On failure
-/// what was done is undone.
-pub fn setup(opts: &BridgeOptions, netns: &Path, c: &BridgeContainer) -> NetworkResult<()> {
-    c.validate()?;
-    let (o, n, c) = (opts.clone(), netns.to_path_buf(), c.clone());
-    where_bridges(opts, move || {
-        // (a bridge this setup makes goes with it if it fails; one that was
-        // there stays, with the network)
-        let before: Vec<bool> = match Netlink::open() {
-            Ok(mut nl) => c
-                .attachments
-                .iter()
-                .map(|a| owned_bridge(&mut nl, &a.net.bridge).is_some())
-                .collect(),
-            Err(_) => vec![true; c.attachments.len()],
+impl Bridge {
+    /// Remove the network whose id is ID and whose record cannot be read:
+    /// its bridge is the one with its owner mark, and the subnets and
+    /// gateways it was set up with are the addresses of the bridge.  No such
+    /// bridge: what is left of it in the firewall is purged.
+    pub fn forget_by_id(opts: &BridgeOptions, id: &str) -> NetworkResult<()> {
+        let Some(opts) = found(opts)? else {
+            return Ok(());
         };
-        do_setup(&o, &n, &c).map_err(|e| {
-            if let Ok(mut nl) = Netlink::open() {
-                for (a, _) in c.attachments.iter().zip(&before).filter(|(_, b)| !**b) {
-                    if let Some(idx) = owned_bridge(&mut nl, &a.net.bridge) {
-                        if nl.bridge_ports(idx).ok() == Some(0) {
-                            let _ = nl.link_del(idx);
+        let (o, id) = (opts.clone(), id.to_string());
+        let removed = where_bridges(&opts, move || {
+            let mut nl = Netlink::open()?;
+            let mark = format!("{OWNER_PREFIX}{id}");
+            let Some(link) = nl
+                .links()?
+                .into_iter()
+                .find(|l| l.kind == "bridge" && l.alias == mark)
+            else {
+                if let Err(e) = o.firewall.purge(&mut |b| bridge_in_use(&mut nl, b)) {
+                    tracing::warn!("purge the table {}: {e}", o.firewall.table);
+                }
+                drop_table_if_unused(&o, &mut nl);
+                return Ok(());
+            };
+            let (subnet, gateway) = nl
+                .addresses()?
+                .into_iter()
+                .filter(|(i, ..)| *i == link.index)
+                .find_map(|(_, a, p)| Some((Subnet::parse(&format!("{a}/{p}"))?, a)))
+                .ok_or_else(|| {
+                    NetworkError::Netlink(format!("the bridge {} has no IPv4 subnet", link.name))
+                })?;
+            let v6 = nl
+                .global_addresses6()?
+                .into_iter()
+                .filter(|(i, ..)| *i == link.index)
+                .find_map(|(_, a, p)| Some((Subnet6::parse(&format!("{a}/{p}"))?, a)));
+            let n = NetDef {
+                id,
+                name: String::new(),
+                bridge: link.name,
+                subnet,
+                gateway,
+                internal: false,
+                // (what DNS has of it is destroyed: nothing, if it had none)
+                dns: true,
+                mtu: 0,
+                dns_servers: Vec::new(),
+                subnet6: v6.map(|(s, _)| s),
+                macvlan: None,
+                gateway6: v6.map(|(_, g)| g),
+                routes: Vec::new(),
+            };
+            drop(nl);
+            network_remove_here(&o, &n)
+        });
+        gone(&opts, removed)
+    }
+
+    /// The ports of A through a forwarder: the rootless bridges are in a
+    /// namespace the host reaches only through pasta, and the firewall of a
+    /// dual-stack network cannot route the loopback of IPv6 to a bridge.
+    fn forward_ports(opts: &BridgeOptions, a: &driver::Attachment) -> io::Result<()> {
+        let pid_file = portfwd::pid_file(&opts.state_dir, &a.container);
+        let (netns, ip, ports) = match (&opts.netns, a.ip, a.ip6) {
+            // (all the ports, to the address of the first network)
+            (Some(rootless), Some(ip), _) => {
+                (Some(rootless.as_path()), IpAddr::V4(ip), a.ports.clone())
+            }
+            // (the ports published on all the addresses, or on ::1, are on
+            // ::1 too)
+            (None, _, Some(ip6)) => {
+                let loopback: Vec<PortSpec> = a
+                    .ports
+                    .iter()
+                    .filter(|p| {
+                        p.host_ip
+                            .is_none_or(|h| h == IpAddr::V6(Ipv6Addr::LOCALHOST))
+                    })
+                    .map(|p| PortSpec {
+                        host_ip: Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+                        ..p.clone()
+                    })
+                    .collect();
+                (None, IpAddr::V6(ip6), loopback)
+            }
+            _ => return Ok(()),
+        };
+        if ports.is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(pid_file.parent().unwrap_or(&opts.state_dir))?;
+        portfwd::start(&opts.helper_exe, netns, &a.container, ip, &ports, &pid_file)
+    }
+}
+
+impl NetDriver for Bridge {
+    fn words(&self) -> Words {
+        Words {
+            ports: true,
+            shareable: true,
+        }
+    }
+
+    /// Connect A in the network namespace NETNS (a path): the bridge, the
+    /// firewall rules, the DNS records and the forwarder of the ports as
+    /// needed.  On failure what was done is undone.
+    fn attach(&self, netns: &Path, a: &driver::Attachment) -> NetworkResult<()> {
+        let c = container_on(&self.net, a)?;
+        c.validate()?;
+        // (a release of the rootless namespace waits for the end of it)
+        let keep = match &self.opts.rootless {
+            Some(r) => Some(rootless_netns::keep(&r.run)?),
+            None => None,
+        };
+        let opts = self.made()?;
+        let (o, n, setup) = (opts.clone(), netns.to_path_buf(), c.clone());
+        where_bridges(&opts, move || {
+            // (a bridge this setup makes goes with it if it fails; one that
+            // was there stays, with the network)
+            let before: Vec<bool> = match Netlink::open() {
+                Ok(mut nl) => setup
+                    .attachments
+                    .iter()
+                    .map(|a| owned_bridge(&mut nl, &a.net.bridge).is_some())
+                    .collect(),
+                Err(_) => vec![true; setup.attachments.len()],
+            };
+            do_setup(&o, &n, &setup).map_err(|e| {
+                if let Ok(mut nl) = Netlink::open() {
+                    for (a, _) in setup.attachments.iter().zip(&before).filter(|(_, b)| !**b) {
+                        if let Some(idx) = owned_bridge(&mut nl, &a.net.bridge) {
+                            if nl.bridge_ports(idx).ok() == Some(0) {
+                                let _ = nl.link_del(idx);
+                            }
                         }
                     }
                 }
+                if let Err(undo) = do_teardown(&o, Some(&n), &setup, NetnsFate::Stays) {
+                    tracing::warn!("undo the network of {} after `{e}`: {undo}", setup.id);
+                }
+                NetworkError::Netlink(e.to_string())
+            })
+        })?;
+        let forwarded = Self::forward_ports(&opts, a);
+        // (the undo may give the rootless namespace up: not while kept)
+        drop(keep);
+        if let Err(e) = forwarded {
+            let _ = driver::detach(self, Some(netns), a, NetnsFate::Stays);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// The forwarder of the ports of A and the rootless namespace are
+    /// found; the rest stops the forwarder and undoes `attach`: the
+    /// interface in NETNS (when it is still there), the published ports
+    /// and the DNS records.  The bridge and the rules of the network stay,
+    /// with the table, until the network goes; the rootless namespace goes
+    /// when no bridge in it has a port.
+    fn begin_detach(
+        &self,
+        netns: Option<&Path>,
+        a: &driver::Attachment,
+        fate: NetnsFate,
+    ) -> NetworkResult<Rest> {
+        let c = container_on(&self.net, a)?;
+        c.validate()?;
+        let pid_file = portfwd::pid_file(&self.opts.state_dir, &a.container);
+        let forwarder = (!a.ports.is_empty())
+            .then(|| portfwd::find(&pid_file, &a.container))
+            .flatten();
+        let rootless = self.opts.rootless.clone();
+        let held = rootless.as_ref().map(Rootless::hold).transpose()?;
+        let opts = BridgeOptions {
+            netns: held.as_ref().and_then(|h| h.path()),
+            ..self.opts.clone()
+        };
+        let n = netns.map(Path::to_path_buf);
+        Ok(Box::new(move || {
+            if !c.ports.is_empty() {
+                portfwd::stop_found(&pid_file, forwarder);
             }
-            if let Err(undo) = do_teardown(&o, Some(&n), &c, NetnsFate::Stays) {
-                tracing::warn!("undo the network of {} after `{e}`: {undo}", c.id);
+            let detached = match (&rootless, &opts.netns) {
+                // (no rootless namespace: nothing of the bridges is left)
+                (Some(_), None) => Ok(()),
+                _ => {
+                    let o = opts.clone();
+                    where_bridges(&opts, move || {
+                        do_teardown(&o, n.as_deref(), &c, fate)
+                            .map_err(|e| NetworkError::Netlink(e.to_string()))
+                    })
+                }
+            };
+            if let (Some(r), Some(held)) = (rootless, held) {
+                r.leave();
+                r.release_held(held);
             }
-            NetworkError::Netlink(e.to_string())
-        })
-    })
+            detached
+        }))
+    }
 }
 
-/// Make the bridges and the firewall rules of C again, as they are after
-/// `setup`: for the rules a firewall reload or a flush took away.  The
-/// interfaces of the container stay.
-pub fn reload(opts: &BridgeOptions, c: &BridgeContainer) -> NetworkResult<()> {
-    c.validate()?;
-    let (o, c) = (opts.clone(), c.clone());
-    where_bridges(opts, move || {
-        reload_here(&o, &c).map_err(|e| NetworkError::Netlink(e.to_string()))
-    })
+impl Bridge {
+    /// Apply the DNS servers of the network to its running containers.
+    pub fn update(&self) -> NetworkResult<()> {
+        if found(&self.opts)?.is_none() {
+            return Ok(());
+        }
+        let _lock = lock_networks(&self.opts.state_dir)?;
+        // Only files and a datagram to the server: no namespace needed.
+        dnsrec::update_servers(&self.opts.state_dir, &self.net)?;
+        Ok(())
+    }
+
+    /// Remove what the setups did for the network: its bridge if it has no
+    /// port left, its rules and its DNS records.  Best effort.
+    pub fn forget(&self) -> NetworkResult<()> {
+        if !valid_ifname(&self.net.bridge) {
+            return Ok(());
+        }
+        let Some(opts) = found(&self.opts)? else {
+            return Ok(());
+        };
+        let (o, n) = (opts.clone(), self.net.clone());
+        let removed = where_bridges(&opts, move || network_remove_here(&o, &n));
+        gone(&opts, removed)
+    }
+
+    /// Make the bridge and the firewall rules of A again, as they are after
+    /// `attach`: for the rules a firewall reload or a flush took away.  The
+    /// interface of the container stays.
+    pub fn reload(&self, a: &driver::Attachment) -> NetworkResult<()> {
+        let c = container_on(&self.net, a)?;
+        c.validate()?;
+        let Some(opts) = found(&self.opts)? else {
+            return Ok(());
+        };
+        let o = opts.clone();
+        where_bridges(&opts, move || {
+            reload_here(&o, &c).map_err(|e| NetworkError::Netlink(e.to_string()))
+        })
+    }
+}
+
+/// After a network was removed (REMOVED): the rootless namespace goes when
+/// no bridge in it has a port.  One that went meanwhile took the bridges of
+/// the network with it.
+fn gone(opts: &BridgeOptions, removed: NetworkResult<()>) -> NetworkResult<()> {
+    let Some(r) = &opts.rootless else {
+        return removed;
+    };
+    r.release_if_unused();
+    match removed {
+        Err(NetworkError::RootlessNetnsGone) => Ok(()),
+        removed => removed,
+    }
 }
 
 fn reload_here(opts: &BridgeOptions, c: &BridgeContainer) -> io::Result<()> {
     let mut nl = Netlink::open()?;
-    for a in c.attachments.iter().filter(|a| a.net.macvlan.is_none()) {
+    for a in &c.attachments {
         setup_bridge(&mut nl, &a.net)?;
         // (a restart or a reload of firewalld forgot the source)
         if opts.netns.is_none() {
             firewalld::trust(&a.net.subnet);
         }
     }
-    if c.attachments.iter().any(|a| a.net.macvlan.is_none()) {
-        opts.firewall
-            .setup(c)
-            .map_err(|e| io::Error::new(e.kind(), format!("set up the firewall: {e}")))?;
-    }
-    Ok(())
-}
-
-/// Undo `setup`: the interfaces in NETNS (when it is still there), the
-/// published ports and the DNS records.  The bridges and the rules of the
-/// networks stay, with the table, until the network goes.
-pub fn teardown(
-    opts: &BridgeOptions,
-    netns: Option<&Path>,
-    c: &BridgeContainer,
-    fate: NetnsFate,
-) -> NetworkResult<()> {
-    c.validate()?;
-    let (o, n, c) = (opts.clone(), netns.map(Path::to_path_buf), c.clone());
-    where_bridges(opts, move || {
-        do_teardown(&o, n.as_deref(), &c, fate).map_err(|e| NetworkError::Netlink(e.to_string()))
-    })
+    opts.firewall
+        .setup(c)
+        .map_err(|e| io::Error::new(e.kind(), format!("set up the firewall: {e}")))
 }
 
 /// How long a network that goes waits for the ports its bridge still has:
 /// those of a live namespace (a pinned one) keep it.
 const PORTS_GONE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Remove what the setups did for the network N: its bridge if it has no
-/// port left, its rules and its DNS records.  Best effort.
-pub fn network_remove(opts: &BridgeOptions, n: &NetDef) -> NetworkResult<()> {
-    if !valid_ifname(&n.bridge) {
-        return Ok(());
-    }
-    let (o, n) = (opts.clone(), n.clone());
-    where_bridges(opts, move || network_remove_here(&o, &n))
-}
-
-/// Remove the network whose id is ID and whose record cannot be read: its
-/// bridge is the one with its owner mark, and the subnets and gateways it was
-/// set up with are the addresses of the bridge.  No such bridge: what is left
-/// of it in the firewall is purged.
-pub fn network_remove_by_mark(opts: &BridgeOptions, id: &str) -> NetworkResult<()> {
-    let (o, id) = (opts.clone(), id.to_string());
-    where_bridges(opts, move || {
-        let mut nl = Netlink::open()?;
-        let mark = format!("{OWNER_PREFIX}{id}");
-        let Some(link) = nl
-            .links()?
-            .into_iter()
-            .find(|l| l.kind == "bridge" && l.alias == mark)
-        else {
-            if let Err(e) = o.firewall.purge(&mut |b| bridge_in_use(&mut nl, b)) {
-                tracing::warn!("purge the table {}: {e}", o.firewall.table);
-            }
-            drop_table_if_unused(&o, &mut nl);
-            return Ok(());
-        };
-        let (subnet, gateway) = nl
-            .addresses()?
-            .into_iter()
-            .filter(|(i, ..)| *i == link.index)
-            .find_map(|(_, a, p)| Some((Subnet::parse(&format!("{a}/{p}"))?, a)))
-            .ok_or_else(|| {
-                NetworkError::Netlink(format!("the bridge {} has no IPv4 subnet", link.name))
-            })?;
-        let v6 = nl
-            .global_addresses6()?
-            .into_iter()
-            .filter(|(i, ..)| *i == link.index)
-            .find_map(|(_, a, p)| Some((Subnet6::parse(&format!("{a}/{p}"))?, a)));
-        let n = NetDef {
-            id,
-            name: String::new(),
-            bridge: link.name,
-            subnet,
-            gateway,
-            internal: false,
-            // (what DNS has of it is destroyed: nothing, if it had none)
-            dns: true,
-            mtu: 0,
-            dns_servers: Vec::new(),
-            subnet6: v6.map(|(s, _)| s),
-            macvlan: None,
-            gateway6: v6.map(|(_, g)| g),
-            routes: Vec::new(),
-        };
-        drop(nl);
-        network_remove_here(&o, &n)
-    })
-}
-
 fn network_remove_here(opts: &BridgeOptions, n: &NetDef) -> NetworkResult<()> {
-    if n.macvlan.is_some() {
-        // No bridge, no rule, no DNS server: the parent is not ours.
-        return Ok(());
-    }
     dnsrec::remove_network(&opts.state_dir, &n.bridge);
     let mut nl = Netlink::open().ok();
     if let Some(nl) = nl.as_mut() {
@@ -948,14 +1127,6 @@ fn network_remove_here(opts: &BridgeOptions, n: &NetDef) -> NetworkResult<()> {
     if let Some(nl) = nl.as_mut() {
         drop_table_if_unused(opts, nl);
     }
-    Ok(())
-}
-
-/// Apply the DNS servers of N to its running containers.
-pub fn network_dns_update(opts: &BridgeOptions, n: &NetDef) -> NetworkResult<()> {
-    let _lock = lock_networks(&opts.state_dir)?;
-    // Only files and a datagram to the server: no namespace needed.
-    dnsrec::update_servers(&opts.state_dir, n)?;
     Ok(())
 }
 
@@ -1037,8 +1208,9 @@ mod tests {
             let opts = BridgeOptions {
                 state_dir: state.path().to_path_buf(),
                 firewall: fw,
-                dns_exe: PathBuf::from("/bin/false"),
+                helper_exe: PathBuf::from("/bin/false"),
                 netns: None,
+                rootless: None,
             };
             remove_stale(&opts, &mut nl, &sample()).unwrap();
             assert!(
@@ -1104,8 +1276,9 @@ mod tests {
                 firewall: Firewall {
                     table: "shtest".into(),
                 },
-                dns_exe: PathBuf::from("/bin/false"),
+                helper_exe: PathBuf::from("/bin/false"),
                 netns: None,
+                rootless: None,
             };
             let mut c = sample();
             c.attachments[0].net.dns = false;

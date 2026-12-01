@@ -193,7 +193,7 @@ fn availability(mode: &str) -> Result<(), String> {
 }
 
 /// The feature of the run root that says whether the kernel mounts an EROFS
-/// image from a file (`monitor::features`).
+/// image from a file (`velarx_base::features`).
 const FILE_BACKED_EROFS: &str = "erofs-file";
 
 /// The feature of the run root that says whether two mounts of the same EROFS
@@ -231,7 +231,7 @@ fn file_backed(
     key: &str,
     probe: impl FnOnce() -> std::io::Result<Option<bool>>,
 ) -> Result<(), String> {
-    match velarx_runtime::monitor::features::cached(run_root, FILE_BACKED_EROFS, key, probe) {
+    match velarx_base::features::cached(run_root, FILE_BACKED_EROFS, key, probe) {
         Ok(Some(false)) => Err(
             "the kernel cannot mount an EROFS image from a file (file-backed EROFS: Linux 6.12 or later) on the file system of the images".into(),
         ),
@@ -251,7 +251,7 @@ fn shared_superblock(
     key: &str,
     probe: impl FnOnce() -> std::io::Result<Option<bool>>,
 ) -> Result<bool, String> {
-    match velarx_runtime::monitor::features::cached(run_root, SUPERBLOCK_SHARE, key, probe) {
+    match velarx_base::features::cached(run_root, SUPERBLOCK_SHARE, key, probe) {
         Ok(answer) => Ok(answer == Some(true)),
         Err(e) => Err(format!(
             "cannot find out whether the kernel shares the superblock of EROFS mounts: {e}"

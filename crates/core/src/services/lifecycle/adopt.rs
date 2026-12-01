@@ -31,9 +31,7 @@ impl ContainerService {
         // A holder of the rootless network namespace that was killed leaves
         // its pasta, which no longer ends with it: with no container left
         // in the namespace they go now (published ports are freed).
-        if let Some(engine) = self.network_manager.engine() {
-            engine.release_rootless_netns_if_unused().await;
-        }
+        self.network.release_rootless_netns_if_unused().await;
         first.map_or(Ok(()), Err)
     }
 

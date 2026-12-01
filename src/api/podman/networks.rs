@@ -24,7 +24,7 @@ use velarx_proto::workload::{
     NetworkSubnet,
 };
 use velarx_runtime::container::ContainerConfig;
-use velarx_runtime::network::{CreateNetworkRequest, NetworkDriver as Driver};
+use velarx_runtime::network::CreateNetworkRequest;
 use velarx_wire::request::NetworkMode;
 
 const LABEL: &str = "label.";
@@ -66,17 +66,10 @@ fn route_of(r: &velarx_wire::addr::Route) -> NetworkRoute {
 /// The driver of a row: rows are written from the drivers' names, so
 /// another one is a corrupt row.
 fn driver_of(name: &str) -> ApiResult<NetworkDriver> {
-    Ok(match name {
-        "bridge" => NetworkDriver::Bridge,
-        "host" => NetworkDriver::Host,
-        "none" => NetworkDriver::None,
-        "overlay" => NetworkDriver::Overlay,
-        "macvlan" => NetworkDriver::Macvlan,
-        _ => {
-            return Err(ApiError::internal(format!(
-                "the stored network has the unknown driver `{name}`"
-            )))
-        }
+    NetworkDriver::from_name(name).ok_or_else(|| {
+        ApiError::internal(format!(
+            "the stored network has the unknown driver `{name}`"
+        ))
     })
 }
 
@@ -470,15 +463,10 @@ pub(crate) async fn create_of(
         }
     }
     let driver = match spec.driver.as_str() {
-        "" | "bridge" => Driver::Bridge,
-        "macvlan" => Driver::Macvlan,
-        "host" => Driver::Host,
-        "none" => Driver::None,
-        d => {
-            return Err(ApiError::not_implemented(format!(
-                "the network driver `{d}` is not supported"
-            )))
-        }
+        "" => NetworkDriver::Bridge,
+        d => NetworkDriver::from_name(d).ok_or_else(|| {
+            ApiError::not_implemented(format!("the network driver `{d}` is not supported"))
+        })?,
     };
     if let Some(d) = spec.ipam_driver.as_deref().filter(|d| *d != "host-local") {
         return Err(ApiError::not_implemented(format!(
@@ -496,7 +484,7 @@ pub(crate) async fn create_of(
     let net = Net {
         id: String::new(),
         name: spec.name.clone(),
-        driver: driver_of(driver.as_str())?,
+        driver,
         created_ns: 0,
         subnet: spec.subnet.clone(),
         gateway: spec.gateway.clone(),

@@ -391,7 +391,7 @@ impl ContainerService {
             .await?;
 
         for entry in &req.add_hosts {
-            crate::services::network::parse_extra_host(entry)
+            crate::services::etc_files::parse_extra_host(entry)
                 .map_err(ContainerError::InvalidArgument)?;
         }
         // podman's default hostname: the short id, the host's for a
@@ -645,8 +645,8 @@ impl ContainerService {
         // `container:ID` and `ns:PATH` join a namespace: checked now, and
         // resolved again when the container starts (the target may restart,
         // and so may the daemon).
-        let network_namespace_path = match (self.network_manager.engine(), &network_mode) {
-            (Some(engine), NetworkMode::Container(target)) => {
+        let network_namespace_path = match &network_mode {
+            NetworkMode::Container(target) => {
                 let joined = match self.db.get_container(target).await {
                     Ok(c) => c,
                     Err(velarx_types::DbError::NotFound(_)) => {
@@ -656,7 +656,7 @@ impl ContainerService {
                 };
                 // (a target that does not run has no namespace yet)
                 if joined.state.is_alive() {
-                    engine
+                    self.network
                         .shared_netns(&network_mode)
                         .await?
                         .map(|p| p.spec_path())
@@ -664,68 +664,58 @@ impl ContainerService {
                     None
                 }
             }
-            (Some(engine), NetworkMode::Ns(_)) => engine
+            NetworkMode::Ns(_) => self
+                .network
                 .shared_netns(&network_mode)
                 .await?
                 .map(|p| p.spec_path()),
-            (None, NetworkMode::Container(_) | NetworkMode::Ns(_)) => {
-                // (no engine finds the namespace to join: the spec would get
-                // a network of its own, and the container no word of it)
-                return Err(ContainerError::InvalidArgument(format!(
-                    "--network {} needs the network engine, which this engine does not run",
-                    req.network_mode
-                )));
-            }
             _ => None,
         };
 
         // The networks: checked, the free host ports picked; the addresses
         // are allocated once the record exists.
-        let net_plan = match self.network_manager.engine() {
-            Some(engine) => Some(
-                engine
-                    .plan(&crate::network::engine::NetRequest {
-                        name: req.name.clone().unwrap_or_default(),
-                        network_mode: req.network_mode.clone(),
-                        networks: req.networks.clone(),
-                        ports: req
-                            .ports
-                            .iter()
-                            .map(|p| {
-                                velarx_wire::addr::PortSpec::single(
-                                    &p.host_ip,
-                                    p.host_port,
-                                    p.container_port,
-                                    &p.protocol,
-                                )
-                            })
-                            .collect::<Result<_, _>>()
-                            .map_err(|e| {
-                                ContainerError::Network(
-                                    velarx_netkernel::error::NetworkError::InvalidConfig(e),
-                                )
-                            })?,
-                        ip: req.ip_address.clone(),
-                        ip6: req.ip6_address.clone(),
-                        mac: req.mac_address.clone(),
-                        aliases: req.network_aliases.clone(),
-                        implicit_aliases: std::iter::once(container_id.chars().take(12).collect())
-                            .chain(Some(req.hostname.clone()))
-                            .collect(),
-                        annotations: req.annotations.clone().into_iter().collect(),
-                        cni_annotations: req.cni_annotations.clone(),
-                        cni_ip_ranges: req.cni_ip_ranges.clone(),
+        let net_plan = self
+            .network
+            .plan(&crate::network::engine::NetRequest {
+                name: req.name.clone().unwrap_or_default(),
+                network_mode: req.network_mode.clone(),
+                networks: req.networks.clone(),
+                ports: req
+                    .ports
+                    .iter()
+                    .map(|p| {
+                        velarx_wire::addr::PortSpec::single(
+                            &p.host_ip,
+                            p.host_port,
+                            p.container_port,
+                            &p.protocol,
+                        )
                     })
-                    .await?,
-            ),
-            None => None,
-        };
+                    .collect::<Result<_, _>>()
+                    .map_err(|e| {
+                        ContainerError::Network(
+                            velarx_netkernel::error::NetworkError::InvalidConfig(e),
+                        )
+                    })?,
+                ip: req.ip_address.clone(),
+                ip6: req.ip6_address.clone(),
+                mac: req.mac_address.clone(),
+                aliases: req.network_aliases.clone(),
+                implicit_aliases: std::iter::once(container_id.chars().take(12).collect())
+                    .chain(Some(req.hostname.clone()))
+                    .collect(),
+                annotations: req.annotations.clone().into_iter().collect(),
+                cni_annotations: req.cni_annotations.clone(),
+                cni_ip_ranges: req.cni_ip_ranges.clone(),
+            })
+            .await?;
         // A shareable namespace is made by the network setup before the
         // runtime creates the container, which joins it (the monitor writes
         // the path the runtime finds it at).
-        let network_namespace_path = match (&net_plan, self.network_manager.engine()) {
-            (Some(p), Some(_)) if p.spec.shareable => Some(velarx_nsid::HELD.to_string()),
-            _ => network_namespace_path,
+        let network_namespace_path = if net_plan.spec.shareable {
+            Some(velarx_nsid::HELD.to_string())
+        } else {
+            network_namespace_path
         };
 
         // The cgroup of the container, by its `--cgroups` mode.
@@ -1327,7 +1317,7 @@ impl ContainerService {
             &config,
             &req,
             provider_dns,
-            net_plan.as_ref().map(|p| &p.etc),
+            &net_plan.etc,
             inherited,
         )?;
         if !uid_mappings.is_empty() {
@@ -1448,23 +1438,21 @@ impl ContainerService {
         }
         self.db.set_container_layers(&container_id, used).await?;
 
-        if let (Some(engine), Some(plan)) = (self.network_manager.engine(), &net_plan) {
-            match engine.commit(&container_id, plan).await {
-                Ok(ips) if !ips.is_empty() && !req.no_hosts => {
-                    // The address is known once the record exists.
-                    match self.hosts_content(&config, &req, Some(&plan.etc), &ips) {
-                        Ok(content) => self.rewrite_hosts(&bundle_path, &content)?,
-                        Err(e) => {
-                            let _ = self.delete(&container_id, true).await;
-                            return Err(e);
-                        }
+        match self.network.commit(&container_id, &net_plan).await {
+            Ok(ips) if !ips.is_empty() && !req.no_hosts => {
+                // The address is known once the record exists.
+                match self.hosts_content(&config, &req, &net_plan.etc, &ips) {
+                    Ok(content) => self.rewrite_hosts(&bundle_path, &content)?,
+                    Err(e) => {
+                        let _ = self.delete(&container_id, true).await;
+                        return Err(e);
                     }
                 }
-                Ok(_) => {}
-                Err(e) => {
-                    let _ = self.delete(&container_id, true).await;
-                    return Err(e.into());
-                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = self.delete(&container_id, true).await;
+                return Err(e.into());
             }
         }
 
@@ -1574,7 +1562,6 @@ impl ContainerService {
         pid: i32,
         config: &ContainerConfig,
     ) -> ContainerResult<()> {
-        self.network_manager.begin(container_id);
         let modes = networks_to_set_up(config);
 
         info!(
@@ -1586,10 +1573,12 @@ impl ContainerService {
 
         // The providers start their networks after the others
         let mut providers: Vec<String> = Vec::new();
-
+        // The first network the engine sets up (it sets up all of them at
+        // once)
+        let mut by_engine: Option<&NetworkMode> = None;
         for mode in modes.iter() {
-            if let NetworkMode::Ns(path) = mode {
-                if !path.starts_with('/') {
+            match mode {
+                NetworkMode::Ns(path) if !path.starts_with('/') => {
                     return Err(ContainerError::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         format!(
@@ -1598,33 +1587,42 @@ impl ContainerService {
                         ),
                     )));
                 }
+                NetworkMode::Provider(name) => providers.push(name.clone()),
+                // (the spec joined the namespace, resolved from the database
+                // when the container starts)
+                NetworkMode::Host | NetworkMode::Container(_) | NetworkMode::Ns(_) => {}
+                // (a `none` container given a network by `network connect`:
+                // the engine set it up before the creation, from its own
+                // record)
+                NetworkMode::Off if !self.network.is_prepared(container_id) => {}
+                _ => {
+                    by_engine.get_or_insert(mode);
+                }
             }
+        }
 
-            if let NetworkMode::Provider(name) = mode {
-                providers.push(name.clone());
-                continue;
-            }
-
+        if let Some(mode) = by_engine {
             // (nothing asked for is the default network, whichever it is)
             let named = if *mode == NetworkMode::Unset {
                 "default".to_string()
             } else {
                 mode.to_string()
             };
-            self.network_manager
-                .setup(container_id, mode, pid)
+            self.network
+                .setup(container_id, Some(pid))
                 .await
                 .map_err(|e| match e {
                     // (typed, as the create says it)
-                    crate::services::network::NetworkError::Setup(
-                        n @ (velarx_netkernel::error::NetworkError::NoPasta { .. }
-                        | velarx_netkernel::error::NetworkError::OldPasta { .. }),
-                    ) => ContainerError::Network(n),
+                    n @ (velarx_netkernel::error::NetworkError::NoPasta { .. }
+                    | velarx_netkernel::error::NetworkError::OldPasta { .. }) => {
+                        ContainerError::Network(n)
+                    }
                     e => ContainerError::Io(std::io::Error::other(format!(
                         "Network setup failed for '{named}': {e}"
                     ))),
                 })?;
-
+            // (the monitor of the container holds the namespace now)
+            self.network.release_held(container_id);
             info!("Network '{named}' configured for container {container_id}");
         }
 

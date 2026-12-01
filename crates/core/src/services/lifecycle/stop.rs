@@ -675,7 +675,7 @@ impl ContainerService {
         };
         if config.is_some() {
             self.release_network(&container).await;
-        } else if let Err(e) = self.network_manager.cleanup(&container.id).await {
+        } else if let Err(e) = self.network.teardown(&container.id).await {
             warn!("Cannot release the network of {}: {e}", container.id);
         }
         let runtime = config.as_ref().map(|c| self.runtime_for(c));

@@ -29,10 +29,10 @@ use super::engine::{ContainerNetworks, NetworkStatus};
 use std::fs;
 use tracing::{debug, warn};
 use velarx_netdetach::pool::entry_slot;
-use velarx_netdetach::spec::Mode;
 use velarx_netkernel::bridge;
 use velarx_netkernel::error::{NetworkError, NetworkResult};
 use velarx_netkernel::netns::Netns;
+use velarx_proto::workload::NetworkDriver;
 
 impl ContainerNetworks {
     async fn drain_slot(&self, slot: &str, claim: &std::path::Path) {
@@ -102,16 +102,16 @@ impl ContainerNetworks {
         let Some(spec) = self.spec(id).await? else {
             return Ok(None);
         };
-        if spec.mode != Mode::Bridge || !spec.shareable {
+        if spec.mode != Some(NetworkDriver::Bridge) || !spec.shareable {
             return Ok(None);
         }
-        self.opts().await?;
+        self.bridge_opts()?;
         self.pool_gc().await;
         let status = if let Some(ns) = self.pool_take(id).await? {
             debug!("{id} takes a pooled network namespace");
             self.hold(id, &ns);
             NetworkStatus {
-                mode: Mode::Bridge,
+                mode: Some(NetworkDriver::Bridge),
                 interfaces: self.interfaces(id).await?,
                 prepared: true,
             }

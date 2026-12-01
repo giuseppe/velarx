@@ -1,20 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The kernel and host side of the container networks.
+//! The kernel and host side of the container networks: the network drivers
+//! (`driver`: bridge, macvlan, pasta, CNI) and what they are made of.
 //!
-//! What sets a bridge, its firewall rules and DNS records up and takes them
-//! down, what stops pasta, the port forwarder and the namespace of the
-//! rootless bridges, and the CNI plugins.  The engine uses it to attach and
-//! detach a container; the monitor of a container uses the very same code to
-//! release the network when the container ends.  Nothing here reads the
-//! database or needs an async runtime.
+//! The engine attaches and detaches a container through the drivers; the
+//! monitor of a container uses the very same code to release the network
+//! when the container ends.  Nothing here reads the database or needs an
+//! async runtime.
 
 pub mod bridge;
 pub mod cni;
 pub mod dns;
 pub mod dnsrec;
+pub mod driver;
 pub mod error;
 pub mod firewall;
 pub mod firewalld;
+pub mod macvlan;
 pub mod netlink;
 pub mod netns;
 pub mod nftnl;

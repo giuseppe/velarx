@@ -1830,9 +1830,7 @@ impl ContainerService {
         // Whatever fails from here until the container exists gives the
         // network set up back (the namespace, the pasta of it).
         let network: ContainerResult<Option<velarx_netkernel::netns::Netns>> = async {
-            let Some(engine) = self.network_manager.engine() else {
-                return Ok(None);
-            };
+            let engine = &self.network;
             let spec_file = bundle_path.join("config.json");
             // A pooled namespace comes with its own address.
             // (a holder of the rootless network namespace started for a
@@ -1906,10 +1904,11 @@ impl ContainerService {
             let health_log_dir = open_health_log_dir(config).map(Arc::new);
             // (a rootless engine: the namespace of the bridge networks, which
             // the monitor holds)
-            let bridge_netns = match self.network_manager.engine() {
-                Some(engine) => engine.bridge_netns_for(&container.id).await?.map(Arc::new),
-                None => None,
-            };
+            let bridge_netns = self
+                .network
+                .bridge_netns_for(&container.id)
+                .await?
+                .map(Arc::new);
             mc.fds = velarx_base::spawn::InheritedFds::layout(
                 self.supervision.listen_fds.len(),
                 rootfs_fds.len(),
@@ -1925,9 +1924,7 @@ impl ContainerService {
                 .get_container_ext(&container.id)
                 .await?
                 .restart_count;
-            if let Some(engine) = self.network_manager.engine() {
-                mc.hold_ports = engine.held_ports(&container.id).await?;
-            }
+            mc.hold_ports = self.network.held_ports(&container.id).await?;
             if let Some(parent) = mc.log.path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -2198,9 +2195,8 @@ impl ContainerService {
             // while the runtime creates the container.  A monitor that
             // leaves its parent (a unit's) has its pid for good only once
             // it created the container: it is known after that.
-            if let (Some(engine), Some(monitor), false) =
-                (self.network_manager.engine(), monitor_pid, mc.leave_parent)
-            {
+            if let (Some(monitor), false) = (monitor_pid, mc.leave_parent) {
+                let engine = &self.network;
                 engine.monitor_started(&container.id, monitor as i32);
                 if own_monitor && netns.is_some() {
                     engine
@@ -2258,12 +2254,12 @@ impl ContainerService {
             let pid = status.as_ref().and_then(|s| s.pid).unwrap_or(0);
             // (the monitor that left its parent wrote its own pid before it
             // answered)
-            if let (Some(engine), true) = (self.network_manager.engine(), mc.leave_parent) {
+            if mc.leave_parent {
                 if let Some(monitor) = std::fs::read_to_string(dir.join(MONITOR_PID_FILE))
                     .ok()
                     .and_then(|p| p.trim().parse().ok())
                 {
-                    engine.monitor_started(&container.id, monitor);
+                    self.network.monitor_started(&container.id, monitor);
                 }
             }
             // a target that exited may have left its pid to another process

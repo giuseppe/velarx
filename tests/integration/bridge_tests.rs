@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use velarx_base::testing::find_nft;
 use velarx_netkernel::bridge::{
-    self, Attachment, BridgeContainer, BridgeOptions, NetDef, NetnsFate,
+    self, Attachment, Bridge, BridgeContainer, BridgeOptions, NetDef, NetnsFate,
 };
+use velarx_netkernel::driver::{self, OnNetwork};
+use velarx_netkernel::error::NetworkResult;
 use velarx_netkernel::firewall::Firewall;
 use velarx_wire::addr::{PortSpec, Subnet, Subnet6};
 
@@ -72,6 +74,58 @@ fn nft_script(script: &str) {
         .write_all(script.as_bytes())
         .unwrap();
     assert!(child.wait().unwrap().success());
+}
+
+/// The driver of the network of a single-attachment container, as the
+/// engine finds it.
+struct Drv(BridgeOptions);
+
+impl Drv {
+    fn on(c: &BridgeContainer) -> OnNetwork {
+        let a = &c.attachments[0];
+        OnNetwork {
+            net: a.net.clone(),
+            at: driver::Attachment {
+                container: c.id.clone(),
+                name: c.name.clone(),
+                ifname: a.ifname.clone(),
+                ip: Some(a.ip),
+                ip6: a.ip6,
+                mac: a.mac,
+                aliases: a.aliases.clone(),
+                ports: c.ports.clone(),
+            },
+        }
+    }
+
+    fn drivers(&self) -> driver::Drivers {
+        driver::Drivers {
+            bridge: self.0.clone(),
+            cni: Default::default(),
+            supervisor: None,
+        }
+    }
+
+    fn attach(&self, netns: &Path, c: &BridgeContainer) -> NetworkResult<()> {
+        driver::attach_all(netns, &self.drivers().on(&[Self::on(c)]))
+    }
+
+    fn detach(
+        &self,
+        netns: Option<&Path>,
+        c: &BridgeContainer,
+        fate: NetnsFate,
+    ) -> NetworkResult<()> {
+        driver::detach_all(netns, &self.drivers().on(&[Self::on(c)]), fate)
+    }
+
+    fn forget(&self, n: &NetDef) -> NetworkResult<()> {
+        Bridge::new(self.0.clone(), n.clone()).forget()
+    }
+
+    fn forget_by_id(&self, id: &str) -> NetworkResult<()> {
+        Bridge::forget_by_id(&self.0, id)
+    }
 }
 
 fn net(dns: bool) -> NetDef {
@@ -180,7 +234,7 @@ fn resolve(server: SocketAddr, name: &str) -> std::io::Result<Vec<Ipv4Addr>> {
         .collect())
 }
 
-fn dns_exe() -> PathBuf {
+fn helper_exe() -> PathBuf {
     PathBuf::from(crate::common::worker())
 }
 
@@ -198,9 +252,11 @@ fn bridge_end_to_end() {
         firewall: Firewall {
             table: "shtest".into(),
         },
-        dns_exe: dns_exe(),
+        helper_exe: helper_exe(),
         netns: None,
+        rootless: None,
     };
+    let drv = Drv(opts.clone());
     let (pa, pb) = (work.path().join("a.netns"), work.path().join("b.netns"));
     pin_netns(&pa).unwrap();
     pin_netns(&pb).unwrap();
@@ -211,8 +267,8 @@ fn bridge_end_to_end() {
         "10.213.7.3",
         &["18080:80", "127.0.0.1:18081:81"],
     );
-    bridge::setup(&opts, &pa, &a).unwrap();
-    bridge::setup(&opts, &pb, &b).unwrap();
+    drv.attach(&pa, &a).unwrap();
+    drv.attach(&pb, &b).unwrap();
 
     // The container side: address, MTU, MAC, default route.
     let link = std::process::Command::new("nsenter")
@@ -277,24 +333,24 @@ fn bridge_end_to_end() {
     let pc = work.path().join("c.netns");
     pin_netns(&pc).unwrap();
     let c = container("cccc", "gamma", "10.213.7.4", &["18080:80"]);
-    assert!(bridge::setup(&opts, &pc, &c).is_err());
+    assert!(drv.attach(&pc, &c).is_err());
     assert_eq!(fetch("127.0.0.1:18080".parse().unwrap()).unwrap(), "from-b");
     bridge::unpin_netns(&pc);
 
     // Teardown: the first container leaves the bridge in place.
-    bridge::teardown(&opts, Some(&pa), &a, NetnsFate::Stays).unwrap();
+    drv.detach(Some(&pa), &a, NetnsFate::Stays).unwrap();
     assert!(bridge_exists("shtb0"));
     assert!(
         inside(&pa, || std::fs::read_to_string("/proc/thread-self/net/dev"))
             .lines()
             .all(|l| !l.contains("eth0"))
     );
-    bridge::teardown(&opts, Some(&pb), &b, NetnsFate::Stays).unwrap();
+    drv.detach(Some(&pb), &b, NetnsFate::Stays).unwrap();
     bridge::unpin_netns(&pa);
     bridge::unpin_netns(&pb);
     // The bridge and the table stay with no container, until the network goes.
     assert!(bridge_exists("shtb0"));
-    bridge::network_remove(&opts, &a.attachments[0].net).unwrap();
+    drv.forget(&a.attachments[0].net).unwrap();
 
     // Nothing left: no bridge, no veth, no rule, no record, no DNS server.
     assert!(!bridge_exists("shtb0"));
@@ -348,14 +404,15 @@ fn network_remove_and_stale_rules() {
         .prefix("shnet-")
         .tempdir_in("/var/tmp")
         .unwrap();
-    let opts = BridgeOptions {
+    let drv = Drv(BridgeOptions {
         state_dir: work.path().join("networks"),
         firewall: Firewall {
             table: "shtest2".into(),
         },
-        dns_exe: dns_exe(),
+        helper_exe: helper_exe(),
         netns: None,
-    };
+        rootless: None,
+    });
     // Rules a killed process left for a bridge that is gone.
     let stale =
         "table ip shtest2 {\n map net_post { type ipv4_addr : verdict; flags interval; }\n}\n\
@@ -370,7 +427,7 @@ fn network_remove_and_stale_rules() {
     c.attachments[0].net = n.clone();
     let p = work.path().join("d.netns");
     pin_netns(&p).unwrap();
-    bridge::setup(&opts, &p, &c).unwrap();
+    drv.attach(&p, &c).unwrap();
     let list = |t: &str| {
         let o = std::process::Command::new(find_nft().unwrap())
             .args(["list", "table", "ip", t])
@@ -380,12 +437,12 @@ fn network_remove_and_stale_rules() {
     };
     assert!(!list("shtest2").contains("shstale0"));
     // The network goes while the namespace is pinned: its bridge stays.
-    bridge::network_remove(&opts, &n).unwrap();
+    drv.forget(&n).unwrap();
     assert!(bridge_exists("shtb1"));
     bridge::unpin_netns(&p);
     // The veth goes with the namespace (the kernel ends it in a work queue):
     // the removal waits for the bridge to have no port (netlink).
-    bridge::network_remove(&opts, &n).unwrap();
+    drv.forget(&n).unwrap();
     assert!(!bridge_exists("shtb1"));
     assert!(!list("shtest2").contains("10.213.9"));
     let _ = std::process::Command::new(find_nft().unwrap())
@@ -425,8 +482,9 @@ fn opts(work: &Path, table: &str) -> BridgeOptions {
         firewall: Firewall {
             table: table.into(),
         },
-        dns_exe: dns_exe(),
+        helper_exe: helper_exe(),
         netns: None,
+        rootless: None,
     }
 }
 
@@ -484,7 +542,7 @@ fn host_interfaces_are_never_touched() {
         .prefix("shnet-")
         .tempdir_in("/var/tmp")
         .unwrap();
-    let o = opts(work.path(), "shown");
+    let drv = Drv(opts(work.path(), "shown"));
     let p = work.path().join("a.netns");
     pin_netns(&p).unwrap();
     for kind in ["dummy", "bridge"] {
@@ -492,10 +550,10 @@ fn host_interfaces_are_never_touched() {
         let mut n = own_net("shhost0", 20, false);
         n.bridge = "shhost0".into();
         let c = on(&n, "own1", 2, &[]);
-        let e = bridge::setup(&o, &p, &c).unwrap_err().to_string();
+        let e = drv.attach(&p, &c).unwrap_err().to_string();
         assert!(e.contains("is not the bridge"), "{kind}: {e}");
-        bridge::teardown(&o, Some(&p), &c, NetnsFate::Stays).unwrap();
-        bridge::network_remove(&o, &n).unwrap();
+        drv.detach(Some(&p), &c, NetnsFate::Stays).unwrap();
+        drv.forget(&n).unwrap();
         let link = sh("ip -o link show shhost0; ip -o addr show shhost0");
         assert!(
             link.contains("shhost0:") && !link.contains("10.213.20.1"),
@@ -505,14 +563,15 @@ fn host_interfaces_are_never_touched() {
     }
     sh("ip link add shhost1 type dummy; ip addr add 10.213.21.7/24 dev shhost1");
     let n = own_net("shtb5", 21, false);
-    let e = bridge::setup(&o, &p, &on(&n, "own2", 2, &[]))
+    let e = drv
+        .attach(&p, &on(&n, "own2", 2, &[]))
         .unwrap_err()
         .to_string();
     assert!(e.contains("overlaps"), "{e}");
     assert!(!bridge_exists("shtb5"));
     sh("ip link set shhost1 up; ip route add 10.213.22.0/25 dev shhost1");
     let n = own_net("shtb6", 22, false);
-    assert!(bridge::setup(&o, &p, &on(&n, "own3", 2, &[])).is_err());
+    assert!(drv.attach(&p, &on(&n, "own3", 2, &[])).is_err());
     sh("ip link del shhost1");
     bridge::unpin_netns(&p);
     let _ = sh("nft delete table ip shown");
@@ -531,7 +590,7 @@ fn security_boundaries() {
         .prefix("shnet-")
         .tempdir_in("/var/tmp")
         .unwrap();
-    let o = opts(work.path(), "shsec");
+    let drv = Drv(opts(work.path(), "shsec"));
     let (pa, pi) = (work.path().join("a.netns"), work.path().join("i.netns"));
     pin_netns(&pa).unwrap();
     pin_netns(&pi).unwrap();
@@ -539,8 +598,8 @@ fn security_boundaries() {
     let ni = own_net("shtb3", 31, true);
     let a = on(&n, "seca", 2, &["18090:80"]);
     let i = on(&ni, "seci", 2, &[]);
-    bridge::setup(&o, &pa, &a).unwrap();
-    bridge::setup(&o, &pi, &i).unwrap();
+    drv.attach(&pa, &a).unwrap();
+    drv.attach(&pi, &i).unwrap();
     serve(&pa, 80, "from-a");
     serve(&pa, 81, "unpublished");
 
@@ -630,14 +689,14 @@ fn security_boundaries() {
         ]
     );
 
-    bridge::teardown(&o, Some(&pa), &a, NetnsFate::Stays).unwrap();
-    bridge::teardown(&o, Some(&pi), &i, NetnsFate::Stays).unwrap();
+    drv.detach(Some(&pa), &a, NetnsFate::Stays).unwrap();
+    drv.detach(Some(&pi), &i, NetnsFate::Stays).unwrap();
     sh("ip link del shlanh");
     for p in [&pa, &pi, &pl] {
         bridge::unpin_netns(p);
     }
-    bridge::network_remove(&o, &a.attachments[0].net).unwrap();
-    bridge::network_remove(&o, &i.attachments[0].net).unwrap();
+    drv.forget(&a.attachments[0].net).unwrap();
+    drv.forget(&i.attachments[0].net).unwrap();
     assert!(!bridge_exists("shtb2") && !bridge_exists("shtb3"));
     let _ = sh("nft delete table ip shsec");
 }
@@ -653,8 +712,9 @@ async fn network_create_checks_the_host() {
         return;
     };
     use std::collections::HashMap;
+    use velarx_proto::workload::NetworkDriver;
     use velarx_runtime::network::engine::{ContainerNetworks, EngineOptions};
-    use velarx_runtime::network::{CreateNetworkRequest, NetworkDriver, NetworkService};
+    use velarx_runtime::network::{CreateNetworkRequest, NetworkService};
     let work = tempfile::Builder::new()
         .prefix("shnet-")
         .tempdir_in("/var/tmp")
@@ -669,7 +729,7 @@ async fn network_create_checks_the_host() {
                 db_path: work.path().join("db.sqlite"),
                 bridge: cfg.bridge.clone(),
                 table: "shcreate".into(),
-                dns_exe: dns_exe(),
+                helper_exe: helper_exe(),
                 cni: cfg.cni.clone(),
                 providers: Vec::new(),
             },
@@ -778,7 +838,7 @@ fn dual_stack_end_to_end() {
         .prefix("shnet-")
         .tempdir_in("/var/tmp")
         .unwrap();
-    let o = opts(work.path(), "shtest6");
+    let drv = Drv(opts(work.path(), "shtest6"));
     let mut n = own_net("shtb6", 50, false);
     n.subnet6 = Subnet6::parse("fd00:213:50::/64");
     n.gateway6 = Some("fd00:213:50::1".parse().unwrap());
@@ -787,8 +847,8 @@ fn dual_stack_end_to_end() {
     pin_netns(&pb).unwrap();
     let a = on(&n, "six1", 2, &[]);
     let b = on(&n, "six2", 3, &["18090:80"]);
-    bridge::setup(&o, &pa, &a).unwrap();
-    bridge::setup(&o, &pb, &b).unwrap();
+    drv.attach(&pa, &a).unwrap();
+    drv.attach(&pb, &b).unwrap();
 
     let route = sh(&format!(
         "nsenter --net={} ip -6 route show default",
@@ -834,11 +894,11 @@ fn dual_stack_end_to_end() {
     let table = sh("nft list table ip6 shtest6");
     assert!(table.contains("fd00:213:50::/64"), "{table}");
 
-    bridge::teardown(&o, Some(&pa), &a, NetnsFate::Stays).unwrap();
-    bridge::teardown(&o, Some(&pb), &b, NetnsFate::Stays).unwrap();
+    drv.detach(Some(&pa), &a, NetnsFate::Stays).unwrap();
+    drv.detach(Some(&pb), &b, NetnsFate::Stays).unwrap();
     bridge::unpin_netns(&pa);
     bridge::unpin_netns(&pb);
-    bridge::network_remove(&o, &a.attachments[0].net).unwrap();
+    drv.forget(&a.attachments[0].net).unwrap();
     assert!(!bridge_exists("shtb6"));
     for family in ["ip", "ip6"] {
         let out = std::process::Command::new(find_nft().unwrap())
@@ -865,7 +925,7 @@ fn the_dns_server_says_why_it_does_not_serve_a_network() {
     let taken = TcpListener::bind("10.213.60.1:53").unwrap();
     let n = own_net("shdl0", 60, false);
     let c = on(&n, "logged", 2, &[]);
-    velarx_netkernel::dnsrec::register(&o.state_dir, &c, &o.dns_exe).unwrap();
+    velarx_netkernel::dnsrec::register(&o.state_dir, &c, &o.helper_exe).unwrap();
     let log = o.state_dir.join("dns/server.log");
     let said = velarx_base::testing::wait_file(&log, Duration::from_secs(30), |t| !t.is_empty())
         .expect("the server said nothing");
@@ -896,7 +956,7 @@ fn a_network_is_removed_by_the_mark_of_its_bridge() {
         .prefix("shnet-")
         .tempdir_in("/var/tmp")
         .unwrap();
-    let o = opts(work.path(), "shmark");
+    let drv = Drv(opts(work.path(), "shmark"));
     let mut n = own_net("shmk0", 61, false);
     n.subnet6 = Subnet6::parse("fd00:213:61::/64");
     n.gateway6 = "fd00:213:61::1".parse().ok();
@@ -907,12 +967,12 @@ fn a_network_is_removed_by_the_mark_of_its_bridge() {
         (&pb, on(&other, "kept", 2, &[])),
     ] {
         pin_netns(p).unwrap();
-        bridge::setup(&o, p, &c).unwrap();
+        drv.attach(p, &c).unwrap();
     }
     bridge::unpin_netns(&pa);
     let list = |family: &str| sh(&format!("nft list table {family} shmark"));
     assert!(list("ip").contains("shmk0"), "{}", list("ip"));
-    bridge::network_remove_by_mark(&o, &n.id).unwrap();
+    drv.forget_by_id(&n.id).unwrap();
     assert!(!bridge_exists("shmk0"));
     assert!(bridge_exists("shmk1"));
     let (v4, v6) = (list("ip"), list("ip6"));
@@ -920,8 +980,8 @@ fn a_network_is_removed_by_the_mark_of_its_bridge() {
     assert!(!v6.contains("shmk0") && !v6.contains("fd00:213:61"), "{v6}");
     assert!(v4.contains("shmk1"), "{v4}");
     // no bridge with the mark any more: nothing to do, no error
-    bridge::network_remove_by_mark(&o, &n.id).unwrap();
+    drv.forget_by_id(&n.id).unwrap();
     bridge::unpin_netns(&pb);
-    bridge::network_remove(&o, &other).unwrap();
+    drv.forget(&other).unwrap();
     assert!(!bridge_exists("shmk1"));
 }

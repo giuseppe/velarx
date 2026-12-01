@@ -59,7 +59,7 @@ pub fn cgroup_path(name: &str) -> Result<String, velarx_base::ids::IdsError> {
     } else {
         stem.split('-').collect()
     };
-    let mut path = if crate::manager::system_manager()? {
+    let mut path = if velarx_wire::sdbus::system_manager()? {
         String::new()
     } else {
         let uid = velarx_base::ids::host_uid()?;
@@ -173,7 +173,7 @@ pub fn properties(limits: &PodResources, all: bool) -> Result<Vec<Property>, Str
 
 /// The private socket of the manager of this process.
 fn socket() -> Result<PathBuf, velarx_base::ids::IdsError> {
-    sdbus::manager_socket(crate::manager::system_manager()?)
+    sdbus::manager_socket(velarx_wire::sdbus::system_manager()?)
 }
 
 /// Make the slice `name` with `limits`; one that is there is as it was.

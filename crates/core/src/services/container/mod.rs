@@ -2,9 +2,9 @@
 use crate::container::{
     ContainerConfig, IdMapping, MountConfig, OciRuntime, ResourceConfig, SecurityConfig, UsernsMode,
 };
+use crate::network::engine::ContainerNetworks;
 use crate::network::provider::Providers;
 use crate::services::cgroup::CgroupManager;
-use crate::services::network::NetworkManager;
 use crate::services::{ImageService, MountSpec, SignatureJudging, VolumeError, VolumeService};
 use crate::storage_driver::{Writable, WritableOptions};
 use crate::userns::{UserNamespaceManager, UsernsRequest};
@@ -242,7 +242,8 @@ pub struct ContainerService {
     pub root_dir: PathBuf,
     pub(crate) state_dir: PathBuf,
     pub cgroup_manager: Option<Arc<CgroupManager>>,
-    pub(crate) network_manager: Arc<NetworkManager>,
+    /// Bridge networks, pasta, CNI: the network of every container
+    pub(crate) network: Arc<ContainerNetworks>,
     /// The network providers of the configuration
     pub(crate) network_providers: Providers,
     pub(crate) containers_config: velarx_config::ContainersConfig,
@@ -276,6 +277,7 @@ pub struct ContainerParts {
     pub state_dir: PathBuf,
     pub cgroup_manager: Option<Arc<CgroupManager>>,
     pub network_providers: Providers,
+    pub network: Arc<ContainerNetworks>,
     pub volume_service: Arc<VolumeService>,
 }
 
@@ -349,6 +351,7 @@ impl ContainerService {
             state_dir,
             cgroup_manager,
             network_providers,
+            network,
             volume_service,
         } = parts;
         // (absolute: the OCI runtime takes no relative path)
@@ -367,7 +370,6 @@ impl ContainerService {
         fs::create_dir_all(&runtime_state_dir)?;
 
         let runtime = Arc::new(OciRuntime::new(runtime_state_dir)?);
-        let network_manager = Arc::new(NetworkManager::new());
 
         Ok(Self {
             db,
@@ -379,7 +381,7 @@ impl ContainerService {
             root_dir,
             state_dir,
             cgroup_manager,
-            network_manager,
+            network,
             network_providers,
             containers_config: Default::default(),
             base_hosts_file: None,
@@ -436,11 +438,6 @@ impl ContainerService {
             p => Some(PathBuf::from(p)),
         };
         self
-    }
-
-    /// The network setup of the containers (bridge networks, pasta).
-    pub fn network_manager(&self) -> &Arc<NetworkManager> {
-        &self.network_manager
     }
 
     /// Get a reference to the OCI runtime

@@ -11,7 +11,6 @@ pub mod fsdir;
 pub mod imagemount;
 #[cfg(feature = "fuse")]
 pub mod imageserver;
-pub mod manager;
 pub mod monitor;
 pub mod network;
 pub mod pods;

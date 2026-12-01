@@ -41,7 +41,7 @@ fn main() -> anyhow::Result<()> {
                 .next()
                 .ok_or_else(|| anyhow::anyhow!("netns-holder needs the networks directory"))?;
             let join = args.next().is_some();
-            velarx_runtime::network::rootless_netns::holder_main(
+            velarx_netkernel::rootless_netns::holder_main(
                 std::path::Path::new(&run),
                 join,
                 &startup,

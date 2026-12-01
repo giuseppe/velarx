@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use velarx_cri::engine::*;
 use velarx_cri::service::Cri;
 use velarx_cri::stream::Sessions;
-use velarx_proto::engine::{NetworkStatus, RuntimeInfo, StorageUsage, UpdateSpec};
+use velarx_proto::engine::{CniStatus, RuntimeInfo, StorageUsage, UpdateSpec};
 use velarx_proto::request::CreateContainerRequest;
 use velarx_proto::workload::{
     ContainerMetrics, ContainerMount, ContainerRecord, ImageRecord, MetricDescriptor, MetricSample,
@@ -60,7 +60,7 @@ pub struct State {
     pub dial_stuck: bool,
     pub dial_peers: Vec<tokio::io::DuplexStream>,
     /// What `network_status` answers
-    pub network: NetworkStatus,
+    pub network: CniStatus,
     pub inodes_used: Option<u64>,
     /// `store_usage` fails
     pub store_usage_fails: bool,
@@ -581,7 +581,7 @@ impl Engine for Mock {
         })
     }
 
-    async fn network_status(&self, network: &str) -> Result<NetworkStatus> {
+    async fn network_status(&self, network: &str) -> Result<CniStatus> {
         let mut s = self.st.lock().unwrap();
         s.calls.push(format!("network_status {network}"));
         Ok(s.network.clone())

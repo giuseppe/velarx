@@ -782,10 +782,10 @@ impl ContainerService {
         config: &ContainerConfig,
         req: &CreateContainerRequest,
         provider_dns: Option<std::net::Ipv4Addr>,
-        net: Option<&crate::network::engine::EtcInfo>,
+        net: &crate::network::engine::EtcInfo,
         inherited: Option<InheritedEtc>,
     ) -> ContainerResult<Vec<MountConfig>> {
-        use crate::services::network::{build_resolv_conf, host_resolv_conf, ResolvParams};
+        use crate::services::etc_files::{build_resolv_conf, host_resolv_conf, ResolvParams};
         let read_text = |p: &str| fs::read_to_string(p).ok();
         let user_mounts = |dest: &str| config.mounts.iter().any(|m| m.target == dest);
         let mut mounts = Vec::new();
@@ -835,29 +835,25 @@ impl ContainerService {
                 // The servers the user gives, else those the network setup
                 // gives (the DNS server of a bridge network, the forwarder of
                 // pasta) and the host's.
-                let etc = net.cloned().unwrap_or(crate::network::engine::EtcInfo {
-                    keep_host_servers: true,
-                    ..Default::default()
-                });
                 let own_dns = !req.dns.is_empty();
                 build_resolv_conf(&ResolvParams {
                     host: &host_resolv_conf(false, read_text),
                     nameservers: if own_dns {
                         req.dns.clone()
                     } else {
-                        etc.nameservers
+                        net.nameservers.clone()
                     },
-                    keep_host_servers: !own_dns && etc.keep_host_servers,
+                    keep_host_servers: !own_dns && net.keep_host_servers,
                     search: if !req.dns_search.is_empty() {
                         req.dns_search.clone()
                     } else if own_dns {
                         Vec::new()
                     } else {
-                        etc.search
+                        net.search.clone()
                     },
                     keep_host_search: req.dns_search.is_empty(),
                     options: req.dns_options.clone(),
-                    ipv6: etc.ipv6,
+                    ipv6: net.ipv6,
                     host_netns: false,
                 })
             };
@@ -936,16 +932,17 @@ impl ContainerService {
         &self,
         config: &ContainerConfig,
         req: &CreateContainerRequest,
-        net: Option<&crate::network::engine::EtcInfo>,
+        net: &crate::network::engine::EtcInfo,
         ips: &[std::net::IpAddr],
     ) -> ContainerResult<String> {
-        use crate::services::network::HostsConfig;
+        use crate::services::etc_files::HostsConfig;
         let mut hosts = HostsConfig::new();
         let name = req.name.as_deref();
         // The host as the network of the container reaches it, else (no
         // network of its own) the address the host goes out with, as podman.
         let host = net
-            .and_then(|n| n.host_address.clone())
+            .host_address
+            .clone()
             .or_else(|| crate::network::engine::outbound_address().map(|a| a.to_string()));
         if let Some(host) = &host {
             hosts.add_host(host, "host.containers.internal host.docker.internal");
@@ -958,7 +955,7 @@ impl ContainerService {
             }
             None if config_has_network_mode(config, &NetworkMode::Host) => {}
             None => {
-                let own = net.and_then(|n| n.address.clone());
+                let own = net.address.clone();
                 hosts.add_container(
                     own.as_deref().unwrap_or("127.0.0.1"),
                     &config.hostname,
@@ -1025,7 +1022,7 @@ impl ContainerService {
             ))
             .into());
         }
-        use crate::services::network::HostsConfig;
+        use crate::services::etc_files::HostsConfig;
         match HostsConfig::with_new_address(&content, hostname, ip) {
             Some(new) => self.rewrite_hosts(bundle_path, &new),
             None => Ok(()),

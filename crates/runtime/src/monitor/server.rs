@@ -589,7 +589,7 @@ fn enter_scope() -> io::Result<()> {
     let Some(unit) = unit.to_str() else {
         return Ok(());
     };
-    let system = crate::manager::system_manager().map_err(io::Error::other)?;
+    let system = velarx_wire::sdbus::system_manager().map_err(io::Error::other)?;
     let pid = std::process::id();
     if let Err(e) =
         velarx_wire::sdbus::start_scope(system, unit, "velarx monitor", &[pid], false, None, true)

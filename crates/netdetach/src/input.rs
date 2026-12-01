@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What the bridge setup and teardown of a container need, from the rows.
+//! What the setup and teardown of the networks of a container need, from
+//! the rows.
 
 use crate::def::NetworkDef;
-use crate::spec::read_spec;
+use crate::spec::NetSpec;
 use velarx_config::BridgeConfig;
 use velarx_db::sync::Access;
-use velarx_netkernel::bridge::{Attachment, BridgeContainer};
+use velarx_netkernel::driver::{Attached, Attachment, Drivers, OnNetwork};
 use velarx_netkernel::error::{NetworkError, NetworkResult};
+use velarx_proto::workload::NetworkDriver;
 use velarx_wire::addr;
+
+/// The interface of a container on a CNI network.
+pub const CNI_IFNAME: &str = "eth0";
 
 /// The bridge network with the id (or name) `id`.
 pub fn network_by_id(a: &impl Access, cfg: &BridgeConfig, id: &str) -> NetworkResult<NetworkDef> {
@@ -21,16 +26,17 @@ pub fn network_by_id(a: &impl Access, cfg: &BridgeConfig, id: &str) -> NetworkRe
         .ok_or_else(|| NetworkError::InvalidConfig(format!("`{}` is not a bridge network", r.name)))
 }
 
-/// The input of the bridge setup of the container: all its networks, or
-/// ONLY one (connect/disconnect: without the published ports).
-pub fn bridge_input(
+/// The stored networks of the container `id` (whose setup is SPEC) as its
+/// attachments, in order: all of them, or ONLY one (connect/disconnect:
+/// without the published ports).  The published ports are on the first.
+pub fn networks_of(
     a: &impl Access,
     cfg: &BridgeConfig,
     id: &str,
+    spec: &NetSpec,
     only: Option<&str>,
-) -> NetworkResult<Option<BridgeContainer>> {
-    let spec = read_spec(a, id)?.unwrap_or_default();
-    let mut attachments = Vec::new();
+) -> NetworkResult<Vec<OnNetwork>> {
+    let mut on = Vec::new();
     let owned = id.to_string();
     for row in a.call(move |c| velarx_db::network_ext::net_attachments_of_container(c, &owned))? {
         if only.is_some_and(|o| o != row.network_id) {
@@ -43,36 +49,68 @@ pub fn bridge_input(
             Err(NetworkError::Database(velarx_types::DbError::NotFound(_))) => continue,
             Err(e) => return Err(e),
         };
-        let Some(ip) = row.ip else {
-            return Err(NetworkError::InvalidConfig(format!(
-                "the container has no address on the network `{}`",
-                n.name
-            )));
-        };
         let mac = match (spec.macs.get(&row.network_id), &spec.mac, row.idx) {
             (Some(m), ..) | (None, Some(m), 0) => addr::parse_mac(m),
-            _ => Some(addr::derive_mac(ip)),
+            _ => row.ip.map(addr::derive_mac),
         };
-        attachments.push(Attachment {
+        on.push(OnNetwork {
             net: n.net_def(),
-            ifname: spec.ifname(&row.network_id, row.idx),
-            ip,
-            mac,
-            aliases: row.aliases,
-            ip6: row.ip6,
+            at: Attachment {
+                container: id.to_string(),
+                name: spec.name.clone(),
+                ifname: spec.ifname(&row.network_id, row.idx),
+                ip: row.ip,
+                ip6: row.ip6,
+                mac,
+                aliases: row.aliases,
+                ports: Vec::new(),
+            },
         });
     }
-    if attachments.is_empty() {
-        return Ok(None);
+    if only.is_none() {
+        if let Some(first) = on.first_mut() {
+            first.at.ports = spec.port_specs()?;
+        }
     }
-    Ok(Some(BridgeContainer {
-        id: id.to_string(),
-        name: spec.name.clone(),
-        attachments,
-        ports: if only.is_some() {
-            Vec::new()
-        } else {
-            spec.port_specs()?
-        },
-    }))
+    Ok(on)
+}
+
+/// The attachments of the container `id`, whose setup is SPEC, each with
+/// its driver: those of its stored networks, or the one of its pasta or
+/// of its CNI network.  None for the other kinds.
+pub fn attachments(
+    a: &impl Access,
+    cfg: &BridgeConfig,
+    drivers: &Drivers,
+    id: &str,
+    spec: &NetSpec,
+) -> NetworkResult<Vec<Attached>> {
+    let own = |ifname: &str| -> NetworkResult<Attachment> {
+        Ok(Attachment {
+            container: id.to_string(),
+            name: spec.name.clone(),
+            ifname: ifname.to_string(),
+            ip: None,
+            ip6: None,
+            mac: spec.mac.as_deref().and_then(addr::parse_mac),
+            aliases: Vec::new(),
+            ports: spec.port_specs()?,
+        })
+    };
+    Ok(match spec.mode {
+        Some(NetworkDriver::Bridge) => drivers.on(&networks_of(a, cfg, id, spec, None)?),
+        // (pasta copies the interface of the host, with its name)
+        Some(NetworkDriver::Pasta) => vec![Attached {
+            driver: drivers.pasta(spec.pasta.clone()),
+            at: own("")?,
+        }],
+        Some(NetworkDriver::Cni) => vec![Attached {
+            driver: drivers.cni(spec.cni.clone()),
+            at: Attachment {
+                mac: None,
+                ..own(CNI_IFNAME)?
+            },
+        }],
+        _ => Vec::new(),
+    })
 }

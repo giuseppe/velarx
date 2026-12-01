@@ -2,7 +2,6 @@
 pub mod dial;
 pub mod dnsd;
 pub mod engine;
-pub mod pasta;
 mod pool;
 pub mod portfwd;
 pub mod provider;
@@ -19,12 +18,13 @@ use velarx_config::NetworkConfig;
 use velarx_db::{Database, NetworkRecord};
 use velarx_netdetach::def::NetworkDef;
 use velarx_netkernel::error::{NetworkError, NetworkResult};
+use velarx_proto::workload::NetworkDriver;
 use velarx_wire::addr::{self, Subnet, Subnet6};
 
 /// The driver of a stored network: records are written from
 /// `NetworkDriver::as_str`, so another name is a corrupt record.
 fn stored_driver(name: &str) -> NetworkResult<NetworkDriver> {
-    name.parse().map_err(|_| {
+    NetworkDriver::from_name(name).ok_or_else(|| {
         NetworkError::InvalidConfig(format!(
             "the stored network has the unknown driver `{name}`"
         ))
@@ -36,46 +36,8 @@ fn stored_driver(name: &str) -> NetworkResult<NetworkDriver> {
 fn attached_by_engine(driver: NetworkDriver) -> bool {
     match driver {
         NetworkDriver::Bridge | NetworkDriver::Macvlan => true,
-        NetworkDriver::Overlay | NetworkDriver::Host | NetworkDriver::None => false,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum NetworkDriver {
-    Bridge,
-    Host,
-    None,
-    /// An overlay network, made by a network provider.
-    Overlay,
-    /// The containers on the LAN of a parent interface (rootful).
-    Macvlan,
-}
-
-impl std::str::FromStr for NetworkDriver {
-    type Err = NetworkError;
-
-    fn from_str(s: &str) -> Result<Self, NetworkError> {
-        match s {
-            "bridge" => Ok(NetworkDriver::Bridge),
-            "host" => Ok(NetworkDriver::Host),
-            "none" => Ok(NetworkDriver::None),
-            "overlay" => Ok(NetworkDriver::Overlay),
-            "macvlan" => Ok(NetworkDriver::Macvlan),
-            other => Err(NetworkError::InvalidConfig(format!(
-                "unknown network driver `{other}`"
-            ))),
-        }
-    }
-}
-
-impl NetworkDriver {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            NetworkDriver::Bridge => "bridge",
-            NetworkDriver::Host => "host",
-            NetworkDriver::None => "none",
-            NetworkDriver::Overlay => "overlay",
-            NetworkDriver::Macvlan => "macvlan",
+        NetworkDriver::Host | NetworkDriver::None | NetworkDriver::Pasta | NetworkDriver::Cni => {
+            false
         }
     }
 }
@@ -550,11 +512,16 @@ impl NetworkService {
                 req.subnet = Some(subnet.to_string());
                 req.gateway = Some(gateway.to_string());
             }
-            NetworkDriver::Overlay => {
-                info!(
-                    "Creating overlay network {} - a network provider makes it",
-                    req.name
-                );
+            NetworkDriver::Pasta | NetworkDriver::Cni => {
+                let mode = match req.driver {
+                    NetworkDriver::Pasta => "pasta",
+                    _ => "cni:NAME",
+                };
+                return Err(bad(format!(
+                    "the {} driver makes the network of one container (`--network {mode}`): \
+                     no network of it is created",
+                    req.driver.as_str()
+                )));
             }
             NetworkDriver::Host | NetworkDriver::None => {
                 if !req.routes.is_empty() {
@@ -798,7 +765,7 @@ impl NetworkService {
             Err(e) => return Err(e),
         };
         let driver = stored_driver(&network.driver)?;
-        if !attached_by_engine(driver.clone()) {
+        if !attached_by_engine(driver) {
             return Err(NetworkError::InvalidConfig(no_interface(
                 "connect to",
                 &network.name,
@@ -824,7 +791,7 @@ impl NetworkService {
         match self.record(network_id).await {
             Ok(r) => {
                 let driver = stored_driver(&r.driver)?;
-                if !attached_by_engine(driver.clone()) {
+                if !attached_by_engine(driver) {
                     return Err(NetworkError::InvalidConfig(no_interface(
                         "disconnect from",
                         &r.name,
@@ -853,8 +820,7 @@ impl NetworkService {
 fn no_interface(what: &str, name: &str, driver: NetworkDriver) -> String {
     let why = match driver {
         NetworkDriver::Host => "a container shares the host's network with `--network host`",
-        NetworkDriver::None => "a container without networking is made with `--network none`",
-        _ => "a network provider makes its network, with `--network provider:NAME`",
+        _ => "a container without networking is made with `--network none`",
     };
     format!(
         "cannot {what} the network `{name}`: the {} driver puts no interface in a container ({why})",
@@ -983,10 +949,10 @@ mod driver_tests {
 
     #[test]
     fn an_unknown_driver_is_refused() {
-        for d in ["bridge", "host", "none", "overlay", "macvlan"] {
-            assert_eq!(d.parse::<NetworkDriver>().unwrap().as_str(), d);
+        for d in ["bridge", "host", "none", "macvlan"] {
+            assert_eq!(stored_driver(d).unwrap().as_str(), d);
         }
-        let e = "bogus".parse::<NetworkDriver>().unwrap_err();
+        let e = stored_driver("bogus").unwrap_err();
         assert!(e.to_string().contains("bogus"), "{e}");
     }
 
@@ -999,7 +965,6 @@ mod driver_tests {
             ("macvlan", true),
             ("host", false),
             ("none", false),
-            ("overlay", false),
         ] {
             assert_eq!(
                 attached_by_engine(stored_driver(d).unwrap()),
@@ -1024,7 +989,7 @@ mod driver_tests {
                 db_path: dir.path().join("db.sqlite"),
                 bridge: config.bridge.clone(),
                 table: "t".into(),
-                dns_exe: "velarx".into(),
+                helper_exe: "velarx".into(),
                 cni: config.cni.clone(),
                 providers: Vec::new(),
             },
@@ -1070,7 +1035,7 @@ mod driver_tests {
                     db_path: dir.path().join("db.sqlite"),
                     bridge: config.bridge.clone(),
                     table: "t".into(),
-                    dns_exe: "velarx".into(),
+                    helper_exe: "velarx".into(),
                     cni: config.cni.clone(),
                     providers: Vec::new(),
                 },
@@ -1240,13 +1205,9 @@ mod driver_tests {
 
     #[test]
     fn a_network_without_an_interface_names_its_driver() {
-        for (d, driver) in [
-            ("host", NetworkDriver::Host),
-            ("none", NetworkDriver::None),
-            ("overlay", NetworkDriver::Overlay),
-        ] {
+        for (d, driver) in [("host", NetworkDriver::Host), ("none", NetworkDriver::None)] {
             for what in ["connect to", "disconnect from"] {
-                let m = no_interface(what, "n1", driver.clone());
+                let m = no_interface(what, "n1", driver);
                 assert!(
                     m.starts_with(&format!("cannot {what} the network `n1`: the {d} driver")),
                     "{m}"
