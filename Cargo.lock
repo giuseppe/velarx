@@ -5179,6 +5179,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-landlock-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-lazy-core"
 version = "0.1.0"
 
@@ -5629,6 +5633,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "velarx-bpf-core",
+ "velarx-landlock-core",
 ]
 
 [[package]]

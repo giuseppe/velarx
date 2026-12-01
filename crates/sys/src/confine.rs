@@ -11,6 +11,7 @@
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use velarx_bpf_core as bpf;
+use velarx_landlock_core as landlock_core;
 
 const CREATE_RULESET_VERSION: u32 = 1;
 const RULE_PATH_BENEATH: u32 = 1;
@@ -30,28 +31,15 @@ pub mod fs {
     /// ABI 9: connect to (or send to) a unix socket with a path
     pub const RESOLVE_UNIX: u64 = 1 << 16;
     /// Every right of the ABI `abi` (1 and later)
-    pub fn all(abi: u32) -> u64 {
-        // 1: 13 rights; 2: REFER; 3: TRUNCATE; 5: IOCTL_DEV; 9: RESOLVE_UNIX
-        let bits = match abi {
-            0 => 0,
-            1 => 13,
-            2 => 14,
-            3 | 4 => 15,
-            5..=8 => 16,
-            _ => 17,
-        };
-        (1u64 << bits) - 1
-    }
+    pub use velarx_landlock_core::fs_rights as all;
 }
 
-/// `LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP` (ABI 4).
-const NET_TCP: u64 = 0b11;
 /// `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` (ABI 6).
 pub const SCOPE_ABSTRACT_UNIX: u64 = 0b01;
 /// `LANDLOCK_SCOPE_SIGNAL` (ABI 6): no signal, `pidfd_send_signal` included,
 /// to a process outside the domain.
 pub const SCOPE_SIGNAL: u64 = 0b10;
-const SCOPE_ALL: u64 = SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL;
+const SCOPE_ALL: u64 = landlock_core::SCOPE_ALL;
 
 #[repr(C)]
 struct RulesetAttr {
@@ -118,10 +106,11 @@ impl Ruleset {
         if abi == 0 {
             return Ok(None);
         }
+        let handled = landlock_core::ruleset(abi, scoped);
         let attr = RulesetAttr {
-            handled_access_fs: fs::all(abi),
-            handled_access_net: if abi >= 4 { NET_TCP } else { 0 },
-            scoped: if abi >= 6 { scoped & SCOPE_ALL } else { 0 },
+            handled_access_fs: handled.fs,
+            handled_access_net: handled.net,
+            scoped: handled.scope,
         };
         // (a kernel that knows a shorter structure checks that what it does
         // not know is zero, which it is)
@@ -146,10 +135,9 @@ impl Ruleset {
     /// the kernel does not have are left out (it handles none of them), and
     /// a rule left with none is not made: the kernel refuses an empty one.
     pub fn allow_beneath(&self, dir: BorrowedFd<'_>, access: u64) -> io::Result<()> {
-        let access = access & fs::all(landlock_abi());
-        if access == 0 {
+        let Some(access) = landlock_core::rule(landlock_abi(), access) else {
             return Ok(());
-        }
+        };
         let attr = PathBeneathAttr {
             allowed_access: access,
             parent_fd: dir.as_raw_fd(),

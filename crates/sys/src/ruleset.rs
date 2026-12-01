@@ -10,13 +10,14 @@
 //! It applies to the calling thread and those it makes afterwards
 //! (`restrict_self`): [`crate::confine::require_single_thread`] first.
 
-use landlock::{
-    Access, CompatLevel, Compatible, LandlockStatus, NetPort, PathBeneath, PathFd, Ruleset,
-    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope,
-};
 pub use landlock::{AccessFs, AccessNet, BitFlags, ABI};
+use landlock::{
+    CompatLevel, Compatible, LandlockStatus, NetPort, PathBeneath, PathFd, Ruleset, RulesetAttr,
+    RulesetCreated, RulesetCreatedAttr, RulesetStatus, Scope,
+};
 use std::os::fd::BorrowedFd;
 use std::path::Path;
+use velarx_landlock_core::{self as landlock_core, Required, Rights};
 
 /// The newest ABI the engine knows (9: UNIX sockets looked up by name).
 pub const NEWEST: ABI = ABI::V9;
@@ -82,6 +83,24 @@ pub struct Restricted {
     pub full: bool,
 }
 
+/// `ruleset` handling `rights`.
+fn handle(mut ruleset: Ruleset, rights: Rights) -> Result<Ruleset, String> {
+    ruleset = ruleset
+        .handle_access(BitFlags::<AccessFs>::from_bits_truncate(rights.fs))
+        .map_err(|e| err(&e))?;
+    if rights.net != 0 {
+        ruleset = ruleset
+            .handle_access(BitFlags::<AccessNet>::from_bits_truncate(rights.net))
+            .map_err(|e| err(&e))?;
+    }
+    if rights.scope != 0 {
+        ruleset = ruleset
+            .scope(BitFlags::<Scope>::from_bits_truncate(rights.scope))
+            .map_err(|e| err(&e))?;
+    }
+    Ok(ruleset)
+}
+
 /// A ruleset being made.
 pub struct Rules {
     /// (taken while a rule is added, which consumes it)
@@ -102,32 +121,13 @@ impl Rules {
             scopes,
             must,
         } = handles;
-        let scope = Scope::AbstractUnixSocket | Scope::Signal;
-        let mut hard = Ruleset::default()
-            .set_compatibility(CompatLevel::HardRequirement)
-            .handle_access(AccessFs::from_all(ABI::V1))
-            .map_err(|e| err(&e))?;
-        if must == Must::Everything {
-            hard = hard
-                .handle_access(AccessFs::from_all(abi.min(FLOOR)))
-                .map_err(|e| err(&e))?;
-            if !net.is_empty() {
-                hard = hard.handle_access(net).map_err(|e| err(&e))?;
-            }
-            if scopes {
-                hard = hard.scope(scope).map_err(|e| err(&e))?;
-            }
-        }
-        let mut soft = hard
-            .set_compatibility(CompatLevel::BestEffort)
-            .handle_access(AccessFs::from_all(abi))
-            .map_err(|e| err(&e))?;
-        if !net.is_empty() {
-            soft = soft.handle_access(net).map_err(|e| err(&e))?;
-        }
-        if scopes {
-            soft = soft.scope(scope).map_err(|e| err(&e))?;
-        }
+        let Required { hard, soft } =
+            landlock_core::required(abi as u32, net.bits(), scopes, must == Must::Everything);
+        let hard = handle(
+            Ruleset::default().set_compatibility(CompatLevel::HardRequirement),
+            hard,
+        )?;
+        let soft = handle(hard.set_compatibility(CompatLevel::BestEffort), soft)?;
         Ok(Self {
             ruleset: Some(soft.create().map_err(|e| err(&e))?),
             abi,
@@ -292,4 +292,42 @@ fn interpreter(program: BorrowedFd<'_>) -> Option<std::path::PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use landlock::Access;
+
+    /// The numbers of velarx-landlock-core are the rights of the `landlock`
+    /// crate, for every ABI the crate knows.
+    #[test]
+    fn the_core_has_the_rights_of_the_crate() {
+        assert_eq!(FLOOR as u32, velarx_landlock_core::FLOOR);
+        for abi in [
+            ABI::V1,
+            ABI::V2,
+            ABI::V3,
+            ABI::V4,
+            ABI::V5,
+            ABI::V6,
+            ABI::V7,
+            ABI::V8,
+            ABI::V9,
+        ] {
+            assert_eq!(
+                AccessFs::from_all(abi).bits(),
+                velarx_landlock_core::fs_rights(abi as u32),
+                "{abi:?}"
+            );
+        }
+        assert_eq!(
+            AccessNet::from_all(ABI::V4).bits(),
+            velarx_landlock_core::NET_TCP
+        );
+        assert_eq!(
+            Scope::from_all(ABI::V6).bits(),
+            velarx_landlock_core::SCOPE_ALL
+        );
+    }
 }

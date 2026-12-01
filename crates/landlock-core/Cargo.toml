@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-landlock-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The rights of a Landlock ruleset: what each kernel ABI handles, which rights a rule keeps, which the kernel must enforce"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bit masks (bit n is right n of the kernel): no dependency,
+# no I/O.  The shell that makes the system calls is `velarx-sys`
+# (confine.rs; ruleset.rs, which asks the `landlock` crate for the same).
+
+[lib]
+name = "velarx_landlock_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
