@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-ws-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The head of a WebSocket frame (RFC 6455, 5.2) as the streaming server of the CRI reads it, and the unmasking of its payload"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes: no dependency, no I/O.  The streaming server
+# (`velarx-cri`, stream.rs) reads the sockets and asks these what a frame
+# is.
+
+[lib]
+name = "velarx_ws_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

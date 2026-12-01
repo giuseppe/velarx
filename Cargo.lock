@@ -5007,6 +5007,7 @@ dependencies = [
  "velarx-registry",
  "velarx-sys",
  "velarx-wire",
+ "velarx-ws-core",
  "zeroize",
  "zlink",
 ]
@@ -5721,6 +5722,10 @@ dependencies = [
  "velarx-sys",
  "zlink-core",
 ]
+
+[[package]]
+name = "velarx-ws-core"
+version = "0.1.0"
 
 [[package]]
 name = "version_check"

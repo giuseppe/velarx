@@ -98,68 +98,32 @@ pub struct Frame {
 }
 
 pub fn encode_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(payload.len() + 10);
-    out.push(0x80 | opcode);
-    match payload.len() {
-        n if n < 126 => out.push(n as u8),
-        n if n <= 0xffff => {
-            out.push(126);
-            out.extend_from_slice(&(n as u16).to_be_bytes());
-        }
-        n => {
-            out.push(127);
-            out.extend_from_slice(&(n as u64).to_be_bytes());
-        }
-    }
+    let mut out = velarx_ws_core::encode_head(opcode, payload.len());
     out.extend_from_slice(payload);
     out
 }
 
 /// The first frame of `buf` and the bytes it took.
 pub fn parse_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, &'static str> {
-    if buf.len() < 2 {
-        return Ok(None);
-    }
-    let fin = buf[0] & 0x80 != 0;
-    let opcode = buf[0] & 0x0f;
-    let masked = buf[1] & 0x80 != 0;
-    let (len, mut at) = match buf[1] & 0x7f {
-        126 => {
-            if buf.len() < 4 {
-                return Ok(None);
-            }
-            (u16::from_be_bytes([buf[2], buf[3]]) as usize, 4)
-        }
-        127 => {
-            if buf.len() < 10 {
-                return Ok(None);
-            }
-            let n = u64::from_be_bytes(buf[2..10].try_into().unwrap());
-            if n > (16 << 20) {
-                return Err("frame too large");
-            }
-            (n as usize, 10)
-        }
-        n => (n as usize, 2),
+    use velarx_ws_core::Head;
+    let (fin, opcode, masked, mask, header, len) = match velarx_ws_core::head(buf) {
+        Head::Need => return Ok(None),
+        Head::TooLarge => return Err("frame too large"),
+        Head::Ready {
+            fin,
+            opcode,
+            masked,
+            mask,
+            header,
+            len,
+        } => (fin, opcode, masked, mask, header, len),
     };
-    let mask = if masked {
-        if buf.len() < at + 4 {
-            return Ok(None);
-        }
-        let m = [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]];
-        at += 4;
-        Some(m)
-    } else {
-        None
-    };
-    if buf.len() < at + len {
+    let Some(payload) = buf.get(header..header + len) else {
         return Ok(None);
-    }
-    let mut payload = buf[at..at + len].to_vec();
-    if let Some(m) = mask {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= m[i % 4];
-        }
+    };
+    let mut payload = payload.to_vec();
+    if masked {
+        velarx_ws_core::unmask(&mut payload, mask);
     }
     Ok(Some((
         Frame {
@@ -167,7 +131,7 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<(Frame, usize)>, &'static str> {
             opcode,
             payload,
         },
-        at + len,
+        header + len,
     )))
 }
 

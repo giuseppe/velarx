@@ -49,6 +49,7 @@ AREAS=(
     "crates/overlay-core/:composefs merged-tree verity"
     "crates/mount-core/:composefs verity verity-*"
     "crates/answer-core/:composefs verity verity-*"
+    "crates/ws-core/:cri cri-checkpoint"
     "crates/tarsplit/:images layer-digests sha512-*"
     "crates/tarsplit-header/:images layer-digests"
     "systemd/:unit units quadlet engine engine-api reboot"
