@@ -144,6 +144,9 @@ message).  It is the store the engine writes to: it takes no `options` and
 cannot be `ro`.  The layers the engine makes for it hold no file in their
 images (`inline_threshold` 0); `[storage] composefs_digests` holds for it as
 for any store.
+A store links the files of a `Put` by their name, and copies those it
+cannot link: a directory of an engine in another mount namespace is on
+another mount.
 
 The directory of the store the engine writes to has a marker, `store.toml`,
 written at its first use and checked at every open.  It names the kind and an
@@ -239,9 +242,10 @@ tenant of another user, what one engine collects of another's, a put that
 is kept until its engine declares, the generation, the end of a tenant.  A
 case the store says it cannot do (a second tenant of a store of one) or the
 host cannot do (another user, without root) is skipped.  The cases hand the
-store directories of files to link, which they make in `TMPDIR`: it has to
-be on the file system of the store.  The status is 1 when a case fails, or
-when the store cannot be reached or speaks another version of the interface.
+store directories of files to link, which they make in `TMPDIR` (on another
+file system than the store, it copies them).  The status is 1 when a case
+fails, or when the store cannot be reached or speaks another version of the
+interface.
 The example store (`examples/composefs-store.rs`) passes it as both kinds.
 
 ### Which files live where

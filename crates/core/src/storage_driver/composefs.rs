@@ -394,7 +394,9 @@ fn build_layer_images(
 /// the engine linked there by the descriptor it measured, by name into the
 /// objects of `store`: never over an object that is there, unless that one is
 /// damaged ([`velarx_content::pull::commit::link_object`]).  A file the
-/// kernel measures as its name is linked as a checked object.
+/// kernel measures as its name is linked as a checked object.  A file that
+/// cannot be linked (`EXDEV`: `put` is on another mount than the store) is
+/// copied ([`copy_object`]).
 fn link_put(dir: BorrowedFd<'_>, store: &velarx_storage::FileStore) -> std::io::Result<()> {
     use rayon::prelude::*;
     let put = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
@@ -425,8 +427,62 @@ fn link_put(dir: BorrowedFd<'_>, store: &velarx_storage::FileStore) -> std::io::
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        velarx_content::pull::commit::link_object(&from.to_string_lossy(), &target, &object)
+        match velarx_content::pull::commit::link_object(&from.to_string_lossy(), &target, &object) {
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
+                let (copy, object) = copy_object(from, &named, store)?;
+                velarx_content::pull::commit::link_object(
+                    &velarx_sys::fd::proc_str(&copy),
+                    &target,
+                    &object,
+                )
+            }
+            r => r,
+        }
     })
+}
+
+/// A copy of the file `from`, which the store cannot link, as the object
+/// `named`: a file of the store with no name until it is linked by its
+/// descriptor (what is returned lives until then), with
+/// fs-verity where the store keeps it, and checked when the kernel measures
+/// the copy as its name.  A link fails between two mounts even of one file
+/// system: the `put` of an engine in a mount namespace of its own (a
+/// rootless one) is on another mount than the root of a store service
+/// outside it.
+fn copy_object(
+    from: &Path,
+    named: &velarx_storage::Object,
+    store: &velarx_storage::FileStore,
+) -> std::io::Result<(velarx_sys::unnamed::Unnamed, velarx_storage::Object)> {
+    use std::os::unix::fs::PermissionsExt;
+    let source = std::fs::File::open(from)?;
+    let writer = velarx_content::pull::unnamed::unnamed_to_link(store.root())?;
+    velarx_storage::copy_file(&source, &writer, u64::MAX, || Ok(()))?;
+    let copy = writer.reopen_read_only()?;
+    if let Some(verity) = store.verity().manager() {
+        let verity = verity.for_algorithm(named.alg());
+        match verity.enable_file(copy.file(), Path::new(&named.rel())) {
+            Ok(()) => {}
+            Err(e) if store.verity() == VerityMode::Require => {
+                return Err(std::io::Error::other(format!(
+                    "fs-verity on the copy of {}: {e}",
+                    named.verity
+                )))
+            }
+            Err(e) => debug!(
+                "Cannot enable fs-verity on the copy of {}: {e}",
+                named.verity
+            ),
+        }
+    }
+    copy.set_permissions(std::fs::Permissions::from_mode(velarx_storage::OBJECT_MODE))?;
+    let measured = velarx_storage::measure_file(copy.file())
+        .ok()
+        .and_then(|m| m.object())
+        .is_some_and(|o| o.to_string() == named.verity);
+    let object = velarx_storage::Object::new(&named.verity, measured)
+        .ok_or_else(|| std::io::Error::other("an object of no digest"))?;
+    Ok((copy, object))
 }
 
 /// Write the images in the store, durably, at once (one barrier).  The same
@@ -2536,6 +2592,86 @@ mod tests {
         let ino = std::fs::metadata(&path).unwrap().ino();
         put();
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+    }
+
+    /// A `put/` on another mount than the store, as the one of a rootless
+    /// engine (in a mount namespace of its own) is for a store service
+    /// outside it: its files cannot be linked (`EXDEV`), and are copied
+    /// into the store, with fs-verity where the store keeps it
+    /// (VELARX_VERITY_DIR).
+    #[test]
+    fn put_copies_what_it_cannot_link_from_another_mount() {
+        velarx_base::testing::in_child(|| {
+            use rustix::thread::UnshareFlags;
+            use std::os::fd::AsFd;
+            let verity_dir = std::env::var_os("VELARX_VERITY_DIR");
+            let tmp = match &verity_dir {
+                Some(d) => tempfile::tempdir_in(d).unwrap(),
+                None => tempfile::tempdir().unwrap(),
+            };
+            let mode = if verity_dir.is_some() {
+                VerityMode::On
+            } else {
+                VerityMode::Off
+            };
+            let put_files = FileStore::new(tmp.path().join("put")).unwrap();
+            let id = put_files.put(Algorithm::Sha256, b"hello").unwrap();
+            let object = velarx_storage::Object::new(&id, false).unwrap();
+            let store = FileStore::new(tmp.path().join("files"))
+                .unwrap()
+                .with_verity(mode);
+            let put = std::fs::File::open(tmp.path().join("put")).unwrap();
+            // (the mounts of a new mount namespace are copies: `put` was
+            // opened on the mount of the namespace before, the store is
+            // reached on its copy)
+            if velarx_sys::ns::unshare(UnshareFlags::NEWNS).is_err() {
+                let (uid, gid) = (
+                    rustix::process::getuid().as_raw(),
+                    rustix::process::getgid().as_raw(),
+                );
+                if let Err(e) = velarx_sys::ns::unshare(UnshareFlags::NEWUSER | UnshareFlags::NEWNS)
+                {
+                    return eprintln!("no mount namespace ({e}): skipped");
+                }
+                std::fs::write("/proc/self/setgroups", "deny").unwrap();
+                std::fs::write("/proc/self/uid_map", format!("0 {uid} 1")).unwrap();
+                std::fs::write("/proc/self/gid_map", format!("0 {gid} 1")).unwrap();
+            }
+            let target = store.object_path(&object);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            let from = format!("{}/{}", velarx_sys::fd::proc_str(&put), object.rel());
+            assert_eq!(
+                rustix::fs::linkat(
+                    rustix::fs::CWD,
+                    from.as_str(),
+                    rustix::fs::CWD,
+                    &target,
+                    rustix::fs::AtFlags::SYMLINK_FOLLOW
+                ),
+                Err(rustix::io::Errno::XDEV),
+                "a link from the other mount"
+            );
+            link_put(put.as_fd(), &store).unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), b"hello");
+            let copy = std::fs::metadata(&target).unwrap();
+            assert_eq!(copy.mode() & 0o777, velarx_storage::OBJECT_MODE);
+            let file = std::fs::File::open(&target).unwrap();
+            let measured = velarx_storage::measure_file(&file)
+                .ok()
+                .and_then(|m| m.object());
+            if verity_dir.is_some() {
+                assert_eq!(measured.map(|m| m.to_string()), Some(id.clone()));
+            }
+            // (put again: the object is there, nothing is copied)
+            link_put(put.as_fd(), &store).unwrap();
+            assert_eq!(std::fs::metadata(&target).unwrap().ino(), copy.ino());
+            // (no temporary file is left in the store)
+            let names: Vec<_> = std::fs::read_dir(store.root())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, [std::ffi::OsString::from(&object.rel()[..2])]);
+        });
     }
 
     /// The digest a manifest states for a layer is the one its record has,

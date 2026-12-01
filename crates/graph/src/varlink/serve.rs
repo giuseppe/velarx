@@ -355,8 +355,9 @@ mod service {
         }
 
         /// Take the layers of a pull: every file of `put` (a directory open
-        /// for reading, laid out like the objects) is linked by its name, and
-        /// the image of each of `layers` written.  Durable after `Sync`.
+        /// for reading, laid out like the objects) is linked by its name, or
+        /// copied where it cannot be, and the image of each of `layers`
+        /// written.  Durable after `Sync`.
         pub async fn put(
             &self,
             #[zlink(fds)] fds: Vec<OwnedFd>,
