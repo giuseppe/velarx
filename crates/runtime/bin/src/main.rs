@@ -12,5 +12,9 @@ fn main() {
             return;
         }
     }
-    std::process::exit(velarx_runtime::monitor::main(&startup));
+    let servers = [velarx_runtime::monitor::ImageServer {
+        name: velarx_composefs::imageserver::NAME,
+        main: velarx_composefs::imageserver::main,
+    }];
+    std::process::exit(velarx_runtime::monitor::main(&startup, &servers));
 }

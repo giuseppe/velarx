@@ -4,7 +4,7 @@
 //! a detached mount descriptor, a directory per layer, for the engine to make
 //! the overlay of.
 //!
-//! It is `velarx-monitor --image-server`, started by the storage driver for
+//! It is `velarx-monitor --image-server composefs`, started by the storage driver for
 //! the containers whose layers the kernel does not mount (rootless, `squash`,
 //! a kernel mount that failed) and for every image that is still being
 //! pulled (lazy).  The driver opens and measures the images and the
@@ -14,7 +14,7 @@
 //! indexes of the layers and the directory of the startup profile, and the
 //! socket of the engine that holds the pull and the token of each staged
 //! layer (`LazySpec`), which it asks (`org.velarx.ImageFetch`,
-//! `crate::monitor::lazy`); it knows no fetcher.  It serves the images through a detached FUSE mount (`velarx_fuse::detached`)
+//! `crate::lazy`); it knows no fetcher.  It serves the images through a detached FUSE mount (`velarx_fuse::detached`)
 //! that no path names, answers with it and a pidfd of itself, and drops
 //! everything it holds.  From then on the file system lives as long as what the
 //! engine makes of it does (the overlay, the mounts cloned from it, the
@@ -27,8 +27,7 @@
 //! nobody's process group, session or wait: its pidfd is what names it, and
 //! the monitor of the container puts it in its own cgroup.
 
-use crate::monitor::confine::Fetching;
-use crate::monitor::lazy::LazyLoader;
+use crate::lazy::LazyLoader;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
@@ -39,10 +38,11 @@ use std::sync::Arc;
 use velarx_fuse::erofs_tree::{Layer, Layers, Stubs};
 use velarx_fuse::verity::Verity;
 use velarx_fuse::{IdTranslate, ImageMounts};
+use velarx_runtime::monitor::{fetch_thread, followed_stubs, fuse_thread, Fetching};
 use velarx_storage::VerityMode;
 
-/// The argument of `velarx-monitor` that makes it an image server.
-pub const FLAG: &str = crate::monitor::IMAGE_SERVER_FLAG;
+/// The name of this image server: the argument after `--image-server`.
+pub const NAME: &str = "composefs";
 
 /// The log of a server, in the directory of its container: what the server
 /// says (the links of the chain of trust a refused open of the file system
@@ -118,7 +118,7 @@ pub struct Request {
 }
 
 /// What the server asks for the files an image lacks with
-/// (`crate::monitor::lazy`), and the startup profile of the image.
+/// (`crate::lazy`), and the startup profile of the image.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LazySpec {
     /// The id of the image, the startup profile's.
@@ -249,7 +249,7 @@ pub(crate) fn layers_of(
 }
 
 /// The process that runs the server for the descriptor 0 of this process
-/// (`velarx-monitor --image-server`): its exit status.
+/// (`velarx-monitor --image-server composefs`): its exit status.
 pub fn main(startup: &velarx_sys::fd::Startup) -> i32 {
     // (what the engine had open without close-on-exec, and what its caller
     // left open to it, is not the server's: a lock or a pipe held for as long
@@ -258,7 +258,10 @@ pub fn main(startup: &velarx_sys::fd::Startup) -> i32 {
     let sock = match std::io::stdin().as_fd().try_clone_to_owned() {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("velarx-monitor {FLAG}: {e}");
+            eprintln!(
+                "velarx-monitor {} {NAME}: {e}",
+                velarx_runtime::monitor::IMAGE_SERVER_FLAG
+            );
             return 2;
         }
     };
@@ -550,19 +553,13 @@ fn overlay_verity(request: &Request, through_fuse: bool, measured: bool) -> &str
 
 /// The images served by one detached FUSE mount, a directory per layer.
 fn serve(request: &Request, images: Vec<(File, PathBuf)>, given: &Given) -> io::Result<Made> {
-    let stubs = crate::monitor::image::stubs::followed_stubs(
-        request.userxattr,
-        request.layers.len(),
-        &request.run_root,
-    )?;
+    let stubs = followed_stubs(request.userxattr, request.layers.len(), &request.run_root)?;
     let mut store = velarx_storage::FileStore::new(&request.store).map_err(io_err)?;
     store = store.with_additional(request.more_stores.clone());
     let store = Arc::new(store);
     let mounts = ImageMounts::new(store.clone());
     // (the sessions read what the container's processes ask for)
-    mounts.set_confinement(Arc::new(|read: &[PathBuf]| {
-        crate::monitor::confine::fuse_thread(read)
-    }));
+    mounts.set_confinement(Arc::new(|read: &[PathBuf]| fuse_thread(read)));
     let require = request.lazy.as_ref().is_some_and(|l| l.fsverity.1);
     set_verity(&mounts, &request.verity, require, request.enforce);
     let measured = measured(request, &given.datas);
@@ -660,7 +657,7 @@ fn start_lazy(
         std::thread::Builder::new()
             .name("profile".into())
             .spawn_scoped(scope, || {
-                crate::monitor::confine::fetch_thread(&Fetching {
+                fetch_thread(&Fetching {
                     make: vec![profile_dir.clone()],
                     ..Fetching::default()
                 })?;
@@ -736,7 +733,7 @@ impl ConfinedFetch {
         FETCH_CONFINED.with(|c| {
             c.borrow_mut()
                 .get_or_insert_with(|| {
-                    crate::monitor::confine::fetch_thread(&self.reach)
+                    fetch_thread(&self.reach)
                         .map_err(|e| format!("the fetching thread cannot be confined: {e}"))
                 })
                 .clone()
@@ -798,7 +795,7 @@ impl AskPeers {
                     max,
                     reach,
                 } = self;
-                if let Err(e) = crate::monitor::confine::fetch_thread(&reach) {
+                if let Err(e) = fetch_thread(&reach) {
                     tracing::info!("no profile of the peers: the thread cannot be confined: {e}");
                     return;
                 }
@@ -898,7 +895,8 @@ fn start_within(
     )
     .map_err(|e| fail("socket timeout", e.into()))?;
     let mut cmd = std::process::Command::new(program);
-    cmd.arg(FLAG)
+    cmd.arg(velarx_runtime::monitor::IMAGE_SERVER_FLAG)
+        .arg(NAME)
         .stdin(std::process::Stdio::from(theirs))
         .stdout(std::process::Stdio::null())
         .stderr(open_log(log))

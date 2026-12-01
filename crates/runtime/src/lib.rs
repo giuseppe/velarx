@@ -9,8 +9,6 @@ pub mod container;
 pub mod fsdir;
 #[cfg(feature = "fuse")]
 pub mod imagemount;
-#[cfg(feature = "fuse")]
-pub mod imageserver;
 pub mod monitor;
 pub mod network;
 pub mod pods;

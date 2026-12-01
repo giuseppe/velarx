@@ -4,10 +4,10 @@
 //! The mounts of a container's root file system and of its image mounts are
 //! the engine's: it makes the overlay of the layers the storage driver gives
 //! (the kernel's mounts of the EROFS images, or the FUSE file system of its
-//! image server, `crate::imageserver`) and hands the monitor the detached
-//! mounts as descriptors, which the
-//! monitor attaches (`RootfsPlan::MountFd`, `mount_fd`).  The monitor mounts
-//! nothing of the image itself, and reads no path of a store.
+//! image server, `velarx_composefs::imageserver`) and hands the monitor the
+//! detached mounts as descriptors, which the monitor attaches
+//! (`RootfsPlan::MountFd`, `mount_fd`).  The monitor mounts nothing of the
+//! image itself, and reads no path of a store.
 
 use super::config::ImageConfig;
 use std::io;
@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "fuse")]
 mod mount_fd;
 #[cfg(feature = "fuse")]
-pub(crate) mod stubs;
+mod stubs;
+#[cfg(feature = "fuse")]
+pub use stubs::followed_stubs;
 
 #[cfg(feature = "fuse")]
 mod imp {

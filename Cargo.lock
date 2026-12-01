@@ -4824,6 +4824,28 @@ name = "velarx-commit-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-composefs"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "velarx-base",
+ "velarx-config",
+ "velarx-content",
+ "velarx-fuse",
+ "velarx-runtime",
+ "velarx-storage",
+ "velarx-sys",
+ "velarx-types",
+ "velarx-wire",
+]
+
+[[package]]
 name = "velarx-config"
 version = "0.1.0"
 dependencies = [
@@ -4921,6 +4943,7 @@ dependencies = [
  "tracing",
  "velarx-base",
  "velarx-bpf-core",
+ "velarx-composefs",
  "velarx-config",
  "velarx-content",
  "velarx-db",
@@ -5169,6 +5192,7 @@ version = "0.1.0"
 name = "velarx-monitor-bin"
 version = "0.1.0"
 dependencies = [
+ "velarx-composefs",
  "velarx-runtime",
  "velarx-sys",
 ]

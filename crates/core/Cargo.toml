@@ -28,6 +28,7 @@ fuse = ["velarx-runtime/fuse"]
 velarx-sandbox = { path = "../sandbox" }
 velarx-sys = { path = "../sys", features = ["tokio", "seccompiler"] }
 velarx-runtime = { path = "../runtime", default-features = false }
+velarx-composefs = { path = "../composefs" }
 velarx-nsid = { path = "../nsid" }
 velarx-lazy-core = { path = "../lazy-core" }
 velarx-plan-core = { path = "../plan-core" }

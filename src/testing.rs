@@ -61,7 +61,7 @@ mod tests {
         files.extend(
             [
                 "crates/core/src/store_service.rs",
-                "crates/runtime/src/monitor/lazy.rs",
+                "crates/composefs/src/lazy.rs",
             ]
             .map(String::from),
         );

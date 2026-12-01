@@ -8,8 +8,6 @@ pub(crate) mod confine;
 mod exec;
 pub(crate) mod image;
 mod journal;
-#[cfg(feature = "fuse")]
-pub(crate) mod lazy;
 pub mod notify;
 mod oom;
 pub mod relay;
@@ -81,4 +79,8 @@ pub fn live_monitor(dir: &std::path::Path) -> Option<LiveMonitor> {
     (holder() == Some(pid) && !velarx_sys::pidfd::has_exited(&pidfd))
         .then_some(LiveMonitor { pid, pidfd })
 }
-pub use server::{main, run_in_process, Launch, IMAGE_SERVER_FLAG};
+#[cfg(feature = "fuse")]
+pub use confine::{fetch_thread, fuse_thread, Fetching};
+#[cfg(feature = "fuse")]
+pub use image::followed_stubs;
+pub use server::{main, run_in_process, ImageServer, Launch, IMAGE_SERVER_FLAG};

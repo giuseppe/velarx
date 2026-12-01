@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-composefs"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The composefs image server: the process that serves the layers of an image by FUSE, and the files it fetches of a lazy pull"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# What the composefs store runs in `velarx-monitor --image-server composefs`.
+# It is above velarx-runtime (the confinement of its threads, the stubs) and
+# is not linked by it: the binary of the monitor hands the monitor its entry.
+
+[lib]
+name = "velarx_composefs"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+velarx-base = { path = "../base" }
+velarx-sys = { path = "../sys" }
+velarx-types = { path = "../types" }
+velarx-config = { path = "../config" }
+velarx-wire = { path = "../wire" }
+velarx-storage = { path = "../storage" }
+velarx-content = { path = "../content" }
+velarx-fuse = { path = "../fuse" }
+velarx-runtime = { path = "../runtime" }
+rustix = { workspace = true, features = ["fs", "net", "process"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["std", "fmt", "ansi", "json"] }
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+velarx-storage = { path = "../storage", features = ["test-support"] }
+
+[lints]
+workspace = true

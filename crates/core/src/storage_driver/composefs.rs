@@ -1370,7 +1370,7 @@ impl ComposefsDriver {
         mapped: bool,
     ) -> Result<Lowers, ServeFailure> {
         use std::os::fd::AsFd;
-        use velarx_runtime::imageserver;
+        use velarx_composefs::imageserver;
         let server = &self.options.server;
         let translate = req
             .translate
@@ -1489,7 +1489,7 @@ impl ComposefsDriver {
         &self,
         server: &ImageServer,
         m: &Layout,
-    ) -> Result<(velarx_runtime::imageserver::LazySpec, LazyFds), ServeFailure> {
+    ) -> Result<(velarx_composefs::imageserver::LazySpec, LazyFds), ServeFailure> {
         let staging = m
             .staging
             .clone()
@@ -1527,7 +1527,7 @@ impl ComposefsDriver {
                 Some((l.layer.clone(), token))
             })
             .collect();
-        let spec = velarx_runtime::imageserver::LazySpec {
+        let spec = velarx_composefs::imageserver::LazySpec {
             image_id: m.image_id.clone(),
             staging,
             pull: config.pull.clone(),
