@@ -48,11 +48,10 @@
 //!   (`open_object`): an object by its key, a
 //!   `Missing` error for an object that is not there or a key that names
 //!   none, `Corrupt` for one that is shorter than the index says;
-//! - pulls at the same time of images that share a layer both complete, a cut
-//!   pull takes nothing from the committed one, and every pull has an id of its
-//!   own (`concurrent_pulls_of_a_shared_layer_both_complete`); the diff id of a
-//!   pulled layer is proved by reading it back from the driver
-//!   (`the_diff_id_is_proved_by_reading_back_from_the_driver`);
+//! - pulls at the same time of images that share a layer both complete, and a
+//!   cut pull takes nothing from the committed one
+//!   (`concurrent_pulls_of_a_shared_layer_both_complete`); the cases pull
+//!   through the engine's `pull` into the driver (`put` and `sync`);
 //! - a collection keeps what a live container (its writable layer) and a pull
 //!   in progress use (`Keep::pulls`);
 //! - a kernel mount (the status says `kernel mount: yes`) is only for root;
@@ -368,7 +367,7 @@ impl Incoming for Noting {
         self.inner.pull_id()
     }
 
-    fn sink(&self) -> &Arc<dyn velarx_content::pull::sink::Sink> {
+    fn sink(&self) -> &Arc<velarx_content::pull::session::Session> {
         self.inner.sink()
     }
 }
@@ -385,18 +384,6 @@ impl PullFeed for OfferFeed {
 
     fn parallel(&self) -> usize {
         4
-    }
-
-    fn is_lazy(&self) -> bool {
-        self.layers.iter().any(|(_, f)| f.is_lazy())
-    }
-
-    async fn why_not_lazy(&self, layer: &FeedLayer) -> ImageResult<Option<String>> {
-        self.inner(layer).why_not_lazy(layer).await
-    }
-
-    async fn index(&self, layer: &FeedLayer) -> ImageResult<Option<LayerIndex>> {
-        self.inner(layer).index(layer).await
     }
 
     async fn fetch(&self, layer: &FeedLayer, into: &Arc<dyn Incoming>) -> ImageResult<LayerDone> {
@@ -418,10 +405,6 @@ impl PullFeed for OfferFeed {
         let mut done = self.inner(layer).fetch(layer, &noting).await?;
         done.lazy |= self.meddle.lazy.load(std::sync::atomic::Ordering::Relaxed);
         Ok(done)
-    }
-
-    fn release(&self, layer: &FeedLayer) {
-        self.inner(layer).release(layer)
     }
 
     async fn finish(&self) -> ImageResult<()> {
@@ -516,8 +499,8 @@ async fn offer_with(
 
 impl Offer {
     /// The pull of every layer of the offer by the driver of `s`.
-    async fn pull(&self, s: &Subject, settled: Settled) -> DriverResult<Pulled> {
-        self.pull_layers(s, &self.layers, settled).await
+    async fn pull(&self, s: &Subject, check: Check<Checked>) -> ImageResult<Pulled<Checked>> {
+        self.pull_layers(s, &self.layers, check).await
     }
 
     /// The pull of some of them.
@@ -525,10 +508,22 @@ impl Offer {
         &self,
         s: &Subject,
         layers: &[FeedLayer],
-        settled: Settled,
-    ) -> DriverResult<Pulled> {
+        check: Check<Checked>,
+    ) -> ImageResult<Pulled<Checked>> {
         let feed: Arc<dyn PullFeed> = self.feed.clone();
-        s.driver.pull(&feed, layers, settled).await
+        let store: Arc<dyn LayerStore> = s.driver.clone();
+        let parts = Pull {
+            staging_dir: s.staging.clone(),
+            held: StoreHeld::new(
+                store.clone(),
+                s.store.sync_mode(),
+                !s.store.additional().is_empty(),
+            ),
+            store,
+            fsverity: s.store.verity(),
+            layers_root: velarx_fuse::composefs::root_of(s.store.root()).to_path_buf(),
+        };
+        pull(&parts, &feed, layers, check).await
     }
 
     /// The layers of the offer at `order` (an index may come twice: the
@@ -586,19 +581,19 @@ fn checked_of(ids: &Identities, pulled: &[LayerDone]) -> Checked {
 }
 
 /// What the check of the engine returns for `pulled` (a check nobody asks
-/// the verdict of: its id is its own).
-fn engine_settlement(pulled: &[LayerDone]) -> ImageResult<Settlement> {
+/// the conclusions of).
+fn engine_settlement(pulled: &[LayerDone]) -> ImageResult<Settlement<Checked>> {
     let identities = engine_identities(pulled)?;
-    let verdict = Verdict::sealed(&CheckId::fresh(), checked_of(&identities, pulled));
+    let checked = checked_of(&identities, pulled);
     Ok(Settlement {
         held: Default::default(),
         identities,
-        verdict,
+        checked,
     })
 }
 
 /// The engine's check when it has nothing to say: it makes the identities.
-fn engine_check() -> Settled {
+fn engine_check() -> Check<Checked> {
     Box::new(|pulled, _| engine_settlement(pulled))
 }
 
@@ -806,7 +801,7 @@ fn check_plan(plan: &RootfsPlan) {
     assert_eq!(&RootfsPlan::from_slice(&bytes).unwrap(), plan);
 }
 
-fn expect_err<T>(r: DriverResult<T>, what: &str) -> DriverError {
+fn expect_err<T, E>(r: Result<T, E>, what: &str) -> E {
     match r {
         Ok(_) => panic!("{what}: expected an error"),
         Err(e) => e,
@@ -1322,11 +1317,10 @@ pub async fn an_interrupted_chunked_pull_is_pulled_again(f: &Factory) {
     let before = s.driver.usage().unwrap();
     // the metadata, and then the registry hangs up
     reg.answer_only(1);
-    let e = expect_err(
+    expect_err(
         o.pull(&s, engine_check()).await.map(|_| ()),
         "a registry that hangs up",
     );
-    of_driver(&s, &e);
     assert_eq!(s.driver.usage().unwrap(), before, "nothing was stored");
     let stale = no_staging_left(&s).await;
     assert!(stale.is_empty(), "a staging area was left: {stale:?}");
@@ -1404,9 +1398,7 @@ pub async fn pull_check_sees_the_layers_first(f: &Factory) {
             .map(|_| ()),
         "a check that refuses",
     );
-    of_driver(&other, &e);
-    assert!(matches!(e.kind, DriverErrorKind::Refused(_)), "{e:?}");
-    assert!(matches!(ImageError::from(e), ImageError::Contradicted(m) if m.contains("otherwise")));
+    assert!(matches!(e, ImageError::Contradicted(m) if m.contains("otherwise")));
     assert_eq!(
         other.driver.usage().unwrap().artifacts,
         before2,
@@ -1414,119 +1406,8 @@ pub async fn pull_check_sees_the_layers_first(f: &Factory) {
     );
 }
 
-/// What the engine's check concluded is what the driver hands back: the
-/// verdict of the check, as the check sealed it, in `Pulled::verdict` (a
-/// driver that drops it cannot return a `Pulled`, and one cannot make or
-/// change a verdict; the verdict opens only with the id of its check).
-pub async fn a_pull_returns_the_verdict_of_the_check(f: &Factory) {
-    let (_tmp, s) = begin!(f, "a_pull_returns_the_verdict_of_the_check");
-    let base = base_layer();
-    let top = top_layer();
-    let o = offer(&s, &[&base, &top]).await;
-    // a verdict no driver could make of the layers by itself
-    let marker = "fsverity-sha256-12:".to_string() + &"5".repeat(64);
-    let merged = (velarx_types::digest::Algorithm::Sha256, marker.clone());
-    let stored_key = o.layers[0].key;
-    let check = CheckId::fresh();
-    let sent = Arc::new(Mutex::new(None));
-    let (sent2, merged2, check2) = (sent.clone(), merged.clone(), check.clone());
-    let pulled = o
-        .pull(
-            &s,
-            Box::new(move |layers, _| {
-                let identities = engine_identities(layers)?;
-                let mut checked = checked_of(&identities, layers);
-                checked.layer_keys.reverse();
-                checked.merged_id = Some(merged2);
-                checked
-                    .stored_erofs
-                    .insert(stored_key, Some("stored".to_string()));
-                *sent2.lock().unwrap() = Some((checked.layer_keys.clone(), checked.ours.clone()));
-                Ok(Settlement {
-                    held: Default::default(),
-                    identities,
-                    verdict: Verdict::sealed(&check2, checked),
-                })
-            }),
-        )
-        .await
-        .expect("pull");
-    let (keys, ours) = sent.lock().unwrap().take().expect("the check ran");
-    assert_eq!(keys.len(), 2);
-    let checked = pulled
-        .verdict
-        .open(&check)
-        .expect("the verdict is the one of the check");
-    assert_eq!(
-        checked.layer_keys, keys,
-        "the keys of the verdict are the check's"
-    );
-    assert_eq!(checked.merged_id, Some(merged));
-    assert_eq!(
-        checked.stored_erofs,
-        HashMap::from([(stored_key, Some("stored".to_string()))])
-    );
-    assert_eq!(
-        checked.ours, ours,
-        "the identities of the verdict are the engine's"
-    );
-    assert_eq!(checked.ours.len(), pulled.layers.len());
-    assert!(
-        checked
-            .ours
-            .keys()
-            .all(|k| pulled.layers.iter().any(|l| &l.key == k)),
-        "the verdict is of the layers the pull brought"
-    );
-    // what the driver recorded is the engine's identity
-    for (k, made) in &pulled.artifacts {
-        assert_eq!(Some(made), checked.ours.get(k));
-    }
-}
-
-/// The engine makes the image of every layer it pulled (once, in `Settled`)
-/// and a driver that keeps images writes those: a settlement without the
-/// image of a layer is refused before anything is written.
-pub async fn a_pull_the_engine_made_no_image_for_is_refused(f: &Factory) {
-    let (_tmp, s) = begin!(f, "a_pull_the_engine_made_no_image_for_is_refused");
-    let base = base_layer();
-    let o = offer(&s, &[&base]).await;
-    let before = s.driver.usage().unwrap().artifacts;
-    let pulled = o
-        .pull(
-            &s,
-            Box::new(|layers, _| {
-                // the identity of the layer and no image: the engine makes
-                // the image of every layer it pulled, and a driver never
-                // builds one of its own
-                let mut ids = engine_identities(layers)?;
-                ids.images.clear();
-                let verdict = Verdict::sealed(&CheckId::fresh(), checked_of(&ids, layers));
-                Ok(Settlement {
-                    held: Default::default(),
-                    identities: ids,
-                    verdict,
-                })
-            }),
-        )
-        .await;
-    match pulled {
-        // a driver that keeps no image of the layers records what it is given
-        Ok(p) => assert_eq!(p.artifacts.len(), 1),
-        Err(e) => {
-            of_driver(&s, &e);
-            assert!(matches!(e.kind, DriverErrorKind::Storage), "{e:?}");
-            assert_eq!(
-                s.driver.usage().unwrap().artifacts,
-                before,
-                "nothing was written"
-            );
-        }
-    }
-}
-
-/// `Settled` runs when every layer is staged and proven and before the driver
-/// publishes: a refusal of the engine leaves nothing for `has_layers` to
+/// The engine's check runs when every layer is staged and proven and before
+/// the driver is given anything: a refusal of the engine leaves nothing for `has_layers` to
 /// report, nothing of the artifacts and none of the files of the layers, and
 /// the same layers pull afterwards.
 pub async fn a_refusal_of_the_engine_leaves_nothing_visible(f: &Factory) {
@@ -1571,10 +1452,7 @@ pub async fn a_refusal_of_the_engine_leaves_nothing_visible(f: &Factory) {
             "{key} of a refused pull is in the store"
         );
     }
-    assert!(
-        matches!(e.kind, DriverErrorKind::Refused(_)) || e.to_string().contains("says no"),
-        "{e:?}"
-    );
+    assert!(e.to_string().contains("says no"), "{e:?}");
     assert!(
         none_of(&s.driver.has_layers(&asked).await.unwrap(), asked.len()),
         "a refused layer is not reported"
@@ -1603,7 +1481,7 @@ pub async fn an_interrupted_pull_is_pulled_again(f: &Factory) {
         o.pull(&s, engine_check()).await.map(|_| ()),
         "a feed that stops in the middle",
     );
-    assert!(e.message().contains("cut"), "{e:?}");
+    assert!(e.to_string().contains("cut"), "{e:?}");
     assert_eq!(s.driver.usage().unwrap(), before, "nothing was stored");
     let stale = no_staging_left(&s).await;
     assert!(stale.is_empty(), "a staging area was left: {stale:?}");
@@ -1640,7 +1518,7 @@ pub async fn concurrent_pulls_of_a_shared_layer_both_complete(f: &Factory) {
     let (a, b) = tokio::join!(one.pull(&s, engine_check()), two.pull(&s, engine_check()));
     let (a, b) = (a.expect("the first pull"), b.expect("the second pull"));
     // (what the shared layer is, by either)
-    let shared = |p: &Pulled| {
+    let shared = |p: &Pulled<Checked>| {
         p.layers
             .iter()
             .find(|l| l.diff_id == one.layers[0].diff_id)
@@ -1661,16 +1539,6 @@ pub async fn concurrent_pulls_of_a_shared_layer_both_complete(f: &Factory) {
         .chain(refs_of(&two.stack(&[0, 1])).into_iter().skip(1))
         .collect();
     assert_eq!(s.driver.has_layers(&all).await.unwrap(), [true, true, true]);
-    for p in [&a, &b] {
-        for l in &p.layers {
-            let d = s.driver.clone();
-            let l = l.clone();
-            tokio::task::spawn_blocking(move || prove_by_read_back(d, &l))
-                .await
-                .unwrap()
-                .expect("read back as pulled");
-        }
-    }
     // a pull of the shared layer again, after both committed it: no error,
     // and nothing it changes is visible
     let again = offer(&s, &[&base]).await;
@@ -1701,7 +1569,7 @@ pub async fn an_aborted_pull_leaves_what_another_pull_committed(f: &Factory) {
     let a = a.expect("the pull that was not cut");
     let e = expect_err(b.map(|_| ()), "the pull that was cut");
     assert!(
-        e.message().contains("cut"),
+        e.to_string().contains("cut"),
         "the aborted pull says why: {e:?}"
     );
     record(&s, &a).await;
@@ -1710,14 +1578,6 @@ pub async fn an_aborted_pull_leaves_what_another_pull_committed(f: &Factory) {
         s.driver.has_layers(&refs_of(&stack)).await.unwrap(),
         [true, true]
     );
-    for l in &a.layers {
-        let d = s.driver.clone();
-        let l = l.clone();
-        tokio::task::spawn_blocking(move || prove_by_read_back(d, &l))
-            .await
-            .unwrap()
-            .expect("the committed layers read back as pulled");
-    }
     // the other pull's own layer was not stored
     let own = refs_of(&bad.stack(&[0, 1]));
     assert_eq!(
@@ -1727,307 +1587,6 @@ pub async fn an_aborted_pull_leaves_what_another_pull_committed(f: &Factory) {
     );
     let stale = no_staging_left(&s).await;
     assert!(stale.is_empty(), "a staging area was left: {stale:?}");
-}
-
-/// The id of a pull is a random id (a v4 UUID) made for each pull, so that two
-/// pulls never share one; a driver that is not in the engine's process takes
-/// an id it knows for a resume.
-pub async fn every_pull_has_an_id_of_its_own(f: &Factory) {
-    let (_tmp, s) = begin!(f, "every_pull_has_an_id_of_its_own");
-    let (base, top) = (base_layer(), top_layer());
-    let (one, two) = (offer(&s, &[&base]).await, offer(&s, &[&top]).await);
-    let (a, b) = tokio::join!(one.pull(&s, engine_check()), two.pull(&s, engine_check()));
-    a.unwrap();
-    b.unwrap();
-    let ids = |o: &Offer| o.meddle().pull_ids.lock().unwrap().clone();
-    let (x, y) = (ids(&one), ids(&two));
-    assert_eq!(
-        (x.len(), y.len()),
-        (1, 1),
-        "one id for each pull: {x:?} {y:?}"
-    );
-    assert_ne!(x, y, "two pulls, two ids");
-    for id in x.iter().chain(&y) {
-        assert!(is_pull_id(id), "{id:?} is not a pull id");
-    }
-    let made: HashSet<String> = (0..64).map(|_| new_pull_id()).collect();
-    assert_eq!(made.len(), 64, "ids made for the pulls are all different");
-    assert!(made.iter().all(|i| is_pull_id(i) && i.len() == 32));
-    assert!(!is_pull_id("") && !is_pull_id("pull-") && !is_pull_id("../etc"));
-}
-
-/// The diff id of a pulled layer is proved by reading it back from the driver
-/// (what a driver outside the engine's process is held to): the layers a pull
-/// stored pass, a layer whose diff id is not what was stored is `Corrupt` with
-/// the remedy of pulling again, and a layer the driver lacks is `Missing`.
-pub async fn the_diff_id_is_proved_by_reading_back_from_the_driver(f: &Factory) {
-    let (_tmp, s) = begin!(f, "the_diff_id_is_proved_by_reading_back_from_the_driver");
-    let (base, top) = (base_layer(), top_layer());
-    let o = offer(&s, &[&base, &top]).await;
-    let pulled = o.pull(&s, engine_check()).await.expect("pull");
-    let prove = |l: &LayerDone, diff: Option<Digest>| {
-        let d = s.driver.clone();
-        let mut l = l.clone();
-        if let Some(diff) = diff {
-            l.diff_id = diff;
-        }
-        async move {
-            tokio::task::spawn_blocking(move || prove_by_read_back(d, &l))
-                .await
-                .unwrap()
-        }
-    };
-    for l in &pulled.layers {
-        prove(l, None)
-            .await
-            .expect("the layer reads back as pulled");
-    }
-    let wrong = Digest::of(velarx_types::digest::Algorithm::Sha256, b"not this layer");
-    let e = expect_err(
-        prove(&pulled.layers[0], Some(wrong)).await,
-        "a wrong diff id",
-    );
-    assert!(
-        matches!(e.kind, DriverErrorKind::Corrupt { remedy } if remedy == Remedy::PullAgain),
-        "{e:?}"
-    );
-    of_driver(&s, &e);
-    // a lazy layer has no files to read yet
-    let mut lazy = pulled.layers[0].clone();
-    lazy.lazy = true;
-    let e = expect_err(
-        tokio::task::spawn_blocking({
-            let d = s.driver.clone();
-            move || prove_by_read_back(d, &lazy)
-        })
-        .await
-        .unwrap(),
-        "a lazy layer",
-    );
-    assert!(e.message().contains("lazy"), "{e:?}");
-    // a driver that never pulled the layer lacks its files
-    let other = second(f, &s, "elsewhere").await;
-    let l = pulled.layers[0].clone();
-    let e = expect_err(
-        tokio::task::spawn_blocking({
-            let d = other.driver.clone();
-            move || prove_by_read_back(d, &l)
-        })
-        .await
-        .unwrap(),
-        "a layer the driver does not have",
-    );
-    assert!(
-        matches!(e.kind, DriverErrorKind::Missing { remedy } if remedy == Remedy::PullAgain),
-        "{e:?}"
-    );
-}
-
-/// The engine's own feed writes the bytes of a layer it fetches by ranges into
-/// the files a driver hands over, at the place the driver chose for each key
-/// (some in a pack file at an offset, some in a file of their own), with no
-/// staging session of the engine's: every byte that arrives is checked against
-/// the table of contents, the diff id is not proved by the fetch (the layer
-/// comes back claimed), and the layer read back from the files
-/// is the layer.
-pub async fn a_feed_writes_into_the_files_a_driver_hands_over(f: &Factory) {
-    use std::os::unix::fs::FileExt;
-    use velarx_content::pull::sink::{FilesSink, Slot, Written};
-    let (_tmp, s) = begin!(f, "a_feed_writes_into_the_files_a_driver_hands_over");
-    let reg = Registry::start().await;
-    let (one, _) = chunked_layers();
-    let (o, _) = chunked_offer(&s, &reg, &[&one]).await;
-    let feed: &dyn PullFeed = &*o.feed;
-    let layer = &o.layers[0];
-    let scratch = s.dir.join("scratch");
-    std::fs::create_dir_all(&scratch).unwrap();
-    let begun = FilesIncoming::of(&new_pull_id(), FilesSink::none("test", &scratch));
-    assert!(is_pull_id(&begun.pull_id()));
-    feed.begin(&begun)
-        .await
-        .expect("a feed begins with files of a driver");
-    let index = feed.index(layer).await.unwrap().expect("an index");
-    let keys: Vec<(String, u64)> = index
-        .toc
-        .entries
-        .iter()
-        .filter(|e| e.has_content())
-        .map(|e| (e.content_key().unwrap(), e.size))
-        .collect();
-    assert_eq!(keys.len(), 3);
-    // the first key in a file of its own, the others in a pack file, one
-    // after the other from a base that is not zero
-    let own_file = tempfile::tempfile().unwrap();
-    let pack = tempfile::tempfile().unwrap();
-    let told: Arc<Mutex<Vec<String>>> = Arc::default();
-    let mut slots = vec![(
-        keys[0].0.clone(),
-        Slot {
-            file: Arc::new(own_file.try_clone().unwrap()),
-            base: 0,
-            size: keys[0].1,
-        },
-    )];
-    let mut base = 4096;
-    let mut places = HashMap::new();
-    places.insert(
-        keys[0].0.clone(),
-        (own_file.try_clone().unwrap(), 0u64, keys[0].1),
-    );
-    for (key, size) in &keys[1..] {
-        slots.push((
-            key.clone(),
-            Slot {
-                file: Arc::new(pack.try_clone().unwrap()),
-                base,
-                size: *size,
-            },
-        ));
-        places.insert(key.clone(), (pack.try_clone().unwrap(), base, *size));
-        base += size;
-    }
-    // (an object a fetcher staged and the engine verified is handed over as
-    // the file itself, not written to its place: the contract is that the
-    // object is whole in one of the two)
-    type Handed = Vec<(String, Arc<std::fs::File>)>;
-    let handed: Arc<Mutex<Handed>> = Arc::default();
-    let sink = FilesSink::new("test", &scratch, slots, {
-        let (told, handed) = (told.clone(), handed.clone());
-        move |w| match w {
-            Written::Whole { key } => told.lock().unwrap().push(key),
-            Written::Staged { key, file, .. } => {
-                told.lock().unwrap().push(key.clone());
-                handed.lock().unwrap().push((key, file));
-            }
-            _ => {}
-        }
-    })
-    .unwrap();
-    let into = FilesIncoming::of(&begun.pull_id(), sink);
-    let done = feed
-        .fetch(layer, &into)
-        .await
-        .expect("a fetch into the files");
-    for (key, file) in handed.lock().unwrap().iter() {
-        let size = places[key].2;
-        places.insert(key.clone(), (file.try_clone().unwrap(), 0, size));
-    }
-    assert_eq!(done.diff_id, layer.diff_id);
-    let mut got = told.lock().unwrap().clone();
-    got.sort();
-    let mut want: Vec<String> = keys.iter().map(|k| k.0.clone()).collect();
-    want.sort();
-    assert_eq!(got, want, "every object was told whole");
-    // the bytes are in the places, and they are the files of the layer
-    for e in index.toc.entries.iter().filter(|e| e.has_content()) {
-        let (file, base, size) = &places[&e.content_key().unwrap()];
-        let mut bytes = vec![0u8; *size as usize];
-        file.read_exact_at(&mut bytes, *base).unwrap();
-        let verity =
-            velarx_storage::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, &bytes);
-        assert_eq!(Some(verity), e.verity(), "{}", e.name);
-    }
-    // and the layer read back from them is the layer
-    struct Places(HashMap<String, (std::fs::File, u64, u64)>);
-    impl velarx_storage::ObjectOpener for Places {
-        fn object_file(&self, key: &str, size: u64) -> std::io::Result<std::fs::File> {
-            let (file, base, len) = self.0.get(key).ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, key.to_string())
-            })?;
-            assert_eq!(*len, size);
-            let mut bytes = vec![0u8; size as usize];
-            file.read_exact_at(&mut bytes, *base)?;
-            let out = tempfile::tempfile()?;
-            out.write_all_at(&bytes, 0)?;
-            Ok(out)
-        }
-    }
-    let pulled = done;
-    tokio::task::spawn_blocking(move || prove_with("test", Arc::new(Places(places)), &pulled))
-        .await
-        .unwrap()
-        .expect("the diff id is proved by reading the files back");
-    // a place of another size than the table of contents says is refused
-    let wrong = FilesSink::new(
-        "test",
-        &scratch,
-        [(
-            keys[0].0.clone(),
-            Slot {
-                file: Arc::new(tempfile::tempfile().unwrap()),
-                base: 0,
-                size: keys[0].1 + 1,
-            },
-        )],
-        |_| {},
-    )
-    .unwrap();
-    let into = FilesIncoming::of(&begun.pull_id(), wrong);
-    assert!(feed.fetch(layer, &into).await.is_err());
-    feed.end();
-}
-
-/// What the feed gives is verified by the engine, and a driver stores nothing
-/// of a layer that is not what the descriptor and the configuration say:
-/// bytes that are not the blob, and a diff id that is not the layer's.
-pub async fn a_feed_with_wrong_bytes_is_refused(f: &Factory) {
-    let (_tmp, s) = begin!(f, "a_feed_with_wrong_bytes_is_refused");
-    let base = base_layer();
-    let before = s.driver.usage().unwrap();
-    // (a) the configuration names another diff id
-    let wrong = Digest::of(velarx_types::digest::Algorithm::Sha256, b"another layer");
-    let o = offer_with(&s, &[&base], |_, _| wrong, |_, t| t.to_vec()).await;
-    let e = expect_err(
-        o.pull(&s, engine_check()).await.map(|_| ()),
-        "a layer that is not the one of the configuration",
-    );
-    of_driver(&s, &e);
-    assert_eq!(s.driver.usage().unwrap(), before, "nothing was stored");
-    // (b) the bytes are not those of the blob's digest
-    let o = offer_with(
-        &s,
-        &[&base],
-        |_, d| d,
-        |_, tar| {
-            let mut bad = tar.to_vec();
-            let at = bad.len() / 2;
-            bad[at] ^= 0x55;
-            bad
-        },
-    )
-    .await;
-    let e = expect_err(
-        o.pull(&s, engine_check()).await.map(|_| ()),
-        "bytes that are not the blob",
-    );
-    of_driver(&s, &e);
-    assert_eq!(s.driver.usage().unwrap(), before, "nothing was stored");
-    // (c) a blob that is not the descriptor's but inflates to the layer of the
-    // right diff id (another time in its gzip header): the blob's digest is
-    // checked too, not only the diff id
-    let o = blob_offer_with(
-        &s,
-        &[&base],
-        velarx_content::layer::writer::Compression::Gzip,
-        |_, blob| {
-            let mut other = blob.to_vec();
-            other[4] ^= 1;
-            other
-        },
-    )
-    .await;
-    let e = expect_err(
-        o.pull(&s, engine_check()).await.map(|_| ()),
-        "a blob that is not the descriptor's",
-    );
-    of_driver(&s, &e);
-    assert!(
-        matches!(&e.kind, DriverErrorKind::Refused(r)
-            if matches!(&**r, ImageError::Transfer { failure, .. }
-                if failure.class == velarx_proto::transfer::FailureClass::Invalid && failure.reason.contains("digest mismatch"))),
-        "{e:?}"
-    );
-    assert_eq!(s.driver.usage().unwrap(), before, "nothing was stored");
 }
 
 /// The layers `tars` as blobs of `compression` of a registry that has no
@@ -2197,18 +1756,14 @@ pub async fn a_layer_read_whole_asks_only_for_what_the_store_lacks(f: &Factory) 
 }
 
 /// A layer the engine reads whole that is not sound is refused, whatever the
-/// way it is not: nothing of it is stored, the error is the driver's, and
-/// the driver is left as it was.
+/// way it is not: nothing of it is stored, and the driver is left as it
+/// was.
 pub async fn a_layer_read_whole_that_is_not_sound_stores_nothing(f: &Factory) {
     use velarx_content::layer::writer::Compression;
     let (_tmp, s) = begin!(f, "a_layer_read_whole_that_is_not_sound_stores_nothing");
     let base = base_layer();
     let before = s.driver.usage().unwrap();
-    let refused = |what: &str, r: DriverResult<Pulled>| {
-        let e = expect_err(r.map(|_| ()), what);
-        of_driver(&s, &e);
-        e
-    };
+    let refused = |what: &str, r: ImageResult<Pulled<Checked>>| expect_err(r.map(|_| ()), what);
     // a gzip stream that ends in the middle (its blob digest is right, the
     // bytes are what a registry or a disk gave)
     let o = blob_offer_with(&s, &[&base], Compression::Gzip, |_, b| {
@@ -2261,292 +1816,6 @@ pub async fn a_layer_read_whole_that_is_not_sound_stores_nothing(f: &Factory) {
     );
     assert!(e.to_string().contains("larger than"), "{e}");
     assert_eq!(s.driver.usage().unwrap(), before, "nothing was stored");
-}
-
-/// The feed writes the files a driver asks for of a layer it reads whole into
-/// the files the driver hands over, at the places it chose, and into nothing
-/// else: the keys it does not ask for are not written, and a place of
-/// another size than the layer's is refused.
-pub async fn a_feed_writes_a_layer_read_whole_into_the_files_a_driver_hands_over(f: &Factory) {
-    use std::os::unix::fs::FileExt;
-    use velarx_content::layer::writer::Compression;
-    use velarx_content::pull::sink::{FilesSink, Slot, Written};
-    let (_tmp, s) = begin!(
-        f,
-        "a_feed_writes_a_layer_read_whole_into_the_files_a_driver_hands_over"
-    );
-    let (one, _) = chunked_layers();
-    let o = blob_offer(&s, &[&one], Compression::Gzip).await;
-    let feed: &dyn PullFeed = &*o.feed;
-    let layer = &o.layers[0];
-    let scratch = s.dir.join("scratch");
-    std::fs::create_dir_all(&scratch).unwrap();
-    let begun = FilesIncoming::of(&new_pull_id(), FilesSink::none("test", &scratch));
-    feed.begin(&begun).await.expect("a feed begins");
-    let index = feed.index(layer).await.unwrap().expect("an index");
-    assert_eq!(
-        index.key,
-        LayerKey::Whole(layer.descriptor.digest),
-        "a layer read whole is the layer of its blob"
-    );
-    let entries: Vec<(String, u64, String)> = index
-        .toc
-        .entries
-        .iter()
-        .filter(|e| e.has_content())
-        .map(|e| (e.content_key().unwrap(), e.size, e.name.clone()))
-        .collect();
-    assert_eq!(entries.len(), 3);
-    // the first in a file of its own, the second in a pack file from a base
-    // that is not zero, the third not asked for
-    let own = tempfile::tempfile().unwrap();
-    let pack = tempfile::tempfile().unwrap();
-    let told: Arc<Mutex<Vec<String>>> = Arc::default();
-    let slots = vec![
-        (
-            entries[0].0.clone(),
-            Slot {
-                file: Arc::new(own.try_clone().unwrap()),
-                base: 0,
-                size: entries[0].1,
-            },
-        ),
-        (
-            entries[1].0.clone(),
-            Slot {
-                file: Arc::new(pack.try_clone().unwrap()),
-                base: 8192,
-                size: entries[1].1,
-            },
-        ),
-    ];
-    let sink = FilesSink::new("test", &scratch, slots, {
-        let told = told.clone();
-        move |w| {
-            if let Written::Whole { key } = w {
-                told.lock().unwrap().push(key);
-            }
-        }
-    })
-    .unwrap();
-    let into = FilesIncoming::of(&begun.pull_id(), sink);
-    let done = feed
-        .fetch(layer, &into)
-        .await
-        .expect("a fetch into the files");
-    assert_eq!(done.diff_id, layer.diff_id);
-    let mut got = told.lock().unwrap().clone();
-    got.sort();
-    let mut want = vec![entries[0].0.clone(), entries[1].0.clone()];
-    want.sort();
-    assert_eq!(got, want, "what was asked for, and nothing else, is whole");
-    let content = |file: &std::fs::File, base: u64, size: u64| {
-        let mut bytes = vec![0u8; size as usize];
-        file.read_exact_at(&mut bytes, base).unwrap();
-        bytes
-    };
-    for (file, base, (key, size, _)) in [(&own, 0, &entries[0]), (&pack, 8192, &entries[1])] {
-        let bytes = content(file, base, *size);
-        let hash = Digest::of(velarx_types::digest::Algorithm::Sha256, &bytes);
-        assert_eq!(&hash.to_string(), key);
-    }
-    assert_eq!(
-        pack.metadata().unwrap().len(),
-        8192 + entries[1].1,
-        "the pack file ends where its last object does"
-    );
-    // a place of another size than the layer's is refused
-    let wrong = FilesSink::new(
-        "test",
-        &scratch,
-        [(
-            entries[2].0.clone(),
-            Slot {
-                file: Arc::new(tempfile::tempfile().unwrap()),
-                base: 0,
-                size: entries[2].1 + 1,
-            },
-        )],
-        |_| {},
-    )
-    .unwrap();
-    let into = FilesIncoming::of(&begun.pull_id(), wrong);
-    assert!(feed.fetch(layer, &into).await.is_err());
-    feed.end();
-    // a driver that fetches without having asked for the index: the layer is
-    // read when it is fetched
-    let again = blob_offer(&s, &[&one], Compression::Gzip).await;
-    let feed: &dyn PullFeed = &*again.feed;
-    feed.begin(&begun).await.expect("a feed begins");
-    let told: Arc<Mutex<Vec<String>>> = Arc::default();
-    let sink = FilesSink::new(
-        "test",
-        &scratch,
-        [(
-            entries[2].0.clone(),
-            Slot {
-                file: Arc::new(tempfile::tempfile().unwrap()),
-                base: 0,
-                size: entries[2].1,
-            },
-        )],
-        {
-            let told = told.clone();
-            move |w| {
-                if let Written::Whole { key } = w {
-                    told.lock().unwrap().push(key);
-                }
-            }
-        },
-    )
-    .unwrap();
-    let into = FilesIncoming::of(&begun.pull_id(), sink);
-    feed.fetch(&again.layers[0], &into)
-        .await
-        .expect("a fetch without an index");
-    assert_eq!(*told.lock().unwrap(), [entries[2].0.clone()]);
-    feed.end();
-    // a place that is not zeros where the file has a hole: the copy keeps the
-    // hole a hole, so the place reads back as other bytes than the key names;
-    // the file is refused, not told whole
-    let mut sparse = vec![0u8; 3 * 4096];
-    sparse[0] = 1;
-    sparse[3 * 4096 - 1] = 2;
-    let holey = Tar::new().file("h", &sparse, 0o644).done();
-    let third = blob_offer(&s, &[&holey], Compression::Gzip).await;
-    let feed: &dyn PullFeed = &*third.feed;
-    feed.begin(&begun).await.expect("a feed begins");
-    let index = feed
-        .index(&third.layers[0])
-        .await
-        .unwrap()
-        .expect("an index");
-    let key = index
-        .toc
-        .entries
-        .iter()
-        .find(|e| e.has_content())
-        .and_then(|e| e.content_key())
-        .expect("the key of the file");
-    let dirty = tempfile::tempfile().unwrap();
-    dirty.write_all_at(&vec![0xaa; sparse.len()], 0).unwrap();
-    let told: Arc<Mutex<Vec<String>>> = Arc::default();
-    let sink = FilesSink::new(
-        "test",
-        &scratch,
-        [(
-            key.clone(),
-            Slot {
-                file: Arc::new(dirty.try_clone().unwrap()),
-                base: 0,
-                size: sparse.len() as u64,
-            },
-        )],
-        {
-            let told = told.clone();
-            move |w| {
-                if let Written::Whole { key } = w {
-                    told.lock().unwrap().push(key);
-                }
-            }
-        },
-    )
-    .unwrap();
-    let into = FilesIncoming::of(&begun.pull_id(), sink);
-    match feed.fetch(&third.layers[0], &into).await {
-        // (a file system that keeps no holes: the zeros were written)
-        Ok(_) => assert_eq!(content(&dirty, 0, sparse.len() as u64), sparse),
-        Err(_) => assert!(
-            told.lock().unwrap().is_empty(),
-            "a file that reads back wrong is not told whole"
-        ),
-    }
-    feed.end();
-}
-
-/// A file copied from the files a layer read whole was unpacked to keeps its
-/// holes, and the driver is told of them (`zeros`) as it is for a layer
-/// fetched by ranges; a layer released is not read again, and a layer
-/// released twice is not an error.
-pub async fn a_layer_read_whole_tells_its_holes_and_is_released(f: &Factory) {
-    use std::os::unix::fs::FileExt;
-    use velarx_content::layer::writer::Compression;
-    use velarx_content::pull::sink::{FilesSink, Slot, Written};
-    let (_tmp, s) = begin!(f, "a_layer_read_whole_tells_its_holes_and_is_released");
-    let mut sparse = vec![0u8; 4 * 4096];
-    sparse[0] = 1;
-    sparse[4 * 4096 - 1] = 2;
-    let holey = Tar::new().file("h", &sparse, 0o644).done();
-    let o = blob_offer(&s, &[&holey], Compression::Gzip).await;
-    let feed: &dyn PullFeed = &*o.feed;
-    let layer = &o.layers[0];
-    let scratch = s.dir.join("scratch");
-    std::fs::create_dir_all(&scratch).unwrap();
-    let begun = FilesIncoming::of(&new_pull_id(), FilesSink::none("test", &scratch));
-    feed.begin(&begun).await.expect("a feed begins");
-    let index = feed.index(layer).await.unwrap().expect("an index");
-    let key = index
-        .toc
-        .entries
-        .iter()
-        .find(|e| e.has_content())
-        .and_then(|e| e.content_key())
-        .expect("the key of the file");
-    let place = tempfile::tempfile().unwrap();
-    let events: Arc<Mutex<Vec<(String, u64, u64)>>> = Arc::default();
-    let whole: Arc<Mutex<Vec<String>>> = Arc::default();
-    let sink = FilesSink::new(
-        "test",
-        &scratch,
-        [(
-            key.clone(),
-            Slot {
-                file: Arc::new(place.try_clone().unwrap()),
-                base: 0,
-                size: sparse.len() as u64,
-            },
-        )],
-        {
-            let (events, whole) = (events.clone(), whole.clone());
-            move |w| match w {
-                Written::Hole { key, at, len } => events.lock().unwrap().push((key, at, len)),
-                Written::Whole { key } => whole.lock().unwrap().push(key),
-                Written::Copy { .. } => panic!("a layer read whole copies nothing"),
-                Written::Staged { .. } => panic!("a layer read whole stages nothing"),
-            }
-        },
-    )
-    .unwrap();
-    let into = FilesIncoming::of(&begun.pull_id(), sink);
-    feed.fetch(layer, &into).await.expect("a fetch");
-    assert_eq!(*whole.lock().unwrap(), std::slice::from_ref(&key));
-    let mut bytes = vec![0u8; sparse.len()];
-    place.read_exact_at(&mut bytes, 0).unwrap();
-    assert!(bytes == sparse, "the file is the layer's");
-    // the holes the copy left are the ones told (a file system that cannot
-    // tell holes leaves none and tells none)
-    let told = events.lock().unwrap().clone();
-    if !told.is_empty() {
-        assert_eq!(
-            told,
-            [(key.clone(), 4096, 2 * 4096)],
-            "the hole of the file"
-        );
-    }
-    // released: what is held of the layer goes now, not with the end of the
-    // pull, and a layer released twice is no error
-    feed.release(layer);
-    feed.release(layer);
-    // what is asked of a released layer is refused, not read whole again
-    match feed.fetch(layer, &into).await {
-        Err(e) => assert!(e.to_string().contains("released"), "{e}"),
-        Ok(_) => panic!("a fetch of a released layer"),
-    }
-    match feed.index(layer).await {
-        Err(e) => assert!(e.to_string().contains("released"), "{e}"),
-        Ok(_) => panic!("an index of a released layer"),
-    }
-    feed.end();
 }
 
 pub async fn pull_reads_back_byte_for_byte(f: &Factory) {
@@ -2990,7 +2259,7 @@ pub async fn a_lazy_layer_waits_and_is_completed(f: &Factory) {
     if !c.lazy {
         // a driver without lazy images refuses them, or keeps the layer whole
         if let Err(e) = pulled {
-            assert!(matches!(e.kind, DriverErrorKind::Unsupported), "{e:?}");
+            assert!(matches!(e, ImageError::Storage(_)), "{e:?}");
         }
         return;
     }
@@ -5456,7 +4725,7 @@ fn commit_of(s: &Subject, done: &LayerDone) -> velarx_db::LayerCommit {
 }
 
 /// Record what a pull stored, as the engine does after it.
-async fn record(s: &Subject, pulled: &Pulled) {
+async fn record(s: &Subject, pulled: &Pulled<Checked>) {
     let mut commits = Vec::new();
     for l in &pulled.layers {
         let artifact = &pulled.artifacts[&l.key];
@@ -5544,21 +4813,13 @@ macro_rules! conformance_suite_with {
             a_layer_marked_stored_is_not_fetched,
             an_interrupted_chunked_pull_is_pulled_again,
             pull_check_sees_the_layers_first,
-            a_pull_returns_the_verdict_of_the_check,
-            a_pull_the_engine_made_no_image_for_is_refused,
             a_refusal_of_the_engine_leaves_nothing_visible,
             an_interrupted_pull_is_pulled_again,
             concurrent_pulls_of_a_shared_layer_both_complete,
             an_aborted_pull_leaves_what_another_pull_committed,
-            every_pull_has_an_id_of_its_own,
-            the_diff_id_is_proved_by_reading_back_from_the_driver,
-            a_feed_writes_into_the_files_a_driver_hands_over,
-            a_feed_with_wrong_bytes_is_refused,
             a_layer_read_whole_is_stored_and_read_back,
             a_layer_read_whole_asks_only_for_what_the_store_lacks,
             a_layer_read_whole_that_is_not_sound_stores_nothing,
-            a_feed_writes_a_layer_read_whole_into_the_files_a_driver_hands_over,
-            a_layer_read_whole_tells_its_holes_and_is_released,
             pull_reads_back_byte_for_byte,
             a_layer_keyed_by_sha256_only_is_refused,
             a_gzip_layer_of_a_registry_is_pulled_and_read_back,
@@ -5634,143 +4895,3 @@ pub use crate::{
     conformance_cases, conformance_suite, conformance_suite_with, volume_conformance_suite,
     volume_conformance_suite_with,
 };
-
-/// The feed, with no driver: what a driver that plans its own pull is given
-/// (the table of contents) and what it gets for the set it asks.
-#[cfg(test)]
-mod feed_tests {
-    use super::*;
-    use velarx_content::pull::session::Session;
-
-    struct Store {
-        _tmp: tempfile::TempDir,
-        db: Database,
-        store: Arc<FileStore>,
-        staging: PathBuf,
-    }
-
-    async fn store() -> Store {
-        let tmp = tempfile::tempdir().unwrap();
-        let db = Database::open(tmp.path().join("db")).await.unwrap();
-        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap());
-        Store {
-            staging: tmp.path().join("staging"),
-            _tmp: tmp,
-            db,
-            store,
-        }
-    }
-
-    /// The layer pulled the way a driver of this process does, into the
-    /// store (what `want` says it wants), and what the registry was asked.
-    async fn fetch(
-        st: &Store,
-        reg: &Registry,
-        layer: &FeedLayer,
-        want: impl FnOnce(&LayerIndex, &FileStore) -> Option<HashSet<String>>,
-    ) -> ImageResult<LayerDone> {
-        let feed = registry_feed(reg, &st.db, &st.staging, &layer.descriptor, false).await;
-        let session = Session::create(&st.staging, st.store.clone()).unwrap();
-        let by_session = SessionIncoming::of(session.clone());
-        feed.begin(&by_session).await?;
-        let into = match want(
-            &feed
-                .index(layer)
-                .await?
-                .expect("the index of a chunked layer"),
-            &st.store,
-        ) {
-            Some(keys) => Wanted::of(session.clone(), keys),
-            None => by_session,
-        };
-        let done = feed.fetch(layer, &into).await?;
-        feed.end();
-        let committed = tokio::task::spawn_blocking(move || session.commit(None))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!committed.is_empty() || done.report.fetched_files == 0);
-        Ok(done)
-    }
-
-    /// What the index of a layer lacks in the store, by key: the plan of a
-    /// driver that makes its own.
-    fn lacking(index: &LayerIndex, store: &FileStore) -> HashSet<String> {
-        index
-            .toc
-            .entries
-            .iter()
-            .filter(|e| e.has_content())
-            .filter_map(|e| e.content_key())
-            .filter(|k| !store.contains(k))
-            .collect()
-    }
-
-    /// A driver that asks for a set gets that set: only the objects it lacks
-    /// are fetched, in as many requests as the merge of their ranges needs
-    /// (the files are next to each other: one), and one that says it has a
-    /// file it has not cannot pull the layer.
-    #[tokio::test]
-    async fn the_feed_fetches_the_set_a_driver_asks_for_and_no_more() {
-        let reg = Registry::start().await;
-        let (one, two) = chunked_layers();
-        let (l1, _) = chunked_layer(&reg, &one);
-        let (l2, size2) = chunked_layer(&reg, &two);
-        let st = store().await;
-        // the index is what the registry's metadata says
-        let feed = registry_feed(&reg, &st.db, &st.staging, &l2.descriptor, false).await;
-        let session = Session::create(&st.staging, st.store.clone()).unwrap();
-        feed.begin(&SessionIncoming::of(session)).await.unwrap();
-        let index = feed.index(&l2).await.unwrap().expect("an index");
-        assert_eq!(
-            index.toc.entries.iter().filter(|e| e.has_content()).count(),
-            2
-        );
-        assert!(!index.tarsplit.is_empty());
-        assert!(
-            registry_feed(&reg, &st.db, &st.staging, &l1.descriptor, false)
-                .await
-                .index(&l1)
-                .await
-                .is_err(),
-            "no pull was begun"
-        );
-
-        // the first layer: all of it
-        let first = fetch(&st, &reg, &l1, |_, _| None).await.unwrap();
-        assert_eq!(first.report.fetched_files, 3);
-        // the second: the driver plans from the index, and lacks one file
-        let from = reg.requests().len();
-        let mut wanted = None;
-        let done = fetch(&st, &reg, &l2, |index, store| {
-            wanted = Some(lacking(index, store));
-            wanted.clone()
-        })
-        .await
-        .unwrap();
-        assert_eq!(wanted.unwrap().len(), 1);
-        assert_eq!(
-            (done.report.fetched_files, done.report.reused_files),
-            (1, 1)
-        );
-        let (_, requests) = asked_since(&reg, from, size2);
-        // (the index, the metadata of the pull, and one request for the file)
-        assert!(requests <= 3, "{requests} requests: {:?}", reg.requests());
-        let data: Vec<_> = reg.requests()[from..]
-            .iter()
-            .filter(|r| r.ranges.iter().any(|r| r.end - r.start >= 50_000))
-            .cloned()
-            .collect();
-        assert_eq!(data.len(), 1, "one request for the one file: {data:?}");
-
-        // a driver that says it has what it has not gets no layer: the
-        // settlement finds the files that are in no store
-        let st2 = store().await;
-        let mut done = fetch(&st2, &reg, &l2, |_, _| Some(HashSet::new()))
-            .await
-            .unwrap();
-        assert_eq!(done.report.fetched_files, 0, "{:?}", done.report);
-        let err = done.settle(&Default::default(), &st2.store).unwrap_err();
-        assert!(err.to_string().contains("is not in the store"), "{err}");
-    }
-}

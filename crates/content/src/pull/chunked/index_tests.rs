@@ -275,6 +275,9 @@ impl StagingFetcher for Origin {
 /// the peers' fetcher, and the staging area of the pull.
 struct Rig {
     ctx: PullCtx,
+    session: Arc<crate::pull::session::Session>,
+    /// What the store had before the pull
+    store: Arc<velarx_storage::FileStore>,
     peers: Arc<Source_>,
     origin: Arc<Origin>,
     staging_root: PathBuf,
@@ -337,13 +340,21 @@ async fn rig_with(
     .await
     .unwrap();
     let store = Arc::new(velarx_storage::FileStore::new(root.join("objects")).unwrap());
-    let session = crate::pull::session::Session::create(&root.join("staging"), store).unwrap();
+    let session =
+        crate::pull::session::Session::create(&root.join("staging"), store.clone()).unwrap();
     let db = velarx_db::Database::open_in_memory().await.unwrap();
     let limits = PullLimits::from_config(&velarx_config::PullConfig::default());
-    let ctx =
-        PullCtx::new(crate::pull::net::Net::offline(), session, db, limits).with_staged(staged);
+    let ctx = PullCtx::new(
+        crate::pull::net::Net::offline(),
+        session.clone(),
+        db,
+        limits,
+    )
+    .with_staged(staged);
     Rig {
         ctx,
+        session,
+        store,
         peers,
         origin,
         staging_root,
@@ -368,7 +379,7 @@ impl Rig {
     }
 
     fn session(&self) -> Arc<crate::pull::session::Session> {
-        self.ctx.sink.clone().session().unwrap()
+        self.session.clone()
     }
 
     fn asked(&self) -> Vec<String> {
@@ -424,10 +435,7 @@ async fn only_the_files_the_store_lacks_are_fetched() {
     let (staged, stored) = (&layer.bodies[&all[0]], &layer.bodies[&all[1]]);
     rig.session().put(&all[0], staged).unwrap();
     // (a file the store had before the pull)
-    rig.session()
-        .store()
-        .put(Algorithm::Sha256, stored)
-        .unwrap();
+    rig.store.put(Algorithm::Sha256, stored).unwrap();
     let done = rig.pull(&layer).await.unwrap();
     assert_eq!(rig.asked(), [all[2].clone()]);
     assert_eq!(done.diff_id, layer.diff);
@@ -514,7 +522,7 @@ async fn a_claim_never_names_an_object_the_pull_did_not_open() {
         other.index()
     };
     let rig = rig(&layer, Some(claim), layer.bodies.clone()).await;
-    let stored = rig.session().store().put(Algorithm::Sha256, held).unwrap();
+    let stored = rig.store.put(Algorithm::Sha256, held).unwrap();
     assert_eq!(stored, secret);
     let wrong = unpack_by_index(&rig.ctx, &layer.desc, &layer.diff, false, &|_| {}).await;
     assert!(
@@ -542,16 +550,13 @@ async fn a_layer_by_index_on_a_store_without_fs_verity() {
     let layer = made(&files());
     for wrong in [false, true] {
         let rig = rig(&layer, Some(layer.index()), layer.bodies.clone()).await;
-        assert_eq!(
-            rig.session().store().verity(),
-            velarx_storage::VerityMode::Off
-        );
+        assert_eq!(rig.store.verity(), velarx_storage::VerityMode::Off);
         let done = rig.pull(&layer).await.unwrap();
         assert_eq!(done.diff_id, layer.diff);
         let keys = layer.keys();
         if wrong {
             // (the same size, other bytes, after the replay)
-            let path = rig.session().content_path(&keys[0]).unwrap();
+            let path = rig.session().staged_path_of(&keys[0]).unwrap();
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[0] ^= 1;
             std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))
@@ -559,7 +564,7 @@ async fn a_layer_by_index_on_a_store_without_fs_verity() {
             std::fs::write(&path, bytes).unwrap();
             let e = rig.session().commit(None).unwrap_err().to_string();
             assert!(e.contains("not the fs-verity digest it is known by"), "{e}");
-            assert!(!rig.session().store().contains(&keys[0]));
+            assert!(!rig.session().puts().contains(&keys[0]));
             continue;
         }
         let committed = rig.session().commit(None).unwrap();
@@ -568,7 +573,7 @@ async fn a_layer_by_index_on_a_store_without_fs_verity() {
         assert_eq!(named, keys);
         for (key, body) in &layer.bodies {
             assert_eq!(&verity(body), key);
-            assert!(rig.session().store().contains(key));
+            assert!(rig.session().puts().contains(key));
         }
     }
 }

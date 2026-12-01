@@ -35,8 +35,7 @@
 -- The vocabulary, in one place.
 --   claim        what the file says it is: `Verity d` (its fs-verity digest is `d`), `Content k`
 --                (the hash of its content is `k`), `Replayed k r` (the hash of its content is `k`
---                and a replay proved its fs-verity digest `r`), `Engine` (the engine wrote it),
---                `Verified d` (the engine read it and says its fs-verity digest is `d`).
+--                and a replay proved its fs-verity digest `r`), `Engine` (the engine wrote it).
 --   facts        the claim, `own` (the engine wrote the file itself), `same_fs` (the staging is on
 --                the store's file system: the inode can be linked), `required` (fs-verity is
 --                required).
@@ -145,8 +144,8 @@
 --     digests: this is what makes `NotFsVerity` change nothing in production;
 --   - that it does the I/O the plan says and acts on the verdict (that it links a `Name`, drops
 --     the name of a `Wrong`, calls `keep` after a read, does not link over the store's file);
---   - that the facts are true: `own`, `required`, `same_fs`, and the claim itself (a `Verified`
---     digest is the engine's word, an own `Replayed` one too: said in `TrustedEvidence`);
+--   - that the facts are true: `own`, `required`, `same_fs`, and the claim itself (an own
+--     `Replayed` digest is the engine's word: said in `TrustedEvidence`);
 --   - that an object can be made only from a `Named` (the Rust privacy of its fields, and that no
 --     other code makes the store's object type);
 --   - that a hash is collision resistant (digests the same are taken as the same bytes);
@@ -181,12 +180,11 @@ def Same (a b : Dig) : Prop :=
   a.verity = b.verity ∧ a.alg = b.alg ∧ a.len = b.len ∧
   ∀ i : Nat, i < a.len.val → a.bytes.val[i]? = b.bytes.val[i]?
 
-/-- The fs-verity digest a claim says the file has, if it says one: a `Verity`, a `Verified`
-and a `Replayed` claim do; a `Content` and an `Engine` claim leave the name to the kernel's
+/-- The fs-verity digest a claim says the file has, if it says one: a `Verity` and a `Replayed`
+claim do; a `Content` and an `Engine` claim leave the name to the kernel's
 measure. -/
 def claimedVerity : Claim → Option Dig
   | .Verity v => some v
-  | .Verified v => some v
   | .Replayed _ r => some r
   | .Content _ => none
   | .Engine => none
@@ -196,7 +194,6 @@ def contentKey : Claim → Option Dig
   | .Content k => some k
   | .Replayed k _ => some k
   | .Verity _ => none
-  | .Verified _ => none
   | .Engine => none
 
 /-- The claim names, as its fs-verity digest, a digest that is not one (a content hash): it can
@@ -251,10 +248,10 @@ def ReadsContent (claim : Claim) (kernel : Option Dig) : Prop :=
   | .Replayed _ r => ¬ ∃ m, kernel = some m ∧ Same m r
   | _ => False
 
-/-- The engine itself vouches for the file: it `Verified` it, or it is an own `Replayed` file.
+/-- The engine itself vouches for the file: it is an own `Replayed` file.
 These are the TRUSTED cases: their digest is the engine's word. -/
 def TheEngineVouches (f : Facts) : Prop :=
-  (∃ v, f.claim = .Verified v) ∨ (f.own = true ∧ ∃ k r, f.claim = .Replayed k r)
+  f.own = true ∧ ∃ k r, f.claim = .Replayed k r
 
 /-- The shell reported only fs-verity digests as the kernel's measure, the computed digest and
 the measure of the copy.  The types do not say it, so `verdict` checks it: when it is not so,
@@ -303,8 +300,8 @@ def KernelEvidence (f : Facts) (seen : Seen) (d : Dig) : Prop :=
 def ReadEvidence (f : Facts) (seen : Seen) (d : Dig) : Prop :=
   HashedAs seen d ∧ Allows f.claim d ∧ ∀ k, contentKey f.claim = some k → KeyIsRead seen k
 
-/-- EVIDENCE (c), the TRUSTED cases: the engine vouches for the file (it `Verified` it, or it is
-an own replayed file) and `d` is the digest the claim says.  Nothing of the file was read or
+/-- EVIDENCE (c), the TRUSTED cases: the engine vouches for the file (it is an
+own replayed file) and `d` is the digest the claim says.  Nothing of the file was read or
 measured: this rests on the engine's own word (THREAT-MODEL, "A store without fs-verity"). -/
 def TrustedEvidence (f : Facts) (d : Dig) : Prop :=
   TheEngineVouches f ∧ ∃ e, claimedVerity f.claim = some e ∧ Same e d
@@ -614,7 +611,7 @@ def ACopiedFileIsNamed : Prop :=
 
 /-- **A file the engine vouches for is named (liveness).**  The kernel measured nothing,
 fs-verity is not required, the file is on the store's file system, the engine vouches for it
-(`TheEngineVouches`: it `Verified` it, or it is an own replayed file), and nothing reported
+(`TheEngineVouches`: it is an own replayed file), and nothing reported
 disagrees with the claim: then the answer is the name the claim says, not `checked`, with proof
 `Trusted`: unread, on the engine's word.
 

@@ -3,7 +3,7 @@
 //! a worker received and hashes the tar, the diff id), and the staging of a
 //! regular file of a layer made here (`stage_file`).
 
-use super::sink::Sink;
+use super::session::Session;
 use super::LayerReport;
 use bytes::Bytes;
 use std::io::{self, Read};
@@ -184,18 +184,11 @@ pub(super) struct StagedFile {
 /// its fs-verity digest, which the store names it by; a file the store has is
 /// not kept, and is known by the digest the store has it by.
 pub(super) fn stage_file<R: Read>(
-    session: &dyn Sink,
+    session: &Session,
     alg: Algorithm,
     entry: &mut R,
     size: u64,
 ) -> io::Result<StagedFile> {
-    if let Some((key, added)) = session.put_reader(alg, entry, size)? {
-        return Ok(StagedFile {
-            content: key.clone(),
-            key,
-            added,
-        });
-    }
     if size <= SMALL_FILE {
         let mut data = vec![0u8; size as usize];
         entry.read_exact(&mut data)?;
@@ -209,11 +202,6 @@ pub(super) fn stage_file<R: Read>(
         });
     }
     let (file, path) = session.create_temp()?;
-    let path = path.ok_or_else(|| {
-        io::Error::other(
-            "a layer fetched whole is written to files that have a name: the sink has none",
-        )
-    })?;
     let mut hasher = DigestWriter::new(alg);
     let mut verity = velarx_storage::VerityHasher::new(alg);
     let mut buf = vec![0u8; 256 * 1024];

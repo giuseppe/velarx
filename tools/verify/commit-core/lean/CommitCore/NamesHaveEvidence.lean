@@ -105,9 +105,8 @@ theorem answer_has_evidence {f : Facts} {seen : Seen} {p : Plan} {v : Verdict}
     cases is_answer
     right; right
     have engine := link_unmeasured_is_trusted planned unmeasured
-    rcases vouched with claim_is | ⟨k, claim_is⟩
-    · exact ⟨engine, d, by simp [claimedVerity, claim_is], same_refl d⟩
-    · exact ⟨engine, d, by simp [claimedVerity, claim_is], same_refl d⟩
+    obtain ⟨k, claim_is⟩ := vouched
+    exact ⟨engine, d, by simp [claimedVerity, claim_is], same_refl d⟩
   | read_unread _ _ _ _ _ _ _ => exact ⟨by simp, by simp⟩
   | read_by_measure content merkle m agrees planned shape read seen_kernel =>
     subst shape
@@ -165,7 +164,7 @@ theorem answer_has_evidence {f : Facts} {seen : Seen} {p : Plan} {v : Verdict}
         refine ⟨⟨m, seen_kernel, ?_⟩, allows, fun k is_content => by simp [claim_is] at is_content⟩
         exact same_trans same (allows r (by rw [claim_is]; rfl))
       | Content k => exact absurd (by simp [ReadsContent, claim_is]) asks
-      | Verity _ | Verified _ | Engine =>
+      | Verity _ | Engine =>
         right; left
         exact ⟨⟨d, merkle, same_refl d⟩, allows,
           fun k has_key => by simp [contentKey, claim_is] at has_key⟩

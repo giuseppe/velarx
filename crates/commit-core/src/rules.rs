@@ -7,8 +7,7 @@
 //!
 //! The evidence of a name `d` is (a) the kernel's measure is `d`, (b) the
 //! bytes were read or copied and hashed to `d` (and to the key where the
-//! claim is a content hash), or (c) the file is the engine's own, or the
-//! engine verified it.
+//! claim is a content hash), or (c) the file is the engine's own.
 //!
 //! 1. A name has evidence, the one its proof says.
 //! 2. Fs-verity required: a name has a kernel measure of `d` (of the copy
@@ -29,8 +28,8 @@
 //! 7. A store that has the object is never linked over: kept, or refused.
 //! 8. A file that is consistent and has its evidence is named (the rules
 //!    above would pass a commit that refuses everything).
-//! 9. The plan names unread only the engine's own replayed files and the
-//!    verified ones; every other file is measured, read or copied.
+//! 9. The plan names unread only the engine's own replayed files; every
+//!    other file is measured, read or copied.
 //! 10. A report of the kernel's measure or of a computed digest that is not
 //!     an fs-verity digest is never named or kept: the answer is `Fail`
 //!     (unless a digest already disagrees with the claim: `Wrong`).
@@ -40,7 +39,7 @@ use super::*;
 /// What the claim expects of the file's fs-verity digest, by its words.
 fn verity_of(claim: &Claim) -> Option<Dig> {
     match claim {
-        Claim::Verity(v) | Claim::Verified(v) | Claim::Replayed(_, v) => Some(*v),
+        Claim::Verity(v) | Claim::Replayed(_, v) => Some(*v),
         Claim::Content(_) | Claim::Engine => None,
     }
 }
@@ -53,11 +52,9 @@ fn key(claim: &Claim) -> Option<Dig> {
     }
 }
 
-/// The engine's own file that a replay read, or one it verified: named
-/// without a read.
+/// The engine's own file that a replay read: named without a read.
 fn trusted(f: &Facts, d: Dig) -> bool {
     match f.claim {
-        Claim::Verified(v) => v == d,
         Claim::Replayed(_, r) => f.own && r == d,
         _ => false,
     }
@@ -97,7 +94,6 @@ pub fn check_plan(f: &Facts, kernel: Option<Dig>, held: Held, p: Plan) {
     if p == Plan::Link {
         assert!(
             kernel.is_some() && !needs_content(f, kernel)
-                || matches!(f.claim, Claim::Verified(_))
                 || matches!(f.claim, Claim::Replayed(..)) && f.own,
             "named unread: {}",
             what()
@@ -276,7 +272,6 @@ fn accepted(f: &Facts, seen: &Seen) -> Option<(Dig, bool)> {
         (true, Some(m), _) if content_ok => Some((m, true)),
         (false, _, Some(d)) if content_ok && seen.copy_kernel == Some(d) => Some((d, true)),
         (true, None, _) if !f.required => match f.claim {
-            Claim::Verified(d) => Some((d, false)),
             Claim::Replayed(_, r) if f.own => Some((r, false)),
             _ => seen.merkle.filter(|_| content_ok).map(|d| (d, false)),
         },

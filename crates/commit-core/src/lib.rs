@@ -5,8 +5,7 @@
 //!
 //! The claim the store makes is that a file is named only if (a) the kernel's
 //! fs-verity measure of it is the digest it is named by, or (b) its bytes were
-//! read and hashed to its key, or (c) it is the engine's own, or already
-//! verified by the engine, or (d) for a kept object, the store already holds
+//! read and hashed to its key, or (c) it is the engine's own, or (d) for a kept object, the store already holds
 //! it under that name.  With fs-verity required, nothing is named without a
 //! kernel measure.  A refused file ([`Verdict::Wrong`]) always has
 //! its staged name dropped; a hard error ([`Verdict::Fail`]) keeps it, so
@@ -75,9 +74,6 @@ pub enum Claim {
     /// The engine wrote it and proves it by other means: named by what the
     /// kernel measures, or by one read
     Engine,
-    /// The engine, which a driver trusts to have read it, handed it over
-    /// with this fs-verity digest
-    Verified(Dig),
 }
 
 /// What is known before the file is opened.
@@ -110,8 +106,6 @@ pub enum Why {
     /// The fs-verity digest of a `Verity` claim is not the one measured or
     /// computed
     NotVerity,
-    /// The same for a file the engine verified
-    NotVerified,
     /// The same for a replay's digest
     NotReplayed,
     /// The fs-verity digest computed from the bytes is not the one the claim
@@ -143,7 +137,7 @@ pub enum Plan {
         content: bool,
     },
     /// Name it by what is known: the kernel's measure, or the claim of a
-    /// verified file or of a replayed one that is the engine's own, unread
+    /// replayed file that is the engine's own, unread
     Link,
     /// Read it once, and link its inode
     Read {
@@ -182,7 +176,7 @@ pub enum Proof {
     Read,
     /// Its bytes were copied
     Copy,
-    /// The engine's own, or verified by the engine
+    /// The engine's own
     Trusted,
     /// The store has it
     Store,
@@ -232,7 +226,6 @@ pub enum Verdict {
 fn expected(claim: &Claim) -> Option<(Dig, Why)> {
     match claim {
         Claim::Verity(v) => Some((*v, Why::NotVerity)),
-        Claim::Verified(v) => Some((*v, Why::NotVerified)),
         Claim::Replayed(_, r) => Some((*r, Why::NotReplayed)),
         Claim::Content(_) | Claim::Engine => None,
     }
@@ -242,7 +235,7 @@ fn expected(claim: &Claim) -> Option<(Dig, Why)> {
 fn key_of(claim: &Claim) -> Option<Dig> {
     match claim {
         Claim::Content(k) | Claim::Replayed(k, _) => Some(*k),
-        Claim::Verity(_) | Claim::Verified(_) | Claim::Engine => None,
+        Claim::Verity(_) | Claim::Engine => None,
     }
 }
 
@@ -331,7 +324,7 @@ fn reads_content(claim: &Claim, kernel: Option<Dig>) -> bool {
     match claim {
         Claim::Content(_) => true,
         Claim::Replayed(_, r) => !measured_as(kernel, Some(*r)),
-        Claim::Verity(_) | Claim::Verified(_) | Claim::Engine => false,
+        Claim::Verity(_) | Claim::Engine => false,
     }
 }
 
@@ -376,10 +369,9 @@ pub fn plan(f: &Facts, kernel: Option<Dig>, held: Held) -> Plan {
             merkle: false,
         },
         (Some(_), _) => Plan::Link,
-        // (nothing reads these: a verified file, and a replayed one that is
-        // the engine's own, are named by their claim; a replayed file of
-        // another producer is read and compared like any other)
-        (None, Claim::Verified(_)) => Plan::Link,
+        // (nothing reads these: a replayed file that is the engine's own is
+        // named by its claim; a replayed file of another producer is read
+        // and compared like any other)
         (None, Claim::Replayed(_, _)) if f.own => Plan::Link,
         (None, _) => Plan::Read {
             content,
@@ -457,7 +449,7 @@ pub fn verdict(f: &Facts, seen: &Seen) -> Verdict {
                 checked: true,
                 proof: Proof::Kernel,
             }),
-            (None, Claim::Verified(d)) | (None, Claim::Replayed(_, d)) => Verdict::Name(Named {
+            (None, Claim::Replayed(_, d)) => Verdict::Name(Named {
                 verity: d,
                 checked: false,
                 proof: Proof::Trusted,

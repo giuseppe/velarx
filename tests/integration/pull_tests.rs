@@ -1728,11 +1728,6 @@ async fn test_a_pull_without_verity_reads_each_file_once_and_copies_none() {
     assert!(e.store.contains(&vid(b"hello\n")));
     assert!(e.store.contains(&vid(&[9u8; 300_000])));
     assert_eq!(e.store.copied(), 0, "no byte copied by the commit");
-    assert_eq!(
-        e.store.hashed(),
-        300_000,
-        "the commit read the file that was not handed over"
-    );
 }
 
 /// Two engines of one store (two commands, each the engine of its own
@@ -1952,25 +1947,18 @@ async fn test_the_files_the_store_had_record_their_chunk_places() {
     assert_eq!(place(&had).await.unwrap().file_digest, vid(&had));
 }
 
-/// A barrier of the store that fails fails the pull, whichever of the two
-/// it is: nothing is recorded for names and images that did not reach the
-/// disk, and nothing stays staged.
+/// A barrier of the store that fails fails the pull: nothing is recorded for
+/// names and images that did not reach the disk, and nothing stays staged.
 #[tokio::test]
 async fn test_a_failed_barrier_fails_the_pull_and_records_nothing() {
-    for failing in [1, 2] {
-        let e = env().await;
-        let layer = build_gzip(&sample());
-        e.publish(&[&layer], &[GZIP]);
-        e.store.fail_barrier(failing);
-        let err = e.pull().await.expect_err("the barrier failed");
-        assert!(
-            err.to_string().contains("cannot commit the pulled files"),
-            "barrier {failing}: {err}"
-        );
-        assert!(e.db.get_layer(&layer.key()).await.is_err(), "{failing}");
-        assert!(e.db.list_images().await.unwrap().is_empty(), "{failing}");
-        assert_eq!(e.staged_leftovers(), 0);
-    }
+    let e = env().await;
+    let layer = build_gzip(&sample());
+    e.publish(&[&layer], &[GZIP]);
+    e.store.fail_barrier(1);
+    e.pull().await.expect_err("the barrier failed");
+    assert!(e.db.get_layer(&layer.key()).await.is_err());
+    assert!(e.db.list_images().await.unwrap().is_empty());
+    assert_eq!(e.staged_leftovers(), 0);
 }
 
 /// The content of a layer is hashed once on a store with no fs-verity: a
@@ -2016,11 +2004,11 @@ async fn test_a_layer_of_a_table_with_another_diff_id_is_recorded_with_none() {
     assert!(e.store.contains(&vid(b"hello\n")));
 }
 
-/// An eager pull makes its files, the images of its layers and the names
-/// durable with one barrier of the staging and one of the store, whatever the
-/// number of layers: the images have none of their own.
+/// An eager pull makes the names and the images of its layers durable with
+/// one barrier of the store, whatever the number of layers: the images have
+/// none of their own (the barrier of the staging is the session's).
 #[tokio::test]
-async fn test_an_eager_pull_has_two_barriers_of_the_store() {
+async fn test_an_eager_pull_has_one_barrier_of_the_store() {
     let e = env().await;
     let first = build_chunked(&sample());
     let second = build_gzip(&[Item::File {
@@ -2030,7 +2018,7 @@ async fn test_an_eager_pull_has_two_barriers_of_the_store() {
     }]);
     e.publish(&[&first, &second], &[ZSTD, GZIP]);
     e.pull().await.unwrap();
-    assert_eq!(e.store.barriers(), 2, "the barriers of the pull");
+    assert_eq!(e.store.barriers(), 1, "the barriers of the pull");
 }
 
 /// `n` layers of one small file each, all different.

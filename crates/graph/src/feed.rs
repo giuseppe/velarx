@@ -1,53 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The pull seam: what the engine offers a storage driver during a pull
-//! ([`PullFeed`]), what the driver gives back to receive it ([`Incoming`]),
-//! and the pull of the drivers that keep their store in this process
-//! ([`pull_in_process`]).
+//! The pull of the engine: what the engine fetches ([`PullFeed`], the
+//! network side), where the bytes go ([`Incoming`], the staging session of
+//! the pull), and the pull itself ([`pull()`]).
 //!
-//! The engine owns the network: the registry, the peers and the sources, the
+//! The engine owns the network (the registry, the peers and the sources, the
 //! merge of the ranges of a request by their cost, the decompression and the
-//! checks of every chunk against the digests of the table of contents.  The
-//! driver owns the store: it says what it lacks ([`Incoming::wants`], which
-//! for composefs is [`Session::have`], asked for each file as the
-//! plan of the layer is made) and it receives the bytes in the files of its
-//! own staging session (`Stage`).
+//! checks of every chunk against the digests of the table of contents), the
+//! verification and the identity of every layer.  The store is small: it
+//! says what it holds ([`StoreHeld`]: whole files, asked one by one as the
+//! plan of a layer is made), and it takes what the engine put in its hands.
 //!
-//! The flow of [`crate::LayerStore::pull`]:
+//! The flow of [`pull()`]:
 //!
-//! 1. the driver opens its pull ([`PullFeed::begin`]: the engine holds a
+//! 1. the engine opens the staging session of the pull in its staging
+//!    directory and begins the feed ([`PullFeed::begin`]: the engine holds a
 //!    hold on it while it lives);
 //! 2. it asks the feed for each layer ([`PullFeed::fetch`], at most
-//!    [`PullFeed::parallel`] at a time): the feed plans what the driver
-//!    wants, merges the ranges, fetches, verifies and gives the bytes to
-//!    [`Incoming`]; what it returns is the layer pulled and verified
+//!    [`PullFeed::parallel`] at a time): the feed plans what the store lacks,
+//!    merges the ranges, fetches, verifies and gives the bytes to the
+//!    session; what it returns is the layer pulled and verified
 //!    ([`LayerDone`]);
 //! 3. the feed ends ([`PullFeed::finish`]: the helpers of the engine that
 //!    handled what the registry sent are gone, and the engine holds the
 //!    store for the commit);
-//! 4. the driver verifies what it pulled and knows what each file is to be
-//!    named by (`settle`), naming nothing yet;
-//! 5. the engine's check sees the settled layers ([`Settled`]): it computes
-//!    the identity of each (`velarx_fuse::layer_erofs`), checks the manifest
-//!    against it and hands the identities, with the images it made them
-//!    from, back to the driver; a pull it refuses leaves nothing in the
-//!    store;
-//! 6. the driver makes what it pulled durable with two barriers, a `syncfs`
-//!    of the staging and one of the store once the files are named (never
-//!    more, and none of the engine's), names the
-//!    files by what they hold (the commit of the session) and stores the
-//!    identities (composefs writes the images the engine made: they are not
-//!    built twice) and records what it made ([`Pulled::artifacts`]); what
-//!    only the engine needs of the check ([`Verdict`]) goes back in
-//!    [`Pulled::verdict`].
+//! 4. the session verifies every file it staged and knows what each is to be
+//!    named by, naming nothing yet;
+//! 5. the engine's check sees the layers ([`Check`]): it computes the
+//!    identity of each (`velarx_fuse::layer_erofs`), checks the manifest
+//!    against it and makes the images; a pull it refuses leaves nothing in
+//!    the store;
+//! 6. the engine makes the pull durable with two barriers, a `syncfs` of the
+//!    staging before the links and one of the store after it took the files
+//!    (never more): it links each verified file, by the descriptor it
+//!    measured, into the `put/` directory of the session, writes the tables of
+//!    contents and the tar-splits, and gives `put/` and the images to the
+//!    store ([`crate::LayerStore::put`]), which links the files into its own
+//!    by name and writes the images; then one [`crate::LayerStore::sync`].
 //!
-//! All the layers of the image are in the pull, those the driver has marked
+//! All the layers of the image are in the pull, those the store has marked
 //! ([`FeedLayer::stored`]): which layers the store has is the engine's
-//! question to the driver (`has_layers`).
-//! [`PullFeed::index`] shows a driver the table of contents of a layer when
-//! it wants to plan itself; the in-process drivers do not use it (the plan
-//! is made by the engine from the table of contents it has to fetch anyway).
+//! question to it (`has_layers`).
 
-use crate::{DriverError, DriverResult, LayerArtifact};
+use crate::images::{write_layer_images_in, Durable, NewLayer};
+use crate::{LayerArtifact, LayerStore};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -57,12 +52,11 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
 use velarx_content::pull::net::Net;
-use velarx_content::pull::session::Session;
-use velarx_content::pull::sink::{FilesSink, Finished, Sink};
+use velarx_content::pull::session::{Held, Session};
 pub use velarx_content::pull::LayerDone;
 use velarx_content::pull::{self, Have, ImageBudget, Limits, PullCtx};
 use velarx_db::Database;
-use velarx_storage::{FileStore, Toc, VerityMode};
+use velarx_storage::{FileStore, VerityMode};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{ImageError, ImageResult, LayerKey, OciDescriptor};
 
@@ -83,79 +77,39 @@ pub struct FeedLayer {
     /// The chain id of the layer below it in the image, none for the first:
     /// the one the layer is made on.
     pub parent: Option<Digest>,
-    /// The driver already has the layer (`LayerStore::has_layers`): it is
+    /// The store already has the layer (`LayerStore::has_layers`): it is
     /// in the list so that every layer knows its parent when only some are
     /// missing, and nothing of it is fetched.
     pub stored: bool,
 }
 
-/// The table of contents of a layer and its compressed tar-split, verified
-/// against the digests the descriptor vouches for.
-#[derive(Debug, Clone)]
-pub struct LayerIndex {
-    /// The key the layer is stored under: the one it was asked by.
-    pub key: LayerKey,
-    pub toc: Arc<Toc>,
-    /// The zstd compressed tar-split.
-    pub tarsplit: bytes::Bytes,
-    /// What the file `toc.zst` of the layer holds: the table as the registry
-    /// sent it, when the layer is pulled by it, else the zstd of the JSON of
-    /// `toc`.
-    pub toc_z: bytes::Bytes,
-}
-
-/// What the driver gives the feed to receive a pull: what it wants, and where
-/// the bytes go.
+/// What the feed receives a pull in: what is wanted, and where the bytes go.
 pub trait Incoming: Send + Sync {
-    /// Whether the driver lacks the file known by `key` (the fs-verity digest
+    /// Whether the store lacks the file known by `key` (the fs-verity digest
     /// of its content as the table of contents gives it, or the hash of its
     /// content), of `size` bytes: the feed fetches what is wanted, and only
     /// that.  Called on a thread that may block, each time the plan of a
-    /// layer meets a file (the driver may need to copy it from a read-only
-    /// store to say it has it).
+    /// layer meets a file (a file only a read-only store has is copied from
+    /// it to say it is held).
     fn wants(&self, key: &str, size: u64) -> bool;
 
-    /// The id of this pull: what the engine's hold on it is named by.  A random id made for each attempt (a v4 UUID, 122
-    /// random bits: [`new_pull_id`], or for a driver of the engine's process
-    /// the name of its staging session, `pull-` and a v4 UUID), never one that
-    /// another pull, in this process or in
-    /// another on the same store, can have: a driver takes a known id for the
-    /// resume of the pull that has it, so an id that was reused would resume
-    /// someone else's pull.  Only the engine that made it reuses it, to
-    /// resume.
+    /// The id of this pull: what the engine's hold on it is named by, the
+    /// name of its staging session (`pull-` and a v4 UUID).
     fn pull_id(&self) -> String;
 
-    /// Where the bytes of the files go: the staging session of a driver of
-    /// this process (named by what they are known by, moved into the store at
-    /// the commit), or the files a driver hands over (`Sink::place`: the file
-    /// and the offset it chose for a key, and no proof of the diff id here:
-    /// the engine reads the layer back from the driver,
-    /// [`Sink::proves_in_fetch`]).
-    fn sink(&self) -> &Arc<dyn Sink>;
+    /// Where the bytes of the files go: the staging session, whose files are
+    /// named by what they are known by and linked into `put/` at the commit.
+    fn sink(&self) -> &Arc<Session>;
 }
 
-/// A new pull id: 122 random bits as 32 hex digits.
-pub fn new_pull_id() -> String {
-    velarx_base::random::token()
-}
-
-/// Whether `id` can be a pull id ([`new_pull_id`]) or the name of a staging
-/// session (`pull-` and a v4 uuid): what a driver accepts as the name of a pull.
-pub fn is_pull_id(id: &str) -> bool {
-    let hex = id.strip_prefix("pull-").unwrap_or(id);
-    let digits: String = hex.chars().filter(|c| *c != '-').collect();
-    digits.len() == 32 && digits.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// The [`Incoming`] of a driver that has its store in this process: it wants
+/// The [`Incoming`] of a pull: it wants
 /// what the session does not hold whole (`Session::holds`: the store, or what
 /// an earlier layer of the pull staged), and the bytes go to the session.
-pub struct SessionIncoming(Arc<Session>, Arc<dyn Sink>);
+pub struct SessionIncoming(Arc<Session>);
 
 impl SessionIncoming {
     pub fn of(session: Arc<Session>) -> Arc<dyn Incoming> {
-        let sink: Arc<dyn Sink> = session.clone();
-        Arc::new(Self(session, sink))
+        Arc::new(Self(session))
     }
 }
 
@@ -168,115 +122,23 @@ impl Incoming for SessionIncoming {
         self.0.name()
     }
 
-    fn sink(&self) -> &Arc<dyn Sink> {
-        &self.1
+    fn sink(&self) -> &Arc<Session> {
+        &self.0
     }
 }
 
-/// The [`Incoming`] of a driver with files of its own: it wants the keys that
-/// have a place in its [`FilesSink`], and the bytes go there.
-pub struct FilesIncoming {
-    pull: String,
-    sink: Arc<dyn Sink>,
-    files: Arc<FilesSink>,
-}
-
-impl FilesIncoming {
-    pub fn of(pull: &str, files: Arc<FilesSink>) -> Arc<dyn Incoming> {
-        let sink: Arc<dyn Sink> = files.clone();
-        Arc::new(Self {
-            pull: pull.to_string(),
-            sink,
-            files,
-        })
-    }
-}
-
-impl Incoming for FilesIncoming {
-    fn wants(&self, key: &str, _size: u64) -> bool {
-        self.files.wants(key)
-    }
-
-    fn pull_id(&self) -> String {
-        self.pull.clone()
-    }
-
-    fn sink(&self) -> &Arc<dyn Sink> {
-        &self.sink
-    }
-}
-
-/// An [`Incoming`] that wants the files of a set of keys and nothing else,
-/// whatever its session has: what a driver that has planned its pull itself
-/// (from [`PullFeed::index`]) says.  A file it does not want must be one it
-/// has (the layer is checked against its diff id).
-pub struct Wanted {
-    session: Arc<Session>,
-    sink: Arc<dyn Sink>,
-    keys: HashSet<String>,
-}
-
-impl Wanted {
-    pub fn of(session: Arc<Session>, keys: HashSet<String>) -> Arc<dyn Incoming> {
-        let sink: Arc<dyn Sink> = session.clone();
-        Arc::new(Self {
-            session,
-            sink,
-            keys,
-        })
-    }
-}
-
-impl Incoming for Wanted {
-    fn wants(&self, key: &str, _size: u64) -> bool {
-        self.keys.contains(key)
-    }
-
-    fn pull_id(&self) -> String {
-        self.session.name()
-    }
-
-    fn sink(&self) -> &Arc<dyn Sink> {
-        &self.sink
-    }
-}
-
-/// What the engine offers a driver during a pull.
+/// What the engine fetches from during a pull.
 #[async_trait]
 pub trait PullFeed: Send + Sync {
-    /// The driver opened its pull in `into`: the engine takes what it holds
+    /// The pull opened its session `into`: the engine takes what it holds
     /// for a pull (the hold, named by [`Incoming::pull_id`], that pins the
     /// layers and keeps the staging directory from a sweep).  Before any other
     /// call.  A feed that cannot receive the bytes in `into` refuses here,
     /// naming the reason.
     async fn begin(&self, into: &Arc<dyn Incoming>) -> ImageResult<()>;
 
-    /// How many layers the driver asks for at the same time.
+    /// How many layers the pull asks for at the same time.
     fn parallel(&self) -> usize;
-
-    /// The verified table of contents and tar-split of a layer: the one its
-    /// descriptor vouches for when it has one, else the one the engine makes
-    /// by reading the layer whole (a gzip layer, one the engine made itself:
-    /// a commit, a build step, an import), keeping its files for the
-    /// `fetch` that follows.  None for a lazy pull, whose layers are not
-    /// read, and for a layer that cannot be pulled lazily
-    /// ([`PullFeed::why_not_lazy`]).
-    async fn index(&self, layer: &FeedLayer) -> ImageResult<Option<LayerIndex>>;
-
-    /// The pull is a lazy one (`--lazy`): a layer comes as its staged
-    /// metadata, and its files when they are read or when the pull is
-    /// completed.
-    fn is_lazy(&self) -> bool {
-        false
-    }
-
-    /// Why a layer of a lazy pull cannot be pulled lazily (it is not a
-    /// zstd:chunked layer, or its table of contents gives no fs-verity
-    /// digest for a file), or none when it can.  After `begin`; the metadata
-    /// it fetches is kept for the `fetch` of the layer.
-    async fn why_not_lazy(&self, _layer: &FeedLayer) -> ImageResult<Option<String>> {
-        Ok(Some("the pull is not a lazy one".into()))
-    }
 
     /// Fetch what `into` wants of a layer: the engine plans it, merges the
     /// ranges by cost, fetches from the sources and peers first, checks every
@@ -284,105 +146,29 @@ pub trait PullFeed: Send + Sync {
     /// diff id.  The layer is never fetched twice by one pull.
     async fn fetch(&self, layer: &FeedLayer, into: &Arc<dyn Incoming>) -> ImageResult<LayerDone>;
 
-    /// The driver has every file of the layer that it lacks: what the engine
-    /// keeps to serve the layer's `fetch` (the spool of a layer read whole)
-    /// goes, and a `fetch` of the layer after it is an error.  A layer that
-    /// keeps nothing, and one released twice, are no error.
-    fn release(&self, _layer: &FeedLayer) {}
-
-    /// The driver asked for every layer: the engine's helpers are stopped
+    /// The pull asked for every layer: the engine's helpers are stopped
     /// before the files are named by what they hold, and the engine takes
     /// the store for the commit.
     async fn finish(&self) -> ImageResult<()>;
 
     /// The pull is over, whatever the way it ended: the feed lets go of the
-    /// pull (the staging session the driver opened goes with its last holder).
+    /// pull (the staging session goes with its last holder).
     fn end(&self);
 }
 
-/// Prove the diff id of a pulled layer by reading it back from the driver that
-/// stores it: the tar stream is rebuilt from the layer's table of contents and
-/// tar-split with the bytes of its files that [`crate::LayerStore::open_object`]
-/// gives, and hashed.  This is the proof of a driver that is not in the
-/// engine's process: what the proof must show is what the driver *stored*, not
-/// what the engine fetched, so the engine's replay of the fetch cannot stand in
-/// for it.  Call it on the layers of a pull after the driver staged them (the
-/// keys of the table of contents are settled) and before the layers are
-/// published.  A layer whose files are not all there yet (a lazy one) cannot be
-/// proved, and is refused.  Blocks: call it on a thread that may.
-pub fn prove_by_read_back(
-    driver: Arc<dyn crate::LayerStore>,
-    layer: &LayerDone,
-) -> DriverResult<()> {
-    let objects = Arc::new(crate::DriverObjects::new(Arc::clone(&driver)));
-    prove_with(driver.name(), objects, layer)
-}
-
-/// [`prove_by_read_back`] with the objects read by `objects`: for a driver
-/// that reads the objects a pull staged, which it has not committed yet,
-/// with the id of the pull.
-pub fn prove_with(
-    name: &str,
-    objects: Arc<dyn velarx_storage::ObjectOpener>,
-    done: &LayerDone,
-) -> DriverResult<()> {
-    use std::io::Read;
-    if done.lazy {
-        return Err(DriverError::storage(
-            name,
-            format!(
-                "the layer {} is lazy: its files are not stored yet",
-                done.key
-            ),
-        ));
-    }
-    let mut stream =
-        velarx_content::layer::reproduce::stream(&done.toc, done.tarsplit.clone(), objects)
-            .map_err(|e| DriverError::io(name, e))?;
-    let mut hasher = velarx_types::digest::DigestWriter::for_digest(&done.diff_id);
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = stream.read(&mut buf).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                DriverError::missing(name, Some(&done.key), e, crate::Remedy::PullAgain)
-            }
-            std::io::ErrorKind::InvalidData => {
-                DriverError::corrupt(name, e, crate::Remedy::PullAgain)
-            }
-            _ => DriverError::io(name, e),
-        })?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    let actual = hasher.finalize();
-    if actual != done.diff_id {
-        return Err(DriverError::corrupt(
-            name,
-            format!(
-                "the layer {} read back from the driver hashes to {actual}, its diff id is {}",
-                done.key, done.diff_id
-            ),
-            crate::Remedy::PullAgain,
-        ));
-    }
-    Ok(())
-}
-
-/// What the engine makes of the settled layers, and gives the driver to
-/// store: the identity of each layer (made from its table of contents, for
-/// every driver) and the image it made it from.
+/// What the engine makes of the layers it pulled, and gives the store to
+/// write: the identity of each layer (made from its table of contents) and
+/// the image it made it from.
 #[derive(Default)]
 pub struct Identities {
     pub artifacts: HashMap<LayerKey, LayerArtifact>,
-    /// The EROFS image of a layer, as the identity digests it: a driver that
-    /// keeps the images writes these, never building them: the engine made
-    /// one for every layer it pulled.
+    /// The EROFS image of a layer, as the identity digests it: the store
+    /// writes these, never building them: the engine made one for every layer
+    /// it pulled.
     pub images: HashMap<LayerKey, MadeImage>,
 }
 
-/// The EROFS image of a layer the engine made, for the driver to write.
+/// The EROFS image of a layer the engine made, for the store to write.
 pub struct MadeImage {
     pub image: ImageBytes,
     /// Its stubs, by fs-verity digest (`erofs_tree::write_index`).
@@ -420,36 +206,20 @@ impl From<velarx_fuse::layer_erofs::LayerImage> for MadeImage {
     }
 }
 
-/// The engine's check of a pull, called by the driver after every layer is
-/// staged and proven and **before it publishes** anything (on a thread that
-/// may block): it sees the layers, may refuse the pull (nothing of it is
-/// visible then: `has_layers` reports none of its layers, a refusal is never
-/// an orphan commit), and hands the driver the identities.  The second
-/// argument says where the bytes of an object of the layers are, by its
-/// fs-verity digest (the files of the pull are not named in the store yet).
-pub type Settled = Box<
+/// The engine's check of a pull, run after every layer is staged and
+/// verified and **before anything is named** (on a thread that may block): it
+/// sees the layers, may refuse the pull (nothing of it is visible then: a
+/// refusal is never an orphan commit), and makes the identities and the
+/// images.  The second argument opens the file of an object of the layers by
+/// its fs-verity digest (the files of the pull are not linked yet).  What
+/// else it concluded of the pull goes back as `R`.
+pub type Check<R> = Box<
     dyn FnOnce(
             &mut Vec<LayerDone>,
-            &(dyn Fn(&str) -> Option<std::path::PathBuf> + Sync),
-        ) -> ImageResult<Settlement>
+            &(dyn Fn(&str) -> std::io::Result<std::fs::File> + Sync),
+        ) -> ImageResult<Settlement<R>>
         + Send,
 >;
-
-/// The id of one check of one pull: the engine makes it for the pull, its
-/// check seals the [`Verdict`] with it, and the engine opens only a verdict
-/// sealed with it.  The driver never sees it (the check holds its copy and
-/// the verdict does not show it), so a driver cannot make the verdict of a
-/// check that did not run, change one, or hand back the verdict of another
-/// pull.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CheckId([u8; 16]);
-
-impl CheckId {
-    /// A new id, of no other check.
-    pub fn fresh() -> Self {
-        CheckId(velarx_base::random::bytes16())
-    }
-}
 
 /// How the EROFS image of a layer was made as for the files it holds
 /// itself: the threshold and the extent of each file, which the engine
@@ -470,57 +240,31 @@ pub struct Checked {
     /// The images of the layers the store had.
     pub stored_erofs: HashMap<LayerKey, Option<String>>,
     /// The identity of each layer pulled, as the engine made it: what the
-    /// driver records is checked against it.
+    /// store records is checked against it.
     pub ours: HashMap<LayerKey, LayerArtifact>,
     /// How each of those images holds files itself.
     pub inlining: HashMap<LayerKey, Inlining>,
 }
 
-/// What the engine's check concluded, sealed with the id of the check.  The
-/// driver cannot read it or change it, nor make one the engine opens: it
-/// carries it back with what it pulled ([`Pulled::verdict`]), so that a pull
-/// cannot end without the check having been made (there is no `Verdict` to
-/// put in a [`Pulled`] otherwise), and the engine opens it where it needs it.
-pub struct Verdict {
-    check: CheckId,
-    checked: Checked,
-}
-
-impl Verdict {
-    /// The verdict of the check `check`.
-    pub fn sealed(check: &CheckId, checked: Checked) -> Self {
-        Verdict {
-            check: check.clone(),
-            checked,
-        }
-    }
-
-    /// What the check concluded, if this is the verdict of `check` (`None`
-    /// for the verdict of any other).
-    pub fn open(self, check: &CheckId) -> Option<Checked> {
-        (self.check == *check).then_some(self.checked)
-    }
-}
-
-/// What the engine's check gives back: the identities for the driver to
-/// record, and the verdict for the engine.
-pub struct Settlement {
+/// What the engine's check gives back: the identities and the images for
+/// the store, and what the engine concluded of the pull.
+pub struct Settlement<R> {
     pub identities: Identities,
     /// The files, by fs-verity digest, that the images of the layers hold
     /// and no layer needs as an object: the pull stages them to write the
     /// images and the commit leaves them out of the store.
-    pub held: std::collections::HashSet<String>,
-    pub verdict: Verdict,
+    pub held: HashSet<String>,
+    pub checked: R,
 }
 
-/// What [`crate::LayerStore::pull`] gives back.
-pub struct Pulled {
-    /// The layers pulled, settled, in the order they were completed.
+/// What [`pull()`] gives back.
+pub struct Pulled<R> {
+    /// The layers pulled, in the order they were completed.
     pub layers: Vec<LayerDone>,
-    /// What the driver recorded of each.
+    /// The identity of each, as the engine made it.
     pub artifacts: HashMap<LayerKey, LayerArtifact>,
-    /// What the engine's check concluded, handed back as the driver got it.
-    pub verdict: Verdict,
+    /// What the engine's check concluded.
+    pub checked: R,
 }
 
 /// The progress a [`ContentFeed`] reports for a layer.
@@ -542,47 +286,32 @@ pub struct ContentFeed {
     lazy: bool,
     progress: Option<(u64, ProgressFn)>,
     complete: Option<CompleteFn>,
-    /// The context of the pull, made when the driver opens it and dropped
+    /// The context of the pull, made when it begins and dropped
     /// when it ends
     ctx: Mutex<Option<PullCtx>>,
-    /// The verified metadata of the layers the driver asked the index of: a
-    /// driver that fetches by sets of files asks for the same layer many
-    /// times, and its table of contents is fetched once
-    metadata: Mutex<HashMap<String, pull::chunked::Metadata>>,
-    /// The metadata of the lazy layers [`PullFeed::why_not_lazy`] fetched,
-    /// by the digest of their blob: the `fetch` of the layer uses it
+    /// The metadata of the lazy layers the engine accepted before the pull
+    /// began, by the digest of their blob: the `fetch` of the layer uses it
     lazy_found: Mutex<HashMap<String, pull::lazy::Found>>,
     /// The layers read whole, by the digest of their blob: their files wait in a spool for
-    /// the fetches of the files the driver lacks
+    /// the fetches of the files the store lacks
     spooled: Mutex<HashMap<String, Arc<Spooled>>>,
-    /// The layers the driver released (`PullFeed::release`), by the digest
-    /// of their blob: what is asked of them after is refused, not read again
-    released: Mutex<HashSet<String>>,
 }
 
-/// A layer with no table of contents, read whole: what the engine made of it
-/// and the files it kept.
+/// A layer a build made, read once as it was made: what the engine made of
+/// it and the session its files wait in.
 struct Spooled {
-    spool: Arc<dyn LocalContent>,
     ingested: pull::stream::Ingested,
-    /// What the file `toc.zst` of the layer holds
-    toc_z: bytes::Bytes,
-    /// The blob was hashed to its digest (by the registry fetcher's workers,
-    /// or as the engine read it)
+    /// The blob was hashed to its digest as the engine read it
     blob_checked: bool,
     /// The key and size of each file with content, once each
     keys: Vec<(String, u64)>,
-    /// The session the layer was made in (a build): a pull of this process
-    /// takes the staged files from it
-    made: Option<Arc<Session>>,
+    /// The session the layer was made in: a pull takes the staged files from
+    /// it
+    made: Arc<Session>,
 }
 
 impl Spooled {
-    fn of(
-        spool: Arc<dyn LocalContent>,
-        ingested: pull::stream::Ingested,
-        blob_checked: bool,
-    ) -> Self {
+    fn of(ingested: pull::stream::Ingested, made: Arc<Session>) -> Self {
         let mut seen = HashSet::new();
         let keys = ingested
             .files
@@ -591,46 +320,11 @@ impl Spooled {
             .map(|f| (f.digest.clone(), f.size))
             .collect();
         Self {
-            spool,
-            toc_z: pull::stored::json_z(&ingested.toc),
             ingested,
-            blob_checked,
+            blob_checked: true,
             keys,
-            made: None,
+            made,
         }
-    }
-
-    fn made(mut self, session: Arc<Session>) -> Self {
-        self.made = Some(session);
-        self
-    }
-}
-
-impl LocalContent for Session {
-    fn copy_to(
-        &self,
-        key: &str,
-        to: &std::fs::File,
-        to_at: u64,
-        step: &mut dyn FnMut() -> std::io::Result<()>,
-        hole: &mut dyn FnMut(u64, u64),
-    ) -> std::io::Result<()> {
-        let path = self.content_path(key).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::NotFound, format!("{key} is not staged"))
-        })?;
-        let file = std::fs::File::open(path)?;
-        let size = file.metadata()?.len();
-        velarx_storage::copy_region_holes(&file, 0, to, to_at, size, step, hole)
-    }
-}
-
-/// Sets the flag when dropped: what a blocking copy checks to stop when the
-/// call that asked for it was cancelled.
-struct Stop(Arc<std::sync::atomic::AtomicBool>);
-
-impl Drop for Stop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -648,10 +342,7 @@ impl ContentFeed {
             .map(|m| {
                 (
                     m.ingested.diff_id.to_string(),
-                    Arc::new(
-                        Spooled::of(m.session.clone(), m.ingested.clone(), true)
-                            .made(m.session.clone()),
-                    ),
+                    Arc::new(Spooled::of(m.ingested.clone(), m.session.clone())),
                 )
             })
             .collect();
@@ -673,10 +364,8 @@ impl ContentFeed {
             progress: None,
             complete: None,
             ctx: Mutex::new(None),
-            metadata: Mutex::default(),
             lazy_found: Mutex::default(),
             spooled: Mutex::new(spooled),
-            released: Mutex::default(),
         }
     }
 
@@ -713,144 +402,27 @@ impl ContentFeed {
         self
     }
 
-    /// A layer the driver released is not read again for it: its `index` and
-    /// `fetch` are refused.
-    fn not_released(&self, layer: &FeedLayer) -> ImageResult<()> {
-        let digest = layer.descriptor.digest.to_string();
-        if self
-            .released
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&digest)
-        {
-            return Err(ImageError::Storage(format!(
-                "the layer {} was released by the storage driver: nothing is kept to fetch from",
-                layer.key
-            )));
-        }
-        Ok(())
-    }
-
-    /// The files `ctx` wants of a layer with a table of contents, into the
-    /// files of its sink: the plan, the merge of the ranges, the fetch and the
-    /// check of every chunk against the table of contents, and no replay of
-    /// the layer (the diff id is proved by reading it back from the driver).
-    async fn fetch_files(
-        &self,
-        ctx: &PullCtx,
-        layer: &FeedLayer,
-        report: Arc<dyn Fn(u64) + Send + Sync>,
-    ) -> ImageResult<LayerDone> {
-        if self.lazy {
-            return Err(ImageError::Storage(
-                "a lazy image is not pulled into the files of a storage driver".into(),
-            ));
-        }
-        let cached = self
-            .metadata
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&layer.descriptor.digest.to_string())
-            .cloned();
-        let meta = match cached {
-            Some(m) => m,
-            None => pull::chunked::layer_index(ctx, &layer.descriptor)
-                .await?
-                .ok_or_else(|| {
-                    ImageError::Storage(format!(
-                        "the layer {} has no table of contents, and was not read whole",
-                        layer.key
-                    ))
-                })?,
-        };
-        // (the files of a call are written at the places the driver chose for
-        // it: a file another call fetches is not in them)
-        let ctx = ctx.clone().with_own_fetching();
-        pull::pull_layer_files(&ctx, &layer.descriptor, meta, &layer.diff_id, report).await
-    }
-
-    /// Read a layer that has no table of contents whole: a fetcher of the
-    /// pull unpacks it into its staging and the blob is checked there, the
-    /// tar stream is replayed against the diff id, and the table of contents
-    /// and the tar-split are made from the headers; the files wait for the
-    /// driver to ask for the ones it lacks.
-    async fn spool_whole(&self, ctx: &PullCtx, layer: &FeedLayer) -> ImageResult<LayerIndex> {
-        let report = self.reporter(layer);
-        // (the origin hands over every file: a driver copies the ones it
-        // lacks from the staging)
-        let unpacked =
-            pull::chunked::unpack_whole(ctx, &layer.descriptor, &layer.diff_id, move |n| report(n))
-                .await?;
-        let w = unpacked.ingested;
-        let ingested = pull::stream::Ingested {
-            toc: w.toc,
-            files: w.files,
-            report: w.report,
-            diff_id: w.diff_id,
-            tarsplit: w.tarsplit,
-        };
-        let spool: Arc<dyn LocalContent> = Arc::new(HandedContent {
-            copies: w.copies,
-            _staging: unpacked.staging,
-        });
-        // (the workers of the origin hashed the blob)
-        let spooled = Spooled::of(spool, ingested, true);
-        let index = LayerIndex {
-            key: LayerKey::Whole(layer.descriptor.digest),
-            toc: spooled.ingested.toc.clone(),
-            tarsplit: spooled.ingested.tarsplit.clone(),
-            toc_z: spooled.toc_z.clone(),
-        };
-        self.spooled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(layer.descriptor.digest.to_string(), Arc::new(spooled));
-        Ok(index)
-    }
-
-    /// The files `into` wants of a layer read whole, from its spool into the
-    /// files of its sink, each checked against its key before it is told
-    /// whole.
+    /// The files of a layer a build made: moved from the session it was made
+    /// in into the session of the pull, no copy.
     async fn fetch_spooled(
         &self,
         ctx: &PullCtx,
         layer: &FeedLayer,
         held: Arc<Spooled>,
-        into: Arc<dyn Incoming>,
     ) -> ImageResult<LayerDone> {
-        // (a layer made by a build in a session of this process is moved
-        // into the session of the pull: no copy; a driver with files of its
-        // own has them copied to the places it chose)
-        let (files, bytes) = match (&held.made, ctx.sink.clone().session()) {
-            (Some(made), Some(_)) => {
-                let (made, sink, keys) = (made.clone(), ctx.sink.clone(), held.keys.clone());
-                tokio::task::spawn_blocking(move || -> ImageResult<(u64, u64)> {
-                    let other = sink.as_any().downcast_ref::<Session>().ok_or_else(|| {
-                        ImageError::Storage("the sink of the pull is not a session".into())
-                    })?;
-                    let keep: HashSet<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
-                    let moved: HashSet<String> =
-                        made.transfer_into(other, &keep)?.into_iter().collect();
-                    let bytes = keys
-                        .iter()
-                        .filter(|(k, _)| moved.contains(k))
-                        .map(|(_, s)| s)
-                        .sum();
-                    Ok((moved.len() as u64, bytes))
-                })
-                .await
-                .map_err(|e| ImageError::Layer(format!("the transfer of the files: {e}")))??
-            }
-            _ => {
-                copy_wanted(
-                    ctx.sink.clone(),
-                    held.keys.clone(),
-                    held.spool.clone(),
-                    into,
-                )
-                .await?
-            }
-        };
+        let (made, sink, keys) = (held.made.clone(), ctx.sink.clone(), held.keys.clone());
+        let (files, bytes) = tokio::task::spawn_blocking(move || -> ImageResult<(u64, u64)> {
+            let keep: HashSet<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
+            let moved: HashSet<String> = made.transfer_into(&sink, &keep)?.into_iter().collect();
+            let bytes = keys
+                .iter()
+                .filter(|(k, _)| moved.contains(k))
+                .map(|(_, s)| s)
+                .sum();
+            Ok((moved.len() as u64, bytes))
+        })
+        .await
+        .map_err(|e| ImageError::Layer(format!("the transfer of the files: {e}")))??;
         let total: u64 = held.keys.iter().map(|(_, s)| s).sum();
         // (what the layer read whole is: its table of contents and tar-split
         // are shared with the spool, not copied; the stage records the
@@ -919,100 +491,21 @@ impl PullFeed for ContentFeed {
         self.limits.parallel_layers
     }
 
-    fn is_lazy(&self) -> bool {
-        self.lazy
-    }
-
-    async fn why_not_lazy(&self, layer: &FeedLayer) -> ImageResult<Option<String>> {
-        let ctx = self.context()?;
-        let digest = layer.descriptor.digest.to_string();
-        if self
-            .lazy_found
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&digest)
-        {
-            return Ok(None);
-        }
-        match pull::lazy::pull_metadata(&ctx, &layer.descriptor).await {
-            Ok(Some(found)) => {
-                self.lazy_found
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(digest, found);
-                Ok(None)
-            }
-            Ok(None) => Ok(Some("it is not a zstd:chunked layer".into())),
-            Err(e) => Err(e),
-        }
-    }
-
-    async fn index(&self, layer: &FeedLayer) -> ImageResult<Option<LayerIndex>> {
-        let ctx = self.context()?;
-        self.not_released(layer)?;
-        if let Some(held) = self
-            .spooled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&layer.descriptor.digest.to_string())
-        {
-            return Ok(Some(LayerIndex {
-                key: LayerKey::Whole(layer.descriptor.digest),
-                toc: held.ingested.toc.clone(),
-                tarsplit: held.ingested.tarsplit.clone(),
-                toc_z: held.toc_z.clone(),
-            }));
-        }
-        let Some(m) = pull::chunked::layer_index(&ctx, &layer.descriptor).await? else {
-            if self.lazy {
-                return Ok(None);
-            }
-            return self.spool_whole(&ctx, layer).await.map(Some);
-        };
-        let index = LayerIndex {
-            key: layer.key,
-            toc: m.stored.clone(),
-            tarsplit: m.tarsplit_z.clone(),
-            toc_z: m.toc_z.clone(),
-        };
-        self.metadata
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(layer.descriptor.digest.to_string(), m);
-        Ok(Some(index))
-    }
-
     async fn fetch(&self, layer: &FeedLayer, into: &Arc<dyn Incoming>) -> ImageResult<LayerDone> {
         let wants = into.clone();
-        // (the files of this fetch: the same session for a driver of this
-        // process, the places a driver chose for its wants otherwise)
         let ctx = self
             .context()?
             .with_sink(into.sink().clone())
             .with_have(Arc::new(move |key: &str, size| !wants.wants(key, size)) as Have);
         let report = self.reporter(layer);
-        let spooled = || {
-            self.spooled
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&layer.descriptor.digest.to_string())
-                .cloned()
-        };
-        let mut held = spooled();
-        if held.is_none() {
-            // (released while this fetch began: refused, not read again)
-            self.not_released(layer)?;
-        }
-        if held.is_none() && !ctx.sink.proves_in_fetch() && !self.lazy {
-            // (a driver that did not ask for the index: the layer is read now
-            // if it has no table of contents)
-            self.index(layer).await?;
-            held = spooled();
-        }
+        let held = self
+            .spooled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&layer.descriptor.digest.to_string())
+            .cloned();
         let done = if let Some(held) = held {
-            self.fetch_spooled(&ctx, layer, held, into.clone()).await?
-        } else if !ctx.sink.proves_in_fetch() {
-            self.fetch_files(&ctx, layer, report).await?
+            self.fetch_spooled(&ctx, layer, held).await?
         } else if self.lazy {
             let found = self
                 .lazy_found
@@ -1029,23 +522,8 @@ impl PullFeed for ContentFeed {
         Ok(done)
     }
 
-    fn release(&self, layer: &FeedLayer) {
-        // (marked before the spool goes: a fetch that finds no spool finds
-        // the mark)
-        self.released
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(layer.descriptor.digest.to_string());
-        // (the spool of the layer goes with its last holder: a copy in
-        // progress holds it until it ends)
-        self.spooled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&layer.descriptor.digest.to_string());
-    }
-
     async fn finish(&self) -> ImageResult<()> {
-        // (the driver has every file of the layers read whole: their spools
+        // (the pull has every file of the layers read whole: their spools
         // go before the layers are read back)
         self.spooled
             .lock()
@@ -1057,14 +535,6 @@ impl PullFeed for ContentFeed {
     fn end(&self) {
         // (the session of the pull goes with its last holder)
         *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.metadata
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.released
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
         self.spooled
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1072,123 +542,65 @@ impl PullFeed for ContentFeed {
     }
 }
 
-/// Content the engine holds already, by the key of the file (its fs-verity
-/// digest): what a fetch copies into the files of a driver that does not have
-/// it.
-trait LocalContent: Send + Sync {
-    /// Copy the content of `key` to `to_at` of `to` (its holes stay holes);
-    /// `step` is called between the pieces, and an error from it ends the
-    /// copy; `hole(at, length)` is told of each hole.
-    fn copy_to(
-        &self,
-        key: &str,
-        to: &std::fs::File,
-        to_at: u64,
-        step: &mut dyn FnMut() -> std::io::Result<()>,
-        hole: &mut dyn FnMut(u64, u64),
-    ) -> std::io::Result<()>;
+/// What the store the engine pulls into has, asked of it by plain calls
+/// ([`LayerStore::holds_object`], [`LayerStore::open_file`]), for the staging
+/// session of a pull.
+pub struct StoreHeld {
+    store: Arc<dyn LayerStore>,
+    sync: velarx_base::sync::SyncMode,
+    others: bool,
 }
 
-/// The files a fetcher handed over for a layer read whole, as the engine holds
-/// them, by their key: the copy of each, in the session of the pull or in the
-/// staging of the layer, which goes with it.
-struct HandedContent {
-    copies: HashMap<String, (std::path::PathBuf, u64, String)>,
-    _staging: Arc<pull::staged_fetch::LayerStaging>,
-}
-
-impl LocalContent for HandedContent {
-    fn copy_to(
-        &self,
-        key: &str,
-        to: &std::fs::File,
-        to_at: u64,
-        step: &mut dyn FnMut() -> std::io::Result<()>,
-        hole: &mut dyn FnMut(u64, u64),
-    ) -> std::io::Result<()> {
-        let (path, size, _) = self.copies.get(key).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("{key} was not handed over"),
-            )
-        })?;
-        let file = std::fs::File::open(path)?;
-        velarx_storage::copy_region_holes(&file, 0, to, to_at, *size, step, hole)
+impl StoreHeld {
+    /// `others`: the store can have a file otherwise than as an object of
+    /// its own (a read-only store, a file in the image of a layer).
+    pub fn new(
+        store: Arc<dyn LayerStore>,
+        sync: velarx_base::sync::SyncMode,
+        others: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            sync,
+            others,
+        })
     }
 }
 
-/// Copy the files of `keys` (key and size) that `into` wants from `content`
-/// into the places its sink gives, each measured as written and checked
-/// against its key before it is told whole.  The files copied and their bytes.
-async fn copy_wanted(
-    sink: Arc<dyn Sink>,
-    keys: Vec<(String, u64)>,
-    content: Arc<dyn LocalContent>,
-    into: Arc<dyn Incoming>,
-) -> ImageResult<(u64, u64)> {
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let _stop = Stop(stop.clone());
-    tokio::task::spawn_blocking(move || -> ImageResult<(u64, u64)> {
-        let mut cancelled = || {
-            if stop.load(Ordering::Relaxed) {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "the fetch was cancelled",
-                ))
-            } else {
-                Ok(())
-            }
-        };
-        let (mut files, mut bytes) = (0u64, 0u64);
-        for (key, size) in &keys {
-            cancelled()?;
-            if !into.wants(key, *size) {
-                continue;
-            }
-            let place = sink.place(key, *size)?;
-            // (the holes of the file stay holes; the driver is told, as it
-            // is for a layer fetched by ranges)
-            let told = &sink;
-            content.copy_to(key, &place.file, place.base, &mut cancelled, &mut |at, len| {
-                told.hole(key, at, len)
-            })?;
-            if let Some(actual) = sink.measure(key)? {
-                if actual.to_string() != *key {
-                    return Err(ImageError::Layer(format!(
-                        "the file {key} of the layer reads back as {actual} from the place the storage driver gave"
-                    )));
-                }
-            }
-            sink.adopt(Finished {
-                file: None,
-                temp: None,
-                key: key.clone(),
-                name: key.clone(),
-                size: *size,
-                verity_keyed: false,
-            })?;
-            files += 1;
-            bytes += size;
-        }
-        Ok((files, bytes))
-    })
-    .await
-    .map_err(|e| ImageError::Layer(format!("the copy of the files of the layer: {e}")))?
+impl Held for StoreHeld {
+    fn holds(&self, key: &str, size: u64) -> bool {
+        self.store.holds_object(key, size)
+    }
+
+    fn open(&self, key: &str) -> Option<velarx_storage::ChunkFile> {
+        self.store.open_file(key).ok()
+    }
+
+    fn others(&self) -> bool {
+        self.others
+    }
+
+    fn sync(&self) -> velarx_base::sync::SyncMode {
+        self.sync
+    }
 }
 
-/// What a driver whose store is in this process pulls with.
-pub struct InProcess<'a> {
-    /// The name of the driver, for its errors.
-    pub driver: &'a str,
-    pub store: Arc<FileStore>,
+/// What the engine pulls into a store with.
+pub struct Pull {
+    /// The staging directory of the store's file system: the session of the
+    /// pull is made there.
     pub staging_dir: PathBuf,
+    /// The store the pull is for.
+    pub store: Arc<dyn LayerStore>,
+    /// What it has, for the plan of each layer.
+    pub held: Arc<dyn Held>,
     pub fsverity: VerityMode,
-    /// Where the files are that the store holds in the images of its
-    /// layers: a pull does not fetch them again.
-    pub inlined: Option<Arc<dyn velarx_content::pull::session::Inlined>>,
+    /// Where the engine keeps the tables of contents and the tar-splits of
+    /// the layers.
+    pub layers_root: PathBuf,
 }
 
-/// The layers of the list that a content keyed driver fetches: those it does
+/// The layers of the list that are fetched: those the store does
 /// not have, each blob once (a descriptor whose TOC cannot be used is the
 /// layer of its blob, and two blobs may name one TOC; the same layer twice in
 /// an image is one fetch).  The chain ids of the others are of no use to it.
@@ -1200,56 +612,35 @@ pub fn to_fetch(layers: &[FeedLayer]) -> impl Iterator<Item = &FeedLayer> {
         .filter(move |l| seen.insert((l.key, l.descriptor.digest)))
 }
 
-fn refused(driver: &str, e: ImageError) -> DriverError {
-    DriverError::refused(driver, e)
-}
-
-/// The pull of a driver that keeps its store in this process (composefs):
-/// the want of each file is `Session::have`, the bytes go to a staging
-/// session, and what is pulled is committed with two barriers (a `syncfs`
-/// before the files are moved into the store and one after, which makes the
-/// names and what the driver writes in between durable).  The layers
-/// come back settled, with the identities the engine's check made of them;
-/// the driver stores those, and the verdict of the check goes back to the
-/// engine with its [`Pulled`].
-///
-/// `write` runs once the files are linked, before the barrier of the store
-/// (with the settled layers and the engine's identities): what it writes in
-/// the store (the images of the layers) is made durable by that barrier and
-/// has none of its own; it returns what the driver keeps of the pull and
-/// whether it wrote anything.
-pub async fn pull_in_process<R: Send + 'static>(
-    parts: &InProcess<'_>,
+/// Pull `layers` through `feed` into the store of `parts`: the bytes go to a
+/// staging session, every file is verified there, `check` (the engine's) sees
+/// the layers and makes their identities and images before anything is named,
+/// and what is pulled is made durable with two barriers (a `syncfs` before
+/// the files are linked into `put/` and one after the store took them with
+/// the images).  `layers` is the **whole ordered layer list of the image**,
+/// those the store has included (`FeedLayer::stored`: nothing to fetch for
+/// those, and nothing of them in `Pulled`).  A lazy layer's images wait in
+/// the staging area until its completion.
+pub async fn pull<R: Send + 'static>(
+    parts: &Pull,
     feed: &Arc<dyn PullFeed>,
     layers: &[FeedLayer],
-    settled: Settled,
-    write: Written<R>,
-) -> DriverResult<(Vec<LayerDone>, Settlement, R)> {
-    let result = pull_session(parts, feed, layers, settled, write).await;
+    check: Check<R>,
+) -> ImageResult<Pulled<R>> {
+    let result = pull_session(parts, feed, layers, check).await;
     feed.end();
     result
 }
 
-/// What a driver writes in its store between the link of the files of a
-/// pull and the barrier that makes them durable ([`pull_in_process`]).
-pub type Written<R> =
-    Box<dyn FnOnce(&[LayerDone], &mut Settlement) -> DriverResult<(R, bool)> + Send>;
-
 async fn pull_session<R: Send + 'static>(
-    parts: &InProcess<'_>,
+    parts: &Pull,
     feed: &Arc<dyn PullFeed>,
     layers: &[FeedLayer],
-    settled: Settled,
-    write: Written<R>,
-) -> DriverResult<(Vec<LayerDone>, Settlement, R)> {
-    let name = parts.driver;
-    let mut session = Session::create(&parts.staging_dir, parts.store.clone())
-        .map_err(|e| DriverError::io(name, e))?;
-    if let Some(inlined) = &parts.inlined {
-        session = session.with_inlined(inlined.clone());
-    }
+    check: Check<R>,
+) -> ImageResult<Pulled<R>> {
+    let session = Session::create(&parts.staging_dir, parts.held.clone())?;
     let into = SessionIncoming::of(session.clone());
-    feed.begin(&into).await.map_err(|e| refused(name, e))?;
+    feed.begin(&into).await?;
 
     // The layers to fetch, at most `parallel` at a time.
     let permits = Arc::new(Semaphore::new(feed.parallel().max(1)));
@@ -1269,10 +660,8 @@ async fn pull_session<R: Send + 'static>(
         let mut pulled: Vec<LayerDone> = Vec::with_capacity(layers.len());
         let mut budget = ImageBudget::default();
         while let Some(joined) = tasks.join_next().await {
-            let done = joined
-                .map_err(|e| refused(name, ImageError::Layer(format!("layer task: {e}"))))?
-                .map_err(|e| refused(name, e))?;
-            budget.add(&done).map_err(|e| refused(name, e))?;
+            let done = joined.map_err(|e| ImageError::Layer(format!("layer task: {e}")))??;
+            budget.add(&done)?;
             let r = &done.report;
             info!(
                 "Layer {}: fetched {} bytes in {} files, reused {} bytes in {} files",
@@ -1280,7 +669,7 @@ async fn pull_session<R: Send + 'static>(
             );
             pulled.push(done);
         }
-        Ok::<_, DriverError>(pulled)
+        Ok::<_, ImageError>(pulled)
     }
     .await;
     // (a refused layer ends the others: dropping the set aborts its tasks
@@ -1292,31 +681,25 @@ async fn pull_session<R: Send + 'static>(
         // (the pull answers with its first refusal; a layer task that
         // panicked after it is still told)
         match joined {
-            Err(e) if e.is_panic() => warn!("layer task of {name}: {e}"),
+            Err(e) if e.is_panic() => warn!("layer task of the pull: {e}"),
             _ => {}
         }
     }
     let pulled = fetched?;
 
     // Everything is verified: the feed's helpers are gone before the files
-    // are named by what they hold; sync once, move the files into the store.
-    feed.finish().await.map_err(|e| refused(name, e))?;
-    let fsverity = parts.fsverity;
-    let store = parts.store.clone();
-    let driver = name.to_string();
-    let done = tokio::task::spawn_blocking(move || {
+    // are named by what they hold.
+    feed.finish().await?;
+    let (store, held, fsverity) = (parts.store.clone(), parts.held.clone(), parts.fsverity);
+    let (staging_dir, layers_root) = (parts.staging_dir.clone(), parts.layers_root.clone());
+    tokio::task::spawn_blocking(move || {
         let verity = fsverity.manager();
         // (a file a fetcher staged that is not what its name says, or that
         // is gone: the transfer was complete and the file is not valid, the
         // pull fails)
         let failed = |e: std::io::Error| match e.kind() {
-            std::io::ErrorKind::InvalidData => {
-                refused(&driver, ImageError::Contradicted(e.to_string()))
-            }
-            _ => refused(
-                &driver,
-                ImageError::Storage(format!("cannot commit the pulled files: {e}")),
-            ),
+            std::io::ErrorKind::InvalidData => ImageError::Contradicted(e.to_string()),
+            _ => ImageError::Storage(format!("cannot commit the pulled files: {e}")),
         };
         // Every staged file is verified first, once, and the engine's check
         // sees what each is to be named by and reads it where it is staged:
@@ -1328,154 +711,79 @@ async fn pull_session<R: Send + 'static>(
             objects.into_iter().map(|c| (c.digest, c.object)).collect();
         let mut pulled = pulled;
         for l in &mut pulled {
-            l.settle(&objects, &store)
-                .map_err(|e| refused(&driver, e))?;
+            l.settle(&objects, &*held)?;
         }
-        let at = |d: &str| staged.get(d).cloned().or_else(|| store.get_path(d));
-        let mut settlement = settled(&mut pulled, &at).map_err(|e| refused(&driver, e))?;
-        verified.leave(&settlement.held);
-        let mut write = Some(write);
-        let mut written = None;
-        let mut between = |_: &[velarx_content::pull::session::Committed]| {
-            let Some(write) = write.take() else {
-                return Err(std::io::Error::other("the commit wrote the pull twice"));
-            };
-            // (the table of contents and the tar-split of each layer, which
-            // the barrier of the store makes durable with what the driver
-            // writes: the rows that name the layers come after it)
-            for l in pulled.iter().filter(|l| !l.lazy) {
-                l.write_files(velarx_fuse::composefs::root_of(store.root()))?;
-            }
-            match write(&pulled, &mut settlement) {
-                Ok((r, wrote)) => {
-                    written = Some(Ok(r));
-                    Ok(wrote || pulled.iter().any(|l| !l.lazy))
-                }
-                Err(e) => {
-                    written = Some(Err(e));
-                    Err(std::io::Error::other("the pull was refused"))
-                }
-            }
+        let at = |d: &str| match staged.get(d) {
+            Some(path) => std::fs::File::open(path),
+            None => held
+                .open(d)
+                .filter(|c| c.offset == 0)
+                .map(|c| c.file)
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into()),
         };
-        let committed = session.commit_verified(verified, Some(&mut between));
-        // (a barrier that failed after the images were written: nothing is
-        // reported as pulled that is not on the disk)
-        match (written, committed) {
-            (Some(Err(e)), _) => Err(e),
-            (Some(Ok(r)), Ok(_)) => Ok((pulled, settlement, r)),
-            (_, Err(e)) => Err(failed(e)),
-            (None, Ok(_)) => Err(refused(
-                &driver,
-                ImageError::Storage("the commit wrote nothing of the pull".to_string()),
-            )),
+        let Settlement {
+            identities,
+            held: inside,
+            checked,
+        } = check(&mut pulled, &at)?;
+        verified.leave(&inside);
+        session.commit_verified(verified).map_err(failed)?;
+        // (the table of contents and the tar-split of each layer, which the
+        // barrier of the store makes durable with what it took: the rows
+        // that name the layers come after it)
+        for l in pulled.iter().filter(|l| !l.lazy) {
+            l.write_files(&layers_root).map_err(failed)?;
         }
+        // the images of the layers of a lazy pull wait in the staging area
+        // (not synced: the layer is in progress), the others are the store's
+        let mut ids = identities;
+        // (two blobs may name one table of contents: one layer, made once)
+        let mut seen = HashSet::new();
+        let mut made = Vec::with_capacity(pulled.len());
+        for l in pulled.iter().filter(|l| seen.insert(l.key)) {
+            let image = ids.images.remove(&l.key).ok_or_else(|| {
+                ImageError::Storage(format!("the engine made no image for layer {}", l.key))
+            })?;
+            let artifact = ids.artifacts.get(&l.key).cloned().ok_or_else(|| {
+                ImageError::Storage(format!("no identity was made for layer {}", l.key))
+            })?;
+            made.push((
+                l.lazy,
+                NewLayer {
+                    key: l.key,
+                    image,
+                    artifact,
+                },
+            ));
+        }
+        let (apart, own): (Vec<_>, Vec<_>) = made.into_iter().partition(|(lazy, _)| *lazy);
+        let (apart, own): (Vec<NewLayer>, Vec<NewLayer>) = (
+            apart.into_iter().map(|(_, l)| l).collect(),
+            own.into_iter().map(|(_, l)| l).collect(),
+        );
+        if !apart.is_empty() {
+            let area = velarx_content::pull::staged::Staging::new(&staging_dir);
+            area.create()?;
+            let stand_in = FileStore::new(area.objects_stand_in())
+                .map_err(|e| ImageError::Storage(e.to_string()))?
+                .with_sync(velarx_base::sync::SyncMode::None);
+            write_layer_images_in(&apart, stand_in.root(), Durable::new(&stand_in))?;
+        }
+        if !own.is_empty() {
+            store.put(&session.put_dir(), &own)?;
+            store.sync()?;
+        }
+        let artifacts = apart
+            .into_iter()
+            .chain(own)
+            .map(|l| (l.key, l.artifact))
+            .collect();
+        Ok(Pulled {
+            layers: pulled,
+            artifacts,
+            checked,
+        })
     })
     .await
-    .map_err(|e| refused(name, ImageError::Storage(e.to_string())))??;
-    Ok(done)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn key(n: u8) -> LayerKey {
-        LayerKey::Whole(
-            format!("sha256:{}", format!("{n:02x}").repeat(32))
-                .parse()
-                .unwrap(),
-        )
-    }
-
-    /// A verdict opens only with the id of the check that sealed it: the
-    /// verdict of another check (another pull, or one a driver made) does
-    /// not.
-    #[test]
-    fn a_verdict_opens_only_for_its_check() {
-        let checked = || Checked {
-            layer_keys: vec![key(1)],
-            merged_id: None,
-            stored_erofs: HashMap::new(),
-            ours: HashMap::new(),
-            inlining: HashMap::new(),
-        };
-        let (a, b) = (CheckId::fresh(), CheckId::fresh());
-        let opened = Verdict::sealed(&a, checked()).open(&a).expect("its own");
-        assert_eq!(opened.layer_keys, vec![key(1)]);
-        assert!(Verdict::sealed(&a, checked()).open(&b).is_none());
-        assert!(Verdict::sealed(&b, checked()).open(&a).is_none());
-    }
-
-    /// The first layer of a pull is refused while the second never ends: the
-    /// pull returns the refusal with the staging directory empty, the task
-    /// of the second layer, which holds the session, already gone.
-    #[test]
-    fn a_refused_layer_leaves_no_session_when_the_pull_returns() {
-        struct Refusing(std::sync::atomic::AtomicU64);
-        #[async_trait]
-        impl PullFeed for Refusing {
-            async fn begin(&self, _: &Arc<dyn Incoming>) -> ImageResult<()> {
-                Ok(())
-            }
-            fn parallel(&self) -> usize {
-                2
-            }
-            async fn index(&self, _: &FeedLayer) -> ImageResult<Option<LayerIndex>> {
-                Ok(None)
-            }
-            async fn fetch(&self, _: &FeedLayer, _: &Arc<dyn Incoming>) -> ImageResult<LayerDone> {
-                if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
-                    return Err(ImageError::Layer("refused".into()));
-                }
-                std::future::pending().await
-            }
-            async fn finish(&self) -> ImageResult<()> {
-                Ok(())
-            }
-            fn end(&self) {}
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let staging = dir.path().join("staging");
-        let parts = InProcess {
-            driver: "test",
-            store: Arc::new(FileStore::new(dir.path().join("files")).unwrap()),
-            staging_dir: staging.clone(),
-            fsverity: VerityMode::Off,
-            inlined: None,
-        };
-        let layer = |n: u8| {
-            let d: Digest = format!("sha256:{}", format!("{n:02x}").repeat(32))
-                .parse()
-                .unwrap();
-            FeedLayer {
-                key: LayerKey::Whole(d),
-                descriptor: OciDescriptor {
-                    media_type: String::new(),
-                    digest: d,
-                    size: 0,
-                    annotations: Default::default(),
-                },
-                diff_id: d,
-                chain_id: d,
-                parent: None,
-                stored: false,
-            }
-        };
-        let feed: Arc<dyn PullFeed> = Arc::new(Refusing(Default::default()));
-        let settled: Settled = Box::new(|_, _| unreachable!("a refused pull is not settled"));
-        // (the runtime lives until the end: it would drop the tasks it still
-        // holds when it goes)
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let pulled = rt.block_on(pull_in_process(
-            &parts,
-            &feed,
-            &[layer(1), layer(2)],
-            settled,
-            Box::new(|_, _| Ok(((), false))),
-        ));
-        assert!(pulled.is_err());
-        assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
-    }
+    .map_err(|e| ImageError::Storage(e.to_string()))?
 }

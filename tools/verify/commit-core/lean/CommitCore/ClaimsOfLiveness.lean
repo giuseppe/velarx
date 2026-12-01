@@ -159,11 +159,11 @@ theorem a_file_the_engine_vouches_for_is_named : AFileTheEngineVouchesForIsNamed
   | kept _ _ _ _ _ _ shape => simp at shape
   | linked_by_measure _ _ _ _ seen_kernel => simp [unmeasured] at seen_kernel
   | linked_unread d' _ _ _ _ vouching =>
-    rcases vouching with claim_is | ⟨k, claim_is⟩ <;>
-      · rw [claim_is] at claimed
-        simp [claimedVerity] at claimed
-        subst claimed
-        rfl
+    obtain ⟨k, claim_is⟩ := vouching
+    rw [claim_is] at claimed
+    simp [claimedVerity] at claimed
+    subst claimed
+    rfl
   | read_unread _ _ _ _ shape => simp at shape
   | read_by_measure _ _ _ _ _ shape => simp at shape
   | read_hashed _ _ _ _ shape => simp at shape

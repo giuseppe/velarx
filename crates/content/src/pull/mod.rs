@@ -24,7 +24,6 @@ pub mod merge;
 pub mod net;
 pub mod ranges;
 pub mod session;
-pub mod sink;
 pub mod staged_fetch;
 pub mod start_set;
 pub mod stream;
@@ -43,7 +42,7 @@ pub use velarx_tarsplit::tar;
 pub use velarx_tarsplit::{zstd_decoder, ZSTD_WINDOW_LOG_MAX};
 
 use net::Net;
-use sink::Sink;
+use session::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -166,7 +165,7 @@ pub struct PullCtx {
     pub net: Net,
     /// Where the files of the pull go (a staging session, or the files of a
     /// driver)
-    pub sink: Arc<dyn Sink>,
+    pub sink: Arc<Session>,
     pub db: Database,
     pub limits: Arc<Limits>,
     /// Threads decompressing and hashing.
@@ -265,7 +264,7 @@ pub async fn fetched_by_another(mut rx: tokio::sync::watch::Receiver<bool>) -> b
 pub type Have = Arc<dyn Fn(&str, u64) -> bool + Send + Sync>;
 
 impl PullCtx {
-    pub fn new(net: Net, sink: Arc<dyn Sink>, db: Database, limits: Limits) -> Self {
+    pub fn new(net: Net, sink: Arc<Session>, db: Database, limits: Limits) -> Self {
         let workers = Arc::new(Semaphore::new(limits.workers));
         let memory = Arc::new(Semaphore::new((limits.memory_bytes / 1024) as usize));
         Self {
@@ -290,25 +289,18 @@ impl PullCtx {
     }
 
     /// The files go to `sink`.
-    pub fn with_sink(mut self, sink: Arc<dyn Sink>) -> Self {
+    pub fn with_sink(mut self, sink: Arc<Session>) -> Self {
         self.sink = sink;
         self
     }
 
-    /// The layers of this ctx fetch files of their own: what another layer
-    /// fetches is not in the sink of this one ([`Fetching`]).
-    pub fn with_own_fetching(mut self) -> Self {
-        self.fetching = Arc::default();
-        self
-    }
-
-    /// The driver says what it has ([`PullCtx::have_fn`]).
+    /// The engine says what the store has ([`PullCtx::have_fn`]).
     pub fn with_have(mut self, have: Have) -> Self {
         self.have = Some(have);
         self
     }
 
-    /// What says whether a file is there: the driver's answer, else the
+    /// What says whether a file is there: the engine's answer, else the
     /// sink's.
     pub fn have_fn(&self) -> Have {
         self.have.clone().unwrap_or_else(|| {
@@ -403,7 +395,7 @@ impl LayerDone {
     pub fn settle(
         &mut self,
         committed: &HashMap<String, velarx_storage::Object>,
-        store: &velarx_storage::FileStore,
+        held: &dyn session::Held,
     ) -> ImageResult<()> {
         let measured: std::collections::HashSet<&str> = committed
             .values()
@@ -417,7 +409,7 @@ impl LayerDone {
             }
             let id = match (e.verity(), e.digest.as_deref()) {
                 (Some(id), _) => {
-                    if !self.lazy && !committed.contains_key(&id) && !store.contains(&id) {
+                    if !self.lazy && !committed.contains_key(&id) && !held.holds(&id, e.size) {
                         return Err(ImageError::Layer(format!(
                             "`{}` ({id}) is not in the store",
                             e.name
@@ -579,28 +571,6 @@ pub fn whole_done(layer: &OciDescriptor, ingested: stream::Ingested) -> LayerDon
         toc_z: stored::json_z(&ingested.toc),
         lazy: false,
     }
-}
-
-/// Fetch the files the sink of `ctx` wants of a zstd:chunked layer whose
-/// verified `meta` is known, and nothing else: the layer is not replayed, the
-/// sink is read back by the engine to prove the diff id, which `done` carries as
-/// claimed (nothing here proved it).
-pub async fn pull_layer_files(
-    ctx: &PullCtx,
-    layer: &OciDescriptor,
-    meta: chunked::Metadata,
-    diff_id: &Digest,
-    progress: Arc<dyn Fn(u64) + Send + Sync>,
-) -> ImageResult<LayerDone> {
-    let info = chunked::parse_info(layer)?
-        .ok_or_else(|| ImageError::Layer("the layer is not zstd:chunked".into()))?;
-    let key = LayerKey::Toc(info.checksum);
-    let ctx = ctx.clone().with_layer(key);
-    let p = chunked::complete_layer(&ctx, layer, meta, Default::default(), diff_id, move |n| {
-        progress(n)
-    })
-    .await?;
-    Ok(layer_done(layer, key, p))
 }
 
 /// Pull one layer, fetching only its metadata if it is a zstd:chunked layer

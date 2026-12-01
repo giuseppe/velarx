@@ -106,7 +106,7 @@ inductive VerdictIs (f : Facts) (seen : Seen) (p : Plan) : Verdict → Prop
   | linked_by_measure (m : Dig) : ¬ Mismatch f seen → PlanIs f seen.kernel seen.held p →
       p = .Link → seen.kernel = some m → VerdictIs f seen p (.Name ⟨m, true, .Kernel⟩)
   | linked_unread (d : Dig) : ¬ Mismatch f seen → PlanIs f seen.kernel seen.held p →
-      p = .Link → seen.kernel = none → (f.claim = .Verified d ∨ ∃ k, f.claim = .Replayed k d) →
+      p = .Link → seen.kernel = none → (∃ k, f.claim = .Replayed k d) →
       VerdictIs f seen p (.Name ⟨d, false, .Trusted⟩)
   | read_unread (content merkle : Bool) : ¬ Mismatch f seen →
       PlanIs f seen.kernel seen.held p → p = .Read content merkle → content = true →
@@ -228,10 +228,7 @@ theorem verdict_is_and_reports (f : Facts) (seen : Seen) :
           cases claim_is : f.claim with
           | Replayed k d =>
             simp only [WP.spec_ok]
-            exact VerdictIs.linked_unread d agrees planned rfl seen_kernel (Or.inr ⟨k, claim_is⟩)
-          | Verified d =>
-            simp only [WP.spec_ok]
-            exact VerdictIs.linked_unread d agrees planned rfl seen_kernel (Or.inl claim_is)
+            exact VerdictIs.linked_unread d agrees planned rfl seen_kernel ⟨k, claim_is⟩
           | Verity _ => simp [TheEngineVouches, claim_is] at trusted
           | Content _ => simp [TheEngineVouches, claim_is] at trusted
           | Engine => simp [TheEngineVouches, claim_is] at trusted

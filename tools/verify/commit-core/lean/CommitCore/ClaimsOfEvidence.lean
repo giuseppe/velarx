@@ -53,9 +53,8 @@ theorem replayed_by_another_producer_is_never_trusted :
   obtain ⟨names, keeps⟩ := answer_has_evidence answer
   -- the engine does not vouch for the file: it is a replay, and not its own
   have not_vouched : ¬ TheEngineVouches f := by
-    rintro (⟨v, verified⟩ | ⟨own, _⟩)
-    · simp [replayed] at verified
-    · simp [not_own] at own
+    rintro ⟨own, _⟩
+    simp [not_own] at own
   rcases named with is_name | is_keep
   · rcases names n is_name with kernel | read | ⟨vouched, _⟩
     · exact Or.inl kernel

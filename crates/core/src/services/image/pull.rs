@@ -10,10 +10,10 @@ use velarx_content::pull::net::Net;
 use velarx_content::pull::{self, layer_commit, LayerDone, Limits};
 use velarx_db::{BlobSource, ImageRecord, ImageTag, LayerKey, LayerReach, PullCommit};
 use velarx_graph::feed::{
-    CheckId, Checked, ContentFeed, FeedLayer, Identities, Incoming as DriverIncoming, LayerIndex,
-    PullFeed, Pulled, Settled, Settlement, Verdict,
+    Check, Checked, ContentFeed, FeedLayer, Identities, Incoming as DriverIncoming, Pull, PullFeed,
+    Pulled, Settlement,
 };
-use velarx_graph::{LayerRef, Mountable};
+use velarx_graph::{LayerRef, LayerStore, Mountable};
 use velarx_proto::workload::{SOURCE_REGISTRY, SOURCE_STORE};
 use velarx_registry::target::Platform;
 use velarx_types::digest::Digest;
@@ -22,7 +22,7 @@ use velarx_types::digest::Digest;
 /// report of the layer.
 const PROGRESS_STEP: u64 = 256 * 1024;
 
-/// The engine's side of a pull as a storage driver sees it: the pull code
+/// The engine's side of a pull: the pull code
 /// ([`ContentFeed`]), and what the engine holds for the pull while it runs
 /// (the hold that pins the layers, the store for the commit).
 struct EngineFeed {
@@ -70,28 +70,12 @@ impl PullFeed for EngineFeed {
         self.inner.parallel()
     }
 
-    fn is_lazy(&self) -> bool {
-        self.inner.is_lazy()
-    }
-
-    async fn why_not_lazy(&self, layer: &FeedLayer) -> ImageResult<Option<String>> {
-        self.inner.why_not_lazy(layer).await
-    }
-
-    async fn index(&self, layer: &FeedLayer) -> ImageResult<Option<LayerIndex>> {
-        self.inner.index(layer).await
-    }
-
     async fn fetch(
         &self,
         layer: &FeedLayer,
         into: &Arc<dyn DriverIncoming>,
     ) -> ImageResult<LayerDone> {
         self.inner.fetch(layer, into).await
-    }
-
-    fn release(&self, layer: &FeedLayer) {
-        self.inner.release(layer)
     }
 
     async fn finish(&self) -> ImageResult<()> {
@@ -1646,7 +1630,7 @@ impl ImageService {
         // may end later, when the database is gone)
         let _let_go = LetGo(&feed);
 
-        let (check, settled) = self.settled(Settling {
+        let check = self.settled(Settling {
             manifest: &manifest,
             manifest_digest: &manifest_digest,
             expected: &expected,
@@ -1658,7 +1642,17 @@ impl ImageService {
         });
 
         let driver_feed: Arc<dyn PullFeed> = feed.clone();
-        let driven = self.storage.pull(&driver_feed, &to_fetch, settled).await?;
+        let storage: Arc<dyn LayerStore> = self.storage.clone();
+        let parts = Pull {
+            staging_dir: self.staging_dir.clone(),
+            held: self
+                .pool
+                .held(storage.clone(), self.db.has_inlined_files().await?),
+            store: storage,
+            fsverity: self.fsverity,
+            layers_root: self.pool.root().to_path_buf(),
+        };
+        let driven = velarx_graph::pull(&parts, &driver_feed, &to_fetch, check).await?;
         velarx_base::trace::point("pull erofs made");
         drop(driver_feed);
         let hold = feed
@@ -1669,8 +1663,8 @@ impl ImageService {
             .ok_or_else(|| ImageError::Storage("the pull took no hold".into()))?;
         let Pulled {
             layers: driven_layers,
-            artifacts: recorded,
-            verdict,
+            checked,
+            ..
         } = driven;
         let Checked {
             layer_keys,
@@ -1678,7 +1672,7 @@ impl ImageService {
             stored_erofs,
             ours: made,
             mut inlining,
-        } = opened(&check, verdict, &driven_layers, &recorded)?;
+        } = agreed(checked, &driven_layers)?;
         // (the lazy layers were made as their tables were checked)
         inlining.extend(inlined_early);
         let done_layers: HashMap<LayerKey, LayerDone> =
@@ -1952,21 +1946,10 @@ pub struct RemoteDescriptor {
     pub platforms: Vec<serde_json::Value>,
 }
 
-/// The verdict a driver returned for a pull: it is of this check, of the layers
-/// the driver pulled, and the driver recorded what the engine made, or it is
-/// refused.
-pub(super) fn opened(
-    check: &CheckId,
-    verdict: Verdict,
-    pulled: &[LayerDone],
-    recorded: &HashMap<LayerKey, velarx_graph::LayerArtifact>,
-) -> ImageResult<Checked> {
-    let checked = verdict.open(check).ok_or_else(|| {
-        ImageError::Storage("the driver returned the verdict of another check".into())
-    })?;
+/// What the engine concluded of a pull: of the layers it pulled.
+pub(super) fn agreed(checked: Checked, pulled: &[LayerDone]) -> ImageResult<Checked> {
     let keys: Vec<&LayerKey> = pulled.iter().map(|p| &p.key).collect();
     storage::of_these_layers(&checked.ours, &keys)?;
-    storage::agree(&checked.ours, recorded)?;
     Ok(checked)
 }
 
@@ -2058,140 +2041,127 @@ pub(super) type Made = HashMap<
 >;
 
 impl ImageService {
-    /// What the engine makes of the layers once the driver verified them,
-    /// before it names any of them in its store:
+    /// A staging session for a layer the engine makes itself (a commit, a
+    /// build, a load): the producer writes the files of the layer into it,
+    /// and the pull of the layer ([`ContentFeed::made`]) is where they are
+    /// named in the store.
+    pub(super) async fn stage(&self) -> ImageResult<Arc<velarx_content::pull::session::Session>> {
+        let storage: Arc<dyn LayerStore> = self.storage.clone();
+        let held = self.pool.held(storage, self.db.has_inlined_files().await?);
+        Ok(velarx_content::pull::session::Session::create(
+            &self.staging_dir,
+            held,
+        )?)
+    }
+
+    /// What the engine makes of the layers once their files are verified,
+    /// before it names any of them in the store:
     /// the merged EROFS of a complete image to check against the manifest or
     /// to state in it, the identity of each layer, and the digests the
     /// manifest states for them, checked before anything of the layers is
-    /// written (nothing is left of a manifest that lies).  The check comes
-    /// with the id its verdict is sealed with: the engine opens only the
-    /// verdict it seals.
-    pub(super) fn settled(&self, s: Settling<'_>) -> (CheckId, Settled) {
-        let check = CheckId::fresh();
-        let settled: Settled = {
-            let check = check.clone();
-            let (manifest, expected) = (s.manifest.clone(), s.expected.to_vec());
-            let (seal, states, inline) = (s.seal, s.states, s.inline);
-            let (db, mode) = (self.db.clone(), self.composefs_digests());
-            let staging = self.staging_dir.clone();
-            let (progress_tx, handle) = (s.progress.clone(), tokio::runtime::Handle::current());
-            let manifest_alg = s.manifest_digest.alg();
-            let mut early = s.made;
-            Box::new(move |pulled: &mut Vec<LayerDone>, objects| {
-                // (each layer of the image is under the key it was asked by)
-                let layer_keys = expected;
-                let done: HashMap<&LayerKey, &LayerDone> =
-                    pulled.iter().map(|p| (&p.key, p)).collect();
-                let stored = |d: &LayerKey| handle.block_on(db.get_layer(d));
-                let merged = (seal || !seal::expected(&manifest)?.is_empty())
-                    && !pulled.iter().any(|p| p.lazy);
-                let mut merged_id = None;
-                if merged {
-                    let mut stored_tocs = HashMap::new();
-                    for d in layer_keys.iter().filter(|d| !done.contains_key(*d)) {
-                        if stored_tocs.contains_key(d) {
-                            continue;
-                        }
-                        let toc = handle
-                            .block_on(velarx_content::pull::stored::stored_toc(&db, d))?
-                            .ok_or_else(|| {
-                                ImageError::Layer(format!("layer {d} has no table of contents"))
-                            })?;
-                        stored_tocs.insert(*d, toc);
-                    }
-                    progress_tx.report(TransferProgress::phase("merging the layers (EROFS)"));
-                    let tocs: Vec<&velarx_storage::Toc> = layer_keys
-                        .iter()
-                        .map(|d| done.get(d).map(|l| &*l.toc).or(stored_tocs.get(d)))
-                        .collect::<Option<_>>()
-                        .ok_or_else(|| ImageError::Layer("a layer has no TOC".into()))?;
-                    let algs: Vec<Algorithm> =
-                        layer_keys.iter().map(|k| k.digest().alg()).collect();
-                    let open = |d: &str, _| {
-                        let path = objects(d).ok_or_else(|| {
-                            std::io::Error::new(std::io::ErrorKind::NotFound, "not in the pull")
-                        })?;
-                        std::fs::File::open(path)
-                    };
-                    merged_id = seal::merged_erofs(
-                        manifest_alg,
-                        &algs,
-                        &tocs,
-                        &open,
-                        (!seal).then_some(&manifest),
-                    )?;
-                }
-                // the images of the layers, the store's from the commit on
-                progress_tx.report(TransferProgress::phase(
-                    "making the images of the layers (EROFS)",
-                ));
-                let mut stored_erofs: HashMap<LayerKey, Option<String>> = HashMap::new();
+    /// written (nothing is left of a manifest that lies).
+    pub(super) fn settled(&self, s: Settling<'_>) -> Check<Checked> {
+        let (manifest, expected) = (s.manifest.clone(), s.expected.to_vec());
+        let (seal, states, inline) = (s.seal, s.states, s.inline);
+        let (db, mode) = (self.db.clone(), self.composefs_digests());
+        let staging = self.staging_dir.clone();
+        let (progress_tx, handle) = (s.progress.clone(), tokio::runtime::Handle::current());
+        let manifest_alg = s.manifest_digest.alg();
+        let mut early = s.made;
+        Box::new(move |pulled: &mut Vec<LayerDone>, objects| {
+            // (each layer of the image is under the key it was asked by)
+            let layer_keys = expected;
+            let done: HashMap<&LayerKey, &LayerDone> = pulled.iter().map(|p| (&p.key, p)).collect();
+            let stored = |d: &LayerKey| handle.block_on(db.get_layer(d));
+            let merged =
+                (seal || !seal::expected(&manifest)?.is_empty()) && !pulled.iter().any(|p| p.lazy);
+            let mut merged_id = None;
+            if merged {
+                let mut stored_tocs = HashMap::new();
                 for d in layer_keys.iter().filter(|d| !done.contains_key(*d)) {
-                    if !stored_erofs.contains_key(d) {
-                        stored_erofs.insert(*d, stored(d)?.erofs);
+                    if stored_tocs.contains_key(d) {
+                        continue;
+                    }
+                    let toc = handle
+                        .block_on(velarx_content::pull::stored::stored_toc(&db, d))?
+                        .ok_or_else(|| {
+                            ImageError::Layer(format!("layer {d} has no table of contents"))
+                        })?;
+                    stored_tocs.insert(*d, toc);
+                }
+                progress_tx.report(TransferProgress::phase("merging the layers (EROFS)"));
+                let tocs: Vec<&velarx_storage::Toc> = layer_keys
+                    .iter()
+                    .map(|d| done.get(d).map(|l| &*l.toc).or(stored_tocs.get(d)))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| ImageError::Layer("a layer has no TOC".into()))?;
+                let algs: Vec<Algorithm> = layer_keys.iter().map(|k| k.digest().alg()).collect();
+                let open = |d: &str, _| objects(d);
+                merged_id = seal::merged_erofs(
+                    manifest_alg,
+                    &algs,
+                    &tocs,
+                    &open,
+                    (!seal).then_some(&manifest),
+                )?;
+            }
+            // the images of the layers, the store's from the commit on
+            progress_tx.report(TransferProgress::phase(
+                "making the images of the layers (EROFS)",
+            ));
+            let mut stored_erofs: HashMap<LayerKey, Option<String>> = HashMap::new();
+            for d in layer_keys.iter().filter(|d| !done.contains_key(*d)) {
+                if !stored_erofs.contains_key(d) {
+                    stored_erofs.insert(*d, stored(d)?.erofs);
+                }
+            }
+            let (mut ours, mut images) = (HashMap::new(), HashMap::new());
+            let mut tocs: Vec<(&LayerKey, &velarx_storage::Toc, i64)> = Vec::new();
+            for p in pulled.iter() {
+                match early.remove(&p.key) {
+                    Some((artifact, image)) => {
+                        ours.insert(p.key, artifact);
+                        images.insert(p.key, image);
+                    }
+                    None => {
+                        let own = threshold_of(stored(&p.key).ok().as_ref(), inline);
+                        tocs.push((&p.key, &*p.toc, own))
                     }
                 }
-                let (mut ours, mut images) = (HashMap::new(), HashMap::new());
-                let mut tocs: Vec<(&LayerKey, &velarx_storage::Toc, i64)> = Vec::new();
-                for p in pulled.iter() {
-                    match early.remove(&p.key) {
-                        Some((artifact, image)) => {
-                            ours.insert(p.key, artifact);
-                            images.insert(p.key, image);
-                        }
-                        None => {
-                            let own = threshold_of(stored(&p.key).ok().as_ref(), inline);
-                            tocs.push((&p.key, &*p.toc, own))
-                        }
-                    }
-                }
-                // (the content of a file an image holds: the staged file, or
-                // the store's, by its fs-verity digest)
-                let open = |d: &Digest| {
-                    let path = objects(&d.to_string()).ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "not in the pull")
-                    })?;
-                    std::fs::File::open(path)
-                };
-                let (made, inlined) = storage::identities_of(&tocs, &open, &staging)?;
-                ours.extend(made.artifacts);
-                images.extend(made.images);
-                let held = held_files(pulled, &inlined);
-                if !states {
-                    let theirs: Vec<Option<String>> = layer_keys
-                        .iter()
-                        .map(|k| {
-                            ours.get(k)
-                                .map(|a| a.image_digest.clone())
-                                .or_else(|| stored_erofs.get(k).cloned().flatten())
-                        })
-                        .collect();
-                    seal::check_layers(&manifest, &theirs, mode)?;
-                }
-                // (the driver records `identities` and returns `verdict` with
-                // what it pulled; `ours` is the engine's copy of the
-                // identities, which what the driver recorded is checked
-                // against)
-                Ok(Settlement {
-                    held,
-                    verdict: Verdict::sealed(
-                        &check,
-                        Checked {
-                            layer_keys,
-                            merged_id,
-                            stored_erofs,
-                            ours: ours.clone(),
-                            inlining: inlined,
-                        },
-                    ),
-                    identities: Identities {
-                        artifacts: ours,
-                        images,
-                    },
-                })
+            }
+            // (the content of a file an image holds: the staged file, or
+            // the store's, by its fs-verity digest)
+            let open = |d: &Digest| objects(&d.to_string());
+            let (made, inlined) = storage::identities_of(&tocs, &open, &staging)?;
+            ours.extend(made.artifacts);
+            images.extend(made.images);
+            let held = held_files(pulled, &inlined);
+            if !states {
+                let theirs: Vec<Option<String>> = layer_keys
+                    .iter()
+                    .map(|k| {
+                        ours.get(k)
+                            .map(|a| a.image_digest.clone())
+                            .or_else(|| stored_erofs.get(k).cloned().flatten())
+                    })
+                    .collect();
+                seal::check_layers(&manifest, &theirs, mode)?;
+            }
+            Ok(Settlement {
+                held,
+                checked: Checked {
+                    layer_keys,
+                    merged_id,
+                    stored_erofs,
+                    ours: ours.clone(),
+                    inlining: inlined,
+                },
+                identities: Identities {
+                    artifacts: ours,
+                    images,
+                },
             })
-        };
-        (check, settled)
+        })
     }
 }
 
@@ -2240,8 +2210,8 @@ pub(super) fn layer_refs(keys: &[LayerKey], diff_ids: &[Digest]) -> Vec<LayerRef
         .collect()
 }
 
-/// The layers of an image as the pull offers them to the driver
-/// ([`LayerStore::pull`]): all of them, in the order of the manifest, each
+/// The layers of an image as the pull is given them ([`velarx_graph::pull`]):
+/// all of them, in the order of the manifest, each
 /// with its chain id and the chain id of the layer below it, and marked
 /// `stored` for those the driver has (`stored`, one for each position, from
 /// [`ImageService::stored_layers`]).
@@ -2275,45 +2245,6 @@ fn split_at_registry(names: &[String]) -> (&[String], Option<&[String]>) {
     match names.iter().position(|n| n == "registry") {
         Some(at) => (&names[..at], Some(&names[at + 1..])),
         None => (names, None),
-    }
-}
-
-#[cfg(test)]
-mod opened_tests {
-    use super::*;
-
-    fn nothing() -> Checked {
-        Checked {
-            layer_keys: Vec::new(),
-            merged_id: None,
-            stored_erofs: HashMap::new(),
-            ours: HashMap::new(),
-            inlining: HashMap::new(),
-        }
-    }
-
-    /// The verdict a driver returns (of an eager pull, and of the completion
-    /// of a lazy one) is opened only with the id of the check that sealed
-    /// it.
-    #[test]
-    fn a_verdict_is_opened_only_with_the_id_of_its_check() {
-        let check = CheckId::fresh();
-        assert!(opened(
-            &check,
-            Verdict::sealed(&check, nothing()),
-            &[],
-            &HashMap::new()
-        )
-        .is_ok());
-        let e = opened(
-            &check,
-            Verdict::sealed(&CheckId::fresh(), nothing()),
-            &[],
-            &HashMap::new(),
-        )
-        .err()
-        .expect("the verdict of another check");
-        assert!(e.to_string().contains("another check"), "{e}");
     }
 }
 

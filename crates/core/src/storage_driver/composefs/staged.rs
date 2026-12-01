@@ -59,7 +59,11 @@ pub(super) fn verify(
     store: &FileStore,
     fsverity: VerityMode,
 ) -> io::Result<Verified> {
-    verify_layers(&staged.stagings(), store, fsverity.manager().as_ref())
+    verify_layers(
+        &staged.stagings(),
+        (store, store),
+        fsverity.manager().as_ref(),
+    )
 }
 
 /// The locked phase: the names, and nothing that reads, hashes or copies.

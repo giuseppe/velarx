@@ -31,7 +31,6 @@ use std::fs::File;
 use std::io::{self, BufRead, Read};
 use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
 use velarx_chunk_core::{check, comp_range, Caps, Chunk, File as CoreFile, Refusal, Totals};
@@ -1211,7 +1210,7 @@ impl Merkle {
 /// known by the digest of the bytes the engine read: what the fetcher says of
 /// it is not asked.
 pub struct Intake {
-    to: Arc<CopiesTo>,
+    to: Arc<super::session::Session>,
     alg: Algorithm,
     /// The files in the making: one permit for each thread
     room: Arc<tokio::sync::Semaphore>,
@@ -1228,20 +1227,10 @@ struct Taken {
 impl Intake {
     /// The intake of the files of a layer whose blob is named in `alg`, for
     /// `threads` at a time, copied to temporary files of `sink`.
-    pub fn new(sink: Arc<dyn super::sink::Sink>, alg: Algorithm, threads: usize) -> Self {
-        Self::to(CopiesTo::Sink(sink), alg, threads)
-    }
-
-    /// [`Intake::new`] with the copies made in `dir`, a directory of the
-    /// engine's: for a sink whose files are a storage driver's.
-    pub fn in_dir(dir: PathBuf, alg: Algorithm, threads: usize) -> Self {
-        Self::to(CopiesTo::Dir(dir, AtomicU64::new(0)), alg, threads)
-    }
-
-    fn to(to: CopiesTo, alg: Algorithm, threads: usize) -> Self {
+    pub fn new(sink: Arc<super::session::Session>, alg: Algorithm, threads: usize) -> Self {
         let threads = u32::try_from(threads.max(1)).unwrap_or(u32::MAX >> 4);
         Self {
-            to: Arc::new(to),
+            to: sink,
             alg,
             room: Arc::new(tokio::sync::Semaphore::new(threads as usize)),
             threads,
@@ -1305,51 +1294,6 @@ impl Intake {
     }
 }
 
-/// Where an intake makes its copies.
-enum CopiesTo {
-    /// Temporary files of the sink
-    Sink(Arc<dyn super::sink::Sink>),
-    /// Files of a directory of the engine's, numbered
-    Dir(PathBuf, AtomicU64),
-}
-
-impl CopiesTo {
-    fn create_temp(&self) -> io::Result<(File, PathBuf)> {
-        match self {
-            Self::Sink(sink) => match sink.create_temp()? {
-                (file, Some(path)) => Ok((file, path)),
-                (_, None) => Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "the files of this sink have no names",
-                )),
-            },
-            Self::Dir(dir, n) => {
-                use std::os::unix::fs::OpenOptionsExt;
-                let path = dir.join(n.fetch_add(1, Ordering::Relaxed).to_string());
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(&path)?;
-                Ok((file, path))
-            }
-        }
-    }
-
-    fn link_temp(&self, file: &File) -> io::Result<PathBuf> {
-        match self {
-            Self::Sink(sink) => sink.link_temp(file),
-            Self::Dir(dir, n) => {
-                let path = dir.join(n.fetch_add(1, Ordering::Relaxed).to_string());
-                super::session::link_unnamed(file, &path)?;
-                Ok(path)
-            }
-        }
-    }
-}
-
 /// Take in the file `file` a fetcher handed over: where the engine holds it
 /// and, when `content` asks for it, the digest of its content in `alg`.  A
 /// file the kernel measures cannot change: it is linked, and read only for
@@ -1359,7 +1303,7 @@ impl CopiesTo {
 fn take_in(
     file: File,
     alg: Algorithm,
-    to: &CopiesTo,
+    to: &Arc<super::session::Session>,
     content: bool,
 ) -> io::Result<(Option<String>, Copied)> {
     let meta = file.metadata()?;
@@ -1416,17 +1360,12 @@ fn take_in(
 pub(crate) fn take_handed(
     file: File,
     (key, name): (&str, Option<&str>),
-    sink: &Arc<dyn super::sink::Sink>,
+    sink: &Arc<super::session::Session>,
 ) -> ImageResult<()> {
     let want = Digest::parse_key(key)
         .map_err(|_| ImageError::Layer(format!("{key} is not the digest of a file")))?;
-    let (content, copied) = take_in(
-        file,
-        want.alg(),
-        &CopiesTo::Sink(sink.clone()),
-        !want.is_fsverity(),
-    )
-    .map_err(io_fail)?;
+    let (content, copied) =
+        take_in(file, want.alg(), sink, !want.is_fsverity()).map_err(io_fail)?;
     let (read, kind) = match &content {
         Some(content) => (content, "content digest"),
         None => (&copied.verity, "fs-verity digest"),
@@ -1813,13 +1752,10 @@ pub async fn complete_layer(
     // The files the store lacks are brought by the fetcher into
     // the layer's staging and given to the session: the plan then finds
     // them there, and the replay checks them with the rest.
-    // (a sink of the engine's store takes the files as they are; the files
-    // of a storage driver are copied to their places and measured there)
-    let staged_sink = !ctx.sink.proves_in_fetch() || ctx.sink.clone().session().is_some();
     let mut ctx = std::borrow::Cow::Borrowed(ctx);
     let mut sourced = fetched;
     let mut staged_files = (0u64, 0u64);
-    if let (Some(staged), true) = (&ctx.staged, staged_sink) {
+    if let Some(staged) = &ctx.staged {
         // (an eager pull holds the lease of the layer since before its plan of
         // what the store has, so that another engine that pulled it is
         // waited for; a lazy pull holds none: the staging it keeps is the
@@ -1890,14 +1826,11 @@ pub async fn complete_layer(
                 sourced.add(more);
             }
             // (what was given is there: the plan of the check fetches
-            // nothing more; of a session, only what it holds of the size
-            // this table gives: what another layer fetched under the same
-            // key may be another size)
-            let (have, given) = (ctx.have_fn(), keys.into_iter().collect::<HashSet<_>>());
-            let had: super::Have = match ctx.sink.clone().session() {
-                Some(session) => Arc::new(move |key: &str, size| session.holds(key, size)),
-                None => Arc::new(move |key: &str, size| given.contains(key) || have(key, size)),
-            };
+            // nothing more; only what the session holds of the size this
+            // table gives: what another layer fetched under the same key may
+            // be another size)
+            let sink = ctx.sink.clone();
+            let had: super::Have = Arc::new(move |key: &str, size| sink.holds(key, size));
             ctx = std::borrow::Cow::Owned(ctx.into_owned().with_have(had));
         }
     }
@@ -1910,7 +1843,7 @@ pub async fn complete_layer(
     )
     .await;
     // (the layer's staging goes with this call: its fetchers forget it)
-    if let (Some(staged), true) = (&ctx.staged, staged_sink) {
+    if let Some(staged) = &ctx.staged {
         staged.forget(&layer.digest.to_string()).await;
     }
     let mut pulled = verified?;
@@ -2108,18 +2041,7 @@ pub async fn unpack_whole(
         .ok_or_else(|| fail("no fetcher for the layer"))?;
     let staging = staged.open_layer_as(LayerKey::Whole(layer.digest)).await?;
     let alg = LayerKey::expected(layer).digest().alg();
-    // (a sink of a storage driver has no file of the engine's for a copy:
-    // the copies are made in the staging of the layer, and go with it)
-    let intake = match ctx.sink.clone().session() {
-        Some(_) => Intake::new(ctx.sink.clone(), alg, ctx.limits.workers),
-        None => {
-            let dir = staging
-                .path()
-                .join(format!("copies-{}", velarx_base::random::token()));
-            std::fs::create_dir(&dir)?;
-            Intake::in_dir(dir, alg, ctx.limits.workers)
-        }
-    };
+    let intake = Intake::new(ctx.sink.clone(), alg, ctx.limits.workers);
     let whole = match staged
         .fetch_whole(&staging, layer, &progress, &intake)
         .await
@@ -2160,7 +2082,10 @@ pub async fn unpack_whole(
 /// and the table of contents of the stream.
 async fn replay_claim(
     mut toc: Toc,
-    (handed, store): (HashMap<String, Copied>, Option<Arc<dyn super::sink::Sink>>),
+    (handed, store): (
+        HashMap<String, Copied>,
+        Option<Arc<super::session::Session>>,
+    ),
     tarsplit: &bytes::Bytes,
     alg: Algorithm,
     expected_diff_id: &Digest,
@@ -2311,7 +2236,7 @@ async fn unpack_by_index(
     let moved = tokio::task::spawn_blocking(move || {
         let keep: HashSet<&str> = objects.iter().map(String::as_str).collect();
         scratch
-            .transfer_into(&*sink, &keep)
+            .transfer_into(&sink, &keep)
             .map(|moved| moved.len() as u64)
     })
     .await
@@ -2339,7 +2264,7 @@ async fn unpack_by_index(
 /// taken so).
 struct StagedFiles {
     index: ContentIndex,
-    store: Option<(Arc<dyn super::sink::Sink>, HashMap<String, String>)>,
+    store: Option<(Arc<super::session::Session>, HashMap<String, String>)>,
     /// What the intake holds, by the key of each file
     handed: HashMap<String, Copied>,
     /// The files opened, by their key (a file of two names is one copy)
@@ -2382,7 +2307,7 @@ impl Contents for &mut StagedFiles {
         }
         let stored = self.store.as_ref().and_then(|(sink, hints)| {
             let object = hints.get(&digest)?;
-            let file = File::open(sink.content_path(object)?).ok()?;
+            let file = sink.open_content(object)?;
             Some((object.clone(), file))
         });
         let Some((object, file)) = stored else {
@@ -2505,17 +2430,15 @@ async fn store_chunks(ctx: &PullCtx, plan: &Plan) -> ImageResult<Vec<(usize, (St
     } else {
         let sink = sink.clone();
         tokio::task::spawn_blocking(move || {
-            sink.held(&sources).map(|held| {
-                sources
-                    .into_iter()
-                    .zip(held)
-                    .filter_map(|(k, h)| h.then_some(k))
-                    .collect()
-            })
+            let held = sink.held(&sources);
+            sources
+                .into_iter()
+                .zip(held)
+                .filter_map(|(k, h)| h.then_some(k))
+                .collect()
         })
         .await
         .map_err(|e| fail(format!("the objects held: {e}")))?
-        .map_err(io_fail)?
     };
     Ok(plan
         .chunks

@@ -507,11 +507,11 @@ mod tests {
         // once and staged
         {
             use std::sync::Arc;
-            use velarx_content::pull::{made, session::Session, sink::Sink};
+            use velarx_content::pull::{made, session::Session};
             let tmp = tempfile::tempdir().unwrap();
             let files = Arc::new(FileStore::new(tmp.path().join("files")).unwrap());
             let session = Session::create(&tmp.path().join("staging"), files).unwrap();
-            let sink: Arc<dyn Sink> = session.clone();
+            let sink: Arc<Session> = session.clone();
             let (layer, size) = made::from_walk(
                 &sink,
                 Algorithm::Sha256,

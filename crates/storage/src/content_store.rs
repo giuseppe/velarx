@@ -162,6 +162,11 @@ impl FileStore {
         }
     }
 
+    /// What `barrier` does (`[storage] sync`).
+    pub fn sync_mode(&self) -> SyncMode {
+        self.sync
+    }
+
     /// Make the names of the directory `dir` durable, as `[storage] sync`
     /// says.
     pub fn sync_dir(&self, dir: &Path) -> io::Result<()> {

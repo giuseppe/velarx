@@ -2,7 +2,7 @@
 //! The inputs of a small world, every one of them, and the rules checked on
 //! each answer (see `rules`): three fs-verity digests and three content
 //! hashes; every claim they make (a verity claim, a content claim, a
-//! replayed one with each pair, the engine's, a verified one), owned or not,
+//! replayed one with each pair, the engine's), owned or not,
 //! on the store's file system or not, required or not; every kernel measure,
 //! read, hash, copy measure (or none of them; a content hash too, as a shell
 //! that confused them would report it) and every state of the store.
@@ -47,7 +47,6 @@ fn claims() -> Vec<Claim> {
         all.push(Claim::Content(dig(false, i)));
         for kind in [true, false] {
             all.push(Claim::Verity(dig(kind, i)));
-            all.push(Claim::Verified(dig(kind, i)));
             for j in 0..3 {
                 all.push(Claim::Replayed(dig(false, i), dig(kind, j)));
             }
@@ -123,7 +122,7 @@ fn a_digest_is_its_first_bytes() {
 #[test]
 fn every_input_of_the_small_world() {
     let [facts, plans, names, keeps, wrongs, fails] = walk();
-    assert_eq!(facts, 34 * 8);
+    assert_eq!(facts, 28 * 8);
     assert_eq!(plans, facts * 5 * 3);
     assert_eq!(names + keeps + wrongs + fails, plans * 5 * 5 * 4);
     // (each answer happens: the rules would pass an answer that is never

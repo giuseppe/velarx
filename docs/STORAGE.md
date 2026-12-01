@@ -175,11 +175,20 @@ service is a thread of its process and starts again with it.
 
 ## The driver traits
 
-The engine owns the network, the identities (diff ids, EROFS digests, owners)
-and the reachability of everything (what is kept).  The **storage driver**
-owns where the bytes live and how a root file system is made of them.  The
-interface is two Rust traits (`crates/graph/src/lib.rs`): `LayerStore`, the
-layers (pull, read back, check, collect, usage), and `ContainerRoots`, what a
+The engine owns the network, the pull, the verification, the identities (diff
+ids, EROFS digests, owners) and the reachability of everything (what is kept).
+The **storage driver** owns where the bytes live and how a root file system is
+made of them.  The pull is the engine's (`velarx_graph::pull`): it fetches into
+a staging session in `staging/pull-<id>`, verifies every file and links each
+one, by the descriptor it measured, into the `put/` directory of the session
+(laid out like the objects, and never handed to a fetcher), makes the identity
+and the EROFS image of every layer, writes the table of contents and the
+tar-split of each, and gives the driver `put/` and the images: `put` links
+the files into its objects by name and writes the images, and `sync` is its
+one barrier.  What the driver already has it says by plain calls
+(`holds_object`, `open_file`), so that nothing but data and descriptors cross
+the interface.  The interface is two Rust traits (`crates/graph/src/lib.rs`):
+`LayerStore`, the layers (put, read back, check, collect, usage), and `ContainerRoots`, what a
 container has (its writable layer, the mount plan of its root and of its image
 volumes, the changes of the layer).  They are apart because a container's
 root can be made in another way over the same layers.  `StorageDriver` is a

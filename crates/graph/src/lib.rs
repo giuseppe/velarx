@@ -79,11 +79,12 @@
 //! a layer is made once at pull and reused, a pull makes durable with one
 //! barrier.
 //!
-//! The pull is the driver's: [`LayerStore::pull`] gets a [`PullFeed`], the
-//! engine's side of the network (the registry, the peers, the merge of the
-//! ranges, the checks), says what it wants of each layer and receives the
-//! bytes ([`Incoming`]); [`feed`] has the flow, and the pull of the drivers
-//! that keep their store in this process.
+//! The pull is the engine's ([`pull()`]): its [`PullFeed`] is the network (the
+//! registry, the peers, the merge of the ranges, the checks), the bytes go to
+//! a staging session ([`Incoming`]) that asks the store only whether it has a
+//! file, the engine verifies every file and makes the identity and the image
+//! of every layer, and the store only takes what it is given
+//! ([`LayerStore::put`], [`LayerStore::sync`]); [`feed`] has the flow.
 //!
 //! What the engine does itself, whatever the driver, is not in the traits: the
 //! stream of a layer's diff id (`velarx_graph::objects::open_layer`, the
@@ -112,6 +113,7 @@ pub mod cpview;
 pub mod directory;
 pub mod feed;
 pub mod imagecopy;
+pub mod images;
 pub mod negotiate;
 pub mod objects;
 pub mod prefs;
@@ -119,12 +121,11 @@ pub mod unused;
 pub use blocking::blocking;
 pub use cpview::StoppedView;
 pub use feed::{
-    is_pull_id, new_pull_id, prove_by_read_back, prove_with, to_fetch, CheckId, Checked,
-    ContentFeed, FeedLayer, FilesIncoming, Identities, ImageBytes, InProcess, Incoming, Inlining,
-    LayerDone, LayerIndex, MadeImage, PullFeed, Pulled, SessionIncoming, Settled, Settlement,
-    Verdict, Wanted,
+    pull, to_fetch, Check, Checked, ContentFeed, FeedLayer, Identities, ImageBytes, Incoming,
+    Inlining, LayerDone, MadeImage, Pull, PullFeed, Pulled, SessionIncoming, Settlement, StoreHeld,
 };
 pub use imagecopy::TreeSource;
+pub use images::NewLayer;
 pub use prefs::Prefs;
 
 #[cfg(any(test, feature = "conformance"))]
@@ -1197,43 +1198,31 @@ pub trait LayerStore: Send + Sync + 'static {
 
     // layers
 
-    /// Pull `layers` from `feed` into the store, durable (two barriers in
-    /// process, the engine takes none),
-    /// and return the layers pulled with what the driver recorded of each
-    /// (what the engine records with them).  The driver says what it wants
-    /// of each layer and receives the bytes ([`Incoming`]: a layer the store
-    /// partly has is asked for in part, as it always was: partial pulls are
-    /// inherent, there is no capability for them); the engine's network
-    /// code, the merge of the ranges by their cost, and the checks of every
-    /// chunk and of the diff id are the feed's.
-    ///
-    /// `layers` is the **whole ordered layer list of the image**, the layers
-    /// the driver already has included (`FeedLayer::stored`: nothing to fetch
-    /// for those, and nothing of them in `Pulled`).  A content keyed driver
-    /// (composefs) fetches the layers that are not stored, each content
-    /// once.
-    ///
-    /// `settled` is the engine's check of the layers after every layer is
-    /// staged and proven and before the driver publishes: it may refuse the
-    /// pull (nothing of the layers is visible then, and `has_layers` reports
-    /// none of them), and it
-    /// hands the driver the identities of the layers, which the driver
-    /// stores and records as they are (a driver that made another is
-    /// `Contradicted`), and the verdict for the engine, sealed with the id
-    /// of the check, which the driver returns in `Pulled::verdict` as it got
-    /// it.  A lazy layer's artifacts wait in the staging area until its
-    /// completion.  See [`feed`].
-    async fn pull(
-        &self,
-        feed: &Arc<dyn PullFeed>,
-        layers: &[FeedLayer],
-        settled: Settled,
-    ) -> DriverResult<Pulled>;
+    /// Take the layers of a pull the engine verified and made the images of:
+    /// every file of `put`, a directory laid out like the objects of a store,
+    /// is linked by its name into the store (the engine linked each there by
+    /// the descriptor it measured, and hands no other directory to a
+    /// fetcher), and the image of each of `layers` is written.  The names
+    /// and the images are durable after [`LayerStore::sync`], not before.
+    /// The same files and layers put again are no harm.  Called on a thread
+    /// that may block.
+    fn put(&self, put: &Path, layers: &[NewLayer]) -> DriverResult<()>;
+
+    /// Make durable what `put` took, with one barrier: the engine writes
+    /// what it keeps beside it (the tables of contents and the tar-splits)
+    /// before, and the rows after.  Called on a thread that may block.
+    fn sync(&self) -> DriverResult<()>;
+
+    /// Whether the store has the object `key` whole as a file of its own,
+    /// `size` bytes long (and with fs-verity where it keeps it): a file a
+    /// pull does not fetch.  One call for one file, made for each file of a
+    /// pull.
+    fn holds_object(&self, key: &str, size: u64) -> bool;
 
     /// Which of `layers` the driver has: one answer for each layer asked,
     /// in the order asked (`result[i]` is about `layers[i]`, and the lengths
     /// are equal), true for a layer that is **committed and complete** (what
-    /// a pull committed and the engine settled, or a lazy layer's
+    /// a pull put and the engine recorded, or a lazy layer's
     /// completion).  The driver answers the same for equal keys (and diff
     /// ids).  This is the layer-level "already
     /// stored" question of a pull, answered by the driver and not by the
@@ -1274,13 +1263,6 @@ pub trait LayerStore: Send + Sync + 'static {
     /// Make the artifacts of the staged layers of the pull `pull` again:
     /// they must be the ones the pull recorded.
     async fn remake_staged(&self, pull: &str) -> DriverResult<()>;
-
-    /// A staging session of the driver for a layer the engine makes itself (a
-    /// commit, a build, a load): the producer writes the files of the layer
-    /// into it, and the pull of the layer ([`ContentFeed::made`]) is where
-    /// the driver names them in its store: the session is the driver's
-    /// because what it stages is linked into the driver's store.
-    fn stage(&self) -> DriverResult<Arc<velarx_content::pull::session::Session>>;
 
     /// Verify the files and the images that the completion of lazy layers
     /// staged ([`StagedLayer`]): every file is measured against its name,

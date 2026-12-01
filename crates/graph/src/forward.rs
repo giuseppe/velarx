@@ -13,7 +13,6 @@ pub mod types {
     pub use async_trait::async_trait;
     pub use velarx_content::layer::dirtar::Change;
     pub use velarx_content::layer::holes::HoleWrite;
-    pub use velarx_content::pull::session::Session;
     pub use velarx_db::{ImageRecord, LayerKey, LayerRecord};
     pub use velarx_fuse::view::ImageTree;
     pub use velarx_storage::{ChunkFile, ObjectOpener, Toc};
@@ -28,7 +27,7 @@ pub mod types {
 /// forward_storage_driver! {
 ///     impl LayerStore for Watching {
 ///         inner: inner;
-///         forward: [name graph_name status pull];
+///         forward: [name graph_name status put];
 ///         fn capabilities(&self) -> &Capabilities { &self.caps }
 ///     }
 /// }
@@ -72,14 +71,23 @@ macro_rules! forward_storage_driver {
     (@one $tr:ident $f:ident status; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn status(&self) -> Vec<(String, String)> { self.$f.status() }], [$($rest)*]);
     };
-    (@one $tr:ident $f:ident pull; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* async fn pull(
+    (@one $tr:ident $f:ident put; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn put(
             &self,
-            feed: &::std::sync::Arc<dyn $crate::forward::types::PullFeed>,
-            layers: &[$crate::forward::types::FeedLayer],
-            settled: $crate::forward::types::Settled,
-        ) -> $crate::DriverResult<$crate::forward::types::Pulled> {
-            self.$f.pull(feed, layers, settled).await
+            put: &::std::path::Path,
+            layers: &[$crate::NewLayer],
+        ) -> $crate::DriverResult<()> {
+            self.$f.put(put, layers)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident sync; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn sync(&self) -> $crate::DriverResult<()> {
+            self.$f.sync()
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident holds_object; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn holds_object(&self, key: &str, size: u64) -> bool {
+            self.$f.holds_object(key, size)
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident has_layers; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
@@ -106,11 +114,6 @@ macro_rules! forward_storage_driver {
     (@one $tr:ident $f:ident remake_staged; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* async fn remake_staged(&self, id: &str) -> $crate::DriverResult<()> {
             self.$f.remake_staged(id).await
-        }], [$($rest)*]);
-    };
-    (@one $tr:ident $f:ident stage; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn stage(&self) -> $crate::DriverResult<::std::sync::Arc<$crate::forward::types::Session>> {
-            self.$f.stage()
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident verify_staged; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
@@ -382,8 +385,8 @@ mod tests {
         impl LayerStore for Wrap {
             inner: inner;
             forward: [
-                name graph_name status pull has_layers
-                repair remake_staged stage verify_staged commit_staged open_object remove_image
+                name graph_name status put sync holds_object has_layers
+                repair remake_staged verify_staged commit_staged open_object remove_image
                 image_view leftovers check collect destroy usage lock_unused_layers open_file open_additional holds profile
                 check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep
             ];

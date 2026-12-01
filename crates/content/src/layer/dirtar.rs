@@ -2114,7 +2114,7 @@ mod tests {
             Arc::new(velarx_storage::FileStore::new(tmp.join("store")).unwrap()),
         )
         .unwrap();
-        let sink: Arc<dyn crate::pull::sink::Sink> = session;
+        let sink: Arc<crate::pull::session::Session> = session;
         let (made, _) = crate::pull::made::from_dir(
             open(upper).as_fd(),
             opts,
@@ -2223,7 +2223,7 @@ mod tests {
             Arc::new(velarx_storage::FileStore::new(d.path().join("store")).unwrap()),
         )
         .unwrap();
-        let sink: Arc<dyn crate::pull::sink::Sink> = session;
+        let sink: Arc<crate::pull::session::Session> = session;
         let dir = open(&upper);
         let (made, _) = crate::pull::made::from_walk(
             &sink,

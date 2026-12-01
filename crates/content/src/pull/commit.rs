@@ -46,10 +46,6 @@
 //!   ([`Want::own`]); another producer's is read.
 //! * [`Check::Engine`]: the engine wrote the file and proves it otherwise
 //!   (the diff id of the stream it was read from): named by its measure.
-//! * [`Check::Verified`]: where the kernel measures nothing, named by its
-//!   digest with no read: the engine read it when it handed it over, and a
-//!   writer that kept a descriptor could have changed it since
-//!   (THREAT-MODEL, "A store without fs-verity").
 //!
 //! A file is hashed once: by the kernel (fs-verity), or by one read of its
 //! bytes where the kernel does not measure it (which also computes its
@@ -72,6 +68,7 @@
 //! `velarx_commit_core`, whose rules say it; this module opens, measures,
 //! reads, copies, links and removes names.
 
+use super::session::Held as StoreHas;
 use rayon::prelude::*;
 use rustix::fs::{linkat, renameat, statat, unlinkat, AtFlags, Mode, OFlags, ResolveFlags, CWD};
 use rustix::io::Errno;
@@ -102,11 +99,6 @@ pub enum Check {
     /// The engine wrote it and proves it by other means: named by its
     /// measure
     Engine,
-    /// The engine, which a driver trusts to have checked it, handed the file
-    /// over with this fs-verity digest ([`verify_file`]): the file is named
-    /// by it with no read of its bytes (the kernel's measure, where there is
-    /// one, must be it)
-    Verified(String),
 }
 
 /// A file the layer must have.
@@ -250,7 +242,7 @@ pub fn commit_layer(
     verity: Option<&FsVerityManager>,
     after_link: Option<&mut AfterLink<'_>>,
 ) -> io::Result<Vec<Linked>> {
-    let verified = verify_layers(stagings, store, verity)?;
+    let verified = verify_layers(stagings, (store, store), verity)?;
     commit_verified(stagings, verified, store, after_link)
 }
 
@@ -275,7 +267,7 @@ pub struct Verified {
 /// sections that follow ([`commit_verified`]) only link, rename and sync.
 pub fn verify_layers(
     stagings: &[Staging<'_>],
-    store: &FileStore,
+    (store, held): (&FileStore, &dyn StoreHas),
     verity: Option<&FsVerityManager>,
 ) -> io::Result<Verified> {
     let mut dirs = Vec::with_capacity(stagings.len());
@@ -304,7 +296,7 @@ pub fn verify_layers(
             Some(dir) => prepare_files(
                 dir.as_fd(),
                 &staging.wants,
-                (store, store_dev),
+                (store, held, store_dev),
                 verity,
                 &copies,
             )?,
@@ -366,18 +358,37 @@ impl Verified {
     }
 }
 
-/// The locked part of a commit: one barrier of the staging file system
-/// (which makes the files verified by [`verify_layers`] durable), the names
-/// (links by inode, and the renames of the staged images), `after_link`, and
-/// one barrier of the store.  It reads no content, hashes nothing and copies
-/// nothing: what it does is link, rename and sync, whatever the file system
-/// and whatever the stores' fs-verity.
+/// The locked part of a commit: [`link_verified`], `after_link`, and one
+/// barrier of the store.
 pub fn commit_verified(
     stagings: &[Staging<'_>],
     verified: Verified,
     store: &FileStore,
     after_link: Option<&mut AfterLink<'_>>,
 ) -> io::Result<Vec<Linked>> {
+    let (done, made) = link_verified(stagings, verified, store)?;
+    let wrote = match after_link {
+        Some(after) => after(&done)?,
+        None => false,
+    };
+    if made || wrote {
+        // the names are on disk before the rows that rely on them
+        store.barrier(store.root())?;
+    }
+    Ok(done)
+}
+
+/// One barrier of the staging file system (which makes the files verified by
+/// [`verify_layers`] durable), then the names (links by inode, and the renames
+/// of the staged images) in `store`, whose barrier is the caller's.  It reads
+/// no content, hashes nothing and copies nothing: what it does is link,
+/// rename and sync, whatever the file system and whatever the stores'
+/// fs-verity.  Whether anything was made durable.
+pub fn link_verified(
+    stagings: &[Staging<'_>],
+    verified: Verified,
+    store: &FileStore,
+) -> io::Result<(Vec<Linked>, bool)> {
     let started = std::time::Instant::now();
     let Verified {
         dirs,
@@ -424,20 +435,12 @@ pub fn commit_verified(
         }
         done.push(linked);
     }
-    let wrote = match after_link {
-        Some(after) => after(&done)?,
-        None => false,
-    };
-    if target.is_some() || wrote {
-        // the names are on disk before the rows that rely on them
-        store.barrier(store.root())?;
-    }
     debug!(
-        "commit of {} files took {:?}",
+        "link of {} files took {:?}",
         stagings.iter().map(|s| s.wants.len()).sum::<usize>(),
         started.elapsed()
     );
-    Ok(done)
+    Ok((done, target.is_some()))
 }
 
 /// The digest of the EROFS image at `path` in `alg`, in the form the layer
@@ -557,24 +560,22 @@ fn storage_error(store: &FileStore, what: String) -> io::Error {
     io::Error::other(format!("{}: {what}", store.root().display()))
 }
 
-/// Whether the store holds the object `verity` ([`FileStore::holds`]), and
+/// Whether the store holds the object `verity` ([`StoreHas::holds`]), and
 /// whether the kernel measures it as its name.  It is made from a stat and a
 /// measure of the store, so it carries no evidence about a staged file.  A
 /// file the kernel measures as another object is an error of the store: a
 /// record names only the object that was measured.
-fn present(store: &FileStore, verity: &str, size: u64) -> io::Result<Held> {
-    let Some(object) = Object::new(verity, false).filter(|_| store.holds(verity, size)) else {
+fn present(held: &dyn StoreHas, verity: &str, size: u64) -> io::Result<Held> {
+    let Some(object) = Object::new(verity, false).filter(|_| held.holds(verity, size)) else {
         return Ok(Held::Lacks);
     };
-    let measured = store
-        .local_path(verity)
-        .and_then(|p| File::open(p).ok())
-        .and_then(|f| measure(&f, object.alg()));
+    let measured = held
+        .open(verity)
+        .and_then(|c| measure(&c.file, object.alg()));
     match measured {
-        Some(m) if m != object.verity => Err(storage_error(
-            store,
-            format!("the object {verity} is measured by the kernel as {m}"),
-        )),
+        Some(m) if m != object.verity => Err(io::Error::other(format!(
+            "the object {verity} of the store is measured by the kernel as {m}"
+        ))),
         Some(_) => Ok(Held::Measures),
         None => Ok(Held::Unmeasured),
     }
@@ -703,7 +704,7 @@ fn missing() -> Prepared {
 fn prepare_files(
     dir: BorrowedFd<'_>,
     wants: &[Want],
-    (store, store_dev): (&FileStore, u64),
+    (store, held, store_dev): (&FileStore, &dyn StoreHas, u64),
     verity: Option<&FsVerityManager>,
     copies: &CopyBudget,
 ) -> io::Result<Vec<Prepared>> {
@@ -712,7 +713,7 @@ fn prepare_files(
         .unwrap_or(false);
     wants
         .par_iter()
-        .map(|want| prepare_one(dir, want, store, verity, (same_fs, copies)))
+        .map(|want| prepare_one(dir, want, (store, held), verity, (same_fs, copies)))
         .collect()
 }
 
@@ -849,7 +850,6 @@ fn claim_of(want: &Want) -> Option<Claim> {
         Check::Content(None) => Claim::Content(dig_of(&want.key)?),
         Check::Content(Some(r)) => Claim::Replayed(dig_of(&want.key)?, dig_of(r)?),
         Check::Engine => Claim::Engine,
-        Check::Verified(v) => Claim::Verified(dig_of(v)?),
     })
 }
 
@@ -881,7 +881,6 @@ fn object_named(d: &Dig, checked: bool) -> io::Result<Object> {
 fn words(why: Why) -> &'static str {
     match why {
         Why::NotVerity => "not the fs-verity digest of its name",
-        Why::NotVerified => "not the fs-verity digest the engine verified",
         Why::NotReplayed => "not the content a replay read",
         Why::NotKnown => "not the fs-verity digest it is known by",
         Why::NotContent => "not the content digest of its name",
@@ -935,7 +934,7 @@ fn failure(
 fn prepare_one(
     dir: BorrowedFd<'_>,
     want: &Want,
-    store: &FileStore,
+    (store, held): (&FileStore, &dyn StoreHas),
     verity: Option<&FsVerityManager>,
     (same_fs, copies): (bool, &CopyBudget),
 ) -> io::Result<Prepared> {
@@ -971,7 +970,7 @@ fn prepare_one(
                 .map(|s| s.st_size as u64)
         });
         if let Some(size) = size {
-            seen.held = present(store, v, size)?;
+            seen.held = present(held, v, size)?;
         }
         if seen.held != Held::Lacks {
             match verdict(&facts, &seen) {
@@ -1126,7 +1125,7 @@ fn prepare_one(
     let decided = match verdict(&facts, &seen) {
         Verdict::Name(named) if named.proof() != Proof::Kernel => {
             let object = object_of(&named)?;
-            match keep(&facts, named, present(store, &object.verity, meta.len())?) {
+            match keep(&facts, named, present(held, &object.verity, meta.len())?) {
                 Verdict::Fail(why) => {
                     return Err(failure(store, why, key, Some(&object.verity), None));
                 }
@@ -1397,7 +1396,7 @@ mod tests {
         copies: &CopyBudget,
     ) -> io::Result<Linked> {
         let dev = std::fs::metadata(store.root())?.dev();
-        let prepared = prepare_files(dir, wants, (store, dev), verity, copies)?;
+        let prepared = prepare_files(dir, wants, (store, store, dev), verity, copies)?;
         place_files(dir, prepared, store)
     }
 
@@ -1472,7 +1471,7 @@ mod tests {
                 recorded: &recorded,
             }),
         }];
-        let verified = verify_layers(&stagings, &l.store, None).unwrap();
+        let verified = verify_layers(&stagings, (&l.store, &l.store), None).unwrap();
         let total = (5 + 5 + 7 + image.len()) as u64;
         assert_eq!(l.store.hashed(), total, "every byte once, before the locks");
         assert_eq!(l.store.copied(), 0);
@@ -1522,7 +1521,7 @@ mod tests {
             let prepared = prepare_files(
                 l.staging.as_fd(),
                 std::slice::from_ref(&w),
-                (&l.store, dev),
+                (&l.store, &l.store, dev),
                 None,
                 &CopyBudget::new(),
             )
@@ -1547,7 +1546,7 @@ mod tests {
         let prepared = prepare_files(
             l.staging.as_fd(),
             std::slice::from_ref(&w),
-            (&l.store, dev),
+            (&l.store, &l.store, dev),
             None,
             &CopyBudget::new(),
         )
@@ -1714,7 +1713,7 @@ mod tests {
         let prepared = prepare_files(
             l.staging.as_fd(),
             std::slice::from_ref(&w),
-            (&l.store, dev),
+            (&l.store, &l.store, dev),
             None,
             &CopyBudget::new(),
         )
@@ -1926,7 +1925,7 @@ mod tests {
         let prepared = prepare_files(
             l.staging.as_fd(),
             wants,
-            (&l.store, dev),
+            (&l.store, &l.store, dev),
             verity,
             &CopyBudget::new(),
         )?;
@@ -1946,7 +1945,6 @@ mod tests {
             "verity" => (verity.clone(), Check::Verity(verity)),
             "content" => (content, Check::Content(None)),
             "replayed" => (content, Check::Content(Some(verity))),
-            "verified" => (content, Check::Verified(verity)),
             _ => (content, Check::Engine),
         };
         Want {
@@ -2009,10 +2007,6 @@ mod tests {
             ("replayed", false, false, Some(0)),
             ("replayed", true, true, Some(n)),
             ("replayed", false, true, None),
-            ("verified", true, false, Some(0)),
-            ("verified", false, false, Some(0)),
-            ("verified", true, true, Some(n)),
-            ("verified", false, true, None),
             ("engine", true, false, Some(n)),
             ("engine", true, true, Some(n)),
         ];
@@ -2084,7 +2078,7 @@ mod tests {
         let prepared = prepare_files(
             l.staging.as_fd(),
             std::slice::from_ref(&w),
-            (&l.store, dev),
+            (&l.store, &l.store, dev),
             None,
             &CopyBudget::new(),
         )
@@ -2205,12 +2199,10 @@ mod tests {
             ("verity", false, 0),
             ("content", false, n),
             ("replayed", false, 0),
-            ("verified", false, 0),
             ("engine", false, 0),
             ("verity", true, n),
             ("content", true, n),
             ("replayed", true, n),
-            ("verified", true, n),
             ("engine", true, n),
         ];
         let manager = VerityMode::On.manager();
@@ -2247,8 +2239,6 @@ mod tests {
                 ("content", false),
                 ("replayed", true),
                 ("replayed", false),
-                ("verified", true),
-                ("verified", false),
                 ("engine", true),
             ] {
                 let l = verity_layer().unwrap();
@@ -2315,7 +2305,7 @@ mod tests {
         let prepared = prepare_files(
             l.staging.as_fd(),
             std::slice::from_ref(&w),
-            (&l.store, dev),
+            (&l.store, &l.store, dev),
             VerityMode::On.manager().as_ref(),
             &CopyBudget::new(),
         )

@@ -21,13 +21,12 @@
 //! in `container`.
 
 use super::{
-    feed, objects, Capabilities, Collected, ContainerRoots, DiffOptions, DriverError,
-    DriverErrorKind, DriverResult, FeedLayer, FilesChecked, IdmapWay, InProcess, Keep,
-    LayerArtifact, LayerRef, LayerStore, Leftover, Leftovers, Lower, Lowers, MountCaps,
-    MountRequest, Mountable, MountsRequest, Planned, Prefs, Problem, ProblemKind, PullFeed, Pulled,
-    Purpose, Remedy, Root, Roots, Settled, StagedCommit, StagedLayer, StagedVerified, Swept,
-    Unenabled, UnusedLayers, Usage, VerityAsk, VerityEnforcement, Writable, WritableOptions,
-    WritablePaths,
+    objects, Capabilities, Collected, ContainerRoots, DiffOptions, DriverError, DriverErrorKind,
+    DriverResult, FilesChecked, IdmapWay, Keep, LayerArtifact, LayerRef, LayerStore, Leftover,
+    Leftovers, Lower, Lowers, MountCaps, MountRequest, Mountable, MountsRequest, NewLayer, Planned,
+    Prefs, Problem, ProblemKind, Purpose, Remedy, Root, Roots, StagedCommit, StagedLayer,
+    StagedVerified, Swept, Unenabled, UnusedLayers, Usage, VerityAsk, VerityEnforcement, Writable,
+    WritableOptions, WritablePaths,
 };
 use crate::services::image::seal;
 use async_trait::async_trait;
@@ -35,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 use velarx_config::ComposefsDigests;
 use velarx_content::layer::dirtar;
 use velarx_content::pull::staged::Staging;
@@ -43,8 +42,8 @@ use velarx_db::{Database, ImageRecord, LayerKey, LayerRecord};
 use velarx_fuse::composefs::{self as cfs};
 use velarx_fuse::erofs_tree::Stubs;
 use velarx_fuse::view::{ImageTree, ImageView};
+use velarx_graph::images::{write_layer_images_in, Durable};
 use velarx_graph::objects::{open_dir, problem, sweep};
-use velarx_graph::MadeImage;
 use velarx_storage::{FileStore, Toc, VerityMode};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{ImageError, OciManifest};
@@ -346,143 +345,10 @@ fn shared_answer(mounted: std::io::Result<bool>) -> std::io::Result<Option<bool>
     }
 }
 
-/// Files written through temporary files of their directories and made
-/// durable together: their contents with one barrier of the file system
-/// (`[storage] sync`), then their names in the order they were given, then
-/// the directories.  A crash leaves a file whole or not there, never
-/// empty; a sync for each file cost more than making the images.
-struct Durable<'a> {
-    store: &'a velarx_storage::FileStore,
-    files: Vec<(tempfile::TempPath, velarx_storage::TempLock, PathBuf)>,
-    /// Whether the commit makes the files durable itself: not when a
-    /// barrier of the caller does (the images of a pull are written between
-    /// the link of its files and the barrier of the store; one that
-    /// replaces a file is made durable before it takes the place)
-    sync: bool,
-}
-
-impl<'a> Durable<'a> {
-    fn new(store: &'a velarx_storage::FileStore) -> Self {
-        Self {
-            store,
-            files: Vec::new(),
-            sync: true,
-        }
-    }
-
-    /// Files whose durability is the caller's: a barrier of the store that
-    /// comes after [`Durable::commit`].
-    fn before_barrier(store: &'a velarx_storage::FileStore) -> Self {
-        Self {
-            sync: false,
-            ..Self::new(store)
-        }
-    }
-
-    /// `contents` for `path`, in place of what is there, read-only; with
-    /// `verity` (the algorithm of the digests of the layer), fs-verity with
-    /// its hash is enabled on it where the file system has it, and a failure
-    /// to enable it there is an error.
-    fn replace(
-        &mut self,
-        path: &Path,
-        contents: &[u8],
-        verity: Option<Algorithm>,
-    ) -> std::io::Result<()> {
-        use std::io::Write;
-        self.replace_with(path, verity, |mut to| to.write_all(contents))
-    }
-
-    /// [`Durable::replace`] with what `write` writes to the file.
-    fn replace_with(
-        &mut self,
-        path: &Path,
-        verity: Option<Algorithm>,
-        write: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = path
-            .parent()
-            .ok_or_else(|| std::io::Error::other("an image path without a directory"))?;
-        std::fs::create_dir_all(dir)?;
-        // (locked until it has its name, which is how the check tells it
-        // from a leftover)
-        let (tmp, lock) = velarx_storage::create_locked(dir, ".tmp", 0o600)?;
-        write(tmp.as_file())?;
-        // (closed for writing, and writable by its owner: what enabling
-        // fs-verity needs)
-        let tmp = tmp.into_temp_path();
-        // (where the file system has fs-verity, never an image without it:
-        // the overlay is mounted with the verity of the store, and the image
-        // would be measured against nothing)
-        if let Some((m, alg)) = VerityMode::On.manager().zip(verity) {
-            m.for_algorithm(alg)
-                .enable(&tmp)
-                .map_err(|e| std::io::Error::other(format!("{}: {e}", path.display())))?;
-        }
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444))?;
-        self.files.push((tmp, lock, path.to_path_buf()));
-        Ok(())
-    }
-
-    /// Make the files durable and give them their names.
-    fn commit(self) -> std::io::Result<()> {
-        let Some(dir) = self
-            .files
-            .first()
-            .and_then(|(_, _, p)| p.parent())
-            .map(Path::to_path_buf)
-        else {
-            return Ok(());
-        };
-        if self.sync {
-            self.store.barrier(&dir)?;
-        }
-        let mut dirs = std::collections::BTreeSet::new();
-        for (tmp, _lock, path) in self.files {
-            // (an image of a layer that is recorded already is never replaced
-            // by bytes that are not on the disk: a crash after the rename
-            // and before the barrier would tear what its row names.  A new
-            // name has no row yet and its barrier is the caller's: a torn
-            // image nothing records is made again by the pull that finds no
-            // row, and checked against the digest before it is adopted)
-            if !self.sync && path.exists() {
-                std::fs::File::open(&tmp)?.sync_data()?;
-            }
-            tmp.persist(&path).map_err(|e| e.error)?;
-            if let Some(d) = path.parent() {
-                dirs.insert(d.to_path_buf());
-            }
-        }
-        if !self.sync {
-            return Ok(());
-        }
-        dirs.iter().try_for_each(|d| self.store.sync_dir(d))
-    }
-}
-
-/// The images of layers made, not yet in the store, with what is recorded
-/// of each.
-struct Built(Vec<(LayerKey, MadeImage, LayerArtifact)>);
-
-impl Built {
-    /// The images of the layers `keys` apart from the others.
-    fn split(self, keys: &std::collections::HashSet<LayerKey>) -> (Built, Built) {
-        let (apart, rest) = self.0.into_iter().partition(|(k, _, _)| keys.contains(k));
-        (Built(apart), Built(rest))
-    }
-
-    /// The fs-verity digest of the image of each layer.
-    fn digests(&self) -> HashMap<LayerKey, String> {
-        self.0
-            .iter()
-            .map(|(layer, _, made)| (*layer, made.image_digest.clone()))
-            .collect()
-    }
-}
-
 /// Make the images of the layers `(key, TOC)`, in memory.
-fn build_layer_images(layers: &[(LayerKey, &velarx_storage::Toc)]) -> std::io::Result<Built> {
+fn build_layer_images(
+    layers: &[(LayerKey, &velarx_storage::Toc)],
+) -> std::io::Result<Vec<NewLayer>> {
     let built: Vec<std::io::Result<(LayerKey, velarx_fuse::layer_erofs::LayerImage)>> =
         std::thread::scope(|s| {
             let handles: Vec<_> = layers
@@ -512,56 +378,63 @@ fn build_layer_images(layers: &[(LayerKey, &velarx_storage::Toc)]) -> std::io::R
             let id = image
                 .identity(digest.digest().alg())
                 .map_err(std::io::Error::other)?;
-            let made = LayerArtifact {
-                image_digest: id.erofs,
-                owners: id.owners,
-            };
-            Ok((digest, image.into(), made))
+            Ok(NewLayer {
+                key: digest,
+                image: image.into(),
+                artifact: LayerArtifact {
+                    image_digest: id.erofs,
+                    owners: id.owners,
+                },
+            })
         })
-        .collect::<std::io::Result<_>>()
-        .map(Built)
+        .collect()
+}
+
+/// Link the files of `put`, a directory laid out like the objects whose files
+/// the engine linked there by the descriptor it measured, by name into the
+/// objects of `store`: never over an object that is there, unless that one is
+/// damaged ([`velarx_content::pull::commit::link_object`]).  A file the
+/// kernel measures as its name is linked as a checked object.
+fn link_put(put: &Path, store: &velarx_storage::FileStore) -> std::io::Result<()> {
+    use rayon::prelude::*;
+    let mut files = Vec::new();
+    for shard in std::fs::read_dir(put)? {
+        let shard = shard?;
+        for file in std::fs::read_dir(shard.path())? {
+            files.push(file?.path());
+        }
+    }
+    files.par_iter().try_for_each(|from| {
+        let rel = from
+            .strip_prefix(put)
+            .map_err(std::io::Error::other)?
+            .to_path_buf();
+        let named = velarx_storage::Object::from_rel(&rel).ok_or_else(|| {
+            std::io::Error::other(format!("{} is no name of an object", from.display()))
+        })?;
+        let measured = std::fs::File::open(from)
+            .ok()
+            .and_then(|f| velarx_storage::measure_file(&f).ok())
+            .and_then(|m| m.object())
+            .is_some_and(|o| o.to_string() == named.verity);
+        let object = velarx_storage::Object::new(&named.verity, measured)
+            .ok_or_else(|| std::io::Error::other("an object of no digest"))?;
+        let target = store.object_path(&object);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        velarx_content::pull::commit::link_object(&from.to_string_lossy(), &target, &object)
+    })
 }
 
 /// Write the images in the store, durably, at once (one barrier).  The same
 /// layer makes the same image: one that is there is replaced by the same
 /// bytes.
 fn write_layer_images(
-    built: Built,
+    built: &[NewLayer],
     store: &velarx_storage::FileStore,
 ) -> std::io::Result<HashMap<LayerKey, LayerArtifact>> {
     write_layer_images_in(built, store.root(), Durable::new(store))
-}
-
-/// [`write_layer_images`] where `objects` stands for the objects directory
-/// of the store whose `composefs/` they go to (the staging area's, for the
-/// layers of a lazy pull).
-fn write_layer_images_in(
-    built: Built,
-    objects: &Path,
-    mut durable: Durable<'_>,
-) -> std::io::Result<HashMap<LayerKey, LayerArtifact>> {
-    // (a layer of a pull holds its lease, and each of its two files the lock
-    // it has until it has its name: `OPEN_FILES_PER_LAYER`, all at once)
-    velarx_base::hardening::ensure_open_files(velarx_base::hardening::open_files_needed(
-        built.0.len(),
-    ))
-    .map_err(std::io::Error::other)?;
-    let mut out = HashMap::new();
-    for (digest, image, made) in built.0 {
-        durable.replace(
-            &cfs::layer_index_path(objects, &digest.file_stem()),
-            &image.index,
-            None,
-        )?;
-        durable.replace_with(
-            &cfs::layer_image_path(objects, &digest.file_stem()),
-            Some(digest.digest().alg()),
-            |to| image.image.write_to(to),
-        )?;
-        out.insert(digest, made);
-    }
-    durable.commit()?;
-    Ok(out)
 }
 
 /// Make and write the images of the layers `(key, TOC)` in the store.
@@ -569,7 +442,7 @@ fn make_layer_images(
     layers: &[(LayerKey, &velarx_storage::Toc)],
     store: &velarx_storage::FileStore,
 ) -> std::io::Result<HashMap<LayerKey, LayerArtifact>> {
-    write_layer_images(build_layer_images(layers)?, store)
+    write_layer_images(&build_layer_images(layers)?, store)
 }
 
 /// What is wrong with the image of a layer at `path`, recorded with the
@@ -897,19 +770,6 @@ pub struct ComposefsDriver {
 
 /// The files the EROFS images of the layers of the store hold themselves
 /// (`layers.inline`): where each is, found by its digest.
-struct Extents {
-    db: Database,
-}
-
-impl velarx_content::pull::session::Inlined for Extents {
-    fn extent(&self, objects: &Path, digest: &str) -> Option<velarx_storage::ChunkFile> {
-        objects::extent_in(NAME, &self.db, objects, digest)
-            .inspect_err(|e| warn!("The file {digest} of the image of a layer: {e}"))
-            .ok()
-            .flatten()
-    }
-}
-
 /// The `verity=` of the overlay: what the store requires, else what its file
 /// system has (`store`), never what an image of a layer happens to have.  The
 /// overlay checks the fs-verity digests of the files where the store has
@@ -1027,12 +887,6 @@ impl ComposefsDriver {
     }
 
     /// Where the files are that the images of the layers hold.
-    fn extents(&self) -> Extents {
-        Extents {
-            db: self.db.clone(),
-        }
-    }
-
     /// The objects of this store and of the read-only image stores there are.
     fn objects_dirs(&self) -> Vec<PathBuf> {
         objects::objects_dirs(&self.store)
@@ -1734,85 +1588,31 @@ impl LayerStore for ComposefsDriver {
         ]
     }
 
-    async fn pull(
-        &self,
-        feed: &Arc<dyn PullFeed>,
-        layers: &[FeedLayer],
-        settled: Settled,
-    ) -> DriverResult<Pulled> {
-        // (a store that has no such file is not asked about each file of the
-        // pull)
-        let inlined =
-            self.db.has_inlined_files().await.map_err(|e| {
-                DriverError::storage(NAME, format!("the files the images hold: {e}"))
-            })?;
-        let parts = InProcess {
-            driver: NAME,
-            store: self.store.clone(),
-            staging_dir: self.staging_dir.clone(),
-            fsverity: self.fsverity,
-            inlined: inlined.then(|| Arc::new(self.extents()) as _),
-        };
-        let (store, area) = (self.store.clone(), self.staging());
-        // (what the engine made in `settled` is what is written: the images
-        // are built once, by the engine, for every layer it pulled; they are
-        // written between the link of the files and the barrier of the
-        // store, which makes them durable: no barrier of their own)
-        let write: feed::Written<HashMap<LayerKey, LayerArtifact>> =
-            Box::new(move |pulled, settlement| {
-                let staged: std::collections::HashSet<LayerKey> =
-                    pulled.iter().filter(|l| l.lazy).map(|l| l.key).collect();
-                let ids = &mut settlement.identities;
-                if let Some(l) = pulled
-                    .iter()
-                    .map(|l| l.key)
-                    .find(|l| !ids.images.contains_key(l))
-                {
-                    return Err(DriverError::storage(
-                        NAME,
-                        format!("the engine made no image for layer {l}"),
-                    ));
-                }
-                let mut built = Built(Vec::new());
-                for (key, image) in std::mem::take(&mut ids.images) {
-                    let made = ids.artifacts.get(&key).cloned().ok_or_else(|| {
-                        DriverError::storage(NAME, format!("no identity was made for layer {key}"))
-                    })?;
-                    built.0.push((key, image, made));
-                }
-                // (the leases of all the layers are held while each part is
-                // written: room for all of them, before the first part)
-                velarx_base::hardening::ensure_open_files(
-                    velarx_base::hardening::open_files_needed(built.0.len()),
-                )
-                .map_err(|e| storage_error(std::io::Error::other(e)))?;
-                // the images of the layers of a lazy pull wait in the staging
-                // area (not synced: the layer is in progress), the others are
-                // the store's
-                let (apart, own) = built.split(&staged);
-                let wrote = !own.0.is_empty();
-                let mut made =
-                    write_layer_images_in(own, store.root(), Durable::before_barrier(&store))
-                        .map_err(storage_error)?;
-                if !staged.is_empty() {
-                    area.create().map_err(storage_error)?;
-                    let stand_in = FileStore::new(area.objects_stand_in())
-                        .map_err(|e| DriverError::storage(NAME, e.to_string()))?
-                        .with_sync(velarx_base::sync::SyncMode::None);
-                    made.extend(
-                        write_layer_images_in(apart, stand_in.root(), Durable::new(&stand_in))
-                            .map_err(storage_error)?,
-                    );
-                }
-                Ok((made, wrote))
-            });
-        let (pulled, settlement, artifacts) =
-            feed::pull_in_process(&parts, feed, layers, settled, write).await?;
-        Ok(Pulled {
-            layers: pulled,
-            artifacts,
-            verdict: settlement.verdict,
-        })
+    fn put(&self, put: &Path, layers: &[NewLayer]) -> DriverResult<()> {
+        // (the leases of all the layers are held while each part is written:
+        // room for all of them, before the first part)
+        velarx_base::hardening::ensure_open_files(velarx_base::hardening::open_files_needed(
+            layers.len(),
+        ))
+        .map_err(|e| storage_error(std::io::Error::other(e)))?;
+        link_put(put, &self.store).map_err(storage_error)?;
+        // (between the link of the files and the barrier of `sync`, which
+        // makes the images durable: no barrier of their own)
+        write_layer_images_in(
+            layers,
+            self.store.root(),
+            Durable::before_barrier(&self.store),
+        )
+        .map(drop)
+        .map_err(storage_error)
+    }
+
+    fn sync(&self) -> DriverResult<()> {
+        self.store.barrier(self.store.root()).map_err(storage_error)
+    }
+
+    fn holds_object(&self, key: &str, size: u64) -> bool {
+        self.store.holds(key, size)
     }
 
     async fn has_layers(&self, layers: &[LayerRef]) -> DriverResult<Vec<bool>> {
@@ -1877,18 +1677,26 @@ impl LayerStore for ComposefsDriver {
             let (ids, _) = crate::services::image::storage::identities_of(&refs, &open, &dir)
                 .map_err(refused)?;
             let mut images = ids.images;
-            let built = Built(
-                ids.artifacts
-                    .into_iter()
-                    .filter_map(|(key, made)| Some((key, images.remove(&key)?, made)))
-                    .collect(),
-            );
-            for (key, digest) in built.digests() {
-                if recorded.get(&key) != Some(&digest) {
+            let built: Vec<NewLayer> = ids
+                .artifacts
+                .into_iter()
+                .filter_map(|(key, artifact)| {
+                    Some(NewLayer {
+                        key,
+                        image: images.remove(&key)?,
+                        artifact,
+                    })
+                })
+                .collect();
+            for l in &built {
+                if recorded.get(&l.key) != Some(&l.artifact.image_digest) {
                     return Err(DriverError::of(
                         NAME,
                         DriverErrorKind::Contradicted,
-                        format!("the EROFS image of layer {key} is not the one the pull recorded"),
+                        format!(
+                            "the EROFS image of layer {} is not the one the pull recorded",
+                            l.key
+                        ),
                     ));
                 }
             }
@@ -1896,23 +1704,12 @@ impl LayerStore for ComposefsDriver {
             let stand_in = FileStore::new(area.objects_stand_in())
                 .map_err(|e| DriverError::storage(NAME, e.to_string()))?
                 .with_sync(velarx_base::sync::SyncMode::None);
-            write_layer_images_in(built, stand_in.root(), Durable::new(&stand_in))
+            write_layer_images_in(&built, stand_in.root(), Durable::new(&stand_in))
                 .map_err(storage_error)?;
             Ok(())
         })
         .await
         .map_err(join_error)?
-    }
-
-    fn stage(&self) -> DriverResult<Arc<velarx_content::pull::session::Session>> {
-        std::fs::create_dir_all(&self.staging_dir)
-            .and_then(|()| {
-                velarx_content::pull::session::Session::create(
-                    &self.staging_dir,
-                    self.store.clone(),
-                )
-            })
-            .map_err(|e| DriverError::io(NAME, e))
     }
 
     fn verify_staged(&self, layers: &[StagedLayer]) -> DriverResult<StagedVerified> {
@@ -2828,18 +2625,21 @@ mod tests {
             3
         );
         // a pull does not fetch what the image holds: it takes a copy
-        let session = Session::create(&tmp.path().join("pulls"), d.store.clone())
-            .unwrap()
-            .with_inlined(Arc::new(d.extents()));
-        assert!(session.holds(&key(b"abc"), 3));
-        assert_eq!(
-            std::fs::read(session.content_path(&key(b"abc")).unwrap()).unwrap(),
-            b"abc"
+        let held = velarx_graph::StoreHeld::new(
+            Arc::new(d) as Arc<dyn LayerStore>,
+            velarx_base::sync::SyncMode::None,
+            true,
         );
+        let session = Session::create(&tmp.path().join("pulls"), held).unwrap();
+        assert!(session.holds(&key(b"abc"), 3));
+        let mut got = Vec::new();
+        std::io::Read::read_to_end(&mut session.open_content(&key(b"abc")).unwrap(), &mut got)
+            .unwrap();
+        assert_eq!(got, b"abc");
         // (a file whose extent holds other bytes than its name says is
         // fetched)
-        assert!(!session.have(&key(b"xyz")));
-        assert!(!session.have(&key(b"none")));
+        assert!(!session.holds(&key(b"xyz"), 3));
+        assert!(!session.holds(&key(b"none"), 4));
     }
 
     /// What the driver says it can do, through the trait: the engine

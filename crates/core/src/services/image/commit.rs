@@ -208,7 +208,7 @@ struct Blob {
 /// stream.
 type Producer = Box<
     dyn FnOnce(
-            &Arc<dyn velarx_content::pull::sink::Sink>,
+            &Arc<velarx_content::pull::session::Session>,
             u64,
             velarx_content::pull::made::Observe<'_>,
         ) -> std::io::Result<(velarx_content::pull::stream::Ingested, u64)>
@@ -313,9 +313,9 @@ impl ImageService {
         cancel: crate::services::Cancel,
     ) -> ImageResult<Blob> {
         use velarx_content::pull::Limits;
-        let session = self.storage.stage()?;
+        let session = self.stage().await?;
         let max = Limits::from_config(&self.pull_config).max_layer_bytes;
-        let sink: Arc<dyn velarx_content::pull::sink::Sink> = session.clone();
+        let sink: Arc<velarx_content::pull::session::Session> = session.clone();
         let made = tokio::task::spawn_blocking(move || {
             let mut meter = meter;
             // (what makes the layer may walk the table of contents of an

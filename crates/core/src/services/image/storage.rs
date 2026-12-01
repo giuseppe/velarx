@@ -636,9 +636,8 @@ pub(super) fn agree(
     Ok(())
 }
 
-/// The verdict a driver returned must be the check of the layers it pulled:
-/// the identities in it are of exactly those layers (a verdict of another
-/// pull, or one made up, is refused).
+/// The check of the engine must be of the layers it pulled: the identities
+/// in it are of exactly those layers.
 pub(super) fn of_these_layers(
     ours: &HashMap<LayerKey, LayerArtifact>,
     pulled: &[&LayerKey],

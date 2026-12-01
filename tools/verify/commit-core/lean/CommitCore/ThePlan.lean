@@ -81,7 +81,6 @@ def planWhenFree (f : Facts) (kernel : Option Dig) (content : Bool) : Result Pla
             | Claim.Replayed _ _ =>
               if f.own = true then ok Plan.Link else ok (Plan.Read content true)
             | Claim.Engine => ok (Plan.Read content true)
-            | Claim.Verified _ => ok Plan.Link
           | some _ => if content = true then ok (Plan.Read content false) else ok Plan.Link
         else ok (Plan.Copy content)
     else
@@ -94,7 +93,6 @@ def planWhenFree (f : Facts) (kernel : Option Dig) (content : Bool) : Result Pla
           | Claim.Replayed _ _ =>
             if f.own = true then ok Plan.Link else ok (Plan.Read content true)
           | Claim.Engine => ok (Plan.Read content true)
-          | Claim.Verified _ => ok Plan.Link
         | some _ => if content = true then ok (Plan.Read content false) else ok Plan.Link
       else ok (Plan.Copy content)
   else
@@ -107,7 +105,6 @@ def planWhenFree (f : Facts) (kernel : Option Dig) (content : Bool) : Result Pla
         | Claim.Replayed _ _ =>
           if f.own = true then ok Plan.Link else ok (Plan.Read content true)
         | Claim.Engine => ok (Plan.Read content true)
-        | Claim.Verified _ => ok Plan.Link
       | some _ => if content = true then ok (Plan.Read content false) else ok Plan.Link
     else ok (Plan.Copy content)
 

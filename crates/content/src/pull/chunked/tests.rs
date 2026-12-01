@@ -5,7 +5,7 @@ fn cap(blob: i64) -> u64 {
 
 use super::*;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use velarx_chunk_core::compressed_bound;
 
 fn layer(annotations: &[(&str, &str)], media: &str) -> OciDescriptor {
@@ -1342,7 +1342,7 @@ async fn files_handed_over_are_known_by_what_the_engine_copied() {
 #[test]
 fn the_content_of_a_handed_file_is_hashed_only_when_asked() {
     let tmp = tempfile::tempdir().unwrap();
-    let to = CopiesTo::Sink(intake_session(tmp.path()));
+    let to: Arc<crate::pull::session::Session> = intake_session(tmp.path());
     let content = b"some bytes";
     let verity = velarx_storage::fsverity_digest_of(Algorithm::Sha256, content);
     for (asked, hashed) in [
@@ -1364,7 +1364,7 @@ fn the_content_of_a_handed_file_is_hashed_only_when_asked() {
 fn a_handed_descriptor_that_is_not_a_regular_file_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let session = intake_session(tmp.path());
-    let sink: Arc<dyn crate::pull::sink::Sink> = session;
+    let sink: Arc<crate::pull::session::Session> = session;
     let (read, _write) = std::io::pipe().unwrap();
     let key = Digest::of(Algorithm::Sha256, b"x").to_string();
     let e = take_handed(
@@ -1384,7 +1384,7 @@ fn a_store_that_fails_to_take_a_handed_file_is_an_io_error() {
     let tmp = tempfile::tempdir().unwrap();
     let session = intake_session(tmp.path());
     velarx_base::tree::remove_dir_all(tmp.path().join("staging")).unwrap();
-    let sink: Arc<dyn crate::pull::sink::Sink> = session;
+    let sink: Arc<crate::pull::session::Session> = session;
     let content = b"the right bytes";
     let key = Digest::of(Algorithm::Sha256, content).to_string();
     let e = take_handed(handed(content).0, (&key, None), &sink).unwrap_err();

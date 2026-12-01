@@ -8,7 +8,7 @@
 //! parsed: the stream the walk would emit is hashed on the fly.
 
 use super::entry::{self, FileUse, MAX_ENTRIES};
-use super::sink::Sink;
+use super::session::Session;
 use super::stream::{stage_file, Ingested};
 use super::tar::{Header, Kind};
 use super::LayerReport;
@@ -67,7 +67,7 @@ impl<R: Read> Read for Tee<'_, '_, R> {
 }
 
 struct MadeOut<'a> {
-    session: &'a dyn Sink,
+    session: &'a Session,
     alg: Algorithm,
     /// The extended attributes of the next entry.
     xattrs: BTreeMap<String, Vec<u8>>,
@@ -239,7 +239,7 @@ fn dirtar_changed(path: &str) -> io::Error {
 pub fn from_dir(
     dir: BorrowedFd<'_>,
     opts: &dirtar::Options,
-    session: &Arc<dyn Sink>,
+    session: &Arc<Session>,
     alg: Algorithm,
     max_size: u64,
     observe: Observe<'_>,
@@ -258,14 +258,14 @@ pub fn from_dir(
 /// order, as the entries of a tar stream (the directory of a build, the
 /// merged tree of a squash): each file read once.
 pub fn from_walk(
-    session: &Arc<dyn Sink>,
+    session: &Arc<Session>,
     alg: Algorithm,
     max_size: u64,
     observe: Observe<'_>,
     walk: impl FnOnce(&mut dyn Out) -> io::Result<()>,
 ) -> io::Result<(Ingested, u64)> {
     let mut out = MadeOut {
-        session: &**session,
+        session,
         alg,
         xattrs: BTreeMap::new(),
         stream: Stream {
@@ -344,7 +344,7 @@ mod tests {
         let opts = dirtar::Options::default();
         let alg = Algorithm::Sha256;
         let by_walk = session(tmp.path(), "walk");
-        let sink: Arc<dyn Sink> = by_walk.clone();
+        let sink: Arc<Session> = by_walk.clone();
         let mut seen = 0u64;
         let (made, size) = from_dir(
             rustix::fd::AsFd::as_fd(&fd),
@@ -382,8 +382,7 @@ mod tests {
         let mut tar = Vec::new();
         canonical::write(&made.toc.entries, &mut tar, |e, out| {
             let key = e.content_key().unwrap();
-            let path = by_walk.content_path(&key).unwrap();
-            out.write_all(&std::fs::read(path).unwrap())
+            out.write_all(&by_walk.content(&key))
         })
         .unwrap();
         assert_eq!(size, tar.len() as u64);
@@ -398,7 +397,7 @@ mod tests {
     #[test]
     fn a_walk_with_a_path_below_what_is_not_a_directory_makes_no_layer() {
         let tmp = tempfile::tempdir().unwrap();
-        let sink: Arc<dyn Sink> = session(tmp.path(), "walk");
+        let sink: Arc<Session> = session(tmp.path(), "walk");
         for kind in [tar::EntryType::Regular, tar::EntryType::Symlink] {
             let made = from_walk(
                 &sink,
@@ -458,7 +457,7 @@ mod tests {
             rustix::fs::Mode::empty(),
         )
         .unwrap();
-        let sink: Arc<dyn Sink> = session(tmp.path(), "walk");
+        let sink: Arc<Session> = session(tmp.path(), "walk");
         let (made, size) = from_dir(
             rustix::fd::AsFd::as_fd(&fd),
             &dirtar::Options::default(),
@@ -492,7 +491,7 @@ mod tests {
             rustix::fs::Mode::empty(),
         )
         .unwrap();
-        let sink: Arc<dyn Sink> = session(tmp.path(), "walk");
+        let sink: Arc<Session> = session(tmp.path(), "walk");
         let e = from_dir(
             rustix::fd::AsFd::as_fd(&fd),
             &dirtar::Options::default(),
@@ -546,7 +545,7 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let sink: Arc<dyn Sink> = session(tmp.path(), "walk");
+            let sink: Arc<Session> = session(tmp.path(), "walk");
             let (made, size) = from_dir(
                 rustix::fd::AsFd::as_fd(&fd),
                 &opts,

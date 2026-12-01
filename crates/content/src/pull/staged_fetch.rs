@@ -13,7 +13,7 @@
 //! (`meta/<stem>/layer.json`) is never removed by an eager pull or the sweep.
 
 use super::chunked::{self, Intake};
-use super::sink::Sink;
+use super::session::Session;
 use super::staged::LayerLease;
 use crate::fetcher::fetch::{
     Blob, EventKind, FetchEvent, Parts, Probed, Reuse, TocSource, Urgency,
@@ -874,7 +874,7 @@ impl StagedFetch {
         layer: &OciDescriptor,
         toc: (&Toc, &[u8]),
         (keys, reuse): (Vec<String>, &Reuses),
-        (sink, taking): (&Arc<dyn Sink>, &Arc<tokio::sync::Semaphore>),
+        (sink, taking): (&Arc<Session>, &Arc<tokio::sync::Semaphore>),
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> ImageResult<Walked> {
         self.walk(
@@ -899,7 +899,7 @@ impl StagedFetch {
         layer: &OciDescriptor,
         toc: (&Toc, &[u8]),
         keys: Vec<String>,
-        (sink, taking): (&Arc<dyn Sink>, &Arc<tokio::sync::Semaphore>),
+        (sink, taking): (&Arc<Session>, &Arc<tokio::sync::Semaphore>),
         progress: &(dyn Fn(u64) + Send + Sync),
     ) -> ImageResult<Walked> {
         self.walk(
@@ -1395,11 +1395,7 @@ impl StagedFetch {
                     Err(e) => Some(Said::Failed(e)),
                 }
             };
-            // (the copies of the files it hands over are files of the pull's
-            // session; the files of a storage driver are written at the
-            // places it chose)
-            let handover =
-                fetcher.handover && sink.is_some_and(|(sink, ..)| sink.clone().session().is_some());
+            let handover = fetcher.handover && sink.is_some();
             // (the files handed over are taken in beside the call)
             let mut taken = tokio::task::JoinSet::new();
             let walked = async {
@@ -1664,7 +1660,7 @@ impl StagedFetch {
 /// Where the files of an eager pull go: its sink, the staging of the layer,
 /// and the permits for the files taken in at once.
 type Eager<'a> = (
-    &'a Arc<dyn Sink>,
+    &'a Arc<Session>,
     &'a Arc<LayerStaging>,
     &'a Arc<tokio::sync::Semaphore>,
 );
@@ -1919,7 +1915,7 @@ fn give(
     layer: &Arc<LayerStaging>,
     key: &str,
     name: Option<&str>,
-    sink: &Arc<dyn Sink>,
+    sink: &Arc<Session>,
     verity: bool,
 ) -> ImageResult<()> {
     // (measured, not believed: what the kernel does not measure is read by
@@ -3307,10 +3303,10 @@ mod tests {
 
     /// A pull whose files wait in a session (an eager pull) and the sink of
     /// it, on a store with no fs-verity.
-    fn eager(root: &Path) -> (Arc<crate::pull::session::Session>, Arc<dyn Sink>) {
+    fn eager(root: &Path) -> (Arc<crate::pull::session::Session>, Arc<Session>) {
         let store = Arc::new(velarx_storage::FileStore::new(root.join("objects")).unwrap());
         let session = crate::pull::session::Session::create(root, store).unwrap();
-        let sink: Arc<dyn Sink> = session.clone();
+        let sink: Arc<Session> = session.clone();
         (session, sink)
     }
 
@@ -3368,7 +3364,7 @@ mod tests {
         walked.unwrap();
         let e = session.commit(None).unwrap_err().to_string();
         assert!(e.contains("first") && e.contains(&name), "{e}");
-        assert!(!session.store().contains_local(&name));
+        assert!(!session.puts().contains_local(&name));
         assert!(!has_objects(root.path()), "nothing is named in the store");
     }
 
@@ -3467,7 +3463,7 @@ mod tests {
         let committed = session.commit(None).unwrap();
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].digest, name);
-        assert!(session.store().contains_local(&committed[0].object.verity));
+        assert!(session.puts().contains_local(&committed[0].object.verity));
     }
 
     /// A fetcher that hands over other bytes than the name says: the pull

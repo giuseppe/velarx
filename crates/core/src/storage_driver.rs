@@ -96,6 +96,21 @@ impl Pool {
     pub fn root(&self) -> &std::path::Path {
         velarx_fuse::composefs::root_of(self.0.root())
     }
+
+    /// What the store `driver` of this pool has, for the staging session of
+    /// a pull.  `inlined`: an image of the store or of a read-only one holds
+    /// files itself.
+    pub fn held(
+        &self,
+        driver: Arc<dyn LayerStore>,
+        inlined: bool,
+    ) -> Arc<dyn velarx_content::pull::session::Held> {
+        velarx_graph::StoreHeld::new(
+            driver,
+            self.0.sync_mode(),
+            inlined || !self.0.additional().is_empty(),
+        )
+    }
 }
 
 /// What a driver is made from.
