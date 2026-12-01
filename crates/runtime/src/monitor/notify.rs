@@ -40,33 +40,12 @@ impl SdNotify {
     }
 }
 
-/// What a container may tell the service manager, as a name or a name and a
-/// value.  The main process of the unit and the file descriptor store are the
-/// engine's.
-fn allowed(line: &str) -> bool {
-    let Some((key, value)) = line.split_once('=') else {
-        return false;
-    };
-    if value.len() > 4096 || value.bytes().any(|c| c == 0 || (c < b' ' && c != b'\t')) {
-        return false;
-    }
-    match key {
-        "READY" | "STOPPING" | "RELOADING" => value == "1",
-        "WATCHDOG" => value == "1" || value == "trigger",
-        "STATUS" | "MONOTONIC_USEC" | "ERRNO" | "BUSERROR" | "WATCHDOG_USEC" => true,
-        _ => false,
-    }
-}
-
-/// The part of a message that may be forwarded; `None` when nothing is.
+/// The part of a message that may be forwarded (what a container may tell
+/// the service manager: `velarx_notify_core`); `None` when nothing is.
 pub fn filter(datagram: &[u8]) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(datagram).ok()?;
-    let lines: Vec<&str> = text.lines().filter(|l| allowed(l)).collect();
-    (!lines.is_empty()).then(|| {
-        let mut out = lines.join("\n").into_bytes();
-        out.push(b'\n');
-        out
-    })
+    std::str::from_utf8(datagram).ok()?;
+    let out = velarx_notify_core::filter(datagram);
+    (!out.is_empty()).then_some(out)
 }
 
 /// A datagram socket bound at `path`, where the container's messages come;

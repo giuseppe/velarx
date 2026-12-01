@@ -37,6 +37,7 @@ velarx-caps-core = { path = "../caps-core" }
 velarx-user-core = { path = "../user-core" }
 velarx-limit-core = { path = "../limit-core" }
 velarx-mcs-core = { path = "../mcs-core" }
+velarx-notify-core = { path = "../notify-core" }
 velarx-confine-core = { path = "../confine-core" }
 velarx-netkernel = { path = "../netkernel" }
 velarx-netdetach = { path = "../netdetach" }

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-notify-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "What a container may tell the service manager of the engine, of the messages it sends to its NOTIFY_SOCKET"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes: no dependency, no I/O.  The monitor
+# (`velarx-runtime`, monitor/notify.rs) reads the datagrams and sends what
+# these functions let through.
+
+[lib]
+name = "velarx_notify_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

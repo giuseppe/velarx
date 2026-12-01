@@ -5265,6 +5265,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-notify-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-nsid"
 version = "0.1.0"
 dependencies = [
@@ -5546,6 +5550,7 @@ dependencies = [
  "velarx-mcs-core",
  "velarx-netdetach",
  "velarx-netkernel",
+ "velarx-notify-core",
  "velarx-nsid",
  "velarx-proto",
  "velarx-storage",
