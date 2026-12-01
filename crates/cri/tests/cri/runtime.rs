@@ -591,6 +591,14 @@ async fn container_lifecycle() {
         (s.state, s.exit_code, s.reason.as_str()),
         (ContainerState::ContainerExited as i32, 137, "Error")
     );
+    // (a container that ran is not started again: the kubelet makes another)
+    let again = cri
+        .start_container(Request::new(StartContainerRequest {
+            container_id: id.clone(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(again.code(), tonic::Code::FailedPrecondition);
 
     cri.remove_container(Request::new(RemoveContainerRequest {
         container_id: id.clone(),

@@ -658,7 +658,8 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .and_then(|l| l.resources.as_ref())
             .is_some_and(|r| !r.hugepage_limits.is_empty());
         let hugetlb = huge && self.has_controller("hugetlb").await?;
-        let (spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
+        let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
+        keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
         let id = self.engine.container_create(&spec).await.map_err(status)?;
         Ok(Response::new(CreateContainerResponse { container_id: id }))
     }
@@ -667,10 +668,16 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<StartContainerRequest>,
     ) -> Result<Response<StartContainerResponse>, Status> {
-        self.engine
-            .container_start(&req.get_ref().container_id)
-            .await
-            .map_err(status)?;
+        let id = &req.get_ref().container_id;
+        // A container of the CRI runs once: the kubelet makes a new one, and
+        // containerd and CRI-O refuse to start one that ran (the engine
+        // would run it again).
+        if container_state(&self.cri_container(id).await?) == ContainerState::ContainerExited {
+            return Err(Status::failed_precondition(format!(
+                "container {id} has run: a container of the CRI is started once"
+            )));
+        }
+        self.engine.container_start(id).await.map_err(status)?;
         Ok(Response::new(StartContainerResponse {}))
     }
 
@@ -739,6 +746,10 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let c = self.cri_container(&req.get_ref().container_id).await?;
         let mut cs = container_status_of(&c)?;
         cs.user = container_user_of(c.process.resolved_user.as_ref());
+        // (an image removed since keeps the names of the record)
+        if let Ok(image) = self.engine.image_inspect(&c.image_id).await {
+            name_the_image(&mut cs, &c, &image);
+        }
         let mut info = HashMap::new();
         if req.get_ref().verbose {
             // (a container that is not created yet has no configuration)
@@ -757,7 +768,6 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                     "image": c.image,
                     "imageID": c.image_id,
                     "name": c.name,
-                    "state": format!("{:?}", c.state),
                     "runtimeSpec": spec,
                 })
                 .to_string(),

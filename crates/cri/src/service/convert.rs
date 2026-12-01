@@ -222,6 +222,16 @@ pub fn pod_create_of(
         hostname: cfg.hostname.clone(),
         labels: meta::encode("sandbox", &sm, &user)?,
         runtime: handler.to_string(),
+        // (from the metadata, as containerd and CRI-O give them: not every
+        // client of the CRI labels its pods as a kubelet does)
+        identity: [
+            ("io.kubernetes.pod.name", &md.name),
+            ("io.kubernetes.pod.namespace", &md.namespace),
+            ("io.kubernetes.pod.uid", &md.uid),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.clone()))
+        .collect(),
         ..Default::default()
     };
     if let Some(d) = &cfg.dns_config {
@@ -307,9 +317,27 @@ pub fn pod_create_of(
         p.ports.clear();
     }
     if p.hostname.is_empty() {
-        p.hostname = hostname_of(&md.name);
+        // (a pod on the host's network has the host's name, as with
+        // containerd and CRI-O; the kubelet gives it the node's)
+        p.hostname = if p.net == NsMode::Host {
+            host_name().to_string()
+        } else {
+            hostname_of(&md.name)
+        };
     }
     Ok((p, sm))
+}
+
+/// The name of the host, read once: before the process confines itself,
+/// which leaves it no `uname`.
+pub fn host_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 /// The hostname of a pod that has none in its config: its name, as a label
@@ -448,6 +476,28 @@ pub fn selinux_opts(s: &cri::SeLinuxOption) -> Vec<String> {
         }
     }
     v
+}
+
+/// A container of the SELinux type `spc_t` (super privileged: its own type,
+/// or its sandbox's) keeps the labels of what it mounts, as with containerd
+/// and CRI-O: its relabelled mounts are not relabelled.
+pub fn keep_labels_of_spc(
+    c: &mut CreateContainerRequest,
+    cfg: &cri::ContainerConfig,
+    sandbox: Option<&cri::PodSandboxConfig>,
+) {
+    let spc = |o: Option<&cri::SeLinuxOption>| o.is_some_and(|o| o.r#type == "spc_t");
+    let own = cfg.linux.as_ref().and_then(|l| l.security_context.as_ref());
+    let pod = sandbox
+        .and_then(|s| s.linux.as_ref())
+        .and_then(|l| l.security_context.as_ref());
+    if spc(own.and_then(|s| s.selinux_options.as_ref()))
+        || spc(pod.and_then(|s| s.selinux_options.as_ref()))
+    {
+        for m in &mut c.bind_mounts {
+            m.options.retain(|o| o != "z");
+        }
+    }
 }
 
 /// An id of the kubelet: it must be one of the engine's, never a number that
@@ -610,6 +660,9 @@ pub fn container_create_of(
         entrypoint: cfg.command.clone(),
         command: cfg.args.clone(),
         working_dir: cfg.working_dir.clone(),
+        // (a working directory the image lacks is made, as runc and crun make
+        // it under containerd and CRI-O: Kubernetes asks for no existing one)
+        image_working_dir: true,
         env: env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
         labels: meta::encode("container", &cm, &user_labels)?,
         annotations: cm
@@ -629,6 +682,9 @@ pub fn container_create_of(
         pids_limit: Some(-1),
         // (a pod with a user namespace gives its members its own)
         userns_mode: UsernsChoice::Host,
+        // (another user than root keeps only the ambient capabilities past
+        // its exec, as with containerd and CRI-O)
+        caps_any_user: true,
         devices: cfg
             .cdi_devices
             .iter()
@@ -895,6 +951,40 @@ fn image_spec(name: &str) -> Option<cri::ImageSpec> {
     })
 }
 
+/// The image a container runs as the kubelet shows it (`imageID` of the
+/// pod's status): the name by digest it was made with (that of an index, for
+/// one), else its repository at the digest of its manifest, as containerd
+/// and CRI-O give it, else (an image with no name or no digest) its ID.
+pub fn image_ref_of(c: &ContainerRecord) -> String {
+    // (the tag is after the last `/`: a port of the registry is not one)
+    let repository = |name: &str| match name.rfind(':') {
+        Some(i) if !name[i..].contains('/') => name[..i].to_string(),
+        _ => name.to_string(),
+    };
+    match c.image.split_once('@') {
+        Some((name, digest)) => format!("{}@{digest}", repository(name)),
+        None if c.image_digest.is_empty() || c.image.is_empty() || c.image == c.image_id => {
+            c.image_id.clone()
+        }
+        None => format!("{}@{}", repository(&c.image), c.image_digest),
+    }
+}
+
+/// The image of a container's status as containerd gives it: the first tag
+/// of the image (else the name the container was asked with), and as its
+/// reference the name by digest the container was made with, else the
+/// image's first name by digest.
+pub fn name_the_image(cs: &mut cri::ContainerStatus, c: &ContainerRecord, image: &ImageRecord) {
+    if let (Some(tag), Some(spec)) = (image.names.first(), cs.image.as_mut()) {
+        spec.image = tag.clone();
+    }
+    if !c.image.contains('@') {
+        if let Some(name) = image.digests.first() {
+            cs.image_ref = name.clone();
+        }
+    }
+}
+
 pub fn container_of(c: &ContainerRecord) -> Result<cri::Container> {
     let (cm, labels): (meta::ContainerMeta, _) = meta::decode(&c.labels)?;
     Ok(cri::Container {
@@ -909,7 +999,7 @@ pub fn container_of(c: &ContainerRecord) -> Result<cri::Container> {
         } else {
             &cm.image
         }),
-        image_ref: c.image_id.clone(),
+        image_ref: image_ref_of(c),
         state: container_state(c) as i32,
         created_at: c.created_ns,
         labels: labels.into_iter().collect(),
@@ -942,7 +1032,7 @@ pub fn container_status_of(c: &ContainerRecord) -> Result<cri::ContainerStatus> 
         } else {
             &cm.image
         }),
-        image_ref: c.image_id.clone(),
+        image_ref: image_ref_of(c),
         reason: reason.into(),
         message,
         labels: labels.into_iter().collect(),
@@ -1522,6 +1612,11 @@ mod tests {
         assert_eq!(
             (c.working_dir.as_str(), c.env.clone()),
             ("/w", vec!["A=b".to_string()])
+        );
+        assert!(c.image_working_dir, "a missing working directory is made");
+        assert!(
+            c.caps_any_user,
+            "the capability sets do not depend on the user"
         );
         assert_eq!(c.annotations, [("k".to_string(), "v".to_string())].into());
         // (the metadata of the CRI)
@@ -2115,5 +2210,168 @@ mod tests {
         assert_eq!(n.interfaces.len(), 1);
         assert_eq!(n.interfaces[0].name, "lo");
         assert!(network_usage_of(&PodMetrics::default(), &descriptors, 7).is_none());
+    }
+
+    /// The image of a container's status is its repository at the digest
+    /// of its manifest (the kubelet's `imageID`), its ID when it has no
+    /// name or no digest; a port of the registry is no tag.
+    #[test]
+    fn the_image_ref_is_the_repository_at_its_digest() {
+        let c = |image: &str, digest: &str| ContainerRecord {
+            image: image.into(),
+            image_id: "abc".into(),
+            image_digest: digest.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            image_ref_of(&c("quay.io/x/y:latest", "sha256:1")),
+            "quay.io/x/y@sha256:1"
+        );
+        assert_eq!(
+            image_ref_of(&c("localhost:5000/y", "sha256:1")),
+            "localhost:5000/y@sha256:1"
+        );
+        // (made by a name by digest, the digest of an index: that name)
+        assert_eq!(
+            image_ref_of(&c("r:5000/y:t@sha256:0", "sha256:1")),
+            "r:5000/y@sha256:0"
+        );
+        assert_eq!(image_ref_of(&c("quay.io/x/y:latest", "")), "abc");
+        assert_eq!(image_ref_of(&c("abc", "sha256:1")), "abc");
+    }
+
+    /// A container of the type `spc_t`, its own or its sandbox's, has its
+    /// mounts not relabelled; another one has.
+    #[test]
+    fn a_super_privileged_container_keeps_the_labels() {
+        let cfg = |kind: &str| cri::ContainerConfig {
+            image: Some(cri::ImageSpec {
+                image: "img".into(),
+                ..Default::default()
+            }),
+            mounts: vec![cri::Mount {
+                container_path: "/d".into(),
+                host_path: "/h".into(),
+                selinux_relabel: true,
+                ..Default::default()
+            }],
+            linux: Some(cri::LinuxContainerConfig {
+                security_context: Some(cri::LinuxContainerSecurityContext {
+                    selinux_options: Some(cri::SeLinuxOption {
+                        r#type: kind.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let relabelled = |cfg: &cri::ContainerConfig, sandbox: Option<&cri::PodSandboxConfig>| {
+            let (mut c, _) =
+                container_create_of("pod", cfg, "", "p", &meta::SandboxMeta::default(), false)
+                    .unwrap();
+            keep_labels_of_spc(&mut c, cfg, sandbox);
+            c.bind_mounts[0].options.iter().any(|o| o == "z")
+        };
+        assert!(relabelled(&cfg("container_t"), None));
+        assert!(!relabelled(&cfg("spc_t"), None));
+        let pod = cri::PodSandboxConfig {
+            linux: Some(cri::LinuxPodSandboxConfig {
+                security_context: Some(cri::LinuxSandboxSecurityContext {
+                    selinux_options: Some(cri::SeLinuxOption {
+                        r#type: "spc_t".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!relabelled(&cfg(""), Some(&pod)));
+    }
+
+    /// The image of a container's status by the names of its image: its
+    /// first tag, and its first name by digest unless the container was made
+    /// by a name by digest; an image with no tag keeps the name asked.
+    #[test]
+    fn the_status_names_the_image_as_containerd() {
+        let status = |image: &str, record: &ImageRecord| {
+            let c = ContainerRecord {
+                image: image.into(),
+                image_id: "abc".into(),
+                labels: meta::encode(
+                    "container",
+                    &meta::ContainerMeta {
+                        image: image.into(),
+                        ..Default::default()
+                    },
+                    &BTreeMap::new(),
+                )
+                .unwrap(),
+                ..Default::default()
+            };
+            let mut cs = container_status_of(&c).unwrap();
+            name_the_image(&mut cs, &c, record);
+            (cs.image.unwrap().image, cs.image_ref)
+        };
+        let tagged = ImageRecord {
+            id: "abc".into(),
+            names: vec!["r.io/a:1".into()],
+            digests: vec!["r.io/a@sha256:1".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            status("abc", &tagged),
+            ("r.io/a:1".into(), "r.io/a@sha256:1".into())
+        );
+        let untagged = ImageRecord {
+            names: vec![],
+            ..tagged.clone()
+        };
+        assert_eq!(
+            status("r.io/a@sha256:0", &untagged),
+            ("r.io/a@sha256:0".into(), "r.io/a@sha256:0".into())
+        );
+    }
+
+    /// A sandbox with no hostname is named after its pod, one on the host's
+    /// network after the host; the identity of the pod is its metadata.
+    #[test]
+    fn a_sandbox_without_hostname() {
+        let cfg = |network: cri::NamespaceMode| cri::PodSandboxConfig {
+            metadata: Some(cri::PodSandboxMetadata {
+                name: "web_1".into(),
+                ..Default::default()
+            }),
+            linux: Some(cri::LinuxPodSandboxConfig {
+                security_context: Some(cri::LinuxSandboxSecurityContext {
+                    namespace_options: Some(cri::NamespaceOption {
+                        network: network as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let host = rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .into_owned();
+        let (pod, _) = pod_create_of(&cfg(cri::NamespaceMode::Pod), "").unwrap();
+        assert_eq!(pod.hostname, "web-1");
+        // (and the identity of the pod for CNI_ARGS is its metadata)
+        assert_eq!(pod.identity["io.kubernetes.pod.name"], "web_1");
+        assert_eq!(pod.identity.len(), 3);
+        assert_eq!(
+            pod_create_of(&cfg(cri::NamespaceMode::Node), "")
+                .unwrap()
+                .0
+                .hostname,
+            host
+        );
     }
 }

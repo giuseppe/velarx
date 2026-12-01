@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use velarx_cri::engine::{Engine, ExecSpec, ExecStream};
-use velarx_cri::stream::{encode_frame, parse_frame, run_exec, Channels};
+use velarx_cri::stream::{encode_frame, parse_frame, run_exec, run_exec_wire, Channels, Wire};
 
 fn masked(payload: &[u8]) -> Vec<u8> {
     let key = [9u8, 8, 7, 6];
@@ -655,4 +655,104 @@ async fn an_attach_ends_with_the_input_of_its_client() {
         .await
         .expect("the attach ends with the input of its client")
         .unwrap();
+}
+
+/// The first protocols: `channel.k8s.io` writes no status for a success and
+/// the message alone for a failure; `base64.channel.k8s.io` has text
+/// messages, the digit of the channel and the data in base64.
+#[tokio::test]
+async fn the_first_websocket_protocols() {
+    let (mock, cri) = Mock::cri();
+    drop(cri);
+    mock.st
+        .lock()
+        .unwrap()
+        .containers
+        .push(velarx_proto::workload::ContainerRecord {
+            id: "c".into(),
+            ..Default::default()
+        });
+    let spec = ExecSpec {
+        cmd: vec!["cat".into()],
+        stdin: true,
+        stdout: true,
+        ..Default::default()
+    };
+    let channels = Channels {
+        stdin: true,
+        stdout: true,
+        stderr: false,
+        input_ends: false,
+    };
+    let run = |wire: Wire, exit: i32, input: Vec<Vec<u8>>| {
+        let mock = mock.clone();
+        let spec = spec.clone();
+        async move {
+            mock.st.lock().unwrap().exec_exit = exit;
+            let es = mock.exec_open("c", &spec).await.unwrap();
+            let (server, mut client) = tokio::io::duplex(8192);
+            let task = tokio::spawn(run_exec_wire(
+                wire,
+                mock.clone(),
+                server,
+                es,
+                channels,
+                true,
+            ));
+            for m in input {
+                client.write_all(&m).await.unwrap();
+            }
+            let (rd, _wr) = tokio::io::split(client);
+            let msgs = tokio::time::timeout(Duration::from_secs(10), collect(rd))
+                .await
+                .unwrap();
+            task.await.unwrap();
+            msgs
+        }
+    };
+    let binary = || vec![masked(b"\x00hello"), masked(b"\xff\x00")];
+    let msgs = run(Wire::V1, 0, binary()).await;
+    assert!(msgs.contains(&b"\x01hello".to_vec()), "{msgs:?}");
+    assert!(!msgs.iter().any(|m| m[0] == 3 && m.len() > 1), "{msgs:?}");
+    let msgs = run(Wire::V1, 3, binary()).await;
+    let status = msgs
+        .iter()
+        .find(|m| m[0] == 3 && m.len() > 1)
+        .expect("a message");
+    assert!(
+        String::from_utf8_lossy(&status[1..]).ends_with("exit code 3"),
+        "{msgs:?}"
+    );
+    // (a text message: the opcode 0x81; the output is read before the
+    // close, which this protocol has no other way to end the input with)
+    let mut text = masked(b"0aGVsbG8=");
+    text[0] = 0x81;
+    let es = mock.exec_open("c", &spec).await.unwrap();
+    let (server, client) = tokio::io::duplex(8192);
+    let task = tokio::spawn(run_exec_wire(
+        Wire::V1Base64,
+        mock.clone(),
+        server,
+        es,
+        channels,
+        true,
+    ));
+    let (mut rd, mut wr) = tokio::io::split(client);
+    wr.write_all(&text).await.unwrap();
+    let (mut buf, mut chunk, mut seen) = (Vec::new(), [0u8; 1024], Vec::new());
+    while !seen.contains(&b"1aGVsbG8=".to_vec()) {
+        let n = tokio::time::timeout(Duration::from_secs(10), rd.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "{seen:?}");
+        buf.extend_from_slice(&chunk[..n]);
+        while let Some((f, used)) = parse_frame(&buf).unwrap() {
+            buf.drain(..used);
+            assert_eq!(f.opcode, 0x1, "a text message");
+            seen.push(f.payload);
+        }
+    }
+    wr.write_all(&[0x88, 0x80, 1, 2, 3, 4]).await.unwrap();
+    task.await.unwrap();
 }

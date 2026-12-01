@@ -2,6 +2,7 @@
 //! The CRI services: each RPC is a mapping to calls of `Engine`.
 
 mod convert;
+pub use convert::host_name;
 mod image;
 mod runtime;
 

@@ -2,7 +2,8 @@
 //! The streaming server of exec, attach and port-forward: the CRI answers
 //! with a URL, the kubelet connects to it, over WebSocket (the
 //! `v5.channel.k8s.io` and `v4.channel.k8s.io` protocols of the Kubernetes
-//! remotecommand and portforward streams) or SPDY/3.1 (`crate::spdy`).
+//! remotecommand and portforward streams, and the first ones,
+//! `channel.k8s.io` and `base64.channel.k8s.io`) or SPDY/3.1 (`crate::spdy`).
 
 use crate::engine::{Engine, ExecSpec, ExecStream};
 use base64::Engine as _;
@@ -142,12 +143,85 @@ pub fn accept_key(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(h.finalize())
 }
 
-/// The protocol of the request we speak: v5 before v4.
+/// The protocol of the request we speak: v5 before v4, before the first
+/// ones.
 pub fn choose_protocol(offered: &str) -> Option<&'static str> {
     let list: Vec<&str> = offered.split(',').map(str::trim).collect();
-    ["v5.channel.k8s.io", "v4.channel.k8s.io"]
-        .into_iter()
-        .find(|p| list.contains(p))
+    [
+        "v5.channel.k8s.io",
+        "v4.channel.k8s.io",
+        "channel.k8s.io",
+        "base64.channel.k8s.io",
+    ]
+    .into_iter()
+    .find(|p| list.contains(p))
+}
+
+/// How the messages of an exec or an attach are written, by the protocol:
+/// `v5`, `v4` and `channel.k8s.io` in binary messages whose first byte is
+/// the channel, `base64.channel.k8s.io` in text messages whose first
+/// character is the digit of the channel and the rest the data in base64.
+/// `v5` and `v4` tell the end with a status, success or not; the first
+/// protocols with a message on a failure only (the kubelet's
+/// `v1WriteStatusFunc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    V4,
+    V1,
+    V1Base64,
+}
+
+impl Wire {
+    pub fn of(protocol: &str) -> Self {
+        match protocol {
+            "channel.k8s.io" => Wire::V1,
+            "base64.channel.k8s.io" => Wire::V1Base64,
+            _ => Wire::V4,
+        }
+    }
+
+    fn frame(self, channel: u8, data: &[u8]) -> Vec<u8> {
+        match self {
+            Wire::V1Base64 => {
+                let mut p = vec![b'0' + channel];
+                p.extend_from_slice(
+                    base64::engine::general_purpose::STANDARD
+                        .encode(data)
+                        .as_bytes(),
+                );
+                encode_frame(0x1, &p)
+            }
+            _ => channel_frame(channel, data),
+        }
+    }
+
+    /// The channel and the data of a message of the client (none: a
+    /// message that is not one of the protocol).
+    fn message(self, m: &[u8]) -> Option<(u8, Vec<u8>)> {
+        let (&ch, data) = m.split_first()?;
+        match self {
+            Wire::V1Base64 => Some((
+                ch.checked_sub(b'0').filter(|c| *c <= 9)?,
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .ok()?,
+            )),
+            _ => Some((ch, data.to_vec())),
+        }
+    }
+
+    /// What the error channel says at the end: none for a success of the
+    /// first protocols.
+    fn status(self, exit: &Result<i32, String>) -> Option<String> {
+        match (self, exit) {
+            (Wire::V4, _) => Some(status_message(exit)),
+            (_, Ok(0)) => None,
+            (_, Ok(code)) => Some(format!(
+                "command terminated with non-zero exit code: Error executing in container: exit code {code}"
+            )),
+            (_, Err(e)) => Some(format!("Internal error occurred: {e}")),
+        }
+    }
 }
 
 /// What a message is for.
@@ -375,7 +449,7 @@ impl<E: Engine> StreamServer<E> {
         else {
             return error_response(
                 StatusCode::BAD_REQUEST,
-                "the WebSocket sub-protocol must be v5.channel.k8s.io or v4.channel.k8s.io",
+                "the WebSocket sub-protocol must be v5.channel.k8s.io, v4.channel.k8s.io, channel.k8s.io or base64.channel.k8s.io",
             );
         };
         // errors the engine gives before the upgrade are HTTP answers
@@ -419,12 +493,14 @@ impl<E: Engine> StreamServer<E> {
         let on_upgrade = hyper::upgrade::on(&mut req);
         let engine = self.engine.clone();
         let idle = self.idle_timeout;
+        let wire = Wire::of(proto);
         tokio::spawn(async move {
             let Ok(up) = on_upgrade.await else { return };
             let io = TokioIo::new(up);
             match (opened, session) {
                 (Opened::Stream(es), Session::Exec { spec, .. }) => {
-                    run_exec(
+                    run_exec_wire(
+                        wire,
                         engine,
                         io,
                         es,
@@ -449,7 +525,8 @@ impl<E: Engine> StreamServer<E> {
                         ..
                     },
                 ) => {
-                    run_exec(
+                    run_exec_wire(
+                        wire,
                         engine,
                         io,
                         es,
@@ -634,6 +711,20 @@ pub async fn run_exec<E: Engine, T>(
 ) where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    run_exec_wire(Wire::V4, engine, io, es, channels, exit_status).await
+}
+
+/// [`run_exec`] in the messages of a protocol.
+pub async fn run_exec_wire<E: Engine, T>(
+    wire: Wire,
+    engine: Arc<E>,
+    io: T,
+    es: ExecStream,
+    channels: Channels,
+    exit_status: bool,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (ws_rd, ws_wr) = tokio::io::split(io);
     let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>(64);
     let (in_tx, mut in_rx) = mpsc::channel::<Inbound>(64);
@@ -647,7 +738,7 @@ pub async fn run_exec<E: Engine, T>(
         (true, 3),
     ] {
         if used {
-            let _ = out_tx.send(channel_frame(ch, &[])).await;
+            let _ = out_tx.send(wire.frame(ch, &[])).await;
         }
     }
     let ExecStream { id, framed, io } = es;
@@ -684,7 +775,8 @@ pub async fn run_exec<E: Engine, T>(
                     break;
                 }
                 Some(Inbound::Data(d)) => {
-                    let Some((&ch, data)) = d.split_first() else { continue };
+                    let Some((ch, data)) = wire.message(&d) else { continue };
+                    let data = data.as_slice();
                     match ch {
                         0 if stdin => held.push_back(Some(data.to_vec())),
                         4 if !id.is_empty() => resize(&*engine, &id, data).await,
@@ -703,19 +795,19 @@ pub async fn run_exec<E: Engine, T>(
                         pending.extend_from_slice(&chunk[..n]);
                         let (mut o, mut e) = (Vec::new(), Vec::new());
                         crate::engine::varlink::demux(&mut pending, &mut o, &mut e);
-                        if !o.is_empty() { let _ = out_tx.send(channel_frame(1, &o)).await; }
-                        if !e.is_empty() { let _ = out_tx.send(channel_frame(2, &e)).await; }
+                        if !o.is_empty() { let _ = out_tx.send(wire.frame(1, &o)).await; }
+                        if !e.is_empty() { let _ = out_tx.send(wire.frame(2, &e)).await; }
                     } else {
-                        let _ = out_tx.send(channel_frame(1, &chunk[..n])).await;
+                        let _ = out_tx.send(wire.frame(1, &chunk[..n])).await;
                     }
                 }
             },
         }
     }
     let code = ended(&*engine, &id, client_gone, exit_status).await;
-    let _ = out_tx
-        .send(channel_frame(3, status_message(&code).as_bytes()))
-        .await;
+    if let Some(status) = wire.status(&code) {
+        let _ = out_tx.send(wire.frame(3, status.as_bytes())).await;
+    }
     let _ = out_tx.send(encode_frame(0x8, &[0x03, 0xe8])).await;
     drop(out_tx);
     let _ = writer.await;
@@ -1242,7 +1334,19 @@ mod tests {
             choose_protocol("v4.channel.k8s.io"),
             Some("v4.channel.k8s.io")
         );
-        assert_eq!(choose_protocol("base64.channel.k8s.io"), None);
+        assert_eq!(
+            choose_protocol("base64.channel.k8s.io, channel.k8s.io"),
+            Some("channel.k8s.io")
+        );
+        assert_eq!(
+            choose_protocol("base64.channel.k8s.io, v4.channel.k8s.io"),
+            Some("v4.channel.k8s.io")
+        );
+        assert_eq!(
+            choose_protocol("base64.channel.k8s.io"),
+            Some("base64.channel.k8s.io")
+        );
+        assert_eq!(choose_protocol("v3.channel.k8s.io"), None);
     }
 
     #[test]

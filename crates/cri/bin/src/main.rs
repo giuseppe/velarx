@@ -168,8 +168,9 @@ fn main() -> anyhow::Result<()> {
     if let Some(c) = engine.checkpoints() {
         c.grant(&mut reach);
     }
-    // (no /proc once confined)
+    // (no /proc once confined, nor uname)
     velarx_base::ids::settle()?;
+    velarx_cri::service::host_name();
     let enforced = confine::enter(&reach).map_err(|e| anyhow::anyhow!("cannot confine: {e}"))?;
     if !enforced.full {
         tracing::debug!("confined, not every Landlock right is enforced by this kernel");

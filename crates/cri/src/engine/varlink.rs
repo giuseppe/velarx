@@ -42,8 +42,10 @@ pub struct Varlink {
 /// The most calls in progress at once: below the engine's limit of
 /// connections of one client process (`[services] max_per_client`, 192 by
 /// default), so that a burst of the kubelet waits for a connection rather than
-/// being refused.
-pub const MAX_CALLS: usize = 30;
+/// being refused.  A stop holds its call for the grace period of its pod: a
+/// drain stops many pods at once, and the calls that list and look at
+/// containers (the kubelet's relist) must still find room.
+pub const MAX_CALLS: usize = 160;
 
 /// A connection to the engine, counted in [`MAX_CALLS`] while it lives.
 type EngineCall = connect::Held;
@@ -426,6 +428,7 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         sysctls: s.sysctls.clone().into_iter().collect(),
         cni_annotations: s.cni_annotations.clone(),
         cni_ip_ranges: s.cni_ip_ranges.clone(),
+        annotations: s.identity.clone(),
         infra_image: Some(s.infra_image.clone()).filter(|i| !i.is_empty()),
         security_opts: s.infra.security_opts.clone(),
         infra_oom_score_adj: s.infra.oom_score_adj,
