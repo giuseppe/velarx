@@ -395,6 +395,10 @@ networking:
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 cgroupDriver: $CGROUP_DRIVER
+# (the stats of pods and containers from the CRI: cAdvisor knows the
+# containers of containerd and CRI-O only, not velarx's)
+featureGates:
+  PodAndContainerStatsFromCRI: true
 EOF
     [ "$ALLOW_SWAP" = 0 ] || echo "failSwapOn: false"
     return 0

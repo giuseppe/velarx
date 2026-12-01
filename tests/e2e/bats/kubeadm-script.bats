@@ -74,6 +74,7 @@ kv () { PATH=$FAKE/full "$UNSHARE" -rm "$SCRIPT" "$@"; }
     [[ $output == *"kubernetesVersion: v1.36.2"* ]]
     [[ $output == *"podSubnet: 10.244.0.0/16"* ]]
     [[ $output == *"cgroupDriver: systemd"* ]]
+    [[ $output == *"PodAndContainerStatsFromCRI: true"* ]]
     [[ $output == *"failSwapOn: false"* ]]
     [[ $output == *"+ kubeadm init --config /etc/kubernetes/velarx-kubeadm.yaml"* ]]
     # (kubeadm's own release unless another is asked for: nothing is looked up)

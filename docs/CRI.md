@@ -65,6 +65,11 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   `--pod-network cni:` is given (below).
 * Every container has a session keyring of its own unless `[containers]
   keyring = false`; a node with many pods can hit the key quota.
+* The kubelet takes the stats of pods and containers from the CRI with its
+  feature gate `PodAndContainerStatsFromCRI=true` (`featureGates` of its
+  configuration): cAdvisor finds the containers of containerd and CRI-O
+  only, so without it `/metrics/cadvisor` has no container metrics and the
+  summary API no network stats of the pods.
 
 `tests/cri/kubelet.sh` (`make cri-kubelet`) runs a standalone kubelet
 against `velarx-cri`.  `tests/cri/cluster.sh` (the `cluster` step of
