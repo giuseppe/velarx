@@ -14,6 +14,14 @@
 //! refusals (a swarm on one host allows 127.0.0.0/8).  The bootstrap peers the
 //! operator named are exempt from all of it.
 //!
+//! An IPv6 address that carries an IPv4 one (mapped `::ffff:a.b.c.d`,
+//! compatible `::a.b.c.d`, translated, NAT64 `64:ff9b::/96`, 6to4
+//! `2002::/16`) is judged by the IPv4 address in it: a translator or a tunnel
+//! on the path would deliver there, so an address of gossip cannot name the
+//! loopback or the metadata address of a cloud in one of those forms.  It is
+//! not the table of the registry client (private ranges are allowed here);
+//! see `velarx_addr_core::dial`.
+//!
 //! An address is judged as the TCP transport reads it, and only one of the
 //! form that transport dials is let through (`/ip4|ip6/ADDRESS/tcp/PORT`,
 //! then at most a `/p2p/ID`): libp2p's TCP transport reads the last IP
@@ -28,7 +36,7 @@ use libp2p::core::transport::{DialOpts, ListenerId, TransportError, TransportEve
 use libp2p::core::Transport;
 use libp2p::multiaddr::Protocol;
 use libp2p::Multiaddr;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -233,44 +241,21 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// What an address is that no node of a swarm is reached at.
+/// What an address is that no node of a swarm is reached at (the classes of
+/// `velarx_addr_core::dial`: an IPv6 address that carries an IPv4 one is
+/// judged by the IPv4 address in it).
 fn class(ip: IpAddr) -> Option<Refusal> {
-    match ip {
-        IpAddr::V4(ip) => class4(ip),
-        IpAddr::V6(ip) => class6(ip),
-    }
-}
-
-fn class4(ip: Ipv4Addr) -> Option<Refusal> {
-    let [a, ..] = ip.octets();
-    if ip.is_loopback() {
-        Some(Refusal::Loopback)
-    } else if a == 0 {
-        // ("this network": 0.0.0.0/8)
-        Some(Refusal::Unspecified)
-    } else if ip.is_link_local() {
-        Some(Refusal::LinkLocal)
-    } else if ip.is_multicast() {
-        Some(Refusal::Multicast)
-    } else if a >= 240 {
-        // (class E, and the broadcast address)
-        Some(Refusal::Reserved)
-    } else {
-        None
-    }
-}
-
-fn class6(ip: Ipv6Addr) -> Option<Refusal> {
-    if ip.is_loopback() {
-        Some(Refusal::Loopback)
-    } else if ip.is_unspecified() {
-        Some(Refusal::Unspecified)
-    } else if ip.is_unicast_link_local() {
-        Some(Refusal::LinkLocal)
-    } else if ip.is_multicast() {
-        Some(Refusal::Multicast)
-    } else {
-        None
+    use velarx_addr_core::dial;
+    match match ip {
+        IpAddr::V4(ip) => dial::dial_class_v4(ip.octets()),
+        IpAddr::V6(ip) => dial::dial_class_v6(ip.octets()),
+    } {
+        dial::LOOPBACK => Some(Refusal::Loopback),
+        dial::UNSPECIFIED => Some(Refusal::Unspecified),
+        dial::LINK_LOCAL => Some(Refusal::LinkLocal),
+        dial::MULTICAST => Some(Refusal::Multicast),
+        dial::RESERVED => Some(Refusal::Reserved),
+        _ => None,
     }
 }
 
@@ -427,6 +412,13 @@ mod tests {
             ("169.254.169.254", Refusal::LinkLocal),
             ("fe80::1", Refusal::LinkLocal),
             ("::ffff:169.254.169.254", Refusal::LinkLocal),
+            ("::127.0.0.1", Refusal::Loopback),
+            ("::ffff:0:127.0.0.1", Refusal::Loopback),
+            ("64:ff9b::7f00:1", Refusal::Loopback),
+            ("64:ff9b::a9fe:a9fe", Refusal::LinkLocal),
+            ("2002:a9fe:a9fe::1", Refusal::LinkLocal),
+            ("2002:e000:1::", Refusal::Multicast),
+            ("::ffff:255.255.255.255", Refusal::Reserved),
             ("224.0.0.251", Refusal::Multicast),
             ("ff02::fb", Refusal::Multicast),
             ("0.0.0.0", Refusal::Unspecified),
@@ -448,6 +440,11 @@ mod tests {
             "100.100.100.100",
             "2001:db8::1",
             "::ffff:10.0.0.1",
+            "::10.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::",
+            "fec0::1",
+            "64:ff9b::808:808",
         ] {
             assert_eq!(judge(&f, ip), Ok(()), "{ip}");
         }

@@ -60,3 +60,10 @@ path = "fuzz_targets/p2p_overlay.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "p2p_dial"
+path = "fuzz_targets/p2p_dial.rs"
+test = false
+doc = false
+bench = false

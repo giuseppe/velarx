@@ -11,7 +11,7 @@
 --
 -- Read before this file: AddrCore/Spec.lean.
 import Proved
-import AddrCore.ClaimsOfExamples
+import AddrCore.ClaimsOfTheDial
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each
 -- line below, so Theorems.lean and Spec.lean suffice.
@@ -51,3 +51,18 @@ example : AddrCore.TheNamedV6ClassesAreLocal :=
 example : AddrCore.TheV6Examples :=
   AddrCore.the_v6_examples
 #proved AddrCore.the_v6_examples
+example : AddrCore.TheDialFunctionsAlwaysReturn :=
+  AddrCore.the_dial_functions_always_return
+#proved AddrCore.the_dial_functions_always_return
+example : AddrCore.TheDialClassesAreExactly :=
+  AddrCore.the_dial_classes_are_exactly
+#proved AddrCore.the_dial_classes_are_exactly
+example : AddrCore.TheEmbeddedAddressesHaveTheClassOfTheirV4 :=
+  AddrCore.the_embedded_addresses_have_the_class_of_their_v4
+#proved AddrCore.the_embedded_addresses_have_the_class_of_their_v4
+example : AddrCore.WhatIsRefusedIsLocal :=
+  AddrCore.what_is_refused_is_local
+#proved AddrCore.what_is_refused_is_local
+example : AddrCore.TheDialExamples :=
+  AddrCore.the_dial_examples
+#proved AddrCore.the_dial_examples

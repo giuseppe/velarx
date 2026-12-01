@@ -72,7 +72,7 @@ const EMBEDDED: [(u128, u32, u32); 5] = [
     (0x2002_0000_0000_0000_0000_0000_0000_0000, 16, 80), // 2002::/16: 6to4
 ];
 
-fn v4_number(a: [u8; 4]) -> u32 {
+pub(crate) fn v4_number(a: [u8; 4]) -> u32 {
     let mut n = 0u32;
     let mut i = 0;
     while i < 4 {
@@ -82,7 +82,7 @@ fn v4_number(a: [u8; 4]) -> u32 {
     n
 }
 
-fn v6_number(a: [u8; 16]) -> u128 {
+pub(crate) fn v6_number(a: [u8; 16]) -> u128 {
     let mut n = 0u128;
     let mut i = 0;
     while i < 16 {
@@ -140,6 +140,8 @@ fn embeds_local_v4(n: u128) -> bool {
     }
     false
 }
+
+pub mod dial;
 
 #[cfg(test)]
 mod rules;

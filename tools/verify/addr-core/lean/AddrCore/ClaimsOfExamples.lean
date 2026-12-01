@@ -11,10 +11,6 @@ import AddrCore.ClaimsOfTheNames
 open Aeneas Aeneas.Std Result velarx_addr_core
 namespace AddrCore
 
--- (so that `decide` computes a statement about fixed numbers)
-instance (bits n first len : Nat) : Decidable (InPrefix bits n first len) :=
-  inferInstanceAs (Decidable (_ ∧ _))
-
 instance (n : Nat) : Decidable (IsLocalV4 n) := inferInstanceAs (Decidable (∃ q ∈ LocalV4, _))
 
 instance (n : Nat) : Decidable (IsLocalV6 n) := inferInstanceAs (Decidable (_ ∨ _))

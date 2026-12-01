@@ -28,6 +28,21 @@
 -- NAT64 `64:ff9b::a.b.c.d` and 6to4 `2002:a.b.c.d::` (each with the number of bits the IPv4 address
 -- is from the end of the address).
 --
+--
+-- The second half of this file is about `dial.rs`, the addresses a node does not DIAL.
+--
+-- The dial classes.  A node that dials the addresses its peers tell (identify, gossip, the exchange of
+-- peers) must not be led to the loopback or the metadata address of a cloud.  Its filter (the p2p
+-- service, dial_filter.rs) refuses an address of CLASS 1 loopback, 2 unspecified (this network), 3
+-- link-local, 4 multicast or 5 reserved (240/4 and the broadcast address); class 0 is let through.  It is
+-- narrower than the table of the registry client on purpose: clusters live in private networks, so
+-- 10/8, 172.16/12, 192.168/16, 100.64/10, `fc00::/7`, the deprecated site-local `fec0::/10`, the
+-- documentation, benchmarking and Teredo ranges and the rest of `LocalV4`/`LocalV6` are NOT refused.
+-- An IPv6 address that carries an IPv4 one (the five forms of `Embedded`) is judged by the IPv4
+-- address inside, in the same table: a translator (NAT64) or a tunnel (6to4) on the path would deliver
+-- to it, so `::ffff:127.0.0.1`, `::127.0.0.1`, `64:ff9b::7f00:1` and `2002:7f00:1::` are loopback.  A
+-- gossip address is not required to be global unicast.
+--
 -- Total correctness: each claim says that the function RETURNS (no panic, no overflow, no byte read
 -- outside the address) and what its answer is.  Nothing is assumed of an address beyond its length.
 --
@@ -79,6 +94,18 @@
 --                                         local, `fd00:ec2::254` is local; the DNS of Google and of
 --                                         Cloudflare and the forms of 8.8.8.8 are public; the edges
 --
+--   The dial classes (dial.rs: the addresses a peer tells, which the p2p node does not dial)
+--     TheDialFunctionsAlwaysReturn        `dial_class_v4` and `dial_class_v6` return, whatever the bytes
+--     TheDialClassesAreExactly            the class of an address is exactly the one of the table
+--                                         `DialV4` / `DialV6`, or of the IPv4 address inside a form of
+--                                         `Embedded`
+--     TheEmbeddedAddressesHaveTheClassOfTheirV4
+--                                         compatible, mapped, translated, NAT64 and 6to4 forms are
+--                                         refused as the IPv4 address inside is (`::1` apart)
+--     WhatIsRefusedIsLocal                an address that is refused is local for `local_v4`/`local_v6`
+--     TheDialExamples                     private networks are not refused; the forms of 127.0.0.1,
+--                                         169.254.169.254 and 10.0.0.1 and the classes of the edges
+--
 --   Trusted: Charon and Aeneas (../../pins) and Lean; the crate calls the standard library for the
 --   length of a slice only, which Aeneas models; no model is written by hand.
 --
@@ -94,7 +121,10 @@
 --     (names, URLs, literals) and what is done with the answer: that is the registry client's
 --     (netpolicy.rs); this crate judges one address, the same answer for the same bytes, and says
 --     nothing of two addresses of one name;
---   - that an address that is public is safe: only that it is in none of the ranges of the table.
+--   - that an address that is public is safe: only that it is in none of the ranges of the table;
+--   - for the dial classes: Teredo (2001::/32) and the forms the crate does not know are not looked
+--     inside; what the shell does with a class (the allow rules of the operator, the bootstrap peers,
+--     the addresses of the interfaces of the node) is the shell's.
 --
 -- Notation:
 --   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
@@ -373,5 +403,126 @@ def TheV6Examples : Prop :=
         Ipv6 0xfe7f 0xffff 0xffff 0xffff 0xffff 0xffff 0xffff 0xffff,
         Ipv6 0xfbff 0xffff 0xffff 0xffff 0xffff 0xffff 0xffff 0xffff, Ipv6 0x64 0xff9b 2 0 0 0 0 0,
         Ipv6 0x64 0xff9b 0 1 0 0 0 0] → r = false) ⦄
+
+/-! ### Which addresses a node does not dial (`dial.rs`) -/
+
+-- (so that `decide` computes a statement about fixed numbers)
+instance (bits n first len : Nat) : Decidable (InPrefix bits n first len) :=
+  inferInstanceAs (Decidable (_ ∧ _))
+
+/-- The classes of the IPv4 prefixes the node does not dial, as (first address, length, class), with the
+class as the code of `dial.rs` gives it: 1 loopback, 2 unspecified (this network), 3 link-local,
+4 multicast, 5 reserved (with the broadcast address).  No other address is refused: 0 is not refused.
+The prefixes do not overlap. -/
+def DialV4 : List (Nat × Nat × Nat) :=
+  [(Ipv4 127 0 0 0, 8, 1), (Ipv4 0 0 0 0, 8, 2), (Ipv4 169 254 0 0, 16, 3), (Ipv4 224 0 0 0, 4, 4),
+   (Ipv4 240 0 0 0, 4, 5)]
+
+/-- The classes of the IPv6 addresses the node does not dial by their own bits: `::1` (1), `::` (2),
+`fe80::/10` (3) and `ff00::/8` (4).  The unique local `fc00::/7` and the site-local `fec0::/10` are not
+among them. -/
+def DialV6 : List (Nat × Nat × Nat) :=
+  [(Ipv6 0 0 0 0 0 0 0 1, 128, 1), (Ipv6 0 0 0 0 0 0 0 0, 128, 2), (Ipv6 0xfe80 0 0 0 0 0 0 0, 10, 3),
+   (Ipv6 0xff00 0 0 0 0 0 0 0, 8, 4)]
+
+/-- The class a number `n` of an address of `bits` bits has in a table of (first, length, class): the
+class of the prefix it is in, 0 when it is in none (the prefixes of a table do not overlap, except
+that `::1` is in `::/96`; the first entry of the table is the one that counts). -/
+def ClassOf (bits n : Nat) : List (Nat × Nat × Nat) → Nat
+  | [] => 0
+  | q :: rest => if InPrefix bits n q.1 q.2.1 then q.2.2 else ClassOf bits n rest
+
+/-- The class of an IPv6 address of the number `n` that is in a form of `Embedded` (the first form it
+is in): the class of the IPv4 address inside it, in `DialV4`.  0 when it is in no form. -/
+def EmbeddedClass (n : Nat) : List (Nat × Nat × Nat) → Nat
+  | [] => 0
+  | e :: rest => if InPrefix 128 n e.1 e.2.1 then ClassOf 32 (EmbeddedV4 n e.2.2) DialV4
+      else EmbeddedClass n rest
+
+/-- The class of an IPv6 address of the number `n`: its own class in `DialV6` if it has one, else the
+class of the IPv4 address inside it when it is in a form of `Embedded`, else 0. -/
+def DialClassV6 (n : Nat) : Nat :=
+  if ClassOf 128 n DialV6 ≠ 0 then ClassOf 128 n DialV6 else EmbeddedClass n Embedded
+
+/-- **The dial functions always return.**  `dial_class_v4` for every 4 bytes and `dial_class_v6` for
+every 16 bytes: no panic, no overflow, no byte read outside the address. -/
+def TheDialFunctionsAlwaysReturn : Prop :=
+  (∀ a : Std.Array Std.U8 4#usize, dial.dial_class_v4 a ⦃ _ => True ⦄) ∧
+  (∀ a : Std.Array Std.U8 16#usize, dial.dial_class_v6 a ⦃ _ => True ⦄)
+
+/-- **The class of an address, exactly.**  `dial_class_v4` returns, and answers the class of the prefix
+of `DialV4` the address is in (0 when it is in none).  `dial_class_v6` returns, and answers
+`DialClassV6`: the class of `::1`, `::`, `fe80::/10` or `ff00::/8` when it is in one; else, when it
+is in a form of `Embedded` (compatible `::a.b.c.d`, mapped `::ffff:a.b.c.d`, translated, NAT64
+`64:ff9b::a.b.c.d`, 6to4 `2002:a.b.c.d::`, the same forms as for the registry), the class of the IPv4
+address inside; else 0.  Private networks (10/8, 172.16/12, 192.168/16, 100.64/10, `fc00::/7`,
+`fec0::/10`), documentation, benchmarking and Teredo have class 0, unlike for `local_v4` and
+`local_v6`, which refuse them.
+
+Not said: that the classes are the right ones (they are the list of the crate, stated again); what
+the shell does with a class (it refuses a dial, counts it and logs it; it lets an address through
+that an operator allows, and the bootstrap peers). -/
+def TheDialClassesAreExactly : Prop :=
+  (∀ a : Std.Array Std.U8 4#usize, dial.dial_class_v4 a ⦃ r => r.val = ClassOf 32 (Number a.val) DialV4 ⦄) ∧
+  (∀ a : Std.Array Std.U8 16#usize, dial.dial_class_v6 a ⦃ r => r.val = DialClassV6 (Number a.val) ⦄)
+
+/-- **An address that embeds an IPv4 one has its class** (the decision of this module).  For every
+form `e` of `Embedded` (compatible, mapped, translated, NAT64, 6to4), every IPv6 address `a` in it and
+the 4 bytes `b` of IPv4 address inside it, `dial_class_v6 a` is `dial_class_v4 b`: whatever the other
+bits of `a` are.  So `::ffff:127.0.0.1`, `::127.0.0.1`, `64:ff9b::7f00:1` and `2002:7f00:1::` are
+loopback as 127.0.0.1 is, and `::ffff:10.0.0.1` is not refused as 10.0.0.1 is not.  The one address
+that is not judged by the four bytes in it is `::1`, which is loopback and not the compatible form of
+0.0.0.1 (this network).
+
+Not said: forms the crate does not know (ISATAP, a NAT64 prefix of the network other than
+`64:ff9b::/96`, Teredo). -/
+def TheEmbeddedAddressesHaveTheClassOfTheirV4 : Prop :=
+  ∀ (a : Std.Array Std.U8 16#usize) (b : Std.Array Std.U8 4#usize), ∀ e ∈ Embedded,
+    EmbedsIn a.val b.val e → Number a.val ≠ 1 →
+    dial.dial_class_v4 b ⦃ s => dial.dial_class_v6 a ⦃ r => r = s ⦄ ⦄
+
+/-- **What is refused is local.**  An address whose class is not 0 is local for `local_v4` or
+`local_v6` too: the dial classes are a part of the table of the registry client, and the two differ
+only in the networks that are local and not refused here (the private ones, documentation,
+benchmarking, Teredo, `fec0::/10`, `fc00::/7`, and the rest of `LocalV4` and `LocalV6`).
+
+Not said: the converse (it does not hold, on purpose). -/
+def WhatIsRefusedIsLocal : Prop :=
+  (∀ a : Std.Array Std.U8 4#usize, dial.dial_class_v4 a ⦃ c => local_v4 a ⦃ l => c.val ≠ 0 → l = true ⦄ ⦄) ∧
+  (∀ a : Std.Array Std.U8 16#usize, dial.dial_class_v6 a ⦃ c => local_v6 a ⦃ l => c.val ≠ 0 → l = true ⦄ ⦄)
+
+/-- **Dial examples.**  `dial_class_v4` and `dial_class_v6` return, and answer
+- class 0 (not refused) for the private and shared networks 10.0.0.1, 172.16.0.1, 192.168.1.1,
+  100.64.0.1, for 192.0.2.1 and 198.18.0.1, for 8.8.8.8, for `fd00::1`, `fec0::1`, `2001:db8::1`,
+  `2001:4860:4860::8888`, and for the forms of 10.0.0.1 and 8.8.8.8 (`::ffff:10.0.0.1`, `::10.0.0.1`,
+  `64:ff9b::a00:1`, `2002:a00:1::`, `::ffff:8.8.8.8`);
+- class 1 for 127.0.0.1, `::1` and the forms of 127.0.0.1 (`::ffff:7f00:1`, `::7f00:1`,
+  `::ffff:0:7f00:1`, `64:ff9b::7f00:1`, `2002:7f00:1::`);
+- class 3 for 169.254.169.254, `fe80::1` and the forms of the metadata address (`::ffff:a9fe:a9fe`,
+  `::a9fe:a9fe`, `64:ff9b::a9fe:a9fe`, `2002:a9fe:a9fe::`);
+- class 2 for 0.0.0.0, `::`, class 4 for 224.0.0.251, `ff02::fb`, class 5 for 255.255.255.255 and
+  240.0.0.1.
+
+Not said: other addresses (the claims above are for all). -/
+def TheDialExamples : Prop :=
+  (∀ a : Std.Array Std.U8 4#usize, dial.dial_class_v4 a ⦃ r =>
+    (Number a.val ∈ [Ipv4 10 0 0 1, Ipv4 172 16 0 1, Ipv4 192 168 1 1, Ipv4 100 64 0 1, Ipv4 192 0 2 1,
+        Ipv4 198 18 0 1, Ipv4 8 8 8 8] → r.val = 0) ∧
+    (Number a.val = Ipv4 127 0 0 1 → r.val = 1) ∧ (Number a.val = Ipv4 0 0 0 0 → r.val = 2) ∧
+    (Number a.val = Ipv4 169 254 169 254 → r.val = 3) ∧ (Number a.val = Ipv4 224 0 0 251 → r.val = 4) ∧
+    (Number a.val ∈ [Ipv4 255 255 255 255, Ipv4 240 0 0 1] → r.val = 5) ⦄) ∧
+  (∀ a : Std.Array Std.U8 16#usize, dial.dial_class_v6 a ⦃ r =>
+    (Number a.val ∈ [Ipv6 0xfd00 0 0 0 0 0 0 1, Ipv6 0xfec0 0 0 0 0 0 0 1, Ipv6 0x2001 0xdb8 0 0 0 0 0 1,
+        Ipv6 0x2001 0x4860 0x4860 0 0 0 0 0x8888, Ipv6 0 0 0 0 0 0xffff 0x0a00 1, Ipv6 0 0 0 0 0 0 0x0a00 1,
+        Ipv6 0x64 0xff9b 0 0 0 0 0x0a00 1, Ipv6 0x2002 0x0a00 1 0 0 0 0 0,
+        Ipv6 0 0 0 0 0 0xffff 0x0808 0x0808] → r.val = 0) ∧
+    (Number a.val ∈ [Ipv6 0 0 0 0 0 0 0 1, Ipv6 0 0 0 0 0 0xffff 0x7f00 1, Ipv6 0 0 0 0 0 0 0x7f00 1,
+        Ipv6 0 0 0 0 0xffff 0 0x7f00 1, Ipv6 0x64 0xff9b 0 0 0 0 0x7f00 1,
+        Ipv6 0x2002 0x7f00 1 0 0 0 0 0] → r.val = 1) ∧
+    (Number a.val = Ipv6 0 0 0 0 0 0 0 0 → r.val = 2) ∧
+    (Number a.val ∈ [Ipv6 0xfe80 0 0 0 0 0 0 1, Ipv6 0 0 0 0 0 0xffff 0xa9fe 0xa9fe,
+        Ipv6 0 0 0 0 0 0 0xa9fe 0xa9fe, Ipv6 0x64 0xff9b 0 0 0 0 0xa9fe 0xa9fe,
+        Ipv6 0x2002 0xa9fe 0xa9fe 0 0 0 0 0] → r.val = 3) ∧
+    (Number a.val = Ipv6 0xff02 0 0 0 0 0 0 0xfb → r.val = 4) ⦄)
 
 end AddrCore

@@ -8,7 +8,13 @@ use crate::{GossipDiscovery, GossipMessage};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 4] = ["p2p_gossip", "p2p_revocations", "p2p_tunnel", "p2p_overlay"];
+pub const TARGETS: [&str; 5] = [
+    "p2p_gossip",
+    "p2p_revocations",
+    "p2p_tunnel",
+    "p2p_overlay",
+    "p2p_dial",
+];
 
 /// Run the target `name` on `data`; false for a name that is no target.
 pub fn run(name: &str, data: &[u8]) -> bool {
@@ -17,6 +23,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "p2p_revocations" => revocations(data),
         "p2p_tunnel" => tunnel(data),
         "p2p_overlay" => overlay(data),
+        "p2p_dial" => dial(data),
         _ => return false,
     }
     true
@@ -133,5 +140,63 @@ pub fn overlay(data: &[u8]) {
         assert_eq!(packet[38..42], 0x0ac8_0101u32.to_be_bytes());
         assert_eq!(reply[..6], packet[22..28]);
         assert_eq!(reply[6..12], mac);
+    }
+}
+
+/// The addresses a peer gives to dial: the bytes are an address of a peer
+/// (a multiaddress), and, for the first sixteen of them, an IP address.  The
+/// filter judges both without a panic, and the IPv6 forms that carry an IPv4
+/// address (mapped, NAT64, 6to4) are judged as the IPv4 address they carry.
+pub fn dial(data: &[u8]) {
+    use crate::dial_filter::{DialFilter, Rules};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let filter = DialFilter::with_own(
+        Rules::default(),
+        &[],
+        Default::default(),
+        Box::new(Vec::new),
+    );
+    if let Ok(addr) = libp2p::Multiaddr::try_from(data.to_vec()) {
+        let _ = filter.check(&addr);
+    }
+    let mut octets = [0u8; 16];
+    let n = data.len().min(16);
+    octets[..n].copy_from_slice(&data[..n]);
+    let _ = filter.judge(IpAddr::V6(Ipv6Addr::from(octets)));
+    let v4 = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
+    let alike = filter.judge(IpAddr::V4(v4));
+    let [a, b, c, d] = v4.octets();
+    let mapped = Ipv6Addr::new(
+        0,
+        0,
+        0,
+        0,
+        0,
+        0xffff,
+        u16::from_be_bytes([a, b]),
+        u16::from_be_bytes([c, d]),
+    );
+    let nat64 = Ipv6Addr::new(
+        0x64,
+        0xff9b,
+        0,
+        0,
+        0,
+        0,
+        u16::from_be_bytes([a, b]),
+        u16::from_be_bytes([c, d]),
+    );
+    let to4 = Ipv6Addr::new(
+        0x2002,
+        u16::from_be_bytes([a, b]),
+        u16::from_be_bytes([c, d]),
+        0,
+        0,
+        0,
+        0,
+        1,
+    );
+    for form in [mapped, nat64, to4] {
+        assert_eq!(filter.judge(IpAddr::V6(form)), alike, "{form}");
     }
 }

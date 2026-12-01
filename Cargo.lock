@@ -5321,6 +5321,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "velarx",
+ "velarx-addr-core",
  "velarx-base",
  "velarx-config",
  "velarx-content",
