@@ -1235,12 +1235,9 @@ pub struct CreateVolume {
 
 /// Move the directory `from` to `to`, which must not be there.
 fn move_into_place(from: &Path, to: &Path, name: &str) -> VolumeResult<()> {
-    use rustix::fs::{renameat_with, RenameFlags, CWD};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|e| match e {
-        rustix::io::Errno::EXIST | rustix::io::Errno::NOTEMPTY => {
-            VolumeError::AlreadyExists(name.to_string())
-        }
-        e => io::Error::from(e).into(),
+    velarx_sys::unnamed::rename_noreplace_path(from, to).map_err(|e| match e.raw_os_error() {
+        Some(libc::EEXIST | libc::ENOTEMPTY) => VolumeError::AlreadyExists(name.to_string()),
+        _ => e.into(),
     })
 }
 
@@ -1879,6 +1876,27 @@ fn mount_volume(m: &VolumeMount, target: &Path) -> VolumeResult<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A volume directory is put in place only where none is, on any file
+    /// system: one without RENAME_NOREPLACE too.
+    #[test]
+    fn a_volume_is_never_put_over_another() {
+        for pretend in [0, velarx_sys::unnamed::NO_NOREPLACE] {
+            let _p = velarx_sys::unnamed::pretend_missing(pretend);
+            let dir = tempfile::tempdir().unwrap();
+            let p = |n: &str| dir.path().join(n);
+            for d in ["new", "there"] {
+                std::fs::create_dir_all(p(d).join(super::VOLUME_DATA)).unwrap();
+            }
+            assert!(matches!(
+                super::move_into_place(&p("new"), &p("there"), "there"),
+                Err(super::VolumeError::AlreadyExists(_))
+            ));
+            assert!(p("new").exists() && p("there").join(super::VOLUME_DATA).exists());
+            super::move_into_place(&p("new"), &p("v"), "v").unwrap();
+            assert!(!p("new").exists() && p("v").join(super::VOLUME_DATA).exists());
+        }
+    }
+
     /// A host path of a mount given as values is the path, whatever it
     /// holds; the text of `-v` cannot say a colon in it.
     #[test]

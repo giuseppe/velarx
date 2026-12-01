@@ -797,15 +797,15 @@ async fn read_whole(
     size: u64,
 ) -> Result<File, ImageError> {
     use std::io::Write;
-    let file = File::from(
-        rustix::fs::openat(
-            scratch,
-            ".",
-            rustix::fs::OFlags::TMPFILE | rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::from_raw_mode(0o600),
-        )
-        .map_err(std::io::Error::from)?,
-    );
+    use std::os::fd::AsFd;
+    let file = velarx_sys::unnamed::open(
+        scratch.as_fd(),
+        ".",
+        rustix::fs::OFlags::RDWR,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        false,
+    )?
+    .into_file();
     let mut hash = velarx_types::digest::DigestWriter::for_digest(digest);
     let mut to = &file;
     pool.blob(digest, size, &mut |data| {

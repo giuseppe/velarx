@@ -2857,25 +2857,36 @@ mod tests {
     /// The probe of a store on a tmpfs gets an answer of the kernel, not an
     /// error, and leaves nothing: no from a kernel that reads the image only
     /// through `read_folio`, which a tmpfs has not, yes from a newer one
-    /// (Linux 7.4 mounts it).  As root, where `/dev/shm` is a tmpfs.
+    /// (Linux 7.4 mounts it).  As root, on a tmpfs mounted for the test.
     #[test]
     fn the_probe_of_a_store_on_tmpfs_answers() {
-        let shm = Path::new("/dev/shm");
-        let on_tmpfs = rustix::fs::statfs(shm).is_ok_and(|s| s.f_type == libc::TMPFS_MAGIC);
-        if !velarx_base::ids::rootful().unwrap_or(false) || !on_tmpfs {
-            return eprintln!("skipped: needs root and /dev/shm on a tmpfs");
+        if !velarx_base::ids::rootful().unwrap_or(false) {
+            return eprintln!("skipped: needs root");
         }
-        let tmp = tempfile::tempdir_in(shm).unwrap();
-        let objects = tmp.path().join("objects");
-        let answer = file_backed_erofs(&objects);
-        eprintln!("a store on tmpfs: {answer:?}");
-        assert!(answer.unwrap().is_some());
-        assert_eq!(
-            std::fs::read_dir(cfs::images_dir(&objects))
-                .unwrap()
-                .count(),
-            0
-        );
+        velarx_base::testing::in_child(|| {
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            let tmp = tempfile::tempdir().unwrap();
+            rustix::mount::mount(
+                "t",
+                tmp.path(),
+                "tmpfs",
+                rustix::mount::MountFlags::empty(),
+                None,
+            )
+            .unwrap();
+            let objects = tmp.path().join("objects");
+            let answer = file_backed_erofs(&objects);
+            eprintln!("a store on tmpfs: {answer:?}");
+            assert!(answer.unwrap().is_some());
+            assert_eq!(
+                std::fs::read_dir(cfs::images_dir(&objects))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        });
     }
 
     /// An image that does not fit the digests of an enforced start is refused

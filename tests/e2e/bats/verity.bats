@@ -267,7 +267,9 @@ teardown_file () {
 # fs-verity required: a store on a file system without it is refused
 @test "a store without fs-verity is refused when it is required" {
     config req-xfs "$WORKDIR/req-xfs" "fsverity_require = true"
-    findmnt -no FSTYPE -T "$WORKDIR" | grep -qv '^ext4$\|^btrfs$\|^f2fs$' ||
+    command -v fsverity > /dev/null || skip "no fsverity tool to try fs-verity in $WORKDIR"
+    echo probe > "$WORKDIR/verity-probe"
+    ! fsverity enable "$WORKDIR/verity-probe" 2> /dev/null ||
         skip "the store without fs-verity: $WORKDIR has it"
     start_daemon req-xfs
     check "a store without fs-verity is refused when it is required" 1 $?

@@ -349,7 +349,7 @@ impl Verified {
                             Ok((object.clone(), Some(staging.dir.join(rel))))
                         }
                         Prepared::Copy { file, object, .. } => {
-                            Ok((object.clone(), Some(velarx_sys::fd::proc_path(file))))
+                            Ok((object.clone(), Some(velarx_sys::fd::proc_path(&**file))))
                         }
                     })
                     .collect()
@@ -693,7 +693,7 @@ enum Prepared {
     Copy {
         rel: String,
         meta: std::fs::Metadata,
-        file: File,
+        file: super::unnamed::Unnamed,
         object: Object,
     },
 }
@@ -1098,8 +1098,7 @@ fn prepare_one(
         seen.merkle = dig_of(&verity.finish());
         seen.content = hash.map(|c| dig(&c.finalize()));
         io::Write::flush(&mut writer)?;
-        let tmp = velarx_sys::fd::reopen_read_only(&writer)?;
-        drop(writer);
+        let tmp = writer.reopen_read_only()?;
         match manager
             .as_ref()
             .map(|m| m.enable_file(&tmp, Path::new(rel)))
@@ -1171,7 +1170,9 @@ fn prepare_one(
     // (more copies than descriptors to keep: this one is made durable by
     // itself and named at once, which is no less safe)
     tmp.sync_data()?;
-    done(link_copy(dir, rel, &tmp, &meta, &object, store)?)
+    let step = link_copy(dir, rel, &tmp, &meta, &object, store)?;
+    drop(tmp);
+    done(step)
 }
 
 /// The step of a file that is linked by its inode: kept for the link that

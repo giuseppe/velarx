@@ -286,14 +286,14 @@ impl Inner {
         if self.has_blob(object, digest) {
             return Ok(false);
         }
-        let file = rustix::fs::openat(
+        let mut file = velarx_sys::unnamed::open(
             dir.as_fd(),
             ".",
-            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+            OFlags::WRONLY,
             FileMode::from_raw_mode(0o644),
+            true,
         )
         .map_err(|e| failed(format!("a file in the destination: {e}")))?;
-        let mut file = File::from(file);
         let copied = io::copy(
             &mut Exact {
                 inner: data,
@@ -312,14 +312,14 @@ impl Inner {
     /// A file of the destination directory with `bytes`, given its name once
     /// the bytes are in it; it was there: false.
     fn put_file(&self, name: &str, bytes: &[u8]) -> Result<bool, PusherError> {
-        let file = rustix::fs::openat(
+        let mut file = velarx_sys::unnamed::open(
             self.dest.as_fd(),
             ".",
-            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+            OFlags::WRONLY,
             FileMode::from_raw_mode(0o644),
+            true,
         )
         .map_err(|e| failed(format!("a file in the destination: {e}")))?;
-        let mut file = File::from(file);
         file.write_all(bytes).map_err(failed)?;
         link_new(&file, self.dest.as_fd(), name).map_err(failed)
     }

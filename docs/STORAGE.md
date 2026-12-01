@@ -336,13 +336,55 @@ replaced while it was mounted may be seen as it was until the client looks
 again (the `actimeo` of the mount).  A container that runs keeps the files
 it has open, on NFSv4; on NFSv3 a file removed on the server is `ESTALE`.
 
-The store velarx writes to cannot be on NFS: every file added to a store
-starts as a file without a name (`O_TMPFILE`), which NFS does not have.
-Nor can `[server] root_dir`: the writable layer of a container is the upper
-directory of an overlay, which refuses one on a network file system, and a
-volume is put in place with a rename NFS does not have.  The engine refuses
-either at its start, before it makes anything there, and the error says
-so.
+The store velarx writes to can be on NFS too, and so can `[server]
+root_dir`, as far as the kernel allows (see the next section): pulls, runs,
+removals and prunes work with a store there.  The kernel's own limits stay:
+an overlay takes no upper directory on a network file system, so a
+container whose writable layer would be in such a `root_dir` does not
+start, and its error is the error of the mount (`fsconfig_create failed:
+...`); fs-verity is not there, so nothing is enforced by the kernel (see
+"Security properties and limits"); a `hard` mount blocks while its server
+does not answer.
+
+### What a file system needs to hold a store or root_dir
+
+The engine asks the file system of the store it writes and of `[server]
+root_dir` for what it needs by trying it there when it starts, with a file
+of a unique name that it removes: a feature that is missing is refused at
+the start, with an error that names the directory and the feature (`the
+store /x: its file system has no file locks (flock), which velarx needs
+there (...)`), before anything is made there.  Nothing is decided by the
+kind of the file system.
+
+| needed | where | for |
+|---|---|---|
+| files created exclusively (`O_EXCL`) | store, root_dir | every new file and lock file |
+| hard links (`link`) | store | an object gets its name in the pool by a link |
+| file locks (`flock`) | store, root_dir | `users.lock`, `storage.lock`, the holds of the staging, `volumes.lock` |
+| record locks (`fcntl`) | store | the database (`db.sqlite`) |
+| a sync of a directory (`fsync`) | store, root_dir | durable names |
+| extended attributes `user.*` (in a user namespace) or `trusted.*` | root_dir | what an overlay keeps in its upper directory |
+
+Two calls have another way, used where the kernel answers `EOPNOTSUPP` or
+`EINVAL`, and are not asked:
+
+* **Files with no name (`O_TMPFILE`).**  A file that is written before it
+  gets its name is made as `.velarx-tmp-<unique>` with `O_EXCL` in the same
+  directory instead, written the same way, linked to its name and its
+  temporary name removed.  Its writer holds an `flock` on it until then:
+  the sweep of the staging at the start and by the collection removes the
+  temporary files nobody holds (a writer that died), and the pool's own
+  sweep those in the pool.  A file that is never to be named loses its
+  temporary name at once.
+* **Renames that never replace (`RENAME_NOREPLACE`).**  A file is linked to
+  the new name (which fails where the name exists) and its old name
+  removed; a directory (a hold of the staging, a volume) is renamed, which
+  the kernel refuses over a directory that has entries: the directories
+  moved so are never empty.
+
+What only a mount can tell (whether an overlay takes an upper directory
+there) is not tried at the start: the first container start fails with the
+error of the mount.
 
 ### Additional image stores are the driver's business
 
@@ -402,7 +444,9 @@ What the design gives:
   untrusted: everything they send is verified, and a lazy file is verified
   chunk by chunk and as a whole.
 * **Immutability where the file system has fs-verity.**  Files of the store
-  (0555: read-only, executable for an overlay on NFS) and the images in `composefs/` have fs-verity enabled before they
+  (0555: read-only, and executable by an overlay that opens one to execute
+  it with its own credentials) and the images in `composefs/` have
+  fs-verity enabled before they
   have their names.  No process can write them, including by an old
   descriptor, and the kernel checks every page against the Merkle tree.
 * **The kernel enforces the image.**  With `verity=on` overlayfs refuses a file

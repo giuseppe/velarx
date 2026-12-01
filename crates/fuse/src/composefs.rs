@@ -214,7 +214,7 @@ pub enum LayerUse {
 /// [`open_layer_image`] have it shared).  Any other failure than a held lock
 /// is an error: a collection that cannot tell removes nothing.
 pub fn lock_unused_layer_image(path: &Path) -> std::io::Result<LayerUse> {
-    use rustix::fs::{flock, FlockOperation, Mode, OFlags};
+    use rustix::fs::{FlockOperation, Mode, OFlags};
     let file = match rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
         Ok(fd) => std::fs::File::from(fd),
         Err(rustix::io::Errno::NOENT) => return Ok(LayerUse::Unused(None)),
@@ -225,11 +225,11 @@ pub fn lock_unused_layer_image(path: &Path) -> std::io::Result<LayerUse> {
             ))
         }
     };
-    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(LayerUse::Unused(Some(file))),
-        Err(rustix::io::Errno::WOULDBLOCK) => Ok(LayerUse::InUse),
+    match velarx_sys::flock::flock_exclusive(file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(file) => Ok(LayerUse::Unused(Some(file))),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(LayerUse::InUse),
         Err(e) => Err(std::io::Error::new(
-            std::io::Error::from(e).kind(),
+            e.kind(),
             format!("{}: {e}", path.display()),
         )),
     }

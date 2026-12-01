@@ -857,7 +857,7 @@ fn an_idmap_that_cannot_be_made_fails_the_start_with_the_reason() {
                     &mut m,
                     &[
                         "image mount /data0",
-                        "tmpfs",
+                        "this mount",
                         "idmapped already",
                         "storage driver must deliver",
                     ],
@@ -869,7 +869,7 @@ fn an_idmap_that_cannot_be_made_fails_the_start_with_the_reason() {
             let mut m = start_with(&mut fx, &[&r, &volume]);
             refused(
                 &mut m,
-                &["image mount /data0", "tmpfs", "rootless", "`applied`"],
+                &["image mount /data0", "this mount", "rootless", "`applied`"],
             );
         }
         assert!(!v[0].exists());

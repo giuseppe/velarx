@@ -13,7 +13,7 @@
 
 use super::varlink::{check_args, refused};
 use super::{EngineError, Result};
-use rustix::fs::{linkat, openat, unlinkat, AtFlags, Mode, OFlags, CWD};
+use rustix::fs::{linkat, unlinkat, AtFlags, Mode, OFlags, CWD};
 use std::ffi::OsStr;
 use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
@@ -137,18 +137,19 @@ impl Checkpoints {
     }
 
     /// A file without a name in `dir`, to be linked when it is whole.
-    fn unnamed(&self, dir: &impl AsFd) -> Result<OwnedFd> {
-        openat(
-            dir,
+    fn unnamed(&self, dir: &impl AsFd) -> Result<velarx_sys::unnamed::Unnamed> {
+        velarx_sys::unnamed::open(
+            dir.as_fd(),
             ".",
-            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+            OFlags::WRONLY,
             Mode::from_raw_mode(0o600),
+            true,
         )
-        .map_err(|e| self.made(e))
+        .map_err(|e| EngineError::Other(format!("a file in {}: {e}", self.path.display())))
     }
 
     /// Give the file `file` the name `name` in `dir`, which has to be new.
-    fn link(&self, dir: &impl AsFd, file: &OwnedFd, name: &OsStr) -> Result<()> {
+    fn link(&self, dir: &impl AsFd, file: &impl AsFd, name: &OsStr) -> Result<()> {
         linkat(
             CWD,
             velarx_sys::fd::proc_str(&file).as_str(),
@@ -174,7 +175,7 @@ impl Checkpoints {
     /// The engine writes the archive of the checkpoint of `container`, which
     /// goes on running (or stays paused), in a file without a name, which is
     /// returned.
-    async fn dump(&self, dir: &impl AsFd, container: &str) -> Result<OwnedFd> {
+    async fn dump(&self, dir: &impl AsFd, container: &str) -> Result<velarx_sys::unnamed::Unnamed> {
         let file = self.unnamed(dir)?;
         // (the engine writes in a descriptor of the same file)
         let given = rustix::io::fcntl_dupfd_cloexec(&file, 3).map_err(|e| self.made(e))?;
@@ -248,7 +249,7 @@ impl Checkpoints {
         dir: &impl AsFd,
         containers: &'a [String],
         paused: &mut Vec<&'a String>,
-    ) -> Result<Vec<OwnedFd>> {
+    ) -> Result<Vec<velarx_sys::unnamed::Unnamed>> {
         let mut conn = self.connect().await?;
         // (the engine resumes them itself if this process is gone by then,
         // or the call that paused one did not answer)

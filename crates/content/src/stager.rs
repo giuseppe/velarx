@@ -101,9 +101,12 @@ pub(crate) fn open_beneath(dir: BorrowedFd<'_>, rel: &str, make: bool) -> io::Re
     }
 }
 
-/// A file being written: no name, nobody else can open it.
+/// A file being written: no name, nobody else can open it (where the file
+/// system has no files with no name, a temporary name in `incoming/`, which
+/// goes when the file is named, and with the staging otherwise: see
+/// [`velarx_sys::unnamed`]).
 pub struct Unnamed {
-    file: File,
+    file: velarx_sys::unnamed::Unnamed,
     size: u64,
     /// The digest of the content the table gives besides its fs-verity
     /// digest (none: the writer names the file by what it wrote), and the
@@ -135,18 +138,19 @@ impl Unnamed {
     /// file of `size` bytes.
     pub fn begin(staging: BorrowedFd<'_>, size: u64) -> io::Result<Self> {
         let incoming = open_beneath(staging, "incoming", true)?;
-        let fd = rustix::fs::openat(
-            &incoming,
+        let file = velarx_sys::unnamed::open(
+            incoming.as_fd(),
             ".",
-            OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
+            OFlags::RDWR,
             // (writable by its owner: the kernel wants write access to enable
             // fs-verity.  The mode is the engine's to make read-only, when it
             // opens the file: no fetcher's seccomp list has `chmod`, so one
             // that kept a descriptor cannot change it afterwards)
             Mode::from_raw_mode(0o600),
+            true,
         )?;
         Ok(Self {
-            file: File::from(fd),
+            file,
             size,
             content: None,
         })
@@ -167,7 +171,7 @@ impl Unnamed {
             rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
         )?;
         Ok(Self {
-            file: File::from(fd),
+            file: File::from(fd).into(),
             size,
             content: None,
         })
@@ -243,19 +247,29 @@ impl Unnamed {
         name: &Name,
         verity: bool,
     ) -> Result<(bool, File), StageError> {
-        let ro = self.sealed(name, verity)?;
+        let ro = self.seal(name, verity)?;
         let hex = name.digest().hex();
         let files = open_beneath(staging, "files", true)?;
         let prefix = open_beneath(files.as_fd(), &hex[..2], true)?;
         let made = link_new(&ro, prefix.as_fd(), &hex[2..])?;
-        Ok((made, ro))
+        Ok((made, ro.into_file()))
     }
 
     /// The file is complete: fs-verity is enabled on it when `verity` (which
     /// wants no writer: it is opened again read-only), and it is checked
     /// against `name`.  It has no name: what takes it from here gives it one,
-    /// or reads it through the descriptor.
-    pub fn sealed(mut self, name: &Name, verity: bool) -> Result<File, StageError> {
+    /// or reads it through the descriptor (a temporary name stays with the
+    /// staging).
+    pub fn sealed(self, name: &Name, verity: bool) -> Result<File, StageError> {
+        Ok(self.seal(name, verity)?.into_file_keeping_name()?)
+    }
+
+    /// [`Unnamed::sealed`], with the temporary name.
+    fn seal(
+        mut self,
+        name: &Name,
+        verity: bool,
+    ) -> Result<velarx_sys::unnamed::Unnamed, StageError> {
         let alg = name.digest().alg();
         // (the length is made only where the writes left it short, a file
         // that ends in a hole: a `ftruncate` is a transaction of the file
@@ -271,8 +285,7 @@ impl Unnamed {
         // (without fs-verity nothing is gained by a second descriptor of the
         // file: whoever is given it copies what it reads)
         let file = if verity {
-            let file = velarx_sys::fd::reopen_read_only(&self.file)?;
-            drop(self.file);
+            let file = self.file.reopen_read_only()?;
             // (the mode stays: no fetcher can change one)
             FsVerityManager::new()
                 .for_algorithm(alg)
@@ -287,8 +300,8 @@ impl Unnamed {
             match &hashed {
                 Some((_, Some(d))) if d.alg() == want.alg() => Ok(*d),
                 _ => {
-                    io::Seek::rewind(&mut &file)?;
-                    Ok(Digest::of_reader(want.alg(), &file)?)
+                    io::Seek::rewind(&mut &*file)?;
+                    Ok(Digest::of_reader(want.alg(), &*file)?)
                 }
             }
         };
@@ -333,15 +346,15 @@ impl Unnamed {
             let read = match !order.broken && order.next == self.size {
                 true => order.hasher.finalize(),
                 false => {
-                    io::Seek::rewind(&mut &self.file)?;
-                    Digest::of_reader(want.alg(), &self.file)?
+                    io::Seek::rewind(&mut &*self.file)?;
+                    Digest::of_reader(want.alg(), &*self.file)?
                 }
             };
             if read != want {
                 return Err(StageError::Wrong(format!("the content digest {want}")));
             }
         }
-        Ok(self.file)
+        Ok(self.file.into_file_keeping_name()?)
     }
 
     /// The file, written in order from its start ([`Unnamed::hashed`]), is
@@ -425,8 +438,7 @@ pub(crate) fn link_new(file: &File, dir: BorrowedFd<'_>, name: &str) -> Result<b
 pub fn put_named(staging: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Result<(), StageError> {
     let file = Unnamed::begin(staging, bytes.len() as u64)?;
     file.file.write_all_at(bytes, 0)?;
-    let ro = velarx_sys::fd::reopen_read_only(&file.file)?;
-    drop(file);
+    let ro = file.file.reopen_read_only()?;
     match link_new(&ro, staging, name)? {
         true => Ok(()),
         false => Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
@@ -572,8 +584,16 @@ mod tests {
         format!("files/{}/{}", &hex[..2], &hex[2..])
     }
 
+    /// On any file system: one without files with no name too.
     #[test]
     fn a_file_is_named_only_when_it_is_what_the_table_says() {
+        for pretend in [0, velarx_sys::unnamed::NO_TMPFILE] {
+            let _p = velarx_sys::unnamed::pretend_missing(pretend);
+            a_file_is_named_only_when_it_is_what_the_table_says_here();
+        }
+    }
+
+    fn a_file_is_named_only_when_it_is_what_the_table_says_here() {
         let (dir, st) = staging();
         let name = Name::Verity(verity_of(b"hello world"));
         let w = Unnamed::begin(st.as_fd(), 11).unwrap();
@@ -601,8 +621,16 @@ mod tests {
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
     }
 
+    /// On any file system: one without files with no name too.
     #[test]
     fn a_wrong_chunk_is_never_written_and_a_wrong_file_gets_no_name() {
+        for pretend in [0, velarx_sys::unnamed::NO_TMPFILE] {
+            let _p = velarx_sys::unnamed::pretend_missing(pretend);
+            a_wrong_chunk_is_never_written_and_a_wrong_file_gets_no_name_here();
+        }
+    }
+
+    fn a_wrong_chunk_is_never_written_and_a_wrong_file_gets_no_name_here() {
         let (dir, st) = staging();
         let w = Unnamed::begin(st.as_fd(), 5).unwrap();
         let bad = w.write_chunk(0, b"hellx", Some(&Digest::of(Algorithm::Sha256, b"hello")));

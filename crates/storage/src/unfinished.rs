@@ -7,14 +7,16 @@
 //! itself, which means the writer is gone (the kernel drops the lock when
 //! the process ends, however it ends).  The lock is on a read-only
 //! descriptor of its own, so that the writer can close the file for writing
-//! (what enabling fs-verity needs) and keep the lock.
+//! (what enabling fs-verity needs) and keep the lock (where an exclusive
+//! lock needs a writable descriptor, one opened for writing:
+//! [`velarx_sys::flock::flock_exclusive`]; such a file system has no
+//! fs-verity).
 
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use std::fs::File;
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
-use velarx_sys::flock::flock_retrying;
 
 /// The lock of a temporary file, held as long as this value lives.
 #[derive(Debug)]
@@ -44,9 +46,11 @@ fn try_lock_at(dir: BorrowedFd<'_>, name: &Path) -> io::Result<Option<File>> {
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let file = File::from(fd);
-    match flock_retrying(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(Some(file)),
+    match velarx_sys::flock::flock_exclusive(
+        File::from(fd),
+        FlockOperation::NonBlockingLockExclusive,
+    ) {
+        Ok(file) => Ok(Some(file)),
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(e) => Err(e),
     }
@@ -243,7 +247,8 @@ mod tests {
             drop(locked);
             let opened = File::open(made.path()).unwrap();
             assert_eq!(remove_abandoned(made.path()).unwrap(), Some(0));
-            flock_retrying(&opened, FlockOperation::NonBlockingLockExclusive).unwrap();
+            velarx_sys::flock::flock_retrying(&opened, FlockOperation::NonBlockingLockExclusive)
+                .unwrap();
             assert!(!still_named(&opened, made.as_file()).unwrap());
             // (another file at the same place is not the one that was made)
             std::fs::write(made.path(), b"").unwrap();

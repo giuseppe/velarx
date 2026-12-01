@@ -534,21 +534,21 @@ fn overlay_requires_verity(target: &Path) -> io::Result<()> {
 /// container's maps).  The kernel refuses it for a file system that does not
 /// take idmapped mounts, for one that is idmapped already and for a caller
 /// that is not root of the initial user namespace: the start fails, with the
-/// file system and what to do, rather than running with ids the container
+/// error and what to do, rather than running with ids the container
 /// did not ask for.
 fn idmap_clone(tree: std::os::fd::BorrowedFd<'_>, userns: &Idmap<'_>) -> io::Result<()> {
-    let name = fs_name(tree);
+    let name = "this mount";
     let rootless = rustix::process::geteuid().as_raw() != 0
         || crate::userns::rootless::in_user_namespace().unwrap_or(false);
     let remedy = "the storage driver must deliver the container's ids itself (an idmap of `applied`: a copy made with them) or hand over a file system that takes idmapped mounts";
     if rootless {
         return Err(io_err(format!(
-            "the container's id mapping cannot be put on a mount of {name}: idmapped mounts need root in the initial user namespace, and this monitor is rootless (EPERM on a host file system); {remedy}"
+            "the container's id mapping cannot be put on {name}: idmapped mounts need root in the initial user namespace, and this monitor is rootless (EPERM on a host file system); {remedy}"
         )));
     }
     let userns = userns().map_err(|e| {
         io_err(format!(
-            "the user namespace of the container's id mapping for the mount of {name}: {e}"
+            "the user namespace of the container's id mapping for {name}: {e}"
         ))
     })?;
     crate::userns::idmap_mount(tree, userns.as_fd()).map_err(|e| {
@@ -559,32 +559,9 @@ fn idmap_clone(tree: std::os::fd::BorrowedFd<'_>, userns: &Idmap<'_>) -> io::Res
             _ => "unexpected",
         };
         io_err(format!(
-            "the container's id mapping cannot be put on a mount of {name}: mount_setattr(MOUNT_ATTR_IDMAP) failed ({e}): {why}; {remedy}"
+            "the container's id mapping cannot be put on {name}: mount_setattr(MOUNT_ATTR_IDMAP) failed ({e}): {why}; {remedy}"
         ))
     })
-}
-
-/// The name of the file system of a mount (by the magic number `fstatfs`
-/// gives), or the number.
-fn fs_name(fd: std::os::fd::BorrowedFd<'_>) -> String {
-    let Ok(st) = rustix::fs::fstatfs(fd) else {
-        return "an unknown file system".to_string();
-    };
-    let magic = st.f_type as u64;
-    let name = match magic {
-        0x5846_5342 => "xfs",
-        0x0102_1994 => "tmpfs",
-        0xEF53 => "ext4",
-        0x9123_683E => "btrfs",
-        0x794c_7630 => "overlay",
-        0x6969 => "nfs",
-        0x6573_5546 => "fuse",
-        0xE0F5_E1E2 => "erofs",
-        0xF2F5_2010 => "f2fs",
-        0x2FC1_2FC1 => "zfs",
-        _ => return format!("the file system with magic {magic:#x}"),
-    };
-    name.to_string()
 }
 
 /// The mount at `target` has no mount below it: the root of a container is
@@ -1631,7 +1608,7 @@ mod tests {
     }
 
     /// A rootless monitor cannot idmap a host file system: refused up front,
-    /// naming the file system and what the driver can do instead.
+    /// with what the driver can do instead.
     #[test]
     fn a_rootless_monitor_is_refused_an_idmap_with_the_remedy() {
         velarx_base::testing::in_child(|| {
@@ -1651,7 +1628,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                e.contains("tmpfs") && e.contains("rootless") && e.contains("`applied`"),
+                e.contains("this mount") && e.contains("rootless") && e.contains("`applied`"),
                 "{e}"
             );
             assert!(mount_at(&target).is_none() && !target.exists(), "{e}");

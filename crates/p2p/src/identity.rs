@@ -106,19 +106,19 @@ fn create(path: &Path) -> io::Result<Keypair> {
         )
     };
     // The key goes to a file with no name first (nothing is left behind by a
-    // start that dies before it is whole), synced, and is then given its
-    // name, which fails when the name exists: another start made it.
-    let mut file = std::fs::File::from(
-        rustix::fs::open(
-            dir,
-            OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .map_err(|e| cannot(dir, e))?,
-    );
+    // start that dies before it is whole: where the file system has no such
+    // files, a temporary name that the next start sweeps), synced, and is
+    // then given its name, which fails when the name exists: another start
+    // made it.
+    velarx_sys::unnamed::sweep(dir)?;
+    let mut file =
+        velarx_sys::unnamed::open_in(dir, OFlags::WRONLY, Mode::from_raw_mode(0o600), true)
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("cannot write {}: {e}", dir.display()))
+            })?;
     file.write_all(&bytes)?;
     file.sync_all()?;
-    match rustix::fs::linkat(&file, "", CWD, path, AtFlags::EMPTY_PATH) {
+    match rustix::fs::linkat(&*file, "", CWD, path, AtFlags::EMPTY_PATH) {
         Ok(()) => {
             // (the name is in the directory when this returns)
             std::fs::File::open(dir)?.sync_all()?;

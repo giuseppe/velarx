@@ -450,7 +450,7 @@ impl StoreService {
     pub async fn open(config: &Config) -> io::Result<Self> {
         // (a store nothing has used yet, without a daemon: an empty one)
         let paths = config.paths();
-        velarx_content::pull::unnamed::check_written_store(&paths.store)?;
+        velarx_sys::features::check("the store", &paths.store, velarx_sys::features::STORE)?;
         std::fs::create_dir_all(&paths.root)?;
         let store = paths.store.clone();
         tokio::task::spawn_blocking(move || velarx_storage::users::hold(&store))

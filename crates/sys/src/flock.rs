@@ -19,6 +19,45 @@ pub fn flock_retrying(file: impl AsFd, op: FlockOperation) -> io::Result<()> {
     }
 }
 
+/// `flock` exclusive (`op`: waiting or not) on `file`, which may be open for
+/// reading only.  Where the kernel takes an exclusive lock only through a
+/// descriptor open for writing (`EBADF`: a file system whose `flock` is a
+/// record lock of `fcntl`), the file is opened again for reading and
+/// writing, and that descriptor is locked; a read-only file of this user is
+/// made writable by its owner for the moment of that open (its mode is put
+/// back at once: the mode is checked by the open only).  Returns the
+/// descriptor that holds the lock.
+pub fn flock_exclusive(file: std::fs::File, op: FlockOperation) -> io::Result<std::fs::File> {
+    match flock_retrying(&file, op) {
+        Err(e) if e.raw_os_error() == Some(libc::EBADF) => {
+            let again = open_writable(&file)?;
+            flock_retrying(&again, op)?;
+            Ok(again)
+        }
+        r => r.map(|()| file),
+    }
+}
+
+/// `file` opened again for reading and writing (see [`flock_exclusive`]).
+fn open_writable(file: &std::fs::File) -> io::Result<std::fs::File> {
+    let open = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(crate::fd::proc_path(file))
+    };
+    match open() {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let mode = rustix::fs::fstat(file)?.st_mode & 0o7777;
+            rustix::fs::fchmod(file, rustix::fs::Mode::from_raw_mode(mode | 0o200))?;
+            let again = open();
+            rustix::fs::fchmod(file, rustix::fs::Mode::from_raw_mode(mode))?;
+            again
+        }
+        r => r,
+    }
+}
+
 /// A file locked with `flock`, let go (`LOCK_UN`) when it is dropped,
 /// before the descriptor is closed.  A lock of `flock` belongs to the open
 /// file, which every copy of the descriptor shares: a process forked

@@ -5548,7 +5548,6 @@ dependencies = [
  "velarx-caps-core",
  "velarx-config",
  "velarx-confine-core",
- "velarx-content",
  "velarx-db",
  "velarx-fuse",
  "velarx-limit-core",

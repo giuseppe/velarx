@@ -1162,9 +1162,17 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             .create(&config.server.state_dir)?;
     }
     let paths = config.paths();
-    // (before anything is made in the store or in root_dir)
-    velarx_content::pull::unnamed::check_written_store(&paths.store)?;
-    velarx_content::pull::unnamed::check_root_dir(&config.server.root_dir)?;
+    // (what the file systems of the store and of root_dir lack is said
+    // before anything is made there)
+    velarx_sys::features::check("the store", &paths.store, velarx_sys::features::STORE)?;
+    if paths.root != paths.store {
+        velarx_sys::features::check("[storage] root", &paths.root, velarx_sys::features::STORE)?;
+    }
+    velarx_sys::features::check(
+        "[server] root_dir",
+        &config.server.root_dir,
+        &velarx_sys::features::root_dir(velarx_base::ids::in_user_namespace()?),
+    )?;
     velarx_base::ipc::create_private_dirs(&config.server.root_dir)?;
     velarx_base::ipc::create_private_dirs(&paths.root)?;
     velarx_base::ipc::create_private_dirs(&paths.store)?;

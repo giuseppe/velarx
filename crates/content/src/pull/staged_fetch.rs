@@ -1889,12 +1889,20 @@ pub fn sweep(root: &Path) -> io::Result<usize> {
         .collect();
     for stem in stems {
         let lease = std::fs::File::open(root.join(META).join(&stem).join("lease"));
-        let free = match &lease {
-            Ok(f) => rustix::fs::flock(f, FlockOperation::NonBlockingLockExclusive).is_ok(),
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
+        let (free, _lease) = match lease {
+            Ok(f) => match velarx_sys::flock::flock_exclusive(
+                f,
+                FlockOperation::NonBlockingLockExclusive,
+            ) {
+                Ok(held) => (true, Some(held)),
+                Err(_) => (false, None),
+            },
+            Err(e) => (e.kind() == io::ErrorKind::NotFound, None),
         };
         let name = stem.to_string_lossy();
         if !free || lazily_staged(root, &name) || pinned.contains(name.as_ref()) {
+            // (what a fetcher that died left in a staging that stays)
+            velarx_sys::unnamed::sweep(&root.join(LAYERS).join(&stem).join("incoming"))?;
             continue;
         }
         for dir in [LAYERS, META] {

@@ -459,13 +459,7 @@ impl Session {
             temp.to_path_buf()
         } else {
             let to = self.temp_path();
-            rustix::fs::renameat_with(
-                rustix::fs::CWD,
-                temp,
-                rustix::fs::CWD,
-                &to,
-                rustix::fs::RenameFlags::NOREPLACE,
-            )?;
+            velarx_sys::unnamed::rename_noreplace_path(temp, &to)?;
             to
         };
         let mut staged = self.staged.lock().unwrap();

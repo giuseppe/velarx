@@ -137,16 +137,7 @@ impl Hold {
                 .mode(0o600)
                 .open(born.join(PINS))
                 .map(drop)
-                .and_then(|()| {
-                    rustix::fs::renameat_with(
-                        rustix::fs::CWD,
-                        &born,
-                        rustix::fs::CWD,
-                        &dir,
-                        rustix::fs::RenameFlags::NOREPLACE,
-                    )
-                    .map_err(io::Error::from)
-                });
+                .and_then(|()| velarx_sys::unnamed::rename_noreplace_path(&born, &dir));
             if let Err(e) = named {
                 // (best effort: the sweep takes what is left)
                 let _ = velarx_base::tree::remove_dir_all(&born);
@@ -445,10 +436,15 @@ pub fn remove_stale(dir: &Path) -> io::Result<bool> {
 
 /// Remove the holds of `staging` nobody holds and the ones whose birth did
 /// not end (a process that died, or one that is about to find its directory
-/// gone and make another): how many.  A failure is reported, and the others
-/// are removed.
+/// gone and make another), and the temporary files of writers that died
+/// ([`velarx_sys::unnamed::sweep`]): how many.  A failure is reported, and
+/// the others are removed.
 pub fn sweep(staging: &Path) -> (usize, Vec<io::Error>) {
     let (mut removed, mut errors) = (0, Vec::new());
+    match velarx_sys::unnamed::sweep(staging) {
+        Ok(n) => removed += n,
+        Err(e) => errors.push(e),
+    }
     let mut found = Vec::new();
     for born in [false, true] {
         match directories(staging, born) {
@@ -520,9 +516,14 @@ mod tests {
     /// A hold of the same name is refused, and not replaced.
     #[test]
     fn a_name_is_made_once() {
-        let dir = staging();
-        let _hold = Hold::create(dir.path(), "pull-aa").unwrap();
-        assert!(Hold::create(dir.path(), "pull-aa").is_err());
+        // (on any file system: one without RENAME_NOREPLACE too)
+        for pretend in [0, velarx_sys::unnamed::NO_NOREPLACE] {
+            let _p = velarx_sys::unnamed::pretend_missing(pretend);
+            let dir = staging();
+            let _hold = Hold::create(dir.path(), "pull-aa").unwrap();
+            assert!(Hold::create(dir.path(), "pull-aa").is_err());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     /// The directory goes with the last user of the hold, and no pins of it
@@ -630,6 +631,62 @@ mod tests {
         assert!(matches!(probe(&hold).unwrap(), Probe::Stale(_)));
     }
 
+    /// The writer of [`a_killed_writer_leaves_nothing_in_the_staging`]: run
+    /// as a child, it writes a file to be linked in the staging directory as
+    /// on a file system with no files without a name, and waits to be
+    /// killed.
+    #[test]
+    fn writer_in_the_staging() {
+        let Some(dir) = std::env::var_os("VELARX_TEST_STAGING_WRITER") else {
+            return;
+        };
+        let _p = velarx_sys::unnamed::pretend_missing(velarx_sys::unnamed::NO_TMPFILE);
+        let mut f = crate::pull::unnamed::unnamed_to_link(Path::new(&dir)).unwrap();
+        f.write_all(b"half a file").unwrap();
+        println!("made");
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// A writer killed half way leaves a temporary name in the staging
+    /// directory where the file system has no files without a name; the
+    /// sweep of the staging removes it, and only it, and leaves nothing.
+    #[test]
+    fn a_killed_writer_leaves_nothing_in_the_staging() {
+        use std::io::BufRead;
+        let dir = staging();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pull::holds::tests::writer_in_the_staging",
+                "--nocapture",
+            ])
+            .args(["--test-threads", "1"])
+            .env("VELARX_TEST_STAGING_WRITER", dir.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut child = Program(child);
+        let mut out = io::BufReader::new(child.0.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.trim_end().ends_with("made") {
+            line.clear();
+            assert_ne!(out.read_line(&mut line).unwrap(), 0, "the writer ended");
+        }
+        let _hold = Hold::create(dir.path(), "pull-aa").unwrap();
+        assert_eq!(sweep(dir.path()).0, 0, "a live writer keeps its file");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        let (removed, errors) = sweep(dir.path());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(removed, 1);
+        let left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["pull-aa"]);
+    }
+
     /// A program the process starts does not keep its hold alive: the
     /// descriptor is not passed on (`O_CLOEXEC`), so the hold is not live
     /// when the process lets go though the program runs on.
@@ -727,7 +784,8 @@ mod tests {
         );
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
         assert!(pins.is_err() && live.is_err() && stale_list.is_err());
-        assert_eq!(swept.1.len(), 2);
+        // (the temporary files, the holds, the births)
+        assert_eq!(swept.1.len(), 3);
     }
 
     /// A join that is refused the lock because the last user of the hold is
