@@ -32,6 +32,7 @@ AREAS=(
     "crates/quadlet/:quadlet"
     "crates/p2p/:lazy-peers lazy-peers-nodaemon names-peers"
     "crates/netkernel/:network pasta no-pasta"
+    "crates/net-addr-core/:network"
     "crates/netdetach/:network pasta no-pasta"
     "crates/dns-core/:network"
     "crates/fuse/:lazy-* image-server"

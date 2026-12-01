@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-net-addr-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The address arithmetic of the bridge networks: which addresses a subnet holds, when two subnets share one, which address the IPAM gives and which subnet a pool gives"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on integers: no dependency, no I/O.  The shell that parses
+# the subnets, reads the attachments of the database and the routes of the
+# host is `velarx-wire` (addr.rs), `velarx-db` (network_ext.rs),
+# `velarx-runtime` (network) and `velarx-netkernel` (bridge.rs).
+
+[lib]
+name = "velarx_net_addr_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

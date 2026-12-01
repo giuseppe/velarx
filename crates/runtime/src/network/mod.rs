@@ -328,17 +328,21 @@ fn free_subnet(used: &[Subnet], pools: &[velarx_config::SubnetPool]) -> Option<S
     } else {
         pools
     };
+    let used: Vec<(u128, u8)> = used
+        .iter()
+        .map(|u| (u128::from(u.network()), u.prefix))
+        .collect();
     pools.iter().find_map(|p| {
         let base = Subnet::parse_with(&p.base, 1)?;
-        if p.size < base.prefix || p.size > 30 {
+        // (a network is at least a /8: `Subnet::parse`)
+        if p.size < 8 {
             return None;
         }
-        let step = 1u64 << (32 - u32::from(p.size));
-        let count = 1u64 << (u32::from(p.size) - u32::from(base.prefix));
-        (0..count.min(1 << 16)).find_map(|i| {
-            let addr = u64::from(base.network()) + i * step;
-            let s = Subnet::parse(&format!("{}/{}", Ipv4Addr::from(addr as u32), p.size))?;
-            used.iter().all(|u| !u.overlaps(&s)).then_some(s)
+        let addr =
+            velarx_net_addr_core::pick_subnet(base.network().into(), base.prefix, p.size, &used)?;
+        Some(Subnet {
+            addr: Ipv4Addr::from(addr as u32),
+            prefix: p.size,
         })
     })
 }

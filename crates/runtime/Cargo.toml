@@ -29,6 +29,7 @@ velarx-sys = { path = "../sys", features = ["tokio", "seccompiler"] }
 velarx-base = { path = "../base" }
 velarx-types = { path = "../types" }
 velarx-wire = { path = "../wire" }
+velarx-net-addr-core = { path = "../net-addr-core" }
 velarx-proto = { path = "../proto", default-features = false, features = ["proxy"] }
 velarx-config = { path = "../config", features = ["engine"] }
 velarx-db = { path = "../db" }

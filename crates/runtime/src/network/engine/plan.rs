@@ -3,6 +3,7 @@
 //! addresses and host ports picked (`plan`), and recorded (`commit`).
 
 use super::*;
+use velarx_net_addr_core::{span_v4, span_v6};
 
 /// A static IPv4 address asked for on N: podman's words for one outside
 /// its subnet.
@@ -151,12 +152,12 @@ fn is_default_mode(m: &NetworkMode) -> bool {
 /// What `--network NAME:OPTIONS` asks of one network: `ip=`, `ip6=`, `mac=`,
 /// `alias=` (any number of times) and `interface_name=`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(super) struct NetOptions {
-    pub(super) ip: Option<Ipv4Addr>,
-    pub(super) ip6: Option<Ipv6Addr>,
-    pub(super) mac: Option<[u8; 6]>,
-    pub(super) aliases: Vec<String>,
-    pub(super) ifname: Option<String>,
+pub struct NetOptions {
+    pub ip: Option<Ipv4Addr>,
+    pub ip6: Option<Ipv6Addr>,
+    pub mac: Option<[u8; 6]>,
+    pub aliases: Vec<String>,
+    pub ifname: Option<String>,
 }
 
 /// Give `slot` its VALUE: once.
@@ -171,7 +172,7 @@ fn set_once<T>(slot: &mut Option<T>, key: &str, value: T) -> NetworkResult<()> {
 
 impl NetOptions {
     /// The options of the list `a=b,c=d` of the network `network`.
-    pub(super) fn parse(network: &str, list: &str) -> NetworkResult<Self> {
+    pub fn parse(network: &str, list: &str) -> NetworkResult<Self> {
         let bad = |what: &str, v: &str| {
             NetworkError::InvalidConfig(format!("invalid {what} `{v}` of the network `{network}`"))
         };
@@ -219,7 +220,7 @@ pub(super) fn free_ifname<'a>(taken: impl Iterator<Item = &'a str> + Clone) -> S
 /// The interface names of the networks: the one each asked for, else the
 /// first `ethN` that no other network has.  Two networks cannot ask for one
 /// name.
-pub(super) fn ifnames(options: &[NetOptions]) -> NetworkResult<Vec<String>> {
+pub fn ifnames(options: &[NetOptions]) -> NetworkResult<Vec<String>> {
     let asked: Vec<&str> = options.iter().filter_map(|o| o.ifname.as_deref()).collect();
     for (i, name) in asked.iter().enumerate() {
         if asked[..i].contains(name) {
@@ -246,14 +247,14 @@ pub(super) fn ifnames(options: &[NetOptions]) -> NetworkResult<Vec<String>> {
 
 /// A network by name (the CNI network of `cni:NAME` may be empty) and its
 /// options.
-type NamedNet = (String, NetOptions);
+pub type NamedNet = (String, NetOptions);
 
 /// The modes of a request: the kind, the networks by name, the options of
 /// pasta, and whether nothing but the default was asked for.
-type Modes = (Option<NetworkDriver>, Vec<NamedNet>, Vec<String>, bool);
+pub type Modes = (Option<NetworkDriver>, Vec<NamedNet>, Vec<String>, bool);
 
 /// The networks of a request: the mode and the bridge networks.
-pub(super) fn parse_modes(req: &NetRequest) -> NetworkResult<Modes> {
+pub fn parse_modes(req: &NetRequest) -> NetworkResult<Modes> {
     // `a,b` is a list of networks
     let names: Vec<NetworkMode> = if !req.networks.is_empty() {
         req.networks
@@ -365,24 +366,31 @@ pub(in crate::network) fn choice(
     requested: Option<Ipv4Addr>,
     requested6: Option<Ipv6Addr>,
 ) -> IpChoice {
-    let (mut first, mut last) = (n.subnet.network() + 1, n.subnet.broadcast() - 1);
-    if let Some((a, b)) = n.ip_range {
-        first = first.max(u32::from(a));
-        last = last.min(u32::from(b));
-    }
+    let (lo, hi) = n
+        .ip_range
+        .map_or((0, u32::MAX), |(a, b)| (u32::from(a), u32::from(b)));
+    let (first, last) = span_v4(
+        n.subnet.network().into(),
+        n.subnet.prefix,
+        lo.into(),
+        hi.into(),
+    );
     IpChoice {
         registered: !n.builtin,
         requested,
-        first: Ipv4Addr::from(first),
-        last: Ipv4Addr::from(last),
+        first: Ipv4Addr::from(first as u32),
+        last: Ipv4Addr::from(last as u32),
         excluded: vec![n.gateway],
         v6: match (n.subnet6, n.gateway6) {
-            (Some(s), Some(gw)) => Some(Ip6Choice {
-                requested: requested6,
-                first: Ipv6Addr::from(s.network() + 1),
-                last: s.last(),
-                excluded: vec![gw],
-            }),
+            (Some(s), Some(gw)) => {
+                let (first, last) = span_v6(s.network(), s.prefix);
+                Some(Ip6Choice {
+                    requested: requested6,
+                    first: Ipv6Addr::from(first),
+                    last: Ipv6Addr::from(last),
+                    excluded: vec![gw],
+                })
+            }
             _ => None,
         },
     }

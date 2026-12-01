@@ -36,7 +36,9 @@ mod tests;
 pub use connect::ConnectRequest;
 pub use netns::{BeforeCreate, ForMonitor, Shared};
 use plan::choice;
-pub use plan::{pasta_address, EtcInfo, NetRequest, Planned, CNI_POD_KEYS};
+pub use plan::{
+    ifnames, parse_modes, pasta_address, EtcInfo, NetOptions, NetRequest, Planned, CNI_POD_KEYS,
+};
 pub use query::{outbound_address, Interface, SpecRead};
 
 use serde::Serialize;

@@ -6,6 +6,8 @@
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use velarx_net_addr_core as core;
+
 /// An IPv4 subnet, its address masked by its prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Subnet {
@@ -26,7 +28,7 @@ impl Subnet {
             return None;
         }
         Some(Self {
-            addr: Ipv4Addr::from(u32::from(ip) & mask(prefix)),
+            addr: Ipv4Addr::from(first4(ip, prefix)),
             prefix,
         })
     }
@@ -41,22 +43,35 @@ impl Subnet {
     }
 
     pub fn broadcast(&self) -> u32 {
-        self.network() | !mask(self.prefix)
+        core::last(32, self.network().into(), self.prefix) as u32
     }
 
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        u32::from(ip) & mask(self.prefix) == self.network()
+        core::in_block(32, self.network().into(), self.prefix, u32::from(ip).into())
     }
 
+    /// Whether the subnets have an address in common.
     pub fn overlaps(&self, other: &Subnet) -> bool {
-        self.contains(other.addr) || other.contains(self.addr)
+        self.overlaps_block(other.addr, other.prefix)
+    }
+
+    /// Whether the subnet has an address in common with the block of
+    /// ADDR/PREFIX, as a route or an address of the host has them (any
+    /// prefix up to 32; the host bits of ADDR are of no matter).
+    pub fn overlaps_block(&self, addr: Ipv4Addr, prefix: u8) -> bool {
+        core::overlaps(
+            32,
+            self.network().into(),
+            self.prefix,
+            u32::from(addr).into(),
+            prefix,
+        )
     }
 
     /// Whether IP can be given to a container: in the subnet, neither the
     /// network nor the broadcast address.
     pub fn is_host(&self, ip: Ipv4Addr) -> bool {
-        let v = u32::from(ip);
-        self.contains(ip) && v != self.network() && v != self.broadcast()
+        core::is_host_v4(self.network().into(), self.prefix, u32::from(ip).into())
     }
 
     /// The first host address, the default gateway.
@@ -71,12 +86,9 @@ impl fmt::Display for Subnet {
     }
 }
 
-fn mask(prefix: u8) -> u32 {
-    if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(prefix))
-    }
+/// The first address of the block of IP/PREFIX.
+fn first4(ip: Ipv4Addr, prefix: u8) -> u32 {
+    core::first(32, u32::from(ip).into(), prefix) as u32
 }
 
 /// An IPv6 subnet, its address masked by its prefix.
@@ -86,12 +98,9 @@ pub struct Subnet6 {
     pub prefix: u8,
 }
 
-fn mask6(prefix: u8) -> u128 {
-    if prefix == 0 {
-        0
-    } else {
-        u128::MAX << (128 - u32::from(prefix))
-    }
+/// The first address of the block of IP/PREFIX.
+fn first6(ip: Ipv6Addr, prefix: u8) -> u128 {
+    core::first(128, ip.into(), prefix)
 }
 
 impl Subnet6 {
@@ -108,7 +117,7 @@ impl Subnet6 {
             return None;
         }
         Some(Self {
-            addr: Ipv6Addr::from(u128::from(ip) & mask6(prefix)),
+            addr: Ipv6Addr::from(first6(ip, prefix)),
             prefix,
         })
     }
@@ -131,17 +140,25 @@ impl Subnet6 {
     }
 
     pub fn contains(&self, ip: Ipv6Addr) -> bool {
-        u128::from(ip) & mask6(self.prefix) == self.network()
+        core::in_block(128, self.network(), self.prefix, ip.into())
     }
 
+    /// Whether the subnets have an address in common.
     pub fn overlaps(&self, other: &Subnet6) -> bool {
-        self.contains(other.addr) || other.contains(self.addr)
+        self.overlaps_block(other.addr, other.prefix)
+    }
+
+    /// Whether the subnet has an address in common with the block of
+    /// ADDR/PREFIX, as a route of the host has them (any prefix up to 128;
+    /// the host bits of ADDR are of no matter).
+    pub fn overlaps_block(&self, addr: Ipv6Addr, prefix: u8) -> bool {
+        core::overlaps(128, self.network(), self.prefix, addr.into(), prefix)
     }
 
     /// Whether IP can be given to a container: in the subnet, not the
     /// subnet-router anycast address (the network address).
     pub fn is_host(&self, ip: Ipv6Addr) -> bool {
-        self.contains(ip) && u128::from(ip) != self.network()
+        core::is_host_v6(self.network(), self.prefix, ip.into())
     }
 
     /// The first host address, the default gateway.
@@ -151,7 +168,7 @@ impl Subnet6 {
 
     /// The last address of the subnet.
     pub fn last(&self) -> Ipv6Addr {
-        Ipv6Addr::from(self.network() | !mask6(self.prefix))
+        Ipv6Addr::from(core::last(128, self.network(), self.prefix))
     }
 }
 
@@ -422,6 +439,8 @@ impl PortSpec {
     }
 }
 
+/// The text `PortSpec::parse` reads back as the same mapping: a host port
+/// that was omitted (0) is omitted again.
 impl fmt::Display for PortSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.host_ip {
@@ -436,13 +455,12 @@ impl fmt::Display for PortSpec {
                 p.to_string()
             }
         };
-        write!(
-            f,
-            "{}:{}/{}",
-            span(self.host_port),
-            span(self.container_port),
-            self.proto.as_str()
-        )
+        if self.host_port != 0 {
+            write!(f, "{}:", span(self.host_port))?;
+        } else if self.host_ip.is_some() {
+            f.write_str(":")?;
+        }
+        write!(f, "{}/{}", span(self.container_port), self.proto.as_str())
     }
 }
 
@@ -609,9 +627,17 @@ impl Route {
         if host > 0 && bits & (u128::MAX >> (128 - host)) != 0 {
             return Err("route destination invalid".into());
         }
-        let gateway = parts[1]
+        let gateway: IpAddr = parts[1]
             .parse()
             .map_err(|_| format!("invalid route gateway {}", parts[1]))?;
+        // (the kernel refuses a gateway of the other family, when the route
+        // is added to a container that starts)
+        if gateway.is_ipv4() != destination.is_ipv4() {
+            return Err(format!(
+                "invalid route gateway {}: not of the family of {}",
+                parts[1], parts[0]
+            ));
+        }
         let metric = match parts.get(2) {
             Some(m) => Some(m.parse().map_err(|_| format!("invalid route metric {m}"))?),
             None => None,
@@ -711,6 +737,8 @@ mod tests {
             ),
             ("10.0.0.1/24,10.89.5.5", "route destination invalid"),
             ("10.0.0.0/24,x", "invalid route gateway x"),
+            ("10.0.0.0/24,fd00::1", "invalid route gateway fd00::1"),
+            ("fd00:1::/64,10.0.0.1", "invalid route gateway 10.0.0.1"),
             ("10.0.0.0/24,10.89.5.5,-1", "invalid route metric -1"),
         ] {
             let got = Route::parse(s).unwrap_err();
@@ -746,6 +774,44 @@ mod tests {
     }
 
     use super::*;
+
+    /// A route or an address of the host leads into a subnet whatever its
+    /// prefix, up to a host route, and whatever the host bits of its address.
+    #[test]
+    fn a_subnet_overlaps_the_blocks_of_the_host() {
+        let s = Subnet::parse("10.88.7.0/24").unwrap();
+        for (addr, prefix, want) in [
+            ("10.88.7.5", 32, true),
+            ("10.88.7.5", 31, true),
+            ("10.88.8.5", 32, false),
+            ("10.88.0.0", 16, true),
+            ("10.88.7.77", 24, true),
+            ("10.0.0.0", 8, true),
+            ("10.89.0.0", 16, false),
+            ("0.0.0.0", 1, true),
+            ("128.0.0.0", 1, false),
+            ("10.88.7.255", 32, true),
+        ] {
+            let a: Ipv4Addr = addr.parse().unwrap();
+            assert_eq!(s.overlaps_block(a, prefix), want, "{addr}/{prefix}");
+        }
+        let s = Subnet6::parse("fd12:3456:789a:1::/64").unwrap();
+        for (addr, prefix, want) in [
+            ("fd12:3456:789a:1::5", 128, true),
+            ("fd12:3456:789a:2::5", 128, false),
+            ("fc00::", 7, true),
+            ("fe00::", 7, false),
+            ("fd00::", 8, true),
+            ("fc00::", 8, false),
+            ("::", 3, false),
+            ("8000::", 1, true),
+            ("::", 1, false),
+            ("fd12:3456:789a:1::", 65, true),
+        ] {
+            let a: Ipv6Addr = addr.parse().unwrap();
+            assert_eq!(s.overlaps_block(a, prefix), want, "{addr}/{prefix}");
+        }
+    }
 
     #[test]
     fn subnets() {
@@ -851,6 +917,24 @@ mod tests {
         let p = PortSpec::parse("[::1]:8080:80").unwrap();
         assert_eq!(p.to_string(), "[::1]:8080:80/tcp");
         assert_eq!(PortSpec::parse("0.0.0.0:1:2").unwrap().host_ip, None);
+        // a host port that was omitted is omitted when the mapping is shown,
+        // and read again as the same mapping (the stored plan and the
+        // drivers read the text)
+        for (text, shown) in [
+            ("80", "80/tcp"),
+            ("80/udp", "80/udp"),
+            ("8000-8010", "8000-8010/tcp"),
+            ("127.0.0.1::80", "127.0.0.1::80/tcp"),
+            ("[::1]::80/udp", "[::1]::80/udp"),
+            ("[::1]::80-81", "[::1]::80-81/tcp"),
+            ("127.0.0.1::8000-8010/sctp", "127.0.0.1::8000-8010/sctp"),
+        ] {
+            let p = PortSpec::parse(text).unwrap();
+            assert_eq!(p.to_string(), shown, "{text}");
+            assert_eq!(PortSpec::parse(&p.to_string()), Ok(p.clone()), "{text}");
+            let json = serde_json::to_string(&p).unwrap();
+            assert_eq!(serde_json::from_str::<PortSpec>(&json).unwrap(), p);
+        }
         for bad in [
             "",
             "0",

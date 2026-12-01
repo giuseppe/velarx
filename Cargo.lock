@@ -5045,6 +5045,7 @@ dependencies = [
  "tracing",
  "velarx-base",
  "velarx-config",
+ "velarx-net-addr-core",
  "velarx-storage",
  "velarx-sys",
  "velarx-types",
@@ -5214,6 +5215,10 @@ dependencies = [
 
 [[package]]
 name = "velarx-mount-core"
+version = "0.1.0"
+
+[[package]]
+name = "velarx-net-addr-core"
 version = "0.1.0"
 
 [[package]]
@@ -5548,6 +5553,7 @@ dependencies = [
  "velarx-fuse",
  "velarx-limit-core",
  "velarx-mcs-core",
+ "velarx-net-addr-core",
  "velarx-netdetach",
  "velarx-netkernel",
  "velarx-notify-core",
@@ -5721,6 +5727,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "velarx-base",
+ "velarx-net-addr-core",
  "velarx-overlay-core",
  "velarx-proto",
  "velarx-registry",

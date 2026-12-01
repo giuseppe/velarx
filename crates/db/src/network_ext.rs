@@ -93,8 +93,9 @@ pub struct IpChoice {
     pub registered: bool,
 }
 
-/// The IPv6 addresses an allocation may pick: from FIRST on (at most
-/// `IP6_SCAN` of them) up to LAST but EXCLUDED, or exactly REQUESTED.
+/// The IPv6 addresses an allocation may pick: FIRST..=LAST (at most
+/// `IP6_SCAN` of them, as `span_v6` gives them) but EXCLUDED, or exactly
+/// REQUESTED.
 #[derive(Debug, Clone)]
 pub struct Ip6Choice {
     pub requested: Option<Ipv6Addr>,
@@ -102,9 +103,6 @@ pub struct Ip6Choice {
     pub last: Ipv6Addr,
     pub excluded: Vec<Ipv6Addr>,
 }
-
-/// How many IPv6 addresses an allocation looks at, at most.
-const IP6_SCAN: u128 = 1 << 20;
 
 /// The value `value` of the column `name` (number `col`) of a network
 /// attachment that cannot be read back: the row is damaged, and reading it
@@ -153,16 +151,6 @@ const HOST_PORT_TAKEN: &str =
     "SELECT EXISTS (SELECT 1 FROM host_ports WHERE proto = ?1 AND port = ?2
      AND (?3 OR host_ip IN ('', '0.0.0.0', '::')))";
 
-/// The addresses `first..=last` as numbers, from the one after `after` (the
-/// last given) on, then from the first up to it: an address is given again
-/// only when all the others were.
-fn from_after(first: u128, last: u128, after: Option<u128>) -> impl Iterator<Item = u128> {
-    let start = after
-        .filter(|a| (first..last).contains(a))
-        .map_or(first, |a| a + 1);
-    (start..=last).chain(first..start)
-}
-
 /// The last address given on the network, in the column `column` of its
 /// row.
 fn last_given<A: std::str::FromStr>(
@@ -210,26 +198,29 @@ fn pick_ip(
     network_id: &str,
     choice: &IpChoice,
 ) -> rusqlite::Result<Option<Ipv4Addr>> {
-    let mut used = std::collections::HashSet::new();
+    let mut used = Vec::new();
     let mut stmt = tx.prepare(
         "SELECT ip FROM network_attachments WHERE network_id = ?1 AND ip IS NOT NULL
          UNION SELECT ip FROM netns_pool WHERE network_id = ?1",
     )?;
     for ip in stmt.query_map([network_id], |r| address::<Ipv4Addr>(r, 0, "ip"))? {
-        used.extend(ip?);
+        used.extend(ip?.map(|ip| u128::from(u32::from(ip))));
     }
     if let Some(r) = choice.requested {
-        return Ok((!used.contains(&r)).then_some(r));
+        return Ok((!used.contains(&u128::from(u32::from(r)))).then_some(r));
     }
     let after =
         last_given::<Ipv4Addr>(tx, network_id, "last_ip")?.map(|a| u128::from(u32::from(a)));
-    let (first, last) = (
-        u128::from(u32::from(choice.first)),
-        u128::from(u32::from(choice.last)),
-    );
-    let ip = from_after(first, last, after)
-        .map(|n| Ipv4Addr::from(n as u32))
-        .find(|ip| !used.contains(ip) && !choice.excluded.contains(ip));
+    let number = |ip: &Ipv4Addr| u128::from(u32::from(*ip));
+    let excluded: Vec<u128> = choice.excluded.iter().map(number).collect();
+    let ip = velarx_net_addr_core::pick(
+        number(&choice.first),
+        number(&choice.last),
+        after,
+        &used,
+        &excluded,
+    )
+    .map(|n| Ipv4Addr::from(n as u32));
     if let Some(ip) = ip {
         remember(tx, network_id, "last_ip", ip)?;
     }
@@ -243,21 +234,25 @@ fn pick_ip6(
     network_id: &str,
     choice: &Ip6Choice,
 ) -> rusqlite::Result<Option<Ipv6Addr>> {
-    let mut used = std::collections::HashSet::new();
+    let mut used = Vec::new();
     let mut stmt = tx
         .prepare("SELECT ip6 FROM network_attachments WHERE network_id = ?1 AND ip6 IS NOT NULL")?;
     for ip in stmt.query_map([network_id], |r| address::<Ipv6Addr>(r, 0, "ip6"))? {
-        used.extend(ip?);
+        used.extend(ip?.map(u128::from));
     }
     if let Some(r) = choice.requested {
-        return Ok((!used.contains(&r)).then_some(r));
+        return Ok((!used.contains(&u128::from(r))).then_some(r));
     }
     let after = last_given::<Ipv6Addr>(tx, network_id, "last_ip6")?.map(u128::from);
-    let first = u128::from(choice.first);
-    let last = u128::from(choice.last).min(first.saturating_add(IP6_SCAN));
-    let ip = from_after(first, last, after)
-        .map(Ipv6Addr::from)
-        .find(|ip| !used.contains(ip) && !choice.excluded.contains(ip));
+    let excluded: Vec<u128> = choice.excluded.iter().map(|ip| u128::from(*ip)).collect();
+    let ip = velarx_net_addr_core::pick(
+        u128::from(choice.first),
+        u128::from(choice.last),
+        after,
+        &used,
+        &excluded,
+    )
+    .map(Ipv6Addr::from);
     if let Some(ip) = ip {
         remember(tx, network_id, "last_ip6", ip)?;
     }

@@ -424,6 +424,18 @@ fn owned_bridge(nl: &mut Netlink, name: &str) -> Option<u32> {
     }
 }
 
+/// Whether the route `dst/prefix` of the host leads to an address of
+/// `subnet`.  The default route (no prefix) leads everywhere and is no
+/// reason to refuse a subnet.
+fn route_in_the_way(subnet: &Subnet, dst: Ipv4Addr, prefix: u8) -> bool {
+    prefix != 0 && subnet.overlaps_block(dst, prefix)
+}
+
+/// The same for an IPv6 route.
+fn route_in_the_way6(subnet: &Subnet6, dst: Ipv6Addr, prefix: u8) -> bool {
+    prefix != 0 && subnet.overlaps_block(dst, prefix)
+}
+
 /// Refuse an IPv6 subnet that overlaps a route of the host (an address of
 /// it comes with the route of its prefix), but those of the bridge OWN.
 pub fn check_subnet6_free(nl: &mut Netlink, subnet: &Subnet6, own: u32) -> io::Result<()> {
@@ -431,8 +443,7 @@ pub fn check_subnet6_free(nl: &mut Netlink, subnet: &Subnet6, own: u32) -> io::R
         if oif == own && own != 0 {
             continue;
         }
-        let other = Subnet6::parse(&format!("{dst}/{}", prefix.clamp(8, 124)));
-        if other.is_some_and(|o| o.overlaps(subnet)) {
+        if route_in_the_way6(subnet, dst, prefix) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 format!("the subnet {subnet} overlaps the route {dst}/{prefix} of the host"),
@@ -449,8 +460,7 @@ pub fn check_subnet_free(nl: &mut Netlink, subnet: &Subnet, own: u32) -> io::Res
         if idx == own {
             continue;
         }
-        let other = Subnet::parse_with(&format!("{addr}/{}", prefix.min(30)), 1);
-        if subnet.contains(addr) || other.is_some_and(|o| o.overlaps(subnet)) {
+        if subnet.contains(addr) || route_in_the_way(subnet, addr, prefix) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 format!("the subnet {subnet} overlaps the address {addr}/{prefix} of the host"),
@@ -461,8 +471,7 @@ pub fn check_subnet_free(nl: &mut Netlink, subnet: &Subnet, own: u32) -> io::Res
         if oif == own && own != 0 {
             continue;
         }
-        let other = Subnet::parse_with(&format!("{dst}/{}", prefix.min(30)), 1);
-        if other.is_some_and(|o| o.overlaps(subnet)) {
+        if route_in_the_way(subnet, dst, prefix) {
             return Err(io::Error::new(
                 io::ErrorKind::AddrInUse,
                 format!("the subnet {subnet} overlaps the route {dst}/{prefix} of the host"),
@@ -1154,6 +1163,31 @@ pub fn unpin_netns(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host's routes and addresses that lead into a subnet refuse it:
+    /// the clamp of the prefix a route had took a route of fewer than 8 bits
+    /// for a /8 (`fc00::/7` for `fc00::/8`: no unique local subnet was in
+    /// its way) and nothing but the default route has no prefix.
+    #[test]
+    fn a_route_of_the_host_is_in_the_way_of_the_subnets_it_leads_to() {
+        let s = Subnet::parse("10.88.7.0/24").unwrap();
+        assert!(route_in_the_way(&s, "10.88.7.200".parse().unwrap(), 32));
+        assert!(route_in_the_way(&s, "10.0.0.0".parse().unwrap(), 8));
+        assert!(route_in_the_way(&s, "8.0.0.0".parse().unwrap(), 1));
+        assert!(!route_in_the_way(&s, "128.0.0.0".parse().unwrap(), 1));
+        assert!(route_in_the_way(&s, "0.0.0.0".parse().unwrap(), 4));
+        assert!(!route_in_the_way(&s, "0.0.0.0".parse().unwrap(), 0));
+        assert!(!route_in_the_way(&s, "10.88.8.1".parse().unwrap(), 32));
+        let s = Subnet6::parse("fd12:3456:789a:1::/64").unwrap();
+        assert!(route_in_the_way6(&s, "fc00::".parse().unwrap(), 7));
+        assert!(route_in_the_way6(
+            &s,
+            "fd12:3456:789a:1::1".parse().unwrap(),
+            128
+        ));
+        assert!(!route_in_the_way6(&s, "fe80::".parse().unwrap(), 64));
+        assert!(!route_in_the_way6(&s, "::".parse().unwrap(), 0));
+    }
 
     /// The lock of the root engines is in the run directory of root, not
     /// beside it in `/run`.

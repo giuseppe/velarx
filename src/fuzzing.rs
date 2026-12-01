@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 34] = [
+pub const TARGETS: [&str; 36] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -46,6 +46,8 @@ pub const TARGETS: [&str; 34] = [
     "pull_index",
     "notify",
     "ranges",
+    "net_text",
+    "cni",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -85,6 +87,8 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "pull_index" => pull_index(data),
         "notify" => notify(data),
         "ranges" => ranges(data),
+        "net_text" => net_text(data),
+        "cni" => cni(data),
         _ => return false,
     }
     true
@@ -1147,5 +1151,228 @@ pub fn ranges(data: &[u8]) {
                 assert!(merged[m].start <= r.start && r.end <= merged[m].end);
             }
         }
+    }
+}
+
+/// The text of the networks, as a user, a request or a stored plan gives it,
+/// a line at a time: the published ports of `-p`, routes, subnets, ranges,
+/// MAC addresses, the options of a network, the modes of `--network` and the
+/// options of pasta.  What parses shows as text that parses as the same
+/// value (a port mapping, a route, a subnet and a MAC address cross as their
+/// text, and a stored plan is read back from it), and what a subnet holds
+/// is what its first and last addresses say.
+pub fn net_text(data: &[u8]) {
+    use velarx_runtime::network::engine::{ifnames, parse_modes, NetOptions, NetRequest};
+    use velarx_wire::addr::{
+        format_mac, parse_ip_range, parse_mac, split_subnets, valid_ifname, Mac, PortSpec, Route,
+        Subnet, Subnet6,
+    };
+    use velarx_wire::request::NetworkMode;
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().take(64).collect();
+    let mut options = Vec::new();
+    let mut v4: Vec<Subnet> = Vec::new();
+    for line in &lines {
+        if let Ok(p) = PortSpec::parse(line) {
+            assert!(p.range >= 1 && p.container_port >= 1);
+            assert!(u32::from(p.container_port) + u32::from(p.range) - 1 <= 65535);
+            assert!(p.host_port == 0 || p.last_host_port() <= 65535);
+            assert!(p.host_ip.is_none_or(|ip| !ip.is_unspecified()));
+            assert_eq!(PortSpec::parse(&p.to_string()), Ok(p.clone()), "{line}");
+            let json = serde_json::to_string(&p).expect("a port crosses as text");
+            assert_eq!(
+                serde_json::from_str::<PortSpec>(&json).ok(),
+                Some(p.clone())
+            );
+            assert_eq!(p.mappings().len(), usize::from(p.range));
+        }
+        if let Ok(r) = Route::parse(line) {
+            assert_eq!(r.gateway.is_ipv4(), r.destination.is_ipv4());
+            assert_eq!(Route::parse(&r.to_string()), Ok(r.clone()), "{line}");
+        }
+        if let Some(s) = Subnet::parse(line) {
+            assert!((8..=30).contains(&s.prefix));
+            assert_eq!(Subnet::parse(&s.to_string()), Some(s));
+            assert!(s.contains(s.addr) && s.contains(std::net::Ipv4Addr::from(s.broadcast())));
+            assert!(s.is_host(s.first_host()) && !s.is_host(s.addr));
+            assert!(!s.is_host(std::net::Ipv4Addr::from(s.broadcast())));
+            v4.push(s);
+        }
+        if let Some(s) = Subnet6::parse(line) {
+            assert!((8..=124).contains(&s.prefix));
+            assert_eq!(Subnet6::parse(&s.to_string()), Some(s));
+            assert!(s.contains(s.addr) && s.contains(s.last()));
+            assert!(s.is_host(s.first_host()) && s.is_host(s.last()) && !s.is_host(s.addr));
+        }
+        if let Some((a, b)) = parse_ip_range(line) {
+            assert!(u32::from(a) <= u32::from(b));
+        }
+        if let Some(mac) = parse_mac(line) {
+            assert!(mac != [0; 6] && mac[0] & 1 == 0);
+            assert_eq!(parse_mac(&format_mac(&mac)), Some(mac));
+            let json = serde_json::to_string(&Mac(mac)).expect("a MAC crosses as text");
+            assert_eq!(serde_json::from_str::<Mac>(&json).ok(), Some(Mac(mac)));
+        }
+        let _ = valid_ifname(line);
+        // (the options of a network: shown as the text they were read from
+        // would be, and read again)
+        if let Ok(o) = NetOptions::parse("net", line) {
+            let mut shown = Vec::new();
+            shown.extend(o.ip.map(|ip| format!("ip={ip}")));
+            shown.extend(o.ip6.map(|ip| format!("ip6={ip}")));
+            shown.extend(o.mac.map(|m| format!("mac={}", format_mac(&m))));
+            shown.extend(o.aliases.iter().map(|a| format!("alias={a}")));
+            shown.extend(o.ifname.as_ref().map(|n| format!("interface_name={n}")));
+            assert_eq!(
+                NetOptions::parse("net", &shown.join(",")).ok(),
+                Some(o.clone())
+            );
+            options.push(o);
+        }
+        // (every text is a mode, and a mode shows as its text)
+        let mode = NetworkMode::parse(line);
+        assert_eq!(mode.to_string(), *line);
+        assert_eq!(NetworkMode::parse(&mode.to_string()), mode);
+        let _ = parse_modes(&NetRequest {
+            network_mode: mode,
+            networks: line.split(' ').map(String::from).collect(),
+            ..NetRequest::default()
+        });
+        let _ = velarx_netkernel::pasta::check_options(
+            &line
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>(),
+        );
+    }
+    // subnets of a family, and their gateways, in the positions of the lines
+    let half = lines.len() / 2;
+    let owned = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let _ = split_subnets(&owned(&lines[..half]), &owned(&lines[half..]));
+    // two subnets overlap when their first and last addresses are in each
+    // other's range
+    for (i, a) in v4.iter().enumerate() {
+        for b in &v4[i..] {
+            assert_eq!(a.overlaps(b), b.overlaps(a));
+            assert_eq!(
+                a.overlaps(b),
+                a.network() <= b.broadcast() && b.network() <= a.broadcast(),
+                "{a} {b}"
+            );
+        }
+    }
+    // the interface names: the ones asked for, and `ethN` for the others,
+    // all different; two networks cannot ask for one name
+    match ifnames(&options) {
+        Ok(names) => {
+            assert_eq!(names.len(), options.len());
+            for (i, n) in names.iter().enumerate() {
+                assert!(valid_ifname(n));
+                assert!(!names[..i].contains(n), "{names:?}");
+                assert!(options[i].ifname.as_ref().is_none_or(|a| a == n));
+            }
+        }
+        Err(_) => {
+            let asked: Vec<_> = options.iter().filter_map(|o| o.ifname.as_ref()).collect();
+            assert!(asked
+                .iter()
+                .enumerate()
+                .any(|(i, n)| asked[..i].contains(n)));
+        }
+    }
+}
+
+/// What the CNI plugins and the admin's files say, in four parts split at
+/// the lines `%%`: a configuration, the result of a plugin, a cache file of
+/// the results, and the text of a bandwidth annotation.  A configuration has
+/// a name and plugins of types that are file names; the addresses of a
+/// result are among the ones it lists, with prefixes up to the bits of the
+/// address and gateways of its family; a cache file is read for the
+/// attachment it says is its own and for no other; a bandwidth is refused
+/// unless it is positive.
+pub fn cni(data: &[u8]) {
+    use serde_json::{json, Value};
+    use velarx_netkernel::cni::{
+        cached_result, check_requests, parse, result_addresses, result_ips, result_mac, Attachment,
+        CniConfig,
+    };
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    let mut parts = text.splitn(4, "\n%%\n");
+    let (conf, result, cache, bandwidth) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+    );
+    let network = parse(std::path::Path::new("fuzz.conflist"), conf).ok();
+    if let Some(net) = &network {
+        assert!(!net.name.is_empty() && !net.plugins.is_empty());
+        for p in &net.plugins {
+            let ty = p.get("type").and_then(Value::as_str).expect("a type");
+            assert!(!ty.is_empty() && !ty.contains(['/', '\0']) && ty != "." && ty != "..");
+        }
+        assert_eq!(net.text, conf);
+    }
+    if let Ok(result) = serde_json::from_str::<Value>(result) {
+        for ifname in ["eth0", "", "cni0"] {
+            let ips = result_ips(&result, ifname);
+            for a in result_addresses(&result, ifname) {
+                assert!(ips.contains(&a.address));
+                assert!(a.prefix <= if a.address.is_ipv4() { 32 } else { 128 });
+                assert!(a.gateway.is_none_or(|g| g.is_ipv4() == a.address.is_ipv4()));
+            }
+            let _ = result_mac(&result, ifname);
+        }
+    }
+    // (a cache file is named by what it says it is for)
+    if let Ok(file) = serde_json::from_str::<Value>(cache) {
+        let field = |k: &str| file.get(k).and_then(Value::as_str).map(String::from);
+        if let (Some(net), Some(id), Some(ifname)) =
+            (field("networkName"), field("containerId"), field("ifName"))
+        {
+            let dir = tempfile::tempdir().expect("a directory");
+            let results = dir.path().join("results");
+            let name = format!("{net}-{id}-{ifname}");
+            if std::fs::create_dir(&results).is_ok()
+                && std::fs::write(results.join(&name), cache).is_ok()
+            {
+                let cfg = CniConfig {
+                    cache_dir: dir.path().to_path_buf(),
+                    ..CniConfig::default()
+                };
+                let attachment = |id: &str, ifname: &str| Attachment {
+                    container_id: id.into(),
+                    ifname: ifname.into(),
+                    ..Attachment::default()
+                };
+                let _ = cached_result(&cfg, &attachment(&id, &ifname));
+                // (another attachment with the same file name has no result)
+                assert!(cached_result(&cfg, &attachment(&format!("{id}x"), &ifname)).is_none());
+                assert!(cached_result(&cfg, &attachment(&id, &format!("x{ifname}"))).is_none());
+            }
+        }
+    }
+    // a bandwidth of only digits is refused exactly when it is zero
+    if let Ok(net) = parse(
+        std::path::Path::new("bw.conflist"),
+        r#"{"name":"bw","plugins":[{"type":"bridge","capabilities":{"bandwidth":true}}]}"#,
+    ) {
+        let mut a = Attachment::default();
+        a.annotations
+            .insert("kubernetes.io/ingress-bandwidth".into(), json!(bandwidth));
+        let verdict = check_requests(&net, &a);
+        if (1..=15).contains(&bandwidth.len()) && bandwidth.bytes().all(|c| c.is_ascii_digit()) {
+            assert_eq!(
+                verdict.is_ok(),
+                bandwidth.parse::<u64>().expect("digits") > 0
+            );
+        }
+    }
+    if let Some(net) = &network {
+        let _ = check_requests(net, &Attachment::default());
     }
 }

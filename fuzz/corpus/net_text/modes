@@ -1,0 +1,10 @@
+bridge
+bridge:ip=10.89.0.9,interface_name=lan0
+mynet:alias=a,alias=b
+cni:k8s
+container:abc
+ns:/run/netns/x
+pasta:-a,10.0.0.2,--mtu,1500
+host
+none
+net1,net2:ip=10.1.1.1

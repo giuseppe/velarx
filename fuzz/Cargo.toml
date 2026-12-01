@@ -294,3 +294,17 @@ path = "fuzz_targets/ranges.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "net_text"
+path = "fuzz_targets/net_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cni"
+path = "fuzz_targets/cni.rs"
+test = false
+doc = false
+bench = false

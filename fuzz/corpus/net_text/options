@@ -1,0 +1,5 @@
+ip=10.89.0.5,ip6=fd00::5,mac=02:42:0a:59:00:05,alias=web,alias=db,interface_name=eth7
+ip=10.1.1.1,ip=10.1.1.2
+interface_name=bad/name
+alias=
+mac=aa

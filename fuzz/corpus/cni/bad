@@ -1,0 +1,7 @@
+{"name":"x","plugins":[{"type":"../x"}]}
+%%
+[]
+%%
+{"containerId":"a","ifName":"b","networkName":"c"}
+%%
+1Gi

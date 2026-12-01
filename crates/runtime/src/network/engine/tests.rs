@@ -474,6 +474,21 @@ fn records() {
         (c.first, c.last),
         (Ipv4Addr::new(10, 90, 0, 100), Ipv4Addr::new(10, 90, 0, 110))
     );
+    // (a range wider than the subnet gives the hosts of the subnet only, a
+    // range outside it none)
+    let wide = NetworkDef::from_record(&rec(r#"{"ip_range":"10.90.0.0-10.90.0.255"}"#))
+        .unwrap()
+        .unwrap();
+    let c = choice(&wide, None, None);
+    assert_eq!(
+        (c.first, c.last),
+        (Ipv4Addr::new(10, 90, 0, 1), Ipv4Addr::new(10, 90, 0, 254))
+    );
+    let apart = NetworkDef::from_record(&rec(r#"{"ip_range":"10.91.0.1-10.91.0.9"}"#))
+        .unwrap()
+        .unwrap();
+    let c = choice(&apart, None, None);
+    assert!(u32::from(c.first) > u32::from(c.last));
     assert!(NetworkDef::from_record(&rec(r#"{"mtu":"9x"}"#)).is_err());
     let mut other = rec("{}");
     other.driver = "overlay".into();

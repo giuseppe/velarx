@@ -760,6 +760,15 @@ fn read_cache_entry(
 ) -> Option<(Network, Option<Value>, Attachment)> {
     let path = cache_file(cfg, net, &a.container_id, &a.ifname).ok()?;
     let o: Value = serde_json::from_str(&read_capped(&path, CONFIG_MAX).ok()?).ok()?;
+    // (the name of the file is `NET-ID-IFNAME`, and a name that has dashes
+    // may be the name of another attachment: the file says whose it is)
+    let says = |key: &str, value: &str| o.get(key).and_then(Value::as_str) == Some(value);
+    if !(says("networkName", net)
+        && says("containerId", &a.container_id)
+        && says("ifName", &a.ifname))
+    {
+        return None;
+    }
     let conf = base64::engine::general_purpose::STANDARD
         .decode(o.get("config")?.as_str()?)
         .ok()?;
@@ -974,7 +983,8 @@ pub struct ResultAddress {
 }
 
 /// The addresses of a result for IFNAME as [`result_ips`] picks them, with
-/// their prefixes and gateways.
+/// their prefixes (up to the bits of the address) and gateways (of its
+/// family).
 pub fn result_addresses(result: &Value, ifname: &str) -> Vec<ResultAddress> {
     let wanted = result_ips(result, ifname);
     result
@@ -986,14 +996,17 @@ pub fn result_addresses(result: &Value, ifname: &str) -> Vec<ResultAddress> {
             let text = ip.get("address")?.as_str()?;
             let (addr, prefix) = text.split_once('/')?;
             let address: IpAddr = addr.parse().ok()?;
-            let prefix = prefix.parse().ok()?;
+            let bits = if address.is_ipv4() { 32 } else { 128 };
+            let prefix: u8 = prefix.parse().ok().filter(|p| *p <= bits)?;
             wanted.contains(&address).then(|| ResultAddress {
                 address,
                 prefix,
+                // (a gateway of the other family is no gateway of the address)
                 gateway: ip
                     .get("gateway")
                     .and_then(Value::as_str)
-                    .and_then(|g| g.parse().ok()),
+                    .and_then(|g| g.parse::<IpAddr>().ok())
+                    .filter(|g| g.is_ipv4() == address.is_ipv4()),
             })
         })
         .collect()
@@ -1221,6 +1234,40 @@ mod tests {
         assert!(result_ips(&json!({}), "eth0").is_empty());
     }
 
+    /// A prefix is up to the bits of the address, a gateway of its family.
+    #[test]
+    fn a_prefix_and_a_gateway_of_a_result_are_those_of_the_address() {
+        let r = json!({"ips":[
+            {"address":"10.0.0.2/32","gateway":"10.0.0.1"},
+            {"address":"10.0.0.3/33"},
+            {"address":"10.0.0.4/200"},
+            {"address":"10.0.0.5/24","gateway":"fd00::1"},
+            {"address":"fd00::2/128","gateway":"fd00::1"},
+            {"address":"fd00::3/129"},
+            {"address":"fd00::4/255"},
+            {"address":"fd00::5/64","gateway":"10.0.0.1"},
+        ]});
+        let got: Vec<_> = result_addresses(&r, "eth0")
+            .into_iter()
+            .map(|a| {
+                (
+                    a.address.to_string(),
+                    a.prefix,
+                    a.gateway.map(|g| g.to_string()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("10.0.0.2".to_string(), 32, Some("10.0.0.1".to_string())),
+                ("10.0.0.5".to_string(), 24, None),
+                ("fd00::2".to_string(), 128, Some("fd00::1".to_string())),
+                ("fd00::5".to_string(), 64, None),
+            ]
+        );
+    }
+
     #[test]
     fn plugins_get_the_environment_but_the_variables_of_cni() {
         let cfg = CniConfig::default();
@@ -1302,6 +1349,41 @@ mod tests {
             .filter(|n| n.to_string_lossy().starts_with('.'))
             .collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// The name of a cache file, `NET-ID-IFNAME`, is the name of more than
+    /// one attachment when the parts have dashes: each reads only the file
+    /// that says it is its own.
+    #[test]
+    fn a_cache_file_of_another_attachment_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = CniConfig {
+            cache_dir: dir.path().to_path_buf(),
+            ..CniConfig::default()
+        };
+        let text = r#"{"cniVersion":"1.0.0","name":"a-b","plugins":[{"type":"bridge"}]}"#;
+        let net = parse(Path::new("10.conflist"), text).unwrap();
+        // (the network `a-b`, the container `c`, the interface `d-e`, and the
+        // network `a`, the container `b`, the interface `c-d-e` have the file
+        // `a-b-c-d-e`)
+        let mine = Attachment {
+            container_id: "c".into(),
+            ifname: "d-e".into(),
+            ..Attachment::default()
+        };
+        let other = Attachment {
+            container_id: "b".into(),
+            ifname: "c-d-e".into(),
+            ..Attachment::default()
+        };
+        assert_eq!(
+            cache_file(&cfg, "a-b", "c", "d-e").unwrap(),
+            cache_file(&cfg, "a", "b", "c-d-e").unwrap()
+        );
+        write_cache(&cfg, &net, &mine, Some(&json!({"mine": true}))).unwrap();
+        assert_eq!(cached_result(&cfg, &mine).unwrap().1.unwrap()["mine"], true);
+        assert!(read_cache(&cfg, "a", &other).is_none());
+        assert!(cached_result(&cfg, &other).is_none());
     }
 
     #[test]

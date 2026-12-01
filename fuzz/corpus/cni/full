@@ -1,0 +1,7 @@
+{"cniVersion":"1.0.0","name":"k8s","plugins":[{"type":"bridge","capabilities":{"bandwidth":true}},{"type":"portmap"}]}
+%%
+{"interfaces": [{"name": "cni0"}, {"name": "eth0", "sandbox": "/run/netns/x", "mac": "02:42:0a:00:00:02"}], "ips": [{"address": "10.0.0.2/24", "gateway": "10.0.0.1", "interface": 1}, {"address": "fd00::2/64", "gateway": "fd00::1", "interface": 1}, {"address": "10.0.0.3/200"}, {"address": "10.0.0.4/24", "gateway": "fd00::1"}]}
+%%
+{"kind": "cniCacheV1", "containerId": "c-d", "config": "eyJjbmlWZXJzaW9uIjoiMS4wLjAiLCJuYW1lIjoiazhzIiwicGx1Z2lucyI6W3sidHlwZSI6ImJyaWRnZSIsImNhcGFiaWxpdGllcyI6eyJiYW5kd2lkdGgiOnRydWV9fSx7InR5cGUiOiJwb3J0bWFwIn1dfQ==", "ifName": "eth0", "networkName": "k8s", "result": {"interfaces": [{"name": "cni0"}, {"name": "eth0", "sandbox": "/run/netns/x", "mac": "02:42:0a:00:00:02"}], "ips": [{"address": "10.0.0.2/24", "gateway": "10.0.0.1", "interface": 1}, {"address": "fd00::2/64", "gateway": "fd00::1", "interface": 1}, {"address": "10.0.0.3/200"}, {"address": "10.0.0.4/24", "gateway": "fd00::1"}]}, "capabilityArgs": {"ipRanges": [[{"subnet": "10.1.0.0/24"}]], "portMappings": [{"hostPort": 80, "containerPort": 8080, "protocol": "tcp", "hostIP": ""}]}}
+%%
+10M
