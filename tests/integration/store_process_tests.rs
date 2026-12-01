@@ -38,7 +38,9 @@ fn answers(store: &dyn StorageDriver) {
 fn a_command_store_is_started_and_answers() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_string_lossy().into_owned();
-    let store = storage_driver::remote(&Reach::Command(vec![program(), root]), "mine").unwrap();
+    let store = storage_driver::remote(&Reach::Command(vec![program(), root]), "mine")
+        .unwrap()
+        .0;
     answers(&*store);
     // (its drop waits for the process, which ends with its connections)
     drop(store);
@@ -61,10 +63,14 @@ fn a_socket_store_answers() {
     velarx_base::spawn::pass_fds(&mut cmd, listener.as_raw_fd(), Vec::new());
     let mut child = cmd.spawn().unwrap();
     drop(listener);
-    let store = storage_driver::remote(&Reach::Socket(socket.clone()), "mine").unwrap();
+    let store = storage_driver::remote(&Reach::Socket(socket.clone()), "mine")
+        .unwrap()
+        .0;
     answers(&*store);
     // the store keeps several engines: another database is another tenant
-    let theirs = storage_driver::remote(&Reach::Socket(socket.clone()), "theirs").unwrap();
+    let theirs = storage_driver::remote(&Reach::Socket(socket.clone()), "theirs")
+        .unwrap()
+        .0;
     answers(&*theirs);
     store.usage().unwrap();
     drop(theirs);

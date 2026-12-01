@@ -20,6 +20,11 @@ pub enum ConfigError {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// This engine adopts the store it finds when it is not the one it
+    /// wrote to (its database lost, or the store replaced): what
+    /// `system check --repair` asks.  Never in a file.
+    #[serde(skip)]
+    pub adopt_store: bool,
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]

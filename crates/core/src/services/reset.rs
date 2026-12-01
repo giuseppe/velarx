@@ -97,7 +97,7 @@ mod tests {
         std::fs::create_dir_all(root).unwrap();
         let driver = Arc::new(driver_for_tests(store).await);
         let db = velarx_db::Database::open(paths.database()).await.unwrap();
-        marker::claim(store, StoreKind::Composefs, &db)
+        marker::claim(store, StoreKind::Composefs, &db, false)
             .await
             .unwrap();
         for file in [

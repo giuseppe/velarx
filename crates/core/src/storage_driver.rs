@@ -142,13 +142,14 @@ pub fn open(parts: DriverParts, options: &ComposefsOptions) -> Arc<dyn StorageDr
 }
 
 /// The driver of a store in another process (`[[store]] kind = "command"`
-/// or `"socket"`) for the engine `tenant` (the id of its marker): the store
-/// asked who it is, and refused when it speaks another version of
+/// or `"socket"`) for the engine `tenant` (the id of its marker), and what
+/// the store said of itself when the engine claimed it: the store asked who
+/// it is, and refused when it speaks another version of
 /// `org.velarx.Storage`.
 pub fn remote(
     reach: &velarx_config::Reach,
     tenant: &str,
-) -> std::io::Result<Arc<dyn StorageDriver>> {
+) -> std::io::Result<(Arc<dyn StorageDriver>, velarx_graph::varlink::Claim)> {
     use velarx_config::Reach;
     use velarx_graph::varlink::Remote;
     let store = match reach {
@@ -158,7 +159,8 @@ pub fn remote(
         Reach::Command(command) => Remote::start(command, tenant)
             .map_err(|e| std::io::Error::new(e.kind(), format!("the store {command:?}: {e}"))),
     }?;
-    Ok(Arc::new(store))
+    let claim = store.claimed().clone();
+    Ok((Arc::new(store), claim))
 }
 
 /// The driver of the store of `config` for what only reads its files (the
@@ -169,7 +171,7 @@ pub async fn serving(
 ) -> std::io::Result<Arc<dyn LayerStore>> {
     let (storage, paths) = (&config.storage, config.paths());
     let driver = match config.store_reach() {
-        Some(reach) => remote(&reach, &marker::id(db).await?)?,
+        Some(reach) => remote(&reach, &marker::id(db).await?)?.0,
         None => {
             let pool = Pool::open(&paths.store, storage.sync, storage.verity_mode())?;
             let server = ImageServer::new(

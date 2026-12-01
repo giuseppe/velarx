@@ -26,6 +26,7 @@ mod persist;
 mod pod;
 pub mod podlogs;
 pub mod procpin;
+pub mod reconcile;
 mod reset;
 mod retry;
 pub mod scope;

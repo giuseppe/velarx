@@ -1194,7 +1194,13 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     }
     // Only a store of the kind the configuration says, with no other
     // writer, is opened.
-    velarx_core::storage_driver::marker::claim(&paths.store, config.store_kind(), &db).await?;
+    velarx_core::storage_driver::marker::claim(
+        &paths.store,
+        config.store_kind(),
+        &db,
+        config.adopt_store,
+    )
+    .await?;
     std::fs::create_dir_all(paths.staging())?;
     // (before the services find out what the kernel does: the storage driver
     // asks it whether it mounts an EROFS image from a file)
@@ -1209,6 +1215,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
                 &reach,
                 paths.staging(),
                 verity,
+                config.adopt_store,
             )
             .await?
         }

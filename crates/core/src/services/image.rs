@@ -384,11 +384,16 @@ impl ImageService {
         reach: &velarx_config::Reach,
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
+        adopt: bool,
     ) -> Result<Self, velarx_base::ids::IdsError> {
         let tenant = storage_driver::marker::id(&db)
             .await
             .map_err(velarx_base::ids::IdsError)?;
-        let storage = storage_driver::remote(reach, &tenant).map_err(velarx_base::ids::IdsError)?;
+        let (storage, claim) =
+            storage_driver::remote(reach, &tenant).map_err(velarx_base::ids::IdsError)?;
+        super::reconcile::at_start(&db, &*storage, &claim, adopt)
+            .await
+            .map_err(velarx_base::ids::IdsError)?;
         Self::over(db, store, None, storage, staging_dir, fsverity)
     }
 

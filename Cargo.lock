@@ -4964,6 +4964,7 @@ dependencies = [
  "velarx-nsid",
  "velarx-plan-core",
  "velarx-proto",
+ "velarx-reconcile-core",
  "velarx-registry",
  "velarx-runtime",
  "velarx-sandbox",

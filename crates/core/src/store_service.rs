@@ -461,7 +461,13 @@ impl StoreService {
             .map_err(io::Error::other)?;
         let staging = paths.staging();
         std::fs::create_dir_all(&staging)?;
-        crate::storage_driver::marker::claim(&paths.store, config.store_kind(), &db).await?;
+        crate::storage_driver::marker::claim(
+            &paths.store,
+            config.store_kind(),
+            &db,
+            config.adopt_store,
+        )
+        .await?;
         let driver = crate::storage_driver::serving(&db, config).await?;
         // (read once, and again when the shares change: this service sees
         // them change)

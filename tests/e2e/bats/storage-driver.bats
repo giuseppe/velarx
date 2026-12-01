@@ -168,7 +168,7 @@ EOT
     out=$("$BIN/velarx" --config "$WORKDIR/other.toml" image list 2>&1)
     check "another engine does not write to the store" 1 "$([ $? != 0 ] && echo 1)"
     check_match "the error says the store has a writer and what to do" \
-        "the store $WORKDIR/store is written by the engine of another database .*: a store has one writer; if this engine is its writer, remove the marker" "$out"
+        "the store $WORKDIR/store is written by the engine of another database .*: a store has one writer; if this engine is its writer and its database was lost, .velarx system check --repair. adopts the store" "$out"
     check "the marker was not touched" "$(cat "$WORKDIR/marker.good")" "$(cat "$marker")"
     e2e_start_daemon
     check "the store opens with its own engine" composefs "$(sh_ info --format '{{.Store.StorageDriver}}')"

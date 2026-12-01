@@ -53,6 +53,9 @@ struct Invocation<'a> {
     /// The container the command makes, for the cgroups of its engine.
     #[cfg(feature = "engine")]
     cgroups: Option<crate::engine::AskedCgroups>,
+    /// `system check --repair`: the engine adopts the store it finds.
+    #[cfg(feature = "engine")]
+    adopt_store: bool,
 }
 
 impl<'a> Invocation<'a> {
@@ -65,6 +68,11 @@ impl<'a> Invocation<'a> {
                 Commands::Container(cmd) => crate::engine::AskedCgroups::of(cmd),
                 _ => None,
             },
+            #[cfg(feature = "engine")]
+            adopt_store: matches!(
+                command,
+                Commands::System(SystemCommands::Check { repair: true, .. })
+            ),
         }
     }
 }
@@ -595,6 +603,14 @@ fn engine(inv: &Invocation<'_>) -> anyhow::Result<client::EngineClient> {
         return crate::engine::process::service(e);
     }
     let config = crate::engine::load_config(&inv.global.config)?;
+    let config = if inv.adopt_store {
+        std::sync::Arc::new(velarx_config::Config {
+            adopt_store: true,
+            ..(*config).clone()
+        })
+    } else {
+        config
+    };
     // (`create --cgroups=disabled`: an image it pulls gets its workers no
     // cgroup, as `run` does)
     let config = match &inv.cgroups {

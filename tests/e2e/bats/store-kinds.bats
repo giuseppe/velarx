@@ -82,7 +82,13 @@ setup_file () {
     mkdir "$WORKDIR/storebin"
     cp "$BIN/examples/composefs-store" "$WORKDIR/storebin/"
     ln -s "$BIN/velarx-monitor" "$WORKDIR/storebin/velarx-monitor"
-    # the store of kind socket: a service that starts at the first connection
+    start_service
+}
+
+# start_service: the store of kind socket, a service that starts at the first
+# connection
+start_service () {
+    rm -f "$WORKDIR/store.sock"
     ( setsid systemd-socket-activate -l "$WORKDIR/store.sock" \
         "$WORKDIR/storebin/composefs-store" "$WORKDIR/socket-store" > "$WORKDIR/service.log" 2>&1 3>&- &
       echo $! > "$WORKDIR/service.pid" )
@@ -221,13 +227,69 @@ print(r[0] if r else "")' "$WORKDIR/$1-store/db.sqlite" "$2"
 @test "the engine records the store and its generation with the rows of a pull" {
     command -v python3 > /dev/null || skip "no python3"
     start_engine recorder
-    check "no store is recorded before a pull" "" "$(setting recorder store.remote)"
+    check "the store is recorded at the start, at the generation it said" "$(cat "$WORKDIR/socket-store/serve/store.id") 0" "$(setting recorder store.remote) $(setting recorder store.generation)"
     engine recorder image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; return 1; }
     local generation
     generation=$(setting recorder store.generation)
     check_match "its generation, after a pull" "^[1-9][0-9]*$" "$generation"
     check "the store counted it for this engine" "$generation" "$(cat "$WORKDIR/socket-store/serve/tenants/$(setting recorder store)/generation")"
     stop_engine recorder
+}
+
+@test "a store that went back since its engine wrote to it is said, and the layers it lacks are pulled again" {
+    start_daemon socket
+    start_second
+    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; return 1; }
+    stop_second
+    local tenant
+    tenant=$(grep '^id = ' "$WORKDIR/second-store/store.toml" | cut -d'"' -f2)
+    # the store is restored from a copy made before that pull: its count of
+    # the engine's syncs and its files are those of the copy
+    rm -f "$WORKDIR/socket-store/serve/tenants/$tenant/generation"
+    rm -rf "$WORKDIR/socket-store/composefs/objects"
+    start_second
+    run grep -c "went back" "$WORKDIR/second.log"
+    check "the engine says the store went back" 1 "$output"
+    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; return 1; }
+    out=$(sh2 container run --rm --network none "$IMAGE" echo pulled-again 2>&1)
+    check "a container runs after the layers were pulled again" pulled-again "$out"
+    stop_second
+}
+
+@test "another store than the one the engine wrote to is refused until check --repair adopts it" {
+    start_daemon socket
+    start_second
+    stop_second
+    # the engine's database lost: it starts with none and finds a store with a marker
+    rm -f "$WORKDIR/second-store/db.sqlite"*
+    run "$BIN/velarx" --config "$WORKDIR/second.toml" image list
+    [ "$status" != 0 ] || e2e_die "the engine started on the store of a lost database: $output"
+    check_match "the remedy is said" "velarx system check --repair" "$output"
+    run "$BIN/velarx" --config "$WORKDIR/second.toml" system check --repair
+    check "the repair adopts the store" 0 "$status"
+    run "$BIN/velarx" --config "$WORKDIR/second.toml" image list
+    check "the engine starts again" 0 "$status"
+}
+
+@test "a store replaced since the engine wrote to it is refused until check --repair adopts it" {
+    start_daemon socket
+    start_second
+    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; return 1; }
+    stop_second
+    # a new store: another id, no tenant (its service starts again)
+    pkill -f -- "composefs-store $WORKDIR/socket-store" || true
+    rm -rf "$WORKDIR/socket-store/serve"
+    start_service
+    run "$BIN/velarx" --config "$WORKDIR/second.toml" image list
+    [ "$status" != 0 ] || e2e_die "the engine started on another store: $output"
+    check_match "the stores are named" "the store is not the one this engine wrote to \(its id is [0-9a-f]{32}, this engine recorded [0-9a-f]{32}\)" "$output"
+    check_match "the remedy is said" "velarx system check --repair" "$output"
+    run "$BIN/velarx" --config "$WORKDIR/second.toml" system check --repair
+    check "the repair adopts the store" 0 "$status"
+    run "$BIN/velarx" --config "$WORKDIR/second.toml" image list
+    check "the engine starts again" 0 "$status"
+    check "it records the new store" "$(cat "$WORKDIR/socket-store/serve/store.id")" "$(python3 -I -c 'import sqlite3, sys
+print(sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True).execute("select value from store_settings where key = ?", ("store.remote",)).fetchone()[0])' "$WORKDIR/second-store/db.sqlite")"
 }
 
 @test "a tenant whose engine is gone for good is forgotten by the store's own command" {
