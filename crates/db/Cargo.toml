@@ -38,6 +38,8 @@ tracing.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 tempfile.workspace = true
+# the varlink types of the records a store is asked about (org.velarx.Storage)
+zlink-core = { workspace = true, features = ["std", "tracing", "introspection"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }

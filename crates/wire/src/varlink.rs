@@ -17,7 +17,8 @@
 //!
 //! What the other end says is untrusted: a message is at most
 //! [`MAX_MESSAGE`] bytes, a read brings at most [`MAX_FDS`] descriptors (a
-//! truncated control message is an error), and every read has a deadline.
+//! truncated control message is an error; a client sets both higher for an
+//! interface that needs it), and every read has a deadline.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,9 +36,9 @@ pub const MAX_MESSAGE: usize = 1 << 20;
 /// The most descriptors of one read.
 pub const MAX_FDS: usize = 16;
 
-/// The most descriptors received and not taken yet: a peer that sends them
-/// with every few bytes of a message could fill the descriptor table.
-const MAX_QUEUED_FDS: usize = 4 * MAX_FDS;
+/// The most descriptors one message can carry: the kernel's limit of one
+/// `sendmsg` (`SCM_MAX_FD`).
+pub const MAX_MESSAGE_FDS: usize = 253;
 
 /// Why a call failed.
 #[derive(Debug)]
@@ -230,6 +231,8 @@ pub struct Conn {
     deadline: Option<Instant>,
     /// The largest message accepted
     max_message: usize,
+    /// The most descriptors of one read
+    max_fds: usize,
 }
 
 impl Conn {
@@ -250,6 +253,7 @@ impl Conn {
             taken: Vec::new(),
             deadline: None,
             max_message: MAX_MESSAGE,
+            max_fds: MAX_FDS,
         }
     }
 
@@ -257,6 +261,13 @@ impl Conn {
     /// replies of the engine to the command line).
     pub fn set_max_message(&mut self, bytes: usize) {
         self.max_message = bytes;
+    }
+
+    /// Accept up to `fds` descriptors with a read instead of [`MAX_FDS`]
+    /// (at most [`MAX_MESSAGE_FDS`]: the replies of a store, which carry a
+    /// descriptor for each layer).
+    pub fn set_max_fds(&mut self, fds: usize) {
+        self.max_fds = fds.min(MAX_MESSAGE_FDS);
     }
 
     /// Reads after `deadline` fail with `TimedOut`.
@@ -335,7 +346,7 @@ impl Conn {
         use rustix::net::{sendmsg, SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
         let mut sent = 0;
         while sent < bytes.len() {
-            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
+            let mut space = vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(fds.len()))];
             let mut control = SendAncillaryBuffer::new(&mut space);
             if sent == 0 && !fds.is_empty() {
                 control.push(SendAncillaryMessage::ScmRights(fds));
@@ -486,7 +497,7 @@ impl Conn {
             self.start = 0;
         }
         let mut chunk = [0u8; 64 * 1024];
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
+        let mut space = vec![MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(self.max_fds))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         let r = loop {
             match recvmsg(
@@ -508,7 +519,7 @@ impl Conn {
                 got.extend(received);
             }
         }
-        if r.flags.contains(ReturnFlags::CTRUNC) || got.len() > MAX_FDS {
+        if r.flags.contains(ReturnFlags::CTRUNC) || got.len() > self.max_fds {
             return Err(protocol("too many descriptors in one message"));
         }
         if r.bytes == 0 {
@@ -518,7 +529,9 @@ impl Conn {
         if !got.is_empty() {
             let last = self.base + self.buf.len() as u64 - 1;
             self.fds.push_back((last, got));
-            if self.fds.iter().map(|(_, f)| f.len()).sum::<usize>() > MAX_QUEUED_FDS {
+            // (a peer that sends descriptors with every few bytes of a
+            // message could fill the descriptor table)
+            if self.fds.iter().map(|(_, f)| f.len()).sum::<usize>() > 4 * self.max_fds {
                 return Err(protocol("too many descriptors before the end of a message"));
             }
         }
@@ -749,7 +762,7 @@ mod tests {
         let (mut conn, other) = pair();
         let file = tempfile::tempfile().unwrap();
         let mut sender = Conn::from_stream(other);
-        for _ in 0..=MAX_QUEUED_FDS {
+        for _ in 0..=4 * MAX_FDS {
             sender.send_all(b" ", &[file.as_fd()]).unwrap();
         }
         conn.set_deadline(Instant::now() + Duration::from_secs(5));

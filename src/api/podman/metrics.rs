@@ -33,7 +33,7 @@ async fn container_of(
     let manager = state.container_service.cgroup_manager.as_ref()?;
     let dir = manager.cgroup_dir_of_pid(pid).ok()?;
     let stats = velarx_core::services::stats_at(&dir).ok()?;
-    let upper = state.container_service.writable_paths(&rec.id).upper;
+    let upper = state.container_service.writable_paths(&rec.id).ok()?.upper;
     let (used, _) = super::archive::upper_usage(state, &rec.id).await;
     let filesystem: Option<Filesystem> = {
         let upper = upper.clone();

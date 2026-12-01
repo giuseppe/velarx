@@ -46,6 +46,9 @@ tokio-rusqlite = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 sha2.workspace = true
 hex.workspace = true
+# the varlink type of a digest and of a layer key (the interfaces that carry
+# them: org.velarx.Storage)
+zlink-core = { workspace = true, features = ["std", "tracing", "introspection"] }
 
 [dev-dependencies]
 tempfile.workspace = true

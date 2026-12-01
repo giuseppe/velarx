@@ -1406,7 +1406,7 @@ impl ImageService {
             &manifest,
             &config,
             &self.pull_config,
-            self.storage.mountable(lazy),
+            self.storage.mountable(lazy)?,
         )?;
         if lazy {
             // (its files are linked into the store, never copied)
@@ -2440,7 +2440,7 @@ mod stored_tests {
                 staging_dir: service.staging_dir.clone(),
                 fsverity: service.fsverity,
             },
-            &service.driver_options(),
+            &service.storage_options,
         );
         let stored = service.stored_layers(&keys, &config).await.unwrap();
         assert!(

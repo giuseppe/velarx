@@ -1110,21 +1110,25 @@ impl Build<'_> {
                     walk.exclude.extend(targets);
                     walk.root = velarx_content::layer::dirtar::Root::Changed;
                     let squash = match (&diff, &st.squash_dir) {
-                        (Some(d), Some(_)) => Some(d.directory(&walk)),
-                        _ => None,
+                        (Some(d), Some(_)) => d.directory(&walk).map(Some),
+                        _ => Ok(None),
                     };
-                    self.commit(
-                        st,
-                        &created_by(i),
-                        diff.map(Changes::Writable),
-                        walk.clone(),
-                        (!mounts.changed).then_some(&key),
-                    )
-                    .await
-                    .and_then(|()| match (st.squash_dir.clone(), &squash) {
-                        (Some(sq), Some(up)) => self.merge_squash(&up.path, &sq, &up.walk),
-                        _ => Ok(()),
-                    })
+                    match squash {
+                        Ok(squash) => self
+                            .commit(
+                                st,
+                                &created_by(i),
+                                diff.map(Changes::Writable),
+                                walk.clone(),
+                                (!mounts.changed).then_some(&key),
+                            )
+                            .await
+                            .and_then(|()| match (st.squash_dir.clone(), &squash) {
+                                (Some(sq), Some(up)) => self.merge_squash(&up.path, &sq, &up.walk),
+                                _ => Ok(()),
+                            }),
+                        Err(e) => Err(e.into()),
+                    }
                 }
                 Err(e) => Err(e.into()),
             },

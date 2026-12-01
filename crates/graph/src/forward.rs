@@ -237,7 +237,7 @@ macro_rules! forward_storage_driver {
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident mountable; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn mountable(&self, lazy: bool) -> Option<$crate::Mountable> {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn mountable(&self, lazy: bool) -> $crate::DriverResult<Option<$crate::Mountable>> {
             self.$f.mountable(lazy)
         }], [$($rest)*]);
     };
@@ -301,7 +301,7 @@ macro_rules! forward_storage_driver {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn writable_paths(
             &self,
             w: &$crate::forward::types::Writable,
-        ) -> $crate::forward::types::WritablePaths {
+        ) -> $crate::DriverResult<$crate::forward::types::WritablePaths> {
             self.$f.writable_paths(w)
         }], [$($rest)*]);
     };

@@ -1043,8 +1043,9 @@ pub enum VerityChain {
     Require,
 }
 
-/// The kind of store a `[[store]]` is.  A kind is a variant here and a
-/// driver in the engine (`storage_driver::open`): a new one is both.
+/// The kind of store a `[[store]]` is: a driver of the engine
+/// (`storage_driver::open`), or a store in another process that serves
+/// `org.velarx.Storage`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StoreKind {
@@ -1052,6 +1053,10 @@ pub enum StoreKind {
     /// each layer, mounted as the root file system of a container
     #[default]
     Composefs,
+    /// A program the engine starts for each of its processes (`command`)
+    Command,
+    /// A store that runs as a service, on a unix socket (`socket`)
+    Socket,
 }
 
 impl StoreKind {
@@ -1060,6 +1065,8 @@ impl StoreKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Composefs => "composefs",
+            Self::Command => "command",
+            Self::Socket => "socket",
         }
     }
 
@@ -1068,6 +1075,11 @@ impl StoreKind {
     fn check_options(self, options: &toml::Table) -> Result<(), String> {
         match self {
             Self::Composefs => ComposefsStoreOptions::parse(options).map(drop),
+            Self::Command | Self::Socket if options.is_empty() => Ok(()),
+            Self::Command | Self::Socket => Err(format!(
+                "a store of kind {} takes no options: its command line, or its service, has them",
+                self.name()
+            )),
         }
     }
 }
@@ -1144,6 +1156,13 @@ pub struct StoreConfig {
     /// written or collected.
     #[serde(default)]
     pub additional: Vec<PathBuf>,
+    /// The program of a store of kind `command`: its absolute path and its
+    /// arguments, no shell.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// The unix socket of a store of kind `socket`, an absolute path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
 }
 
 impl Config {
@@ -1155,6 +1174,18 @@ impl Config {
 
     pub fn store_kind(&self) -> StoreKind {
         self.own_store().map_or_else(StoreKind::default, |s| s.kind)
+    }
+
+    /// How the store the engine writes to is reached, when it is a store in
+    /// another process (kind `command` or `socket`).
+    pub fn store_reach(&self) -> Option<Reach> {
+        let store = self.own_store()?;
+        match store.kind {
+            StoreKind::Composefs => None,
+            StoreKind::Command | StoreKind::Socket => {
+                Some(Reach::of(&store.socket, &store.command))
+            }
+        }
     }
 
     /// Where the engine keeps its files: see [`StorePaths`].
@@ -1206,6 +1237,42 @@ impl Config {
             }
             if store.mode == StoreMode::Ro && store.path.is_none() {
                 return invalid(name, "a read-only store needs a path".into());
+            }
+            let what = format!("[[store]] {name:?}");
+            let reach = (store.socket.as_deref(), store.command.as_slice());
+            match (store.kind, reach) {
+                (StoreKind::Composefs, (None, [])) => {}
+                (StoreKind::Composefs, _) => {
+                    return invalid(
+                        name,
+                        "a store of kind composefs has no socket or command".into(),
+                    )
+                }
+                (_, _) if store.mode == StoreMode::Ro => {
+                    return invalid(
+                        name,
+                        format!(
+                            "a store of kind {} is the one the engine writes to: a read-only \
+                             store is the root of another velarx (kind composefs)",
+                            store.kind.name()
+                        ),
+                    )
+                }
+                (StoreKind::Command, (None, [_, ..])) | (StoreKind::Socket, (Some(_), [])) => {
+                    check_reach(&what, reach.0, reach.1)?
+                }
+                (StoreKind::Command, _) => {
+                    return invalid(
+                        name,
+                        "a store of kind command has a command, and no socket".into(),
+                    )
+                }
+                (StoreKind::Socket, _) => {
+                    return invalid(
+                        name,
+                        "a store of kind socket has a socket, and no command".into(),
+                    )
+                }
             }
         }
         let writable: Vec<&str> = (self.store.iter())
@@ -2131,6 +2198,61 @@ mode = "ro"
             "a, b are writable",
         );
         refused(store("mode = \"rw\"\nsize = 1"), "unknown field `size`");
+        refused(
+            store("socket = \"/s.sock\""),
+            "kind composefs has no socket",
+        );
+        // a store in another process: a command, or a socket
+        let other = |kind: &str, extra: &str| {
+            format!("[[store]]\nname = \"x\"\nkind = \"{kind}\"\n{extra}\n")
+        };
+        let c = parse(&other(
+            "command",
+            "command = [\"/usr/bin/store\", \"--fast\"]",
+        ))
+        .unwrap();
+        assert_eq!(
+            c.store_reach(),
+            Some(Reach::Command(vec![
+                "/usr/bin/store".into(),
+                "--fast".into()
+            ]))
+        );
+        assert_eq!(c.store_kind().name(), "command");
+        let c = parse(&other("socket", "socket = \"/run/store.sock\"")).unwrap();
+        assert_eq!(
+            c.store_reach(),
+            Some(Reach::Socket("/run/store.sock".into()))
+        );
+        assert_eq!(parse(&store("")).unwrap().store_reach(), None);
+        refused(other("command", ""), "has a command, and no socket");
+        refused(
+            other("command", "socket = \"/s.sock\""),
+            "has a command, and no socket",
+        );
+        refused(
+            other("socket", "command = [\"/s\"]"),
+            "has a socket, and no command",
+        );
+        refused(
+            other("command", "command = [\"store\"]"),
+            "must be an absolute path",
+        );
+        refused(
+            other("socket", "socket = \"s.sock\""),
+            "is not an absolute path",
+        );
+        refused(
+            other("socket", "socket = \"/s.sock\"\noptions = { a = 1 }"),
+            "kind socket takes no options",
+        );
+        refused(
+            other(
+                "command",
+                "command = [\"/s\"]\nmode = \"ro\"\npath = \"/x\"",
+            ),
+            "the one the engine writes to",
+        );
         // a read-only store alone: the engine writes to the one at the root
         let c = parse(&store("mode = \"ro\"\npath = \"/x\"")).unwrap();
         assert_eq!(c.paths().store, c.storage.root);

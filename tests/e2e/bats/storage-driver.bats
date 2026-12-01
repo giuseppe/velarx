@@ -119,7 +119,7 @@ teardown_file () {
     done
 }
 
-@test "a [[store]] kind other than composefs is refused at start, naming the one there is" {
+@test "a [[store]] kind that is none is refused at start, naming the kinds there are" {
     stop_daemon
     local name
     for name in zfs vfs varlink; do
@@ -127,7 +127,7 @@ teardown_file () {
         printf '[[store]]\nname = "s"\nkind = "%s"\n' "$name" >> "$XDG_CONFIG_HOME/velarx/config.toml"
         out=$("$BIN/velarx" --config "$XDG_CONFIG_HOME/velarx/config.toml" varlink 2>&1)
         check "$name: the daemon does not start" 125 $?
-        check_match "$name: it names the kind there is" "unknown variant \`$name\`, expected \`composefs\`" "$out"
+        check_match "$name: it names the kinds there are" "unknown variant \`$name\`, expected one of \`composefs\`, \`command\`, \`socket\`" "$out"
     done
     config_with ""
     printf '[[store]]\nname = "s"\nkind = "composefs"\n' >> "$XDG_CONFIG_HOME/velarx/config.toml"

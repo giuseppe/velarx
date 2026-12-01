@@ -57,8 +57,8 @@ in a private `TMPDIR` and fails on the `.tmp*` directories they leave.
 `make test-verity VELARX_VERITY_DIR=dir` runs the cargo tests of `make test-unit`
 (minutes; `TESTARGS=filter` for fewer) with that directory on a file system
 with fs-verity: the tests that need one, spread over several packages and
-named for what they check, skip their fs-verity part without it.  The target
-fails when `VELARX_VERITY_DIR` is not a directory.
+named for what they check, skip their fs-verity part without it.  The target,
+and `make test-full`, fail when `VELARX_VERITY_DIR` is not a directory.
 `make test-all` is the old name of `make test-full`.
 Binaries and dependency counts are kept small on purpose; there is no size
 limit that fails a build: `make bench-startup` prints the stripped sizes, and a

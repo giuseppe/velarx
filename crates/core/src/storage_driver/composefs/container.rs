@@ -20,7 +20,7 @@ const OVERLAY_DIR: &str = "overlay";
 
 impl ContainerRoots for ComposefsDriver {
     fn graph_data(&self, w: &Writable) -> Vec<(String, String)> {
-        let paths = self.writable_paths(w);
+        let paths = self.paths(w);
         [
             ("UpperDir", Some(paths.upper)),
             ("WorkDir", paths.work),
@@ -71,7 +71,7 @@ impl ContainerRoots for ComposefsDriver {
                 "the composefs driver has no size limit for the writable layer of a container",
             ));
         }
-        let p = self.writable_paths(w);
+        let p = self.paths(w);
         let make = || -> std::io::Result<()> {
             std::fs::create_dir_all(&p.upper)?;
             if let Some(work) = &p.work {
@@ -108,18 +108,13 @@ impl ContainerRoots for ComposefsDriver {
         )))
     }
 
-    fn writable_paths(&self, w: &Writable) -> WritablePaths {
-        let overlay = w.bundle().join(OVERLAY_DIR);
-        WritablePaths {
-            upper: overlay.join("upper"),
-            work: Some(overlay.join("work")),
-            merged: w.bundle().join("rootfs"),
-        }
+    fn writable_paths(&self, w: &Writable) -> DriverResult<WritablePaths> {
+        Ok(self.paths(w))
     }
 
     /// The upper directory, opened without following a link at its end.
     fn writable_root(&self, w: &Writable) -> DriverResult<std::os::fd::OwnedFd> {
-        let upper = self.writable_paths(w).upper;
+        let upper = self.paths(w).upper;
         open_dir(&upper).map_err(|e| {
             DriverError::io(
                 NAME,
@@ -135,9 +130,7 @@ impl ContainerRoots for ComposefsDriver {
     }
 
     fn writable_size(&self, w: &Writable) -> DriverResult<u64> {
-        Ok(velarx_graph::directory::tree_size(
-            &self.writable_paths(w).upper,
-        ))
+        Ok(velarx_graph::directory::tree_size(&self.paths(w).upper))
     }
 
     fn writable_remove(&self, w: &Writable) -> DriverResult<()> {
@@ -148,7 +141,20 @@ impl ContainerRoots for ComposefsDriver {
     }
 
     fn writable_exists(&self, w: &Writable) -> DriverResult<bool> {
-        Ok(self.writable_paths(w).upper.is_dir())
+        Ok(self.paths(w).upper.is_dir())
+    }
+}
+
+impl ComposefsDriver {
+    /// Where the writable layer is: `overlay/upper` and `overlay/work` in
+    /// the bundle.
+    fn paths(&self, w: &Writable) -> WritablePaths {
+        let overlay = w.bundle().join(OVERLAY_DIR);
+        WritablePaths {
+            upper: overlay.join("upper"),
+            work: Some(overlay.join("work")),
+            merged: w.bundle().join("rootfs"),
+        }
     }
 }
 

@@ -1850,17 +1850,18 @@ impl LayerStore for ComposefsDriver {
         velarx_storage::probe_algorithm(self.store.root(), alg, required)
     }
 
-    fn mountable(&self, lazy: bool) -> Option<Mountable> {
+    fn mountable(&self, lazy: bool) -> DriverResult<Option<Mountable>> {
         let stores = self.objects_dirs().len();
         let caps = Self::capabilities_of();
-        caps.max_layers
+        Ok(caps
+            .max_layers
             .zip(caps.max_image_layers(stores, lazy))
             .map(|(overlay, limit)| Mountable {
                 limit,
                 overlay,
                 stores,
                 lazy,
-            })
+            }))
     }
 
     async fn check(
@@ -2450,6 +2451,51 @@ mod tests {
             check(true),
             [ProblemKind::ArtifactIdMismatch, ProblemKind::ObjectDiffers]
         );
+    }
+
+    /// On a file system with fs-verity (VELARX_VERITY_DIR): the store links
+    /// the files of `put/` that a commit sealed, an object of the store that
+    /// lost fs-verity (other bytes under its name) is replaced by the sealed
+    /// file, and one that has it is kept.
+    #[test]
+    fn put_restores_an_object_without_fs_verity_and_keeps_a_sealed_one() {
+        use std::os::fd::AsFd;
+        use velarx_content::pull::session::Session;
+        let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
+            return eprintln!("VELARX_VERITY_DIR not set: skipped");
+        };
+        let tmp = tempfile::tempdir_in(dir).unwrap();
+        let store = Arc::new(
+            FileStore::new(tmp.path().join("files"))
+                .unwrap()
+                .with_verity(velarx_storage::VerityMode::On),
+        );
+        let verity = velarx_storage::VerityMode::On.manager().unwrap();
+        // (known by the hash of its content: staged whatever the store has)
+        let put = || {
+            let s = Session::create(&tmp.path().join("staging"), store.clone()).unwrap();
+            s.put_as(
+                &Digest::of(Algorithm::Sha256, b"hello").to_string(),
+                b"hello",
+            )
+            .unwrap();
+            let object = s.commit(Some(&verity)).unwrap()[0].object.clone();
+            link_put(std::fs::File::open(s.put_dir()).unwrap().as_fd(), &store).unwrap();
+            store.object_path(&object)
+        };
+        let sealed = |path: &Path| {
+            std::fs::read(path).unwrap() == b"hello"
+                && velarx_storage::measure_file(&std::fs::File::open(path).unwrap()).is_ok()
+        };
+        let path = put();
+        assert!(sealed(&path));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"evil!").unwrap();
+        assert_eq!(put(), path);
+        assert!(sealed(&path));
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        put();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
     }
 
     /// The digest a manifest states for a layer is the one its record has,
@@ -3144,7 +3190,7 @@ mod tests {
                 staging_dir: dir.path().join("staging"),
                 fsverity: VerityMode::Off,
             },
-            &crate::storage_driver::DriverOptions::new(options_for_tests(dir.path())),
+            &options_for_tests(dir.path()),
         );
         assert_eq!(velarx_config::StoreKind::Composefs.name(), made.name());
     }
@@ -3266,7 +3312,7 @@ mod tests {
         let bundle = tmp.path().join("bundles/abc");
         let w = Writable::new("abc", &bundle);
         assert_eq!((w.id(), w.bundle()), ("abc", bundle.as_path()));
-        let p = d.writable_paths(&w);
+        let p = d.writable_paths(&w).unwrap();
         assert_eq!(p.upper, bundle.join("overlay/upper"));
         assert_eq!(p.work, Some(bundle.join("overlay/work")));
         assert_eq!(p.merged, bundle.join("rootfs"));
@@ -3308,6 +3354,6 @@ mod tests {
         d.writable_remove(&w).unwrap();
         d.writable_remove(&w).unwrap();
         assert!(!p.upper.exists() && !p.work.as_ref().unwrap().exists());
-        assert!(d.writable_paths(&other).upper.is_dir());
+        assert!(d.writable_paths(&other).unwrap().upper.is_dir());
     }
 }

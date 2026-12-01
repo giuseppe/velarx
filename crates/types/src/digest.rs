@@ -434,6 +434,16 @@ impl<'de> serde::Deserialize<'de> for Digest {
     }
 }
 
+/// A digest crosses an interface as its text.
+impl zlink_core::introspect::Type for Digest {
+    const TYPE: &'static zlink_core::idl::Type<'static> = &zlink_core::idl::Type::String;
+}
+
+/// An algorithm crosses an interface as its name.
+impl zlink_core::introspect::Type for Algorithm {
+    const TYPE: &'static zlink_core::idl::Type<'static> = &zlink_core::idl::Type::String;
+}
+
 #[cfg(feature = "sqlite")]
 impl rusqlite::types::ToSql for Digest {
     fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {

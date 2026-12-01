@@ -340,43 +340,7 @@ impl Client {
         deadline: Option<Instant>,
     ) -> Result<Vec<FetchedFile>, CallError> {
         let (reply, fds) = self.call(layer, &Fetch { digests }, deadline)?;
-        let mut fds: Vec<Option<std::os::fd::OwnedFd>> = fds.into_iter().map(Some).collect();
-        if reply.items.len() != digests.len() {
-            return Err(CallError::Protocol(format!(
-                "{} files for {} asked",
-                reply.items.len(),
-                digests.len()
-            )));
-        }
-        reply
-            .items
-            .into_iter()
-            .zip(digests)
-            .map(|(item, asked)| {
-                if item.digest != *asked {
-                    return Err(CallError::Protocol(format!(
-                        "{} for {asked} asked",
-                        item.digest
-                    )));
-                }
-                match (item.fd, item.failure) {
-                    (Some(at), None) => fds
-                        .get_mut(at as usize)
-                        .and_then(Option::take)
-                        .map(|fd| Ok(std::fs::File::from(fd)))
-                        .ok_or_else(|| {
-                            CallError::Protocol(format!("{asked} has no descriptor at {at}"))
-                        }),
-                    (None, Some(failure)) => Ok(Err(ImageFetchError::Failed {
-                        failure,
-                        party: item.party,
-                    })),
-                    _ => Err(CallError::Protocol(format!(
-                        "{asked} has both a file and a failure, or neither"
-                    ))),
-                }
-            })
-            .collect()
+        files(reply, fds, digests)
     }
 
     /// The startup profile the engine's fetchers have for the image: at
@@ -408,6 +372,53 @@ impl Client {
             .map(str::to_string)
             .collect())
     }
+}
+
+/// The files a `Fetch` of `digests` answered: one for each digest, in the
+/// order asked, each the file at its position among the descriptors `fds` of
+/// the reply or the failure that took its place.
+pub fn files(
+    reply: FetchReply,
+    fds: Vec<std::os::fd::OwnedFd>,
+    digests: &[String],
+) -> Result<Vec<FetchedFile>, CallError> {
+    let mut fds: Vec<Option<std::os::fd::OwnedFd>> = fds.into_iter().map(Some).collect();
+    if reply.items.len() != digests.len() {
+        return Err(CallError::Protocol(format!(
+            "{} files for {} asked",
+            reply.items.len(),
+            digests.len()
+        )));
+    }
+    reply
+        .items
+        .into_iter()
+        .zip(digests)
+        .map(|(item, asked)| {
+            if item.digest != *asked {
+                return Err(CallError::Protocol(format!(
+                    "{} for {asked} asked",
+                    item.digest
+                )));
+            }
+            match (item.fd, item.failure) {
+                (Some(at), None) => fds
+                    .get_mut(at as usize)
+                    .and_then(Option::take)
+                    .map(|fd| Ok(std::fs::File::from(fd)))
+                    .ok_or_else(|| {
+                        CallError::Protocol(format!("{asked} has no descriptor at {at}"))
+                    }),
+                (None, Some(failure)) => Ok(Err(ImageFetchError::Failed {
+                    failure,
+                    party: item.party,
+                })),
+                _ => Err(CallError::Protocol(format!(
+                    "{asked} has both a file and a failure, or neither"
+                ))),
+            }
+        })
+        .collect()
 }
 
 /// A failure on a kept connection that a new connection may not have: the

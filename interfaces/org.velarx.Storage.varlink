@@ -1,0 +1,539 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The interface of a store: a process that keeps the layers of the images
+# of an engine, and makes the writable layer of each container.  It is the
+# two Rust traits LayerStore and ContainerRoots of crates/graph as varlink.
+# Generated from the Rust types (crates/graph/src/lib.rs and
+# crates/graph/src/varlink) by the test
+# `varlink::serve::tests::the_interface_file_is_current`:
+# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-graph --lib varlink writes it.
+#
+# THE STORE.  A store holds layers, keyed by their layer key, as the engine
+# gives them (Put).  It sees no image but the records the engine sends, no
+# registry, no credentials; every byte it is given was verified first.  The
+# engine owns the database, every check, the overlay and every mount the
+# monitor attaches; a store answers plain data and descriptors.  A store is
+# trusted code, like the OCI runtime: what it measured is a claim the engine
+# checks against the manifest.
+#
+# REACHING A STORE.  [[store]] kind = "command": the engine starts the
+# command for each of its processes, with the connection as descriptor 3
+# and nothing added to its arguments; the store serves that connection and
+# those it hands out (Connect), and ends when they all closed.  kind =
+# "socket": the engine connects to a store that runs as a service, a peer
+# of the same user or root.  Connections are made as calls need them; a
+# call runs on a connection of its own.
+#
+# STARTUP.  The engine calls GetInfo first.  A store of another `proto`
+# is refused at the start, both versions said.  The capabilities are what
+# the engine negotiates options with (an option the store lacks is refused
+# up front); `lazy` is false over the wire, and `max_layers` is at most
+# 240.
+#
+# LAYER IMAGES.  ImageFiles gives the EROFS image of each layer
+# (crates/fuse/src/layer_erofs.rs is the format): the engine reads the
+# root file system of an image from them, mmapped, with no call for each
+# file.  Put gives the image the engine made of each layer, and its index of
+# stubs, each a memory file sealed against changes.
+#
+# MOUNTS.  Mount answers one mount of a start: the layers for the engine to
+# stack (detached mounts, new at each call, and a pidfd of the process that
+# serves them and a descriptor that keeps their images locked), or a mount
+# the store made ready.  An enforced mount (`accepted`) says what the store
+# measured on each layer; an image none of the accepted digests name fails
+# with `unaccepted`, the layer and what it found.
+#
+# DESCRIPTORS.  A descriptor is a field of type `int` (or `?int`, or
+# `[]int`), named after what it is, whose value is its position among the
+# descriptors of its message; a message carries at most 253 (the kernel's
+# limit of one sendmsg): a Put of many layers is several calls.
+#
+# ERRORS.  Every error is Failed, with its kind, its reason (what the user
+# reads), the remedy of a missing or corrupt artifact, the errno of an I/O
+# error and the layer it is about.  A method a store does not have is the
+# varlink MethodNotFound.
+
+interface org.velarx.Storage
+
+# What a driver can do.
+type Capabilities (
+	# Containers of an image whose content is partly missing (`--lazy`).
+	lazy: bool,
+	# Answers content lookups (sha256 of files and chunks), layer indexes
+	# and profiles for the store service, so that peers can be served.
+	# A driver without it serves nothing to peers.
+	serve_content: bool,
+	# Works for an unprivileged engine.
+	rootless: bool,
+	# What enforces the fs-verity digests (`PullOnly`: only when the
+	# content is stored), in the order the
+	# driver prefers.
+	verity: []VerityEnforcement,
+	# The most layers (and data-only layers) of one container.
+	max_layers: ?int,
+	# `WritableOptions::size_limit` is supported.  A driver without it
+	# answers `Unsupported` to a limit that is asked for, and the engine
+	# refuses the request up front.
+	writable_size_limit: bool,
+	# The root file system of a container.
+	root: MountCaps,
+	# The images mounted in a container (`--mount type=image`); none: the
+	# driver has no such mount and `negotiate` refuses it up front.
+	volume: ?MountCaps
+)
+
+# What a driver does for one purpose of a mount, a container's root or an
+# image mounted in it.
+type MountCaps (
+	# How user namespaces are supported, in the order the driver prefers.
+	# Empty: a mapping is not supported.
+	idmap: []IdmapWay
+)
+
+# What enforces the fs-verity digests of what a container runs.
+type VerityEnforcement (
+	# Checked when the content is stored (at pull), and nothing more is
+	# promised afterwards (best effort).
+	pull_only,
+	# Checked when a file is opened, by the file system server (FUSE).
+	on_open,
+	# By the kernel (`verity=` of the overlay, on mounts of root).
+	kernel
+)
+
+# How a container with a user namespace gets the layers owned by its ids.
+type IdmapWay (
+	# The driver hands over one mount whose files carry the ids of the
+	# image, and the monitor puts the container's mapping on the clone it
+	# attaches (`IdmapDone::Mount`): for a driver whose mount of a
+	# container is made in constant time and a chown of it would not be
+	# (a snapshot, a remote clone).  Needs root of the initial user
+	# namespace and a file system that takes idmapped mounts.
+	monitor_mount,
+	# The driver idmaps its own mounts (the lowers of an overlay) and
+	# hands over the result (`IdmapDone::Applied`).
+	driver_mount,
+	# A file system server translates the ids.
+	translate
+)
+
+# What the engine records with a layer of what the driver made of it (the
+# columns `layers.erofs` and `layers.owners` today; the stage that gives
+# drivers tables of their own writes them through the driver's transaction).
+type LayerArtifact (
+	# The digest the driver's image of the layer has (composefs: the
+	# fs-verity digest of its EROFS image): the identity of what it made.
+	image_digest: string,
+	# The owners of the files, `[[uids], [gids]]` as JSON.
+	owners: string
+)
+
+# An image of a layer the engine made, for `Put`: the image and its index
+# of stubs, each a file the store reads from its start.
+type NewLayer (key: string, image: int, index: int, artifact: LayerArtifact)
+
+# The artifact a repair made of a layer.
+type Artifact (key: string, artifact: LayerArtifact)
+
+# A layer the engine asks the driver about (`LayerStore::has_layers`):
+# the key the driver stores it under, the diff id its image's
+# configuration states for it, and its chain id.
+type LayerRef (
+	key: string,
+	diff_id: string,
+	# The OCI ChainID of the layer as the top of its stack, computed by the
+	# engine from the diff ids of the image (`velarx_types::chain_ids`);
+	# composefs keys layers on their content and ignores it.
+	chain_id: string
+)
+
+type ImageRecord (
+	id: string,
+	manifest_digest: string,
+	config_digest: string,
+	manifest: string,
+	config: string,
+	created_at: string,
+	# The image is one that is being pulled (`staging/lazy`), not an image of
+	# the store: never read from the database, whose images are complete.
+	is_lazy: bool
+)
+
+type LayerRecord (
+	# What the layer is known by: what verified it.
+	key: string,
+	# The digest of the blob of its descriptor; none for a layer made of
+	# files the peers have for its diff id.
+	blob: ?string,
+	# The diff id, once the layer was verified against it; None while
+	# nothing proved it (a lazy layer).
+	diff_id: ?string,
+	# The diff id in the other algorithm, once a pull of an image whose
+	# configuration has that algorithm verified the layer against it.
+	other_diff_id: ?string,
+	size: int,
+	# `ready` for a layer of the store, `lazy` for one that is being pulled
+	# (`staging/lazy`): not kept in the database, whose layers are complete.
+	status: string,
+	created_at: string,
+	# Registry reference for on-demand fetching (e.g., "docker.io/library/nginx:latest")
+	registry_ref: ?string,
+	# The fs-verity digest of the EROFS image of the layer.
+	erofs: ?string,
+	# The owners of its files, `[[uids], [gids]]`.
+	owners: ?string,
+	# The size of its uncompressed tar, recorded at the pull (every row
+	# has it); None only for a layer of a lazy pull in progress, which has
+	# no row yet.
+	stream_size: ?int,
+	# The threshold the EROFS image was made with: see
+	# `layers.inline` (0: none of its files is in the image).
+	inline: int
+)
+
+# A problem a check found with what a driver made of an image.
+type Problem (
+	kind: ProblemKind,
+	message: string,
+	# The layer it is about, when it is about one.
+	layer: ?string,
+	# The file it is about, when the driver has one.
+	path: ?string,
+	# Making the artifacts again mends it (not a manifest that states
+	# another digest).
+	repair: bool
+)
+
+# What kind of problem a check found with what a driver made of an image.
+type ProblemKind (artifact_missing, artifact_unreadable, artifact_writable, artifact_id_mismatch, artifact_differs, artifact_seal_mismatch, annotation_missing, annotation_mismatch, identity_missing, toc_missing, toc_differs, object_missing, object_differs)
+
+# A file the scan of the driver's own files found that nothing accounts
+# for, and that has been unchanged for the grace period.
+type Leftover (
+	path: string,
+	# Why it is one.
+	why: string,
+	# The scan removed it (a scan that repairs).
+	repaired: bool
+)
+
+# A recorded file whose content is gone, with where it was.
+type Gone (key: string, path: string)
+
+# A file and its size, as a table of contents says.
+type FileSize (key: string, size: int)
+
+# What the check of one file found.
+type FileCheck (
+	findings: []FileFinding,
+	# The file is not there.
+	missing: bool,
+	# The deadline came before the file was read: it has no verdict.
+	unread: bool
+)
+
+# What is wrong with a file of the driver's, as `system check` reports it.
+type FileFinding (
+	# The kind of the report.
+	kind: string,
+	message: string,
+	path: string,
+	# Enabling fs-verity on it mends it (`LayerStore::enable_verity`).
+	mendable: bool
+)
+
+# What became of a file that was to get fs-verity: neither field, it has
+# it (`Unenabled`).
+type Enabled (cannot: ?string, damaged: ?string)
+
+# The most layers a mount of the driver takes for an image of a pull, and
+# why (`Capabilities::max_image_layers`).
+type Mountable (
+	limit: int,
+	# The most layers of one mount, the data-only layers included.
+	overlay: int,
+	# The stores whose objects are data-only layers.
+	stores: int,
+	lazy: bool
+)
+
+# What a collection keeps: the driver removes the rest of what it holds,
+# except the writable layers of the containers, which it never removes.
+type Keep (
+	# The layers the store has (those of the images, and so of the live
+	# containers, which are made of images: a layer in use is always named
+	# here).
+	layers: []string,
+	# The images the store has, by id.
+	images: []string,
+	# The pulls in progress, by id: whatever the driver holds for them (a
+	# staging area, a startup profile) is kept until they end.
+	pulls: []string
+)
+
+# Files and bytes.
+type Amount (files: int, bytes: int)
+
+# The writable layer of a container: `Writable`.
+type Container (id: string, bundle: string)
+
+# The owner of the root of a writable layer.
+type Owner (uid: int, gid: int)
+
+# An id mapping: `velarx_fuse::IdTranslate`.
+type Ids (uid: []IdMapping, gid: []IdMapping, squash: bool)
+
+# A range of IDs of a user namespace: `size` IDs from `container_id`
+# are those from `host_id` on the host.
+type IdMapping (container_id: int, host_id: int, size: int)
+
+# What a writable layer is made with (`CreateReadWrite`'s `StorageOpt` of
+# containers/storage).
+type WritableOptions (
+	# The most bytes the layer may hold (`--storage-opt size=`; the
+	# quota itself is a driver's own mechanism).  A driver that has none
+	# refuses a limit that is asked for: an explicit request is never
+	# silently weakened.  None: no limit (all the engine asks today).
+	size_limit: ?int
+)
+
+# One mount of a container: `MountRequest`.  `volume`: the index of the
+# image mount (absent: the root file system); `accepted`: the digests of
+# an enforced mount (`VerityAsk::Enforce`, absent: none enforced).
+type MountAsk (container: Container, volume: ?int, image: ImageRecord, layers: []LayerRecord, mapping: ?Ids, translate: ?Ids, idmap_mount: bool, label: ?string, accepted: ?[][]string, volatile: bool)
+
+# The plan of a mount the monitor attaches: `RootfsPlan::MountFd`.
+type Plan (fd_index: int, idmap: bool, server: bool, lease: bool)
+
+# What a mount is going to be: `Planned`.
+type Planning (plan: Plan, idmap: IdmapDone, label: LabelDone)
+
+# Who put the container's id mapping on a mount: what the engine reads in
+# the answer to know whether the files show the ids of the container.
+type IdmapDone (
+	# No mapping was asked (the container has no user namespace of its own).
+	none,
+	# The driver delivers the container's ids itself (the copy was made
+	# with them, a file system server translates them, its lowers are
+	# idmapped): the monitor puts nothing on the mount.
+	applied,
+	# The mount carries the ids of the image, and the monitor puts the
+	# mapping on the clone it attaches (`MountFd { idmap: true }`).  Only
+	# asked for when `MountRequest::idmap_mount` is true.
+	mount
+)
+
+# Whether the SELinux label that was asked for is on the mount.
+type LabelDone (
+	# The driver did nothing about the label (or none was asked): the engine
+	# labels the files of the root through `ContainerRoots::writable_root`
+	# when one was asked.
+	none,
+	# The mount carries the label as its `context=`.
+	mount_context,
+	# The driver labelled the files itself.
+	files
+)
+
+# What enforces the digests of a mount: `VerityDone`.
+type Enforced (none, kernel, on_open)
+
+# Which layers' stubs the overlay follows: `Stubs`.
+type Followed (every, lowest)
+
+# One directory of the stack: `Lower`.  `mount`: which of the `mounts`
+# of its `Layers`.
+type Layer (mount: int, sub: string, mapped: bool)
+
+# The layers of a mount for the engine to stack: `Lowers`.  `mounts` are
+# the detached mounts, descriptors of the reply, each once (lowers may
+# share one); `server` the pidfd of the process that serves them, `lease`
+# the descriptor that keeps their images locked.
+type Layers (mounts: []int, lowers: []Layer, datas: []Layer, verity: string, stubs: Followed, measured: ?[]string, server: ?int, lease: ?int)
+
+# A mount the store made ready: `Rootfs`.  `fd`, `server` and `lease`
+# are descriptors of the reply.
+type Tree (plan: Plan, fd: ?int, idmap: IdmapDone, label: LabelDone, verity: Enforced, measured: []string, server: ?int, lease: ?int)
+
+# A name and its value.
+type Pair (name: string, value: string)
+
+# The kinds of failure of a store: `DriverErrorKind`.
+type FailureKind (missing, corrupt, unsupported, contradicted, digest_enforced, not_found, busy, label_refused, io, storage)
+
+# The layer of an enforced mount whose image the store does not accept:
+# `Unaccepted`.
+type Refused (volume: ?int, layer: int, found: ?string)
+
+# Why a call failed: `DriverError`.  `remedy` with `missing` and
+# `corrupt`; `errno` with `io`, when the error has one.
+type Failure (kind: FailureKind, reason: string, remedy: ?Remedy, errno: ?int, layer: ?string, unaccepted: ?Refused)
+
+# What mends an artifact that is missing or wrong, a volume that is gone or a
+# layer the store does not have: the words of the message end with it.
+type Remedy (
+	# The image is pulled again.
+	pull_again,
+	# `velarx system check --repair` makes the artifacts again from what the
+	# driver keeps.
+	repair,
+	# The container is removed and created again: what it wrote in its
+	# writable layer is lost with it.
+	recreate_container
+)
+
+# Who the store is and what it can do: read once, when the engine
+# connects.
+method GetInfo() -> (
+	# The name of the driver: what errors and `info` say.
+	name: string,
+	# The name of the graph driver podman's and Docker's surfaces report.
+	graph_name: string,
+	# The version of the interface the store speaks: `PROTO`.
+	proto: int,
+	capabilities: Capabilities
+)
+
+# Another connection to the store: the reply carries its
+# descriptor.
+method Connect() -> (file: int)
+
+# What the store reports of itself.
+method Status() -> (pairs: []Pair)
+
+# Take the layers of a pull: every file of `put` (a directory open
+# for reading, laid out like the objects) is linked by its name, and
+# the image of each of `layers` written.  Durable after `Sync`.
+method Put(put: int, layers: []NewLayer) -> ()
+
+# Make durable what `Put` took, with one barrier.
+method Sync() -> ()
+
+# Whether the store has the object `key` whole, `size` bytes long.
+method HoldsObject(key: string, size: int) -> (yes: bool)
+
+# Which of `layers` the store has, committed and complete.
+method HasLayers(layers: []LayerRef) -> (yes: []bool)
+
+# Make the artifacts of `layers` again.
+method Repair(layers: []LayerRef) -> (artifacts: []Artifact)
+
+# The object `key`, `size` bytes, as a file of the reply.
+method OpenObject(key: string, size: int) -> (file: int)
+
+# Where the content of the file `key` is: a range of a file of the
+# reply.
+method OpenFile(key: string) -> (file: int, offset: int, len: int)
+
+# Open the roots of other stores of this kind, read-only.
+method OpenAdditional(roots: []string) -> ()
+
+# Which of the files `keys` the store has as files of their own.
+method Holds(keys: []string) -> (yes: []bool)
+
+# Forget what the store keeps of a removed image.
+method RemoveImage(image_id: string) -> ()
+
+# The startup profile of an image, a file of the reply, if the
+# store has one.
+method Profile(image_id: string) -> (file: ?int)
+
+# The EROFS images of `layers` of an image, files of the reply in the
+# order asked: the format of a layer image (`velarx_fuse::layer_erofs`)
+# is part of the interface.
+method ImageFiles(image_id: string, layers: []LayerRecord) -> (files: []int)
+
+# What is wrong with what the store made of the layers of `image`.
+method Check(image: ImageRecord, layers: []LayerRecord, full: bool) -> (problems: []Problem)
+
+# The files nothing accounts for, unchanged for `grace_ms`, and the
+# recorded files whose content is gone; with `repair` removed.
+method Leftovers(recorded: []string, grace_ms: int, repair: bool) -> (stray: []Leftover, orphans: []Leftover, gone: []Gone)
+
+# What is wrong with `files`, read until `deadline_ms` from now.
+method CheckFiles(files: []FileSize, full: bool, deadline_ms: ?int) -> (
+	# One for each file asked, in order.
+	files: []FileCheck,
+	# The bytes read to judge them.
+	bytes_read: int
+)
+
+# Enable fs-verity on the files `keys`.
+method EnableVerity(keys: []string) -> (files: []Enabled)
+
+# Which of `layers` have the EROFS image of a pull in progress.
+method StagedImages(layers: []string) -> (yes: []bool)
+
+# Which of `layers` have the image recorded for them, as the kernel
+# measures it.
+method MeasureLayers(layers: []LayerRecord) -> (keys: []string)
+
+# Whether the files of the store can have fs-verity with `alg`.
+method ProbeVerity(alg: string, required: bool) -> (refused: ?string)
+
+# The most layers an image of a pull can have to be mounted.
+method MountLimit(lazy: bool) -> (limit: ?Mountable)
+
+# Remove what the store holds that `keep` does not name.
+method Collect(keep: Keep) -> (bytes_freed: int, errors: []string)
+
+# Remove the files `keys`.
+method RemoveFiles(keys: []string) -> (bytes_freed: int, errors: []string)
+
+# Remove the files none of `live` names.
+method Sweep(live: []string, dry_run: bool) -> (
+	# The files removed that no key named (a dry run: that would be).
+	files: int,
+	bytes_freed: int,
+	errors: []string
+)
+
+# Remove everything the store keeps.
+method Destroy() -> ()
+
+# Which of `layers` something uses; a lease on each of the others,
+# descriptors of the reply.
+method LockUnusedLayers(layers: []string) -> (in_use: []string, hold: []int)
+
+# What the store holds on the disk.
+method Usage() -> (files: Amount, artifacts: Amount)
+
+# What `inspect` of a container reports as its graph driver's data.
+method GraphData(container: Container) -> (pairs: []Pair)
+
+# Make what the store keeps for an image mount, and say its plan.
+method ImageVolumeCreate(ask: MountAsk) -> (planned: Planning)
+
+# The layers of one mount of a start, or the mount made ready: its
+# descriptors are in the reply.
+method Mount(ask: MountAsk) -> (lowers: ?Layers, tree: ?Tree)
+
+# Make the writable layer of a container.
+method WritableCreate(container: Container, owner: ?Owner, options: WritableOptions, base: ?MountAsk) -> (planned: ?Planning)
+
+# Where the writable layer of a container is.
+method WritablePaths(container: Container) -> (
+	# The directory the container's own files are in: the files the
+	# container wrote (the upper directory of an overlay).
+	upper: string,
+	# The scratch directory of the mount (the work directory of an
+	# overlay); none for a driver whose layer needs no mount.
+	work: ?string,
+	# Where the merged root file system is mounted.
+	merged: string
+)
+
+# The root of the writable layer, a directory of the reply.
+method WritableRoot(container: Container) -> (file: int)
+
+# The bytes of the files the container wrote.
+method WritableSize(container: Container) -> (count: int)
+
+# Remove the writable layer and what the store keeps with it.
+method WritableRemove(container: Container) -> ()
+
+# Whether the container has a writable layer made.
+method WritableExists(container: Container) -> (yes: bool)
+
+# The call failed: what kind, and why.
+error Failed (failure: Failure)

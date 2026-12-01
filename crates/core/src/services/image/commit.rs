@@ -187,9 +187,15 @@ pub enum Changes {
 impl Changes {
     /// The directory of the changes and how to walk it, for what reads the
     /// changes as a directory (the squash: `commit --squash`).
-    fn directory(&self, walk: &dirtar::Options) -> crate::storage_driver::ChangesDir {
+    fn directory(
+        &self,
+        walk: &dirtar::Options,
+    ) -> std::io::Result<crate::storage_driver::ChangesDir> {
         match self {
-            Self::Dir(d) => crate::storage_driver::ChangesDir::of(d.clone(), walk.clone()),
+            Self::Dir(d) => Ok(crate::storage_driver::ChangesDir::of(
+                d.clone(),
+                walk.clone(),
+            )),
             Self::Writable(w) => w.directory(walk),
         }
     }
@@ -241,7 +247,7 @@ fn producer_of_tree(squash: SquashedTree<'_>) -> std::io::Result<(Producer, Mete
     } = squash;
     let upper = changes
         .map(|c| {
-            let d = c.directory(walk);
+            let d = c.directory(walk)?;
             let fd = openat(
                 rustix::fs::CWD,
                 &d.path,
@@ -278,7 +284,7 @@ impl ImageService {
     ) -> ImageResult<Blob> {
         let walk = walk.clone();
         let produce: Producer = Box::new(move |sink, max, observe| {
-            let dir = changes.directory(&walk);
+            let dir = changes.directory(&walk)?;
             let fd = rustix::fs::openat(
                 rustix::fs::CWD,
                 &dir.path,

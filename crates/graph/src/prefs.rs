@@ -93,6 +93,25 @@ impl<T: Copy + PartialEq> FromIterator<T> for Prefs<T> {
     }
 }
 
+/// As the list of its values, the preferred first.
+impl<T: Copy + serde::Serialize> serde::Serialize for Prefs<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+/// From a list of values, as [`Prefs::from_iter`] takes them.
+impl<'de, T: Copy + PartialEq + serde::Deserialize<'de>> serde::Deserialize<'de> for Prefs<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Vec::<T>::deserialize(d)?.into_iter().collect())
+    }
+}
+
+impl<T: Copy + zlink::introspect::Type> zlink::introspect::Type for Prefs<T> {
+    const TYPE: &'static zlink::idl::Type<'static> =
+        &zlink::idl::Type::Array(zlink::idl::TypeRef::new(T::TYPE));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

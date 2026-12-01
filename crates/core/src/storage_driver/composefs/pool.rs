@@ -52,7 +52,7 @@ pub(super) fn check(
         let found = &mut out.files[at];
         let mut add = |kind: &'static str, message: String| {
             found.findings.push(FileFinding {
-                kind,
+                kind: kind.to_string(),
                 message,
                 path: path.clone(),
                 mendable: false,
@@ -105,7 +105,7 @@ pub(super) fn check(
         found
             .findings
             .extend(verdict.into_iter().map(|(kind, message)| FileFinding {
-                kind,
+                kind: kind.to_string(),
                 message,
                 mendable: kind == NO_VERITY && path == own,
                 path: path.clone(),

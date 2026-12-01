@@ -1069,7 +1069,7 @@ impl ContainerService {
         config: &ContainerConfig,
     ) -> ContainerResult<Option<crate::monitor::config::ImageConfig>> {
         let bundle = self.bundle_dir(&container.id);
-        let writable = self.writable_paths(&container.id);
+        let writable = self.writable_paths(&container.id)?;
         let spec = velarx_fuse::plan::file(&bundle, "");
         let mount_rootfs = spec.exists();
         let image_mounts: Vec<_> = config

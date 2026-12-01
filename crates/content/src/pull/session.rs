@@ -1185,18 +1185,10 @@ mod tests {
     }
 
     /// On a file system with fs-verity (VELARX_VERITY_DIR): the commit
-    /// enables and measures it, and a file of the store that lost it (or
-    /// another content under its name) is replaced by the checked one.
-    fn has_verity(path: &Path, expected: &str) -> bool {
-        File::open(path)
-            .ok()
-            .and_then(|f| velarx_storage::measure_file(&f).ok())
-            .and_then(|m| m.object())
-            .is_some_and(|o| o.to_string() == expected)
-    }
-
+    /// enables fs-verity on the file it links into `put/` and the kernel
+    /// measures it.
     #[test]
-    fn verity_is_measured_at_commit_and_restored() {
+    fn verity_is_measured_at_commit() {
         let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
             eprintln!("VELARX_VERITY_DIR not set: skipped");
             return;
@@ -1210,52 +1202,21 @@ mod tests {
         let verity = velarx_storage::VerityMode::On.manager().unwrap();
         let d =
             velarx_storage::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, b"hello");
-        let s = Session::create(&tmp.path().join("staging"), store.clone()).unwrap();
+        let s = Session::create(&tmp.path().join("staging"), store).unwrap();
         s.put(&d, b"hello").unwrap();
         let c = s.commit(Some(&verity)).unwrap();
-        let v = c[0].object.verity.clone();
-        assert!(v.starts_with("fsverity-sha256-12:"));
-        let path = store.local_path(&d).unwrap();
-        assert!(has_verity(&path, &v));
-
-        // the file of the store replaced by one without fs-verity: a file
-        // of checked content committed there replaces it
-        fs::remove_file(&path).unwrap();
-        fs::write(&path, b"evil!").unwrap();
-        let s = Session::create(&tmp.path().join("staging"), store.clone()).unwrap();
-        let (mut f, temp) = s.create_temp().unwrap();
-        io::Write::write_all(&mut f, b"hello").unwrap();
-        drop(f);
-        s.adopt_as(&temp, &v, 5).unwrap();
-        s.known_by_verity(&v, "f");
-        s.commit(Some(&verity)).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"hello");
-        assert!(has_verity(&path, &v));
-
-        // a file that has it is kept
-        let ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap());
-        let s = Session::create(&tmp.path().join("staging"), store.clone()).unwrap();
-        let (mut f, temp) = s.create_temp().unwrap();
-        io::Write::write_all(&mut f, b"hello").unwrap();
-        drop(f);
-        s.adopt_as(
-            &temp,
-            "sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-            5,
-        )
-        .unwrap();
-        s.commit(Some(&verity)).unwrap();
-        assert_eq!(
-            std::os::unix::fs::MetadataExt::ino(&fs::metadata(&path).unwrap()),
-            ino
-        );
+        let object = &c[0].object;
+        assert!(object.checked && object.verity.starts_with("fsverity-sha256-12:"));
+        let file = File::open(s.puts().object_path(object)).unwrap();
+        let measured = velarx_storage::measure_file(&file).unwrap().object();
+        assert_eq!(measured.map(|o| o.to_string()), Some(object.verity.clone()));
     }
 
     /// On a file system with fs-verity (VELARX_VERITY_DIR): a file that the
-    /// store got under the name of a staged one before its commit, and that
-    /// the kernel measures as another object (same size, other bytes,
-    /// fs-verity of its own), is an error of the store at the commit, never
-    /// the object a record names.
+    /// store got under the name of a staged one known by its fs-verity
+    /// digest before its commit, and that the kernel measures as another
+    /// object (same size, other bytes, fs-verity of its own), is an error of
+    /// the store at the commit, never the object a record names.
     #[test]
     fn a_stored_file_measured_as_another_object_is_an_error() {
         let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
@@ -1269,12 +1230,16 @@ mod tests {
         let d = velarx_storage::fsverity_digest_of(alg, b"hello");
         let s = Session::create(&tmp.path().join("staging"), store.clone()).unwrap();
         s.put(&d, b"hello").unwrap();
+        s.known_by_verity(&d, "f");
         let path = store.local_path(&d).unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, b"evil!").unwrap();
         verity.enable(&path).unwrap();
         let e = s.commit(Some(&verity)).unwrap_err().to_string();
-        assert!(e.contains(&format!("the object {d} is measured")), "{e}");
+        assert!(
+            e.contains(&format!("the object {d} of the store is measured")),
+            "{e}"
+        );
     }
 
     /// On a file system with fs-verity (VELARX_VERITY_DIR): with
@@ -1488,11 +1453,11 @@ mod tests {
         assert!(!s.puts().contains(&lie));
     }
 
-    /// A digest names a file in the store only once the file has it: the
-    /// commit enables fs-verity under the name it waits with, then moves
+    /// A digest names a file in `put/` only once the file has it: the
+    /// commit enables fs-verity under the name it waits with, then links
     /// it; whoever finds the name finds the file sealed (VELARX_VERITY_DIR).
     #[test]
-    fn a_file_has_its_name_in_the_store_only_with_fs_verity() {
+    fn a_file_has_its_name_in_put_only_with_fs_verity() {
         use crate::pull::testnames::Names;
         let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
             eprintln!("VELARX_VERITY_DIR not set: skipped");
@@ -1501,7 +1466,7 @@ mod tests {
         let tmp = tempfile::tempdir_in(dir).unwrap();
         let store = Arc::new(FileStore::new(tmp.path().join("files")).unwrap());
         let verity = velarx_storage::VerityMode::On.manager().unwrap();
-        let s = Session::create(&tmp.path().join("staging"), store.clone()).unwrap();
+        let s = Session::create(&tmp.path().join("staging"), store).unwrap();
         let alg = velarx_types::digest::Algorithm::Sha256;
         let data: Vec<Vec<u8>> = (0..8).map(|i| vec![i as u8; 5000 + i]).collect();
         for d in &data {
@@ -1513,7 +1478,8 @@ mod tests {
         let dirs: Vec<PathBuf> = data
             .iter()
             .map(|d| {
-                let path = store
+                let path = s
+                    .puts()
                     .local_path(&velarx_storage::fsverity_digest_of(alg, d))
                     .unwrap();
                 fs::create_dir_all(path.parent().unwrap()).unwrap();

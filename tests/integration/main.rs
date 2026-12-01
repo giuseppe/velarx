@@ -48,6 +48,7 @@ mod seccomp_tests;
 mod signing_tests;
 mod sources_tests;
 mod spec_tests;
+mod store_process_tests;
 mod store_service_tests;
 mod store_tests;
 mod supervised_monitor_tests;

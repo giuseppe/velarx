@@ -90,6 +90,24 @@ impl std::fmt::Display for LayerKey {
     }
 }
 
+impl serde::Serialize for LayerKey {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LayerKey {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = <std::borrow::Cow<'de, str>>::deserialize(d)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom(format!("no layer key: {text}")))
+    }
+}
+
+/// A key crosses an interface as its text.
+impl zlink_core::introspect::Type for LayerKey {
+    const TYPE: &'static zlink_core::idl::Type<'static> = &zlink_core::idl::Type::String;
+}
+
 #[cfg(feature = "sqlite")]
 impl rusqlite::types::ToSql for LayerKey {
     fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {

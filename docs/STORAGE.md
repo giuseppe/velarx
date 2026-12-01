@@ -91,7 +91,7 @@ store at `[storage] root`.
 
     [[store]]
     name = "local"
-    kind = "composefs"            # the only kind there is
+    kind = "composefs"            # or "command", "socket": a store in another process
     path = "/mnt/fast/velarx"     # the store directory; default: [storage] root
     mode = "rw"                   # rw (the default) or ro
     options = {}                  # what only the kind knows, which it checks
@@ -117,6 +117,31 @@ lazy pull, which the engine service of the store makes with the options of
 the configuration.
 `--storage-driver` and `VELARX_STORAGE_DRIVER` can name only the kind of the
 store.
+
+A store can be a process of its own that serves `org.velarx.Storage`
+(`interfaces/org.velarx.Storage.varlink`, the two driver traits below as
+varlink; `velarx_graph::varlink::serve` serves a driver of Rust):
+
+    [[store]]
+    name = "mine"
+    kind = "command"
+    command = ["/usr/libexec/my-store", "--root", "/srv/store"]
+
+    [[store]]
+    name = "shared"
+    kind = "socket"
+    socket = "/run/my-store.sock"
+
+A `command` store is started by each engine process, with the connection as
+its descriptor 3, nothing added to its arguments and an empty environment;
+it serves the connections the engine asks for on it and ends when they all
+closed.  A `socket` store runs as a service of the same user or root.  At the
+start the engine asks the store who it is: one that speaks another version of
+the interface is refused, naming both versions, and the options the store
+cannot do are refused up front as for any driver.  Such a store has no lazy
+layers, and its mounts have at most 240 layers (their descriptors are in one
+message).  It is the store the engine writes to: it takes no `options` and
+cannot be `ro`.
 
 The directory of the store the engine writes to has a marker, `store.toml`,
 written at its first use and checked at every open.  It names the kind and an

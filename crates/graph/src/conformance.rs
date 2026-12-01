@@ -713,7 +713,7 @@ async fn open_layer_for(
 
 /// The paths of the writable layer of a container, the driver's.
 fn paths(s: &Subject, w: &Writable) -> WritablePaths {
-    s.driver.writable_paths(w)
+    s.driver.writable_paths(w).expect("writable_paths")
 }
 
 /// The plan of the root `req` as a start gives it.  A driver that mounts the

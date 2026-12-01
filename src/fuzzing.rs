@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 26] = [
+pub const TARGETS: [&str; 30] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -38,6 +38,10 @@ pub const TARGETS: [&str; 26] = [
     "canonical_tar",
     "erofs_layer",
     "erofs_index",
+    "storage",
+    "network",
+    "image_fetch",
+    "store",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -69,6 +73,10 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "canonical_tar" => canonical_tar(data),
         "erofs_layer" => erofs_layer(data),
         "erofs_index" => erofs_index(data),
+        "storage" => storage(data),
+        "network" => network(data),
+        "image_fetch" => image_fetch(data),
+        "store" => store(data),
         _ => return false,
     }
     true
@@ -507,6 +515,196 @@ pub fn monitor_call(data: &[u8]) {
         if let Ok(r) = parse_reply::<iface::Subscribed>(message) {
             let _ = r.parameters.event.and_then(|e| e.into_event());
         }
+    }
+}
+
+/// The parameters of the call in `message`.
+fn parameters<T: serde::de::DeserializeOwned>(message: &[u8]) -> Option<T> {
+    #[derive(serde::Deserialize)]
+    struct Call<T> {
+        parameters: T,
+    }
+    serde_json::from_slice::<Call<T>>(message)
+        .ok()
+        .map(|c| c.parameters)
+}
+
+/// What a store of `org.velarx.Storage` is asked and answers, as the server
+/// and the blocking client read it: messages split at their NULs, the first
+/// byte of each the number of descriptors the message came with.  Each is
+/// read as the parameters of the calls, and as the answer of every method;
+/// what an answer names (descriptors, layers of a mount) is resolved.
+pub fn storage(data: &[u8]) {
+    use serde::de::DeserializeOwned;
+    use velarx_core::storage_driver::varlink::{
+        answer, Ack, Artifacts, Container, Count, Enablings, Files, Flag, Flags, Found, Info, Keys,
+        Limit, MaybeFile, MaybePlans, MountAsk, Mounted, Opened, Pairs, Plans, Probed, Problems,
+        Range, Unused, Used,
+    };
+    use velarx_core::storage_driver::{
+        Collected, FilesChecked, Keep, LayerRef, Leftovers, Planned, Swept, Unenabled, Usage,
+        WritableOptions, WritablePaths,
+    };
+    use velarx_proto::descriptors::Descriptors;
+
+    fn reply<R: DeserializeOwned>(message: &[u8]) -> Option<R> {
+        answer("fuzz", "Method", message).ok()
+    }
+
+    for message in data.split(|&b| b == 0).take(64) {
+        let Some((&count, message)) = message.split_first() else {
+            continue;
+        };
+        let fds = || {
+            (0..count % 8)
+                .map(|_| std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap()))
+                .collect()
+        };
+
+        let _ = parameters::<Vec<velarx_core::storage_driver::varlink::NewLayer>>(message);
+        let _ = parameters::<Vec<LayerRef>>(message);
+        let _ = parameters::<Keep>(message);
+        let _ = parameters::<WritableOptions>(message);
+        let _ = parameters::<Container>(message);
+        let _ = parameters::<MountAsk>(message).map(|ask| ask.with(|request| request.layers.len()));
+
+        let _ = reply::<Info>(message);
+        let _ = reply::<Pairs>(message);
+        let _ = reply::<Found>(message).map(Leftovers::from);
+        let _ = reply::<Enablings>(message).map(|e| {
+            e.files
+                .into_iter()
+                .map(Result::<(), Unenabled>::from)
+                .count()
+        });
+        let _ = reply::<Used>(message).map(Usage::from);
+        let _ = reply::<Plans>(message).map(|p| Planned::from(p.planned));
+        let _ = reply::<MaybePlans>(message).map(|p| p.planned.map(Planned::from));
+        let _ = reply::<Limit>(message);
+        let _ = reply::<Probed>(message);
+        let _ = reply::<Artifacts>(message);
+        let _ = reply::<Problems>(message);
+        let _ = reply::<FilesChecked>(message);
+        let _ = reply::<Collected>(message);
+        let _ = reply::<Swept>(message);
+        let _ = reply::<WritablePaths>(message);
+        let _ = reply::<Flags>(message);
+        let _ = reply::<Keys>(message);
+        let _ = reply::<Count>(message);
+        let _ = reply::<Flag>(message);
+        let _ = reply::<Ack>(message);
+
+        let mut named = Descriptors::new(fds());
+        let _ = reply::<Opened>(message).map(|o| named.take("a file", o.file));
+        let _ = reply::<Range>(message).map(|r| named.take("a range", r.file));
+        let _ = reply::<MaybeFile>(message).map(|m| named.take_opt("a file", m.file));
+        let _ = reply::<Files>(message)
+            .map(|f| f.files.iter().map(|at| named.take("an image", *at)).count());
+        let _ = reply::<Unused>(message)
+            .map(|u| u.hold.iter().map(|at| named.take("a lease", *at)).count());
+        let _ = named.finish();
+        let _ = reply::<Mounted>(message).map(|m| m.root(fds()));
+    }
+}
+
+/// What a client of `org.velarx.Network` sends to a driver, as the driver
+/// reads it, and what the driver answers, as the engine reads it: messages
+/// split at their NULs.
+pub fn network(data: &[u8]) {
+    use velarx_netkernel::driver::Words;
+    use velarx_netkernel::remote::*;
+    use velarx_wire::varlink::{parse_call, parse_reply};
+    for message in data.split(|&b| b == 0).take(64) {
+        if parse_call(message).is_ok() {
+            let _ = parameters::<AttachCall>(message);
+            let _ = parameters::<DetachCall>(message);
+            let _ = parameters::<PrepareCall>(message);
+        }
+        let _ = parse_reply::<Prepared>(message);
+        let _ = parse_reply::<Empty>(message);
+        if let Ok(info) = parse_reply::<velarx_proto::info::Info>(message) {
+            let _ = velarx_proto::info::check(INTERFACE, &info.parameters, PROTO);
+            let _ = Words::of(&info.parameters.capabilities);
+        }
+    }
+}
+
+/// What the engine's image server answers to a fetcher, as the fetcher
+/// reads it, and what a fetcher may ask it: messages split at their NULs,
+/// the first byte of each the number of descriptors of the reply.
+pub fn image_fetch(data: &[u8]) {
+    use velarx_content::imagefetch::{files, Ack, FetchReply, ProfileReply};
+    use velarx_wire::varlink::parse_reply;
+    for message in data.split(|&b| b == 0).take(64) {
+        let Some((&count, message)) = message.split_first() else {
+            continue;
+        };
+        let _ = std::str::from_utf8(message).map(velarx_core::image_fetch::image_id);
+        let _ = parse_reply::<Ack>(message);
+        let _ = parse_reply::<ProfileReply>(message);
+        let _ = parse_reply::<velarx_proto::info::Info>(message);
+        if let Ok(reply) = parse_reply::<FetchReply>(message) {
+            let asked: Vec<String> = reply
+                .parameters
+                .items
+                .iter()
+                .map(|item| item.digest.clone())
+                .collect();
+            let fds = (0..count % 8)
+                .map(|_| std::os::fd::OwnedFd::from(std::fs::File::open("/dev/null").unwrap()))
+                .collect();
+            let _ = files(reply.parameters, fds, &asked);
+        }
+    }
+}
+
+/// What the store service of `org.velarx.Store` answers, as its clients read
+/// it: messages split at their NULs, each read as the answer of every call of
+/// the typed client.
+pub fn store(data: &[u8]) {
+    use futures::StreamExt;
+    use std::io::Write;
+    use velarx_core::store_service::{StoreProxy, Want};
+    let messages: Vec<&[u8]> = data.split(|&b| b == 0).take(64).collect();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // (what a socket buffer holds of the eight copies of a message)
+    for message in messages.into_iter().filter(|m| m.len() <= 4096) {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        // (the answer to each of the eight calls below)
+        for _ in 0..8 {
+            theirs.write_all(message).unwrap();
+            theirs.write_all(&[0]).unwrap();
+        }
+        // (a call that wants more than there is gets the end of the stream)
+        theirs.shutdown(std::net::Shutdown::Write).unwrap();
+        ours.set_nonblocking(true).unwrap();
+        runtime.block_on(async {
+            let stream = tokio::net::UnixStream::from_std(ours).unwrap();
+            let mut conn =
+                zlink::Connection::new(zlink::tokio::unix::Stream::try_from(stream).unwrap());
+            let _ = conn.get_info().await;
+            let _ = match conn.image_list().await {
+                Ok(mut listed) => listed.next().await.is_some(),
+                Err(_) => false,
+            };
+            let _ = conn.image_inspect("id").await;
+            let _ = conn
+                .lookup(vec![Want {
+                    digest: "d".into(),
+                    size: None,
+                }])
+                .await;
+            let _ = conn.index("layer", 1).await;
+            let _ = conn.profile("id", 1).await;
+            let _ = conn.signatures("ref", 1).await;
+            let _ = match conn.subscribe().await {
+                Ok(mut changes) => changes.next().await.is_some(),
+                Err(_) => false,
+            };
+        });
     }
 }
 

@@ -86,7 +86,7 @@ fn failed(e: &velarx_types::ImageError) -> ImageFetchError {
 }
 
 /// An id of an image names a file of the store: nothing else is looked up.
-fn image_id(image: &str) -> Result<(), ImageFetchError> {
+pub fn image_id(image: &str) -> Result<(), ImageFetchError> {
     match matches!(image.len(), 64 | 128)
         && image
             .bytes()

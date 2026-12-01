@@ -758,9 +758,14 @@ pub(crate) async fn export_of(state: &Arc<AppState>, name: &str) -> ApiResult<By
     Ok(body)
 }
 
-/// The directory of the changes a container made on top of its image.
-fn upper_dir(state: &AppState, id: &str) -> PathBuf {
-    state.container_service.writable_paths(id).upper
+/// The directory of the changes a container made on top of its image, when
+/// the driver can say it.
+fn upper_dir(state: &AppState, id: &str) -> Option<PathBuf> {
+    state
+        .container_service
+        .writable_paths(id)
+        .ok()
+        .map(|p| p.upper)
 }
 
 /// Size of the files a container wrote on top of its image.
@@ -786,7 +791,12 @@ pub async fn upper_usage(state: &AppState, id: &str) -> (i64, i64) {
     if let Some(v) = state.podman.upper_usage(id, UPPER_USAGE_TTL) {
         return v;
     }
-    let v = walk_usage(upper_dir(state, id)).await;
+    // (a layer the driver cannot say counts as empty, as an unreadable
+    // directory does)
+    let v = match upper_dir(state, id) {
+        Some(dir) => walk_usage(dir).await,
+        None => (0, 0),
+    };
     state.podman.set_upper_usage(id, v, UPPER_USAGE_TTL);
     v
 }

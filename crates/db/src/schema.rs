@@ -385,7 +385,7 @@ pub struct SignedPull {
     pub signatures: Vec<Vec<u8>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, zlink::introspect::CustomType)]
 pub struct ImageRecord {
     pub id: String,
     pub manifest_digest: Digest,
@@ -438,7 +438,7 @@ pub struct ImageTag {
     pub image_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, zlink::introspect::CustomType)]
 pub struct LayerRecord {
     /// What the layer is known by: what verified it.
     pub key: LayerKey,

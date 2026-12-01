@@ -101,6 +101,34 @@ mod suite {
     velarx_graph::conformance_suite_with!(in_namespace; factory());
 }
 
+/// `driver` served as `org.velarx.Storage` by a thread of this process, on
+/// one end of a socket pair, as a store started for the engine serves its
+/// descriptor 3: the driver the engine holds of it.
+fn served(driver: Arc<dyn velarx_graph::StorageDriver>) -> Arc<dyn velarx_graph::StorageDriver> {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    std::thread::spawn(move || velarx_graph::varlink::serve(theirs, driver));
+    Arc::new(velarx_graph::varlink::Remote::on(ours, None).unwrap())
+}
+
+/// The same driver and cases over the wire.
+fn over_a_socket() -> Factory {
+    Box::new(|dir| {
+        Box::pin(async move {
+            let s = factory()(dir).await;
+            Subject {
+                driver: served(s.driver),
+                kernel: s.kernel.map(served),
+                ..s
+            }
+        })
+    })
+}
+
+mod suite_over_a_socket {
+    use super::*;
+    velarx_graph::conformance_suite_with!(in_namespace; over_a_socket());
+}
+
 /// The suite of the volume API on a driver that has volumes of its own (a
 /// test-only wrapper): composefs does not, its mounts are made of the
 /// layers.  The ids are mapped by the driver or by the monitor.

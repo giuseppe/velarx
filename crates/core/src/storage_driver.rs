@@ -17,8 +17,6 @@
 
 use std::sync::Arc;
 
-use velarx_config::StoreKind;
-
 pub use velarx_graph::*;
 
 pub mod composefs;
@@ -27,24 +25,6 @@ pub mod overlay;
 #[cfg(test)]
 pub(crate) mod watching;
 pub use composefs::{ComposefsDriver, ComposefsOptions, ImageServer};
-
-/// The kind of the store and the options of the drivers (each reads its
-/// own).
-#[derive(Debug, Clone)]
-pub struct DriverOptions {
-    pub kind: StoreKind,
-    pub composefs: ComposefsOptions,
-}
-
-impl DriverOptions {
-    /// The options of the driver of a composefs store.
-    pub fn new(composefs: ComposefsOptions) -> Self {
-        Self {
-            kind: StoreKind::default(),
-            composefs,
-        }
-    }
-}
 
 /// What the driver can do, without opening it.
 pub fn local_capabilities() -> &'static Capabilities {
@@ -121,17 +101,31 @@ pub struct DriverParts {
     pub fsverity: velarx_storage::VerityMode,
 }
 
-/// The driver of the store made of `parts`, of the kind `options` names.
-pub fn open(parts: DriverParts, options: &DriverOptions) -> Arc<dyn StorageDriver> {
-    match options.kind {
-        StoreKind::Composefs => Arc::new(ComposefsDriver::new(
-            parts.db,
-            parts.pool.0,
-            parts.staging_dir,
-            parts.fsverity,
-            options.composefs.clone(),
-        )),
-    }
+/// The composefs driver of the store made of `parts`, with `options`.
+pub fn open(parts: DriverParts, options: &ComposefsOptions) -> Arc<dyn StorageDriver> {
+    Arc::new(ComposefsDriver::new(
+        parts.db,
+        parts.pool.0,
+        parts.staging_dir,
+        parts.fsverity,
+        options.clone(),
+    ))
+}
+
+/// The driver of a store in another process (`[[store]] kind = "command"`
+/// or `"socket"`): the store asked who it is, and refused when it speaks
+/// another version of `org.velarx.Storage`.
+pub fn remote(reach: &velarx_config::Reach) -> std::io::Result<Arc<dyn StorageDriver>> {
+    use velarx_config::Reach;
+    use velarx_graph::varlink::Remote;
+    let store = match reach {
+        Reach::Socket(socket) => Remote::connect(socket).map_err(|e| {
+            std::io::Error::new(e.kind(), format!("the store at {}: {e}", socket.display()))
+        }),
+        Reach::Command(command) => Remote::start(command)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("the store {command:?}: {e}"))),
+    }?;
+    Ok(Arc::new(store))
 }
 
 /// The driver of the store of `config` for what only reads its files (the
@@ -141,24 +135,26 @@ pub fn serving(
     config: &velarx_config::Config,
 ) -> std::io::Result<Arc<dyn LayerStore>> {
     let (storage, paths) = (&config.storage, config.paths());
-    let pool = Pool::open(&paths.store, storage.sync, storage.verity_mode())?;
-    let server = ImageServer::new(
-        velarx_base::spawn::binary(),
-        storage.root.join("run"),
-        Arc::new(velarx_config::Config::default()),
-    );
-    let driver = open(
-        DriverParts {
-            db: db.clone(),
-            pool,
-            staging_dir: paths.staging(),
-            fsverity: storage.verity_mode(),
-        },
-        &DriverOptions {
-            kind: config.store_kind(),
-            composefs: ComposefsOptions::new(server),
-        },
-    );
+    let driver = match config.store_reach() {
+        Some(reach) => remote(&reach)?,
+        None => {
+            let pool = Pool::open(&paths.store, storage.sync, storage.verity_mode())?;
+            let server = ImageServer::new(
+                velarx_base::spawn::binary(),
+                storage.root.join("run"),
+                Arc::new(velarx_config::Config::default()),
+            );
+            open(
+                DriverParts {
+                    db: db.clone(),
+                    pool,
+                    staging_dir: paths.staging(),
+                    fsverity: storage.verity_mode(),
+                },
+                &ComposefsOptions::new(server),
+            )
+        }
+    };
     driver
         .open_additional(&db.additional_roots())
         .map_err(DriverError::into_io)?;

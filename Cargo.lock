@@ -5040,6 +5040,7 @@ dependencies = [
  "velarx-storage",
  "velarx-sys",
  "velarx-types",
+ "zlink-core",
 ]
 
 [[package]]
@@ -5123,6 +5124,7 @@ dependencies = [
  "velarx-types",
  "velarx-wire",
  "xattr",
+ "zlink",
  "zstd",
 ]
 
@@ -5665,6 +5667,7 @@ dependencies = [
  "velarx-base",
  "velarx-proto",
  "velarx-ref-core",
+ "zlink-core",
 ]
 
 [[package]]

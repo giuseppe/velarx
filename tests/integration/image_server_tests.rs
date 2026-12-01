@@ -286,7 +286,7 @@ fn the_root_is_a_writable_overlay_of_the_served_layers() {
                 std::fs::read_link(format!("{at}/etc/mtab")).unwrap(),
                 PathBuf::from("/proc/mounts")
             );
-            let upper = driver.writable_paths(&a.w).upper;
+            let upper = driver.writable_paths(&a.w).unwrap().upper;
             assert_eq!(std::fs::read(upper.join("etc/written")).unwrap(), b"w\n");
             assert_eq!(
                 std::fs::read(upper.join("etc/small")).unwrap(),

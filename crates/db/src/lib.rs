@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+// (what the derives of the varlink types name)
+extern crate zlink_core as zlink;
+
 mod build_cache;
 mod changes;
 pub use changes::ChangeWatch;

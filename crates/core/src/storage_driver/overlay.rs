@@ -96,7 +96,9 @@ fn overlay(
             req.label,
         ),
         Purpose::Root => {
-            let paths = driver.writable_paths(req.container);
+            let paths = driver
+                .writable_paths(req.container)
+                .map_err(DriverError::into_io)?;
             let work = paths
                 .work
                 .as_deref()

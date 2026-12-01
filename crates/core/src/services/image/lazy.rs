@@ -1735,7 +1735,7 @@ mod tests {
                 staging_dir: service.staging_dir.clone(),
                 fsverity: service.fsverity,
             },
-            &service.driver_options(),
+            &service.storage_options,
         );
         let e = service
             .lazy_layers(&area, &manifest, &config, &keys)

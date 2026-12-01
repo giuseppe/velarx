@@ -9,7 +9,7 @@
 //! its overlay with its own changes), its log and its secrets; volumes and
 //! pods too.
 
-use super::container::ContainerService;
+use super::container::{ContainerError, ContainerResult, ContainerService};
 use std::path::PathBuf;
 
 impl ContainerService {
@@ -30,8 +30,13 @@ impl ContainerService {
     }
 
     /// Where the writable layer of a container is.
-    pub fn writable_paths(&self, id: &str) -> crate::storage_driver::WritablePaths {
-        self.storage().writable_paths(&self.writable(id))
+    pub fn writable_paths(
+        &self,
+        id: &str,
+    ) -> ContainerResult<crate::storage_driver::WritablePaths> {
+        self.storage()
+            .writable_paths(&self.writable(id))
+            .map_err(|e| ContainerError::Io(e.into_io()))
     }
 
     /// The directory that holds the bundles.

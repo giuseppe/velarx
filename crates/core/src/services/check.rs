@@ -88,7 +88,7 @@ enum Fix {
 struct Finding {
     image: Option<String>,
     name: Option<String>,
-    kind: &'static str,
+    kind: String,
     message: String,
     path: Option<PathBuf>,
     fix: Fix,
@@ -98,11 +98,11 @@ struct Finding {
 }
 
 impl Finding {
-    fn of_store(kind: &'static str, message: impl Into<String>, path: Option<PathBuf>) -> Self {
+    fn of_store(kind: &str, message: impl Into<String>, path: Option<PathBuf>) -> Self {
         Self {
             image: None,
             name: None,
-            kind,
+            kind: kind.to_string(),
             message: message.into(),
             path,
             fix: Fix::None,
@@ -120,7 +120,7 @@ impl Finding {
             image: self.image,
             name: self.name,
             volume: None,
-            kind: self.kind.to_string(),
+            kind: self.kind,
             message: self.message,
             path: self.path.map(|p| p.display().to_string()),
             action,
@@ -335,21 +335,18 @@ impl CheckService {
             .ok()
             .and_then(|t| t.first().map(|t| format!("{}:{}", t.repository, t.tag)));
         let mut findings = Vec::new();
-        let mut add = |kind: &'static str,
-                       message: String,
-                       path: Option<PathBuf>,
-                       fix: Fix,
-                       damaged: bool| {
-            findings.push(Finding {
-                image: Some(image.id.clone()),
-                name: name.clone(),
-                kind,
-                message,
-                path,
-                fix,
-                damaged,
-            });
-        };
+        let mut add =
+            |kind: &str, message: String, path: Option<PathBuf>, fix: Fix, damaged: bool| {
+                findings.push(Finding {
+                    image: Some(image.id.clone()),
+                    name: name.clone(),
+                    kind: kind.to_string(),
+                    message,
+                    path,
+                    fix,
+                    damaged,
+                });
+            };
 
         let manifest = serde_json::from_str::<serde_json::Value>(&image.manifest);
         if let Err(e) = &manifest {
@@ -544,14 +541,14 @@ impl CheckService {
             };
             for f in &check.findings {
                 add(
-                    f.kind,
+                    &f.kind,
                     f.message.clone(),
                     Some(f.path.clone()),
                     match f.mendable {
                         true => Fix::EnableVerity(digest.clone()),
                         false => Fix::None,
                     },
-                    velarx_proto::system::kind_damages(f.kind),
+                    velarx_proto::system::kind_damages(&f.kind),
                 );
             }
         }
@@ -563,7 +560,7 @@ impl CheckService {
                     findings.push(Finding {
                         image: Some(image.id.clone()),
                         name: name.clone(),
-                        kind: p.kind.as_str(),
+                        kind: p.kind.as_str().to_string(),
                         message: p.message,
                         path: p.path,
                         // (made again once the objects are known to be whole)
@@ -582,7 +579,7 @@ impl CheckService {
             Err(e) => findings.push(Finding {
                 image: Some(image.id.clone()),
                 name: name.clone(),
-                kind: "artifact_unreadable",
+                kind: "artifact_unreadable".to_string(),
                 message: format!("cannot check the composefs image: {e}"),
                 path: None,
                 fix: Fix::Remake,
@@ -680,7 +677,7 @@ impl CheckService {
                 .tags
                 .first()
                 .map(|t| format!("{}:{}", t.repository, t.tag));
-            let mut add = |kind: &'static str, message: String, fix: Fix| {
+            let mut add = |kind: &str, message: String, fix: Fix| {
                 let mut f = Finding::of_store(kind, message, Some(area.image_dir(id))).with(fix);
                 f.image = Some(id.clone());
                 f.name = named.clone();
@@ -893,7 +890,7 @@ impl CheckService {
                         .push_str(&format!(" (and cannot be repaired: {why})"));
                 }
                 Unenabled::Damaged(message) => {
-                    f.kind = "verity_mismatch";
+                    f.kind = "verity_mismatch".to_string();
                     f.message = message.clone();
                     f.fix = Fix::None;
                     f.damaged = true;

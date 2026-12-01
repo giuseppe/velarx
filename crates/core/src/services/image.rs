@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::storage_driver::{
-    self, ComposefsOptions, DriverOptions, DriverParts, Pool, StorageDriver,
-};
+use crate::storage_driver::{self, ComposefsOptions, DriverParts, Pool, StorageDriver};
 use bytes::Bytes;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -217,8 +215,10 @@ pub struct ImageService {
     /// What `[storage]` says of the composefs driver (the driver is made
     /// again from these when they change).
     storage_options: ComposefsOptions,
-    /// The kind of the store, which names the driver (`[[store]] kind`).
-    store_kind: velarx_config::StoreKind,
+    /// The driver of a store in another process (`[[store]] kind =
+    /// "command"` or `"socket"`): the store's, whatever the options of the
+    /// composefs driver.
+    remote: Option<Arc<dyn StorageDriver>>,
     /// `[storage] composefs`, once read: the options are found out for it
     /// (`ComposefsOptions::for_mode`) when it or the image server is set.
     composefs_mode: Option<String>,
@@ -392,7 +392,7 @@ impl ImageService {
                 staging_dir: staging_dir.clone(),
                 fsverity,
             },
-            &DriverOptions::new(storage_options.clone()),
+            &storage_options,
         );
         Ok(Self {
             db,
@@ -408,7 +408,7 @@ impl ImageService {
             store_verity: Arc::default(),
             storage,
             storage_options,
-            store_kind: velarx_config::StoreKind::default(),
+            remote: None,
             composefs_mode: None,
             verity_chain: velarx_config::VerityChain::Auto,
             pull_config: velarx_config::PullConfig::default(),
@@ -512,11 +512,12 @@ impl ImageService {
         self.remake_storage();
     }
 
-    /// The kind of the store (`[[store]] kind`), which names its driver.
-    pub fn with_store_kind(mut self, kind: velarx_config::StoreKind) -> Self {
-        self.store_kind = kind;
+    /// The store is in another process, reached as `reach` says
+    /// (`[[store]] kind = "command"` or `"socket"`).
+    pub fn with_remote_store(mut self, reach: &velarx_config::Reach) -> std::io::Result<Self> {
+        self.remote = Some(storage_driver::remote(reach)?);
         self.remake_storage();
-        self
+        Ok(self)
     }
 
     /// What the manifests must say of the fs-verity digests of the EROFS
@@ -604,7 +605,10 @@ impl ImageService {
 
     /// The driver of the store, as the options of the service say.
     fn remake_storage(&mut self) {
-        self.storage = storage_driver::open(self.parts(), &self.driver_options());
+        self.storage = match &self.remote {
+            Some(remote) => remote.clone(),
+            None => storage_driver::open(self.parts(), &self.storage_options),
+        };
     }
 
     fn parts(&self) -> DriverParts {
@@ -613,13 +617,6 @@ impl ImageService {
             pool: self.pool.clone(),
             staging_dir: self.staging_dir.clone(),
             fsverity: self.fsverity,
-        }
-    }
-
-    fn driver_options(&self) -> DriverOptions {
-        DriverOptions {
-            kind: self.store_kind,
-            composefs: self.storage_options.clone(),
         }
     }
 

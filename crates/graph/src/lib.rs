@@ -15,12 +15,13 @@
 //! conformance suite (`conformance`, a feature of this package): a new
 //! driver registers itself with a factory (`conformance`).
 //!
-//! The driver is `ComposefsDriver`, the only one (name
+//! The driver of the engine is `ComposefsDriver` (name
 //! `velarx_config::StoreKind::Composefs`: the objects named by their
 //! fs-verity digest, a table of contents and a tar-split for each layer, one
 //! reproducible EROFS image for each layer made at pull time, and the
 //! overlay, the kernel's for root and FUSE for the rest, the monitor makes of
-//! them).
+//! them).  A store in another process is reached over `org.velarx.Storage`,
+//! the two traits as varlink ([`varlink`]).
 //!
 //! What stays in the engine (`services::image` and friends), whatever the
 //! driver: the registry transport and the fetchers, the manifests and
@@ -49,7 +50,7 @@
 //! [`ContainerRoots::writable_create`], `writable_paths`, `writable_size` and
 //! `writable_remove`: the engine builds no path of the upper and work
 //! directories itself.  What a container changed in the layer is read by the
-//! engine from [`ContainerRoots::writable_root`], in the form of the overlay
+//! engine from `ContainerRoots::writable_root`, in the form of the overlay
 //! it makes ([`writable`]: `diff`, the tar stream of the layer for `commit`, a
 //! build step and the rootfs diff of a checkpoint; `changes`, the list of
 //! `container diff`; `apply`, the restore of that rootfs diff;
@@ -69,7 +70,7 @@
 //! the root and of each image mount as detached mounts ([`Lowers`]), and the
 //! engine makes the overlay of them: the [`Rootfs`] it hands to the monitor
 //! (new at every call: the monitor uses it once).  The engine reads and writes the
-//! files of a root through [`ContainerRoots::writable_root`], a directory
+//! files of a root through `ContainerRoots::writable_root`, a directory
 //! descriptor, not through `WritablePaths::upper`.  The performance rules stay: no driver call
 //! per file at run time (`roots` gets layer records without their table
 //! of contents, so its cost cannot depend on the number of files), the EROFS of
@@ -93,6 +94,7 @@
 //! `docs/STORAGE.md` describes the interface.
 
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::os::fd::BorrowedFd;
@@ -105,6 +107,7 @@ use velarx_fuse::plan::RootfsPlan;
 use velarx_fuse::view::ImageTree;
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::ImageError;
+use zlink::introspect;
 
 mod blocking;
 pub mod cpview;
@@ -116,6 +119,7 @@ pub mod negotiate;
 pub mod objects;
 pub mod prefs;
 pub mod unused;
+pub mod varlink;
 pub mod writable;
 pub use blocking::blocking;
 pub use cpview::StoppedView;
@@ -134,7 +138,9 @@ pub mod forward;
 pub mod conformance;
 
 /// What enforces the fs-verity digests of what a container runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename_all = "snake_case")]
 pub enum VerityEnforcement {
     /// Checked when the content is stored (at pull), and nothing more is
     /// promised afterwards (best effort).
@@ -146,17 +152,19 @@ pub enum VerityEnforcement {
 }
 
 /// How a container with a user namespace gets the layers owned by its ids.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename_all = "snake_case")]
 pub enum IdmapWay {
     /// The driver hands over one mount whose files carry the ids of the
     /// image, and the monitor puts the container's mapping on the clone it
-    /// attaches ([`IdmapDone::Mount`]): for a driver whose mount of a
+    /// attaches (`IdmapDone::Mount`): for a driver whose mount of a
     /// container is made in constant time and a chown of it would not be
     /// (a snapshot, a remote clone).  Needs root of the initial user
     /// namespace and a file system that takes idmapped mounts.
     MonitorMount,
     /// The driver idmaps its own mounts (the lowers of an overlay) and
-    /// hands over the result ([`IdmapDone::Applied`]).
+    /// hands over the result (`IdmapDone::Applied`).
     DriverMount,
     /// A file system server translates the ids.
     Translate,
@@ -164,7 +172,7 @@ pub enum IdmapWay {
 
 /// What a driver does for one purpose of a mount, a container's root or an
 /// image mounted in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct MountCaps {
     /// How user namespaces are supported, in the order the driver prefers.
     /// Empty: a mapping is not supported.
@@ -172,7 +180,7 @@ pub struct MountCaps {
 }
 
 /// What a driver can do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct Capabilities {
     /// Containers of an image whose content is partly missing (`--lazy`).
     pub lazy: bool,
@@ -202,7 +210,7 @@ pub struct Capabilities {
 /// What the engine records with a layer of what the driver made of it (the
 /// columns `layers.erofs` and `layers.owners` today; the stage that gives
 /// drivers tables of their own writes them through the driver's transaction).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct LayerArtifact {
     /// The digest the driver's image of the layer has (composefs: the
     /// fs-verity digest of its EROFS image): the identity of what it made.
@@ -212,7 +220,11 @@ pub struct LayerArtifact {
 }
 
 /// What kind of problem a check found with what a driver made of an image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, introspect::CustomType,
+)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename_all = "snake_case")]
 pub enum ProblemKind {
     ArtifactMissing,
     ArtifactUnreadable,
@@ -268,7 +280,7 @@ impl ProblemKind {
 }
 
 /// A problem a check found with what a driver made of an image.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, introspect::CustomType)]
 pub struct Problem {
     pub kind: ProblemKind,
     pub message: String,
@@ -283,7 +295,7 @@ pub struct Problem {
 
 /// A file the scan of the driver's own files found that nothing accounts
 /// for, and that has been unchanged for the grace period.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, introspect::CustomType)]
 pub struct Leftover {
     pub path: PathBuf,
     /// Why it is one.
@@ -314,18 +326,18 @@ pub struct Leftovers {
 }
 
 /// What is wrong with a file of the driver's, as `system check` reports it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, introspect::CustomType)]
 pub struct FileFinding {
     /// The kind of the report.
-    pub kind: &'static str,
+    pub kind: String,
     pub message: String,
     pub path: PathBuf,
-    /// Enabling fs-verity on it mends it ([`LayerStore::enable_verity`]).
+    /// Enabling fs-verity on it mends it (`LayerStore::enable_verity`).
     pub mendable: bool,
 }
 
 /// What the check of one file found.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, introspect::CustomType)]
 pub struct FileCheck {
     pub findings: Vec<FileFinding>,
     /// The file is not there.
@@ -335,7 +347,7 @@ pub struct FileCheck {
 }
 
 /// What the check of files found, [`LayerStore::check_files`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, introspect::Type)]
 pub struct FilesChecked {
     /// One for each file asked, in order.
     pub files: Vec<FileCheck>,
@@ -343,7 +355,7 @@ pub struct FilesChecked {
     pub bytes_read: u64,
 }
 
-/// Why a file did not get fs-verity ([`LayerStore::enable_verity`]).
+/// Why a file did not get fs-verity (`LayerStore::enable_verity`).
 #[derive(Debug, Clone)]
 pub enum Unenabled {
     /// It cannot have it here: the message says why.
@@ -355,7 +367,7 @@ pub enum Unenabled {
 
 /// What a collection keeps: the driver removes the rest of what it holds,
 /// except the writable layers of the containers, which it never removes.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, introspect::CustomType)]
 pub struct Keep {
     /// The layers the store has (those of the images, and so of the live
     /// containers, which are made of images: a layer in use is always named
@@ -384,7 +396,7 @@ pub struct UnusedLayers {
 }
 
 /// What a collection of a driver removed.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, introspect::Type)]
 pub struct Collected {
     pub bytes_freed: u64,
     pub errors: Vec<String>,
@@ -400,8 +412,8 @@ pub struct Usage {
 }
 
 /// The most layers a mount of the driver takes for an image of a pull, and
-/// why ([`Capabilities::max_image_layers`]).
-#[derive(Debug, Clone, Copy)]
+/// why (`Capabilities::max_image_layers`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, introspect::CustomType)]
 pub struct Mountable {
     pub limit: usize,
     /// The most layers of one mount, the data-only layers included.
@@ -412,7 +424,7 @@ pub struct Mountable {
 }
 
 /// What a sweep of the files of the driver removed ([`LayerStore::sweep`]).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, introspect::Type)]
 pub struct Swept {
     /// The files removed that no key named (a dry run: that would be).
     pub files: u64,
@@ -422,7 +434,9 @@ pub struct Swept {
 
 /// Who put the container's id mapping on a mount: what the engine reads in
 /// the answer to know whether the files show the ids of the container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename_all = "snake_case")]
 pub enum IdmapDone {
     /// No mapping was asked (the container has no user namespace of its own).
     None,
@@ -432,17 +446,19 @@ pub enum IdmapDone {
     Applied,
     /// The mount carries the ids of the image, and the monitor puts the
     /// mapping on the clone it attaches (`MountFd { idmap: true }`).  Only
-    /// asked for when [`MountRequest::idmap_mount`] is true.
+    /// asked for when `MountRequest::idmap_mount` is true.
     Mount,
 }
 
 pub use velarx_fuse::plan::VerityDone;
 
 /// Whether the SELinux label that was asked for is on the mount.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename_all = "snake_case")]
 pub enum LabelDone {
     /// The driver did nothing about the label (or none was asked): the engine
-    /// labels the files of the root through [`ContainerRoots::writable_root`]
+    /// labels the files of the root through `ContainerRoots::writable_root`
     /// when one was asked.
     None,
     /// The mount carries the label as its `context=`.
@@ -506,7 +522,7 @@ pub struct MountRequest<'a> {
     pub translate: Option<&'a velarx_fuse::IdTranslate>,
     /// The monitor can put the mapping on the mount (the engine is root of
     /// the initial user namespace) and there is a mapping: the driver may
-    /// answer [`IdmapDone::Mount`].  False otherwise, and then it never does.
+    /// answer `IdmapDone::Mount`.  False otherwise, and then it never does.
     pub idmap_mount: bool,
     /// The SELinux context of the mount of the container (`context=`).
     pub label: Option<&'a str>,
@@ -736,7 +752,7 @@ impl Writable {
 /// (for the monitor's mount, the files the engine writes into the container
 /// at create, and the file system the stats measure).  The paths are those of
 /// the host.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 pub struct WritablePaths {
     /// The directory the container's own files are in: the files the
     /// container wrote (the upper directory of an overlay).
@@ -750,7 +766,7 @@ pub struct WritablePaths {
 
 /// What a writable layer is made with (`CreateReadWrite`'s `StorageOpt` of
 /// containers/storage).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
 pub struct WritableOptions {
     /// The most bytes the layer may hold (`--storage-opt size=`; the
     /// quota itself is a driver's own mechanism).  A driver that has none
@@ -880,8 +896,12 @@ impl WritableDiff {
     /// directories), for what reads them as a directory itself: `commit
     /// --squash` and the squash of a build (`squash::Upper`, `squash::merge`):
     /// the upper directory of the overlay.
-    pub fn directory(&self, walk: &dirtar::Options) -> ChangesDir {
-        let upper = self.driver.writable_paths(&self.writable).upper;
+    pub fn directory(&self, walk: &dirtar::Options) -> std::io::Result<ChangesDir> {
+        let upper = self
+            .driver
+            .writable_paths(&self.writable)
+            .map_err(DriverError::into_io)?
+            .upper;
         let lower = self.lower.clone().map(|tree| {
             Arc::new(dirtar::Lower {
                 tree,
@@ -890,10 +910,10 @@ impl WritableDiff {
         });
         let mut o = walk.clone();
         o.lower = lower;
-        ChangesDir {
+        Ok(ChangesDir {
             path: upper,
             walk: o,
-        }
+        })
     }
 }
 
@@ -913,7 +933,11 @@ impl ChangesDir {
 
 /// What mends an artifact that is missing or wrong, a volume that is gone or a
 /// layer the store does not have: the words of the message end with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, introspect::CustomType,
+)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename_all = "snake_case")]
 pub enum Remedy {
     /// The image is pulled again.
     PullAgain,
@@ -1150,10 +1174,10 @@ impl velarx_storage::ObjectOpener for DriverObjects {
     }
 }
 
-/// A layer the engine asks the driver about ([`LayerStore::has_layers`]):
+/// A layer the engine asks the driver about (`LayerStore::has_layers`):
 /// the key the driver stores it under, the diff id its image's
 /// configuration states for it, and its chain id.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, introspect::CustomType)]
 pub struct LayerRef {
     pub key: LayerKey,
     pub diff_id: Digest,
@@ -1464,8 +1488,8 @@ pub trait LayerStore: Send + Sync + 'static {
     fn probe_verity(&self, alg: Algorithm, required: bool) -> Result<(), String>;
 
     /// The most layers an image of a pull can have to be mounted, if the
-    /// driver has a limit ([`Capabilities::max_image_layers`]).
-    fn mountable(&self, lazy: bool) -> Option<Mountable>;
+    /// driver has a limit (`Capabilities::max_image_layers`).
+    fn mountable(&self, lazy: bool) -> DriverResult<Option<Mountable>>;
 
     /// Remove what the driver holds that is not of what `keep` names, and
     /// what an interrupted pull left.
@@ -1573,8 +1597,8 @@ pub trait ContainerRoots: Send + Sync + 'static {
 
     /// Where the writable layer is (it need not exist yet).  The engine
     /// reads `upper` as the overlay's upper directory; it
-    /// reaches the files of the root through [`ContainerRoots::writable_root`].
-    fn writable_paths(&self, w: &Writable) -> WritablePaths;
+    /// reaches the files of the root through `ContainerRoots::writable_root`.
+    fn writable_paths(&self, w: &Writable) -> DriverResult<WritablePaths>;
 
     /// The root of the writable layer as a directory descriptor: the root
     /// file system as the container sees it, for what the engine writes into

@@ -377,7 +377,7 @@ test-unit: ## the unit tests and the integration binary (cargo test of the defau
 # before failed (the target fails at the end).  The cargo tests take
 # RUST_TEST_THREADS (default 8) threads: the bats files beside them wait
 # for events with timeouts.
-test-full: ## everything, before a push to GitHub or nightly (LEAN=0 leaves out the Lean proofs; VELARX_VERITY_DIR for fs-verity)
+test-full: ## everything, before a push to GitHub or nightly (LEAN=0 leaves out the Lean proofs; VELARX_VERITY_DIR: a directory with fs-verity)
 	$(MAKE) -O -j fmt-check reuse issue-refs features-check patches-check deps-check docs-check
 	$(MAKE) clippy
 	$(MAKE) check
@@ -392,8 +392,9 @@ test-full: ## everything, before a push to GitHub or nightly (LEAN=0 leaves out 
 	$(MAKE) e2e-root VELARX_BINDIR=$(E2E_BINDIR) || s=1; \
 	exit $$s
 
-test-full-cargo: # the cargo tests of test-full: every package, the waiting tests too, fs-verity with VELARX_VERITY_DIR; the fuzz corpora
-	VELARX_SLOW_TESTS=1 RUST_TEST_THREADS=$(or $(RUST_TEST_THREADS),8) $(if $(VELARX_VERITY_DIR),VELARX_VERITY_DIR=$(abspath $(VELARX_VERITY_DIR))) \
+test-full-cargo: # the cargo tests of test-full: every package, the waiting tests too, fs-verity in VELARX_VERITY_DIR; the fuzz corpora
+	@test -d "$(VELARX_VERITY_DIR)" || { echo "make test-full-cargo: VELARX_VERITY_DIR must name a directory on a file system with fs-verity" >&2; exit 2; }
+	VELARX_SLOW_TESTS=1 RUST_TEST_THREADS=$(or $(RUST_TEST_THREADS),8) VELARX_VERITY_DIR=$(abspath $(VELARX_VERITY_DIR)) \
 		$(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
 	$(MAKE) test-fuzz-corpus
 

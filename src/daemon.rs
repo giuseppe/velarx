@@ -1243,11 +1243,13 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
         config.server.state_dir.clone(),
         config.clone(),
     )
-    .with_store_kind(config.store_kind())
     .with_composefs(&config.storage.composefs)
     .with_composefs_digests(config.storage.composefs_digests)
     .with_verity_chain(config.storage.verity_chain)
     .with_store_options(config.composefs_options()?);
+    if let Some(reach) = config.store_reach() {
+        image_service = image_service.with_remote_store(&reach)?;
+    }
     // The fetchers of the pulls but the registry fetcher
     image_service = image_service.with_fetchers(config.sources.external.clone());
     // a lazy pull outlives the command that made it: it is the engine

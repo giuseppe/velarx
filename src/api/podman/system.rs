@@ -684,7 +684,7 @@ async fn df_collect(state: &AppState) -> ApiResult<Df> {
     let volumes = state.volume_service.list().await?;
     let mut rw = HashMap::new();
     for c in &containers {
-        let upper = state.container_service.writable_paths(&c.id).upper;
+        let upper = state.container_service.writable_paths(&c.id)?.upper;
         rw.insert(
             c.id.clone(),
             tokio::task::spawn_blocking(move || dir_usage(&upper))
