@@ -9,7 +9,8 @@
 //! so and stops.
 
 use crate::varlink::{answer, Failed, Remote, Tenancy};
-use crate::{DriverErrorKind, DriverResult, LayerStore, StorageDriver};
+use crate::{DriverErrorKind, DriverResult, Keep, LayerStore, StorageDriver};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
@@ -222,6 +223,182 @@ pub fn a_tenant_is_bound_to_its_uid(store: &Store) {
     mine.status().unwrap();
 }
 
+/// The key and the size of the object that is `content`.
+pub fn object_of(content: &[u8]) -> (String, u64) {
+    let key = velarx_storage::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, content);
+    (key, content.len() as u64)
+}
+
+/// The object `content` put by `driver` and made durable.
+pub fn try_put_object(driver: &Remote, content: &[u8]) -> DriverResult<(String, u64)> {
+    let object = object_of(content);
+    let hex = object
+        .0
+        .strip_prefix("fsverity-sha256-12:")
+        .expect("a sha256 name");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(&hex[..2])).unwrap();
+    std::fs::write(dir.path().join(&hex[..2]).join(&hex[2..]), content).unwrap();
+    let put = std::fs::File::open(dir.path()).unwrap();
+    driver.put(put.as_fd(), &[])?;
+    driver.sync()?;
+    Ok(object)
+}
+
+/// [`try_put_object`] that must work, and the store has what it took.
+pub fn put_object(driver: &Remote, content: &[u8]) -> (String, u64) {
+    let object = try_put_object(driver, content).unwrap();
+    assert!(holds(driver, &object), "the store has not what it took");
+    object
+}
+
+/// Whether the store has the object.
+pub fn holds(driver: &Remote, (key, size): &(String, u64)) -> bool {
+    driver.holds_object(key, *size).unwrap()
+}
+
+/// The sweep of `driver`'s engine with the files `live` named by its rows.
+pub fn sweep(driver: &Remote, live: &[&(String, u64)]) {
+    let live = live.iter().map(|(key, _)| key.clone()).collect();
+    driver.sweep(&live, false).unwrap();
+}
+
+/// The cases that need two engines on one store say so when it has room for
+/// one only.
+macro_rules! several {
+    ($case:expr, $store:expr) => {
+        if $store.tenants() < 2 {
+            skip!($case, "the store keeps one tenant");
+        }
+    };
+}
+
+/// What an engine collects and sweeps does not remove what another engine
+/// has: both put the object `x`, `b` also `y`; `a` that names nothing
+/// removes nothing, `b` that names nothing removes both.
+pub fn a_tenant_keeps_what_another_collects(store: &Store) {
+    several!("a_tenant_keeps_what_another_collects", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let (x, y) = (put_object(&a, b"x"), put_object(&b, b"y"));
+    assert_eq!(put_object(&b, b"x"), x);
+    sweep(&a, &[]);
+    a.collect(&Keep::default()).unwrap();
+    assert!(holds(&a, &x) && holds(&a, &y), "what b has is gone");
+    sweep(&b, &[]);
+    assert!(!holds(&b, &x) && !holds(&b, &y), "what nobody has is kept");
+}
+
+/// What an engine put and has no row for yet is kept until it declares:
+/// another engine's sweep does not take it, its own does.
+pub fn a_put_is_retained_until_its_tenant_declares(store: &Store) {
+    several!("a_put_is_retained_until_its_tenant_declares", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let x = put_object(&a, b"unrecorded");
+    sweep(&b, &[]);
+    assert!(holds(&a, &x), "a put was removed by another engine");
+    sweep(&a, &[&x]);
+    sweep(&b, &[]);
+    assert!(holds(&a, &x), "a file that its engine names was removed");
+    sweep(&a, &[]);
+    assert!(!holds(&a, &x), "a file nobody names is kept");
+}
+
+/// A dry run of a sweep changes nothing, not what is retained either.
+pub fn a_dry_run_declares_nothing(store: &Store) {
+    several!("a_dry_run_declares_nothing", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let x = put_object(&a, b"dry");
+    sweep(&a, &[&x]);
+    let swept = a.sweep(&std::collections::HashSet::new(), true).unwrap();
+    assert_eq!(swept.files, 1);
+    assert!(holds(&a, &x));
+    // (a would have declared nothing: b's sweep still finds x named)
+    sweep(&b, &[]);
+    assert!(holds(&a, &x), "a dry run ended what a named");
+}
+
+/// An engine that forgets files (`RemoveFiles`) takes them away from itself
+/// only: they stay while another engine names them.
+pub fn remove_files_spares_another_tenants_file(store: &Store) {
+    several!("remove_files_spares_another_tenants_file", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let x = put_object(&a, b"shared");
+    assert_eq!(put_object(&b, b"shared"), x);
+    sweep(&a, &[&x]);
+    sweep(&b, &[&x]);
+    a.remove_files(std::slice::from_ref(&x.0)).unwrap();
+    assert!(holds(&a, &x), "a file b names was removed");
+    b.remove_files(std::slice::from_ref(&x.0)).unwrap();
+    assert!(!holds(&b, &x), "a file nobody names stayed");
+}
+
+/// The scan of an engine does not find what another names, and does not
+/// find the files of another as gone.
+pub fn leftovers_are_about_the_tenant_that_asks(store: &Store) {
+    several!("leftovers_are_about_the_tenant_that_asks", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let x = put_object(&a, b"scanned");
+    sweep(&a, &[&x]);
+    let none = std::collections::HashSet::new();
+    let scan = |s: &Remote, recorded: &std::collections::HashSet<String>, repair| {
+        futures::executor::block_on(s.leftovers(recorded, std::time::Duration::ZERO, repair))
+            .unwrap()
+    };
+    // b names nothing: what a names is not b's orphan, and is not gone for b
+    let found = scan(&b, &none, false);
+    assert!(found.orphans.is_empty(), "{:?}", found.orphans);
+    assert!(found.gone.is_empty());
+    // b records a file nobody has: gone for b; gone for a only if a records it
+    let lost = "fsverity-sha256-12:".to_string() + &"ab".repeat(32);
+    let found = scan(&b, &[lost.clone()].into_iter().collect(), true);
+    assert_eq!(found.gone.len(), 1);
+    assert!(scan(&a, &none, false).gone.is_empty());
+    assert!(holds(&a, &x), "a repair took what a names");
+    // what an engine put and has no row for is its own orphan, and no other's
+    let own = put_object(&a, b"put, no row");
+    let named_x: std::collections::HashSet<String> = [x.0.clone()].into_iter().collect();
+    assert_eq!(scan(&a, &named_x, false).orphans.len(), 1);
+    assert!(scan(&b, &none, false).orphans.is_empty());
+    let repaired = scan(&a, &named_x, true);
+    assert!(repaired.orphans.iter().all(|l| l.repaired));
+    assert!(!holds(&a, &own) && holds(&a, &x));
+}
+
+/// An engine that goes leaves the others what they have, and the last one
+/// leaves an empty store.
+pub fn destroy_of_one_tenant_leaves_the_others(store: &Store) {
+    several!("destroy_of_one_tenant_leaves_the_others", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let x = put_object(&a, b"both");
+    assert_eq!(put_object(&b, b"both"), x);
+    let own = put_object(&a, b"only a");
+    sweep(&a, &[&x, &own]);
+    sweep(&b, &[&x]);
+    a.destroy().unwrap();
+    assert!(holds(&b, &x), "a file b names went with a");
+    assert!(!holds(&b, &own), "a file nobody names stayed with a");
+    b.destroy().unwrap();
+    assert!(!holds(&b, &x), "the last engine left files");
+    // (the store takes a new engine)
+    let c = store.tenant("c").unwrap();
+    assert!(!holds(&c, &x));
+}
+
+/// An engine of a tenant forgotten by the store (an administrator) is told
+/// so, and the others are not touched.
+pub fn a_forgotten_tenant_is_told_so(store: &Store) {
+    several!("a_forgotten_tenant_is_told_so", store);
+    let (a, b) = (store.tenant("a").unwrap(), store.tenant("b").unwrap());
+    let x = put_object(&a, b"forgotten");
+    a.destroy().unwrap();
+    let e = a
+        .sweep(&std::collections::HashSet::new(), false)
+        .unwrap_err();
+    assert!(matches!(e.kind, DriverErrorKind::Unclaimed), "{e:?}");
+    b.sweep(&std::collections::HashSet::new(), false).unwrap();
+    assert!(!holds(&b, &x));
+}
+
 /// The cases of this file, as the tests of a test harness: `$cases! { $store;
 /// case, case, }`.
 #[macro_export]
@@ -235,6 +412,13 @@ macro_rules! tenant_conformance_suite_with {
             a_store_of_one_tenant_refuses_a_second,
             a_destroyed_tenant_leaves_its_place,
             a_tenant_is_bound_to_its_uid,
+            a_tenant_keeps_what_another_collects,
+            a_put_is_retained_until_its_tenant_declares,
+            a_dry_run_declares_nothing,
+            remove_files_spares_another_tenants_file,
+            leftovers_are_about_the_tenant_that_asks,
+            destroy_of_one_tenant_leaves_the_others,
+            a_forgotten_tenant_is_told_so,
         }
     };
 }

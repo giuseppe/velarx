@@ -5,16 +5,28 @@
 //!
 //! ```text
 //! store.id                    the id of the store, 32 hex digits
-//! tenants.lock                flock: one claim at a time
+//! tenants.lock                flock: shared by what adds files, exclusive
+//!                             for a claim and for what removes them
 //! tenants/<tenant>/owner      the uid that claimed the tenant
+//! tenants/<tenant>/claimed    when it last claimed, in seconds
 //! tenants/<tenant>/generation how many syncs made its layers durable
+//! tenants/<tenant>/keep       what its last collection kept, a key a line
+//! tenants/<tenant>/live       what its last sweep named, a key a line
+//! tenants/<tenant>/put-ID     what a put took, before it linked anything
+//! tenants/<tenant>/synced-ID  the same, once a sync made it durable
 //! ```
+//!
+//! A key of `keep` and of the journal is a letter and a name: `L` a layer,
+//! `I` an image, `P` a pull in progress; a file of the pool is `F` and its
+//! name.  (They are all keys of `velarx_reconcile_core`, which knows no
+//! more of them than their bytes.)
 //!
 //! A state directory of another shape is refused, never converted.
 
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use velarx_reconcile_core::{Key, Tenant};
 
 /// Where a store keeps its tenants, and how many it keeps.
 #[derive(Debug, Clone)]
@@ -50,6 +62,21 @@ impl From<io::Error> for Refusal {
     }
 }
 
+/// The key of `name` of the kind `kind` (`L`, `I`, `P`, `F`), which a line
+/// of a file holds: a name with a line end is none.
+pub(super) fn key(kind: u8, name: &str) -> Result<Key, String> {
+    if name.is_empty() || name.contains(['\n', '\0']) {
+        return Err(format!(
+            "`{}` is no name of a key of the store",
+            name.escape_debug()
+        ));
+    }
+    let mut key = Vec::with_capacity(name.len() + 1);
+    key.push(kind);
+    key.extend_from_slice(name.as_bytes());
+    Ok(key)
+}
+
 /// The longest name of a tenant.
 const NAME_MAX: usize = 64;
 
@@ -77,6 +104,34 @@ fn number(path: &Path) -> io::Result<Option<u64>> {
     }
 }
 
+/// The keys of the file `path`, one a line, as a set: none when it is not
+/// there.
+fn read_keys(path: &Path) -> io::Result<Vec<Key>> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+    };
+    let mut keys: Vec<Key> = text
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(keys)
+}
+
+/// `keys`, a set, in the file `path`: one a line, durable.
+fn write_keys(path: &Path, keys: &[Key]) -> io::Result<()> {
+    let mut text = Vec::with_capacity(keys.iter().map(|k| k.len() + 1).sum());
+    for key in keys {
+        text.extend_from_slice(key);
+        text.push(b'\n');
+    }
+    write_state(path, &text)
+}
+
 /// `data` in the file `path`, durable, and the directory entry too.
 pub(super) fn write_state(path: &Path, data: &[u8]) -> io::Result<()> {
     velarx_base::atomic_file::write_durable(path, data, 0o600)?;
@@ -92,12 +147,6 @@ impl Tenants {
     /// The tenants kept in `tenancy.state_dir`, which is made when it is
     /// not there; the store has an id from its first start.
     pub(super) fn open(tenancy: &Tenancy) -> io::Result<Self> {
-        if tenancy.tenants != 1 {
-            return Err(io::Error::other(format!(
-                "a store of {} tenants: only a store of one is kept so far",
-                tenancy.tenants
-            )));
-        }
         let dir = tenancy.state_dir.clone();
         velarx_base::ipc::create_private_dirs(&dir.join("tenants"))?;
         let path = dir.join("store.id");
@@ -123,7 +172,7 @@ impl Tenants {
         };
         // (what a claim that died left; none is being made while this holds
         // the lock)
-        let _lock = tenants.lock()?;
+        let _lock = tenants.exclusive()?;
         for entry in std::fs::read_dir(tenants.dir.join("tenants"))? {
             let entry = entry?;
             if entry.file_name().to_string_lossy().starts_with('.') {
@@ -148,18 +197,36 @@ impl Tenants {
         self.dir.join("tenants").join(tenant)
     }
 
-    /// The lock that serializes the claims (and, with the retention, every
-    /// change of what a tenant retains): held for one call, never across
-    /// calls.
-    fn lock(&self) -> io::Result<std::fs::File> {
+    /// The lock of the store's tenants, held for one call and never across
+    /// calls: `exclusive` for a claim and for what removes files (nothing
+    /// that adds a file runs meanwhile), shared for what adds them.
+    fn flock(&self, op: rustix::fs::FlockOperation) -> io::Result<std::fs::File> {
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
             .open(self.dir.join("tenants.lock"))?;
-        velarx_sys::flock::flock_retrying(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        velarx_sys::flock::flock_retrying(&file, op)?;
         Ok(file)
+    }
+
+    /// The lock of what adds files (a put, the making of a layer).
+    pub(super) fn shared(&self) -> io::Result<std::fs::File> {
+        self.flock(rustix::fs::FlockOperation::LockShared)
+    }
+
+    /// The lock of a claim and of what removes files.
+    pub(super) fn exclusive(&self) -> io::Result<std::fs::File> {
+        self.flock(rustix::fs::FlockOperation::LockExclusive)
+    }
+
+    /// Say that the tenant at `dir` claimed now.
+    fn touch(&self, dir: &Path) -> io::Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        velarx_base::atomic_file::write(&dir.join("claimed"), now.to_string().as_bytes(), 0o600)
     }
 
     /// The tenants the store keeps, by name.
@@ -180,16 +247,150 @@ impl Tenants {
         Ok(number(&self.tenant_dir(tenant).join("generation"))?.unwrap_or(0))
     }
 
-    /// Forget `tenant`: what the store kept of it is removed.  How many
-    /// tenants are left.
-    pub(super) fn forget(&self, tenant: &str) -> io::Result<usize> {
-        let _lock = self.lock()?;
+    /// The tenants the store keeps, as it knows what each declared.
+    pub(super) fn load_all(&self) -> io::Result<Vec<(String, Tenant)>> {
+        let mut names = self.names()?;
+        names.sort();
+        names
+            .into_iter()
+            .map(|name| self.load(&name).map(|t| (name, t)))
+            .collect()
+    }
+
+    /// What `tenant` declared and put since.
+    pub(super) fn load(&self, tenant: &str) -> io::Result<Tenant> {
+        let dir = self.tenant_dir(tenant);
+        let mut journal = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("put-") || name.starts_with("synced-") {
+                journal = velarx_reconcile_core::union(&journal, &read_keys(&entry.path())?);
+            }
+        }
+        Ok(Tenant {
+            keep: read_keys(&dir.join("keep"))?,
+            live: read_keys(&dir.join("live"))?,
+            journal,
+        })
+    }
+
+    /// `tenant` as it is after a declaration: its `keep` and `live` kept, and
+    /// the journal that the declaration ended removed.  The sets are
+    /// durable before the journal goes, so a crash in between leaves more
+    /// retained, never less.
+    pub(super) fn declare(&self, tenant: &str, declared: &Tenant) -> io::Result<()> {
+        let dir = self.tenant_dir(tenant);
+        write_keys(&dir.join("keep"), &declared.keep)?;
+        write_keys(&dir.join("live"), &declared.live)?;
+        self.end_journal(tenant)
+    }
+
+    /// The journal of `tenant` ended: its files removed.
+    fn end_journal(&self, tenant: &str) -> io::Result<()> {
+        let dir = self.tenant_dir(tenant);
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("put-") || name.starts_with("synced-") {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        sync_dir(&dir)
+    }
+
+    /// `tenant` as it is after `RemoveFiles`: `declared` is the whole of it
+    /// (the files are out of its rows and its journal), which replaces the
+    /// journal by one file made durable before the others go.
+    pub(super) fn replace(&self, tenant: &str, declared: &Tenant) -> io::Result<()> {
+        let dir = self.tenant_dir(tenant);
+        write_keys(&dir.join("live"), &declared.live)?;
+        let old = self.journal_files(tenant)?;
+        if !declared.journal.is_empty() {
+            let kept = dir.join(format!("synced-{}", velarx_base::random::token()));
+            write_keys(&kept, &declared.journal)?;
+        }
+        for file in old {
+            std::fs::remove_file(file)?;
+        }
+        sync_dir(&dir)
+    }
+
+    fn journal_files(&self, tenant: &str) -> io::Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(self.tenant_dir(tenant))? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("put-") || name.starts_with("synced-") {
+                files.push(entry.path());
+            }
+        }
+        Ok(files)
+    }
+
+    /// What `tenant` is about to put: the file of its journal, before the
+    /// store links anything, so a crash leaves a journal that has at least
+    /// what was linked.
+    pub(super) fn journal(&self, tenant: &str, keys: &[Key]) -> io::Result<()> {
+        let file = self
+            .tenant_dir(tenant)
+            .join(format!("put-{}", velarx_base::random::token()));
+        let mut keys = keys.to_vec();
+        keys.sort_unstable();
+        keys.dedup();
+        write_keys(&file, &keys)
+    }
+
+    /// Make the journal of `tenant` durable: what it names was put and the
+    /// barrier of the store came after it.  Whether it had a file that was
+    /// not durable yet, which is what makes a generation.
+    pub(super) fn sync_journal(&self, tenant: &str) -> io::Result<bool> {
+        let dir = self.tenant_dir(tenant);
+        let mut dirty = false;
+        for file in self.journal_files(tenant)? {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            let Some(id) = name.strip_prefix("put-") else {
+                continue;
+            };
+            std::fs::File::open(&file)?.sync_all()?;
+            std::fs::rename(&file, dir.join(format!("synced-{id}")))?;
+            dirty = true;
+        }
+        if dirty {
+            sync_dir(&dir)?;
+        }
+        Ok(dirty)
+    }
+
+    /// Forget `tenant`: what the store kept of it is removed, the lock held
+    /// (exclusive) by the caller.  How many tenants are left.
+    pub(super) fn forget_locked(&self, tenant: &str) -> io::Result<usize> {
         match velarx_base::tree::remove_dir_all(self.tenant_dir(tenant)) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
         }
         sync_dir(&self.dir.join("tenants"))?;
         Ok(self.names()?.len())
+    }
+
+    /// What the store says of its tenants: for each, its user, its
+    /// generation and when it last claimed.
+    pub(super) fn status(&self) -> io::Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for (name, _) in self.load_all()? {
+            let dir = self.tenant_dir(&name);
+            let uid = number(&dir.join("owner"))?.unwrap_or(0);
+            let claimed = number(&dir.join("claimed"))?.unwrap_or(0);
+            out.push((
+                format!("tenant {name}"),
+                format!(
+                    "user {uid}, generation {}, last claim {}",
+                    self.generation(&name)?,
+                    velarx_storage::rfc3339((claimed as i64, 0)).unwrap_or_default()
+                ),
+            ));
+        }
+        Ok(out)
     }
 
     /// Bind `tenant` to the user `uid`, when it is new and the store has
@@ -201,7 +402,7 @@ impl Tenants {
                 "`{tenant}` is no name of a tenant: 1 to {NAME_MAX} letters, digits, - or _"
             )));
         }
-        let _lock = self.lock()?;
+        let _lock = self.exclusive()?;
         let here = self.tenant_dir(tenant);
         if let Some(owner) = number(&here.join("owner"))? {
             if owner != u64::from(uid) {
@@ -209,6 +410,7 @@ impl Tenants {
                     "the tenant {tenant} belongs to the user {owner}, not to the user {uid}"
                 )));
             }
+            self.touch(&here)?;
             return Ok(self.generation(tenant)?);
         }
         let names = self.names()?;
@@ -227,6 +429,7 @@ impl Tenants {
             .join(format!(".{tenant}.{}", velarx_base::random::token()));
         let made = std::fs::create_dir(&making)
             .and_then(|()| write_state(&making.join("owner"), uid.to_string().as_bytes()))
+            .and_then(|()| self.touch(&making))
             .and_then(|()| std::fs::rename(&making, &here))
             .and_then(|()| sync_dir(&self.dir.join("tenants")));
         if let Err(e) = made {
@@ -247,6 +450,12 @@ mod tests {
             tenants: 1,
         })
         .unwrap()
+    }
+
+    fn keys(names: &[&str]) -> Vec<Key> {
+        let mut keys: Vec<Key> = names.iter().map(|n| key(b'F', n).unwrap()).collect();
+        keys.sort();
+        keys
     }
 
     fn why(r: Result<u64, Refusal>) -> String {
@@ -301,11 +510,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tenants = open(dir.path());
         tenants.claim("a", 7).unwrap();
-        assert_eq!(tenants.forget("a").unwrap(), 0);
+        assert_eq!(tenants.forget_locked("a").unwrap(), 0);
         // (forgetting what is not there is no error)
-        assert_eq!(tenants.forget("a").unwrap(), 0);
+        assert_eq!(tenants.forget_locked("a").unwrap(), 0);
         tenants.claim("b", 8).unwrap();
-        assert_eq!(tenants.forget("b").unwrap(), 0);
+        assert_eq!(tenants.forget_locked("b").unwrap(), 0);
     }
 
     #[test]
@@ -352,15 +561,74 @@ mod tests {
     }
 
     #[test]
-    fn a_store_of_several_tenants_is_not_kept_yet() {
+    fn what_a_tenant_declared_and_put_is_what_it_retains() {
         let dir = tempfile::tempdir().unwrap();
-        let e = Tenants::open(&Tenancy {
+        let tenants = Tenants::open(&Tenancy {
             state_dir: dir.path().to_path_buf(),
-            tenants: 2,
+            tenants: 4,
         })
-        .err()
-        .expect("refused")
-        .to_string();
-        assert!(e.contains("only a store of one"), "{e}");
+        .unwrap();
+        tenants.claim("a", 1).unwrap();
+        tenants.claim("b", 1).unwrap();
+        tenants.journal("a", &keys(&["x", "y"])).unwrap();
+        tenants.journal("a", &keys(&["y", "z"])).unwrap();
+        let a = tenants.load("a").unwrap();
+        assert_eq!(a.journal, keys(&["x", "y", "z"]));
+        assert!(a.keep.is_empty() && a.live.is_empty());
+        // (a journal made durable is the same journal)
+        assert!(tenants.sync_journal("a").unwrap());
+        assert!(!tenants.sync_journal("a").unwrap());
+        assert_eq!(tenants.load("a").unwrap(), a);
+        // a declaration keeps its sets and ends the journal; b is not touched
+        let declared = Tenant {
+            keep: keys(&["k"]),
+            live: keys(&["x"]),
+            journal: Vec::new(),
+        };
+        tenants.declare("a", &declared).unwrap();
+        assert_eq!(tenants.load("a").unwrap(), declared);
+        assert_eq!(tenants.load("b").unwrap(), Tenant::default());
+        // what a forgets leaves its rows and its journal by one file
+        tenants.journal("a", &keys(&["p", "q"])).unwrap();
+        let forgot = Tenant {
+            live: Vec::new(),
+            journal: keys(&["q"]),
+            ..declared
+        };
+        tenants.replace("a", &forgot).unwrap();
+        assert_eq!(tenants.load("a").unwrap(), forgot);
+        let files = tenants.journal_files("a").unwrap();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let names: Vec<_> = tenants
+            .load_all()
+            .unwrap()
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_key_has_no_line_end_in_it() {
+        assert_eq!(key(b'L', "toc:sha256:ab").unwrap(), b"Ltoc:sha256:ab");
+        for bad in ["", "a\nb", "a\0b"] {
+            assert!(key(b'I', bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_tenants_are_told_in_the_status_with_their_user_and_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenants = open(dir.path());
+        tenants.claim("a", 1234).unwrap();
+        let status = tenants.status().unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].0, "tenant a");
+        assert!(
+            status[0]
+                .1
+                .starts_with("user 1234, generation 0, last claim 20"),
+            "{status:?}"
+        );
     }
 }

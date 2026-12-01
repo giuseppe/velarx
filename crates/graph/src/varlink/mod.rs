@@ -34,7 +34,7 @@ use zlink::introspect;
 mod remote;
 mod serve;
 pub use remote::{answer, Failed, Remote};
-pub use serve::{main, serve, serve_listener, Served, Tenancy};
+pub use serve::{forget, main, serve, serve_listener, Served, Tenancy};
 
 /// The interface.
 pub const INTERFACE: &str = "org.velarx.Storage";

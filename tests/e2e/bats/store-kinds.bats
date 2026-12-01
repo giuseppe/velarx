@@ -92,6 +92,8 @@ setup_file () {
 teardown_file () {
     [ -n "${WORKDIR:-}" ] || return 0
     . "$E2E_DIR/cleanup.sh"
+    stop_engine first
+    stop_second
     stop_daemon
     pkill -P "$(cat "$WORKDIR/service.pid" 2> /dev/null)" 2> /dev/null
     kill "$(cat "$WORKDIR/service.pid" 2> /dev/null)" 2> /dev/null
@@ -155,15 +157,73 @@ refused () {
     check_match "socket: why" "the store composefs speaks org.velarx.Storage version 3, and this velarx speaks version 2" "$output"
 }
 
-@test "a second engine on a store of one tenant is refused, naming its tenant" {
-    start_daemon socket
-    # (another database, another engine directory, the same store)
+# start_engine NAME: a daemon of its own (its database, its engine directory
+# and its socket, with the sockets of its helpers next to it) on the socket
+# store the others use
+start_engine () {
     config socket
-    sed -e 's|/socket\([.-]\)|/second\1|g' "$WORKDIR/socket.toml" > "$WORKDIR/second.toml"
-    run "$BIN/velarx" --config "$WORKDIR/second.toml" image list
-    [ "$status" != 0 ] || e2e_die "the second engine is not refused: $output"
-    check_match "the store keeps one tenant" "the store keeps 1 tenant and the tenant .* is not it" "$output"
-    check "the first engine still works" 0 "$(sh_ system check > /dev/null 2>&1; echo $?)"
+    mkdir -p -m 700 "$WORKDIR/$1-run"
+    sed -e "s|/socket\([.-]\)|/$1\1|g" -e "s|$WORKDIR/$1.sock|$WORKDIR/$1-run/$1.sock|" \
+        "$WORKDIR/socket.toml" > "$WORKDIR/$1.toml"
+    E2E_SPAWN_LOG=$WORKDIR/$1.log e2e_spawn_ready ENGINE_PID \
+        "$BIN/velarx" --config "$WORKDIR/$1.toml" varlink || { cat "$WORKDIR/$1.log" >&2; return 1; }
+    echo "$ENGINE_PID" > "$WORKDIR/$1.pid"
+}
+
+stop_engine () {
+    local pid
+    pid=$(cat "$WORKDIR/$1.pid" 2> /dev/null)
+    if test -n "$pid"; then
+        kill -INT "$pid" 2> /dev/null
+        e2e_wait_exit "$pid" 10
+        kill -KILL "$pid" 2> /dev/null || true
+        rm -f "$WORKDIR/$1.pid"
+    fi
+}
+
+# engine NAME ARGS: the command line of the daemon NAME
+engine () { local name=$1; shift; "$BIN/velarx" --socket "$WORKDIR/$name-run/$name.sock" "$@"; }
+
+start_second () { start_engine second; }
+stop_second () { stop_engine second; }
+sh2 () { engine second "$@"; }
+
+@test "two engines share a store: what one removes is kept for the other" {
+    start_engine first
+    start_engine second
+    engine first image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; return 1; }
+    sh2 image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull2.out" 2>&1 || { cat "$WORKDIR/pull2.out" >&2; return 1; }
+    check_match "both have the image" "alpine:chunked" "$(engine first image list --format '{{.Repository}}:{{.Tag}}')$(sh2 image list --format '{{.Repository}}:{{.Tag}}')"
+    # the first engine removes the image and collects
+    engine first image rm "$IMAGE" > /dev/null 2>&1
+    check "a collection of the first" 0 "$(engine first system gc > /dev/null 2>&1; echo $?)"
+    check "the first has no image" "" "$(engine first image list --format '{{.Repository}}:{{.Tag}}')"
+    # what the second engine has is still there
+    out=$(sh2 container run --rm --network none "$IMAGE" echo from-the-shared-store 2>&1)
+    check "a container of the second runs" from-the-shared-store "$out"
+    check "the store is clean for the second" 0 "$(sh2 system check > /dev/null 2>&1; echo $?)"
+    # the first engine resets its own state: the second still works
+    check "a reset of the first" 0 "$(engine first system reset --force > /dev/null 2>&1; echo $?)"
+    out=$(sh2 container run --rm --network none "$IMAGE" echo still-there 2>&1)
+    check "a container of the second runs after the reset of the first" still-there "$out"
+    check "the store is clean for the second after it" 0 "$(sh2 system check > /dev/null 2>&1; echo $?)"
+    stop_engine first
+    stop_engine second
+}
+
+@test "a tenant whose engine is gone for good is forgotten by the store's own command" {
+    start_daemon socket
+    start_second
+    sh_ image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; return 1; }
+    check "two tenants" 2 "$(ls "$WORKDIR/socket-store/serve/tenants" | wc -l)"
+    stop_second
+    local tenant
+    tenant=$(grep '^id = ' "$WORKDIR/second-store/store.toml" | cut -d'"' -f2)
+    check_match "the tenant is the id of its marker" "^[0-9a-f]{32}$" "$tenant"
+    "$WORKDIR/storebin/composefs-store" --forget "$tenant" "$WORKDIR/socket-store" > "$WORKDIR/forget.out" 2>&1 || { cat "$WORKDIR/forget.out" >&2; return 1; }
+    check "one tenant is left" 1 "$(ls "$WORKDIR/socket-store/serve/tenants" | wc -l)"
+    out=$(sh_ container run --rm --network none "$IMAGE" echo first-still-runs 2>&1)
+    check "a container of the first runs" first-still-runs "$out"
 }
 
 @test "options are refused where the kind takes none" {

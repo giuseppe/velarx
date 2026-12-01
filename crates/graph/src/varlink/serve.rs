@@ -10,6 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
 use tracing::debug;
 
+mod retention;
 mod tenants;
 pub use tenants::Tenancy;
 use tenants::{Refusal, Tenants};
@@ -89,6 +90,21 @@ pub fn main(
     }
 }
 
+/// Forget the tenant `tenant` of a store that is not running, and remove
+/// what no other tenant keeps: an engine that is gone for good (its
+/// directory deleted) keeps its layers retained until then.
+pub fn forget(
+    driver: Arc<dyn StorageDriver>,
+    tenancy: &Tenancy,
+    tenant: &str,
+) -> std::io::Result<()> {
+    let shared = Shared {
+        driver,
+        tenants: Tenants::open(tenancy)?,
+    };
+    shared.destroy(tenant).map_err(crate::DriverError::into_io)
+}
+
 /// `serving` on a runtime of this thread (the servers of zlink are not
 /// `Send`), then until every connection it admitted ended.
 fn run<F, Fut>(driver: Arc<dyn StorageDriver>, tenancy: &Tenancy, serving: F) -> std::io::Result<()>
@@ -165,6 +181,20 @@ impl Served {
         self.claimed()?;
         let driver = self.shared.driver.clone();
         tokio::task::spawn_blocking(move || f(&*driver))
+            .await
+            .map_err(|e| failed(format!("the call stopped: {e}")))?
+            .map_err(StorageError::from)
+    }
+
+    /// `f` of the store (the driver, and what it keeps of its tenants) for the
+    /// tenant of this connection, on the blocking pool.
+    async fn retaining<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Shared, &str) -> crate::DriverResult<T> + Send + 'static,
+    ) -> Result<T, StorageError> {
+        let tenant = self.claimed()?;
+        let shared = self.shared.clone();
+        tokio::task::spawn_blocking(move || f(&shared, &tenant))
             .await
             .map_err(|e| failed(format!("the call stopped: {e}")))?
             .map_err(StorageError::from)
@@ -314,7 +344,14 @@ mod service {
 
         /// What the store reports of itself.
         pub async fn status(&self) -> Result<Pairs, StorageError> {
-            Ok(Pairs::of(self.blocking(|d| d.status()).await?))
+            let mut pairs = self.blocking(|d| d.status()).await?;
+            let shared = self.shared.clone();
+            let tenants = tokio::task::spawn_blocking(move || shared.tenants.status())
+                .await
+                .map_err(|e| failed(format!("the call stopped: {e}")))?
+                .map_err(|e| failed(format!("the state of the store: {e}")))?;
+            pairs.extend(tenants);
+            Ok(Pairs::of(pairs))
         }
 
         /// Take the layers of a pull: every file of `put` (a directory open
@@ -335,7 +372,8 @@ mod service {
                 made.push((l, image, index));
             }
             fds.finish().map_err(bad)?;
-            self.blocking(move |d| {
+            self.retaining(move |shared, tenant| {
+                let d = &*shared.driver;
                 let io = |e| DriverError::io(d.name(), e);
                 let layers = made
                     .into_iter()
@@ -350,7 +388,7 @@ mod service {
                         })
                     })
                     .collect::<crate::DriverResult<Vec<_>>>()?;
-                d.put(std::os::fd::AsFd::as_fd(&dir), &layers)
+                shared.put(tenant, std::os::fd::AsFd::as_fd(&dir), &layers)
             })
             .await?;
             Ok(Ack {})
@@ -358,7 +396,7 @@ mod service {
 
         /// Make durable what `Put` took, with one barrier.
         pub async fn sync(&self) -> Result<Ack, StorageError> {
-            self.blocking(|d| d.sync()).await?;
+            self.retaining(|shared, tenant| shared.sync(tenant)).await?;
             Ok(Ack {})
         }
 
@@ -498,13 +536,14 @@ mod service {
             grace_ms: u64,
             repair: bool,
         ) -> Result<Found, StorageError> {
-            let found = self
-                .spawned(|d| async move {
-                    let recorded: HashSet<String> = recorded.into_iter().collect();
-                    let grace = std::time::Duration::from_millis(grace_ms);
-                    d.leftovers(&recorded, grace, repair).await
-                })
-                .await?;
+            let (tenant, shared) = (self.claimed()?, self.shared.clone());
+            let found = tokio::spawn(async move {
+                let recorded: HashSet<String> = recorded.into_iter().collect();
+                let grace = std::time::Duration::from_millis(grace_ms);
+                shared.leftovers(&tenant, recorded, grace, repair).await
+            })
+            .await
+            .map_err(|e| failed(format!("the call stopped: {e}")))??;
             Ok(found.into())
         }
 
@@ -566,7 +605,8 @@ mod service {
 
         /// Remove what the store holds that `keep` does not name.
         pub async fn collect(&self, keep: Keep) -> Result<crate::Collected, StorageError> {
-            self.blocking(move |d| d.collect(&keep)).await
+            self.retaining(move |shared, tenant| shared.collect(tenant, &keep))
+                .await
         }
 
         /// Remove the files `keys`.
@@ -574,7 +614,8 @@ mod service {
             &self,
             keys: Vec<String>,
         ) -> Result<crate::Collected, StorageError> {
-            self.blocking(move |d| d.remove_files(&keys)).await
+            self.retaining(move |shared, tenant| shared.remove_files(tenant, &keys))
+                .await
         }
 
         /// Remove the files none of `live` names.
@@ -583,22 +624,15 @@ mod service {
             live: Vec<String>,
             dry_run: bool,
         ) -> Result<crate::Swept, StorageError> {
-            self.blocking(move |d| d.sweep(&live.into_iter().collect(), dry_run))
+            self.retaining(move |shared, tenant| shared.sweep(tenant, &live, dry_run))
                 .await
         }
 
-        /// Forget this tenant, and remove everything the store keeps when
-        /// it was the last.
+        /// Forget this tenant, and remove what no other tenant keeps:
+        /// everything the store keeps when it was the last.
         pub async fn destroy(&self) -> Result<Ack, StorageError> {
-            let tenant = self.claimed()?;
-            let shared = self.shared.clone();
-            let left = tokio::task::spawn_blocking(move || shared.tenants.forget(&tenant))
-                .await
-                .map_err(|e| failed(format!("the call stopped: {e}")))?
-                .map_err(|e| failed(format!("the state of the store: {e}")))?;
-            if left == 0 {
-                self.blocking(|d| d.destroy()).await?;
-            }
+            self.retaining(|shared, tenant| shared.destroy(tenant))
+                .await?;
             Ok(Ack {})
         }
 
@@ -638,7 +672,9 @@ mod service {
         /// Make what the store keeps for an image mount, and say its plan.
         pub async fn image_volume_create(&self, ask: MountAsk) -> Result<Plans, StorageError> {
             let planned = self
-                .blocking(move |d| ask.with(|req| d.image_volume_create(req)))
+                .retaining(move |shared, _| {
+                    shared.adding(|| ask.with(|req| shared.driver.image_volume_create(req)))
+                })
                 .await?;
             Ok(Plans {
                 planned: (&planned).into(),
@@ -679,12 +715,13 @@ mod service {
             base: Option<MountAsk>,
         ) -> Result<MaybePlans, StorageError> {
             let planned = self
-                .blocking(move |d| {
+                .retaining(move |shared, _| {
+                    let d = &*shared.driver;
                     let (w, owner) = (container.writable(), owner.map(|o| (o.uid, o.gid)));
-                    match &base {
+                    shared.adding(|| match &base {
                         Some(b) => b.with(|req| d.writable_create(&w, owner, &options, Some(req))),
                         None => d.writable_create(&w, owner, &options, None),
-                    }
+                    })
                 })
                 .await?;
             Ok(MaybePlans {
@@ -792,6 +829,21 @@ fn definition() -> String {
          # capabilities: both are `claimed`.  A connection that Connect gave works\n\
          # for the tenant of the one that asked.  The store persists what it knows\n\
          # of its tenants; Claim answers its id and the tenant's generation.\n\
+         #\n\
+         # RETENTION.  A store removes a file, a layer or an image only when no\n\
+         # tenant retains it.  What a tenant retains is what its last Collect kept\n\
+         # (`keep`), what its last Sweep named (`live`), and what it Put since: the\n\
+         # store notes a Put before it links anything.  Collect, Sweep and\n\
+         # RemoveFiles are about the tenant of the connection: they replace what it\n\
+         # declared, end what it put since, and remove what no tenant retains\n\
+         # (a dry run declares nothing).  Leftovers finds the files the caller\n\
+         # does not record and no other tenant names, and the recorded files that\n\
+         # are gone are the caller's own.\n\
+         # Destroy forgets the tenant and removes what no other retains,\n\
+         # everything with the last.  The caller of a call that removes holds its\n\
+         # engine's exclusive lock of the store: no Put of that tenant runs.  The\n\
+         # store holds a lock of its own for the length of one call, never across\n\
+         # calls, and never waits for the engine.\n\
          #\n\
          # VERSION.  `proto` changes with every change of the shape of a call or of\n\
          # its meaning, and with a field added to an answer: the interface has no\n\

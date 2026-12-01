@@ -63,16 +63,61 @@ fn a_socket_store_answers() {
     drop(listener);
     let store = storage_driver::remote(&Reach::Socket(socket.clone()), "mine").unwrap();
     answers(&*store);
-    // the store has one engine: the engine of another database is refused,
-    // and the first still works
-    let e = storage_driver::remote(&Reach::Socket(socket.clone()), "theirs")
-        .err()
-        .expect("a second engine")
-        .to_string();
-    assert!(e.contains("theirs") && e.contains("tenant"), "{e}");
+    // the store keeps several engines: another database is another tenant
+    let theirs = storage_driver::remote(&Reach::Socket(socket.clone()), "theirs").unwrap();
+    answers(&*theirs);
     store.usage().unwrap();
+    drop(theirs);
     drop(store);
     storage_driver::remote(&Reach::Socket(socket), "mine").unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
+}
+
+/// The example store as a process the test can kill: its connection and
+/// the process.
+fn spawned(root: &std::path::Path) -> (std::os::unix::net::UnixStream, std::process::Child) {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let mut cmd = std::process::Command::new(program());
+    cmd.arg(root);
+    velarx_base::spawn::pass_fds(&mut cmd, theirs.as_raw_fd(), Vec::new());
+    (ours, cmd.spawn().unwrap())
+}
+
+/// A store killed (SIGKILL) after a sync and before its engine recorded
+/// what it put: nothing of it is lost for the engines that have it, the put
+/// stays for its engine, and the next declaration of that engine takes what
+/// it does not name.
+#[test]
+fn a_store_killed_after_a_sync_keeps_what_was_put_for_its_engine() {
+    use velarx_graph::conformance::tenants::{holds, object_of, put_object, sweep};
+    use velarx_graph::varlink::Remote;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (ours, mut child) = spawned(root);
+    let a = Remote::on(ours, None, "a").unwrap();
+    let committed = put_object(&a, b"committed");
+    sweep(&a, &[&committed]);
+    // (put and synced, the engine dies before its rows)
+    let unrecorded = put_object(&a, b"put, not recorded");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(a);
+    // another engine, and a new process of the store
+    let (ours, mut child) = spawned(root);
+    let b = Remote::on(ours, None, "b").unwrap();
+    let own = put_object(&b, b"the other engine");
+    sweep(&b, &[&own]);
+    assert!(holds(&b, &committed) && holds(&b, &unrecorded) && holds(&b, &own));
+    assert_eq!(object_of(b"committed"), committed);
+    // the first engine comes back and names what its rows name
+    let (ours, mut child_a) = spawned(root);
+    let a = Remote::on(ours, None, "a").unwrap();
+    sweep(&a, &[&committed]);
+    assert!(holds(&a, &committed) && holds(&a, &own));
+    assert!(!holds(&a, &unrecorded), "what no engine names stayed");
+    for c in [&mut child, &mut child_a] {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
 }

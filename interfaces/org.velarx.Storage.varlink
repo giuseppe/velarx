@@ -40,6 +40,21 @@
 # for the tenant of the one that asked.  The store persists what it knows
 # of its tenants; Claim answers its id and the tenant's generation.
 #
+# RETENTION.  A store removes a file, a layer or an image only when no
+# tenant retains it.  What a tenant retains is what its last Collect kept
+# (`keep`), what its last Sweep named (`live`), and what it Put since: the
+# store notes a Put before it links anything.  Collect, Sweep and
+# RemoveFiles are about the tenant of the connection: they replace what it
+# declared, end what it put since, and remove what no tenant retains
+# (a dry run declares nothing).  Leftovers finds the files the caller
+# does not record and no other tenant names, and the recorded files that
+# are gone are the caller's own.
+# Destroy forgets the tenant and removes what no other retains,
+# everything with the last.  The caller of a call that removes holds its
+# engine's exclusive lock of the store: no Put of that tenant runs.  The
+# store holds a lock of its own for the length of one call, never across
+# calls, and never waits for the engine.
+#
 # VERSION.  `proto` changes with every change of the shape of a call or of
 # its meaning, and with a field added to an answer: the interface has no
 # flags but the capabilities, and a store is not converted.
@@ -518,8 +533,8 @@ method Sweep(live: []string, dry_run: bool) -> (
 	errors: []string
 )
 
-# Forget this tenant, and remove everything the store keeps when
-# it was the last.
+# Forget this tenant, and remove what no other tenant keeps:
+# everything the store keeps when it was the last.
 method Destroy() -> ()
 
 # Which of `layers` something uses; a lease on each of the others,

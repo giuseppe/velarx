@@ -46,6 +46,7 @@ AREAS=(
     "crates/auth-core/:images fetcher-confine"
     "crates/confine-core/:fetcher-confine"
     "crates/graph/:storage-driver store-kinds"
+    "crates/reconcile-core/:store-kinds"
     "crates/storage/:stores storage-driver composefs verity verity-* images system-check rmi-store"
     "crates/content/:stores composefs verity verity-* system-check"
     "crates/overlay-core/:composefs merged-tree verity"

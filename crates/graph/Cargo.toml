@@ -41,6 +41,7 @@ velarx-registry-lib = { path = "../registry-lib", optional = true }
 # (what the conformance suite serves blobs with ranges to)
 velarx-registry = { path = "../registry", optional = true }
 velarx-fuse = { path = "../fuse" }
+velarx-reconcile-core = { path = "../reconcile-core" }
 async-trait.workspace = true
 base64.workspace = true
 futures.workspace = true

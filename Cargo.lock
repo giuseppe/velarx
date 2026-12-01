@@ -5127,6 +5127,7 @@ dependencies = [
  "velarx-db",
  "velarx-fuse",
  "velarx-proto",
+ "velarx-reconcile-core",
  "velarx-registry",
  "velarx-registry-lib",
  "velarx-storage",

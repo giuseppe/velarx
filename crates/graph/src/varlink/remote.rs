@@ -421,8 +421,13 @@ impl LayerStore for Remote {
             layers: Vec<NewLayer>,
         }
         let io = |e| DriverError::io(self.name(), e);
-        // (two descriptors a layer: a batch fits in one message)
-        for batch in layers.chunks(PUT_LAYERS) {
+        // (two descriptors a layer: a batch fits in one message, with the
+        // put directory; the files alone are a call of their own)
+        let mut batches: Vec<&[crate::NewLayer]> = layers.chunks(PUT_LAYERS).collect();
+        if batches.is_empty() {
+            batches.push(&[]);
+        }
+        for batch in batches {
             let mut files = Vec::with_capacity(2 * batch.len());
             let mut wire = Vec::with_capacity(batch.len());
             for (i, l) in batch.iter().enumerate() {
