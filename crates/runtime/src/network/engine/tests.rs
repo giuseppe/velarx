@@ -1,0 +1,484 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::plan::*;
+use super::query::*;
+use super::setup::*;
+use super::*;
+use velarx_db::NetworkRecord;
+
+#[test]
+fn a_connect_request_is_parsed_where_the_words_are() {
+    let aliases = ["a".to_string()];
+    let ask = |ip, ip6, mac| ConnectRequest::parse(("c", "n"), ip, ip6, mac, &aliases);
+    let r = ask(
+        Some("10.89.0.5"),
+        Some("fd00::5"),
+        Some("02:42:0a:58:07:05"),
+    )
+    .unwrap();
+    assert_eq!(r.ip, Some(Ipv4Addr::new(10, 89, 0, 5)));
+    assert_eq!(r.ip6, Some("fd00::5".parse().unwrap()));
+    assert_eq!(r.mac, Some([2, 0x42, 10, 0x58, 7, 5]));
+    let r = ask(Some(""), None, Some("")).unwrap();
+    assert!(r.ip.is_none() && r.ip6.is_none() && r.mac.is_none());
+    let why = |e: Result<ConnectRequest, NetworkError>| e.err().unwrap().to_string();
+    assert!(why(ask(Some("nope"), None, None)).contains("invalid IPv4 address `nope`"));
+    assert!(why(ask(None, Some("1.2.3.4"), None)).contains("invalid IPv6 address"));
+    assert!(why(ask(None, None, Some("x"))).contains("invalid MAC address"));
+}
+
+#[test]
+fn an_attachment_with_a_namespace_is_not_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = Records::new(&dir.path().join("db.sqlite"));
+    let mine = velarx_nsid::own(velarx_nsid::Kind::Net).unwrap();
+    records.record("starting", &mine).unwrap();
+    let running: std::collections::HashSet<String> = ["up".to_string()].into();
+    assert!(cni_attachment_live(&running, &records, "up"));
+    // (made, its record not running yet: another process's GC leaves it)
+    assert!(cni_attachment_live(&running, &records, "starting"));
+    assert!(!cni_attachment_live(&running, &records, "gone"));
+    records.forget("starting").unwrap();
+    assert!(!cni_attachment_live(&running, &records, "starting"));
+}
+
+/// A container disconnected from its only network has none left: it
+/// starts with the loopback only, as podman's.
+#[tokio::test]
+async fn a_container_disconnected_from_its_last_network_has_no_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
+    db.conn()
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at) VALUES ('i','m','c','{}','{}','now');
+                 INSERT INTO containers (id, image_id, config, created_at) VALUES ('c1','i','{}','now');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let record = NetworkRecord {
+        id: "n1".repeat(32),
+        name: "n1".into(),
+        driver: "bridge".into(),
+        subnet: Some("10.213.60.0/24".into()),
+        gateway: None,
+        options: None,
+        created_at: "now".into(),
+        subnet6: None,
+        gateway6: None,
+    };
+    db.insert_network(&record).await.unwrap();
+    let nets = ContainerNetworks::new(
+        db.clone(),
+        EngineOptions {
+            state_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("db.sqlite"),
+            bridge: BridgeConfig::default(),
+            table: "t".into(),
+            helper_exe: "velarx".into(),
+            cni: velarx_config::CniConfig::default(),
+            providers: Vec::new(),
+        },
+    )
+    .unwrap();
+    let def = nets.lookup("n1").await.unwrap();
+    let spec = NetSpec {
+        mode: Some(NetworkDriver::Bridge),
+        ..Default::default()
+    };
+    db.net_set_container_spec("c1", &serde_json::to_string(&spec).unwrap())
+        .await
+        .unwrap();
+    db.net_attach("c1", &def.id, 0, &["c1".into()], choice(&def, None, None))
+        .await
+        .unwrap();
+    nets.disconnect("c1", "n1", false, "c1").await.unwrap();
+    assert!(db
+        .net_attachments_of_container("c1")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        nets.spec("c1").await.unwrap().unwrap().mode,
+        Some(NetworkDriver::None)
+    );
+}
+
+/// A port the pick of another container has recorded is picked again:
+/// two creates at once never publish the same host port.
+#[tokio::test]
+async fn a_host_port_of_another_container_is_picked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
+    db.conn()
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at) VALUES ('i','m','c','{}','{}','now');
+                 INSERT INTO containers (id, image_id, config, created_at) VALUES ('c1','i','{}','now'), ('c2','i','{}','now');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let nets = ContainerNetworks::new(
+        db.clone(),
+        EngineOptions {
+            state_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("db.sqlite"),
+            bridge: BridgeConfig::default(),
+            table: "t".into(),
+            helper_exe: "velarx".into(),
+            cni: velarx_config::CniConfig::default(),
+            providers: Vec::new(),
+        },
+    )
+    .unwrap();
+    let mut first = addr::PortSpec::single("", None, 80, "tcp").unwrap();
+    addr::resolve_free_ports(std::slice::from_mut(&mut first)).unwrap();
+    let spec = |p: &addr::PortSpec| NetSpec {
+        ports: vec![p.to_string()],
+        ..Default::default()
+    };
+    let mut one = spec(&first);
+    nets.reserve_host_ports("c1", &mut one, &[0]).await.unwrap();
+    assert_eq!(one.ports, [first.to_string()], "the port picked is kept");
+    // the same pick for another container
+    let mut two = spec(&first);
+    nets.reserve_host_ports("c2", &mut two, &[0]).await.unwrap();
+    assert_ne!(two.ports, one.ports);
+    let again = two.port_specs().unwrap();
+    assert_ne!(again[0].host_port, first.host_port);
+    assert_eq!(again[0].container_port, 80);
+    // a removed container gives its port back
+    db.delete_container("c1").await.unwrap();
+    let mut three = spec(&first);
+    nets.reserve_host_ports("c2", &mut three, &[0])
+        .await
+        .unwrap();
+    assert_eq!(three.ports, [first.to_string()]);
+}
+
+/// A rootless engine without pasta in its `$PATH`: nothing in the
+/// default is a fallback.  The default network, `pasta` and a pod's
+/// `pasta` fail with the typed error; `none` and `host` plan as asked.
+#[tokio::test]
+async fn rootless_without_pasta_fails_and_does_not_fall_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = tempfile::tempdir().unwrap();
+    velarx_netkernel::pasta::testing::search_in(&[empty.path()]);
+    let db = Database::open_in_memory().await.unwrap();
+    let mut nets = ContainerNetworks::new(
+        db,
+        EngineOptions {
+            state_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("db.sqlite"),
+            bridge: BridgeConfig::default(),
+            table: "t".into(),
+            helper_exe: "velarx".into(),
+            cni: velarx_config::CniConfig::default(),
+            providers: Vec::new(),
+        },
+    )
+    .unwrap();
+    nets.rootless = true;
+    for (mode, networks) in [
+        ("", &[][..]),
+        ("default", &[]),
+        ("pasta", &[]),
+        ("pasta:--ipv4-only", &[]),
+        ("", &["pasta"]),
+    ] {
+        let e = nets.plan(&req(mode, networks)).await.unwrap_err();
+        assert!(
+            matches!(e, NetworkError::NoPasta { .. }),
+            "{mode:?} {networks:?}: {e}"
+        );
+    }
+    for mode in ["none", "host"] {
+        let planned = nets.plan(&req(mode, &[])).await.unwrap();
+        assert_eq!(
+            planned.spec.mode,
+            if mode == "none" {
+                Some(NetworkDriver::None)
+            } else {
+                Some(NetworkDriver::Host)
+            }
+        );
+    }
+    // (with pasta, the default is pasta)
+    velarx_netkernel::pasta::testing::fake_version(empty.path(), "pasta 2026_10_02.cba3570");
+    let planned = nets.plan(&req("", &[])).await.unwrap();
+    assert_eq!(planned.spec.mode, Some(NetworkDriver::Pasta));
+}
+
+fn req(mode: &str, nets: &[&str]) -> NetRequest {
+    NetRequest {
+        network_mode: NetworkMode::parse(mode),
+        networks: nets.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    }
+}
+
+/// Nothing asked for and `default` are the default network (pasta
+/// rootless); `bridge` is asked for.
+#[test]
+fn only_the_default_network_is_implicit() {
+    for (mode, implicit) in [
+        ("", true),
+        ("default", true),
+        ("private", true),
+        ("bridge", false),
+    ] {
+        let (m, _, _, i) = parse_modes(&req(mode, &[])).unwrap();
+        assert_eq!(m, Some(NetworkDriver::Bridge), "{mode:?}");
+        assert_eq!(i, implicit, "{mode:?}");
+    }
+}
+
+#[test]
+fn pod_cidrs() {
+    for ok in ["10.244.1.0/24", "fd00:1::/64", "0.0.0.0/0", "::/0"] {
+        assert!(is_cidr(ok), "{ok}");
+    }
+    for bad in [
+        "10.0.0.0",
+        "10.0.0.0/33",
+        "fd00::/129",
+        "x/8",
+        "10.0.0.0/",
+        "/8",
+        "",
+    ] {
+        assert!(!is_cidr(bad), "{bad}");
+    }
+}
+
+#[test]
+fn the_default_network_is_podmans_on_a_bridge_of_its_own() {
+    let cfg: BridgeConfig = toml::from_str("").unwrap();
+    let b = NetworkDef::builtin(&cfg).unwrap();
+    assert_eq!(b.name, "podman");
+    // podman's: sha256("podman").
+    assert_eq!(
+        b.id,
+        "2f259bab93aaaaa2542ba43ef33eb990d0999ee1b9924b557b7be53c0b7a1bb9"
+    );
+    assert_eq!(b.bridge, "velarx0");
+    assert_ne!(b.bridge, "podman0");
+}
+
+#[test]
+fn modes() {
+    let m = |mode: &str, nets: &[&str]| {
+        parse_modes(&req(mode, nets))
+            .map(|r| (r.0, r.1.into_iter().map(|b| b.0).collect::<Vec<_>>(), r.3))
+    };
+    assert_eq!(
+        m("", &[]).unwrap(),
+        (Some(NetworkDriver::Bridge), vec![String::new()], true)
+    );
+    assert_eq!(
+        m("bridge", &[]).unwrap(),
+        (Some(NetworkDriver::Bridge), vec![String::new()], false)
+    );
+    assert_eq!(
+        m("", &["a", "b"]).unwrap(),
+        (
+            Some(NetworkDriver::Bridge),
+            vec!["a".into(), "b".into()],
+            false
+        )
+    );
+    assert_eq!(
+        m("a,b", &[]).unwrap().1,
+        vec!["a".to_string(), "b".to_string()]
+    );
+    assert_eq!(
+        m("", &["a,b", "c"]).unwrap().1,
+        vec!["a".to_string(), "b".into(), "c".into()]
+    );
+    assert_eq!(m("host", &[]).unwrap().0, Some(NetworkDriver::Host));
+    assert_eq!(m("none", &[]).unwrap().0, Some(NetworkDriver::None));
+    for slirp in ["slirp4netns", "slirp4netns:allow_host_loopback=true"] {
+        let err = m(slirp, &[]).unwrap_err().to_string();
+        assert!(err.contains("slirp4netns is not supported"), "{err}");
+    }
+    assert_eq!(
+        m("", &["pasta", "provider:x"]).unwrap().0,
+        Some(NetworkDriver::Pasta)
+    );
+    assert_eq!(m("container:abc", &[]).unwrap().0, None);
+    assert_eq!(
+        m("cni:", &[]).unwrap(),
+        (Some(NetworkDriver::Cni), vec![String::new()], false)
+    );
+    assert_eq!(m("", &["cni:k8s"]).unwrap().1, vec!["k8s".to_string()]);
+    assert!(m("cni:a b", &[]).is_err());
+    assert!(m("", &["cni:a", "host"]).is_err());
+    assert_eq!(m("provider:x", &[]).unwrap().0, None);
+    assert!(m("host", &["host", "a"]).is_err());
+    assert!(m("a;b", &[]).is_err());
+    // (`pod` names a network, `bridge:` takes options; the words of the
+    // default network, trimmed, in a list too)
+    assert_eq!(m("pod", &[]).unwrap().1, vec!["pod".to_string()]);
+    assert!(m("bridge:x", &[]).is_err());
+    assert_eq!(
+        m("", &["default", " private"]).unwrap(),
+        (
+            Some(NetworkDriver::Bridge),
+            vec![String::new(), String::new()],
+            true
+        )
+    );
+    assert_eq!(m(" host", &[]).unwrap().0, Some(NetworkDriver::Host));
+    let (mode, _, opts, _) = parse_modes(&req("pasta:--ipv4-only,-a,10.0.2.0", &[])).unwrap();
+    assert_eq!(mode, Some(NetworkDriver::Pasta));
+    assert_eq!(opts, vec!["--ipv4-only", "-a", "10.0.2.0"]);
+}
+
+#[test]
+fn the_options_of_a_network() {
+    let (_, nets, _, _) = parse_modes(&req(
+        "",
+        &[
+            "n1:ip=10.90.1.60,mac=02:42:ac:11:00:98,interface_name=foo0",
+            "n2:ip6=fd00::5,alias=a,alias=b",
+            "n3",
+            "bridge:alias=c",
+        ],
+    ))
+    .unwrap();
+    let names: Vec<&str> = nets.iter().map(|n| n.0.as_str()).collect();
+    assert_eq!(names, ["n1", "n2", "n3", ""]);
+    assert_eq!(
+        nets[0].1,
+        NetOptions {
+            ip: Some(Ipv4Addr::new(10, 90, 1, 60)),
+            mac: Some([2, 0x42, 0xac, 0x11, 0, 0x98]),
+            ifname: Some("foo0".into()),
+            ..Default::default()
+        }
+    );
+    assert_eq!(nets[1].1.ip6, Some("fd00::5".parse().unwrap()));
+    assert_eq!(nets[1].1.aliases, ["a", "b"]);
+    assert_eq!(nets[2].1, NetOptions::default());
+    assert_eq!(nets[3].1.aliases, ["c"]);
+    for bad in [
+        "n:ip=nope",
+        "n:ip6=10.0.0.1",
+        "n:mac=zz",
+        "n:interface_name=a/b",
+        "n:interface_name=0123456789abcdef",
+        "n:ip=10.0.0.1,ip=10.0.0.2",
+        "n:colour=red",
+        "n:ip",
+        "n:alias=",
+        "n:interface_name=",
+        ":ip=10.0.0.1",
+    ] {
+        assert!(parse_modes(&req("", &[bad])).is_err(), "{bad}");
+    }
+    // (pasta has no options of a network)
+    assert!(parse_modes(&req("", &["pasta", "n:ip=10.0.0.1"])).is_err());
+}
+
+#[test]
+fn the_interface_names_of_the_networks() {
+    let names = |a: &[&str]| {
+        let o: Vec<NetOptions> = a
+            .iter()
+            .map(|n| match *n {
+                "" => NetOptions::default(),
+                n => NetOptions::parse("n", &format!("interface_name={n}")).unwrap(),
+            })
+            .collect();
+        ifnames(&o)
+    };
+    assert_eq!(names(&["", ""]).unwrap(), ["eth0", "eth1"]);
+    assert_eq!(names(&["foo0", ""]).unwrap(), ["foo0", "eth0"]);
+    // (a network without one gets the first `ethN` no other has)
+    assert_eq!(names(&["", "eth0", ""]).unwrap(), ["eth1", "eth0", "eth2"]);
+    assert!(names(&["foo0", "foo0"]).is_err());
+    assert_eq!(free_ifname(["eth0", "foo0", "eth2"].into_iter()), "eth1");
+}
+
+#[test]
+fn a_cni_result_is_the_interface_of_the_container() {
+    let r = serde_json::json!({
+        "interfaces": [{"name": "cni0"}, {"name": "eth0", "mac": "aa:bb:cc:dd:ee:ff", "sandbox": "/run/netns/x"}],
+        "ips": [
+            {"address": "10.1.2.3/24", "gateway": "10.1.2.1", "interface": 1},
+            {"address": "fd00::3/64", "gateway": "fd00::1", "interface": 1}
+        ]
+    });
+    let i = cni_interface("k8s", &r).unwrap();
+    assert_eq!(
+        (i.network.as_str(), i.ifname.as_str(), i.mac.as_str()),
+        ("k8s", "eth0", "aa:bb:cc:dd:ee:ff")
+    );
+    assert_eq!(
+        (i.ip, i.prefix, i.gateway),
+        (
+            Some("10.1.2.3".parse().unwrap()),
+            24,
+            "10.1.2.1".parse().unwrap()
+        )
+    );
+    assert_eq!(
+        (i.ip6, i.prefix6, i.gateway6),
+        (
+            Some("fd00::3".parse().unwrap()),
+            64,
+            Some("fd00::1".parse().unwrap())
+        )
+    );
+    assert!(cni_interface("k8s", &serde_json::json!({})).is_none());
+}
+
+#[test]
+fn records() {
+    let rec = |opts: &str| NetworkRecord {
+        id: "0123abcd-456".into(),
+        name: "n".into(),
+        driver: "bridge".into(),
+        subnet: Some("10.90.0.0/24".into()),
+        gateway: None,
+        options: Some(opts.into()),
+        created_at: String::new(),
+        subnet6: None,
+        gateway6: None,
+    };
+    let n = NetworkDef::from_record(&rec("{}")).unwrap().unwrap();
+    assert_eq!(n.bridge, "br-0123abcd");
+    assert_eq!(n.gateway, Ipv4Addr::new(10, 90, 0, 1));
+    assert!(n.dns && !n.internal && n.mtu == 0);
+    assert!(n.routes.is_empty());
+    let n = NetworkDef::from_record(&rec(
+        r#"{"routes":"10.0.0.0/24,10.90.0.5;10.1.0.0/16,10.90.0.6,100"}"#,
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        n.routes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        ["10.0.0.0/24,10.90.0.5", "10.1.0.0/16,10.90.0.6,100"]
+    );
+    let n = NetworkDef::from_record(&rec(
+        r#"{"internal":"true","disable_dns":"true","mtu":"1400","dns":"10.0.0.53","ip_range":"10.90.0.100-10.90.0.110","interface_name":"shx0"}"#,
+    ))
+    .unwrap()
+    .unwrap();
+    assert!(n.internal && !n.dns);
+    assert_eq!((n.mtu, n.bridge.as_str()), (1400, "shx0"));
+    assert_eq!(n.dns_servers, vec!["10.0.0.53".parse::<IpAddr>().unwrap()]);
+    let c = choice(&n, None, None);
+    assert_eq!(
+        (c.first, c.last),
+        (Ipv4Addr::new(10, 90, 0, 100), Ipv4Addr::new(10, 90, 0, 110))
+    );
+    assert!(NetworkDef::from_record(&rec(r#"{"mtu":"9x"}"#)).is_err());
+    let mut other = rec("{}");
+    other.driver = "overlay".into();
+    assert!(NetworkDef::from_record(&other).unwrap().is_none());
+}

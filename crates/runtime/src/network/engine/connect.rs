@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `network connect`, `network disconnect` and the firewall reload of a
+//! running container.
+
+use super::plan::{check_static_ip, check_static_ip6, free_ifname};
+use super::*;
+
+/// What `network connect` asks: the container, and the addresses it wants
+/// on the network (parsed once, where the words are:
+/// [`ConnectRequest::parse`]).
+#[derive(Clone, Copy)]
+pub struct ConnectRequest<'a> {
+    pub container_id: &'a str,
+    pub container_name: &'a str,
+    pub ip: Option<Ipv4Addr>,
+    pub ip6: Option<Ipv6Addr>,
+    pub mac: Option<[u8; 6]>,
+    /// Further names of the container on the network
+    pub aliases: &'a [String],
+}
+
+impl<'a> ConnectRequest<'a> {
+    /// The request of the words of the command (an empty word: none given).
+    pub fn parse(
+        container: (&'a str, &'a str),
+        ip: Option<&str>,
+        ip6: Option<&str>,
+        mac: Option<&str>,
+        aliases: &'a [String],
+    ) -> NetworkResult<Self> {
+        let invalid = |what: &str, w: &str| {
+            NetworkError::InvalidConfig(format!("invalid {what} address `{w}`"))
+        };
+        Ok(Self {
+            container_id: container.0,
+            container_name: container.1,
+            ip: ip
+                .filter(|w| !w.is_empty())
+                .map(|w| w.parse().map_err(|_| invalid("IPv4", w)))
+                .transpose()?,
+            ip6: ip6
+                .filter(|w| !w.is_empty())
+                .map(|w| w.parse().map_err(|_| invalid("IPv6", w)))
+                .transpose()?,
+            mac: mac
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    addr::parse_mac(w).ok_or_else(|| {
+                        NetworkError::InvalidConfig(format!("address {w}: invalid MAC address"))
+                    })
+                })
+                .transpose()?,
+            aliases,
+        })
+    }
+}
+
+impl ContainerNetworks {
+    /// Connect the container of `request` to the network NAME: its address,
+    /// and the interface when it runs (its namespace is pinned).
+    pub async fn connect(
+        &self,
+        name: &str,
+        request: &ConnectRequest<'_>,
+    ) -> NetworkResult<Ipv4Addr> {
+        let ConnectRequest {
+            container_id: id,
+            container_name,
+            ip,
+            ip6,
+            mac,
+            aliases,
+        } = *request;
+        Self::check_id(id)?;
+        let n = self.lookup(name).await?;
+        let mut spec = self.spec(id).await?.unwrap_or_default();
+        if !matches!(
+            spec.mode,
+            Some(NetworkDriver::Bridge) | Some(NetworkDriver::None)
+        ) {
+            return Err(NetworkError::InvalidConfig(format!(
+                "the container `{container_name}` does not use bridge networks"
+            )));
+        }
+        self.bridge_opts()?;
+        let running = self.live_netns(id).await.is_some();
+        if running && spec.shareable {
+            return Err(NetworkError::InvalidConfig(format!(
+                "the container `{container_name}` has a shareable network namespace, stop it first"
+            )));
+        }
+        let rows = self.db.net_attachments_of_container(id).await?;
+        if let Some(r) = rows.iter().find(|r| r.network_id == n.id) {
+            // As podman: nothing to do for a container that does not run,
+            // refused for one that runs.
+            return match running {
+                false => Ok(r.ip.unwrap_or(Ipv4Addr::UNSPECIFIED)),
+                true => Err(NetworkError::AlreadyConnected),
+            };
+        }
+        if running && spec.mode != Some(NetworkDriver::Bridge) {
+            return Err(NetworkError::InvalidConfig(format!(
+                "the container `{container_name}` runs without bridge networks, stop it first"
+            )));
+        }
+        let idx = rows.iter().map(|r| r.idx + 1).max().unwrap_or(0);
+        // (`eth<idx>`, else the first `ethN` the other networks do not have)
+        let taken: Vec<String> = rows
+            .iter()
+            .map(|r| spec.ifname(&r.network_id, r.idx))
+            .collect();
+        let mut ifname = format!("eth{idx}");
+        if taken.contains(&ifname) {
+            ifname = free_ifname(taken.iter().map(String::as_str));
+        }
+        if let Some(ip) = ip {
+            check_static_ip(&n, ip)?;
+        }
+        if let Some(ip) = ip6 {
+            check_static_ip6(&n, ip)?;
+        }
+        let mac = mac.map(|m| addr::format_mac(&m));
+        let mut all = Vec::new();
+        if !container_name.is_empty() {
+            all.push(container_name.to_string());
+        }
+        all.extend(aliases.iter().filter(|a| !a.is_empty()).cloned());
+        // (its short id is a name on this network too, as at its creation:
+        // podman's getExtraNetworkAliases)
+        let short: String = id.chars().take(12).collect();
+        if !all.contains(&short) {
+            all.push(short);
+        }
+        let got = self
+            .db
+            .net_attach(id, &n.id, idx, &all, choice(&n, ip, ip6))
+            .await
+            .map_err(|e| match e {
+                velarx_types::DbError::AlreadyExists(m) => {
+                    NetworkError::InvalidConfig(format!("network `{}`: {m}", n.name))
+                }
+                // (removed since the container resolved it)
+                velarx_types::DbError::NotFound(_) => NetworkError::NotFound(n.name.clone()),
+                e => e.into(),
+            })?;
+        let stored = spec.clone();
+        let mut changed = mac.map(|m| spec.macs.insert(n.id.clone(), m)).is_some();
+        if ifname != format!("eth{idx}") {
+            changed = true;
+            spec.ifnames.insert(n.id.clone(), ifname);
+        }
+        if spec.mode == Some(NetworkDriver::None) {
+            changed = true;
+            spec.mode = Some(NetworkDriver::Bridge);
+            if spec.name.is_empty() {
+                spec.name = container_name.to_string();
+            }
+        }
+        if changed {
+            let s = serde_json::to_string(&spec)
+                .map_err(|e| NetworkError::InvalidConfig(e.to_string()))?;
+            self.db.net_set_container_spec(id, &s).await?;
+        }
+        if running {
+            if let Err(e) = self.hot_plug(id, &n.id, true).await {
+                // (what was set up of the interface goes too)
+                let _ = self.hot_plug(id, &n.id, false).await;
+                let _ = self.db.net_detach(id, &n.id).await;
+                if changed {
+                    if let Ok(s) = serde_json::to_string(&stored) {
+                        let _ = self.db.net_set_container_spec(id, &s).await;
+                    }
+                }
+                return Err(e);
+            }
+        }
+        Ok(got.0)
+    }
+
+    /// Disconnect the container ID from the network NAME; with FORCE the
+    /// attachment goes even if the interface cannot be removed.
+    pub async fn disconnect(
+        &self,
+        id: &str,
+        name: &str,
+        force: bool,
+        container_name: &str,
+    ) -> NetworkResult<()> {
+        Self::check_id(id)?;
+        let n = self.lookup(name).await?;
+        let spec = self.spec(id).await?.unwrap_or_default();
+        let live = self.live_netns(id).await;
+        let rows = self.db.net_attachments_of_container(id).await?;
+        let attached = rows.iter().any(|r| r.network_id == n.id);
+        if !attached {
+            return Err(NetworkError::Missing(format!(
+                "the container `{container_name}` is not connected to `{}`",
+                n.name
+            )));
+        }
+        if live.is_some() && spec.mode == Some(NetworkDriver::Bridge) {
+            // The published ports go to the address of the first network:
+            // they would point to an address given back to the network.
+            if !spec.ports.is_empty() && rows.first().is_some_and(|r| r.network_id == n.id) {
+                return Err(NetworkError::InvalidConfig(format!(
+                    "the container `{container_name}` publishes its ports on `{}`, stop it first",
+                    n.name
+                )));
+            }
+            if spec.shareable {
+                return Err(NetworkError::InvalidConfig(format!(
+                    "the container `{container_name}` has a shareable network namespace, stop it first"
+                )));
+            }
+            if let Err(e) = self.hot_plug(id, &n.id, false).await {
+                if !force {
+                    return Err(e);
+                }
+            }
+        }
+        self.db.net_detach(id, &n.id).await?;
+        let mut spec = spec;
+        let last = rows.len() == 1 && spec.mode == Some(NetworkDriver::Bridge);
+        if last {
+            // (nothing to set up at the next start: the loopback only)
+            spec.mode = Some(NetworkDriver::None);
+        }
+        let named = spec.macs.remove(&n.id).is_some() | spec.ifnames.remove(&n.id).is_some();
+        if named || last {
+            let s = serde_json::to_string(&spec)
+                .map_err(|e| NetworkError::InvalidConfig(e.to_string()))?;
+            self.db.net_set_container_spec(id, &s).await?;
+        }
+        Ok(())
+    }
+
+    /// Apply the firewall rules of the bridge networks of the running
+    /// container ID again.  False: it has no bridge network to do it for.
+    pub async fn reload(&self, id: &str) -> NetworkResult<bool> {
+        Self::check_id(id)?;
+        let spec = self.spec(id).await?.unwrap_or_default();
+        if spec.mode != Some(NetworkDriver::Bridge) || self.live_netns(id).await.is_none() {
+            return Ok(false);
+        }
+        let on = self.networks_of(id, &spec, None).await?;
+        if on.is_empty() {
+            return Ok(false);
+        }
+        let opts = self.drivers.bridge.clone();
+        tokio::task::spawn_blocking(move || {
+            // (the bridges have a host side: rules a reload takes away)
+            on.iter()
+                .filter(|n| n.net.macvlan.is_none())
+                .try_for_each(|n| Bridge::new(opts.clone(), n.net.clone()).reload(&n.at))
+        })
+        .await
+        .map_err(|e| NetworkError::Netlink(e.to_string()))??;
+        Ok(true)
+    }
+
+    /// Set up or tear down one network of a running container.
+    async fn hot_plug(&self, id: &str, network_id: &str, up: bool) -> NetworkResult<()> {
+        let spec = self.spec(id).await?.unwrap_or_default();
+        let on = self.networks_of(id, &spec, Some(network_id)).await?;
+        if on.is_empty() {
+            return Ok(());
+        }
+        let Some(ns) = self.live_netns(id).await else {
+            return Err(NetworkError::InvalidConfig(format!(
+                "the container {id} is not running"
+            )));
+        };
+        let all = self.drivers()?.on(&on);
+        tokio::task::spawn_blocking(move || match up {
+            true => attach_all(&ns.path(), &all),
+            false => detach_all(Some(&ns.path()), &all, NetnsFate::Stays),
+        })
+        .await
+        .map_err(|e| NetworkError::Netlink(e.to_string()))?
+    }
+}
