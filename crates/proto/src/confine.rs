@@ -60,10 +60,10 @@ pub struct Reach {
     /// and makes the memory files of the bodies it receives; a client that
     /// only calls the engine (`velarx-kube`) has neither
     pub serves: bool,
-    /// Every right of Landlock ABI 9 (the file rights of the earlier ABIs,
-    /// truncate, the TCP ports, the scopes, UNIX sockets looked up by name) must be enforced by the kernel:
-    /// a kernel that cannot enforce them refuses the process (the rights of
-    /// the later ABIs are asked for as far as the kernel has them)
+    /// Every right of Landlock ABI 6 (the file rights of the earlier ABIs,
+    /// truncate, the TCP ports, the scopes) must be enforced by the kernel:
+    /// a kernel that cannot enforce them refuses the process (UNIX sockets
+    /// looked up by name, ABI 9, as far as the kernel has them)
     pub strict: bool,
 }
 

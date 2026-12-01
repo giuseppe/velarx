@@ -13,8 +13,9 @@
 //!   dump, not dumpable, no file descriptor but the one to the daemon and
 //!   the channel on which it asks for names (it resolves none itself);
 //! * `no_new_privs` and no capability;
-//! * Landlock (ABI 9, every right a must: a kernel that cannot enforce all
-//!   of it does not run a worker): no path is writable, a few are readable
+//! * Landlock (every right up to ABI 6 a must: a kernel that cannot enforce
+//!   them does not run a worker; ABI 9 where the kernel has it): no path
+//!   is writable, a few are readable
 //!   (the libraries, the certificate stores); no TCP bind; TCP connections
 //!   only to the ports the front named at the start (`--connect-port`:
 //!   those of the registry or the URL the worker is for,
@@ -33,7 +34,7 @@ pub mod fetch;
 pub mod resolver;
 pub mod tunables;
 
-use landlock::{AccessFs, AccessNet, ABI};
+use landlock::{AccessFs, AccessNet};
 use rustix::process::{Resource, Rlimit};
 use rustix::thread::UnshareFlags;
 use seccompiler::{BpfProgram, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
@@ -395,12 +396,8 @@ pub fn drop_privileges() -> Result<(), String> {
     Ok(())
 }
 
-/// The Landlock ABI a worker needs: every right below is a must (the ABI of
-/// the fetchers', 9).
-const WORKER_ABI: ABI = ABI::V9;
-
 fn landlock(ports: &[u16]) -> Result<(), String> {
-    use velarx_sys::ruleset::{Handles, Must, Rules};
+    use velarx_sys::ruleset::{Handles, Must, Rules, NEWEST};
     let mut readable: Vec<PathBuf> = READABLE.iter().map(PathBuf::from).collect();
     for var in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
         if let Some(p) = std::env::var_os(var) {
@@ -408,19 +405,19 @@ fn landlock(ports: &[u16]) -> Result<(), String> {
         }
     }
     let mut rules = Rules::new(Handles {
-        abi: WORKER_ABI,
+        abi: NEWEST,
         net: AccessNet::BindTcp | AccessNet::ConnectTcp,
         scopes: true,
         must: Must::Everything,
     })?;
-    let read = AccessFs::from_read(WORKER_ABI);
+    let read = AccessFs::from_read(NEWEST);
     for path in &readable {
         rules.beneath_if_present(path, read)?;
     }
     for port in ports {
         rules.port(*port, AccessNet::ConnectTcp)?;
     }
-    rules.restrict_fully("a worker").map(drop)
+    rules.restrict().map(drop)
 }
 
 /// Confine the process and return its descriptors: the daemon's socket and

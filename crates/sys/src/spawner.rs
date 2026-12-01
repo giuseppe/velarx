@@ -768,7 +768,7 @@ mod tests {
             for p in programs {
                 rules.program(p.exe.as_fd(), AccessFs::Execute.into())?;
             }
-            rules.restrict_fully("the test spawner").map(|_| ())
+            rules.restrict().map(|_| ())
         };
         let spawner = Spawner::start_beside_idle_threads(vec![program], confine).unwrap();
         let null = std::fs::File::open("/dev/null").unwrap();

@@ -47,10 +47,10 @@
 //! `--connect-port`), which no ruleset of the spawner could know in advance
 //! (a URL names any port).
 //!
-//! Landlock fails closed: every right of the ruleset is a must, and a
-//! kernel without the Landlock ABI that has all of them (9: UNIX sockets
-//! looked up by name, 6: scoped signals and abstract sockets, 5: device
-//! ioctls, 4: TCP, 3: truncation) does not run the fetcher.
+//! Landlock fails closed: a kernel without the rights of the ruleset up to
+//! ABI 6 (6: scoped signals and abstract sockets, 5: device ioctls, 4: TCP,
+//! 3: truncation) does not run the fetcher; UNIX sockets looked up by name
+//! (9) are checked where the kernel has it.
 //!
 //! `execve` cannot be limited to one path by seccomp (it sees a pointer):
 //! the spawner is limited to its one program by what it asks for (it starts
@@ -183,8 +183,8 @@ fn landlock(access: &Reach, role: Role) -> Result<Enforced, String> {
         Role::Spawner => AccessNet::BindTcp.into(),
         Role::Front | Role::Dir | Role::DirPush => AccessNet::BindTcp | AccessNet::ConnectTcp,
     };
-    // (every right is a must: a kernel that has not all of them does not
-    // run the fetcher)
+    // (every right up to the floor is a must: a kernel that has not all of
+    // them does not run the fetcher)
     let mut rules = Rules::new(Handles {
         abi: NEWEST,
         net: tcp,
@@ -239,7 +239,7 @@ fn landlock(access: &Reach, role: Role) -> Result<Enforced, String> {
             .beneath_dir(origin.as_fd(), read)
             .map_err(|e| format!("the origin: {e}"))?;
     }
-    let restricted = rules.restrict_fully("the fetcher")?;
+    let restricted = rules.restrict()?;
     Ok(Enforced {
         abi: restricted.abi,
         kernel_abi: restricted.kernel_abi,

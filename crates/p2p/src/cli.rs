@@ -84,7 +84,7 @@ pub enum Command {
     /// store service (to try a swarm, or to be a seed of plain files): each
     /// regular file under it is a chunk, asked for by the sha256 of its
     /// bytes.  The addresses, the swarm and the limits are the settings'; the
-    /// process is not confined (it needs no Landlock ABI 9 kernel)
+    /// process is not confined (it needs no Landlock)
     Serve {
         /// The directory
         #[arg(long)]

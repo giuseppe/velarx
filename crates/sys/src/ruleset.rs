@@ -21,6 +21,11 @@ use std::path::Path;
 /// The newest ABI the engine knows (9: UNIX sockets looked up by name).
 pub const NEWEST: ABI = ABI::V9;
 
+/// The ABI of the oldest kernel the engine runs on (6: Linux 6.12): what
+/// [`Must::Everything`] requires.  The rights of the later ABIs (9: UNIX
+/// sockets looked up by name, Linux 7.1) apply where the kernel has them.
+pub const FLOOR: ABI = ABI::V6;
+
 /// What a process may do beneath the staging of the store that is handed to
 /// it open, by the object contract: files with no name, files named with
 /// `linkat`, the directories they are in, read back.  Nothing is removed.
@@ -46,8 +51,9 @@ pub enum Must {
     /// The rights of the file system of ABI 1; the rest as far as the
     /// kernel has it
     Files,
-    /// Every right asked for: a kernel that cannot enforce them refuses
-    /// the process
+    /// Every right asked for up to [`FLOOR`]: a kernel that cannot
+    /// enforce them refuses the process; the rest as far as the kernel
+    /// has it
     Everything,
 }
 
@@ -103,7 +109,7 @@ impl Rules {
             .map_err(|e| err(&e))?;
         if must == Must::Everything {
             hard = hard
-                .handle_access(AccessFs::from_all(abi))
+                .handle_access(AccessFs::from_all(abi.min(FLOOR)))
                 .map_err(|e| err(&e))?;
             if !net.is_empty() {
                 hard = hard.handle_access(net).map_err(|e| err(&e))?;
@@ -251,20 +257,6 @@ impl Rules {
             kernel_abi,
             full: status.ruleset == RulesetStatus::FullyEnforced,
         })
-    }
-
-    /// As [`Rules::restrict`], and an error unless every right asked for is
-    /// enforced.
-    pub fn restrict_fully(self, who: &str) -> Result<Restricted, String> {
-        let abi = self.abi;
-        let restricted = self.restrict()?;
-        match restricted.full {
-            true => Ok(restricted),
-            false => Err(format!(
-                "landlock: this kernel does not enforce all of the ruleset of {who} (ABI {} needed)",
-                abi as i32
-            )),
-        }
     }
 }
 

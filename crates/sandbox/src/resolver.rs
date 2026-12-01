@@ -11,9 +11,9 @@
 //! * root of the host becomes `nobody` (the sources of names serve every
 //!   user); no capability, not dumpable;
 //! * no file is written, made, removed or executed (Landlock, which handles
-//!   every right of ABI 9: only reading, and connecting to a UNIX socket by
-//!   its name, are given, beneath `/`); no signal and no abstract UNIX socket
-//!   outside it;
+//!   every right of ABI 6, and of ABI 9 where the kernel has it: only
+//!   reading, and connecting to a UNIX socket by its name, are given,
+//!   beneath `/`); no signal and no abstract UNIX socket outside it;
 //! * seccomp: no `execve`, no process (threads only), no namespace, no
 //!   mount, no `ptrace`, no `bpf`, no module, no key, no change of identity,
 //!   no `io_uring`, and none of what Landlock does not handle: the owner,
@@ -157,7 +157,7 @@ pub fn enter() -> Result<(), String> {
         must: Must::Everything,
     })?;
     rules.beneath(Path::new("/"), rights())?;
-    rules.restrict_fully("the resolver")?;
+    rules.restrict()?;
     let filter = sys::deny_filter(DENIED, libc::EPERM as u32).map_err(|e| e.to_string())?;
     sys::seccomp_thread(&filter).map_err(|e| format!("seccomp: {e}"))
 }

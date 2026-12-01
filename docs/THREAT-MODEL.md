@@ -175,6 +175,10 @@ lengths before allocating and verifies every digest.
   `rt_tgsigqueueinfo`. On a kernel before 6.12, older than the one Velarx
   needs, a thread taken over first could signal any process the monitor
   may.
+* **Connections to UNIX sockets by path** are confined by Landlock ABI 9
+  (Linux 7.1), which every confined process asks for where the kernel has
+  it; on an earlier kernel a confined process may connect to any UNIX
+  socket by path that its seccomp filter and file permissions let it reach.
 * **A local unprivileged user** cannot reach the sockets of a root engine
   (0660 root:root in a 0700 directory). `velarx-api` serves TCP only with
   `--listen tcp://` and does not start without a bearer token

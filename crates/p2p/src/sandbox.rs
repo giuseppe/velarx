@@ -5,8 +5,9 @@
 //! Before its runtime starts any thread it gives up:
 //!
 //! * `no_new_privs`, every capability, core dumps;
-//! * Landlock, fail closed (a kernel without every right of the ruleset,
-//!   ABI 9, does not run it): its sockets are bound before (it makes no
+//! * Landlock, fail closed (a kernel without every right of the ruleset up
+//!   to ABI 6 does not run it; the connect by name of ABI 9 is checked
+//!   where the kernel has it): its sockets are bound before (it makes no
 //!   socket, no file and no directory by name, and removes none: a process
 //!   forked before removes them when it is gone); beneath the staging of the layers
 //!   of the store (`<storage.root>/staging/layers`, opened before, the rule
@@ -45,7 +46,7 @@
 
 use crate::settings::Settings;
 use crate::Role;
-use landlock::{AccessFs, ABI};
+use landlock::AccessFs;
 use std::path::{Path, PathBuf};
 use velarx_config::Config;
 use velarx_sandbox::{drop_privileges, net_client, READABLE};
@@ -91,24 +92,20 @@ pub fn paths(role: Role, config: &Config, settings: &Settings, config_path: &Pat
     Paths { readable, staging }
 }
 
-/// The Landlock ABI the service needs: every right of its ruleset is a must
-/// (9: UNIX sockets connected to by name).
-const ABI_NEEDED: ABI = ABI::V9;
-
 fn landlock(paths: &Paths, staging: Option<std::os::fd::BorrowedFd<'_>>) -> Result<(), String> {
-    use velarx_sys::ruleset::{self, Handles, Must, Rules};
+    use velarx_sys::ruleset::{self, Handles, Must, Rules, NEWEST};
     // (TCP is not handled: the peers listen and are dialed on ports of
     // their choosing; `ResolveUnix` is handled and granted nowhere: the store
     // service is reached through a connector, forked before)
     let mut rules = Rules::new(Handles {
-        abi: ABI_NEEDED,
+        abi: NEWEST,
         net: Default::default(),
         scopes: true,
         must: Must::Everything,
     })?;
     for path in &paths.readable {
         // (what the system does not have cannot be used)
-        rules.beneath_if_present(path, AccessFs::from_read(ABI_NEEDED))?;
+        rules.beneath_if_present(path, AccessFs::from_read(NEWEST))?;
     }
     // (the object contract: files with no name in `incoming/`, named with
     // `linkat` in `files/ab/`, the directories made; nothing removed)
@@ -117,7 +114,7 @@ fn landlock(paths: &Paths, staging: Option<std::os::fd::BorrowedFd<'_>>) -> Resu
             .beneath_dir(staging, ruleset::stager_rights())
             .map_err(|e| format!("the staging: {e}"))?;
     }
-    rules.restrict_fully("the service").map(drop)
+    rules.restrict().map(drop)
 }
 
 /// What the service makes: the runtime and the files of a pull worker, IPv4

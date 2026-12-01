@@ -142,10 +142,16 @@ impl Ruleset {
         Ok(Some(Self(unsafe { OwnedFd::from_raw_fd(fd as i32) })))
     }
 
-    /// Allow `access` (of [`fs`]) beneath the directory `dir`.
+    /// Allow `access` (of [`fs`]) beneath the directory `dir`.  The rights
+    /// the kernel does not have are left out (it handles none of them), and
+    /// a rule left with none is not made: the kernel refuses an empty one.
     pub fn allow_beneath(&self, dir: BorrowedFd<'_>, access: u64) -> io::Result<()> {
+        let access = access & fs::all(landlock_abi());
+        if access == 0 {
+            return Ok(());
+        }
         let attr = PathBeneathAttr {
-            allowed_access: access & fs::all(landlock_abi()),
+            allowed_access: access,
             parent_fd: dir.as_raw_fd(),
         };
         // SAFETY: `attr` is a valid `landlock_path_beneath_attr` and the
@@ -379,6 +385,18 @@ mod tests {
         // (a fork has the thread that forked it only)
         let child = crate::process::fork_status(|| i32::from(require_single_thread().is_err()));
         assert_eq!(child.unwrap(), 0);
+    }
+
+    /// A rule of rights the kernel does not have (`RESOLVE_UNIX` before ABI
+    /// 9; here a bit no ABI has) is no rule, not an error.
+    #[test]
+    fn a_rule_of_rights_the_kernel_lacks_is_no_rule() {
+        let Some(r) = Ruleset::new().unwrap() else {
+            return;
+        };
+        let dir = std::fs::File::open("/").unwrap();
+        use std::os::fd::AsFd;
+        r.allow_beneath(dir.as_fd(), 1 << 40).unwrap();
     }
 
     /// A confined thread: no file but beneath the directory it was given,
