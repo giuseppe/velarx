@@ -5,7 +5,7 @@
 //! of the store, the checks of the manifests).
 
 use super::*;
-use crate::storage_driver::{LayerArtifact, MountRequest, MountsRequest, Planned};
+use crate::storage_driver::{LayerArtifact, MountRequest, Planned};
 use velarx_config::ComposefsDigests;
 use velarx_content::pull::stored::{stored_toc, stored_tocs};
 use velarx_db::{LayerKey, LayerRecord};
@@ -165,14 +165,6 @@ impl ImageService {
         layers: &[LayerRecord],
     ) -> ImageResult<Arc<dyn velarx_fuse::view::ImageTree>> {
         Ok(self.storage.image_view(image_id, layers)?)
-    }
-
-    /// The mounts of a container, as the monitor mounts them
-    /// ([`velarx_graph::ContainerRoots::mounts`]): plans, and the descriptors
-    /// of the mounts the driver hands over.  An image whose artifacts are
-    /// missing is an error.
-    pub fn mounts(&self, req: &MountsRequest<'_>) -> ImageResult<velarx_graph::Mounts> {
-        Ok(self.storage.mounts(req)?)
     }
 
     /// Make what the driver keeps for the image mounted in a container

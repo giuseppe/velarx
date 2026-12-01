@@ -617,6 +617,7 @@ impl ContainerService {
                         &planned.plan,
                         planned.idmap,
                         false,
+                        false,
                     );
                     m.source = self
                         .prepare_image_mount(image_index, &image, &layers, bundle)?

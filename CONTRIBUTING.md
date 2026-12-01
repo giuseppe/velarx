@@ -10,8 +10,9 @@ that the coding agents of the project read.
 
 You need a Rust toolchain, `pkg-config` and the development packages of
 sqlite, zstd and openssl (the CRI frontend also needs `protoc`).  To run
-containers you need Linux 7.3 or later and `crun` 1.30 or later; see "Requirements" in the
-README.
+containers you need Linux 6.12 or later (6.16 rootless), glibc 2.36 or
+later and `crun` 1.30 or later; see "Requirements" in the README.  The
+tests also use `varlinkctl` (systemd 255 or later) and `bats`.
 
 ```sh
 make build-debug          # every binary, debug profile (what the e2e tests run)

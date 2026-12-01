@@ -236,6 +236,21 @@ add" "$out"
         "$(cat "$up/k" 2> /dev/null) $(test -e "$lo/k" && echo yes || echo no)"
     check "overlay volume: and the next run sees them" "kept" \
         "$(runo "-v $lo:/o:O,upperdir=$up,workdir=$wk" cat /o/k)"
+    # directories whose paths a string for the kernel could not carry: over
+    # 256 bytes, with a backslash (a path that is not UTF-8 cannot be given
+    # on the command line: the unit tests of the mount cover it)
+    long=$WORKDIR/$(printf 'l%.0s' $(seq 1 120))/$(printf 'm%.0s' $(seq 1 120))
+    for odd in long backslash; do
+        case $odd in
+            long) dirs="$long/up $long/wk" ;;
+            backslash) dirs="$WORKDIR/b\\s/up $WORKDIR/b\\s/wk" ;;
+        esac
+        set -- $dirs
+        mkdir -p "$1" "$2"
+        out=$(runo "-v $lo:/o:O,upperdir=$1,workdir=$2" sh -c 'echo odd > /o/k')
+        check "overlay volume: upperdir and workdir, path $odd ($out)" "odd" \
+            "$(cat "$1/k" 2> /dev/null)"
+    done
     runo "-v $lo:/o:O,upperdir=$up" true > /dev/null 2>&1
     checkfail "overlay volume: upperdir without workdir" $?
     runo "-v $lo:/o:O,z" true > /dev/null 2>&1

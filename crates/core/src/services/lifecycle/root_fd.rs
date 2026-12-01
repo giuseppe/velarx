@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The descriptors and plans of the root file system and of the image mounts
 //! (`--mount type=image`) of a container at a start: what the storage driver
-//! answers to [`velarx_graph::ContainerRoots::mounts`], checked, and written
+//! answers to [`velarx_graph::ContainerRoots::roots`], made into mounts, checked, and written
 //! in the bundle for the monitor to read.
 //!
 //! The monitor uses a descriptor (`RootfsPlan::MountFd`) once, for the start of
@@ -133,25 +133,37 @@ pub(in crate::services) fn require_volume_label(
 
 /// The plan of an answer as the monitor reads it: the driver's, with the
 /// mapping the monitor puts on the mount said by the answer (`Mount`, and no
-/// other) and whether a server's pidfd follows the mount's descriptor (the
-/// answer has one), whatever flags the driver set in its plan.
+/// other), whether a server's pidfd follows the mount's descriptor and
+/// whether a lease does (the answer has one), whatever flags the driver set
+/// in its plan.
 pub(in crate::services) fn plan_of(
     plan: &RootfsPlan,
     idmap: IdmapDone,
     server: bool,
+    lease: bool,
 ) -> RootfsPlan {
     let RootfsPlan::MountFd(m) = plan;
     RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
         idmap: idmap == IdmapDone::Mount,
         server,
+        lease,
         ..*m
     })
 }
 
 /// The descriptors a mount of the answer is passed with: its own, then its
-/// server's pidfd if it has one (the monitor finds it after the mount's).
-fn with_server(fd: OwnedFd, server: Option<OwnedFd>) -> Vec<Arc<OwnedFd>> {
-    std::iter::once(fd).chain(server).map(Arc::new).collect()
+/// server's pidfd and its lease if it has them (the monitor finds them
+/// after the mount's, in that order).
+fn with_followers(
+    fd: OwnedFd,
+    server: Option<OwnedFd>,
+    lease: Option<OwnedFd>,
+) -> Vec<Arc<OwnedFd>> {
+    std::iter::once(fd)
+        .chain(server)
+        .chain(lease)
+        .map(Arc::new)
+        .collect()
 }
 
 /// The answer's mapping against what was asked.
@@ -231,9 +243,9 @@ fn check_verity(
 ) -> ContainerResult<()> {
     // (the server is passed to the monitor after the descriptor of the
     // mount it serves: no mount, no place for it)
-    if r.server.is_some() && r.fd.is_none() {
+    if (r.server.is_some() || r.lease.is_some()) && r.fd.is_none() {
         return Err(invalid(format!(
-            "container {short}: the storage driver {driver} gave a process that serves the {what}, which is no mount descriptor it hands over: the monitor takes the pidfd of a server with the mount it serves"
+            "container {short}: the storage driver {driver} gave a process that serves the {what}, or a lease of its images, which is no mount descriptor it hands over: the monitor takes the pidfd of a server and the lease with the mount they are for"
         )));
     }
     match (ask.verity, r.verity) {
@@ -316,7 +328,7 @@ pub(in crate::services) fn accept_volumes(
         check_verity(short, driver, &format!("image mount {n}"), &ask, &r)?;
         volume_label(driver, &format!("image mount {n}"), ask.label, r.label)
             .map_err(|e| invalid(format!("container {short}: {e}")))?;
-        let plan = plan_of(&r.plan, r.idmap, r.server.is_some());
+        let plan = plan_of(&r.plan, r.idmap, r.server.is_some(), r.lease.is_some());
         match (plan, r.fd) {
             (RootfsPlan::MountFd(m), Some(fd)) => {
                 let place = first + fds.len();
@@ -330,7 +342,7 @@ pub(in crate::services) fn accept_volumes(
                     )));
                 }
                 plans.push((n, RootfsPlan::MountFd(mount)));
-                fds.extend(with_server(fd, r.server));
+                fds.extend(with_followers(fd, r.server, r.lease));
             }
             (RootfsPlan::MountFd(_), None) => {
                 return Err(invalid(format!(
@@ -367,8 +379,13 @@ pub(in crate::services) fn accept_root(
     let short = &container[..container.len().min(12)];
     check_idmap(short, driver, "root file system", ask, &fresh)?;
     check_verity(short, driver, "root file system", ask, &fresh)?;
-    let plan = plan_of(&fresh.plan, fresh.idmap, fresh.server.is_some());
-    let server = fresh.server;
+    let plan = plan_of(
+        &fresh.plan,
+        fresh.idmap,
+        fresh.server.is_some(),
+        fresh.lease.is_some(),
+    );
+    let (server, lease) = (fresh.server, fresh.lease);
     let fds = match (&plan, fresh.fd, expects_fd) {
         (RootfsPlan::MountFd(m), Some(fd), true) => {
             // (the monitor gets the root's descriptor first)
@@ -378,7 +395,7 @@ pub(in crate::services) fn accept_root(
                     m.fd_index
                 )));
             }
-            with_server(fd, server)
+            with_followers(fd, server, lease)
         }
         (RootfsPlan::MountFd(_), None, _) => {
             return Err(invalid(format!(
@@ -488,11 +505,11 @@ pub fn start_mounts(
         .enumerate()
         .map(|(n, v)| (n, Ask::from(v)))
         .collect();
-    let answer = driver
-        .mounts(&velarx_graph::MountsRequest {
-            root: root.map(|(m, _)| m),
-            volumes,
-        })
+    let req = velarx_graph::MountsRequest {
+        root: root.map(|(m, _)| m),
+        volumes,
+    };
+    let answer = crate::storage_driver::overlay::mounts(driver, &req)
         .map_err(velarx_types::ImageError::from)?;
     accept_mounts(
         bundle,
@@ -514,6 +531,7 @@ mod tests {
     fn mfd(fd_index: u32, idmap: bool) -> MountFd {
         MountFd {
             server: false,
+            lease: false,
             fd_index,
             idmap,
         }
@@ -821,12 +839,12 @@ mod tests {
                 .len(),
             15
         );
-        // (no place left in the monitor's 32)
+        // (no place left in the monitor's 48)
         let two = vec![
             (0, volume(plain, root.path())),
             (1, volume(plain, root.path())),
         ];
-        assert!(e(two, 31).contains("no place"));
+        assert!(e(two, 47).contains("no place"));
         // a mount with a server takes the place after its own for the pidfd
         let served = |n: usize| {
             let mut r = volume(plain, root.path());
@@ -851,17 +869,19 @@ mod tests {
                 Some(RootfsPlan::MountFd(MountFd {
                     fd_index: 1,
                     idmap: false,
-                    server: true
+                    server: true,
+                    lease: false
                 })),
                 Some(RootfsPlan::MountFd(MountFd {
                     fd_index: 3,
                     idmap: false,
-                    server: true
+                    server: true,
+                    lease: false
                 })),
             ],
             "the second mount is after the first one's pidfd"
         );
-        let e = e(vec![served(0)], 31);
+        let e = e(vec![served(0)], 47);
         assert!(e.contains("no place"), "the pidfd needs a place too: {e}");
     }
 
@@ -964,25 +984,30 @@ mod tests {
                     .image_volume_create(&self.ask(Purpose::Volume { index: n }, None, false))
                     .unwrap();
             }
-            let answer = self
-                .driver
-                .mounts(&MountsRequest {
+            let answer = crate::storage_driver::overlay::mounts(
+                &*self.driver,
+                &MountsRequest {
                     root: root_plan.then(|| self.ask(Purpose::Root, None, false)),
                     volumes: (0..volumes)
                         .map(|n| self.ask(Purpose::Volume { index: n }, None, false))
                         .collect(),
-                })
-                .unwrap();
+                },
+            )
+            .unwrap();
             if let Some(r) = &answer.root {
-                velarx_fuse::plan::write(&self.bundle, "", &plan_of(&r.plan, r.idmap, false))
-                    .unwrap();
+                velarx_fuse::plan::write(
+                    &self.bundle,
+                    "",
+                    &plan_of(&r.plan, r.idmap, false, false),
+                )
+                .unwrap();
             }
             std::fs::create_dir_all(self.bundle.join("imagevol")).unwrap();
             for (n, v) in answer.volumes.iter().enumerate() {
                 velarx_fuse::plan::write(
                     &self.bundle.join("imagevol"),
                     &format!("{n}."),
-                    &plan_of(&v.plan, v.idmap, false),
+                    &plan_of(&v.plan, v.idmap, false, false),
                 )
                 .unwrap();
             }
@@ -1332,6 +1357,7 @@ mod tests {
                 fd_index: 0,
                 idmap: false,
                 server: false,
+                lease: false,
             }));
             let mut r = driver_root(root.path());
             r.server = server.then(pidfd);
@@ -1343,7 +1369,8 @@ mod tests {
                 Some(RootfsPlan::MountFd(MountFd {
                     fd_index: 0,
                     idmap: false,
-                    server
+                    server,
+                    lease: false
                 })),
                 "server {server}"
             );

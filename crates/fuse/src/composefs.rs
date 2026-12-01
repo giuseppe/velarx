@@ -94,15 +94,16 @@ pub fn parse_owners(owners: &str) -> Option<(Vec<u32>, Vec<u32>)> {
 /// file; a regular file (a FIFO put there is refused, not waited on).
 /// Everything after this works on the
 /// descriptor: the measure of its fs-verity digest (`measure_layer_image`),
-/// the mount (the descriptor is the `source` of the EROFS, which keeps it
-/// open), the mapping the FUSE file system reads.
+/// the mount (the kernel opens the descriptor's path as the `source` of the
+/// EROFS), the mapping the FUSE file system reads.
 ///
 /// The descriptor holds a shared `flock` of the image, for as long as it is
 /// open: that is how the collection knows the layer is in use
-/// ([`lock_unused_layer_image`]).  A mount holds it as long as the file
-/// system exists (the kernel keeps the open file), a server as long as it
-/// runs, and a process that dies loses it with its descriptors.  An image
-/// the collection is removing is [`LayerBusy`].
+/// ([`lock_unused_layer_image`]).  A kernel mount does not hold it (the
+/// kernel opens the image again): the monitor holds a lease of the
+/// descriptors as long as it runs; a server holds it as long as it runs,
+/// and a process that dies loses it with its descriptors.  An image the
+/// collection is removing is [`LayerBusy`].
 pub fn open_layer_image(path: &Path) -> std::io::Result<std::fs::File> {
     use rustix::fs::{Mode, OFlags};
     use velarx_sys::fs::{open_beneath, Beneath, BeneathError};

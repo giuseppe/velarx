@@ -3,7 +3,8 @@
 //! processes of a container by it.
 //!
 //! A storage driver can make a new mount at every start (a composefs overlay
-//! or a FUSE server as a descriptor, a varlink driver's `Mounts`), so the root
+//! or a FUSE server as a descriptor, a varlink driver's `Mounts`), and so does
+//! the monitor for the overlay of a `--rootfs` directory, so the root
 //! of a running container cannot be compared with the mount of a later
 //! `Mounts` call.  The monitor records `(st_dev, st_ino)` of the root it
 //! attached in its run directory, with the boot it was attached in, and the
@@ -53,8 +54,8 @@ pub fn record(dir: &Path, root: &Path) -> io::Result<()> {
     velarx_base::atomic_file::write(&dir.join(FILE), text.as_bytes(), 0o644)
 }
 
-/// The identity the monitor of `dir` recorded (`None`: it recorded none, the
-/// root is of a kind the driver recognises itself).
+/// The identity the monitor of `dir` recorded (`None`: it recorded none,
+/// it attached no root in this run directory).
 pub fn recorded(dir: &Path) -> io::Result<Option<RootId>> {
     let text = match std::fs::read_to_string(dir.join(FILE)) {
         Ok(t) => t,

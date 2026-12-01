@@ -21,7 +21,7 @@ labels: ["kind/bug"]
 **Environment**
 
 - root or rootless:
-- distribution and kernel (`uname -a`; velarx needs Linux 7.3 or later):
+- distribution and kernel (`uname -a`; velarx needs Linux 6.12 or later):
 - OCI runtime and version (`crun --version`):
 - the settings of your `config.toml` (`/etc/velarx/config.toml` as root,
   `~/.config/velarx/config.toml` rootless) that are not the defaults:

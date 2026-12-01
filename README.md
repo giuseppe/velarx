@@ -103,14 +103,27 @@ only when `protoc` is installed):
 
 ## Requirements
 
-* Linux on x86_64 with Linux 7.3 or later, cgroup v2, EROFS, overlayfs and
-  Landlock. The tests run on Fedora 44; other distributions are untested and
-  aarch64 is unsupported.
+* Linux on x86_64 with cgroup v2, EROFS, overlayfs and Landlock. The tests
+  run on Fedora 44; other distributions are untested and aarch64 is
+  unsupported.
+* Linux 6.12 or later: Landlock ABI 6 (the scopes of signals and abstract
+  sockets) for every confined process, and what earlier releases added:
+  statmount and listmount (6.8), the overlay's `lowerdir+` and `datadir+`
+  (6.8) and `verity=` (6.6).  EROFS images mounted from files (6.12) are
+  used where the kernel has them; elsewhere the image server serves the
+  layers.
+* Rootless containers: Linux 6.16 or later (data-only layers in the overlay
+  of a user namespace).
+* Linux 7.1 or later (Landlock ABI 9) to confine the connections to UNIX
+  sockets by path; earlier kernels run without that rule (THREAT-MODEL.md).
+* glibc 2.36 or later: the binaries are linked with packed relative
+  relocations (`DT_RELR`).
 * crun 1.30 or later on `PATH`.
 * Rootless: `pasta` 2026_10_02 or later (package `passt`), `newuidmap` and
   `newgidmap` with sub ids, and `/dev/fuse`.
 * systemd is optional; without it containers run without scopes and resource
   limits are refused.
+* Checkpoint and restore: CRIU 4.3 or later (the version tested).
 * Optional: a file system with fs-verity (ext4, btrfs, f2fs).
 
 Velarx reads its own configuration only: `config.toml`

@@ -16,7 +16,7 @@ use rustix::net::{
 };
 
 /// What the kernel passes in one message at most (`SCM_MAX_FD`).
-const MAX_PER_MESSAGE: usize = 253;
+pub const MAX_PER_MESSAGE: usize = 253;
 
 /// A message: its bytes (the first `bytes` of the buffer given) and its
 /// descriptors.

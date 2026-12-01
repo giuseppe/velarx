@@ -45,6 +45,6 @@ forward_storage_driver! {
 forward_storage_driver! {
     impl ContainerRoots for Watching {
         inner: inner;
-        forward: [graph_data image_volume_create mounts writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view is_root_of];
+        forward: [graph_data image_volume_create roots writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view];
     }
 }

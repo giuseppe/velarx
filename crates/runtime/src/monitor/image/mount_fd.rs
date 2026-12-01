@@ -56,6 +56,9 @@ enum Slot {
 /// place.
 pub(super) struct Held {
     slots: Mutex<Vec<Slot>>,
+    /// The leases on the images of the mounts, kept for as long as the
+    /// monitor runs.
+    leases: Mutex<Vec<OwnedFd>>,
 }
 
 /// The descriptors of this monitor.
@@ -65,7 +68,15 @@ impl Held {
     pub(super) const fn new() -> Self {
         Self {
             slots: Mutex::new(Vec::new()),
+            leases: Mutex::new(Vec::new()),
         }
+    }
+
+    fn keep_lease(&self, lease: OwnedFd) {
+        self.leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(lease);
     }
 
     /// What the monitor found at the places the engine said it passed (a
@@ -183,6 +194,9 @@ pub(super) struct Way<'a> {
     /// The pidfd of the process that serves the mount follows the mount's
     /// descriptor (`MountFd::server`).
     pub server: bool,
+    /// The lease on the images of the mount follows the mount's descriptor
+    /// and its server's pidfd (`MountFd::lease`): the monitor keeps it.
+    pub lease: bool,
     /// The server goes to the cgroup of the monitor.
     pub in_cgroup: bool,
 }
@@ -210,6 +224,12 @@ pub(super) fn attach_held(held: &Held, index: u32, target: &Path, way: &Way) -> 
         }
         false => None,
     };
+    if way.lease {
+        let lease = held
+            .take(index + 1 + u32::from(way.server), way.what)
+            .map_err(under)?;
+        held.keep_lease(lease);
+    }
     attach(fd, target, way).map_err(|e| {
         io::Error::new(
             e.kind(),
@@ -591,6 +611,7 @@ mod tests {
         kernel_verity: false,
         on_open: false,
         server: false,
+        lease: false,
         in_cgroup: false,
     };
 
@@ -1242,6 +1263,7 @@ mod tests {
                 kernel_verity: false,
                 on_open: false,
                 server: false,
+                lease: false,
                 in_cgroup: false,
             };
             let target = d.path().join("img");
@@ -1410,6 +1432,7 @@ mod tests {
         kernel_verity: false,
         on_open: false,
         server: false,
+        lease: false,
         in_cgroup: false,
     };
 

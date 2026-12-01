@@ -7,8 +7,8 @@
 //! gets, how it is read back as the tar stream of its diff id (push, save),
 //! how an image is read without a container (`image_view`, an
 //! [`ImageTree`]), how the root file system of a container is described
-//! (`mounts`: the driver makes the mount or describes it, the monitor attaches
-//! it, the engine never mounts), how the changes of a container's layer are read, and how it is
+//! (`roots`: the driver gives its layers as detached mounts, the engine makes
+//! the overlay, the monitor attaches it), how the changes of a container's layer are read, and how it is
 //! checked,
 //! repaired, collected and measured.  The design is in the tracker (the
 //! storage driver abstraction).  What every driver must pass is the
@@ -46,10 +46,9 @@
 //! is a driver that has both: the engine holds one and hands each caller the
 //! part it uses.
 //! The writable layer is named by [`Writable`] and answered by
-//! [`ContainerRoots::writable_create`], `writable_paths`, `writable_size`,
-//! `writable_remove` and `is_root_of`: the engine builds no path of the
-//! upper and work directories and reads no mount table of a container's
-//! process itself.  What a container changed in the layer is read through
+//! [`ContainerRoots::writable_create`], `writable_paths`, `writable_size` and
+//! `writable_remove`: the engine builds no path of the upper and work
+//! directories itself.  What a container changed in the layer is read through
 //! the driver too: [`ContainerRoots::diff`] (the tar stream of the layer, for
 //! `commit`, a build step and the rootfs diff of a checkpoint),
 //! `changes` (the list of `container diff`), `apply` (the restore of that
@@ -69,13 +68,13 @@
 //! still the bundle's `rootfs` the engine names.
 //! The plan is the driver's: `velarx_fuse::plan::RootfsPlan`, one kind per
 //! way to make the root file system (`MountFd`), in the
-//! bundle file `rootfs.json`; [`ContainerRoots::mounts`] answers a [`Rootfs`] for
-//! the root and each image mount, the plan and,
-//! for `MountFd`, the detached mount the engine hands to the monitor (new at
-//! every call: the monitor uses it once).  The engine reads and writes the
+//! bundle file `rootfs.json`; [`ContainerRoots::roots`] answers the layers of
+//! the root and of each image mount as detached mounts ([`Lowers`]), and the
+//! engine makes the overlay of them: the [`Rootfs`] it hands to the monitor
+//! (new at every call: the monitor uses it once).  The engine reads and writes the
 //! files of a root through [`ContainerRoots::writable_root`], a directory
 //! descriptor, not through `WritablePaths::upper`.  The performance rules stay: no driver call
-//! per file at run time (`mounts` gets layer records without their table
+//! per file at run time (`roots` gets layer records without their table
 //! of contents, so its cost cannot depend on the number of files), the EROFS of
 //! a layer is made once at pull and reused, a pull makes durable with one
 //! barrier.
@@ -532,12 +531,68 @@ pub struct MountsRequest<'a> {
     pub volumes: Vec<MountRequest<'a>>,
 }
 
-/// What [`ContainerRoots::mounts`] answers: the root file system when it was
-/// asked, and the volumes in the order they were asked.
+/// What the engine makes of the answer of [`ContainerRoots::roots`]: the root
+/// file system when it was asked, and the volumes in the order they were
+/// asked.
 #[derive(Debug, Default)]
 pub struct Mounts {
     pub root: Option<Rootfs>,
     pub volumes: Vec<Rootfs>,
+}
+
+/// One directory of the stack of an overlay: the directory `sub` (empty: the
+/// root) of the detached mount `mount`.  Lowers of one driver may share a
+/// mount (the directories of one FUSE file system).
+#[derive(Debug, Clone)]
+pub struct Lower {
+    pub mount: Arc<std::os::fd::OwnedFd>,
+    pub sub: String,
+    /// The owners of the files it shows are the ids of the container: the
+    /// mount is idmapped, or its server translates them.
+    pub mapped: bool,
+}
+
+/// What the engine makes the overlay of a root file system or of an image
+/// mount from ([`Root::Lowers`]).  The driver mounts nothing but what it
+/// stores, and gives it as detached mounts; the engine adds the writable
+/// layer, the label and the options.
+#[derive(Debug)]
+pub struct Lowers {
+    /// The layers of the image, the top one first.
+    pub lowers: Vec<Lower>,
+    /// The data-only layers, in the order the overlay looks for a file in
+    /// them.
+    pub datas: Vec<Lower>,
+    /// The `verity` option of the overlay: off, on or require.
+    pub verity: String,
+    /// Which layers' stubs the overlay follows into the data-only layers.
+    pub stubs: velarx_fuse::erofs_tree::Stubs,
+    /// For enforced digests: the fs-verity digest the driver measured on the
+    /// image of each layer, the lowest first.  None when none are enforced.
+    pub measured: Option<Vec<String>>,
+    /// A process that serves the mounts, as a pidfd.
+    pub server: Option<std::os::fd::OwnedFd>,
+    /// A descriptor that keeps the images of the layers locked while it is
+    /// open (the kernel's mounts do not hold their locks).
+    pub lease: Option<std::os::fd::OwnedFd>,
+}
+
+/// What the driver answers for a root file system or an image mount.
+#[derive(Debug)]
+pub enum Root {
+    /// The layers, for the engine to stack.
+    Lowers(Lowers),
+    /// The mount, ready (a driver that keeps a directory of its own for the
+    /// container and makes no overlay).
+    Tree(Rootfs),
+}
+
+/// What [`ContainerRoots::roots`] answers: the root file system when it was
+/// asked, and the volumes in the order they were asked.
+#[derive(Debug, Default)]
+pub struct Roots {
+    pub root: Option<Root>,
+    pub volumes: Vec<Root>,
 }
 
 /// What a mount is going to be, as the driver says it when it makes what it
@@ -552,6 +607,31 @@ pub struct Planned {
     pub label: LabelDone,
 }
 
+impl Planned {
+    /// The mount that is the overlay of [`Lowers`] (`mapped`: their ids are
+    /// the container's; `labelled`: it has the label as its `context=`).
+    pub fn overlay(mapped: bool, labelled: bool) -> Self {
+        Self {
+            plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
+                fd_index: 0,
+                idmap: false,
+                server: false,
+                lease: false,
+            }),
+            idmap: if mapped {
+                IdmapDone::Applied
+            } else {
+                IdmapDone::None
+            },
+            label: if labelled {
+                LabelDone::MountContext
+            } else {
+                LabelDone::None
+            },
+        }
+    }
+}
+
 /// What a mount is made as: the plan the monitor executes, and the
 /// descriptor it names, if it names one.
 ///
@@ -559,15 +639,15 @@ pub struct Planned {
 /// detached mount, which the engine hands to the monitor at the spawn
 /// (`SpawnOptions::rootfs_fds`).  A monitor uses its descriptor once, so the
 /// engine asks the driver again at **every** start, restart of the engine and
-/// restore ([`ContainerRoots::mounts`]), and never keeps a descriptor: each
+/// restore ([`ContainerRoots::roots`]), and never keeps a descriptor: each
 /// call gives a new one (a plan with no descriptor, `None`, is the same plan
 /// every time).
 ///
-/// The descriptor is the driver's gift: it makes a **new** mount for each
-/// answer, closes every copy of it it holds after it has handed it over, and
-/// never hands the same mount twice.  The monitor attaches a clone of it, and
-/// a mount the driver kept would pin the superblock (and the server of a FUSE
-/// one) after the container has stopped.
+/// The descriptor is a **new** mount for each answer: whoever makes it closes
+/// every copy of it it holds after it has handed it over, and never hands the
+/// same mount twice.  The monitor attaches a clone of it, and a mount the
+/// engine kept would pin the superblock (and the server of a FUSE one) after
+/// the container has stopped.
 #[derive(Debug)]
 pub struct Rootfs {
     pub plan: RootfsPlan,
@@ -591,6 +671,11 @@ pub struct Rootfs {
     /// The engine refuses an
     /// answer that has one until it can place the process with the monitor.
     pub server: Option<std::os::fd::OwnedFd>,
+    /// A descriptor that keeps the images of the layers locked while it is
+    /// open, for a mount the kernel makes from them (it does not hold the
+    /// locks itself); the engine passes it to the monitor after the mount's
+    /// descriptor and its server's pidfd.
+    pub lease: Option<std::os::fd::OwnedFd>,
 }
 
 impl Rootfs {
@@ -616,6 +701,7 @@ impl From<RootfsPlan> for Rootfs {
             verity: VerityDone::None,
             measured: Vec::new(),
             server: None,
+            lease: None,
         }
     }
 }
@@ -1389,7 +1475,7 @@ pub trait ContainerRoots: Send + Sync + 'static {
     /// descriptor made: the engine writes the plan of the bundle from it and
     /// counts the descriptors a start will pass).  Made again without harm
     /// when it is there.  Costs what a copy costs: this is create time, the
-    /// start only calls [`ContainerRoots::mounts`].  The volume is removed by
+    /// start only calls [`ContainerRoots::roots`].  The volume is removed by
     /// [`ContainerRoots::writable_remove`].
     ///
     /// A driver whose `Capabilities::volume` is `None` answers `Unsupported`
@@ -1398,18 +1484,17 @@ pub trait ContainerRoots: Send + Sync + 'static {
     fn image_volume_create(&self, req: &MountRequest<'_>) -> DriverResult<Planned>;
 
     /// The root file system of a container and the images mounted in it, as
-    /// the monitor mounts them for this start: **the only source of mount
+    /// the layers the engine stacks for this start: **the only source of mount
     /// descriptors**.  Called at every start, restart of the engine and
-    /// restore (never kept: a monitor uses a descriptor once), costs
-    /// O(layers), never O(files).  [`Rootfs::fd`] is new at each call, and
-    /// `Some` exactly for a [`RootfsPlan::MountFd`] plan; only a root may
-    /// answer a `Directory` plan, and a volume a `MountFd` one.  [`Rootfs::idmap`] says who put the mapping that was asked:
-    /// `None` when none was, `Mount` only when `idmap_mount` was.
-    /// [`Rootfs::label`] says whether the label that was asked is on the
-    /// mount.  The root is answered when it was asked, and the volumes in the
-    /// order asked; a volume that was never made is `Missing` with the remedy
-    /// [`Remedy::RecreateContainer`].
-    fn mounts(&self, req: &MountsRequest<'_>) -> DriverResult<Mounts>;
+    /// restore (never kept: the engine makes a new overlay of them each time),
+    /// costs O(layers), never O(files).  A [`Root::Lowers`] is detached mounts
+    /// (new at each call, `O_CLOEXEC`), each [`Lower`] saying whether its ids
+    /// are the container's ([`Lower::mapped`]: the driver idmaps or translates
+    /// them when a mapping was asked, never the overlay); a [`Root::Tree`] is
+    /// a mount the driver made ready.  The root is answered when it was asked,
+    /// and the volumes in the order asked; a volume that was never made is
+    /// `Missing` with the remedy [`Remedy::RecreateContainer`].
+    fn roots(&self, req: &MountsRequest<'_>) -> DriverResult<Roots>;
 
     // the writable layer of a container
     //
@@ -1516,22 +1601,6 @@ pub trait ContainerRoots: Send + Sync + 'static {
         w: &Writable,
         image: TreeSource<'a>,
     ) -> DriverResult<StoppedView<'a>>;
-
-    /// Whether the root of the process whose directory in `/proc` is
-    /// `proc_dir` (`/proc/PID`) is the root file system of the container of
-    /// `w`: how the engine tells that a pid is the container's (security
-    /// relevant: a process of another container, or one that took a reused
-    /// pid, must not match).  The driver reads what tells it there: an
-    /// overlay the mount of its `root`, a plain directory the inode of it.
-    /// The caller has pinned the process (a pidfd) before, and checks that
-    /// it still runs after.
-    ///
-    /// The engine asks this only for a root the monitor recorded nothing of
-    /// (an overlay): for a root that is a mount descriptor or a directory
-    /// plan it compares the process's root with the one the monitor attached
-    /// (`velarx_wire::monitor::rootid`), since a driver may make a new mount at
-    /// every start, and a later `mounts` is another one.
-    fn is_root_of(&self, w: &Writable, proc_dir: &Path) -> DriverResult<bool>;
 }
 
 /// A storage driver: both parts.  The engine holds one and hands each caller

@@ -1243,17 +1243,11 @@ impl ContainerService {
             };
             // how the root of the target was made: a bound `--rootfs`, else an overlay
             let rootfs = super::super::container::stored_config(&rec)?.rootfs;
-            let (driver, writable) = (self.storage().clone(), self.writable(&rec.id));
             let mon_dir = self.mon_dir(&rec.id);
             let pidfd = tokio::task::spawn_blocking(move || {
                 super::super::procpin::pin_container_process(
                     pid,
-                    super::super::procpin::ContainerRoot::of(
-                        rootfs.as_ref(),
-                        &*driver,
-                        &writable,
-                        &mon_dir,
-                    ),
+                    super::super::procpin::ContainerRoot::of(rootfs.as_ref(), &mon_dir),
                 )
             })
             .await
@@ -1533,7 +1527,7 @@ impl ContainerService {
 
     /// The root file system and the images mounted in the container for this
     /// start of the monitor, asked of the driver in one call
-    /// ([`velarx_graph::ContainerRoots::mounts`]: the only source of mount
+    /// ([`velarx_graph::ContainerRoots::roots`]: the only source of mount
     /// descriptors), and the descriptors to pass.  The monitor uses a
     /// descriptor once, so every start asks the driver again: a start after a
     /// stop, a restore, an engine that was restarted (it has only the plan

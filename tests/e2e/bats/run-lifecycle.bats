@@ -265,7 +265,7 @@ EOT
         printf '%s' "$row" > "$plan"
         sh_ container start tamper-cfs > /dev/null || e2e_die "$row: the start failed"
         check "$row: the plan is the driver's" "fd_index kind" \
-            "$(python3 -I -c 'import json,sys; print(" ".join(sorted(k for k in json.load(open(sys.argv[1])) if k not in ("idmap", "server"))))' "$plan")"
+            "$(python3 -I -c 'import json,sys; print(" ".join(sorted(k for k in json.load(open(sys.argv[1])) if k not in ("idmap", "server", "lease"))))' "$plan")"
         check "$row: the container runs on the root of the driver" ran "$(sh_ container exec tamper-cfs cat /tmp/ran)"
         check "$row: nothing was written outside the store" "$before" "$(find "$victim" | sort; cat "$victim/file")"
         sh_ container stop -t 0 tamper-cfs > /dev/null || e2e_die "$row: stop"

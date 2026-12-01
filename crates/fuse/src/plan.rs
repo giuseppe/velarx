@@ -71,6 +71,12 @@ pub struct MountFd {
     /// (`VerityDone::OnOpen`), does not take the mount without it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub server: bool,
+    /// A descriptor that keeps the images of the mount's layers locked (the
+    /// shared locks of `open_layer_image`; the kernel's own open of the
+    /// images does not hold them) follows the mount and its server's pidfd,
+    /// and the monitor keeps it as long as it runs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lease: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -97,7 +103,7 @@ pub enum VerityDone {
 }
 
 /// The most descriptors of mounts the engine passes to a monitor, the pidfds
-/// of the servers of the mounts included.
+/// of the servers of the mounts and their leases included.
 pub const MAX_MOUNT_FDS: u32 = velarx_base::spawn::MAX_ROOTFS_FDS as u32;
 
 /// The most image mounts that come as descriptors, besides the root file
@@ -107,11 +113,11 @@ pub const MAX_VOLUME_FDS: u32 = 15;
 impl MountFd {
     /// The index must be one a monitor can have got.
     pub fn validate(&self) -> Result<(), String> {
-        if self.fd_index + u32::from(self.server) >= MAX_MOUNT_FDS {
+        if self.fd_index + u32::from(self.server) + u32::from(self.lease) >= MAX_MOUNT_FDS {
             return Err(format!(
                 "fd_index {} is not below {MAX_MOUNT_FDS}, the most descriptors of mounts the monitor gets{}",
                 self.fd_index,
-                if self.server { " (the pidfd of its server follows the mount)" } else { "" }
+                if self.server || self.lease { " (the pidfd of its server or its lease follows the mount)" } else { "" }
             ));
         }
         Ok(())
@@ -184,6 +190,7 @@ mod tests {
     fn a_mount_fd_plan_is_a_kind_and_an_index_and_nothing_else() {
         let plan = RootfsPlan::MountFd(MountFd {
             server: false,
+            lease: false,
             fd_index: 2,
             idmap: false,
         });
@@ -207,6 +214,7 @@ mod tests {
         }
         MountFd {
             server: false,
+            lease: false,
             fd_index: 0,
             idmap: false,
         }
@@ -214,6 +222,7 @@ mod tests {
         .unwrap();
         MountFd {
             server: false,
+            lease: false,
             fd_index: MAX_MOUNT_FDS - 1,
             idmap: false,
         }
@@ -221,6 +230,7 @@ mod tests {
         .unwrap();
         let e = MountFd {
             server: false,
+            lease: false,
             fd_index: MAX_MOUNT_FDS,
             idmap: false,
         }
@@ -239,6 +249,7 @@ mod tests {
             fd_index: 1,
             idmap: true,
             server: false,
+            lease: false,
         });
         write(d, "", &plan).unwrap();
         write(d, "3.", &plan).unwrap();

@@ -3,7 +3,6 @@
 //! keeps its pid from naming another process, and its root tells that it is
 //! the container's.
 
-use crate::storage_driver::{ContainerRoots, Writable};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -12,13 +11,11 @@ use std::path::Path;
 /// was made.
 #[derive(Clone, Copy)]
 pub enum ContainerRoot<'a> {
-    /// The root file system the driver made of the writable layer of the
-    /// container (an image, or `--rootfs` with the overlay option): the root
-    /// the monitor of `mon_dir` attached when it recorded one (a descriptor
-    /// or a directory of the driver, which may be a new mount at every
-    /// start), else the driver tells whether a process has it as its root
-    /// (an overlay tells the mount of the root).
-    Writable(&'a dyn ContainerRoots, &'a Writable, &'a Path),
+    /// The root file system made of the writable layer of the container
+    /// (an image, or `--rootfs` with the overlay option): the root the
+    /// monitor of `mon_dir` attached and recorded
+    /// (`velarx_wire::monitor::rootid`), a new mount at every start.
+    Writable(&'a Path),
     /// A bind of this directory (`--rootfs`): the root of the process is
     /// that directory.
     Bind(&'a Path),
@@ -26,16 +23,11 @@ pub enum ContainerRoot<'a> {
 
 impl<'a> ContainerRoot<'a> {
     /// The root of a container made with `rootfs` (`--rootfs`), else the
-    /// root file system the driver made of its writable layer `w`.
-    pub fn of(
-        rootfs: Option<&'a crate::container::RootfsDir>,
-        driver: &'a dyn ContainerRoots,
-        w: &'a Writable,
-        mon_dir: &'a Path,
-    ) -> Self {
+    /// root file system the monitor of `mon_dir` made of its writable layer.
+    pub fn of(rootfs: Option<&'a crate::container::RootfsDir>, mon_dir: &'a Path) -> Self {
         match rootfs.filter(|r| !r.overlay) {
             Some(r) => Self::Bind(&r.path),
-            None => Self::Writable(driver, w, mon_dir),
+            None => Self::Writable(mon_dir),
         }
     }
 }
@@ -71,8 +63,8 @@ pub fn pin_container_process(pid: i32, root: ContainerRoot<'_>) -> io::Result<Ow
 }
 
 /// `pin_container_process` where "no such process of the container" is
-/// `None` and every other failure (a record that cannot be read, a driver
-/// that fails) is an error.
+/// `None` and every other failure (a record that cannot be read) is an
+/// error.
 fn pin_if_container_process(pid: i32, root: ContainerRoot<'_>) -> io::Result<Option<OwnedFd>> {
     let Some(p) = rustix::process::Pid::from_raw(pid) else {
         return Ok(None);
@@ -82,21 +74,16 @@ fn pin_if_container_process(pid: i32, root: ContainerRoot<'_>) -> io::Result<Opt
     // the pidfd exists, and the process still runs once it was read: its
     // pid was not freed meanwhile, so what was read is that process's.
     let ours = match root {
-        ContainerRoot::Writable(driver, w, mon_dir) => {
+        ContainerRoot::Writable(mon_dir) => {
             match velarx_wire::monitor::rootid::recorded(mon_dir)? {
                 Some(id) => velarx_wire::monitor::rootid::is_root(
                     Path::new(&format!("/proc/{pid}/root")),
                     &id,
                 )?,
-                None => match driver.is_root_of(w, Path::new(&format!("/proc/{pid}"))) {
-                    Ok(ours) => ours,
-                    // (a driver that cannot tell, a store behind a socket,
-                    // with no record of the monitor, such as after a
-                    // reboot: nothing shows that the process is the
-                    // container's)
-                    Err(e) if matches!(e.kind, velarx_graph::DriverErrorKind::Unsupported) => false,
-                    Err(e) => return Err(e.into_io()),
-                },
+                // (no root was attached in this boot: the directory of the
+                // monitor went with a reboot, and a process that took the pid
+                // does not keep the container running)
+                None => false,
             }
         }
         ContainerRoot::Bind(dir) => root_is_bind_of(Path::new(&format!("/proc/{pid}/root")), dir)?,
@@ -148,19 +135,14 @@ pub fn open_container_root(pid: i32, root: ContainerRoot<'_>) -> io::Result<Owne
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage_driver::StorageDriver;
 
-    async fn driver(dir: &Path) -> std::sync::Arc<dyn StorageDriver> {
-        std::sync::Arc::new(crate::storage_driver::composefs::driver_for_tests(dir).await)
-    }
-
-    #[tokio::test]
-    async fn a_process_that_is_not_the_container_does_not_run_it() {
+    /// A process whose root the monitor did not record (its directory
+    /// went with a reboot) is not the container's.
+    #[test]
+    fn a_process_that_is_not_the_container_does_not_run_it() {
         let me = std::process::id() as i32;
         let tmp = tempfile::tempdir().unwrap();
-        let d = driver(tmp.path()).await;
-        let w = Writable::new("nonexistent", "/nonexistent");
-        let root = ContainerRoot::Writable(&*d, &w, tmp.path());
+        let root = ContainerRoot::Writable(tmp.path());
         // another process on this pid, and no process at all
         assert!(!container_process_runs(me, root).unwrap());
         assert!(!container_process_runs(i32::MAX, root).unwrap());
@@ -170,79 +152,30 @@ mod tests {
         assert!(container_process_runs(me, ContainerRoot::Bind(Path::new("/"))).unwrap());
     }
 
-    /// A driver that cannot tell the root of a process, as the storage
-    /// service's.
-    struct CannotTell {
-        inner: std::sync::Arc<dyn StorageDriver>,
-    }
-
-    velarx_graph::forward_storage_driver! {
-        impl LayerStore for CannotTell {
-            inner: inner;
-            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged open_object collect remove_image image_view leftovers check usage lock_unused_layers open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep destroy];
-        }
-    }
-
-    velarx_graph::forward_storage_driver! {
-        impl ContainerRoots for CannotTell {
-            inner: inner;
-            forward: [graph_data image_volume_create mounts writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view];
-            fn is_root_of(&self, _w: &Writable, _proc_dir: &Path) -> velarx_graph::DriverResult<bool> {
-                Err(velarx_graph::DriverError::of(
-                    "test",
-                    velarx_graph::DriverErrorKind::Unsupported,
-                    "no mount to ask",
-                ))
-            }
-        }
-    }
-
-    /// A process whose root the driver cannot tell and the monitor did not
-    /// record (its directory went with a reboot) is not the container's:
-    /// a process that took the pid after the reboot does not keep the
-    /// container running.
-    #[tokio::test]
-    async fn a_driver_that_cannot_tell_a_root_does_not_make_a_process_the_containers() {
-        let me = std::process::id() as i32;
-        let tmp = tempfile::tempdir().unwrap();
-        let d = CannotTell {
-            inner: driver(tmp.path()).await,
-        };
-        let w = Writable::new("nonexistent", "/nonexistent");
-        let root = ContainerRoot::Writable(&d, &w, tmp.path());
-        assert!(!container_process_runs(me, root).unwrap());
-        assert!(pin_container_process(me, root).is_err());
-    }
-
     /// Only "no such process of the container" means it does not run: a
     /// record of the root that cannot be read is an error.
-    #[tokio::test]
-    async fn a_corrupt_root_record_is_an_error_and_not_a_stopped_container() {
+    #[test]
+    fn a_corrupt_root_record_is_an_error_and_not_a_stopped_container() {
         let me = std::process::id() as i32;
         let tmp = tempfile::tempdir().unwrap();
-        let d = driver(tmp.path()).await;
-        let w = Writable::new("nonexistent", "/nonexistent");
         let mon = tmp.path().join("mon");
         std::fs::create_dir(&mon).unwrap();
         std::fs::write(mon.join(velarx_wire::monitor::rootid::FILE), b"garbage\n").unwrap();
-        let root = ContainerRoot::Writable(&*d, &w, &mon);
+        let root = ContainerRoot::Writable(&mon);
         let e = container_process_runs(me, root).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
         // a pid that is not one is still no running process
         assert!(!container_process_runs(0, root).unwrap());
     }
 
-    /// A root the monitor recorded is what a process is compared with, and
-    /// the driver (which would say no here) is not asked.
-    #[tokio::test]
-    async fn the_root_the_monitor_attached_is_the_containers() {
+    /// A root the monitor recorded is what a process is compared with.
+    #[test]
+    fn the_root_the_monitor_attached_is_the_containers() {
         let me = std::process::id() as i32;
         let tmp = tempfile::tempdir().unwrap();
-        let d = driver(tmp.path()).await;
-        let w = Writable::new("nonexistent", "/nonexistent");
         let mon = tmp.path().join("mon");
         std::fs::create_dir(&mon).unwrap();
-        let root = ContainerRoot::Writable(&*d, &w, &mon);
+        let root = ContainerRoot::Writable(&mon);
         velarx_wire::monitor::rootid::record(&mon, Path::new("/")).unwrap();
         assert!(container_process_runs(me, root).unwrap());
         // another root, as another container's process has
@@ -250,13 +183,11 @@ mod tests {
         assert!(!container_process_runs(me, root).unwrap());
     }
 
-    #[tokio::test]
-    async fn this_process_is_not_a_container() {
+    #[test]
+    fn this_process_is_not_a_container() {
         let pid = std::process::id() as i32;
         let tmp = tempfile::tempdir().unwrap();
-        let d = driver(tmp.path()).await;
-        let w = Writable::new("nonexistent", "/nonexistent");
-        assert!(pin_container_process(pid, ContainerRoot::Writable(&*d, &w, tmp.path())).is_err());
+        assert!(pin_container_process(pid, ContainerRoot::Writable(tmp.path())).is_err());
         assert!(pin_container_process(0, ContainerRoot::Bind(Path::new("/x"))).is_err());
         let me = rustix::process::pidfd_open(
             rustix::process::Pid::from_raw(pid).unwrap(),

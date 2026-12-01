@@ -743,7 +743,7 @@ fn relabel_mount(
     let Ok(mnt) = mount_of(sub.as_fd()) else {
         return Ok(None);
     };
-    let Ok(mount) = statmount::of_fd(sub.as_fd()) else {
+    let Ok(mount) = statmount::of_id(mnt.0) else {
         return Ok(None);
     };
     if !whole_file_system(&mount) || is_also_on_forbidden_dir(&mount, table, engine_dirs) {

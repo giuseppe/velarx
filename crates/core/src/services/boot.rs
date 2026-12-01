@@ -218,12 +218,11 @@ impl ContainerService {
         };
         // (what its root is: the configuration tells)
         let rootfs = stored_config(c)?.rootfs;
-        let (driver, writable) = (self.storage().clone(), self.writable(&c.id));
         let mon_dir = self.mon_dir(&c.id);
         Ok(tokio::task::spawn_blocking(move || {
             super::procpin::container_process_runs(
                 pid,
-                super::procpin::ContainerRoot::of(rootfs.as_ref(), &*driver, &writable, &mon_dir),
+                super::procpin::ContainerRoot::of(rootfs.as_ref(), &mon_dir),
             )
         })
         .await

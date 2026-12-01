@@ -177,8 +177,9 @@ pub const MAX_PRESERVED_FDS: usize = 64;
 /// passed (`velarx_content::list::entries`).
 pub const MAX_FETCHER_FDS: usize = 16;
 
-/// The most that `SpawnOptions::rootfs_fds` passes on.
-pub const MAX_ROOTFS_FDS: usize = 32;
+/// The most that `SpawnOptions::rootfs_fds` passes on: the root file system
+/// and 15 image mounts, each with the pidfd of its server and its lease.
+pub const MAX_ROOTFS_FDS: usize = 48;
 
 /// The variable that names the scope the monitor moves itself to.
 pub const SCOPE_ENV: &str = "VELARX_MONITOR_SCOPE";

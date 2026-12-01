@@ -7,8 +7,8 @@
 
 use super::{
     ComposefsDriver, ContainerRoots, DiffOptions, DriverError, DriverErrorKind, DriverResult,
-    MountRequest, Mounts, MountsRequest, Planned, Purpose, Writable, WritableOptions,
-    WritablePaths, NAME,
+    MountRequest, MountsRequest, Planned, Purpose, Roots, Writable, WritableOptions, WritablePaths,
+    NAME,
 };
 use crate::services::cpview::StoppedView;
 use crate::services::imagecopy::TreeSource;
@@ -39,11 +39,11 @@ impl ContainerRoots for ComposefsDriver {
     }
 
     /// Nothing is made for the container: the mount is made of the layers at
-    /// each start ([`ContainerRoots::mounts`]), which also checks them; the
+    /// each start ([`ContainerRoots::roots`]), which also checks them; the
     /// plan is what it will be.
     fn image_volume_create(&self, req: &MountRequest<'_>) -> DriverResult<Planned> {
         match req.purpose {
-            Purpose::Volume { .. } => Ok(self.plan(req)?.planned()),
+            Purpose::Volume { .. } => self.plan(req),
             Purpose::Root => Err(DriverError::storage(
                 NAME,
                 "an image volume is asked for a root file system",
@@ -51,8 +51,8 @@ impl ContainerRoots for ComposefsDriver {
         }
     }
 
-    fn mounts(&self, req: &MountsRequest<'_>) -> DriverResult<Mounts> {
-        Ok(Mounts {
+    fn roots(&self, req: &MountsRequest<'_>) -> DriverResult<Roots> {
+        Ok(Roots {
             root: req.root.as_ref().map(|m| self.mount(m)).transpose()?,
             volumes: req
                 .volumes
@@ -109,7 +109,10 @@ impl ContainerRoots for ComposefsDriver {
             };
             root_of_top().map_err(|e| DriverError::io(NAME, e))?;
         }
-        Ok(Some(Self::rootfs_of(Self::asked(b), None, None).planned()))
+        Ok(Some(Planned::overlay(
+            b.mapping.is_some(),
+            b.label.is_some(),
+        )))
     }
 
     fn writable_paths(&self, w: &Writable) -> WritablePaths {
@@ -224,36 +227,6 @@ impl ContainerRoots for ComposefsDriver {
         )
         .map_err(|e| DriverError::io(NAME, e.into()))?;
         Ok(StoppedView::overlay(upper, image))
-    }
-
-    /// The root of the process is the root of an overlay that has the
-    /// upper directory of the container among its options (the kernel
-    /// tells the mount of the process's root, as `proc_dir/root` opens it,
-    /// with the upper directory as it is on the disk: no link of its path).
-    fn is_root_of(&self, w: &Writable, proc_dir: &Path) -> DriverResult<bool> {
-        use rustix::fs::{open, Mode, OFlags};
-        use std::os::fd::AsFd;
-        let io = |e: std::io::Error| DriverError::io(NAME, e);
-        let root = open(
-            proc_dir.join("root"),
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| io(e.into()))?;
-        // (a process that is chrooted below the root of a mount is not
-        // the root of it)
-        if !velarx_sys::statmount::is_mount_root(root.as_fd()).map_err(io)? {
-            return Ok(false);
-        }
-        let mount = velarx_sys::statmount::of_fd(root.as_fd()).map_err(io)?;
-        let mut upper = std::ffi::OsString::from("upperdir=");
-        match self.writable_paths(w).upper.canonicalize() {
-            Ok(path) => upper.push(path),
-            // (a container with no upper directory has no overlay)
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(io(e)),
-        }
-        Ok(mount.fs_type == "overlay" && mount.options.contains(&upper))
     }
 }
 

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The mounts of a mount namespace as the kernel tells them: `statmount(2)`
-//! and `listmount(2)`, with the options of a file system as an array
-//! (`STATMOUNT_OPT_ARRAY`).  It needs the kernel the README states (7.3):
-//! the by-fd flag and the reserved empty string.  Nothing is parsed from
-//! text: a path comes as the bytes the kernel has (no `\040` escapes, no
-//! UTF-8 needed) and an option as one string.
+//! and `listmount(2)`.  It needs the kernel the README states (6.12): the
+//! options of a file system come as the text the file system shows
+//! (`STATMOUNT_MNT_OPTS`), in which a file system escapes the commas inside
+//! a value, so the options split at the others.  A path comes as the bytes the
+//! kernel has (no `\040` escapes, no UTF-8 needed).
 //!
 //! A mount is named by its 64-bit unique id (`statx` with
 //! `STATX_MNT_ID_UNIQUE`, or [`table`]), never by the id of `mountinfo`,
@@ -24,18 +24,15 @@ const STATMOUNT_MNT_BASIC: u64 = 0x2;
 const STATMOUNT_MNT_ROOT: u64 = 0x8;
 const STATMOUNT_MNT_POINT: u64 = 0x10;
 const STATMOUNT_FS_TYPE: u64 = 0x20;
-const STATMOUNT_OPT_ARRAY: u64 = 0x400;
-const STATMOUNT_SUPPORTED_MASK: u64 = 0x1000;
+const STATMOUNT_MNT_OPTS: u64 = 0x80;
 /// What [`Mount`] has.
 const WANTED: u64 = STATMOUNT_SB_BASIC
     | STATMOUNT_MNT_BASIC
     | STATMOUNT_MNT_ROOT
     | STATMOUNT_MNT_POINT
     | STATMOUNT_FS_TYPE
-    | STATMOUNT_OPT_ARRAY
-    | STATMOUNT_SUPPORTED_MASK;
+    | STATMOUNT_MNT_OPTS;
 
-const STATMOUNT_BY_FD: libc::c_uint = 1;
 /// `listmount` of the root mount: every mount of the namespace.
 const LSMT_ROOT: u64 = u64::MAX;
 
@@ -43,8 +40,8 @@ const LSMT_ROOT: u64 = u64::MAX;
 #[repr(C)]
 struct MntIdReq {
     size: u32,
-    /// `mnt_fd` (with `STATMOUNT_BY_FD`) or `mnt_ns_fd`.
-    fd: u32,
+    /// Reserved: zero.
+    spare: u32,
     mnt_id: u64,
     /// The mask of `statmount`, the last listed id of `listmount`.
     param: u64,
@@ -110,7 +107,9 @@ pub struct Mount {
     pub point: Option<PathBuf>,
     pub fs_type: String,
     /// The options of the file system, one each, as the file system shows
-    /// them (`upperdir=...` of an overlay, the path as it is).
+    /// them (`upperdir=...` of an overlay, the path as it is), after those
+    /// of the security module (SELinux quotes a `context=` with a comma,
+    /// which is split there: nothing here reads those).
     pub options: Vec<OsString>,
     /// `MOUNT_ATTR_*` of the mount.
     pub attr: u64,
@@ -139,6 +138,39 @@ fn string(strings: &[u8], offset: u32) -> io::Result<&[u8]> {
     Ok(&tail[..end])
 }
 
+/// The options of a file system as it shows them: separated by commas, a
+/// comma, an equal sign, a blank or a backslash inside a name or a value is
+/// its octal escape (`\054`), which is undone here.
+fn options(text: &[u8]) -> Vec<OsString> {
+    let unescape = |option: &[u8]| {
+        let mut out = Vec::with_capacity(option.len());
+        let mut rest = option;
+        while let Some((&b, tail)) = rest.split_first() {
+            let octal = match tail {
+                [a @ b'0'..=b'3', b2 @ b'0'..=b'7', c @ b'0'..=b'7', ..] if b == b'\\' => {
+                    Some(((a - b'0') << 6) | ((b2 - b'0') << 3) | (c - b'0'))
+                }
+                _ => None,
+            };
+            match octal {
+                Some(byte) => {
+                    out.push(byte);
+                    rest = &tail[3..];
+                }
+                None => {
+                    out.push(b);
+                    rest = tail;
+                }
+            }
+        }
+        OsString::from_vec(out)
+    };
+    text.split(|&b| b == b',')
+        .filter(|o| !o.is_empty())
+        .map(unescape)
+        .collect()
+}
+
 fn parse(buf: &[u8]) -> io::Result<Mount> {
     if buf.len() < FIXED {
         return Err(invalid("less than its fixed part"));
@@ -152,34 +184,22 @@ fn parse(buf: &[u8]) -> io::Result<Mount> {
         (STATMOUNT_MNT_BASIC, "no ids"),
         (STATMOUNT_MNT_ROOT, "no root"),
         (STATMOUNT_FS_TYPE, "no file system type"),
-        (STATMOUNT_SUPPORTED_MASK, "no supported mask"),
     ] {
         if raw.mask & bit == 0 {
             return Err(invalid(what));
         }
     }
-    // A file system that shows no options (`mqueue`) has no array in the
-    // reply.  That is "no options" only for a kernel that does give the
-    // array: for one that does not, it is an error, never an empty list.
-    let opt_num = if raw.mask & STATMOUNT_OPT_ARRAY != 0 {
-        raw.opt_num as usize
-    } else if raw.supported_mask & STATMOUNT_OPT_ARRAY != 0 {
-        0
-    } else {
-        return Err(invalid("no options"));
-    };
     let strings = buf
         .get(FIXED..raw.size as usize)
         .ok_or_else(|| invalid("a size out of its buffer"))?;
     let path =
         |offset| string(strings, offset).map(|b| PathBuf::from(OsString::from_vec(b.to_vec())));
-    let mut options = Vec::with_capacity(opt_num.min(strings.len()));
-    let mut at = raw.opt_array as usize;
-    for _ in 0..opt_num {
-        let o = string(strings, at as u32)?;
-        options.push(OsString::from_vec(o.to_vec()));
-        at += o.len() + 1;
-    }
+    // (a file system that shows no options is an empty string, or, for a
+    // newer kernel, no string at all)
+    let options = match raw.mask & STATMOUNT_MNT_OPTS {
+        0 => Vec::new(),
+        _ => options(string(strings, raw.mnt_opts)?),
+    };
     Ok(Mount {
         id: raw.mnt_id,
         parent: raw.mnt_parent_id,
@@ -199,18 +219,16 @@ fn parse(buf: &[u8]) -> io::Result<Mount> {
     })
 }
 
-/// `statmount` of the mount `id` of this mount namespace (`fd` is 0), or of
-/// the mount of the descriptor `fd` (`id` is 0), in `buf`, which grows as
-/// the strings need.
-fn stat(id: u64, fd: Option<BorrowedFd<'_>>, buf: &mut Vec<u8>) -> io::Result<Mount> {
+/// `statmount` of the mount `id` of this mount namespace, in `buf`, which
+/// grows as the strings need.
+fn stat(id: u64, buf: &mut Vec<u8>) -> io::Result<Mount> {
     let req = MntIdReq {
         size: std::mem::size_of::<MntIdReq>() as u32,
-        fd: fd.map_or(0, |f| f.as_raw_fd() as u32),
+        spare: 0,
         mnt_id: id,
         param: WANTED,
         mnt_ns_id: 0,
     };
-    let flags = if fd.is_some() { STATMOUNT_BY_FD } else { 0 };
     loop {
         // SAFETY: statmount reads the request and writes at most
         // `buf.len()` bytes at `buf`, both live for the call.
@@ -220,7 +238,7 @@ fn stat(id: u64, fd: Option<BorrowedFd<'_>>, buf: &mut Vec<u8>) -> io::Result<Mo
                 &req as *const MntIdReq,
                 buf.as_mut_ptr(),
                 buf.len(),
-                flags,
+                0u32,
             )
         };
         if r == 0 {
@@ -239,12 +257,7 @@ const START: usize = 16 * 1024;
 /// The mount `id` of this mount namespace (`ENOENT` when it is not in it,
 /// or gone).
 pub fn of_id(id: u64) -> io::Result<Mount> {
-    stat(id, None, &mut vec![0; START])
-}
-
-/// The mount the file `fd` is on.
-pub fn of_fd(fd: BorrowedFd<'_>) -> io::Result<Mount> {
-    stat(0, Some(fd), &mut vec![0; START])
+    stat(id, &mut vec![0; START])
 }
 
 /// What `statx` says of a file about its mount.
@@ -331,13 +344,6 @@ pub fn is_mount_point(path: &std::path::Path) -> io::Result<bool> {
     Ok(st.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
 }
 
-/// Whether the file `fd` is the root of its mount.
-pub fn is_mount_root(fd: BorrowedFd<'_>) -> io::Result<bool> {
-    use rustix::fs::{statx, AtFlags, StatxAttributes, StatxFlags};
-    let st = statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::empty())?;
-    Ok(st.stx_attributes.contains(StatxAttributes::MOUNT_ROOT))
-}
-
 /// The ids of the mounts of this mount namespace, in the order of their
 /// making.
 fn list() -> io::Result<Vec<u64>> {
@@ -347,7 +353,7 @@ fn list() -> io::Result<Vec<u64>> {
     loop {
         let req = MntIdReq {
             size: std::mem::size_of::<MntIdReq>() as u32,
-            fd: 0,
+            spare: 0,
             mnt_id: LSMT_ROOT,
             param: ids.last().copied().unwrap_or(0),
             mnt_ns_id: 0,
@@ -383,7 +389,7 @@ pub fn table() -> io::Result<Vec<Mount>> {
     let mut buf = vec![0; START];
     let mut mounts = Vec::new();
     for id in list()? {
-        match stat(id, None, &mut buf) {
+        match stat(id, &mut buf) {
             Ok(m) if m.point.is_some() => mounts.push(m),
             Ok(_) => {}
             Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EPERM)) => {}
@@ -457,14 +463,6 @@ mod tests {
             // a table is in the order of the making
             let at = |i| table.iter().position(|c| c.id == i).unwrap();
             assert!(at(id) < at(inner));
-            // the mount of a descriptor is the mount of its file
-            let f = std::fs::File::open(odd.join("in")).unwrap();
-            assert_eq!(
-                of_fd(std::os::fd::AsFd::as_fd(&f))
-                    .map_err(|e| e.to_string())?
-                    .id,
-                inner
-            );
             // a mount that is gone is not found
             rustix::mount::unmount(odd.join("in"), rustix::mount::UnmountFlags::DETACH).unwrap();
             let e = of_id(inner).unwrap_err();
@@ -475,7 +473,7 @@ mod tests {
 
     /// A reply as the kernel writes it: the fixed part, then the strings
     /// (`point` and `opts` are the strings at their offsets).
-    fn reply(mask: u64, supported: u64, point: &str, opts: &[&str], opt_num: u32) -> Vec<u8> {
+    fn reply(mask: u64, point: &str, opts: &str) -> Vec<u8> {
         let mut strings = Vec::new();
         let mut at = |s: &str| {
             let o = strings.len() as u32;
@@ -483,19 +481,15 @@ mod tests {
             strings.push(0);
             o
         };
-        let (root, mnt_point, fs_type) = (at("/"), at(point), at("tmpfs"));
-        let offsets: Vec<u32> = opts.iter().map(|o| at(o)).collect();
-        let opt_array = offsets.first().copied().unwrap_or(0);
+        let (root, mnt_point, fs_type, mnt_opts) = (at("/"), at(point), at("tmpfs"), at(opts));
         // SAFETY: integers only, all zero is a value.
         let mut raw: RawStatmount = unsafe { std::mem::zeroed() };
         raw.size = (FIXED + strings.len()) as u32;
         raw.mask = mask;
-        raw.supported_mask = supported;
         raw.mnt_root = root;
         raw.mnt_point = mnt_point;
         raw.fs_type = fs_type;
-        raw.opt_num = opt_num;
-        raw.opt_array = opt_array;
+        raw.mnt_opts = mnt_opts;
         // SAFETY: `RawStatmount` is plain integers, read as bytes.
         let mut buf = unsafe {
             std::slice::from_raw_parts((&raw as *const RawStatmount).cast::<u8>(), FIXED)
@@ -506,16 +500,13 @@ mod tests {
     }
 
     const ALL: u64 = WANTED;
-    const KERNEL: u64 = STATMOUNT_OPT_ARRAY;
 
     /// A reply without one of the fields every mount has is an error that
-    /// names it; a missing point is `None`; a missing option array is "no
-    /// options" only for a kernel that gives the array (`mqueue` shows
-    /// none), an error for one that does not; a count of options that the
-    /// strings do not have is an error, not an allocation.
+    /// names it; a missing point is `None`; a file system that shows no
+    /// options (`mqueue`) has an empty list, with the string or without it.
     #[test]
     fn a_reply_is_checked_for_what_it_has() {
-        let m = parse(&reply(ALL, KERNEL, "/p", &["a=1"], 1)).unwrap();
+        let m = parse(&reply(ALL, "/p", "a=1")).unwrap();
         assert_eq!(m.point.as_deref(), Some(Path::new("/p")));
         assert_eq!(m.options, ["a=1"]);
         for (bit, what) in [
@@ -523,22 +514,27 @@ mod tests {
             (STATMOUNT_MNT_BASIC, "no ids"),
             (STATMOUNT_MNT_ROOT, "no root"),
             (STATMOUNT_FS_TYPE, "no file system type"),
-            (STATMOUNT_SUPPORTED_MASK, "no supported mask"),
         ] {
-            let e = parse(&reply(ALL & !bit, KERNEL, "/p", &["a=1"], 1)).unwrap_err();
+            let e = parse(&reply(ALL & !bit, "/p", "a=1")).unwrap_err();
             assert!(e.to_string().contains(what), "{e}");
         }
-        let none = ALL & !STATMOUNT_OPT_ARRAY;
-        assert!(parse(&reply(none, KERNEL, "/p", &[], 0))
-            .unwrap()
-            .options
-            .is_empty());
-        let e = parse(&reply(none, 0, "/p", &[], 0)).unwrap_err();
-        assert!(e.to_string().contains("no options"), "{e}");
-        let m = parse(&reply(ALL & !STATMOUNT_MNT_POINT, KERNEL, "", &["a=1"], 1)).unwrap();
+        assert!(parse(&reply(ALL, "/p", "")).unwrap().options.is_empty());
+        let m = parse(&reply(ALL & !STATMOUNT_MNT_OPTS, "/p", "a=1")).unwrap();
+        assert!(m.options.is_empty());
+        let m = parse(&reply(ALL & !STATMOUNT_MNT_POINT, "", "a=1")).unwrap();
         assert_eq!(m.point, None);
-        let e = parse(&reply(ALL, KERNEL, "/p", &["a=1"], u32::MAX)).unwrap_err();
-        assert!(e.to_string().contains("string"), "{e}");
+    }
+
+    /// The options are split at the commas the file system wrote, and the
+    /// octal escapes it made of a comma, an equal sign, a blank or a
+    /// backslash inside a value are undone.
+    #[test]
+    fn the_options_are_split_and_unescaped() {
+        let got = options(br"upperdir=/a\054b\075c\040d\134e,verity=require,ro");
+        assert_eq!(got, [r"upperdir=/a,b=c d\e", "verity=require", "ro"]);
+        assert!(options(b"").is_empty());
+        // (a backslash that starts no escape is a backslash)
+        assert_eq!(options(br"x=\9,y="), [r"x=\9", r"y="]);
     }
 
     /// An option longer than the first buffer, and a table of more mounts
@@ -550,7 +546,7 @@ mod tests {
             tmpfs(&long);
             let id = id_of_path(&long).map_err(|e| e.to_string())?;
             let mut small = vec![0; FIXED];
-            let m = stat(id, None, &mut small).map_err(|e| e.to_string())?;
+            let m = stat(id, &mut small).map_err(|e| e.to_string())?;
             assert_eq!(m.point, Some(long));
             assert!(small.len() > FIXED);
             for i in 0..600 {

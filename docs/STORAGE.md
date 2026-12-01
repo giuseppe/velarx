@@ -485,10 +485,12 @@ object name.
   against someone who can already write the store, who can do worse; the
   image is a file nobody writes (0444, in a directory only the store's user
   can write) and, with fs-verity, one that cannot be changed.
-* **Kernel.**  The root file system needs Linux 7.3 or later
-  (`datadir+`/`lowerdir+`; the `volatile` option of the throw-away containers
-  needs 5.10); fs-verity needs a file system that has it (ext4,
-  f2fs, btrfs).
+* **Kernel.**  The root file system needs `datadir+`/`lowerdir+` and
+  statmount (Linux 6.8; Velarx as a whole needs 6.12) and, rootless, data-only
+  layers in the overlay of a user namespace (6.16); EROFS images are mounted
+  from files where the kernel can (6.12), else the image server serves them;
+  the `volatile` option of the throw-away containers needs 5.10; fs-verity
+  needs a file system that has it (ext4, f2fs, btrfs).
 * **Hashing cost.**  The fs-verity digest of a file on a file system without
   fs-verity is computed by software at commit.  A layer read whole is the exception: the pass that
   hashes each file also measures its fs-verity digest (one more SHA-256 tree

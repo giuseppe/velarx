@@ -22,11 +22,11 @@
 
 use super::{
     feed, objects, Capabilities, Collected, ContainerRoots, DiffOptions, DriverError,
-    DriverErrorKind, DriverResult, FeedLayer, FilesChecked, IdmapDone, IdmapWay, InProcess, Keep,
-    LabelDone, LayerArtifact, LayerRef, LayerStore, Leftover, Leftovers, MountCaps, MountRequest,
-    Mountable, Mounts, MountsRequest, Planned, Prefs, Problem, ProblemKind, PullFeed, Pulled,
-    Purpose, Remedy, Rootfs, Settled, StagedCommit, StagedLayer, StagedVerified, Swept, Unenabled,
-    UnusedLayers, Usage, VerityAsk, VerityDone, VerityEnforcement, Writable, WritableOptions,
+    DriverErrorKind, DriverResult, FeedLayer, FilesChecked, IdmapWay, InProcess, Keep,
+    LayerArtifact, LayerRef, LayerStore, Leftover, Leftovers, Lower, Lowers, MountCaps,
+    MountRequest, Mountable, MountsRequest, Planned, Prefs, Problem, ProblemKind, PullFeed, Pulled,
+    Purpose, Remedy, Root, Roots, Settled, StagedCommit, StagedLayer, StagedVerified, Swept,
+    Unenabled, UnusedLayers, Usage, VerityAsk, VerityEnforcement, Writable, WritableOptions,
     WritablePaths,
 };
 use crate::services::image::seal;
@@ -41,7 +41,7 @@ use velarx_content::layer::dirtar;
 use velarx_content::pull::staged::Staging;
 use velarx_db::{Database, ImageRecord, LayerKey, LayerRecord};
 use velarx_fuse::composefs::{self as cfs};
-use velarx_fuse::plan::{MountFd, RootfsPlan};
+use velarx_fuse::erofs_tree::Stubs;
 use velarx_fuse::view::{ImageTree, ImageView};
 use velarx_graph::objects::{open_dir, problem, sweep};
 use velarx_graph::MadeImage;
@@ -1233,58 +1233,17 @@ impl ComposefsDriver {
         })
     }
 
-    /// The answer: the mount descriptor `fd` if there is one (the plan of a
-    /// root or an image mount is always that of a mount descriptor, which the
-    /// engine passes to the monitor), with who maps the ids and who labels
-    /// the files.  `measured` is what the driver measured on the images it
-    /// mounted for enforced digests, the lowest layer first.
-    fn rootfs_of(
-        (mapped, labelled): (bool, bool),
-        fd: Option<std::os::fd::OwnedFd>,
-        measured: Option<Vec<String>>,
-    ) -> Rootfs {
-        let (verity, measured) = match measured {
-            Some(measured) if fd.is_some() => (VerityDone::Kernel, measured),
-            _ => (VerityDone::None, Vec::new()),
-        };
-        Rootfs {
-            plan: RootfsPlan::MountFd(MountFd {
-                fd_index: 0,
-                idmap: false,
-                server: false,
-            }),
-            fd,
-            idmap: match mapped {
-                true => IdmapDone::Applied,
-                false => IdmapDone::None,
-            },
-            // (the overlay is mounted with `context=`)
-            label: if labelled {
-                LabelDone::MountContext
-            } else {
-                LabelDone::None
-            },
-            verity,
-            measured,
-            server: None,
-        }
-    }
-
-    /// Whether the request has a mapping and a label.
-    fn asked(req: &MountRequest<'_>) -> (bool, bool) {
-        (req.mapping.is_some(), req.label.is_some())
-    }
-
     /// How the root file system of a container of the image of the request,
     /// or an image mounted in it, is made, with no mount made.
-    fn plan(&self, req: &MountRequest<'_>) -> DriverResult<Rootfs> {
+    fn plan(&self, req: &MountRequest<'_>) -> DriverResult<Planned> {
         self.mount_plan(req, false)?;
-        Ok(Self::rootfs_of(Self::asked(req), None, None))
+        Ok(Planned::overlay(req.mapping.is_some(), req.label.is_some()))
     }
 
-    /// The mount of the request at this start: the detached overlay of the
-    /// EROFS images of the layers (idmapped for a container with a user
-    /// namespace), with the upper layer of the container for a root.
+    /// The layers of the request at this start, for the engine to make the
+    /// overlay of: the detached mounts of the EROFS images of the layers
+    /// (idmapped for a container with a user namespace) and of the directories
+    /// of the objects, or the FUSE file system of the image server.
     ///
     /// Each image is opened once, as a name that is no link, and measured on
     /// that descriptor, which is the one mounted or served.
@@ -1301,7 +1260,7 @@ impl ComposefsDriver {
     /// after these checks is not tried again: the image server serves the
     /// layers (a root engine's fallback), and a server that cannot start or
     /// answer is an error with its reason.
-    fn mount(&self, req: &MountRequest<'_>) -> DriverResult<Rootfs> {
+    fn mount(&self, req: &MountRequest<'_>) -> DriverResult<Root> {
         let prepared = self.mount_plan(req, true)?;
         let (lists, chain) = match req.verity {
             // (the engine enforces the digests where the store says so: a
@@ -1361,9 +1320,10 @@ impl ComposefsDriver {
             Purpose::Root => "root file system".to_string(),
             Purpose::Volume { index } => format!("image mount {index}"),
         };
+        let mapped = req.mapping.is_some();
         let kernel = match prepared.kernel {
-            true => match self.kernel_mount(req, &prepared, &images) {
-                Ok(fd) => Some(fd),
+            true => match self.kernel_lowers(req, &prepared, &images) {
+                Ok(lowers) => Some(lowers),
                 // (the image server holds as many descriptors again: no
                 // other way to mount it)
                 Err(e) if velarx_runtime::imagemount::out_of_descriptors(&e) => {
@@ -1379,10 +1339,11 @@ impl ComposefsDriver {
             },
             false => None,
         };
-        let (fd, server) = match kernel {
-            Some(fd) => (fd, None),
-            None => {
-                let s = self.serve_mount(req, &prepared, &images).map_err(|e| {
+        let mut lowers = match kernel {
+            Some(lowers) => lowers,
+            None => self
+                .served_lowers(req, &prepared, images, mapped)
+                .map_err(|e| {
                     if e.out_of_descriptors {
                         return no_open_files(&req.image.id, needed);
                     }
@@ -1393,11 +1354,9 @@ impl ComposefsDriver {
                             req.image.id, e.message
                         ),
                     )
-                })?;
-                (s.overlay, Some((s.server, s.lowest_stubs)))
-            }
+                })?,
         };
-        // the links of the layers, once the mount they are for is made (a
+        // the links of the layers, once the mounts they are for are made (a
         // kernel mount that failed was made by the image server from the images
         // measured here, not measured again)
         if let Some(chain) = chain {
@@ -1411,22 +1370,12 @@ impl ComposefsDriver {
                     .map_or_else(|| req.layers[i].key.to_string(), Clone::clone);
                 chain.layer_measured(i + 1, &blob, got.as_deref().unwrap_or_default());
             }
-            if server.as_ref().is_some_and(|(_, lowest)| *lowest) && n > 1 {
+            if lowers.stubs == Stubs::Lowest && n > 1 {
                 chain.files_by_fuse(n);
             }
         }
-        let measured = lists.map(|_| digests.into_iter().rev().flatten().collect());
-        let mut r = Self::rootfs_of(Self::asked(req), Some(fd), measured);
-        if let Some((pidfd, lowest)) = server {
-            // (the overlay checks the digests of the files it opens from the
-            // objects; the files of the layers above the lowest that the
-            // kernel does not follow are opened, and checked, by the server)
-            if r.verity != VerityDone::None && lowest && req.layers.len() > 1 {
-                r.verity = VerityDone::OnOpen;
-            }
-            r.server = Some(pidfd);
-        }
-        Ok(r)
+        lowers.measured = lists.map(|_| digests.into_iter().rev().flatten().collect());
+        Ok(Root::Lowers(lowers))
     }
 
     /// The EROFS image `l` of the layer `record`, opened as a name that is no
@@ -1511,19 +1460,16 @@ impl ComposefsDriver {
     }
 
     /// The kernel mounts of `m` from the measured `images` (the top layer
-    /// first): the EROFS images, the objects, the mapping on all for a
-    /// container with a user namespace, and the overlay over them, read only
-    /// for an image mount and with the container's upper layer for a root.
-    fn kernel_mount(
+    /// first): the EROFS images and the objects, the mapping on all for a
+    /// container with a user namespace.
+    fn kernel_lowers(
         &self,
         req: &MountRequest<'_>,
         p: &Prepared,
         images: &[std::fs::File],
-    ) -> std::io::Result<std::os::fd::OwnedFd> {
+    ) -> std::io::Result<Lowers> {
+        use velarx_runtime::imagemount::{lease, mount_erofs, Parts};
         let m = &p.m;
-        use velarx_runtime::imagemount::{
-            mount_erofs, mtab_link, readonly_overlay, writable_overlay, Parts, RootOverlay,
-        };
         let metas = images
             .iter()
             .map(|image| mount_erofs(image, self.options.superblock_share))
@@ -1532,59 +1478,45 @@ impl ComposefsDriver {
             .chain(&m.more_objects)
             .map(|dir| open_dir(dir))
             .collect::<std::io::Result<Vec<_>>>()?;
-        let mut parts = Parts::new(metas, data);
+        let mut parts = Parts::new(metas, data)?;
         if p.idmapped {
             let t = req
                 .mapping
                 .ok_or_else(|| std::io::Error::other("an idmapped image without a mapping"))?;
             parts.idmapped(t)?;
         }
-        let (lowers, datas) = (parts.meta_paths(), parts.data_paths());
-        match req.purpose {
-            Purpose::Volume { .. } => readonly_overlay(
-                &lowers,
-                &datas,
-                &m.verity,
-                false,
-                velarx_fuse::erofs_tree::Stubs::Every,
-                req.label,
-            ),
-            Purpose::Root => {
-                let paths = self.writable_paths(req.container);
-                let work = paths.work.as_deref().ok_or_else(|| {
-                    std::io::Error::other("the writable layer has no work directory")
-                })?;
-                let fd = writable_overlay(&RootOverlay {
-                    lowers: &lowers,
-                    datas: &datas,
-                    upper: &paths.upper,
-                    work,
-                    verity: Some(&m.verity),
-                    userxattr: false,
-                    volatile: req.volatile,
-                    stubs: velarx_fuse::erofs_tree::Stubs::Every,
-                    label: req.label,
-                })?;
-                use std::os::fd::AsFd;
-                mtab_link(fd.as_fd()).map_err(|e| {
-                    std::io::Error::other(format!("creating /etc/mtab failed: {e}"))
-                })?;
-                Ok(fd)
-            }
-        }
+        let lower = |mount| Lower {
+            mount: Arc::new(mount),
+            sub: String::new(),
+            mapped: p.idmapped,
+        };
+        Ok(Lowers {
+            lowers: parts.metas.into_iter().map(lower).collect(),
+            datas: parts.files.into_iter().map(lower).collect(),
+            verity: m.verity.clone(),
+            stubs: Stubs::Every,
+            measured: None,
+            server: None,
+            // (the mounts do not hold the locks of the images)
+            lease: Some(lease(images)?),
+        })
     }
 
-    /// The image server's mount of `req`, started with the measured `images`
-    /// (the top layer first), the directories of the objects and what the
-    /// FUSE file system needs: the overlay and the server's pidfd.
-    fn serve_mount(
+    /// The layers served by the image server of `req`, started with the
+    /// measured `images` (the top layer first), the directories of the
+    /// objects and what the FUSE file system needs: a directory of its mount
+    /// for each layer, the data-only layers and the server's pidfd.  The
+    /// images are closed once the server has them (a descriptor is a scarce
+    /// thing with hundreds of layers).
+    fn served_lowers(
         &self,
         req: &MountRequest<'_>,
         p: &Prepared,
-        images: &[std::fs::File],
-    ) -> Result<velarx_runtime::imageserver::Served, ServeFailure> {
+        images: Vec<std::fs::File>,
+        mapped: bool,
+    ) -> Result<Lowers, ServeFailure> {
         use std::os::fd::AsFd;
-        use velarx_runtime::imageserver::{self, RootSpec};
+        use velarx_runtime::imageserver;
         let server = &self.options.server;
         let translate = req
             .translate
@@ -1620,19 +1552,6 @@ impl ComposefsDriver {
                 (Some(spec), fds)
             }
         };
-        let root = match req.purpose {
-            Purpose::Volume { .. } => None,
-            Purpose::Root => {
-                let paths = self.writable_paths(req.container);
-                Some(RootSpec {
-                    upper: paths.upper,
-                    work: paths
-                        .work
-                        .ok_or("the writable layer has no work directory")?,
-                    volatile: req.volatile,
-                })
-            }
-        };
         let id = req.container.id();
         let request = imageserver::Request {
             name: format!(
@@ -1653,8 +1572,6 @@ impl ComposefsDriver {
             verity: m.verity.clone(),
             enforce: req.verity.enforced(),
             run_root: server.run_root.clone(),
-            label: req.label.map(str::to_string),
-            root,
             lazy,
             debug: tracing::enabled!(tracing::Level::DEBUG),
         };
@@ -1667,8 +1584,46 @@ impl ComposefsDriver {
             .chain(lazy_fds.profile_dir.iter().map(|f| f.as_fd()))
             .collect();
         let log = req.container.bundle().join(imageserver::LOG_FILE);
-        imageserver::start(&server.program, &request, &lowest_first, &rest, &log)
-            .map_err(|e| e.to_string().into())
+        let served = imageserver::start(&server.program, &request, &lowest_first, &rest, &log)
+            .map_err(|e| e.to_string())?;
+        drop((lazy_fds, images));
+        let mount = Arc::new(served.mount);
+        let lower = |sub: String| Lower {
+            mount: mount.clone(),
+            sub,
+            mapped,
+        };
+        let datas = match served.reply.through_fuse {
+            true => vec![lower(velarx_fuse::erofs_tree::DATA_DIR.to_string())],
+            // (the directories of the objects are of this namespace: the
+            // overlay takes them as mounts of their own)
+            false => data
+                .iter()
+                .map(|d| {
+                    Ok(Lower {
+                        mount: Arc::new(velarx_runtime::imagemount::clone_fd(d.as_fd())?),
+                        sub: String::new(),
+                        mapped: false,
+                    })
+                })
+                .collect::<std::io::Result<_>>()
+                .map_err(ServeFailure::of_io)?,
+        };
+        Ok(Lowers {
+            lowers: (0..m.layers.len())
+                .rev()
+                .map(|i| lower(velarx_fuse::erofs_tree::layer_dir(i)))
+                .collect(),
+            datas,
+            verity: served.reply.verity,
+            stubs: match served.reply.lowest_stubs {
+                true => Stubs::Lowest,
+                false => Stubs::Every,
+            },
+            measured: None,
+            server: Some(served.server),
+            lease: None,
+        })
     }
 
     /// What the image server asks for the files of an image that is being
@@ -3593,132 +3548,6 @@ mod tests {
         d.writable_remove(&w).unwrap();
         assert!(!p.upper.exists() && !p.work.as_ref().unwrap().exists());
         assert!(d.writable_paths(&other).upper.is_dir());
-    }
-
-    /// The driver asks the kernel for the root of the process in its
-    /// directory of `/proc`: this process is not the one of a container
-    /// (with no upper directory yet), and a process that is gone is an
-    /// error (its pid was not checked).
-    #[tokio::test]
-    async fn the_root_of_a_process_is_read_in_its_proc_directory() {
-        let tmp = tempfile::tempdir().unwrap();
-        let d: Arc<dyn StorageDriver> = Arc::new(driver(tmp.path()).await);
-        let w = Writable::new("c", tmp.path().join("bundles/c"));
-        assert!(!d.is_root_of(&w, Path::new("/proc/self")).unwrap());
-        let err = d
-            .is_root_of(&w, &tmp.path().join("proc"))
-            .unwrap_err()
-            .into_io();
-        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-    }
-
-    /// The root of this process becomes a real overlay (as the kernel
-    /// shows it, with the upper directory among its options) of the
-    /// container whose bundle directory is named `name` (bytes the table
-    /// writes as escapes, or that are not UTF-8): the driver says it is the
-    /// root of that container, and not of another one.  In a process of its
-    /// own, which `in_child` makes.
-    fn the_root_is_the_overlay_of(name: &[u8], through_a_link: bool) {
-        use rustix::mount::{
-            fsconfig_create, fsconfig_set_fd, fsconfig_set_flag, fsconfig_set_string, fsmount,
-            fsopen, move_mount, FsMountFlags, FsOpenFlags, MountAttrFlags, MoveMountFlags,
-        };
-        use std::os::unix::ffi::OsStrExt;
-        if !velarx_base::testing::private_namespace() {
-            return;
-        }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let d = rt.block_on(driver(tmp.path()));
-        let (lower, root) = (tmp.path().join("lower"), tmp.path().join("root"));
-        for dir in [&lower, &root] {
-            std::fs::create_dir(dir).unwrap();
-        }
-        // (the bundles are where a link leads, as with a store whose
-        // root is a link)
-        let bundles = if through_a_link {
-            std::fs::create_dir(tmp.path().join("real")).unwrap();
-            std::os::unix::fs::symlink("real", tmp.path().join("link")).unwrap();
-            tmp.path().join("link")
-        } else {
-            tmp.path().to_path_buf()
-        };
-        let make = |n: &[u8]| {
-            let w = Writable::new("c", bundles.join(std::ffi::OsStr::from_bytes(n)));
-            d.writable_create(&w, None, &WritableOptions::default(), None)
-                .unwrap();
-            w
-        };
-        let mine = make(name);
-        // (another container, and one whose directory starts like it)
-        let others = [make(b"other"), make(&[name, b"2"].concat())];
-        let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
-        let fs = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC).unwrap();
-        let paths = d.writable_paths(&mine);
-        fsconfig_set_string(&fs, c"lowerdir", c(&lower)).unwrap();
-        // (a string would be unescaped by the kernel: a descriptor is the
-        // directory)
-        let dir = |p: &Path| {
-            rustix::fs::open(
-                p,
-                rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY,
-                rustix::fs::Mode::empty(),
-            )
-            .unwrap()
-        };
-        fsconfig_set_fd(&fs, c"upperdir", dir(&paths.upper)).unwrap();
-        fsconfig_set_fd(&fs, c"workdir", dir(paths.work.as_ref().unwrap())).unwrap();
-        fsconfig_set_flag(&fs, c"userxattr").unwrap();
-        fsconfig_create(&fs).unwrap();
-        let m = fsmount(&fs, FsMountFlags::FSMOUNT_CLOEXEC, MountAttrFlags::empty()).unwrap();
-        move_mount(
-            &m,
-            "",
-            rustix::fs::CWD,
-            &root,
-            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
-        )
-        .unwrap();
-        // (what the process needs of `/proc` stays reachable)
-        std::fs::create_dir(root.join("proc")).unwrap();
-        rustix::mount::mount_bind_recursive("/proc", root.join("proc")).unwrap();
-        // (the driver resolves the upper directory in the root it has: the
-        // directories of the test are in it where they were)
-        let here = root.join(tmp.path().strip_prefix("/").unwrap());
-        std::fs::create_dir_all(&here).unwrap();
-        rustix::mount::mount_bind_recursive(tmp.path(), &here).unwrap();
-        rustix::process::chroot(&root).unwrap();
-        std::env::set_current_dir("/").unwrap(); // child-only
-        let proc_dir = Path::new("/proc/self");
-        assert!(d.is_root_of(&mine, proc_dir).unwrap());
-        for other in &others {
-            assert!(!d.is_root_of(other, proc_dir).unwrap());
-        }
-    }
-
-    #[test]
-    fn the_root_of_a_process_is_the_overlay_of_its_container() {
-        velarx_base::testing::in_child(|| the_root_is_the_overlay_of(b"plain", false));
-    }
-
-    /// The kernel shows the upper directory without the links of its
-    /// path, so a store whose root is a link has its root all the same.
-    #[test]
-    fn a_bundle_path_through_a_link_is_the_root_all_the_same() {
-        velarx_base::testing::in_child(|| the_root_is_the_overlay_of(b"plain", true));
-    }
-
-    #[test]
-    fn a_bundle_path_the_table_escapes_is_the_root_all_the_same() {
-        velarx_base::testing::in_child(|| the_root_is_the_overlay_of(b"a b\tc\nd\\e,x=y", false));
-    }
-
-    #[test]
-    fn a_bundle_path_that_is_not_utf8_is_the_root_too() {
-        velarx_base::testing::in_child(|| the_root_is_the_overlay_of(b"n\xffn", false));
     }
 
     fn set_xattr(path: &Path, name: &str, value: &[u8]) -> bool {

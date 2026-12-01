@@ -20,7 +20,7 @@
 //!
 //! What the suite asks of a driver is the contract of the trait as the
 //! engine uses it: it pulls layers and keeps them readable (byte for byte
-//! as their diff id says), it answers `mounts` of the root and `image_view` for the
+//! as their diff id says), it answers `roots` of the root and `image_view` for the
 //! layers it has and a [`DriverError`] of the right kind for those it has
 //! not, it collects and measures what it holds, it keeps the writable layer
 //! of a container and says what the container changed in it as the tar of a
@@ -56,14 +56,12 @@
 //! - a collection keeps what a live container (its writable layer) and a pull
 //!   in progress use (`Keep::pulls`);
 //! - a kernel mount (the status says `kernel mount: yes`) is only for root;
-//! - the root of a container is found by what `Subject::proc_root` makes of
-//!   a `/proc/PID` directory: its `root`, a mount or a link;
 //! - the objects of the `FileStore` the pull writes are the engine's to
 //!   scan (`objects::objects`); `leftovers` names only the driver's own
 //!   temporary files and `Usage::artifacts` what the driver made, with the
 //!   state of an image (`Subject::image_state`) counted there;
 //! - what `writable_create` and `image_volume_create` say a mount will be
-//!   ([`Planned`]) is what `mounts` gives at every start
+//!   ([`Planned`]) is what `roots` gives at every start
 //!   (`the_plan_of_a_create_is_the_plan_of_every_start`);
 //! - `max_layers` counts the driver's own layers, at most four of them;
 //! - `writable_root` is a directory descriptor of the layer's root (an error
@@ -101,11 +99,6 @@ use velarx_types::{ImageResult, OciDescriptor};
 /// test).
 pub type Factory = Box<dyn Fn(PathBuf) -> BoxFuture<'static, Subject> + Send + Sync>;
 
-/// Make the directory `/proc/PID` of a process (a scratch directory with what
-/// the driver reads there) that of a process whose root is the layer
-/// (`Some`: its paths) or another file system's (`None`).
-pub type ProcRoot = Box<dyn Fn(&Path, Option<&WritablePaths>) + Send + Sync>;
-
 /// A driver and what the cases look at around it.
 pub struct Subject {
     pub driver: Arc<dyn StorageDriver>,
@@ -121,14 +114,14 @@ pub struct Subject {
     /// Damage the artifact the driver made of a layer so that `check` finds
     /// it; false when there is nothing to damage.
     pub damage: Box<dyn Fn(&LayerKey) -> bool + Send + Sync>,
-    /// What a process of the container's root looks like in its `/proc`
-    /// directory (an overlay's mount, the root of a directory driver).
-    pub proc_root: ProcRoot,
     /// Make the state the driver keeps of an image while its containers run
     /// (composefs: the startup profile its FUSE server records), which
     /// `remove_image` forgets and `collect` keeps for a kept image; false
     /// when the driver keeps none.
     pub image_state: Box<dyn Fn(&str) -> bool + Send + Sync>,
+    /// The mounts the engine makes of what a driver answers to
+    /// [`ContainerRoots::roots`]: the overlays of its [`Root::Lowers`].
+    pub stack: fn(&dyn StorageDriver, &MountsRequest<'_>) -> DriverResult<Mounts>,
 }
 
 /// What a case says when it stops for what the host lacks.
@@ -755,7 +748,7 @@ fn plan_of(s: &Subject, req: &MountRequest<'_>) -> DriverResult<Rootfs> {
             None,
         )?;
     }
-    let r = rootfs_plan_of(&*s.driver, &req)?;
+    let r = rootfs_plan_of(s, &*s.driver, &req)?;
     check_server(&r);
     Ok(r)
 }
@@ -777,18 +770,22 @@ pub(crate) fn check_server(r: &Rootfs) {
     );
 }
 
-/// The answer of `mounts` for the root file system `req` alone.
-fn rootfs_plan_of<T: StorageDriver + ?Sized>(
-    driver: &T,
+/// The answer of `roots` of `driver` for the root file system `req` alone, as
+/// the engine stacks it.
+fn rootfs_plan_of(
+    s: &Subject,
+    driver: &dyn StorageDriver,
     req: &MountRequest<'_>,
 ) -> DriverResult<Rootfs> {
-    driver
-        .mounts(&MountsRequest {
+    (s.stack)(
+        driver,
+        &MountsRequest {
             root: Some(req.clone()),
             volumes: Vec::new(),
-        })?
-        .root
-        .ok_or_else(|| DriverError::storage(driver.name(), "the driver gave no root"))
+        },
+    )?
+    .root
+    .ok_or_else(|| DriverError::storage(driver.name(), "the driver gave no root"))
 }
 
 /// The container the plans of the cases are of.
@@ -3123,7 +3120,7 @@ pub async fn a_lazy_layer_waits_and_is_completed(f: &Factory) {
     drop(desc);
 }
 
-// the root file system (`mounts` of a root, the plan of `writable_create`)
+// the root file system (`roots` of a root, the plan of `writable_create`)
 
 pub async fn rootfs_plan_of_a_request(f: &Factory) {
     let (_tmp, s) = begin!(f, "rootfs_plan_of_a_request");
@@ -3164,7 +3161,7 @@ pub async fn rootfs_plan_of_a_request(f: &Factory) {
 
 /// What `writable_create` says the root will be ([`Planned`]: the engine
 /// writes the plan of the bundle from it, and labels the files when the
-/// mount does not carry the label) is what `mounts` gives at every start;
+/// mount does not carry the label) is what `roots` gives at every start;
 /// with no image (`--rootfs`) there is nothing to say.
 pub async fn the_plan_of_a_create_is_the_plan_of_every_start(f: &Factory) {
     let (_tmp, s) = begin!(f, "the_plan_of_a_create_is_the_plan_of_every_start");
@@ -3456,7 +3453,7 @@ pub async fn the_kernel_mounts_what_the_status_says(f: &Factory) {
         "the status says the kernel mounts"
     );
     for _ in 0..2 {
-        let r = rootfs_plan_of(&*kernel, &req).unwrap();
+        let r = rootfs_plan_of(&s, &*kernel, &req).unwrap();
         // a mount the driver made comes with its descriptor, the first one,
         // and no process serves it: the kernel does
         let RootfsPlan::MountFd(m) = &r.plan;
@@ -3471,7 +3468,7 @@ pub async fn the_kernel_mounts_what_the_status_says(f: &Factory) {
     let mut lazy = img.clone();
     lazy.is_lazy = true;
     if kernel.capabilities().lazy {
-        let r = rootfs_plan_of(&*kernel, &request(&lazy, &layers)).unwrap();
+        let r = rootfs_plan_of(&s, &*kernel, &request(&lazy, &layers)).unwrap();
         assert!(r.server.is_some(), "a process serves an image being pulled");
     }
     // and the default driver of the subject (not set to mount) does not
@@ -3527,7 +3524,7 @@ pub async fn an_enforced_mount_carries_what_the_driver_measured(f: &Factory) {
             Some(&ask(&accepted)),
         )
         .expect("writable_create");
-    let r = rootfs_plan_of(&*kernel, &ask(&accepted)).unwrap();
+    let r = rootfs_plan_of(&s, &*kernel, &ask(&accepted)).unwrap();
     // (a store the kernel's EROFS does not mount, a tmpfs, is left to the
     // monitor: no mount, and nothing claimed)
     let mounted = matches!(r.plan, RootfsPlan::MountFd(_));
@@ -3549,12 +3546,12 @@ pub async fn an_enforced_mount_carries_what_the_driver_measured(f: &Factory) {
             .map(|(i, _)| vec![format!("sha256:{:064x}", i + 1)])
             .collect();
         let e = expect_err(
-            rootfs_plan_of(&*kernel, &ask(&wrong)),
+            rootfs_plan_of(&s, &*kernel, &ask(&wrong)),
             "a digest that is not the image's",
         );
         assert!(matches!(e.kind, DriverErrorKind::Corrupt { .. }), "{e:?}");
         let e = expect_err(
-            rootfs_plan_of(&*kernel, &ask(&[])),
+            rootfs_plan_of(&s, &*kernel, &ask(&[])),
             "no list of digests for the layers",
         );
         assert!(matches!(e.kind, DriverErrorKind::Storage), "{e:?}");
@@ -4606,30 +4603,6 @@ pub async fn writable_layer_owner_and_limits(f: &Factory) {
     d.writable_remove(&w).unwrap();
 }
 
-pub async fn the_root_of_a_container_is_found(f: &Factory) {
-    let (_tmp, s) = begin!(f, "the_root_of_a_container_is_found");
-    let d = &s.driver;
-    let w = Writable::new("r", s.dir.join("bundles/r"));
-    d.writable_create(&w, None, &WritableOptions::default(), None)
-        .unwrap();
-    let proc_dir = s.dir.join("proc");
-    std::fs::create_dir_all(&proc_dir).unwrap();
-    // a process whose root cannot be told is an error, not "no"
-    let e = expect_err(d.is_root_of(&w, &proc_dir), "no root");
-    of_driver(&s, &e);
-    assert!(matches!(e.kind, DriverErrorKind::Io(_)), "{e:?}");
-    // a process of another root
-    (s.proc_root)(&proc_dir, None);
-    assert!(!d.is_root_of(&w, &proc_dir).unwrap());
-    // the root of the container, and not of another one
-    let other = Writable::new("r2", s.dir.join("bundles/r2"));
-    d.writable_create(&other, None, &WritableOptions::default(), None)
-        .unwrap();
-    (s.proc_root)(&proc_dir, Some(&paths(&s, &w)));
-    assert!(d.is_root_of(&w, &proc_dir).unwrap());
-    assert!(!d.is_root_of(&other, &proc_dir).unwrap());
-}
-
 // diff, changes, apply, stopped view
 
 /// What the container did in its layer (the lowest layer is its image).
@@ -5633,7 +5606,6 @@ macro_rules! conformance_suite_with {
             mounts_gives_a_new_descriptor_at_each_call,
             removing_a_container_removes_its_volumes,
             the_idmap_of_a_mount_is_what_was_asked,
-            the_root_of_a_container_is_found,
             diff_is_the_tar_of_what_the_container_changed,
             diff_applies_the_options_of_ids_and_times,
             changes_list_what_diff_writes,

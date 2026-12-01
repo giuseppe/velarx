@@ -83,58 +83,38 @@ pub fn refuses_a_file(e: &io::Error) -> bool {
 
 /// What a kernel mount is made of: the EROFS images of the layers, each
 /// mounted, the top one first, and the directories of the files of the
-/// store, the data-only layers; for a container with a user namespace, with
-/// its mapping on all.  The descriptors that keep the idmapped mounts are
-/// `keep`.
+/// store, the data-only layers, each as a detached mount of its own; for a
+/// container with a user namespace, with its mapping on all.
 pub struct Parts {
     pub metas: Vec<OwnedFd>,
-    pub files: Vec<PathBuf>,
-    keep: Vec<OwnedFd>,
+    pub files: Vec<OwnedFd>,
 }
 
 impl Parts {
     /// The mounts of the images `metas` (the top layer first) and the open
     /// directories `data` of the objects.
-    pub fn new(metas: Vec<OwnedFd>, data: Vec<OwnedFd>) -> Self {
-        let files = data.iter().map(velarx_sys::fd::proc_path).collect();
-        Self {
-            metas,
-            files,
-            keep: data,
-        }
+    pub fn new(metas: Vec<OwnedFd>, data: Vec<OwnedFd>) -> io::Result<Self> {
+        let files = data
+            .iter()
+            .map(|d| clone_fd(d.as_fd()))
+            .collect::<io::Result<_>>()?;
+        Ok(Self { metas, files })
     }
 
     /// The mapping `t` on every image and every directory of objects: the
     /// owners of the files are ids of the container.
     pub fn idmapped(&mut self, t: &velarx_fuse::IdTranslate) -> io::Result<()> {
         let userns = holder_userns(t)?;
-        for meta in &self.metas {
-            crate::userns::idmap_mount(meta.as_fd(), userns.as_fd())
-                .map_err(|e| io_err(format!("idmapping the image: {e}")))?;
-        }
-        for dir in self.files.iter_mut() {
-            let fd = crate::userns::create_idmapped_mount_fd(dir, userns.as_fd())
-                .map_err(|e| io_err(format!("idmapping the files of {}: {e}", dir.display())))?;
-            *dir = velarx_sys::fd::proc_path(&fd);
-            self.keep.push(fd);
+        for (what, mount) in self
+            .metas
+            .iter()
+            .map(|m| ("the image", m))
+            .chain(self.files.iter().map(|f| ("the files", f)))
+        {
+            crate::userns::idmap_mount(mount.as_fd(), userns.as_fd())
+                .map_err(|e| io_err(format!("idmapping {what}: {e}")))?;
         }
         Ok(())
-    }
-
-    /// The paths the overlay names the images by.
-    pub fn meta_paths(&self) -> Vec<String> {
-        self.metas
-            .iter()
-            .map(|f| velarx_sys::fd::proc_str(&f))
-            .collect()
-    }
-
-    /// The paths the overlay names the data-only layers by.
-    pub fn data_paths(&self) -> Vec<String> {
-        self.files
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect()
     }
 }
 
@@ -163,28 +143,45 @@ pub fn mount_erofs(image: &std::fs::File, share: bool) -> io::Result<OwnedFd> {
     .map_err(|e| failed("fsmount(erofs)", e))
 }
 
-/// The EROFS file system of the open image `image`, not yet mounted: the
-/// kernel keeps the open file as its source for as long as the file system
-/// exists, so the lock the image holds
-/// ([`velarx_fuse::composefs::open_layer_image`]) is held by the mount and
-/// the collection finds the layer in use.  The file system may refuse the
-/// call ([`refuses_a_file`]).  With `share` (the feature
-/// `erofs-superblock-share`; a kernel without it refuses the option) the
-/// mounts of the same image with the same options are one superblock, which
-/// keeps the first open file (and its lock) until the last of them is
-/// unmounted.
+/// The EROFS file system of the open image `image`, not yet mounted.  The
+/// kernel opens the file by the path of its descriptor and keeps its own
+/// open file, not ours: the lock the image holds
+/// ([`velarx_fuse::composefs::open_layer_image`]) is not held by the mount,
+/// and whoever must keep the layer in use holds it ([`lease`]).  The file
+/// system may refuse the call ([`refuses_a_file`]).  With `share` (the
+/// feature `erofs-superblock-share`; a kernel without it refuses the
+/// option) the mounts of the same image with the same options are one
+/// superblock.
 pub fn erofs_of_file(image: &std::fs::File, share: bool) -> io::Result<std::os::fd::OwnedFd> {
-    use rustix::mount::{fsconfig_create, fsconfig_set_fd, fsconfig_set_flag, fsopen, FsOpenFlags};
+    use rustix::mount::{
+        fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsopen, FsOpenFlags,
+    };
     let erofs =
         fsopen("erofs", FsOpenFlags::FSOPEN_CLOEXEC).map_err(|e| failed("fsopen(erofs)", e))?;
-    fsconfig_set_fd(erofs.as_fd(), "source", image.as_fd())
-        .map_err(|e| failed("fsconfig(source)", e))?;
+    fsconfig_set_string(
+        erofs.as_fd(),
+        "source",
+        velarx_sys::fd::proc_str(&image.as_fd()),
+    )
+    .map_err(|e| failed("fsconfig(source)", e))?;
     if share {
         fsconfig_set_flag(erofs.as_fd(), "superblock_share")
             .map_err(|e| failed("fsconfig(superblock_share)", e))?;
     }
     fsconfig_create(erofs.as_fd()).map_err(|e| failed("fsconfig_create(erofs)", e))?;
     Ok(erofs)
+}
+
+/// One descriptor that keeps the shared locks of the open `images` for as
+/// long as it is open: the files wait in a socket nobody reads, which keeps
+/// the open files, and so their locks, however many the layers are.
+pub fn lease(images: &[std::fs::File]) -> io::Result<OwnedFd> {
+    let (keep, hold) = std::os::unix::net::UnixStream::pair()?;
+    for chunk in images.chunks(velarx_sys::scm::MAX_PER_MESSAGE) {
+        let fds: Vec<_> = chunk.iter().map(AsFd::as_fd).collect();
+        velarx_sys::scm::send(&hold, b"+", &fds)?;
+    }
+    Ok(keep.into())
 }
 
 /// The options of an overlay whose layers are stubs that redirect to
@@ -238,8 +235,8 @@ pub fn option_error(key: &str, value: &str, e: rustix::io::Errno) -> io::Error {
 /// redirect to the data-only layers `datas` (`stub_options`); with the
 /// SELinux context `label`.
 pub fn readonly_overlay(
-    lowers: &[String],
-    datas: &[String],
+    lowers: &[Layer<'_>],
+    datas: &[Layer<'_>],
     verity: &str,
     userxattr: bool,
     stubs: Stubs,
@@ -249,40 +246,37 @@ pub fn readonly_overlay(
         fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, FsMountFlags,
         FsOpenFlags, MountAttrFlags,
     };
-    use std::os::fd::AsFd;
-    let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
-    let fs =
-        fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC).map_err(|e| fail("fsopen(overlay)", e))?;
-    for (key, dir) in lowers
-        .iter()
-        .map(|d| ("lowerdir+", d))
-        .chain(datas.iter().map(|d| ("datadir+", d)))
-    {
-        set_dir(fs.as_fd(), key, Path::new(dir))?;
-    }
-    for (key, value) in stub_options(
-        verity,
-        userxattr,
-        needs_followdata(userxattr, stubs, lowers.len(), datas.len()),
-    ) {
-        fsconfig_set_string(fs.as_fd(), key, value).map_err(|e| option_error(key, value, e))?;
-    }
-    if userxattr {
-        fsconfig_set_flag(fs.as_fd(), "userxattr").map_err(|e| fail("fsconfig(userxattr)", e))?;
-    }
-    if let Some(label) = label {
-        fsconfig_set_string(fs.as_fd(), "context", label)
-            .map_err(|e| fail("fsconfig(context)", e))?;
-    }
-    fsconfig_set_flag(fs.as_fd(), "ro").map_err(|e| fail("fsconfig(ro)", e))?;
-    fsconfig_create(fs.as_fd()).map_err(|e| fail("fsconfig_create(overlay)", e))?;
-    let mounted = fsmount(
-        fs.as_fd(),
-        FsMountFlags::FSMOUNT_CLOEXEC,
-        MountAttrFlags::MOUNT_ATTR_RDONLY | MountAttrFlags::MOUNT_ATTR_NODEV,
-    )
-    .map_err(|e| fail("fsmount(overlay)", e))?;
-    Ok(mounted)
+    let mut stack = Stack::default();
+    let layers = stack.layers(lowers, datas);
+    stack.run(|_| {
+        let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
+        let fs = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)
+            .map_err(|e| fail("fsopen(overlay)", e))?;
+        set_layers(fs.as_fd(), &layers)?;
+        for (key, value) in stub_options(
+            verity,
+            userxattr,
+            needs_followdata(userxattr, stubs, lowers.len(), datas.len()),
+        ) {
+            fsconfig_set_string(fs.as_fd(), key, value).map_err(|e| option_error(key, value, e))?;
+        }
+        if userxattr {
+            fsconfig_set_flag(fs.as_fd(), "userxattr")
+                .map_err(|e| fail("fsconfig(userxattr)", e))?;
+        }
+        if let Some(label) = label {
+            fsconfig_set_string(fs.as_fd(), "context", label)
+                .map_err(|e| fail("fsconfig(context)", e))?;
+        }
+        fsconfig_set_flag(fs.as_fd(), "ro").map_err(|e| fail("fsconfig(ro)", e))?;
+        fsconfig_create(fs.as_fd()).map_err(|e| fail("fsconfig_create(overlay)", e))?;
+        fsmount(
+            fs.as_fd(),
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_RDONLY | MountAttrFlags::MOUNT_ATTR_NODEV,
+        )
+        .map_err(|e| fail("fsmount(overlay)", e))
+    })
 }
 
 /// The flags of the overlay of the root file system.
@@ -334,8 +328,8 @@ pub fn mtab_link(root: std::os::fd::BorrowedFd<'_>) -> rustix::io::Result<()> {
 /// plain directories.  With `volatile` the kernel does not sync the upper
 /// layer: the container is thrown away.
 pub struct RootOverlay<'a> {
-    pub lowers: &'a [String],
-    pub datas: &'a [String],
+    pub lowers: &'a [Layer<'a>],
+    pub datas: &'a [Layer<'a>],
     pub upper: &'a Path,
     pub work: &'a Path,
     pub verity: Option<&'a str>,
@@ -346,22 +340,213 @@ pub struct RootOverlay<'a> {
     pub label: Option<&'a str>,
 }
 
-/// Give the directory `path` to the overlay being made (`fs`) as its
-/// `key` (a layer, `upperdir`, `workdir`) by descriptor: a string is at
-/// most 256 bytes, too short for a path deep in a store.
-pub(crate) fn set_dir(fs: BorrowedFd<'_>, key: &str, path: &Path) -> io::Result<()> {
+/// A directory of an overlay: the directory `sub` of the detached mount
+/// `mount` (empty: its root).  An overlay uses the mount up: it is attached
+/// in the namespace of `Stack::run` and goes with it, and only a mount of
+/// the caller's namespace could be copied instead (before Linux 6.15).
+pub struct Layer<'a> {
+    pub mount: BorrowedFd<'a>,
+    pub sub: String,
+}
+
+impl<'a> Layer<'a> {
+    /// The root of the detached mount `mount`.
+    pub fn root(mount: BorrowedFd<'a>) -> Self {
+        Self {
+            mount,
+            sub: String::new(),
+        }
+    }
+}
+
+/// A detached mount of the directory open as `dir`: how a directory of
+/// this namespace joins an overlay.
+pub fn clone_fd(dir: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    use rustix::mount::{open_tree, OpenTreeFlags};
+    open_tree(
+        dir,
+        "",
+        OpenTreeFlags::OPEN_TREE_CLONE
+            | OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | OpenTreeFlags::AT_EMPTY_PATH,
+    )
+    .map_err(|e| io_err(format!("open_tree failed: {e}")))
+}
+
+/// `clone_fd` of the directory `path`.
+pub fn clone_dir(path: &Path) -> io::Result<OwnedFd> {
     use rustix::fs::{open, Mode, OFlags};
-    let fail = |what: &str, e: rustix::io::Errno| {
-        io_err(format!("{what}({key} {}) failed: {e}", path.display()))
-    };
     let dir = open(
         path,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| fail("open", e))?;
-    // (the overlay holds the directory itself: the descriptor can go)
-    rustix::mount::fsconfig_set_fd(fs, key, dir.as_fd()).map_err(|e| fail("fsconfig", e))
+    .map_err(|e| io_err(format!("open {} failed: {e}", path.display())))?;
+    clone_fd(dir.as_fd())
+}
+
+/// The detached mounts an overlay is made over, each with the name of its
+/// directory in the mount namespace the overlay is made in ([`Stack::run`]).
+///
+/// The kernel takes the directories of an overlay only as names of mounts of
+/// the namespace of the caller: a detached mount is not one (before Linux
+/// 6.15), and a descriptor is a name only from Linux 6.13.  So the mounts are
+/// attached, each as a short name, in a namespace that goes away with the
+/// thread that made the overlay; the overlay keeps its own copies of them.
+#[derive(Default)]
+pub(crate) struct Stack<'a> {
+    /// The mounts of the layers, each with its name.
+    mounts: Vec<(BorrowedFd<'a>, String)>,
+    /// The upper and the work directory.
+    writable: Option<(PathBuf, PathBuf)>,
+}
+
+impl<'a> Stack<'a> {
+    /// The name of `layer`: its mount's (attached under its place, the
+    /// first time) and its directory in it.
+    pub(crate) fn layer(&mut self, layer: &Layer<'a>) -> String {
+        use std::os::fd::AsRawFd;
+        let given = layer.mount.as_raw_fd();
+        let at = match self.mounts.iter().position(|(m, _)| m.as_raw_fd() == given) {
+            Some(n) => n,
+            None => {
+                self.mounts
+                    .push((layer.mount, self.mounts.len().to_string()));
+                self.mounts.len() - 1
+            }
+        };
+        let name = &self.mounts[at].1;
+        match layer.sub.is_empty() {
+            true => name.clone(),
+            false => format!("{name}/{}", layer.sub),
+        }
+    }
+
+    /// The names of the layers, the lower ones and then the data-only ones,
+    /// with the key each is given by.
+    fn layers(&mut self, lowers: &[Layer<'a>], datas: &[Layer<'a>]) -> Vec<(&'static str, String)> {
+        lowers
+            .iter()
+            .map(|l| ("lowerdir+", l))
+            .chain(datas.iter().map(|l| ("datadir+", l)))
+            .map(|(key, l)| (key, self.layer(l)))
+            .collect()
+    }
+
+    /// The upper and the work directory of the overlay, which `build` of
+    /// [`Stack::run`] gets by their names.
+    pub(crate) fn writable(&mut self, upper: &Path, work: &Path) {
+        self.writable = Some((upper.into(), work.into()));
+    }
+
+    /// `build` in a mount namespace made for it, where the mounts are
+    /// attached under their names, which are relative to the directory the
+    /// namespace has as its root.  The namespace is the thread's own, and
+    /// it is gone with the thread.
+    ///
+    /// `build` gets `upperdir` and `workdir` with their names: the
+    /// directories are opened in the namespace and named
+    /// `/proc/self/fd/N`, whatever their paths are (a string is at most
+    /// 256 bytes, and the kernel reads a backslash as an escape).
+    pub(crate) fn run<R: Send>(
+        self,
+        build: impl FnOnce(&[(&str, String)]) -> io::Result<R> + Send,
+    ) -> io::Result<R> {
+        use rustix::mount::{
+            fsconfig_create, fsmount, fsopen, mount_change, move_mount, FsMountFlags, FsOpenFlags,
+            MountAttrFlags, MountPropagationFlags, MoveMountFlags,
+        };
+        let enter = || -> io::Result<Vec<(&str, OwnedFd)>> {
+            let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
+            velarx_sys::ns::unshare(rustix::thread::UnshareFlags::NEWNS)?;
+            // (after the unshare: the kernel takes as a layer a mount of the
+            // namespace of the caller, and a directory opened before is on a
+            // mount of the namespace this one was copied from)
+            let open = |dir: &Path| {
+                rustix::fs::open(
+                    dir,
+                    rustix::fs::OFlags::PATH
+                        | rustix::fs::OFlags::DIRECTORY
+                        | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )
+                .map_err(|e| io_err(format!("open {} failed: {e}", dir.display())))
+            };
+            let writable = match &self.writable {
+                Some((upper, work)) => vec![("upperdir", open(upper)?), ("workdir", open(work)?)],
+                None => Vec::new(),
+            };
+            // (what is attached below must not reach the namespace it was
+            // copied from)
+            mount_change(
+                "/",
+                MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+            )
+            .map_err(|e| fail("mount_change", e))?;
+            // a file system of directories to hold the mounts, over the root
+            let tmpfs = fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC)
+                .map_err(|e| fail("fsopen(tmpfs)", e))?;
+            fsconfig_create(tmpfs.as_fd()).map_err(|e| fail("fsconfig_create(tmpfs)", e))?;
+            let top = fsmount(
+                tmpfs.as_fd(),
+                FsMountFlags::FSMOUNT_CLOEXEC,
+                MountAttrFlags::MOUNT_ATTR_NODEV
+                    | MountAttrFlags::MOUNT_ATTR_NOSUID
+                    | MountAttrFlags::MOUNT_ATTR_NOEXEC,
+            )
+            .map_err(|e| fail("fsmount(tmpfs)", e))?;
+            let attach = |mount: BorrowedFd<'_>, at: &str| {
+                move_mount(
+                    mount,
+                    "",
+                    rustix::fs::CWD,
+                    at,
+                    MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+                )
+                .map_err(|e| fail(&format!("move_mount({at})"), e))
+            };
+            attach(top.as_fd(), "/")?;
+            // (a lookup of `/` stays on the mount that was covered, the root
+            // of the thread, so `/proc` is still where it was: the
+            // descriptor of the new one is the way in)
+            rustix::process::fchdir(&top).map_err(|e| fail("fchdir", e))?;
+            for (mount, name) in &self.mounts {
+                rustix::fs::mkdir(name.as_str(), rustix::fs::Mode::from_raw_mode(0o755))
+                    .map_err(|e| fail(&format!("mkdir({name})"), e))?;
+                attach(*mount, name)?;
+            }
+            Ok(writable)
+        };
+        std::thread::scope(|s| {
+            std::thread::Builder::new()
+                .spawn_scoped(s, || {
+                    use std::os::fd::AsRawFd;
+                    // (open while the overlay is made)
+                    let writable = enter()?;
+                    let names: Vec<_> = writable
+                        .iter()
+                        .map(|(key, dir)| (*key, format!("/proc/self/fd/{}", dir.as_raw_fd())))
+                        .collect();
+                    build(&names)
+                })?
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
+    }
+}
+
+/// Give the overlay being made (`fs`) its layers, by the names `Stack` gave.
+pub(crate) fn set_layers(fs: BorrowedFd<'_>, layers: &[(&str, String)]) -> io::Result<()> {
+    layers
+        .iter()
+        .try_for_each(|(key, name)| set_dir(fs, key, name))
+}
+
+/// Give the directory `name` to the overlay being made (`fs`) as its `key`
+/// (a layer, `upperdir`, `workdir`): a name of the stack.
+pub(crate) fn set_dir(fs: BorrowedFd<'_>, key: &str, name: &str) -> io::Result<()> {
+    rustix::mount::fsconfig_set_string(fs, key, name)
+        .map_err(|e| io_err(format!("fsconfig({key} {name}) failed: {e}")))
 }
 
 /// The writable overlay of `o`, detached.
@@ -379,50 +564,60 @@ pub fn writable_overlay(o: &RootOverlay<'_>) -> io::Result<OwnedFd> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
-    let fs_fd =
-        fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC).map_err(|e| fail("fsopen(overlay)", e))?;
+    let mut stack = Stack::default();
     // The layers one by one, the top one first; the data-only layers
     // last.
-    for (key, dir) in o
-        .lowers
-        .iter()
-        .map(|p| ("lowerdir+", p))
-        .chain(o.datas.iter().map(|p| ("datadir+", p)))
-    {
-        set_dir(fs_fd.as_fd(), key, Path::new(dir))?;
-    }
-    set_dir(fs_fd.as_fd(), "upperdir", o.upper)?;
-    set_dir(fs_fd.as_fd(), "workdir", o.work)?;
-    let followdata = needs_followdata(o.userxattr, o.stubs, o.lowers.len(), o.datas.len());
-    for (key, value) in o
-        .verity
-        .map(|v| stub_options(v, o.userxattr, followdata))
-        .unwrap_or_default()
-    {
-        fsconfig_set_string(fs_fd.as_fd(), key, value).map_err(|e| option_error(key, value, e))?;
-    }
-    for flag in overlay_flags(o.userxattr, o.volatile) {
-        fsconfig_set_flag(fs_fd.as_fd(), flag)
-            .map_err(|e| fail(&format!("fsconfig({flag})"), e))?;
-    }
-    if let Some(label) = o.label {
-        // every file of the overlay shows the label of the container
-        fsconfig_set_string(fs_fd.as_fd(), "context", label)
-            .map_err(|e| fail("fsconfig(context)", e))?;
-    }
-    fsconfig_create(fs_fd.as_fd()).map_err(|e| fail("fsconfig_create", e))?;
-    fsmount(
-        fs_fd.as_fd(),
-        FsMountFlags::FSMOUNT_CLOEXEC,
-        MountAttrFlags::MOUNT_ATTR_NODEV,
-    )
-    .map_err(|e| fail("fsmount", e))
+    let layers = stack.layers(o.lowers, o.datas);
+    stack.writable(o.upper, o.work);
+    stack.run(|writable| {
+        let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
+        let fs_fd = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)
+            .map_err(|e| fail("fsopen(overlay)", e))?;
+        set_layers(fs_fd.as_fd(), &layers)?;
+        set_layers(fs_fd.as_fd(), writable)?;
+        let followdata = needs_followdata(o.userxattr, o.stubs, o.lowers.len(), o.datas.len());
+        for (key, value) in o
+            .verity
+            .map(|v| stub_options(v, o.userxattr, followdata))
+            .unwrap_or_default()
+        {
+            fsconfig_set_string(fs_fd.as_fd(), key, value)
+                .map_err(|e| option_error(key, value, e))?;
+        }
+        for flag in overlay_flags(o.userxattr, o.volatile) {
+            fsconfig_set_flag(fs_fd.as_fd(), flag)
+                .map_err(|e| fail(&format!("fsconfig({flag})"), e))?;
+        }
+        if let Some(label) = o.label {
+            // every file of the overlay shows the label of the container
+            fsconfig_set_string(fs_fd.as_fd(), "context", label)
+                .map_err(|e| fail("fsconfig(context)", e))?;
+        }
+        fsconfig_create(fs_fd.as_fd()).map_err(|e| fail("fsconfig_create", e))?;
+        fsmount(
+            fs_fd.as_fd(),
+            FsMountFlags::FSMOUNT_CLOEXEC,
+            MountAttrFlags::MOUNT_ATTR_NODEV,
+        )
+        .map_err(|e| fail("fsmount", e))
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The detached mounts of the directories `paths`, and them as layers.
+    fn mounts(paths: &[String]) -> Vec<OwnedFd> {
+        paths
+            .iter()
+            .map(|p| clone_dir(Path::new(p)).unwrap())
+            .collect()
+    }
+
+    fn layers(mounts: &[OwnedFd]) -> Vec<Layer<'_>> {
+        mounts.iter().map(|m| Layer::root(m.as_fd())).collect()
+    }
 
     /// The upper layer of a container is never a lower layer: the kernel
     /// refuses the overlay of a root file system whose lower or data-only
@@ -442,9 +637,10 @@ mod tests {
             std::os::unix::fs::symlink(p("upper"), p("link")).unwrap();
             let (upper, work) = (p("upper"), p("work"));
             let mount = |lowers: &[String], datas: &[String]| {
+                let (lowers, datas) = (mounts(lowers), mounts(datas));
                 writable_overlay(&RootOverlay {
-                    lowers,
-                    datas,
+                    lowers: &layers(&lowers),
+                    datas: &layers(&datas),
                     upper: Path::new(&upper),
                     work: Path::new(&work),
                     verity: None,
@@ -467,37 +663,57 @@ mod tests {
         });
     }
 
-    /// The upper and work directories of a path over the 256 bytes of a
-    /// string for `fsconfig` are mounted: they go by descriptor.
+    /// Upper and work directories whose paths a string for `fsconfig`
+    /// could not carry are mounted, and the upper one is written: a path
+    /// over 256 bytes (also the part below the directory both are in), a
+    /// backslash, a comma, a blank, bytes that are not UTF-8.
     #[test]
-    fn an_upper_directory_with_a_long_path_is_mounted() {
+    fn upper_and_work_directories_of_any_path_are_mounted() {
+        use std::os::unix::ffi::OsStrExt;
         velarx_base::testing::in_child(|| {
             if !velarx_base::testing::private_namespace() {
                 return;
             }
             let d = tempfile::tempdir().unwrap();
+            let image = d.path().join("image");
+            std::fs::create_dir(&image).unwrap();
             let mut deep = d.path().to_path_buf();
             while deep.as_os_str().len() < 300 {
                 deep.push("d".repeat(50));
             }
-            let (image, upper, work) = (
-                d.path().join("image"),
-                deep.join("upper"),
-                deep.join("work"),
-            );
-            std::fs::create_dir(&image).unwrap();
-            writable_overlay(&RootOverlay {
-                lowers: &[image.to_string_lossy().into_owned()],
-                datas: &[],
-                upper: &upper,
-                work: &work,
-                verity: None,
-                userxattr: true,
-                volatile: false,
-                stubs: Stubs::Every,
-                label: None,
-            })
-            .unwrap();
+            let far = "e".repeat(200);
+            let odd = d
+                .path()
+                .join(std::ffi::OsStr::from_bytes(b"a\\b,c=d e\xffz"));
+            for (upper, work) in [
+                (
+                    deep.join(&far).join("upper"),
+                    deep.join(&far).join("w/work"),
+                ),
+                (odd.join("upper"), odd.join("work")),
+            ] {
+                let lowers = mounts(&[image.to_string_lossy().into_owned()]);
+                let m = writable_overlay(&RootOverlay {
+                    lowers: &layers(&lowers),
+                    datas: &[],
+                    upper: &upper,
+                    work: &work,
+                    verity: None,
+                    userxattr: true,
+                    volatile: false,
+                    stubs: Stubs::Every,
+                    label: None,
+                })
+                .unwrap();
+                rustix::fs::openat(
+                    &m,
+                    "new",
+                    rustix::fs::OFlags::CREATE | rustix::fs::OFlags::WRONLY,
+                    rustix::fs::Mode::from_raw_mode(0o644),
+                )
+                .unwrap();
+                assert!(upper.join("new").exists(), "{}", upper.display());
+            }
         });
     }
 
@@ -521,7 +737,8 @@ mod tests {
             }
             std::fs::create_dir(d.path().join("upper")).unwrap();
             std::fs::create_dir(d.path().join("work")).unwrap();
-            let (lowers, datas) = ([p("lower1"), p("lower2")], [p("data")]);
+            let (lowers, datas) = (mounts(&[p("lower1"), p("lower2")]), mounts(&[p("data")]));
+            let (lowers, datas) = (layers(&lowers), layers(&datas));
             writable_overlay(&RootOverlay {
                 lowers: &lowers,
                 datas: &datas,
@@ -534,7 +751,17 @@ mod tests {
                 label: None,
             })
             .unwrap();
-            readonly_overlay(&lowers, &datas, "off", true, Stubs::Every, None).unwrap();
+            // (an overlay uses its layers up: new mounts of them)
+            let (lowers, datas) = (mounts(&[p("lower1"), p("lower2")]), mounts(&[p("data")]));
+            readonly_overlay(
+                &layers(&lowers),
+                &layers(&datas),
+                "off",
+                true,
+                Stubs::Every,
+                None,
+            )
+            .unwrap();
         });
     }
 
@@ -631,14 +858,14 @@ mod tests {
         rustix::fs::flock(f, rustix::fs::FlockOperation::NonBlockingLockExclusive)
     }
 
-    /// The kernel mounts the open file as the `source` itself: the mount
-    /// holds the lock of the image with every descriptor of ours closed, for
-    /// as long as it exists.  A file system that cannot be read refuses the
-    /// call.
+    /// The kernel mounts the open image through its path in `/proc`, and
+    /// the mount does not hold the lock of the image: the lease does, for as
+    /// long as it is open, with every descriptor of ours closed.  A file
+    /// system that cannot be read refuses the call.
     /// (in a process of its own: a process that another test forks shares
     /// the open files, and their locks, until it runs its program)
     #[test]
-    fn the_kernel_mounts_the_open_image_and_keeps_its_lock() {
+    fn the_lease_keeps_the_lock_of_a_mounted_image() {
         velarx_base::testing::in_child(|| {
             let Some((dir, image)) = image_with_a_file() else {
                 return;
@@ -655,29 +882,63 @@ mod tests {
             };
             let root = mounted(&erofs);
             assert_eq!(read_f(&root), "contents");
+            let lease = lease(std::slice::from_ref(&file)).unwrap();
             drop(file);
             drop(erofs);
             assert_eq!(
                 exclusive_lock_of(&asker),
                 Err(rustix::io::Errno::WOULDBLOCK)
             );
-            drop(root);
+            assert_eq!(read_f(&root), "contents");
+            drop(lease);
             assert_eq!(exclusive_lock_of(&asker), Ok(()));
         });
     }
 
+    /// The lease of more images than one message of descriptors holds keeps
+    /// all their locks.
+    #[test]
+    fn a_lease_of_many_images_keeps_every_lock() {
+        velarx_base::testing::in_child(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let files: Vec<_> = (0..300)
+                .map(|i| {
+                    let path = dir.path().join(format!("{i}"));
+                    std::fs::write(&path, b"x").unwrap();
+                    let file = std::fs::File::open(&path).unwrap();
+                    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared).unwrap();
+                    (path, file)
+                })
+                .collect();
+            let held = lease(
+                &files
+                    .iter()
+                    .map(|(_, f)| f.try_clone().unwrap())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let paths: Vec<_> = files.iter().map(|(p, _)| p.clone()).collect();
+            drop(files);
+            for p in &paths {
+                let f = std::fs::File::open(p).unwrap();
+                assert!(exclusive_lock_of(&f).is_err());
+            }
+            drop(held);
+            for p in &paths {
+                let f = std::fs::File::open(p).unwrap();
+                assert_eq!(exclusive_lock_of(&f), Ok(()));
+            }
+        });
+    }
+
     /// Two mounts of one image with `superblock_share` are one superblock (one
-    /// device), which keeps the lock of the image taken by the first open until
-    /// the last of them is gone; a kernel without the option refuses it.
-    /// (in a process of its own, as the tests of the lock)
+    /// device); a kernel without the option refuses it.
     #[test]
     fn mounts_of_one_image_share_a_superblock_or_the_kernel_refuses() {
         velarx_base::testing::in_child(|| {
-            let Some((dir, image)) = image_with_a_file() else {
+            let Some((_dir, image)) = image_with_a_file() else {
                 return;
             };
-            std::fs::hard_link(&image, dir.path().join("kept.erofs")).unwrap();
-            let asker = std::fs::File::open(dir.path().join("kept.erofs")).unwrap();
             let file = velarx_fuse::composefs::open_layer_image(&image).unwrap();
             let other = velarx_fuse::composefs::open_layer_image(&image).unwrap();
             let first = match mount_erofs(&file, true) {
@@ -692,15 +953,8 @@ mod tests {
                 rustix::fs::fstat(&first).unwrap().st_dev,
                 rustix::fs::fstat(&second).unwrap().st_dev
             );
-            drop((file, other));
-            drop(first);
+            drop((file, other, first));
             assert_eq!(read_f(&second), "contents");
-            assert_eq!(
-                exclusive_lock_of(&asker),
-                Err(rustix::io::Errno::WOULDBLOCK)
-            );
-            drop(second);
-            assert_eq!(exclusive_lock_of(&asker), Ok(()));
         });
     }
 

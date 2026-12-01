@@ -83,6 +83,7 @@ fn is_mounted(pid: u32, at: &Path) -> Option<String> {
 fn plan(index: u32) -> String {
     RootfsPlan::MountFd(MountFd {
         server: false,
+        lease: false,
         fd_index: index,
         idmap: false,
     })
@@ -263,6 +264,7 @@ fn vol(index: u32, idmap: bool) -> Vol {
     Vol {
         plan: RootfsPlan::MountFd(MountFd {
             server: false,
+            lease: false,
             fd_index: index,
             idmap,
         })
@@ -619,10 +621,10 @@ fn a_volume_that_is_not_a_detached_mount_is_refused() {
                 &["image mount /data0", "names the mount descriptor 7"],
             ),
             (
-                "a place beyond 31",
-                32,
+                "a place beyond 47",
+                48,
                 Some(&dir),
-                &["imagevol/0.rootfs.json", "fd_index 32"],
+                &["imagevol/0.rootfs.json", "fd_index 48"],
             ),
             (
                 "the root's place",
@@ -804,6 +806,7 @@ fn the_idmap_of_the_root_maps_the_owners() {
         }
         let root_plan = RootfsPlan::MountFd(MountFd {
             server: false,
+            lease: false,
             fd_index: 0,
             idmap: true,
         })
@@ -1098,6 +1101,7 @@ fn a_container_starts_from_what_the_engine_asked_of_the_driver() {
                     p,
                     Some(RootfsPlan::MountFd(MountFd {
                         server: false,
+                        lease: false,
                         fd_index: first + n,
                         idmap: false
                     })),
@@ -1121,6 +1125,7 @@ fn served_plan(index: u32) -> String {
         fd_index: index,
         idmap: false,
         server: true,
+        lease: false,
     })
     .to_vec()
     .map(|b| String::from_utf8(b).unwrap())

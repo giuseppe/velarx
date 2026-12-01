@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The image volume API of the driver ([`ContainerRoots::image_volume_create`],
-//! [`ContainerRoots::mounts`], [`Capabilities::volume`]) and a test-only
+//! [`ContainerRoots::roots`], [`Capabilities::volume`]) and a test-only
 //! driver that has volumes, [`VolumeFake`]: it wraps a driver, gives the
 //! containers per-container volumes (a directory in the bundle, handed over as a
 //! descriptor, a new one at each call) and declares the ways of mapping ids it is
@@ -140,6 +140,7 @@ impl VolumeFake {
         Ok(Rootfs {
             plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                 server: false,
+                lease: false,
                 fd_index: 0,
                 idmap: idmap == IdmapDone::Mount,
             }),
@@ -149,6 +150,7 @@ impl VolumeFake {
             verity: crate::VerityDone::None,
             measured: Vec::new(),
             server: None,
+            lease: None,
         })
     }
 
@@ -156,6 +158,7 @@ impl VolumeFake {
         Ok(Rootfs {
             plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                 server: false,
+                lease: false,
                 fd_index: 0,
                 idmap: false,
             }),
@@ -169,6 +172,7 @@ impl VolumeFake {
             verity: crate::VerityDone::None,
             measured: Vec::new(),
             server: None,
+            lease: None,
         })
     }
 }
@@ -186,7 +190,7 @@ forward_storage_driver! {
 forward_storage_driver! {
     impl ContainerRoots for VolumeFake {
         inner: inner;
-        forward: [graph_data writable_paths writable_root writable_size writable_exists diff changes apply stopped_view is_root_of];
+        forward: [graph_data writable_paths writable_root writable_size writable_exists diff changes apply stopped_view];
         fn image_volume_create(&self, req: &MountRequest<'_>) -> DriverResult<Planned> {
             let index = self.index(req)?;
             // (a mapping it cannot honour is refused now, not at a start)
@@ -198,6 +202,7 @@ forward_storage_driver! {
             Ok(Planned {
                 plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                     server: false,
+                    lease: false,
                     fd_index: 0,
                     idmap: idmap == IdmapDone::Mount,
                 }),
@@ -206,17 +211,17 @@ forward_storage_driver! {
             })
         }
 
-        fn mounts(&self, req: &MountsRequest<'_>) -> DriverResult<Mounts> {
-            Ok(Mounts {
+        fn roots(&self, req: &MountsRequest<'_>) -> DriverResult<Roots> {
+            Ok(Roots {
                 root: req
                     .root
                     .as_ref()
-                    .map(|m| self.root(m.container, m))
+                    .map(|m| self.root(m.container, m).map(Root::Tree))
                     .transpose()?,
                 volumes: req
                     .volumes
                     .iter()
-                    .map(|m| self.volume(m.container, m))
+                    .map(|m| self.volume(m.container, m).map(Root::Tree))
                     .collect::<DriverResult<_>>()?,
             })
         }
@@ -244,6 +249,7 @@ forward_storage_driver! {
             Ok(base.map(|m| Planned {
                 plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                     server: false,
+                    lease: false,
                     fd_index: 0,
                     idmap: false,
                 }),
@@ -334,7 +340,7 @@ impl World {
         root: Option<MountRequest<'_>>,
         volumes: Vec<MountRequest<'_>>,
     ) -> DriverResult<Mounts> {
-        self.s.driver.mounts(&MountsRequest { root, volumes })
+        (self.s.stack)(&*self.s.driver, &MountsRequest { root, volumes })
     }
 }
 

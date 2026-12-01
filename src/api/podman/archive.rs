@@ -42,18 +42,12 @@ fn open_dir(path: &Path) -> io::Result<OwnedFd> {
 }
 
 /// The root of the process `pid`, if it is the container's (its root is
-/// the root file system the driver made of the container's writable layer
-/// `w`, or the directory of its `--rootfs`); the process is pinned by a
-/// pidfd while it is checked, so a reused pid is not entered.
-fn open_process_root(
-    pid: u32,
-    driver: &dyn StorageDriver,
-    w: &Writable,
-    rootfs: Option<&RootfsDir>,
-    mon_dir: &Path,
-) -> io::Result<OwnedFd> {
+/// the root file system the monitor of `mon_dir` attached, or the
+/// directory of its `--rootfs`); the process is pinned by a pidfd while it
+/// is checked, so a reused pid is not entered.
+fn open_process_root(pid: u32, rootfs: Option<&RootfsDir>, mon_dir: &Path) -> io::Result<OwnedFd> {
     let pid = i32::try_from(pid).map_err(|_| io::Error::other("invalid pid"))?;
-    open_container_root(pid, ContainerRoot::of(rootfs, driver, w, mon_dir))
+    open_container_root(pid, ContainerRoot::of(rootfs, mon_dir))
 }
 
 /// What a copy needs of a container.
@@ -208,14 +202,7 @@ impl Target {
 
     fn open(&self) -> io::Result<Root<'_>> {
         if let Some(pid) = self.pid {
-            return open_process_root(
-                pid,
-                &*self.driver,
-                &self.writable,
-                self.rootfs.as_ref(),
-                &self.mon_dir,
-            )
-            .map(Root::Process);
+            return open_process_root(pid, self.rootfs.as_ref(), &self.mon_dir).map(Root::Process);
         }
         let image = self
             .image
@@ -880,12 +867,10 @@ async fn running_root(state: &Arc<AppState>, rec: &ContainerRecord) -> ApiResult
         return Ok(None);
     }
     let pid = st.pid as u32;
-    let driver = state.container_service.storage().clone();
-    let w = state.container_service.writable(&rec.id);
     let rootfs = lifecycle::config_of(rec)?.rootfs;
     let mon_dir = state.container_service.mon_dir(&rec.id);
     tokio::task::spawn_blocking(move || {
-        open_process_root(pid, &*driver, &w, rootfs.as_ref(), &mon_dir).map(drop)
+        open_process_root(pid, rootfs.as_ref(), &mon_dir).map(drop)
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?
@@ -1131,31 +1116,12 @@ mod tests {
         assert_eq!(names, ["seen"]);
     }
 
-    #[tokio::test]
-    async fn the_root_of_a_process_must_be_the_container_one() {
-        use velarx_core::storage_driver::{ComposefsDriver, ComposefsOptions, ImageServer};
+    #[test]
+    fn the_root_of_a_process_must_be_the_container_one() {
         let me = std::process::id();
-        let tmp = tempfile::tempdir().unwrap();
-        let driver: Arc<dyn StorageDriver> = Arc::new(ComposefsDriver::new(
-            velarx_db::Database::open(tmp.path().join("db"))
-                .await
-                .unwrap(),
-            Arc::new(
-                velarx_storage::FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path()))
-                    .unwrap(),
-            ),
-            tmp.path().join("staging"),
-            velarx_storage::VerityMode::Off,
-            ComposefsOptions::new(ImageServer::new(
-                "velarx-monitor".into(),
-                tmp.path().join("run"),
-                Arc::new(velarx_config::Config::default()),
-            )),
-        ));
-        // this process: its root is not an overlay with that upper dir
-        let w = Writable::new("x", "/var/b/x");
-        let driver = &*driver;
-        assert!(open_process_root(me, driver, &w, None, Path::new("/nonexistent")).is_err());
+        // this process: the monitor recorded no root of it
+        let none = Path::new("/nonexistent");
+        assert!(open_process_root(me, None, none).is_err());
         // its root is the directory of a `--rootfs` of `/` (a bind), not of
         // another
         let rootfs = |path: &str, overlay: bool| RootfsDir {
@@ -1165,30 +1131,9 @@ mod tests {
             uid_mappings: Vec::new(),
             gid_mappings: Vec::new(),
         };
-        assert!(open_process_root(
-            me,
-            driver,
-            &w,
-            Some(&rootfs("/", false)),
-            Path::new("/nonexistent")
-        )
-        .is_ok());
-        assert!(open_process_root(
-            me,
-            driver,
-            &w,
-            Some(&rootfs("/proc", false)),
-            Path::new("/nonexistent")
-        )
-        .is_err());
+        assert!(open_process_root(me, Some(&rootfs("/", false)), none).is_ok());
+        assert!(open_process_root(me, Some(&rootfs("/proc", false)), none).is_err());
         // with the overlay option it is the overlay's
-        assert!(open_process_root(
-            me,
-            driver,
-            &w,
-            Some(&rootfs("/", true)),
-            Path::new("/nonexistent")
-        )
-        .is_err());
+        assert!(open_process_root(me, Some(&rootfs("/", true)), none).is_err());
     }
 }

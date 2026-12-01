@@ -2,9 +2,10 @@
 //! The root file system of a container, set up by its monitor.
 //!
 //! The mounts of a container's root file system and of its image mounts are
-//! the storage driver's: it makes them (the kernel mounts the EROFS images of
-//! the layers, or its image server serves them, `crate::imageserver`) and the
-//! engine hands the monitor the detached mounts as descriptors, which the
+//! the engine's: it makes the overlay of the layers the storage driver gives
+//! (the kernel's mounts of the EROFS images, or the FUSE file system of its
+//! image server, `crate::imageserver`) and hands the monitor the detached
+//! mounts as descriptors, which the
 //! monitor attaches (`RootfsPlan::MountFd`, `mount_fd`).  The monitor mounts
 //! nothing of the image itself, and reads no path of a store.
 
@@ -156,6 +157,11 @@ mod imp {
         if let Some(dir) = &cfg.rootfs_dir {
             mount_rootfs_dir(dir, cfg)?;
             rootfs.rootfs = Some(cfg.rootfs.clone());
+            // (an overlay of the directory is a new mount at every start
+            // too; a bind is told by the directory itself)
+            if dir.overlay {
+                velarx_wire::monitor::rootid::record(run_dir, &cfg.rootfs)?;
+            }
         }
         mount_fd_volumes(cfg, run_dir, &mut rootfs, &fd_volumes, &volume_chains)?;
         for v in &cfg.overlay_volumes {
@@ -235,6 +241,7 @@ mod imp {
                 kernel_verity: v.verity != VerityDone::None,
                 on_open: v.verity == VerityDone::OnOpen,
                 server: plan.server,
+                lease: plan.lease,
                 in_cgroup: cfg.servers_in_cgroup,
             };
             let staging = run_dir.join(format!("mfd{i}"));
@@ -304,6 +311,7 @@ mod imp {
             kernel_verity: cfg.verity != VerityDone::None,
             on_open: cfg.verity == VerityDone::OnOpen,
             server: plan.server,
+            lease: plan.lease,
             in_cgroup: cfg.servers_in_cgroup,
         };
         super::mount_fd::attach_held(&super::mount_fd::HELD, plan.fd_index, &cfg.rootfs, &way)
@@ -329,7 +337,6 @@ mod imp {
         use std::os::fd::AsFd;
         // (kept until the file system is mounted)
         let mut mapped = None;
-        let mut lower = dir.path.clone();
         if !dir.uid_mappings.is_empty() {
             let tuples = |maps: &[crate::container::IdMapping]| -> Vec<(u32, u32, u32)> {
                 maps.iter()
@@ -348,12 +355,15 @@ mod imp {
                     ))
                 },
             )?;
-            lower = velarx_sys::fd::proc_path(&fd);
             mapped = Some(fd);
         }
         if dir.overlay {
             // (podman mounts the overlay of a `--rootfs` directory without it)
-            return mount_overlay(&[lower.to_string_lossy().into_owned()], cfg);
+            let lower = match mapped {
+                Some(fd) => fd,
+                None => crate::imagemount::clone_dir(&dir.path)?,
+            };
+            return mount_overlay(&[crate::imagemount::Layer::root(lower.as_fd())], cfg);
         }
         velarx_fuse::detach_stale(&cfg.rootfs)?;
         std::fs::create_dir_all(&cfg.rootfs)?;
@@ -464,28 +474,33 @@ mod imp {
         velarx_fuse::detach_stale(&v.target)?;
         std::fs::create_dir_all(&v.target)?;
         let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
-        let fs_fd = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)
-            .map_err(|e| fail("fsopen(overlay)", e))?;
-        crate::imagemount::set_dir(fs_fd.as_fd(), "lowerdir+", &v.lower)?;
-        crate::imagemount::set_dir(fs_fd.as_fd(), "upperdir", &v.upper)?;
-        crate::imagemount::set_dir(fs_fd.as_fd(), "workdir", &v.work)?;
-        if cfg.userxattr {
-            fsconfig_set_flag(fs_fd.as_fd(), "userxattr")
-                .map_err(|e| fail("fsconfig(userxattr)", e))?;
-        }
-        if let Some(label) = &cfg.mount_label {
-            // the container may use the files whatever the label of the
-            // lower layer, which is not relabeled
-            fsconfig_set_string(fs_fd.as_fd(), "context", label.as_str())
-                .map_err(|e| fail("fsconfig(context)", e))?;
-        }
-        fsconfig_create(fs_fd.as_fd()).map_err(|e| fail("fsconfig_create", e))?;
-        let mount_fd = fsmount(
-            fs_fd.as_fd(),
-            FsMountFlags::FSMOUNT_CLOEXEC,
-            MountAttrFlags::MOUNT_ATTR_NODEV | MountAttrFlags::MOUNT_ATTR_NOSUID,
-        )
-        .map_err(|e| fail("fsmount", e))?;
+        let lower = crate::imagemount::clone_dir(&v.lower)?;
+        let mut stack = crate::imagemount::Stack::default();
+        let lower = stack.layer(&crate::imagemount::Layer::root(lower.as_fd()));
+        stack.writable(&v.upper, &v.work);
+        let mount_fd = stack.run(|writable| {
+            let fs_fd = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)
+                .map_err(|e| fail("fsopen(overlay)", e))?;
+            crate::imagemount::set_dir(fs_fd.as_fd(), "lowerdir+", &lower)?;
+            crate::imagemount::set_layers(fs_fd.as_fd(), writable)?;
+            if cfg.userxattr {
+                fsconfig_set_flag(fs_fd.as_fd(), "userxattr")
+                    .map_err(|e| fail("fsconfig(userxattr)", e))?;
+            }
+            if let Some(label) = &cfg.mount_label {
+                // the container may use the files whatever the label of the
+                // lower layer, which is not relabeled
+                fsconfig_set_string(fs_fd.as_fd(), "context", label.as_str())
+                    .map_err(|e| fail("fsconfig(context)", e))?;
+            }
+            fsconfig_create(fs_fd.as_fd()).map_err(|e| fail("fsconfig_create", e))?;
+            fsmount(
+                fs_fd.as_fd(),
+                FsMountFlags::FSMOUNT_CLOEXEC,
+                MountAttrFlags::MOUNT_ATTR_NODEV | MountAttrFlags::MOUNT_ATTR_NOSUID,
+            )
+            .map_err(|e| fail("fsmount", e))
+        })?;
         move_mount(
             mount_fd.as_fd(),
             "",
@@ -499,7 +514,7 @@ mod imp {
     /// The overlay of the container over the lower layers `lowers` (a
     /// `--rootfs` directory), at its root file system (`RootOverlay`),
     /// attached at the bundle's `rootfs`.
-    fn mount_overlay(lowers: &[String], cfg: &ImageConfig) -> io::Result<()> {
+    fn mount_overlay(lowers: &[crate::imagemount::Layer<'_>], cfg: &ImageConfig) -> io::Result<()> {
         use rustix::mount::{move_mount, MoveMountFlags};
         use std::os::fd::AsFd;
         let (upper, work) = cfg.writable_dirs();
@@ -632,6 +647,30 @@ mod imp {
     mod overlay_volume_tests {
         use super::*;
 
+        /// An overlay volume with the lower, upper and work directories
+        /// `dirs`, at `base/target`, is mounted and written.
+        fn mounted_volume(base: &Path, dirs: [PathBuf; 3]) {
+            let [lower, upper, work] = dirs;
+            let v = OverlayVolume {
+                lower,
+                upper,
+                work,
+                target: base.join("target"),
+                discard: true,
+                owner: None,
+            };
+            std::fs::create_dir_all(&v.lower).unwrap();
+            std::fs::write(v.lower.join("file"), "lower").unwrap();
+            let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
+                "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": "/b/rootfs",
+            }))
+            .unwrap();
+            mount_overlay_volume(&v, &cfg).unwrap();
+            std::fs::write(v.target.join("new"), "upper").unwrap();
+            assert_eq!(std::fs::read(v.target.join("file")).unwrap(), b"lower");
+            assert_eq!(std::fs::read(v.upper.join("new")).unwrap(), b"upper");
+        }
+
         /// An overlay volume whose lower, upper and work directories have a
         /// path over the 256 bytes of a string for `fsconfig` is mounted.
         #[test]
@@ -645,24 +684,32 @@ mod imp {
                 while deep.as_os_str().len() < 300 {
                     deep.push("d".repeat(50));
                 }
-                let v = OverlayVolume {
-                    lower: deep.join("lower"),
-                    upper: deep.join("upper"),
-                    work: deep.join("work"),
-                    target: d.path().join("target"),
-                    discard: true,
-                    owner: None,
-                };
-                std::fs::create_dir_all(&v.lower).unwrap();
-                std::fs::write(v.lower.join("file"), "lower").unwrap();
-                let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
-                    "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": "/b/rootfs",
-                }))
-                .unwrap();
-                mount_overlay_volume(&v, &cfg).unwrap();
-                std::fs::write(v.target.join("new"), "upper").unwrap();
-                assert_eq!(std::fs::read(v.target.join("file")).unwrap(), b"lower");
-                assert_eq!(std::fs::read(v.upper.join("new")).unwrap(), b"upper");
+                // (the upper and the work directory are far from each other:
+                // the part of their path below their common directory is
+                // over the 256 bytes too)
+                let far = deep.join("e".repeat(200));
+                mounted_volume(
+                    d.path(),
+                    [deep.join("lower"), far.join("upper"), far.join("w/work")],
+                );
+            });
+        }
+
+        /// The kernel reads a backslash of a path as an escape, and a path
+        /// that is not UTF-8 is not a string: neither reaches it.
+        #[test]
+        fn an_overlay_volume_whose_paths_are_not_plain_is_mounted() {
+            use std::os::unix::ffi::OsStrExt;
+            velarx_base::testing::in_child(|| {
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let at = |name: &[u8]| d.path().join(std::ffi::OsStr::from_bytes(name));
+                mounted_volume(
+                    d.path(),
+                    [at(b"low\\er"), at(b"up\\per,a=b c"), at(b"wo\xffrk")],
+                );
             });
         }
     }
@@ -685,6 +732,7 @@ mod imp {
                 plan,
                 RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                     server: false,
+                    lease: false,
                     fd_index: 3,
                     idmap: false
                 })
@@ -692,8 +740,12 @@ mod imp {
             // an index no monitor can have got, a plan without one, and a
             // descriptor number in the place of the index are errors that
             // name the file
+            let beyond = format!(
+                r#"{{"kind":"mount-fd","fd_index":{}}}"#,
+                velarx_fuse::plan::MAX_MOUNT_FDS
+            );
             for bad in [
-                r#"{"kind":"mount-fd","fd_index":32}"#,
+                beyond.as_str(),
                 r#"{"kind":"mount-fd"}"#,
                 r#"{"kind":"mount-fd","fd":3}"#,
             ] {
@@ -745,6 +797,7 @@ mod imp {
         fn fd(i: u32) -> RootfsPlan {
             RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                 server: false,
+                lease: false,
                 fd_index: i,
                 idmap: false,
             })

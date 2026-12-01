@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The image server: the process that serves the EROFS images of the layers
-//! of one container's image by FUSE, builds the overlay over them and hands
-//! the overlay to the engine as a detached mount descriptor.
+//! of one container's image by FUSE and hands the file system to the engine as
+//! a detached mount descriptor, a directory per layer, for the engine to make
+//! the overlay of.
 //!
 //! It is `velarx-monitor --image-server`, started by the storage driver for
 //! the containers whose layers the kernel does not mount (rootless, `squash`,
@@ -14,10 +15,10 @@
 //! socket of the engine that holds the pull and the token of each staged
 //! layer (`LazySpec`), which it asks (`org.velarx.ImageFetch`,
 //! `crate::monitor::lazy`); it knows no fetcher.  It serves the images through a detached FUSE mount (`velarx_fuse::detached`)
-//! that no path names, builds the overlay over the directories of its layers,
-//! answers with the overlay and a pidfd of itself, and drops everything it
-//! holds.  From then on the file system lives as long as the overlay does
-//! (the mounts cloned from the descriptor, the processes in it): when the
+//! that no path names, answers with it and a pidfd of itself, and drops
+//! everything it holds.  From then on the file system lives as long as what the
+//! engine makes of it does (the overlay, the mounts cloned from it, the
+//! processes in it): when the
 //! last reference goes the kernel ends the FUSE session, and the server
 //! exits.  Nobody tells it to stop, and it has no mount to unmount.
 //!
@@ -26,7 +27,6 @@
 //! nobody's process group, session or wait: its pidfd is what names it, and
 //! the monitor of the container puts it in its own cgroup.
 
-use crate::imagemount::{mtab_link, readonly_overlay, writable_overlay, RootOverlay};
 use crate::monitor::confine::Fetching;
 use crate::monitor::lazy::LazyLoader;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use velarx_fuse::erofs_tree::{layer_dir, Layer, Layers, Stubs};
+use velarx_fuse::erofs_tree::{Layer, Layers, Stubs};
 use velarx_fuse::verity::Verity;
 use velarx_fuse::{IdTranslate, ImageMounts};
 use velarx_storage::VerityMode;
@@ -107,11 +107,6 @@ pub struct Request {
     pub enforce: bool,
     /// The run root, where the kernel's answer for the stubs is kept.
     pub run_root: PathBuf,
-    /// The SELinux context of the overlay.
-    pub label: Option<String>,
-    /// The overlay is the root file system of a container (with an upper
-    /// layer); else an image mount (read only).
-    pub root: Option<RootSpec>,
     /// The image is being pulled: some of its files are not in the store, and
     /// the server fetches them.
     #[serde(default)]
@@ -173,35 +168,33 @@ impl Request {
     }
 }
 
-/// The writable layer of a root file system.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RootSpec {
-    pub upper: PathBuf,
-    pub work: PathBuf,
-    /// The changes are thrown away: the upper layer is never synced.
-    pub volatile: bool,
-}
-
-/// What the server answers: its descriptors (the overlay, then a pidfd of the
-/// server) come with `ok`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What the server answers: its descriptors (the FUSE mount, then a pidfd of
+/// the server) come with `ok`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
     pub error: Option<String>,
     /// The stubs the overlay follows (`Stubs::Lowest` where the kernel
     /// follows those of the lowest layer only: the files of the layers above
     /// are served whole by FUSE).
     pub lowest_stubs: bool,
+    /// The files the layers lack are in the `data` directory of the mount, the
+    /// one data-only layer of the overlay (the others are the directories of
+    /// the request).
+    pub through_fuse: bool,
+    /// The `verity` option of the overlay.
+    pub verity: String,
 }
 
-/// A server that answered.
+/// A server that answered: what the engine makes the overlay of.
 #[derive(Debug)]
 pub struct Served {
-    /// The overlay, detached.
-    pub overlay: OwnedFd,
+    /// The FUSE mount, detached: a directory per layer
+    /// (`velarx_fuse::erofs_tree::layer_dir`) and its `data` directory.
+    pub mount: OwnedFd,
     /// The server, as a pidfd.
     pub server: OwnedFd,
-    /// The files of the layers above the lowest are served whole by FUSE.
-    pub lowest_stubs: bool,
+    /// What the server said of the overlay it is served for.
+    pub reply: Reply,
 }
 
 /// How a server failed to serve.
@@ -255,11 +248,6 @@ pub(crate) fn layers_of(
     Ok(Layers::new(layers, indexes, userxattr, stubs))
 }
 
-/// The path of the descriptor `fd` of this process.
-fn fd_path(fd: BorrowedFd<'_>) -> String {
-    velarx_sys::fd::proc_str(&fd)
-}
-
 /// The process that runs the server for the descriptor 0 of this process
 /// (`velarx-monitor --image-server`): its exit status.
 pub fn main(startup: &velarx_sys::fd::Startup) -> i32 {
@@ -298,7 +286,7 @@ pub fn main(startup: &velarx_sys::fd::Startup) -> i32 {
 fn refuse(sock: &OwnedFd, why: &io::Error) {
     let reply = Reply {
         error: Some(why.to_string()),
-        lowest_stubs: false,
+        ..Reply::default()
     };
     if let Ok(bytes) = serde_json::to_vec(&reply) {
         let _ = velarx_sys::scm::send(sock, &bytes, &[]);
@@ -443,12 +431,13 @@ fn run(sock: &OwnedFd) -> io::Result<()> {
         .map(|l| velarx_sys::connector::Connector::start(&l.proxy).map(Arc::new))
         .transpose()?;
     let served = serve(&request, images, &given)?;
-    let overlay = overlay(&request, &served.mount, &given.datas, &served)?;
     let pidfd = velarx_sys::pidfd::open(std::process::id() as i32)?;
-    let Made { mount, mounts, .. } = served;
-    // what the server holds of the mounts goes now: the overlay it hands over
-    // and the clones made from it are the references of the file system
-    drop(mount);
+    let Made {
+        mount,
+        mounts,
+        reply,
+        ..
+    } = served;
     drop(given);
     // The profile of the peers is asked for by a thread of its own, made
     // before this thread is confined (it asks the engine).
@@ -459,17 +448,15 @@ fn run(sock: &OwnedFd) -> io::Result<()> {
     // waits: it mounts, opens and starts nothing, so this thread takes the
     // confinement of the session's, and no thread of the server is without
     // it (code that took over a session thread finds none to use).  A thread
-    // that cannot is a refusal, the overlay not handed over.
+    // that cannot is a refusal, the mount not handed over.
     mounts
         .confine_caller()
         .map_err(|e| io_err(format!("cannot confine the server: {e}")))?;
-    let reply = Reply {
-        error: None,
-        lowest_stubs: served.stubs == Stubs::Lowest,
-    };
     let bytes = serde_json::to_vec(&reply).map_err(io_err)?;
-    velarx_sys::scm::send(sock, &bytes, &[overlay.as_fd(), pidfd.as_fd()])?;
-    drop(overlay);
+    velarx_sys::scm::send(sock, &bytes, &[mount.as_fd(), pidfd.as_fd()])?;
+    // what the server holds of the mount goes now: what the engine makes of
+    // the descriptor are the references of the file system
+    drop(mount);
     drop(pidfd);
     // (the session of the FUSE file system ends with the file system, and
     // the startup profile is saved)
@@ -504,10 +491,10 @@ struct Made {
     /// The detached FUSE mount, a directory per layer.
     mount: OwnedFd,
     mounts: ImageMounts,
-    stubs: Stubs,
-    /// The files of the layers the overlay lacks come through the FUSE file
-    /// system, not the data-only layers of the stores (lazy).
-    through_fuse: bool,
+    /// What the engine needs of the overlay: the stubs it follows, whether the
+    /// files of the layers it lacks come through the FUSE file system and not
+    /// the data-only layers of the stores (lazy), and its `verity`.
+    reply: Reply,
     /// The startup profile of the peers is to be asked for.
     peers: Option<AskPeers>,
 }
@@ -604,8 +591,12 @@ fn serve(request: &Request, images: Vec<(File, PathBuf)>, given: &Given) -> io::
     Ok(Made {
         mount,
         mounts,
-        stubs,
-        through_fuse,
+        reply: Reply {
+            error: None,
+            lowest_stubs: stubs == Stubs::Lowest,
+            through_fuse,
+            verity: overlay_verity(request, through_fuse, measured).to_string(),
+        },
         peers,
     })
 }
@@ -830,53 +821,6 @@ impl AskPeers {
     }
 }
 
-/// The overlay over the directories of the layers of the FUSE mount `mount`
-/// and the data-only directories `datas` (or, where the files go through the
-/// FUSE file system, its `data` directory).
-fn overlay(
-    request: &Request,
-    mount: &OwnedFd,
-    datas: &[OwnedFd],
-    served: &Made,
-) -> io::Result<OwnedFd> {
-    let base = fd_path(mount.as_fd());
-    let lowers: Vec<String> = (0..request.layers.len())
-        .rev()
-        .map(|i| format!("{base}/{}", layer_dir(i)))
-        .collect();
-    let data: Vec<String> = match served.through_fuse {
-        true => vec![format!("{base}/{}", velarx_fuse::erofs_tree::DATA_DIR)],
-        false => datas.iter().map(|d| fd_path(d.as_fd())).collect(),
-    };
-    let verity = overlay_verity(request, served.through_fuse, measured(request, datas));
-    let stubs = served.stubs;
-    match &request.root {
-        None => readonly_overlay(
-            &lowers,
-            &data,
-            verity,
-            request.userxattr,
-            stubs,
-            request.label.as_deref(),
-        ),
-        Some(root) => {
-            let fd = writable_overlay(&RootOverlay {
-                lowers: &lowers,
-                datas: &data,
-                upper: &root.upper,
-                work: &root.work,
-                verity: Some(verity),
-                userxattr: request.userxattr,
-                volatile: root.volatile,
-                stubs,
-                label: request.label.as_deref(),
-            })?;
-            mtab_link(fd.as_fd()).map_err(|e| io_err(format!("creating /etc/mtab failed: {e}")))?;
-            Ok(fd)
-        }
-    }
-}
-
 /// The request and its descriptors to the server on `sock`: the request with
 /// the first descriptors, the others in the messages after it.
 fn send_request(sock: &OwnedFd, request: &Request, fds: &[BorrowedFd<'_>]) -> io::Result<()> {
@@ -914,8 +858,8 @@ fn open_log(path: &Path) -> std::process::Stdio {
 /// Start a server for `request`, with the open images (the lowest layer
 /// first) and the descriptors after them (`rest`: the directories of the
 /// objects, and for a lazy image the indexes and the directory of the
-/// profile), by running `program` as the image server.  The overlay and the
-/// server's pidfd, or why the server could not serve.
+/// profile), by running `program` as the image server.  The FUSE mount and
+/// the server's pidfd, or why the server could not serve.
 pub fn start(
     program: &Path,
     request: &Request,
@@ -1004,13 +948,13 @@ fn start_within(
     }
     let mut fds = got.fds.into_iter();
     match (fds.next(), fds.next(), fds.next()) {
-        (Some(overlay), Some(server), None) => Ok(Served {
-            overlay,
+        (Some(mount), Some(server), None) => Ok(Served {
+            mount,
             server,
-            lowest_stubs: reply.lowest_stubs,
+            reply,
         }),
         _ => Err(ServerError(
-            "the image server did not answer with an overlay and its pidfd".into(),
+            "the image server did not answer with a mount and its pidfd".into(),
         )),
     }
 }
@@ -1032,12 +976,6 @@ mod tests {
             verity: "on".into(),
             enforce: false,
             run_root: "/run".into(),
-            label: Some("system_u:object_r:container_file_t:s0".into()),
-            root: Some(RootSpec {
-                upper: "/b/upper".into(),
-                work: "/b/work".into(),
-                volatile: true,
-            }),
             lazy: None,
             debug: false,
         }

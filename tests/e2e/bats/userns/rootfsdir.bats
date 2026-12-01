@@ -34,6 +34,18 @@ make_rfs () {
     check "rootfs under an overlay" done "$out"
     check "the directory is not written under an overlay" false \
         "$(test -e "$rfs/not-kept" && echo true || echo false)"
+    # a running container under an overlay is told by the root its monitor
+    # attached: a copy out of it reads that root, another container joins it
+    sh_ container run -d --name rfso --security-opt label=disable --rootfs "$rfs:O" \
+        sh -c 'echo in > /mark; exec sleep 1000' > /dev/null || e2e_die "run -d"
+    for _ in $(seq 50); do
+        sh_ container cp rfso:/mark "$WORKDIR/mark" > /dev/null 2>&1 && break
+        sleep 0.1
+    done
+    check "a copy out of a running container under an overlay" in "$(cat "$WORKDIR/mark" 2> /dev/null)"
+    out=$(run_rootfs "" --ipc container:rfso --rootfs "$rfs" echo joined)
+    check "a container joins one under an overlay" joined "$out"
+    sh_ container rm -f -t 0 rfso > /dev/null 2>&1
     run_rootfs "" --rootfs "$rfs" sh -c 'touch /kept' > /dev/null
     check "the directory is written as it is" true \
         "$(test -e "$rfs/kept" && echo true || echo false)"

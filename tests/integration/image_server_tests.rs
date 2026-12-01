@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use velarx_core::services::ImageService;
 use velarx_core::storage_driver::{
-    DriverErrorKind, MountRequest, Mounts, MountsRequest, Purpose, Rootfs, StorageDriver,
+    overlay, DriverErrorKind, MountRequest, Mounts, MountsRequest, Purpose, Rootfs, StorageDriver,
     VerityAsk, Writable, WritableOptions,
 };
 use velarx_fuse::plan::RootfsPlan;
@@ -117,14 +117,16 @@ fn mounts(
     volumes: usize,
     a: &Ask,
 ) -> Mounts {
-    driver
-        .mounts(&MountsRequest {
+    overlay::mounts(
+        driver,
+        &MountsRequest {
             root,
             volumes: (0..volumes)
                 .map(|n| a.request(Purpose::Volume { index: n as u32 }))
                 .collect(),
-        })
-        .unwrap()
+        },
+    )
+    .unwrap()
 }
 
 /// The regular files and directories of a tree, by path, with their size and
@@ -322,14 +324,15 @@ fn a_server_that_cannot_start_is_a_start_error_with_the_reason() {
             // as a request nobody reads)
             for (program, reason) in [(missing, "cannot run"), (ends_at_once, "image server:")] {
                 let service = with_server(&e, program.clone());
-                let err = service
-                    .storage()
-                    .mounts(&MountsRequest {
+                let err = overlay::mounts(
+                    &**service.storage(),
+                    &MountsRequest {
                         root: None,
                         volumes: vec![a.request(Purpose::Volume { index: 0 })],
-                    })
-                    .err()
-                    .unwrap_or_else(|| panic!("{}: a start without a server", program.display()));
+                    },
+                )
+                .err()
+                .unwrap_or_else(|| panic!("{}: a start without a server", program.display()));
                 let text = err.to_string();
                 assert!(
                     text.contains("the image server cannot serve the image mount 0")
@@ -403,12 +406,14 @@ fn an_image_being_pulled_is_served_by_the_image_server() {
             let accepted = vec![vec!["sha256:".to_string() + &"0".repeat(64)]; a.layers.len()];
             a.verity_accepted = Some(accepted);
             let enforce = a.request_enforced(Purpose::Volume { index: 0 });
-            let err = driver
-                .mounts(&MountsRequest {
+            let err = overlay::mounts(
+                &*driver,
+                &MountsRequest {
                     root: None,
                     volumes: vec![enforce],
-                })
-                .expect_err("an enforced lazy image");
+                },
+            )
+            .expect_err("an enforced lazy image");
             assert!(matches!(err.kind, DriverErrorKind::DigestEnforced), "{err}");
             assert!(err.to_string().contains("a lazy pull"), "{err}");
         });
@@ -453,12 +458,14 @@ fn owners_outside_the_mapping_are_refused_by_the_driver() {
             };
             // at the start
             refused(
-                driver
-                    .mounts(&MountsRequest {
+                overlay::mounts(
+                    driver,
+                    &MountsRequest {
                         root: None,
                         volumes: vec![a.request(Purpose::Volume { index: 0 })],
-                    })
-                    .expect_err("a start with owners outside the mapping")
+                    },
+                )
+                .expect_err("a start with owners outside the mapping")
                     .to_string(),
             );
             // and at the create
@@ -499,12 +506,14 @@ fn a_swapped_or_linked_image_is_not_served() {
             // (a changed byte is the digests' to find, on a file system that has
             // fs-verity: the e2e tests of the enforced start do)
             let refused = |driver: &dyn StorageDriver| {
-                driver
-                    .mounts(&MountsRequest {
+                overlay::mounts(
+                    driver,
+                    &MountsRequest {
                         root: None,
                         volumes: vec![a.request(Purpose::Volume { index: 0 })],
-                    })
-                    .unwrap_err()
+                    },
+                )
+                .unwrap_err()
             };
             // a link to a copy of the right image
             let copy = image.with_extension("copy");

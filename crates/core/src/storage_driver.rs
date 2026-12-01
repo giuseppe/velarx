@@ -2,8 +2,9 @@
 //! The storage driver of the engine: the trait, its types and the
 //! conformance suite are the package `velarx-graph` (re-exported here, so
 //! the engine names them as it always did); this module holds the drivers
-//! that depend on the engine's services and the one place that makes a
-//! driver of a kind.
+//! that depend on the engine's services, the one place that makes a driver
+//! of a kind, and the overlays the engine makes of the layers a driver gives
+//! (`overlay`).
 //!
 //! `composefs` stays here for now.  What ties it to the engine is small: the
 //! annotations of a sealed image it reads (`services::image::seal`'s
@@ -22,6 +23,7 @@ pub use velarx_graph::*;
 
 pub mod composefs;
 pub mod marker;
+pub mod overlay;
 #[cfg(test)]
 pub(crate) mod watching;
 pub use composefs::{ComposefsDriver, ComposefsOptions, ImageServer};

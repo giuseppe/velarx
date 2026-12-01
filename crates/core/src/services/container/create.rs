@@ -1290,7 +1290,7 @@ impl ContainerService {
             velarx_fuse::plan::write(
                 &bundle_path,
                 "",
-                &crate::services::lifecycle::root_fd::plan_of(&m.plan, m.idmap, false),
+                &crate::services::lifecycle::root_fd::plan_of(&m.plan, m.idmap, false, false),
             )?;
         }
 

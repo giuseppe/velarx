@@ -17,7 +17,7 @@
 //! (`monitor::features`): yes, the kernel follows the stubs of every lower
 //! layer; no, only the lowest layer's.
 
-use crate::imagemount::readonly_overlay;
+use crate::imagemount::{readonly_overlay, Layer};
 use std::io;
 use std::path::Path;
 use velarx_fuse::erofs_tree::Stubs;
@@ -138,11 +138,17 @@ fn probe() -> io::Result<io::Result<Vec<u8>>> {
                 rustix::fs::setxattr(&path, name, &value, rustix::fs::XattrFlags::empty())?;
             }
         }
-        lowers.push(dir.to_string_lossy().into_owned());
+        lowers.push(Layer {
+            mount: scratch.as_fd(),
+            sub: layer.to_string(),
+        });
     }
     let mount = readonly_overlay(
         &lowers,
-        &[data.to_string_lossy().into_owned()],
+        &[Layer {
+            mount: scratch.as_fd(),
+            sub: "data".to_string(),
+        }],
         "off",
         true,
         Stubs::Every,

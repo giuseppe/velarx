@@ -146,12 +146,12 @@ macro_rules! forward_storage_driver {
             self.$f.image_volume_create(req)
         }], [$($rest)*]);
     };
-    (@one $tr:ident $f:ident mounts; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn mounts(
+    (@one $tr:ident $f:ident roots; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn roots(
             &self,
             req: &$crate::forward::types::MountsRequest<'_>,
-        ) -> $crate::DriverResult<$crate::forward::types::Mounts> {
-            self.$f.mounts(req)
+        ) -> $crate::DriverResult<$crate::forward::types::Roots> {
+            self.$f.roots(req)
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident image_view; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
@@ -358,15 +358,6 @@ macro_rules! forward_storage_driver {
             self.$f.stopped_view(w, image)
         }], [$($rest)*]);
     };
-    (@one $tr:ident $f:ident is_root_of; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn is_root_of(
-            &self,
-            w: &$crate::forward::types::Writable,
-            proc_dir: &::std::path::Path,
-        ) -> $crate::DriverResult<bool> {
-            self.$f.is_root_of(w, proc_dir)
-        }], [$($rest)*]);
-    };
     (@one $tr:ident $f:ident usage; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn usage(&self) -> $crate::DriverResult<$crate::forward::types::Usage> {
             self.$f.usage()
@@ -406,9 +397,9 @@ mod tests {
         impl ContainerRoots for Wrap {
             inner: inner;
             forward: [
-                graph_data image_volume_create mounts writable_create writable_paths
+                graph_data image_volume_create roots writable_create writable_paths
                 writable_root writable_size writable_remove writable_exists diff changes
-                apply stopped_view is_root_of
+                apply stopped_view
             ];
         }
     }
