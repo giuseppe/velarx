@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-store-conformance"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Runs the cases of a store of several engines against a store in another process: a program or a socket"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# What a third party runs against its own store: `docs/STORAGE.md`, "Testing
+# a store".  Not a default member: `cargo build -p velarx-store-conformance`.
+[[bin]]
+name = "store-conformance"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+velarx-base = { path = "../../crates/base" }
+velarx-graph = { path = "../../crates/graph", features = ["conformance"] }
+
+[lints]
+workspace = true

@@ -154,6 +154,26 @@ is its writer, remove the marker).  The id goes with the directory, so a store
 that is moved, bind mounted or reached in another mount namespace is still
 the same.  The read-only stores need no marker: nothing writes to them.
 
+### Testing a store
+
+A store that serves `org.velarx.Storage` is tested with `store-conformance`
+(`tools/store-conformance`, `cargo build -p velarx-store-conformance`):
+
+    store-conformance --command /usr/libexec/my-store --root /srv/scratch
+    store-conformance --socket /run/my-store.sock
+
+It runs the cases of a store that several engines use
+(`velarx_graph::conformance::tenants`) against a scratch store, each as an
+engine of a name of its own: a call before `Claim`, a second tenant, a
+tenant of another user, what one engine collects of another's, a put that
+is kept until its engine declares, the generation, the end of a tenant.  A
+case the store says it cannot do (a second tenant of a store of one) or the
+host cannot do (another user, without root) is skipped.  The cases hand the
+store directories of files to link, which they make in `TMPDIR`: it has to
+be on the file system of the store.  The status is 1 when a case fails, or
+when the store cannot be reached or speaks another version of the interface.
+The example store (`examples/composefs-store.rs`) passes it as both kinds.
+
 ### Which files live where
 
 The engine takes every path below from one place (`StorePaths` of the

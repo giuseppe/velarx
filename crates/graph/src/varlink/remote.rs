@@ -152,6 +152,13 @@ fn claim(c: &mut Conn, name: &str, tenant: &str) -> DriverResult<Claim> {
         })
 }
 
+/// What the store at the other end of `stream` says of itself, as the
+/// engine asks it first: a store of another version is refused, both said.
+/// No tenant is claimed.
+pub fn probe(stream: UnixStream) -> std::io::Result<Info> {
+    info(&mut conn(stream))
+}
+
 impl Remote {
     /// The store that serves on the socket `path`, for the tenant `tenant`.
     pub fn connect(path: &Path, tenant: &str) -> std::io::Result<Self> {

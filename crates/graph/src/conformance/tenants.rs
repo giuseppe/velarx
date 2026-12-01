@@ -22,6 +22,8 @@ type Connect = Box<dyn Fn(&str, Option<u32>) -> std::io::Result<Arc<Remote>> + S
 pub struct Store {
     connect: Connect,
     raw: Box<dyn Fn() -> std::io::Result<UnixStream> + Send + Sync>,
+    /// Whether the caller can be another user for the moment of a connection.
+    users: bool,
     /// What keeps the store alive (a scratch directory).
     _keep: Box<dyn std::any::Any + Send + Sync>,
 }
@@ -36,7 +38,7 @@ macro_rules! skip {
 
 /// `f`, with the effective user of this thread `uid` (the kernel records
 /// the user of a socket when it is made or connected), then back.
-fn as_user<T>(uid: u32, f: impl FnOnce() -> T) -> std::io::Result<T> {
+pub fn as_user<T>(uid: u32, f: impl FnOnce() -> T) -> std::io::Result<T> {
     let uid = rustix::process::Uid::from_raw(uid);
     let keep = rustix::process::geteuid();
     let none: Option<rustix::process::Uid> = None;
@@ -78,22 +80,31 @@ impl Store {
                 Remote::on(pair(uid)?, None, tenant).map(Arc::new)
             }),
             raw: Box::new(move || for_raw(None)),
+            users: true,
             _keep: Box::new(keep),
         }
     }
 
     /// A store reached by `connect` (as the engine of a name, and as a user
-    /// when the caller can be one) and `raw` (a connection that said nothing
-    /// yet).
+    /// when `users` says the caller can be one) and `raw` (a connection that
+    /// said nothing yet).
     pub fn reached_by(
         connect: impl Fn(&str, Option<u32>) -> std::io::Result<Arc<Remote>> + Send + Sync + 'static,
         raw: impl Fn() -> std::io::Result<UnixStream> + Send + Sync + 'static,
+        users: bool,
     ) -> Self {
         Self {
             connect: Box::new(connect),
             raw: Box::new(raw),
+            users,
             _keep: Box::new(()),
         }
+    }
+
+    /// What the store says of itself, which tenant makes none: a store that
+    /// cannot be reached or speaks another version is the error.
+    pub fn probe(&self) -> std::io::Result<crate::varlink::Info> {
+        crate::varlink::probe((self.raw)()?)
     }
 
     /// The store as the engine `tenant`.
@@ -104,16 +115,11 @@ impl Store {
     /// How many tenants the store says it keeps (it is asked, no tenant
     /// is made).
     pub fn tenants(&self) -> usize {
-        #[derive(serde::Serialize)]
-        struct No {}
-        let mut c = velarx_wire::varlink::Conn::from_stream((self.raw)().unwrap());
-        let method = format!("{}.GetInfo", crate::varlink::INTERFACE);
-        c.call(&method, &No {}, false, &[]).unwrap();
-        let bytes = c.message().unwrap();
-        match answer::<crate::varlink::Info>("the store", "GetInfo", &bytes) {
-            Ok(info) => info.capabilities.tenants.max(1),
-            Err(_) => panic!("GetInfo failed"),
-        }
+        self.probe()
+            .expect("the store answers GetInfo")
+            .capabilities
+            .tenants
+            .max(1)
     }
 }
 
@@ -203,6 +209,12 @@ pub fn a_destroyed_tenant_leaves_its_place(store: &Store) {
 pub fn a_tenant_is_bound_to_its_uid(store: &Store) {
     if !velarx_base::ids::rootful().unwrap_or(false) {
         skip!("a_tenant_is_bound_to_its_uid", "not root");
+    }
+    if !store.users {
+        skip!(
+            "a_tenant_is_bound_to_its_uid",
+            "the store is reached as its caller"
+        );
     }
     let name = "bound";
     let mine = (store.connect)(name, Some(0)).unwrap();

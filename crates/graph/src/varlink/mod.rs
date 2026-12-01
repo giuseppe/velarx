@@ -33,7 +33,7 @@ use zlink::introspect;
 
 mod remote;
 mod serve;
-pub use remote::{answer, Failed, Remote};
+pub use remote::{answer, probe, Failed, Remote};
 pub use serve::{forget, is_tenant_name, main, serve, serve_listener, Served, Tenancy};
 
 /// The interface.

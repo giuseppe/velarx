@@ -307,6 +307,32 @@ print(sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True).execute("select
     check "a container of the first runs" first-still-runs "$out"
 }
 
+@test "the conformance cases of a store of several engines pass against the example store, of both kinds" {
+    [ -x "$BIN/store-conformance" ] || skip "no $BIN/store-conformance (cargo build -p velarx-store-conformance)"
+    run env TMPDIR="$WORKDIR" "$BIN/store-conformance" --command "$WORKDIR/storebin/composefs-store" "$WORKDIR/conformance-command"
+    [ "$status" = 0 ] || e2e_die "kind command: $output"
+    check_match "a case ran" "^ok a_tenant_keeps_what_another_collects$" "$output"
+    ( setsid systemd-socket-activate -l "$WORKDIR/conformance.sock" \
+        "$WORKDIR/storebin/composefs-store" "$WORKDIR/conformance-socket" > "$WORKDIR/conformance.log" 2>&1 3>&- &
+      echo $! > "$WORKDIR/conformance.pid" )
+    e2e_wait_path "$WORKDIR/conformance.sock"
+    run env TMPDIR="$WORKDIR" "$BIN/store-conformance" --socket "$WORKDIR/conformance.sock"
+    pkill -f -- "composefs-store $WORKDIR/conformance-socket" || true
+    kill "$(cat "$WORKDIR/conformance.pid")" 2> /dev/null
+    [ "$status" = 0 ] || e2e_die "kind socket: $output"
+    check_match "a case ran" "^ok generation_grows_with_each_sync_that_put$" "$output"
+}
+
+@test "the conformance cases refuse a store of another version, and exit 1" {
+    [ -x "$BIN/store-conformance" ] || skip "no $BIN/store-conformance (cargo build -p velarx-store-conformance)"
+    local python
+    python=$(command -v python3)
+    [ -n "$python" ] || skip "no python3"
+    run "$BIN/store-conformance" --command "$python" -I "$E2E_DIR/future_store.py" "$WORKDIR/store.sock" fd3
+    check "the exit status" 1 "$status"
+    check_match "why" "the store composefs speaks org.velarx.Storage version 3, and this velarx speaks version 2" "$output"
+}
+
 @test "options are refused where the kind takes none" {
     local kind
     for kind in command socket; do

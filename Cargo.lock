@@ -5661,6 +5661,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-store-conformance"
+version = "0.1.0"
+dependencies = [
+ "velarx-base",
+ "velarx-graph",
+]
+
+[[package]]
 name = "velarx-sys"
 version = "0.1.0"
 dependencies = [

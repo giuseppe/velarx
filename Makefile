@@ -128,7 +128,7 @@ export P2P_LOCK
 LEAN ?=
 VERIFY_CRATES ?= $(sort $(patsubst tools/verify/%/lean,%,$(wildcard tools/verify/*/lean)))
 # every binary the bats files may run, copied to E2E_BINDIR when built
-E2E_BINARIES = velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-api velarx-cri velarx-p2p
+E2E_BINARIES = velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-api velarx-cri velarx-p2p store-conformance store-conformance
 SUDO ?= $(if $(filter 0,$(shell id -u)),,sudo)
 FUZZ ?=
 FUZZ_TIME ?= 60
@@ -368,6 +368,7 @@ test: ## quick tier, once per series: fmt-check, clippy, check-fuzzing, debug bu
 	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
 	$(CARGO) build --examples $(CARGOFLAGS)
+	$(CARGO) build -p velarx-store-conformance $(CARGOFLAGS)
 	$(MAKE) e2e-bin
 	$(MAKE) e2e-man VELARX_BINDIR=$(E2E_BINDIR)
 	$(CARGO) test --no-run $(CARGOFLAGS)
@@ -391,6 +392,7 @@ test-full: ## everything, before a push to GitHub or nightly (LEAN=0 leaves out 
 	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
 	$(CARGO) build --examples $(CARGOFLAGS)
+	$(CARGO) build -p velarx-store-conformance $(CARGOFLAGS)
 	$(MAKE) e2e-bin
 	$(MAKE) e2e-man docs-commands VELARX_BINDIR=$(E2E_BINDIR)
 	$(CARGO) test --workspace --no-run $(CARGOFLAGS)
