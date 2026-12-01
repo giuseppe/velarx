@@ -4697,6 +4697,7 @@ dependencies = [
  "tokio-stream",
  "toml",
  "tracing",
+ "velarx-answer-core",
  "velarx-base",
  "velarx-config",
  "velarx-content",
@@ -4726,6 +4727,10 @@ dependencies = [
 
 [[package]]
 name = "velarx-addr-core"
+version = "0.1.0"
+
+[[package]]
+name = "velarx-answer-core"
 version = "0.1.0"
 
 [[package]]
@@ -4941,6 +4946,7 @@ dependencies = [
  "tokio-rusqlite",
  "toml",
  "tracing",
+ "velarx-answer-core",
  "velarx-base",
  "velarx-bpf-core",
  "velarx-composefs",
@@ -5085,6 +5091,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "velarx-answer-core",
  "velarx-base",
  "velarx-overlay-core",
  "velarx-proto",
@@ -5519,6 +5526,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "velarx-answer-core",
  "velarx-base",
  "velarx-bpf-core",
  "velarx-caps-core",

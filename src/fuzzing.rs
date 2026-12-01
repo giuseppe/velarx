@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 30] = [
+pub const TARGETS: [&str; 31] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -42,6 +42,7 @@ pub const TARGETS: [&str; 30] = [
     "network",
     "image_fetch",
     "store",
+    "answer",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -77,6 +78,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "network" => network(data),
         "image_fetch" => image_fetch(data),
         "store" => store(data),
+        "answer" => answer(data),
         _ => return false,
     }
     true
@@ -870,4 +872,111 @@ pub fn erofs_index(data: &[u8]) {
         false,
         Stubs::Every,
     ));
+}
+
+/// What a driver says of a mount and the plan the monitor reads, as the
+/// engine and the monitor decide on it: the plan files are JSON (written by
+/// the engine, but a bundle is a directory anyone may have changed), the
+/// rest is flags, counts and digests.  Whatever the input nothing panics, the
+/// places the engine gives never overlap and the monitor finds what follows
+/// a mount where its range says.
+pub fn answer(data: &[u8]) {
+    use velarx_answer_core::{
+        check_idmap, check_verity, first_clash, followers, places, width, AskedIds, Idmap, Range,
+        Shape, Verity,
+    };
+    use velarx_fuse::plan::{RootfsPlan, MAX_MOUNT_FDS};
+
+    // the plan files: one JSON object per line
+    let mut ranges = Vec::new();
+    for line in data.split(|&b| b == b'\n').take(64) {
+        let Ok(RootfsPlan::MountFd(m)) = RootfsPlan::from_slice(line) else {
+            continue;
+        };
+        let fits = m.validate().is_ok();
+        assert_eq!(
+            fits,
+            u64::from(m.fd_index) + u64::from(width(m.server, m.lease)) <= u64::from(MAX_MOUNT_FDS)
+        );
+        let at = followers(m.fd_index, m.server, m.lease, MAX_MOUNT_FDS);
+        assert_eq!(at.is_some(), fits);
+        ranges.push(Range {
+            index: m.fd_index,
+            server: m.server,
+            lease: m.lease,
+        });
+    }
+    if let Some(c) = first_clash(&ranges) {
+        assert!(c.earlier < c.later && c.later < ranges.len());
+    }
+
+    // the answers: a byte of flags, and digests split at NULs
+    let Some((&flags, rest)) = data.split_first() else {
+        return;
+    };
+    let bit = |n: u8| flags & (1 << n) != 0;
+    let pick = |n: u8| match (flags >> n) & 3 {
+        0 => Verity::None,
+        1 => Verity::Kernel,
+        _ => Verity::OnOpen,
+    };
+    let mut digests: Vec<Vec<u8>> = rest
+        .split(|&b| b == 0)
+        .take(16)
+        .map(<[u8]>::to_vec)
+        .collect();
+    let measured = digests.split_off(digests.len() / 2);
+    // a layer accepts the digests that follow it up to an empty one
+    let accepted: Vec<Vec<Vec<u8>>> = digests
+        .split(Vec::is_empty)
+        .map(<[Vec<u8>]>::to_vec)
+        .collect();
+    let refused = check_verity(
+        bit(2),
+        &accepted,
+        pick(3),
+        &measured,
+        (bit(5), bit(6), bit(7)),
+    );
+    if refused.is_ok() && bit(2) {
+        assert_eq!(measured.len(), accepted.len());
+        assert!(measured.iter().zip(&accepted).all(|(m, a)| a.contains(m)));
+    }
+    let idmap = match (flags >> 5) % 3 {
+        0 => Idmap::None,
+        1 => Idmap::Applied,
+        _ => Idmap::Mount,
+    };
+    let ask = AskedIds {
+        mapped: bit(0),
+        idmap_mount: bit(1),
+        label: bit(2),
+    };
+    let _ = check_idmap(ask, bit(3), idmap, bit(4));
+
+    // the places of the mounts of an answer
+    let shapes: Vec<Shape> = rest
+        .iter()
+        .take(32)
+        .map(|b| Shape {
+            server: b & 1 != 0,
+            lease: b & 2 != 0,
+        })
+        .collect();
+    let first = u32::from(flags >> 6);
+    if let Ok(at) = places(first, &shapes, MAX_MOUNT_FDS) {
+        let ranges: Vec<Range> = at
+            .iter()
+            .zip(&shapes)
+            .map(|(&index, s)| Range {
+                index,
+                server: s.server,
+                lease: s.lease,
+            })
+            .collect();
+        assert_eq!(first_clash(&ranges), None);
+        assert!(ranges
+            .iter()
+            .all(|r| followers(r.index, r.server, r.lease, MAX_MOUNT_FDS).is_some()));
+    }
 }

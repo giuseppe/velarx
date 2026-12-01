@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-answer-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "How the engine accepts the mount a storage driver answers and how the monitor takes its descriptors: the digests, the id mapping and the places of the descriptors"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes, flags and counts: no dependency, no I/O.  The
+# engine (`velarx-core`, services/lifecycle/root_fd.rs) asks it before it
+# passes an answer to the monitor, `velarx-fuse` (the plan of a mount
+# descriptor) and the monitor (`velarx-runtime`, monitor/image) ask it before
+# they take a descriptor; the descriptors and the mounts stay there.
+
+[lib]
+name = "velarx_answer_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

@@ -205,19 +205,40 @@ mod imp {
                 velarx_fuse::plan::MAX_MOUNT_FDS
             )));
         }
-        let mut seen: Vec<(u32, String)> = Vec::new();
+        // (the root's descriptors first: a mount has its own and those of its
+        // server and its lease, and no two mounts have one in common)
+        let range = |m: &velarx_fuse::plan::MountFd| velarx_answer_core::Range {
+            index: m.fd_index,
+            server: m.server,
+            lease: m.lease,
+        };
+        let mut ranges = Vec::new();
         if let Some(RootfsPlan::MountFd(r)) = root {
-            seen.push((r.fd_index, "the root file system".to_string()));
+            ranges.push(range(r));
         }
-        for (i, m) in &fds {
-            if let Some((_, who)) = seen.iter().find(|(n, _)| *n == m.fd_index) {
-                return Err(io_err(format!(
-                    "image mount {} names the mount descriptor {}, which {who} names too: each mount has a descriptor of its own",
-                    name(*i),
-                    m.fd_index
-                )));
-            }
-            seen.push((m.fd_index, format!("image mount {}", name(*i))));
+        let first = ranges.len();
+        ranges.extend(fds.iter().map(|(_, m)| range(m)));
+        if let Some(c) = velarx_answer_core::first_clash(&ranges) {
+            let who = |at: usize| match at.checked_sub(first) {
+                Some(n) => format!("image mount {}", name(fds[n].0)),
+                None => "the root file system".to_string(),
+            };
+            let span = |r: velarx_answer_core::Range| {
+                let last = u64::from(r.index)
+                    + u64::from(velarx_answer_core::width(r.server, r.lease))
+                    - 1;
+                match last == u64::from(r.index) {
+                    true => format!("the descriptor {}", r.index),
+                    false => format!("the descriptors {} to {last}", r.index),
+                }
+            };
+            return Err(io_err(format!(
+                "{} names {} (a mount's descriptors are its own, its server's pidfd and its lease), which {} names {} too: each mount has descriptors of its own",
+                who(c.later),
+                span(ranges[c.later]),
+                who(c.earlier),
+                span(ranges[c.earlier])
+            )));
         }
         Ok(fds)
     }
@@ -236,12 +257,13 @@ mod imp {
             let v = &cfg.image_mounts[*i];
             let what = format!("image mount {}", v.destination);
             let userns = || mapping_userns(cfg);
+            let enforced = velarx_answer_core::way_of(v.verity.done());
             let way = super::mount_fd::Way {
                 what: &what,
                 read_only: true,
                 idmap: plan.idmap.then_some(&userns as &super::mount_fd::Idmap<'_>),
-                kernel_verity: v.verity != VerityDone::None,
-                on_open: v.verity == VerityDone::OnOpen,
+                kernel_verity: enforced.kernel_verity,
+                on_open: enforced.on_open,
                 server: plan.server,
                 lease: plan.lease,
                 in_cgroup: cfg.servers_in_cgroup,
@@ -306,12 +328,13 @@ mod imp {
         chain: &Chain,
     ) -> io::Result<()> {
         let userns = || mapping_userns(cfg);
+        let enforced = velarx_answer_core::way_of(cfg.verity.done());
         let way = super::mount_fd::Way {
             what: "root file system",
             read_only: false,
             idmap: plan.idmap.then_some(&userns as &super::mount_fd::Idmap<'_>),
-            kernel_verity: cfg.verity != VerityDone::None,
-            on_open: cfg.verity == VerityDone::OnOpen,
+            kernel_verity: enforced.kernel_verity,
+            on_open: enforced.on_open,
             server: plan.server,
             lease: plan.lease,
             in_cgroup: cfg.servers_in_cgroup,
@@ -815,6 +838,58 @@ mod imp {
                     .collect::<Vec<_>>(),
                 [(0, 1), (1, 3), (2, 2)]
             );
+        }
+
+        fn follow(i: u32, server: bool, lease: bool) -> RootfsPlan {
+            RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
+                server,
+                lease,
+                fd_index: i,
+                idmap: false,
+            })
+        }
+
+        /// A mount's descriptors are its own, its server's pidfd and its
+        /// lease: another mount whose start is not the same but lies among
+        /// them has one of them too, and the error says so (it was found
+        /// only by the attach, as a pidfd taken for a mount).
+        #[test]
+        fn a_descriptor_that_is_a_servers_pidfd_is_named_twice() {
+            let e = |root: Option<RootfsPlan>, v: Vec<RootfsPlan>| {
+                let n = v.len();
+                split_mount_fd_volumes(&cfg(n), root.as_ref(), v)
+                    .unwrap_err()
+                    .to_string()
+            };
+            let e1 = e(Some(follow(0, true, false)), vec![fd(1)]);
+            assert!(
+                e1.contains("image mount /v0")
+                    && e1.contains("the descriptor 1")
+                    && e1.contains("the root file system")
+                    && e1.contains("the descriptors 0 to 1"),
+                "{e1}"
+            );
+            let e2 = e(None, vec![fd(0), follow(2, true, true), fd(4)]);
+            assert!(
+                e2.contains("image mount /v2")
+                    && e2.contains("the descriptor 4")
+                    && e2.contains("image mount /v1")
+                    && e2.contains("the descriptors 2 to 4"),
+                "{e2}"
+            );
+            // (no wrap at the top of u32)
+            let e3 = e(None, vec![follow(u32::MAX, true, true), fd(u32::MAX)]);
+            assert!(
+                e3.contains("the descriptors 4294967295 to 4294967297"),
+                "{e3}"
+            );
+            // touching ranges are fine
+            split_mount_fd_volumes(
+                &cfg(2),
+                Some(&follow(0, true, true)),
+                vec![fd(3), follow(4, false, true)],
+            )
+            .unwrap();
         }
 
         #[test]

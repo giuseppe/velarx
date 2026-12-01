@@ -631,9 +631,8 @@ fn a_volume_that_is_not_a_detached_mount_is_refused() {
                 0,
                 Some(&dir),
                 &[
-                    "image mount /data0",
-                    "names the mount descriptor 0",
-                    "the root file system names too",
+                    "image mount /data0 names the descriptor 0",
+                    "which the root file system names the descriptor 0 too",
                 ],
             ),
         ];

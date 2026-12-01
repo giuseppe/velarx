@@ -117,7 +117,7 @@ pub(in crate::services) fn count_volume_fd(
 /// is not labelled would be a container that cannot read it.  Failed closed,
 /// naming the driver.
 fn volume_label(driver: &str, what: &str, ask_label: bool, done: LabelDone) -> ContainerResult<()> {
-    if ask_label && done == LabelDone::None {
+    if velarx_answer_core::label_missing(ask_label, done != LabelDone::None) {
         return Err(invalid(format!(
             "the storage driver {driver} does not put the container's SELinux label on the {what}, and the engine cannot label it afterwards (the container could not read it): use a driver that labels image mounts (a mount with `context=`, or labelled files), or run the container without a label"
         )));
@@ -148,7 +148,7 @@ pub(in crate::services) fn plan_of(
 ) -> RootfsPlan {
     let RootfsPlan::MountFd(m) = plan;
     RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
-        idmap: idmap == IdmapDone::Mount,
+        idmap: velarx_answer_core::plan_idmap(idmap_of(idmap)),
         server,
         lease,
         ..*m
@@ -170,6 +170,14 @@ fn with_followers(
         .collect()
 }
 
+fn idmap_of(done: IdmapDone) -> velarx_answer_core::Idmap {
+    match done {
+        IdmapDone::None => velarx_answer_core::Idmap::None,
+        IdmapDone::Applied => velarx_answer_core::Idmap::Applied,
+        IdmapDone::Mount => velarx_answer_core::Idmap::Mount,
+    }
+}
+
 /// The answer's mapping against what was asked.
 fn check_idmap(
     short: &str,
@@ -178,30 +186,42 @@ fn check_idmap(
     ask: &Ask,
     r: &Rootfs,
 ) -> ContainerResult<()> {
-    if r.label != LabelDone::None && !ask.label {
-        return Err(invalid(format!(
-            "container {short}: the storage driver {driver} says it put an SELinux label on the {what}, and none was asked"
-        )));
-    }
+    use velarx_answer_core::IdmapRefused as No;
     let plan_maps = matches!(&r.plan, RootfsPlan::MountFd(m) if m.idmap);
-    match r.idmap {
-        IdmapDone::Mount if !ask.idmap_mount => Err(invalid(format!(
+    let asked = velarx_answer_core::AskedIds {
+        mapped: ask.mapped,
+        idmap_mount: ask.idmap_mount,
+        label: ask.label,
+    };
+    let refused = velarx_answer_core::check_idmap(
+        asked,
+        plan_maps,
+        idmap_of(r.idmap),
+        r.label != LabelDone::None,
+    );
+    let Err(why) = refused else {
+        return Ok(());
+    };
+    Err(invalid(match why {
+        No::LabelNotAsked => format!(
+            "container {short}: the storage driver {driver} says it put an SELinux label on the {what}, and none was asked"
+        ),
+        No::MountNotAllowed => format!(
             "container {short}: the storage driver {driver} left the id mapping of the {what} to the monitor, which it was not asked to do (the container has no user namespace of its own, or the engine is not root of the initial one)"
-        ))),
-        IdmapDone::Mount if !plan_maps => Err(invalid(format!(
+        ),
+        No::MountNotPlanned => format!(
             "container {short}: the storage driver {driver} left the id mapping of the {what} to the monitor, and its plan does not ask the monitor to put one on the mount"
-        ))),
-        IdmapDone::None if ask.mapped => Err(invalid(format!(
+        ),
+        No::NoneForMapped => format!(
             "container {short}: the container has a user namespace and the storage driver {driver} maps no ids of its {what}: the files would show the owners of the image"
-        ))),
-        IdmapDone::Applied if !ask.mapped => Err(invalid(format!(
+        ),
+        No::AppliedNotAsked => format!(
             "container {short}: the storage driver {driver} says it mapped the ids of the {what}, and no mapping was asked (the container has no user namespace of its own)"
-        ))),
-        IdmapDone::Applied | IdmapDone::None if plan_maps => Err(invalid(format!(
+        ),
+        No::AppliedAndPlanned => format!(
             "container {short}: the plan of the {what} of the storage driver {driver} asks the monitor to map the ids, and the driver says it did"
-        ))),
-        _ => Ok(()),
-    }
+        ),
+    }))
 }
 
 /// What enforces the digests of an accepted mount, for the chain of trust and
@@ -245,52 +265,56 @@ fn check_verity(
     ask: &Ask,
     r: &Rootfs,
 ) -> ContainerResult<()> {
-    // (the server is passed to the monitor after the descriptor of the
-    // mount it serves: no mount, no place for it)
-    if (r.server.is_some() || r.lease.is_some()) && r.fd.is_none() {
-        return Err(invalid(format!(
+    use velarx_answer_core::VerityRefused as No;
+    let (enforce, accepted): (bool, &[Vec<String>]) = match ask.verity {
+        VerityAsk::Off => (false, &[]),
+        VerityAsk::Enforce { accepted } => (true, accepted),
+    };
+    let bytes = |s: &String| s.as_bytes().to_vec();
+    let accepted_bytes: Vec<Vec<Vec<u8>>> = accepted
+        .iter()
+        .map(|layer| layer.iter().map(bytes).collect())
+        .collect();
+    let measured: Vec<Vec<u8>> = r.measured.iter().map(bytes).collect();
+    let refused = velarx_answer_core::check_verity(
+        enforce,
+        &accepted_bytes,
+        r.verity.done(),
+        &measured,
+        (r.fd.is_some(), r.server.is_some(), r.lease.is_some()),
+    );
+    let Err(why) = refused else {
+        return Ok(());
+    };
+    Err(invalid(match why {
+        // (the server is passed to the monitor after the descriptor of the
+        // mount it serves: no mount, no place for it)
+        No::FollowerWithoutMount => format!(
             "container {short}: the storage driver {driver} gave a process that serves the {what}, or a lease of its images, which is no mount descriptor it hands over: the monitor takes the pidfd of a server and the lease with the mount they are for"
-        )));
-    }
-    match (ask.verity, r.verity) {
-        (VerityAsk::Off, VerityDone::None) if r.measured.is_empty() => Ok(()),
-        (VerityAsk::Off, _) => Err(invalid(format!(
+        ),
+        No::NotAsked => format!(
             "container {short}: the storage driver {driver} says it enforced the digests of the {what}, and they are not enforced"
-        ))),
-        (VerityAsk::Enforce { .. }, VerityDone::None) => Err(invalid(format!(
+        ),
+        No::NoneDone => format!(
             "container {short}: the digests are enforced and the storage driver {driver} hands over the {what} as a mount that enforces none: the monitor cannot check what it did not mount"
-        ))),
+        ),
         // (a mount checked when a file is opened is checked by the process
         // that serves it, and it gave none: nothing would check the files)
-        (VerityAsk::Enforce { .. }, VerityDone::OnOpen) if r.server.is_none() => {
-            Err(invalid(format!(
-                "container {short}: the storage driver {driver} says a process that serves the {what} checks its digests, and gave none"
-            )))
-        }
-        (VerityAsk::Enforce { accepted, .. }, _) => {
-            if r.measured.len() != accepted.len() {
-                return Err(invalid(format!(
-                    "container {short}: the storage driver {driver} measured {} images for the {what}, which has {} layers",
-                    r.measured.len(),
-                    accepted.len()
-                )));
-            }
-            if let Some(n) = r
-                .measured
-                .iter()
-                .zip(accepted)
-                .position(|(got, ok)| !ok.contains(got))
-            {
-                return Err(invalid(format!(
-                    "container {short}: the storage driver {driver} measured the image of layer {} of the {what} as {}, which the digests of the manifest do not accept ({})",
-                    n + 1,
-                    r.measured[n],
-                    accepted[n].join(", ")
-                )));
-            }
-            Ok(())
-        }
-    }
+        No::NoServer => format!(
+            "container {short}: the storage driver {driver} says a process that serves the {what} checks its digests, and gave none"
+        ),
+        No::Count => format!(
+            "container {short}: the storage driver {driver} measured {} images for the {what}, which has {} layers",
+            r.measured.len(),
+            accepted.len()
+        ),
+        No::Unaccepted(n) => format!(
+            "container {short}: the storage driver {driver} measured the image of layer {} of the {what} as {}, which the digests of the manifest do not accept ({})",
+            n + 1,
+            r.measured[n],
+            accepted[n].join(", ")
+        ),
+    }))
 }
 
 /// The descriptors of the image mounts of a container, after the `first`
@@ -325,8 +349,7 @@ pub(in crate::services) fn accept_volumes(
             velarx_fuse::plan::MAX_VOLUME_FDS
         )));
     }
-    let mut fds = Vec::new();
-    let mut plans = Vec::new();
+    let mut staged = Vec::new();
     for (n, ask, r) in volumes {
         check_idmap(short, driver, &format!("image mount {n}"), &ask, &r)?;
         check_verity(short, driver, &format!("image mount {n}"), &ask, &r)?;
@@ -334,26 +357,38 @@ pub(in crate::services) fn accept_volumes(
             .map_err(|e| invalid(format!("container {short}: {e}")))?;
         let plan = plan_of(&r.plan, r.idmap, r.server.is_some(), r.lease.is_some());
         match (plan, r.fd) {
-            (RootfsPlan::MountFd(m), Some(fd)) => {
-                let place = first + fds.len();
-                let mount = velarx_fuse::plan::MountFd {
-                    fd_index: u32::try_from(place).unwrap_or(u32::MAX),
-                    ..m
-                };
-                if mount.validate().is_err() {
-                    return Err(invalid(format!(
-                        "container {short}: no place for the mount descriptor of image mount {n}"
-                    )));
-                }
-                plans.push((n, RootfsPlan::MountFd(mount)));
-                fds.extend(with_followers(fd, r.server, r.lease));
-            }
+            (RootfsPlan::MountFd(m), Some(fd)) => staged.push((n, m, fd, r.server, r.lease)),
             (RootfsPlan::MountFd(_), None) => {
                 return Err(invalid(format!(
                     "container {short}: image mount {n} is a mount that the storage driver {driver} hands over at each start, and it gave none this time: remove the container and create it again"
                 )))
             }
         }
+    }
+    let shapes: Vec<_> = staged
+        .iter()
+        .map(|(_, _, _, server, lease)| velarx_answer_core::Shape {
+            server: server.is_some(),
+            lease: lease.is_some(),
+        })
+        .collect();
+    let first = u32::try_from(first).unwrap_or(u32::MAX);
+    let places = velarx_answer_core::places(first, &shapes, velarx_fuse::plan::MAX_MOUNT_FDS)
+        .map_err(|i| {
+            invalid(format!(
+                "container {short}: no place for the mount descriptor of image mount {}",
+                staged[i].0
+            ))
+        })?;
+    let mut fds = Vec::new();
+    let mut plans = Vec::new();
+    for ((n, m, fd, server, lease), place) in staged.into_iter().zip(places) {
+        let mount = velarx_fuse::plan::MountFd {
+            fd_index: place,
+            ..m
+        };
+        plans.push((n, RootfsPlan::MountFd(mount)));
+        fds.extend(with_followers(fd, server, lease));
     }
     let dir = bundle.join("imagevol");
     if !plans.is_empty() {

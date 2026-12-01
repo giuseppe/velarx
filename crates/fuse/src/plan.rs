@@ -102,6 +102,17 @@ pub enum VerityDone {
     OnOpen,
 }
 
+impl VerityDone {
+    /// The same for the rules of `velarx-answer-core`.
+    pub fn done(self) -> velarx_answer_core::Verity {
+        match self {
+            Self::None => velarx_answer_core::Verity::None,
+            Self::Kernel => velarx_answer_core::Verity::Kernel,
+            Self::OnOpen => velarx_answer_core::Verity::OnOpen,
+        }
+    }
+}
+
 /// The most descriptors of mounts the engine passes to a monitor, the pidfds
 /// of the servers of the mounts and their leases included.
 pub const MAX_MOUNT_FDS: u32 = velarx_base::spawn::MAX_ROOTFS_FDS as u32;
@@ -113,7 +124,7 @@ pub const MAX_VOLUME_FDS: u32 = 15;
 impl MountFd {
     /// The index must be one a monitor can have got.
     pub fn validate(&self) -> Result<(), String> {
-        if self.fd_index + u32::from(self.server) + u32::from(self.lease) >= MAX_MOUNT_FDS {
+        if !velarx_answer_core::fits(self.fd_index, self.server, self.lease, MAX_MOUNT_FDS) {
             return Err(format!(
                 "fd_index {} is not below {MAX_MOUNT_FDS}, the most descriptors of mounts the monitor gets{}",
                 self.fd_index,
@@ -237,6 +248,32 @@ mod tests {
         .validate()
         .unwrap_err();
         assert!(e.contains("fd_index"), "{e}");
+    }
+
+    #[test]
+    fn an_index_near_the_top_of_u32_is_refused_not_wrapped() {
+        for fd_index in [u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+            for (server, lease) in [(false, false), (true, false), (false, true), (true, true)] {
+                let plan = MountFd {
+                    fd_index,
+                    idmap: false,
+                    server,
+                    lease,
+                };
+                let e = plan.validate().unwrap_err();
+                assert!(e.contains(&format!("fd_index {fd_index}")), "{e}");
+            }
+        }
+        // the follower of the last place does not fit
+        let last = |server, lease| MountFd {
+            fd_index: MAX_MOUNT_FDS - 1,
+            idmap: false,
+            server,
+            lease,
+        };
+        last(false, false).validate().unwrap();
+        last(true, false).validate().unwrap_err();
+        last(false, true).validate().unwrap_err();
     }
 
     #[test]

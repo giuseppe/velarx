@@ -210,24 +210,36 @@ pub(super) type Idmap<'a> = dyn Fn() -> io::Result<OwnedFd> + 'a;
 /// with the checks above; nothing is attached when one fails.
 pub(super) fn attach_held(held: &Held, index: u32, target: &Path, way: &Way) -> io::Result<()> {
     let under = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", way.what));
-    if way.on_open && !way.server {
+    if velarx_answer_core::server_missing(way.on_open, way.server) {
         return Err(under(io_err(
             "the digests are checked by the process that serves the mount, and the engine passed none",
         )));
     }
     let fd = held.take(index, way.what).map_err(under)?;
+    // (what follows the mount is where the engine put it: the server's pidfd
+    // after the mount's, then the lease)
+    let follow = velarx_answer_core::followers(
+        index,
+        way.server,
+        way.lease,
+        velarx_fuse::plan::MAX_MOUNT_FDS,
+    )
+    .ok_or_else(|| {
+        under(io_err(format!(
+            "the mount descriptor {index}, its server's pidfd and its lease are not all among the {} descriptors a monitor gets",
+            velarx_fuse::plan::MAX_MOUNT_FDS
+        )))
+    })?;
     // (the server first: a mount whose server is gone answers nothing)
-    let server = match way.server {
-        true => {
-            let pidfd = held.take(index + 1, way.what).map_err(under)?;
+    let server = match follow.server {
+        Some(at) => {
+            let pidfd = held.take(at, way.what).map_err(under)?;
             Some(Server::of(pidfd).map_err(under)?)
         }
-        false => None,
+        None => None,
     };
-    if way.lease {
-        let lease = held
-            .take(index + 1 + u32::from(way.server), way.what)
-            .map_err(under)?;
+    if let Some(at) = follow.lease {
+        let lease = held.take(at, way.what).map_err(under)?;
         held.keep_lease(lease);
     }
     attach(fd, target, way).map_err(|e| {

@@ -266,3 +266,10 @@ path = "fuzz_targets/store.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "answer"
+path = "fuzz_targets/answer.rs"
+test = false
+doc = false
+bench = false
