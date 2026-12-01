@@ -11,7 +11,7 @@ use crate::stream::Sessions;
 use std::sync::{Arc, Mutex};
 use tonic::Status;
 
-pub use convert::{signal_name, ts_secs_to_ns};
+pub use convert::{run_state, signal_name, ts_secs_to_ns};
 
 /// The version of the CRI API this implements.
 pub const CRI_API_VERSION: &str = "v1";
@@ -36,6 +36,8 @@ pub struct Cri<E: Engine> {
     pub(crate) controllers: tokio::sync::OnceCell<Vec<String>>,
     /// The infra image of the engine (its configuration), once asked
     pub(crate) engine_infra_image: tokio::sync::OnceCell<String>,
+    /// NRI, when it is on
+    pub(crate) nri: Option<crate::nri::Adaptation>,
 }
 
 impl<E: Engine> Cri<E> {
@@ -49,6 +51,7 @@ impl<E: Engine> Cri<E> {
             pod_cidr: Mutex::default(),
             controllers: tokio::sync::OnceCell::new(),
             engine_infra_image: tokio::sync::OnceCell::new(),
+            nri: None,
         }
     }
 
@@ -79,6 +82,12 @@ impl<E: Engine> Cri<E> {
     /// when it is missing).
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
+        self
+    }
+
+    /// The plugins of NRI follow the pods and containers of this CRI.
+    pub fn with_nri(mut self, nri: crate::nri::Adaptation) -> Self {
+        self.nri = Some(nri);
         self
     }
 

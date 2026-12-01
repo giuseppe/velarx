@@ -50,6 +50,39 @@ struct Args {
     /// closed (0: never)
     #[arg(long, default_value_t = 1800)]
     stream_idle_timeout: u64,
+    /// NRI (the plugin interface of containerd and CRI-O) is on: the socket
+    /// is bound when this process starts.  Given, it is asked for: a socket
+    /// that cannot be bound ends the process; without it, it is a warning
+    #[arg(long, conflicts_with = "no_nri")]
+    nri: bool,
+    /// Turn NRI off: no socket, no plugin is started
+    #[arg(long)]
+    no_nri: bool,
+    /// The socket plugins connect to (its directory is made `0700`)
+    #[arg(long, default_value = "/var/run/nri/nri.sock")]
+    nri_socket: PathBuf,
+    /// The directory of the plugins that are started with this process
+    #[arg(long, default_value = "/opt/nri/plugins")]
+    nri_plugin_dir: PathBuf,
+    /// The directory of the configuration of the plugins (`NN-name.conf`,
+    /// `name.conf`), the text a plugin gets when it is configured
+    #[arg(long, default_value = "/etc/nri/conf.d")]
+    nri_plugin_config_dir: PathBuf,
+    /// Seconds a plugin has to register, to be configured and to
+    /// synchronize
+    #[arg(long, default_value_t = 5)]
+    nri_registration_timeout: u64,
+    /// Seconds a plugin has to answer a call
+    #[arg(long, default_value_t = 2)]
+    nri_request_timeout: u64,
+    /// Plugins do not connect to the socket: only those started with this
+    /// process are served
+    #[arg(long)]
+    nri_no_connections: bool,
+    /// A plugin (`NN-name`) that must be connected for a container to be
+    /// created (repeat for more)
+    #[arg(long = "nri-required-plugin", value_name = "NN-NAME")]
+    nri_required_plugins: Vec<String>,
 }
 
 /// The CRI socket, `0600` from its creation (no window with the mode of the
@@ -69,6 +102,22 @@ fn bind_socket(socket: &std::path::Path) -> anyhow::Result<std::os::unix::net::U
         .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", socket.display()))?;
     bound.set_nonblocking(true)?;
     Ok(bound)
+}
+
+/// The NRI socket, when NRI is on and plugins may connect to it.  A socket
+/// that cannot be bound is a warning, an error when NRI was asked for.
+fn bind_nri(args: &Args) -> anyhow::Result<Option<std::os::unix::net::UnixListener>> {
+    if args.no_nri || args.nri_no_connections {
+        return Ok(None);
+    }
+    match bind_socket(&args.nri_socket) {
+        Ok(l) => Ok(Some(l)),
+        Err(e) if args.nri => Err(e.context("NRI was asked for with --nri")),
+        Err(e) => {
+            tracing::warn!("NRI: plugins cannot connect: {e:#}");
+            Ok(None)
+        }
+    }
 }
 
 /// The socket systemd passed (`LISTEN_FDS`: the first descriptor, 3), when
@@ -122,11 +171,11 @@ fn main() -> anyhow::Result<()> {
             args.pod_network
         );
     }
-    let socket = match args.socket {
+    let socket = match args.socket.clone() {
         Some(socket) => socket,
         None => default_cri_socket()?,
     };
-    let engine_socket = match args.engine_socket {
+    let engine_socket = match args.engine_socket.clone() {
         Some(socket) => socket,
         None => default_engine_socket()?,
     };
@@ -154,6 +203,7 @@ fn main() -> anyhow::Result<()> {
         Some(l) => l,
         None => bind_socket(&socket)?,
     };
+    let nri_listener = bind_nri(&args)?;
     // Before the threads of the runtime: Landlock and seccomp apply to the
     // threads made afterwards.
     let mut reach = Reach {
@@ -168,6 +218,10 @@ fn main() -> anyhow::Result<()> {
     if let Some(c) = engine.checkpoints() {
         c.grant(&mut reach);
     }
+    // (the configuration of the plugins, when there is a directory of it)
+    if !args.no_nri && args.nri_plugin_config_dir.is_dir() {
+        reach.read.push(args.nri_plugin_config_dir.clone());
+    }
     // (no /proc once confined, nor uname)
     velarx_base::ids::settle()?;
     velarx_cri::service::host_name();
@@ -176,6 +230,13 @@ fn main() -> anyhow::Result<()> {
         tracing::debug!("confined, not every Landlock right is enforced by this kernel");
     }
 
+    let nri = (!args.no_nri).then(|| velarx_cri::nri::Config {
+        registration_timeout: std::time::Duration::from_secs(args.nri_registration_timeout),
+        request_timeout: std::time::Duration::from_secs(args.nri_request_timeout),
+        plugin_config_dir: args.nri_plugin_config_dir.clone(),
+        accept_connections: !args.nri_no_connections,
+        required_plugins: args.nri_required_plugins.clone(),
+    });
     let pod_network = args.pod_network;
     let sandbox_image = args.sandbox_image;
     let engine_gone = engine.engine_gone();
@@ -194,11 +255,25 @@ fn main() -> anyhow::Result<()> {
                 })
                 .serve(tokio::net::TcpListener::from_std(tcp)?),
             );
-            let cri = Arc::new(
-                Cri::new(engine, sessions, stream_addr)
-                    .with_pod_network(&pod_network)
-                    .with_sandbox_image(&sandbox_image),
-            );
+            let mut cri = Cri::new(engine.clone(), sessions, stream_addr)
+                .with_pod_network(&pod_network)
+                .with_sandbox_image(&sandbox_image);
+            if let Some(config) = nri {
+                let adaptation = velarx_cri::nri::Adaptation::new(
+                    config,
+                    Arc::new(velarx_cri::nri::host::EngineHost { engine }),
+                );
+                if let Some(listener) = nri_listener {
+                    tokio::spawn(velarx_cri::nri::accept(
+                        adaptation.clone(),
+                        velarx_cri::peer::trusted_incoming(tokio::net::UnixListener::from_std(
+                            listener,
+                        )?),
+                    ));
+                }
+                cri = cri.with_nri(adaptation);
+            }
+            let cri = Arc::new(cri);
             // (the socket stays when this process ends: it may remove no file,
             // and the next start replaces a socket that nobody serves)
             let incoming =

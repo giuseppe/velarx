@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The pods and containers of the engine as NRI shows them to plugins.
+//! What the CRI has and the engine has not (the kubelet's name, namespace
+//! and uid of a pod, its annotations) is in the label of the object
+//! ([`crate::meta`]); the pods and containers that are not the CRI's are not
+//! shown.
+
+use std::collections::HashMap;
+use velarx_nri_proto as p;
+use velarx_proto::workload::{ContainerRecord, PodRecord, RunState};
+
+use crate::meta::{self, ContainerMeta, MetaError, SandboxMeta};
+use crate::service::run_state;
+
+fn map<K, V>(m: impl IntoIterator<Item = (K, V)>) -> HashMap<K, V>
+where
+    K: std::hash::Hash + Eq,
+{
+    m.into_iter().collect()
+}
+
+/// The pod, as NRI has it; `None` for a pod that is not the CRI's.
+pub fn pod(r: &PodRecord) -> Result<Option<p::PodSandbox>, MetaError> {
+    if !meta::is_kind(&r.spec.labels, "sandbox") {
+        return Ok(None);
+    }
+    let (sm, labels): (SandboxMeta, _) = meta::decode(&r.spec.labels)?;
+    let namespaces = (!r.netns_path.is_empty())
+        .then(|| p::LinuxNamespace {
+            r#type: "network".into(),
+            path: r.netns_path.clone(),
+        })
+        .into_iter()
+        .collect();
+    Ok(Some(p::PodSandbox {
+        id: r.id.clone(),
+        name: sm.name,
+        uid: sm.uid,
+        namespace: sm.namespace,
+        labels: map(labels),
+        annotations: map(sm.annotations),
+        runtime_handler: sm.runtime_handler,
+        linux: Some(p::LinuxPodSandbox {
+            cgroups_path: r.cgroup_path.clone(),
+            namespaces,
+            ..Default::default()
+        }),
+        pid: u32::try_from(r.infra_pid).unwrap_or(0),
+        ips: r.ips.clone(),
+    }))
+}
+
+/// The state of the container: the CRI's, which says a container that was
+/// never started is created.
+fn state(c: &ContainerRecord) -> p::ContainerState {
+    match run_state(c) {
+        RunState::Created | RunState::Initialized => p::ContainerState::ContainerCreated,
+        RunState::Running | RunState::Stopping => p::ContainerState::ContainerRunning,
+        RunState::Paused => p::ContainerState::ContainerPaused,
+        RunState::Exited => p::ContainerState::ContainerStopped,
+        RunState::Unknown => p::ContainerState::ContainerUnknown,
+    }
+}
+
+/// The container, as NRI has it; `None` for one that is not the CRI's.
+pub fn container(r: &ContainerRecord) -> Result<Option<p::Container>, MetaError> {
+    if !meta::is_kind(&r.labels, "container") {
+        return Ok(None);
+    }
+    let (cm, labels): (ContainerMeta, _) = meta::decode(&r.labels)?;
+    let args = r.process.entrypoint.iter().chain(&r.process.command);
+    Ok(Some(p::Container {
+        id: r.id.clone(),
+        pod_sandbox_id: r.pod_id.clone(),
+        name: cm.name,
+        state: state(r) as i32,
+        labels: map(labels),
+        annotations: map(cm.annotations),
+        args: args.cloned().collect(),
+        env: r.process.env.clone(),
+        mounts: r
+            .mounts
+            .iter()
+            .map(|m| p::Mount {
+                destination: m.destination.clone(),
+                r#type: if m.source.is_empty() { "tmpfs" } else { "bind" }.into(),
+                source: m.source.clone(),
+                options: m.options.clone(),
+            })
+            .collect(),
+        linux: Some(p::LinuxContainer {
+            cgroups_path: r.cgroup_path.clone(),
+            ..Default::default()
+        }),
+        pid: u32::try_from(r.pid).unwrap_or(0),
+        created_at: r.created_ns,
+        started_at: r.started_ns,
+        finished_at: r.finished_ns,
+        exit_code: r.exit_code,
+        image: Some(p::Image {
+            name: r.image.clone(),
+            digest: r.image_digest.clone(),
+            config_digest: r.image_id.clone(),
+        }),
+        ..Default::default()
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(kind: &str, meta_json: &str) -> std::collections::BTreeMap<String, String> {
+        [
+            (meta::KIND.to_string(), kind.to_string()),
+            (meta::META.to_string(), meta_json.to_string()),
+            ("app".to_string(), "web".to_string()),
+        ]
+        .into()
+    }
+
+    #[test]
+    fn a_pod_is_what_the_kubelet_named() {
+        let mut r = PodRecord {
+            id: "pod1".into(),
+            infra_pid: 42,
+            ips: vec!["10.0.0.2".into()],
+            netns_path: "/proc/42/ns/net".into(),
+            ..Default::default()
+        };
+        r.spec.labels = labels(
+            "sandbox",
+            r#"{"name":"n","uid":"u","namespace":"ns","attempt":0,"annotations":{"a":"b"},"log_directory":"","runtime_handler":"h"}"#,
+        );
+        let pod = pod(&r).unwrap().unwrap();
+        assert_eq!(
+            (
+                pod.id.as_str(),
+                pod.name.as_str(),
+                pod.uid.as_str(),
+                pod.namespace.as_str()
+            ),
+            ("pod1", "n", "u", "ns")
+        );
+        assert_eq!(pod.labels["app"], "web");
+        assert!(!pod.labels.contains_key(meta::KIND));
+        assert_eq!(pod.annotations["a"], "b");
+        assert_eq!(pod.runtime_handler, "h");
+        assert_eq!(pod.pid, 42);
+        assert_eq!(pod.ips, ["10.0.0.2"]);
+        assert_eq!(pod.linux.unwrap().namespaces[0].path, "/proc/42/ns/net");
+    }
+
+    #[test]
+    fn what_is_not_the_cris_is_not_shown() {
+        assert_eq!(pod(&PodRecord::default()).unwrap(), None);
+        assert_eq!(container(&ContainerRecord::default()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_container_that_never_started_is_created() {
+        let mut r = ContainerRecord {
+            id: "c1".into(),
+            pod_id: "pod1".into(),
+            state: RunState::Exited,
+            ..Default::default()
+        };
+        r.labels = labels(
+            "container",
+            r#"{"name":"web","attempt":1,"annotations":{},"log_path":"","image":"","stop_signal":0}"#,
+        );
+        let c = container(&r).unwrap().unwrap();
+        assert_eq!(c.name, "web");
+        assert_eq!(c.pod_sandbox_id, "pod1");
+        assert_eq!(c.state, p::ContainerState::ContainerCreated as i32);
+        r.started_ns = 5;
+        let c = container(&r).unwrap().unwrap();
+        assert_eq!(c.state, p::ContainerState::ContainerStopped as i32);
+    }
+
+    #[test]
+    fn a_container_with_no_metadata_is_an_error() {
+        let r = ContainerRecord {
+            labels: [(meta::KIND.to_string(), "container".to_string())].into(),
+            ..Default::default()
+        };
+        assert!(container(&r).is_err());
+    }
+}

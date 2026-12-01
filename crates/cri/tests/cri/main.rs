@@ -5,6 +5,8 @@
 mod fuzz_corpus;
 mod internals;
 mod mock;
+mod nri;
+mod nri_plugin;
 mod podcheckpoint;
 mod runtime;
 mod server;

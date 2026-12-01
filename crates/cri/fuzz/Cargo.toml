@@ -53,3 +53,10 @@ path = "fuzz_targets/cri_spdy_headers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "nri_message"
+path = "fuzz_targets/nri_message.rs"
+test = false
+doc = false
+bench = false

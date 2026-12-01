@@ -22,6 +22,7 @@ pub mod api {
 pub mod engine;
 pub mod fuzzing;
 pub mod meta;
+pub mod nri;
 pub mod peer;
 pub mod server;
 pub mod service;

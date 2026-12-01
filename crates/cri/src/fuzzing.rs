@@ -10,7 +10,12 @@ use tokio::sync::mpsc;
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 3] = ["cri_websocket", "cri_spdy", "cri_spdy_headers"];
+pub const TARGETS: [&str; 4] = [
+    "cri_websocket",
+    "cri_spdy",
+    "cri_spdy_headers",
+    "nri_message",
+];
 
 /// Run the target `name` on `data`; false for a name that is no target.
 pub fn run(name: &str, data: &[u8]) -> bool {
@@ -18,6 +23,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "cri_websocket" => websocket(data),
         "cri_spdy" => spdy_frames(data),
         "cri_spdy_headers" => spdy_headers(data),
+        "nri_message" => nri_message(data),
         _ => return false,
     }
     true
@@ -105,5 +111,75 @@ pub fn spdy_headers(data: &[u8]) {
             return;
         }
         rest = tail;
+    }
+}
+
+/// What a plugin of NRI sends, as bytes of the message the first byte
+/// names (modulo the number of messages): decoded, converted to the model
+/// of `velarx-nri-core`, merged as the answer of a plugin, and converted
+/// back to what a validator is shown, which is the same adjustment.
+pub fn nri_message(data: &[u8]) {
+    use crate::nri::convert;
+    use prost::Message;
+    use velarx_nri_core::{Merged, Updates};
+    use velarx_nri_proto as p;
+    let Some((&which, bytes)) = data.split_first() else {
+        return;
+    };
+    let mut updates = Updates::new(Some("c0"));
+    let mut merged = Merged::new();
+    match which % 8 {
+        0 => {
+            if let Ok(m) = p::CreateContainerResponse::decode(bytes) {
+                let adj = convert::adjustment(m.adjust.as_ref());
+                assert_eq!(
+                    convert::adjustment(Some(&convert::adjustment_to(&adj))),
+                    adj
+                );
+                let _ = merged.merge("10-fuzz", &adj);
+                let _ = updates.merge("10-fuzz", &convert::updates(&m.update));
+                let _ = merged.adjustment();
+                let _ = merged.owners();
+            }
+        }
+        1 => {
+            if let Ok(m) = p::UpdateContainerResponse::decode(bytes) {
+                let _ = updates.merge("10-fuzz", &convert::updates(&m.update));
+            }
+        }
+        2 => {
+            if let Ok(m) = p::StopContainerResponse::decode(bytes) {
+                let _ = updates.merge("10-fuzz", &convert::updates(&m.update));
+            }
+        }
+        3 => {
+            if let Ok(m) = p::SynchronizeResponse::decode(bytes) {
+                let list = convert::updates(&m.update);
+                for u in &list {
+                    assert_eq!(convert::update(&convert::update_to(u)), *u);
+                }
+                let _ = Updates::new(None).merge("10-fuzz", &list);
+            }
+        }
+        4 => {
+            if let Ok(m) = p::UpdateContainersRequest::decode(bytes) {
+                let _ = Updates::new(None).merge("10-fuzz", &convert::updates(&m.update));
+            }
+        }
+        5 => {
+            if let Ok(m) = p::ConfigureResponse::decode(bytes) {
+                let _ = (m.events, m.failure_policy);
+            }
+        }
+        6 => {
+            let _ = p::RegisterPluginRequest::decode(bytes);
+            let _ = p::ValidateContainerAdjustmentResponse::decode(bytes);
+        }
+        _ => {
+            if let Ok(r) = p::LinuxResources::decode(bytes) {
+                let m = convert::resources(&r);
+                assert_eq!(convert::resources(&convert::resources_to(&m)), m);
+            }
+        }
     }
 }
