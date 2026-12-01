@@ -1308,10 +1308,10 @@ impl ContainerService {
             }
             None if o.shm_shareable && o.ipc_ns.is_empty() => {
                 let dir = self.mon_dir(&container.id).join("shm");
-                if !make_shm_dir(&dir, config)? {
+                mounted = make_shm_dir(&dir, config)?;
+                if mounted.0.is_none() {
                     return Ok(mounted);
                 }
-                mounted.0 = Some(dir.clone());
                 dir
             }
             None => return Ok(mounted),
@@ -2554,10 +2554,11 @@ impl ContainerService {
 
 /// The directory of the /dev/shm of a shareable container: a tmpfs of the
 /// size of the container's `--shm-size`, with the label of the container's
-/// files (it goes with [`release_shm_dir`] when the container exits).
-/// False where the engine cannot mount one: the container keeps the tmpfs
-/// the runtime mounts, and nobody shares it.
-fn make_shm_dir(dir: &Path, config: &ContainerConfig) -> ContainerResult<bool> {
+/// files (it goes with [`release_shm_dir`] when the container exits, and
+/// when this or the rest of the start fails).  None where the engine cannot
+/// mount one: the container keeps the tmpfs the runtime mounts, and nobody
+/// shares it.
+fn make_shm_dir(dir: &Path, config: &ContainerConfig) -> ContainerResult<ShmMount> {
     use crate::container::selinux;
     use std::os::unix::fs::PermissionsExt;
     velarx_runtime::settle::mounts::detach_mounts_below(dir);
@@ -2578,18 +2579,19 @@ fn make_shm_dir(dir: &Path, config: &ContainerConfig) -> ContainerResult<bool> {
     if let Err(e) = mounted {
         tracing::debug!("cannot mount the /dev/shm of the container at {dir:?}: {e}");
         let _ = std::fs::remove_dir(dir);
-        return Ok(false);
+        return Ok(ShmMount(None));
     }
+    let mounted = ShmMount(Some(dir.to_path_buf()));
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o1777))?;
     let Some(s) = config.selinux.as_ref().filter(|_| selinux::enabled()) else {
-        return Ok(true);
+        return Ok(mounted);
     };
     if let (_, Some(label)) = selinux::labels(s, config.privileged, selinux::Contexts::host()) {
         selinux::relabel_path(dir, &label, &[]).map_err(|e| {
             ContainerError::InvalidArgument(format!("cannot relabel {}: {e}", dir.display()))
         })?;
     }
-    Ok(true)
+    Ok(mounted)
 }
 
 /// The /dev/shm a start mounted for its container: it goes when the start
@@ -2665,6 +2667,47 @@ pub(in crate::services) fn mount_label(config: &ContainerConfig) -> Option<Strin
 mod tests {
     use super::{bind_shm, set_namespace_paths, StartCheck};
     use velarx_types::digest::Digest;
+
+    /// A /dev/shm whose making fails once it is mounted (here its label,
+    /// which no file can have) is not left behind: the container's
+    /// directory can be removed.
+    #[test]
+    fn a_shm_that_fails_once_mounted_is_unmounted() {
+        use crate::container::selinux;
+        if !selinux::enabled() {
+            return;
+        }
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::{mount_change, MountPropagationFlags};
+            // (without user namespaces there is nothing this process may mount)
+            if velarx_sys::namespace::unshare_user_mapped_to_root(
+                rustix::thread::UnshareFlags::NEWNS,
+            )
+            .is_err()
+            {
+                return;
+            }
+            mount_change(
+                "/",
+                MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+            )
+            .unwrap();
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().join("shm");
+            let config = crate::container::ContainerConfig {
+                selinux: Some(selinux::SelinuxConfig {
+                    filetype: Some("no\nlabel".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let Err(e) = super::make_shm_dir(&dir, &config) else {
+                panic!("a label with a newline is refused");
+            };
+            assert!(e.to_string().contains("cannot relabel"), "{e}");
+            assert!(!dir.exists(), "the /dev/shm is left at {dir:?}");
+        });
+    }
 
     /// A spec with the keys sorted, `linux` (with the
     /// `args` of its seccomp rules) before `process`.
