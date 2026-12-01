@@ -75,6 +75,11 @@ impl MockPlugin {
             .collect()
     }
 
+    /// The calls, in order: the method and the bytes of the request.
+    pub fn calls_raw(&self) -> Vec<(String, Vec<u8>)> {
+        self.calls.lock().unwrap().clone()
+    }
+
     /// The requests of `method`, decoded.
     pub fn requests<T: Message + Default>(&self, method: &str) -> Vec<T> {
         self.calls
@@ -243,4 +248,29 @@ impl Host for TestHost {
             self.failed.lock().unwrap().clone()
         })
     }
+}
+
+/// A CRI on a mock engine with NRI on, and its adaptation.
+pub fn cri_with_nri() -> (
+    Arc<super::mock::Mock>,
+    Arc<velarx_cri::service::Cri<super::mock::Mock>>,
+    Adaptation,
+) {
+    let mock = Arc::new(super::mock::Mock::default());
+    let adaptation = Adaptation::new(
+        velarx_cri::nri::Config {
+            plugin_config_dir: "/nonexistent".into(),
+            ..Default::default()
+        },
+        Arc::new(velarx_cri::nri::host::EngineHost {
+            engine: mock.clone(),
+        }),
+    );
+    let cri = velarx_cri::service::Cri::new(
+        mock.clone(),
+        Arc::new(velarx_cri::stream::Sessions::default()),
+        "127.0.0.1:1".into(),
+    )
+    .with_nri(adaptation.clone());
+    (mock, Arc::new(cri), adaptation)
 }

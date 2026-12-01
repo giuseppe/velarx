@@ -225,7 +225,7 @@ struct Inner {
     registering: Mutex<Vec<String>>,
     /// Shared by every CRI call that changes the state while NRI is told
     /// of it, exclusive while a plugin is synchronized.
-    gate: tokio::sync::RwLock<()>,
+    gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 /// The runtime's side of NRI.  Cloning gives another handle.
@@ -243,8 +243,8 @@ pub struct Named {
 
 /// A hold of the sync gate, shared: no plugin is synchronized while it is
 /// kept.
-pub struct Held<'a>(
-    #[allow(dead_code, reason = "held for its drop")] tokio::sync::RwLockReadGuard<'a, ()>,
+pub struct Held(
+    #[allow(dead_code, reason = "held for its drop")] tokio::sync::OwnedRwLockReadGuard<()>,
 );
 
 /// The index of a plugin: two digits.
@@ -281,7 +281,7 @@ impl Adaptation {
                 host,
                 plugins: Mutex::new(Vec::new()),
                 registering: Mutex::new(Vec::new()),
-                gate: tokio::sync::RwLock::new(()),
+                gate: Arc::new(tokio::sync::RwLock::new(())),
             }),
         }
     }
@@ -295,13 +295,19 @@ impl Adaptation {
         self.inner.plugins.lock().expect("the plugins").clone()
     }
 
+    /// Whether any plugin is connected: when none is, there is nobody to
+    /// tell and the pods and containers need not be read for them.
+    pub fn has_plugins(&self) -> bool {
+        !self.inner.plugins.lock().expect("the plugins").is_empty()
+    }
+
     /// Hold the gate that keeps plugins from being synchronized: every CRI
     /// call that changes the state holds it from before it looks at the
     /// state to after the plugins were told of the change, so that a plugin
     /// that connects meanwhile is synchronized with the state before or
     /// after it, never between.
-    pub async fn hold(&self) -> Held<'_> {
-        Held(self.inner.gate.read().await)
+    pub async fn hold(&self) -> Held {
+        Held(self.inner.gate.clone().read_owned().await)
     }
 
     /// The plugins of `required_plugins` that are not connected.
@@ -586,7 +592,7 @@ impl Adaptation {
 
     /// Call `method` on `plugin` with the protobuf `payload`: the bytes of
     /// its answer, or why the call fails or goes on without it.
-    async fn ask_raw(
+    pub(super) async fn ask_raw(
         &self,
         plugin: &Arc<Plugin>,
         method: &str,
@@ -632,7 +638,7 @@ impl Adaptation {
     }
 
     /// [`Adaptation::ask_raw`] with the messages of the call.
-    async fn ask<Req, Resp>(
+    pub(super) async fn ask<Req, Resp>(
         &self,
         plugin: &Arc<Plugin>,
         method: &str,
@@ -701,7 +707,7 @@ impl Adaptation {
         Ok(())
     }
 
-    async fn tell(&self, plugin: &Arc<Plugin>, n: &Notice) -> Result<(), Failure> {
+    pub(super) async fn tell(&self, plugin: &Arc<Plugin>, n: &Notice) -> Result<(), Failure> {
         let (method, request) = n.request();
         if !matches!(
             self.ask_raw(plugin, method, request).await?,
@@ -709,7 +715,17 @@ impl Adaptation {
         ) {
             return Ok(());
         }
-        debug!("NRI plugin {}: no {method}: StateChange", plugin.id());
+        self.state_change(plugin, n).await
+    }
+
+    /// Tell the plugin of the event with `StateChange`, which a plugin that
+    /// has no call of its own for the event takes.
+    pub(super) async fn state_change(
+        &self,
+        plugin: &Arc<Plugin>,
+        n: &Notice,
+    ) -> Result<(), Failure> {
+        debug!("NRI plugin {}: {:?}: StateChange", plugin.id(), n.event);
         let event = p::StateChangeEvent {
             event: n.event as i32,
             pod: n.pod.clone(),

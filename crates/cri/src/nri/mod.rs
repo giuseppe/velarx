@@ -14,13 +14,17 @@
 //!   the hands that change containers when plugins ask.
 
 pub mod adaptation;
+pub mod containers;
 pub mod convert;
 pub mod host;
+pub mod pods;
+pub mod state;
 pub mod view;
 
 pub use adaptation::{
     Adaptation, Config, Eviction, Failure, Host, Named, Notice, Plugin, Reply, Snapshot,
 };
+pub use state::{Nri, Pending};
 
 /// Serve the plugins that connect: each is registered, configured and
 /// synchronized in a task of its own.  A plugin that does not register is

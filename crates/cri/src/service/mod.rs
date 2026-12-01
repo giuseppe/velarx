@@ -37,7 +37,7 @@ pub struct Cri<E: Engine> {
     /// The infra image of the engine (its configuration), once asked
     pub(crate) engine_infra_image: tokio::sync::OnceCell<String>,
     /// NRI, when it is on
-    pub(crate) nri: Option<crate::nri::Adaptation>,
+    pub(crate) nri: Option<Arc<crate::nri::Nri>>,
 }
 
 impl<E: Engine> Cri<E> {
@@ -87,8 +87,49 @@ impl<E: Engine> Cri<E> {
 
     /// The plugins of NRI follow the pods and containers of this CRI.
     pub fn with_nri(mut self, nri: crate::nri::Adaptation) -> Self {
-        self.nri = Some(nri);
+        self.nri = Some(Arc::new(crate::nri::Nri::new(nri)));
         self
+    }
+
+    /// What NRI must not tell its plugins twice, from the engine (call it
+    /// once when the frontend starts).
+    pub async fn seed_nri(&self) -> Result<(), crate::engine::EngineError> {
+        match &self.nri {
+            Some(nri) => nri.seed(self.engine.as_ref()).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Tell the plugins of NRI that a container stopped when it ends on its
+    /// own, as the engine says, not only when the kubelet stops it.  Runs
+    /// until the process ends.
+    pub fn watch_nri(self: &Arc<Self>) {
+        let Some(nri) = self.nri.clone() else { return };
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            loop {
+                match engine.events().await {
+                    Ok(mut events) => {
+                        while let Some(ev) = events.recv().await {
+                            if ev.object != "container"
+                                || ev.action != "died"
+                                || !crate::meta::is_kind(&ev.attributes, "container")
+                            {
+                                continue;
+                            }
+                            let (nri, engine) = (nri.clone(), engine.clone());
+                            tokio::spawn(async move {
+                                let _held = nri.adaptation.hold().await;
+                                nri.container_stopped(engine.as_ref(), &ev.container_id)
+                                    .await;
+                            });
+                        }
+                    }
+                    Err(e) => tracing::warn!("NRI: the events of the engine: {e}"),
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
     }
 
     pub(crate) fn pod_cidr(&self) -> Vec<String> {

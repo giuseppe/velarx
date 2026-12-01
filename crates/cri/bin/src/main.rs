@@ -294,7 +294,11 @@ fn main() -> anyhow::Result<()> {
                 }
                 cri = cri.with_nri(adaptation);
             }
+            if let Err(e) = cri.seed_nri().await {
+                tracing::warn!("NRI: the state of the pods and containers cannot be read: {e}");
+            }
             let cri = Arc::new(cri);
+            cri.watch_nri();
             // (the socket stays when this process ends: it may remove no file,
             // and the next start replaces a socket that nobody serves)
             let incoming =

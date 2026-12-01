@@ -147,6 +147,10 @@ impl<E: Engine> Cri<E> {
         &self,
         pod: &str,
     ) -> Result<(velarx_proto::workload::PodRecord, meta::SandboxMeta), Status> {
+        // (a sandbox the plugins are still told of does not exist yet)
+        if self.nri.as_ref().is_some_and(|n| n.is_pending(pod)) {
+            return Err(Status::not_found(format!("no such sandbox: {pod}")));
+        }
         let p = self.engine.pod_inspect(pod).await.map_err(status)?;
         if !meta::is_kind(&p.spec.labels, "sandbox") {
             return Err(Status::not_found(format!(
@@ -205,6 +209,7 @@ impl<E: Engine> Cri<E> {
         for p in all
             .into_iter()
             .filter(|p| meta::is_kind(&p.spec.labels, "sandbox"))
+            .filter(|p| !self.nri.as_ref().is_some_and(|n| n.is_pending(&p.id)))
         {
             let (_, user): (meta::SandboxMeta, _) = meta::decode(&p.spec.labels)?;
             let keep = f.is_none_or(|f| {
@@ -521,21 +526,34 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         // The sandbox is made and started, or removed, in a task of its own:
         // a kubelet that gives up (its deadline, a reset stream) drops this
         // handler, and the pod made so far would be left created, in the way
-        // of the retry.
+        // of the retry.  The plugins of NRI are told while it is not shown.
         let engine = self.engine.clone();
+        let nri = self.nri.clone();
         let id = tokio::spawn(async move {
-            let id = engine.pod_create(&spec).await?;
+            let _held = match &nri {
+                Some(n) => Some(n.adaptation.hold().await),
+                None => None,
+            };
+            let id = engine.pod_create(&spec).await.map_err(status)?;
+            let _pending = nri.as_ref().map(|n| n.begin(&id));
             if let Err(e) = engine.pod_start(&id).await {
                 if let Err(re) = engine.pod_remove(&id).await {
                     tracing::warn!("Cannot remove the sandbox {id} that did not start: {re}");
                 }
-                return Err(e);
+                return Err(status(e));
+            }
+            if let Some(n) = &nri {
+                if let Err(failure) = n.pod_runs(engine.as_ref(), &id).await {
+                    if let Err(re) = engine.pod_remove(&id).await {
+                        tracing::warn!("Cannot remove the sandbox {id} the plugins refused: {re}");
+                    }
+                    return Err(Status::internal(failure.to_string()));
+                }
             }
             Ok(id)
         })
         .await
-        .map_err(|e| Status::internal(format!("the sandbox was not made: {e}")))?
-        .map_err(status)?;
+        .map_err(|e| Status::internal(format!("the sandbox was not made: {e}")))??;
         Ok(Response::new(RunPodSandboxResponse { pod_sandbox_id: id }))
     }
 
@@ -543,12 +561,19 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<StopPodSandboxRequest>,
     ) -> Result<Response<StopPodSandboxResponse>, Status> {
-        match self
-            .engine
-            .pod_stop(&req.get_ref().pod_sandbox_id, STOP_POD_TIMEOUT)
-            .await
-        {
-            Ok(()) | Err(EngineError::NotFound(_)) => Ok(Response::new(StopPodSandboxResponse {})),
+        let id = &req.get_ref().pod_sandbox_id;
+        let _held = match &self.nri {
+            Some(n) => Some(n.adaptation.hold().await),
+            None => None,
+        };
+        match self.engine.pod_stop(id, STOP_POD_TIMEOUT).await {
+            Ok(()) => {
+                if let Some(n) = &self.nri {
+                    n.pod_stopped(self.engine.as_ref(), id).await;
+                }
+                Ok(Response::new(StopPodSandboxResponse {}))
+            }
+            Err(EngineError::NotFound(_)) => Ok(Response::new(StopPodSandboxResponse {})),
             Err(e) => Err(status(e)),
         }
     }
@@ -557,10 +582,23 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<RemovePodSandboxRequest>,
     ) -> Result<Response<RemovePodSandboxResponse>, Status> {
-        match self.engine.pod_remove(&req.get_ref().pod_sandbox_id).await {
-            Ok(()) | Err(EngineError::NotFound(_)) => {
+        let id = &req.get_ref().pod_sandbox_id;
+        let _held = match &self.nri {
+            Some(n) => Some(n.adaptation.hold().await),
+            None => None,
+        };
+        let pod = match &self.nri {
+            Some(n) => n.view_pod(self.engine.as_ref(), id).await,
+            None => None,
+        };
+        match self.engine.pod_remove(id).await {
+            Ok(()) => {
+                if let Some(n) = &self.nri {
+                    n.pod_removed(id, pod).await;
+                }
                 Ok(Response::new(RemovePodSandboxResponse {}))
             }
+            Err(EngineError::NotFound(_)) => Ok(Response::new(RemovePodSandboxResponse {})),
             Err(e) => Err(status(e)),
         }
     }
@@ -645,6 +683,13 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("no container config"))?;
         let (pod, sm) = self.sandbox_meta(&r.pod_sandbox_id).await?;
+        // (a sandbox that was stopped is never used again)
+        if !pod.status.is_running() {
+            return Err(Status::failed_precondition(format!(
+                "the sandbox {} is not ready",
+                pod.id
+            )));
+        }
         let log_dir = r
             .sandbox_config
             .as_ref()
@@ -677,7 +722,17 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 "container {id} has run: a container of the CRI is started once"
             )));
         }
+        let _held = match &self.nri {
+            Some(n) => Some(n.adaptation.hold().await),
+            None => None,
+        };
+        if let Some(n) = &self.nri {
+            n.container_starting(self.engine.as_ref(), id).await;
+        }
         self.engine.container_start(id).await.map_err(status)?;
+        if let Some(n) = &self.nri {
+            n.container_started(self.engine.as_ref(), id).await;
+        }
         Ok(Response::new(StartContainerResponse {}))
     }
 
@@ -686,6 +741,10 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         req: Request<StopContainerRequest>,
     ) -> Result<Response<StopContainerResponse>, Status> {
         let r = req.get_ref();
+        let _held = match &self.nri {
+            Some(n) => Some(n.adaptation.hold().await),
+            None => None,
+        };
         match self
             .engine
             .container_stop(
@@ -694,7 +753,14 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             )
             .await
         {
-            Ok(()) | Err(EngineError::NotFound(_)) => Ok(Response::new(StopContainerResponse {})),
+            Ok(()) => {
+                if let Some(n) = &self.nri {
+                    n.container_stopped(self.engine.as_ref(), &r.container_id)
+                        .await;
+                }
+                Ok(Response::new(StopContainerResponse {}))
+            }
+            Err(EngineError::NotFound(_)) => Ok(Response::new(StopContainerResponse {})),
             Err(e) => Err(status(e)),
         }
     }
@@ -703,12 +769,23 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         &self,
         req: Request<RemoveContainerRequest>,
     ) -> Result<Response<RemoveContainerResponse>, Status> {
-        match self
-            .engine
-            .container_remove(&req.get_ref().container_id)
-            .await
-        {
-            Ok(()) | Err(EngineError::NotFound(_)) => Ok(Response::new(RemoveContainerResponse {})),
+        let id = &req.get_ref().container_id;
+        let _held = match &self.nri {
+            Some(n) => Some(n.adaptation.hold().await),
+            None => None,
+        };
+        let seen = match &self.nri {
+            Some(n) => n.view_container(self.engine.as_ref(), id).await,
+            None => None,
+        };
+        match self.engine.container_remove(id).await {
+            Ok(()) => {
+                if let Some(n) = &self.nri {
+                    n.container_removed(self.engine.as_ref(), id, seen).await;
+                }
+                Ok(Response::new(RemoveContainerResponse {}))
+            }
+            Err(EngineError::NotFound(_)) => Ok(Response::new(RemoveContainerResponse {})),
             Err(e) => Err(status(e)),
         }
     }
@@ -1098,6 +1175,17 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 // not known here, and an empty name is not one)
                 if !self.sandbox_image.is_empty() {
                     config["sandboxImage"] = self.sandbox_image.clone().into();
+                }
+                // the plugins of NRI that are connected, in the order they are
+                // called
+                if let Some(nri) = &self.nri {
+                    config["nriPlugins"] = nri
+                        .adaptation
+                        .plugins()
+                        .iter()
+                        .map(|p| p.id())
+                        .collect::<Vec<_>>()
+                        .into();
                 }
                 info.insert("config".to_string(), config.to_string());
             }
