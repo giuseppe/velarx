@@ -231,7 +231,7 @@ EOT
     cp -a "$STORE" "$WORKDIR/copy"
     rm -rf "$WORKDIR/copy/composefs/objects"
     chmod -R a-w,go-rwx "$WORKDIR/copy"
-    inline_fresh withcopy "additional_image_stores = [\"$WORKDIR/copy\"]"
+    inline_fresh withcopy "" "" "additional = [\"$WORKDIR/copy\"]"
     check "its image is listed, read-only" "$IMAGE true" \
         "$(sh_ image list --format '{{.Repository}}:{{.Tag}} {{.ReadOnly}}' 2>&1)"
     content_ok "$IMAGE"
@@ -254,7 +254,7 @@ EOT
     expect_inlined "$WORKDIR/ro64" 64
     chmod -R a-w,go-rwx "$WORKDIR/ro64"
     before=$(find "$WORKDIR/ro64" -type f -exec sha256sum {} + | sort | sha256sum)
-    inline_fresh with64 "additional_image_stores = [\"$WORKDIR/ro64\"]"
+    inline_fresh with64 "" "" "additional = [\"$WORKDIR/ro64\"]"
     content_ok "$IMAGE"
     sh_ image push --tls-verify=false --compression-format gzip "$IMAGE" "$REG/thr/ro64:1" > "$WORKDIR/push.out" 2>&1 ||
         { cat "$WORKDIR/push.out" >&2; e2e_die "the image of the other store is not pushed"; }

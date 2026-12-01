@@ -163,13 +163,6 @@ shutdown_timeout_secs = 30
 # each layer), staging/, db.sqlite, and storage.lock (shared by pulls,
 # exclusive for the garbage collection)
 # root = "/var/lib/velarx"
-# The storage driver: "composefs", the only one (the files named by their
-# fs-verity digest and one EROFS image per layer, mounted as the root file
-# system of a container: a container costs the same whatever the size of its
-# image).  Any other value is an error, here, in --storage-driver and in
-# VELARX_STORAGE_DRIVER; so is opening a store that was made with another
-# driver.
-# driver = "composefs"
 # Enable fs-verity on the stored files (kernel 5.4+ and a file system that
 # has it); without it the files are not protected against changes
 fsverity = true
@@ -181,13 +174,6 @@ fsverity_require = false
 # image whose owners the user namespace maps), or "off": the monitor serves
 # the same images by FUSE (as it does rootless)
 composefs = "auto"
-# Read-only stores of other velarx instances (their roots): their images
-# are found and run without a pull, and nothing in them is written or
-# collected.  A store is used when its owner has closed it cleanly (its
-# velarx daemon stopped); one with a velarx running on it, left by a
-# command without a daemon, is skipped and the log says why; a store the
-# storage driver cannot read fails the start (docs/STORAGE.md)
-# additional_image_stores = ["/usr/lib/velarx-images"]
 # Garbage collection interval in seconds; skipped while a pull runs.  It
 # also removes the staging directories of pulls whose process is gone
 gc_interval_secs = 3600
@@ -256,6 +242,28 @@ verity_chain = "auto"
 # matches: `composefs_digests = "require"` refuses such a layer, and one
 # that is held to its record is checked against it
 inline_threshold = 0
+
+# The stores of the images (docs/STORAGE.md).  With none, one composefs store
+# is at [storage] root: the files named by their fs-verity digest and one
+# EROFS image per layer, mounted as the root file system of a container (a
+# container costs the same whatever the size of its image).  The engine
+# writes to one `rw` store at most (with none, to the one at [storage] root);
+# its directory has a marker, store.toml, that names its kind and an id the
+# database keeps too: a store of another kind, or one another engine writes
+# to, is not opened.
+# [[store]]
+# name = "local"
+# kind = "composefs"            # the only kind; any other value is an error
+# path = "/var/lib/velarx"      # default: [storage] root (the same file system)
+# mode = "rw"                   # or "ro": the root of another velarx, read-only
+# options = {}                  # what only the kind knows (composefs: none)
+# Read-only stores of other velarx instances (their roots): their images
+# are found and run without a pull, and nothing in them is written or
+# collected.  A store is used when its owner has closed it cleanly (its
+# velarx daemon stopped); one with a velarx running on it, left by a
+# command without a daemon, is skipped and the log says why; a store the
+# storage driver cannot read fails the start
+# additional = ["/usr/lib/velarx-images"]
 
 [pull]
 # Layers fetched at the same time

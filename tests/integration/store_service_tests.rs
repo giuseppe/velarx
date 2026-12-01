@@ -209,7 +209,7 @@ async fn test_every_object_of_the_store_is_given_by_its_digest() {
         .await;
 }
 
-/// A file only a read-only store has (`additional_image_stores`) is given
+/// A file only a read-only store has (`additional` of `[[store]]`) is given
 /// by its digest as any other.
 #[tokio::test]
 async fn test_an_object_of_a_read_only_store_is_given() {

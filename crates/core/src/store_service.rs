@@ -450,12 +450,14 @@ impl StoreService {
     pub async fn open(config: &Config) -> io::Result<Self> {
         // (a store nothing has used yet, without a daemon: an empty one)
         std::fs::create_dir_all(&config.storage.root)?;
-        let db = Database::open_store(&config.storage)
+        std::fs::create_dir_all(config.store_path())?;
+        let db = Database::open_store(&config.storage, &config.additional_stores())
             .await
             .map_err(io::Error::other)?;
         let staging = config.storage.staging_dir();
         std::fs::create_dir_all(&staging)?;
-        let driver = crate::storage_driver::serving(&db, &config.storage)?;
+        crate::storage_driver::marker::claim(config.store_path(), config.store_kind(), &db).await?;
+        let driver = crate::storage_driver::serving(&db, config)?;
         // (read once, and again when the shares change: this service sees
         // them change)
         let checkpoints = SharedCheckpoints::new(&config.storage.root)?.cached();
@@ -1626,14 +1628,18 @@ mod tests {
     /// What a service of the store in `dir` is made from: its driver (no
     /// container is made on it) and its staging directory.
     fn made_of(dir: &Path, db: &Database) -> (Arc<dyn LayerStore>, PathBuf) {
-        let config = velarx_config::StorageConfig {
-            root: dir.to_path_buf(),
+        let config = velarx_config::Config {
+            storage: velarx_config::StorageConfig {
+                root: dir.to_path_buf(),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        std::fs::create_dir_all(config.staging_dir()).unwrap();
+        let staging = config.storage.staging_dir();
+        std::fs::create_dir_all(&staging).unwrap();
         (
             crate::storage_driver::serving(db, &config).unwrap(),
-            config.staging_dir(),
+            staging,
         )
     }
 

@@ -70,8 +70,8 @@ teardown_file () {
     out=$("$SH" --storage-driver zfs images 2>&1)
     check "--storage-driver that is none of velarx's" 125 $?
     out=$("$SH" --storage-driver vfs images 2>&1)
-    check "--storage-driver vfs: there is only composefs" 125 $?
-    check_match "--storage-driver vfs says so" 'the storage driver "vfs" is not available: this velarx has only "composefs"' "$out"
+    check "--storage-driver vfs: the store is composefs" 125 $?
+    check_match "--storage-driver vfs says so" 'the storage driver "vfs" is not the store'"'"'s: the store is "composefs"' "$out"
     out=$("$SH" --runtime nosuchruntime $G run --rm --network none localhost/e2e-other:1 true 2>&1)
     check "--runtime that is not there" 125 $?
     check_match "--runtime says so" "nosuchruntime.*not found" "$out"

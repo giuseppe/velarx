@@ -84,12 +84,39 @@ create, a mode other than 0700, and anything else under `volumes`.
 only shells, with `unlink` and `rmdir`: it never deletes data, and what is
 not a volume is left untouched.
 
-A store has one storage driver, and `composefs` is the only one there is.
-`[storage] driver`, `--storage-driver` and `VELARX_STORAGE_DRIVER` accept
-`composefs` or nothing; any other value is an error. The driver is recorded in
-the store, and a store recorded with another driver is not opened (the error
-names the driver and the store: use the velarx that made it, or remove the
-store).
+## The `[[store]]` table
+
+A store is a `[[store]]` of the configuration; with none, it is one composefs
+store at `[storage] root`.
+
+    [[store]]
+    name = "local"
+    kind = "composefs"            # the only kind there is
+    path = "/mnt/fast/velarx"     # the root of the store; default: [storage] root
+    mode = "rw"                   # rw (the default) or ro
+    options = {}                  # what only the kind knows, which it checks
+    additional = ["/mnt/images/store"]   # read-only roots, see below
+
+`kind` names the storage driver; any other value is an error that names the
+kinds there are.  The engine writes to one `rw` store at most; with none, it
+writes to the composefs store at `[storage] root`.  A `ro` store needs a
+`path`, the root of another velarx, and is used as an additional store, as the
+roots of `additional` are.  `[storage] root` keeps the database, the staging
+directory, the volumes and the profiles whatever `path` is, so `path` must be
+on the same file system as it, and only a store whose `path` is its root can
+be the additional store of another velarx.  The settings of the composefs
+driver (`inline_threshold`, `fsverity`, ...) stay in `[storage]`: `options` of
+a composefs store has no key yet and refuses any.  `--storage-driver` and
+`VELARX_STORAGE_DRIVER` can name only the kind of the store.
+
+The directory of the store the engine writes to has a marker, `store.toml`,
+written at its first use and checked at every open.  It names the kind and an
+id of the store, which the database keeps too.  A store of another kind is
+not opened, and neither is one whose id this database does not know: another
+engine writes to it (the error names the store and both ids; if this engine
+is its writer, remove the marker).  The id goes with the directory, so a store
+that is moved, bind mounted or reached in another mount namespace is still
+the same.  The read-only stores need no marker: nothing writes to them.
 
 ## The driver traits
 
@@ -185,8 +212,10 @@ of other machines, rootful or rootless:
     inline_threshold = -1
 
     # on the others, after mounting the export read-only
-    [storage]
-    additional_image_stores = ["/mnt/images/store"]
+    [[store]]
+    name = "local"
+    kind = "composefs"
+    additional = ["/mnt/images/store"]
 
 Fill it with `pull` (or `build`, `commit`, `load`) while the setting is on,
 then export it.  The readers write nothing to it.  With N larger than 0 the
@@ -197,8 +226,9 @@ pull a lazy image into its own store whose base layers are in the export.
 
 ### Additional image stores are the driver's business
 
-`[storage] additional_image_stores` is handed to the storage driver, which
-opens each root its own way (`LayerStore::open_additional`).  The engine reads only the catalog (the
+The `additional` roots of `[[store]]` (and the `ro` stores) are handed to the
+storage driver, which opens each root its own way
+(`LayerStore::open_additional`).  The engine reads only the catalog (the
 images and the layer rows) of each root, from its database, read-only.
 
 The composefs driver looks for a layer or a file by its key in its own store

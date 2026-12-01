@@ -24,6 +24,10 @@ pub struct Config {
     pub server: ServerConfig,
     #[serde(default)]
     pub storage: StorageConfig,
+    /// The stores of the images: none is one composefs store at
+    /// `[storage] root`.
+    #[serde(default)]
+    pub store: Vec<StoreConfig>,
     #[serde(default)]
     pub userns: UserNamespaceConfig,
     #[serde(default)]
@@ -838,7 +842,7 @@ pub const ENV_HOOKS_DIR: &str = "VELARX_HOOKS_DIR";
 pub const ENV_SIGNATURE_POLICY: &str = "VELARX_SIGNATURE_POLICY";
 pub const ENV_CDI_SPEC_DIRS: &str = "VELARX_CDI_SPEC_DIRS";
 pub const ENV_EVENTS_LOGGER: &str = "VELARX_EVENTS_LOGGER";
-/// The driver of `--storage-driver`.
+/// The driver of `--storage-driver`: only the kind of the store.
 pub const ENV_STORAGE_DRIVER: &str = "VELARX_STORAGE_DRIVER";
 
 /// podman's `--runtime`: a path, or a name looked up in PATH and where
@@ -974,10 +978,6 @@ pub enum CgroupDriver {
 pub struct StorageConfig {
     #[serde(default = "default_storage_root")]
     pub root: PathBuf,
-    /// The storage driver: unset or `composefs`, the only one.  Any other
-    /// value is an error.
-    #[serde(default)]
-    pub driver: Option<String>,
     #[serde(default = "default_gc_interval")]
     pub gc_interval_secs: u64,
     /// Enable fs-verity for stored files (requires kernel 5.4+ and supported filesystem)
@@ -993,11 +993,6 @@ pub struct StorageConfig {
     /// serves them otherwise), or "off"
     #[serde(default = "default_composefs")]
     pub composefs: String,
-    /// Read-only stores of other velarx instances (their roots), under
-    /// this one: their images are found and run without a pull, and
-    /// nothing in them is ever written or collected.
-    #[serde(default)]
-    pub additional_image_stores: Vec<PathBuf>,
     /// `system check` takes a file of the store that nothing accounts for
     /// (a temporary file, an object no row names, the staging directory of a
     /// container that is gone) for a leftover once it has been unchanged for
@@ -1048,10 +1043,138 @@ pub enum VerityChain {
     Require,
 }
 
-/// The storage driver of this velarx, the only one: the files named by their
-/// fs-verity digest and one EROFS image for each layer.  It is the name in
-/// `[storage] driver`, `--storage-driver`, the store and `velarx info`.
-pub const STORAGE_DRIVER: &str = "composefs";
+/// The kind of store a `[[store]]` is.  A kind is a variant here and a
+/// driver in the engine (`storage_driver::open`): a new one is both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreKind {
+    /// The files named by their fs-verity digest and one EROFS image for
+    /// each layer, mounted as the root file system of a container
+    #[default]
+    Composefs,
+}
+
+impl StoreKind {
+    /// The name in `[[store]] kind`, in the marker of the store, in the store
+    /// and in `velarx info`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Composefs => "composefs",
+        }
+    }
+
+    /// The `options` of a store of this kind are ones it knows.
+    fn check_options(self, options: &toml::Table) -> Result<(), String> {
+        match self {
+            // (its settings are the ones of [storage]: they are used by the
+            // images the engine makes, whatever the store)
+            Self::Composefs => match options.keys().next() {
+                None => Ok(()),
+                Some(key) => Err(format!(
+                    "the kind composefs has no option {key:?} (its settings are in [storage])"
+                )),
+            },
+        }
+    }
+}
+
+/// Whether the engine writes to a store.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreMode {
+    /// The engine's own store: pulls, builds and commits write to it
+    #[default]
+    Rw,
+    /// Only read: its images are found and run without a pull, and nothing
+    /// in it is ever written, locked or collected
+    Ro,
+}
+
+/// A `[[store]]`: a place that keeps the layers of the images.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreConfig {
+    pub name: String,
+    pub kind: StoreKind,
+    /// The directory of the store: for a `ro` one, the root of another
+    /// velarx (its db.sqlite and its store), which it needs; for the `rw`
+    /// one, `[storage] root` when it is not said, and on its file system.
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub mode: StoreMode,
+    /// What only the kind knows, which it checks.
+    #[serde(default)]
+    pub options: toml::Table,
+    /// Read-only stores of other velarx instances (their roots): their
+    /// images are found and run without a pull, and nothing in them is ever
+    /// written or collected.
+    #[serde(default)]
+    pub additional: Vec<PathBuf>,
+}
+
+impl Config {
+    /// The store the engine writes to: the `rw` entry of `[[store]]`, else
+    /// composefs at `[storage] root`.
+    fn own_store(&self) -> Option<&StoreConfig> {
+        self.store.iter().find(|s| s.mode == StoreMode::Rw)
+    }
+
+    pub fn store_kind(&self) -> StoreKind {
+        self.own_store().map_or_else(StoreKind::default, |s| s.kind)
+    }
+
+    /// The root of the store the engine writes to.
+    pub fn store_path(&self) -> &Path {
+        self.own_store()
+            .and_then(|s| s.path.as_deref())
+            .unwrap_or(&self.storage.root)
+    }
+
+    /// The roots of the read-only stores: the `additional` of the entries
+    /// and the paths of the `ro` ones.
+    pub fn additional_stores(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for store in &self.store {
+            roots.extend(store.additional.iter().cloned());
+            if store.mode == StoreMode::Ro {
+                roots.extend(store.path.iter().cloned());
+            }
+        }
+        roots
+    }
+
+    /// The `[[store]]` entries are ones the engine can use: it writes to
+    /// one at most, and a read-only one has a path.
+    fn check_stores(&self) -> Result<(), ConfigError> {
+        let invalid = |name: &str, msg: String| {
+            Err(ConfigError::Invalid(format!("[[store]] {name:?}: {msg}")))
+        };
+        for (i, store) in self.store.iter().enumerate() {
+            let name = &store.name;
+            if self.store[..i].iter().any(|s| s.name == *name) {
+                return invalid(name, "the name is used by another store".into());
+            }
+            if let Err(e) = store.kind.check_options(&store.options) {
+                return invalid(name, e);
+            }
+            if store.mode == StoreMode::Ro && store.path.is_none() {
+                return invalid(name, "a read-only store needs a path".into());
+            }
+        }
+        let writable: Vec<&str> = (self.store.iter())
+            .filter(|s| s.mode == StoreMode::Rw)
+            .map(|s| s.name.as_str())
+            .collect();
+        if writable.len() > 1 {
+            return Err(ConfigError::Invalid(format!(
+                "[[store]]: {} are writable (mode = \"rw\", the default): the engine \
+                 writes to one store",
+                writable.join(", ")
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// The `[storage] composefs_digests` setting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1103,32 +1226,6 @@ fn default_fsverity() -> bool {
 }
 
 impl StorageConfig {
-    /// The configuration asks for no other driver than composefs
-    /// (`[storage] driver`, `--storage-driver`).
-    pub fn check_driver(&self) -> Result<(), ConfigError> {
-        match self.driver.as_deref() {
-            None | Some(STORAGE_DRIVER) => Ok(()),
-            Some(other) => Err(ConfigError::Invalid(format!(
-                "the storage driver {other:?} is not available: this velarx has only \
-                 {STORAGE_DRIVER:?} ([storage] driver, --storage-driver or \
-                 {ENV_STORAGE_DRIVER}; remove the setting to use it)"
-            ))),
-        }
-    }
-
-    /// The driver the store was made with (`recorded`) is composefs: a store
-    /// of another driver is not opened.
-    pub fn check_recorded_driver(&self, recorded: &str) -> Result<(), ConfigError> {
-        if recorded == STORAGE_DRIVER {
-            return Ok(());
-        }
-        Err(ConfigError::Invalid(format!(
-            "the store {} was made with the storage driver {recorded:?}, and this velarx has \
-             only {STORAGE_DRIVER:?}: use the velarx that made it, or remove the store",
-            self.root.display()
-        )))
-    }
-
     pub fn staging_dir(&self) -> PathBuf {
         self.root.join("staging")
     }
@@ -1357,12 +1454,10 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             root: default_storage_root(),
-            driver: None,
             gc_interval_secs: default_gc_interval(),
             fsverity: default_fsverity(),
             fsverity_require: false,
             composefs: default_composefs(),
-            additional_image_stores: Vec::new(),
             check_leftover_age_secs: default_check_leftover_age(),
             sync: SyncMode::default(),
             composefs_digests: ComposefsDigests::default(),
@@ -1500,7 +1595,14 @@ impl Config {
             self.server.events_logger = l.to_string_lossy().into_owned();
         }
         if let Some(d) = env(ENV_STORAGE_DRIVER) {
-            self.storage.driver = Some(d.to_string_lossy().into_owned());
+            let kind = self.store_kind().name();
+            if d != kind {
+                return Err(ConfigError::Invalid(format!(
+                    "the storage driver {d:?} is not the store's: the store is {kind:?} \
+                     ([[store]] kind; --storage-driver and {ENV_STORAGE_DRIVER} can name \
+                     only it)"
+                )));
+            }
         }
         if let Some(flags) = env(ENV_RUNTIME_FLAGS) {
             self.server.runtime_args.extend(
@@ -1523,7 +1625,7 @@ impl Config {
                 return Err(ConfigError::Invalid(format!("[server] runtime: {e}")));
             }
         }
-        self.storage.check_driver()?;
+        self.check_stores()?;
         let t = self.storage.inline_threshold;
         if t < -1 {
             return Err(ConfigError::Invalid(format!(
@@ -1847,65 +1949,113 @@ mod tests {
         ("SUDO_USER", "u"),
     ];
 
-    fn storage_with(driver: Option<&str>) -> StorageConfig {
-        StorageConfig {
-            root: "/s/store".into(),
-            driver: driver.map(String::from),
-            ..StorageConfig::default()
+    #[test]
+    fn composefs_at_the_storage_root_is_the_store_when_none_is_configured() {
+        let c = parse("[storage]\nroot = \"/s/store\"\n").unwrap();
+        assert!(c.store.is_empty());
+        assert_eq!(c.store_kind(), StoreKind::Composefs);
+        assert_eq!(c.store_path(), Path::new("/s/store"));
+        assert!(c.additional_stores().is_empty());
+    }
+
+    #[test]
+    fn a_store_entry_names_its_kind_path_and_read_only_roots() {
+        let c = parse(
+            r#"
+[storage]
+root = "/s/store"
+[[store]]
+name = "local"
+kind = "composefs"
+path = "/s/data"
+additional = ["/mnt/a"]
+[[store]]
+name = "nfs"
+kind = "composefs"
+path = "/mnt/b"
+mode = "ro"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.store_kind(), StoreKind::Composefs);
+        assert_eq!(c.store_path(), Path::new("/s/data"));
+        assert_eq!(
+            c.additional_stores(),
+            [PathBuf::from("/mnt/a"), PathBuf::from("/mnt/b")]
+        );
+        // the path is the storage root's when it is not said
+        let c = parse(
+            "[storage]\nroot = \"/s/store\"\n[[store]]\nname = \"s\"\nkind = \"composefs\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.store_path(), Path::new("/s/store"));
+    }
+
+    #[test]
+    fn another_kind_of_store_is_refused_naming_the_known_ones() {
+        for other in ["vfs", "zfs", "overlay"] {
+            let e = parse(&format!("[[store]]\nname = \"s\"\nkind = \"{other}\"\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(&format!("unknown variant `{other}`")) && e.contains("`composefs`"),
+                "{e}"
+            );
         }
     }
 
     #[test]
-    fn composefs_is_the_storage_driver_when_none_is_named_or_it_is() {
-        assert_eq!(parse("").unwrap().storage.driver, None);
-        storage_with(None).check_driver().unwrap();
-        storage_with(Some("composefs")).check_driver().unwrap();
-        parse("[storage]\ndriver = \"composefs\"\n")
-            .unwrap()
-            .validate()
-            .unwrap();
-        storage_with(None)
-            .check_recorded_driver("composefs")
-            .unwrap();
+    fn the_stores_are_ones_the_engine_can_use() {
+        let store =
+            |extra: &str| format!("[[store]]\nname = \"a\"\nkind = \"composefs\"\n{extra}\n");
+        let refused = |text: String, words: &str| {
+            let e = parse(&text).unwrap_err().to_string();
+            assert!(e.contains(words), "{e}");
+        };
+        refused(
+            store("options = { inline_threshold = 1 }"),
+            "no option \"inline_threshold\"",
+        );
+        refused(store("mode = \"ro\""), "needs a path");
+        refused(
+            "[[store]]\nkind = \"composefs\"\n".into(),
+            "missing field `name`",
+        );
+        refused(
+            store("mode = \"rw\"") + &store("mode = \"ro\"\npath = \"/x\""),
+            "name is used",
+        );
+        refused(
+            store("") + "[[store]]\nname = \"b\"\nkind = \"composefs\"\npath = \"/x\"\n",
+            "a, b are writable",
+        );
+        refused(store("mode = \"rw\"\nsize = 1"), "unknown field `size`");
+        // a read-only store alone: the engine writes to the one at the root
+        let c = parse(&store("mode = \"ro\"\npath = \"/x\"")).unwrap();
+        assert_eq!(c.store_path(), c.storage.root);
+        assert_eq!(c.additional_stores(), [PathBuf::from("/x")]);
     }
 
     #[test]
     fn another_storage_driver_is_refused_naming_the_one_there_is() {
         for other in ["vfs", "varlink", "overlay", "zfs"] {
-            // [storage] driver
-            let e = parse(&format!("[storage]\ndriver = \"{other}\"\n"))
+            // --storage-driver and its variable
+            let mut c = parse("").unwrap();
+            let e = c
+                .apply_global_options(|n| (n == ENV_STORAGE_DRIVER).then(|| other.into()))
                 .unwrap_err()
                 .to_string();
             assert!(
-                e.contains(&format!("{other:?} is not available"))
-                    && e.contains("only \"composefs\""),
-                "{e}"
-            );
-            // --storage-driver and its variable say it the same way, and win
-            // over the file
-            let mut c = parse("[storage]\ndriver = \"composefs\"\n").unwrap();
-            c.apply_global_options(|n| (n == ENV_STORAGE_DRIVER).then(|| other.into()))
-                .unwrap();
-            assert_eq!(c.storage.driver.as_deref(), Some(other));
-            let e = c.validate().unwrap_err().to_string();
-            assert!(e.contains(&format!("{other:?} is not available")), "{e}");
-        }
-    }
-
-    #[test]
-    fn a_store_of_another_driver_is_not_opened() {
-        for recorded in ["vfs", "varlink", "overlay", "zfs"] {
-            let e = storage_with(None)
-                .check_recorded_driver(recorded)
-                .unwrap_err()
-                .to_string();
-            assert!(
-                e.contains("/s/store")
-                    && e.contains(&format!("storage driver {recorded:?}"))
-                    && e.contains("only \"composefs\""),
+                e.contains(&format!(
+                    "{other:?} is not the store's: the store is \"composefs\""
+                )),
                 "{e}"
             );
         }
+        parse("")
+            .unwrap()
+            .apply_global_options(|n| (n == ENV_STORAGE_DRIVER).then(|| "composefs".into()))
+            .unwrap();
     }
 
     #[test]

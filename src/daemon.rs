@@ -1195,8 +1195,9 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     }
     velarx_base::ipc::create_private_dirs(&config.server.root_dir)?;
     velarx_base::ipc::create_private_dirs(&config.storage.root)?;
+    velarx_base::ipc::create_private_dirs(config.store_path())?;
 
-    let db = Database::open_store(&config.storage).await?;
+    let db = Database::open_store(&config.storage, &config.additional_stores()).await?;
     // A store has one run root: two engines with their monitors in two
     // directories would share its database (podman's check and words).
     let runroot = config.server.state_dir.to_string_lossy();
@@ -1207,16 +1208,12 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
              database configuration mismatch"
         );
     }
-    // Only a store of the composefs driver is opened.
-    config
-        .storage
-        .check_recorded_driver(
-            &db.store_setting("driver", velarx_config::STORAGE_DRIVER)
-                .await?,
-        )
-        .map_err(anyhow::Error::from)?;
+    // Only a store of the kind the configuration says, with no other
+    // writer, is opened.
+    velarx_core::storage_driver::marker::claim(config.store_path(), config.store_kind(), &db)
+        .await?;
     let pool = Pool::open(
-        &config.storage.root,
+        config.store_path(),
         config.storage.sync,
         config.storage.verity_mode(),
     )?;
@@ -1242,6 +1239,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
         config.server.state_dir.clone(),
         config.clone(),
     )
+    .with_store_kind(config.store_kind())
     .with_composefs(&config.storage.composefs)
     .with_composefs_digests(config.storage.composefs_digests)
     .with_verity_chain(config.storage.verity_chain)
@@ -1260,7 +1258,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     // (a driver that checks fs-verity at pull only does not take the settings
     // that enforce it while a container runs, unless best effort is said)
     image_service
-        .check_store_config(&config.storage)
+        .check_store_config(&config)
         .map_err(|e| std::io::Error::other(format!("[storage]: {e}")))?;
     // every file of the store must have fs-verity: the store must be on a
     // file system that has it, with the digests that name the files
@@ -1271,7 +1269,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             .map_err(|e| {
                 std::io::Error::other(format!(
                     "storage.fsverity_require is set, and the store {} cannot have the fs-verity it requires: {e}",
-                    config.storage.root.display()
+                    config.store_path().display()
                 ))
             })?;
     }

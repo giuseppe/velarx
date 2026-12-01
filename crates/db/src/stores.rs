@@ -115,17 +115,20 @@ impl Database {
         })
     }
 
-    /// The database of the store `storage`, with those of its additional
-    /// image stores under it.  An additional store that is busy (its
+    /// The database of the store `storage`, with those of the additional
+    /// image stores `additional` under it.  An additional store that is busy (its
     /// database has a write-ahead log or a journal: another velarx runs on
     /// it, or one ended and left it) is skipped with a warning; one that
     /// cannot be used otherwise (absent, or of another schema version)
     /// fails the open and the error names it.
-    pub async fn open_store(storage: &velarx_config::StorageConfig) -> DbResult<Self> {
+    pub async fn open_store(
+        storage: &velarx_config::StorageConfig,
+        additional: &[std::path::PathBuf],
+    ) -> DbResult<Self> {
         let main = Database::open(storage.database_path()).await?;
         let own = std::fs::canonicalize(&storage.root).ok();
         let mut more = Vec::new();
-        for root in &storage.additional_image_stores {
+        for root in additional {
             if own.is_some() && std::fs::canonicalize(root).ok() == own {
                 tracing::warn!(
                     "The additional image store {} is the store itself: not used",
@@ -148,7 +151,7 @@ impl Database {
                 .map_err(|e| {
                     other(format!(
                         "additional image store {}: {e} (to start without it, \
-                         remove it from [storage] additional_image_stores)",
+                         remove it from [[store]])",
                         root.display()
                     ))
                 })?;
@@ -709,32 +712,29 @@ mod tests {
             db.checkpoint().await.unwrap();
         }
         std::fs::create_dir_all(store("main")).unwrap();
-        let storage = |stores: &[&str]| velarx_config::StorageConfig {
+        let storage = velarx_config::StorageConfig {
             root: store("main"),
-            additional_image_stores: stores.iter().map(|n| store(n)).collect(),
             ..Default::default()
         };
-        let db = Database::open_store(&storage(&["old", "same"]))
+        let stores = |names: &[&str]| names.iter().map(|n| store(n)).collect::<Vec<_>>();
+        let db = Database::open_store(&storage, &stores(&["old", "same"]))
             .await
             .unwrap();
         assert!(db.get_image("old").await.is_ok());
         assert!(db.get_image("same").await.is_ok());
-        let e = Database::open_store(&storage(&["nowhere"]))
+        let e = Database::open_store(&storage, &stores(&["nowhere"]))
             .await
             .err()
             .unwrap()
             .to_string();
         assert!(e.contains("nowhere"), "{e}");
-        assert!(
-            e.contains("remove it from [storage] additional_image_stores"),
-            "{e}"
-        );
+        assert!(e.contains("remove it from [[store]]"), "{e}");
         // A busy store (its owner has changes in the log) is skipped.
         let owner = Database::open(store("same").join("db.sqlite"))
             .await
             .unwrap();
         owner.insert_image(&image("late")).await.unwrap();
-        let db = Database::open_store(&storage(&["same", "old"]))
+        let db = Database::open_store(&storage, &stores(&["same", "old"]))
             .await
             .unwrap();
         assert!(db.get_image("same").await.is_err());

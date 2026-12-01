@@ -147,8 +147,8 @@ inline_stop () {
 }
 
 # inline_config NAME [STORAGE_LINES [PULL_LINES]]: $WORKDIR/NAME.toml, a
-# store of its own at $WORKDIR/NAME-store; the lines are those of [storage]
-# and of [pull] (a lazy pull is completed by a command that waits for it
+# store of its own at $WORKDIR/NAME-store; the lines are those of [storage],
+# of [pull] and of a [[store]] (given when there are some) (a lazy pull is completed by a command that waits for it
 # only: `lazy_completers = 0` is added)
 inline_config () {
     cat > "$WORKDIR/$1.toml" <<EOT
@@ -165,10 +165,11 @@ ${2:-}
 [pull]
 lazy_completers = 0
 ${3:-}
+$([ -z "${4:-}" ] || printf '[[store]]\nname = "main"\nkind = "composefs"\n%s\n' "$4")
 EOT
 }
 
-# inline_use NAME [STORAGE_LINES [PULL_LINES]]: the daemon of the store NAME
+# inline_use NAME [STORAGE_LINES [PULL_LINES [STORE_LINES]]]: the daemon of the store NAME
 # (its configuration made as inline_config does, if there is none) runs,
 # the one of the last call ended; sh_ speaks to it.  The daemon logs at the
 # level debug to $WORKDIR/NAME.log.
@@ -183,7 +184,7 @@ inline_use () {
         e2e_die "the daemon of $1 does not start: $(tail "$WORKDIR/$1.log")"
     echo "$DAEMON_PID" > "$WORKDIR/daemon.pid"
 }
-# inline_fresh NAME [STORAGE_LINES [PULL_LINES]]: a store with nothing in it
+# inline_fresh NAME [STORAGE_LINES [PULL_LINES [STORE_LINES]]]: a store with nothing in it
 inline_fresh () {
     inline_stop
     rm -rf "$WORKDIR/$1.toml" "${INLINE_ROOT:-$WORKDIR}/$1-store" "$WORKDIR/$1-root" "$WORKDIR/$1-state"

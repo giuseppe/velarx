@@ -218,10 +218,11 @@ pub struct ImageService {
     /// The storage driver: what holds the content of the images and makes
     /// the root file systems of containers (`crate::storage_driver`).
     storage: Arc<dyn StorageDriver>,
-    /// Which driver it is (`[storage] driver`, resolved against the store).
-    /// What `[storage]` says of it (the driver is made again from these
-    /// when they change).
+    /// What `[storage]` says of the composefs driver (the driver is made
+    /// again from these when they change).
     storage_options: ComposefsOptions,
+    /// The kind of the store, which names the driver (`[[store]] kind`).
+    store_kind: velarx_config::StoreKind,
     /// `[storage] composefs`, once read: the options are found out for it
     /// (`ComposefsOptions::for_mode`) when it or the image server is set.
     composefs_mode: Option<String>,
@@ -414,6 +415,7 @@ impl ImageService {
             store_verity: Arc::default(),
             storage,
             storage_options,
+            store_kind: velarx_config::StoreKind::default(),
             composefs_mode: None,
             verity_chain: velarx_config::VerityChain::Auto,
             inline_threshold: 0,
@@ -516,6 +518,13 @@ impl ImageService {
         self.remake_storage();
     }
 
+    /// The kind of the store (`[[store]] kind`), which names its driver.
+    pub fn with_store_kind(mut self, kind: velarx_config::StoreKind) -> Self {
+        self.store_kind = kind;
+        self.remake_storage();
+        self
+    }
+
     /// What the manifests must say of the fs-verity digests of the EROFS
     /// images of their layers (`[storage] composefs_digests`).
     pub fn with_composefs_digests(mut self, mode: velarx_config::ComposefsDigests) -> Self {
@@ -574,10 +583,10 @@ impl ImageService {
         self.check_request(fsverity_require, container)
     }
 
-    /// What `[storage]` asks that the driver of the store cannot do: the
-    /// digests enforced (see [`check_verity_request`](Self::check_verity_request)).
-    pub fn check_store_config(&self, storage: &velarx_config::StorageConfig) -> ImageResult<()> {
-        self.check_request(storage.fsverity_require, false)
+    /// What the configuration asks that the driver of the store cannot do:
+    /// the digests enforced (see [`check_verity_request`](Self::check_verity_request)).
+    pub fn check_store_config(&self, config: &velarx_config::Config) -> ImageResult<()> {
+        self.check_request(config.storage.fsverity_require, false)
     }
 
     fn check_request(&self, fsverity_require: bool, container: bool) -> ImageResult<()> {
@@ -613,6 +622,7 @@ impl ImageService {
 
     fn driver_options(&self) -> DriverOptions {
         DriverOptions {
+            kind: self.store_kind,
             composefs: self.storage_options.clone(),
         }
     }
@@ -622,8 +632,8 @@ impl ImageService {
         &self.storage
     }
 
-    /// Use this storage driver of the store instead of the one `[storage]
-    /// driver` names (tests, embedders: a driver that wraps the store's own).
+    /// Use this storage driver of the store instead of the one its kind
+    /// names (tests, embedders: a driver that wraps the store's own).
     pub fn with_storage_driver(mut self, driver: Arc<dyn StorageDriver>) -> Self {
         self.storage = driver;
         self

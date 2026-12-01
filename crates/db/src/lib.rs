@@ -822,7 +822,12 @@ impl Database {
 
     /// The bytes kept for the index `digest`, as stored (not checked).
     pub async fn index(&self, digest: &Digest) -> DbResult<Option<String>> {
-        let key = format!("index:{digest}");
+        self.setting(&format!("index:{digest}")).await
+    }
+
+    /// The setting `key` of the store, if it was recorded.
+    pub async fn setting(&self, key: &str) -> DbResult<Option<String>> {
+        let key = key.to_string();
         self.conn
             .call(move |conn| {
                 let mut stmt =

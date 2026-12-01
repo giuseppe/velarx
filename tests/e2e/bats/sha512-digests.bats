@@ -227,7 +227,10 @@ objects_of () { # store, digits
     cat > "$WORKDIR/extra.toml" <<EOT
 [storage]
 root = "$WORKDIR/main"
-additional_image_stores = ["$ro"]
+[[store]]
+name = "main"
+kind = "composefs"
+additional = ["$ro"]
 EOT
     out=$("$SH" --config "$WORKDIR/extra.toml" image list --format '{{.Digest}} {{.ReadOnly}}' 2>&1)
     check_match "its image is listed, read-only" "$ALL_ZOT true" "$out"

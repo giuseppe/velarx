@@ -16,7 +16,7 @@
 //! driver registers itself with a factory (`conformance`).
 //!
 //! The driver is `ComposefsDriver`, the only one (name
-//! `velarx_config::STORAGE_DRIVER`, `composefs`: the objects named by their
+//! `velarx_config::StoreKind::Composefs`: the objects named by their
 //! fs-verity digest, a table of contents and a tar-split for each layer, one
 //! reproducible EROFS image for each layer made at pull time, and the
 //! overlay, the kernel's for root and FUSE for the rest, the monitor makes of
@@ -1095,7 +1095,7 @@ pub struct StagedCommit {
 /// the others are plain calls.
 #[async_trait]
 pub trait LayerStore: Send + Sync + 'static {
-    /// The name of the driver (`[storage] driver` when there is a choice).
+    /// The name of the driver: the `kind` of its `[[store]]`.
     fn name(&self) -> &str;
 
     /// The name `info` and `inspect` report as the graph driver in the
@@ -1239,7 +1239,7 @@ pub trait LayerStore: Send + Sync + 'static {
     /// key whatever the layer that has it, so no layer is asked for.
     fn open_file(&self, key: &str) -> DriverResult<velarx_storage::ChunkFile>;
 
-    /// Open the roots `roots` (`[storage] additional_image_stores`) of
+    /// Open the roots `roots` (the additional stores of `[[store]]`) of
     /// other stores of this driver's kind, read-only.  The driver finds a layer or a file by its key in its own
     /// root first, then in these in the order given; it never writes to
     /// one, never takes a lock on it and never makes a file of its own

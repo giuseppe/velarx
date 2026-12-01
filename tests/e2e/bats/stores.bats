@@ -19,7 +19,7 @@ stop_daemon () {
     fi
 }
 
-config () { # name, store root, extra lines of [storage]
+config () { # name, store root, lines of the [[store]] (none: no [[store]])
     cat > "$WORKDIR/$1.toml" <<EOT
 $(e2e_bridge_toml)
 [engine]
@@ -30,8 +30,8 @@ state_dir = "$WORKDIR/$1-state"
 root_dir = "$WORKDIR/$1-root"
 [storage]
 root = "$2"
-$3
 [pull]
+$([ -z "$3" ] || printf '[[store]]\nname = "main"\nkind = "composefs"\n%s\n' "$3")
 EOT
 }
 
@@ -181,7 +181,7 @@ db_side_files () { # store root
 }
 
 @test "the image of the other store is listed and runs without a pull" {
-    config main "$WORKDIR/main" "additional_image_stores = [\"$WORKDIR/ro\"]"
+    config main "$WORKDIR/main" "additional = [\"$WORKDIR/ro\"]"
     start_daemon main || { echo "the daemon does not start"; cat "$WORKDIR/main.log"; exit 1; }
     check "its image is listed, read-only" "$IMAGE true" \
         "$(sh_ image list --format '{{.Repository}}:{{.Tag}} {{.ReadOnly}}' 2>&1)"
@@ -296,7 +296,7 @@ db_side_files () { # store root
     mkdir -p "$WORKDIR/romnt"
     mount --bind "$WORKDIR/ro" "$WORKDIR/romnt" && mount -o remount,bind,ro "$WORKDIR/romnt"
     check "the store is mounted read-only" 0 $?
-    config onmount "$WORKDIR/onmount" "additional_image_stores = [\"$WORKDIR/romnt\"]"
+    config onmount "$WORKDIR/onmount" "additional = [\"$WORKDIR/romnt\"]"
     start_daemon onmount || { echo "the daemon does not start"; cat "$WORKDIR/onmount.log"; exit 1; }
     check "its image is listed, read-only" "$IMAGE true" \
         "$(sh_ image list --format '{{.Repository}}:{{.Tag}} {{.ReadOnly}}' 2>&1)"
@@ -321,7 +321,7 @@ db_side_files () { # store root
     [ -s "$WORKDIR/unclean/db.sqlite-wal" ] || skip "the owner left no log"
     chmod -R a-w,go-rwx "$WORKDIR/unclean"
     before=$(tree_sum "$WORKDIR/unclean" "$WORKDIR/unclean.before")
-    config reader "$WORKDIR/reader" "additional_image_stores = [\"$WORKDIR/unclean\"]"
+    config reader "$WORKDIR/reader" "additional = [\"$WORKDIR/unclean\"]"
     start_daemon reader || { echo "the daemon does not start"; cat "$WORKDIR/reader.log"; exit 1; }
     check_match "the log names the store, says why and what to do" \
         "additional image store .*unclean is not used: it has a write-ahead log.*its owner runs a command that writes nothing" "$(cat "$WORKDIR/reader.log")"
@@ -336,10 +336,10 @@ db_side_files () { # store root
 }
 
 @test "a store that is not one fails the start" {
-    config bad "$WORKDIR/bad" "additional_image_stores = [\"$WORKDIR/nowhere\"]"
+    config bad "$WORKDIR/bad" "additional = [\"$WORKDIR/nowhere\"]"
     ! start_daemon bad || e2e_die "the daemon starts"
     check_match "the error names it and how to start without it" \
-        "additional image store .*nowhere: .*remove it from \[storage\] additional_image_stores" "$(cat "$WORKDIR/bad.log")"
+        "additional image store .*nowhere: .*remove it from \[\[store\]\]" "$(cat "$WORKDIR/bad.log")"
     out=$("$BIN/velarx" --config "$WORKDIR/bad.toml" image list 2>&1)
     check "a command without a daemon fails" 1 "$([ $? != 0 ] && echo 1 || echo 0)"
     check_match "with the same error" "additional image store .*nowhere: " "$out"
@@ -348,7 +348,8 @@ db_side_files () { # store root
 @test "a store of another schema version fails the start" {
     mkdir -p "$WORKDIR/future"
     sqlite3 "$WORKDIR/future/db.sqlite" 'PRAGMA user_version = 99; CREATE TABLE t (a);'
-    config future "$WORKDIR/futuremain" "additional_image_stores = [\"$WORKDIR/future\"]"
+    config future "$WORKDIR/futuremain" ""
+    printf '[[store]]\nname = "future"\nkind = "composefs"\nmode = "ro"\npath = "%s"\n' "$WORKDIR/future" >> "$WORKDIR/future.toml"
     ! start_daemon future || e2e_die "the daemon starts"
     check_match "the error names it and the version" "additional image store .*future: .*schema version 99" "$(cat "$WORKDIR/future.log")"
 }
@@ -358,7 +359,7 @@ db_side_files () { # store root
     mkdir -p "$WORKDIR/vfsstore"
     cp "$WORKDIR/ro/db.sqlite" "$WORKDIR/vfsstore/db.sqlite"
     chmod u+w "$WORKDIR/vfsstore/db.sqlite"
-    config vfsmain "$WORKDIR/vfsmain" "additional_image_stores = [\"$WORKDIR/vfsstore\"]"
+    config vfsmain "$WORKDIR/vfsmain" "additional = [\"$WORKDIR/vfsstore\"]"
     ! start_daemon vfsmain || e2e_die "the daemon starts"
     check_match "the error names the store and its driver" \
         "additional image store .*vfsstore: it has no composefs store" "$(cat "$WORKDIR/vfsmain.log")"
@@ -366,7 +367,7 @@ db_side_files () { # store root
 
 @test "a store that goes away after the start fails the run of its image, with no pull" {
     cp -a "$WORKDIR/ro" "$WORKDIR/vanish"
-    config vanish "$WORKDIR/vanishmain" "additional_image_stores = [\"$WORKDIR/vanish\"]"
+    config vanish "$WORKDIR/vanishmain" "additional = [\"$WORKDIR/vanish\"]"
     start_daemon vanish || { echo "the daemon does not start"; cat "$WORKDIR/vanish.log"; exit 1; }
     check "its image is listed, read-only" "$IMAGE true" \
         "$(sh_ image list --format '{{.Repository}}:{{.Tag}} {{.ReadOnly}}' 2>&1)"

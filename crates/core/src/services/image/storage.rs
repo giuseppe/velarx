@@ -260,7 +260,7 @@ impl ImageService {
         // image runs again only with the layer pulled here)
         if let Some(root) = self.db.additional_root_of(&key).await {
             return Err(ImageError::Storage(format!(
-                "the image {name}: the layer {key} is in the additional image store {}, which has no EROFS image of it (the store is gone or damaged); to run the image without it, remove it from [storage] additional_image_stores and pull the image",
+                "the image {name}: the layer {key} is in the additional image store {}, which has no EROFS image of it (the store is gone or damaged); to run the image without it, remove it from [[store]] and pull the image",
                 root.display()
             )));
         }

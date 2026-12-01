@@ -16,23 +16,31 @@
 
 use std::sync::Arc;
 
+use velarx_config::StoreKind;
+
 pub use velarx_graph::*;
 
 pub mod composefs;
+pub mod marker;
 #[cfg(test)]
 pub(crate) mod watching;
 pub use composefs::{ComposefsDriver, ComposefsOptions, ImageServer};
 
-/// The options of the drivers (each reads its own).
+/// The kind of the store and the options of the drivers (each reads its
+/// own).
 #[derive(Debug, Clone)]
 pub struct DriverOptions {
+    pub kind: StoreKind,
     pub composefs: ComposefsOptions,
 }
 
 impl DriverOptions {
-    /// The options of the drivers of a store.
+    /// The options of the driver of a composefs store.
     pub fn new(composefs: ComposefsOptions) -> Self {
-        Self { composefs }
+        Self {
+            kind: StoreKind::default(),
+            composefs,
+        }
     }
 }
 
@@ -96,37 +104,43 @@ pub struct DriverParts {
     pub fsverity: velarx_storage::VerityMode,
 }
 
-/// The driver of the store made of `parts`.
+/// The driver of the store made of `parts`, of the kind `options` names.
 pub fn open(parts: DriverParts, options: &DriverOptions) -> Arc<dyn StorageDriver> {
-    Arc::new(ComposefsDriver::new(
-        parts.db,
-        parts.pool.0,
-        parts.staging_dir,
-        parts.fsverity,
-        options.composefs.clone(),
-    ))
+    match options.kind {
+        StoreKind::Composefs => Arc::new(ComposefsDriver::new(
+            parts.db,
+            parts.pool.0,
+            parts.staging_dir,
+            parts.fsverity,
+            options.composefs.clone(),
+        )),
+    }
 }
 
 /// The driver of the store of `config` for what only reads its files (the
 /// store service): no container is made on it.
 pub fn serving(
     db: &velarx_db::Database,
-    config: &velarx_config::StorageConfig,
+    config: &velarx_config::Config,
 ) -> std::io::Result<Arc<dyn LayerStore>> {
-    let pool = Pool::open(&config.root, config.sync, config.verity_mode())?;
+    let storage = &config.storage;
+    let pool = Pool::open(config.store_path(), storage.sync, storage.verity_mode())?;
     let server = ImageServer::new(
         velarx_base::spawn::binary(),
-        config.root.join("run"),
+        storage.root.join("run"),
         Arc::new(velarx_config::Config::default()),
     );
     let driver = open(
         DriverParts {
             db: db.clone(),
             pool,
-            staging_dir: config.staging_dir(),
-            fsverity: config.verity_mode(),
+            staging_dir: storage.staging_dir(),
+            fsverity: storage.verity_mode(),
         },
-        &DriverOptions::new(ComposefsOptions::new(server)),
+        &DriverOptions {
+            kind: config.store_kind(),
+            composefs: ComposefsOptions::new(server),
+        },
     );
     driver
         .open_additional(&db.additional_roots())

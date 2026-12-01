@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # The storage driver of a store: what `info` and `inspect` say of it (the
 # name podman and Docker report, velarx's own, the data the driver gives), the
-# choice by --storage-driver and [storage] driver (composefs, the only
-# one), and the refusal of a store that was made with another driver.
-# Rootless.
+# choice by the kind of the [[store]] (composefs, the only one) and
+# --storage-driver, and the marker that refuses a store of another kind or
+# one another engine writes to.  Rootless.
 #
 #   VELARX_BINDIR=target/debug bats tests/e2e/bats/storage-driver.bats
 
@@ -108,55 +108,70 @@ teardown_file () {
     check_match "the leftover is a problem" "stale_temp|temporary file of the composefs" "$out"
 }
 
-@test "--storage-driver: composefs is the driver, any other name is an error that says which one there is" {
+@test "--storage-driver: composefs is the driver, any other name is an error that names the kind of the store" {
     sh_cfg --storage-driver composefs image list > /dev/null 2>&1
     check "composefs" 0 $?
     local name
     for name in zfs vfs varlink overlay; do
         out=$(sh_cfg --storage-driver "$name" image list 2>&1)
         check "$name: refused" 125 $?
-        check_match "$name: the one there is is named" "the storage driver \"$name\" is not available: this velarx has only \"composefs\"" "$out"
+        check_match "$name: the kind of the store is named" "the storage driver \"$name\" is not the store's: the store is \"composefs\"" "$out"
     done
 }
 
-@test "a [storage] driver other than composefs is refused at start, with the one there is" {
+@test "a [[store]] kind other than composefs is refused at start, naming the one there is" {
     stop_daemon
     local name
     for name in zfs vfs varlink; do
-        config_with "driver = \"$name\""
+        config_with ""
+        printf '[[store]]\nname = "s"\nkind = "%s"\n' "$name" >> "$XDG_CONFIG_HOME/velarx/config.toml"
         out=$("$BIN/velarx" --config "$XDG_CONFIG_HOME/velarx/config.toml" varlink 2>&1)
         check "$name: the daemon does not start" 125 $?
-        check_match "$name: it says which one there is" "the storage driver \"$name\" is not available: this velarx has only \"composefs\" \\(\\[storage\\] driver" "$out"
+        check_match "$name: it names the kind there is" "unknown variant \`$name\`, expected \`composefs\`" "$out"
     done
-    config_with 'driver = "composefs"'
+    config_with ""
+    printf '[[store]]\nname = "s"\nkind = "composefs"\n' >> "$XDG_CONFIG_HOME/velarx/config.toml"
     e2e_start_daemon
     check "composefs starts" composefs "$(sh_ info --format '{{.Store.StorageDriver}}')"
 }
 
-@test "a store made with another driver is not opened" {
+@test "the marker: a store of another kind, or one another engine writes to, is not opened" {
     stop_daemon
-    local name
-    for name in vfs zfs; do
-        # a scratch store: its recorded driver is set by hand
-        rm -rf "$WORKDIR/other"
-        mkdir -p "$WORKDIR/other"
-        cp "$WORKDIR/store/db.sqlite" "$WORKDIR/other/db.sqlite"
-        sqlite3 "$WORKDIR/other/db.sqlite" "UPDATE store_settings SET value = '$name' WHERE key = 'driver'"
-        config_with ""
-        sed -i "s|^root = .*|root = \"$WORKDIR/other\"|" "$XDG_CONFIG_HOME/velarx/config.toml"
-        out=$("$BIN/velarx" --config "$XDG_CONFIG_HOME/velarx/config.toml" varlink 2>&1)
-        check "$name: the daemon does not open it" 125 $?
-        check_match "$name: the error names the driver and the store" "the store $WORKDIR/other was made with the storage driver \"$name\", and this velarx has only \"composefs\"" "$out"
-        check_match "$name: and says what to do" "use the velarx that made it, or remove the store" "$out"
-        out=$("$BIN/velarx" --config "$XDG_CONFIG_HOME/velarx/config.toml" image list 2>&1)
-        check "$name: a command that serves the engine itself does not open it" 125 $?
-        check_match "$name: with the same error" "was made with the storage driver \"$name\"" "$out"
-    done
-    # the database of the store of the file is as it was
+    local marker=$WORKDIR/store/store.toml
+    check_match "the store has its marker" '^kind = "composefs"' "$(cat "$marker")"
+    cp "$marker" "$WORKDIR/marker.good"
+    sed -i 's/composefs/zfs/' "$marker"
     config_with ""
+    out=$("$BIN/velarx" --config "$XDG_CONFIG_HOME/velarx/config.toml" varlink 2>&1)
+    check "the daemon does not open a store of another kind" 1 "$([ $? != 0 ] && echo 1)"
+    check_match "the error names the store and both kinds" "the store $WORKDIR/store is a zfs store, and the configuration says composefs" "$out"
+    out=$("$BIN/velarx" --config "$XDG_CONFIG_HOME/velarx/config.toml" image list 2>&1)
+    check "a command that serves the engine itself does not open it" 1 "$([ $? != 0 ] && echo 1)"
+    check_match "with the same error" "is a zfs store" "$out"
+    check "the marker was not touched" zfs "$(sed -n 's/^kind = "\(.*\)"/\1/p' "$marker")"
+    cp "$WORKDIR/marker.good" "$marker"
+    # an engine of another database whose rw store is this one
+    cat > "$WORKDIR/other.toml" <<EOT
+[engine]
+socket = "$WORKDIR/other.sock"
+[server]
+socket = "$WORKDIR/other-api.sock"
+state_dir = "$WORKDIR/other-state"
+root_dir = "$WORKDIR/other-root"
+[storage]
+root = "$WORKDIR/other"
+[[store]]
+name = "shared"
+kind = "composefs"
+path = "$WORKDIR/store"
+EOT
+    out=$("$BIN/velarx" --config "$WORKDIR/other.toml" image list 2>&1)
+    check "another engine does not write to the store" 1 "$([ $? != 0 ] && echo 1)"
+    check_match "the error says the store has a writer and what to do" \
+        "the store $WORKDIR/store is written by the engine of another database .*: a store has one writer; if this engine is its writer, remove the marker" "$out"
+    check "the marker was not touched" "$(cat "$WORKDIR/marker.good")" "$(cat "$marker")"
     e2e_start_daemon
-    check "the store opens with its own driver" composefs "$(sh_ info --format '{{.Store.StorageDriver}}')"
-    check "the driver is recorded in the store" composefs "$(sqlite3 "$WORKDIR/store/db.sqlite" "SELECT value FROM store_settings WHERE key = 'driver'")"
+    check "the store opens with its own engine" composefs "$(sh_ info --format '{{.Store.StorageDriver}}')"
 }
 
 @test "a store of another shape: image ls, inspect and df fail with the message, not with wrong sizes" {

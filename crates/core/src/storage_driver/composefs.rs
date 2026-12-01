@@ -1994,7 +1994,7 @@ impl LayerStore for ComposefsDriver {
                     format!(
                         "additional image store {}: it has no {NAME} store (it was made \
                          with another storage driver; to start without it, remove it \
-                         from [storage] additional_image_stores)",
+                         from [[store]])",
                         root.display()
                     ),
                 ));
@@ -3410,7 +3410,7 @@ mod tests {
             },
             &crate::storage_driver::DriverOptions::new(options_for_tests(dir.path())),
         );
-        assert_eq!(velarx_config::STORAGE_DRIVER, made.name());
+        assert_eq!(velarx_config::StoreKind::Composefs.name(), made.name());
     }
 
     #[tokio::test]
