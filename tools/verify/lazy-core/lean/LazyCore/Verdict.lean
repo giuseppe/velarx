@@ -134,8 +134,8 @@ theorem map_eq_of_forall₂ {α β : Type} (f : α → β) {l l' : List α}
   | cons head _ ih => simp [head, ih]
 
 /-- `Kept a b`: what `advance` leaves of a pull `a` is `b`: the same name, the same layers, and
-the same phase unless `a` was working (a working pull may go on to commit its image or to the
-driver's pull, and then it is still past its preparation). -/
+the same phase unless `a` was working (a working pull may go on to commit its image, and then it
+is still past its preparation). -/
 def Kept (a b : Pull) : Prop :=
   b.id = a.id ∧ (a.phase ≠ Phase.Running Step.Working → b.phase = a.phase) ∧
   b.layers = a.layers ∧ (a.phase = Phase.Running Step.Working → PastPreparing b.phase)
@@ -219,47 +219,31 @@ macro "walk_loop " body:ident : tactic => `(tactic| (
     simp only [more, ↓reduceDIte, bind_ok]
     exact Ok.ok.mpr (walked.done at_end)))
 
-/-- `Asks l a`: `a` is what `advance` asks for a working pull of `l`: the commit of its image
-or the driver's pull of its layers. -/
+/-- `Asks l a`: `a` is what `advance` asks for a working pull of `l`: the commit of its image. -/
 def Asks (l : List Pull) (a : Action) : Prop :=
-  ∃ y ∈ l, y.phase = Phase.Running Step.Working ∧
-    (a = Action.CommitImage y.id ∨ a = Action.DriverPull y.id)
+  ∃ y ∈ l, y.phase = Phase.Running Step.Working ∧ a = Action.CommitImage y.id
 
 /-- `AllStored layers p`: every layer of the table `layers` that the pull `p` lacks is `Stored`
 (the Rust `p.has_all(layers, |s| s == Stored)`, see `has_all_iff`). -/
 def AllStored (layers : List Layer) (p : Pull) : Prop :=
   ∀ x ∈ layers, x.id ∈ p.layers.val → x.state = LayerState.Stored
 
-/-- `AllReady layers p`: every layer of the table `layers` that the pull `p` lacks is `Ready` or
-`Stored` (the Rust `p.has_all(layers, |s| matches!(s, Ready | Stored))`, see `has_all_iff`). -/
-def AllReady (layers : List Layer) (p : Pull) : Prop :=
-  ∀ x ∈ layers, x.id ∈ p.layers.val → x.state = LayerState.Ready ∨ x.state = LayerState.Stored
-
 /-- `KeptImage layers a b`: what `advance` leaves of a pull `a` is `b` (`Kept`); a working pull
-whose layers are all stored in `layers` is left at `Image` (it is the one whose image is asked), and
-a working pull whose layers are all ready or stored, but not all stored, is left at `DriverPull` (the
-one whose driver's pull is asked). -/
+whose layers are all stored in `layers` is left at `Image` (it is the one whose image is asked). -/
 def KeptImage (layers : List Layer) (a b : Pull) : Prop :=
   Kept a b ∧ (a.phase = Phase.Running Step.Working → AllStored layers a →
-    b.phase = Phase.Running Step.Image) ∧
-  (a.phase = Phase.Running Step.Working → AllReady layers a → ¬ AllStored layers a →
-    b.phase = Phase.Running Step.DriverPull)
+    b.phase = Phase.Running Step.Image)
 
 /-- What the loop of `advance` over the pulls `l` has asked, as a list `t` of actions: only `Asks`;
-the commit of an image only of a working pull whose layers are all stored in `layers`; the driver's
-pull only of a working pull whose layers are all ready or stored, but not all stored. -/
+the commit of an image only of a working pull whose layers are all stored in `layers`. -/
 def AskedFor (layers : List Layer) (l : List Pull) (t : List Action) : Prop :=
   (∀ a ∈ t, Asks l a) ∧
   (∀ p, Action.CommitImage p ∈ t →
-    ∃ y ∈ l, y.id = p ∧ y.phase = Phase.Running Step.Working ∧ AllStored layers y) ∧
-  (∀ p, Action.DriverPull p ∈ t →
-    ∃ y ∈ l, y.id = p ∧ y.phase = Phase.Running Step.Working ∧ AllReady layers y ∧
-      ¬ AllStored layers y)
+    ∃ y ∈ l, y.id = p ∧ y.phase = Phase.Running Step.Working ∧ AllStored layers y)
 
 /-- The loop of `advance` over the pulls (`for p in pulls.iter_mut()`) pushes to `out` only what
 `AskedFor` says (of the pulls of `l`); it leaves every pull `KeptImage`: a pull that is not working is
-not touched, and a working one only changes its phase, to `Image` if its layers are all stored, to
-`DriverPull` if they are all ready or stored. -/
+not touched, and a working one only changes its phase, to `Image` if its layers are all stored. -/
 theorem advance_loop3_keeps_pulls (l : List Pull) (iter : core.slice.iter.IterMut Pull)
     (back : core.slice.iter.IterMut Pull → core.slice.iter.IterMut Pull)
     (out : alloc.vec.Vec Action) (layers : alloc.vec.Vec Layer)
@@ -270,9 +254,9 @@ theorem advance_loop3_keeps_pulls (l : List Pull) (iter : core.slice.iter.IterMu
   unfold advance_loop3
   refine Ok.loop (I := fun x => (∃ t, x.2.2.val = out.val ++ t ∧ AskedFor layers.val l t) ∧
     Walked (KeptImage layers.val) l x.1 x.2.1) ?_
-    ⟨⟨[], by simp, by simp, by simp, by simp⟩, walked⟩
-  rintro ⟨it, back, out1⟩ ⟨⟨t, grown, asked, commits, drivers⟩, walked⟩
-  dsimp only at grown asked commits drivers walked
+    ⟨⟨[], by simp, by simp, by simp⟩, walked⟩
+  rintro ⟨it, back, out1⟩ ⟨⟨t, grown, asked, commits⟩, walked⟩
+  dsimp only at grown asked commits walked
   unfold advance_loop3.body core.slice.iter.IteratorIterMut.next
   dsimp only
   by_cases more : it.i < it.slice.len
@@ -291,20 +275,11 @@ theorem advance_loop3_keeps_pulls (l : List Pull) (iter : core.slice.iter.IterMu
       -- if all its layers are stored
       have kept_if_same_id : ∀ y : Pull, y.id = p.id → y.layers = p.layers →
           PastPreparing y.phase → (AllStored layers.val p → y.phase = Phase.Running Step.Image) →
-          (AllReady layers.val p → ¬ AllStored layers.val p →
-            y.phase = Phase.Running Step.DriverPull) →
           KeptImage layers.val (it.slice.val[it.i]) y :=
-        fun y same_id same_layers past image driver => by
+        fun y same_id same_layers past image => by
           rw [current]
           exact ⟨⟨same_id, fun not_working => absurd running_working not_working, same_layers,
-            fun _ => past⟩, fun _ stored => image stored, fun _ ready not_stored =>
-            driver ready not_stored⟩
-      -- what `advance` asks for the pull is `Asks`, added to what was asked
-      have asks_more : ∀ a, (a = Action.CommitImage p.id ∨ a = Action.DriverPull p.id) →
-          ∀ b ∈ t ++ [a], Asks l b := fun a is_a b in_b => by
-        rcases List.mem_append.mp in_b with old | new
-        · exact asked b old
-        · exact ⟨p, p_in_l, running_working, by rw [List.mem_singleton.mp new]; exact is_a⟩
+            fun _ => past⟩, fun _ stored => image stored⟩
       -- `p.has_all(layers, |s| s == Stored)` says whether every layer it lacks is stored
       refine Ok.bind (has_all_iff _ p _ () (fun s => s.read_discriminant =
         LayerState.Stored.read_discriminant) stored_test) ?_
@@ -319,70 +294,42 @@ theorem advance_loop3_keeps_pulls (l : List Pull) (iter : core.slice.iter.IterMu
         have stored := all_stored_iff.mp (by assumption)
         refine Ok.bind (push_appends _ _) ?_; intro out2 pushed
         refine Ok.ok.mpr ⟨⟨t ++ [Action.CommitImage p.id], by simp [pushed, grown],
-          asks_more _ (Or.inl rfl), fun q in_t => ?_, fun q in_t => ?_⟩,
+          fun b in_b => ?_, fun q in_t => ?_⟩,
           walked.next more' _ (kept_if_same_id _ rfl rfl (by simp [PastPreparing])
-            (fun _ => rfl) (fun _ not_stored => absurd stored not_stored))⟩
+            (fun _ => rfl))⟩
+        · -- what is asked for the pull is `Asks`, added to what was asked
+          rcases List.mem_append.mp in_b with old | new
+          · exact asked b old
+          · exact ⟨p, p_in_l, running_working, by rw [List.mem_singleton.mp new]⟩
         · rcases List.mem_append.mp in_t with old | new
           · exact commits q old
           · obtain rfl : q = p.id := by simpa using new
             exact ⟨p, p_in_l, rfl, running_working, stored⟩
-        · rcases List.mem_append.mp in_t with old | new
-          · exact drivers q old
-          · simp at new
-      · -- the layers are not all stored (so `kept_if_same_id` has nothing to say of `Image`)
+      · -- the layers are not all stored: the pull is as it was
         have not_stored : ¬ AllStored layers.val p := fun stored =>
           absurd (all_stored_iff.mpr stored) (by assumption)
-        -- `p.has_all(layers, |s| matches!(s, Ready | Stored))` says whether every layer it lacks
-        -- is ready or stored
-        refine Ok.bind (has_all_iff _ p _ ()
-          (fun s => s = LayerState.Ready ∨ s = LayerState.Stored) ready_test) ?_
-        intro all_ready ready_iff
-        have ready_iff_all : (∀ x ∈ (alloc.vec.Vec.deref layers).val, x.id ∈ p.layers.val →
-            x.state = LayerState.Ready ∨ x.state = LayerState.Stored) ↔ AllReady layers.val p := by
-          simp [AllReady, alloc.vec.Vec.deref]
-        rw [ready_iff_all] at ready_iff
-        split
-        · -- they are ready or stored: `phase = DriverPull`, `DriverPull` is pushed
-          have ready := ready_iff.mp (by assumption)
-          refine Ok.bind (push_appends _ _) ?_; intro out2 pushed
-          refine Ok.ok.mpr ⟨⟨t ++ [Action.DriverPull p.id], by simp [pushed, grown],
-            asks_more _ (Or.inr rfl), fun q in_t => ?_, fun q in_t => ?_⟩,
-            walked.next more' _ (kept_if_same_id _ rfl rfl (by simp [PastPreparing])
-              (fun stored => absurd stored not_stored) (fun _ _ => rfl))⟩
-          · rcases List.mem_append.mp in_t with old | new
-            · exact commits q old
-            · simp at new
-          · rcases List.mem_append.mp in_t with old | new
-            · exact drivers q old
-            · obtain rfl : q = p.id := by simpa using new
-              exact ⟨p, p_in_l, rfl, running_working, ready, not_stored⟩
-        · -- neither: the pull is as it was
-          have not_ready : ¬ AllReady layers.val p := fun ready =>
-            absurd (ready_iff.mpr ready) (by assumption)
-          exact Ok.ok.mpr ⟨⟨t, grown, asked, commits, drivers⟩, walked.next more' _
-            (kept_if_same_id _ rfl rfl (Or.inl running_working)
-              (fun stored => absurd stored not_stored)
-              (fun ready _ => absurd ready not_ready))⟩
+        exact Ok.ok.mpr ⟨⟨t, grown, asked, commits⟩, walked.next more' _
+          (kept_if_same_id _ rfl rfl (Or.inl running_working)
+            (fun stored => absurd stored not_stored))⟩
     · -- not working: nothing is done, the pull is `KeptImage` as it is
       rename_i not_working
-      exact Ok.ok.mpr ⟨⟨t, grown, asked, commits, drivers⟩, walked.next more' _
+      exact Ok.ok.mpr ⟨⟨t, grown, asked, commits⟩, walked.next more' _
         (by rw [current]; exact ⟨Kept.refl _, fun working =>
-          absurd (is_working.mpr working) not_working, fun working =>
           absurd (is_working.mpr working) not_working⟩)⟩
   · -- no more pulls: the loop ends, and the back function gives the pulls
     have at_end : ¬ it.i < it.slice.val.length := by simpa using more
     simp only [more, ↓reduceDIte, bind_ok]
-    exact Ok.ok.mpr ⟨⟨t, grown, asked, commits, drivers⟩, walked.done at_end⟩
+    exact Ok.ok.mpr ⟨⟨t, grown, asked, commits⟩, walked.done at_end⟩
 
 /-- The loop of `advance` over the layers (`for l in layers.iter_mut()`) changes the state of a
 layer at most: each layer keeps its name. -/
 theorem advance_loop2_keeps_names (l : List Layer) (iter : core.slice.iter.IterMut Layer)
-    (back : core.slice.iter.IterMut Layer → core.slice.iter.IterMut Layer) (cfg : Cfg)
+    (back : core.slice.iter.IterMut Layer → core.slice.iter.IterMut Layer)
     (out : alloc.vec.Vec Action) (working committing : Std.Usize)
     (groups : alloc.vec.Vec Group)
     (walked : Walked (fun a b : Layer => b.id = a.id) l iter back) :
-    Ok (advance_loop2 iter back cfg out working committing groups) (fun r =>
-      List.Forall₂ (fun a b : Layer => b.id = a.id) l (r.2.2.2 r.2.2.1).slice.val) := by
+    Ok (advance_loop2 iter back out working committing groups) (fun r =>
+      List.Forall₂ (fun a b : Layer => b.id = a.id) l (r.2.2 r.2.1).slice.val) := by
   unfold advance_loop2
   refine Ok.loop (I := fun x => Walked (fun a b : Layer => b.id = a.id) l x.1 x.2.1) ?_ walked
   rintro ⟨it, back, out1, committing1⟩ walked
@@ -453,21 +400,16 @@ of a pull) and what `Asks` says of the working pulls of the core, keeps the pull
 they are, each `Kept`, and changes the state of the layers and of the groups, not their names (nor
 the layers that wait for a group: `groupKey`).
 It asks for the commit of the image of a pull only when the core it leaves holds that pull at
-`Image`, with every layer of the table that the pull lacks `Stored`, and for the driver's pull of a
-pull only when the core it leaves holds that pull at `DriverPull`, with every layer of the table that
-the pull lacks `Ready` or `Stored`. -/
+`Image`, with every layer of the table that the pull lacks `Stored`. -/
 theorem advance_keeps_pulls (c : Core) (now : Std.U64) (out : alloc.vec.Vec Action) :
     Ok (advance c now out) (fun r => (∃ t, r.2.val = out.val ++ t ∧
       ∀ a ∈ t, AboutNoPull a ∨ Asks c.pulls.val a) ∧
       List.Forall₂ Kept c.pulls.val r.1.pulls.val ∧
       r.1.layers.val.map (·.id) = c.layers.val.map (·.id) ∧
       r.1.groups.val.map groupKey = c.groups.val.map groupKey ∧
-      (∀ p, Action.CommitImage p ∈ r.2.val.drop out.val.length →
+      ∀ p, Action.CommitImage p ∈ r.2.val.drop out.val.length →
         ∃ q ∈ r.1.pulls.val, q.id = p ∧ q.phase = Phase.Running Step.Image ∧
-          AllStored r.1.layers.val q) ∧
-      ∀ p, Action.DriverPull p ∈ r.2.val.drop out.val.length →
-        ∃ q ∈ r.1.pulls.val, q.id = p ∧ q.phase = Phase.Running Step.DriverPull ∧
-          AllReady r.1.layers.val q) := by
+          AllStored r.1.layers.val q) := by
   unfold advance
   simp only [lift, bind_ok, alloc.vec.Vec.deref_mut, core.slice.Slice.iter_mut,
     core.slice.Slice.iter, uncurry_eq]
@@ -476,8 +418,8 @@ theorem advance_keeps_pulls (c : Core) (now : Std.U64) (out : alloc.vec.Vec Acti
   refine Ok.bind (Ok.any _) ?_; intro committing _
   -- the loop over the layers only pushes actions that say nothing of a pull, and keeps the names
   refine Ok.bind
-    (((advance_loop2_kinds _ _ _ _ _ _ _).appends.mono fun _ h => h.noPull).and
-      (advance_loop2_keeps_names c.layers.val _ _ _ _ _ _ _
+    (((advance_loop2_kinds _ _ _ _ _ _).appends.mono fun _ h => h.noPull).and
+      (advance_loop2_keeps_names c.layers.val _ _ _ _ _ _
         ⟨rfl, fun it' _ => ⟨[], by simp, by simp⟩⟩)) ?_
   intro r0 ⟨no_pull0, names0⟩
   simp only [uncurry_eq]
@@ -485,7 +427,7 @@ theorem advance_keeps_pulls (c : Core) (now : Std.U64) (out : alloc.vec.Vec Acti
   -- the loop over the pulls: the step that matters, at the start the iterator is at 0
   refine Ok.bind (advance_loop3_keeps_pulls c.pulls.val _ _ _ _ ?_) ?_
   · exact ⟨rfl, fun it' _ => ⟨[], by simp, by simp⟩⟩
-  intro r1 ⟨⟨t1, pushed1, asks1, commits1, drivers1⟩, kept⟩
+  intro r1 ⟨⟨t1, pushed1, asks1, commits1⟩, kept⟩
   simp only [uncurry_eq]
   -- the loop over the groups only pushes actions that say nothing of a pull, and keeps the names
   refine Ok.bind
@@ -494,7 +436,7 @@ theorem advance_keeps_pulls (c : Core) (now : Std.U64) (out : alloc.vec.Vec Acti
   rintro ⟨c2, v, out3⟩ ⟨no_pull2, keys2⟩
   obtain ⟨t2, pushed2, none_about2⟩ := AppendsOnly.appended no_pull2
   refine Ok.ok.mpr ⟨⟨t0 ++ t1 ++ t2, by simp [pushed2, pushed1, pushed0], ?_⟩,
-    kept.imp fun _ _ k => k.1, map_eq_of_forall₂ (fun l : Layer => l.id) names0, keys2, ?_, ?_⟩
+    kept.imp fun _ _ k => k.1, map_eq_of_forall₂ (fun l : Layer => l.id) names0, keys2, ?_⟩
   · intro a ha
     simp only [List.mem_append] at ha
     rcases ha with (ha | ha) | ha
@@ -508,22 +450,9 @@ theorem advance_keeps_pulls (c : Core) (now : Std.U64) (out : alloc.vec.Vec Acti
     rcases asked_p with (in_t0 | in_t1) | in_t2
     · exact absurd (none_about0 _ in_t0 p) (by simp [about])
     · obtain ⟨y, in_c, named, working, stored⟩ := commits1 p in_t1
-      obtain ⟨y', in_c', ⟨⟨same_id, _, same_layers, _⟩, image, _⟩⟩ := forall₂_mem_left kept in_c
+      obtain ⟨y', in_c', ⟨⟨same_id, _, same_layers, _⟩, image⟩⟩ := forall₂_mem_left kept in_c
       exact ⟨y', in_c', same_id.trans named, image working stored,
         fun x in_x lacked => stored x in_x (same_layers ▸ lacked)⟩
-    · exact absurd (none_about2 _ in_t2 p) (by simp [about])
-  · -- the driver's pull was asked in the loop over the pulls, for a pull that is left at `DriverPull`
-    intro p asked_p
-    have drop_is : out3.val.drop out.val.length = t0 ++ t1 ++ t2 := by
-      rw [pushed2, pushed1, pushed0]; simp
-    rw [drop_is] at asked_p
-    simp only [List.mem_append] at asked_p
-    rcases asked_p with (in_t0 | in_t1) | in_t2
-    · exact absurd (none_about0 _ in_t0 p) (by simp [about])
-    · obtain ⟨y, in_c, named, working, ready, not_stored⟩ := drivers1 p in_t1
-      obtain ⟨y', in_c', ⟨⟨same_id, _, same_layers, _⟩, _, driver⟩⟩ := forall₂_mem_left kept in_c
-      exact ⟨y', in_c', same_id.trans named, driver working ready not_stored,
-        fun x in_x lacked => ready x in_x (same_layers ▸ lacked)⟩
     · exact absurd (none_about2 _ in_t2 p) (by simp [about])
 
 /-- `Core.lacking` returns the names of pulls of the core that are working. -/

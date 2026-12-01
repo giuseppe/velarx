@@ -260,18 +260,6 @@ theorem succeeded_distinct (c : Core) (work : Work) (out : alloc.vec.Vec Action)
       · split
         · exact Ok.ok.mpr distinct_c
         · exact Ok.ok.mpr distinct_c
-        · -- the driver's pull ended: the pull works again
-          refine Ok.bind (index_mut_result _ _) ?_
-          rintro _ ⟨in_range', rfl⟩
-          simp only [uncurry_eq]
-          refine Ok.bind (Ok.any _) ?_; rintro ⟨s1, back1⟩ _
-          simp only [uncurry_eq]
-          refine Ok.bind (Ok.any _) ?_; rintro ⟨iter, back2⟩ _
-          simp only [uncurry_eq]
-          refine Ok.bind (Ok.any _) ?_; intro back _
-          exact Ok.ok.mpr (distinct_of_set distinct_c at_.val
-            { c.pulls.val[at_.val] with phase := Phase.Running Step.Working, progressed := true }
-            in_range rfl (by simp [alloc.vec.Vec.set]))
         · exact leave_distinct c at_ out distinct_c
       · exact Ok.ok.mpr distinct_c
       · exact leave_distinct c at_ out distinct_c

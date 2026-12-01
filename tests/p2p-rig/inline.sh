@@ -87,11 +87,11 @@ verify () {
     diff -r "$ctx/d" "$tree/d" > "$OUT/n$i-diff.txt" 2>&1 || bad "node $i (N=$n): the files are not the image's: $(head -3 "$OUT/n$i-diff.txt")"
     for s in 1 100 4095 4096 4097 65536 70001 3145728 6291457; do
         if [ "$n" -ge 0 ] && [ "$s" -gt "$n" ]; then want=1; else want=0; fi
-        got=$(find "$st/objects" -type f -size "${s}c" 2> /dev/null | wc -l)
+        got=$(find "$st/composefs/objects" -type f -size "${s}c" 2> /dev/null | wc -l)
         [ "$got" = "$want" ] || bad "node $i (N=$n): $got objects of $s bytes, expected $want"
     done
     if [ "$n" = -1 ]; then
-        got=$(find "$st/objects" -type f 2> /dev/null | wc -l)
+        got=$(find "$st/composefs/objects" -type f 2> /dev/null | wc -l)
         [ "$got" = 0 ] || bad "node $i (N=-1): $got objects"
     fi
     [ "$(sqlite3 "$st/db.sqlite" 'SELECT DISTINCT inline FROM layers' | tr '\n' ' ')" = "$n " ] ||

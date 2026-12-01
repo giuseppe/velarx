@@ -38,11 +38,6 @@ pub fn stream(
     tarsplit_z: impl AsRef<[u8]> + Send + 'static,
     objects: Arc<dyn ObjectOpener>,
 ) -> io::Result<Box<dyn Read + Send>> {
-    // (the files are read in the order of the table of contents: a driver
-    // behind a socket reads the next ones in the same call)
-    let objects = objects
-        .ordered(&mut || crate::pull::entry::FileUse::objects_of_toc(toc))
-        .unwrap_or(objects);
     if toc.is_canonical() {
         return Ok(Box::new(canonical::reader(
             Arc::new(toc.clone()),

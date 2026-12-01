@@ -11,10 +11,9 @@
 //! works on those descriptors only.  For a lazy image it also asks for the
 //! files the store lacks as the container reads them: the driver passes the
 //! indexes of the layers and the directory of the startup profile, and the
-//! socket and token of the engine that holds the pull (`LazySpec`), which it
-//! asks (`org.velarx.ImageFetch`, `crate::monitor::lazy`); it knows no
-//! fetcher.  It
-//! serves the images through a detached FUSE mount (`velarx_fuse::detached`)
+//! socket of the engine that holds the pull and the token of each staged
+//! layer (`LazySpec`), which it asks (`org.velarx.ImageFetch`,
+//! `crate::monitor::lazy`); it knows no fetcher.  It serves the images through a detached FUSE mount (`velarx_fuse::detached`)
 //! that no path names, builds the overlay over the directories of its layers,
 //! answers with the overlay and a pidfd of itself, and drops everything it
 //! holds.  From then on the file system lives as long as the overlay does
@@ -31,6 +30,7 @@ use crate::imagemount::{mtab_link, readonly_overlay, writable_overlay, RootOverl
 use crate::monitor::confine::Fetching;
 use crate::monitor::lazy::LazyLoader;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -139,14 +139,16 @@ pub struct LazySpec {
     /// The socket of the engine service of the store
     /// (`velarx_content::imagefetch::socket`).
     pub proxy: PathBuf,
-    /// The token of the pull, which the engine asks of each call.
-    pub token: String,
+    /// The token of each staged layer of the image, by the key of the layer:
+    /// what the engine asks to scope a connection to the layer.  A layer
+    /// that is complete has none; its files are in the store.
+    pub tokens: HashMap<String, String>,
     /// The name of the startup profile in the directory that follows the
     /// indexes; none: the image has no profile.
     pub profile: Option<String>,
 }
 
-/// (the token is not shown)
+/// (the tokens are not shown)
 impl std::fmt::Debug for LazySpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LazySpec")
@@ -756,15 +758,22 @@ impl velarx_fuse::LazyFileFetcher for ConfinedFetch {
         self.confined()
     }
 
-    fn fetch_file_blocking(
+    fn fetch_files_blocking(
         &self,
-        file_digest: &str,
         layer_digest: &str,
+        file_digests: &[String],
         timeout: Option<std::time::Duration>,
-    ) -> Result<PathBuf, String> {
-        self.confined()?;
-        self.loader
-            .fetch_file_blocking(file_digest, layer_digest, timeout)
+    ) -> Vec<Result<std::fs::File, String>> {
+        match self.confined() {
+            Ok(()) => self
+                .loader
+                .fetch_files_blocking(layer_digest, file_digests, timeout),
+            Err(e) => file_digests.iter().map(|_| Err(e.clone())).collect(),
+        }
+    }
+
+    fn batch_limit(&self) -> usize {
+        self.loader.batch_limit()
     }
 }
 
@@ -1182,7 +1191,7 @@ mod tests {
             pull: velarx_config::Config::default().pull,
             fsverity: (true, require),
             proxy: "/run/services/image-fetch/engine".into(),
-            token: "t".into(),
+            tokens: HashMap::from([("sha256:l".to_string(), "t".to_string())]),
             profile: Some("abc.profile.json".into()),
         });
         r

@@ -644,10 +644,10 @@ mod tests {
         )
         .unwrap();
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let store = Arc::new(velarx_storage::FileStore::new(tmp.path().join("objects")).unwrap());
+        let pool = crate::storage_driver::Pool::at(tmp.path());
         let service = ImageService::new(
             db,
-            store,
+            pool,
             tmp.path().join("pulls"),
             velarx_storage::VerityMode::Off,
         )
@@ -763,10 +763,10 @@ mod tests {
         let file = tmp.path().join("policy.json");
         std::fs::write(&file, policy).unwrap();
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let store = Arc::new(velarx_storage::FileStore::new(tmp.path().join("objects")).unwrap());
+        let pool = crate::storage_driver::Pool::at(tmp.path());
         let service = ImageService::new(
             db,
-            store,
+            pool,
             tmp.path().join("pulls"),
             velarx_storage::VerityMode::Off,
         )

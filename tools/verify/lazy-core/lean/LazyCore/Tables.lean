@@ -628,22 +628,8 @@ theorem progress_well_formed (c : Core) (layers : Slice Std.U32) (wf : WellForme
     fun _ ⟨kept, same_layers, same_groups⟩ => wellFormed_of_staying wf
       (kept.imp fun _ _ k => k.staysPastPreparing) (by rw [same_layers]) (by rw [same_groups])
 
-/-- The loop of `succeeded` over the layers (`for l in layers.iter_mut()`) changes the state of a
-layer at most: each layer keeps its name. -/
-theorem succeeded_loop_keeps_names (l : List Layer) (iter : core.slice.iter.IterMut Layer)
-    (back : core.slice.iter.IterMut Layer → core.slice.iter.IterMut Layer) (p : Pull)
-    (walked : Walked (fun a b : Layer => b.id = a.id) l iter back) :
-    Ok (succeeded_loop iter back p) (fun r =>
-      List.Forall₂ (fun a b : Layer => b.id = a.id) l r.slice.val) := by
-  unfold succeeded_loop
-  refine Ok.loop (I := fun x => Walked (fun a b : Layer => b.id = a.id) l x.1 x.2) ?_ walked
-  rintro ⟨it, back⟩ walked
-  dsimp only at walked
-  walk_loop succeeded_loop.body
-
-/-- `succeeded` keeps the tables well formed: a pull whose driver pull ended works again (same
-layers), one that ended is `leave`d, a layer or a group that ended changes its state and the
-pulls that lack it `progress`. -/
+/-- `succeeded` keeps the tables well formed: a pull that ended is `leave`d, a layer or a group
+that ended changes its state and the pulls that lack it `progress`. -/
 theorem succeeded_well_formed (c : Core) (work : Work) (out : alloc.vec.Vec Action)
     (wf : WellFormed c) : Ok (succeeded c work out) (fun r => WellFormed r.1) := by
   unfold succeeded
@@ -663,22 +649,6 @@ theorem succeeded_well_formed (c : Core) (work : Work) (out : alloc.vec.Vec Acti
       · split
         · exact Ok.ok.mpr wf
         · exact Ok.ok.mpr wf
-        · -- the driver's pull ended: the pull works again
-          refine Ok.bind (index_mut_result _ _) ?_
-          rintro _ ⟨in_range', rfl⟩
-          simp only [uncurry_eq, lift, bind_ok, alloc.vec.Vec.deref_mut, core.slice.Slice.iter_mut]
-          refine Ok.bind (succeeded_loop_keeps_names c.layers.val _ _ _
-            ⟨rfl, fun it' _ => ⟨[], by simp, by simp⟩⟩) ?_
-          intro back names
-          apply Ok.ok.mpr
-          refine wellFormed_of_staying wf (c' := { c with
-            pulls := alloc.vec.Vec.set c.pulls at_ { c.pulls.val[at_.val] with
-              phase := Phase.Running Step.Working, progressed := true },
-            layers := { slice := back.slice } }) ?_ ?_ rfl
-          · rw [set_val]
-            exact forall₂_set StaysPastPreparing.refl _ _ _ in_range
-              ⟨⟨rfl, rfl⟩, fun _ _ => Or.inl rfl⟩
-          · exact map_eq_of_forall₂ (fun l : Layer => l.id) names
         · exact leave_well_formed c at_ out (wellFormedExcept_of_wellFormed wf _)
       · exact Ok.ok.mpr wf
       · exact leave_well_formed c at_ out (wellFormedExcept_of_wellFormed wf _)

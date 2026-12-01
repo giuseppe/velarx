@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use thiserror::Error;
 use tracing::debug;
 use velarx_base::sync::SyncMode;
@@ -90,8 +89,8 @@ impl Object {
 pub struct FileStore {
     root: PathBuf,
     /// The files of read-only stores, read when this one does not
-    /// have a file, never written.
-    more: Vec<PathBuf>,
+    /// have a file, never written.  Set once, when the driver opens them.
+    more: std::sync::OnceLock<Vec<PathBuf>>,
     /// What `barrier` does (`[storage] sync`).
     sync: SyncMode,
     /// What fs-verity the files of the store have (`[storage] fsverity`).
@@ -123,7 +122,7 @@ impl FileStore {
         };
         Ok(Self {
             root,
-            more: Vec::new(),
+            more: std::sync::OnceLock::new(),
             sync: SyncMode::default(),
             verity: crate::VerityMode::Off,
             gives_verity: std::sync::OnceLock::new(),
@@ -235,13 +234,20 @@ impl FileStore {
 
     /// The store, with the files of read-only stores under it.
     pub fn with_additional(mut self, dirs: Vec<PathBuf>) -> Self {
-        self.more = dirs;
+        self.more = dirs.into();
         self
+    }
+
+    /// Give the store the files of read-only stores, once: they are read
+    /// when the store has no file, and never written.  `Err` when it has
+    /// them already.
+    pub fn set_additional(&self, dirs: Vec<PathBuf>) -> Result<(), Vec<PathBuf>> {
+        self.more.set(dirs)
     }
 
     /// The directories of the files of the read-only stores.
     pub fn additional(&self) -> &[PathBuf] {
-        &self.more
+        self.more.get().map_or(&[], Vec::as_slice)
     }
 
     /// Where a file is: this store, or a read-only store.
@@ -251,7 +257,10 @@ impl FileStore {
         if path.exists() {
             return Some(path);
         }
-        self.more.iter().map(|d| d.join(&rel)).find(|p| p.exists())
+        self.additional()
+            .iter()
+            .map(|d| d.join(&rel))
+            .find(|p| p.exists())
     }
 
     /// Where the file `id` is or would be in this store (not in a
@@ -318,7 +327,7 @@ impl FileStore {
 
     /// The file in a read-only store, when only one of them has it.
     pub fn find_additional(&self, id: &str) -> Option<PathBuf> {
-        if self.more.is_empty() || self.contains_local(id) {
+        if self.additional().is_empty() || self.contains_local(id) {
             return None;
         }
         self.locate(id)
@@ -345,7 +354,7 @@ impl FileStore {
     pub fn open_object(&self, id: &str) -> Option<io::Result<File>> {
         Object::new(id, false)?;
         std::iter::once(&self.root)
-            .chain(&self.more)
+            .chain(self.additional())
             .find_map(|root| Self::open_in(root, id))
     }
 
@@ -498,7 +507,7 @@ impl FileStore {
 
 /// Where the bytes of the objects of a store are read back from: the file
 /// store itself, or a storage driver that holds them (the read-back seam of
-/// `velarx_graph::LayerStore::read_objects`).  What reads the content of
+/// `velarx_graph::LayerStore::open_object`).  What reads the content of
 /// a stored layer (the tar of a push, a save, an export) takes this, never a
 /// path of the engine's own store.
 pub trait ObjectOpener: Send + Sync {
@@ -508,21 +517,6 @@ pub trait ObjectOpener: Send + Sync {
     /// an object, a name that is not a regular file, and a size that is not
     /// the stored one are errors too, whatever the key is.
     fn object_file(&self, key: &str, size: u64) -> io::Result<File>;
-
-    /// The same objects for a reader that will ask for `order` (key and size,
-    /// each once) in that order, or `None` when asking in that order is no
-    /// cheaper than asking one by one (the default: the objects are local
-    /// files).  A driver whose bytes are behind a socket reads the next ones
-    /// of the list in one call while the reader takes the first: one call
-    /// for many objects, not one for each.  An object not in the list, or
-    /// asked for out of order, is read alone as `object_file` does.
-    /// `order` is called only when the opener will use it.
-    fn ordered(
-        &self,
-        _order: &mut dyn FnMut() -> Vec<(String, u64)>,
-    ) -> Option<Arc<dyn ObjectOpener>> {
-        None
-    }
 }
 
 impl ObjectOpener for FileStore {

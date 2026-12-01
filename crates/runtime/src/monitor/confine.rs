@@ -160,6 +160,7 @@ const DENIED: &[i64] = &[
     libc::SYS_ioperm,
 ];
 
+#[cfg(any(test, feature = "fuse"))]
 fn filter() -> &'static [libc::sock_filter] {
     static FILTER: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
     FILTER.get_or_init(|| {
@@ -171,6 +172,7 @@ fn filter() -> &'static [libc::sock_filter] {
 /// The rights beneath a directory where a fetching thread makes files (the
 /// directory of the startup profile): read them, make files and
 /// directories, write, truncate and remove its own temporary files.
+#[cfg(any(test, feature = "fuse"))]
 const MAKE: u64 = sys::fs::READ_FILE
     | sys::fs::READ_DIR
     | sys::fs::WRITE_FILE
@@ -212,6 +214,7 @@ fn landlock_scoped(rules: &[(&Path, u64, bool)], scoped: u64) -> io::Result<()> 
     ruleset.restrict_thread()
 }
 
+#[cfg(any(test, feature = "fuse"))]
 fn landlock(read: &[PathBuf]) -> io::Result<()> {
     let rules: Vec<(&Path, u64, bool)> = read
         .iter()
@@ -222,6 +225,7 @@ fn landlock(read: &[PathBuf]) -> io::Result<()> {
 
 /// What a thread that fetches the files of an image being pulled reaches
 /// (`fetch_thread`).
+#[cfg(any(test, feature = "fuse"))]
 #[derive(Debug, Clone, Default)]
 pub struct Fetching {
     /// Read beneath: the stores, the files fetched for the image.
@@ -235,6 +239,7 @@ pub struct Fetching {
 /// files of an image that is being pulled: the file system of `reach` only,
 /// no TCP, no process, no mount, none of [`DENIED`] (it opens no socket: its
 /// connections are made by another process).
+#[cfg(any(test, feature = "fuse"))]
 pub fn fetch_thread(reach: &Fetching) -> io::Result<()> {
     let rules: Vec<(&Path, u64, bool)> = reach
         .read
@@ -482,6 +487,7 @@ fn remove_filter(root: bool) -> &'static [libc::sock_filter] {
 
 /// Confine the calling thread for the FUSE session of a mount: it reads
 /// beneath `read`, nothing else.
+#[cfg(any(test, feature = "fuse"))]
 pub fn fuse_thread(read: &[PathBuf]) -> io::Result<()> {
     landlock(read)?;
     sys::seccomp_thread(filter())

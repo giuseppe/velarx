@@ -41,13 +41,95 @@ pub fn local_capabilities() -> &'static Capabilities {
     ComposefsDriver::capabilities_of()
 }
 
+/// The files of the composefs driver in a store, as the engine holds them: a
+/// handle it gives the driver and never looks into.
+#[derive(Clone)]
+pub struct Pool(Arc<velarx_storage::FileStore>);
+
+impl Pool {
+    /// The pool made of the files `files` (in the pool directory of a store:
+    /// [`velarx_fuse::composefs::pool_dir`]), which the caller keeps a handle
+    /// of.
+    pub fn of(files: Arc<velarx_storage::FileStore>) -> Self {
+        Self(files)
+    }
+
+    /// The pool of the store `root`, with the durability `sync` asks for
+    /// and what fs-verity its files get.  The read-only stores come with
+    /// [`LayerStore::open_additional`].
+    pub fn open(
+        root: &std::path::Path,
+        sync: velarx_base::sync::SyncMode,
+        verity: velarx_storage::VerityMode,
+    ) -> std::io::Result<Self> {
+        use velarx_fuse::composefs::pool_dir;
+        let files =
+            velarx_storage::FileStore::new(pool_dir(root)).map_err(std::io::Error::other)?;
+        Ok(Self::of(Arc::new(
+            files.with_sync(sync).with_verity(verity),
+        )))
+    }
+
+    /// The pool of the store `root` for the tests of what uses one: no
+    /// read-only store, no fs-verity.
+    #[cfg(test)]
+    pub(crate) fn at(root: &std::path::Path) -> Self {
+        Self::open(
+            root,
+            velarx_base::sync::SyncMode::default(),
+            velarx_storage::VerityMode::Off,
+        )
+        .unwrap()
+    }
+
+    /// The directory of the store.
+    pub fn root(&self) -> &std::path::Path {
+        velarx_fuse::composefs::root_of(self.0.root())
+    }
+}
+
+/// What a driver is made from.
+pub struct DriverParts {
+    pub db: velarx_db::Database,
+    pub pool: Pool,
+    pub staging_dir: std::path::PathBuf,
+    pub fsverity: velarx_storage::VerityMode,
+}
+
 /// The driver of the store made of `parts`.
 pub fn open(parts: DriverParts, options: &DriverOptions) -> Arc<dyn StorageDriver> {
     Arc::new(ComposefsDriver::new(
         parts.db,
-        parts.store,
+        parts.pool.0,
         parts.staging_dir,
         parts.fsverity,
         options.composefs.clone(),
     ))
+}
+
+/// The driver of the store of `config` for what only reads its files (the
+/// store service): no container is made on it.
+pub fn serving(
+    db: &velarx_db::Database,
+    config: &velarx_config::StorageConfig,
+) -> std::io::Result<Arc<dyn LayerStore>> {
+    let pool = Pool::open(&config.root, config.sync, config.verity_mode())?;
+    let server = ImageServer::new(
+        velarx_base::spawn::binary(),
+        config.root.join("run"),
+        Arc::new(velarx_config::Config::default()),
+    );
+    let driver = open(
+        DriverParts {
+            db: db.clone(),
+            pool,
+            staging_dir: config.staging_dir(),
+            fsverity: config.verity_mode(),
+        },
+        &DriverOptions::new(ComposefsOptions::new(server)),
+    );
+    driver
+        .open_additional(&db.additional_roots())
+        .map_err(DriverError::into_io)?;
+    Ok(driver)
 }

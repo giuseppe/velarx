@@ -156,11 +156,12 @@ shutdown_timeout_secs = 30
 
 [storage]
 # Storage root directory (default: root: /var/lib/velarx, rootless: $XDG_DATA_HOME/velarx)
-# Subdirectories: objects/ (the files, each named by its fs-verity digest as
-# in a composefs-rs repository, which is how the store knows them),
-# composefs/ (the EROFS image of each layer), layers/,
-# staging/, db.sqlite, and storage.lock (shared by pulls, exclusive for the
-# garbage collection)
+# Subdirectories: composefs/ (objects/, the files, each named by its
+# fs-verity digest as in a composefs-rs repository, which is how the store
+# knows them, and beside it the EROFS image and the index of each layer and
+# the startup profiles), layers/ (the table of contents and the tar-split of
+# each layer), staging/, db.sqlite, and storage.lock (shared by pulls,
+# exclusive for the garbage collection)
 # root = "/var/lib/velarx"
 # The storage driver: "composefs", the only one (the files named by their
 # fs-verity digest and one EROFS image per layer, mounted as the root file
@@ -184,8 +185,8 @@ composefs = "auto"
 # are found and run without a pull, and nothing in them is written or
 # collected.  A store is used when its owner has closed it cleanly (its
 # velarx daemon stopped); one with a velarx running on it, left by a
-# command without a daemon, or made with another storage driver than this
-# store's, is skipped and the log says why (docs/STORAGE.md)
+# command without a daemon, is skipped and the log says why; a store the
+# storage driver cannot read fails the start (docs/STORAGE.md)
 # additional_image_stores = ["/usr/lib/velarx-images"]
 # Garbage collection interval in seconds; skipped while a pull runs.  It
 # also removes the staging directories of pulls whose process is gone

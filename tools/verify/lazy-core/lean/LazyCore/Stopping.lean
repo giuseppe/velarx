@@ -24,7 +24,7 @@
 --      a chain of calls, so the fact of a function follows from those of the
 --      functions it calls.
 --   3. A function that begins a try, records a state or asks `Abort`/
---      `CommitImage`/`DriverPull` of a pull has a side condition: the pull
+--      `CommitImage` of a pull has a side condition: the pull
 --      is not named `p`.  The callers give it, each in its own way:
 --        - `Hurry` (in `step`), the loop of a `Tick` and the loop of `leave`
 --          begin tries of pulls that are queued or waiting, and a pull
@@ -396,12 +396,11 @@ theorem advance_keeps_stopping (p : Std.U32) (c : Core) (now : Std.U64) (out : a
   rintro r ⟨⟨t, pushed, asked⟩, kept, _⟩
   refine KeepsStopping.of_kept r.1 out r.2 t distinct_c stopping kept pushed ?_
   intro a ha
-  rcases asked a ha with none_about | ⟨y, hy, working, rfl | rfl⟩
+  rcases asked a ha with none_about | ⟨y, hy, working, rfl⟩
   · exact none_about p
-  all_goals
-    intro named_p
-    have := stopping y hy named_p
-    rw [working] at this; cases this
+  intro named_p
+  have := stopping y hy named_p
+  rw [working] at this; cases this
 
 /-- `add` of a pull is `KeepsStopping` when the core holds `p` (so `add` does not make a new
 pull named `p` that is not being stopped): it pushes a new, queued pull, and begins its try
@@ -592,26 +591,9 @@ theorem succeeded_keeps_stopping (p : Std.U32) (c : Core) (work : Work) (out : a
       simp only [bind_ok]
       split
       · exact Ok.ok.mpr nothing
-      · rename_i step running
-        split
+      · split
         · exact Ok.ok.mpr nothing
         · exact Ok.ok.mpr nothing
-        · -- the driver's pull ended: the pull works again
-          refine Ok.bind (index_mut_result _ _) ?_
-          rintro _ ⟨in_range', rfl⟩
-          simp only [uncurry_eq]
-          refine Ok.bind (Ok.any _) ?_; rintro ⟨s1, back1⟩ _
-          simp only [uncurry_eq]
-          refine Ok.bind (Ok.any _) ?_; rintro ⟨iter, back2⟩ _
-          simp only [uncurry_eq]
-          refine Ok.bind (Ok.any _) ?_; intro back _
-          refine Ok.ok.mpr (KeepsStopping.of_set _ out out at_.val
-            { c.pulls.val[at_.val] with phase := Phase.Running Step.Working, progressed := true }
-            distinct_c stopping in_range rfl ?_ (by simp [alloc.vec.Vec.set]) []
-            (by simp) (by simp))
-          intro named_p
-          have := stopping _ (List.getElem_mem in_range) named_p
-          rw [running] at this; cases this
         · exact leave_keeps_stopping p c at_ out distinct_c stopping
       · exact Ok.ok.mpr nothing
       · exact leave_keeps_stopping p c at_ out distinct_c stopping

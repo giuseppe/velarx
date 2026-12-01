@@ -74,7 +74,7 @@ pub(super) fn commit(
     let stagings = staged.stagings();
     let mut write = |_: &[Linked]| {
         for done in keep {
-            done.write_files(velarx_db::layer_files::root_of(store.root()))?;
+            done.write_files(velarx_fuse::composefs::root_of(store.root()))?;
         }
         Ok(!keep.is_empty())
     };

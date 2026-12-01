@@ -6,23 +6,27 @@
 # test `image_fetch::tests::the_interface_file_is_current`:
 # VELARX_WRITE_INTERFACES=1 cargo test -p velarx-core --lib image_fetch writes it.
 #
-# ONE CONNECTION.  The image server knows no fetcher.  It gives the connection
-# its image with Open (the id and the token of its pull), once.  For a file
-# that is in neither the store nor the staging of the pull it asks Miss, and holds the
-# lookup of the file until the reply.  The engine brings the file through
-# its own list of fetchers; the reply means it has its name.  The image server
-# then opens it and takes the kernel's fs-verity measure: nothing the engine
-# says is believed beyond that measure.
+# ONE CONNECTION PER LAYER.  The image server knows no fetcher.  It scopes
+# the connection to one layer with OpenLayer (the key and the token of the
+# layer), once.  For files that are in neither the store nor the staging of
+# the layer it asks Fetch, at most 16 of them, and holds the lookup
+# until the reply.  The engine brings the files through its own list of
+# fetchers, measures each one (its fs-verity digest, or the hash of the same
+# descriptor) and hands it over as a descriptor of the reply, one item for
+# each digest in the order asked.  The image server still takes the
+# kernel's fs-verity measure of what it serves: nothing the engine says is
+# believed beyond a measure.
 #
 # THE SOCKET.  <services>/image-fetch/engine, ONE for the store, bound by the
 # engine service of the store (velarx varlink) while it runs, and bound again
-# by the next one.  Client and server run as the same user.  The token of the
-# pull is handed to the image server at its start.  A profile is a sealed
-# memory file of digests, one a line, which carries no length.  A descriptor
-# is a field of type `int` whose value is its position among the
+# by the next one: the image servers reach it by that name, so they
+# reconnect after a restart.  Client and server run as the same user.  The
+# token of a layer is handed to the image server at its start.  A profile is
+# a sealed memory file of digests, one a line, which carries no length.  A
+# descriptor is a field of type `int` whose value is its position among the
 # descriptors of its message.
 #
-# WHEN NO ENGINE ANSWERS.  A miss is EIO for the container until the next
+# WHEN NO ENGINE ANSWERS.  A fetch is EIO for the container until the next
 # command starts the engine service; the files that are there are served as
 # before.
 # Who may call: a peer of the same user or root (SO_PEERCRED); any
@@ -60,6 +64,18 @@ type FailureClass (
 # Why something failed.
 type Failure (class: FailureClass, reason: string)
 
+# One file of what `Fetch` answers, in the order asked.
+type Fetched (
+	digest: string,
+	# The position of the file among the descriptors of the reply: open
+	# for reading, and the engine measured that same descriptor
+	fd: ?int,
+	# Why there is none
+	failure: ?Failure,
+	# The fetcher that failed or gave invalid content
+	party: ?string
+)
+
 # Who serves the interface and what it can do.
 method GetInfo() -> (
 	name: string,
@@ -74,28 +90,29 @@ method GetInfo() -> (
 	limits: [string]int
 )
 
-# Give the connection its image: `image` (its id) and `token`, the
-# token of its pull the image server was handed at its start.
+# Scope the connection to the layer `layer` (its key), with the
+# token of the layer the image server was handed at its start.
 # Once, before any other call but GetInfo; `Refused` for a wrong
 # token.
-method Open(image: string, token: string) -> ()
+method OpenLayer(layer: string, token: string) -> ()
 
-# The file `digest` (its fs-verity digest) of the layer `layer`
-# (the key of the layer as the pull names it) is in neither the
-# store nor the staging of the pull: bring it.  The reply comes
-# when it has its name; `Failed` when it cannot (the reader gets
-# EIO).
-method Miss(layer: string, digest: string) -> ()
+# Bring the files `digests` (their fs-verity digests, at most
+# 16) of the layer, which are in neither the store
+# nor the staging of the layer.  The reply comes when they are
+# there: one item for each digest, in the order asked, with the
+# position among the descriptors of the reply of the file the
+# engine measured, or why it has none (the reader gets EIO).
+method Fetch(digests: []string) -> (items: []Fetched)
 
-# The startup profile of the image: digests of files, one a line,
-# at most `max` bytes, in `file`, a sealed memory file in the
-# reply.
-method GetProfile(max: int) -> (file: int)
+# The startup profile of the image `image` (its id): digests of
+# files, one a line, at most `max` bytes, in `file`, a sealed
+# memory file in the reply.
+method GetProfile(image: string, max: int) -> (file: int)
 
-# A call before `Open`, an `Open` twice
+# A call before `OpenLayer`, an `OpenLayer` twice
 error NotScoped (reason: string)
 
-# Not the token of the pull; a layer that is not of the pull
+# Not the token of the layer; a layer that is not staged
 error Refused (reason: string)
 
 error InvalidArgument (reason: string)

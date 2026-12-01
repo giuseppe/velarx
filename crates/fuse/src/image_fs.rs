@@ -81,6 +81,9 @@ struct Shared {
     /// Reads waiting for the fetch of a digest; the fetch is under way while
     /// the digest is here.
     waiting: Mutex<HashMap<String, Vec<Waiter>>>,
+    /// The digests (and the layer of each) of `waiting` that no fetch has
+    /// taken yet: what a fetch thread that is free asks for together.
+    queue: Mutex<Vec<(String, String)>>,
     jobs: Mutex<Option<mpsc::Sender<Job>>>,
     /// The opens and reads, run by the I/O threads (none until the session
     /// first has more than one request to serve or waits for a fetch:
@@ -103,8 +106,9 @@ struct Shared {
     recording: std::sync::OnceLock<Arc<super::profile::Recording>>,
 }
 
-/// A read that waits for a file: called with the outcome of the fetch.
-type Waiter = Box<dyn FnOnce(Result<(), i32>) + Send>;
+/// A read that waits for a file: called with the file as the fetcher gave
+/// it (not yet checked: the one that serves it does) or the errno.
+type Waiter = Box<dyn FnOnce(Result<Arc<File>, i32>) + Send>;
 
 pub struct ImageFs {
     tree: Arc<dyn Tree>,
@@ -190,6 +194,7 @@ impl ImageFs {
                 fetcher,
                 handles: Mutex::new(HashMap::new()),
                 waiting: Mutex::new(HashMap::new()),
+                queue: Mutex::new(Vec::new()),
                 jobs: Mutex::new(Some(tx)),
                 io: Mutex::new(None),
                 device: std::sync::OnceLock::new(),
@@ -342,12 +347,34 @@ impl Shared {
             },
         };
         self.verity.check(digest, &file, stored)?;
+        self.sized(digest, &file, size)?;
+        Ok(Some(file))
+    }
+
+    /// Err(EIO) when `file`, the content `digest`, does not have the `size`
+    /// the image says.
+    fn sized(&self, digest: &str, file: &File, size: u64) -> Result<(), i32> {
         let len = file.metadata().map_err(|e| errno_of(&e))?.len();
         if len != size {
             error!("The file {digest} has {len} bytes, the image says {size}");
+            self.verity
+                .broken(digest, &format!("{size} bytes"), &format!("{len} bytes"));
             return Err(libc::EIO);
         }
-        Ok(Some(file))
+        Ok(())
+    }
+
+    /// Whether `file`, which the engine handed over for the content
+    /// `digest`, may be served: it has the fs-verity digest it is named by
+    /// (the kernel's measure of this very descriptor, or a hash of it where
+    /// the file system has none) and the `size` the image says.  Nothing
+    /// the engine says is believed beyond that.  (The size first: it costs
+    /// nothing, the hash reads the whole file.  A descriptor that is no
+    /// regular file fails the measure: a pipe or a socket cannot be read
+    /// at an offset, a directory not at all.)
+    fn fetched(&self, digest: &str, file: &File, size: u64) -> Result<(), i32> {
+        self.sized(digest, file, size)?;
+        self.verity.check(digest, file, false)
     }
 
     /// The file `digest` of an image whose digests are enforced, as the
@@ -376,22 +403,17 @@ impl Shared {
             }
         };
         self.verity.check(digest, &file, true)?;
-        let len = file.metadata().map_err(|e| errno_of(&e))?.len();
-        if len != size {
-            error!("The file {digest} has {len} bytes, the image says {size}");
-            self.verity
-                .broken(digest, &format!("{size} bytes"), &format!("{len} bytes"));
-            return Err(libc::EIO);
-        }
+        self.sized(digest, &file, size)?;
         Ok(file)
     }
 
-    /// Make the fetch of `digest` happen, and call `waiter` with its
-    /// outcome.  One fetch runs for all the waiters of a digest.
+    /// Make the fetch of `digest` happen, and call `waiter` with the file
+    /// or the errno.  One fetch runs for all the waiters of a digest, and
+    /// the digests that wait together go in one call (`fetch_queued`).
     fn wait_for(self: &Arc<Self>, digest: &str, layer: &str, waiter: Waiter) {
-        let Some(fetcher) = self.fetcher.clone() else {
+        if self.fetcher.is_none() {
             return waiter(Err(libc::ENOENT));
-        };
+        }
         // (the waiters are answered on the I/O threads, never on the
         // unconfined fetch thread: they are made here, on a confined one)
         self.start_io();
@@ -403,35 +425,13 @@ impl Shared {
             }
             waiting.insert(digest.to_string(), vec![waiter]);
         }
+        // (queued before the job exists, which finds it there)
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((digest.to_string(), layer.to_string()));
         let this = self.clone();
-        let key = digest.to_string();
-        let (digest, layer) = (digest.to_string(), layer.to_string());
-        let job: Job = Box::new(move || {
-            // Somebody may have stored it since the read looked.
-            let outcome = if this.find(&digest).is_some() {
-                Ok(())
-            } else {
-                // (each waiter opens and checks the file it serves)
-                fetcher
-                    .fetch_file_blocking(&digest, &layer, None)
-                    .map(|_| ())
-                    .map_err(|e| {
-                        error!("Lazy fetch of {} failed: {}", digest, e);
-                        libc::EIO
-                    })
-            };
-            let list = this
-                .waiting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&digest)
-                .unwrap_or_default();
-            // (what they do with the file, open it, measure it, read it and
-            // answer, is the confined I/O threads' work, not this thread's)
-            for w in list {
-                this.on_io_thread(Box::new(move || w(outcome)));
-            }
-        });
+        let job: Job = Box::new(move || this.fetch_queued());
         let sent = self
             .jobs
             .lock()
@@ -440,14 +440,63 @@ impl Shared {
             .map(|tx| tx.send(job));
         if !matches!(sent, Some(Ok(()))) {
             // No thread to run it: nobody may wait for ever.
+            self.queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(d, _)| d != digest);
             let list = self
                 .waiting
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&key)
+                .remove(digest)
                 .unwrap_or_default();
             for w in list {
                 w(Err(libc::EIO));
+            }
+        }
+    }
+
+    /// The job a fetch thread runs for each digest queued: it fetches
+    /// together the digests of the layer of the first that waits, as many
+    /// as the fetcher takes at once, and answers their waiters.  Each
+    /// digest has a job, so one that finds the queue taken is done.  A
+    /// thread that is free fetches at once: nothing waits for a batch.
+    fn fetch_queued(self: &Arc<Self>) {
+        let Some(fetcher) = &self.fetcher else {
+            return;
+        };
+        let (layer, digests) = {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((_, layer)) = queue.first().cloned() else {
+                return;
+            };
+            let mut digests = Vec::new();
+            queue.retain(|(d, l)| {
+                let take = *l == layer && digests.len() < fetcher.batch_limit();
+                if take {
+                    digests.push(d.clone());
+                }
+                !take
+            });
+            (layer, digests)
+        };
+        let files = fetcher.fetch_files_blocking(&layer, &digests, None);
+        for (digest, file) in digests.into_iter().zip(files) {
+            let outcome = file.map(Arc::new).map_err(|e| {
+                error!("Lazy fetch of {} failed: {}", digest, e);
+                libc::EIO
+            });
+            let list = self
+                .waiting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&digest)
+                .unwrap_or_default();
+            // (what they do with the file, measure it, read it and answer,
+            // is the confined I/O threads' work, not this thread's)
+            for w in list {
+                let outcome = outcome.clone();
+                self.on_io_thread(Box::new(move || w(outcome)));
             }
         }
     }
@@ -625,20 +674,20 @@ impl Shared {
         }
         let h = handle.clone();
         let waiter = self.clone();
+        // (served from the descriptor the fetch gave, checked here)
         self.wait_for(
             &handle.digest,
             &handle.layer,
-            Box::new(move |outcome| match outcome {
-                Err(e) => reply.error(e),
-                Ok(()) => match waiter.local(&h.digest, h.size) {
-                    Ok(Some(file)) => {
-                        let file = Arc::new(file);
+            Box::new(move |outcome| {
+                match outcome
+                    .and_then(|file| waiter.fetched(&h.digest, &file, h.size).map(|()| file))
+                {
+                    Ok(file) => {
                         *h.local.lock().unwrap_or_else(|e| e.into_inner()) = Some(file.clone());
                         read_into(&file, offset, size, h.size, reply);
                     }
-                    Ok(None) => reply.error(libc::EIO),
                     Err(e) => reply.error(e),
-                },
+                }
             }),
         );
     }
@@ -700,18 +749,13 @@ impl Filesystem for ImageFs {
                     Some((digest, layer)) => {
                         let shared = self.shared.clone();
                         self.shared.io(Box::new(move || {
-                            let found = shared.clone();
-                            let d = digest.clone();
                             let waiter: Waiter = Box::new(move |outcome| match outcome {
-                                Ok(()) => {
+                                Ok(file) => {
                                     // (the blocks of the object, now that it is there)
                                     let mut attr = attr;
                                     if attr.size > SPARSE_MIN {
                                         use std::os::unix::fs::MetadataExt;
-                                        if let Some(m) = found
-                                            .find(&d)
-                                            .and_then(|p| std::fs::symlink_metadata(p).ok())
-                                        {
+                                        if let Ok(m) = file.metadata() {
                                             attr.blocks = m.blocks();
                                         }
                                     }
@@ -908,7 +952,7 @@ impl Filesystem for ImageFs {
     }
 
     fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
-        reply.statfs(0, 0, 0, self.tree.len(), 0, 4096, 255, 4096);
+        reply.statfs(0, 0, 0, self.tree.nodes(), 0, 4096, 255, 4096);
     }
 }
 
@@ -2556,11 +2600,16 @@ mod tests {
         mounts.unmount_all();
     }
 
+    /// How many files the test fetcher takes at once.
+    const BATCH: usize = 3;
+
     /// A fetcher whose files appear in the store when it is released.
     struct TestFetcher {
         store: Arc<FileStore>,
         content: HashMap<String, Vec<u8>>,
         calls: Mutex<Vec<String>>,
+        /// The number of digests of each call.
+        batches: Mutex<Vec<usize>>,
         /// Digests that wait to be released.
         held: Mutex<std::collections::HashSet<String>>,
         released: std::sync::Condvar,
@@ -2575,6 +2624,7 @@ mod tests {
                 store,
                 content,
                 calls: Mutex::new(Vec::new()),
+                batches: Mutex::new(Vec::new()),
                 held: Mutex::new(Default::default()),
                 released: std::sync::Condvar::new(),
                 called: std::sync::Condvar::new(),
@@ -2616,13 +2666,8 @@ mod tests {
         }
     }
 
-    impl LazyFileFetcher for TestFetcher {
-        fn fetch_file_blocking(
-            &self,
-            digest: &str,
-            _layer: &str,
-            _timeout: Option<Duration>,
-        ) -> Result<PathBuf, String> {
+    impl TestFetcher {
+        fn fetch_one(&self, digest: &str) -> Result<std::fs::File, String> {
             self.calls.lock().unwrap().push(digest.to_string());
             self.called.notify_all();
             let mut held = self.held.lock().unwrap();
@@ -2640,6 +2685,23 @@ mod tests {
             self.store
                 .get_path(digest)
                 .ok_or_else(|| "not stored".to_string())
+                .and_then(|p| std::fs::File::open(p).map_err(|e| e.to_string()))
+        }
+    }
+
+    impl LazyFileFetcher for TestFetcher {
+        fn fetch_files_blocking(
+            &self,
+            _layer: &str,
+            digests: &[String],
+            _timeout: Option<Duration>,
+        ) -> Vec<Result<std::fs::File, String>> {
+            self.batches.lock().unwrap().push(digests.len());
+            digests.iter().map(|d| self.fetch_one(d)).collect()
+        }
+
+        fn batch_limit(&self) -> usize {
+            BATCH
         }
     }
 
@@ -2915,6 +2977,68 @@ mod tests {
         }
         assert_eq!(l.fetcher.calls_for(&digest), 1);
         l.mounts.unmount_all();
+    }
+
+    /// The misses that wait while every fetch thread is busy are taken
+    /// together by the first that is free, as many as the fetcher takes at
+    /// once; the ones that find a thread free are asked for at once.
+    #[test]
+    fn misses_that_wait_together_are_fetched_together() {
+        use crate::erofs_tree::{Index, Layer, Layers};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(FileStore::new(tmp.path().join("files")).unwrap());
+        let mut dir = entry("d", TocEntryType::Dir);
+        dir.mode = 0o755;
+        let built = crate::layer_erofs::layer_image(&[dir]).unwrap();
+        let tree = Layers::new(
+            vec![Layer::open(Box::new(built.image)).unwrap()],
+            Some(vec![Index::from_bytes(Box::new(built.index)).unwrap()]),
+            true,
+            crate::erofs_tree::Stubs::Every,
+        );
+        // (the files are unknown to the fetcher: each waiter gets an error,
+        // which is all the test counts)
+        let fetcher = TestFetcher::new(store.clone(), HashMap::new());
+        let fs = ImageFs::new(
+            Arc::new(tree),
+            vec!["l0".to_string()],
+            store,
+            Some(fetcher.clone()),
+            None,
+            Arc::new(crate::verity::Verity::default()),
+        );
+        let (answers, answered) = mpsc::channel();
+        let digests: Vec<String> = (0..FETCH_THREADS + 5)
+            .map(|i| format!("sha256:{i:064x}"))
+            .collect();
+        for (i, digest) in digests.iter().enumerate() {
+            if i < FETCH_THREADS {
+                fetcher.hold(digest);
+            }
+            let answers = answers.clone();
+            fs.shared.wait_for(
+                digest,
+                "l0",
+                Box::new(move |outcome| answers.send(outcome.err()).unwrap()),
+            );
+            if i < FETCH_THREADS {
+                // (each thread busy with one, before the next is asked for)
+                fetcher.wait_called(digest);
+            }
+        }
+        for digest in &digests {
+            fetcher.release(digest);
+        }
+        for _ in &digests {
+            let got = answered.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(got, Some(libc::EIO));
+        }
+        let mut sizes = fetcher.batches.lock().unwrap().clone();
+        sizes.sort();
+        let mut want = vec![1; FETCH_THREADS];
+        want.extend([BATCH - 1, BATCH]);
+        want.sort();
+        assert_eq!(sizes, want);
     }
 
     #[test]

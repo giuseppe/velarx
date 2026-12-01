@@ -89,13 +89,16 @@ EOT
     mount -o loop "$WORKDIR/verity.img" "$MNT" || skip "cannot mount the loop device"
 }
 
-# a failing check must not leak the containers, the moved composefs
-# directory or the daemon
+# a failing check must not leak the containers, the moved images of the
+# layers or the daemon
 teardown () {
     [ -n "${WORKDIR:-}" ] || return 0
     set +e
     local c
-    [ -d "$MNT/store/composefs.away" ] && mv "$MNT/store/composefs.away" "$MNT/store/composefs"
+    if [ -d "$MNT/store/composefs.away" ]; then
+        mv "$MNT/store/composefs.away"/* "$MNT/store/composefs/"
+        rmdir "$MNT/store/composefs.away"
+    fi
     if [ -n "${SOCK:-}" ] && [ -S "$SOCK" ]; then
         for c in c1 ci ciu cu cu2 ce cm c2 c3 c4 pm; do sh_ container rm -t 0 -f "$c" > /dev/null 2>&1; done
         sh_ image rm -f localhost/e2e-cfs-commit:1 localhost/e2e-cfs-deep:1 > /dev/null 2>&1
@@ -127,7 +130,7 @@ teardown_file () {
 @test "the engine finds out at its start whether the kernel mounts an EROFS image from a file" {
     need_daemon
     local features=$WORKDIR/state/features key
-    key="$(cat /proc/sys/kernel/random/boot_id) $MNT/store/objects"
+    key="$(cat /proc/sys/kernel/random/boot_id) $MNT/store/composefs/objects"
     if [ -f "$features/erofs-file-yes" ]; then
         check "the other answer is not kept" 0 "$(ls "$features" | grep -c '^erofs-file-no$')"
         check_match "the kernel mounts the root file systems" "composefs: root file systems from the EROFS images of the layers" "$(cat "$WORKDIR/on.log")"
@@ -143,7 +146,7 @@ teardown_file () {
 @test "an engine told that the kernel does not mount an EROFS image from a file serves the root by the image server" {
     need_daemon
     local features=$WORKDIR/state/features key
-    key="$(cat /proc/sys/kernel/random/boot_id) $MNT/store/objects"
+    key="$(cat /proc/sys/kernel/random/boot_id) $MNT/store/composefs/objects"
     stop_daemon
     rm -f "$features"/erofs-file-*
     printf '%s\n' "$key" > "$features/erofs-file-no"
@@ -157,7 +160,7 @@ teardown_file () {
     sh_ container rm -t 0 -f c1 > /dev/null
     # a marker of another boot is none: the engine finds out again
     stop_daemon
-    printf 'another-boot %s\n' "$MNT/store/objects" > "$features/erofs-file-no"
+    printf 'another-boot %s\n' "$MNT/store/composefs/objects" > "$features/erofs-file-no"
     start_daemon on || { echo "the daemon does not start"; cat "$WORKDIR/on.log"; exit 1; }
     check "found out again" "$key" "$(cat "$features"/erofs-file-* | head -1)"
 }
@@ -322,7 +325,7 @@ PY
     # a file of the store replaced by another content, without fs-verity: the
     # kernel refuses it
     digest=sha256:$(printf '%s\n' "$release" | sha256sum | cut -d' ' -f1)
-    store_file=$(grep -rlxF -- "$release" "$MNT/store/objects" | head -1)
+    store_file=$(grep -rlxF -- "$release" "$MNT/store/composefs/objects" | head -1)
     [ -n "$store_file" ] || { echo "no file of the store has the release" >&2; exit 1; }
     rm -f "$store_file"
     echo "not the release" > "$store_file"
@@ -340,7 +343,8 @@ PY
     # (a container made before: its root is a mount the driver makes again at
     # each start, from the images of the layers)
     sh_ container create --name cgone --network none "$IMAGE" echo again > /dev/null || exit 1
-    mv "$MNT/store/composefs" "$MNT/store/composefs.away"
+    mkdir "$MNT/store/composefs.away"
+    mv "$MNT/store/composefs"/layer-*.erofs "$MNT/store/composefs.away/"
     out=$(sh_ container start -a cgone 2>&1)
     check_match "a container made before does not start, and says which and what to do" "the image $IMAGE is damaged \\(layer (toc:)?sha256:[0-9a-f]{64} has no EROFS image\\): pull it again" "$out"
     out=$(sh_ container run --rm --name c2 --network none "$IMAGE" true 2>&1); rc=$?
@@ -452,7 +456,7 @@ EOT
     sh_ image rm -f "$IMAGE" > /dev/null
     check "rmi" 0 $?
     sh_ system gc > /dev/null 2>&1
-    check "the collection removes an orphan" 0 "$(ls "$MNT/store/composefs" | wc -l)"
+    check "the collection removes an orphan" 0 "$(ls "$MNT/store/composefs" | grep -c '\.erofs$')"
     stop_daemon
 
 }
@@ -515,7 +519,7 @@ read_tree () { # container
     local img shared=no before first second
     img=$(ls "$MNT"/store/composefs/layer-*.erofs | head -1)
     [ -f "$WORKDIR/state/features/erofs-superblock-share-yes" ] && shared=yes
-    check "the answer is kept with the boot and the images" "$(cat /proc/sys/kernel/random/boot_id) $MNT/store/objects" "$(cat "$WORKDIR"/state/features/erofs-superblock-share-* | head -1)"
+    check "the answer is kept with the boot and the images" "$(cat /proc/sys/kernel/random/boot_id) $MNT/store/composefs/objects" "$(cat "$WORKDIR"/state/features/erofs-superblock-share-* | head -1)"
     sh_ container run -d --name c1 --network none "$IMAGE" sleep 300 > /dev/null || e2e_die "run c1"
     sh_ container run -d --name c2 --network none "$IMAGE" sleep 300 > /dev/null || e2e_die "run c2"
     before=$(erofs_inodes)

@@ -22,15 +22,16 @@
 
 use super::{
     feed, objects, Capabilities, Collected, ContainerRoots, DiffOptions, DriverError,
-    DriverErrorKind, DriverResult, FeedLayer, IdmapDone, IdmapWay, InProcess, Keep, LabelDone,
-    LayerArtifact, LayerRef, LayerStore, MountCaps, MountRequest, Mounts, MountsRequest,
-    ObjectRange, ObjectSink, Planned, Prefs, Problem, ProblemKind, PullFeed, Pulled, Purpose,
-    Remedy, Rootfs, Settled, StagedCommit, StagedLayer, StagedVerified, UnusedLayers, Usage,
-    VerityAsk, VerityDone, VerityEnforcement, Writable, WritableOptions, WritablePaths,
+    DriverErrorKind, DriverResult, FeedLayer, FilesChecked, IdmapDone, IdmapWay, InProcess, Keep,
+    LabelDone, LayerArtifact, LayerRef, LayerStore, Leftover, Leftovers, MountCaps, MountRequest,
+    Mountable, Mounts, MountsRequest, Planned, Prefs, Problem, ProblemKind, PullFeed, Pulled,
+    Purpose, Remedy, Rootfs, Settled, StagedCommit, StagedLayer, StagedVerified, Swept, Unenabled,
+    UnusedLayers, Usage, VerityAsk, VerityDone, VerityEnforcement, Writable, WritableOptions,
+    WritablePaths,
 };
 use crate::services::image::seal;
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,6 +50,7 @@ use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{ImageError, OciManifest};
 
 mod container;
+mod pool;
 mod staged;
 
 /// The name of the driver.
@@ -143,14 +145,14 @@ impl ComposefsOptions {
 
     /// The options of `[storage] composefs = mode` ("auto" or "off"), with
     /// what the host allows; says in the log what the root file systems of
-    /// containers will be.  `images` is the directory of the objects of the
-    /// store: whether the kernel mounts an EROFS image from a file depends on
-    /// the file system the images are on (`file_backed_erofs`).
-    pub fn for_mode(mode: &str, server: ImageServer, images: &Path) -> Self {
+    /// containers will be.  `root` is the directory of the store: whether the
+    /// kernel mounts an EROFS image from a file depends on the file system
+    /// the images are on (`file_backed_erofs`).
+    pub fn for_mode(mode: &str, server: ImageServer, root: &Path) -> Self {
         let enabled = availability(mode);
         let native = enabled
             .clone()
-            .and_then(|()| native_availability(&server.run_root, images));
+            .and_then(|()| native_availability(&server.run_root, &cfs::pool_dir(root)));
         let superblock_share = native.clone().unwrap_or_default();
         let kernel_mount = native.map(drop);
         match (&enabled, &kernel_mount) {
@@ -1038,6 +1040,15 @@ impl ComposefsDriver {
         objects::stores(&self.store)
     }
 
+    /// The store and the additional image stores, as the messages name them.
+    fn store_names(&self) -> String {
+        self.stores()
+            .iter()
+            .map(|o| cfs::root_of(o).display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// The images of the layers of `image_id` (the image, its index), from
     /// the store that has each: an error when one is missing.
     fn layer_images(
@@ -1056,8 +1067,13 @@ impl ComposefsDriver {
                 if l.erofs.is_none() {
                     return Err(missing_image(image_id, &l.key, "is not recorded"));
                 }
-                cfs::find_layer_image(&dirs, &l.key.file_stem())
-                    .ok_or_else(|| missing_image(image_id, &l.key, "is not there"))
+                cfs::find_layer_image(&dirs, &l.key.file_stem()).ok_or_else(|| {
+                    missing_image(
+                        image_id,
+                        &l.key,
+                        format!("is in none of the stores {}", self.store_names()),
+                    )
+                })
             })
             .collect()
     }
@@ -1652,9 +1668,9 @@ impl ComposefsDriver {
 
     /// What the image server asks for the files of an image that is being
     /// pulled with: the staging area, the socket of the engine that holds
-    /// the pull and its token, and the descriptors of the indexes of the
-    /// layers and of the directory of the startup profile, which the server
-    /// holds for as long as the container runs.
+    /// the pull and the token of each staged layer, and the descriptors of
+    /// the indexes of the layers and of the directory of the startup
+    /// profile, which the server holds for as long as the container runs.
     fn lazy_spec(
         &self,
         server: &ImageServer,
@@ -1686,17 +1702,24 @@ impl ComposefsDriver {
                 })
                 .transpose()?,
         };
-        let token = self
-            .staging()
-            .token(&m.image_id)
-            .map_err(|e| format!("the token of the pull of {}: {e}", m.image_id))?;
+        // (a layer that is complete has no staging: its files are in the
+        // store)
+        let staged = self.staging();
+        let tokens = m
+            .layers
+            .iter()
+            .filter_map(|l| {
+                let token = staged.layer_token(&LayerKey::parse(&l.layer)?).ok()?;
+                Some((l.layer.clone(), token))
+            })
+            .collect();
         let spec = velarx_runtime::imageserver::LazySpec {
             image_id: m.image_id.clone(),
             staging,
             pull: config.pull.clone(),
             fsverity: (config.storage.fsverity, config.storage.fsverity_require),
             proxy: velarx_content::imagefetch::socket(&config.services_dir()),
-            token,
+            tokens,
             profile: profile.as_ref().map(|(_, name)| name.clone()),
         };
         let fds = LazyFds {
@@ -1882,8 +1905,14 @@ impl LayerStore for ComposefsDriver {
         tokio::task::spawn_blocking(move || {
             let refs: Vec<(&LayerKey, &Toc, i64)> =
                 tocs.iter().map(|(k, t, n)| (k, t, *n)).collect();
+            let stored = |key: &str| {
+                store
+                    .get_path(key)
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+                    .and_then(std::fs::File::open)
+            };
             let open = |d: &velarx_types::digest::Digest| {
-                crate::services::image::storage::open_held(d, &staged, &store)
+                crate::services::image::storage::open_held(d, &staged, &stored)
             };
             let (ids, _) = crate::services::image::storage::identities_of(&refs, &open, &dir)
                 .map_err(refused)?;
@@ -1943,15 +1972,45 @@ impl LayerStore for ComposefsDriver {
             .map_err(|e| DriverError::storage(NAME, e.to_string()))
     }
 
-    fn read_objects(&self, ranges: &[ObjectRange], sink: &mut dyn ObjectSink) -> DriverResult<()> {
-        objects::read_objects(NAME, &self.db, &self.store, ranges, sink)
-    }
-
     /// The object, else a temporary copy of the extent of the EROFS image
     /// that holds the file (`layers.inline`): what reads a file by its
     /// digest does not see the difference.
     fn open_object(&self, key: &str, size: u64) -> DriverResult<std::fs::File> {
         objects::open_object(NAME, &self.db, &self.store, &self.staging_dir, key, size)
+    }
+
+    fn open_file(&self, key: &str) -> DriverResult<velarx_storage::ChunkFile> {
+        objects::find_content(NAME, &self.db, &self.store, key)?.range(NAME)
+    }
+
+    fn open_additional(&self, roots: &[PathBuf]) -> DriverResult<()> {
+        // (nothing of a root is opened for writing, locked or created: its
+        // directory is looked at, and its files are read when a layer or a
+        // file of it is asked for)
+        for root in roots {
+            if !root.join(cfs::DIR).is_dir() {
+                return Err(DriverError::storage(
+                    NAME,
+                    format!(
+                        "additional image store {}: it has no {NAME} store (it was made \
+                         with another storage driver; to start without it, remove it \
+                         from [storage] additional_image_stores)",
+                        root.display()
+                    ),
+                ));
+            }
+        }
+        self.store
+            .set_additional(roots.iter().map(|r| cfs::pool_dir(r)).collect())
+            .map_err(|_| DriverError::storage(NAME, "the additional image stores are open already"))
+    }
+
+    fn holds(&self, keys: &[String]) -> Vec<bool> {
+        keys.iter().map(|k| self.store.contains(k)).collect()
+    }
+
+    fn profile(&self, image_id: &str) -> Option<std::fs::File> {
+        std::fs::File::open(cfs::profile_path(self.store.root(), image_id)).ok()
     }
 
     fn remove_image(&self, image_id: &str) -> DriverResult<()> {
@@ -1998,13 +2057,88 @@ impl LayerStore for ComposefsDriver {
         Ok(Arc::new(view))
     }
 
-    async fn leftovers(&self, grace: Duration) -> DriverResult<Vec<(PathBuf, String)>> {
+    async fn leftovers(
+        &self,
+        recorded: &HashSet<String>,
+        grace: Duration,
+        repair: bool,
+    ) -> DriverResult<Leftovers> {
         let objects = self.store.root().to_path_buf();
-        let composefs = objects.parent().unwrap_or(&objects).join(cfs::DIR);
-        tokio::task::spawn_blocking(move || stray_images(&composefs, grace))
-            .await
-            .map_err(|e| DriverError::storage(NAME, e.to_string()))?
-            .map_err(|e| DriverError::io(NAME, e))
+        let recorded = recorded.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut found = objects::objects(&objects, &recorded, grace)?;
+            found
+                .stray
+                .extend(stray_images(&cfs::images_dir(&objects), grace)?);
+            found.stray.sort_by(|a, b| a.path.cmp(&b.path));
+            if repair {
+                objects::mend(&mut found);
+            }
+            Ok(found)
+        })
+        .await
+        .map_err(|e| DriverError::storage(NAME, e.to_string()))?
+        .map_err(|e| DriverError::io(NAME, e))
+    }
+
+    fn check_files(
+        &self,
+        files: &[(String, u64)],
+        full: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> FilesChecked {
+        pool::check(&self.store, self.fsverity, files, full, deadline)
+    }
+
+    fn enable_verity(&self, keys: &[String]) -> DriverResult<Vec<Result<(), Unenabled>>> {
+        pool::enable(&self.store, self.fsverity, keys)
+    }
+
+    fn staged_images(&self, layers: &[LayerKey]) -> Vec<bool> {
+        let stand_in = self.staging().objects_stand_in();
+        layers
+            .iter()
+            .map(|l| cfs::layer_image_path(&stand_in, &l.file_stem()).is_file())
+            .collect()
+    }
+
+    fn measure_layers(&self, layers: &[LayerRecord]) -> Vec<LayerKey> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let stores = self.stores();
+        let stores: Vec<&Path> = stores.iter().map(PathBuf::as_path).collect();
+        layers
+            .iter()
+            .filter_map(|l| {
+                let recorded = l.erofs.clone()?;
+                let (path, _) = cfs::find_layer_image(&stores, &l.key.file_stem())?;
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&path)
+                    .ok()?;
+                cfs::measure_layer_image(&file, &path, &[recorded], true)
+                    .ok()
+                    .flatten()
+                    .map(|_| l.key)
+            })
+            .collect()
+    }
+
+    fn probe_verity(&self, alg: Algorithm, required: bool) -> Result<(), String> {
+        velarx_storage::probe_algorithm(self.store.root(), alg, required)
+    }
+
+    fn mountable(&self, lazy: bool) -> Option<Mountable> {
+        let stores = self.objects_dirs().len();
+        let caps = Self::capabilities_of();
+        caps.max_layers
+            .zip(caps.max_image_layers(stores, lazy))
+            .map(|(overlay, limit)| Mountable {
+                limit,
+                overlay,
+                stores,
+                lazy,
+            })
     }
 
     async fn check(
@@ -2189,8 +2323,10 @@ impl LayerStore for ComposefsDriver {
 
     fn collect(&self, keep: &Keep) -> DriverResult<Collected> {
         let objects = self.store.root();
-        let dir = objects.parent().unwrap_or(objects).join(cfs::DIR);
+        let dir = cfs::images_dir(objects);
         let mut known: std::collections::HashSet<std::ffi::OsString> = Default::default();
+        // (the pool is a directory of this one)
+        known.extend(objects.file_name().map(|n| n.to_os_string()));
         for key in &keep.layers {
             for p in [
                 cfs::layer_image_path(objects, &key.file_stem()),
@@ -2201,8 +2337,7 @@ impl LayerStore for ComposefsDriver {
         }
         // (what this driver holds per image is a startup profile; a pull in
         // progress has one too.  Its other state is the writable layers of the
-        // containers, which are in their bundles and never collected here:
-        // `keep.containers` has nothing more to add)
+        // containers, which are in their bundles and never collected here)
         for id in keep.images.iter().chain(&keep.pulls) {
             let p = cfs::profile_path(objects, id);
             known.extend(p.file_name().map(|n| n.to_os_string()));
@@ -2225,10 +2360,23 @@ impl LayerStore for ComposefsDriver {
         ))
     }
 
+    fn remove_files(&self, keys: &[String]) -> Collected {
+        pool::remove(&self.store, keys)
+    }
+
+    fn sweep(&self, live: &HashSet<String>, dry_run: bool) -> DriverResult<Swept> {
+        pool::sweep(&self.store, live, dry_run)
+    }
+
     fn usage(&self) -> DriverResult<Usage> {
         let objects = self.store.root();
+        let files = objects::files_usage(objects);
+        // (the pool is in the directory of the images)
+        let all = objects::files_usage(&cfs::images_dir(objects));
         Ok(Usage {
-            artifacts: objects::files_usage(&objects.parent().unwrap_or(objects).join(cfs::DIR)),
+            files,
+            // (counted apart, while a pull may add files)
+            artifacts: (all.0.saturating_sub(files.0), all.1.saturating_sub(files.1)),
         })
     }
 }
@@ -2247,7 +2395,7 @@ pub(crate) fn canonical_image_of(
 /// of a writer that is gone (`.tmp*`, by their lock) and the others that are
 /// old enough (the image of the probe, which is locked once it is opened
 /// only).
-fn stray_images(composefs: &Path, grace: Duration) -> std::io::Result<Vec<(PathBuf, String)>> {
+fn stray_images(composefs: &Path, grace: Duration) -> std::io::Result<Vec<Leftover>> {
     let mut found = Vec::new();
     if let Ok(entries) = std::fs::read_dir(composefs) {
         for entry in entries.flatten() {
@@ -2259,14 +2407,13 @@ fn stray_images(composefs: &Path, grace: Duration) -> std::io::Result<Vec<(PathB
                     && objects::idle(&entry.path()).is_some_and(|d| d >= grace)
             };
             if gone {
-                found.push((
+                found.push(Leftover::new(
                     entry.path(),
-                    "a temporary file of the composefs images".into(),
+                    "a temporary file of the composefs images",
                 ));
             }
         }
     }
-    found.sort();
     Ok(found)
 }
 
@@ -2287,7 +2434,7 @@ pub(crate) fn options_for_tests(dir: &Path) -> ComposefsOptions {
 #[cfg(test)]
 pub(crate) async fn driver_for_tests(dir: &Path) -> ComposefsDriver {
     let db = Database::open(dir.join("db")).await.unwrap();
-    let store = Arc::new(FileStore::new(dir.join("objects")).unwrap());
+    let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir)).unwrap());
     ComposefsDriver::new(
         db,
         store,
@@ -2389,7 +2536,7 @@ mod tests {
                 .map(|_| std::fs::File::open("/dev/null").unwrap())
                 .collect();
             let tmp = tempfile::tempdir().unwrap();
-            let store = FileStore::new(tmp.path().join("objects")).unwrap();
+            let store = FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap();
             let toc = Toc {
                 version: 1,
                 entries: vec![file("f", 1)],
@@ -2409,7 +2556,7 @@ mod tests {
     #[test]
     fn the_images_of_the_layers_are_made_and_checked() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = FileStore::new(tmp.path().join("objects")).unwrap();
+        let store = FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap();
         let mut owned = file("home/f", 1);
         (owned.uid, owned.gid) = (1000, 100);
         let toc = Toc {
@@ -2581,7 +2728,7 @@ mod tests {
             Some(d) => tempfile::tempdir_in(d).unwrap(),
             None => tempfile::tempdir().unwrap(),
         };
-        let store = FileStore::new(tmp.path().join("objects")).unwrap();
+        let store = FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap();
         let toc = Toc {
             version: 1,
             entries: vec![entry("etc", TocEntryType::Dir), file("etc/f", 3)],
@@ -2753,7 +2900,7 @@ mod tests {
         let off = ComposefsDriver {
             options: ComposefsOptions {
                 digests: ComposefsDigests::Require,
-                ..ComposefsOptions::for_mode("off", server.clone(), d.store.root())
+                ..ComposefsOptions::for_mode("off", server.clone(), cfs::root_of(d.store.root()))
             },
             ..d
         };
@@ -2769,12 +2916,13 @@ mod tests {
         );
         assert_eq!(status[2], ("composefs digests".into(), "require".into()));
         assert_eq!(
-            ComposefsOptions::for_mode("auto", server.clone(), off.store.root()).enabled,
+            ComposefsOptions::for_mode("auto", server.clone(), cfs::root_of(off.store.root()))
+                .enabled,
             Ok(()),
             "auto is available"
         );
         assert!(
-            ComposefsOptions::for_mode("maybe", server, off.store.root())
+            ComposefsOptions::for_mode("maybe", server, cfs::root_of(off.store.root()))
                 .enabled
                 .is_err()
         );
@@ -3172,7 +3320,8 @@ mod tests {
         assert_eq!(
             e.to_string(),
             format!(
-                "the EROFS image of the layer {key} is not there: {}",
+                "the EROFS image of the layer {key} is in none of the stores {}: {}",
+                d.store_names(),
                 Remedy::Repair.text(false)
             )
         );
@@ -3181,7 +3330,7 @@ mod tests {
         };
         assert!(e
             .to_string()
-            .ends_with("is not there: `velarx system check --repair` makes it again"));
+            .ends_with(": `velarx system check --repair` makes it again"));
         // made: found
         let made = d.make_images(vec![(key, toc)]).await.unwrap();
         let ready = layer(Some(made[&key].image_digest.clone()));
@@ -3255,7 +3404,7 @@ mod tests {
         let made = crate::storage_driver::open(
             crate::storage_driver::DriverParts {
                 db: d.db.clone(),
-                store: d.store.clone(),
+                pool: crate::storage_driver::Pool::at(dir.path()),
                 staging_dir: dir.path().join("staging"),
                 fsverity: VerityMode::Off,
             },
@@ -3268,7 +3417,7 @@ mod tests {
     async fn leftovers_are_old_temporary_files_and_objects_no_row_names() {
         let dir = tempfile::tempdir().unwrap();
         let d = driver_for_tests(dir.path()).await;
-        let objects = dir.path().join("objects");
+        let objects = cfs::pool_dir(dir.path());
         let name = |c: char| c.to_string().repeat(62);
         for (sub, file) in [
             ("ab", name('a')),
@@ -3278,26 +3427,26 @@ mod tests {
             std::fs::create_dir_all(objects.join(sub)).unwrap();
             std::fs::write(objects.join(sub).join(file), "x").unwrap();
         }
-        let cfs = dir.path().join("composefs");
-        std::fs::create_dir_all(&cfs).unwrap();
-        std::fs::write(cfs.join(".tmp1"), "x").unwrap();
+        let images = cfs::images_dir(&objects);
+        std::fs::write(images.join(".tmp1"), "x").unwrap();
         // (the image of a probe of file-backed EROFS a crash left)
-        std::fs::write(cfs.join(format!("{PROBE_PREFIX}x.erofs")), "x").unwrap();
-        std::fs::write(cfs.join("layer-a.v3.erofs"), "x").unwrap();
+        std::fs::write(images.join(format!("{PROBE_PREFIX}x.erofs")), "x").unwrap();
+        std::fs::write(images.join("layer-a.v3.erofs"), "x").unwrap();
         let recorded: HashSet<String> = [format!("fsverity-sha256-12:ab{}", name('a'))].into();
-        let mut found = objects::objects(&objects, &recorded, Duration::from_secs(0)).unwrap();
-        found
-            .stray
-            .extend(d.leftovers(Duration::from_secs(0)).await.unwrap());
-        found.stray.sort();
-        assert_eq!(found.orphans, [objects.join("ab").join(name('b'))]);
+        let found = d
+            .leftovers(&recorded, Duration::from_secs(0), false)
+            .await
+            .unwrap();
+        let orphans: Vec<_> = found.orphans.iter().map(|l| &l.path).collect();
+        assert_eq!(orphans, [&objects.join("ab").join(name('b'))]);
+        assert!(found.gone.is_empty(), "{found:?}");
         let strays: Vec<_> = found
             .stray
             .iter()
-            .map(|(p, why)| {
+            .map(|l| {
                 (
-                    p.file_name().unwrap().to_str().unwrap().to_string(),
-                    why.as_str(),
+                    l.path.file_name().unwrap().to_str().unwrap().to_string(),
+                    l.why.as_str(),
                 )
             })
             .collect();
@@ -3318,12 +3467,23 @@ mod tests {
         // (a file that is not a temporary file and changed within the grace
         // period may be being written; a temporary file is a leftover when
         // nobody holds its lock, however young)
-        let found = objects::objects(&objects, &recorded, Duration::from_secs(3600)).unwrap();
-        assert!(found.orphans.is_empty());
-        assert_eq!(found.stray.len(), 1, "{found:?}");
-        let young = d.leftovers(Duration::from_secs(3600)).await.unwrap();
-        assert_eq!(young.len(), 1, "{young:?}");
-        assert!(young[0].0.ends_with(".tmp1"));
+        let young = d
+            .leftovers(&recorded, Duration::from_secs(3600), false)
+            .await
+            .unwrap();
+        assert!(young.orphans.is_empty());
+        assert_eq!(young.stray.len(), 2, "{young:?}");
+        // (a repair removes them, and says so)
+        let mended = d
+            .leftovers(&recorded, Duration::from_secs(0), true)
+            .await
+            .unwrap();
+        assert!(mended
+            .orphans
+            .iter()
+            .all(|l| l.repaired && !l.path.exists()));
+        assert!(mended.stray.iter().all(|l| l.repaired && !l.path.exists()));
+        assert!(images.join("layer-a.v3.erofs").exists());
     }
 
     #[test]
@@ -3572,7 +3732,7 @@ mod tests {
             std::fs::remove_dir(upper.join("opt")).unwrap();
         }
         // the data of etc/old is in the store the driver reads
-        let store = FileStore::new(tmp.join("objects")).unwrap();
+        let store = FileStore::new(velarx_fuse::composefs::pool_dir(tmp)).unwrap();
         let digest = store.put(Algorithm::Sha256, b"old content").unwrap();
         let mut old = entry("etc/old", TocEntryType::Reg);
         (old.mode, old.size, old.fsverity) = (0o644, 11, velarx_storage::to_toc(&digest));
@@ -3608,7 +3768,7 @@ mod tests {
         };
         // what the walk gave before the driver: the directory, the options,
         // the image below
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap());
         let walk = opts.walk(Some(Arc::new(dirtar::Lower {
             tree: lower.clone(),
             objects: store,
@@ -3712,7 +3872,7 @@ mod tests {
     async fn the_view_of_a_stopped_container_reads_the_layer() {
         let tmp = tempfile::tempdir().unwrap();
         let (d, w, lower, marks) = upper_with_changes(tmp.path()).await;
-        let store = FileStore::new(tmp.path().join("objects")).unwrap();
+        let store = FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap();
         let translate = velarx_fuse::IdTranslate::default();
         let layers: Vec<String> = Vec::new();
         let view = d

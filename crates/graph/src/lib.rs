@@ -88,7 +88,7 @@
 //!
 //! What the engine does itself, whatever the driver, is not in the traits: the
 //! stream of a layer's diff id (`velarx_graph::objects::open_layer`, the
-//! engine's tar-split over [`LayerStore::read_objects`]), the owners of the
+//! engine's tar-split over [`LayerStore::open_object`]), the owners of the
 //! files of the layers, the digest of the merged image of a sealed manifest,
 //! the objects of the store service and the scan of the objects for leftovers.
 //! What the engine records of a layer is [`LayerArtifact`] (the columns `erofs`
@@ -96,7 +96,7 @@
 //! `docs/STORAGE.md` describes the interface.
 
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -105,8 +105,7 @@ use velarx_content::layer::holes::HoleWrite;
 use velarx_db::{ImageRecord, LayerKey, LayerRecord};
 use velarx_fuse::plan::RootfsPlan;
 use velarx_fuse::view::ImageTree;
-use velarx_storage::FileStore;
-use velarx_types::digest::Digest;
+use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::ImageError;
 
 mod blocking;
@@ -123,24 +122,17 @@ pub use cpview::StoppedView;
 pub use feed::{
     is_pull_id, new_pull_id, prove_by_read_back, prove_with, to_fetch, CheckId, Checked,
     ContentFeed, FeedLayer, FilesIncoming, Identities, ImageBytes, InProcess, Incoming, Inlining,
-    LayerDone, LayerIndex, LocalContent, MadeImage, PullFeed, Pulled, SessionIncoming, Settled,
-    Settlement, StagedFeed, StoreContent, Verdict, Wanted,
+    LayerDone, LayerIndex, MadeImage, PullFeed, Pulled, SessionIncoming, Settled, Settlement,
+    Verdict, Wanted,
 };
 pub use imagecopy::TreeSource;
 pub use prefs::Prefs;
 
+#[cfg(any(test, feature = "conformance"))]
 pub mod forward;
 
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
-
-/// What a driver is made from.
-pub struct DriverParts {
-    pub db: velarx_db::Database,
-    pub store: Arc<FileStore>,
-    pub staging_dir: PathBuf,
-    pub fsverity: velarx_storage::VerityMode,
-}
 
 /// What enforces the fs-verity digests of what a container runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,18 +282,80 @@ pub struct Problem {
     pub repair: bool,
 }
 
-/// What a scan of the driver's own artifacts found that nothing accounts for
-/// and that has been unchanged for the grace period.  The files of the
-/// engine's own object store are the engine's to scan.
+/// A file the scan of the driver's own files found that nothing accounts
+/// for, and that has been unchanged for the grace period.
+#[derive(Debug, Clone)]
+pub struct Leftover {
+    pub path: PathBuf,
+    /// Why it is one.
+    pub why: String,
+    /// The scan removed it (a scan that repairs).
+    pub repaired: bool,
+}
+
+impl Leftover {
+    pub fn new(path: PathBuf, why: impl Into<String>) -> Self {
+        Self {
+            path,
+            why: why.into(),
+            repaired: false,
+        }
+    }
+}
+
+/// What a scan of the driver's own files found.
 #[derive(Debug, Clone, Default)]
 pub struct Leftovers {
     /// Temporary files, with why each is one.
-    pub stray: Vec<(PathBuf, String)>,
+    pub stray: Vec<Leftover>,
     /// Content files no row of the database names.
-    pub orphans: Vec<PathBuf>,
+    pub orphans: Vec<Leftover>,
+    /// The files the rows name whose content is gone, with where it was.
+    pub gone: Vec<(String, PathBuf)>,
 }
 
-/// What a collection keeps: the driver removes the rest of what it holds.
+/// What is wrong with a file of the driver's, as `system check` reports it.
+#[derive(Debug, Clone)]
+pub struct FileFinding {
+    /// The kind of the report.
+    pub kind: &'static str,
+    pub message: String,
+    pub path: PathBuf,
+    /// Enabling fs-verity on it mends it ([`LayerStore::enable_verity`]).
+    pub mendable: bool,
+}
+
+/// What the check of one file found.
+#[derive(Debug, Clone, Default)]
+pub struct FileCheck {
+    pub findings: Vec<FileFinding>,
+    /// The file is not there.
+    pub missing: bool,
+    /// The deadline came before the file was read: it has no verdict.
+    pub unread: bool,
+}
+
+/// What the check of files found, [`LayerStore::check_files`].
+#[derive(Debug, Clone, Default)]
+pub struct FilesChecked {
+    /// One for each file asked, in order.
+    pub files: Vec<FileCheck>,
+    /// The bytes read to judge them.
+    pub bytes_read: u64,
+}
+
+/// Why a file did not get fs-verity ([`LayerStore::enable_verity`]).
+#[derive(Debug, Clone)]
+pub enum Unenabled {
+    /// It cannot have it here: the message says why.
+    Cannot(String),
+    /// It has it now, and the kernel's digest is not its name: the message
+    /// is the finding.
+    Damaged(String),
+}
+
+/// What a collection keeps: the driver removes the rest of what it holds,
+/// except the writable layers of the containers, which it never removes.
 #[derive(Debug, Clone, Default)]
 pub struct Keep {
     /// The layers the store has (those of the images, and so of the live
@@ -310,24 +364,9 @@ pub struct Keep {
     pub layers: Vec<LayerKey>,
     /// The images the store has, by id.
     pub images: Vec<String>,
-    /// The containers that exist, by id: whatever the driver holds for them
-    /// (their writable layer, a root it made) is kept, whether the layers
-    /// they were made of are named or not.  A collection never removes the
-    /// writable layer of a container.
-    pub containers: Vec<String>,
     /// The pulls in progress, by id: whatever the driver holds for them (a
     /// staging area, a startup profile) is kept until they end.
     pub pulls: Vec<String>,
-    /// What the driver finds that none of the above names (the staging area
-    /// of a pull whose engine crashed, a root of a container the engine
-    /// never recorded) is kept while it has changed within this time: a
-    /// create or a pull of another process is not recorded until it ends.
-    /// The engine does not call a collection while a create, a pull or a
-    /// commit of the same store is between its first call to the driver and
-    /// the record of its result (it holds the store's shared lock, and a
-    /// collection holds it exclusively), so this only covers what a crash
-    /// left.
-    pub grace: std::time::Duration,
 }
 
 /// What keeps layers from being used while they are removed
@@ -342,7 +381,7 @@ pub struct UnusedLayers {
     /// lock, an image server that serves it): the collection keeps them and
     /// their files.  A use the driver cannot see (a kernel mount that holds
     /// no lock) is not in it.
-    pub in_use: std::collections::HashSet<LayerKey>,
+    pub in_use: HashSet<LayerKey>,
     /// What keeps the other layers from being taken while they are removed;
     /// dropped when the collection is done with them.
     pub hold: Hold,
@@ -355,13 +394,34 @@ pub struct Collected {
     pub errors: Vec<String>,
 }
 
-/// What the driver holds on the disk for itself: (files, bytes) of what it
-/// makes of the content (the images of the layers).  The content of the
-/// images is the engine's and it measures it.
+/// What the driver holds on the disk: (files, bytes) of each kind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
+    /// The content of the layers, each file once.
+    pub files: (u64, u64),
     /// What the driver makes of the content (the images of the layers).
     pub artifacts: (u64, u64),
+}
+
+/// The most layers a mount of the driver takes for an image of a pull, and
+/// why ([`Capabilities::max_image_layers`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Mountable {
+    pub limit: usize,
+    /// The most layers of one mount, the data-only layers included.
+    pub overlay: usize,
+    /// The stores whose objects are data-only layers.
+    pub stores: usize,
+    pub lazy: bool,
+}
+
+/// What a sweep of the files of the driver removed ([`LayerStore::sweep`]).
+#[derive(Debug, Clone, Default)]
+pub struct Swept {
+    /// The files removed that no key named (a dry run: that would be).
+    pub files: u64,
+    pub bytes_freed: u64,
+    pub errors: Vec<String>,
 }
 
 /// Who put the container's id mapping on a mount: what the engine reads in
@@ -948,106 +1008,6 @@ impl From<DriverError> for ImageError {
 /// The result of a driver call.
 pub type DriverResult<T> = Result<T, DriverError>;
 
-/// A range of the bytes of one stored object: the read-back of
-/// [`LayerStore::read_objects`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectRange {
-    /// The key of the object, as the table of contents of a layer names it
-    /// (its fs-verity digest, `fsverity-sha256-12:HEX`).  A key that is no
-    /// object's name is `Missing`, whatever else it says.
-    pub key: String,
-    /// The first byte.
-    pub offset: u64,
-    /// How many bytes.  The object must have them all: a range that ends past
-    /// the end of the object is `Corrupt` (the engine's index says the object
-    /// has them), never a short read.
-    pub length: u64,
-}
-
-impl ObjectRange {
-    /// The whole object `key` of `size` bytes.
-    pub fn whole(key: impl Into<String>, size: u64) -> Self {
-        Self {
-            key: key.into(),
-            offset: 0,
-            length: size,
-        }
-    }
-}
-
-/// What [`LayerStore::read_objects`] gives the bytes to.
-pub trait ObjectSink {
-    /// The next bytes of the range `range` (its index in the request): the
-    /// bytes of each range come in order and the ranges in the order asked,
-    /// each in pieces of any size.  An error ends the read.
-    fn data(&mut self, range: usize, bytes: &[u8]) -> std::io::Result<()>;
-}
-
-impl<F: FnMut(usize, &[u8]) -> std::io::Result<()>> ObjectSink for F {
-    fn data(&mut self, range: usize, bytes: &[u8]) -> std::io::Result<()> {
-        self(range, bytes)
-    }
-}
-
-/// The object `key` of `size` bytes as an unnamed temporary file, read with
-/// `read` (a [`LayerStore::read_objects`]): the default of
-/// [`LayerStore::open_object`] for a driver whose bytes are not local
-/// files.
-pub fn spool_object(
-    driver: &str,
-    key: &str,
-    size: u64,
-    read: impl FnOnce(&[ObjectRange], &mut dyn ObjectSink) -> DriverResult<()>,
-) -> DriverResult<std::fs::File> {
-    let file = tempfile::tempfile().map_err(|e| DriverError::io(driver, e))?;
-    spool_object_into(driver, key, size, file, read)
-}
-
-/// [`spool_object`] into `file` (empty, open for reading and writing): a
-/// driver that has a directory on disk spools there, not in `TMPDIR`, which
-/// may be a tmpfs (memory) and smaller than an object.
-pub fn spool_object_into(
-    driver: &str,
-    key: &str,
-    size: u64,
-    file: std::fs::File,
-    read: impl FnOnce(&[ObjectRange], &mut dyn ObjectSink) -> DriverResult<()>,
-) -> DriverResult<std::fs::File> {
-    use std::io::{Seek, Write};
-    struct Spool(std::fs::File, u64);
-    impl ObjectSink for Spool {
-        fn data(&mut self, range: usize, bytes: &[u8]) -> std::io::Result<()> {
-            if range == 0 {
-                self.1 += bytes.len() as u64;
-                self.0.write_all(bytes)?;
-            }
-            Ok(())
-        }
-    }
-    let mut spool = Spool(file, 0);
-    // (a second range, the byte after the last: an object of exactly `size`
-    // bytes has none, and the read of it is corrupt; one that has it is
-    // longer than its index says)
-    let probe = ObjectRange {
-        key: key.to_string(),
-        offset: size,
-        length: 1,
-    };
-    match read(&[ObjectRange::whole(key, size), probe], &mut spool) {
-        Ok(()) => {
-            return Err(DriverError::corrupt(
-                driver,
-                format!("the object {key} has more than the {size} bytes its index says"),
-                Remedy::PullAgain,
-            ))
-        }
-        Err(e) if matches!(e.kind, DriverErrorKind::Corrupt { .. }) && spool.1 == size => {}
-        Err(e) => return Err(e),
-    }
-    spool.0.rewind().map_err(|e| DriverError::io(driver, e))?;
-    Ok(spool.0)
-}
-
 /// The objects a driver holds, as what reads a layer back from its table of
 /// contents takes them ([`velarx_storage::ObjectOpener`]): every read goes
 /// through the driver ([`LayerStore::open_object`]), never to a path of
@@ -1064,13 +1024,6 @@ impl DriverObjects {
 }
 
 impl velarx_storage::ObjectOpener for DriverObjects {
-    fn ordered(
-        &self,
-        order: &mut dyn FnMut() -> Vec<(String, u64)>,
-    ) -> Option<Arc<dyn velarx_storage::ObjectOpener>> {
-        self.driver.objects_in_order(order)
-    }
-
     fn object_file(&self, key: &str, size: u64) -> std::io::Result<std::fs::File> {
         self.driver.open_object(key, size).map_err(|e| {
             let kind = match e.kind {
@@ -1262,54 +1215,53 @@ pub trait LayerStore: Send + Sync + 'static {
         done: &[LayerDone],
     ) -> DriverResult<StagedCommit>;
 
-    /// Read back the bytes of stored objects: each range of each object, by
-    /// the key the table of contents of a layer names it by, is given to
-    /// `sink` in order.  This is how the engine reads what a driver stores
-    /// (it never opens a path of the driver's own): the tar of a layer is
-    /// rebuilt from the engine's index (the table of contents and the
-    /// tar-split) and these bytes, for push, save and export; peers are
-    /// served from them; one file of an image is read for `cp`.  The engine
-    /// checks what it needs of the bytes (the diff id of a layer, the key of
-    /// a file it copies): a driver is trusted to store, not to be right.
-    /// Called on a thread that may block.
-    ///
-    /// An object that is not there, or a key that is no object's name, is
-    /// `Missing` with the remedy [`Remedy::PullAgain`]; an object that has fewer
-    /// bytes than a range wants, or that is not a regular file, is
-    /// `Corrupt`.  Nothing is given to `sink` for a range after the first
-    /// error.
-    fn read_objects(&self, ranges: &[ObjectRange], sink: &mut dyn ObjectSink) -> DriverResult<()>;
-
     /// The object `key`, which the index says has `size` bytes, as a regular
     /// file that holds exactly them (what reads it with a file's calls: the
     /// stream of a layer, the copy of a file out of an image, holes seen).
-    /// The default reads it with [`LayerStore::read_objects`] into an
-    /// unnamed temporary file, which is right for a driver whose bytes are
-    /// not local files; a driver that has them as files returns the file
-    /// itself, opened as safely as `read_objects` does, with no copy.  The
-    /// errors are those of `read_objects`.
-    fn open_object(&self, key: &str, size: u64) -> DriverResult<std::fs::File> {
-        spool_object(self.name(), key, size, |ranges, sink| {
-            self.read_objects(ranges, sink)
-        })
-    }
+    /// This is how the engine reads what a driver stores (it never opens a
+    /// path of the driver's own): the tar of a layer is rebuilt from the
+    /// engine's index (the table of contents and the tar-split) and these
+    /// bytes, for push, save and export; peers are served from them; one
+    /// file of an image is read for `cp`.  The engine checks what it needs
+    /// of the bytes (the diff id of a layer, the key of a file it copies):
+    /// a driver is trusted to store, not to be right.  Called on a thread
+    /// that may block.
+    ///
+    /// An object that is not there, or a key that is no object's name, is
+    /// `Missing` with the remedy [`Remedy::PullAgain`]; an object that has
+    /// fewer bytes than `size`, or that is not a regular file, is `Corrupt`.
+    fn open_object(&self, key: &str, size: u64) -> DriverResult<std::fs::File>;
 
-    /// The objects of a reader that will take `order` (key and size, each
-    /// once) in that order, as [`velarx_storage::ObjectOpener`] reads them
-    /// (`ordered`), when that is cheaper than [`LayerStore::open_object`]
-    /// for each.  The default
-    /// is `None`: the reader opens each object, a driver of local files
-    /// opens them with no copy.  `order` is called only if the driver uses it.
-    fn objects_in_order(
-        &self,
-        _order: &mut dyn FnMut() -> Vec<(String, u64)>,
-    ) -> Option<Arc<dyn velarx_storage::ObjectOpener>> {
-        None
-    }
+    /// Where the content of the file `key` is, as a range of a file: the
+    /// object whole, or, for a file that the image of a layer holds itself,
+    /// the extent of the image.  The file is opened as `open_object` opens
+    /// it.  `Missing` when the store has none.  A file is the content of a
+    /// key whatever the layer that has it, so no layer is asked for.
+    fn open_file(&self, key: &str) -> DriverResult<velarx_storage::ChunkFile>;
+
+    /// Open the roots `roots` (`[storage] additional_image_stores`) of
+    /// other stores of this driver's kind, read-only.  The driver finds a layer or a file by its key in its own
+    /// root first, then in these in the order given; it never writes to
+    /// one, never takes a lock on it and never makes a file of its own
+    /// depend on one (a file only an additional root has is copied or
+    /// reflinked into its own root, so that its images keep working when
+    /// the other store goes away).  A layer that no root reaches any more
+    /// is `Missing` with a message that names the layer and the roots.
+    fn open_additional(&self, roots: &[PathBuf]) -> DriverResult<()>;
+
+    /// Which of the files `keys` the store has as files of their own (this
+    /// store or a read-only one), in the order asked: a file a layer image
+    /// holds is not one, it is not fetched or copied for a lazy layer of
+    /// another.  The answer is one call for many keys.
+    fn holds(&self, keys: &[String]) -> Vec<bool>;
 
     /// Forget what the driver keeps of a removed image (its startup profile;
     /// the artifacts of its layers go with the layers, at a collection).
     fn remove_image(&self, image_id: &str) -> DriverResult<()>;
+
+    /// The startup profile of the image `image_id`: the file, opened
+    /// read-only, when the driver has one (`fuse::profile` reads it).
+    fn profile(&self, image_id: &str) -> Option<std::fs::File>;
 
     /// The root file system of the image as its containers see it, read
     /// without mounting a lookup at a time.
@@ -1331,15 +1283,71 @@ pub trait LayerStore: Send + Sync + 'static {
         full: bool,
     ) -> DriverResult<Vec<Problem>>;
 
-    /// The files of the driver's own artifacts that nothing accounts for and
-    /// that have not changed for `grace` (a pull that runs may be writing
-    /// one), with why each is one.  The objects of the engine's store are the
-    /// engine's to scan.
-    async fn leftovers(&self, grace: std::time::Duration) -> DriverResult<Vec<(PathBuf, String)>>;
+    /// The files of the driver that nothing accounts for and that have not
+    /// changed for `grace` (a pull that runs may be writing one), with why
+    /// each is one: temporary files and the content files none of `recorded`
+    /// (the keys the rows name) names; and the recorded files whose content
+    /// is gone.  With `repair` the driver removes what it names, under the
+    /// store's exclusive lock, and says which it did.
+    async fn leftovers(
+        &self,
+        recorded: &HashSet<String>,
+        grace: std::time::Duration,
+        repair: bool,
+    ) -> DriverResult<Leftovers>;
+
+    /// What is wrong with the files `files` (key and size, as the tables of
+    /// contents of the layers say): each is there and as long as it should
+    /// be and, with `full`, its content is the one its key names and has
+    /// the fs-verity the store asks for.  The files are read until
+    /// `deadline`; those it came before are `unread`.  Blocking.
+    fn check_files(
+        &self,
+        files: &[(String, u64)],
+        full: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> FilesChecked;
+
+    /// Enable fs-verity on the files `keys`, which `check_files` found whole
+    /// without it (the store is locked: nothing is being written), and say
+    /// what became of each, in the order asked.  Blocking.
+    fn enable_verity(&self, keys: &[String]) -> DriverResult<Vec<Result<(), Unenabled>>>;
+
+    /// Which of the layers `layers` have the EROFS image of a pull in
+    /// progress, in the order asked.
+    fn staged_images(&self, layers: &[LayerKey]) -> Vec<bool>;
+
+    /// Which of `layers` have an image that the kernel measures as the
+    /// fs-verity digest recorded for it, with the parameters of the image
+    /// (one ioctl for each, no read): the layers to seal.  Blocking.
+    fn measure_layers(&self, layers: &[LayerRecord]) -> Vec<LayerKey>;
+
+    /// Whether the files of the store can have fs-verity with the hash of
+    /// `alg`: Err with why not.  `required`: a file system without fs-verity
+    /// is an error too; else it is not (its files get none), but one that
+    /// takes it without that hash is.
+    fn probe_verity(&self, alg: Algorithm, required: bool) -> Result<(), String>;
+
+    /// The most layers an image of a pull can have to be mounted, if the
+    /// driver has a limit ([`Capabilities::max_image_layers`]).
+    fn mountable(&self, lazy: bool) -> Option<Mountable>;
 
     /// Remove what the driver holds that is not of what `keep` names, and
     /// what an interrupted pull left.
     fn collect(&self, keep: &Keep) -> DriverResult<Collected>;
+
+    /// Remove the files `keys`, which the engine forgot because no layer
+    /// names them any more: one lookup for each, not a scan of the store.  A
+    /// file that is gone is none to remove.
+    fn remove_files(&self, keys: &[String]) -> Collected;
+
+    /// Remove the files of the store that none of the keys `live` names and
+    /// the temporary files of writers that died (a dry run only counts the
+    /// files): the files no layer names any more and what a pull that died
+    /// left.  The engine tells the live keys, the ones its rows and the pulls
+    /// in progress name; a key that is no name of a file is an error, and
+    /// nothing is removed.
+    fn sweep(&self, live: &HashSet<String>, dry_run: bool) -> DriverResult<Swept>;
 
     /// Which of `layers` something uses right now (a kernel mount of the
     /// image of the layer, an image server that serves it), found without
@@ -1354,8 +1362,7 @@ pub trait LayerStore: Send + Sync + 'static {
         Ok(UnusedLayers::default())
     }
 
-    /// What the driver holds on the disk for itself (the engine measures the
-    /// content of the images).
+    /// What the driver holds on the disk.
     fn usage(&self) -> DriverResult<Usage>;
 }
 

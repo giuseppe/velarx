@@ -29,8 +29,8 @@ pub use image_fs::*;
 pub use merged::*;
 pub use merged_view::MergedView;
 pub use mounted::MountedImage;
+pub use tree::Tree;
 
-use std::path::PathBuf;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -41,15 +41,22 @@ use thiserror::Error;
 /// to perform async operations. The implementation must handle the sync/async
 /// bridge internally.
 pub trait LazyFileFetcher: Send + Sync + 'static {
-    /// Fetch a file by its digest, blocking until complete or `timeout`
-    /// (none: until it is, or the fetch fails).
-    /// Returns the path to the fetched file in the FileStore.
-    fn fetch_file_blocking(
+    /// Fetch the files `file_digests` of the layer `layer_digest` together,
+    /// blocking until they are all there or `timeout` (none: until they are,
+    /// or the fetch fails): one result for each digest, in the order asked,
+    /// the open file or why there is none.  A file is as the fetcher gives
+    /// it: the caller verifies what it serves.
+    fn fetch_files_blocking(
         &self,
-        file_digest: &str,
         layer_digest: &str,
+        file_digests: &[String],
         timeout: Option<Duration>,
-    ) -> Result<PathBuf, String>;
+    ) -> Vec<Result<std::fs::File, String>>;
+
+    /// How many files one `fetch_files_blocking` may ask for.
+    fn batch_limit(&self) -> usize {
+        1
+    }
 
     /// A thread that will fetch (a `fetch` worker of a mount) starts: what it
     /// does first, before any fetch (the image server confines it).  An

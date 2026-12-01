@@ -390,7 +390,6 @@ async fn test_an_image_of_toc_layers_is_pushed_committed_checked_and_removed() {
     let checker = CheckService::new(
         e.db.clone(),
         std::sync::Arc::new((*e.service).clone()),
-        e.store.clone(),
         e.staging.clone(),
     );
     let report = checker.check(&CheckSpec::default()).await.unwrap();
@@ -573,7 +572,6 @@ async fn test_one_toc_named_by_two_blobs_is_one_layer() {
     let checker = CheckService::new(
         s.db.clone(),
         std::sync::Arc::new((*s.service).clone()),
-        s.store.clone(),
         tmp.path().join("staging"),
     );
     let report = checker.check(&CheckSpec::default()).await.unwrap();
@@ -636,15 +634,10 @@ async fn test_lazy_and_eager_pulls_of_one_image_make_one_layer() {
             root: e._tmp.path().to_path_buf(),
             ..Default::default()
         };
-        velarx_core::services::GcService::new(
-            e.db.clone(),
-            e.store.clone(),
-            &storage,
-            e.service.storage().clone(),
-        )
-        .collect(Default::default())
-        .await
-        .unwrap();
+        velarx_core::services::GcService::new(e.db.clone(), &storage, e.service.storage().clone())
+            .collect(Default::default())
+            .await
+            .unwrap();
         assert!(
             !erofs.exists(),
             "the image of the layer of the TOC is collected"
@@ -827,7 +820,6 @@ async fn test_a_digest_of_the_store_listed_with_another_size_is_refused() {
         let checker = CheckService::new(
             e.db.clone(),
             std::sync::Arc::new((*e.service).clone()),
-            e.store.clone(),
             e.staging.clone(),
         );
         let report = checker.check(&CheckSpec::default()).await.unwrap();

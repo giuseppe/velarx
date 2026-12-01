@@ -8,7 +8,7 @@
 //! monitor attaches (`RootfsPlan::MountFd`, `mount_fd`).  The monitor mounts
 //! nothing of the image itself, and reads no path of a store.
 
-use super::config::{ImageConfig, OverlayVolume, SubpathVolume};
+use super::config::ImageConfig;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -20,6 +20,7 @@ pub(crate) mod stubs;
 #[cfg(feature = "fuse")]
 mod imp {
     use super::*;
+    use crate::monitor::config::{OverlayVolume, SubpathVolume};
     use velarx_fuse::erofs_tree::Stubs;
     use velarx_fuse::plan::{RootfsPlan, VerityDone};
     use velarx_wire::chain::Chain;

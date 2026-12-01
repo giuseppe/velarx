@@ -844,20 +844,14 @@ pub(crate) async fn disk_usage(state: &AppState, store: bool) -> ApiResult<DiskU
         .collect();
     let (objects, composefs, pulling) = if store {
         let driver = state.image_service.storage().clone();
-        let files = state.image_service.file_store().root().to_path_buf();
         let (objects, composefs) = tokio::task::spawn_blocking(move || {
-            driver.usage().map(|usage| {
-                (
-                    velarx_core::storage_driver::objects::files_usage(&files),
-                    usage.artifacts,
-                )
-            })
+            driver.usage().map(|usage| (usage.files, usage.artifacts))
         })
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
         .map_err(|e| ApiError::internal(e.to_string()))?;
         // what a collection would free now, if nothing holds the store
-        let freed = collector(state)?
+        let freed = collector(state)
             .collect(velarx_core::services::GcOptions {
                 dry_run: true,
                 wait: false,
@@ -1003,18 +997,12 @@ async fn prune_unused(
 }
 
 /// The garbage collector of the store of the daemon.
-fn collector(state: &AppState) -> ApiResult<velarx_core::services::GcService> {
-    let files = state
-        .config
-        .storage
-        .file_store()
-        .map_err(|e| ApiError::internal(format!("cannot open the file store: {e}")))?;
-    Ok(velarx_core::services::GcService::new(
+fn collector(state: &AppState) -> velarx_core::services::GcService {
+    velarx_core::services::GcService::new(
         state.db.clone(),
-        std::sync::Arc::new(files),
         &state.config.storage,
         state.image_service.storage().clone(),
-    ))
+    )
 }
 
 /// `SystemPrune`: what is not in use removed, then the garbage of the
@@ -1027,7 +1015,7 @@ pub(crate) async fn prune_of(
     filters: &Filters,
 ) -> ApiResult<SystemPruneReport> {
     let out = prune_unused(state, all, with_volumes, build, filters).await?;
-    let collector = collector(state)?;
+    let collector = collector(state);
     let gc = collector
         .collect(velarx_core::services::GcOptions::default())
         .await
@@ -1069,28 +1057,22 @@ pub(crate) async fn prune_of(
 fn checker(
     state: &AppState,
     grace: Option<std::time::Duration>,
-) -> ApiResult<velarx_core::services::CheckService> {
-    let files = state
-        .config
-        .storage
-        .file_store()
-        .map_err(|e| ApiError::internal(format!("cannot open the file store: {e}")))?;
-    Ok(velarx_core::services::CheckService::new(
+) -> velarx_core::services::CheckService {
+    velarx_core::services::CheckService::new(
         state.db.clone(),
         state.image_service.clone(),
-        std::sync::Arc::new(files),
         state.config.storage.staging_dir(),
     )
     .with_grace(grace.unwrap_or(std::time::Duration::from_secs(
         state.config.storage.check_leftover_age_secs,
     )))
     .with_containers(state.container_service.clone())
-    .with_volumes(state.volume_service.clone()))
+    .with_volumes(state.volume_service.clone())
 }
 
 /// `SystemCheck`: the checker takes the lock of the store it needs.
 pub(crate) async fn check_of(state: &AppState, spec: &CheckSpec) -> ApiResult<CheckReport> {
-    let checker = checker(state, spec.max_age_ms.map(std::time::Duration::from_millis))?;
+    let checker = checker(state, spec.max_age_ms.map(std::time::Duration::from_millis));
     let report = checker
         .check(spec)
         .await
@@ -1120,7 +1102,7 @@ pub(crate) async fn collect_of(
         collect_layers: layers,
         wait: true,
     };
-    let report = collector(state)?
+    let report = collector(state)
         .collect(options)
         .await
         .map_err(|e| ApiError::internal(format!("Garbage collection failed: {e}")))?;

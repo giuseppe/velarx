@@ -3,7 +3,8 @@
 //! processes that give it to others (the service of a peer source), over varlink
 //! (`org.velarx.Store`).
 //!
-//! The service owns the database and the objects; a client opens neither.
+//! The service owns the database and reads what the store holds through its
+//! driver; a client opens neither.
 //! It asks for content by its sha256 and gets read-only descriptors of the
 //! files that hold it, beside the reply: whatever the store holds, in its
 //! own directory or in a read-only one, is given to the peer that names it
@@ -40,6 +41,7 @@
 
 pub(crate) mod chunk_provider;
 use crate::services::checkpoint::SharedCheckpoints;
+use crate::storage_driver::LayerStore;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -56,7 +58,7 @@ use velarx_content::activation::{self, IdleExit};
 use velarx_content::fetcher::fetch::SignedRecord;
 use velarx_db::Database;
 use velarx_proto::info::Info;
-use velarx_storage::{ChunkFile, FileStore};
+use velarx_storage::ChunkFile;
 use zlink::{introspect, Reply};
 
 /// The varlink interface.
@@ -421,9 +423,11 @@ struct Inner {
     /// objects is composefs's whatever the driver is), when the driver serves
     /// content
     chunks: Arc<chunk_provider::StorageChunkProvider>,
-    /// The objects of the store, next to which the startup profiles of the
-    /// images are
-    objects: PathBuf,
+    /// What the store holds: the startup profiles of the images are its
+    driver: Arc<dyn LayerStore>,
+    /// Where the files with no name the service hands over are made: on the
+    /// file system of the store
+    staging: PathBuf,
     /// The checkpoints this node shares
     checkpoints: Option<Arc<SharedCheckpoints>>,
     /// One look at the database at a time: a look that is older than
@@ -449,36 +453,44 @@ impl StoreService {
         let db = Database::open_store(&config.storage)
             .await
             .map_err(io::Error::other)?;
-        let files = Arc::new(config.storage.file_store().map_err(io::Error::other)?);
+        let staging = config.storage.staging_dir();
+        std::fs::create_dir_all(&staging)?;
+        let driver = crate::storage_driver::serving(&db, &config.storage)?;
         // (read once, and again when the shares change: this service sees
         // them change)
         let checkpoints = SharedCheckpoints::new(&config.storage.root)?.cached();
-        Self::build(db, files, Some(Arc::new(checkpoints))).await
+        Self::build(db, driver, staging, Some(Arc::new(checkpoints))).await
     }
 
-    /// The service of `db` and `files`.
-    pub async fn new(db: Database, files: Arc<FileStore>) -> io::Result<Self> {
-        Self::build(db, files, None).await
+    /// The service of `db` and what `driver` holds (`staging` is the staging
+    /// directory of the store).
+    pub async fn new(
+        db: Database,
+        driver: Arc<dyn LayerStore>,
+        staging: PathBuf,
+    ) -> io::Result<Self> {
+        Self::build(db, driver, staging, None).await
     }
 
-    /// The service of `db` and `files`, which also gives the pieces of the
-    /// checkpoints that `checkpoints` shares, and announces them.
+    /// [`StoreService::new`], which also gives the pieces of the checkpoints
+    /// that `checkpoints` shares, and announces them.
     pub async fn with_checkpoints(
         db: Database,
-        files: Arc<FileStore>,
+        driver: Arc<dyn LayerStore>,
+        staging: PathBuf,
         checkpoints: Arc<SharedCheckpoints>,
     ) -> io::Result<Self> {
-        Self::build(db, files, Some(checkpoints)).await
+        Self::build(db, driver, staging, Some(checkpoints)).await
     }
 
     async fn build(
         db: Database,
-        files: Arc<FileStore>,
+        driver: Arc<dyn LayerStore>,
+        staging: PathBuf,
         checkpoints: Option<Arc<SharedCheckpoints>>,
     ) -> io::Result<Self> {
-        let objects = files.root().to_path_buf();
         let chunks = Arc::new(chunk_provider::StorageChunkProvider::new(
-            files.clone(),
+            driver.clone(),
             db.clone(),
         ));
         let serves_content = crate::storage_driver::local_capabilities().serve_content;
@@ -489,7 +501,8 @@ impl StoreService {
                 db,
                 serves_content,
                 chunks,
-                objects,
+                driver,
+                staging,
                 checkpoints,
                 looking: tokio::sync::Mutex::new(()),
                 shared: Mutex::new(shared),
@@ -739,14 +752,14 @@ impl StoreService {
             .image_metadata(&digests)
             .await
             .map_err(|e| unavailable(&e))?;
-        let objects = self.inner.objects.clone();
+        let staging = self.inner.staging.clone();
         tokio::task::spawn_blocking(move || {
             texts
                 .into_iter()
                 .map(|text| {
                     text.map(|text| {
                         let fd = velarx_content::pull::unnamed::read_only_unnamed(
-                            &objects,
+                            &staging,
                             text.as_bytes(),
                         )?;
                         Ok(ChunkFile {
@@ -792,10 +805,10 @@ impl StoreService {
         };
         let id = digest.hex();
         let id = id.as_str();
-        let (objects, id) = (self.inner.objects.clone(), id.to_string());
+        let (driver, id) = (self.inner.driver.clone(), id.to_string());
         let max = max.min(velarx_content::fetcher::fetch::PROFILE_MAX_BYTES);
         tokio::task::spawn_blocking(move || {
-            let (file, length) = read_profile(&objects, &id)?;
+            let (file, length) = read_profile(&*driver, &id)?;
             (length <= max).then(|| (OwnedFd::from(file), length))
         })
         .await
@@ -838,10 +851,10 @@ impl StoreService {
         let Some(text) = SignedRecord::encoded(records, max) else {
             return Ok(None);
         };
-        let objects = self.inner.objects.clone();
+        let staging = self.inner.staging.clone();
         let length = text.len() as u64;
         let file = tokio::task::spawn_blocking(move || {
-            velarx_content::pull::unnamed::read_only_unnamed(&objects, &text)
+            velarx_content::pull::unnamed::read_only_unnamed(&staging, &text)
         })
         .await
         .map_err(|e| unavailable(&e))?
@@ -914,13 +927,13 @@ impl StoreService {
         make: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
         max: u64,
     ) -> Result<Option<(OwnedFd, u64)>, StoreError> {
-        let objects = self.inner.objects.clone();
+        let staging = self.inner.staging.clone();
         tokio::task::spawn_blocking(move || {
             let index = make()?;
             if index.len() as u64 > max {
                 return None;
             }
-            let fd = velarx_content::pull::unnamed::read_only_unnamed(&objects, &index)
+            let fd = velarx_content::pull::unnamed::read_only_unnamed(&staging, &index)
                 .map_err(|e| warn!("store service: cannot hold an index: {e}"))
                 .ok()?;
             Some((fd, index.len() as u64))
@@ -1073,16 +1086,15 @@ impl ShareWrites {
 /// The startup profile of the image `id` next to its record, when it is one:
 /// the file, and the number of bytes that were checked.
 #[cfg(feature = "fuse")]
-fn read_profile(objects: &Path, id: &str) -> Option<(std::fs::File, u64)> {
-    use velarx_fuse::{composefs, profile};
-    let path = composefs::profile_path(objects, id);
-    let file = std::fs::File::open(path).ok()?;
+fn read_profile(driver: &dyn LayerStore, id: &str) -> Option<(std::fs::File, u64)> {
+    use velarx_fuse::profile;
+    let file = driver.profile(id)?;
     let text = profile::read_from(&file)?;
     (!profile::parse(&text, usize::MAX).is_empty()).then_some((file, text.len() as u64))
 }
 
 #[cfg(not(feature = "fuse"))]
-fn read_profile(_: &Path, _: &str) -> Option<(std::fs::File, u64)> {
+fn read_profile(_: &dyn LayerStore, _: &str) -> Option<(std::fs::File, u64)> {
     None
 }
 
@@ -1611,6 +1623,20 @@ pub async fn connect(socket: &Path) -> io::Result<zlink::Connection<zlink::tokio
 mod tests {
     use super::*;
 
+    /// What a service of the store in `dir` is made from: its driver (no
+    /// container is made on it) and its staging directory.
+    fn made_of(dir: &Path, db: &Database) -> (Arc<dyn LayerStore>, PathBuf) {
+        let config = velarx_config::StorageConfig {
+            root: dir.to_path_buf(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(config.staging_dir()).unwrap();
+        (
+            crate::storage_driver::serving(db, &config).unwrap(),
+            config.staging_dir(),
+        )
+    }
+
     /// The text a service sends for `GetInterfaceDescription` (the file,
     /// embedded) is what the descriptors of the types and methods say.
     #[test]
@@ -1708,8 +1734,10 @@ mod tests {
         use std::os::unix::fs::FileExt;
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("db.sqlite")).await.unwrap();
-        let files = Arc::new(FileStore::new(dir.path().join("files")).unwrap());
-        let service = StoreService::new(db.clone(), files).await.unwrap();
+        let (driver, staging) = made_of(dir.path(), &db);
+        let service = StoreService::new(db.clone(), driver, staging)
+            .await
+            .unwrap();
         let digest =
             velarx_types::digest::Digest::of(velarx_types::digest::Algorithm::Sha256, b"m");
         for (reference, signatures) in [
@@ -1767,8 +1795,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("db.sqlite");
         let reader = Database::open(&db_path).await.unwrap();
-        let files = Arc::new(FileStore::new(dir.path().join("files")).unwrap());
-        let service = StoreService::new(reader, files).await.unwrap();
+        let (driver, staging) = made_of(dir.path(), &reader);
+        let service = StoreService::new(reader, driver, staging).await.unwrap();
         let seen = Arc::new(Seen {
             scans: std::sync::atomic::AtomicUsize::new(0),
             idle: tokio::sync::watch::channel(()).0,
@@ -1843,10 +1871,10 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let db_path = dir.path().join("db.sqlite");
                 let db = Database::open(&db_path).await.unwrap();
-                let files = Arc::new(FileStore::new(dir.path().join("files")).unwrap());
+                let (driver, staging) = made_of(dir.path(), &db);
                 let shared = Arc::new(SharedCheckpoints::new(dir.path()).unwrap());
                 let shares = shared.shares_dir().to_path_buf();
-                let service = StoreService::with_checkpoints(db, files, shared)
+                let service = StoreService::with_checkpoints(db, driver, staging, shared)
                     .await
                     .unwrap();
                 let socket = dir.path().join("store.sock");

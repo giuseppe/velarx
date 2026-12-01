@@ -311,37 +311,6 @@ fn walk_tree<'a>(
     Ok(())
 }
 
-/// The objects a squash reads, as (key, size) each once, in the order it
-/// reads them: what a driver behind a socket reads ahead in one call.
-fn objects_read(tree: &MergedTree, upper: Option<&Upper>) -> Vec<(String, u64)> {
-    let mut seen = HashSet::new();
-    let mut linked = HashSet::new();
-    let mut objects = Vec::new();
-    let _ = walk_tree(tree, upper, |step| {
-        let Step::Node { node, idx, .. } = step else {
-            return Ok(());
-        };
-        let e = &node.entry;
-        // (a hard link after the first is no read)
-        if e.entry_type != TocEntryType::Dir && node.nlink > 1 && !linked.insert(idx) {
-            return Ok(());
-        }
-        if matches!(
-            e.entry_type,
-            TocEntryType::Reg | TocEntryType::Hardlink | TocEntryType::Chunk
-        ) && e.size > 0
-        {
-            if let Some(key) = e.verity() {
-                if seen.insert(key.clone()) {
-                    objects.push((key, e.size));
-                }
-            }
-        }
-        Ok(())
-    });
-    objects
-}
-
 /// Write the tar of `tree` to `out`, parents before their children and
 /// the names in order, starting with the root directory (`./`, the one of
 /// the changes if they have one).  With the `upper` changes applied: what
@@ -353,10 +322,6 @@ pub(super) fn write_tree(
     upper: Option<&Upper>,
     out: &mut dyn Out,
 ) -> io::Result<()> {
-    // (the files are read in the order of the walk: a driver behind a
-    // socket reads the next ones in the same call)
-    let ahead = objects.ordered(&mut || objects_read(tree, upper));
-    let objects = ahead.as_deref().unwrap_or(objects);
     let mut links = HashMap::new();
     let mut written: HashSet<usize> = HashSet::new();
     match upper.and_then(|u| Some((u, u.root_entry.as_ref()?))) {
@@ -493,71 +458,6 @@ mod tests {
         let e = write_tree_to(&tree, &Spooled(empty), None, &mut Vec::new()).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::NotFound);
         assert!(e.to_string().contains("etc/a"), "{e}");
-    }
-
-    /// The files of a squash are asked for in the order the tar writes them,
-    /// each content once, in one list given to a reader that reads ahead, and
-    /// that reader's objects are the ones written.
-    #[test]
-    fn test_the_squash_gives_the_order_of_its_reads_to_the_objects() {
-        use std::sync::{Arc, Mutex};
-        struct Ahead {
-            store: Arc<FileStore>,
-            order: Mutex<Vec<Vec<(String, u64)>>>,
-            alone: Mutex<usize>,
-        }
-        struct Taken(Arc<Ahead>);
-        impl ObjectOpener for Taken {
-            fn object_file(&self, key: &str, size: u64) -> io::Result<std::fs::File> {
-                self.0.store.object_file(key, size)
-            }
-        }
-        impl ObjectOpener for Ahead {
-            fn object_file(&self, key: &str, size: u64) -> io::Result<std::fs::File> {
-                *self.alone.lock().unwrap() += 1;
-                self.store.object_file(key, size)
-            }
-            fn ordered(
-                &self,
-                order: &mut dyn FnMut() -> Vec<(String, u64)>,
-            ) -> Option<Arc<dyn ObjectOpener>> {
-                self.order.lock().unwrap().push(order());
-                Some(Arc::new(Taken(Arc::new(Ahead {
-                    store: self.store.clone(),
-                    order: Mutex::default(),
-                    alone: Mutex::default(),
-                }))))
-            }
-        }
-        let d = tempfile::tempdir().unwrap();
-        let store = Arc::new(FileStore::new(d.path().join("s")).unwrap());
-        let entries = vec![
-            entry("a", TocEntryType::Dir),
-            file(&store, "a/z", b"zed"),
-            file(&store, "a/b", b"bee"),
-            file(&store, "a/same", b"zed"),
-            entry("c", TocEntryType::Dir),
-            file(&store, "c/d", b"dee"),
-            entry("empty", TocEntryType::Reg),
-        ];
-        let tree = MergedTree::build_entries(&[&entries]).unwrap();
-        let ahead = Ahead {
-            store: store.clone(),
-            order: Mutex::default(),
-            alone: Mutex::default(),
-        };
-        let mut out = Vec::new();
-        write_tree_to(&tree, &ahead, None, &mut out).unwrap();
-        let mut direct = Vec::new();
-        write_tree_to(&tree, &*store, None, &mut direct).unwrap();
-        assert_eq!(out, direct);
-        let lists = ahead.order.lock().unwrap();
-        assert_eq!(lists.len(), 1, "one list for the walk");
-        let sizes: Vec<u64> = lists[0].iter().map(|(_, s)| *s).collect();
-        assert_eq!(sizes, [3, 3, 3], "names in order: a/b, a/same (= a/z), c/d");
-        let keys: HashSet<&String> = lists[0].iter().map(|(k, _)| k).collect();
-        assert_eq!(keys.len(), 3, "each content once: {lists:?}");
-        assert_eq!(*ahead.alone.lock().unwrap(), 0, "nothing is read alone");
     }
 
     #[test]

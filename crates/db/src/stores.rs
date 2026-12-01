@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{OpenFlags, OptionalExtension};
+use rusqlite::OpenFlags;
 use tokio_rusqlite::Connection;
 
 use super::{
@@ -119,10 +119,8 @@ impl Database {
     /// image stores under it.  An additional store that is busy (its
     /// database has a write-ahead log or a journal: another velarx runs on
     /// it, or one ended and left it) is skipped with a warning; one that
-    /// cannot be used otherwise (absent, of another schema version, or
-    /// made with another storage driver than composefs, the only one
-    /// whose content this velarx reads) fails the open and the error
-    /// names it.
+    /// cannot be used otherwise (absent, or of another schema version)
+    /// fails the open and the error names it.
     pub async fn open_store(storage: &velarx_config::StorageConfig) -> DbResult<Self> {
         let main = Database::open(storage.database_path()).await?;
         let own = std::fs::canonicalize(&storage.root).ok();
@@ -145,49 +143,18 @@ impl Database {
                 );
                 continue;
             }
-            let refuse = |cause: String| {
-                other(format!(
-                    "additional image store {}: {cause} (to start without it, \
-                     remove it from [storage] additional_image_stores)",
-                    root.display()
-                ))
-            };
             let db = Database::open_read_only(&root.join("db.sqlite"))
                 .await
-                .map_err(|e| refuse(e.to_string()))?;
-            let theirs = db
-                .recorded_driver()
-                .await
-                .map_err(|e| refuse(e.to_string()))?;
-            if theirs != velarx_config::STORAGE_DRIVER {
-                return Err(refuse(format!(
-                    "it was made with the storage driver {theirs:?}; this velarx \
-                     reads composefs stores only"
-                )));
-            }
+                .map_err(|e| {
+                    other(format!(
+                        "additional image store {}: {e} (to start without it, \
+                         remove it from [storage] additional_image_stores)",
+                        root.display()
+                    ))
+                })?;
             more.push(db);
         }
         Ok(main.with_additional(more))
-    }
-
-    /// The storage driver the store was made with (`store_settings`): a
-    /// store that has not recorded one was made before the driver was
-    /// recorded, when `composefs` was the only one.
-    pub async fn recorded_driver(&self) -> DbResult<String> {
-        let recorded: Option<String> = self
-            .conn
-            .call(|conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT value FROM store_settings WHERE key = 'driver'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
-            })
-            .await
-            .map_err(DbError::Sqlite)?;
-        Ok(recorded.unwrap_or_else(|| velarx_config::STORAGE_DRIVER.to_string()))
     }
 
     /// The layer, of this store only (not of the read-only stores).
@@ -201,6 +168,15 @@ impl Database {
     /// of these layers are complete" from.
     pub async fn get_own_layer_states(&self, keys: &[LayerKey]) -> DbResult<Vec<LayerState>> {
         self.get_layer_states_here(keys).await
+    }
+
+    /// The roots of the additional stores whose databases are under this
+    /// one: what the storage driver is asked to open.
+    pub fn additional_roots(&self) -> Vec<std::path::PathBuf> {
+        self.more
+            .iter()
+            .filter_map(|d| Some(d.path()?.parent()?.to_path_buf()))
+            .collect()
     }
 
     /// This database, with the read-only stores' under it.
@@ -464,6 +440,16 @@ impl Database {
         Ok(self)
     }
 
+    /// The root of the additional store that has the layer, none when this
+    /// store has it (or no store does).
+    pub async fn additional_root_of(&self, digest: &LayerKey) -> Option<std::path::PathBuf> {
+        let owner = self.layer_owner(digest).await.ok()?;
+        if std::ptr::eq(owner, self) {
+            return None;
+        }
+        Some(owner.path()?.parent()?.to_path_buf())
+    }
+
     pub async fn get_layer(&self, digest: &LayerKey) -> DbResult<LayerRecord> {
         self.layer_owner(digest).await?.get_layer_here(digest).await
     }
@@ -530,19 +516,19 @@ impl Database {
         Ok(false)
     }
 
-    /// Where the content of the file `digest` is in the store whose objects
-    /// are `objects` when it has no object of it: the layer whose EROFS
+    /// Where the content of the file `digest` is in the store `root` when it
+    /// has no object of it: the layer whose EROFS
     /// image there holds it and the extent.  Only that store answers (this
     /// one or a read-only one): the image to open is the one of its layer in
     /// the same store, whatever the others hold under that layer's id.
     pub async fn inlined_file_in(
         &self,
-        objects: &Path,
+        root: &Path,
         digest: &str,
     ) -> DbResult<Option<(LayerKey, InlinedFile)>> {
         let store = std::iter::once(self)
             .chain(self.more.iter())
-            .find(|db| db.path().map(|p| p.with_file_name("objects")).as_deref() == Some(objects));
+            .find(|db| db.path().and_then(Path::parent) == Some(root));
         match store {
             Some(db) => db.inlined_file_here(digest).await,
             None => Ok(None),
@@ -709,25 +695,17 @@ mod tests {
         assert_eq!(both.get_own_layer_states(&[key(1)]).await.unwrap().len(), 1);
     }
 
-    /// An additional store is used only when it was made with composefs
-    /// (one that records no driver was); any other fails the open, as does
-    /// one that cannot be opened, and the error names it.  A busy one is
-    /// skipped and the others are still used.
+    /// An additional store that cannot be opened fails the open, and the
+    /// error names it.  A busy one is skipped and the others are still
+    /// used.
     #[tokio::test]
     async fn an_unusable_additional_store_is_refused_a_busy_one_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let store = |name: &str| dir.path().join(name);
-        for (name, driver) in [
-            ("old", None),
-            ("same", Some("composefs")),
-            ("other", Some("vfs")),
-        ] {
+        for name in ["old", "same"] {
             std::fs::create_dir_all(store(name)).unwrap();
             let db = Database::open(store(name).join("db.sqlite")).await.unwrap();
             db.insert_image(&image(name)).await.unwrap();
-            if let Some(d) = driver {
-                db.store_setting("driver", d).await.unwrap();
-            }
             db.checkpoint().await.unwrap();
         }
         std::fs::create_dir_all(store("main")).unwrap();
@@ -741,22 +719,16 @@ mod tests {
             .unwrap();
         assert!(db.get_image("old").await.is_ok());
         assert!(db.get_image("same").await.is_ok());
-        let e = Database::open_store(&storage(&["same", "other"]))
-            .await
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(e.contains("other") && e.contains("\"vfs\""), "{e}");
-        assert!(
-            e.contains("remove it from [storage] additional_image_stores"),
-            "{e}"
-        );
         let e = Database::open_store(&storage(&["nowhere"]))
             .await
             .err()
             .unwrap()
             .to_string();
         assert!(e.contains("nowhere"), "{e}");
+        assert!(
+            e.contains("remove it from [storage] additional_image_stores"),
+            "{e}"
+        );
         // A busy store (its owner has changes in the log) is skipped.
         let owner = Database::open(store("same").join("db.sqlite"))
             .await
@@ -887,12 +859,12 @@ mod tests {
             .await
             .unwrap();
         let db = main.with_additional(vec![Database::open_read_only(&ro_path).await.unwrap()]);
-        let (own_objects, ro_objects) = (dir.path().join("objects"), dir.path().join("ro/objects"));
-        let found = |objects: &Path, d: &[u8]| {
+        let (own_root, ro_root) = (dir.path().to_path_buf(), dir.path().join("ro"));
+        let found = |root: &Path, d: &[u8]| {
             let db = db.clone();
-            let (objects, digest) = (objects.to_path_buf(), file(d, 0).digest);
+            let (root, digest) = (root.to_path_buf(), file(d, 0).digest);
             async move {
-                db.inlined_file_in(&objects, &digest)
+                db.inlined_file_in(&root, &digest)
                     .await
                     .unwrap()
                     .map(|(layer, f)| (layer, f.offset))
@@ -900,11 +872,11 @@ mod tests {
         };
         // (each store answers for itself, with the layer and the offset of
         // its own row: the same file is in both)
-        assert_eq!(found(&own_objects, b"a").await, Some((own, 0)));
-        assert_eq!(found(&ro_objects, b"a").await, Some((theirs, 8)));
-        assert_eq!(found(&own_objects, b"b").await, None);
-        assert_eq!(found(&ro_objects, b"b").await, Some((theirs, 16)));
-        assert_eq!(found(&ro_objects, b"c").await, None);
+        assert_eq!(found(&own_root, b"a").await, Some((own, 0)));
+        assert_eq!(found(&ro_root, b"a").await, Some((theirs, 8)));
+        assert_eq!(found(&own_root, b"b").await, None);
+        assert_eq!(found(&ro_root, b"b").await, Some((theirs, 16)));
+        assert_eq!(found(&ro_root, b"c").await, None);
         assert_eq!(found(&dir.path().join("elsewhere"), b"a").await, None);
     }
 

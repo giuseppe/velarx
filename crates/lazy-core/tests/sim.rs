@@ -35,7 +35,6 @@ enum Task {
     Prepare(PullId),
     Fetch(GroupId),
     Commit(LayerId),
-    Stage(PullId),
     Image(PullId),
     /// What ran for a cancelled pull is being stopped
     Stop(PullId),
@@ -84,14 +83,13 @@ const PULLS: u32 = 4;
 const LAYERS: u32 = 5;
 
 impl World {
-    fn new(seed: u64, driver_pulls: bool) -> Self {
+    fn new(seed: u64) -> Self {
         let cfg = Cfg {
             completers: 2,
             retries: true,
             retry_max: 4,
             fetches: 2,
             boosted_fetches: 3,
-            driver_pulls,
             quiet: 1000,
         };
         Self {
@@ -149,12 +147,13 @@ impl World {
                 Action::Prepare(p) => self.tasks.push(Task::Prepare(p)),
                 Action::Fetch(g) => self.tasks.push(Task::Fetch(g)),
                 Action::CommitLayer(l) => self.tasks.push(Task::Commit(l)),
-                Action::DriverPull(p) => self.tasks.push(Task::Stage(p)),
                 Action::CommitImage(p) => self.tasks.push(Task::Image(p)),
                 Action::Wake(at) => self.tasks.push(Task::Wake(at)),
                 Action::Abort(Work::Pull(p)) => {
                     self.cancelled.insert(p);
-                    self.forget_tasks(|t| matches!(t, Task::Prepare(q) | Task::Stage(q) | Task::Image(q) if *q == p));
+                    self.forget_tasks(
+                        |t| matches!(t, Task::Prepare(q) | Task::Image(q) if *q == p),
+                    );
                     self.tasks.push(Task::Stop(p));
                 }
                 Action::Abort(Work::Group(g)) => {
@@ -238,8 +237,8 @@ impl World {
                     *failed += 1;
                 }
             }
-            Action::Prepare(p) | Action::DriverPull(p) | Action::CommitImage(p) => {
-                let runs = |t: &&Task| matches!(t, Task::Prepare(q) | Task::Stage(q) | Task::Image(q) if q == p);
+            Action::Prepare(p) | Action::CommitImage(p) => {
+                let runs = |t: &&Task| matches!(t, Task::Prepare(q) | Task::Image(q) if q == p);
                 let running = self.tasks.iter().find(runs);
                 assert_eq!(running, None, "seed {seed}: {action:?} while it runs");
             }
@@ -347,16 +346,6 @@ impl World {
                     self.tell(Event::Done(Work::Layer(l), Ok(())), seed);
                 }
             }
-            Task::Stage(p) => {
-                if fails {
-                    self.tell(Event::Done(Work::Pull(p), Err(class)), seed);
-                } else {
-                    let layers = self.lacks.get(&p).cloned().unwrap_or_default();
-                    self.stored.extend(layers);
-                    self.tries.entry(p).or_default().1 = true;
-                    self.tell(Event::Done(Work::Pull(p), Ok(())), seed);
-                }
-            }
             Task::Image(p) => {
                 if fails {
                     self.tell(Event::Done(Work::Pull(p), Err(class)), seed);
@@ -451,8 +440,8 @@ impl World {
     }
 }
 
-fn run(seed: u64, driver_pulls: bool) {
-    let mut w = World::new(seed, driver_pulls);
+fn run(seed: u64) {
+    let mut w = World::new(seed);
     for _ in 0..300 {
         if w.rng.chance(1) {
             w.die();
@@ -501,13 +490,6 @@ fn run(seed: u64, driver_pulls: bool) {
 #[test]
 fn the_rules_hold_whatever_the_world_answers() {
     for seed in 1..=3_000 {
-        run(seed, false);
-    }
-}
-
-#[test]
-fn the_rules_hold_when_the_driver_pulls_the_layers() {
-    for seed in 1..=3_000 {
-        run(seed, true);
+        run(seed);
     }
 }

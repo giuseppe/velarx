@@ -91,7 +91,7 @@ fn factory() -> Factory {
     Box::new(|dir| {
         Box::pin(async move {
             let db = Database::open(dir.join("db")).await.unwrap();
-            let store = Arc::new(FileStore::new(dir.join("objects")).unwrap());
+            let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(&dir)).unwrap());
             let staging = dir.join("staging");
             let make = |options: ComposefsOptions| {
                 Arc::new(ComposefsDriver::new(
@@ -112,7 +112,7 @@ fn factory() -> Factory {
                 kernel: Some(make(ComposefsOptions::for_mode(
                     "auto",
                     server(&dir),
-                    store.root(),
+                    cfs::root_of(store.root()),
                 ))),
                 db,
                 store,

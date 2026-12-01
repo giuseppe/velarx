@@ -3,29 +3,29 @@
 //! to hand over to the services that give them to others.
 //!
 //! Chunks can be served from:
-//! 1. File store (complete files stored by file digest)
+//! 1. The files the driver holds (stored by file digest)
 //! 2. Database chunk_locations (extract chunk from stored file at offset)
 //!
 //! A file of a layer whose EROFS image holds it (`layers.inline`) is served
-//! as a range of that image, as an object is a file: the content of a digest
-//! is found as `velarx_graph::objects::find_content` does, store by store.
+//! as a range of that image, as an object is a file: the driver gives the
+//! content of a digest as a range of a file (`LayerStore::open_file`).
 
+use crate::storage_driver::LayerStore;
 use std::sync::Arc;
 use velarx_db::{ChunkLocation, Database};
-use velarx_graph::objects::find_content;
-use velarx_storage::{ChunkFile, FileStore, MAX_SERVED_BYTES};
+use velarx_storage::{ChunkFile, MAX_SERVED_BYTES};
 use velarx_types::digest::Digest;
 
 /// The chunks and files of the stores, as the store service gives them
 pub struct StorageChunkProvider {
-    file_store: Arc<FileStore>,
+    driver: Arc<dyn LayerStore>,
     db: Database,
 }
 
 impl StorageChunkProvider {
     /// Create a new StorageChunkProvider
-    pub fn new(file_store: Arc<FileStore>, db: Database) -> Self {
-        Self { file_store, db }
+    pub fn new(driver: Arc<dyn LayerStore>, db: Database) -> Self {
+        Self { driver, db }
     }
 
     /// The files that hold `digests` (a file, or a chunk of a file), if the
@@ -55,41 +55,35 @@ impl StorageChunkProvider {
                 (d, location)
             })
             .collect();
-        let (files, db) = (self.file_store.clone(), self.db.clone());
+        let driver = self.driver.clone();
         tokio::task::spawn_blocking(move || {
             wanted
                 .into_iter()
-                .map(|(digest, location)| Self::opened(&db, &files, &digest, location))
+                .map(|(digest, location)| Self::opened(&*driver, &digest, location))
                 .collect()
         })
         .await
         .unwrap_or_default()
     }
 
-    /// The range of a file that is the content of the file `key`, if the
-    /// stores have it.
-    fn held(db: &Database, files: &FileStore, key: &str) -> Option<ChunkFile> {
-        find_content("chunks", db, files, key)
-            .and_then(|content| content.range("chunks"))
-            .ok()
-    }
-
     /// The file of `digest`: the whole file the stores have by that digest
     /// (an object, or the file of the image of a layer), else the piece of a
     /// file `location` says.  Blocking.
     fn opened(
-        db: &Database,
-        files: &FileStore,
+        driver: &dyn LayerStore,
         digest: &Digest,
         location: Option<ChunkLocation>,
     ) -> Option<ChunkFile> {
         let max = MAX_SERVED_BYTES as u64;
-        let whole = Self::held(db, files, &digest.to_string()).filter(|w| w.len <= max);
+        let whole = driver
+            .open_file(&digest.to_string())
+            .ok()
+            .filter(|w| w.len <= max);
         if whole.is_some() {
             return whole;
         }
         let loc = location.filter(|loc| loc.size <= max)?;
-        let held = Self::held(db, files, &loc.file_digest)?;
+        let held = driver.open_file(&loc.file_digest).ok()?;
         let end = loc.offset.checked_add(loc.size)?;
         (held.len >= end).then_some(ChunkFile {
             file: held.file,
@@ -102,8 +96,26 @@ impl StorageChunkProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage_driver::composefs::options_for_tests;
+    use crate::storage_driver::ComposefsDriver;
     use std::io::{Read, Seek, SeekFrom};
     use tempfile::tempdir;
+    use velarx_fuse::composefs::pool_dir;
+    use velarx_storage::FileStore;
+
+    /// The provider of the files of the store in `dir` (the pool `files`
+    /// has), as the driver serves them.
+    fn provider_of(dir: &std::path::Path, db: Database) -> (StorageChunkProvider, FileStore) {
+        let files = FileStore::new(pool_dir(dir)).unwrap();
+        let driver = ComposefsDriver::new(
+            db.clone(),
+            Arc::new(FileStore::new(pool_dir(dir)).unwrap()),
+            dir.join("staging"),
+            velarx_storage::VerityMode::Off,
+            options_for_tests(dir),
+        );
+        (StorageChunkProvider::new(Arc::new(driver), db), files)
+    }
 
     /// The file that holds `digest`.
     async fn open(provider: &StorageChunkProvider, digest: &str) -> Option<ChunkFile> {
@@ -123,13 +135,11 @@ mod tests {
     #[tokio::test]
     async fn test_storage_chunk_provider() {
         let dir = tempdir().unwrap();
-        let file_store = Arc::new(FileStore::new(dir.path()).unwrap());
         let db = Database::open(dir.path().join("test.db")).await.unwrap();
-
-        let provider = StorageChunkProvider::new(file_store.clone(), db);
+        let (provider, files) = provider_of(dir.path(), db);
 
         let data = b"Hello, world!";
-        let digest = file_store
+        let digest = files
             .put(velarx_types::digest::Algorithm::Sha256, data)
             .unwrap();
 
@@ -139,10 +149,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_chunk_not_found() {
         let dir = tempdir().unwrap();
-        let file_store = Arc::new(FileStore::new(dir.path()).unwrap());
         let db = Database::open(dir.path().join("test.db")).await.unwrap();
-
-        let provider = StorageChunkProvider::new(file_store, db);
+        let (provider, _) = provider_of(dir.path(), db);
 
         assert!(read(&provider, "sha256:nonexistent").await.is_none());
     }
@@ -151,12 +159,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_only_a_digest_is_looked_up() {
         let dir = tempdir().unwrap();
-        let files = dir.path().join("files");
-        std::fs::create_dir_all(dir.path().join("secret")).unwrap();
-        std::fs::write(dir.path().join("secret").join("x"), b"secret").unwrap();
-        let file_store = Arc::new(FileStore::new(&files).unwrap());
+        let secret = dir.path().join("composefs").join("secret");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("x"), b"secret").unwrap();
         let db = Database::open(dir.path().join("test.db")).await.unwrap();
-        let provider = StorageChunkProvider::new(file_store, db);
+        let (provider, _) = provider_of(dir.path(), db);
         for bad in [
             "../secret",
             "sha256:../secret",
@@ -174,15 +181,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_what_is_too_big_for_a_peer_is_not_read() {
         let dir = tempdir().unwrap();
-        let file_store = Arc::new(FileStore::new(dir.path().join("files")).unwrap());
         let db = Database::open(dir.path().join("test.db")).await.unwrap();
-        let provider = StorageChunkProvider::new(file_store.clone(), db);
+        let (provider, files) = provider_of(dir.path(), db);
         let big = vec![3u8; MAX_SERVED_BYTES + 1];
-        let in_store = file_store
+        let in_store = files
             .put(velarx_types::digest::Algorithm::Sha256, &big)
             .unwrap();
         assert!(open(&provider, &in_store).await.is_none());
-        let ok = file_store
+        let ok = files
             .put(
                 velarx_types::digest::Algorithm::Sha256,
                 &big[..MAX_SERVED_BYTES],
@@ -200,8 +206,7 @@ mod tests {
         use velarx_storage::VerityHasher;
         use velarx_types::digest::Algorithm;
         let dir = tempdir().unwrap();
-        let objects = dir.path().join("objects");
-        let file_store = Arc::new(FileStore::new(&objects).unwrap());
+        let objects = pool_dir(dir.path());
         let db = Database::open(dir.path().join("db.sqlite")).await.unwrap();
         let sha = |b: &[u8]| Digest::of(Algorithm::Sha256, b);
         let mut hasher = VerityHasher::new(Algorithm::Sha256);
@@ -252,7 +257,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let provider = StorageChunkProvider::new(file_store, db);
+        let (provider, _) = provider_of(dir.path(), db);
         assert_eq!(read(&provider, &file).await.unwrap(), b"hello world");
         assert_eq!(read(&provider, &chunk.to_string()).await.unwrap(), b"world");
     }

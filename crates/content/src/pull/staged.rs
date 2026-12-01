@@ -16,13 +16,15 @@
 //!                         are fetched into it), and for a lazily staged
 //!                         layer layer.json (written last: the publish
 //!                         point), tarsplit.zst, toc.zst (the table as
-//!                         the registry sent it)
+//!                         the registry sent it), token (what the image
+//!                         servers of its containers show to ask for its
+//!                         files: [`Staging::layer_token`])
 //! composefs/              the EROFS images of the staged layers, moved to
 //!                         the store's `composefs/` with the layer's commit
-//!                         (`objects` beside it, never made, stands for the
+//!                         (`composefs/objects`, never filled, stands for the
 //!                         objects of that store: [`Staging::objects_stand_in`])
 //! pulls/<id>/             one per pulling image (the manifest digest's hex):
-//!                         pull.json, state.json, progress.json, lease, token
+//!                         pull.json, state.json, progress.json, lease
 //! ```
 //!
 //! Everything per pull is written once with a rename (the publish point) and
@@ -513,13 +515,16 @@ impl Staging {
                 ))?;
             }
         }
-        // (an image is `layer-<stem>.<format>`)
+        // (an image is `layer-<stem>.<format>`; the stand-in for the objects
+        // is a directory that is none)
+        let stand_in = self.objects_stand_in();
         for name in names(COMPOSEFS) {
+            let path = self.base.join(COMPOSEFS).join(&name);
             let stem = name
                 .strip_prefix("layer-")
                 .and_then(|n| n.split('.').next());
-            if !stem.is_some_and(|stem| kept.contains(stem)) {
-                removed(std::fs::remove_file(self.base.join(COMPOSEFS).join(&name)))?;
+            if path != stand_in && !stem.is_some_and(|stem| kept.contains(stem)) {
+                removed(std::fs::remove_file(path))?;
             }
         }
         velarx_base::ipc::create_private_dirs(&self.base)?;
@@ -623,11 +628,11 @@ impl Staging {
         }
     }
 
-    /// A path that stands for the `objects` directory of a store whose
-    /// `composefs/` is that of the area: the EROFS images of the staged
-    /// layers (`fuse::composefs::layer_image_path`).
+    /// A path that stands for the objects of a store whose `composefs/` is
+    /// that of the area: the EROFS images of the staged layers
+    /// (`fuse::composefs::layer_image_path`).
     pub fn objects_stand_in(&self) -> PathBuf {
-        self.base.join("objects")
+        velarx_fuse::composefs::pool_dir(&self.base)
     }
 
     fn layers_dir(&self) -> PathBuf {
@@ -697,6 +702,7 @@ impl Staging {
         // (`layer.json` is the publish point: without it, nothing reads the
         // table and the tar-split, which a publish cut short left)
         barrier.write(&dir.join("tarsplit.zst"), layer.tarsplit)?;
+        barrier.write(&dir.join("token"), velarx_base::random::token().as_bytes())?;
         barrier.write(&dir.join("toc.zst"), layer.toc_z)?;
         barrier.publish(
             &dir.join("layer.json"),
@@ -828,11 +834,6 @@ impl Staging {
             })
             .map_err(io::Error::other)?,
         )?;
-        // (the token of its image servers: `Self::token`)
-        barrier.write(
-            &new.path().join("token"),
-            velarx_base::random::token().as_bytes(),
-        )?;
         barrier.commit()?;
         let new = new.keep();
         match std::fs::rename(&new, &dir) {
@@ -874,17 +875,18 @@ impl Staging {
         Ok(velarx_sys::flock::Held::new(file))
     }
 
-    /// The token of the pull: what the image servers of its containers are
-    /// handed at their start, and show to the engine that holds the pull
-    /// for each file they ask (`crate::imagefetch`).  Made with the pull,
-    /// readable by its owner only.
-    pub fn token(&self, id: &str) -> io::Result<String> {
-        let text = std::fs::read_to_string(self.image_dir(id).join("token"))?;
+    /// The token of the staged layer `key`: what the image servers of the
+    /// containers of its images are handed at their start, and show to the
+    /// engine that holds the layer for the files they ask
+    /// (`crate::imagefetch`).  Made with the layer, readable by its owner
+    /// only; it goes with the layer.
+    pub fn layer_token(&self, key: &LayerKey) -> io::Result<String> {
+        let text = std::fs::read_to_string(self.layer_dir(key).join("token"))?;
         match text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
             true => Ok(text),
             false => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("the token of the pull {id} is not one"),
+                format!("the token of the layer {key} is not one"),
             )),
         }
     }
@@ -1303,7 +1305,7 @@ mod tests {
             assert_eq!(area.layer(k).unwrap().unwrap().tarsplit().unwrap(), b"ts");
         }
         assert_eq!(area.pull(&p.id).unwrap().unwrap(), p);
-        assert!(area.token(&p.id).is_ok());
+        assert!(keys.iter().all(|k| area.layer_token(k).is_ok()));
     }
 
     /// The table, the tar-split and the table as sent are written before
@@ -1394,11 +1396,16 @@ mod tests {
         let p = pull(1, "latest");
         area.publish_pull(&p).unwrap();
         assert_eq!(area.pull(&p.id).unwrap().unwrap(), p);
-        // a pull has a token of its own, kept when it is joined
-        let token = area.token(&p.id).unwrap();
+        // a layer has a token of its own, kept when it is published again
+        let token = area.layer_token(&key).unwrap();
         assert_eq!(token.len(), 32);
-        area.publish_pull(&p).unwrap();
-        assert_eq!(area.token(&p.id).unwrap(), token);
+        area.publish_layer(&NewLayer {
+            meta,
+            tarsplit: b"ts",
+            toc_z: b"tz",
+        })
+        .unwrap();
+        assert_eq!(area.layer_token(&key).unwrap(), token);
         assert_eq!(area.state(&p.id).unwrap().state, PullState::Queued);
         // nothing is left of the directories a publish makes
         let names: Vec<_> = std::fs::read_dir(area.root().join(PULLS))

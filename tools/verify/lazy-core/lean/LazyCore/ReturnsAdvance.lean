@@ -2,7 +2,7 @@
 -- What this file shows: that `advance` (what can go on now does: the layers whose files are
 -- there are committed, the pulls whose layers are done go on, the groups that fit in the window of
 -- a pull are fetched) and its five loops return.  The three loops that ask for something are
--- bounded: one commit for each layer, one image or driver's pull for each pull, one fetch for each
+-- bounded: one commit for each layer, one image for each pull, one fetch for each
 -- group for each pull (a product of two tables, at most 2^50).
 --
 -- Why it is needed: every event but the start of a container ends with `advance`, so the claim
@@ -33,12 +33,12 @@ namespace LazyCore
 /-- The loop of `advance` over the layers asks for the commit of at most one for each. -/
 @[step] theorem advance_loop2_returns (on64 : OnA64BitMachine)
     (iter : core.slice.iter.IterMut Layer)
-    (back : core.slice.iter.IterMut Layer → core.slice.iter.IterMut Layer) (cfg : Cfg)
+    (back : core.slice.iter.IterMut Layer → core.slice.iter.IterMut Layer)
     (out : alloc.vec.Vec Action) (working committing : Std.Usize) (groups : alloc.vec.Vec Group)
     (i_le : iter.i ≤ iter.slice.val.length)
     (room : out.val.length + (iter.slice.val.length - iter.i) ≤ 2 ^ 63)
     (back_ok : ∀ it', (back it').slice.val.length = it'.slice.val.length) :
-    advance_loop2 iter back cfg out working committing groups ⦃ _ out1 im back2 =>
+    advance_loop2 iter back out working committing groups ⦃ out1 im back2 =>
       out1.val.length ≤ out.val.length + (iter.slice.val.length - iter.i) ∧
       im.slice = iter.slice ∧ ∀ it', (back2 it').slice.val.length = it'.slice.val.length ⦄ := by
   have max_is := usize_max_is on64
@@ -65,8 +65,8 @@ namespace LazyCore
       bookkeeping
   · exact ⟨rfl, i_le, back_ok, by dsimp only; omega⟩
 
-/-- The loop of `advance` over the pulls asks for the commit of the image or the pull of the
-driver of at most one for each, and puts the pulls back in as many. -/
+/-- The loop of `advance` over the pulls asks for the commit of the image of at most one for each,
+and puts the pulls back in as many. -/
 @[step] theorem advance_loop3_returns (on64 : OnA64BitMachine) (iter : core.slice.iter.IterMut Pull)
     (back : core.slice.iter.IterMut Pull → core.slice.iter.IterMut Pull)
     (out : alloc.vec.Vec Action) (layers : alloc.vec.Vec Layer)
@@ -200,7 +200,7 @@ fetch for each group and each pull. -/
   obtain ⟨pulls_fit, layers_fit, groups_fit, starts_fit⟩ := fit
   unfold advance
   -- the working pulls and the layers being committed are counted; the loop over the layers asks
-  -- for commits, the loop over the pulls for images and driver's pulls, the loop over the pulls
+  -- for commits, the loop over the pulls for images, the loop over the pulls
   -- and their groups for fetches; each put what it walked back in as many
   step*
   all_goals bookkeeping

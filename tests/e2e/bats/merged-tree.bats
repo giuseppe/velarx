@@ -51,7 +51,7 @@ PY
             echo "FAIL $image: the pull made no EROFS image of the layer $i"; exit 1
         fi
     done
-    store=$WORKDIR/store/objects
+    store=$WORKDIR/store/composefs/objects
     # (a container reads the files of the image: the kernel's overlay follows
     # the redirects of the stubs into the objects of the store)
     if out=$(sh_ container run --rm --network none "$image" /bin/sh -c 'echo ran' 2>&1) && [ "$out" = ran ]; then

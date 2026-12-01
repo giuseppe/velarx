@@ -224,3 +224,17 @@ path = "fuzz_targets/monitor_call.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "erofs_layer"
+path = "fuzz_targets/erofs_layer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "erofs_index"
+path = "fuzz_targets/erofs_index.rs"
+test = false
+doc = false
+bench = false

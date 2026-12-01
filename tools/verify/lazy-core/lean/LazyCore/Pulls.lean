@@ -687,13 +687,6 @@ theorem stored_test (s : LayerState) :
 instance : DecidableEq LayerState := fun a b => by
   cases a <;> cases b <;> first | exact isTrue rfl | exact isFalse (by intro h; cases h)
 
-/-- The test of the closure `|s| matches!(s, Ready | Stored)` of `advance` answers whether the
-state is `Ready` or `Stored`. -/
-theorem ready_test (s : LayerState) :
-    advance.closure_1.Insts.CoreOpsFunctionFnTupleLayerStateBool.call () s =
-      ok (decide (s = LayerState.Ready ∨ s = LayerState.Stored)) := by
-  cases s <;> rfl
-
 /-- An action that is in what was pushed (`out.val ++ l` is the beginning of the new
 `out'`) was asked for by the step: it is in what `out'` has more than `out`. -/
 theorem asked_if_appended {out out' : alloc.vec.Vec Action} {l : List Action} {a : Action}

@@ -45,7 +45,7 @@
 //!   `owners` the owners of its files, which push, a sealed manifest and the
 //!   check of a start read (`the_identity_of_a_layer_is_a_property_of_the_layer`);
 //! - the bytes of the stored objects are read back through the driver
-//!   (`read_objects`, `open_object`): ranges of an object by its key, a
+//!   (`open_object`): an object by its key, a
 //!   `Missing` error for an object that is not there or a key that names
 //!   none, `Corrupt` for one that is shorter than the index says;
 //! - pulls at the same time of images that share a layer both complete, a cut
@@ -54,7 +54,7 @@
 //!   pulled layer is proved by reading it back from the driver
 //!   (`the_diff_id_is_proved_by_reading_back_from_the_driver`);
 //! - a collection keeps what a live container (its writable layer) and a pull
-//!   in progress use (`Keep::containers`, `Keep::pulls`);
+//!   in progress use (`Keep::pulls`);
 //! - a kernel mount (the status says `kernel mount: yes`) is only for root;
 //! - the root of a container is found by what `Subject::proc_root` makes of
 //!   a `/proc/PID` directory: its `root`, a mount or a link;
@@ -3827,7 +3827,9 @@ pub async fn remove_image_forgets_only_the_image(f: &Factory) {
     let kept = (s.image_state)("kept");
     let marked = (s.image_state)("img");
     let before = s.driver.usage().unwrap();
+    assert_eq!(s.driver.profile("img").is_some(), marked);
     s.driver.remove_image("img").unwrap();
+    assert!(s.driver.profile("img").is_none());
     if marked {
         let after = s.driver.usage().unwrap();
         assert!(
@@ -3894,12 +3896,50 @@ pub async fn leftovers_are_not_what_the_rows_name(f: &Factory) {
         young.orphans.is_empty() && young.stray.is_empty(),
         "{young:?}"
     );
-    // the driver names only its own temporary files, and none of a store it
-    // just filled (and none that is young)
-    let stray = s.driver.leftovers(Duration::from_secs(3600)).await.unwrap();
-    assert!(stray.is_empty(), "{stray:?}");
-    let stray = s.driver.leftovers(Duration::ZERO).await.unwrap();
-    assert!(stray.is_empty(), "{stray:?}");
+    // the driver names the files no row names and its own temporary files,
+    // and none of a store it just filled (and none that is young)
+    let found = s
+        .driver
+        .leftovers(&recorded, Duration::ZERO, false)
+        .await
+        .unwrap();
+    assert!(
+        found.stray.is_empty() && found.orphans.is_empty() && found.gone.is_empty(),
+        "{found:?}"
+    );
+    let young = s
+        .driver
+        .leftovers(&HashSet::new(), Duration::from_secs(3600), false)
+        .await
+        .unwrap();
+    assert!(
+        young.orphans.is_empty() && young.stray.is_empty(),
+        "{young:?}"
+    );
+    let found = s
+        .driver
+        .leftovers(&HashSet::new(), Duration::ZERO, false)
+        .await
+        .unwrap();
+    assert_eq!(found.orphans.len(), recorded.len(), "{found:?}");
+    assert!(found.orphans.iter().all(|l| !l.repaired && l.path.exists()));
+    // a row whose file is gone is told, with where it was
+    let gone = format!("fsverity-sha256-12:{}", "cd".repeat(32));
+    let with_gone: HashSet<String> = recorded.iter().cloned().chain([gone.clone()]).collect();
+    let found = s
+        .driver
+        .leftovers(&with_gone, Duration::ZERO, false)
+        .await
+        .unwrap();
+    assert_eq!(found.gone.len(), 1, "{found:?}");
+    assert_eq!(found.gone[0].0, gone);
+    // a repair removes the orphans and says it did
+    let found = s
+        .driver
+        .leftovers(&HashSet::new(), Duration::ZERO, true)
+        .await
+        .unwrap();
+    assert!(found.orphans.iter().all(|l| l.repaired && !l.path.exists()));
     // reading them removes nothing
     let layers = records(&s, &[&base]).await;
     s.driver.image_view("img", &layers).unwrap();
@@ -3973,26 +4013,6 @@ pub async fn collect_keeps_what_it_is_told_to_keep(f: &Factory) {
 
 // Read-back of the stored objects
 
-/// What a sink collects: the bytes of each range, and the order they came in.
-#[derive(Default)]
-struct Collect {
-    ranges: BTreeMap<usize, Vec<u8>>,
-    order: Vec<usize>,
-}
-
-impl ObjectSink for Collect {
-    fn data(&mut self, range: usize, bytes: &[u8]) -> std::io::Result<()> {
-        if self.order.last() != Some(&range) {
-            self.order.push(range);
-        }
-        self.ranges
-            .entry(range)
-            .or_default()
-            .extend_from_slice(bytes);
-        Ok(())
-    }
-}
-
 /// The key and the content of the file `name` of a stored layer.
 fn object_of(l: &Stored, name: &str, tar: &[u8]) -> (String, Vec<u8>) {
     let e = l
@@ -4016,116 +4036,23 @@ fn object_of(l: &Stored, name: &str, tar: &[u8]) -> (String, Vec<u8>) {
     (e.verity().expect("a file with content has a key"), content)
 }
 
-pub async fn read_objects_gives_the_ranges_of_stored_objects(f: &Factory) {
-    let (_tmp, s) = begin!(f, "read_objects_gives_the_ranges_of_stored_objects");
+pub async fn open_object_gives_the_bytes_of_a_stored_object(f: &Factory) {
+    let (_tmp, s) = begin!(f, "open_object_gives_the_bytes_of_a_stored_object");
     let tar = base_layer();
     let l = store_layer(&s, tar.clone()).await;
-    let (big_key, big_bytes) = object_of(&l, "usr/lib/big", &tar);
-    let (os_key, os_bytes) = object_of(&l, "etc/os-release", &tar);
-    let d = &s.driver;
-    // the whole object, a range inside it, one that ends at its end, and an
-    // empty one, in the order asked and for the index asked
-    let ranges = [
-        ObjectRange::whole(&big_key, big_bytes.len() as u64),
-        ObjectRange {
-            key: big_key.clone(),
-            offset: 100,
-            length: 50,
-        },
-        ObjectRange {
-            key: os_key.clone(),
-            offset: 1,
-            length: os_bytes.len() as u64 - 1,
-        },
-        ObjectRange {
-            key: big_key.clone(),
-            offset: big_bytes.len() as u64,
-            length: 0,
-        },
-        ObjectRange {
-            key: big_key.clone(),
-            offset: big_bytes.len() as u64 - 7,
-            length: 7,
-        },
-    ];
-    let mut got = Collect::default();
-    d.read_objects(&ranges, &mut got).expect("read_objects");
-    assert_eq!(
-        got.order,
-        vec![0, 1, 2, 4],
-        "in order; an empty range gives nothing"
-    );
-    assert!(got.ranges[&0] == big_bytes, "the whole object");
-    assert_eq!(got.ranges[&1], &big_bytes[100..150]);
-    assert_eq!(got.ranges[&2], &os_bytes[1..]);
-    assert_eq!(got.ranges[&4], &big_bytes[big_bytes.len() - 7..]);
-    // no ranges: nothing
-    let mut none = Collect::default();
-    d.read_objects(&[], &mut none).unwrap();
-    assert!(none.order.is_empty());
+    let (key, bytes) = object_of(&l, "usr/lib/big", &tar);
     // the object as a file: exactly its bytes, from the start
-    let mut file = d
-        .open_object(&big_key, big_bytes.len() as u64)
+    let mut file = s
+        .driver
+        .open_object(&key, bytes.len() as u64)
         .expect("open_object");
     let mut all = Vec::new();
     file.read_to_end(&mut all).unwrap();
-    assert!(all == big_bytes);
-    // a sink that fails ends the read with its error
-    let e = expect_err(
-        d.read_objects(&ranges, &mut |_: usize, _: &[u8]| {
-            Err(std::io::Error::from_raw_os_error(libc::EPIPE))
-        }),
-        "a failing sink",
-    );
-    assert_eq!(e.into_io().raw_os_error(), Some(libc::EPIPE));
+    assert!(all == bytes);
 }
 
-/// The objects a reader takes in the order of a list (`ObjectOpener::ordered`,
-/// what push, save, export and a squash read a layer with) are the objects
-/// `open_object` gives, whether the driver reads ahead or not: each file of
-/// a layer, in the order of its table of contents, then one asked for again,
-/// one the list does not name and one that is not there.
-pub async fn objects_taken_in_order_are_the_objects_of_open_object(f: &Factory) {
-    use velarx_storage::ObjectOpener;
-    let (_tmp, s) = begin!(f, "objects_taken_in_order_are_the_objects_of_open_object");
-    let l = store_layer(&s, base_layer()).await;
-    let order = velarx_content::pull::stream::FileUse::objects_of_toc(&l.done.toc);
-    assert!(!order.is_empty(), "a layer with files");
-    let plain = DriverObjects::new(s.driver.clone());
-    let opener = plain.ordered(&mut || order.clone());
-    let opener: &dyn ObjectOpener = opener.as_deref().unwrap_or(&plain);
-    let read = |o: &dyn ObjectOpener, key: &str, size: u64| {
-        let mut bytes = Vec::new();
-        o.object_file(key, size)?.read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    };
-    for (key, size) in &order {
-        let want = read(&plain, key, *size).expect("open_object");
-        assert_eq!(read(opener, key, *size).expect("in order"), want, "{key}");
-    }
-    // asked for again, and in another order
-    for (key, size) in order.iter().rev() {
-        let want = read(&plain, key, *size).expect("open_object");
-        assert_eq!(read(opener, key, *size).expect("again"), want, "{key}");
-    }
-    // not a key of the list: the error of a read alone
-    let err = read(
-        opener,
-        "sha256:00000000000000000000000000000000000000000000000000000000000000ff",
-        3,
-    )
-    .expect_err("an object that is not there");
-    let alone = read(
-        &plain,
-        "sha256:00000000000000000000000000000000000000000000000000000000000000ff",
-        3,
-    )
-    .expect_err("an object that is not there");
-    assert_eq!(err.kind(), alone.kind(), "{err} / {alone}");
-}
-
-pub async fn read_objects_errors_are_typed(f: &Factory) {
-    let (_tmp, s) = begin!(f, "read_objects_errors_are_typed");
+pub async fn open_object_errors_are_typed(f: &Factory) {
+    let (_tmp, s) = begin!(f, "open_object_errors_are_typed");
     let tar = base_layer();
     let l = store_layer(&s, tar.clone()).await;
     let (key, bytes) = object_of(&l, "usr/lib/big", &tar);
@@ -4142,34 +4069,6 @@ pub async fn read_objects_errors_are_typed(f: &Factory) {
         assert!(matches!(e.kind, DriverErrorKind::Corrupt { .. }), "{e:?}");
         assert_eq!(e.remedy(), Some(Remedy::PullAgain));
     };
-    // past the end of the object: the engine's index says it has the bytes,
-    // so a short object is a corrupt one, and nothing of that range is given
-    for (offset, length) in [
-        (0, len + 1),
-        (len, 1),
-        (len - 3, 4),
-        (u64::MAX, 2),
-        (1, u64::MAX),
-    ] {
-        let mut got = Collect::default();
-        let e = expect_err(
-            d.read_objects(
-                &[ObjectRange {
-                    key: key.clone(),
-                    offset,
-                    length,
-                }],
-                &mut got,
-            ),
-            "past the end",
-        );
-        of_driver(&s, &e);
-        corrupt(&e);
-        assert!(
-            got.order.is_empty(),
-            "nothing is given of a range past the end"
-        );
-    }
     // the size the index says is the size the object has
     for size in [len - 1, len + 1, 0] {
         let e = expect_err(d.open_object(&key, size), "the wrong size");
@@ -4181,29 +4080,10 @@ pub async fn read_objects_errors_are_typed(f: &Factory) {
     let absent = format!("fsverity-sha256-12:{}", "ab".repeat(32));
     let absent512 = format!("fsverity-sha512-12:{}", "ab".repeat(64));
     for k in [&absent, &absent512] {
-        let e = expect_err(
-            d.read_objects(&[ObjectRange::whole(k, 1)], &mut Collect::default()),
-            "a missing object",
-        );
+        let e = expect_err(d.open_object(k, 1), "a missing object");
         of_driver(&s, &e);
         missing(&e);
-        let e = expect_err(d.open_object(k, 1), "a missing object");
-        missing(&e);
     }
-    // a range after one that is good is not read when the first one fails
-    let mut got = Collect::default();
-    let e = expect_err(
-        d.read_objects(
-            &[
-                ObjectRange::whole(&absent, 1),
-                ObjectRange::whole(&key, len),
-            ],
-            &mut got,
-        ),
-        "the first range fails",
-    );
-    missing(&e);
-    assert!(got.order.is_empty());
     // a key that is no object's name reads nothing, whatever it says: no
     // path, no link, no other file of the store
     let secret = s.dir.join("secret");
@@ -4233,24 +4113,12 @@ pub async fn read_objects_errors_are_typed(f: &Factory) {
         hostile.push(rel);
     }
     for k in &hostile {
-        let mut got = Collect::default();
-        let e = expect_err(
-            d.read_objects(&[ObjectRange::whole(k, 6)], &mut got),
-            "a hostile key",
-        );
+        let e = expect_err(d.open_object(k, 6), "a hostile key");
         of_driver(&s, &e);
         missing(&e);
-        assert!(got.order.is_empty(), "{k:?}");
-        missing(&expect_err(d.open_object(k, 6), "a hostile key"));
     }
     // and the error names no raw control byte of the key
-    let e = expect_err(
-        d.read_objects(
-            &[ObjectRange::whole("a\x1b[31mb", 1)],
-            &mut Collect::default(),
-        ),
-        "a key with an escape",
-    );
+    let e = expect_err(d.open_object("a\x1b[31mb", 1), "a key with an escape");
     assert!(!e.to_string().contains('\x1b'), "{e}");
 }
 
@@ -4283,12 +4151,11 @@ pub async fn collect_never_removes_what_a_container_or_a_pull_uses(f: &Factory) 
     // has, under the id of the pull)
     let pulled = (s.image_state)("pull-1");
     let held = s.driver.usage().unwrap();
-    // the container, its layers and the pull are named: nothing is removed
+    // the layers of the container and the pull are named: nothing is removed
     let kept = s
         .driver
         .collect(&Keep {
             layers: keys.clone(),
-            containers: vec!["c".into()],
             pulls: vec!["pull-1".into()],
             ..Keep::default()
         })
@@ -4308,7 +4175,6 @@ pub async fn collect_never_removes_what_a_container_or_a_pull_uses(f: &Factory) 
         .driver
         .collect(&Keep {
             layers: keys.clone(),
-            containers: vec!["c".into()],
             ..Keep::default()
         })
         .unwrap();
@@ -4325,13 +4191,7 @@ pub async fn collect_never_removes_what_a_container_or_a_pull_uses(f: &Factory) 
         .expect("the layers are still read");
     // the container's layer is the driver's to keep even when a collection is
     // told of nothing else: it removes what it made of layers, not that
-    let all = s
-        .driver
-        .collect(&Keep {
-            containers: vec!["c".into()],
-            ..Keep::default()
-        })
-        .unwrap();
+    let all = s.driver.collect(&Keep::default()).unwrap();
     assert!(all.errors.is_empty(), "{all:?}");
     changes("the layers are gone");
 }
@@ -4342,8 +4202,7 @@ pub async fn usage_adds_up(f: &Factory) {
     assert_eq!(empty.artifacts, (0, 0));
     let base = store_layer(&s, base_layer()).await;
     let one = s.driver.usage().unwrap();
-    // (the content of the images is the engine's to measure)
-    let content = crate::objects::content_usage(&s.store);
+    let content = one.files;
     assert!(
         content.0 > 0 && content.1 > 0,
         "the files of the layer: {content:?}"
@@ -4354,7 +4213,7 @@ pub async fn usage_adds_up(f: &Factory) {
     );
     let top = store_layer(&s, top_layer()).await;
     let two = s.driver.usage().unwrap();
-    let content_two = crate::objects::content_usage(&s.store);
+    let content_two = two.files;
     assert!(content_two.0 >= content.0 && content_two.1 >= content.1);
     assert!(two.artifacts.0 > one.artifacts.0 && two.artifacts.1 > one.artifacts.1);
     // the same layer again adds nothing
@@ -4394,9 +4253,237 @@ pub async fn usage_adds_up(f: &Factory) {
     );
     assert!(after.artifacts.0 < two.artifacts.0);
     assert_eq!(s.driver.usage().unwrap(), after, "the same each time");
-    // (the collection leaves the objects: the engine removes those, with
+    // (the collection leaves the files: the engine removes those, with
     // the rows that name them)
-    assert_eq!(crate::objects::content_usage(&s.store), content_two);
+    assert_eq!(after.files, content_two);
+}
+
+/// The files of a stored layer are given as ranges by their keys (the whole
+/// object, or the extent of an image that holds the file), the driver says
+/// which it has, and a key it has not is `Missing`.
+pub async fn a_file_is_opened_by_its_key(f: &Factory) {
+    let (_tmp, s) = begin!(f, "a_file_is_opened_by_its_key");
+    let tar = base_layer();
+    let l = store_layer(&s, tar.clone()).await;
+    let (key, bytes) = object_of(&l, "usr/lib/big", &tar);
+    let held = s.driver.open_file(&key).expect("open_file");
+    assert_eq!(held.len, bytes.len() as u64);
+    let mut got = vec![0; bytes.len()];
+    std::os::unix::fs::FileExt::read_exact_at(&held.file, &mut got, held.offset).unwrap();
+    assert!(got == bytes);
+    let nowhere = format!("fsverity-sha256-12:{}", "ab".repeat(32));
+    assert_eq!(
+        s.driver
+            .holds(&[key.clone(), nowhere.clone(), "no key".into()]),
+        [true, false, false]
+    );
+    let e = expect_err(s.driver.open_file(&nowhere), "a key nothing has");
+    assert!(matches!(e.kind, DriverErrorKind::Missing { .. }), "{e:?}");
+}
+
+/// What a directory holds: every path with its kind, size and times, so
+/// that a write of any kind (a file made, changed, removed, locked or
+/// touched) shows.
+fn tree_listing(dir: &Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            out.push(format!(
+                "{} {:o} {} {}.{} {}.{}",
+                e.path().display(),
+                m.mode(),
+                m.len(),
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec()
+            ));
+            if m.is_dir() {
+                todo.push(e.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// An additional root is read where the driver has it opened and never
+/// written: its layers are read as the driver's own are (`image_view`, the
+/// files by key), a file only it has is copied into the driver's own root by
+/// a pull of the layer, so that the layers of the driver do not depend on it,
+/// and when it is gone a layer that was in it is `Missing` with a message that
+/// names the layer and the root.  What the root holds (the paths, the sizes
+/// and the times) is the same after all of it.
+pub async fn an_additional_root_is_read_only_and_may_vanish(f: &Factory) {
+    let (_tmp, s) = begin!(f, "an_additional_root_is_read_only_and_may_vanish");
+    let tar = base_layer();
+    let other = second(f, &s, "other").await;
+    let shared = store_layer(&other, tar.clone()).await;
+    let (key, bytes) = object_of(&shared, "usr/lib/big", &tar);
+    // (a layer the driver's own root never gets)
+    let theirs = store_layer(&other, top_layer()).await;
+    let nowhere = format!("fsverity-sha256-12:{}", "ab".repeat(32));
+    let before = tree_listing(&other.dir);
+    assert!(!s.driver.holds(std::slice::from_ref(&key))[0]);
+    s.driver
+        .open_additional(std::slice::from_ref(&other.dir))
+        .expect("open_additional");
+    // the files of the root, by key
+    assert_eq!(
+        s.driver.holds(&[key.clone(), nowhere]),
+        [true, false],
+        "a file of the additional root is held"
+    );
+    let held = s.driver.open_file(&key).expect("open_file");
+    let mut got = vec![0; bytes.len()];
+    std::os::unix::fs::FileExt::read_exact_at(&held.file, &mut got, held.offset).unwrap();
+    assert!(got == bytes);
+    let sizes = [(key.clone(), bytes.len() as u64)];
+    for full in [false, true] {
+        let judged = s.driver.check_files(&sizes, full, None);
+        assert!(judged.files.iter().all(|c| c.findings.is_empty()));
+    }
+    // its layer, read from the root
+    let layers = records(&other, &[&theirs]).await;
+    s.driver
+        .image_view("img", &layers)
+        .expect("a layer of the other root");
+    // a pull of the same layer into the driver's own root
+    let own = store_layer(&s, tar.clone()).await;
+    assert!(
+        s.store.contains_local(&key),
+        "a pull copies the file into the driver's own root"
+    );
+    assert_eq!(
+        tree_listing(&other.dir),
+        before,
+        "nothing was written to the root"
+    );
+    // the root goes away: what was in it is Missing, what is the driver's own is not
+    velarx_base::tree::remove_dir_all(&other.dir).unwrap();
+    let e = expect_err(
+        s.driver.image_view("img", &layers),
+        "a layer of a root that is gone",
+    );
+    assert!(matches!(e.kind, DriverErrorKind::Missing { .. }), "{e:?}");
+    let said = e.to_string();
+    assert!(
+        said.contains(&theirs.key.to_string()) && said.contains(other.dir.to_str().unwrap()),
+        "{said}"
+    );
+    let layers = records(&s, &[&own]).await;
+    s.driver
+        .image_view("img", &layers)
+        .expect("the driver's own layer");
+    let held = s.driver.open_file(&key).expect("the copy");
+    let mut got = vec![0; bytes.len()];
+    std::os::unix::fs::FileExt::read_exact_at(&held.file, &mut got, held.offset).unwrap();
+    assert!(got == bytes);
+}
+
+/// What `system check` finds in the files: nothing in a good one, a file
+/// that is gone, one of another size and one of other bytes under its name,
+/// each with the kind the report gives; the files the deadline came before are
+/// not judged.
+pub async fn check_files_finds_what_is_wrong_with_a_file(f: &Factory) {
+    let (_tmp, s) = begin!(f, "check_files_finds_what_is_wrong_with_a_file");
+    let tar = base_layer();
+    let l = store_layer(&s, tar.clone()).await;
+    let (big, big_bytes) = object_of(&l, "usr/lib/big", &tar);
+    let (os, os_bytes) = object_of(&l, "etc/os-release", &tar);
+    let asked = |extra: &[(&str, u64)]| -> Vec<(String, u64)> {
+        let mut v = vec![
+            (big.clone(), big_bytes.len() as u64),
+            (os.clone(), os_bytes.len() as u64),
+        ];
+        v.extend(extra.iter().map(|(k, n)| (k.to_string(), *n)));
+        v
+    };
+    for full in [false, true] {
+        let ok = s.driver.check_files(&asked(&[]), full, None);
+        assert!(ok
+            .files
+            .iter()
+            .all(|c| c.findings.is_empty() && !c.missing && !c.unread));
+        assert_eq!(ok.bytes_read > 0, full);
+    }
+    // a size the table does not say, with or without a read
+    let wrong = s.driver.check_files(&[(os.clone(), 1)], false, None);
+    assert_eq!(wrong.files[0].findings[0].kind, "wrong_size");
+    // a file that is gone
+    let gone = format!("fsverity-sha256-12:{}", "ab".repeat(32));
+    let found = s.driver.check_files(&[(gone.clone(), 4)], true, None);
+    assert!(found.files[0].missing);
+    assert_eq!(found.files[0].findings[0].kind, "object_missing");
+    // other bytes of the same length under the name
+    let file = s.driver.open_file(&os).unwrap();
+    let path = s.store.local_path(&os).unwrap();
+    drop(file);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, vec![b'x'; os_bytes.len()]).unwrap();
+    let found = s
+        .driver
+        .check_files(&[(os.clone(), os_bytes.len() as u64)], true, None);
+    assert_eq!(found.files[0].findings[0].kind, "verity_mismatch");
+    assert!(!found.files[0].findings[0].mendable);
+    let quick = s
+        .driver
+        .check_files(&[(os.clone(), os_bytes.len() as u64)], false, None);
+    assert!(
+        quick.files[0].findings.is_empty(),
+        "a quick check does not read"
+    );
+    // a deadline that has passed judges nothing it has to read
+    let late = s
+        .driver
+        .check_files(&asked(&[]), true, Some(std::time::Instant::now()));
+    assert!(late.files.iter().all(|c| c.unread));
+}
+
+/// The files no layer names are removed by key or by a sweep of the store,
+/// which counts what it would remove when it only looks; a key that is no
+/// name of a file is refused and nothing goes.
+pub async fn files_are_removed_by_key_and_by_sweep(f: &Factory) {
+    let (_tmp, s) = begin!(f, "files_are_removed_by_key_and_by_sweep");
+    let tar = base_layer();
+    let l = store_layer(&s, tar.clone()).await;
+    let (big, _) = object_of(&l, "usr/lib/big", &tar);
+    let live: HashSet<String> = l.objects.clone();
+    assert!(live.len() > 1);
+    // everything is named: a sweep has nothing to do
+    let looked = s.driver.sweep(&live, true).unwrap();
+    assert_eq!((looked.files, looked.bytes_freed), (0, 0), "{looked:?}");
+    // one is not: a look counts it and removes nothing, the sweep removes it
+    let rest: HashSet<String> = live.iter().filter(|k| **k != big).cloned().collect();
+    let looked = s.driver.sweep(&rest, true).unwrap();
+    assert_eq!(looked.files, 1, "{looked:?}");
+    assert!(looked.bytes_freed > 0);
+    assert!(s.driver.holds(std::slice::from_ref(&big))[0]);
+    let swept = s.driver.sweep(&rest, false).unwrap();
+    assert_eq!(
+        (swept.files, swept.bytes_freed),
+        (looked.files, looked.bytes_freed)
+    );
+    assert!(swept.errors.is_empty(), "{swept:?}");
+    assert!(!s.driver.holds(std::slice::from_ref(&big))[0]);
+    // by key: what is there goes, what is gone is none to remove
+    let one = rest.iter().next().unwrap().clone();
+    let removed = s.driver.remove_files(&[one.clone(), big.clone()]);
+    assert!(
+        removed.bytes_freed > 0 && removed.errors.is_empty(),
+        "{removed:?}"
+    );
+    assert!(!s.driver.holds(std::slice::from_ref(&one))[0]);
+    // a name that is no file: refused, and nothing else goes
+    let others: HashSet<String> = rest.iter().filter(|k| **k != one).cloned().collect();
+    let kept = others.iter().cloned().collect::<Vec<_>>();
+    let mut bad = HashSet::new();
+    bad.insert("not a key".to_string());
+    assert!(s.driver.sweep(&bad, false).is_err());
+    assert!(s.driver.holds(&kept).iter().all(|h| *h));
 }
 
 // The writable layer
@@ -5390,7 +5477,7 @@ pub async fn rootfs_has_a_descriptor_when_the_plan_names_one(f: &Factory) -> boo
 /// The commit of a layer a pull stored, as the engine makes it: the files of
 /// the layer are written before the row that names it.
 fn commit_of(s: &Subject, done: &LayerDone) -> velarx_db::LayerCommit {
-    done.write_files(velarx_db::layer_files::root_of(s.store.root()))
+    done.write_files(velarx_fuse::composefs::root_of(s.store.root()))
         .unwrap();
     layer_commit(done, None).unwrap()
 }
@@ -5529,9 +5616,12 @@ macro_rules! conformance_suite_with {
             leftovers_are_not_what_the_rows_name,
             collect_keeps_what_it_is_told_to_keep,
             collect_never_removes_what_a_container_or_a_pull_uses,
-            read_objects_gives_the_ranges_of_stored_objects,
-            objects_taken_in_order_are_the_objects_of_open_object,
-            read_objects_errors_are_typed,
+            open_object_gives_the_bytes_of_a_stored_object,
+            open_object_errors_are_typed,
+            a_file_is_opened_by_its_key,
+            an_additional_root_is_read_only_and_may_vanish,
+            check_files_finds_what_is_wrong_with_a_file,
+            files_are_removed_by_key_and_by_sweep,
             owners_are_those_of_the_layers,
             usage_adds_up,
             writable_layer_lifecycle,
@@ -5590,7 +5680,7 @@ mod feed_tests {
     async fn store() -> Store {
         let tmp = tempfile::tempdir().unwrap();
         let db = Database::open(tmp.path().join("db")).await.unwrap();
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap());
         Store {
             staging: tmp.path().join("staging"),
             _tmp: tmp,

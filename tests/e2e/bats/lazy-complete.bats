@@ -118,7 +118,7 @@ fresh_store () {
 }
 sh_ () { "$BIN/velarx" --socket "$WORKDIR/sh.sock" "$@"; }
 
-files_in_store () { find "$WORKDIR/store/objects" -type f 2> /dev/null | wc -l; }
+files_in_store () { find "$WORKDIR/store/composefs/objects" -type f 2> /dev/null | wc -l; }
 # the files staged in the staging directories of the layers
 files_in_pool () { find "$BASE/layers" -path '*/files/*' -type f 2> /dev/null | wc -l; }
 # the layers a lazy pull staged
@@ -243,7 +243,7 @@ lease_held () {
     check "the layer and the image are rows" "1 1" "$(db 'SELECT count(*) FROM layers') $(db 'SELECT count(*) FROM images')"
     check_match "the container goes on" "^[0-9]+\.[0-9]+" "$(sh_ container exec lz cat /etc/alpine-release 2>&1)"
     # every file of the container is content of the store (the objects)
-    find "$WORKDIR/store/objects" -type f -exec sha256sum {} + | cut -d' ' -f1 | sort -u > "$WORKDIR/stored.sums"
+    find "$WORKDIR/store/composefs/objects" -type f -exec sha256sum {} + | cut -d' ' -f1 | sort -u > "$WORKDIR/stored.sums"
     sh_ container exec lz sh -c 'find /bin /lib /usr/bin /usr/lib /etc -xdev -type f -size +0 | head -300 | xargs sha256sum' 2>&1 \
         | grep -v '  /etc/\(hostname\|hosts\|resolv.conf\)$' | cut -d' ' -f1 | sort -u > "$WORKDIR/read.sums"
     check "what it reads is content of the store" 0 "$(comm -13 "$WORKDIR/stored.sums" "$WORKDIR/read.sums" | grep -vc '^$')"

@@ -13,7 +13,7 @@ use velarx_graph::feed::{
     CheckId, Checked, ContentFeed, FeedLayer, Identities, Incoming as DriverIncoming, LayerIndex,
     PullFeed, Pulled, Settled, Settlement, Verdict,
 };
-use velarx_graph::LayerRef;
+use velarx_graph::{LayerRef, Mountable};
 use velarx_proto::workload::{SOURCE_REGISTRY, SOURCE_STORE};
 use velarx_registry::target::Platform;
 use velarx_types::digest::Digest;
@@ -266,16 +266,6 @@ pub(super) struct Incoming {
     /// whatever route their pull took); the others are looked up by the key
     /// their descriptor asks for ([`LayerKey::expected`]).
     pub recorded: Vec<LayerKey>,
-}
-
-/// The most layers a mount of the driver takes for an image of the pull
-/// (`Capabilities::max_image_layers`), and why.
-#[derive(Clone, Copy)]
-struct Mountable {
-    limit: usize,
-    overlay: usize,
-    stores: usize,
-    lazy: bool,
 }
 
 impl ImageService {
@@ -933,7 +923,7 @@ impl ImageService {
             ),
         };
         let identity = tokio::task::spawn_blocking({
-            let (toc, store) = (toc.clone(), self.file_store.clone());
+            let (toc, driver) = (toc.clone(), self.storage.clone());
             let (staged, dir) = (
                 self.staging_area().layer_files(&key),
                 self.staging_dir.clone(),
@@ -943,7 +933,13 @@ impl ImageService {
                     .then(|| velarx_storage::FileStore::new(&staged))
                     .transpose()
                     .map_err(|e| ImageError::Storage(e.to_string()))?;
-                let open = |d: &Digest| storage::open_held(d, staged.as_slice(), &store);
+                let stored = |key: &str| {
+                    driver
+                        .open_file(key)
+                        .map_err(velarx_graph::DriverError::into_io)?
+                        .positioned()
+                };
+                let open = |d: &Digest| storage::open_held(d, staged.as_slice(), &stored);
                 let inline = velarx_fuse::layer_erofs::Inline {
                     threshold,
                     open: &open,
@@ -1427,10 +1423,6 @@ impl ImageService {
             .db
             .image_id_for(&manifest_digest, &named_by(manifest_digest))
             .await?;
-        // (the data-only layers of the overlay: the objects of the stores,
-        // and for a lazy image the files fetched for each layer)
-        let stores = velarx_graph::objects::objects_dirs(&self.file_store).len();
-        let caps = self.storage.capabilities();
         let image_name = registry_ref
             .clone()
             .unwrap_or_else(|| manifest_digest.to_string());
@@ -1439,19 +1431,12 @@ impl ImageService {
             &manifest,
             &config,
             &self.pull_config,
-            caps.max_layers
-                .zip(caps.max_image_layers(stores, lazy))
-                .map(|(overlay, limit)| Mountable {
-                    limit,
-                    overlay,
-                    stores,
-                    lazy,
-                }),
+            self.storage.mountable(lazy),
         )?;
         if lazy {
             // (its files are linked into the store, never copied)
             self.staging_area()
-                .require_store_fs(self.file_store.root())
+                .require_store_fs(self.pool.root())
                 .map_err(|e| ImageError::Storage(e.to_string()))?;
         }
         // the key each layer is looked up by: what the caller knows it is,
@@ -2497,10 +2482,10 @@ mod stored_tests {
             })
             .await
             .unwrap();
-        let store = Arc::new(velarx_storage::FileStore::new(tmp.path().join("objects")).unwrap());
+        let pool = crate::storage_driver::Pool::at(tmp.path());
         let service = ImageService::new(
             db,
-            store,
+            pool,
             tmp.path().join("pulls"),
             velarx_storage::VerityMode::Off,
         )
@@ -2529,7 +2514,7 @@ mod stored_tests {
         service.storage = storage_driver::open(
             DriverParts {
                 db: velarx_db::Database::open_in_memory().await.unwrap(),
-                store: service.file_store.clone(),
+                pool: service.pool.clone(),
                 staging_dir: service.staging_dir.clone(),
                 fsverity: service.fsverity,
             },
@@ -2548,10 +2533,10 @@ mod stored_tests {
         db.commit_layers(vec![commit(1, "{}", b"ts")], vec![])
             .await
             .unwrap();
-        let store = Arc::new(velarx_storage::FileStore::new(tmp.path().join("objects")).unwrap());
+        let pool = crate::storage_driver::Pool::at(tmp.path());
         ImageService::new(
             db,
-            store,
+            pool,
             tmp.path().join("pulls"),
             velarx_storage::VerityMode::Off,
         )

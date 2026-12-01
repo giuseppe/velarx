@@ -6,10 +6,12 @@ interface of the storage driver.
 
 ## Overview
 
-The files of all the layers of all the images live in one directory,
-`<store>/objects`, each regular file once, named by its **fs-verity digest**
-(`objects/ab/cdef...`): SHA-256 (SHA-512 for an image made with
-`--digest sha512`) over blocks of 4096 bytes, no salt. Layers are
+The composefs driver keeps what it stores in one directory of its own,
+`<store>/composefs/`, which nothing else opens (a store without it is not a
+composefs store).  The files of all the layers of all the images live in
+`<store>/composefs/objects`, each regular file once, named by its
+**fs-verity digest** (`objects/ab/cdef...`): SHA-256 (SHA-512 for an
+image made with `--digest sha512`) over blocks of 4096 bytes, no salt. Layers are
 tables of contents (TOC), not trees of files: the database
 (`<store>/db.sqlite`) keeps a small row for each layer, and its TOC and
 tar-split are two files of a directory of the layer, `<store>/layers/<name>/`
@@ -25,9 +27,11 @@ any other layer is the zstd of the JSON of its TOC. A layer marked incomplete
 has a row that says it has no tar-split, and the next pull of it makes it
 complete.
 
-A root file system is an EROFS image of metadata (`<store>/composefs/`)
-whose regular files point to objects; the kernel (overlayfs with data-only
-layers) or a FUSE file system of the image server puts the objects behind it.
+A root file system is an EROFS image of metadata (`<store>/composefs/`, the
+images of the layers, their indexes and the startup profiles of the images
+beside `objects`) whose regular files point to objects; the kernel
+(overlayfs with data-only layers) or a FUSE file system of the image server
+puts the objects behind it.
 Per-file work (hashing, fs-verity, the EROFS images) is done when the pull
 ends, so that running an image costs the same however big it is. A lazy pull
 (zstd:chunked) fetches only the TOC to start a container; files come on
@@ -100,8 +104,21 @@ root can be made in another way over the same layers.  `StorageDriver` is a
 driver that implements both; the driver, `composefs`, is in the engine's process, and the
 conformance suite of `crates/graph` is run against it.
 
+The engine never names a path of the driver's directory.  What it does with
+the files it asks the driver: `open_file` gives the content of a key as a
+range of a file (the object whole, or the extent of the image of a layer that
+holds the file), `holds` says which keys it has as files of their own,
+`check_files` and `enable_verity` are what `system check` does to them,
+`leftovers` finds (and, with `--repair`, removes) what nothing accounts for,
+`remove_files` and `sweep` remove the files no layer names (the engine keeps
+the index of the files each layer names, in its database, and tells the driver
+which keys are live), and `profile` gives the startup profile of an image.  The
+table of contents and the tar-split of each layer, the database and the
+digests that identify a layer are the engine's, and are in `<store>/layers`
+and `db.sqlite`.
+
 What is not in the traits because it is the engine's own: the stream of a
-layer's diff id (`objects::open_layer`, from the tar-split and `read_objects`, or
+layer's diff id (`objects::open_layer`, from the tar-split and `open_object`, or
 from the table of contents alone for a layer that is a canonical tar, which has
 no tar-split),
 the owners of the files of the layers (`objects::image_owners`), the digest of
@@ -177,6 +194,23 @@ objects of the files above N are read from the export too.  NFS has no
 fs-verity: the files and the images there are held to nothing (see below),
 and an unmounted export under a read is an `EIO` of the file.  A reader can
 pull a lazy image into its own store whose base layers are in the export.
+
+### Additional image stores are the driver's business
+
+`[storage] additional_image_stores` is handed to the storage driver, which
+opens each root its own way (`LayerStore::open_additional`).  The engine reads only the catalog (the
+images and the layer rows) of each root, from its database, read-only.
+
+The composefs driver looks for a layer or a file by its key in its own store
+first, then in the additional stores in the order of the configuration.  It
+opens nothing of them for writing, takes no lock on them (an NFS export is
+fine) and writes nothing there: the paths, sizes and times of a root are the
+same after any use.  Its own images never depend on one: a file that only an
+additional store has is copied (or reflinked) into the own pool when a pull
+needs it, so an image of this store keeps running when the other store goes
+away.  A layer whose image lives in an additional store that is gone cannot
+be run: the error names the layer and the store, and nothing is pulled; the
+remedy is to remove the store from the configuration and pull the image.
 
 ## Between versions
 
@@ -353,7 +387,7 @@ object name.
   memory for its lifetime.  They are read-only; with fs-verity they cannot be
   truncated.  Without it, a file truncated or lost under the mapping kills the
   image server with `SIGBUS` (there is no handler); the container loses its root
-  file system.  The files served from `objects` and the files a layer holds in its
+  file system.  The files served from `composefs/objects` and the files a layer holds in its
   image are read with `pread`, not mapped, and a file that is shorter than the image says is an `EIO`.  This
   is not guarded on purpose: reading the image into memory instead would
   cost its size in resident memory per container and time at every start
@@ -407,5 +441,4 @@ object name.
   all that is read, so the store would show an old state.  Any command that
   writes nothing, run by its owner when no other velarx runs on the store,
   writes the log back and removes it.  A store that is absent, of another
-  schema version or made with another storage driver than composefs fails
-  the start.
+  schema version or without a composefs store fails the start.

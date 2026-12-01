@@ -9,8 +9,8 @@
 
 use crate::storage_driver::{Keep, StorageDriver};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -18,7 +18,7 @@ use velarx_config::StorageConfig;
 use velarx_content::pull::holds;
 use velarx_content::pull::staged::{PullState, Staging};
 use velarx_db::Database;
-use velarx_storage::{FileStore, Object, StorageLock};
+use velarx_storage::StorageLock;
 
 #[derive(Error, Debug)]
 pub enum GcError {
@@ -137,8 +137,8 @@ impl Default for GcOptions {
 /// Garbage collection service
 pub struct GcService {
     db: Database,
-    file_store: Arc<FileStore>,
-    objects_dir: PathBuf,
+    /// The directory of the store.
+    root: PathBuf,
     staging_dir: PathBuf,
     lock_path: PathBuf,
     /// What the driver holds (the images of the layers, the profiles) is
@@ -147,19 +147,12 @@ pub struct GcService {
 }
 
 impl GcService {
-    pub fn new(
-        db: Database,
-        file_store: Arc<FileStore>,
-        storage: &StorageConfig,
-        driver: Arc<dyn StorageDriver>,
-    ) -> Self {
-        let staging_dir = storage.staging_dir();
+    pub fn new(db: Database, storage: &StorageConfig, driver: Arc<dyn StorageDriver>) -> Self {
         Self {
             storage: driver,
             db,
-            objects_dir: file_store.root().to_path_buf(),
-            file_store,
-            staging_dir,
+            root: storage.root.clone(),
+            staging_dir: storage.staging_dir(),
             lock_path: StorageLock::path(&storage.root),
         }
     }
@@ -169,14 +162,13 @@ impl GcService {
     pub fn of_store(
         storage: Arc<dyn StorageDriver>,
         db: Database,
-        file_store: Arc<FileStore>,
-        staging: &std::path::Path,
+        root: &Path,
+        staging: &Path,
     ) -> Self {
         Self {
             storage,
             db,
-            objects_dir: file_store.root().to_path_buf(),
-            file_store,
+            root: root.to_path_buf(),
             staging_dir: staging.to_path_buf(),
             lock_path: StorageLock::path_of_staging(staging),
         }
@@ -285,13 +277,14 @@ impl GcService {
             report.layers_removed += 1;
             report.add_layer_size(*size);
         }
-        self.remove_files_if_unused(files, report).await
+        self.forget_unused_files(files, report).await
     }
 
     /// Remove the files no layer references any more: their rows, in
     /// transactions of at most [`BATCH`] files (the store is locked meanwhile,
-    /// and a transaction per file costs a round trip each), then the files.
-    async fn remove_files_if_unused(
+    /// and a transaction per file costs a round trip each), then the files
+    /// the rows named.
+    async fn forget_unused_files(
         &self,
         digests: Vec<String>,
         report: &mut GcReport,
@@ -314,13 +307,10 @@ impl GcService {
             );
             return Ok(());
         }
+        let mut forgotten = Vec::new();
         for batch in digests.chunks(BATCH) {
-            let mut paths: HashMap<String, Option<std::path::PathBuf>> = batch
-                .iter()
-                .map(|d| (d.clone(), self.file_store.local_path(d)))
-                .collect();
             let digests: Vec<String> = batch.to_vec();
-            let removed: Vec<(String, i64)> = self
+            let removed: Vec<String> = self
                 .db
                 .conn()
                 .call(move |conn| {
@@ -331,7 +321,6 @@ impl GcService {
                         let mut used = tx.prepare(
                             "SELECT EXISTS (SELECT 1 FROM file_refs WHERE file_digest = ?1)",
                         )?;
-                        let mut sized = tx.prepare("SELECT size FROM files WHERE digest = ?1")?;
                         let mut chunks =
                             tx.prepare("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
                         let mut files = tx.prepare("DELETE FROM files WHERE digest = ?1")?;
@@ -339,42 +328,22 @@ impl GcService {
                             if used.query_row([d], |row| row.get::<_, i64>(0))? != 0 {
                                 continue;
                             }
-                            let size: Option<i64> = sized.query_row([d], |row| row.get(0)).ok();
                             chunks.execute([d])?;
                             files.execute([d])?;
-                            removed.push((d.clone(), size.unwrap_or(0)));
+                            removed.push(d.clone());
                         }
                     }
                     tx.commit()?;
                     Ok(removed)
                 })
                 .await?;
-            for (digest, row_size) in removed {
-                // (what the object took: its length, and nothing when the
-                // object was gone already; the row's size for a store that
-                // keeps its objects elsewhere)
-                let mut size = row_size.max(0) as u64;
-                if let Some(path) = paths.remove(&digest).flatten() {
-                    size = 0;
-                    match std::fs::symlink_metadata(&path)
-                        .and_then(|m| std::fs::remove_file(&path).map(|()| m.len()))
-                    {
-                        Ok(len) => size = len,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => {
-                            warn!("Failed to remove file {}: {}", digest, e);
-                            report
-                                .errors
-                                .push(format!("Failed to remove file {digest}: {e}"));
-                            continue;
-                        }
-                    }
-                }
-                debug!("Removed unreferenced file: {}", digest);
-                report.files_removed += 1;
-                report.add_freed(size);
-            }
+            forgotten.extend(removed);
         }
+        report.files_removed += forgotten.len();
+        let storage = self.storage.clone();
+        let removed = crate::off_thread(move || Ok(storage.remove_files(&forgotten))).await?;
+        report.add_freed(removed.bytes_freed);
+        report.errors.extend(removed.errors);
         Ok(())
     }
 
@@ -400,8 +369,7 @@ impl GcService {
         if !options.dry_run {
             self.collect_stale_staging(&mut report).await?;
             self.collect_lazy_staging(&mut report).await?;
-            let locks = self.file_store.root().with_file_name("locks");
-            let removed = velarx_storage::locks::remove_unused(&locks);
+            let removed = velarx_storage::locks::remove_unused(&self.root.join("locks"));
             debug!("Removed {removed} lock files nothing held");
         }
         let mut would_go = HashSet::new();
@@ -582,16 +550,6 @@ impl GcService {
         })
     }
 
-    /// What the object of the file `digest` takes in the store: its length
-    /// (nothing if it is not there), the row's `size` where the store has no
-    /// local objects.
-    fn object_bytes(&self, digest: &str, row_size: i64) -> u64 {
-        match self.file_store.local_path(digest) {
-            Some(p) => std::fs::symlink_metadata(p).map_or(0, |m| m.len()),
-            None => u64::try_from(row_size).unwrap_or(0),
-        }
-    }
-
     /// Remove the layers no image uses and no pull pins.  A dry run removes
     /// nothing and returns the layers it would remove, so that the files only
     /// they have are counted as the collection frees them.
@@ -695,6 +653,21 @@ impl GcService {
         Ok(digests)
     }
 
+    /// The files the store has rows for, with their sizes.
+    async fn file_rows(&self) -> GcResult<Vec<(String, i64)>> {
+        Ok(self
+            .db
+            .conn()
+            .call(|conn| {
+                let mut stmt = conn.prepare("SELECT digest, size FROM files")?;
+                let rows = stmt
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await?)
+    }
+
     /// Remove the files no layer references, their rows and their chunk
     /// locations, then the files on disk the database does not know.
     async fn collect_unreferenced_files(
@@ -704,63 +677,36 @@ impl GcService {
         leaving: &HashSet<String>,
     ) -> GcResult<()> {
         debug!("Collecting unreferenced files");
-        let referenced = self.referenced_files(leaving).await?;
-        let all_files: Vec<(String, i64)> = self
-            .db
-            .conn()
-            .call(|conn| {
-                let mut stmt = conn.prepare("SELECT digest, size FROM files")?;
-                let files = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(files)
-            })
-            .await?;
-
-        let mut unreferenced = Vec::new();
-        // (a dry run counts what the collection would remove: nothing of
-        // the files with a row while a pull runs, `remove_files_if_unused`)
-        let pulling = options.dry_run && self.pull_in_progress()?;
-        for (digest, size) in all_files {
-            if referenced.contains(&digest) {
-                continue;
+        let mut live = self.referenced_files(leaving).await?;
+        let unreferenced: Vec<(String, i64)> = self
+            .file_rows()
+            .await?
+            .into_iter()
+            .filter(|(d, _)| !live.contains(d))
+            .collect();
+        if options.dry_run {
+            // (a dry run counts what the collection would remove, by what the
+            // scan finds: nothing of the files with a row while a pull runs,
+            // `forget_unused_files`)
+            if self.pull_in_progress()? {
+                live.extend(unreferenced.into_iter().map(|(d, _)| d));
             }
-            if options.dry_run {
-                if !pulling {
-                    report.files_removed += 1;
-                    report.add_freed(self.object_bytes(&digest, size));
-                }
-            } else {
-                unreferenced.push(digest);
-            }
+        } else {
+            self.forget_unused_files(unreferenced.into_iter().map(|(d, _)| d).collect(), report)
+                .await?;
+            // the objects with no row (a pull that died after the commit):
+            // a file whose row stays is kept, as the rows of the files no
+            // layer references stay while a pull runs (it may use them)
+            live.extend(self.file_rows().await?.into_iter().map(|(d, _)| d));
         }
-        self.remove_files_if_unused(unreferenced, report).await?;
-
-        // the objects with no row (a pull that died after the commit):
-        // a file whose row stays is kept, as the rows of the files no
-        // layer references stay while a pull runs (it may use them)
-        let mut keep = referenced;
-        keep.extend(
-            self.db
-                .conn()
-                .call(|conn| {
-                    let mut stmt = conn.prepare("SELECT digest FROM files")?;
-                    let rows = stmt
-                        .query_map([], |row| row.get::<_, String>(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(rows)
-                })
-                .await?,
-        );
-        // (a row that names no object, as the rows of a store of another
-        // velarx do, would leave its file to the scan: none is removed)
-        match keep.iter().find(|d| Object::new(d, false).is_none()) {
-            Some(d) => report.errors.push(format!(
-                "the store records the file `{d}`, which is no fs-verity digest of an object \
-                 (fsverity-sha256-12:HEX or fsverity-sha512-12:HEX): the files with no row are \
-                 not removed (a store of another velarx: remove it)"
-            )),
-            None => self.collect_orphaned_files(report, &keep, options.dry_run)?,
+        let (storage, dry_run) = (self.storage.clone(), options.dry_run);
+        match crate::off_thread(move || Ok(storage.sweep(&live, dry_run))).await? {
+            Ok(swept) => {
+                report.files_removed += swept.files as usize;
+                report.add_freed(swept.bytes_freed);
+                report.errors.extend(swept.errors);
+            }
+            Err(e) => report.errors.push(e.to_string()),
         }
         Ok(())
     }
@@ -774,27 +720,14 @@ impl GcService {
             .iter()
             .map(velarx_types::LayerKey::file_stem)
             .collect();
-        report.add_freed(velarx_db::layer_files::sweep(
-            velarx_db::layer_files::root_of(&self.objects_dir),
-            &named,
-        )?);
+        report.add_freed(velarx_db::layer_files::sweep(&self.root, &named)?);
         let pulls = self.staging().pulls().into_iter().map(|p| p.pull.id);
         let image_records = self.db.list_images().await?;
         let images = image_records.into_iter().map(|i| i.id);
-        // (the layers of the containers' images are in `layers`: an image a
-        // container uses is never removed)
-        let containers = self
-            .db
-            .list_containers(true)
-            .await?
-            .into_iter()
-            .map(|c| c.id);
         let keep = Keep {
             layers,
             images: images.collect(),
-            containers: containers.collect(),
             pulls: pulls.collect(),
-            grace: crate::services::check::LEFTOVER_GRACE,
         };
         let out = self
             .storage
@@ -804,100 +737,6 @@ impl GcService {
         report.errors.extend(out.errors);
         Ok(())
     }
-
-    /// Remove the files of the store that no layer references: the objects
-    /// whose fs-verity digest is not in `keep`, and the temporary files
-    /// left by writers that died.  A dry run counts the objects and leaves
-    /// the temporary files (whether a writer holds one is known only by
-    /// taking its lock).
-    fn collect_orphaned_files(
-        &self,
-        report: &mut GcReport,
-        keep: &HashSet<String>,
-        dry_run: bool,
-    ) -> GcResult<()> {
-        debug!("Scanning for orphaned files on disk");
-        let prefixes = match std::fs::read_dir(&self.objects_dir) {
-            Ok(p) => p,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        for prefix_entry in prefixes {
-            let prefix_entry = prefix_entry?;
-            let meta = prefix_entry.metadata()?;
-            if !meta.is_dir() {
-                // a temporary file of the store itself (a commit that died)
-                if dry_run {
-                    continue;
-                }
-                if let Ok(Some(size)) = velarx_storage::remove_abandoned(&prefix_entry.path()) {
-                    report.add_freed(size);
-                }
-                continue;
-            }
-            let prefix = prefix_entry.file_name().to_string_lossy().into_owned();
-            for file_entry in std::fs::read_dir(prefix_entry.path())? {
-                let file_entry = file_entry?;
-                if !file_entry.file_type()?.is_file() {
-                    continue;
-                }
-                let name = file_entry.file_name().to_string_lossy().into_owned();
-                // (an object of either algorithm, by the digits of its name:
-                // the same content under the other is another object)
-                let object = Object::from_rel(std::path::Path::new(&format!("{prefix}/{name}")));
-                let verity = object.map_or_else(String::new, |o| o.verity);
-                let meta = file_entry.metadata()?;
-                if !verity.is_empty() {
-                    if keep.contains(&verity) {
-                        continue;
-                    }
-                } else {
-                    if dry_run {
-                        continue;
-                    }
-                    // a temporary file: removed when no writer holds its
-                    // lock (the writers that do not take the lock of the
-                    // store lock their file)
-                    match velarx_storage::remove_abandoned(&file_entry.path()) {
-                        Ok(Some(size)) => {
-                            debug!("Removed the temporary file {}", file_entry.path().display());
-                            report.add_freed(size);
-                        }
-                        Ok(None) => {}
-                        Err(e) => report.errors.push(format!(
-                            "Failed to remove {}: {e}",
-                            file_entry.path().display()
-                        )),
-                    }
-                    continue;
-                }
-                if dry_run {
-                    report.files_removed += 1;
-                    report.add_freed(meta.len());
-                    continue;
-                }
-                debug!("Removing orphaned file: {}", verity);
-                match std::fs::remove_file(file_entry.path()) {
-                    Ok(()) => {
-                        report.files_removed += 1;
-                        report.add_freed(meta.len());
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        warn!("Failed to remove orphaned file {}: {}", verity, e);
-                        report
-                            .errors
-                            .push(format!("Failed to remove orphaned file {}: {}", verity, e));
-                    }
-                }
-            }
-            // (empty when all went; else it stays)
-            if !dry_run {
-                let _ = std::fs::remove_dir(prefix_entry.path());
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -905,7 +744,7 @@ mod tests {
     use super::*;
     use crate::storage_driver::watching::Watching;
     use crate::storage_driver::{ComposefsDriver, StorageDriver};
-    use velarx_db::{ContainerRecord, RecordState};
+    use velarx_storage::FileStore;
 
     /// A container is made in two steps that the engine keeps together, the
     /// root that the driver makes and the row of the database, under the
@@ -917,7 +756,7 @@ mod tests {
     async fn a_collection_never_runs_between_the_root_and_the_row_of_a_container() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("db")).await.unwrap();
-        let store = Arc::new(FileStore::new(dir.path().join("objects")).unwrap());
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
         let staging = dir.path().join("staging");
         let inner: Arc<dyn StorageDriver> = Arc::new(ComposefsDriver::new(
             db.clone(),
@@ -928,7 +767,7 @@ mod tests {
         ));
         let caps = inner.capabilities().clone();
         let watching = Arc::new(Watching::new(inner, caps));
-        let gc = GcService::of_store(watching.clone(), db.clone(), store, &staging);
+        let gc = GcService::of_store(watching.clone(), db.clone(), dir.path(), &staging);
         let told = || watching.collected.lock().unwrap().clone();
 
         // the create: its shared lock, held from the first call to the driver
@@ -948,9 +787,9 @@ mod tests {
         // one that waits is still waiting when the create ends
         let waiting = {
             let (db, staging, watching) = (db.clone(), staging.clone(), watching.clone());
-            let store = Arc::new(FileStore::new(dir.path().join("objects")).unwrap());
+            let root = dir.path().to_path_buf();
             tokio::spawn(async move {
-                GcService::of_store(watching, db, store, &staging)
+                GcService::of_store(watching, db, &root, &staging)
                     .collect(GcOptions::default())
                     .await
             })
@@ -976,22 +815,10 @@ mod tests {
             is_lazy: false,
         };
         db.insert_image(&image).await.unwrap();
-        db.insert_container(&ContainerRecord {
-            id: "c1".into(),
-            name: None,
-            image_id: "img".into(),
-            config: "{}".into(),
-            state: RecordState::Created,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
         drop(create);
         waiting.await.unwrap().unwrap();
         let told = told();
         assert_eq!(told.len(), 1, "told once, after the create");
-        assert_eq!(told[0].containers, ["c1"], "and the container is kept");
-        assert_eq!(told[0].grace, super::super::check::LEFTOVER_GRACE);
     }
 
     /// The rows of the layers an `rmi` releases do not stay in the file as
@@ -1000,7 +827,7 @@ mod tests {
     async fn releasing_layers_removes_their_rows_and_their_files() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("db")).await.unwrap();
-        let store = Arc::new(FileStore::new(dir.path().join("objects")).unwrap());
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
         let staging = dir.path().join("staging");
         let driver: Arc<dyn StorageDriver> = Arc::new(ComposefsDriver::new(
             db.clone(),
@@ -1009,7 +836,7 @@ mod tests {
             velarx_storage::VerityMode::Off,
             crate::storage_driver::composefs::options_for_tests(&staging),
         ));
-        let gc = GcService::of_store(driver, db.clone(), store, &staging);
+        let gc = GcService::of_store(driver, db.clone(), dir.path(), &staging);
         let digest: velarx_types::digest::Digest =
             format!("sha256:{}", "ab".repeat(32)).parse().unwrap();
         let key = velarx_types::LayerKey::Whole(digest);
@@ -1056,7 +883,7 @@ mod tests {
         use velarx_db::layer_files::{self, TOC};
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("db")).await.unwrap();
-        let store = Arc::new(FileStore::new(dir.path().join("objects")).unwrap());
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
         let staging = dir.path().join("staging");
         let driver: Arc<dyn StorageDriver> = Arc::new(ComposefsDriver::new(
             db.clone(),
@@ -1067,12 +894,12 @@ mod tests {
         ));
         let image = crate::services::ImageService::new(
             db.clone(),
-            store.clone(),
+            crate::storage_driver::Pool::at(dir.path()),
             staging.clone(),
             velarx_storage::VerityMode::Off,
         )
         .unwrap();
-        let gc = GcService::of_store(driver, db.clone(), store, &staging);
+        let gc = GcService::of_store(driver, db.clone(), dir.path(), &staging);
         let layer = |n: u8| {
             let d: velarx_types::digest::Digest =
                 format!("sha256:{}", format!("{n:02x}").repeat(32))
@@ -1135,6 +962,7 @@ mod layer_tests {
     use crate::storage_driver::ComposefsDriver;
     use velarx_fuse::composefs as cfs;
     use velarx_graph::forward_storage_driver;
+    use velarx_storage::FileStore;
 
     struct Fixture {
         _dir: tempfile::TempDir,
@@ -1151,7 +979,7 @@ mod layer_tests {
         let db = velarx_db::Database::open(dir.path().join("db"))
             .await
             .unwrap();
-        let store = Arc::new(FileStore::new(dir.path().join("objects")).unwrap());
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
         let staging = dir.path().join("staging");
         let driver = Arc::new(ComposefsDriver::new(
             db.clone(),
@@ -1160,7 +988,7 @@ mod layer_tests {
             velarx_storage::VerityMode::Off,
             crate::storage_driver::composefs::options_for_tests(&staging),
         ));
-        let gc = GcService::of_store(driver, db.clone(), store.clone(), &staging);
+        let gc = GcService::of_store(driver, db.clone(), dir.path(), &staging);
         let key = velarx_db::LayerKey::Toc(format!("sha256:{}", "ab".repeat(32)).parse().unwrap());
         let file = format!("sha256-12:{}", "cd".repeat(32));
         let toc = serde_json::json!({"version": 1, "entries": [
@@ -1304,7 +1132,7 @@ mod layer_tests {
     forward_storage_driver! {
         impl LayerStore for Counting {
             inner: inner;
-            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged read_objects open_object objects_in_order collect remove_image image_view leftovers check usage];
+            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged open_object collect remove_image image_view leftovers check usage open_file open_additional holds profile check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep];
             fn lock_unused_layers(
                 &self,
                 layers: &[velarx_types::LayerKey],
@@ -1332,7 +1160,7 @@ mod layer_tests {
         let db = velarx_db::Database::open(dir.path().join("db"))
             .await
             .unwrap();
-        let store = Arc::new(FileStore::new(dir.path().join("objects")).unwrap());
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
         let staging = dir.path().join("staging");
         let counting = Arc::new(Counting {
             inner: Arc::new(ComposefsDriver::new(
@@ -1344,7 +1172,7 @@ mod layer_tests {
             )),
             most: Default::default(),
         });
-        let gc = GcService::of_store(counting.clone(), db.clone(), store.clone(), &staging);
+        let gc = GcService::of_store(counting.clone(), db.clone(), dir.path(), &staging);
         let n = 1100;
         // (the release after an `rmi` first, then a collection)
         for round in 0..2 {
@@ -1434,7 +1262,8 @@ mod layer_tests {
                 let db = velarx_db::Database::open(dir.path().join("db"))
                     .await
                     .unwrap();
-                let store = Arc::new(FileStore::new(dir.path().join("objects")).unwrap());
+                let store =
+                    Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
                 let staging = dir.path().join("staging");
                 let driver = Arc::new(ComposefsDriver::new(
                     db.clone(),
@@ -1443,7 +1272,7 @@ mod layer_tests {
                     velarx_storage::VerityMode::Off,
                     crate::storage_driver::composefs::options_for_tests(&staging),
                 ));
-                let gc = GcService::of_store(driver, db.clone(), store.clone(), &staging);
+                let gc = GcService::of_store(driver, db.clone(), dir.path(), &staging);
                 for round in 0..2 {
                     for i in 0..MANY {
                         add_layer(&db, &store, i).await;
@@ -1466,6 +1295,7 @@ mod freed_tests {
     use super::*;
     use crate::storage_driver::ComposefsDriver;
     use velarx_fuse::composefs as cfs;
+    use velarx_storage::FileStore;
 
     struct Store {
         _dir: tempfile::TempDir,
@@ -1480,7 +1310,7 @@ mod freed_tests {
         let db = velarx_db::Database::open(dir.path().join("db"))
             .await
             .unwrap();
-        let files = Arc::new(FileStore::new(dir.path().join("objects")).unwrap());
+        let files = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
         let staging = dir.path().join("staging");
         let driver: Arc<dyn StorageDriver> = Arc::new(ComposefsDriver::new(
             db.clone(),
@@ -1489,7 +1319,7 @@ mod freed_tests {
             velarx_storage::VerityMode::Off,
             crate::storage_driver::composefs::options_for_tests(&staging),
         ));
-        let gc = GcService::of_store(driver, db.clone(), files.clone(), &staging);
+        let gc = GcService::of_store(driver, db.clone(), dir.path(), &staging);
         Store {
             _dir: dir,
             db,
@@ -1634,14 +1464,22 @@ mod freed_tests {
         assert_eq!(pulling.bytes_freed, 70, "{pulling:?}");
         assert!(orphan.exists());
         let report = s.gc.collect(GcOptions::default()).await.unwrap();
-        assert_eq!(report.bytes_freed, pulling.bytes_freed, "{report:?}");
+        assert_eq!(
+            (report.files_removed, report.bytes_freed),
+            (pulling.files_removed, pulling.bytes_freed),
+            "{report:?}"
+        );
         assert!(s.files.contains(&name(1)) && !orphan.exists());
         drop(held);
 
         let predicted = s.gc.collect(dry).await.unwrap();
         assert_eq!(predicted.bytes_freed, 100, "{predicted:?}");
         let report = s.gc.collect(GcOptions::default()).await.unwrap();
-        assert_eq!(report.bytes_freed, predicted.bytes_freed, "{report:?}");
+        assert_eq!(
+            (report.files_removed, report.bytes_freed),
+            (predicted.files_removed, predicted.bytes_freed),
+            "{report:?}"
+        );
     }
 
     /// The same for the release after an image removal, with the image of the

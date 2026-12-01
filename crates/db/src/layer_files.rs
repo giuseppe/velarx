@@ -34,14 +34,6 @@ pub fn layer_dir(root: &Path, key: &LayerKey) -> PathBuf {
     layers_dir(root).join(key.file_stem())
 }
 
-/// The directory of the store whose objects are `objects`: where its
-/// database and the files of its layers are.
-pub fn root_of(objects: &Path) -> &Path {
-    objects
-        .parent()
-        .expect("the objects of a store are in its directory")
-}
-
 /// The file of the kind `kind` ([`TOC`] or [`TARSPLIT`]) of the layer `key`
 /// that has the digest `digest`.
 pub fn file(root: &Path, key: &LayerKey, kind: &str, digest: &Digest) -> PathBuf {

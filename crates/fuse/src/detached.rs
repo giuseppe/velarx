@@ -4,11 +4,11 @@
 //! last reference to its superblock goes.
 
 use rustix::mount::{
-    fsconfig_create, fsconfig_set_fd, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen,
-    FsMountFlags, FsOpenFlags, MountAttrFlags,
+    fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, FsMountFlags,
+    FsOpenFlags, MountAttrFlags,
 };
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 
 fn fail(what: &str, e: rustix::io::Errno) -> io::Error {
     io::Error::other(format!("{what} failed: {e}"))
@@ -33,7 +33,9 @@ pub fn fuse_mount(source: &str, allow_other: bool) -> io::Result<(OwnedFd, Owned
             .map_err(|e| fail(&format!("fsconfig({key})"), e))
     };
     set("source", source.to_string())?;
-    fsconfig_set_fd(fs.as_fd(), "fd", dev.as_fd()).map_err(|e| fail("fsconfig(fd)", e))?;
+    // (the number of the descriptor in this process: older kernels take
+    // the option as a number only, and newer ones still do)
+    set("fd", dev.as_raw_fd().to_string())?;
     set("rootmode", "40000".to_string())?;
     set("user_id", rustix::process::getuid().as_raw().to_string())?;
     set("group_id", rustix::process::getgid().as_raw().to_string())?;

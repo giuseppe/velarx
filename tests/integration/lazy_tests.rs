@@ -76,24 +76,24 @@ async fn test_lazy_pull_stages_metadata_and_fetches_files_on_demand() {
     );
 
     let before = lazy_requests(&e);
-    let path = e
+    let file = e
         .service
         .fetch_lazy_file(&vid(b"hello\n"), &layer_digest)
         .await
         .unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), b"hello\n");
+    assert_eq!(read_file(file), b"hello\n");
     assert!(lazy_requests(&e) > before);
     // it is in the staging of its layer, sealed by its name, not in the store
-    assert!(path.starts_with(e.area().layer_files(&layer_digest)));
+    assert!(e.staged(&layer_digest, &vid(b"hello\n")));
     assert!(!e.store.contains(&vid(b"hello\n")));
     for name in ["usr/big", "usr/holes"] {
         let data = data_of(name);
-        let path = e
+        let file = e
             .service
             .fetch_lazy_file(&vid(&data), &layer_digest)
             .await
             .unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), data, "{name}");
+        assert_eq!(read_file(file), data, "{name}");
     }
     let before = lazy_requests(&e);
     e.service
@@ -365,23 +365,24 @@ async fn test_the_fuse_fetcher_interface() {
     let (e, layer_digest, _) = lazy_env().await;
     e.pull_lazy().await.unwrap();
     let fetcher: &dyn LazyFileFetcher = &*e.service;
-    let file = vid(b"hello\n");
+    let (file, nothing) = (vid(b"hello\n"), vid(b"nothing"));
     let layer = layer_digest.to_string();
-    // A FUSE thread is a plain thread.
-    let path = std::thread::scope(|s| {
-        s.spawn(|| fetcher.fetch_file_blocking(&file, &layer, Some(Duration::from_secs(10))))
-            .join()
-            .unwrap()
-    })
-    .unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), b"hello\n");
-    assert!(fetcher
-        .fetch_file_blocking(
-            &vid(b"nothing"),
-            &layer_digest.to_string(),
-            Some(Duration::from_secs(10)),
-        )
-        .is_err());
+    // A FUSE thread is a plain thread; the files that wait together are
+    // fetched in one call, one answer for each in the order asked.
+    let mut fetched = std::thread::scope(|s| {
+        s.spawn(|| {
+            fetcher.fetch_files_blocking(
+                &layer,
+                &[file.clone(), nothing.clone()],
+                Some(Duration::from_secs(10)),
+            )
+        })
+        .join()
+        .unwrap()
+    });
+    assert_eq!(fetched.len(), 2);
+    assert!(fetched.pop().unwrap().is_err());
+    assert_eq!(read_file(fetched.pop().unwrap().unwrap()), b"hello\n");
 }
 
 /// Complete files in the staging of the (one) staged layer: the contents
@@ -626,10 +627,11 @@ async fn test_a_completion_syncs_the_files_only_as_storage_sync_says() {
                 .unwrap()
                 .with_sync(sync),
         );
+        let pool = velarx_core::storage_driver::Pool::of(store.clone());
         let service = std::mem::ManuallyDrop::new(
             velarx_core::services::ImageService::new(
                 e.db.clone(),
-                store.clone(),
+                pool,
                 e.staging.clone(),
                 velarx_storage::VerityMode::Off,
             )
@@ -790,7 +792,7 @@ fn strict_service(e: &Env) -> std::mem::ManuallyDrop<ImageService> {
     std::mem::ManuallyDrop::new(
         ImageService::new(
             e.db.clone(),
-            e.store.clone(),
+            e.pool(),
             e.staging.clone(),
             velarx_storage::VerityMode::Off,
         )
@@ -1126,18 +1128,20 @@ async fn test_a_miss_does_not_wait_for_the_batch_it_falls_into() {
     assert!(e.pooled().contains(&file));
 }
 
-/// The image servers of a pull ask the engine service of the store
-/// (`org.velarx.ImageFetch`, one socket for every pull): with the token of
-/// the pull of their image and for its own layers only; the misses of one
-/// file, from any number of connections at once, are one fetch, which puts
-/// the file in the staging.
+/// The image servers of a layer ask the engine service of the store
+/// (`org.velarx.ImageFetch`, one socket for every layer): with the token of
+/// the layer and for its own files only; the fetches of one file, from any
+/// number of connections at once, are one fetch, and the engine hands the
+/// file over measured, as the descriptor of its reply.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_the_misses_of_a_pull_are_one_fetch_through_the_engine() {
+async fn test_the_fetches_of_a_layer_are_one_fetch_through_the_engine() {
+    use std::collections::HashMap;
     use velarx_content::imagefetch::Client;
     use velarx_core::image_fetch::{Proxy, ProxyEndpoint};
     let (e, layer, _) = lazy_env().await;
     let id = e.pull_lazy().await.unwrap().id;
-    let token = e.area().token(&id).unwrap();
+    let key = layer.to_string();
+    let tokens = HashMap::from([(key.clone(), e.area().layer_token(&layer).unwrap())]);
     let services = tempfile::tempdir().unwrap();
     let endpoint = ProxyEndpoint::new((*e.service).clone(), tokio::runtime::Handle::current());
     let _proxy = Proxy::start(services.path(), endpoint).unwrap();
@@ -1145,18 +1149,39 @@ async fn test_the_misses_of_a_pull_are_one_fetch_through_the_engine() {
     let again = ProxyEndpoint::new((*e.service).clone(), tokio::runtime::Handle::current());
     assert!(Proxy::start(services.path(), again).is_err());
     let socket = velarx_content::imagefetch::socket(services.path());
-    let (file, key) = (vid(&data_of("usr/big")), layer.to_string());
+    // (the connections come through a connector, as in the image server)
+    let connector = std::sync::Arc::new(
+        velarx_sys::connector::Connector::start_beside_idle_threads(&socket).unwrap(),
+    );
+    let (data, file) = (data_of("usr/big"), vid(&data_of("usr/big")));
     let deadline = || Some(std::time::Instant::now() + Duration::from_secs(60));
     let before = lazy_requests(&e);
     let answers = tokio::task::spawn_blocking({
-        let (socket, token, file, key) = (socket.clone(), token.clone(), file.clone(), key.clone());
-        let id = id.clone();
+        let (connector, socket, tokens, file, key, id) = (
+            connector.clone(),
+            socket.clone(),
+            tokens.clone(),
+            file.clone(),
+            key.clone(),
+            id.clone(),
+        );
         move || {
             let threads: Vec<_> = (0..4)
                 .map(|_| {
-                    let client = Client::new(socket.clone(), id.clone(), token.clone());
+                    let client = Client::through(
+                        connector.clone(),
+                        socket.clone(),
+                        id.clone(),
+                        tokens.clone(),
+                    );
                     let (file, key) = (file.clone(), key.clone());
-                    std::thread::spawn(move || client.miss(&key, &file, deadline()).unwrap())
+                    std::thread::spawn(move || {
+                        let mut got = client.fetch(&key, &[file], deadline()).unwrap();
+                        let mut bytes = Vec::new();
+                        std::io::Read::read_to_end(&mut got.remove(0).unwrap(), &mut bytes)
+                            .unwrap();
+                        bytes
+                    })
                 })
                 .collect();
             threads
@@ -1167,16 +1192,24 @@ async fn test_the_misses_of_a_pull_are_one_fetch_through_the_engine() {
     })
     .await
     .unwrap();
-    assert_eq!(answers, vec![(); 4]);
+    assert!(answers.iter().all(|a| *a == data));
     assert!(e.pooled().contains(&file));
     let one = lazy_requests(&e) - before;
     assert!(one > 0);
     tokio::task::spawn_blocking({
-        let (socket, token, file, key) = (socket.clone(), token.clone(), file.clone(), key.clone());
-        let id = id.clone();
+        let (connector, socket, tokens, file, key, id) = (
+            connector.clone(),
+            socket.clone(),
+            tokens.clone(),
+            file.clone(),
+            key.clone(),
+            id.clone(),
+        );
         move || {
-            Client::new(socket, id, token)
-                .miss(&key, &file, deadline())
+            Client::through(connector, socket, id, tokens)
+                .fetch(&key, &[file], deadline())
+                .unwrap()
+                .remove(0)
                 .unwrap()
         }
     })
@@ -1185,38 +1218,28 @@ async fn test_the_misses_of_a_pull_are_one_fetch_through_the_engine() {
     assert_eq!(lazy_requests(&e) - before, one);
     let refused = tokio::task::spawn_blocking(move || {
         let other = "sha256:".to_string() + &"2".repeat(64);
+        let fetch = |tokens: HashMap<String, String>, layer: &str, file: &str| {
+            Client::through(connector.clone(), socket.clone(), id.clone(), tokens)
+                .fetch(layer, &[file.to_string()], deadline())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
         // (a well-formed digest that is no file of the layer)
         let stranger = vid(b"a file the layer does not have");
-        let not_a_file = Client::new(socket.clone(), id.clone(), token.clone())
-            .miss(&key, &stranger, deadline())
-            .unwrap_err()
-            .to_string();
+        let not_a_file = fetch(tokens.clone(), &key, &stranger);
         assert!(not_a_file.contains("InvalidArgument"), "{not_a_file}");
+        let token = tokens[&key].clone();
         (
-            Client::new(socket.clone(), id.clone(), "0".repeat(32))
-                .miss(&key, &file, deadline())
-                .unwrap_err()
-                .to_string(),
-            Client::new(socket.clone(), id.clone(), token.clone())
-                .miss(&other, &file, deadline())
-                .unwrap_err()
-                .to_string(),
-            Client::new(socket, "e".repeat(64), token)
-                .miss(&key, &file, deadline())
-                .unwrap_err()
-                .to_string(),
+            fetch(HashMap::from([(key.clone(), "0".repeat(32))]), &key, &file),
+            // (the token of a layer is not the token of another)
+            fetch(HashMap::from([(other.clone(), token)]), &other, &file),
         )
     })
     .await
     .unwrap();
     assert!(refused.0.contains("Refused"), "{}", refused.0);
-    assert!(
-        refused.1.contains("not a layer of the pull"),
-        "{}",
-        refused.1
-    );
-    // (the token of one image is not that of another's)
-    assert!(refused.2.contains("Refused"), "{}", refused.2);
+    assert!(refused.1.contains("Refused"), "{}", refused.1);
 }
 
 /// A cancelled pull leaves nothing in the staging area: its layers and the
@@ -1261,9 +1284,9 @@ async fn test_an_engine_waits_for_the_lease_of_a_layer_and_fetches_nothing_again
     let before = lazy_requests(&e);
     stage(&e, &["usr/big"]);
     drop(lease);
-    let path = waiting.await.unwrap().unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), data_of("usr/big"));
-    assert!(path.starts_with(e.area().layer_files(&layer_digest)));
+    let fetched = waiting.await.unwrap().unwrap();
+    assert_eq!(read_file(fetched), data_of("usr/big"));
+    assert!(e.staged(&layer_digest, &file));
     assert_eq!(
         lazy_requests(&e),
         before,

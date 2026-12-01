@@ -5,8 +5,7 @@
 //! and size of the files below a directory.
 
 use crate::{
-    Collected, DriverError, DriverResult, Leftovers, ObjectRange, ObjectSink, Problem, ProblemKind,
-    Remedy,
+    Collected, DriverError, DriverResult, Leftover, Leftovers, Problem, ProblemKind, Remedy,
 };
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
@@ -99,17 +98,17 @@ pub fn is_hex(s: &str, len: usize) -> bool {
 
 /// Walk the objects of a store: the temporary files (`.tmp*`) whose writer is
 /// gone, the other files that are not objects and are old enough to be
-/// leftovers (with why), and the objects whose digest is not in `recorded`
-/// and are old enough.  A temporary file is judged by its lock
-/// ([`velarx_storage::create_locked`]), however old it is.
+/// leftovers (with why), the objects whose digest is not in `recorded`
+/// and are old enough, and the digests of `recorded` that have no object.  A
+/// temporary file is judged by its lock ([`velarx_storage::create_locked`]),
+/// however old it is.
 pub fn objects(
     objects: &Path,
     recorded: &HashSet<String>,
     grace: Duration,
 ) -> std::io::Result<Leftovers> {
     let old = |p: &Path| idle(p).is_some_and(|d| d >= grace);
-    let mut stray = Vec::new();
-    let mut orphans = Vec::new();
+    let mut found = Leftovers::default();
     if let Ok(top) = std::fs::read_dir(objects) {
         for entry in top.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -117,7 +116,10 @@ pub fn objects(
             let Ok(ft) = entry.file_type() else { continue };
             if !ft.is_dir() || !is_hex(&name, 2) {
                 if ft.is_file() && old(&path) {
-                    stray.push((path, "a file in the objects that is not an object".into()));
+                    found.stray.push(Leftover::new(
+                        path,
+                        "a file in the objects that is not an object",
+                    ));
                 }
                 continue;
             }
@@ -134,7 +136,10 @@ pub fn objects(
                 match Object::from_rel(Path::new(&format!("{name}/{fname}"))) {
                     Some(o) if object => {
                         if !recorded.contains(&o.verity) && old(&fpath) {
-                            orphans.push(fpath);
+                            found.orphans.push(Leftover::new(
+                                fpath,
+                                "an object no row of the database names",
+                            ));
                         }
                     }
                     _ => {
@@ -144,16 +149,56 @@ pub fn objects(
                             old(&fpath)
                         };
                         if gone {
-                            stray.push((fpath, "a temporary file in the objects".into()));
+                            found
+                                .stray
+                                .push(Leftover::new(fpath, "a temporary file in the objects"));
                         }
                     }
                 }
             }
         }
     }
-    stray.sort();
-    orphans.sort();
-    Ok(Leftovers { stray, orphans })
+    for key in recorded {
+        if let Some(object) = Object::new(key, false) {
+            let path = objects.join(object.rel());
+            if std::fs::symlink_metadata(&path).is_err() {
+                found.gone.push((key.clone(), path));
+            }
+        }
+    }
+    found.stray.sort_by(|a, b| a.path.cmp(&b.path));
+    found.orphans.sort_by(|a, b| a.path.cmp(&b.path));
+    found.gone.sort();
+    Ok(found)
+}
+
+/// Remove what a scan found: a temporary file when no writer holds its lock
+/// (one that does, or that is gone, is no leftover any more and is not
+/// told), an object no row names.  What fails to go is told as it was.
+pub fn mend(found: &mut Leftovers) {
+    found
+        .stray
+        .retain_mut(|l| match velarx_storage::remove_abandoned(&l.path) {
+            Ok(Some(_)) => {
+                l.repaired = true;
+                true
+            }
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!("Cannot remove {}: {e}", l.path.display());
+                true
+            }
+        });
+    for l in &mut found.orphans {
+        l.repaired = match std::fs::remove_file(&l.path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                tracing::warn!("Cannot remove {}: {e}", l.path.display());
+                false
+            }
+        };
+    }
 }
 
 /// The number of files under `dir` (not following links) and their size.
@@ -296,46 +341,6 @@ pub fn stores(store: &FileStore) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// The (files, bytes) of the objects of the store.
-pub fn content_usage(store: &FileStore) -> (u64, u64) {
-    files_usage(store.root())
-}
-
-/// How much of an object is read at a time by [`read_objects`].
-const READ_PIECE: usize = 256 * 1024;
-
-/// The size of the object `range` names, after it is seen that the range lies
-/// within it (`Corrupt` with `PullAgain` else): what a service tells in the
-/// reply of a range of `ReadObjects`.
-pub fn range_object_size(driver: &str, store: &FileStore, r: &ObjectRange) -> DriverResult<u64> {
-    let len = open_key(driver, store, &r.key)?
-        .metadata()
-        .map_err(|e| DriverError::io(driver, e))?
-        .len();
-    if r.offset.checked_add(r.length).is_none_or(|end| end > len) {
-        return Err(DriverError::corrupt(
-            driver,
-            format!(
-                "the object {} has {len} bytes, the range is {} bytes from {}",
-                r.key, r.length, r.offset
-            ),
-            Remedy::PullAgain,
-        ));
-    }
-    Ok(len)
-}
-
-/// The object `key` opened from the descriptor of the directory of the store
-/// that has it (`FileStore::open_object`: a name that stays below the objects
-/// and has no symbolic link, a regular file, never waited on).
-fn open_key(driver: &str, store: &FileStore, key: &str) -> DriverResult<std::fs::File> {
-    match store.open_object(key) {
-        Some(Ok(file)) => Ok(file),
-        Some(Err(e)) => Err(open_error(driver, e)),
-        None => Err(not_found(driver, key)),
-    }
-}
-
 /// What failed in opening an object: a name that is not a regular file, or
 /// that is a symbolic link or crosses a mount, is not what the store wrote
 /// there.
@@ -433,8 +438,12 @@ pub fn extent_in(
     objects: &Path,
     key: &str,
 ) -> DriverResult<Option<ChunkFile>> {
-    let found = crate::blocking(|| futures::executor::block_on(db.inlined_file_in(objects, key)))
-        .map_err(|e| DriverError::storage(driver, format!("the file {key}: {e}")))?;
+    let found = crate::blocking(|| {
+        futures::executor::block_on(
+            db.inlined_file_in(velarx_fuse::composefs::root_of(objects), key),
+        )
+    })
+    .map_err(|e| DriverError::storage(driver, format!("the file {key}: {e}")))?;
     let Some((layer, file)) = found else {
         return Ok(None);
     };
@@ -526,59 +535,6 @@ pub fn open_object(
     }
 }
 
-/// `LayerStore::read_objects` of the drivers that keep the objects in a
-/// `FileStore`: each range is read from the content of the file ([`find_content`]:
-/// an object, or an extent of the EROFS image of a layer) with `pread`, in
-/// pieces of 256 KiB from one buffer.
-pub fn read_objects(
-    driver: &str,
-    db: &Database,
-    store: &FileStore,
-    ranges: &[ObjectRange],
-    sink: &mut dyn ObjectSink,
-) -> DriverResult<()> {
-    use std::os::unix::fs::FileExt;
-    let mut buf: Vec<u8> = Vec::new();
-    for (i, r) in ranges.iter().enumerate() {
-        let held = find_content(driver, db, store, &r.key)?.range(driver)?;
-        let len = held.len;
-        let end = r.offset.checked_add(r.length).filter(|end| *end <= len);
-        let Some(end) = end else {
-            return Err(DriverError::corrupt(
-                driver,
-                format!(
-                    "the object {} has {len} bytes, the range is {} bytes from {}",
-                    r.key, r.length, r.offset
-                ),
-                Remedy::PullAgain,
-            ));
-        };
-        let mut at = r.offset;
-        while at < end {
-            let n = ((end - at) as usize).min(READ_PIECE);
-            buf.resize(n, 0);
-            let got = held
-                .file
-                .read_at(&mut buf, held.offset + at)
-                .map_err(|e| DriverError::io(driver, e))?;
-            if got == 0 {
-                return Err(DriverError::corrupt(
-                    driver,
-                    format!(
-                        "the object {} ended at {at}, the range ends at {end}",
-                        r.key
-                    ),
-                    Remedy::PullAgain,
-                ));
-            }
-            sink.data(i, &buf[..got])
-                .map_err(|e| DriverError::io(driver, e))?;
-            at += got as u64;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -620,7 +576,7 @@ mod tests {
             // (old or young: the grace does not matter)
             let found = objects(dir.path(), &none, day).unwrap();
             assert_eq!(found.stray.len(), 1, "{found:?}");
-            assert_eq!(found.stray[0].0, path);
+            assert_eq!(found.stray[0].path, path);
         });
     }
 
@@ -659,7 +615,7 @@ mod tests {
     async fn what_is_not_an_object_file_is_corrupt_and_not_read() {
         let db = Database::open_in_memory().await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let store = FileStore::new(dir.path().join("objects")).unwrap();
+        let store = FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap();
         let outside = dir.path().join("outside");
         std::fs::write(&outside, b"hello").unwrap();
         let replace = |key: &str, make: &dyn Fn(&Path)| {
@@ -685,23 +641,6 @@ mod tests {
                 matches!(e.kind, DriverErrorKind::Corrupt { .. }),
                 "{what}: {e:?}"
             );
-            let mut got = Vec::new();
-            let e = read_objects(
-                "t",
-                &db,
-                &store,
-                &[ObjectRange::whole(&key, 5)],
-                &mut |_: usize, b: &[u8]| {
-                    got.extend_from_slice(b);
-                    Ok(())
-                },
-            )
-            .unwrap_err();
-            assert!(
-                matches!(e.kind, DriverErrorKind::Corrupt { .. }),
-                "{what}: {e:?}"
-            );
-            assert!(got.is_empty(), "{what}");
             let path = store.local_path(&key).unwrap();
             let _ = std::fs::remove_dir(&path);
         }
@@ -770,7 +709,7 @@ mod tests {
         // than this store has it)
         let ro_held: &[(usize, &[u8])] = &[(50, b"aaa"), (60, b"bbb"), (70, b"ccc")];
         let own_held: &[(usize, &[u8])] = &[(10, b"aaa"), (20, b"ddd"), (30, b"eee")];
-        std::fs::create_dir_all(ro.join("objects")).unwrap();
+        std::fs::create_dir_all(velarx_fuse::composefs::pool_dir(&ro)).unwrap();
         {
             let db = Database::open(ro.join("db.sqlite")).await.unwrap();
             db.commit_layers(vec![commit(ro_held)], vec![])
@@ -778,19 +717,19 @@ mod tests {
                 .unwrap();
             db.checkpoint().await.unwrap();
         }
-        image(&ro.join("objects"), ro_held);
+        image(&velarx_fuse::composefs::pool_dir(&ro), ro_held);
         std::fs::create_dir_all(&own).unwrap();
         let db = Database::open(own.join("db.sqlite")).await.unwrap();
         db.commit_layers(vec![commit(own_held)], vec![])
             .await
             .unwrap();
-        image(&own.join("objects"), own_held);
+        image(&velarx_fuse::composefs::pool_dir(&own), own_held);
         let db = db.with_additional(vec![Database::open_read_only(&ro.join("db.sqlite"))
             .await
             .unwrap()]);
-        let store = FileStore::new(own.join("objects"))
+        let store = FileStore::new(velarx_fuse::composefs::pool_dir(&own))
             .unwrap()
-            .with_additional(vec![ro.join("objects")]);
+            .with_additional(vec![velarx_fuse::composefs::pool_dir(&ro)]);
         let read = |content: &[u8]| {
             let held = find_content("t", &db, &store, &key(content))?.range("t")?;
             let mut bytes = vec![0; held.len as usize];
@@ -803,7 +742,7 @@ mod tests {
         assert_eq!(read(b"bbb").unwrap(), b"bbb");
         assert_eq!(read(b"ccc").unwrap(), b"ccc");
         // an extent of this store beats an object of the other
-        let theirs = FileStore::new(ro.join("objects")).unwrap();
+        let theirs = FileStore::new(velarx_fuse::composefs::pool_dir(&ro)).unwrap();
         theirs.put(Algorithm::Sha256, b"ddd").unwrap();
         assert_eq!(read(b"ddd").unwrap(), b"ddd");
         assert!(matches!(

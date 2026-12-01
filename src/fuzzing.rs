@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 24] = [
+pub const TARGETS: [&str; 26] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -36,6 +36,8 @@ pub const TARGETS: [&str; 24] = [
     "monitor_call",
     "digest",
     "canonical_tar",
+    "erofs_layer",
+    "erofs_index",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -65,6 +67,8 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "monitor_call" => monitor_call(data),
         "digest" => digest(data),
         "canonical_tar" => canonical_tar(data),
+        "erofs_layer" => erofs_layer(data),
+        "erofs_index" => erofs_index(data),
         _ => return false,
     }
     true
@@ -577,4 +581,95 @@ pub fn api_body(data: &[u8]) {
             }
         },
     }
+}
+
+/// Every node reachable from the root of `tree` (at most 2000), each asked
+/// what the FUSE file system asks: the attributes, the target of a link,
+/// the file, what an image holds of it, its attributes, its entries and
+/// each of them looked up by name.
+fn walk_tree(tree: &velarx_fuse::erofs_tree::Layers) {
+    use velarx_fuse::Tree;
+    let _ = tree.nodes();
+    let mut todo = vec![1u64];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(ino) = todo.pop() {
+        if !seen.insert(ino) || seen.len() > 2000 {
+            continue;
+        }
+        let _ = tree.attr(ino);
+        let _ = tree.readlink(ino);
+        let _ = tree.file(ino);
+        let _ = tree.read_held(ino, 0, 8192);
+        let _ = tree.read_held(ino, u64::MAX, usize::MAX);
+        let _ = tree.xattrs(ino);
+        let mut names = Vec::new();
+        let _ = tree.readdir(ino, 0, &mut |child, _, name| {
+            names.push(String::from_utf8_lossy(name).into_owned());
+            todo.push(child);
+            names.len() > 64
+        });
+        let _ = tree.readdir(ino, usize::MAX, &mut |_, _, _| false);
+        for n in names {
+            let _ = tree.lookup(ino, &n);
+        }
+    }
+}
+
+/// The EROFS image of a layer, as the image server maps it and the engine
+/// reads it, twice, as two layers of an image (what an overlay of a user
+/// namespace has of a layer above the lowest): served as a tree, with the
+/// stubs of every layer or of the lowest only, and read as the view of the
+/// image, both walked from the root.
+pub fn erofs_layer(data: &[u8]) {
+    use velarx_fuse::erofs_tree::{Layer, Layers, Stubs};
+    use velarx_fuse::view::{ImageTree, ImageView, VIEW_ROOT};
+    let layers = || -> Option<Vec<Layer>> {
+        let layer = || Layer::open(Box::new(data.to_vec())).ok();
+        Some(vec![layer()?, layer()?])
+    };
+    for (userxattr, stubs) in [(false, Stubs::Every), (true, Stubs::Lowest)] {
+        let Some(layers) = layers() else {
+            return;
+        };
+        walk_tree(&Layers::new(layers, None, userxattr, stubs));
+    }
+    let Some(layers) = layers() else {
+        return;
+    };
+    let view = ImageView::new(layers);
+    let mut todo = vec![VIEW_ROOT];
+    let mut n = 0;
+    while let Some(id) = todo.pop() {
+        n += 1;
+        if n > 2000 {
+            break;
+        }
+        if let Some(node) = view.node(id) {
+            let _ = view.open_content(&node);
+        }
+        todo.extend(
+            view.children(id)
+                .into_iter()
+                .flatten()
+                .take(64)
+                .map(|(_, c)| c),
+        );
+    }
+    let _ = view.resolve_following("usr/bin/sh/../../etc/x");
+}
+
+/// The index of the stubs of a layer's files, as the data-only layer of an
+/// image reads it: served as the directories of `data/`, each file looked
+/// up by its name.
+pub fn erofs_index(data: &[u8]) {
+    use velarx_fuse::erofs_tree::{Index, Layers, Stubs};
+    let Ok(index) = Index::from_bytes(Box::new(data.to_vec())) else {
+        return;
+    };
+    walk_tree(&Layers::new(
+        Vec::new(),
+        Some(vec![index]),
+        false,
+        Stubs::Every,
+    ));
 }

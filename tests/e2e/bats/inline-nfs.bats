@@ -121,23 +121,23 @@ content_on_b () { # image
 
 @test "N=-1: a store of nothing but images, exported read-only, runs on the second machine" {
     export_store -1
-    check "the export has no object" 0 "$(find "$WORKDIR/nfs-export/objects" -type f 2> /dev/null | wc -l)"
+    check "the export has no object" 0 "$(find "$WORKDIR/nfs-export/composefs/objects" -type f 2> /dev/null | wc -l)"
     b_config "additional_image_stores = [\"$NFSDIR/mnt\"]"
     b_daemon_start
     check "the image is listed, read-only" "$IMAGE true" "$(b_sh image list --format "'{{.Repository}}:{{.Tag}} {{.ReadOnly}}'" 2>&1)"
     check "a container reads what the image was made of" "$(cat "$WORKDIR/data.sums")" "$(content_on_b "$IMAGE")"
     b_sh system check > "$WORKDIR/bcheck.out" 2>&1
     check "a check on the second machine passes" 0 $?
-    check "and the local store has no object of the image" 0 "$(on_b "find $NFSDIR/store/objects -type f 2>/dev/null | wc -l")"
+    check "and the local store has no object of the image" 0 "$(on_b "find $NFSDIR/store/composefs/objects -type f 2>/dev/null | wc -l")"
 }
 
 @test "N=65537: the objects and the held files of a store on NFS run on the second machine" {
     export_store 65537
-    check "the export has the two files above N as objects" 1 "$(find "$WORKDIR/nfs-export/objects" -type f -size 70001c | wc -l)"
+    check "the export has the two files above N as objects" 1 "$(find "$WORKDIR/nfs-export/composefs/objects" -type f -size 70001c | wc -l)"
     b_config "additional_image_stores = [\"$NFSDIR/mnt\"]"
     b_daemon_start
     check "a container reads what the image was made of" "$(cat "$WORKDIR/data.sums")" "$(content_on_b "$IMAGE")"
-    check "nothing was copied to the local store" 0 "$(on_b "find $NFSDIR/store/objects -type f 2>/dev/null | wc -l")"
+    check "nothing was copied to the local store" 0 "$(on_b "find $NFSDIR/store/composefs/objects -type f 2>/dev/null | wc -l")"
 }
 
 @test "the second machine pulls lazily an image whose layer is in the NFS store: no layer comes from the registry" {

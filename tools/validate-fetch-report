@@ -209,7 +209,7 @@ def sync_calls(strace, log):
 def store(root):
     """The objects of a store: the files, the bytes, the content that is stored
     more than once (it must be nothing), the files with more than one name."""
-    objdir = os.path.join(root, "objects")
+    objdir = os.path.join(root, "composefs", "objects")
     by_inode = {}
     by_hash = collections.defaultdict(list)
     n = 0

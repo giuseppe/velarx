@@ -113,26 +113,16 @@ impl Shared {
     }
 
     fn gc(&self) -> GcService {
-        gc_of(&self.e.db, &self.e.store, self.root(), &self.e.service)
+        gc_of(&self.e.db, self.root(), &self.e.service)
     }
 }
 
-fn gc_of(
-    db: &Database,
-    store: &Arc<velarx_storage::FileStore>,
-    root: &Path,
-    service: &velarx_core::services::ImageService,
-) -> GcService {
+fn gc_of(db: &Database, root: &Path, service: &velarx_core::services::ImageService) -> GcService {
     let storage = StorageConfig {
         root: root.to_path_buf(),
         ..Default::default()
     };
-    GcService::new(
-        db.clone(),
-        store.clone(),
-        &storage,
-        service.storage().clone(),
-    )
+    GcService::new(db.clone(), &storage, service.storage().clone())
 }
 
 impl Other {
@@ -225,7 +215,7 @@ async fn the_child() {
     }
     let (root, db) = (var(ROOT), var(DB));
     let host = std::env::var(HOST).unwrap();
-    let (service, database, store) = service_on(&root, &db, &host).await;
+    let (service, database, _) = service_on(&root, &db, &host).await;
     let staging = root.join("staging");
     let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
     {
@@ -235,14 +225,8 @@ async fn the_child() {
             open.store(false, Ordering::SeqCst);
         });
     }
-    let checker = || {
-        CheckService::new(
-            database.clone(),
-            Arc::new(service.clone()),
-            store.clone(),
-            staging.clone(),
-        )
-    };
+    let checker =
+        || CheckService::new(database.clone(), Arc::new(service.clone()), staging.clone());
     match mode.as_str() {
         "pull" => {
             let (tx, mut rx) = tokio::sync::mpsc::channel(8);
@@ -267,7 +251,7 @@ async fn the_child() {
             println!("child: {}", kinds.join(","));
         }
         "churn" => {
-            let gc = gc_of(&database, &store, &root, &service);
+            let gc = gc_of(&database, &root, &service);
             while open.load(Ordering::SeqCst) {
                 checker()
                     .check(&CheckSpec {
@@ -415,7 +399,6 @@ async fn the_hold_of_a_pull_that_was_killed_is_found_and_removed() {
     let checker = CheckService::new(
         s.e.db.clone(),
         Arc::new((*s.e.service).clone()),
-        s.e.store.clone(),
         s.e.staging.clone(),
     );
     let spec = |repair| CheckSpec {
@@ -571,7 +554,6 @@ async fn a_check_does_not_report_a_commit_in_progress() {
     let checker = CheckService::new(
         s.e.db.clone(),
         Arc::new((*s.e.service).clone()),
-        s.e.store.clone(),
         s.e.staging.clone(),
     );
     let mut looked = 0;

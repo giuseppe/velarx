@@ -89,8 +89,8 @@ container frees its range; concurrent creates get disjoint ranges.
 ## The image under a mapping
 
 Layers are never copied.  Their files are the objects of the store, named by
-their fs-verity digest in `<store>/objects`, and the root file system is made
-of EROFS images of the metadata.  As root, the
+their fs-verity digest in `<store>/composefs/objects`, and the root file
+system is made of EROFS images of the metadata.  As root, the
 kernel mounts the image of each layer (idmapped to the user namespace of the
 container, if it has one, together with the objects) and checks the digest of
 every file it opens.  Where the kernel does not mount them (rootless, or the

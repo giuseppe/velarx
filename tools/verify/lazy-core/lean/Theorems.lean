@@ -42,7 +42,6 @@ example : LazyCore.ANewCoreHasNoPull := LazyCore.a_new_core_has_no_pull
 example : LazyCore.TheTablesStayWellFormed := LazyCore.the_tables_stay_well_formed
 example : LazyCore.AnImageIsCommittedAfterItsLayers :=
   LazyCore.an_image_is_committed_after_its_layers
-example : LazyCore.ADriverPullFollowsItsLayers := LazyCore.a_driver_pull_follows_its_layers
 example : LazyCore.ALayerIsCommittedAfterItsGroups :=
   LazyCore.a_layer_is_committed_after_its_groups
 example : LazyCore.AGroupIsHeldForTheNewLayersThatNeedIt :=
@@ -67,7 +66,6 @@ example : LazyCore.TheOtherClaimsHoldWithoutTheIf :=
 #proved LazyCore.a_new_core_has_no_pull
 #proved LazyCore.the_tables_stay_well_formed
 #proved LazyCore.an_image_is_committed_after_its_layers
-#proved LazyCore.a_driver_pull_follows_its_layers
 #proved LazyCore.a_layer_is_committed_after_its_groups
 #proved LazyCore.a_group_is_held_for_the_new_layers_that_need_it
 #proved LazyCore.a_new_core_is_well_formed

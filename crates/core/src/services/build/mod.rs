@@ -4827,7 +4827,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let images = ImageService::new(
             velarx_db::Database::open_in_memory().await.unwrap(),
-            Arc::new(velarx_storage::FileStore::new(tmp.path().join("objects")).unwrap()),
+            crate::storage_driver::Pool::at(tmp.path()),
             tmp.path().join("pulls"),
             velarx_storage::VerityMode::Off,
         )

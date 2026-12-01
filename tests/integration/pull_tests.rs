@@ -1623,10 +1623,8 @@ async fn test_a_pulled_image_is_used_through_the_storage_driver() {
     let velarx_fuse::plan::RootfsPlan::MountFd(plan) =
         plan_of(driver, &image, &layers).unwrap().plan;
     assert_eq!(plan.fd_index, 0);
-    let erofs = velarx_fuse::composefs::layer_image_path(
-        e.service.file_store().root(),
-        &layers[0].key.file_stem(),
-    );
+    let erofs =
+        velarx_fuse::composefs::layer_image_path(e.store.root(), &layers[0].key.file_stem());
     assert!(erofs.is_file());
     let view = driver.image_view(&image.id, &layers).unwrap();
     assert!(view.resolve("etc/small").is_some());
@@ -1657,8 +1655,7 @@ async fn test_a_pulled_image_is_used_through_the_storage_driver() {
     assert!(kept.errors.is_empty() && kept.bytes_freed == 0);
     assert!(erofs.is_file());
     let usage = driver.usage().unwrap();
-    let content = velarx_core::storage_driver::objects::content_usage(e.service.file_store());
-    assert!(content.0 > 0 && usage.artifacts.0 >= 2);
+    assert!(usage.files.0 > 0 && usage.artifacts.0 >= 2);
     let gone = driver.collect(&Keep::default()).unwrap();
     assert!(gone.errors.is_empty() && gone.bytes_freed > 0);
     assert!(!erofs.exists());
@@ -1771,7 +1768,7 @@ async fn test_two_engines_pulling_one_image_fetch_its_layer_once() {
     let second = std::mem::ManuallyDrop::new(
         velarx_core::services::ImageService::new(
             e.db.clone(),
-            e.store.clone(),
+            e.pool(),
             e.staging.clone(),
             velarx_storage::VerityMode::Off,
         )

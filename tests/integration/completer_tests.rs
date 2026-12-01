@@ -17,7 +17,7 @@ use velarx_types::ImageResult;
 fn service_of(e: &Env, pull: velarx_config::PullConfig) -> ImageService {
     ImageService::new(
         e.db.clone(),
-        e.store.clone(),
+        e.pool(),
         e.staging.clone(),
         velarx_storage::VerityMode::Off,
     )

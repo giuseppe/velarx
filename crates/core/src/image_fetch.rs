@@ -3,37 +3,38 @@
 //! (`velarx_content::imagefetch`): what the image servers of the containers
 //! of lazily pulled images ask the engine service of the store for.
 //!
-//! The engine service of the store binds ONE socket for every pull of the
-//! store, for as long as it runs; a call names its image and carries the
-//! token of its pull (`staging/pulls/<id>/token`).  A miss goes through the
-//! funnel of the engine (`ImageService::stage_lazy`): the misses of every
-//! image server and the completion of the pull for the same file wait for
-//! one fetch, which the engine's list of fetchers makes, on demand, into
-//! the staging directory of the layer.  A call runs on the runtime of the
-//! engine, never on the thread that reads the connections, so that no call
-//! waits for another's fetch or commit.
+//! The engine service of the store binds ONE socket for every lazy layer of
+//! the store, for as long as it runs; a connection is scoped to one layer by
+//! `OpenLayer`, which carries the token of the layer
+//! (`staging/meta/<stem>/token`).  A fetch goes through the funnel of the
+//! engine (`ImageService::stage_lazy`): the fetches of every image server
+//! and the completion of the pull for the same file wait for one fetch,
+//! which the engine's list of fetchers makes, on demand, into the staging
+//! directory of the layer.  The engine measures each file it hands over.  A
+//! call runs on the runtime of the engine, never on the thread that reads
+//! the connections, so that no call waits for another's fetch or commit.
 
 use crate::services::ImageService;
-use std::collections::HashSet;
+use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use velarx_content::activation;
-use velarx_content::imagefetch::{Ack, ImageFetchError, ProfileReply, PROTO};
+use velarx_content::imagefetch::{Ack, FetchReply, Fetched, ImageFetchError, ProfileReply, PROTO};
 use velarx_db::LayerKey;
 use velarx_proto::info::Info;
 use velarx_proto::transfer::{Failure, FailureClass};
 
-/// What the image servers of the pulls of a store reach.  Each connection
-/// has an endpoint of its own (a clone has no image yet): `Open` gives it
-/// the image of its pull.
+/// What the image servers of the lazy layers of a store reach.  Each
+/// connection has an endpoint of its own (a clone has no layer yet):
+/// `OpenLayer` gives it its layer and the token it showed.
 pub struct ProxyEndpoint {
     inner: Arc<Inner>,
-    opened: Arc<Mutex<Option<Opened>>>,
+    opened: Arc<Mutex<Option<(String, String)>>>,
 }
 
 impl Clone for ProxyEndpoint {
-    /// The endpoint of another connection: it has no image until it is
+    /// The endpoint of another connection: it has no layer until it is
     /// opened.
     fn clone(&self) -> Self {
         Self {
@@ -48,12 +49,6 @@ struct Inner {
     runtime: tokio::runtime::Handle,
 }
 
-/// What `Open` gave a connection: its image and the layers of its pull.
-struct Opened {
-    image: String,
-    layers: HashSet<String>,
-}
-
 /// Equal, in a time that does not depend on where they differ.
 fn same(a: &str, b: &str) -> bool {
     a.len() == b.len()
@@ -63,16 +58,15 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
-/// What an error of the engine's fetch is, as the error of the call: the
-/// class and the party that failed.
-fn failed(e: &velarx_types::ImageError) -> ImageFetchError {
+/// What an error of the engine's fetch is: the class and the party that
+/// failed.
+fn failure_of(e: &velarx_types::ImageError) -> (Failure, Option<String>) {
     match e {
-        velarx_types::ImageError::Transfer { party, failure, .. } => ImageFetchError::Failed {
-            failure: failure.clone(),
-            party: Some(party.clone()),
-        },
-        e => ImageFetchError::Failed {
-            failure: Failure {
+        velarx_types::ImageError::Transfer { party, failure, .. } => {
+            (failure.clone(), Some(party.clone()))
+        }
+        e => (
+            Failure {
                 class: if matches!(e, velarx_types::ImageError::RegistryNotFound(_)) {
                     FailureClass::NotFound
                 } else {
@@ -80,13 +74,59 @@ fn failed(e: &velarx_types::ImageError) -> ImageFetchError {
                 },
                 reason: e.to_string(),
             },
-            party: None,
-        },
+            None,
+        ),
+    }
+}
+
+/// [`failure_of`] as the error of a call.
+fn failed(e: &velarx_types::ImageError) -> ImageFetchError {
+    let (failure, party) = failure_of(e);
+    ImageFetchError::Failed { failure, party }
+}
+
+/// An id of an image names a file of the store: nothing else is looked up.
+fn image_id(image: &str) -> Result<(), ImageFetchError> {
+    match matches!(image.len(), 64 | 128)
+        && image
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        true => Ok(()),
+        false => Err(ImageFetchError::InvalidArgument {
+            reason: format!("{image:?} is not the id of an image"),
+        }),
+    }
+}
+
+/// Whether the content of `file` is the one `digest` names: the kernel's
+/// measure of it when it has fs-verity, else the fs-verity digest of its
+/// content, read from this same descriptor.
+fn measured(file: &File, digest: &str) -> Result<(), String> {
+    use velarx_storage::FsVerityError;
+    let alg = velarx_types::digest::Digest::parse_fsverity(digest)
+        .map_err(|e| e.to_string())?
+        .alg();
+    let found = match velarx_storage::measure_file(file) {
+        Ok(m) => m.object().map(|d| d.to_string()),
+        Err(FsVerityError::NotEnabled | FsVerityError::NotSupported) => {
+            velarx_storage::fsverity_digest_file(alg, file)
+                .map(Some)
+                .map_err(|e| e.to_string())?
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    match found.as_deref() {
+        Some(found) if found == digest => Ok(()),
+        found => Err(format!(
+            "the file has the fs-verity digest {}, not {digest}",
+            found.unwrap_or("none")
+        )),
     }
 }
 
 impl ProxyEndpoint {
-    /// The endpoint of the pulls of `service`; the calls run on `runtime`.
+    /// The endpoint of the layers of `service`; the calls run on `runtime`.
     pub fn new(service: ImageService, runtime: tokio::runtime::Handle) -> Self {
         Self {
             inner: Arc::new(Inner { service, runtime }),
@@ -94,52 +134,129 @@ impl ProxyEndpoint {
         }
     }
 
-    /// The keys of the layers of the pull of `image`, when `token` is its
-    /// token.
-    fn check(&self, image: &str, token: &str) -> Result<HashSet<String>, ImageFetchError> {
-        let refused = || ImageFetchError::Refused {
-            reason: format!("not the token of a pull of {image}"),
-        };
-        // (an id names a directory: nothing else is looked up)
-        if !matches!(image.len(), 64 | 128)
-            || !image
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(ImageFetchError::InvalidArgument {
-                reason: format!("{image:?} is not the id of an image"),
+    /// The layer `layer`, when `token` is its token.
+    fn check(&self, layer: &str, token: &str) -> Result<LayerKey, ImageFetchError> {
+        let key = LayerKey::parse(layer).ok_or_else(|| ImageFetchError::InvalidArgument {
+            reason: format!("{layer:?} is not the key of a layer"),
+        })?;
+        let theirs = self
+            .inner
+            .service
+            .staging_area()
+            .layer_token(&key)
+            .map_err(|_| ImageFetchError::Refused {
+                reason: format!("{layer} is not a staged layer"),
+            })?;
+        if !same(token, &theirs) {
+            return Err(ImageFetchError::Refused {
+                reason: format!("not the token of the layer {layer}"),
             });
         }
-        let area = self.inner.service.staging_area();
-        let theirs = area.token(image).map_err(|_| refused())?;
-        if !same(token, &theirs) {
-            return Err(refused());
-        }
-        let pull = area.pull(image).ok().flatten().ok_or_else(refused)?;
-        Ok(pull.layers.into_iter().collect())
+        Ok(key)
     }
 
-    /// The image and the layers of the pull this connection was opened for.
-    fn opened(&self) -> Result<(String, HashSet<String>), ImageFetchError> {
-        self.opened
+    /// The layer this connection was opened for, checked again at each
+    /// call: the token goes with the layer, and a connection opened before
+    /// is refused from then on.
+    fn opened(&self) -> Result<LayerKey, ImageFetchError> {
+        let opened = self
+            .opened
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|o| (o.image.clone(), o.layers.clone()))
-            .ok_or_else(|| ImageFetchError::NotScoped {
-                reason: "a call before Open".into(),
-            })
+            .clone();
+        let (layer, token) = opened.ok_or_else(|| ImageFetchError::NotScoped {
+            reason: "a call before OpenLayer".into(),
+        })?;
+        self.check(&layer, &token)
     }
 
-    /// The fetch of `digest` of `layer`, on demand, through the funnel of
-    /// the engine (joined when one is in flight).
-    async fn fetch(&self, digest: &str, layer: LayerKey) -> Result<(), velarx_types::ImageError> {
-        let (service, file) = (self.inner.service.clone(), digest.to_string());
-        self.inner
+    /// The image `image`, when the layer of this connection is a layer of
+    /// its pull: the profile of an image is asked by its own image servers.
+    fn image_of_layer(&self, image: &str) -> Result<(), ImageFetchError> {
+        let key = self.opened()?;
+        image_id(image)?;
+        let pull = self.inner.service.staging_area().pull(image).ok().flatten();
+        match pull.is_some_and(|p| p.layers.contains(&key.to_string())) {
+            true => Ok(()),
+            false => Err(ImageFetchError::Refused {
+                reason: format!("the layer {key} is not one of a pull of {image}"),
+            }),
+        }
+    }
+
+    /// The files `digests` of the layer of this connection, fetched together
+    /// and measured: the items, in the order asked, and the descriptors they
+    /// name.
+    async fn fetch_all(
+        &self,
+        digests: Vec<String>,
+    ) -> Result<(Vec<Fetched>, Vec<OwnedFd>), ImageFetchError> {
+        let key = self.opened()?;
+        if digests.len() > velarx_wire::varlink::MAX_FDS {
+            return Err(ImageFetchError::InvalidArgument {
+                reason: format!(
+                    "{} files, at most {}",
+                    digests.len(),
+                    velarx_wire::varlink::MAX_FDS
+                ),
+            });
+        }
+        for digest in &digests {
+            if velarx_types::digest::Digest::parse_fsverity(digest).is_err() {
+                return Err(ImageFetchError::InvalidArgument {
+                    reason: format!("{digest:?} is not the fs-verity digest of a file"),
+                });
+            }
+            // (a file of the table of contents of the layer, not any digest)
+            match self.inner.service.is_file_of_lazy_layer(&key, digest).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(ImageFetchError::InvalidArgument {
+                        reason: format!("{digest} is not a file of the layer {key}"),
+                    })
+                }
+                Err(e) => return Err(failed(&e)),
+            }
+        }
+        let got =
+            futures::future::join_all(digests.iter().map(|d| self.fetch_one(d.clone(), key))).await;
+        let (mut items, mut fds) = (Vec::new(), Vec::new());
+        for (digest, got) in digests.into_iter().zip(got) {
+            items.push(match got {
+                Ok(file) => {
+                    fds.push(OwnedFd::from(file));
+                    Fetched {
+                        digest,
+                        fd: Some(fds.len() as u32 - 1),
+                        failure: None,
+                        party: None,
+                    }
+                }
+                Err((failure, party)) => Fetched {
+                    digest,
+                    fd: None,
+                    failure: Some(failure),
+                    party,
+                },
+            });
+        }
+        Ok((items, fds))
+    }
+
+    /// The file `digest` of `layer`, on demand, through the funnel of the
+    /// engine (joined when one is in flight), and measured.
+    async fn fetch_one(
+        &self,
+        digest: String,
+        layer: LayerKey,
+    ) -> Result<File, (Failure, Option<String>)> {
+        let (service, file) = (self.inner.service.clone(), digest.clone());
+        let fetched = self
+            .inner
             .runtime
             .spawn(async move {
                 // (and the files that follow it, in the background)
-                service.fetch_lazy_file(&file, &layer).await.map(|_| ())
+                service.fetch_lazy_file(&file, &layer).await
             })
             .await
             .unwrap_or_else(|e| {
@@ -147,6 +264,28 @@ impl ProxyEndpoint {
                     format!("the fetch ended: {e}"),
                 )))
             })
+            .map_err(|e| {
+                tracing::info!("{digest} of {layer}: {e}");
+                failure_of(&e)
+            })?;
+        let invalid = |reason: String| {
+            let failure = Failure {
+                class: FailureClass::Invalid,
+                reason,
+            };
+            (failure, None)
+        };
+        self.inner
+            .runtime
+            .spawn_blocking(move || {
+                measured(&fetched, &digest)?;
+                // (a hash that was read from it leaves its position at the end)
+                std::io::Seek::rewind(&mut &fetched).map_err(|e| e.to_string())?;
+                Ok(fetched)
+            })
+            .await
+            .map_err(|e| invalid(format!("the measure ended: {e}")))?
+            .map_err(invalid)
     }
 }
 
@@ -160,7 +299,7 @@ mod service {
         product = "velarx",
         version = env!("CARGO_PKG_VERSION"),
         url = env!("CARGO_PKG_REPOSITORY"),
-        types = [FailureClass, Failure]
+        types = [FailureClass, Failure, Fetched]
     )]
     impl ProxyEndpoint {
         /// Who serves the interface and what it can do.
@@ -169,83 +308,59 @@ mod service {
                 name: "engine".into(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 proto: PROTO,
-                capabilities: Vec::new(),
-                limits: Default::default(),
+                ..Info::default()
             }
         }
 
-        /// Give the connection its image: `image` (its id) and `token`, the
-        /// token of its pull the image server was handed at its start.
+        /// Scope the connection to the layer `layer` (its key), with the
+        /// token of the layer the image server was handed at its start.
         /// Once, before any other call but GetInfo; `Refused` for a wrong
         /// token.
-        pub async fn open(&self, image: String, token: String) -> Result<Ack, ImageFetchError> {
-            let layers = self.check(&image, &token)?;
+        pub async fn open_layer(
+            &self,
+            layer: String,
+            token: String,
+        ) -> Result<Ack, ImageFetchError> {
+            self.check(&layer, &token)?;
             let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
             if opened.is_some() {
                 return Err(ImageFetchError::NotScoped {
-                    reason: "Open twice".into(),
+                    reason: "OpenLayer twice".into(),
                 });
             }
-            *opened = Some(Opened { image, layers });
+            *opened = Some((layer, token));
             Ok(Ack {})
         }
 
-        /// The file `digest` (its fs-verity digest) of the layer `layer`
-        /// (the key of the layer as the pull names it) is in neither the
-        /// store nor the staging of the pull: bring it.  The reply comes
-        /// when it has its name; `Failed` when it cannot (the reader gets
-        /// EIO).
-        pub async fn miss(&self, layer: String, digest: String) -> Result<Ack, ImageFetchError> {
-            let (image, layers) = self.opened()?;
-            if !layers.contains(&layer) {
-                return Err(ImageFetchError::Refused {
-                    reason: format!("{layer} is not a layer of the pull"),
-                });
-            }
-            let key = LayerKey::parse(&layer).ok_or_else(|| ImageFetchError::InvalidArgument {
-                reason: format!("{layer:?} is not the key of a layer"),
-            })?;
-            if velarx_types::digest::Digest::parse_fsverity(&digest).is_err() {
-                return Err(ImageFetchError::InvalidArgument {
-                    reason: format!("{digest:?} is not the fs-verity digest of a file"),
-                });
-            }
-            // (a file of the table of contents of the layer, not any digest)
-            match self
-                .inner
-                .service
-                .is_file_of_lazy_layer(&key, &digest)
-                .await
-            {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(ImageFetchError::InvalidArgument {
-                        reason: format!("{digest} is not a file of the layer {layer}"),
-                    })
-                }
-                Err(e) => return Err(failed(&e)),
-            }
-            match self.fetch(&digest, key).await {
-                Ok(()) => Ok(Ack {}),
-                Err(e) => {
-                    tracing::info!("pull {image}: {digest} of {layer}: {e}");
-                    Err(failed(&e))
-                }
+        /// Bring the files `digests` (their fs-verity digests, at most
+        /// 16) of the layer, which are in neither the store
+        /// nor the staging of the layer.  The reply comes when they are
+        /// there: one item for each digest, in the order asked, with the
+        /// position among the descriptors of the reply of the file the
+        /// engine measured, or why it has none (the reader gets EIO).
+        #[zlink(return_fds)]
+        pub async fn fetch(
+            &self,
+            digests: Vec<String>,
+        ) -> (Result<FetchReply, ImageFetchError>, Vec<OwnedFd>) {
+            match self.fetch_all(digests).await {
+                Ok((items, fds)) => (Ok(FetchReply { items }), fds),
+                Err(e) => (Err(e), Vec::new()),
             }
         }
 
-        /// The startup profile of the image: digests of files, one a line,
-        /// at most `max` bytes, in `file`, a sealed memory file in the
-        /// reply.
+        /// The startup profile of the image `image` (its id): digests of
+        /// files, one a line, at most `max` bytes, in `file`, a sealed
+        /// memory file in the reply.
         #[zlink(return_fds)]
         pub async fn get_profile(
             &self,
+            image: String,
             max: u64,
         ) -> (Result<ProfileReply, ImageFetchError>, Vec<OwnedFd>) {
-            let image = match self.opened() {
-                Ok((image, _)) => image,
-                Err(e) => return (Err(e), Vec::new()),
-            };
+            if let Err(e) = self.image_of_layer(&image) {
+                return (Err(e), Vec::new());
+            }
             let (service, max) = (
                 self.inner.service.clone(),
                 max.min(velarx_content::fetcher::fetch::PROFILE_MAX_BYTES),
@@ -301,23 +416,27 @@ pub fn definition() -> String {
          # test `image_fetch::tests::the_interface_file_is_current`:\n\
          # VELARX_WRITE_INTERFACES=1 cargo test -p velarx-core --lib image_fetch writes it.\n\
          #\n\
-         # ONE CONNECTION.  The image server knows no fetcher.  It gives the connection\n\
-         # its image with Open (the id and the token of its pull), once.  For a file\n\
-         # that is in neither the store nor the staging of the pull it asks Miss, and holds the\n\
-         # lookup of the file until the reply.  The engine brings the file through\n\
-         # its own list of fetchers; the reply means it has its name.  The image server\n\
-         # then opens it and takes the kernel's fs-verity measure: nothing the engine\n\
-         # says is believed beyond that measure.\n\
+         # ONE CONNECTION PER LAYER.  The image server knows no fetcher.  It scopes\n\
+         # the connection to one layer with OpenLayer (the key and the token of the\n\
+         # layer), once.  For files that are in neither the store nor the staging of\n\
+         # the layer it asks Fetch, at most 16 of them, and holds the lookup\n\
+         # until the reply.  The engine brings the files through its own list of\n\
+         # fetchers, measures each one (its fs-verity digest, or the hash of the same\n\
+         # descriptor) and hands it over as a descriptor of the reply, one item for\n\
+         # each digest in the order asked.  The image server still takes the\n\
+         # kernel's fs-verity measure of what it serves: nothing the engine says is\n\
+         # believed beyond a measure.\n\
          #\n\
          # THE SOCKET.  <services>/image-fetch/engine, ONE for the store, bound by the\n\
          # engine service of the store (velarx varlink) while it runs, and bound again\n\
-         # by the next one.  Client and server run as the same user.  The token of the\n\
-         # pull is handed to the image server at its start.  A profile is a sealed\n\
-         # memory file of digests, one a line, which carries no length.  A descriptor\n\
-         # is a field of type `int` whose value is its position among the\n\
+         # by the next one: the image servers reach it by that name, so they\n\
+         # reconnect after a restart.  Client and server run as the same user.  The\n\
+         # token of a layer is handed to the image server at its start.  A profile is\n\
+         # a sealed memory file of digests, one a line, which carries no length.  A\n\
+         # descriptor is a field of type `int` whose value is its position among the\n\
          # descriptors of its message.\n\
          #\n\
-         # WHEN NO ENGINE ANSWERS.  A miss is EIO for the container until the next\n\
+         # WHEN NO ENGINE ANSWERS.  A fetch is EIO for the container until the next\n\
          # command starts the engine service; the files that are there are served as\n\
          # before.\n\
          # Who may call: a peer of the same user or root (SO_PEERCRED); any\n\
@@ -338,8 +457,8 @@ pub struct Proxy {
     service: Option<tokio::sync::oneshot::Sender<Arc<activation::Activity>>>,
 }
 
-/// What the proxy serves at once: an image server keeps one connection
-/// idle, and one more for each miss it waits for, so a store with many
+/// What the proxy serves at once: an image server keeps a connection idle
+/// for each of a few layers, and one more for each miss it waits for, so a store with many
 /// lazy containers needs more than the frontends of the engine do.
 const LIMITS: activation::Limits = activation::Limits {
     connections: 1024,
@@ -461,58 +580,97 @@ mod tests {
             "interfaces/org.velarx.ImageFetch.varlink",
             &text,
         );
-        for method in ["GetInfo", "Open", "Miss", "GetProfile"] {
+        for method in ["GetInfo", "OpenLayer", "Fetch", "GetProfile"] {
             assert!(text.contains(&format!("method {method}(")), "{method}");
         }
         assert!(!text.contains("[`"), "a rustdoc link in the definition");
     }
 
     #[tokio::test]
-    async fn a_call_needs_the_token_of_the_pull_of_its_image() {
+    async fn a_call_needs_the_token_of_its_layer() {
         use velarx_types::digest::{Algorithm, Digest};
         let dir = tempfile::tempdir().unwrap();
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let store = Arc::new(velarx_storage::FileStore::new(dir.path().join("objects")).unwrap());
+        let pool = crate::storage_driver::Pool::at(dir.path());
         let service = ImageService::new(
             db,
-            store,
+            pool,
             dir.path().join("staging"),
             velarx_storage::VerityMode::Off,
         )
         .unwrap();
         let endpoint = ProxyEndpoint::new(service.clone(), tokio::runtime::Handle::current());
-        let digest = |t: &str| Digest::of(Algorithm::Sha256, t.as_bytes());
-        let id = digest("manifest").hex().to_string();
-        let pull = velarx_content::pull::staged::StagedPull {
-            id: id.clone(),
-            manifest_digest: digest("manifest"),
-            config_digest: digest("config"),
-            manifest: "{}".into(),
-            config: "{}".into(),
-            layers: vec![format!("toc:{}", digest("toc"))],
-            tags: Vec::new(),
-            digest_names: Vec::new(),
-            pulls: Vec::new(),
-            registry_ref: None,
-            started_at: "2026-01-01T00:00:00+00:00".into(),
-        };
+        let key = LayerKey::Toc(Digest::of(Algorithm::Sha256, b"toc"));
         let area = service.staging_area();
-        area.publish_pull(&pull).unwrap();
-        let token = area.token(&id).unwrap();
-        assert_eq!(endpoint.check(&id, &token).unwrap().len(), 1);
+        let layer = velarx_content::pull::staged::StagedLayerMeta {
+            key: key.to_string(),
+            blob: Digest::of(Algorithm::Sha256, b"blob").to_string(),
+            size: 1,
+            registry_ref: None,
+            reach: Default::default(),
+            erofs: "sha256:00".into(),
+            owners: "[[0],[0]]".into(),
+            inline: 0,
+            inlined: Vec::new(),
+            created_at: "2026-01-01T00:00:00+00:00".into(),
+        };
+        area.publish_layer(&velarx_content::pull::staged::NewLayer {
+            meta: layer,
+            tarsplit: b"ts",
+            toc_z: b"tz",
+        })
+        .unwrap();
+        let token = area.layer_token(&key).unwrap();
+        let layer = key.to_string();
+        assert_eq!(endpoint.check(&layer, &token).unwrap(), key);
         assert!(matches!(
-            endpoint.check(&id, &"0".repeat(32)),
+            endpoint.check(&layer, &"0".repeat(32)),
             Err(ImageFetchError::Refused { .. })
         ));
-        // (another image, an id that is not one)
+        // (another layer, a name that is not one)
+        let other = LayerKey::Toc(Digest::of(Algorithm::Sha256, b"other")).to_string();
         assert!(matches!(
-            endpoint.check(&"c".repeat(64), &token),
+            endpoint.check(&other, &token),
             Err(ImageFetchError::Refused { .. })
         ));
         assert!(matches!(
             endpoint.check("../x", &token),
             Err(ImageFetchError::InvalidArgument { .. })
         ));
+        // (an opened connection is refused once the token went with the
+        // layer, and asks for the profile of no other image)
+        let conn = endpoint.clone();
+        assert!(matches!(
+            conn.opened(),
+            Err(ImageFetchError::NotScoped { .. })
+        ));
+        conn.open_layer(layer.clone(), token).await.unwrap();
+        assert_eq!(conn.opened().unwrap(), key);
+        assert!(matches!(
+            conn.image_of_layer(&"c".repeat(64)),
+            Err(ImageFetchError::Refused { .. })
+        ));
+        std::fs::remove_file(area.layer_dir(&key).join("token")).unwrap();
+        assert!(matches!(
+            conn.opened(),
+            Err(ImageFetchError::Refused { .. })
+        ));
+    }
+
+    /// What the engine hands over is measured: a file that has the digest it
+    /// is asked for, with or without fs-verity of its own, and no other.
+    #[test]
+    fn a_file_is_measured_before_it_is_handed_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f");
+        std::fs::write(&path, b"hello\n").unwrap();
+        let file = File::open(&path).unwrap();
+        let digest =
+            velarx_storage::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, b"hello\n");
+        assert_eq!(measured(&file, &digest), Ok(()));
+        let other =
+            velarx_storage::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, b"bye\n");
+        assert!(measured(&file, &other).unwrap_err().contains("not"));
     }
 
     #[test]

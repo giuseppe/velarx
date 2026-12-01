@@ -19,8 +19,11 @@
 
 use std::path::{Path, PathBuf};
 
-/// The directory of the images, next to the objects of the store.
+/// The directory of the store that is the composefs driver's alone: the
+/// objects, the images, the indexes and the profiles are in it.
 pub const DIR: &str = "composefs";
+/// The files of the layers, named by their fs-verity digest, in [`DIR`].
+const POOL: &str = "objects";
 /// The layers an overlay takes, its lower and its data-only layers together
 /// (`OVL_MAX_STACK` of the kernel).
 pub const OVERLAY_MAX_STACK: usize = 500;
@@ -29,10 +32,26 @@ pub const OVERLAY_MAX_STACK: usize = 500;
 /// nanoseconds of the times and the root directory of a pulled layer).
 const FORMAT: u32 = 5;
 
+/// The files of the layers of the store `root`, each named by its fs-verity
+/// digest.
+pub fn pool_dir(root: &Path) -> PathBuf {
+    root.join(DIR).join(POOL)
+}
+
+/// The store whose pool is `pool` ([`pool_dir`]).
+pub fn root_of(pool: &Path) -> &Path {
+    pool.parent()
+        .and_then(Path::parent)
+        .expect("the pool of a store is two directories below it")
+}
+
 /// The directory of the EROFS images, the indexes and the profiles of the
-/// store whose objects are `objects`.
+/// store whose objects are `objects`: the one the objects are in.
 pub fn images_dir(objects: &Path) -> PathBuf {
-    objects.parent().unwrap_or(objects).join(DIR)
+    objects
+        .parent()
+        .expect("the objects of a store are in its directory")
+        .to_path_buf()
 }
 
 /// The EROFS image of the layer named `stem` (the name of its key,
@@ -303,7 +322,7 @@ mod tests {
 
     #[test]
     fn the_files_of_a_layer_are_named_by_its_key() {
-        let objects = Path::new("/s/objects");
+        let objects = Path::new("/s/composefs/objects");
         let whole = "ab".repeat(32);
         let toc = format!("toc-{whole}");
         assert_eq!(

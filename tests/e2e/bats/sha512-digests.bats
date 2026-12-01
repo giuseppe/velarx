@@ -134,7 +134,7 @@ teardown_file () {
 
 # the names of the objects of a store, by the number of digits after the directory
 objects_of () { # store, digits
-    find "$1/objects" -mindepth 2 -type f -name "$(printf '%*s' "$2" '' | tr ' ' '?')" 2> /dev/null | wc -l
+    find "$1/composefs/objects" -mindepth 2 -type f -name "$(printf '%*s' "$2" '' | tr ' ' '?')" 2> /dev/null | wc -l
 }
 
 @test "an image of sha512 layers pulls, runs, is removed and collected, in a store that holds sha256 objects too" {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::storage_driver::{
-    self, ComposefsDriver, ComposefsOptions, DriverOptions, DriverParts, StorageDriver,
+    self, ComposefsOptions, DriverOptions, DriverParts, Pool, StorageDriver,
 };
 use bytes::Bytes;
 use serde::Serialize;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
 use velarx_db::{Database, ImageRecord, ImageTag, LayerKey};
-use velarx_storage::{FileStore, StorageLock, Toc, TocEntryType};
+use velarx_storage::{StorageLock, Toc, TocEntryType};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{
     printable, ImageError, ImageReference, ImageResult, OciConfig, OciDescriptor, OciManifest,
@@ -206,7 +206,7 @@ pub use velarx_registry::target::Platform;
 #[derive(Clone)]
 pub struct ImageService {
     db: Database,
-    file_store: Arc<FileStore>,
+    pool: Pool,
     staging_dir: PathBuf,
     /// Thread-safe registry client - can be cloned for parallel downloads
     resolver: Resolver,
@@ -342,7 +342,7 @@ impl Tried {
 impl ImageService {
     pub fn new(
         db: Database,
-        file_store: Arc<FileStore>,
+        pool: Pool,
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
     ) -> Result<Self, velarx_base::ids::IdsError> {
@@ -391,16 +391,18 @@ impl ImageService {
             staging_dir.with_file_name("run"),
             Arc::new(velarx_config::Config::default()),
         ));
-        let storage: Arc<dyn StorageDriver> = Arc::new(ComposefsDriver::new(
-            db.clone(),
-            file_store.clone(),
-            staging_dir.clone(),
-            fsverity,
-            storage_options.clone(),
-        ));
+        let storage = storage_driver::open(
+            DriverParts {
+                db: db.clone(),
+                pool: pool.clone(),
+                staging_dir: staging_dir.clone(),
+                fsverity,
+            },
+            &DriverOptions::new(storage_options.clone()),
+        );
         Ok(Self {
             db,
-            file_store,
+            pool,
             staging_dir,
             // (the registry fetcher holds the credentials: this process
             // reads no auth file)
@@ -508,7 +510,7 @@ impl ImageService {
         if let Some(mode) = &self.composefs_mode {
             let digests = self.storage_options.digests;
             let server = self.storage_options.server.clone();
-            self.storage_options = ComposefsOptions::for_mode(mode, server, self.file_store.root());
+            self.storage_options = ComposefsOptions::for_mode(mode, server, self.pool.root());
             self.storage_options.digests = digests;
         }
         self.remake_storage();
@@ -555,7 +557,7 @@ impl ImageService {
         !self.verity_pull_only()
             && *self.store_verity.get_or_init(|| {
                 self.fsverity != velarx_storage::VerityMode::Off
-                    && velarx_storage::probe(self.file_store.root()).is_ok()
+                    && self.storage.probe_verity(Algorithm::Sha256, true).is_ok()
             })
     }
 
@@ -603,7 +605,7 @@ impl ImageService {
     fn parts(&self) -> DriverParts {
         DriverParts {
             db: self.db.clone(),
-            store: self.file_store.clone(),
+            pool: self.pool.clone(),
             staging_dir: self.staging_dir.clone(),
             fsverity: self.fsverity,
         }
@@ -649,22 +651,16 @@ impl ImageService {
         Ok(self)
     }
 
-    /// Get access to the file store for reading extracted files
-    pub fn file_store(&self) -> &FileStore {
-        &self.file_store
-    }
-
     /// The objects the storage driver holds, as everything that reads the
     /// content of a stored layer or image back takes them: through the driver
-    /// ([`velarx_graph::LayerStore::open_object`]), never through a path of the engine's
-    /// own file store.
+    /// ([`velarx_graph::LayerStore::open_object`]).
     pub fn objects(&self) -> velarx_graph::DriverObjects {
         velarx_graph::DriverObjects::new(self.storage.clone())
     }
 
     /// What `[storage] fsverity` asks of the files read back from the driver.
     pub fn verity(&self) -> velarx_storage::VerityMode {
-        self.file_store.verity()
+        self.fsverity
     }
 
     pub async fn pull(
@@ -1137,12 +1133,9 @@ impl ImageService {
             return Ok(());
         }
         let required = self.fsverity == velarx_storage::VerityMode::Require;
-        velarx_storage::probe_algorithm(self.file_store.root(), alg, required).map_err(|e| {
-            ImageError::Layer(format!(
-                "the store {} cannot take {alg} images: {e}",
-                self.file_store.root().display()
-            ))
-        })
+        self.storage
+            .probe_verity(alg, required)
+            .map_err(|e| ImageError::Layer(format!("the store cannot take {alg} images: {e}")))
     }
 
     /// The lock of the store, shared: held while what a pull or a fetch
@@ -1246,7 +1239,7 @@ impl ImageService {
         let gc = super::GcService::of_store(
             self.storage.clone(),
             self.db.clone(),
-            self.file_store.clone(),
+            self.pool.root(),
             &self.staging_dir,
         );
         match gc.release_unused_layers().await {
@@ -1279,11 +1272,9 @@ impl ImageService {
                 return;
             }
         };
-        let objects = self.file_store.root().to_path_buf();
-        let swept = tokio::task::spawn_blocking(move || {
-            velarx_db::layer_files::sweep(velarx_db::layer_files::root_of(&objects), &named)
-        })
-        .await;
+        let root = self.pool.root().to_path_buf();
+        let swept =
+            tokio::task::spawn_blocking(move || velarx_db::layer_files::sweep(&root, &named)).await;
         match swept {
             Ok(Ok(freed)) if freed > 0 => debug!("{freed} bytes of the files of layers removed"),
             Ok(Ok(_)) => {}
@@ -1595,12 +1586,11 @@ mod tests {
         let held =
             StorageLock::exclusive_blocking(&StorageLock::path_of_staging(&staging)).unwrap();
         let db = Database::open_in_memory().await.unwrap();
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
         let (tx, started) = std::sync::mpsc::channel();
-        let dir = staging.clone();
+        let (pool, dir) = (Pool::at(tmp.path()), staging.clone());
         let made = std::thread::spawn(move || {
             tx.send(()).unwrap();
-            ImageService::new(db, store, dir, velarx_storage::VerityMode::Off).map(|_| ())
+            ImageService::new(db, pool, dir, velarx_storage::VerityMode::Off).map(|_| ())
         });
         started.recv().unwrap();
         drop(held);
@@ -1663,10 +1653,9 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
         let service = ImageService::new(
             db,
-            store,
+            Pool::at(tmp.path()),
             tmp.path().join("pulls"),
             velarx_storage::VerityMode::Off,
         )
@@ -1782,10 +1771,9 @@ mod tests {
             .await
             .unwrap()
             .with_additional(vec![Database::open_read_only(&ro_path).await.unwrap()]);
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
         let service = ImageService::new(
             db,
-            store,
+            Pool::at(tmp.path()),
             tmp.path().join("pulls"),
             velarx_storage::VerityMode::Off,
         )

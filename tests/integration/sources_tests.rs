@@ -155,7 +155,7 @@ async fn test_a_lazy_file_comes_from_a_source() {
         .fetch_lazy_file(&vid(&big), &layer.key())
         .await
         .unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), big);
+    assert_eq!(read_file(path), big);
     assert_eq!(
         e.reg.ranged.load(Ordering::SeqCst),
         before,
@@ -285,7 +285,7 @@ async fn test_completing_a_lazy_image_from_a_source_leaves_the_objects_in_the_st
         )
         .await
         .unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), sample_big());
+    assert_eq!(read_file(path), sample_big());
     assert_eq!(e.reg.requests.load(Ordering::SeqCst), requests);
     assert_eq!(source.fetched.load(Ordering::SeqCst), asked);
 }
@@ -696,7 +696,9 @@ async fn test_what_an_index_adds_is_not_kept_nor_asked() {
 #[tokio::test]
 async fn test_a_pull_uses_the_files_of_a_read_only_store() {
     let dir = tempfile::tempdir().unwrap();
-    let ro = velarx_storage::FileStore::new(dir.path().join("ro-objects")).unwrap();
+    let ro =
+        velarx_storage::FileStore::new(velarx_fuse::composefs::pool_dir(&dir.path().join("ro")))
+            .unwrap();
     for (_, data) in file_map(&sample()) {
         ro.put(velarx_types::digest::Algorithm::Sha256, &data)
             .unwrap();
@@ -718,7 +720,7 @@ async fn test_a_pull_uses_the_files_of_a_read_only_store() {
             velarx_config::PullConfig::default(),
             velarx_config::PushConfig::default(),
             chain,
-            Some(dir.path().join("ro-objects")),
+            Some(dir.path().join("ro")),
         )
         .await;
         e.publish(&[layer], &[media]);

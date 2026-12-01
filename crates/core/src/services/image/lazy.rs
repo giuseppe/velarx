@@ -62,7 +62,6 @@ impl LazyLayer {
 pub(super) struct Plan {
     pub(super) pull: StagedPull,
     manifest: OciManifest,
-    config: OciConfig,
     keys: Vec<LayerKey>,
     /// The layers the store lacks
     pub(super) layers: Arc<[LazyLayer]>,
@@ -106,9 +105,9 @@ impl ImageService {
         if config.lazy_profile_secs == 0 {
             return Vec::new();
         }
-        let path = velarx_fuse::composefs::profile_path(self.file_store.root(), id);
         let max = config.lazy_profile_files;
-        let local = tokio::task::spawn_blocking(move || velarx_fuse::profile::read(&path, max))
+        let (storage, image) = (self.storage.clone(), id.to_string());
+        let local = tokio::task::spawn_blocking(move || stored_profile(&*storage, &image, max))
             .await
             .unwrap_or_default();
         if !local.is_empty() || !config.lazy_profile_peers {
@@ -307,7 +306,6 @@ impl ImageService {
             // (committed by another process, by an earlier run of this one,
             // or pulled whole meanwhile: the names of the pull are its)
             return Ok(Some(Arc::new(Plan {
-                config: serde_json::from_str(&pull.config)?,
                 pull,
                 manifest,
                 keys: Vec::new(),
@@ -333,10 +331,6 @@ impl ImageService {
                     .ok_or_else(|| ImageError::Layer(format!("{k:?} is no layer key")))
             })
             .collect::<ImageResult<_>>()?;
-        // (a driver that keeps its own files gets the layers from the staging,
-        // as a pull brings them, and the engine keeps every staged layer: the
-        // containers made on the pull run on its files, the layers the
-        // driver holds already too)
         // (the credentials of the command reach the tar-splits that the
         // start did without, fetched before the files)
         self.set_lazy_access(access);
@@ -344,15 +338,11 @@ impl ImageService {
             .lazy_layers(&area, &manifest, &config, &keys)
             .await?
             .into();
-        let profile = velarx_fuse::profile::read(
-            &velarx_fuse::composefs::profile_path(self.file_store.root(), id),
-            self.pull_config.lazy_profile_files,
-        );
+        let profile = stored_profile(&*self.storage, id, self.pull_config.lazy_profile_files);
         let (groups, reused) = self.plan_groups(&layers, profile).await?;
         Ok(Some(Arc::new(Plan {
             pull,
             manifest,
-            config,
             keys,
             layers,
             groups,
@@ -362,7 +352,7 @@ impl ImageService {
     }
 
     /// The pull, finished: the image of the store with the layers of the
-    /// plan (the storage driver has pulled them).
+    /// plan (each of them committed).
     pub(super) async fn commit_planned_image(&self, plan: &Plan) -> ImageResult<()> {
         if plan.names_only {
             return self.commit_image(&plan.pull, &plan.manifest, None).await;
@@ -480,7 +470,7 @@ impl ImageService {
             return Ok((Vec::new(), (0, 0)));
         }
         let staged = self.staged_files(layers)?;
-        let (store, l) = (self.file_store.clone(), layers.clone());
+        let (storage, l) = (self.storage.clone(), layers.clone());
         tokio::task::spawn_blocking(move || {
             // the contents get dense numbers, in the order of the tables
             let mut id_of: std::collections::HashMap<String, u32> = Default::default();
@@ -523,11 +513,13 @@ impl ImageService {
                 }
                 tables.push(table);
             }
-            let present: Vec<bool> = digests
-                .iter()
+            let present: Vec<bool> = storage
+                .holds(&digests)
+                .into_iter()
+                .zip(&digests)
                 .zip(&owners)
-                .map(|(d, owners)| {
-                    store.contains(d) || owners.iter().any(|&at| staged[at].get_path(d).is_some())
+                .map(|((held, d), owners)| {
+                    held || owners.iter().any(|&at| staged[at].get_path(d).is_some())
                 })
                 .collect();
             let mut reused: (u64, u64) = (0, 0);
@@ -564,130 +556,6 @@ impl ImageService {
         .map_err(|e| ImageError::Storage(e.to_string()))?
     }
 
-    /// The staged layers the driver lacks, pulled into it from the files of the
-    /// staging (and the engine's own store): the pull of an eager image, with the
-    /// engine's copy of each file in place of the registry's.  The driver asks
-    /// for the files it lacks, the engine measures what it copies in the
-    /// places the driver gave, reads each layer back from the driver to prove
-    /// its diff id, checks the identities of the layers (the same check as
-    /// the pull's, the manifest's statements too) and only then records the
-    /// layers.  The driver publishes them with its `Commit`; the image is the
-    /// caller's to commit.
-    pub(super) async fn pull_staged(&self, plan: &Plan) -> ImageResult<()> {
-        let Plan {
-            pull,
-            manifest,
-            config,
-            keys,
-            layers,
-            ..
-        } = plan;
-        if layers.is_empty() {
-            return Ok(());
-        }
-        // The containers made on the pull are served by the engine's files
-        // (the image server of the root, and the writable layer in the
-        // bundle): the engine keeps them, as the objects of its store and the
-        // images of the layers, whether or not a container is made on the
-        // pull yet (one can be made until the pull is forgotten).  The staged
-        // inodes are linked, not copied (each measured against its name
-        // first); the rows of the layers name the files, so the collection
-        // removes them with the image.  Before anything is recorded: a
-        // completion that stops after this does it again, the same.
-        let mut seen = std::collections::HashSet::new();
-        let files = layers
-            .iter()
-            .flat_map(|l| l.objects())
-            .filter(|d| seen.insert(d.clone()))
-            .collect();
-        self.link_files(layers, files, layers.iter().collect())
-            .await?;
-        self.require_covered(layers).await?;
-        let stored = self.stored_layers(keys, config).await?;
-        let to_fetch =
-            super::pull::feed_layers(&manifest.layers, &config.rootfs.diff_ids, keys, &stored);
-        let indexes = layers
-            .iter()
-            .map(|l| velarx_graph::LayerIndex {
-                key: l.key,
-                toc: l.toc.clone(),
-                tarsplit: l.tarsplit.clone(),
-                toc_z: l.toc_z.clone(),
-            })
-            .collect();
-        // (the files are the engine's own objects now; one that is not, the
-        // staging's)
-        let content = velarx_graph::StoreContent(
-            std::iter::once(self.file_store.clone())
-                .chain(self.staged_files(layers)?)
-                .collect(),
-        );
-        let feed: Arc<dyn velarx_graph::PullFeed> = Arc::new(velarx_graph::StagedFeed::new(
-            indexes,
-            Arc::new(content),
-            self.pull_config.parallel_layers,
-        ));
-        let (progress, _) = mpsc::channel(1);
-        let (check, settled) = self.settled(super::pull::Settling {
-            manifest,
-            manifest_digest: &pull.manifest_digest,
-            expected: keys,
-            seal: false,
-            states: false,
-            inline: 0,
-            progress: &progress,
-            made: Default::default(),
-        });
-        let velarx_graph::Pulled {
-            layers: driven,
-            artifacts: recorded,
-            verdict,
-        } = self.storage.pull(&feed, &to_fetch, settled).await?;
-        drop(feed);
-        let checked = super::pull::opened(&check, verdict, &driven, &recorded)?;
-        for pulled in driven {
-            let layer = layers.iter().find(|l| l.key == pulled.key).ok_or_else(|| {
-                ImageError::Storage(format!(
-                    "the storage driver pulled the layer {}, which the image does not stage",
-                    pulled.key
-                ))
-            })?;
-            let _one = self.commit_layer_lock(&layer.key).await?;
-            let _store = self.lock_store().await?;
-            if let Ok(record) = self.db.get_own_layer(&layer.key).await {
-                if !record.matches_diff_id(&layer.diff_id) {
-                    return Err(ImageError::Contradicted(format!(
-                        "layer {} has the diff id {:?}, the image says {}",
-                        layer.key, record.diff_id, layer.diff_id
-                    )));
-                }
-            }
-            // (the images containers run on while the layers are staged are
-            // the ones the pull recorded: the driver's record of the layer
-            // is the same)
-            let made = checked.ours.get(&layer.key).ok_or_else(|| {
-                ImageError::Storage(format!("no identity was made for layer {}", layer.key))
-            })?;
-            if made.image_digest != layer.meta.erofs {
-                return Err(ImageError::Contradicted(format!(
-                    "the EROFS image of layer {} is {}, the lazy pull recorded {}",
-                    layer.key, made.image_digest, layer.meta.erofs
-                )));
-            }
-            let mut commit = super::storage::with_image(
-                layer_commit(&pulled, layer.meta.registry_ref.as_deref())?,
-                &checked.ours,
-                &checked.inlining,
-                self.layers_sealed_now(),
-            );
-            (commit.record.blob, commit.record.size) =
-                (layer.meta.blob.parse().ok(), layer.meta.size);
-            self.db.commit_layers(vec![commit], Vec::new()).await?;
-            debug!("Layer {} pulled into the storage driver", layer.key);
-        }
-        Ok(())
-    }
-
     /// One layer into the store, once the staging (or the store) has all its
     /// files, in this order:
     ///
@@ -714,7 +582,7 @@ impl ImageService {
         // The files and the image of the layer are verified first, with no
         // lock held (the reads and hashes of the commit are all here): the
         // sections that follow only link, rename and sync.
-        let verified = self.verify_files(all, layer.objects(), vec![layer]).await?;
+        let verified = self.verify_files(all, layer).await?;
         let one = self.commit_layer_lock(&layer.key).await?;
         let store = self.lock_store().await?;
         // The race check of this commit: under the commit lock of the layer,
@@ -908,15 +776,21 @@ impl ImageService {
     /// under its name in the store (after it).  It relies on the plan having
     /// refused a regular file without a digest: `files` has every file.
     async fn require_covered(&self, layers: &Arc<[LazyLayer]>) -> ImageResult<()> {
-        let (store, l) = (self.file_store.clone(), layers.clone());
+        let (storage, l) = (self.storage.clone(), layers.clone());
         let lacking = tokio::task::spawn_blocking(move || {
             // (a content is asked once, in the first layer that has it)
             let mut seen = std::collections::HashSet::new();
             for layer in l.iter() {
-                let lacking: Vec<String> = layer
+                let objects: Vec<String> = layer
                     .objects()
                     .into_iter()
-                    .filter(|d| seen.insert(d.clone()) && !store.contains(d))
+                    .filter(|d| seen.insert(d.clone()))
+                    .collect();
+                let lacking: Vec<String> = storage
+                    .holds(&objects)
+                    .into_iter()
+                    .zip(objects)
+                    .filter_map(|(held, d)| (!held).then_some(d))
                     .collect();
                 if let Some(first) = lacking.first() {
                     return Some((layer.key, lacking.len(), first.clone()));
@@ -938,48 +812,34 @@ impl ImageService {
 
     /// The staging directories of the layers `layers`, as stores of the
     /// files staged in them.
-    fn staged_files(&self, layers: &[LazyLayer]) -> ImageResult<Vec<Arc<FileStore>>> {
+    fn staged_files(
+        &self,
+        layers: &[LazyLayer],
+    ) -> ImageResult<Vec<Arc<velarx_storage::FileStore>>> {
         let area = self.staging_area();
         layers
             .iter()
             .map(|l| {
-                FileStore::new(area.layer_files(&l.key))
+                velarx_storage::FileStore::new(area.layer_files(&l.key))
                     .map(Arc::new)
                     .map_err(|e| ImageError::Storage(e.to_string()))
             })
             .collect()
     }
 
-    /// Give the staged files `digests` their names in the store, from the
-    /// staging directories of `layers` (each from the staging that has it),
-    /// after the staging is written to the disk when `[storage] sync` says
-    /// (the files are complete and sealed: one `syncfs`), each by a link of the same inode.  Returns the objects the
-    /// kernel measured.  With `image`, the layer's staged EROFS image is
-    /// renamed into the store in the same commit (the same bytes: the
-    /// containers that run on the staged one keep their mounts), after it
-    /// was checked against the digest the layer records.
-    async fn link_files(
-        &self,
-        layers: &[LazyLayer],
-        digests: Vec<String>,
-        images: Vec<&LazyLayer>,
-    ) -> ImageResult<Vec<velarx_storage::Object>> {
-        let verified = self.verify_files(layers, digests, images).await?;
-        let (objects, ()) = self.link_verified(layers, verified, Vec::new(), ()).await?;
-        Ok(objects)
-    }
-
-    /// The staging phase of [`LazyEngine::link_files`]: every staged file
-    /// and image is verified (once) by the driver, with no lock held; the
-    /// locked part ([`LazyEngine::link_verified`]) only links, renames and
-    /// syncs.
+    /// The staging phase of the commit of `layer`: its staged files
+    /// (from the staging of whichever of `layers` has each, after the
+    /// staging is written to the disk when `[storage] sync` says: one
+    /// `syncfs`) and its staged EROFS image are verified (once) by the
+    /// driver, with no lock held; the locked part
+    /// ([`LazyEngine::link_verified`]) only links, renames and syncs.
     async fn verify_files(
         &self,
         layers: &[LazyLayer],
-        digests: Vec<String>,
-        images: Vec<&LazyLayer>,
+        layer: &LazyLayer,
     ) -> ImageResult<StagedFiles> {
         let storage = self.storage.clone();
+        let digests = layer.objects();
         let area = self.staging_area();
         let dirs: Vec<PathBuf> = layers.iter().map(|l| area.layer_files(&l.key)).collect();
         // (a layer whose image holds a file has no object of it to give:
@@ -990,10 +850,7 @@ impl ImageService {
             .map(|l| StagedLayer {
                 key: l.key,
                 wanted: Vec::new(),
-                image: images
-                    .iter()
-                    .any(|i| i.key == l.key)
-                    .then(|| l.meta.erofs.clone()),
+                image: (l.key == layer.key).then(|| l.meta.erofs.clone()),
             })
             .collect();
         tokio::task::spawn_blocking(move || {
@@ -1008,7 +865,7 @@ impl ImageService {
         .map_err(|e| ImageError::Storage(e.to_string()))?
     }
 
-    /// The locked part of [`LazyEngine::link_files`]: the locks `held` (of
+    /// The locked part of the commit of a layer: the locks `held` (of
     /// the commit) are those of the thread that links, they are let go when
     /// it ends whatever becomes of the caller, and given back with the
     /// result.
@@ -1036,7 +893,9 @@ impl ImageService {
         // is in the store, and is no failure)
         let refused: Vec<StagedRefusal> = refused
             .into_iter()
-            .filter(|r| !(r.why == Refusal::Missing && self.file_store.contains(&r.key)))
+            .filter(|r| {
+                !(r.why == Refusal::Missing && self.storage.holds(std::slice::from_ref(&r.key))[0])
+            })
             .collect();
         if let Some(StagedRefusal { at, key, why }) = refused.first() {
             let layer = &layers[*at].key;
@@ -1074,9 +933,9 @@ impl ImageService {
     /// the guard is dropped.
     async fn commit_layer_lock(&self, key: &LayerKey) -> ImageResult<velarx_sys::flock::Held> {
         let path = self
-            .file_store
+            .pool
             .root()
-            .with_file_name("locks")
+            .join("locks")
             .join(format!("commit-layer-{}", key.file_stem()));
         tokio::task::spawn_blocking(move || {
             velarx_storage::locks::lock(&path, true)
@@ -1139,31 +998,52 @@ fn wanted_by_staging(
     wanted
 }
 
+/// The digests of the startup profile of the image `image` the driver has,
+/// at most `max`: none when it has no profile.
+fn stored_profile(storage: &dyn StorageDriver, image: &str, max: usize) -> Vec<String> {
+    storage
+        .profile(image)
+        .and_then(|file| velarx_fuse::profile::read_from(&file))
+        .map(|text| velarx_fuse::profile::parse(&text, max))
+        .unwrap_or_default()
+}
+
 impl LazyFileFetcher for ImageService {
-    fn fetch_file_blocking(
+    fn fetch_files_blocking(
         &self,
-        file_digest: &str,
         layer_digest: &str,
+        file_digests: &[String],
         timeout: Option<std::time::Duration>,
-    ) -> Result<PathBuf, String> {
+    ) -> Vec<Result<std::fs::File, String>> {
         // The caller is a FUSE thread: the work runs on the runtime of the
         // service and the thread waits for it.
+        let all = |e: String| file_digests.iter().map(|_| Err(e.clone())).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         let this = self.clone();
-        let (file_digest, layer_digest) = (file_digest.to_string(), layer_digest.to_string());
-        let runtime = self
-            .fuse_runtime
-            .get()
-            .map_err(|e| format!("cannot start the runtime of the fetches: {e}"))?;
+        let (layer_digest, file_digests) = (layer_digest.to_string(), file_digests.to_vec());
+        let count = file_digests.len();
+        let runtime = match self.fuse_runtime.get() {
+            Ok(runtime) => runtime,
+            Err(e) => return all(format!("cannot start the runtime of the fetches: {e}")),
+        };
         let task = runtime.spawn(async move {
-            let result = match LayerKey::parse(&layer_digest) {
-                Some(layer) => this
-                    .fetch_lazy_file(&file_digest, &layer)
+            let results = match LayerKey::parse(&layer_digest) {
+                Some(layer) => {
+                    futures::future::join_all(file_digests.iter().map(|d| {
+                        let this = this.clone();
+                        async move {
+                            this.fetch_lazy_file(d, &layer)
+                                .await
+                                .map_err(|e| e.to_string())
+                        }
+                    }))
                     .await
-                    .map_err(|e| e.to_string()),
-                None => Err(format!("{layer_digest:?} is no layer")),
+                }
+                None => (0..count)
+                    .map(|_| Err(format!("{layer_digest:?} is no layer")))
+                    .collect(),
             };
-            let _ = tx.send(result);
+            let _ = tx.send(results);
         });
         let received = match timeout {
             Some(timeout) => rx.recv_timeout(timeout),
@@ -1172,16 +1052,16 @@ impl LazyFileFetcher for ImageService {
                 .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
         };
         match received {
-            Ok(result) => result,
+            Ok(results) => results,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 task.abort();
-                Err(format!(
+                all(format!(
                     "Fetch timed out after {:?}",
                     timeout.unwrap_or_default()
                 ))
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err("Fetch task was cancelled".to_string())
+                all("Fetch task was cancelled".to_string())
             }
         }
     }
@@ -1218,6 +1098,7 @@ mod tests {
         assert!(free.unwrap().is_some());
     }
 
+    use crate::storage_driver::Pool;
     use velarx_storage::{FileStore, VerityMode};
 
     fn layer_of(files: &[(&str, &[u8])]) -> LazyLayer {
@@ -1303,7 +1184,7 @@ mod tests {
 
     fn stores() -> (tempfile::TempDir, Arc<FileStore>) {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap());
         (tmp, store)
     }
 
@@ -1311,9 +1192,13 @@ mod tests {
     async fn planner() -> (tempfile::TempDir, ImageService, Arc<FileStore>) {
         let (tmp, store) = stores();
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let service =
-            ImageService::new(db, store.clone(), tmp.path().join("pulls"), VerityMode::Off)
-                .unwrap();
+        let service = ImageService::new(
+            db,
+            Pool::at(tmp.path()),
+            tmp.path().join("pulls"),
+            VerityMode::Off,
+        )
+        .unwrap();
         service.staging_area().create().unwrap();
         (tmp, service, store)
     }
@@ -1435,9 +1320,13 @@ mod tests {
     async fn the_files_an_image_holds_are_not_committed_as_objects() {
         let (tmp, store) = stores();
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let service =
-            ImageService::new(db, store.clone(), tmp.path().join("pulls"), VerityMode::Off)
-                .unwrap();
+        let service = ImageService::new(
+            db,
+            Pool::at(tmp.path()),
+            tmp.path().join("pulls"),
+            VerityMode::Off,
+        )
+        .unwrap();
         let mut layer = layer_of(&[("a", b"small"), ("b", b"bigger than N")]);
         let alg = velarx_types::digest::Algorithm::Sha256;
         layer.meta.inline = 5;
@@ -1461,9 +1350,13 @@ mod tests {
     async fn files_that_remain_uncovered_are_an_error() {
         let (tmp, store) = stores();
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let service =
-            ImageService::new(db, store.clone(), tmp.path().join("pulls"), VerityMode::Off)
-                .unwrap();
+        let service = ImageService::new(
+            db,
+            Pool::at(tmp.path()),
+            tmp.path().join("pulls"),
+            VerityMode::Off,
+        )
+        .unwrap();
         let layers: Arc<[LazyLayer]> =
             vec![layer_of(&[("a", b"in the staging"), ("b", b"nowhere")])].into();
         store
@@ -1492,10 +1385,15 @@ mod tests {
         for removes in [false, true] {
             let tmp = tempfile::tempdir().unwrap();
             let db = velarx_db::Database::open_in_memory().await.unwrap();
-            let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
-            let service =
-                ImageService::new(db, store.clone(), tmp.path().join("pulls"), VerityMode::Off)
-                    .unwrap();
+            let store =
+                Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap());
+            let service = ImageService::new(
+                db,
+                Pool::at(tmp.path()),
+                tmp.path().join("pulls"),
+                VerityMode::Off,
+            )
+            .unwrap();
             let area = service.staging_area();
             area.create().unwrap();
             let key = LayerKey::Whole(Digest::of(Algorithm::Sha256, b"blob"));
@@ -1596,8 +1494,10 @@ mod tests {
                 let rel = rel.strip_prefix("files/").unwrap();
                 std::fs::remove_file(area.layer_files(&key).join(rel)).unwrap();
             }
+            let layers = std::slice::from_ref(&layer);
+            let verified = service.verify_files(layers, &layer).await.unwrap();
             let e = service
-                .link_files(std::slice::from_ref(&layer), vec![file.clone()], Vec::new())
+                .link_verified(layers, verified, Vec::new(), ())
                 .await
                 .unwrap_err();
             let e = e.to_string();
@@ -1630,9 +1530,13 @@ mod tests {
         const FILES: usize = 20_000;
         let tmp = tempfile::tempdir().unwrap();
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
-        let service =
-            ImageService::new(db, store, tmp.path().join("pulls"), VerityMode::Off).unwrap();
+        let service = ImageService::new(
+            db,
+            Pool::at(tmp.path()),
+            tmp.path().join("pulls"),
+            VerityMode::Off,
+        )
+        .unwrap();
         let area = service.staging_area();
         area.create().unwrap();
         let key = LayerKey::Whole(Digest::of(Algorithm::Sha256, b"blob"));
@@ -1739,10 +1643,14 @@ mod tests {
     async fn a_pull_starts_with_the_profile_this_node_recorded() {
         let tmp = tempfile::tempdir().unwrap();
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
-        let mut service =
-            ImageService::new(db, store.clone(), tmp.path().join("pulls"), VerityMode::Off)
-                .unwrap();
+        let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path())).unwrap());
+        let mut service = ImageService::new(
+            db,
+            Pool::at(tmp.path()),
+            tmp.path().join("pulls"),
+            VerityMode::Off,
+        )
+        .unwrap();
         let id = "a".repeat(64);
         let path = velarx_fuse::composefs::profile_path(store.root(), &id);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1794,9 +1702,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
-        let mut service =
-            ImageService::new(db, store, tmp.path().join("pulls"), VerityMode::Off).unwrap();
+        let mut service = ImageService::new(
+            db,
+            Pool::at(tmp.path()),
+            tmp.path().join("pulls"),
+            VerityMode::Off,
+        )
+        .unwrap();
         let manifest: OciManifest = serde_json::from_value(serde_json::json!({
             "schemaVersion": 2,
             "config": {"mediaType": "", "digest": sha("config").to_string(), "size": 1},
@@ -1819,7 +1731,7 @@ mod tests {
         service.storage = storage_driver::open(
             DriverParts {
                 db: velarx_db::Database::open_in_memory().await.unwrap(),
-                store: service.file_store.clone(),
+                pool: service.pool.clone(),
                 staging_dir: service.staging_dir.clone(),
                 fsverity: service.fsverity,
             },
@@ -1846,9 +1758,13 @@ mod tests {
         let sha = |t: &str| Digest::of(Algorithm::Sha256, t.as_bytes());
         let key = LayerKey::Toc(sha("toc"));
         let db = velarx_db::Database::open_in_memory().await.unwrap();
-        let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
-        let service =
-            ImageService::new(db, store, tmp.path().join("pulls"), VerityMode::Off).unwrap();
+        let service = ImageService::new(
+            db,
+            Pool::at(tmp.path()),
+            tmp.path().join("pulls"),
+            VerityMode::Off,
+        )
+        .unwrap();
         // (a table of one file, a tar-split of an empty tar)
         let file = format!("sha256-12:{}", "cd".repeat(32));
         let toc = serde_json::json!({"version": 1, "entries": [

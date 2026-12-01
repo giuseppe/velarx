@@ -302,7 +302,7 @@ pub trait PullFeed: Send + Sync {
 
 /// Prove the diff id of a pulled layer by reading it back from the driver that
 /// stores it: the tar stream is rebuilt from the layer's table of contents and
-/// tar-split with the bytes of its files that [`crate::LayerStore::read_objects`]
+/// tar-split with the bytes of its files that [`crate::LayerStore::open_object`]
 /// gives, and hashed.  This is the proof of a driver that is not in the
 /// engine's process: what the proof must show is what the driver *stored*, not
 /// what the engine fetched, so the engine's replay of the fetch cannot stand in
@@ -1075,7 +1075,7 @@ impl PullFeed for ContentFeed {
 /// Content the engine holds already, by the key of the file (its fs-verity
 /// digest): what a fetch copies into the files of a driver that does not have
 /// it.
-pub trait LocalContent: Send + Sync {
+trait LocalContent: Send + Sync {
     /// Copy the content of `key` to `to_at` of `to` (its holes stay holes);
     /// `step` is called between the pieces, and an error from it ends the
     /// copy; `hole(at, length)` is told of each hole.
@@ -1114,35 +1114,6 @@ impl LocalContent for HandedContent {
         })?;
         let file = std::fs::File::open(path)?;
         velarx_storage::copy_region_holes(&file, 0, to, to_at, *size, step, hole)
-    }
-}
-
-/// The files of stores of the engine's (the pool of the staging area, the
-/// engine's own objects), by their fs-verity digest: each is opened below the
-/// store without following a link, and only a regular file is read.
-pub struct StoreContent(pub Vec<Arc<FileStore>>);
-
-impl LocalContent for StoreContent {
-    fn copy_to(
-        &self,
-        key: &str,
-        to: &std::fs::File,
-        to_at: u64,
-        step: &mut dyn FnMut() -> std::io::Result<()>,
-        hole: &mut dyn FnMut(u64, u64),
-    ) -> std::io::Result<()> {
-        for store in &self.0 {
-            let Some(file) = store.open_object(key) else {
-                continue;
-            };
-            let file = file?;
-            let size = file.metadata()?.len();
-            return velarx_storage::copy_region_holes(&file, 0, to, to_at, size, step, hole);
-        }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("{key} is in none of the stores of the engine"),
-        ))
     }
 }
 
@@ -1203,95 +1174,6 @@ async fn copy_wanted(
     })
     .await
     .map_err(|e| ImageError::Layer(format!("the copy of the files of the layer: {e}")))?
-}
-
-/// The feed of a pull whose layers the engine has complete in its staging
-/// area (a lazy pull being completed): the table of contents and tar-split of
-/// each are the ones the pull checked against the manifest, and the files come
-/// from `content`.  Nothing is fetched from the network, and what is copied is
-/// measured in the places the driver gave, then proved again by the read-back
-/// of the layer that the driver's pull ends with.
-pub struct StagedFeed {
-    layers: HashMap<LayerKey, LayerIndex>,
-    content: Arc<dyn LocalContent>,
-    parallel: usize,
-}
-
-impl StagedFeed {
-    pub fn new(layers: Vec<LayerIndex>, content: Arc<dyn LocalContent>, parallel: usize) -> Self {
-        Self {
-            layers: layers.into_iter().map(|i| (i.key, i)).collect(),
-            content,
-            parallel,
-        }
-    }
-
-    fn staged(&self, layer: &FeedLayer) -> ImageResult<&LayerIndex> {
-        self.layers
-            .get(&layer.key)
-            .ok_or_else(|| ImageError::Layer(format!("the layer {} is not staged", layer.key)))
-    }
-}
-
-#[async_trait]
-impl PullFeed for StagedFeed {
-    async fn begin(&self, _into: &Arc<dyn Incoming>) -> ImageResult<()> {
-        Ok(())
-    }
-
-    fn parallel(&self) -> usize {
-        self.parallel
-    }
-
-    async fn index(&self, layer: &FeedLayer) -> ImageResult<Option<LayerIndex>> {
-        Ok(Some(self.staged(layer)?.clone()))
-    }
-
-    async fn fetch(&self, layer: &FeedLayer, into: &Arc<dyn Incoming>) -> ImageResult<LayerDone> {
-        let index = self.staged(layer)?;
-        let files = pull::stream::FileUse::of_toc(&index.toc);
-        let mut seen = HashSet::new();
-        let keys: Vec<(String, u64)> = files
-            .iter()
-            .filter(|f| seen.insert(f.digest.as_str()))
-            .map(|f| (f.digest.clone(), f.size))
-            .collect();
-        let total: u64 = keys.iter().map(|(_, s)| s).sum();
-        let (copied, bytes) = copy_wanted(
-            into.sink().clone(),
-            keys.clone(),
-            self.content.clone(),
-            into.clone(),
-        )
-        .await?;
-        Ok(LayerDone {
-            key: index.key,
-            blob: layer.descriptor.digest,
-            diff_id: layer.diff_id,
-            size: layer.descriptor.size,
-            toc: index.toc.clone(),
-            files,
-            chunks: Vec::new(),
-            report: pull::LayerReport {
-                fetched_bytes: bytes,
-                fetched_files: copied,
-                reused_bytes: total.saturating_sub(bytes),
-                reused_files: (keys.len() as u64).saturating_sub(copied),
-                ..Default::default()
-            },
-            tarsplit: index.tarsplit.clone(),
-            lazy: false,
-            blob_checked: false,
-            checked: Default::default(),
-            toc_z: index.toc_z.clone(),
-        })
-    }
-
-    async fn finish(&self) -> ImageResult<()> {
-        Ok(())
-    }
-
-    fn end(&self) {}
 }
 
 /// What a driver whose store is in this process pulls with.
@@ -1462,7 +1344,7 @@ async fn pull_session<R: Send + 'static>(
             // the barrier of the store makes durable with what the driver
             // writes: the rows that name the layers come after it)
             for l in pulled.iter().filter(|l| !l.lazy) {
-                l.write_files(velarx_db::layer_files::root_of(store.root()))?;
+                l.write_files(velarx_fuse::composefs::root_of(store.root()))?;
             }
             match write(&pulled, &mut settlement) {
                 Ok((r, wrote)) => {

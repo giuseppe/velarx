@@ -14,7 +14,7 @@ sh_ () { "$BIN/velarx" --socket "$ESOCK" "$@"; }
 images () { sh_ image list --format '{{.Repository}}:{{.Tag}}' 2>&1; }
 vols () { echo "$WORKDIR/root/volumes"; }
 volumes () { sh_ volume ls --format '{{.Name}}' | sort | tr '\n' ' '; }
-biggest () { find "$WORKDIR/store/objects" -type f -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2; }
+biggest () { find "$WORKDIR/store/composefs/objects" -type f -printf '%s %p\n' | sort -n | tail -1 | cut -d' ' -f2; }
 
 setup_file () {
     export IMAGE=${IMAGE:-${E2E_IMAGE:-$E2E_REGISTRY/alpine:chunked}}
@@ -90,7 +90,7 @@ teardown () {
     check_match "it counts the errors" "^[0-9]+ errors? occurred:" "$out"
     check_match "it lists the mismatch" "^"$'\t'"\* verity_mismatch" "$out"
     check_match "and the problem" "verity_mismatch" "$out"
-    check_match "and the path" "$WORKDIR/store/objects/" "$out"
+    check_match "and the path" "$WORKDIR/store/composefs/objects/" "$out"
 }
 
 # a container keeps its image
@@ -127,7 +127,7 @@ teardown () {
     check "a repair succeeds" 0 $rc
     check_match "it removes the image" "Deleted damaged image: [0-9a-f]{12,64}" "$out"
     check "the image is gone" "" "$(images)"
-    check "and its files" 0 "$(find "$WORKDIR/store/objects" -type f | wc -l)"
+    check "and its files" 0 "$(find "$WORKDIR/store/composefs/objects" -type f | wc -l)"
     sh_ system check > /dev/null 2>&1
     check "the store is whole" 0 $?
 }
@@ -180,17 +180,17 @@ teardown () {
 }
 
 @test "leftovers: a temporary file and a stale staging directory" {
-    mkdir -p "$WORKDIR/store/objects/ab"
-    echo partial > "$WORKDIR/store/objects/ab/.linkleft"
+    mkdir -p "$WORKDIR/store/composefs/objects/ab"
+    echo partial > "$WORKDIR/store/composefs/objects/ab/.linkleft"
     out=$(sh_ system check --max 1h 2>&1); rc=$?
     check "--max: a stray file younger than that is no leftover" 0 $rc
     out=$(sh_ system check --max 0s 2>&1); rc=$?
     check "--max 0s: any is" 125 $rc
-    rm "$WORKDIR/store/objects/ab/.linkleft"
+    rm "$WORKDIR/store/composefs/objects/ab/.linkleft"
     # (a temporary file is judged by its lock, not by its age)
-    echo partial > "$WORKDIR/store/objects/ab/.tmpleft"
-    flock "$WORKDIR/store/objects/ab/.tmpleft" "$BIN/velarx" --socket "$ESOCK" system check --repair > /dev/null 2>&1
-    check "a repair keeps a temporary file whose lock is held" 1 "$(ls -A "$WORKDIR/store/objects/ab" | grep -c tmpleft)"
+    echo partial > "$WORKDIR/store/composefs/objects/ab/.tmpleft"
+    flock "$WORKDIR/store/composefs/objects/ab/.tmpleft" "$BIN/velarx" --socket "$ESOCK" system check --repair > /dev/null 2>&1
+    check "a repair keeps a temporary file whose lock is held" 1 "$(ls -A "$WORKDIR/store/composefs/objects/ab" | grep -c tmpleft)"
     out=$(sh_ system check --max 1h 2>&1); rc=$?
     check "one nobody holds is a leftover, however young" 125 $rc
     mkdir -p "$WORKDIR/store/staging/pull-0123abcd/files"
@@ -203,7 +203,7 @@ teardown () {
     # no name, `layers`, `meta` and the `boot` of its lazy pulls: only the
     # stale pull directory goes)
     check "the staging directory is gone" 0 "$(ls "$WORKDIR/store/staging" | grep -cv '^\(incoming\|layers\|meta\|boot\)$')"
-    check "and the temporary file" 0 "$(ls -A "$WORKDIR/store/objects/ab" | grep -c tmpleft)"
+    check "and the temporary file" 0 "$(ls -A "$WORKDIR/store/composefs/objects/ab" | grep -c tmpleft)"
 }
 
 # the directory of a volume is the volume: renamed behind the engine's

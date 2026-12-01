@@ -188,7 +188,7 @@ b_https remove
 # 5. C has a damaged copy, A a good one: B takes what checks out
 c setup "$A_IP" $((PORT + 1)) "/ip4/$A_IP/tcp/$PORT"
 c eng && c v pull -q "$IMG" > /dev/null
-find "$W/c/store/objects" -type f -size +100k | while read -r f; do
+find "$W/c/store/composefs/objects" -type f -size +100k | while read -r f; do
     chmod u+w "$f" && printf 'damaged' | dd of="$f" bs=1 seek=4096 conv=notrunc status=none
 done
 c p2p

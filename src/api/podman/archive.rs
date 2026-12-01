@@ -1140,7 +1140,10 @@ mod tests {
             velarx_db::Database::open(tmp.path().join("db"))
                 .await
                 .unwrap(),
-            Arc::new(velarx_storage::FileStore::new(tmp.path().join("objects")).unwrap()),
+            Arc::new(
+                velarx_storage::FileStore::new(velarx_fuse::composefs::pool_dir(tmp.path()))
+                    .unwrap(),
+            ),
             tmp.path().join("staging"),
             velarx_storage::VerityMode::Off,
             ComposefsOptions::new(ImageServer::new(

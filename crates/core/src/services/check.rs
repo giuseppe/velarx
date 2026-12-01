@@ -23,9 +23,8 @@
 //! gone (a pull brings them back), unless a container uses them.
 
 use crate::services::ImageService;
-use crate::storage_driver::Leftovers;
-use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::storage_driver::{FileCheck, Unenabled};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -35,7 +34,7 @@ use velarx_db::Database;
 use velarx_proto::system::{
     CheckAction, CheckProblem, CheckRemovedContainer, CheckReport, CheckSpec,
 };
-use velarx_storage::{FileStore, Object, StorageLock, TocEntryType};
+use velarx_storage::{Object, StorageLock, TocEntryType};
 use velarx_types::OciManifest;
 
 #[derive(Error, Debug)]
@@ -62,8 +61,9 @@ enum Fix {
     /// Nothing can be done here.
     None,
     RemoveFile(PathBuf),
-    /// Remove the temporary file, if no writer holds its lock.
-    RemoveTemp(PathBuf),
+    /// The driver removed what the finding names (whether it did) when it
+    /// found it.
+    Removed(bool),
     /// Remove the hold in this directory, if nobody holds it.
     RemoveHold(PathBuf),
     /// Forget the rows of these files, which are not in the store.
@@ -80,7 +80,7 @@ enum Fix {
     Complete(String),
     /// Enable fs-verity on the object, which is the file named by this
     /// digest and whole.
-    EnableVerity(String, Object),
+    EnableVerity(String),
 }
 
 /// A problem, before the repair decides what to do about it.
@@ -135,14 +135,13 @@ struct Checked {
     findings: Vec<Finding>,
 }
 
-/// What reading a file found wrong with it.
-type Verdict = Vec<(&'static str, String)>;
-
 /// What the check of a run shares between the images: the verdicts on the
 /// files (a file of several images is read once).
 #[derive(Default)]
 struct Run {
-    verdicts: HashMap<String, Verdict>,
+    /// What the driver said of each file the run asked about, by its digest
+    /// and the size a table gave it.
+    files: HashMap<(String, u64), FileCheck>,
     /// The files whose object is gone, which the findings of images say.
     missing: HashSet<String>,
     files_checked: usize,
@@ -153,7 +152,6 @@ struct Run {
 pub struct CheckService {
     db: Database,
     images: Arc<ImageService>,
-    store: Arc<FileStore>,
     staging: PathBuf,
     grace: Duration,
     containers: Option<Arc<crate::services::ContainerService>>,
@@ -163,16 +161,10 @@ pub struct CheckService {
 impl CheckService {
     /// The checker of the store whose staging directory is `staging` (the
     /// lock is next to it).
-    pub fn new(
-        db: Database,
-        images: Arc<ImageService>,
-        store: Arc<FileStore>,
-        staging: PathBuf,
-    ) -> Self {
+    pub fn new(db: Database, images: Arc<ImageService>, staging: PathBuf) -> Self {
         Self {
             db,
             images,
-            store,
             staging,
             grace: LEFTOVER_GRACE,
             containers: None,
@@ -239,7 +231,7 @@ impl CheckService {
         report.bytes_read = run.bytes_read;
 
         if !req.repair {
-            let scan = self.scan_store(&run.missing).await?;
+            let scan = self.scan_store(&run.missing, false).await?;
             drop(shared);
             for c in checked {
                 report.problems.extend(
@@ -509,10 +501,10 @@ impl CheckService {
 
         let digests: Vec<String> = files.keys().cloned().collect();
         let rows = self.db.file_objects(digests).await?;
-        let mut to_read = Vec::new();
+        let mut asked = Vec::new();
         for (digest, size) in &files {
             run.files_checked += 1;
-            let Some(object) = rows.get(digest) else {
+            if !rows.contains_key(digest) {
                 add(
                     "unmapped_file",
                     format!("{digest} has no object in the store"),
@@ -520,101 +512,47 @@ impl CheckService {
                     Fix::None,
                     true,
                 );
-                continue;
-            };
-            let path = self.object_path(digest, object);
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    run.missing.insert(digest.clone());
-                    add(
-                        "object_missing",
-                        format!("the object of {digest} is gone"),
-                        Some(path),
-                        Fix::None,
-                        true,
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    add(
-                        "unreadable_object",
-                        format!("cannot stat the object of {digest}: {e}"),
-                        Some(path),
-                        Fix::None,
-                        true,
-                    );
-                    continue;
-                }
-            };
-            if !meta.is_file() {
-                add(
-                    "bad_object",
-                    format!("the object of {digest} is not a regular file"),
-                    Some(path),
-                    Fix::None,
-                    true,
-                );
-                continue;
-            }
-            if meta.len() != *size {
-                add(
-                    "wrong_size",
-                    format!(
-                        "the object of {digest} has {} bytes, its table says {size}",
-                        meta.len()
-                    ),
-                    Some(path),
-                    Fix::None,
-                    true,
-                );
-                continue;
-            }
-            if full && !run.verdicts.contains_key(digest) {
-                // (an object of a read-only store is copied by a pull, and cannot be
-                // repaired: fs-verity is asked of those of this store alone)
-                let required = self.store.verity() == velarx_storage::VerityMode::Require
-                    && path == self.store.object_path(object);
-                to_read.push((digest.clone(), object.clone(), path, (meta.len(), required)));
-            } else if full {
-                // (read for an image before: the same verdict)
-                for (kind, message) in &run.verdicts[digest] {
-                    add(
-                        kind,
-                        message.clone(),
-                        Some(self.object_path(digest, object)),
-                        self.verdict_fix(kind, digest, object, &self.object_path(digest, object)),
-                        damages(kind),
-                    );
-                }
+            } else if !run.files.contains_key(&(digest.clone(), *size)) {
+                asked.push((digest.clone(), *size));
             }
         }
-
-        if !to_read.is_empty() {
-            let results = tokio::task::spawn_blocking(move || read_files(to_read, deadline))
-                .await
-                .map_err(|e| CheckError::Other(e.to_string()))?;
+        if !asked.is_empty() {
+            let (storage, files) = (self.images.storage().clone(), asked.clone());
+            let checked =
+                tokio::task::spawn_blocking(move || storage.check_files(&files, full, deadline))
+                    .await
+                    .map_err(|e| CheckError::Other(e.to_string()))?;
+            run.bytes_read += checked.bytes_read;
             let mut interrupted = false;
-            for (digest, path, result) in results {
-                let Some((bytes, verdict)) = result else {
+            for ((digest, size), check) in asked.into_iter().zip(checked.files) {
+                if check.unread {
                     interrupted = true;
                     continue;
-                };
-                run.bytes_read += bytes;
-                let object = &rows[&digest];
-                for (kind, message) in &verdict {
-                    add(
-                        kind,
-                        message.clone(),
-                        Some(path.clone()),
-                        self.verdict_fix(kind, &digest, object, &path),
-                        damages(kind),
-                    );
                 }
-                run.verdicts.insert(digest, verdict);
+                if check.missing {
+                    run.missing.insert(digest.clone());
+                }
+                run.files.insert((digest, size), check);
             }
             if interrupted {
                 return Ok(None);
+            }
+        }
+        for (digest, size) in &files {
+            let Some(check) = run.files.get(&(digest.clone(), *size)) else {
+                continue;
+            };
+            for f in &check.findings {
+                add(
+                    f.kind,
+                    f.message.clone(),
+                    Some(f.path.clone()),
+                    match f.mendable {
+                        true => Fix::EnableVerity(digest.clone()),
+                        false => Fix::None,
+                    },
+                    velarx_proto::system::kind_damages(f.kind),
+                );
             }
         }
 
@@ -659,85 +597,46 @@ impl CheckService {
         }))
     }
 
-    /// Where the object of a file is: the objects of this store, or those
-    /// of a read-only one that has it.
-    fn object_path(&self, digest: &str, object: &Object) -> PathBuf {
-        let path = self.store.object_path(object);
-        if path.exists() {
-            return path;
-        }
-        self.store.find_additional(digest).unwrap_or(path)
-    }
-
-    /// What a repair does about a finding of the verdict on an object: only
-    /// an object of this store, not of a read-only one, gets fs-verity.
-    fn verdict_fix(&self, kind: &str, digest: &str, object: &Object, path: &Path) -> Fix {
-        if kind == NO_VERITY && path == self.store.object_path(object) {
-            Fix::EnableVerity(digest.to_string(), object.clone())
-        } else {
-            Fix::None
-        }
-    }
-
     /// The problems of the store itself: what no image accounts for.
-    /// `named`: the files whose objects are gone and an image's findings say so.
-    async fn scan_store(&self, named: &HashSet<String>) -> CheckResult<Scan> {
+    /// `named`: the files whose objects are gone and an image's findings say
+    /// so.  With `repair` the driver removes what it finds (the store is
+    /// locked exclusively).
+    async fn scan_store(&self, named: &HashSet<String>, repair: bool) -> CheckResult<Scan> {
         let mut scan = Scan::default();
         let rows = self.db.all_file_objects().await?;
         let recorded: HashSet<String> = rows.values().map(|o| o.verity.clone()).collect();
+        let found = self
+            .images
+            .storage()
+            .leftovers(&recorded, self.grace, repair)
+            .await
+            .map_err(|e| CheckError::Other(e.to_string()))?;
 
         // rows of files that are gone
-        let mut gone: Vec<(&String, PathBuf)> = rows
-            .iter()
-            .map(|(d, o)| (d, self.store.object_path(o)))
-            .filter(|(_, p)| std::fs::symlink_metadata(p).is_err())
-            .collect();
-        gone.sort();
-        for (digest, path) in &gone {
-            scan.rows.push((*digest).clone());
-            if !named.contains(*digest) {
+        for (digest, path) in found.gone {
+            scan.rows.push(digest.clone());
+            if !named.contains(&digest) {
                 scan.findings.push(
                     Finding::of_store(
                         "stale_row",
                         format!("{digest} is recorded and its object is gone"),
-                        Some(path.clone()),
+                        Some(path),
                     )
-                    .with(Fix::DropRows(vec![(*digest).clone()])),
+                    .with(Fix::DropRows(vec![digest])),
                 );
             }
         }
 
         // the objects and the temporary files
-        let grace = self.grace;
-        let root = self.store.root().to_path_buf();
-        let Leftovers { mut stray, orphans } = tokio::task::spawn_blocking(move || {
-            velarx_graph::objects::objects(&root, &recorded, grace)
-        })
-        .await
-        .map_err(|e| CheckError::Other(e.to_string()))?
-        .map_err(|e| CheckError::Other(e.to_string()))?;
-        stray.extend(
-            self.images
-                .storage()
-                .leftovers(grace)
-                .await
-                .map_err(|e| CheckError::Other(e.to_string()))?,
-        );
-        stray.sort();
-        for (path, why) in stray {
+        for l in found.stray {
             scan.findings.push(
-                Finding::of_store("stale_temp", why, Some(path.clone()))
-                    .with(Fix::RemoveTemp(path)),
+                Finding::of_store("stale_temp", l.why, Some(l.path)).with(Fix::Removed(l.repaired)),
             );
         }
-        for path in orphans {
+        for l in found.orphans {
             scan.findings.push(
-                Finding::of_store(
-                    "orphan_object",
-                    "an object no row of the database names",
-                    Some(path.clone()),
-                )
-                .with(Fix::RemoveFile(path)),
+                Finding::of_store("orphan_object", l.why, Some(l.path))
+                    .with(Fix::Removed(l.repaired)),
             );
         }
 
@@ -828,7 +727,7 @@ impl CheckService {
                 _ => {}
             }
             // the layers: staged, or in the store
-            let mut remake = false;
+            let mut with_image = Vec::new();
             for key in &pull.layers {
                 let Some(key) = velarx_types::LayerKey::parse(key) else {
                     add(
@@ -840,12 +739,7 @@ impl CheckService {
                 };
                 match area.layer(&key) {
                     Ok(Some(layer)) => {
-                        let erofs = velarx_fuse::composefs::layer_image_path(
-                            &area.objects_stand_in(),
-                            &key.file_stem(),
-                        );
-                        let toc_ok = layer.toc().is_ok();
-                        if !toc_ok {
+                        if layer.toc().is_err() {
                             add(
                                 "bad_toc",
                                 format!(
@@ -854,8 +748,8 @@ impl CheckService {
                                 ),
                                 Fix::None,
                             );
-                        } else if !erofs.is_file() {
-                            remake = true;
+                        } else {
+                            with_image.push(key);
                         }
                     }
                     Ok(None) => {
@@ -880,6 +774,11 @@ impl CheckService {
                     ),
                 }
             }
+            let remake = self
+                .images
+                .storage()
+                .staged_images(&with_image)
+                .contains(&false);
             if remake {
                 add(
                     "artifact_missing",
@@ -961,29 +860,31 @@ impl CheckService {
     /// is locked: nothing is being written), and say what became of each.
     /// The kernel's measure of an object must then be its name: when it is
     /// not, the object was not whole after all and is damaged like any
-    /// other.  Returns the paths that have fs-verity now.
-    async fn enable_verity(&self, checked: &mut [Checked]) -> CheckResult<HashSet<PathBuf>> {
-        let mut todo = BTreeMap::new();
-        for f in checked.iter().flat_map(|c| &c.findings) {
-            if let (Fix::EnableVerity(digest, object), Some(path)) = (&f.fix, &f.path) {
-                todo.insert(path.clone(), (digest.clone(), object.clone()));
-            }
-        }
-        let Some(manager) = self.store.verity().manager().filter(|_| !todo.is_empty()) else {
+    /// other.  Returns the digests of the objects that have fs-verity now.
+    async fn enable_verity(&self, checked: &mut [Checked]) -> CheckResult<HashSet<String>> {
+        let todo: BTreeSet<String> = checked
+            .iter()
+            .flat_map(|c| &c.findings)
+            .filter_map(|f| match &f.fix {
+                Fix::EnableVerity(digest) => Some(digest.clone()),
+                _ => None,
+            })
+            .collect();
+        if todo.is_empty() {
             return Ok(HashSet::new());
-        };
-        let results = crate::off_thread(move || {
-            Ok(todo
-                .into_iter()
-                .map(|(path, (digest, object))| {
-                    let result = enable(&manager, &digest, &object, &path);
-                    (path, result)
-                })
-                .collect::<HashMap<_, _>>())
-        })
-        .await?;
+        }
+        let keys: Vec<String> = todo.into_iter().collect();
+        let (storage, asked) = (self.images.storage().clone(), keys.clone());
+        let results = crate::off_thread(move || Ok(storage.enable_verity(&asked)))
+            .await?
+            .map_err(|e| CheckError::Other(e.to_string()))?;
+        let results: HashMap<String, Result<(), Unenabled>> =
+            keys.into_iter().zip(results).collect();
         for f in checked.iter_mut().flat_map(|c| &mut c.findings) {
-            let Some(Err(why)) = f.path.as_ref().and_then(|p| results.get(p)) else {
+            let Fix::EnableVerity(digest) = &f.fix else {
+                continue;
+            };
+            let Some(Err(why)) = results.get(digest) else {
                 continue;
             };
             match why {
@@ -1001,7 +902,7 @@ impl CheckService {
         }
         Ok(results
             .into_iter()
-            .filter_map(|(path, r)| r.is_ok().then_some(path))
+            .filter_map(|(digest, r)| r.is_ok().then_some(digest))
             .collect())
     }
 
@@ -1050,50 +951,25 @@ impl CheckService {
         }
 
         // the store, under the exclusive lock: nothing is being recorded
-        let enabled: HashSet<PathBuf>;
+        let enabled: HashSet<String>;
         let mut dropped: HashSet<String> = HashSet::new();
         let mut done_store = Vec::new();
         let mut completing: Vec<String> = Vec::new();
         {
             let _exclusive = StorageLock::exclusive(&self.lock_path()).await?;
-            let scan = self.scan_store(&run.missing).await?;
-            let mut rows: Vec<String> = scan.rows.clone();
-            for c in &checked {
-                for f in &c.findings {
-                    if let Fix::DropRows(d) = &f.fix {
-                        rows.extend(d.iter().cloned());
-                    }
-                }
-            }
+            let scan = self.scan_store(&run.missing, true).await?;
+            let mut rows = scan.rows.clone();
             rows.sort();
             rows.dedup();
             if !rows.is_empty() {
-                // (looked at again: the object of a row may have come back)
-                let present = self.db.file_objects(rows.clone()).await?;
-                let gone: Vec<String> = rows
-                    .into_iter()
-                    .filter(|d| match present.get(d) {
-                        Some(o) => std::fs::symlink_metadata(self.store.object_path(o)).is_err(),
-                        None => true,
-                    })
-                    .collect();
-                self.db.delete_files(gone.clone()).await?;
-                dropped.extend(gone);
+                self.db.delete_files(rows.clone()).await?;
+                dropped.extend(rows);
             }
             enabled = self.enable_verity(&mut checked).await?;
             for f in scan.findings {
                 let action = match &f.fix {
                     Fix::RemoveFile(p) => remove(|| std::fs::remove_file(p), p),
-                    Fix::RemoveTemp(p) => match velarx_storage::remove_abandoned(p) {
-                        Ok(Some(_)) => true,
-                        // (a writer holds it now, or it is gone: the
-                        // finding no longer holds)
-                        Ok(None) => continue,
-                        Err(e) => {
-                            warn!("Cannot remove {}: {e}", p.display());
-                            false
-                        }
-                    },
+                    Fix::Removed(done) => *done,
                     Fix::RemoveHold(p) => match remove_hold(p).await {
                         Ok(true) => true,
                         // (in use now, or gone: the finding no longer holds)
@@ -1183,13 +1059,8 @@ impl CheckService {
                         action
                     } else {
                         match &f.fix {
-                            Fix::DropRows(d) if d.iter().all(|d| dropped.contains(d)) => {
-                                CheckAction::Repaired
-                            }
                             Fix::Remake => CheckAction::Repaired,
-                            Fix::EnableVerity(..)
-                                if f.path.as_ref().is_some_and(|p| enabled.contains(p)) =>
-                            {
+                            Fix::EnableVerity(digest) if enabled.contains(digest) => {
                                 CheckAction::Repaired
                             }
                             _ => CheckAction::None,
@@ -1246,307 +1117,9 @@ fn short_key(key: &velarx_types::LayerKey) -> String {
     }
 }
 
-/// A file to judge: its digest, object, path, and its size and whether the
-/// store requires fs-verity of it.
-type ToRead = (String, Object, PathBuf, (u64, bool));
-/// A judged file: its digest, path and (bytes read, verdict).
-type Judged = (String, PathBuf, Option<(u64, Verdict)>);
-
-/// Read the files and judge them; None for a file the deadline came
-/// before.  Returns the digest, the path and (bytes read, verdict).
-fn read_files(files: Vec<ToRead>, deadline: Option<Instant>) -> Vec<Judged> {
-    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
-    let work = || {
-        files
-            .into_par_iter()
-            .map(|(digest, object, path, (size, required))| {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    return (digest, path, None);
-                }
-                let verdict = judge(&digest, &object, &path, (size, required));
-                (digest, path, Some((size, verdict)))
-            })
-            .collect()
-    };
-    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
-        Ok(pool) => pool.install(work),
-        Err(_) => work(),
-    }
-}
-
-/// Why an object did not get fs-verity.
-enum Unenabled {
-    /// It cannot have it here: the message says why.
-    Cannot(String),
-    /// It has it now, and the kernel's digest is not its name: the message
-    /// is the finding.
-    Damaged(String),
-}
-
-/// Enable fs-verity on the object `path`, which the check found whole under
-/// the name `digest`, and hold the kernel's measure to the name.
-fn enable(
-    manager: &velarx_storage::FsVerityManager,
-    digest: &str,
-    object: &Object,
-    path: &Path,
-) -> Result<(), Unenabled> {
-    use std::os::unix::fs::PermissionsExt;
-    use velarx_storage::FsVerityError;
-    let alg = object.alg();
-    let file = std::fs::File::open(path)
-        .map_err(|e| Unenabled::Cannot(format!("cannot open the object: {e}")))?;
-    let manager = manager.for_algorithm(alg);
-    let mut enabled = manager.enable_file(&file, path);
-    // (the kernel wants write access to the inode, which a stored object,
-    // made read-only, has not: it is given for the call, and enabling makes
-    // the object read-only again)
-    if let Err(FsVerityError::PermissionDenied) = enabled {
-        let stat = |e: std::io::Error| Unenabled::Cannot(format!("cannot change the mode: {e}"));
-        let mode = file.metadata().map_err(stat)?.permissions();
-        let mut writable = mode.clone();
-        writable.set_mode(mode.mode() | 0o200);
-        file.set_permissions(writable).map_err(stat)?;
-        enabled = manager.enable_file(&file, path);
-        if enabled.is_err() {
-            // (best effort: the object is as it was)
-            let _ = file.set_permissions(mode);
-        }
-    }
-    enabled.map_err(|e| {
-        Unenabled::Cannot(match e {
-            FsVerityError::NotSupported => "the file system of the store has no fs-verity".into(),
-            e => e.to_string(),
-        })
-    })?;
-    let measure = velarx_storage::measure_file(&file)
-        .map_err(|e| Unenabled::Cannot(format!("cannot measure the object: {e}")))?;
-    // (a file system of small blocks makes another digest than the name)
-    if !velarx_storage::canonical_digest(&file, alg) {
-        return Err(Unenabled::Cannot(
-            "the file system of the store cannot make the fs-verity digest that names the object"
-                .into(),
-        ));
-    }
-    let kernel = measure.object().map(|o| o.to_string());
-    if kernel.as_deref() == Some(digest) {
-        return Ok(());
-    }
-    Err(Unenabled::Damaged(format!(
-        "the object is named {} and, with fs-verity enabled, its digest is {}",
-        object.verity,
-        kernel.unwrap_or_else(|| measure.to_string())
-    )))
-}
-
-/// What the check says of a sound object that the kernel does not measure,
-/// where the store requires fs-verity.
-const NO_VERITY: &str = "no_verity";
-
-/// Whether a finding of this kind means the object is damaged (and the
-/// image with it): a sound object without fs-verity is not.
-fn damages(kind: &str) -> bool {
-    velarx_proto::system::kind_damages(kind)
-}
-
-/// Read the file and recompute its fs-verity digest, which must be the name
-/// of the object, `digest` (and what the kernel measures, when the file has
-/// fs-verity and blocks of 4096 bytes).  `size` is what the table says and
-/// whether the store requires fs-verity: a sound file the kernel does not
-/// measure is then `no_verity`.
-fn judge(digest: &str, object: &Object, path: &Path, (size, required): (u64, bool)) -> Verdict {
-    use std::io::Read;
-    let mut out = Verdict::new();
-    let mut file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(e) => {
-            out.push((
-                "unreadable_object",
-                format!("cannot open the object of {digest}: {e}"),
-            ));
-            return out;
-        }
-    };
-    let alg = object.alg();
-    let mut verity = velarx_storage::VerityHasher::new(alg);
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut read = 0u64;
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                verity.update(&buf[..n]);
-                read += n as u64;
-            }
-            Err(e) => {
-                out.push((
-                    "unreadable_object",
-                    format!("cannot read the object of {digest}: {e}"),
-                ));
-                return out;
-            }
-        }
-    }
-    if read != size {
-        out.push((
-            "wrong_size",
-            format!("the object of {digest} has {read} bytes, its table says {size}"),
-        ));
-    }
-    let computed = verity.finish();
-    // (fs-verity of the other hash: the overlay that checks the object
-    // against its name refuses it)
-    if let Some(other) = velarx_storage::canonical_algorithm(&file).filter(|a| *a != alg) {
-        out.push((
-            "verity_mismatch",
-            format!(
-                "the object is named {} and has fs-verity with {}, not {}",
-                object.verity,
-                velarx_storage::FsVerityHashAlgorithm::of(other).label(),
-                velarx_storage::FsVerityHashAlgorithm::of(alg).label()
-            ),
-        ));
-        return out;
-    }
-    // (a file system of small blocks measures another digest)
-    let measure = velarx_storage::measure_file(&file);
-    let measured = measure
-        .as_ref()
-        .ok()
-        .filter(|_| velarx_storage::canonical_digest(&file, alg))
-        .and_then(|m| m.object())
-        .map(|o| o.to_string());
-    let sound = computed == digest && measured.as_ref().is_none_or(|m| *m == digest);
-    if !sound {
-        out.push((
-            "verity_mismatch",
-            format!(
-                "the object is named {} and its fs-verity digest is {}",
-                object.verity,
-                measured.unwrap_or(computed)
-            ),
-        ));
-    } else if required
-        && matches!(
-            measure,
-            Err(velarx_storage::FsVerityError::NotEnabled
-                | velarx_storage::FsVerityError::NotSupported)
-        )
-    {
-        out.push((
-            NO_VERITY,
-            format!(
-                "the object of {digest} is whole but has no fs-verity, which is required: \
-                 `velarx system check --repair` enables it"
-            ),
-        ));
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-    use velarx_types::digest::Algorithm;
-
-    /// The kinds `judge` finds for a file with `data` named as `named`.
-    fn kinds(named: &[u8], data: &[u8], required: bool) -> Vec<&'static str> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("object");
-        std::fs::write(&path, data).unwrap();
-        kinds_at(&path, named, required)
-    }
-
-    /// The kinds `judge` finds for the file `path` named as `named`.
-    fn kinds_at(path: &Path, named: &[u8], required: bool) -> Vec<&'static str> {
-        let name = velarx_storage::fsverity_digest_of(Algorithm::Sha256, named);
-        let object = Object::new(&name, false).unwrap();
-        let size = std::fs::metadata(path).unwrap().len();
-        judge(&name, &object, path, (size, required))
-            .into_iter()
-            .map(|(kind, _)| kind)
-            .collect()
-    }
-
-    /// A whole file that the kernel does not measure (a temporary directory
-    /// has no fs-verity) is found where fs-verity is required, and only
-    /// there.
-    #[test]
-    fn a_whole_file_without_fs_verity_is_found_only_when_required() {
-        assert_eq!(kinds(b"data", b"data", true), [NO_VERITY]);
-        assert!(kinds(b"data", b"data", false).is_empty());
-    }
-
-    /// A file that is not what its name says is damaged, not just unmeasured.
-    #[test]
-    fn a_damaged_file_stays_damaged_when_required() {
-        for required in [false, true] {
-            assert_eq!(kinds(b"data", b"dat0", required), ["verity_mismatch"]);
-        }
-    }
-
-    /// Only a damaged file damages its image.
-    #[test]
-    fn only_a_missing_fs_verity_leaves_the_image_whole() {
-        assert!(!damages(NO_VERITY));
-        assert!(damages("verity_mismatch"));
-    }
-
-    /// A directory of a file system with fs-verity (`VELARX_VERITY_DIR`),
-    /// where fs-verity has to work, or a test would pass for the wrong
-    /// reason.
-    fn verity_dir() -> Option<tempfile::TempDir> {
-        let Some(base) = std::env::var_os("VELARX_VERITY_DIR") else {
-            eprintln!("VELARX_VERITY_DIR not set: skipped");
-            return None;
-        };
-        let dir = tempfile::tempdir_in(base).unwrap();
-        let probe = dir.path().join("probe");
-        std::fs::write(&probe, b"probe").unwrap();
-        velarx_storage::VerityMode::Require
-            .manager()
-            .unwrap()
-            .enable(&probe)
-            .unwrap();
-        assert!(velarx_storage::measure_file(&std::fs::File::open(&probe).unwrap()).is_ok());
-        Some(dir)
-    }
-
-    /// The repair of a whole file without fs-verity: the kernel measures it
-    /// as its name afterwards and the check finds nothing; the digest of a
-    /// file that is not whole is found when the kernel measures it.
-    #[test]
-    fn enabling_fs_verity_makes_the_kernel_measure_the_name() {
-        let Some(dir) = verity_dir() else {
-            return;
-        };
-        let manager = velarx_storage::VerityMode::Require.manager().unwrap();
-        let name = velarx_storage::fsverity_digest_of(Algorithm::Sha256, b"data");
-        let object = Object::new(&name, false).unwrap();
-        let path = dir.path().join("object");
-        std::fs::write(&path, b"data").unwrap();
-        // (read-only, as a stored object is)
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
-        assert_eq!(kinds_at(&path, b"data", true), [NO_VERITY]);
-        assert!(enable(&manager, &name, &object, &path).is_ok());
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o444
-        );
-        assert!(kinds_at(&path, b"data", true).is_empty());
-        // (again: it has it already)
-        assert!(enable(&manager, &name, &object, &path).is_ok());
-
-        // other bytes under the name: the kernel's measure is not the name
-        let other = dir.path().join("other");
-        std::fs::write(&other, b"dat0").unwrap();
-        assert!(matches!(
-            enable(&manager, &name, &object, &other),
-            Err(Unenabled::Damaged(_))
-        ));
-        assert_eq!(kinds_at(&other, b"data", true), ["verity_mismatch"]);
-    }
 
     /// A hold that became live between the scan and the repair is left
     /// alone and is not a repair; one nobody holds is removed.

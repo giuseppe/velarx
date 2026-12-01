@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use velarx_config::PullConfig;
 use velarx_content::layer::writer::{write_canonical_layer, Compression};
 use velarx_core::services::ImageService;
+use velarx_core::storage_driver::Pool;
 use velarx_db::Database;
+use velarx_fuse::composefs::pool_dir;
 use velarx_registry::config::RegistriesConfig;
 use velarx_registry::target::Resolver;
 use velarx_registry::target::TransportConfig;
@@ -1018,8 +1020,8 @@ pub async fn env_sources(
     env_sources_over(pull, push, sources, None).await
 }
 
-/// An environment whose store has the objects of a read-only store (its
-/// `objects` directory) under it.
+/// An environment whose store has the read-only store `read_only` (its root)
+/// under it.
 pub async fn env_sources_over(
     pull: PullConfig,
     push: velarx_config::PushConfig,
@@ -1031,7 +1033,7 @@ pub async fn env_sources_over(
 }
 
 /// An environment of the database `db` (with its read-only stores), whose
-/// store has the objects of a read-only store under it.
+/// store has a read-only store under it.
 pub async fn env_on(
     db: Database,
     pull: PullConfig,
@@ -1085,17 +1087,21 @@ pub async fn env_built_in(
     let db = db.with_layer_files(Arc::new(velarx_db::layer_files::Directory(
         tmp.path().to_path_buf(),
     )));
+    let read_only: Vec<std::path::PathBuf> = read_only.into_iter().collect();
+    // (the files the tests put in the pool and read in it: the service's
+    // is the same directory)
     let store = Arc::new(
-        FileStore::new(tmp.path().join("objects"))
+        FileStore::new(pool_dir(tmp.path()))
             .unwrap()
-            .with_additional(read_only.into_iter().collect()),
+            .with_additional(read_only.iter().map(|r| pool_dir(r)).collect()),
     );
+    let pool = Pool::of(store.clone());
     let staging = tmp.path().join("staging");
     let origin = origin_with(tmp.path(), &conf_for(&[&host]), (&pull, &push));
     let service = built(
         ImageService::new(
             db.clone(),
-            store.clone(),
+            pool,
             staging.clone(),
             velarx_storage::VerityMode::Off,
         )
@@ -1119,7 +1125,28 @@ pub async fn env_built_in(
     }
 }
 
+/// What is in the file `file`, read from where it is at.
+pub fn read_file(mut file: std::fs::File) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+    bytes
+}
+
 impl Env {
+    /// Whether the file `digest` of the layer `layer` is staged in the staging
+    /// directory of the layer.
+    pub fn staged(&self, layer: &velarx_db::LayerKey, digest: &str) -> bool {
+        FileStore::new(self.area().layer_files(layer))
+            .unwrap()
+            .get_path(digest)
+            .is_some()
+    }
+
+    /// The pool of the store of the environment, for another service on it.
+    pub fn pool(&self) -> Pool {
+        Pool::of(self.store.clone())
+    }
+
     pub fn client(&self) -> Resolver {
         client_for(&[&self.host])
     }
@@ -1215,7 +1242,7 @@ impl Env {
             .await
             .unwrap();
         Stored {
-            objects: files_under(&self._tmp.path().join("objects")),
+            objects: files_under(&pool_dir(self._tmp.path())),
             rows,
             staged: self.staged_leftovers(),
             pulls: self.area().pulls().len(),
@@ -1467,10 +1494,10 @@ pub async fn side_with_pull(conf: Option<&str>, edit: impl FnOnce(&mut PullConfi
         .with_layer_files(Arc::new(velarx_db::layer_files::Directory(
             tmp.path().to_path_buf(),
         )));
-    let store = Arc::new(FileStore::new(tmp.path().join("objects")).unwrap());
+    let store = Arc::new(FileStore::new(pool_dir(tmp.path())).unwrap());
     let service = ImageService::new(
         db.clone(),
-        store.clone(),
+        Pool::of(store.clone()),
         tmp.path().join("staging"),
         velarx_storage::VerityMode::Off,
     )
@@ -2176,7 +2203,7 @@ pub async fn service_on(
     let db = Database::open(db).await.unwrap().with_layer_files(Arc::new(
         velarx_db::layer_files::Directory(root.to_path_buf()),
     ));
-    let store = Arc::new(FileStore::new(root.join("objects")).unwrap());
+    let store = Arc::new(FileStore::new(pool_dir(root)).unwrap());
     let origin = origin_with(
         root,
         &conf_for(&[host]),
@@ -2184,7 +2211,7 @@ pub async fn service_on(
     );
     let service = ImageService::new(
         db.clone(),
-        store.clone(),
+        Pool::of(store.clone()),
         root.join("staging"),
         velarx_storage::VerityMode::Off,
     )

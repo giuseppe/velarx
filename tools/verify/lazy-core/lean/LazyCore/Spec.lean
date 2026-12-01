@@ -22,7 +22,7 @@
 -- Index.  What each claim is about (the Rust function of crates/lazy-core), what is trusted,
 -- what is only tested and what is not claimed, in one place.
 --
---   Claimed.  Twelve claims are about a `step` that RETURNS ("if it returns, then ..."); two
+--   Claimed.  Eleven claims are about a `step` that RETURNS ("if it returns, then ..."); two
 --   are about `Core::new`; then come the first state (`ANewCoreIsShort`) and four claims that it
 --   returns, which are what makes the others hold without the "if" (on the cores the machine
 --   reaches):
@@ -35,7 +35,6 @@
 --     ACancelMakesTheSharersPlanAgain        cancel, advance: the sharers of a layer plan again
 --     TheTablesStayWellFormed                step: the tables of the core agree
 --     AnImageIsCommittedAfterItsLayers       advance: CommitImage only when the layers are stored
---     ADriverPullFollowsItsLayers            advance: DriverPull only when the layers are ready
 --     ALayerIsCommittedAfterItsGroups        advance: CommitLayer only when its groups are done
 --     AGroupIsHeldForTheNewLayersThatNeedIt  prepared: a group is kept for a new layer or forgotten
 --     ANewCoreIsWellFormed                   Core::new
@@ -99,7 +98,7 @@
 --   - `step c now event out = ok (c', out')` reads: the Rust `step`, told
 --     `event` at the time `now`, with the core `c` and the actions `out`,
 --     returns, and leaves the core `c'` and the actions `out'`.  The first
---     twelve claims say nothing of a step that does not return (a panic, a loop
+--     eleven claims say nothing of a step that does not return (a panic, a loop
 --     that does not end); the claims that follow the first state say that it returns.
 --   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such
 --     that P"; `∃ q ∈ l, P` is "there is an element q of l such that P";
@@ -224,12 +223,12 @@ def TheVerdictOfAFailure : Prop :=
         waits c' out out' p (State.Backoff t) t
 
 /-- The action says something of the pull `p`: it records a state for it, asks
-for its preparation, the driver's pull or the commit of its image, stops what
+for its preparation or the commit of its image, stops what
 runs for it, or ends it. -/
 def about (a : Action) (p : PullId) : Prop :=
   match a with
-  | Action.Record q _ | Action.Prepare q | Action.DriverPull q
-  | Action.CommitImage q | Action.End q => q = p
+  | Action.Record q _ | Action.Prepare q | Action.CommitImage q
+  | Action.End q => q = p
   | Action.Abort (Work.Pull q) => q = p
   | _ => False
 
@@ -311,12 +310,11 @@ def ACancelMakesTheSharersPlanAgain : Prop :=
     step c now (Event.Cancel p) out = ok (c', out') →
     phase c' q (Phase.Running Step.Preparing) ∧ asked out out' (Action.Prepare q)
 
-/-- The pull runs a try that was told what it lacks: it is `Working`, the storage driver pulls
-its layers (`DriverPull`), or its image is committed (`Image`).  The other pulls (queued,
-preparing, waiting, being stopped) have let go of their layers. -/
+/-- The pull runs a try that was told what it lacks: it is `Working`, or its image is committed
+(`Image`).  The other pulls (queued, preparing, waiting, being stopped) have let go of their
+layers. -/
 def PastPreparing (ph : Phase) : Prop :=
-  ph = Phase.Running Step.Working ∨ ph = Phase.Running Step.DriverPull ∨
-  ph = Phase.Running Step.Image
+  ph = Phase.Running Step.Working ∨ ph = Phase.Running Step.Image
 
 /-- The tables of the core agree.  Seven clauses, in the order of `well_formed` of
 crates/lazy-core/src/walk.rs (the rule the tests check at every step), so that a reader can
@@ -377,10 +375,7 @@ of it named `p` (there is one: the names are distinct) is at the step `Image`, a
 lacks is in the table of the layers and is `Stored`.  So an image is never asked to be named in
 the store before the layers it needs.
 
-`Stored` is what the core was told, in one of two ways: the caller answered `Done (Layer l, Ok)`
-to a `CommitLayer l`; or, when the storage driver pulls the layers (`cfg.driver_pulls`), the layer
-was `Ready`, a pull that lacked it was at `DriverPull`, and the caller answered
-`Done (Pull p, Ok)` for it.
+`Stored` is what the core was told: the caller answered `Done (Layer l, Ok)` to a `CommitLayer l`.
 
 `WellTold` is there only because the proof uses "the tables stay well formed" for this step
 (`TheTablesStayWellFormed`); of `WellFormed` it uses only "a layer a pull lacks is in the table" and
@@ -396,8 +391,7 @@ Not said:
   failed try (that it is at most once for each try is checked by the tests, not proved);
 - the layers the pull's last `Prepared` listed are the ones the claim speaks of (a pull told it
   lacks nothing is committed at once);
-- that the commit is ever asked (nothing is said about liveness);
-- anything about `DriverPull` (see `ADriverPullFollowsItsLayers`). -/
+- that the commit is ever asked (nothing is said about liveness). -/
 def AnImageIsCommittedAfterItsLayers : Prop :=
   ∀ (c : Core) (now : Tick) (ev : Event) (out : Actions)
     (c' : Core) (out' : Actions) (p : PullId),
@@ -405,30 +399,6 @@ def AnImageIsCommittedAfterItsLayers : Prop :=
     asked out out' (Action.CommitImage p) →
     held c' p ∧ ∀ q ∈ c'.pulls.val, q.id = p → q.phase = Phase.Running Step.Image ∧
       ∀ l ∈ q.layers.val, ∃ x ∈ c'.layers.val, x.id = l ∧ x.state = LayerState.Stored
-
-/-- **A driver's pull follows its layers.**  Take a core whose tables agree (`WellFormed`) and an
-event told as the caller promises (`WellTold`).  When the step asks for the driver's pull of `p`
-(`DriverPull p`: the storage driver pulls all the layers of the pull together), the core it leaves
-holds `p`, and every pull of it named `p` is at the step `DriverPull`, and every layer it lacks is
-in the table of the layers and is `Ready` (the files are there, to be pulled) or `Stored`.
-
-Not said:
-- that the step returns (see the index);
-- that the driver does pull them: after `Done (Pull p, Ok)` the layers are `Stored`, which is as
-  good as that answer of the caller;
-- that the layers stay `Ready`;
-- that `DriverPull` is asked at most once for a pull;
-- that it is ever asked (nothing is said about liveness);
-- anything about `CommitImage` (see `AnImageIsCommittedAfterItsLayers`);
-- for `WellFormed` and `WellTold` see there. -/
-def ADriverPullFollowsItsLayers : Prop :=
-  ∀ (c : Core) (now : Tick) (ev : Event) (out : Actions)
-    (c' : Core) (out' : Actions) (p : PullId),
-    WellFormed c → WellTold c ev → step c now ev out = ok (c', out') →
-    asked out out' (Action.DriverPull p) →
-    held c' p ∧ ∀ q ∈ c'.pulls.val, q.id = p → q.phase = Phase.Running Step.DriverPull ∧
-      ∀ l ∈ q.layers.val, ∃ x ∈ c'.layers.val, x.id = l ∧
-        (x.state = LayerState.Ready ∨ x.state = LayerState.Stored)
 
 /-- **A layer is committed after its groups.**  Whatever the event, when the step (the Rust `step`)
 asks for `CommitLayer l`, the core it leaves has a layer named `l` that is `Committing`, and every

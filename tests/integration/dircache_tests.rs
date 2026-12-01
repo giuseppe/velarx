@@ -162,7 +162,7 @@ async fn test_a_lazy_read_takes_its_file_from_the_directory_cache() {
         .fetch_lazy_file(&vid(&big()), &layer.key())
         .await
         .unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), big());
+    assert_eq!(read_file(path), big());
     assert_eq!(e.reg.ranged.load(Ordering::SeqCst), before);
 }
 

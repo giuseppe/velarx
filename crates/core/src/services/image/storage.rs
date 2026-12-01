@@ -90,31 +90,18 @@ impl ImageService {
         if image.is_lazy {
             return Ok(());
         }
-        let objects = self.file_store.root().to_path_buf();
+        let mut unsealed = Vec::new();
         for layer in self.db.get_image_layers(&image.id).await? {
-            let Some(recorded) = layer.erofs.clone() else {
-                continue;
-            };
-            if self.db.layers_sealed(&[layer.key]).await? {
-                continue;
+            if !self.db.layers_sealed(&[layer.key]).await? {
+                unsealed.push(layer);
             }
-            let path = velarx_fuse::composefs::layer_image_path(&objects, &layer.key.file_stem());
-            let measured = tokio::task::spawn_blocking(move || {
-                use std::os::unix::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&path)
-                    .ok()?;
-                velarx_fuse::composefs::measure_layer_image(&file, &path, &[recorded], true)
-                    .ok()
-                    .flatten()
-            })
+        }
+        let storage = self.storage.clone();
+        let measured = tokio::task::spawn_blocking(move || storage.measure_layers(&unsealed))
             .await
             .map_err(|e| ImageError::Layer(format!("the measure task: {e}")))?;
-            if measured.is_some() {
-                self.db.set_layer_sealed(&layer.key, true).await?;
-            }
+        for key in measured {
+            self.db.set_layer_sealed(&key, true).await?;
         }
         Ok(())
     }
@@ -265,6 +252,18 @@ impl ImageService {
             // (the artifact came back while the lock was waited for)
             return Ok(());
         };
+        let name = match self.db.get_tags_for_image(&image.id).await {
+            Ok(tags) if !tags.is_empty() => format!("{}:{}", tags[0].repository, tags[0].tag),
+            _ => image.id.chars().take(12).collect(),
+        };
+        // (a layer of an additional store is not this store's to mark: the
+        // image runs again only with the layer pulled here)
+        if let Some(root) = self.db.additional_root_of(&key).await {
+            return Err(ImageError::Storage(format!(
+                "the image {name}: the layer {key} is in the additional image store {}, which has no EROFS image of it (the store is gone or damaged); to run the image without it, remove it from [storage] additional_image_stores and pull the image",
+                root.display()
+            )));
+        }
         if let Some(held) = layers.iter().find(|l| l.key == key && l.inline != 0) {
             leave_inlined(&held.key, held.inline);
             return Err(ImageError::Storage(format!(
@@ -274,27 +273,19 @@ impl ImageService {
         }
         // (a layer made here, by a commit, a build or a load, keeps its
         // tar-split: no pull brings it back, the repair makes its image)
-        let marked = match self.db.mark_layer_incomplete(&key).await? {
-            velarx_db::LayerMarking::NotPulled => {
-                return Err(velarx_graph::DriverError::missing(
-                    self.storage.name(),
-                    Some(&key),
-                    format!("image {}: the layer {key}: {}", image.id, lost.message),
-                    velarx_graph::Remedy::Repair,
-                )
-                .into())
-            }
-            m => m == velarx_db::LayerMarking::Marked,
-        };
-        let name = match self.db.get_tags_for_image(&image.id).await {
-            Ok(tags) if !tags.is_empty() => format!("{}:{}", tags[0].repository, tags[0].tag),
-            _ => image.id.chars().take(12).collect(),
-        };
+        if self.db.mark_layer_incomplete(&key).await? == velarx_db::LayerMarking::NotPulled {
+            return Err(velarx_graph::DriverError::missing(
+                self.storage.name(),
+                Some(&key),
+                format!("image {}: the layer {key}: {}", image.id, lost.message),
+                velarx_graph::Remedy::Repair,
+            )
+            .into());
+        }
         let what = "has no EROFS image";
         warn!(
-            "Image {}: the layer {key} {what}: marked incomplete{}, the next pull of the image fetches it again",
-            image.id,
-            if marked { "" } else { " (not done: the layer is of a read-only store)" }
+            "Image {}: the layer {key} {what}: marked incomplete, the next pull of the image fetches it again",
+            image.id
         );
         Err(ImageError::Storage(format!(
             "the image {name} is damaged (layer {key} {what}): pull it again"
@@ -492,11 +483,11 @@ pub(crate) type Open<'a> = &'a (dyn Fn(&Digest) -> std::io::Result<std::fs::File
 
 /// The content of the file `digest` for an image that holds it: the file
 /// of one of the `staged` stores, verified as it is opened (what a fetcher
-/// staged is not trusted), else the one of `store`.
+/// staged is not trusted), else the one `stored` opens.
 pub(crate) fn open_held(
     digest: &Digest,
     staged: &[velarx_storage::FileStore],
-    store: &velarx_storage::FileStore,
+    stored: &dyn Fn(&str) -> std::io::Result<std::fs::File>,
 ) -> std::io::Result<std::fs::File> {
     let name = digest.to_string();
     match staged.iter().find_map(|s| s.get_path(&name)) {
@@ -509,10 +500,7 @@ pub(crate) fn open_held(
             .map_err(std::io::Error::other)?;
             std::fs::File::open(path)
         }
-        None => store
-            .get_path(&name)
-            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
-            .and_then(std::fs::File::open),
+        None => stored(&name),
     }
 }
 
@@ -713,7 +701,14 @@ mod tests {
         let read = |d: &str| -> std::io::Result<String> {
             let digest = Digest::parse_fsverity(d).unwrap();
             let mut text = String::new();
-            open_held(&digest, std::slice::from_ref(&staged), &store)?.read_to_string(&mut text)?;
+            let stored = |name: &str| {
+                store
+                    .get_path(name)
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+                    .and_then(std::fs::File::open)
+            };
+            open_held(&digest, std::slice::from_ref(&staged), &stored)?
+                .read_to_string(&mut text)?;
             Ok(text)
         };
         let good = staged.put(alg, b"staged").unwrap();

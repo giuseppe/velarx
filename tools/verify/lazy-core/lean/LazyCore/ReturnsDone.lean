@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: that what a `Done` does returns: `succeeded` (a group, a layer or a
--- pull whose work ended well: `progress` marks the pulls that lacked it, the driver's pull stores
--- the layers, the end of an image or of a stop makes the pull leave) and `failed` (the tries that
+-- pull whose work ended well: `progress` marks the pulls that lacked it, the end of an image or of a
+-- stop makes the pull leave) and `failed` (the tries that
 -- waited for the work fail: `try_failed` for each of them, found by `lacking`), with their loops.
 --
 -- Why it is needed: `failed` is the most costly of the events: a failed group fails the try of
@@ -63,33 +63,6 @@ namespace LazyCore
   unfold progress
   step*
   bookkeeping
-
-/-- The loop of `succeeded` over the layers marks some of them stored and puts them back in as
-many. -/
-@[step] theorem succeeded_loop_returns (iter : core.slice.iter.IterMut Layer)
-    (back : core.slice.iter.IterMut Layer → core.slice.iter.IterMut Layer) (p : Pull)
-    (i_le : iter.i ≤ iter.slice.val.length)
-    (back_ok : ∀ it', (back it').slice.val.length = it'.slice.val.length) :
-    succeeded_loop iter back p ⦃ r => r.slice.val.length = iter.slice.val.length ⦄ := by
-  unfold succeeded_loop
-  -- a loop returns because a number goes down at each turn, while the invariant (what the loop
-  -- keeps true: where it is in what it walks) is kept
-  apply loop.spec_decr_nat (fun p => p.1.slice.val.length - p.1.i)
-    (fun p => p.1.slice = iter.slice ∧ p.1.i ≤ iter.slice.val.length ∧
-      (∀ it', (p.2 it').slice.val.length = it'.slice.val.length))
-  · rintro ⟨it, back1⟩ ⟨same, i_le, back_ok⟩
-    dsimp only at same i_le back_ok
-    unfold succeeded_loop.body
-    simp only
-    -- a turn: the next element is read, and when there is none the loop is over
-    step as ⟨o, it1, next_back, same1, next_ok, ho⟩
-    rcases ho with ⟨more, x, rfl, i1⟩ | ⟨done, rfl, i1⟩
-    · simp only
-      step*
-      all_goals bookkeeping
-    · simp only
-      step*
-  · exact ⟨rfl, i_le, back_ok⟩
 
 /-- `succeeded` ends the pull, or marks the progress of a work, and keeps the tables as few. -/
 @[step] theorem succeeded_returns (on64 : OnA64BitMachine) (c : Core) (work : Work)

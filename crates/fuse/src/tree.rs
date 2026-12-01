@@ -28,9 +28,12 @@ pub(crate) fn unix_parts(t: SystemTime) -> (i64, u32) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
         Err(e) => {
             let d = e.duration();
+            // (the distance of the oldest time, that of a corrupt image, is
+            // 2^63 seconds: one more than the largest signed number)
+            let secs = 0i64.saturating_sub_unsigned(d.as_secs());
             match d.subsec_nanos() {
-                0 => (-(d.as_secs() as i64), 0),
-                n => (-(d.as_secs() as i64) - 1, 1_000_000_000 - n),
+                0 => (secs, 0),
+                n => (secs - 1, 1_000_000_000 - n),
             }
         }
     }
@@ -51,7 +54,7 @@ pub struct FileRef {
 
 pub trait Tree: Send + Sync + 'static {
     /// The number of nodes, for `statfs`.
-    fn len(&self) -> u64;
+    fn nodes(&self) -> u64;
 
     /// The inode of `name` in the directory `parent`.
     fn lookup(&self, parent: u64, name: &str) -> Option<u64>;

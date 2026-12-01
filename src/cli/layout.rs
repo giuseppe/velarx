@@ -316,7 +316,7 @@ pub fn go_operand_error(e: &clap::Error, args: &[std::ffi::OsString]) -> Option<
 pub(super) const REFUSED_OPTIONS: &[(&str, &str)] = &[
     (
         "--storage-opt",
-        "velarx has a store of its own, with no drivers",
+        "velarx has a store of its own, configured in [storage]",
     ),
     ("--imagestore", "velarx has a store of its own"),
     ("--conmon", "the monitor is velarx-monitor, next to velarx"),

@@ -125,12 +125,12 @@ theorem waits_for_groups_no (groups : Slice Group) (layer : Std.U32) :
 layer `x` (`CommitLayer x`) only when no group of `groups` that names `x` is not done, and leaves in
 the table a layer named `x` that is `Committing`. -/
 theorem advance_loop2_commits (l : List Layer) (iter : core.slice.iter.IterMut Layer)
-    (cfg : Cfg) (out : alloc.vec.Vec Action) (working committing : Std.Usize)
+    (out : alloc.vec.Vec Action) (working committing : Std.Usize)
     (groups : alloc.vec.Vec Group) (start : iter.slice.val = l ∧ iter.i = 0) :
-    Ok (advance_loop2 iter (fun im => im) cfg out working committing groups) (fun r =>
-      ∃ t, r.2.1.val = out.val ++ t ∧ ∀ x, Action.CommitLayer x ∈ t →
+    Ok (advance_loop2 iter (fun im => im) out working committing groups) (fun r =>
+      ∃ t, r.1.val = out.val ++ t ∧ ∀ x, Action.CommitLayer x ∈ t →
         GroupsDone groups.val x ∧
-          ∃ b ∈ (r.2.2.2 r.2.2.1).slice.val, b.id = x ∧ b.state = LayerState.Committing) := by
+          ∃ b ∈ (r.2.2 r.2.1).slice.val, b.id = x ∧ b.state = LayerState.Committing) := by
   unfold advance_loop2
   -- `pre` is what the loop has put back so far, and `t` what it has asked: a commit asked is of a
   -- layer of `pre` that is `Committing`
@@ -172,22 +172,18 @@ theorem advance_loop2_commits (l : List Layer) (iter : core.slice.iter.IterMut L
       · have done : GroupsDone groups.val x.id := by
           simpa [alloc.vec.Vec.deref] using is_b1 (by simpa using ‹¬ b1 = true›)
         split
-        · -- `if c.driver_pulls { l.state = Ready }`
-          exact Ok.ok.mpr ⟨same, pre ++ [{ x with state := LayerState.Ready }],
-            written _, t, grown, carry _⟩
-        · split
-          · -- `else if committing < working`: the layer is `Committing`, and the commit asked
-            refine Ok.bind (Ok.any _) ?_; intro committing2 _
-            refine Ok.bind (push_appends _ _) ?_; intro out2 pushed
-            refine Ok.ok.mpr ⟨same, pre ++ [{ x with state := LayerState.Committing }],
-              written _, t ++ [Action.CommitLayer x.id], by simp [pushed, grown], ?_⟩
-            intro a in_a
-            rcases List.mem_append.mp in_a with before | here
-            · exact carry _ a before
-            · have : a = x.id := by simpa using here
-              subst this
-              exact ⟨done, { x with state := LayerState.Committing }, by simp, rfl, rfl⟩
-          · exact Ok.ok.mpr ⟨same, pre ++ [x], written x, t, grown, carry x⟩
+        · -- `if committing < working`: the layer is `Committing`, and the commit asked
+          refine Ok.bind (Ok.any _) ?_; intro committing2 _
+          refine Ok.bind (push_appends _ _) ?_; intro out2 pushed
+          refine Ok.ok.mpr ⟨same, pre ++ [{ x with state := LayerState.Committing }],
+            written _, t ++ [Action.CommitLayer x.id], by simp [pushed, grown], ?_⟩
+          intro a in_a
+          rcases List.mem_append.mp in_a with before | here
+          · exact carry _ a before
+          · have : a = x.id := by simpa using here
+            subst this
+            exact ⟨done, { x with state := LayerState.Committing }, by simp, rfl, rfl⟩
+        · exact Ok.ok.mpr ⟨same, pre ++ [x], written x, t, grown, carry x⟩
   · -- the loop ends: the table is what was put back
     have at_end : l.length ≤ it.i := by simpa [same] using more
     simp only [more, ↓reduceDIte, bind_ok]
@@ -277,7 +273,7 @@ def CommitsOk (c : Core) (new : List Action) : Prop :=
 
 /-- The kinds of every action but `CommitLayer`. -/
 abbrev notCommitKinds : List Kind :=
-  [.record, .prepare, .driverPull, .commitImage, .fetch, .abortPull, .abortOther, .forget, .endPull,
+  [.record, .prepare, .commitImage, .fetch, .abortPull, .abortOther, .forget, .endPull,
    .wake]
 
 /-- Actions that are of the kinds of `notCommitKinds` are no commit of a layer, so they are
@@ -308,8 +304,8 @@ theorem advance_commits (c : Core) (now : Std.U64) (out1 : alloc.vec.Vec Action)
   refine Ok.bind (Ok.any _) ?_; intro working _
   refine Ok.bind (Ok.any _) ?_; intro committing _
   -- the loop over the layers
-  refine Ok.bind (advance_loop2_commits c.layers.val _ _ _ _ _ _ ⟨rfl, rfl⟩) ?_
-  rintro ⟨cfg1, out1, im, back⟩ ⟨t0, pushed0, commits0⟩
+  refine Ok.bind (advance_loop2_commits c.layers.val _ _ _ _ _ ⟨rfl, rfl⟩) ?_
+  rintro ⟨out1, im, back⟩ ⟨t0, pushed0, commits0⟩
   simp only [uncurry_eq]
   -- the loop over the pulls pushes no commit of a layer
   refine Ok.bind ((advance_loop3_kinds _ _ _ _).appends) ?_

@@ -147,7 +147,6 @@ impl Completions {
                 retry_max: config.lazy_retry_max_secs,
                 fetches: fetches as u32,
                 boosted_fetches: config.lazy_fetches.max(fetches) as u32,
-                driver_pulls: false,
                 quiet: 2000,
             },
             mailbox: Default::default(),
@@ -333,17 +332,6 @@ impl Task {
                     Ok(())
                 };
                 self.spawn(work, job, done(work));
-            }
-            Action::DriverPull(pull) => {
-                let plan = self.pulls.get(&pull)?.plan.clone()?;
-                let job = async move {
-                    service.pull_staged(&plan).await?;
-                    for layer in plan.layers.iter() {
-                        service.release_layer(&layer.key).await;
-                    }
-                    Ok(())
-                };
-                self.spawn(Work::Pull(pull), job, done(Work::Pull(pull)));
             }
             Action::CommitImage(pull) => {
                 let plan = self.pulls.get(&pull)?.plan.clone();
@@ -921,11 +909,11 @@ mod tests {
     #[tokio::test]
     async fn the_late_answer_of_an_aborted_work_is_dropped() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(velarx_storage::FileStore::new(tmp.path().join("objects")).unwrap());
+        let pool = crate::storage_driver::Pool::at(tmp.path());
         let db = velarx_db::Database::open_in_memory().await.unwrap();
         let service = ImageService::new(
             db,
-            store,
+            pool,
             tmp.path().join("pulls"),
             velarx_storage::VerityMode::Off,
         )
@@ -941,7 +929,6 @@ mod tests {
                 retry_max: 1,
                 fetches: 1,
                 boosted_fetches: 1,
-                driver_pulls: false,
                 quiet: 2000,
             }),
             pulls: HashMap::new(),

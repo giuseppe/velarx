@@ -171,10 +171,15 @@ impl TreeSource<'_> {
                     )));
                 };
                 let layer = self.layers.get(node.layer).cloned().unwrap_or_default();
-                let path = fetcher
-                    .fetch_file_blocking(&digest, &layer, Some(fetch_limit(node.entry.size)))
+                let file = fetcher
+                    .fetch_files_blocking(
+                        &layer,
+                        std::slice::from_ref(&digest),
+                        Some(fetch_limit(node.entry.size)),
+                    )
+                    .remove(0)
                     .map_err(io::Error::other)?;
-                (File::open(path)?, false)
+                (file, false)
             }
             Err(e) => return Err(e),
         };
@@ -760,13 +765,13 @@ mod tests {
         }
         struct Fetched(PathBuf);
         impl LazyFileFetcher for Fetched {
-            fn fetch_file_blocking(
+            fn fetch_files_blocking(
                 &self,
                 _: &str,
-                _: &str,
+                _: &[String],
                 _: Option<Duration>,
-            ) -> Result<PathBuf, String> {
-                Ok(self.0.clone())
+            ) -> Vec<Result<File, String>> {
+                vec![File::open(&self.0).map_err(|e| e.to_string())]
             }
         }
         let tree = OneFile(TocEntry {

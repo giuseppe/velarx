@@ -16,12 +16,7 @@ fn gc(e: &Env) -> GcService {
         root: e._tmp.path().to_path_buf(),
         ..Default::default()
     };
-    GcService::new(
-        e.db.clone(),
-        e.store.clone(),
-        &storage,
-        e.service.storage().clone(),
-    )
+    GcService::new(e.db.clone(), &storage, e.service.storage().clone())
 }
 
 fn layer(name: &'static str, data: &[u8]) -> Built {
@@ -414,7 +409,7 @@ async fn a_new_service_sweeps_the_sessions_of_dead_pulls_only() {
         // (never dropped: it owns a runtime)
         let _other = std::mem::ManuallyDrop::new(velarx_core::services::ImageService::new(
             e.db.clone(),
-            e.store.clone(),
+            e.pool(),
             e.staging.clone(),
             velarx_storage::VerityMode::Off,
         ));
@@ -537,7 +532,7 @@ async fn the_layers_of_a_container_are_never_released() {
     let released = GcService::of_store(
         e.service.storage().clone(),
         e.db.clone(),
-        e.store.clone(),
+        e._tmp.path(),
         &e.staging,
     )
     .release_unused_layers()
@@ -554,7 +549,7 @@ async fn the_layers_of_a_container_are_never_released() {
     let released = GcService::of_store(
         e.service.storage().clone(),
         e.db.clone(),
-        e.store.clone(),
+        e._tmp.path(),
         &e.staging,
     )
     .release_unused_layers()
@@ -567,7 +562,7 @@ async fn the_layers_of_a_container_are_never_released() {
 #[tokio::test]
 async fn the_collection_removes_the_lock_files_nothing_holds() {
     let e = env().await;
-    let dir = e.store.root().with_file_name("locks");
+    let dir = e._tmp.path().join("locks");
     let held = velarx_storage::locks::lock(&dir.join("held"), false)
         .unwrap()
         .unwrap();

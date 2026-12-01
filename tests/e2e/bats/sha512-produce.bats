@@ -450,7 +450,7 @@ print(sum(x['digest'].startswith('sha512:') for x in m['layers']))")"
     printf 'FROM localhost/vbase:1\nCOPY file /file\n' > "$WORKDIR/ctx/Ownfile"
     shs "$store" build --digest sha512 -f "$WORKDIR/ctx/Ownfile" -t localhost/vown:1 "$WORKDIR/ctx" > /dev/null 2>&1
     check "build on it" 0 $?
-    check_match "the objects of 126 digits" '.' "$(find "$store/objects" -type f -name "$(printf '%126s' '' | tr ' ' '?')" | head -1)"
+    check_match "the objects of 126 digits" '.' "$(find "$store/composefs/objects" -type f -name "$(printf '%126s' '' | tr ' ' '?')" | head -1)"
     for img in localhost/vmixed:1 localhost/vown:1; do
         out=$(shs "$store" --log-level=debug run --rm --network none --security-opt verity=enforce "$img" cat /file 2>&1)
         rc=$?
@@ -521,5 +521,5 @@ C
     check "the commit is refused" 125 $?
     check_match "by name" "cannot take sha512 images" "$out"
     shs "$store" rm -f "$c" > /dev/null 2>&1
-    check "no object of 126 digits was made" "" "$(find "$store/objects" -type f -name "$(printf '%126s' '' | tr ' ' '?')" | head -1)"
+    check "no object of 126 digits was made" "" "$(find "$store/composefs/objects" -type f -name "$(printf '%126s' '' | tr ' ' '?')" | head -1)"
 }

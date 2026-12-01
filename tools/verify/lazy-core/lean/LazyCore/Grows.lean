@@ -7,7 +7,7 @@
 -- `Abort (Pull p)` in `out` after `cancel`, and `step` then calls `advance`, which cannot take it
 -- away.  A stopping pull only ends (Stopping.lean) needs that what `let_go` and the loops of
 -- `advance` and `prepared` push says nothing of a pull.  An image is committed after its layers
--- (Image.lean) needs that no function but `advance` pushes `CommitImage` or `DriverPull`.  Each
+-- (Image.lean) needs that no function but `advance` pushes `CommitImage`.  Each
 -- function calls others, so each one needs the fact.
 --
 -- The fact, once for each function.  The Rust function pushes actions of a few KINDS only:
@@ -21,7 +21,7 @@
 --
 -- (`Ok` is explained in Ok.lean; `AppendsKinds` below says it in full.)  Every other fact is a
 -- corollary, by one line: `AppendsOnly.noPull` ("what is pushed says nothing of a pull", `about` of
--- Spec.lean), `AppendsOnly.notPullStep` ("none of it is `CommitImage` or `DriverPull`") and
+-- Spec.lean), `AppendsOnly.notCommitImage` ("none of it is `CommitImage`") and
 -- `AppendsOnly.grows` ("`out` only grows").  The lemmas are in order: a function after those it
 -- calls.  (Aeneas extracts a loop as a function of its own: `let_go_loop0` is the first loop of
 -- `let_go`, `advance_loop4_loop0` the first loop in the third loop of `advance`.)
@@ -83,7 +83,7 @@ theorem uncurry_eq {α β γ : Type} (f : α → β → γ) (x : α × β) :
 /-- The kinds of action.  There is one for each constructor of `Action`, but `Abort` of a pull and
 `Abort` of a layer or of a group are two (`about` says which pull the first is for). -/
 inductive Kind where
-  | record | prepare | driverPull | commitImage | commitLayer | fetch | abortPull | abortOther
+  | record | prepare | commitImage | commitLayer | fetch | abortPull | abortOther
   | forget | endPull | wake
   deriving DecidableEq
 
@@ -91,7 +91,6 @@ inductive Kind where
 def kindOf : Action → Kind
   | Action.Record _ _ => Kind.record
   | Action.Prepare _ => Kind.prepare
-  | Action.DriverPull _ => Kind.driverPull
   | Action.CommitImage _ => Kind.commitImage
   | Action.CommitLayer _ => Kind.commitLayer
   | Action.Fetch _ => Kind.fetch
@@ -113,16 +112,15 @@ theorem OfKinds.mono {ks ks' : List Kind} (sub : ks ⊆ ks') (a : Action) :
 /-- The action says nothing of any pull. -/
 def AboutNoPull (a : Action) : Prop := ∀ p, ¬ about a p
 
-/-- The action is neither the commit of an image (`CommitImage`) nor the driver's pull
-(`DriverPull`), whatever the pull: the two actions that `advance` asks for a working pull, which then
-goes on to its next step. -/
-def NotPullStep (a : Action) : Prop := ∀ p, a ≠ Action.CommitImage p ∧ a ≠ Action.DriverPull p
+/-- The action is not the commit of an image (`CommitImage`), whatever the pull: the action that
+`advance` asks for a working pull, which then goes on to its image. -/
+def NotCommitImage (a : Action) : Prop := ∀ p, a ≠ Action.CommitImage p
 
 /-- The kinds that say nothing of a pull. -/
 abbrev noPullKinds : List Kind := [.commitLayer, .fetch, .abortOther, .forget, .wake]
 
-/-- The kinds that are neither `CommitImage` nor `DriverPull`. -/
-abbrev notPullStepKinds : List Kind :=
+/-- The kinds that are not `CommitImage`. -/
+abbrev notCommitImageKinds : List Kind :=
   [.record, .prepare, .commitLayer, .fetch, .abortPull, .abortOther, .forget, .endPull, .wake]
 
 /-- An action of a kind that says nothing of a pull says nothing of a pull. -/
@@ -132,8 +130,9 @@ theorem AboutNoPull.of_kind {a : Action} (h : OfKinds noPullKinds a) : AboutNoPu
   | Abort w => cases w <;> simp_all [OfKinds, kindOf, about]
   | _ => simp_all [OfKinds, kindOf, about]
 
-/-- An action of a kind that is neither `CommitImage` nor `DriverPull` is none of them. -/
-theorem NotPullStep.of_kind {a : Action} (h : OfKinds notPullStepKinds a) : NotPullStep a := by
+/-- An action of a kind that is not `CommitImage` is no commit of an image. -/
+theorem NotCommitImage.of_kind {a : Action} (h : OfKinds notCommitImageKinds a) :
+    NotCommitImage a := by
   intro p
   cases a <;> simp_all [OfKinds, kindOf]
 
@@ -184,12 +183,12 @@ theorem AppendsOnly.noPull {ks : List Kind} {old l : List Action}
     AppendsAboutNoPull old l :=
   appends.mono fun _ h => AboutNoPull.of_kind (OfKinds.mono sub _ h)
 
-/-- What is appended is of the kinds `ks`, and `ks` is among the kinds that are neither
-`CommitImage` nor `DriverPull`: it is neither. -/
-theorem AppendsOnly.notPullStep {ks : List Kind} {old l : List Action}
-    (appends : AppendsOnly (OfKinds ks) old l) (sub : ks ⊆ notPullStepKinds := by decide) :
-    AppendsOnly NotPullStep old l :=
-  appends.mono fun _ h => NotPullStep.of_kind (OfKinds.mono sub _ h)
+/-- What is appended is of the kinds `ks`, and `ks` is among the kinds that are not `CommitImage`:
+it is no commit of an image. -/
+theorem AppendsOnly.notCommitImage {ks : List Kind} {old l : List Action}
+    (appends : AppendsOnly (OfKinds ks) old l) (sub : ks ⊆ notCommitImageKinds := by decide) :
+    AppendsOnly NotCommitImage old l :=
+  appends.mono fun _ h => NotCommitImage.of_kind (OfKinds.mono sub _ h)
 
 /-- `Vec::push` of an action that satisfies `P` keeps a list `AppendsOnly P`. -/
 theorem push_appends_only {P : Action → Prop} (v : alloc.vec.Vec Action) (x : Action)
@@ -335,9 +334,9 @@ attribute [instance] cancel_kinds
 /-- The loop of `advance` over the layers pushes `CommitLayer`. -/
 theorem advance_loop2_kinds (iter : core.slice.iter.IterMut Layer)
     (back : core.slice.iter.IterMut Layer → core.slice.iter.IterMut Layer)
-    (cfg : Cfg) (out : alloc.vec.Vec Action) (working committing : Std.Usize)
+    (out : alloc.vec.Vec Action) (working committing : Std.Usize)
     (groups : alloc.vec.Vec Group) :
-    AppendsKinds (advance_loop2 iter back cfg out working committing groups) (·.2.1) [.commitLayer] out := by
+    AppendsKinds (advance_loop2 iter back out working committing groups) (·.1) [.commitLayer] out := by
   refine ⟨?_⟩
   unfold advance_loop2
   refine Ok.loop (I := fun x => AppendsOnly (OfKinds [.commitLayer]) out.val (x.2.2.1.val)) ?_ (AppendsOnly.refl _)
@@ -348,14 +347,14 @@ theorem advance_loop2_kinds (iter : core.slice.iter.IterMut Layer)
 
 attribute [instance] advance_loop2_kinds
 
-/-- The loop of `advance` over the pulls pushes `CommitImage` and `DriverPull`. -/
+/-- The loop of `advance` over the pulls pushes `CommitImage`. -/
 theorem advance_loop3_kinds (iter : core.slice.iter.IterMut Pull)
     (back : core.slice.iter.IterMut Pull → core.slice.iter.IterMut Pull)
     (out : alloc.vec.Vec Action) (layers : alloc.vec.Vec Layer) :
-    AppendsKinds (advance_loop3 iter back out layers) (·.1) [.commitImage, .driverPull] out := by
+    AppendsKinds (advance_loop3 iter back out layers) (·.1) [.commitImage] out := by
   refine ⟨?_⟩
   unfold advance_loop3
-  refine Ok.loop (I := fun x => AppendsOnly (OfKinds [.commitImage, .driverPull]) out.val (x.2.2.val)) ?_ (AppendsOnly.refl _)
+  refine Ok.loop (I := fun x => AppendsOnly (OfKinds [.commitImage]) out.val (x.2.2.val)) ?_ (AppendsOnly.refl _)
   rintro ⟨iter, back, out⟩ appended
   dsimp only at appended
   unfold advance_loop3.body
@@ -394,12 +393,12 @@ theorem advance_loop4_kinds (iter : core.ops.range.Range Std.Usize) (cfg : Cfg)
 
 attribute [instance] advance_loop4_kinds
 
-/-- `advance` pushes `CommitLayer`, `CommitImage`, `DriverPull` and `Fetch`, through its loops. -/
+/-- `advance` pushes `CommitLayer`, `CommitImage` and `Fetch`, through its loops. -/
 theorem advance_kinds (c : Core) (now : Std.U64) (out : alloc.vec.Vec Action) :
-    AppendsKinds (advance c now out) (·.2) [.commitLayer, .commitImage, .driverPull, .fetch] out := by
+    AppendsKinds (advance c now out) (·.2) [.commitLayer, .commitImage, .fetch] out := by
   refine ⟨?_⟩
   unfold advance
-  have appended : AppendsOnly (OfKinds [.commitLayer, .commitImage, .driverPull, .fetch]) out.val out.val := AppendsOnly.refl _
+  have appended : AppendsOnly (OfKinds [.commitLayer, .commitImage, .fetch]) out.val out.val := AppendsOnly.refl _
   appends_only
 
 attribute [instance] advance_kinds

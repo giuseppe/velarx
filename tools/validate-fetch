@@ -569,7 +569,7 @@ if ! skip_step dedup && ! skip_step pulls; then
 	objs=$(echo "$st" | jq_ objects)
 	linked=$(echo "$st" | jq_ objects_with_links)
 	dups=$(echo "$st" | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)["duplicate_contents"]))')
-	bigobjs=$(find "$WORK/a/store/objects" -type f -size "${BIGSIZE}c" 2> /dev/null | wc -l)
+	bigobjs=$(find "$WORK/a/store/composefs/objects" -type f -size "${BIGSIZE}c" 2> /dev/null | wc -l)
 	check "store: objects / disk bytes vs file bytes of the images" "$objs objects, $disk B on disk vs $sizes B of files in the images (sum over images: $(( (disk * 100) / (sizes > 0 ? sizes : 1) ))%)"
 	[ "$dups" = 0 ] && check "store: a content stored twice" "none" || check "store: a content stored twice" "FAIL: $dups contents"
 	# (BIG, 8 files in 5 layers of 2 images, and its update in app3)

@@ -12,6 +12,7 @@ use velarx_config::Config;
 use velarx_content::activation;
 use velarx_core::services;
 use velarx_core::services::{CgroupManager, ContainerService, ImageService, ServerService};
+use velarx_core::storage_driver::Pool;
 use velarx_db::Database;
 use velarx_proto::connect::LISTEN_FILE_ENV;
 use velarx_runtime::container;
@@ -781,16 +782,8 @@ async fn run_daemon(
                     _ = interval.tick() => {
                         images.resume_pulls();
                         info!("Running automatic garbage collection");
-                        let file_store = match config_clone.storage.file_store() {
-                            Ok(fs) => Arc::new(fs),
-                            Err(e) => {
-                                warn!("Failed to create file store for GC: {}", e);
-                                continue;
-                            }
-                        };
                         let gc_service = services::GcService::new(
                             db_clone.clone(),
-                            file_store,
                             &config_clone.storage,
                             images.storage().clone(),
                         );
@@ -1202,7 +1195,6 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     }
     velarx_base::ipc::create_private_dirs(&config.server.root_dir)?;
     velarx_base::ipc::create_private_dirs(&config.storage.root)?;
-    std::fs::create_dir_all(config.storage.objects_dir())?;
 
     let db = Database::open_store(&config.storage).await?;
     // A store has one run root: two engines with their monitors in two
@@ -1223,7 +1215,11 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
                 .await?,
         )
         .map_err(anyhow::Error::from)?;
-    let file_store = Arc::new(config.storage.file_store()?);
+    let pool = Pool::open(
+        &config.storage.root,
+        config.storage.sync,
+        config.storage.verity_mode(),
+    )?;
 
     std::fs::create_dir_all(config.storage.staging_dir())?;
     // (before the services find out what the kernel does: the storage driver
@@ -1232,7 +1228,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
 
     let mut image_service = ImageService::new(
         db.clone(),
-        Arc::clone(&file_store),
+        pool,
         config.storage.staging_dir(),
         config.storage.verity_mode(),
     )?
@@ -1269,12 +1265,15 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     // every file of the store must have fs-verity: the store must be on a
     // file system that has it, with the digests that name the files
     if config.storage.fsverity_require {
-        velarx_storage::probe(&config.storage.objects_dir()).map_err(|e| {
-            std::io::Error::other(format!(
-                "storage.fsverity_require is set, and {} cannot have the fs-verity it requires: {e}",
-                config.storage.objects_dir().display()
-            ))
-        })?;
+        image_service
+            .storage()
+            .probe_verity(velarx_types::digest::Algorithm::Sha256, true)
+            .map_err(|e| {
+                std::io::Error::other(format!(
+                    "storage.fsverity_require is set, and the store {} cannot have the fs-verity it requires: {e}",
+                    config.storage.root.display()
+                ))
+            })?;
     }
     // pulls reach the registry through the fetcher, which has the
     // credentials
@@ -1286,6 +1285,11 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
         Role::Engine { .. } => velarx_content::list::RegistryOrigin::private(&config),
     };
     image_service = image_service.with_origin(origin);
+    // (the driver opens the additional image stores the catalogs of which
+    // are open, or refuses them)
+    image_service
+        .storage()
+        .open_additional(&db.additional_roots())?;
     let image_service = Arc::new(image_service);
 
     let userns_manager = Arc::new(UserNamespaceManager::new(db.clone(), &config.userns));

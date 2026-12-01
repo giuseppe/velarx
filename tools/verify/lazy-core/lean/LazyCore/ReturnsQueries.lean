@@ -474,13 +474,4 @@ theorem has_all_returns {T0 : Type} (inst : core.ops.function.Fn T0 LayerState B
     rw [stored_test]
     exact (WP.spec_ok _).mpr trivial)
 
-/-- The test of `advance` that the layers are ready or stored returns. -/
-@[step] theorem has_all_ready_returns (p : Pull) (layers : Slice Layer) :
-    Pull.has_all advance.closure_1.Insts.CoreOpsFunctionFnTupleLayerStateBool p layers ()
-      ⦃ _ => True ⦄ :=
-  has_all_returns _ p layers () (fun s => by
-    show advance.closure_1.Insts.CoreOpsFunctionFnTupleLayerStateBool.call () s ⦃ _ => True ⦄
-    rw [ready_test]
-    exact (WP.spec_ok _).mpr trivial)
-
 end LazyCore

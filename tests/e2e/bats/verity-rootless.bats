@@ -63,7 +63,7 @@ upper_image () {
     sh_ container run --name mk --network none "$IMAGE" sh -c "seq 1 2000 | sed 's/^/$marker /' > /upper.txt" > /dev/null 2>&1 || return 1
     sh_ container commit mk localhost/verity-upper > /dev/null 2>&1 || return 1
     sh_ container rm -t 0 -f mk > /dev/null 2>&1
-    grep -rlxF -- "$marker 1" "$1/objects" | head -1
+    grep -rlxF -- "$marker 1" "$1/composefs/objects" | head -1
 }
 # lazy_image: an image whose layers a pull leaves lazy (their tables of
 # contents give the fs-verity digests of their files, which the layer writer
@@ -96,7 +96,7 @@ lazy_image () {
 lazy_pull () {
     sh_ image pull --lazy --tls-verify=false "$2" > /dev/null 2>&1
     check "a lazy pull" 0 $?
-    check "a lazy pull fetches no file" 0 "$(find "$1/objects" -type f 2> /dev/null | wc -l)"
+    check "a lazy pull fetches no file" 0 "$(find "$1/composefs/objects" -type f 2> /dev/null | wc -l)"
 }
 monitor_log () { # name of the configuration: the logs of its monitors
     find "$WORKDIR/$1" "$MNT/$1" -name monitor.log 2> /dev/null | xargs -r cat
@@ -148,7 +148,7 @@ teardown_file () {
     check "pull onto a store with fs-verity" 0 $?
     out=$(sh_ container run --rm --network none "$IMAGE" cat /etc/alpine-release 2>&1)
     check_match "the files of the image are read" "^[0-9]+\.[0-9]+" "$out"
-    store_file=$(grep -rlxF -- "$out" "$MNT/on/objects" | head -1)
+    store_file=$(grep -rlxF -- "$out" "$MNT/on/composefs/objects" | head -1)
     [ -n "$store_file" ] && [ -f "$store_file" ]
     check "the file is in the store" 0 $?
     has_verity "$store_file"
@@ -322,7 +322,7 @@ teardown_file () {
     check "pull with fs-verity required" 0 $?
     out=$(sh_ container run --rm --network none "$IMAGE" cat /etc/alpine-release 2>&1)
     check_match "the files are served" "^[0-9]+\.[0-9]+" "$out"
-    store_file=$(grep -rlxF -- "$out" "$MNT/req/objects" | head -1)
+    store_file=$(grep -rlxF -- "$out" "$MNT/req/composefs/objects" | head -1)
     [ -n "$store_file" ] && has_verity "$store_file"
     check "the file of the store has fs-verity" 0 $?
     upper_file=$(upper_image "$MNT/req")

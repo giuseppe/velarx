@@ -200,8 +200,8 @@ pull_n () {
 
 # objects STORE: how many files of the store are objects, and how many of
 # them have SIZE bytes
-objects () { find "$1/objects" -type f 2> /dev/null | wc -l; }
-objects_of_size () { find "$1/objects" -type f -size "${2}c" 2> /dev/null | wc -l; }
+objects () { find "$1/composefs/objects" -type f 2> /dev/null | wc -l; }
+objects_of_size () { find "$1/composefs/objects" -type f -size "${2}c" 2> /dev/null | wc -l; }
 
 # expect_objects STORE N: of the files of /data, the ones above N bytes are
 # objects of the store, the others are not (N = -1: no file of the store is)

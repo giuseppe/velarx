@@ -625,9 +625,8 @@ impl ContainerService {
         // container, as for its creation: the driver is never told to
         // collect while it removes one.  The row goes before the files for
         // an `--rm` container and after them for `rm`: a collection between
-        // the two keeps a root that is gone (harmless), or does not name one
-        // that is about to be removed, which the driver keeps for
-        // `Keep::grace` and this removal then removes)
+        // the two keeps a root that is gone (harmless); the driver collects
+        // none of the roots of containers)
         let _store = self.lock_store().await?;
         let mut first = None;
         let mut note = |r: ContainerResult<()>| {

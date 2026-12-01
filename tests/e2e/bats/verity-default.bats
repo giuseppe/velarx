@@ -180,7 +180,7 @@ teardown_file () {
         store=$VS/object-$n
         shs "$store" image pull --tls-verify=false "$what" > /dev/null || exit 1
         # (the file /etc/alpine-release: a version and a newline, no other file is so short)
-        obj=$(find "$store/objects" -type f -size -16c -exec grep -lE '^[0-9]+\.[0-9]+\.[0-9]+$' {} + | head -1)
+        obj=$(find "$store/composefs/objects" -type f -size -16c -exec grep -lE '^[0-9]+\.[0-9]+\.[0-9]+$' {} + | head -1)
         [ -n "$obj" ] || e2e_die "no object holds the version"
         shs "$store" create --name object --network none "$what" cat /etc/alpine-release > /dev/null || exit 1
         { cat "$obj"; printf 'x'; } > "$obj.copy" && rm -f "$obj" && mv "$obj.copy" "$obj" || exit 1

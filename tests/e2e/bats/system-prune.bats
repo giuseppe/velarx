@@ -11,7 +11,7 @@ load helpers
 
 sh_ () { "$BIN/velarx" --socket "$ESOCK" "$@"; }
 images () { sh_ image list --format '{{.Repository}}:{{.Tag}}' 2>&1; }
-objects () { find "$WORKDIR/store/objects" -type f | wc -l; }
+objects () { find "$WORKDIR/store/composefs/objects" -type f | wc -l; }
 # TOTAL and ACTIVE of a row of `system df` (podman's), the COUNT of a row
 # of the store table of `system df -v`
 df_row () {
@@ -106,8 +106,8 @@ teardown () {
 @test "a prune removes the stopped container and the orphan object, keeps the rest" {
     [ -s "$WORKDIR/objects" ] || { echo "needs the test 'df counts a pulled image, its objects and the composefs images'" >&2; exit 1; }
     n=$(cat "$WORKDIR/objects")
-    mkdir -p "$WORKDIR/store/objects/ab"
-    orphan="$WORKDIR/store/objects/ab/$(printf 'c%.0s' $(seq 62))"
+    mkdir -p "$WORKDIR/store/composefs/objects/ab"
+    orphan="$WORKDIR/store/composefs/objects/ab/$(printf 'c%.0s' $(seq 62))"
     echo garbage > "$orphan"
     out=$(sh_ system prune -f 2>&1)
     check_match "a prune removes the stopped container" "Deleted Containers" "$out"
@@ -174,8 +174,8 @@ teardown () {
 
 # the garbage collector counts the bytes an object took once
 @test "system gc says how many bytes the objects it removed took" {
-    mkdir -p "$WORKDIR/store/objects/ab"
-    orphan="$WORKDIR/store/objects/ab/$(printf 'c%.0s' $(seq 62))"
+    mkdir -p "$WORKDIR/store/composefs/objects/ab"
+    orphan="$WORKDIR/store/composefs/objects/ab/$(printf 'c%.0s' $(seq 62))"
     head -c 2097152 /dev/zero > "$orphan"
     out=$(sh_ system gc 2>&1)
     check_match "the orphan is counted once" "Bytes freed: +2\\.0 MB" "$out"

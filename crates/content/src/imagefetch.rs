@@ -6,28 +6,32 @@
 //! exactly one kind of connection for the files its image lacks: to this
 //! interface, served by the engine service of the store (`velarx varlink`),
 //! which owns every lazy pull.  It knows no fetcher.  On the lookup of a file that is in
-//! neither the store nor the staging of the pull, it asks `Miss` and holds
-//! the lookup until the engine answers; the engine fetches the file through
-//! its own list of fetchers into the staging, and says `staged`; the image
-//! server then opens the file and takes the kernel's fs-verity measure
-//! before it answers the kernel.  Nothing the engine says is believed
-//! beyond that measure.  A miss is always on demand (a process of the
-//! container waits); what to read ahead of it is the engine's choice.
+//! neither the store nor the staging of the layer, it asks `Fetch` and holds
+//! the lookup until the engine answers; the engine fetches the files through
+//! its own list of fetchers, measures each one (its fs-verity digest, or the
+//! hash of the same descriptor) and hands it over as a descriptor of the
+//! reply, which the image server serves.  The image server still takes the
+//! kernel's fs-verity measure of the descriptor it serves: nothing the
+//! engine says is believed beyond a measure.  A miss is always on demand (a
+//! process of the container waits); what to read ahead of it is the
+//! engine's choice.
 //!
 //! The socket is `<services>/image-fetch/engine`: ONE for the store, in a
 //! directory a confined image server may connect beneath, the same path for
 //! the next engine service (one started after a crash binds it again, and
-//! the image servers reconnect to it).  A call names the image and carries
-//! the token of its pull (`token` in its directory of the staging area,
-//! handed to the image server at its start): a connection that does not
-//! have it asks for nothing.  The server checks that its client runs as its
-//! own user; the client checks the same of the server.
+//! the image servers reconnect to it by that name).  A connection is scoped
+//! to ONE layer by `OpenLayer`, which carries the token of the layer (`token`
+//! in its directory of the staging area, handed to the image server at its
+//! start): a connection that does not have it asks for nothing.  The server
+//! checks that its client runs as its own user; the client checks the same
+//! of the server.
 //!
 //! Crashes: no engine service answers: the miss is `EIO` for the container
 //! until the next command starts the service; the files that are there
 //! already are served as before.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -86,15 +90,38 @@ pub struct ProfileReply {
     pub file: u32,
 }
 
+/// One file of what `Fetch` answers, in the order asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::CustomType)]
+pub struct Fetched {
+    pub digest: String,
+    /// The position of the file among the descriptors of the reply: open
+    /// for reading, and the engine measured that same descriptor
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd: Option<u32>,
+    /// Why there is none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+    /// The fetcher that failed or gave invalid content
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub party: Option<String>,
+}
+
+/// What `Fetch` answers: one item for each digest asked, its descriptors
+/// with the reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct FetchReply {
+    pub items: Vec<Fetched>,
+}
+
 /// Why a call failed.
 #[derive(Debug, Clone, PartialEq, zlink::ReplyError, introspect::ReplyError)]
 #[zlink(interface = "org.velarx.ImageFetch")]
 pub enum ImageFetchError {
-    /// A call before `Open`, an `Open` twice
+    /// A call before `OpenLayer`, an `OpenLayer` twice
     NotScoped {
         reason: String,
     },
-    /// Not the token of the pull; a layer that is not of the pull
+    /// Not the token of the layer; a layer that is not staged
     Refused {
         reason: String,
     },
@@ -137,109 +164,105 @@ impl Method for GetInfo {
     type Reply = velarx_proto::info::Info;
 }
 
-/// `Open`: give the connection its image, once.
+/// `OpenLayer`: scope the connection to the layer `layer`, once.
 #[derive(Serialize)]
-pub struct Open<'a> {
-    pub image: &'a str,
+pub struct OpenLayer<'a> {
+    pub layer: &'a str,
     pub token: &'a str,
 }
 
-impl Method for Open<'_> {
+impl Method for OpenLayer<'_> {
     const INTERFACE: &'static str = INTERFACE;
-    const NAME: &'static str = "Open";
+    const NAME: &'static str = "OpenLayer";
     type Reply = Ack;
 }
 
-/// `Miss`: the file `digest` of the layer `layer` is in neither the store
-/// nor the staging of the pull: bring it.
+/// `Fetch`: these files of the layer are in neither the store nor the
+/// staging of the layer: bring them.
 #[derive(Serialize)]
-pub struct Miss<'a> {
-    pub layer: &'a str,
-    pub digest: &'a str,
+pub struct Fetch<'a> {
+    pub digests: &'a [String],
 }
 
-impl Method for Miss<'_> {
+impl Method for Fetch<'_> {
     const INTERFACE: &'static str = INTERFACE;
-    const NAME: &'static str = "Miss";
-    type Reply = Ack;
+    const NAME: &'static str = "Fetch";
+    type Reply = FetchReply;
 }
 
-/// `GetProfile`: the startup profile of the image, at most `max` bytes.
+/// `GetProfile`: the startup profile of the image `image`, at most `max`
+/// bytes.
 #[derive(Serialize)]
-pub struct GetProfile {
+pub struct GetProfile<'a> {
+    pub image: &'a str,
     pub max: u64,
 }
 
-impl Method for GetProfile {
+impl Method for GetProfile<'_> {
     const INTERFACE: &'static str = INTERFACE;
     const NAME: &'static str = "GetProfile";
     type Reply = ProfileReply;
 }
 
-/// The blocking client of the image server: one connection per call at a
-/// time, kept for the next; a connection that broke (the engine went, a new
-/// one bound the socket again) is replaced once, at once, by a new one.  A
-/// connection is `Open`ed for its image when it is made.
+/// The blocking client of the image server: one connection per layer and
+/// call at a time, kept for the next (for a few layers, `KEEP`); a
+/// connection that broke (the engine went, a new one bound the socket
+/// again) is replaced once, at once, by a new one.  A connection is scoped
+/// to its layer (`OpenLayer`) when it is made.
 pub struct Client {
-    via: Via,
-    /// The id of the image
+    /// What makes the connections: the process looks up no socket by name
+    connector: std::sync::Arc<velarx_sys::connector::Connector>,
+    /// The socket the connector was started for (for the messages)
+    socket: PathBuf,
+    /// The id of the image, the profile's
     image: String,
-    token: String,
-    idle: Mutex<Vec<Conn>>,
+    /// The token of each staged layer of the image, by its key
+    tokens: HashMap<String, String>,
+    /// The connection kept for each layer
+    idle: Mutex<HashMap<String, Conn>>,
 }
 
-/// How the connections to the socket are made.
-enum Via {
-    /// By its path
-    Path(PathBuf),
-    /// Through the connector of a process that looks up no path (confined)
-    Connector(std::sync::Arc<velarx_sys::connector::Connector>, PathBuf),
-}
+/// The connections kept idle, one for each of these many layers: the
+/// engine counts the connections of a process against a limit, and an image
+/// of many lazy layers would hold one for each.  A miss that finds none
+/// connects anew.
+const KEEP: usize = 8;
 
-/// The connections kept idle: one, the proxy of the engine serves every
-/// image server of the store, and a miss that finds none connects anew.
-const KEEP: usize = 1;
+/// What one file of a `Fetch` came to: the measured file, or what the engine
+/// said of its failure.
+pub type FetchedFile = Result<std::fs::File, ImageFetchError>;
 
 impl Client {
-    /// The client of the image `image`, whose pull has the token `token`.
-    pub fn new(socket: PathBuf, image: String, token: String) -> Self {
-        Self {
-            via: Via::Path(socket),
-            image,
-            token,
-            idle: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// [`Client::new`] whose connections come through `connector` (to the
-    /// socket it was started for, `socket`): the process looks up no socket
-    /// by name.
+    /// The client of the image `image`, whose staged layers have the tokens
+    /// `tokens` (the key of the layer and its token), whose connections come
+    /// through `connector` (to the socket it was started for, `socket`).
     pub fn through(
         connector: std::sync::Arc<velarx_sys::connector::Connector>,
         socket: PathBuf,
         image: String,
-        token: String,
+        tokens: HashMap<String, String>,
     ) -> Self {
         Self {
-            via: Via::Connector(connector, socket),
+            connector,
+            socket,
             image,
-            token,
-            idle: Mutex::new(Vec::new()),
+            tokens,
+            idle: Mutex::new(HashMap::new()),
         }
     }
 
-    /// A connection to the engine, checked and opened for the image.
-    fn connect(&self) -> Result<Conn, CallError> {
-        let (stream, socket) = match &self.via {
-            Via::Path(socket) => (connect(socket), socket),
-            Via::Connector(connector, socket) => (connector.connect(), socket),
-        };
-        let stream = stream.map_err(|e| {
+    /// A connection to the engine, checked and scoped to `layer`.
+    fn connect(&self, layer: &str) -> Result<Conn, CallError> {
+        let token = self
+            .tokens
+            .get(layer)
+            .ok_or_else(|| CallError::Protocol(format!("{layer} is not a layer with a token")))?;
+        let stream = self.connector.connect().map_err(|e| {
             CallError::Io(io::Error::new(
                 e.kind(),
                 format!(
                     "no engine service serves the pulls of the store ({}): {e}",
-                    socket.display()
+                    self.socket.display()
                 ),
             ))
         })?;
@@ -248,38 +271,37 @@ impl Client {
         let (info, _) = conn.call_method(&GetInfo {}, &[])?;
         velarx_proto::info::check(INTERFACE, &info, PROTO)
             .map_err(|e| CallError::Protocol(e.to_string()))?;
-        conn.call_method(
-            &Open {
-                image: &self.image,
-                token: &self.token,
-            },
-            &[],
-        )?;
+        conn.call_method(&OpenLayer { layer, token }, &[])?;
         Ok(conn)
     }
 
-    /// One call, on a kept connection or a new one; a kept one that broke
-    /// is replaced by a new one once.
+    /// One call on the connection of `layer`, kept or new; a kept one that
+    /// broke is replaced by a new one once.
     fn call<M: Method>(
         &self,
+        layer: &str,
         m: &M,
         deadline: Option<Instant>,
     ) -> Result<(M::Reply, Vec<std::os::fd::OwnedFd>), CallError> {
-        let kept = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let kept = self
+            .idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(layer);
         let fresh = kept.is_none();
         let mut conn = match kept {
             Some(c) => c,
-            None => self.connect()?,
+            None => self.connect(layer)?,
         };
         match Self::once(&mut conn, m, deadline) {
             Ok(v) => {
-                self.keep(conn);
+                self.keep(layer, conn);
                 Ok(v)
             }
             Err(e) if !fresh && retried(&e) => {
-                let mut conn = self.connect()?;
+                let mut conn = self.connect(layer)?;
                 let v = Self::once(&mut conn, m, deadline)?;
-                self.keep(conn);
+                self.keep(layer, conn);
                 Ok(v)
             }
             Err(e) => Err(e),
@@ -298,30 +320,82 @@ impl Client {
         conn.call_method(m, &[])
     }
 
-    fn keep(&self, conn: Conn) {
+    fn keep(&self, layer: &str, conn: Conn) {
         let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
         if idle.len() < KEEP {
-            idle.push(conn);
+            idle.insert(layer.to_string(), conn);
         }
     }
 
-    /// Ask the engine for the file `digest` of `layer`, until `deadline`
-    /// (none: until it answers; the engine ends the call when this side
-    /// hangs up).  A failure is the error `Failed`, which names the class
-    /// and the party in its text.
-    pub fn miss(
+    /// Ask the engine for the files `digests` of `layer` (at most
+    /// [`velarx_wire::varlink::MAX_FDS`]), until `deadline` (none: until it
+    /// answers; the engine ends the call when this side hangs up).  One
+    /// answer for each digest, in the order asked: the file, which the
+    /// engine measured, or the failure, which names its class and the party
+    /// in its text.
+    pub fn fetch(
         &self,
         layer: &str,
-        digest: &str,
+        digests: &[String],
         deadline: Option<Instant>,
-    ) -> Result<(), CallError> {
-        self.call(&Miss { layer, digest }, deadline).map(|_| ())
+    ) -> Result<Vec<FetchedFile>, CallError> {
+        let (reply, fds) = self.call(layer, &Fetch { digests }, deadline)?;
+        let mut fds: Vec<Option<std::os::fd::OwnedFd>> = fds.into_iter().map(Some).collect();
+        if reply.items.len() != digests.len() {
+            return Err(CallError::Protocol(format!(
+                "{} files for {} asked",
+                reply.items.len(),
+                digests.len()
+            )));
+        }
+        reply
+            .items
+            .into_iter()
+            .zip(digests)
+            .map(|(item, asked)| {
+                if item.digest != *asked {
+                    return Err(CallError::Protocol(format!(
+                        "{} for {asked} asked",
+                        item.digest
+                    )));
+                }
+                match (item.fd, item.failure) {
+                    (Some(at), None) => fds
+                        .get_mut(at as usize)
+                        .and_then(Option::take)
+                        .map(|fd| Ok(std::fs::File::from(fd)))
+                        .ok_or_else(|| {
+                            CallError::Protocol(format!("{asked} has no descriptor at {at}"))
+                        }),
+                    (None, Some(failure)) => Ok(Err(ImageFetchError::Failed {
+                        failure,
+                        party: item.party,
+                    })),
+                    _ => Err(CallError::Protocol(format!(
+                        "{asked} has both a file and a failure, or neither"
+                    ))),
+                }
+            })
+            .collect()
     }
 
     /// The startup profile the engine's fetchers have for the image: at
-    /// most `max` bytes of digests, one a line.
+    /// most `max` bytes of digests, one a line.  It is asked on the
+    /// connection of any layer the image has a token for.
     pub fn profile(&self, max: u64, deadline: Option<Instant>) -> Result<Vec<String>, CallError> {
-        let (reply, fds) = self.call(&GetProfile { max }, deadline)?;
+        let layer = self
+            .tokens
+            .keys()
+            .next()
+            .ok_or_else(|| CallError::Protocol("the image has no layer with a token".into()))?;
+        let (reply, fds) = self.call(
+            layer,
+            &GetProfile {
+                image: &self.image,
+                max,
+            },
+            deadline,
+        )?;
         let file = fds
             .into_iter()
             .nth(reply.file as usize)

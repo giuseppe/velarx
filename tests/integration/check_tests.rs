@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use velarx_core::services::{CheckService, ImageService};
+use velarx_core::storage_driver::Pool;
 use velarx_db::{ContainerRecord, RecordState};
 use velarx_fuse::composefs as cfs;
 use velarx_proto::system::{CheckAction, CheckReport, CheckSpec};
@@ -51,7 +52,6 @@ fn checker(e: &Env) -> CheckService {
     CheckService::new(
         e.db.clone(),
         Arc::new((*e.service).clone()),
-        e.store.clone(),
         e.staging.clone(),
     )
     .with_grace(Duration::ZERO)
@@ -59,17 +59,20 @@ fn checker(e: &Env) -> CheckService {
 
 /// The checker of the store of `e` as one that requires fs-verity.
 fn requiring(e: &Env) -> CheckService {
-    CheckService::new(
+    let images = ImageService::new(
         e.db.clone(),
-        Arc::new((*e.service).clone()),
-        Arc::new(
-            velarx_storage::FileStore::new(e.store.root())
-                .unwrap()
-                .with_verity(velarx_storage::VerityMode::Require),
-        ),
+        Pool::open(
+            e._tmp.path(),
+            velarx_base::sync::SyncMode::default(),
+            velarx_storage::VerityMode::Require,
+        )
+        .unwrap(),
         e.staging.clone(),
+        velarx_storage::VerityMode::Require,
     )
-    .with_grace(Duration::ZERO)
+    .unwrap()
+    .with_composefs("auto");
+    CheckService::new(e.db.clone(), Arc::new(images), e.staging.clone()).with_grace(Duration::ZERO)
 }
 
 fn request(quick: bool, repair: bool) -> CheckSpec {
@@ -317,7 +320,7 @@ async fn the_store_is_looked_at() {
     let tmp = objects.join("ab").join(".tmpX1y2z3");
     std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
     std::fs::write(&tmp, b"half a file").unwrap();
-    let cfs_tmp = objects.parent().unwrap().join("composefs").join(".imageQ9");
+    let cfs_tmp = objects.parent().unwrap().join(".imageQ9");
     std::fs::create_dir_all(cfs_tmp.parent().unwrap()).unwrap();
     std::fs::write(&cfs_tmp, b"half an image").unwrap();
     let gone = format!("fsverity-sha256-12:{}", "12".repeat(32));
@@ -369,7 +372,6 @@ async fn what_may_belong_to_a_running_process_is_left_alone() {
     let svc = CheckService::new(
         e.db.clone(),
         Arc::new((*e.service).clone()),
-        e.store.clone(),
         e.staging.clone(),
     );
     let r = svc.check(&request(false, true)).await.unwrap();
@@ -450,7 +452,7 @@ async fn a_damaged_layer_row_is_reported_for_its_image_alone() {
     let layer = e.db.get_image_layers(&id).await.unwrap()[0].key;
     let toc_z = e.db.get_layer_toc_z(&layer).await.unwrap().unwrap();
     let toc = velarx_db::layer_files::file(
-        e.store.root().parent().unwrap(),
+        e._tmp.path(),
         &layer,
         velarx_db::layer_files::TOC,
         &velarx_types::digest::Digest::of(layer.digest().alg(), &toc_z),

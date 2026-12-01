@@ -83,7 +83,7 @@ lazy_pull () {
     rc=$?
     [ $rc = 0 ] || echo "$out" >&2
     check "a lazy pull" 0 $rc
-    check "a lazy pull fetches no file" 0 "$(find "$1/objects" -type f 2> /dev/null | wc -l)"
+    check "a lazy pull fetches no file" 0 "$(find "$1/composefs/objects" -type f 2> /dev/null | wc -l)"
 }
 # staging_elsewhere STORE: the staging of the lazy pulls of STORE on a file
 # system of its own, a tmpfs, which has no fs-verity (unmounted with the rest
@@ -151,7 +151,7 @@ teardown_file () {
     out=$(sh_ container run --rm --network none "$IMAGE" cat /etc/alpine-release 2>&1)
     check_match "the files of the image are read" "^[0-9]+\.[0-9]+" "$out"
     digest=sha256:$(printf '%s\n' "$out" | sha256sum | cut -d' ' -f1)
-    store_file=$(grep -rlxF -- "$out" "$MNT/on/objects" | head -1)
+    store_file=$(grep -rlxF -- "$out" "$MNT/on/composefs/objects" | head -1)
     echo "$store_file" > "$WORKDIR/store_file"
     [ -n "$store_file" ] && [ -f "$store_file" ]
     check "the file is in the store" 0 $?

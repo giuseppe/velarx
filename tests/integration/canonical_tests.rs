@@ -150,7 +150,7 @@ async fn test_a_layer_of_version_2_is_pulled_without_a_tar_split() {
                 .fetch_lazy_file(&vid(b"hello\n"), &layer.key())
                 .await
                 .unwrap();
-            assert_eq!(std::fs::read(path).unwrap(), b"hello\n");
+            assert_eq!(read_file(path), b"hello\n");
             e.service
                 .complete_image(&format!("{}/test:latest", e.host))
                 .await

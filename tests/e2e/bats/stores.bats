@@ -286,7 +286,7 @@ db_side_files () { # store root
     after=$(tree_sum "$WORKDIR/ro" "$WORKDIR/ro.after")
     diff "$WORKDIR/ro.before" "$WORKDIR/ro.after" | sed 's/^/# /'
     check "nothing in the other store changed" "$before" "$after"
-    check "no file of it was copied" 0 "$(find "$WORKDIR/main/objects" -type f 2> /dev/null | wc -l)"
+    check "no file of it was copied" 0 "$(find "$WORKDIR/main/composefs/objects" -type f 2> /dev/null | wc -l)"
 }
 
 @test "a store on a read-only mount is used and left as it is" {
@@ -354,13 +354,26 @@ db_side_files () { # store root
 }
 
 @test "a store made with another storage driver fails the start" {
-    # (the row of a copy of the database says so: it is all the check reads)
+    # (a database with the layers of another driver: no composefs directory)
     mkdir -p "$WORKDIR/vfsstore"
     cp "$WORKDIR/ro/db.sqlite" "$WORKDIR/vfsstore/db.sqlite"
     chmod u+w "$WORKDIR/vfsstore/db.sqlite"
-    sqlite3 "$WORKDIR/vfsstore/db.sqlite" "INSERT OR REPLACE INTO store_settings (key, value) VALUES ('driver', 'vfs')"
     config vfsmain "$WORKDIR/vfsmain" "additional_image_stores = [\"$WORKDIR/vfsstore\"]"
     ! start_daemon vfsmain || e2e_die "the daemon starts"
     check_match "the error names the store and its driver" \
-        "additional image store .*vfsstore: .*storage driver \"vfs\".*composefs" "$(cat "$WORKDIR/vfsmain.log")"
+        "additional image store .*vfsstore: it has no composefs store" "$(cat "$WORKDIR/vfsmain.log")"
+}
+
+@test "a store that goes away after the start fails the run of its image, with no pull" {
+    cp -a "$WORKDIR/ro" "$WORKDIR/vanish"
+    config vanish "$WORKDIR/vanishmain" "additional_image_stores = [\"$WORKDIR/vanish\"]"
+    start_daemon vanish || { echo "the daemon does not start"; cat "$WORKDIR/vanish.log"; exit 1; }
+    check "its image is listed, read-only" "$IMAGE true" \
+        "$(sh_ image list --format '{{.Repository}}:{{.Tag}} {{.ReadOnly}}' 2>&1)"
+    chmod -R u+w "$WORKDIR/vanish"
+    rm -rf "$WORKDIR/vanish"
+    out=$(sh_ container run --rm --network none "$IMAGE" true 2>&1) && e2e_die "the container runs"
+    check_match "the error names the layer and the store" "layer toc:.* is in the additional image store $WORKDIR/vanish" "$out"
+    check "and nothing was pulled" 0 "$(grep -c 'Pulling image' "$WORKDIR/vanish.log")"
+    stop_daemon
 }

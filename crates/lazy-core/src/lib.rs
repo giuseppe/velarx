@@ -43,9 +43,6 @@ pub struct Cfg {
     pub fetches: u32,
     /// Groups a pull a command waits for has in flight at most
     pub boosted_fetches: u32,
-    /// The storage driver pulls the layers from the staging, those of a
-    /// pull together: a layer is not committed here
-    pub driver_pulls: bool,
     /// How long after its last fetch the start of a container is left alone
     /// by the fetches of the pulls that lack its layers: a start reads in
     /// bursts with short gaps between them
@@ -91,8 +88,8 @@ pub struct GroupFact {
 /// What runs for a pull, a layer or a group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Work {
-    /// What runs for the pull itself: its preparation, the driver's pull of
-    /// its layers, the commit of its image, or its stop
+    /// What runs for the pull itself: its preparation, the commit of its
+    /// image, or its stop
     Pull(PullId),
     Layer(LayerId),
     Group(GroupId),
@@ -140,9 +137,6 @@ pub enum Action {
     Fetch(GroupId),
     /// Commit the layer and remove its staging
     CommitLayer(LayerId),
-    /// Have the storage driver pull the layers of the pull, then remove
-    /// their staging
-    DriverPull(PullId),
     CommitImage(PullId),
     /// Stop what runs for the work, which is then not answered (not even
     /// when it had ended); for a pull, wait for it to end, then answer
@@ -162,7 +156,6 @@ enum Step {
     Preparing,
     /// Its groups are fetched and its layers committed
     Working,
-    DriverPull,
     Image,
 }
 
@@ -219,8 +212,6 @@ impl Pull {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerState {
     Fetching,
-    /// Its files are all there, the storage driver pulls it
-    Ready,
     Committing,
     Stored,
 }
@@ -296,9 +287,10 @@ impl Core {
             return (0, 0);
         };
         let pull = &self.pulls[at];
-        let done = self.layers.iter().filter(|l| {
-            pull.lacks(l.id) && matches!(l.state, LayerState::Ready | LayerState::Stored)
-        });
+        let done = self
+            .layers
+            .iter()
+            .filter(|l| pull.lacks(l.id) && l.state == LayerState::Stored);
         (pull.layers.len() as u32, done.count() as u32)
     }
 
@@ -498,16 +490,6 @@ fn succeeded(c: &mut Core, work: Work, out: &mut Vec<Action>) {
         Work::Pull(pull) => {
             let Some(at) = c.pull_at(pull) else { return };
             match c.pulls[at].phase {
-                Phase::Running(Step::DriverPull) => {
-                    let p = &mut c.pulls[at];
-                    for l in c.layers.iter_mut() {
-                        if l.state == LayerState::Ready && p.lacks(l.id) {
-                            l.state = LayerState::Stored;
-                        }
-                    }
-                    p.progressed = true;
-                    p.phase = Phase::Running(Step::Working);
-                }
                 Phase::Running(Step::Image) | Phase::Cancelling => leave(c, at, out),
                 _ => {}
             }
@@ -778,9 +760,7 @@ fn advance(c: &mut Core, now: Tick, out: &mut Vec<Action>) {
         if l.state != LayerState::Fetching || waits_for_groups(groups, l.id) {
             continue;
         }
-        if c.cfg.driver_pulls {
-            l.state = LayerState::Ready;
-        } else if committing < working {
+        if committing < working {
             l.state = LayerState::Committing;
             committing += 1;
             out.push(Action::CommitLayer(l.id));
@@ -794,11 +774,6 @@ fn advance(c: &mut Core, now: Tick, out: &mut Vec<Action>) {
         if p.has_all(layers, |s| s == LayerState::Stored) {
             p.phase = Phase::Running(Step::Image);
             out.push(Action::CommitImage(p.id));
-        } else if p.has_all(layers, |s| {
-            matches!(s, LayerState::Ready | LayerState::Stored)
-        }) {
-            p.phase = Phase::Running(Step::DriverPull);
-            out.push(Action::DriverPull(p.id));
         }
     }
     // the groups, the pulls that came first first, but not while a
@@ -841,7 +816,6 @@ mod tests {
             retry_max: 8,
             fetches: 2,
             boosted_fetches: 4,
-            driver_pulls: false,
             quiet: 2000,
         }
     }
@@ -1164,44 +1138,6 @@ mod tests {
         assert_eq!(feed(&mut c, 0, failed(Work::Pull(1), Class::Fatal)), []);
         assert_eq!(feed(&mut c, 0, ok(Work::Pull(1))), []);
         assert_eq!(phase(&c, 1), None);
-    }
-
-    #[test]
-    fn the_driver_pulls_the_layers_of_a_pull_together() {
-        let mut c = Core::new(Cfg {
-            driver_pulls: true,
-            ..cfg()
-        });
-        running(&mut c, 1, &[10, 11], vec![group(1, &[10]), group(2, &[11])]);
-        assert_eq!(feed(&mut c, 0, ok(Work::Group(1))), []);
-        assert_eq!(feed(&mut c, 0, ok(Work::Group(2))), [Action::DriverPull(1)]);
-        assert_eq!(feed(&mut c, 0, ok(Work::Pull(1))), [Action::CommitImage(1)]);
-    }
-
-    /// A layer that needs no fetch is not progress for a driver that pulls
-    /// it from the staging on every try: a registry that fails for another
-    /// layer is asked again after longer and longer waits.
-    #[test]
-    fn what_the_driver_finds_ready_is_no_progress() {
-        let mut c = Core::new(Cfg {
-            driver_pulls: true,
-            ..cfg()
-        });
-        feed(&mut c, 0, added(1));
-        let mut now = 0;
-        let mut waits = Vec::new();
-        for _ in 0..3 {
-            let out = feed(&mut c, now, prepared(1, &[10], Vec::new()));
-            assert_eq!(out, [Action::DriverPull(1)]);
-            let out = feed(&mut c, now, failed(Work::Pull(1), Class::Transient));
-            let Some(Action::Wake(at)) = out.last().copied() else {
-                panic!("{out:?}")
-            };
-            waits.push(at - now);
-            now = at;
-            feed(&mut c, now, Event::Tick);
-        }
-        assert_eq!(waits, [1000, 2000, 4000]);
     }
 
     #[test]

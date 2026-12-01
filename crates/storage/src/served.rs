@@ -11,3 +11,12 @@ pub struct ChunkFile {
     pub offset: u64,
     pub len: u64,
 }
+
+impl ChunkFile {
+    /// The file with its position at the start of the range: a reader that
+    /// takes `len` bytes from it reads the range.
+    pub fn positioned(mut self) -> std::io::Result<std::fs::File> {
+        std::io::Seek::seek(&mut self.file, std::io::SeekFrom::Start(self.offset))?;
+        Ok(self.file)
+    }
+}

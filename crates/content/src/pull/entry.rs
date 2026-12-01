@@ -522,16 +522,4 @@ impl FileUse {
             })
             .collect()
     }
-
-    /// The objects ([`FileUse::of_toc`]) as (key, size), each key once, in
-    /// the order of the table of contents: the order a layer is read in, to
-    /// read the next ones ahead (`ObjectOpener::ordered`).
-    pub fn objects_of_toc(toc: &Toc) -> Vec<(String, u64)> {
-        let mut seen = std::collections::HashSet::new();
-        Self::of_toc(toc)
-            .into_iter()
-            .filter(|f| seen.insert(f.digest.clone()))
-            .map(|f| (f.digest, f.size))
-            .collect()
-    }
 }

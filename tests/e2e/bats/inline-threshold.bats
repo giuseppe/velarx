@@ -215,7 +215,7 @@ EOT
     pull_n -1 "$IMAGE" > /dev/null 2>&1 || e2e_die "the pull fails"
     check "no object" 0 "$(objects "$STORE")"
     inline_stop
-    mv "$STORE/objects" "$WORKDIR/objects.away"
+    mv "$STORE/composefs/objects" "$WORKDIR/objects.away"
     inline_use aside
     content_ok "$IMAGE"
     check "the engine made no object to read it" 0 "$(objects "$STORE")"
@@ -229,7 +229,7 @@ EOT
     inline_stop
     rm -rf "$WORKDIR/copy"
     cp -a "$STORE" "$WORKDIR/copy"
-    rm -rf "$WORKDIR/copy/objects"
+    rm -rf "$WORKDIR/copy/composefs/objects"
     chmod -R a-w,go-rwx "$WORKDIR/copy"
     inline_fresh withcopy "additional_image_stores = [\"$WORKDIR/copy\"]"
     check "its image is listed, read-only" "$IMAGE true" \

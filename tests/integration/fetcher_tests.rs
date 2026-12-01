@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use velarx_config::PullConfig;
+use velarx_core::storage_driver::Pool;
 use velarx_db::Database;
 use velarx_storage::FileStore;
 
@@ -20,13 +21,14 @@ struct Setup {
 async fn setup(delay_ms: u64) -> Setup {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(&dir.path().join("db.sqlite")).await.unwrap();
-    let store = Arc::new(FileStore::new(dir.path().join("storage/objects")).unwrap());
+    let root = dir.path().join("storage");
+    let store = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(&root)).unwrap());
     let (host, reg) = start_registry().await;
     let layer = build_chunked(&sample());
     publish_to(&reg, &[&layer], &[ZSTD]);
     let service = velarx_core::services::ImageService::new(
         db.clone(),
-        store.clone(),
+        Pool::of(store.clone()),
         dir.path().join("staging"),
         velarx_storage::VerityMode::Off,
     )
@@ -150,7 +152,7 @@ fn service_with_strict_origin(s: &Setup) -> velarx_core::services::ImageService 
     let origin = velarx_content::list::RegistryOrigin::with_shared(spawner, &Default::default());
     velarx_core::services::ImageService::new(
         s.env.db.clone(),
-        s.env.store.clone(),
+        s.env.pool(),
         s.dir.path().join("staging"),
         velarx_storage::VerityMode::Off,
     )
@@ -247,7 +249,7 @@ fn pull_service_via_fetcher(e: &Env) -> (velarx_core::services::ImageService, Pa
     let origin = velarx_content::list::RegistryOrigin::with_shared(spawner, &Default::default());
     let service = velarx_core::services::ImageService::new(
         e.db.clone(),
-        e.store.clone(),
+        e.pool(),
         e.staging.clone(),
         velarx_storage::VerityMode::Off,
     )

@@ -164,10 +164,15 @@ async fn server(
         a.pull().await.unwrap();
     }
     let service = match shared {
-        Some(shared) => StoreService::with_checkpoints(a.db.clone(), a.store.clone(), shared)
-            .await
-            .unwrap(),
-        None => StoreService::new(a.db.clone(), a.store.clone())
+        Some(shared) => StoreService::with_checkpoints(
+            a.db.clone(),
+            a.service.storage().clone(),
+            a.staging.clone(),
+            shared,
+        )
+        .await
+        .unwrap(),
+        None => StoreService::new(a.db.clone(), a.service.storage().clone(), a.staging.clone())
             .await
             .unwrap(),
     };
@@ -517,12 +522,12 @@ async fn test_a_lazy_read_takes_its_file_from_a_peer() {
             _ => None,
         })
         .unwrap();
-    let path = b
+    let file = b
         .service
         .fetch_lazy_file(&vid(&big), &layer.key())
         .await
         .unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), big);
+    assert_eq!(read_file(file), big);
     assert_eq!(
         b.reg.ranged.load(Ordering::SeqCst),
         before,
@@ -639,12 +644,12 @@ async fn test_a_layer_is_the_layer_of_its_table_whatever_serves_it() {
             _ => None,
         })
         .unwrap();
-    let path = b
+    let file = b
         .service
         .fetch_lazy_file(&vid(&big), &layer.key())
         .await
         .unwrap();
-    assert_eq!(std::fs::read(path).unwrap(), big);
+    assert_eq!(read_file(file), big);
     b.service.complete_image(&lazy.id).await.unwrap();
     // the completion commits it: the image has the layer of its TOC, and
     // the staging area is empty
@@ -768,7 +773,7 @@ async fn test_a_gzip_layer_taken_from_a_peer_is_served_by_its_node() {
         .unwrap();
     assert!(announcement.layers.contains(&digest), "{announcement:?}");
     let socket = s._dir.path().join("b-store").join("store.sock");
-    let service = StoreService::new(b.db.clone(), b.store.clone())
+    let service = StoreService::new(b.db.clone(), b.service.storage().clone(), b.staging.clone())
         .await
         .unwrap();
     let _served = serve_store(service, &socket).await;
@@ -1558,12 +1563,12 @@ async fn test_a_lazy_file_larger_than_an_answer_comes_from_a_peer() {
     b.publish(&[&layer], &[ZSTD]);
     b.pull_lazy().await.unwrap();
     let before = b.reg.ranged.load(Ordering::SeqCst);
-    let path = b
+    let file = b
         .service
         .fetch_lazy_file(&vid(&big), &layer.key())
         .await
         .unwrap();
-    assert!(std::fs::read(path).unwrap() == big);
+    assert!(read_file(file) == big);
     assert_eq!(
         b.reg.ranged.load(Ordering::SeqCst),
         before,
@@ -1867,7 +1872,8 @@ async fn test_an_image_pulled_while_the_service_runs_is_announced() {
     .await;
     let service = StoreService::new(
         velarx_db::Database::open(&db_path).await.unwrap(),
-        a.store.clone(),
+        a.service.storage().clone(),
+        a.staging.clone(),
     )
     .await
     .unwrap();

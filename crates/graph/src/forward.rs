@@ -16,7 +16,8 @@ pub mod types {
     pub use velarx_content::pull::session::Session;
     pub use velarx_db::{ImageRecord, LayerKey, LayerRecord};
     pub use velarx_fuse::view::ImageTree;
-    pub use velarx_storage::{ObjectOpener, Toc};
+    pub use velarx_storage::{ChunkFile, ObjectOpener, Toc};
+    pub use velarx_types::digest::Algorithm;
 }
 
 /// `impl LayerStore for T` (or `ContainerRoots`) with the methods named in
@@ -127,26 +128,9 @@ macro_rules! forward_storage_driver {
             self.$f.commit_staged(layers, verified, done)
         }], [$($rest)*]);
     };
-    (@one $tr:ident $f:ident read_objects; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn read_objects(
-            &self,
-            ranges: &[$crate::forward::types::ObjectRange],
-            sink: &mut dyn $crate::forward::types::ObjectSink,
-        ) -> $crate::DriverResult<()> {
-            self.$f.read_objects(ranges, sink)
-        }], [$($rest)*]);
-    };
     (@one $tr:ident $f:ident open_object; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn open_object(&self, key: &str, size: u64) -> $crate::DriverResult<::std::fs::File> {
             self.$f.open_object(key, size)
-        }], [$($rest)*]);
-    };
-    (@one $tr:ident $f:ident objects_in_order; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn objects_in_order(
-            &self,
-            order: &mut dyn FnMut() -> Vec<(String, u64)>,
-        ) -> Option<::std::sync::Arc<dyn $crate::forward::types::ObjectOpener>> {
-            self.$f.objects_in_order(order)
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident remove_image; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
@@ -182,9 +166,83 @@ macro_rules! forward_storage_driver {
     (@one $tr:ident $f:ident leftovers; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
         $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* async fn leftovers(
             &self,
+            recorded: &::std::collections::HashSet<String>,
             grace: ::std::time::Duration,
-        ) -> $crate::DriverResult<Vec<(::std::path::PathBuf, String)>> {
-            self.$f.leftovers(grace).await
+            repair: bool,
+        ) -> $crate::DriverResult<$crate::Leftovers> {
+            self.$f.leftovers(recorded, grace, repair).await
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident open_file; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn open_file(&self, key: &str) -> $crate::DriverResult<$crate::forward::types::ChunkFile> {
+            self.$f.open_file(key)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident open_additional; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn open_additional(&self, roots: &[::std::path::PathBuf]) -> $crate::DriverResult<()> {
+            self.$f.open_additional(roots)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident holds; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn holds(&self, keys: &[String]) -> Vec<bool> {
+            self.$f.holds(keys)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident profile; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn profile(&self, image_id: &str) -> Option<::std::fs::File> {
+            self.$f.profile(image_id)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident check_files; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn check_files(
+            &self,
+            files: &[(String, u64)],
+            full: bool,
+            deadline: Option<::std::time::Instant>,
+        ) -> $crate::FilesChecked {
+            self.$f.check_files(files, full, deadline)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident enable_verity; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn enable_verity(
+            &self,
+            keys: &[String],
+        ) -> $crate::DriverResult<Vec<Result<(), $crate::Unenabled>>> {
+            self.$f.enable_verity(keys)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident staged_images; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn staged_images(&self, layers: &[$crate::forward::types::LayerKey]) -> Vec<bool> {
+            self.$f.staged_images(layers)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident measure_layers; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn measure_layers(&self, layers: &[$crate::forward::types::LayerRecord]) -> Vec<$crate::forward::types::LayerKey> {
+            self.$f.measure_layers(layers)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident probe_verity; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn probe_verity(&self, alg: $crate::forward::types::Algorithm, required: bool) -> Result<(), String> {
+            self.$f.probe_verity(alg, required)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident mountable; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn mountable(&self, lazy: bool) -> Option<$crate::Mountable> {
+            self.$f.mountable(lazy)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident remove_files; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn remove_files(&self, keys: &[String]) -> $crate::Collected {
+            self.$f.remove_files(keys)
+        }], [$($rest)*]);
+    };
+    (@one $tr:ident $f:ident sweep; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn sweep(
+            &self,
+            live: &::std::collections::HashSet<String>,
+            dry_run: bool,
+        ) -> $crate::DriverResult<$crate::Swept> {
+            self.$f.sweep(live, dry_run)
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident check; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
@@ -329,8 +387,9 @@ mod tests {
             inner: inner;
             forward: [
                 name graph_name status pull has_layers
-                repair remake_staged stage verify_staged commit_staged read_objects open_object objects_in_order remove_image
-                image_view leftovers check collect usage lock_unused_layers
+                repair remake_staged stage verify_staged commit_staged open_object remove_image
+                image_view leftovers check collect usage lock_unused_layers open_file open_additional holds profile
+                check_files enable_verity staged_images measure_layers probe_verity mountable remove_files sweep
             ];
             fn capabilities(&self) -> &Capabilities {
                 &self.caps
@@ -357,7 +416,7 @@ mod tests {
 
     /// Every wrapper names each method of the two traits once: in `forward`
     /// or as a method of its own.  A method with a default body
-    /// (`open_object`) that a wrapper left out would compile and run the
+    /// (`lock_unused_layers`) that a wrapper left out would compile and run the
     /// default, not the wrapped driver's.
     #[test]
     fn every_wrapper_forwards_or_states_every_method() {

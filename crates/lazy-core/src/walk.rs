@@ -44,7 +44,6 @@ enum Task {
     Prepare(PullId),
     Fetch(GroupId),
     Commit(LayerId),
-    Stage(PullId),
     Image(PullId),
     /// What ran for a cancelled pull is being stopped
     Stop(PullId),
@@ -53,7 +52,7 @@ enum Task {
 impl Task {
     fn of_pull(self, pull: PullId) -> bool {
         use Task::*;
-        matches!(self, Prepare(p) | Stage(p) | Image(p) | Stop(p) if p == pull)
+        matches!(self, Prepare(p) | Image(p) | Stop(p) if p == pull)
     }
 }
 
@@ -95,7 +94,7 @@ fn sorted(mut ids: Vec<u32>) -> Vec<u32> {
 fn about(action: &Action, pull: PullId) -> bool {
     use Action::*;
     match *action {
-        Record(p, _) | Prepare(p) | DriverPull(p) | CommitImage(p) | End(p) => p == pull,
+        Record(p, _) | Prepare(p) | CommitImage(p) | End(p) => p == pull,
         Abort(work) => work == Work::Pull(pull),
         _ => false,
     }
@@ -117,11 +116,7 @@ fn well_formed(c: &Core) -> bool {
             .all(|p| p.layers.iter().all(|l| c.layer_at(*l).is_some()))
         && c.layers.iter().all(lacked)
         && c.pulls.iter().all(|p| {
-            p.layers.is_empty()
-                || matches!(
-                    p.phase,
-                    Phase::Running(Step::Working | Step::DriverPull | Step::Image)
-                )
+            p.layers.is_empty() || matches!(p.phase, Phase::Running(Step::Working | Step::Image))
         })
 }
 
@@ -296,7 +291,7 @@ impl World {
         for action in &out {
             match *action {
                 // one work at a time for a pull
-                Action::Prepare(p) | Action::DriverPull(p) | Action::CommitImage(p) => {
+                Action::Prepare(p) | Action::CommitImage(p) => {
                     assert!(
                         !self.tasks.iter().any(|t| t.of_pull(p)),
                         "{action:?} while {:?} run\n{log}",
@@ -362,7 +357,6 @@ impl World {
             Action::Prepare(p) => drop(self.tasks.insert(Task::Prepare(p))),
             Action::Fetch(g) => drop(self.tasks.insert(Task::Fetch(g))),
             Action::CommitLayer(l) => drop(self.tasks.insert(Task::Commit(l))),
-            Action::DriverPull(p) => drop(self.tasks.insert(Task::Stage(p))),
             Action::CommitImage(p) => drop(self.tasks.insert(Task::Image(p))),
             Action::Abort(Work::Pull(p)) => {
                 self.abort(|t| t.of_pull(p));
@@ -414,7 +408,7 @@ impl World {
     /// The work the task was ended with `result`.
     fn answer(&mut self, task: Task, result: Result<(), Class>) {
         let work = match task {
-            Task::Prepare(p) | Task::Stage(p) | Task::Image(p) | Task::Stop(p) => Work::Pull(p),
+            Task::Prepare(p) | Task::Image(p) | Task::Stop(p) => Work::Pull(p),
             Task::Fetch(g) => Work::Group(g),
             Task::Commit(l) => Work::Layer(l),
         };
@@ -422,7 +416,6 @@ impl World {
             match task {
                 Task::Fetch(g) => drop(self.fetched.insert(g)),
                 Task::Commit(l) => drop(self.stored.insert(l)),
-                Task::Stage(p) => self.stored.extend(self.lacks.get(&p).into_iter().flatten()),
                 _ => {}
             }
         }
@@ -461,7 +454,7 @@ impl World {
                 // would: two classes tell the ways apart)
                 let results: &[Result<(), Class>] = match task {
                     Task::Stop(_) => &[Ok(())],
-                    Task::Prepare(_) | Task::Stage(_) | Task::Image(_) if running => &ANSWERS,
+                    Task::Prepare(_) | Task::Image(_) if running => &ANSWERS,
                     _ => &ANSWERS[..3],
                 };
                 for &result in results {
@@ -604,14 +597,13 @@ fn ended_now(c: &Core, out: &[Action], pull: PullId) -> bool {
 }
 
 /// The states reached with at most `depth` events, each seen once.
-fn walk(driver_pulls: bool, retries: bool, depth: u32) -> usize {
+fn walk(retries: bool, depth: u32) -> usize {
     let cfg = Cfg {
         completers: 1,
         retries,
         retry_max: 2,
         fetches: 1,
         boosted_fetches: 2,
-        driver_pulls,
         quiet: 500,
     };
     let mut seen = HashSet::new();
@@ -632,10 +624,8 @@ fn walk(driver_pulls: bool, retries: bool, depth: u32) -> usize {
 
 #[test]
 fn the_rules_hold_in_the_states_a_few_events_reach() {
-    for driver_pulls in [false, true] {
-        for retries in [false, true] {
-            walk(driver_pulls, retries, 5);
-        }
+    for retries in [false, true] {
+        walk(retries, 5);
     }
 }
 
@@ -646,10 +636,8 @@ fn the_rules_hold_in_the_states_a_few_events_reach() {
 #[test]
 #[ignore]
 fn the_rules_hold_in_every_state_of_a_small_world() {
-    for driver_pulls in [false, true] {
-        let states = walk(driver_pulls, false, u32::MAX);
-        println!("driver_pulls {driver_pulls}, no retries: {states} states, all");
-        let states = walk(driver_pulls, true, 10);
-        println!("driver_pulls {driver_pulls}, retries: {states} states");
-    }
+    let states = walk(false, u32::MAX);
+    println!("no retries: {states} states, all");
+    let states = walk(true, 10);
+    println!("retries: {states} states");
 }

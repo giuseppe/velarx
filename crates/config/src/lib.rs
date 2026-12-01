@@ -1096,15 +1096,6 @@ impl StorageConfig {
     pub fn verity_mode(&self) -> velarx_storage::VerityMode {
         velarx_storage::VerityMode::from_config(self.fsverity, self.fsverity_require)
     }
-
-    /// The store: its objects, with those of the read-only stores under
-    /// them, and the durability `sync` asks for.
-    pub fn file_store(&self) -> velarx_storage::StoreResult<velarx_storage::FileStore> {
-        Ok(velarx_storage::FileStore::new(self.objects_dir())?
-            .with_additional(self.additional_objects_dirs())
-            .with_sync(self.sync)
-            .with_verity(self.verity_mode()))
-    }
 }
 
 fn default_fsverity() -> bool {
@@ -1138,26 +1129,12 @@ impl StorageConfig {
         )))
     }
 
-    /// The files of the store, each named by its fs-verity digest
-    /// (`ab/cdef...`), as the objects of a composefs-rs repository.
-    pub fn objects_dir(&self) -> PathBuf {
-        self.root.join("objects")
-    }
-
     pub fn staging_dir(&self) -> PathBuf {
         self.root.join("staging")
     }
 
     pub fn database_path(&self) -> PathBuf {
         self.root.join("db.sqlite")
-    }
-
-    /// The objects of the additional image stores, in their order.
-    pub fn additional_objects_dirs(&self) -> Vec<PathBuf> {
-        self.additional_image_stores
-            .iter()
-            .map(|r| r.join("objects"))
-            .collect()
     }
 }
 

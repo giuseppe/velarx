@@ -120,7 +120,7 @@ async fn test_a_layer_of_a_read_only_store_is_pulled_again() {
     .await;
     ro_env.publish(&[&shared], &[GZIP]);
     ro_env.pull().await.unwrap();
-    let ro_objects = ro_env._tmp.path().join("objects");
+    let ro_root = ro_env._tmp.path().to_path_buf();
     // (a store is read-only once its owner has flushed its WAL)
     ro_env.db.checkpoint().await.unwrap();
 
@@ -134,7 +134,7 @@ async fn test_a_layer_of_a_read_only_store_is_pulled_again() {
         velarx_config::PullConfig::default(),
         velarx_config::PushConfig::default(),
         Fetchers::default(),
-        Some(ro_objects),
+        Some(ro_root),
     )
     .await;
     e.publish(&[&shared, &own], &[GZIP, GZIP]);

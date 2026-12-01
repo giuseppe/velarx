@@ -74,9 +74,10 @@ async fn test_what_the_store_holds_is_given_read_only() {
             e.pull().await.unwrap();
             let hello = vid(b"hello\n");
 
-            let service = StoreService::new(e.db.clone(), e.store.clone())
-                .await
-                .unwrap();
+            let service =
+                StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
+                    .await
+                    .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
@@ -152,9 +153,10 @@ async fn test_every_object_of_the_store_is_given_by_its_digest() {
             std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
             std::fs::write(&profile, &text).unwrap();
 
-            let service = StoreService::new(e.db.clone(), e.store.clone())
-                .await
-                .unwrap();
+            let service =
+                StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
+                    .await
+                    .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
@@ -215,7 +217,10 @@ async fn test_an_object_of_a_read_only_store_is_given() {
     local
         .run_until(async {
             let dir = tempfile::tempdir().unwrap();
-            let ro = velarx_storage::FileStore::new(dir.path().join("ro-objects")).unwrap();
+            let ro = velarx_storage::FileStore::new(velarx_fuse::composefs::pool_dir(
+                &dir.path().join("ro"),
+            ))
+            .unwrap();
             let held = ro
                 .put(
                     velarx_types::digest::Algorithm::Sha256,
@@ -226,13 +231,14 @@ async fn test_an_object_of_a_read_only_store_is_given() {
                 velarx_config::PullConfig::default(),
                 velarx_config::PushConfig::default(),
                 Fetchers::default(),
-                Some(dir.path().join("ro-objects")),
+                Some(dir.path().join("ro")),
             )
             .await;
             assert!(!e.store.contains_local(&held));
-            let service = StoreService::new(e.db.clone(), e.store.clone())
-                .await
-                .unwrap();
+            let service =
+                StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
+                    .await
+                    .unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
             let (reply, fds) = conn.lookup(vec![want(&held)]).await.unwrap();
@@ -274,7 +280,7 @@ async fn test_a_lazy_layer_is_neither_announced_nor_indexed_before_its_completio
     e.publish(&[&layer], &[ZSTD]);
     let result = e.pull_lazy().await.unwrap();
     assert!(e.service.get(&result.id).await.is_err());
-    let service = StoreService::new(e.db.clone(), e.store.clone())
+    let service = StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
         .await
         .unwrap();
     let key = layer.key().to_string();
@@ -340,9 +346,10 @@ async fn test_a_layer_made_partly_of_store_files_is_announced_and_given() {
             for name in v2.announced_names() {
                 assert!(a.layers.contains(&name), "{name} not announced");
             }
-            let service = StoreService::new(e.db.clone(), e.store.clone())
-                .await
-                .unwrap();
+            let service =
+                StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
+                    .await
+                    .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
@@ -400,7 +407,9 @@ async fn test_the_store_lists_its_images_and_tells_when_one_appears() {
             )
             .await;
             let reader = velarx_db::Database::open(&db_path).await.unwrap();
-            let service = StoreService::new(reader, e.store.clone()).await.unwrap();
+            let service = StoreService::new(reader, e.service.storage().clone(), e.staging.clone())
+                .await
+                .unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
             let info = conn.get_info().await.unwrap().unwrap();
@@ -564,9 +573,10 @@ async fn test_the_list_has_every_image_and_its_names() {
             .await
             .unwrap();
 
-            let service = StoreService::new(e.db.clone(), e.store.clone())
-                .await
-                .unwrap();
+            let service =
+                StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
+                    .await
+                    .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
@@ -608,9 +618,10 @@ async fn test_the_index_of_a_layer_is_a_file_with_no_name() {
             e.pull().await.unwrap();
             let digest = sha(&layer.blob);
 
-            let service = StoreService::new(e.db.clone(), e.store.clone())
-                .await
-                .unwrap();
+            let service =
+                StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
+                    .await
+                    .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
@@ -642,9 +653,10 @@ async fn test_the_index_of_a_layer_of_a_table_is_the_table_as_it_was_sent() {
             let key = layer.key();
             let checksum = *key.digest();
 
-            let service = StoreService::new(e.db.clone(), e.store.clone())
-                .await
-                .unwrap();
+            let service =
+                StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
+                    .await
+                    .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
@@ -690,7 +702,9 @@ async fn test_subscribers_learn_what_another_process_commits() {
             )
             .await;
             let reader = velarx_db::Database::open(&db_path).await.unwrap();
-            let service = StoreService::new(reader, e.store.clone()).await.unwrap();
+            let service = StoreService::new(reader, e.service.storage().clone(), e.staging.clone())
+                .await
+                .unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
             let stream = conn.subscribe().await.unwrap();
@@ -929,10 +943,14 @@ async fn test_the_pieces_of_a_shared_checkpoint_are_given_and_announced() {
                 path
             };
             let (first, first_digests) = shared.share(&archive("a.tar", b"first archive")).unwrap();
-            let service =
-                StoreService::with_checkpoints(e.db.clone(), e.store.clone(), shared.clone())
-                    .await
-                    .unwrap();
+            let service = StoreService::with_checkpoints(
+                e.db.clone(),
+                e.service.storage().clone(),
+                e.staging.clone(),
+                shared.clone(),
+            )
+            .await
+            .unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();
 
@@ -1007,9 +1025,10 @@ async fn test_the_profile_of_an_image_is_given() {
             std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
             std::fs::write(&profile, &text).unwrap();
 
-            let service = StoreService::new(e.db.clone(), e.store.clone())
-                .await
-                .unwrap();
+            let service =
+                StoreService::new(e.db.clone(), e.service.storage().clone(), e.staging.clone())
+                    .await
+                    .unwrap();
             let dir = tempfile::tempdir().unwrap();
             let socket = serve(dir.path(), service).await;
             let mut conn = store_service::connect(&socket).await.unwrap();

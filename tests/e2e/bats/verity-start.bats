@@ -345,7 +345,7 @@ fcntl.ioctl(fd, 0x40806685, struct.pack("=IIIIQIIQ88x", 1, 1, 4096, 0, 0, 0, 0, 
     shs "$store" rm -t 0 -f mk > /dev/null 2>&1
     # (the object of the file: the one of its size that holds it)
     obj=
-    for f in $(find "$store/objects" -type f -size 20000c); do
+    for f in $(find "$store/composefs/objects" -type f -size 20000c); do
         [ "$(head -c 20 "$f")" = second-file-of-layer ] && obj=$f
     done
     test -n "$obj" || e2e_die "the object of /second is not in the store"
@@ -417,7 +417,7 @@ fuse_threads () { # pid of the process that serves the files (the image server):
     shs "$store" run --name mk --network none "$SEALED" sh -c 'echo second > /second; echo third > /third' > /dev/null 2>&1 || exit 1
     shs "$store" commit mk localhost/verity-start-fuse:1 > /dev/null 2>&1 || exit 1
     shs "$store" rm -t 0 -f mk > /dev/null 2>&1
-    obj=$(find "$store/objects" -type f -size 7c -exec grep -l '^second$' {} + | head -1)
+    obj=$(find "$store/composefs/objects" -type f -size 7c -exec grep -l '^second$' {} + | head -1)
     [ -n "$obj" ] || { echo "# no object for /second"; exit 1; }
     cat_second () { shs "$store" run --rm --network none --security-opt verity=enforce localhost/verity-start-fuse:1 sh -c 'cat /second; echo "rc=$?"; cat /third; cat /etc/alpine-release' 2>&1; }
     check_match "untouched: all served" '^second
@@ -458,7 +458,7 @@ rc=0' "$(cat_second)"
     shs "$store" run --name mk --network none "$SEALED" sh -c 'echo second > /second' > /dev/null 2>&1 || exit 1
     shs "$store" commit mk localhost/verity-start-open:1 > /dev/null 2>&1 || exit 1
     shs "$store" rm -t 0 -f mk > /dev/null 2>&1
-    obj=$(find "$store/objects" -type f -size 7c -exec grep -l '^second$' {} + | head -1)
+    obj=$(find "$store/composefs/objects" -type f -size 7c -exec grep -l '^second$' {} + | head -1)
     [ -n "$obj" ] || { echo "# no object for /second"; exit 1; }
     # (two FIFOs: the container says it has the file open, then waits to
     # be told the object was replaced)

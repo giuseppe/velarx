@@ -1307,7 +1307,7 @@ mod tests {
     fn layer_in(dir: tempfile::TempDir) -> Layer {
         let path = dir.path().join("files");
         std::fs::create_dir_all(&path).unwrap();
-        let store = FileStore::new(dir.path().join("objects")).unwrap();
+        let store = FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap();
         Layer {
             staging: File::open(&path).unwrap(),
             _dir: dir,
@@ -1794,7 +1794,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let staging = dir.path().join("files");
             std::fs::create_dir_all(&staging).unwrap();
-            let store = FileStore::new(dir.path().join("objects"))
+            let store = FileStore::new(velarx_fuse::composefs::pool_dir(dir.path()))
                 .unwrap()
                 .with_sync(velarx_base::sync::SyncMode::Syncfs);
             store.fail_barrier(failing);

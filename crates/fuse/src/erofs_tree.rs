@@ -691,6 +691,13 @@ impl Layers {
         ((i as u64 + 1) << LAYER_SHIFT) | nid
     }
 
+    /// The node of the layer `i` an entry names: none for a nid of more
+    /// bits than a layer's nodes have, which only a corrupt image has (its
+    /// inode would be a node of another layer, or of the data-only one).
+    fn entry_ino(i: usize, nid: u64) -> Option<u64> {
+        (nid >> LAYER_SHIFT == 0).then(|| Self::ino(i, nid))
+    }
+
     fn data_file(&self, ino: u64) -> Option<(usize, usize)> {
         let rest = ino.checked_sub(DATA_FILE_BASE)?;
         let (layer, i) = (
@@ -720,8 +727,11 @@ impl Layers {
 }
 
 impl Tree for Layers {
-    fn len(&self) -> u64 {
-        self.layers.iter().map(Layer::inodes).sum::<u64>() + 2
+    fn nodes(&self) -> u64 {
+        // (the counts are those the images say: a corrupt one's can be any)
+        self.layers
+            .iter()
+            .fold(2, |n, l| n.saturating_add(l.inodes()))
     }
 
     fn lookup(&self, parent: u64, name: &str) -> Option<u64> {
@@ -759,8 +769,7 @@ impl Tree for Layers {
             }
             _ => {
                 let (i, nid) = self.split(parent)?;
-                let child = self.layers[i].lookup(nid, name.as_bytes())?;
-                Some(Self::ino(i, child))
+                Self::entry_ino(i, self.layers[i].lookup(nid, name.as_bytes())?)
             }
         }
     }
@@ -875,7 +884,7 @@ impl Tree for Layers {
             _ => {
                 let (i, nid) = self.split(ino).ok_or_else(not_a_directory)?;
                 self.layers[i].readdir(nid, skip, &mut |child, kind, name| {
-                    f(Self::ino(i, child), kind, name)
+                    Self::entry_ino(i, child).is_some_and(|ino| f(ino, kind, name))
                 })
             }
         }
@@ -970,6 +979,8 @@ mod tests {
         first.mod_time = Some("0001-01-01T00:00:00Z".into());
         let mut last = entry("last", TocEntryType::Dir);
         last.mod_time = Some("9999-12-31T23:59:59.999999999Z".into());
+        // (the oldest time the seconds of an inode can say: a corrupt image's)
+        assert_eq!(crate::tree::unix_parts(epoch(1 << 63, 0)), (i64::MIN, 0));
         let (layer, _) = mapped(&[old, recent, first, last]);
         let at = |name: &str| layer.attr(layer.lookup(layer.root(), name.as_bytes()).unwrap());
         let since = |t: SystemTime| match t.duration_since(SystemTime::UNIX_EPOCH) {
@@ -982,6 +993,38 @@ mod tests {
         assert_eq!(parts("old"), (-86401, 250_000_000));
         assert_eq!(parts("first"), (-62_135_596_800, 0));
         assert_eq!(parts("last"), (253_402_300_799, 999_999_999));
+    }
+
+    /// An entry whose nid has more bits than a layer's nodes (a corrupt
+    /// image's) names nothing: not the node of another layer, nor a
+    /// directory of the data-only layer, that its inode would be.
+    #[test]
+    fn an_entry_of_too_large_a_nid_names_nothing() {
+        let built = layer_image(&[file("f", 0xab, 5)]).unwrap();
+        let mut image = built.image.clone();
+        let layer = Layer::open(Box::new(built.image)).unwrap();
+        let nid = layer.lookup(layer.root(), b"f").unwrap();
+        // (the entry of `f`: its nid, then where its name is in the block,
+        // after the three entries and the names `.` and `..`)
+        let entry = [&nid.to_le_bytes()[..], &39u16.to_le_bytes()].concat();
+        let at = image.windows(entry.len()).position(|w| w == entry).unwrap();
+        image[at + 7] = 0x40;
+        let layers = Layers::new(
+            vec![Layer::open(Box::new(image)).unwrap()],
+            Some(vec![Index::from_bytes(Box::new(built.index)).unwrap()]),
+            false,
+            Stubs::Every,
+        );
+        let root = layers.lookup(ROOT, "layer1").unwrap();
+        assert_eq!(layers.lookup(root, "f"), None);
+        let mut names = 0;
+        layers
+            .readdir(root, 0, &mut |_, _, _| {
+                names += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(names, 0);
     }
 
     /// A stub names the file of its redirect only when its metacopy states

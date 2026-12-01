@@ -1041,7 +1041,10 @@ fn a_container_starts_from_what_the_engine_asked_of_the_driver() {
                 .unwrap();
             let inner = ComposefsDriver::new(
                 db,
-                Arc::new(velarx_storage::FileStore::new(store.join("objects")).unwrap()),
+                Arc::new(
+                    velarx_storage::FileStore::new(velarx_fuse::composefs::pool_dir(&store))
+                        .unwrap(),
+                ),
                 store.join("staging"),
                 velarx_storage::VerityMode::Off,
                 ComposefsOptions::new(ImageServer::new(
