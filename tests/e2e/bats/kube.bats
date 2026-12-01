@@ -233,7 +233,7 @@ spec:
   containers:
   - name: c
     image: $IMAGE
-    command: [sleep, "1000"]
+    command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
     volumeMounts:
     - {name: h, mountPath: /d, subPath: dir}
     - {name: h, mountPath: /etc/app.conf, subPath: app.conf, readOnly: true}
@@ -296,11 +296,11 @@ spec:
   containers:
   - name: c
     image: $IMAGE
-    command: [sleep, "1000"]
+    command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
     ports: [{containerPort: 80, hostPort: $P2}]
   - name: c2
     image: $IMAGE
-    command: [sleep, "1000"]
+    command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
 YAML
     PODMAN_SYSTEMD_UNIT=kube-ksvc.service kc play --tls-verify=false "$WORKDIR/svc.yaml" > /dev/null
     check "play" 0 $?
@@ -862,7 +862,7 @@ spec:
   containers:
   - name: c
     image: $IMAGE
-    command: [sleep, "1000"]
+    command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
 YAML
     local port; port=$(free_port)
     python3 -I -m http.server --bind 127.0.0.1 --directory "$WORKDIR" "$port" > /dev/null 2>&1 &

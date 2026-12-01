@@ -36,9 +36,11 @@ vars () {
     ENVP=(-p Environment=HOME="$WORKDIR/home" -p Environment=XDG_RUNTIME_DIR="$WORKDIR/run")
     SH=("$BIN/velarx" --config "$CONF")
     ENGINE=(env HOME="$WORKDIR/home" XDG_RUNTIME_DIR="$WORKDIR/run" "$BIN/velarx" --config "$CONF")
-    RUN=(container run -d --replace --rm --sdnotify=conmon --tls-verify=false)
+    # (--stop-timeout 1: the commands of the containers ignore SIGTERM, a
+    # stop of their units kills them after a second, not after ten)
+    RUN=(container run -d --replace --rm --sdnotify=conmon --tls-verify=false --stop-timeout 1)
     NIMG=localhost/velarx-notify:1
-    NRUN=(container run -d --replace --rm --network none --log-driver=passthrough)
+    NRUN=(container run -d --replace --rm --network none --log-driver=passthrough --stop-timeout 1)
 }
 
 setup () {
@@ -98,6 +100,10 @@ setup_file () {
         skip_unless_root
     else
         skip_unless_systemd_user
+        # (systemctl asks the manager of $XDG_RUNTIME_DIR, systemd-run --wait
+        # the one on the session bus: under su that bus is the caller's, of
+        # another user; without it both ask the manager of the directory)
+        unset DBUS_SESSION_BUS_ADDRESS
     fi
     export E2E_DIR; E2E_DIR=$(cd "$BATS_TEST_DIRNAME/.." && pwd)
     export BIN; BIN=$(realpath "${BIN:-${VELARX_BINDIR:-target/debug}}")
@@ -603,13 +609,14 @@ else:
     # --no-monitor: the unit's main process is velarx, WATCHDOG_PID is its pid.
     unit "$P-t18c" -p WatchdogSec=3 -- "${SH[@]}" container run --replace --rm --network none --no-monitor \
         --log-driver=passthrough --name t18c --sdnotify=container "$NIMG" \
-        sh -c 'echo "usec=$WATCHDOG_USEC"; systemd-notify --ready; while :; do systemd-notify WATCHDOG=1; sleep 1; done'
+        sh -c 'trap "exit 0" TERM; echo "usec=$WATCHDOG_USEC"; systemd-notify --ready; while :; do systemd-notify WATCHDOG=1; sleep 1; done'
     # (a window: the unit lives through several watchdog periods)
     sleep 8
     check "T18 watchdog: --no-monitor keeps the unit alive too" active "$(prop "$P-t18c" ActiveState)"
     check "T18 watchdog: --no-monitor passes the period" "usec=3000000" \
         "$("${JCTL[@]}" -u "$P-t18c.service" -o cat --no-pager | grep -o '^usec=.*' | head -1)"
     "${SCTL[@]}" stop "$P-t18c.service"
+    check "T18 watchdog: --no-monitor stops at SIGTERM" success "$(prop "$P-t18c" Result)"
 }
 
 @test "the server never takes a socket from a client" {
@@ -647,7 +654,7 @@ except socket.timeout: print("nothing")
         > "$WORKDIR/rest.log" 2>&1 3>&- &
     rest=$!
     e2e_wait_path "$WORKDIR/rest.sock"
-    curl -s -m 20 --unix-socket "$WORKDIR/rest.sock" 'http://d/v5.0.0/libpod/generate/tg/systemd?useName=true' > "$WORKDIR/gen.json"
+    curl -s -m 20 --unix-socket "$WORKDIR/rest.sock" 'http://d/v5.0.0/libpod/generate/tg/systemd?useName=true&stopTimeout=1' > "$WORKDIR/gen.json"
     kill "$rest" 2> /dev/null; wait "$rest" 2> /dev/null
     python3 -I - "$WORKDIR/gen.json" > "$WORKDIR/gen.props" << 'EOT'
 import json, sys

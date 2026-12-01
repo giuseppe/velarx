@@ -119,7 +119,7 @@ EOT
 [Container]
 GlobalArgs=--config $CONF
 Image=$IMAGE
-PodmanArgs=--tls-verify=false
+PodmanArgs=--tls-verify=false --stop-timeout 1
 Network=$P-net.network
 Volume=$P-vol.volume:/data
 Exec=sh -c 'echo hello-quadlet > /data/f; echo hello-quadlet; exec sleep inf'
@@ -130,7 +130,7 @@ EOT
 [Container]
 GlobalArgs=--config $CONF
 Image=$IMAGE
-PodmanArgs=--tls-verify=false
+PodmanArgs=--tls-verify=false --stop-timeout 1
 Network=none
 Notify=healthy
 HealthCmd=test -e /tmp/ok
@@ -151,7 +151,7 @@ EOT
 [Container]
 GlobalArgs=--config $CONF
 Image=$IMAGE
-PodmanArgs=--tls-verify=false
+PodmanArgs=--tls-verify=false --stop-timeout 1
 Pod=$P-pod.pod
 Exec=sleep inf
 [Service]
@@ -170,7 +170,7 @@ spec:
   containers:
   - name: main
     image: $IMAGE
-    command: ["sleep", "inf"]
+    command: ["sh", "-c", "trap 'exit 0' TERM; sleep inf & wait"]
 EOT
     cat > "$WORKDIR/quadlet/$P-k.kube" <<EOT
 [Kube]
@@ -201,7 +201,7 @@ EOT
 [Container]
 GlobalArgs=--config $CONF
 Image=$IMAGE
-PodmanArgs=--tls-verify=false
+PodmanArgs=--tls-verify=false --stop-timeout 1
 Network=none
 Mount=type=artifact,source=$ART,destination=/artifacts
 Exec=sh -c 'cat /artifacts; exec sleep inf'

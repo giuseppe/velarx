@@ -276,6 +276,31 @@ opt-level = 3
 [profile.dev.package.zlib-rs]
 opt-level = 3
 
+# The cores whose tests walk every input up to a size (every string of a
+# few bytes, every table of a few rows): unoptimized, they were half of
+# the time of `cargo test`.  The checks of a debug build (overflow, debug
+# assertions) stay on: opt-level does not change them.
+[profile.dev.package.velarx-ref-core]
+opt-level = 3
+
+[profile.dev.package.velarx-bpf-core]
+opt-level = 3
+
+[profile.dev.package.velarx-user-core]
+opt-level = 3
+
+[profile.dev.package.velarx-endpoint-core]
+opt-level = 3
+
+[profile.dev.package.velarx-revoke-core]
+opt-level = 3
+
+[profile.dev.package.velarx-send-core]
+opt-level = 3
+
+[profile.dev.package.velarx-chunk-core]
+opt-level = 3
+
 # Size first: the crates on the hot paths of a pull (hashing, inflate, the
 # QUIC transport of the peers and its runtime) keep opt-level 3.  zstd,
 # sqlite and openssl are system libraries.

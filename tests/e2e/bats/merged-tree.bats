@@ -6,12 +6,12 @@
 # The checks are in tests/integration/merged_tree_tests.rs.  Rootless; nothing is
 # mounted.
 #
-#   VELARX_BINDIR=target/debug bats tests/e2e/bats/merged-tree.bats
+#   make e2e-bin && VELARX_BINDIR=target/e2e-bin bats tests/e2e/bats/merged-tree.bats
 #
 # MERGED_TREE_IMAGES: the images, separated by spaces (default
 # $E2E_REGISTRY/alpine:chunked); MERGED_TREE_TEST: the test binary of
-# `cargo test --test integration --no-run` (default: the one cargo says it
-# builds, wherever its build layout puts it).
+# `cargo test --test integration --no-run` (default: `integration` of
+# VELARX_BINDIR, where `make e2e-bin` copies it; nothing is built here).
 #
 # With CFSCTL (the `cfsctl` of composefs-rs) and skopeo, the digest of the
 # merged EROFS velarx computes for a sealed manifest is also compared with
@@ -110,9 +110,8 @@ setup_file () {
         command -v $t > /dev/null || skip "no $t"
     done
     BIN=$(realpath "${BIN:-${VELARX_BINDIR:-target/debug}}")
-    export MERGED_TREE_TEST=${MERGED_TREE_TEST:-$(cd "$BATS_TEST_DIRNAME/../../.." && cargo test --offline --test integration --no-run --message-format=json 2> /dev/null |
-        python3 -I -c 'import json, sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])')}
-    [ -x "$MERGED_TREE_TEST" ] || skip "cannot build the test binary (cargo test --test integration --no-run)"
+    export MERGED_TREE_TEST=${MERGED_TREE_TEST:-$BIN/integration}
+    [ -x "$MERGED_TREE_TEST" ] || skip "no test binary $MERGED_TREE_TEST (make e2e-bin, or MERGED_TREE_TEST=the binary of cargo test --test integration --no-run)"
     e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     mkdir -p "$XDG_DATA_HOME"

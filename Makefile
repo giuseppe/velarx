@@ -21,7 +21,7 @@
 #. VELARX_BINDIR  the binaries the end to end tests run (default DEBUGDIR); point it at
 #.              a copy of the binaries when another build may replace them meanwhile
 #. T            e2e: the bats files to run, space separated (T="run-lifecycle kube"); all if empty
-#. E2E_JOBS     e2e: files run side by side (default 6; e2e-rootless 5)
+#. E2E_JOBS     e2e: files run side by side (default 6; e2e-rootless 10)
 #. E2E_BINDIR   test, test-full: the copy of the debug binaries the bats files run while cargo
 #.              builds again (default $CARGO_TARGET_DIR/e2e-bin, else target/e2e-bin)
 #. P2P_LOCK     e2e-p2p: the lock file held by every peer-to-peer run of the machine (/var/tmp/p2p-rig.lock)
@@ -72,12 +72,12 @@
 # The tests, in two tiers (CONTRIBUTING.md says when each runs):
 #
 #   make test        # the quick tier, once per series of changes: fmt-check,
-#                    # clippy, check (also with --features fuzzing), the
+#                    # clippy, check-fuzzing (clippy checks the rest), the
 #                    # debug build, then side by side the unit tests
 #                    # (test-unit: cargo test, velarx-api's) and the
 #                    # rootless bats files (e2e-rootless)
 #   make test-full   # everything, before a push to GitHub or nightly: the
-#                    # lint tools (no build), clippy, check, one build,
+#                    # lint tools (no build), clippy, check-fuzzing, one build,
 #                    # then side by side the cargo tests of every package
 #                    # with the waiting ones and fs-verity (VELARX_VERITY_DIR),
 #                    # the fuzz corpora, the rootless bats files, the p2p
@@ -160,7 +160,7 @@ USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-a
 .PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-kube build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
-	test test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests critest-root cri-kubelet test-workspace test-all \
+	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests critest-root cri-kubelet test-workspace test-all \
 	test-fuzz-corpus e2e e2e-bin e2e-rootless e2e-root e2e-p2p p2p-rig e2e-list fuzz fuzz-list fuzz-all \
 	coverage \
 	check-dco audit licenses ci bench-startup perf-compare test-perf-compare dist clean setup-env unsetup-env
@@ -284,8 +284,13 @@ rustdoc-check: ## cargo doc of the workspace; a broken or private intra-doc link
 
 check: ## cargo check of every target of the workspace, also with --features fuzzing, and of the thin client
 	$(CARGO) check --workspace --all-targets $(CARGOFLAGS)
-	$(CARGO) check --workspace --all-targets --features fuzzing $(CARGOFLAGS)
+	$(MAKE) check-fuzzing
 	$(CARGO) check -p velarx-bin --no-default-features --bin velarx-client $(CARGOFLAGS)
+
+# What check adds to clippy: clippy checks the same targets (clippy-driver
+# cannot reuse what rustc checked, so the two do not share their work).
+check-fuzzing: ## cargo check of every target of the workspace with --features fuzzing
+	$(CARGO) check --workspace --all-targets --features fuzzing $(CARGOFLAGS)
 
 # ---- install ----
 
@@ -354,16 +359,19 @@ uninstall: ## remove what install laid out (DESTDIR/PREFIX as for install)
 # ---- tests ----
 
 # The bats files run a copy of the binaries (E2E_BINDIR): the cargo tests
-# that run beside them build the binaries again, with the features of the
-# workspace.
-test: ## quick tier, once per series: fmt-check, clippy, check, debug build (and the examples bats files run), then test-unit and e2e-rootless side by side
+# build the binaries again, with the features of the workspace.  They are
+# built before the bats files start, with every CPU; beside the bats files
+# they only run.
+test: ## quick tier, once per series: fmt-check, clippy, check-fuzzing, debug build (and the examples bats files run), then test-unit and e2e-rootless side by side
 	$(MAKE) fmt-check
 	$(MAKE) clippy
-	$(MAKE) check
+	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
 	$(CARGO) build --examples $(CARGOFLAGS)
 	$(MAKE) e2e-bin
 	$(MAKE) e2e-man VELARX_BINDIR=$(E2E_BINDIR)
+	$(CARGO) test --no-run $(CARGOFLAGS)
+	$(CARGO) test -p velarx-api --no-run $(CARGOFLAGS)
 	$(MAKE) -O -j2 test-unit e2e-rootless VELARX_BINDIR=$(E2E_BINDIR)
 
 test-unit: ## the unit tests and the integration binary (cargo test of the default members) and velarx-api's (TESTARGS=filter)
@@ -380,7 +388,7 @@ test-unit: ## the unit tests and the integration binary (cargo test of the defau
 test-full: ## everything, before a push to GitHub or nightly (LEAN=0 leaves out the Lean proofs; VELARX_VERITY_DIR: a directory with fs-verity)
 	$(MAKE) -O -j fmt-check reuse issue-refs features-check patches-check deps-check docs-check
 	$(MAKE) clippy
-	$(MAKE) check
+	$(MAKE) check-fuzzing
 	$(MAKE) build-debug
 	$(CARGO) build --examples $(CARGOFLAGS)
 	$(MAKE) e2e-bin
@@ -442,6 +450,23 @@ test-fuzz-corpus: ## replay and mutate the fuzz corpora without cargo-fuzz (the 
 test-verity: ## test-unit with fs-verity: VELARX_VERITY_DIR=dir make test-verity (TESTARGS=filter)
 	@test -d "$(VELARX_VERITY_DIR)" || { echo "make test-verity: VELARX_VERITY_DIR must name a directory on a file system with fs-verity" >&2; exit 2; }
 	VELARX_VERITY_DIR=$(abspath $(VELARX_VERITY_DIR)) $(MAKE) test-unit
+
+# The commands tools/tests-for-diff prints for the files changed since BASE
+# (default origin/main, the work tree included), run one after the other:
+# cargo test of the packages, the bats files of the area, or make test when
+# the change is in code every bats file runs.  The root bats files run only
+# as root (otherwise their command is printed).
+test-diff: ## the tests of the change since BASE (default origin/main): what tools/tests-for-diff prints, run
+	@tools/tests-for-diff $(BASE) | while read -r line; do \
+		case $$line in \
+		"make e2e-root"*) [ "$$(id -u)" = 0 ] || { echo "as root: $$line"; continue; } ;; \
+		make\ * | cargo\ *) ;; \
+		*) echo "$$line"; continue ;; \
+		esac; \
+		case $$line in make\ *) line="$(MAKE) $${line#make }" ;; cargo\ *) line="$(CARGO) $${line#cargo } $(CARGOFLAGS)" ;; esac; \
+		echo "$$line"; \
+		eval "$$line" < /dev/null || exit 1; \
+	done
 
 test-workspace: ## cargo test --workspace: every package, p2p, api and cri included
 	$(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
@@ -509,17 +534,23 @@ e2e-root: e2e-man ## as root (SUDO=... to change how): T's files, else the files
 		$(foreach v,E2E_REGISTRY E2E_TLS_REGISTRY E2E_TLS_CA,$(if $($(v)),$(v)=$($(v)))) \
 		$(if $(T),$(RUNALL),tools/run-bats root $(if $(BATS_ARGS),-- $(BATS_ARGS)))
 
-e2e-rootless: ## every bats file but the p2p ones, as your user, 5 at a time (tools/run-bats rootless)
+e2e-rootless: ## every bats file but the p2p ones, as your user, 10 at a time (tools/run-bats rootless)
 	tools/run-bats rootless $(if $(BATS_ARGS),-- $(BATS_ARGS))
 
 e2e-p2p: ## the p2p bats files, one at a time, holding P2P_LOCK (tools/run-bats p2p)
 	tools/run-bats p2p $(if $(BATS_ARGS),-- $(BATS_ARGS))
 
-e2e-bin: ## copy the debug binaries (and the examples) to E2E_BINDIR, for bats files that run while cargo builds again
+# merged-tree.bats runs checks of the integration tests (cargo test --test
+# integration): their binary, built here with the features of `cargo test`
+# (which then has nothing to build for it), is E2E_BINDIR/integration.
+e2e-bin: ## copy the debug binaries, the examples and the integration test binary to E2E_BINDIR, for bats files that run while cargo builds again
 	rm -rf $(E2E_BINDIR)
 	mkdir -p $(E2E_BINDIR)
 	cp -p --reflink=auto $(wildcard $(addprefix $(DEBUGDIR)/,$(E2E_BINARIES))) $(E2E_BINDIR)/
 	$(if $(wildcard $(DEBUGDIR)/examples),cp -a --reflink=auto $(DEBUGDIR)/examples $(E2E_BINDIR)/)
+	t=$$($(CARGO) test --test integration --no-run --message-format=json $(CARGOFLAGS) | \
+		python3 -I -c 'import json, sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])') && \
+		cp -p --reflink=auto "$$t" $(E2E_BINDIR)/integration
 
 p2p-rig: ## real-process swarm in network namespaces, as root: make p2p-rig [SCENARIO=rollout|holder-loss|certificates|netem|overlay|repull|mute-member|inline] [RIG_ARGS="-n 20"] (tests/p2p-rig)
 	$(SUDO) env VELARX_BINDIR=$(abspath $(VELARX_BINDIR)) tests/p2p-rig/$(or $(SCENARIO),rollout).sh $(RIG_ARGS)
@@ -563,7 +594,7 @@ audit: ## advisories, bans, sources and licenses of the dependencies (needs carg
 licenses: ## only the licenses of the dependencies against deny.toml (needs cargo-deny)
 	$(CARGO) deny --workspace check licenses
 
-ci: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the checks of a change before a merge: the lint tools, make test (fmt-check, clippy, check, debug build, unit tests, rootless bats), docs-commands
+ci: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the checks of a change before a merge: the lint tools, make test (fmt-check, clippy, check-fuzzing, debug build, unit tests, rootless bats), docs-commands
 	$(MAKE) test
 	$(MAKE) docs-commands VELARX_BINDIR=$(E2E_BINDIR)
 

@@ -112,6 +112,18 @@ monitors () {
 }
 # the engine service of the store, if one runs
 service () { e2e_service_pid "$SOCKDIR/sh.sock"; }
+# started_service N: the pid of the Nth engine service of the store, from
+# its log, once it has started (30 s at most).  A service with nothing to
+# do leaves 2 s after it served, sooner than a look at every process of a
+# busy host may find it.
+started_service () {
+    e2e_wait_line "$SOCKDIR/service.log" 'Starting velarx daemon' 30 "$1" &&
+        sed -n 's/.*Starting velarx daemon (pid \([0-9]*\)).*/\1/p' "$SOCKDIR/service.log" | sed -n "${1}p"
+}
+# the engine services of the store that started so far, gone or not
+started_services () {
+    sed -n 's/.*Starting velarx daemon (pid \([0-9]*\)).*/\1/p' "$SOCKDIR/service.log" 2> /dev/null
+}
 # the one socket the containers of the store ask
 PROXY_DIR=image-fetch
 ppid_of () { awk '/^PPid:/ {print $2}' "/proc/$1/status" 2> /dev/null; }
@@ -124,7 +136,7 @@ sockets_of () { ls -l "/proc/$1/fd" 2> /dev/null | grep -c 'socket:'; }
     rc=$?
     [ $rc = 0 ] || sed "s/^/# /" "$WORKDIR/pull.log"
     check "a lazy pull" 0 $rc
-    svc=$(service)
+    svc=$(started_service 1)
     check_match "the command started the engine service" "^[0-9]+$" "$svc"
     id=$(ls "$WORKDIR/store/staging/pulls" 2> /dev/null | grep -v '^\.' | head -1)
     # the service finishes alone (no command waits for it): 120 s at most
@@ -186,11 +198,12 @@ sockets_of () { ls -l "/proc/$1/fd" 2> /dev/null | grep -c 'socket:'; }
 }
 
 @test "the engine service killed: the next command starts one that binds the same socket, and the image servers ask it" {
-    local svc next log served
+    local svc next log served started
     svc=$(service)
     [ -n "$svc" ] || { echo "FAIL no engine service" >&2; exit 1; }
     log=$SOCKDIR/service.log
     served=$(grep -c "lazy pulls are served on" "$log")
+    started=$(started_services | wc -l)
     kill -KILL "$svc"
     e2e_wait_exit "$svc" 10
     # (any command of the store starts another one for the pull, which
@@ -198,18 +211,19 @@ sockets_of () { ls -l "/proc/$1/fd" 2> /dev/null | grep -c 'socket:'; }
     vx image pulls -q > /dev/null 2>&1
     e2e_wait_line "$log" "lazy pulls are served on" 30 $((served + 1))
     check "a new service binds the same socket" 0 $?
-    next=$(service)
+    # (it completes the pull, which the containers use, and leaves soon)
+    next=$(started_service $((started + 1)))
     check_match "another service" "^[0-9]+$" "$([ "$next" != "$svc" ] && echo "$next")"
     check_match "lz2 reads more files" "^[0-9a-f]{64}" "$(vx container exec lz2 sh -c 'find /usr /lib /bin -type f | tail -50 | xargs sha256sum' 2>&1)"
 }
 
 @test "the containers end and the pull completes; the service leaves with its socket" {
-    local i p svc
-    svc=$(service)
+    local i p
     for i in 1 2 3; do vx container rm -t 0 -f "lz$i" > /dev/null 2>&1; done
     vx image complete "$IMAGE" > /dev/null 2>&1
     check "the pull is complete" "" "$(vx image pulls -q)"
-    [ -z "$svc" ] || e2e_wait_exit "$svc" 60
+    # (the one that ran, or one the completion started)
+    for p in $(started_services); do e2e_wait_exit "$p" 60; done
     check "the service left" "" "$(service)"
     for p in $(fetchers); do e2e_wait_exit "$p" 60; done
     check "no fetcher once the pull is complete" "" "$(fetchers)"

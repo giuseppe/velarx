@@ -11,7 +11,7 @@
 # (default E2E_JOBS, else 6) of them at a time, each in its own `bats` (the
 # tests of a file run in order).  Not `bats --jobs`: that has no timeout per
 # file, no order and no way to keep unit.bats away from the files that
-# reload the user manager, or to run a file alone as root (ALONE below).
+# reload the user manager, or to run a file alone (ALONE below).
 # At the end a table gives each file's result, time and tests passed,
 # failed and skipped.  The tests that need what this machine lacks
 # (root, podman's sources, velarx-p2p...) skip themselves; the files that
@@ -61,14 +61,16 @@ mkdir -p "$LOGDIR"
 # file; then the others in the order given (of their names by default).
 # The files that reload the user manager come first of all: unit.bats waits
 # for them.
-LONGEST="quadlet units engine engine-api unit api/* run-* kube build-loop userns/* userns-tree"
+LONGEST="quadlet units engine engine-api unit races races-shared api/* run-* logs-follow cli-compat pod-parity flags kube build-loop userns/* userns-tree"
 # unit.bats times its units' start (TimeoutStartSec): a daemon-reload of the
 # manager in the middle cuts the extension, so the files that reload it end
 # before unit.bats starts.
 declare -A AFTER=([unit]="quadlet units engine engine-api")
-# As root, the files that run with no other file at the same time, first of
-# all: inotify.bats counts the inotify instances of every process of the
-# user and runs 150 containers.  The other root files share nothing of the
+# The files that run with no other file at the same time, first of all:
+# inotify.bats counts the inotify instances of every process of the user
+# and starts 100 containers at once (150 as root), whose keyrings take most
+# of the keys a user may have (kernel.keys.maxkeys, 200): beside the other
+# files the starts fail with EDQUOT.  The other root files share nothing of the
 # host but what is made to be shared (the nftables table, the lock of the
 # root engines): every file has its own bridge and subnets
 # (e2e_bridge_toml of helpers.bash), and the units and ports it makes have
@@ -92,9 +94,9 @@ mapfile -t names < <(printf '%s\n' "${names[@]}" | awk '!seen[$0]++')
 for n in "${names[@]}"; do
     [ -f "$BATSDIR/$n.bats" ] || { echo "no tests/e2e/bats/$n.bats" >&2; exit 2; }
 done
-# alone: whether the file NAME runs alone (as root)
+# alone: whether the file NAME runs alone
 alone () {
-    [ "$(id -u)" = 0 ] && printf '%s\n' $ALONE | grep -qx "$1"
+    printf '%s\n' $ALONE | grep -qx "$1"
 }
 SCRIPTS=()
 for n in "${names[@]}"; do alone "$n" && SCRIPTS+=("$n"); done

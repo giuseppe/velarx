@@ -253,7 +253,7 @@ teardown_file () {
 
 @test "run: the client is the engine, no waiter" {
     restore
-    "$SH" container run --rm --name t2 "$IMAGE" sh -c 'echo up; exec sleep 20' 3>&- > "$WORKDIR/t2.out" 2>&1 &
+    "$SH" container run --rm --name t2 "$IMAGE" sh -c 'trap "exit 0" TERM; echo up; sleep 20 & wait' 3>&- > "$WORKDIR/t2.out" 2>&1 &
     CLIENT=$!
     e2e_wait_line "$WORKDIR/t2.out" '^up$' 30 || e2e_die "the container did not start within 30 s"
     mon=$(monitor_of t2)

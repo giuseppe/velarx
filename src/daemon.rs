@@ -532,7 +532,7 @@ async fn run_daemon(
     });
     let config = Arc::new(config);
 
-    info!("Starting velarx daemon");
+    info!("Starting velarx daemon (pid {})", std::process::id());
 
     // The signals that stop the daemon, from now on: a client may connect
     // to the socket (and a test or a script stop the daemon) before it is

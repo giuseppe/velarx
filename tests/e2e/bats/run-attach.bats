@@ -151,7 +151,9 @@ ex_gone () {
 
 # Many clients, a big output, a client that goes away.
 @test "many attached clients, a client that goes away" {
-    sh_ container run -d --name ac --network none "$IMAGE" sh -c 'sleep 1; i=0; while [ $i -lt 5000 ]; do echo line-$i; i=$((i+1)); done; sleep 1' > /dev/null
+    # (its log in a file: the journal's rate limit is shared by every
+    # process of the user, see run-engine.bats)
+    sh_ container run -d --name ac --network none --log-driver k8s-file "$IMAGE" sh -c 'sleep 1; i=0; while [ $i -lt 5000 ]; do echo line-$i; i=$((i+1)); done; sleep 1' > /dev/null
     "$SH" container attach --no-stdin ac > "$WORKDIR/ac1.out" 3>&- &
     p1=$!
     "$SH" container attach --no-stdin ac > "$WORKDIR/ac2.out" 3>&- &

@@ -4,10 +4,13 @@
 # tests/e2e/run-all.sh, which runs them side by side, prints a table of the
 # results at the end and exits 1 when a file failed:
 #
-#   tools/run-bats rootless [-j JOBS] [-- BATS_ARGS...]   # every file but the p2p ones, 5 at a time
+#   tools/run-bats rootless [-j JOBS] [-- BATS_ARGS...]   # every file but the p2p ones, 10 at a time
 #   tools/run-bats root [-j JOBS] [-- BATS_ARGS...]       # as root: the files with root tests, 6 at a time
 #   tools/run-bats p2p [-- BATS_ARGS...]                  # the p2p files, one at a time, under P2P_LOCK
 #   tools/run-bats list rootless|root|p2p                 # the names of the files of a run
+#
+# A rootless file mostly waits for its containers (half a CPU on
+# average): ten run side by side.
 #
 # As root the files share the host (its bridges, its service manager, its
 # cgroups); run-all.sh runs the ones that must be alone (ALONE) with no other
@@ -72,7 +75,7 @@ case $kind in
 rootless)
     [ "$(id -u)" != 0 ] || { echo "tools/run-bats rootless: run it as a user, not as root" >&2; exit 2; }
     mapfile -t names < <(rootless_files)
-    exec "$RUNALL" -j "${jobs:-${E2E_JOBS:-5}}" "${names[@]}" "$@"
+    exec "$RUNALL" -j "${jobs:-${E2E_JOBS:-10}}" "${names[@]}" "$@"
     ;;
 root)
     [ "$(id -u)" = 0 ] || { echo "tools/run-bats root: run it as root" >&2; exit 2; }

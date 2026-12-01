@@ -27,12 +27,14 @@ instances_of () {
     echo "$n"
 }
 
-# The instances of all the processes of this user.
-instances_of_user () {
-    local n=0 p
-    for p in $(ps -u "$(id -u)" -o pid=); do
+# The instances of all the processes of the store of the file (the engine,
+# the monitors, the helpers): not of the other processes of the user, which
+# make and close instances meanwhile (other root jobs of the host).
+instances_of_store () {
+    local n=0 p _
+    while read -r p _; do
         n=$((n + $(instances_of "$p")))
-    done
+    done < <(e2e_store_processes "$WORKDIR")
     echo "$n"
 }
 
@@ -59,16 +61,15 @@ monitor_instances () {
 @test "as root 150 containers run with the default limit of inotify instances" {
     skip_unless_root
     local before after i n=${E2E_INOTIFY_CONTAINERS:-150}
-    before=$(instances_of_user)
+    before=$(instances_of_store)
     for i in $(seq $n); do
         sh_ container run -d --name many$i --network none "$IMAGE" sleep 1000 > /dev/null 2> "$WORKDIR/many.err" ||
             { echo "container $i" >&2; cat "$WORKDIR/many.err" >&2; exit 1; }
     done
-    after=$(instances_of_user)
-    echo "# instances of the user: $before before, $after after $n containers" >&3
+    after=$(instances_of_store)
+    echo "# instances of the store: $before before, $after after $n containers" >&3
     check_match "inotify instances of the monitors" "^0$" "$(monitor_instances)"
-    # (the other programs of the user make and close instances meanwhile)
-    check "growth of the instances of the user below 10" 1 "$((after - before < 10))"
+    check "growth of the instances of the store below 10" 1 "$((after - before < 10))"
     for i in $(seq $n); do
         sh_ container rm -f -t 0 many$i > /dev/null
     done

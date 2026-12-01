@@ -3,9 +3,10 @@
 """Waits of the end to end tests that an event ends, with no loop of sleeps.
 
   wait.py ready SOCKET LIMIT   bind the datagram socket SOCKET and print
-                               "bound"; then print "ready" when a process
-                               notifies READY=1 on it (sd_notify), exit 1
-                               after LIMIT seconds
+                               "bound"; read the pid of the process from
+                               stdin; then print "ready" when it notifies
+                               READY=1 on SOCKET (sd_notify), exit 1 when
+                               it ends first or after LIMIT seconds
   wait.py path PATH LIMIT [PID]
                                until PATH exists (inotify on its directory);
                                with PID, fail as soon as that process ends
@@ -79,12 +80,32 @@ def ready(sock_path, limit):
         os.unlink(sock_path)
     s.bind(sock_path)
     print("bound", flush=True)
+    # (the pid of the process that was started, on stdin: when it ends
+    # without READY=1 the wait ends too, not at the limit)
+    pid = sys.stdin.readline().strip()
+    try:
+        pidfd = os.pidfd_open(int(pid))
+    except (ProcessLookupError, ValueError):
+        pidfd = None
     deadline = time.monotonic() + limit
-    while wait_fd(s, deadline):
-        if b"READY=1" in s.recv(4096):
-            print("ready", flush=True)
-            return 0
-    return timed_out("no READY=1 on " + sock_path, limit)
+    ended = pidfd is None
+    while True:
+        if ended:
+            r = select.select([s], [], [], 0)[0]
+        else:
+            r = select.select([s, pidfd], [], [], max(deadline - time.monotonic(), 0))[0]
+        if s in r:
+            if b"READY=1" in s.recv(4096):
+                print("ready", flush=True)
+                return 0
+        elif ended:
+            print("wait.py: the process %s ended without READY=1 on %s" % (pid, sock_path), file=sys.stderr)
+            return 1
+        elif not r:
+            return timed_out("no READY=1 on " + sock_path, limit)
+        else:
+            # (it ended: what it sent before is still read)
+            ended = True
 
 
 def path(p, limit, pid=None):

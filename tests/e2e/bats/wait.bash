@@ -88,7 +88,7 @@ e2e_wait_unit_state () {
 # e2e_spawn_ready PIDVAR COMMAND...: COMMAND runs in the background with
 # NOTIFY_SOCKET set (as a service of systemd would have it), its output
 # appended to E2E_SPAWN_LOG; returns once it said READY=1 (30 s at most),
-# with its pid in PIDVAR.
+# with its pid in PIDVAR; fails as soon as it ends without saying it.
 e2e_spawn_ready () {
     local var=$1 sock line rfd
     shift
@@ -101,6 +101,7 @@ e2e_spawn_ready () {
     read -r -u "$rfd" line
     NOTIFY_SOCKET=$sock "$@" >> "${E2E_SPAWN_LOG:-/dev/null}" 2>&1 3>&- {rfd}>&- &
     printf -v "$var" %s "$!"
+    echo "$!" >&"${E2E_READY[1]}"
     read -r -u "$rfd" line
     exec {rfd}<&-
     rm -f "$sock"

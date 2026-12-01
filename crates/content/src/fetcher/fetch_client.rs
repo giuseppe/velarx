@@ -793,7 +793,9 @@ mod tests {
             std::io::BufReader::new(out)
                 .lines()
                 .map_while(Result::ok)
-                .any(|line| line == SERVING)
+                // (one test thread: the line starts with libtest's
+                // "test NAME ... ")
+                .any(|line| line.ends_with(SERVING))
         })
         .await
         .unwrap();

@@ -51,6 +51,8 @@ AREAS=(
     "crates/tarsplit/:images layer-digests sha512-*"
     "crates/tarsplit-header/:images layer-digests"
     "systemd/:unit units quadlet engine engine-api reboot"
+    "tools/tests-for-diff:test-diff"
+    "Makefile:test-diff"
 )
 # prefixes whose code every file runs: the whole tier
 EVERYTHING="src/ crates/bin/ crates/core/ crates/runtime/ crates/config/ crates/db/ crates/wire/ crates/base/ crates/sys/

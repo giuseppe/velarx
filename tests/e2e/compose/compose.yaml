@@ -2,12 +2,13 @@
 # The project of tests/e2e/bats/api/compose.bats: a database with a health check,
 # a web service built from a context that waits for it, a network with an
 # alias, a named volume shared by both, an environment file, a published
-# port, restart policies and a service of a profile.
+# port, restart policies and a service of a profile.  The commands end at
+# SIGTERM: a stop or a down does not wait the stop timeout.
 name: vxcompose
 services:
   db:
     image: ${E2E_IMAGE:-localhost:5000/alpine:chunked}
-    command: ["sh", "-c", "touch /tmp/ready; echo db-ready; exec sleep 3600"]
+    command: ["sh", "-c", "touch /tmp/ready; echo db-ready; trap 'exit 0' TERM; sleep 3600 & wait"]
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
       interval: 1s
@@ -43,7 +44,7 @@ services:
     restart: on-failure
   debug:
     image: ${E2E_IMAGE:-localhost:5000/alpine:chunked}
-    command: ["sleep", "3600"]
+    command: ["sh", "-c", "trap 'exit 0' TERM; sleep 3600 & wait"]
     profiles: ["debug"]
 networks:
   backend: {}

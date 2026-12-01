@@ -120,7 +120,7 @@ teardown_file () {
     # The unit's main process is the monitor, read from --conmon-pidfile once
     # `run -d` returned.
     unit "$P-f1" forking -p PIDFile="$PIDS/f1.pid" -- "${SH[@]}" container run -d --network none --replace \
-        --tls-verify=false --name pf1 --conmon-pidfile "$PIDS/f1.pid" --pidfile "$PIDS/f1.init" \
+        --tls-verify=false --stop-timeout 1 --name pf1 --conmon-pidfile "$PIDS/f1.pid" --pidfile "$PIDS/f1.init" \
         "$IMAGE" sleep inf
     check "forking unit starts" 0 $?
     check "the unit is active" active "$(prop "$P-f1" ActiveState)"
@@ -160,7 +160,7 @@ teardown_file () {
         PODPIDS=/run/$P
         mkdir -p "$PODPIDS"
     fi
-    api -d "{\"name\": \"$P-pod\", \"infra_image\": \"$IMAGE\", \"infra_command\": [\"sleep\", \"inf\"],
+    api -d "{\"name\": \"$P-pod\", \"infra_image\": \"$IMAGE\", \"infra_command\": [\"sh\", \"-c\", \"trap 'exit 0' TERM; sleep inf & wait\"],
         \"infra_conmon_pid_file\": \"$PODPIDS/pod.pid\", \"netns\": {\"nsmode\": \"none\"}}" \
         http://d/v4.0.0/libpod/pods/create > "$WORKDIR/pod.json"
     check "pod create (podman API)" 1 "$(grep -c '"Id"' "$WORKDIR/pod.json")"

@@ -4486,7 +4486,9 @@ mod tests {
             .unwrap();
         let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        while line.trim() != "held" {
+        // (one test thread: libtest writes "test NAME ... " before the
+        // test runs, on the line "held" ends)
+        while !line.trim_end().ends_with("held") {
             line.clear();
             assert!(out.read_line(&mut line).unwrap() > 0, "the holder ended");
         }
