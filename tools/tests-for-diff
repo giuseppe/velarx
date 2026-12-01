@@ -47,6 +47,7 @@ AREAS=(
     "crates/storage/:stores storage-driver composefs verity verity-* images system-check rmi-store"
     "crates/content/:stores composefs verity verity-* system-check"
     "crates/overlay-core/:composefs merged-tree verity"
+    "crates/mount-core/:composefs verity verity-*"
     "crates/tarsplit/:images layer-digests sha512-*"
     "crates/tarsplit-header/:images layer-digests"
     "systemd/:unit units quadlet engine engine-api reboot"

@@ -32,6 +32,7 @@ velarx-composefs = { path = "../composefs" }
 velarx-nsid = { path = "../nsid" }
 velarx-lazy-core = { path = "../lazy-core" }
 velarx-plan-core = { path = "../plan-core" }
+velarx-mount-core = { path = "../mount-core" }
 velarx-netkernel = { path = "../netkernel" }
 velarx-netdetach = { path = "../netdetach" }
 velarx-base = { path = "../base" }

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-mount-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "How the engine stacks the layers a storage driver answers: where the id mapping is, what enforces the digests, and where a layer's directory may be"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes, flags and counts: no dependency, no I/O.  The
+# engine (`velarx-core`, storage_driver/overlay.rs) asks it before it makes
+# the overlay of a root file system or of an image mount; the descriptors,
+# the mount options and the mount itself stay there and in `velarx-runtime`.
+
+[lib]
+name = "velarx_mount_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
