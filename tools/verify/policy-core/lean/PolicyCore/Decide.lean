@@ -34,11 +34,11 @@ theorem counts_is (rule : Rule) (intended : Ref) (fact : Fact) :
       step as ⟨ r, hr ⟩
       simpa using hr
 
-/-- `time_of` returns. -/
+/-- `time_of` answers the time of the fact (0 for a fact that is not verified). -/
 @[step]
-theorem time_of_returns (fact : Fact) : time_of fact ⦃ _ => True ⦄ := by
+theorem time_of_is (fact : Fact) : time_of fact ⦃ t => t.val = TimeOf fact ⦄ := by
   unfold time_of
-  cases fact <;> simp
+  cases fact <;> simp [TimeOf]
 
 /-- What the loop of `newest` has found among the facts before the position `i`: when it has
 found nothing, no fact before `i` satisfies the rule; when it has found the fact `j`, that is a

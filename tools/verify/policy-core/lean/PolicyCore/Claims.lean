@@ -13,6 +13,7 @@
 -- show that what it says is enough for what we want to say".
 import PolicyCore.Precheck
 import PolicyCore.Pick
+import PolicyCore.Signed
 open Aeneas Aeneas.Std Result velarx_policy_core
 namespace PolicyCore
 
@@ -183,6 +184,17 @@ theorem precheck_refusal_is_kept_by_decide : PrecheckRefusalIsKeptByDecide := by
         fun is_must => some_signature (must_have is_must)⟩
       rw [this] at is_refuse
       cases is_refuse
+
+/-- `used` names the newest signature of each signature requirement (Signed.lean). -/
+theorem used_names_the_newest_signature_of_each_requirement :
+    UsedNamesTheNewestSignatureOfEachRequirement :=
+  fun mode intended items => WP.spec_mono (decide_keeps mode intended items)
+    (fun _ kept used signed is_accept => (kept used signed is_accept).1)
+
+/-- `signed` is the oldest of the times of those signatures (Signed.lean). -/
+theorem signed_is_the_oldest_of_the_newest : SignedIsTheOldestOfTheNewest :=
+  fun mode intended items => WP.spec_mono (decide_keeps mode intended items)
+    (fun _ kept used signed is_accept => (kept used signed is_accept).2)
 
 /-- `pick` returns on every input: it follows from what it answers. -/
 theorem pick_never_fails : PickNeverFails :=

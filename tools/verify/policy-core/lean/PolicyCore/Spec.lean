@@ -2,8 +2,8 @@
 -- What this file shows: what is proved of crates/policy-core, the decision of the signature
 -- policy of an image, in words and in statements, with no proof.  This file is what a reviewer
 -- reads; Lean checks the rest (the proofs are in Bytes.lean, Scope.lean, Joined.lean,
--- Wildcard.lean, Select.lean, Identity.lean, Decide.lean, Precheck.lean, Pick.lean and
--- Claims.lean).
+-- Wildcard.lean, Select.lean, Identity.lean, Decide.lean, Precheck.lean, Pick.lean,
+-- Signed.lean and Claims.lean).
 --
 -- Why it is needed: a proof is worth what its statement says.  Each statement here is a
 -- `def ... : Prop`: a claim, which `Theorems.lean` asks Lean to prove.  Each has a comment of what
@@ -24,11 +24,8 @@
 --   - what `velarx-signature` does around the decision: reading policy.json, loading the keys,
 --     checking a signature (that a `Fact::Verified` was really verified by a key of the
 --     requirement is the business of the shell), turning the answer into text;
---   - which signature `decide` keeps for a requirement (`used`: the newest, the first of those
---     of one time) and the time it answers (`signed`: the oldest of them); the claims here say
---     when `decide` accepts, not what it reports with the acceptance (the walk in
---     src/rules.rs checks `signed` as the oldest of the newest fact of each requirement; no
---     claim here); and, for `pick`, that the time of a record is true, only what is done with it;
+--   - that the time of a signature is true (`Fact::Verified.time` is what the signer wrote, within
+--     the trust of its key); for `pick`, likewise, only what is done with the time;
 --   - which requirement or which reason a refusal names (`at`, `why`), only that it refuses;
 --   - that the shell gives `precheck` and `decide` the items of the scope `select` chose (or of
 --     the default of the policy);
@@ -79,6 +76,10 @@
 --                                         what it means when a signature is required
 --     PrecheckAcceptIsKeptByDecide        what `precheck` accepts, `decide` accepts
 --     PrecheckRefusalIsKeptByDecide       what `precheck` refuses, `decide` refuses
+--     UsedNamesTheNewestSignatureOfEachRequirement
+--                                         `used`: for each signature requirement, in order, the
+--                                         newest signature that satisfies it (the first of one time)
+--     SignedIsTheOldestOfTheNewest        `signed`: the oldest of their times (0 when none)
 --
 -- Notation:
 --   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic,
@@ -303,6 +304,54 @@ def Acceptable (mode : Mode) (intended : Ref) (items : List Item) : Prop :=
   (∀ item ∈ items, ¬ RefusesByKind mode item ∧ SignaturesSatisfy intended item) ∧
   (mode = Mode.MustBeSigned → ∃ item ∈ items, IsSignatureRequirement item)
 
+/-! ## The signatures an acceptance names -/
+
+/-- The signature requirements of a list of requirements, in their order, each with its rule and the
+facts found for it (the requirements of other kinds are left out). -/
+def SignatureRequirements : List Item → List (Rule × alloc.vec.Vec Fact)
+  | [] => []
+  | Item.Signed rule facts :: rest => (rule, facts) :: SignatureRequirements rest
+  | _ :: rest => SignatureRequirements rest
+
+/-- The time a fact says it was made at (a fact that is not verified has none: 0). -/
+def TimeOf : Fact → Int
+  | Fact.Unverified => 0
+  | Fact.Verified _ _ time => time.val
+
+/-- The fact at the position `i` is the NEWEST of those that satisfy the requirement: it satisfies
+it, no fact that satisfies it is newer, and every fact before it that satisfies it is strictly
+older (so of several of one time the FIRST is the newest). -/
+def IsNewestSatisfying (rule : Rule) (intended : Ref) (facts : alloc.vec.Vec Fact) (i : Std.Usize) :
+    Prop :=
+  ∃ fact, facts.val[i.val]? = some fact ∧ FactSatisfies rule intended fact ∧
+    (∀ (k : Nat) other, facts.val[k]? = some other → FactSatisfies rule intended other →
+      TimeOf other ≤ TimeOf fact) ∧
+    ∀ k < i.val, ∀ other, facts.val[k]? = some other → FactSatisfies rule intended other →
+      TimeOf other < TimeOf fact
+
+/-- The positions in `used` are, one for each requirement of `requirements` and in the same order,
+the newest signature that satisfies it. -/
+def NamesTheNewest (intended : Ref) : List (Rule × alloc.vec.Vec Fact) → List Std.Usize → Prop
+  | [], [] => True
+  | (rule, facts) :: requirements, i :: used =>
+      IsNewestSatisfying rule intended facts i ∧ NamesTheNewest intended requirements used
+  | _, _ => False
+
+/-- The time of the fact at the position `i` of `facts`. -/
+def TimeNamed (facts : alloc.vec.Vec Fact) (i : Std.Usize) : Int :=
+  match facts.val[i.val]? with
+  | some fact => TimeOf fact
+  | none => 0
+
+/-- The times of the signatures that `used` names for `requirements`, in order. -/
+def TimesNamed : List (Rule × alloc.vec.Vec Fact) → List Std.Usize → List Int
+  | (_, facts) :: requirements, i :: used => TimeNamed facts i :: TimesNamed requirements used
+  | _, _ => []
+
+/-- `signed` is the oldest of `times`: one of them, and none is older; with no time at all, 0. -/
+def IsTheOldest (signed : Std.I64) (times : List Int) : Prop :=
+  (times = [] ∧ signed.val = 0) ∨ (signed.val ∈ times ∧ ∀ time ∈ times, signed.val ≤ time)
+
 /-! ## Before any signature is read -/
 
 /-- **`precheck` returns on every input.**  Whatever the mode and the requirements, with or
@@ -352,8 +401,8 @@ Otherwise it answers `Outcome.Refuse ...`.
 This is the whole of when `decide` accepts, in both directions: a refusal is never made when
 the requirements are acceptable, and an acceptance is never made when they are not.
 
-Not said: which signature is `used` for each requirement and the time `signed` (see the top of
-this file); that a fact marked `Verified` was verified (the shell makes the facts). -/
+Not said: which signature is `used` for each requirement and the time `signed` (the two claims
+below); that a fact marked `Verified` was verified (the shell makes the facts). -/
 def DecideAcceptsExactlyTheAcceptable : Prop :=
   ∀ (mode : Mode) (intended : Ref) (items : Slice Item),
     velarx_policy_core.decide mode intended items ⦃ answer =>
@@ -447,6 +496,31 @@ def PrecheckRefusalIsKeptByDecide : Prop :=
       (∃ at_ why, answer = Pre.Refuse at_ why) → ∀ intended : Ref,
         velarx_policy_core.decide mode intended items ⦃ outcome =>
           ∃ at_ why, outcome = Outcome.Refuse at_ why ⦄ ⦄
+
+/-- **`used` names the newest signature of each signature requirement.**  When `decide` accepts,
+`used` has one position for each signature requirement of the list, in the order of the list, and
+the position names, among the facts found for that requirement, the newest one that satisfies it
+(`IsNewestSatisfying`: verified, for the manifest, for a reference its rule accepts; of several
+of the latest time, the first).  A requirement of another kind has no position.
+
+Not said: that the time of a fact is true (the shell makes the facts). -/
+def UsedNamesTheNewestSignatureOfEachRequirement : Prop :=
+  ∀ (mode : Mode) (intended : Ref) (items : Slice Item),
+    velarx_policy_core.decide mode intended items ⦃ answer =>
+      ∀ used signed, answer = Outcome.Accept used signed →
+        NamesTheNewest intended (SignatureRequirements items.val) used.val ⦄
+
+/-- **`signed` is the oldest of the newest.**  When `decide` accepts, `signed` is the oldest, over
+the signature requirements, of the times of the signatures `used` names (the newest that satisfies
+each); it is 0 when there is no signature requirement.  So the time `decide` reports is the time
+the LEAST recent requirement was last satisfied at: a tag is as new as its stalest proof.
+
+Not said: that the time is true; which requirement it comes from. -/
+def SignedIsTheOldestOfTheNewest : Prop :=
+  ∀ (mode : Mode) (intended : Ref) (items : Slice Item),
+    velarx_policy_core.decide mode intended items ⦃ answer =>
+      ∀ used signed, answer = Outcome.Accept used signed →
+        IsTheOldest signed (TimesNamed (SignatureRequirements items.val) used.val) ⦄
 
 /-! ## What a tag names (`pick`) -/
 

@@ -35,6 +35,10 @@ example : PolicyCore.PrecheckAcceptsWhenNothingNeedsASignature :=
   PolicyCore.precheck_accepts_when_nothing_needs_a_signature
 example : PolicyCore.PrecheckLeavesTheDecisionToTheSignatures :=
   PolicyCore.precheck_leaves_the_decision_to_the_signatures
+example : PolicyCore.UsedNamesTheNewestSignatureOfEachRequirement :=
+  PolicyCore.used_names_the_newest_signature_of_each_requirement
+example : PolicyCore.SignedIsTheOldestOfTheNewest :=
+  PolicyCore.signed_is_the_oldest_of_the_newest
 example : PolicyCore.PickNeverFails :=
   PolicyCore.pick_never_fails
 example : PolicyCore.PickNamesWhatTheLatestRecordsSay :=
@@ -67,6 +71,8 @@ example : PolicyCore.PrecheckRefusalIsKeptByDecide :=
 #proved PolicyCore.precheck_never_fails
 #proved PolicyCore.precheck_accepts_when_nothing_needs_a_signature
 #proved PolicyCore.precheck_leaves_the_decision_to_the_signatures
+#proved PolicyCore.used_names_the_newest_signature_of_each_requirement
+#proved PolicyCore.signed_is_the_oldest_of_the_newest
 #proved PolicyCore.pick_never_fails
 #proved PolicyCore.pick_names_what_the_latest_records_say
 #proved PolicyCore.pick_later_record_wins
