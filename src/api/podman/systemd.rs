@@ -34,7 +34,9 @@ pub(crate) struct Options {
     pub restart_policy: String,
     pub restart_sec: u32,
     pub start_timeout: u32,
-    pub stop_timeout: u32,
+    /// The seconds of `stop -t` asked for; none: the container's own stop
+    /// timeout (the infra container's for a pod), as podman's
+    pub stop_timeout: Option<u32>,
     pub container_prefix: String,
     pub pod_prefix: String,
     pub separator: String,
@@ -52,7 +54,7 @@ impl Default for Options {
             restart_policy: "on-failure".into(),
             restart_sec: 0,
             start_timeout: 0,
-            stop_timeout: 10,
+            stop_timeout: None,
             container_prefix: "container".into(),
             pod_prefix: "pod".into(),
             separator: "-".into(),
@@ -148,6 +150,8 @@ pub(crate) struct Unit<'a> {
     pub bound_to: Vec<String>,
     /// The units of the containers of a pod
     pub required: Vec<String>,
+    /// The seconds of its `stop -t`
+    pub stop_timeout: u32,
     pub opts: &'a Options,
     pub version: &'a str,
     pub timestamp: &'a str,
@@ -211,7 +215,7 @@ impl Unit<'_> {
         }
         s += &format!(
             "TimeoutStopSec={}\n",
-            o.stop_timeout.saturating_add(MIN_TIMEOUT_STOP_SEC)
+            self.stop_timeout.saturating_add(MIN_TIMEOUT_STOP_SEC)
         );
         s += &format!("ExecStart={}\n", format_options(&self.start));
         s += &format!("ExecStop={}\n", format_options(&self.stop));
@@ -261,6 +265,15 @@ fn verified_digests(state: &AppState, rec: &ContainerRecord) -> ApiResult<Vec<St
     Ok(digests)
 }
 
+/// The seconds of the `stop -t` of the unit of `rec`: what the client asked
+/// for, else the container's own stop timeout (podman's).
+fn stop_timeout_of(rec: &ContainerRecord, o: &Options) -> ApiResult<u32> {
+    Ok(match o.stop_timeout {
+        Some(t) => t,
+        None => velarx_core::services::stop_settings(&lifecycle::config_of(rec)?).1,
+    })
+}
+
 fn exe_words(exe: &str, rest: &[&str]) -> Vec<String> {
     let mut v: Vec<String> = exe.split(' ').map(str::to_string).collect();
     v.extend(rest.iter().map(|s| s.to_string()));
@@ -282,7 +295,8 @@ fn container_unit<'a>(
         rec.id.clone()
     };
     let service = service_name(&o.container_prefix, &o.separator, &target);
-    let t = o.stop_timeout.to_string();
+    let stop_timeout = stop_timeout_of(rec, o)?;
+    let t = stop_timeout.to_string();
     let mut start = vec!["start".to_string()];
     for digest in verified_digests(state, rec)? {
         start.extend(["--verify-image".to_string(), digest]);
@@ -297,6 +311,7 @@ fn container_unit<'a>(
         run_root: state.config.server.state_dir.display().to_string(),
         bound_to,
         required: Vec::new(),
+        stop_timeout,
         opts: o,
         version: env!("CARGO_PKG_VERSION"),
         timestamp: stamp,
@@ -340,7 +355,7 @@ pub(crate) fn options_of(asked: Asked) -> ApiResult<Options> {
     }
     o.restart_sec = asked.restart_sec.unwrap_or(0);
     o.start_timeout = asked.start_timeout.unwrap_or(0);
-    o.stop_timeout = asked.stop_timeout.unwrap_or(o.stop_timeout);
+    o.stop_timeout = asked.stop_timeout;
     if let Some(v) = asked.container_prefix {
         o.container_prefix = v;
     }
@@ -413,7 +428,8 @@ pub(crate) async fn generate_of(
         ctr_units.push((service, unit.render()));
     }
     required.sort();
-    let t = o.stop_timeout.to_string();
+    let stop_timeout = stop_timeout_of(&infra, &o)?;
+    let t = stop_timeout.to_string();
     let pod_unit = Unit {
         service: pod_service.clone(),
         start: {
@@ -426,6 +442,7 @@ pub(crate) async fn generate_of(
         run_root: state.config.server.state_dir.display().to_string(),
         bound_to: Vec::new(),
         required,
+        stop_timeout,
         opts: &o,
         version: env!("CARGO_PKG_VERSION"),
         timestamp: &stamp,
@@ -438,6 +455,27 @@ pub(crate) async fn generate_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stop timeout of a unit is the container's own unless one is
+    /// asked for, and 10 s for a container that has none (podman's).
+    #[test]
+    fn the_stop_timeout_is_the_containers() {
+        let rec = |t: Option<u32>| ContainerRecord {
+            config: serde_json::to_string(&velarx_runtime::container::ContainerConfig {
+                stop_timeout: t,
+                ..Default::default()
+            })
+            .unwrap(),
+            ..Default::default()
+        };
+        let asked = |t| Options {
+            stop_timeout: t,
+            ..Default::default()
+        };
+        assert_eq!(stop_timeout_of(&rec(Some(3)), &asked(None)).unwrap(), 3);
+        assert_eq!(stop_timeout_of(&rec(None), &asked(None)).unwrap(), 10);
+        assert_eq!(stop_timeout_of(&rec(Some(3)), &asked(Some(7))).unwrap(), 7);
+    }
 
     #[test]
     fn a_unit_is_podmans() {
@@ -461,6 +499,7 @@ mod tests {
             run_root: "/run/velarx".into(),
             bound_to: vec!["pod-p".into()],
             required: Vec::new(),
+            stop_timeout: 10,
             opts: &o,
             version: "1.0",
             timestamp: "now",

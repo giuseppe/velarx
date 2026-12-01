@@ -648,13 +648,13 @@ except socket.timeout: print("nothing")
     e2e_need_api
     # T17: a unit of `generate systemd` starts and stops its container:
     # Type=forking, the monitor's pid file.
-    "${ENGINE[@]}" container create --name tg --tls-verify=false "$IMAGE" sleep inf > /dev/null 2>&1
+    "${ENGINE[@]}" container create --name tg --tls-verify=false --stop-timeout 1 "$IMAGE" sleep inf > /dev/null 2>&1
     # (the REST API in front of the engine service, for the time of the request)
     "$BIN/velarx-api" --config "$CONF" --no-start-engine --idle-exit 0 --listen "unix://$WORKDIR/rest.sock" \
         > "$WORKDIR/rest.log" 2>&1 3>&- &
     rest=$!
     e2e_wait_path "$WORKDIR/rest.sock"
-    curl -s -m 20 --unix-socket "$WORKDIR/rest.sock" 'http://d/v5.0.0/libpod/generate/tg/systemd?useName=true&stopTimeout=1' > "$WORKDIR/gen.json"
+    curl -s -m 20 --unix-socket "$WORKDIR/rest.sock" 'http://d/v5.0.0/libpod/generate/tg/systemd?useName=true' > "$WORKDIR/gen.json"
     kill "$rest" 2> /dev/null; wait "$rest" 2> /dev/null
     python3 -I - "$WORKDIR/gen.json" > "$WORKDIR/gen.props" << 'EOT'
 import json, sys
@@ -666,6 +666,8 @@ for line in unit.splitlines():
 EOT
     gen () { sed -n "s/^$1=//p" "$WORKDIR/gen.props"; }
     check "T17 the unit forks" forking "$(gen Type)"
+    # (podman's: the stop timeout of the container, none was asked for)
+    check_match "T17 the stop has the container's stop timeout" " -t 1 tg$" "$(gen ExecStop)"
     read -r -a start <<< "$(gen ExecStart)"
     echo "$P-t17" >> "$WORKDIR/units.list"
     timeout 120 "${SRUN[@]}" --quiet --unit="$P-t17" -p Type=forking -p PIDFile="$(gen PIDFile)" \
