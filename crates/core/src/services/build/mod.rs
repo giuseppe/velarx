@@ -748,17 +748,14 @@ fn disk_usage(dir: &Path) -> std::io::Result<u64> {
 }
 
 /// The network of the RUN containers: any mode of `run --network` that
-/// does not name another container, a pod or a provider: the build has
-/// none.
+/// does not name another container or a pod: the build has none.
 fn build_network(mode: Option<&str>) -> BuildResult<Option<NetworkMode>> {
     match NetworkMode::parse(mode.unwrap_or("")) {
         NetworkMode::Unset | NetworkMode::Default | NetworkMode::Private => Ok(None),
-        NetworkMode::Pod | NetworkMode::Container(_) | NetworkMode::Provider(_) => {
-            Err(BuildError::Parse(format!(
-                "unsupported network `{}` for a build",
-                mode.unwrap_or("")
-            )))
-        }
+        NetworkMode::Pod | NetworkMode::Container(_) => Err(BuildError::Parse(format!(
+            "unsupported network `{}` for a build",
+            mode.unwrap_or("")
+        ))),
         m => Ok(Some(m)),
     }
 }
@@ -5064,7 +5061,7 @@ mod tests {
             build_network(Some("pasta")).unwrap(),
             Some(NetworkMode::Pasta(None))
         );
-        for bad in ["container:abc", "pod", "provider:x"] {
+        for bad in ["container:abc", "pod"] {
             assert!(build_network(Some(bad)).is_err(), "{bad}");
         }
     }

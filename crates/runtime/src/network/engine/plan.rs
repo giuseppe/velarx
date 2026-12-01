@@ -297,7 +297,6 @@ pub(super) fn parse_modes(req: &NetRequest) -> NetworkResult<Modes> {
                 );
                 Some(NetworkDriver::Pasta)
             }
-            NetworkMode::Provider(_) => continue,
             NetworkMode::Container(_) | NetworkMode::Ns(_) => None,
             NetworkMode::Network(n) if n == "slirp4netns" || n.starts_with("slirp4netns:") => {
                 return Err(NetworkError::InvalidConfig(
@@ -340,7 +339,6 @@ pub(super) fn parse_modes(req: &NetRequest) -> NetworkResult<Modes> {
         mode = Some(match (mode, m) {
             (None, m) => m,
             (Some(a), b) if a == b => a,
-            // pasta or a bridge with an overlay: the overlay is set up apart.
             (Some(a), None) | (Some(None), a) => a,
             (Some(a), b) => {
                 let word = |m: Option<NetworkDriver>| m.map_or("", NetworkDriver::as_str);
@@ -352,7 +350,6 @@ pub(super) fn parse_modes(req: &NetRequest) -> NetworkResult<Modes> {
             }
         });
     }
-    // Only an overlay: not ours.
     let mode = mode.flatten();
     Ok((
         mode,
@@ -399,23 +396,57 @@ impl ContainerNetworks {
         if is_default_name(name) || name == builtin.name || name == builtin.id {
             return Ok(builtin);
         }
-        let r = match self.db.get_network(name).await {
-            Ok(r) => r,
+        let r = self.row(name).await?;
+        NetworkDef::from_record(&r)?.ok_or_else(|| {
+            NetworkError::InvalidConfig(format!("`{}` is not a bridge network", r.name))
+        })
+    }
+
+    /// The row of the network NAME (or id, or id prefix).
+    async fn row(&self, name: &str) -> NetworkResult<velarx_db::NetworkRecord> {
+        match self.db.get_network(name).await {
+            Ok(r) => Ok(r),
             Err(velarx_types::DbError::NotFound(_)) => {
                 let all = self.db.list_networks().await?;
                 let mut m = all
                     .into_iter()
                     .filter(|n| !name.is_empty() && n.id.starts_with(name));
                 match (m.next(), m.next()) {
-                    (Some(r), None) => r,
-                    _ => return Err(NetworkError::NotFound(name.to_string())),
+                    (Some(r), None) => Ok(r),
+                    _ => Err(NetworkError::NotFound(name.to_string())),
                 }
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The network NAME when it is one of a driver that is a process of its
+    /// own (no driver of the engine's: `[[network.driver]]`).
+    pub(super) async fn remote_network(&self, name: &str) -> NetworkResult<Option<RemoteNet>> {
+        let builtin = NetworkDef::builtin(&self.cfg)?;
+        if is_default_name(name) || name == builtin.name || name == builtin.id {
+            return Ok(None);
+        }
+        let r = match self.row(name).await {
+            Ok(r) => r,
+            Err(NetworkError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
         };
-        NetworkDef::from_record(&r)?.ok_or_else(|| {
-            NetworkError::InvalidConfig(format!("`{}` is not a bridge network", r.name))
-        })
+        Ok(NetworkDriver::from_name(&r.driver)
+            .is_none()
+            .then_some(RemoteNet {
+                network: r.name,
+                driver: r.driver,
+            }))
+    }
+
+    /// The words of the driver of the network that is one of a driver that
+    /// is a process of its own.
+    pub(super) async fn remote_words(&self, r: &RemoteNet) -> NetworkResult<Words> {
+        let driver = self.drivers.remote(&r.driver, &r.network)?;
+        tokio::task::spawn_blocking(move || driver.words())
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))?
     }
 
     /// Check what a create asks for and pick the free host ports.  Nothing
@@ -567,9 +598,21 @@ impl ContainerNetworks {
         let mut nets = Vec::new();
         let mut options = Vec::new();
         let mut names = Vec::new();
+        let mut remote = Vec::new();
         if mode == Some(NetworkDriver::Bridge) {
-            self.bridge_opts()?;
             for (name, o) in bridges {
+                if let Some(r) = self.remote_network(&name).await? {
+                    if o != NetOptions::default() {
+                        return bad(&format!(
+                            "the network `{}` of the driver `{}` takes no options",
+                            r.network, r.driver
+                        ));
+                    }
+                    if !remote.contains(&r) {
+                        remote.push(r);
+                    }
+                    continue;
+                }
                 let n = self.lookup(&name).await?;
                 if nets.iter().any(|o: &NetworkDef| o.id == n.id) {
                     // (the options of one network are given once)
@@ -584,23 +627,43 @@ impl ContainerNetworks {
                 nets.push(n);
                 options.push(o);
             }
-            names = ifnames(&options)?;
-            // (the ports are published through the first network)
-            let words = |n: &NetworkDef| self.drivers.network(n.net_def()).words();
-            if let Some(n) = nets.iter().find(|n| shareable && !words(n).shareable) {
-                return bad(&format!(
-                    "a shareable network namespace cannot be on the network `{}`",
-                    n.name
-                ));
+            // (a container on networks of drivers that are processes of
+            // their own alone: the engine makes none)
+            if nets.is_empty() {
+                mode = None;
+            } else {
+                self.bridge_opts()?;
             }
-            if let Some(n) = nets
-                .first()
-                .filter(|n| !ports.is_empty() && !words(n).ports)
-            {
-                return bad(&format!(
-                    "ports cannot be published on the network `{}`",
-                    n.name
-                ));
+            names = ifnames(&options)?;
+            for n in &nets {
+                let words = self.drivers.network(n.net_def()).words()?;
+                if shareable && !words.shareable {
+                    return bad(&format!(
+                        "a shareable network namespace cannot be on the network `{}`",
+                        n.name
+                    ));
+                }
+            }
+            for r in remote.iter().filter(|_| shareable) {
+                if !self.remote_words(r).await?.shareable {
+                    return bad(&format!(
+                        "a shareable network namespace cannot be on the network `{}`",
+                        r.network
+                    ));
+                }
+            }
+            // (the ports are published through the first network)
+            if !ports.is_empty() {
+                let first = match (nets.first(), remote.first()) {
+                    (Some(n), _) => Some((&n.name, self.drivers.network(n.net_def()).words()?)),
+                    (None, Some(r)) => Some((&r.network, self.remote_words(r).await?)),
+                    (None, None) => None,
+                };
+                if let Some((name, _)) = first.filter(|(_, w)| !w.ports) {
+                    return bad(&format!(
+                        "ports cannot be published on the network `{name}`"
+                    ));
+                }
             }
             if shareable && nets.iter().any(|n| n.subnet6.is_some()) {
                 return bad("a shareable network namespace needs IPv4-only networks");
@@ -755,6 +818,7 @@ impl ContainerNetworks {
                         Vec::new()
                     },
                 },
+                remote,
             },
             nets,
             options,

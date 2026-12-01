@@ -638,7 +638,7 @@ impl Fixture {
                 path: events.clone(),
                 max_size: 1 << 20,
             },
-            network: None,
+            network: detach(self.dir.path()),
             image: None,
             cgroup: None,
             pod: None,
@@ -1014,4 +1014,30 @@ pub fn namespace() -> bool {
     )
     .unwrap();
     true
+}
+
+/// The release of the networks of an engine whose run root is DIR.
+fn detach(dir: &Path) -> velarx_netdetach::teardown::Detach {
+    let run = dir.join("networks");
+    velarx_netdetach::teardown::Detach {
+        run: run.clone(),
+        pool_dir: dir.join("netns-pool"),
+        state_dir: dir.to_path_buf(),
+        db: dir.join("db.sqlite"),
+        drivers: velarx_netkernel::driver::Drivers {
+            bridge: velarx_netkernel::bridge::BridgeOptions {
+                state_dir: run,
+                firewall: velarx_netkernel::firewall::Firewall {
+                    table: "velarx".into(),
+                },
+                helper_exe: "velarx".into(),
+                netns: None,
+                rootless: None,
+            },
+            cni: Default::default(),
+            remote: Default::default(),
+            supervisor: None,
+        },
+        cfg: Default::default(),
+    }
 }

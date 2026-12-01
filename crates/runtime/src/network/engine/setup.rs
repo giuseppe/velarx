@@ -20,7 +20,7 @@ impl ContainerNetworks {
     /// namespace as descriptor FD: start pasta in it, while the runtime
     /// creates the container, which joins the namespace; `setup` waits for
     /// it.  (Not before the monitor: it holds the namespace pasta joins.)
-    pub async fn start_pasta(&self, id: &str, monitor: u32, fd: i32) -> NetworkResult<()> {
+    pub(super) async fn start_pasta(&self, id: &str, monitor: i32, fd: i32) -> NetworkResult<()> {
         Self::check_id(id)?;
         let Some(spec) = self.spec(id).await? else {
             return Ok(());
@@ -28,7 +28,7 @@ impl ContainerNetworks {
         if spec.mode != Some(NetworkDriver::Pasta) {
             return Ok(());
         }
-        let netns = PathBuf::from(velarx_nsid::path_in(monitor, fd));
+        let netns = PathBuf::from(velarx_nsid::path_in(monitor as u32, fd));
         let all = self.attachments(id, &spec).await?;
         let started = tokio::task::spawn_blocking(move || attach_all(&netns, &all));
         self.early_pasta
@@ -45,7 +45,7 @@ impl ContainerNetworks {
     /// never created, and when it exits its network is complete.  None for
     /// the other modes (a shareable namespace is `prepare`'s, pasta's
     /// `prepare_netns`).
-    pub async fn prepare_own(&self, id: &str) -> NetworkResult<Option<NetworkStatus>> {
+    pub(super) async fn prepare_own(&self, id: &str) -> NetworkResult<Option<NetworkStatus>> {
         Self::check_id(id)?;
         let Some(spec) = self.spec(id).await? else {
             return Ok(None);
@@ -249,7 +249,8 @@ impl ContainerNetworks {
 
     /// Undo `setup` once the container stopped: stop pasta, tear the bridge
     /// networks down (or give the namespace to the pool), forget the
-    /// namespace, stop the providers.  Best effort.  The namespace is the one
+    /// namespace, detach the networks of the drivers that are processes of
+    /// their own.  Best effort.  The namespace is the one
     /// this process holds for the container, else the one its record names;
     /// the kernel destroys it with the last descriptor and process.  The
     /// monitor of the container runs the same release (`Detach`) itself when
@@ -286,5 +287,88 @@ impl ContainerNetworks {
             self.release_rootless_netns_if_unused().await;
         }
         done.map(|_| ())
+    }
+
+    /// The attachments of the container ID (its setup SPEC) to the networks
+    /// of drivers that are processes of their own.
+    pub(super) fn remote(
+        &self,
+        id: &str,
+        spec: &NetSpec,
+    ) -> NetworkResult<Vec<(Remote, Attachment)>> {
+        velarx_netdetach::input::remote_attachments(&self.drivers, id, spec)
+    }
+
+    /// Before the spec of the container ID is made: `Prepare` of the
+    /// drivers of its networks that are processes of their own (SPEC, as
+    /// planned): the interfaces of the host to move into it, and the name
+    /// server of the first that has one.  When one fails, those before it
+    /// are detached.
+    pub async fn prepare_remote(&self, id: &str, spec: &NetSpec) -> NetworkResult<Prepared> {
+        let all = self.remote(id, spec)?;
+        tokio::task::spawn_blocking(move || {
+            let mut prepared = Prepared::default();
+            for (i, (driver, at)) in all.iter().enumerate() {
+                match driver.prepare(at) {
+                    Ok(p) => {
+                        prepared.devices.extend(p.devices);
+                        prepared.dns = prepared.dns.or(p.dns);
+                    }
+                    Err(e) => {
+                        for (driver, at) in &all[..i] {
+                            let _ = detach(driver, None, at, NetnsFate::Released);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(prepared)
+        })
+        .await
+        .map_err(|e| NetworkError::Netlink(e.to_string()))?
+    }
+
+    /// Detach the container ID (its setup SPEC) from its networks of
+    /// drivers that are processes of their own: a container that was not
+    /// made after all.  The errors are logged.
+    pub async fn release_remote(&self, id: &str, spec: &NetSpec) {
+        let all = match self.remote(id, spec) {
+            Ok(all) => all,
+            Err(e) => return warn!("the networks of {id}: {e}"),
+        };
+        let id = id.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            for (driver, at) in &all {
+                if let Err(e) = detach(driver, None, at, NetnsFate::Released) {
+                    warn!("the networks of {id}: {e}");
+                }
+            }
+        })
+        .await;
+    }
+
+    /// Once the container ID runs as PID: attach it to its networks of
+    /// drivers that are processes of their own, after the others, in the
+    /// network namespace of its process.
+    pub async fn attach_remote(&self, id: &str, pid: i32) -> NetworkResult<()> {
+        Self::check_id(id)?;
+        let Some(spec) = self.spec(id).await? else {
+            return Ok(());
+        };
+        let all: Vec<Attached> = self
+            .remote(id, &spec)?
+            .into_iter()
+            .map(|(driver, at)| Attached {
+                driver: Box::new(driver),
+                at,
+            })
+            .collect();
+        if all.is_empty() {
+            return Ok(());
+        }
+        let netns = PathBuf::from(format!("/proc/{pid}/ns/net"));
+        tokio::task::spawn_blocking(move || attach_all(&netns, &all))
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))?
     }
 }

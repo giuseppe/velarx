@@ -5238,9 +5238,11 @@ dependencies = [
  "velarx-base",
  "velarx-dns-core",
  "velarx-nsid",
+ "velarx-proto",
  "velarx-sys",
  "velarx-types",
  "velarx-wire",
+ "zlink-core",
 ]
 
 [[package]]

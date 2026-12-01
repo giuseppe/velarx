@@ -91,9 +91,10 @@ impl Drv {
                 ifname: a.ifname.clone(),
                 ip: Some(a.ip),
                 ip6: a.ip6,
-                mac: a.mac,
+                mac: a.mac.map(velarx_wire::addr::Mac),
                 aliases: a.aliases.clone(),
                 ports: c.ports.clone(),
+                default_route: false,
             },
         }
     }
@@ -102,6 +103,7 @@ impl Drv {
         driver::Drivers {
             bridge: self.0.clone(),
             cni: Default::default(),
+            remote: Default::default(),
             supervisor: None,
         }
     }
@@ -436,9 +438,6 @@ fn network_remove_and_stale_rules() {
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
     assert!(!list("shtest2").contains("shstale0"));
-    // The network goes while the namespace is pinned: its bridge stays.
-    drv.forget(&n).unwrap();
-    assert!(bridge_exists("shtb1"));
     bridge::unpin_netns(&p);
     // The veth goes with the namespace (the kernel ends it in a work queue):
     // the removal waits for the bridge to have no port (netlink).
@@ -561,17 +560,18 @@ fn host_interfaces_are_never_touched() {
         );
         sh("ip link del shhost0");
     }
+    // (the subnet of a new network is checked against the host by the
+    // engine, before the network exists)
+    let free = |subnet: &str| {
+        let mut nl = velarx_netkernel::netlink::Netlink::open().unwrap();
+        bridge::check_subnet_free(&mut nl, &Subnet::parse(subnet).unwrap(), 0)
+    };
     sh("ip link add shhost1 type dummy; ip addr add 10.213.21.7/24 dev shhost1");
-    let n = own_net("shtb5", 21, false);
-    let e = drv
-        .attach(&p, &on(&n, "own2", 2, &[]))
-        .unwrap_err()
-        .to_string();
+    let e = free("10.213.21.0/24").unwrap_err().to_string();
     assert!(e.contains("overlaps"), "{e}");
-    assert!(!bridge_exists("shtb5"));
     sh("ip link set shhost1 up; ip route add 10.213.22.0/25 dev shhost1");
-    let n = own_net("shtb6", 22, false);
-    assert!(drv.attach(&p, &on(&n, "own3", 2, &[])).is_err());
+    assert!(free("10.213.22.0/24").is_err());
+    assert!(free("10.213.23.0/24").is_ok());
     sh("ip link del shhost1");
     bridge::unpin_netns(&p);
     let _ = sh("nft delete table ip shown");
@@ -712,7 +712,6 @@ async fn network_create_checks_the_host() {
         return;
     };
     use std::collections::HashMap;
-    use velarx_proto::workload::NetworkDriver;
     use velarx_runtime::network::engine::{ContainerNetworks, EngineOptions};
     use velarx_runtime::network::{CreateNetworkRequest, NetworkService};
     let work = tempfile::Builder::new()
@@ -731,7 +730,7 @@ async fn network_create_checks_the_host() {
                 table: "shcreate".into(),
                 helper_exe: helper_exe(),
                 cni: cfg.cni.clone(),
-                providers: Vec::new(),
+                remote: Default::default(),
             },
         )
         .unwrap(),
@@ -739,7 +738,7 @@ async fn network_create_checks_the_host() {
     let svc = NetworkService::new(db, cfg, engine);
     let req = |name: &str, subnet: &str, opts: &[(&str, &str)]| CreateNetworkRequest {
         name: name.into(),
-        driver: NetworkDriver::Bridge,
+        driver: "bridge".into(),
         subnet: Some(subnet.into()),
         gateway: None,
         subnet6: None,
@@ -984,4 +983,35 @@ fn a_network_is_removed_by_the_mark_of_its_bridge() {
     bridge::unpin_netns(&pb);
     drv.forget(&other).unwrap();
     assert!(!bridge_exists("shmk1"));
+}
+
+/// The bridge driver keeps the contract of every network driver
+/// (`velarx_netkernel::conformance`), in the process and served on a
+/// socket, through the client the engine uses for a driver that is a
+/// process of its own.
+#[test]
+fn the_bridge_driver_keeps_the_contract() {
+    let Some(_namespace) = usable() else {
+        return;
+    };
+    let work = tempfile::Builder::new()
+        .prefix("shnet-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let n = own_net("shtb7", 24, false);
+    let a = Drv::on(&on(&n, "conf1", 2, &["8024:80/tcp"])).at;
+    let bridge = || Bridge::new(opts(work.path(), "shconf"), n.clone());
+    let (p, q) = (work.path().join("p.netns"), work.path().join("q.netns"));
+    pin_netns(&p).unwrap();
+    pin_netns(&q).unwrap();
+    velarx_netkernel::conformance::check(&bridge(), &p, &a);
+    let socket = work.path().join("bridge.sock");
+    velarx_netkernel::remote::testing::serve(&socket, Box::new(bridge())).unwrap();
+    let remote = velarx_netkernel::remote::Remote::new("bridge", &socket, &n.name);
+    velarx_netkernel::conformance::check(&remote, &q, &a);
+    bridge::unpin_netns(&p);
+    bridge::unpin_netns(&q);
+    bridge().forget().unwrap();
+    assert!(!bridge_exists("shtb7"));
+    let _ = sh("nft delete table ip shconf");
 }

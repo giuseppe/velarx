@@ -287,10 +287,13 @@ the CNI plugins
 .RB ( [network.cni] ),
 the subnets of the new networks
 .RB ( [[network.subnet_pools]] )
-and the providers
-.RB ( [[network.providers]] ,
-separate processes that speak
-.IR org.velarx.Network ).
+and the drivers that are separate processes
+.RB ( [[network.driver]] :
+a name and the unix socket where the driver speaks
+.IR org.velarx.Network ;
+.B network create \-\-driver
+.I NAME
+makes a network of it).
 .TP
 .B sources
 The external sources of content

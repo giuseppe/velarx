@@ -50,7 +50,7 @@ impl ContainerService {
             events,
             pod: crate::services::pod::pod_of(self, id)
                 .map(|p| crate::services::pod::plan_of(self, &p)),
-            network: Some(self.network.detach().clone()),
+            network: self.network.detach().clone(),
             removal: self.removal_plan(id, config),
         }
     }

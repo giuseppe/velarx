@@ -24,13 +24,76 @@ impl Shared {
     }
 }
 
+/// The network of a container before the runtime creates it.
+pub struct BeforeCreate {
+    /// The namespace the monitor inherits and the runtime joins
+    pub netns: Option<Netns>,
+    /// The file of `ns:PATH`, which the spec joins
+    pub path: Option<PathBuf>,
+    /// The address of the container on its first network, set up already
+    pub address: Option<Ipv4Addr>,
+}
+
+/// What the monitor of a container is given of its network.
+pub struct ForMonitor {
+    /// The rootless namespace of the bridge networks, which it holds
+    pub bridge_netns: Option<std::os::fd::OwnedFd>,
+    /// The published ports it holds
+    pub hold_ports: Vec<String>,
+}
+
 impl ContainerNetworks {
+    /// Before the runtime creates the container ID, whose mode is MODE: its
+    /// namespace (made, maybe set up, and held: a shareable one from the
+    /// pool, or one of bridge networks or CNI set up now, or one for pasta)
+    /// or the one it joins.  OWN: the container is in the user namespace of
+    /// the engine (one in a user namespace of its own needs the network
+    /// namespace to be its own, to set the sysctls; a checkpoint restored
+    /// into it is set up again).  The container whose network fails is
+    /// never created.
+    pub async fn before_create(
+        &self,
+        id: &str,
+        mode: &NetworkMode,
+        own: bool,
+    ) -> NetworkResult<BeforeCreate> {
+        let mut prepared = self.prepare(id).await?;
+        if own && prepared.is_none() {
+            prepared = self.prepare_own(id).await?;
+        }
+        let address = prepared
+            .as_ref()
+            .and_then(|s| s.interfaces.first())
+            .and_then(|i| i.ip);
+        let (netns, path) = match self.shared_netns(mode).await? {
+            Some(Shared::Path(path)) => (None, Some(path)),
+            Some(Shared::Held(ns)) => (Some(ns), None),
+            None if prepared.is_some() => (self.held(id), None),
+            None if own => (self.prepare_netns(id).await?, None),
+            None => (None, None),
+        };
+        Ok(BeforeCreate {
+            netns,
+            path,
+            address,
+        })
+    }
+
+    /// Before the monitor of the container ID is started: what it holds of
+    /// its network.
+    pub async fn for_monitor(&self, id: &str) -> NetworkResult<ForMonitor> {
+        Ok(ForMonitor {
+            bridge_netns: self.bridge_netns_for(id).await?,
+            hold_ports: self.held_ports(id).await?,
+        })
+    }
+
     /// Before the monitor of the container `id` is started: the rootless
     /// namespace of its bridge networks, made and connected (a rootless
     /// engine, bridge mode), opened.  The monitor holds the descriptor for
     /// as long as it lives: the namespace then outlives the process that
     /// holds it when that is killed.  None for the other modes.
-    pub async fn bridge_netns_for(&self, id: &str) -> NetworkResult<Option<std::os::fd::OwnedFd>> {
+    async fn bridge_netns_for(&self, id: &str) -> NetworkResult<Option<std::os::fd::OwnedFd>> {
         Self::check_id(id)?;
         if self.drivers.bridge.rootless.is_none() {
             return Ok(None);
@@ -143,14 +206,25 @@ impl ContainerNetworks {
     /// It holds the namespace of the container for as long as it lives: it
     /// is recorded as its holder, now if this process holds the namespace
     /// (the monitor inherited it), else when the namespace is recorded
-    /// (`hold`, once the runtime made it).
-    pub fn monitor_started(&self, id: &str, monitor: i32) {
+    /// (`hold`, once the runtime made it).  PASTA: the descriptor of the
+    /// namespace in the monitor, where the pasta of the container starts
+    /// now (`start_pasta`).
+    pub async fn monitor_started(
+        &self,
+        id: &str,
+        monitor: i32,
+        pasta: Option<i32>,
+    ) -> NetworkResult<()> {
         self.monitors
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.to_string(), monitor);
         if self.held(id).is_some() {
             self.add_holder(id, monitor, "monitor");
+        }
+        match pasta {
+            Some(fd) => self.start_pasta(id, monitor, fd).await,
+            None => Ok(()),
         }
     }
 
@@ -221,7 +295,7 @@ impl ContainerNetworks {
     /// the namespace, hold it, and record it.  The monitor inherits it and
     /// the runtime joins it (`/proc/PID/fd/N` of the monitor).  None for the
     /// other modes (a shareable namespace is `prepare`'s).
-    pub async fn prepare_netns(&self, id: &str) -> NetworkResult<Option<Netns>> {
+    pub(super) async fn prepare_netns(&self, id: &str) -> NetworkResult<Option<Netns>> {
         Self::check_id(id)?;
         let Some(spec) = self.spec(id).await? else {
             return Ok(None);

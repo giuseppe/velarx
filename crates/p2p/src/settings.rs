@@ -146,8 +146,8 @@ pub struct Settings {
     pub overlay: Overlay,
 }
 
-/// The overlay network of the containers (`--network provider:NAME`, the
-/// name of a `[[network.providers]]` whose socket is `p2p-network.sock`)
+/// The overlay network of the containers: the networks of the driver of a
+/// `[[network.driver]]` whose socket is `p2p-network.sock`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Overlay {

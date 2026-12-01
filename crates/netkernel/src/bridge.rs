@@ -99,7 +99,7 @@ pub struct BridgeContainer {
     pub name: String,
     pub attachments: Vec<Attachment>,
     /// Published on the address of the first network.
-    #[serde(default, with = "ports_strings")]
+    #[serde(default)]
     pub ports: Vec<PortSpec>,
 }
 
@@ -152,22 +152,6 @@ mod subnet6_string {
                 .map(Some)
                 .ok_or_else(|| serde::de::Error::custom(format!("invalid subnet `{s}`"))),
         }
-    }
-}
-
-pub(crate) mod ports_strings {
-    use super::PortSpec;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(p: &[PortSpec], ser: S) -> Result<S::Ok, S::Error> {
-        ser.collect_seq(p.iter().map(|p| p.to_string()))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<PortSpec>, D::Error> {
-        Vec::<String>::deserialize(de)?
-            .iter()
-            .map(|s| PortSpec::parse(s).map_err(serde::de::Error::custom))
-            .collect()
     }
 }
 
@@ -309,7 +293,7 @@ pub(crate) fn container_on(net: &NetDef, a: &driver::Attachment) -> NetworkResul
             net: net.clone(),
             ifname: a.ifname.clone(),
             ip,
-            mac: a.mac,
+            mac: a.mac.map(|m| m.0),
             aliases: a.aliases.clone(),
             ip6: a.ip6,
         }],
@@ -721,7 +705,18 @@ fn do_setup(opts: &BridgeOptions, netns: &Path, c: &BridgeContainer) -> io::Resu
 
 /// What becomes of the network namespace of a container the interfaces of
 /// which are taken down.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Debug,
+    serde::Serialize,
+    serde::Deserialize,
+    zlink_core::introspect::CustomType,
+)]
+#[serde(rename_all = "snake_case")]
+#[zlink(crate = "zlink_core", rename_all = "snake_case")]
 pub enum NetnsFate {
     /// It stays (a network disconnected from a running container, a setup
     /// undone): the interfaces are deleted in it.
@@ -905,11 +900,12 @@ impl Bridge {
 }
 
 impl NetDriver for Bridge {
-    fn words(&self) -> Words {
-        Words {
+    fn words(&self) -> NetworkResult<Words> {
+        Ok(Words {
             ports: true,
             shareable: true,
-        }
+            live: true,
+        })
     }
 
     /// Connect A in the network namespace NETNS (a path): the bridge, the

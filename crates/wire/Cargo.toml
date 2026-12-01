@@ -34,6 +34,8 @@ tar.workspace = true
 tempfile.workspace = true
 base64.workspace = true
 chrono.workspace = true
+# (the published ports and MAC addresses as the interfaces describe them)
+zlink-core = { workspace = true, features = ["std", "introspection"] }
 
 [features]
 # the capture of the log for the tests of the packages above (logcapture)
@@ -41,9 +43,6 @@ test-support = []
 
 [dev-dependencies]
 oci-spec.workspace = true
-# The definition of org.velarx.Monitor is made from the types by a test
-# (`monitor::iface`): the introspection of zlink, in the tests only.
-zlink-core = { workspace = true, features = ["std", "tracing", "introspection"] }
 
 [lints]
 workspace = true

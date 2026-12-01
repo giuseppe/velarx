@@ -3,7 +3,6 @@ use crate::container::{
     ContainerConfig, IdMapping, MountConfig, OciRuntime, ResourceConfig, SecurityConfig, UsernsMode,
 };
 use crate::network::engine::ContainerNetworks;
-use crate::network::provider::Providers;
 use crate::services::cgroup::CgroupManager;
 use crate::services::{ImageService, MountSpec, SignatureJudging, VolumeError, VolumeService};
 use crate::storage_driver::{Writable, WritableOptions};
@@ -244,8 +243,6 @@ pub struct ContainerService {
     pub cgroup_manager: Option<Arc<CgroupManager>>,
     /// Bridge networks, pasta, CNI: the network of every container
     pub(crate) network: Arc<ContainerNetworks>,
-    /// The network providers of the configuration
-    pub(crate) network_providers: Providers,
     pub(crate) containers_config: velarx_config::ContainersConfig,
     /// `[containers] base_hosts_file`: the file whose entries the
     /// /etc/hosts of the containers starts with.
@@ -276,7 +273,6 @@ pub struct ContainerParts {
     pub root_dir: PathBuf,
     pub state_dir: PathBuf,
     pub cgroup_manager: Option<Arc<CgroupManager>>,
-    pub network_providers: Providers,
     pub network: Arc<ContainerNetworks>,
     pub volume_service: Arc<VolumeService>,
 }
@@ -350,7 +346,6 @@ impl ContainerService {
             root_dir,
             state_dir,
             cgroup_manager,
-            network_providers,
             network,
             volume_service,
         } = parts;
@@ -382,7 +377,6 @@ impl ContainerService {
             state_dir,
             cgroup_manager,
             network,
-            network_providers,
             containers_config: Default::default(),
             base_hosts_file: None,
             monitor_env: None,
@@ -1354,14 +1348,7 @@ mod tests {
         };
         assert!(keeps_image_resolv_conf(&with("none", &[])));
         assert!(keeps_image_resolv_conf(&with("bridge", &["none"])));
-        for mode in [
-            "",
-            "host",
-            "pasta",
-            "bridge",
-            "provider:overlay",
-            "container:x",
-        ] {
+        for mode in ["", "host", "pasta", "bridge", "container:x"] {
             assert!(!keeps_image_resolv_conf(&with(mode, &[])), "{mode}");
         }
     }

@@ -44,11 +44,11 @@ use velarx_proto::workload::{
     ImageInspected, ImageListed, ImagePlatform, ImagePruneListed, ImageRecord, ImageRemoved,
     InterfaceStats, LeaseRange, ManifestDescriptor, ManifestInstance, ManifestListRecord,
     ManifestRemoved, MetricDescriptor, MetricDescriptorListed, MetricSample, MountKind,
-    NetworkCreated, NetworkDriver, NetworkMember, NetworkRecord, NetworkSpec, NetworkSubnet,
-    PodInspected, PodMember, PodMetrics, PodMetricsListed, PodRecord, ProcessConfig, PrunedImage,
-    Pulled, PulledImage, Pushed, PushedImage, PushedTag, RemoteImage, Resources, RunState,
-    SecretInspected, SecretRecord, StatsListed, StatsRecord, TransferProgress, TransferStats,
-    TransferStatus, Ulimit, VolumeListed, VolumeRecord,
+    NetworkCreated, NetworkMember, NetworkRecord, NetworkSpec, NetworkSubnet, PodInspected,
+    PodMember, PodMetrics, PodMetricsListed, PodRecord, ProcessConfig, PrunedImage, Pulled,
+    PulledImage, Pushed, PushedImage, PushedTag, RemoteImage, Resources, RunState, SecretInspected,
+    SecretRecord, StatsListed, StatsRecord, TransferProgress, TransferStats, TransferStatus,
+    Ulimit, VolumeListed, VolumeRecord,
 };
 use velarx_proto::{DIGEST, INLINE_MAX, PROTO};
 
@@ -98,7 +98,7 @@ mod service {
         types = [
             BuildSpec, BuildEvent, BuildEventKind, BuildStream, BuildClient, BuildPair, BuildEntitlement, BuildPull, BuildSecretKind, BuildSecretSpec, BuildContextKind, BuildContextSpec, BuildOutputKind, BuildOutput, BuildFlags, SbomFlags, req::BuildRun,
             Filter, RemovedContainer, LeaseRange, NetworkSpec, LogOptions, SessionPhase, SessionOpened, SessionStreams, SessionReply, ExecSpec, ExecRecord, ImagePlatform, InstanceSpec, ManifestArtifactSpec, ManifestDescriptor, ManifestInstance, ArtifactRecord,
-            NetworkDriver, NetworkSubnet, NetworkMember, NetworkRecord, SecretRecord, MetricDescriptor, MetricSample,
+            NetworkSubnet, NetworkMember, NetworkRecord, SecretRecord, MetricDescriptor, MetricSample,
             ContainerMetrics, PodMetrics, WaitCondition, ContainerRecord, RunState, MountKind,
             ContainerMount, StartupHealthcheck, HealthStatus, HealthResult, Health,
             Healthcheck, OnFailure, CheckpointState, ProcessConfig, Ulimit, HostSettings, ContainerPort,

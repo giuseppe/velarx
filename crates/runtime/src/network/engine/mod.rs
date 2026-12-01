@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The networks of containers: what a container asks for when it is
 //! created (checked, addresses allocated in the database), and the setup
-//! and teardown of its network namespace (bridge networks or pasta).
+//! and teardown of its network namespace (bridge networks, pasta, CNI, and
+//! the networks of drivers that are processes of their own).
 //!
 //! This is the narrow interface of the container lifecycle:
 //!
 //! * `plan` and `commit` at create time (`plan` before the root file system
 //!   is written: it gives the nameservers and host address of
 //!   `/etc/resolv.conf` and `/etc/hosts`; `commit` once the container
-//!   record exists);
-//! * `prepare_netns(id)` makes the namespace of a container before the
-//!   runtime creates it, `setup(id, pid)` sets its network up once it
-//!   exists (from the daemon or the daemonless engine), `teardown(id)` once
-//!   the container stopped;
+//!   record exists), and `prepare_remote` before its spec is made;
+//! * `before_create(id)` makes the namespace of a container before the
+//!   runtime creates it, `for_monitor` and `monitor_started` around the
+//!   start of its monitor, `setup(id, pid)` and `attach_remote` set its
+//!   network up once it exists (from the daemon or the daemonless engine),
+//!   `teardown(id)` once the container stopped;
 //! * `connect`, `disconnect` for `network connect/disconnect`, and
 //!   `network_removed` for `network rm/prune`.
 //!
@@ -32,7 +34,7 @@ mod setup;
 mod tests;
 
 pub use connect::ConnectRequest;
-pub use netns::Shared;
+pub use netns::{BeforeCreate, ForMonitor, Shared};
 use plan::choice;
 pub use plan::{pasta_address, EtcInfo, NetRequest, Planned, CNI_POD_KEYS};
 pub use query::{outbound_address, Interface, SpecRead};
@@ -47,16 +49,19 @@ use velarx_db::sync::BlockingDb;
 use velarx_db::{Database, Ip6Choice, IpChoice};
 use velarx_netdetach::def::NetworkDef;
 use velarx_netdetach::input::CNI_IFNAME;
-use velarx_netdetach::spec::{parse_spec, NetSpec};
+use velarx_netdetach::spec::{parse_spec, NetSpec, RemoteNet};
 use velarx_netdetach::teardown::{check_id, Detach};
 use velarx_netkernel::bridge::{self, Bridge, BridgeOptions, NetnsFate};
 use velarx_netkernel::cni::CniOptions;
-use velarx_netkernel::driver::{attach_all, detach_all, Attached, Drivers, OnNetwork};
+use velarx_netkernel::driver::{
+    attach_all, detach, detach_all, Attached, Attachment, Drivers, NetDriver, OnNetwork, Words,
+};
 use velarx_netkernel::error::{NetworkError, NetworkResult};
 use velarx_netkernel::firewall::Firewall;
 use velarx_netkernel::netns::{Netns, Records};
 use velarx_netkernel::pasta;
 use velarx_netkernel::pasta::PastaOptions;
+use velarx_netkernel::remote::{Prepared, Remote};
 use velarx_netkernel::rootless_netns::Rootless;
 use velarx_proto::workload::NetworkDriver;
 use velarx_wire::addr::{self, PortSpec, Subnet, Subnet6};
@@ -91,8 +96,9 @@ pub struct EngineOptions {
     pub helper_exe: PathBuf,
     /// The CNI plugins and configurations.
     pub cni: velarx_config::CniConfig,
-    /// The network providers of the configuration
-    pub providers: Vec<velarx_netdetach::provider::ProviderRef>,
+    /// The network drivers that are processes of their own: their sockets,
+    /// by name
+    pub remote: BTreeMap<String, PathBuf>,
 }
 
 pub struct ContainerNetworks {
@@ -183,6 +189,7 @@ impl ContainerNetworks {
         let drivers = Drivers {
             bridge,
             cni,
+            remote: opts.remote,
             supervisor: Some(pasta.clone()),
         };
         let detach = Detach {
@@ -192,7 +199,6 @@ impl ContainerNetworks {
             db: opts.db_path.clone(),
             drivers: drivers.clone(),
             cfg: opts.bridge.clone(),
-            providers: opts.providers,
         };
         Ok(Self {
             db,

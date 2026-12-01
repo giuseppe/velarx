@@ -8,6 +8,7 @@ use velarx_config::BridgeConfig;
 use velarx_db::sync::Access;
 use velarx_netkernel::driver::{Attached, Attachment, Drivers, OnNetwork};
 use velarx_netkernel::error::{NetworkError, NetworkResult};
+use velarx_netkernel::remote::Remote;
 use velarx_proto::workload::NetworkDriver;
 use velarx_wire::addr;
 
@@ -61,9 +62,10 @@ pub fn networks_of(
                 ifname: spec.ifname(&row.network_id, row.idx),
                 ip: row.ip,
                 ip6: row.ip6,
-                mac,
+                mac: mac.map(addr::Mac),
                 aliases: row.aliases,
                 ports: Vec::new(),
+                default_route: false,
             },
         });
     }
@@ -92,9 +94,10 @@ pub fn attachments(
             ifname: ifname.to_string(),
             ip: None,
             ip6: None,
-            mac: spec.mac.as_deref().and_then(addr::parse_mac),
+            mac: spec.mac.as_deref().and_then(addr::parse_mac).map(addr::Mac),
             aliases: Vec::new(),
             ports: spec.port_specs()?,
+            default_route: false,
         })
     };
     Ok(match spec.mode {
@@ -113,4 +116,42 @@ pub fn attachments(
         }],
         _ => Vec::new(),
     })
+}
+
+/// The attachments of the container `id`, whose setup is SPEC, to its
+/// networks of drivers that are processes of their own, each with its
+/// driver.  The first is the way out of a container that has no other
+/// network, and publishes its ports.
+pub fn remote_attachments(
+    drivers: &Drivers,
+    id: &str,
+    spec: &NetSpec,
+) -> NetworkResult<Vec<(Remote, Attachment)>> {
+    let other_way_out = matches!(
+        spec.mode,
+        Some(NetworkDriver::Bridge | NetworkDriver::Pasta | NetworkDriver::Host)
+    );
+    spec.remote
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let first = i == 0 && spec.mode.is_none();
+            let at = Attachment {
+                container: id.to_string(),
+                name: spec.name.clone(),
+                ifname: String::new(),
+                ip: None,
+                ip6: None,
+                mac: None,
+                aliases: Vec::new(),
+                ports: if first {
+                    spec.port_specs()?
+                } else {
+                    Vec::new()
+                },
+                default_route: i == 0 && !other_way_out,
+            };
+            Ok((drivers.remote(&r.driver, &r.network)?, at))
+        })
+        .collect()
 }

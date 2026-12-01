@@ -5,7 +5,6 @@
 
 pub use crate::modes::{
     cgroup_mode_word, CgroupMode, CgroupsMode, ModeError, NetworkMode, NsMode, UsernsChoice,
-    PROVIDER_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

@@ -404,13 +404,10 @@ impl fmt::Display for CgroupsMode {
 
 text_mode!(CgroupsMode);
 
-/// How a network names a provider: `provider:NAME`.
-pub const PROVIDER_PREFIX: &str = "provider:";
-
 /// The `--network` mode of a container.
 ///
 /// The mode is a word (`host`, `none`, `bridge`, `pasta`...) or a word with
-/// an argument (`container:ID`, `ns:PATH`, `provider:NAME`, `bridge:NAME`,
+/// an argument (`container:ID`, `ns:PATH`, `bridge:NAME`,
 /// `pasta:OPTIONS`); anything else names a network.  [`NetworkMode`] is
 /// lossless: every text reads as a mode and a mode shows as the text it was
 /// read from.
@@ -437,8 +434,6 @@ pub enum NetworkMode {
     /// `ns:PATH`: the namespace pinned at a path (not checked to be absolute
     /// or to exist: that is for whoever joins it)
     Ns(String),
-    /// `provider:NAME`: the network of a network provider
-    Provider(String),
     /// A network by name (`cni:NAME`, a list `a,b`, anything else)
     Network(String),
 }
@@ -464,8 +459,6 @@ impl NetworkMode {
                     Self::Container(id.to_string())
                 } else if let Some(path) = text.strip_prefix("ns:") {
                     Self::Ns(path.to_string())
-                } else if let Some(name) = text.strip_prefix(PROVIDER_PREFIX) {
-                    Self::Provider(name.to_string())
                 } else {
                     Self::Network(text.to_string())
                 }
@@ -538,14 +531,6 @@ impl NetworkMode {
             _ => piece,
         }
     }
-
-    /// NAME of `provider:NAME`.
-    pub fn provider(&self) -> Option<&str> {
-        match self {
-            Self::Provider(name) => Some(name),
-            _ => None,
-        }
-    }
 }
 
 impl fmt::Display for NetworkMode {
@@ -565,7 +550,6 @@ impl fmt::Display for NetworkMode {
             Self::Pasta(options) => with(f, "pasta", options),
             Self::Container(id) => write!(f, "container:{id}"),
             Self::Ns(path) => write!(f, "ns:{path}"),
-            Self::Provider(name) => write!(f, "{PROVIDER_PREFIX}{name}"),
             Self::Network(name) => f.write_str(name),
         }
     }

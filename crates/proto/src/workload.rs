@@ -1736,14 +1736,13 @@ pub struct NetworkRoute {
     pub metric: Option<u32>,
 }
 
-/// The kind of a network: the driver that makes it, or the namespace a
-/// container has without one (`host`, `none`).  Networks are stored for
-/// `bridge`, `macvlan`, `host` and `none`; `pasta` and `cni` make the
-/// network of one container, with no stored network.
+/// The kind of a network the engine makes: the driver that makes it, or
+/// the namespace a container has without one (`host`, `none`).  Networks
+/// are stored for `bridge`, `macvlan`, `host` and `none` (and for the
+/// drivers that are processes of their own, by their names); `pasta` and
+/// `cni` make the network of one container, with no stored network.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "proxy", zlink(rename_all = "snake_case"))]
 pub enum NetworkDriver {
     /// A bridge of the engine's, with NAT to the host's networks
     #[default]
@@ -1826,7 +1825,9 @@ pub struct NetworkMember {
 pub struct NetworkRecord {
     pub name: String,
     pub id: String,
-    pub driver: NetworkDriver,
+    /// `bridge`, `macvlan`, `host`, `none`, or the name of a driver that is
+    /// a process of its own (`[[network.driver]]`)
+    pub driver: String,
     /// The bridge, or the parent of a macvlan network; empty for the
     /// other drivers
     pub interface: String,

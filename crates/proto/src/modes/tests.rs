@@ -148,8 +148,6 @@ fn a_network_mode_is_lossless() {
         "container:",
         "ns:/run/netns/x",
         "ns:relative",
-        "provider:p",
-        "provider:",
         "cni:mynet",
         "a,b",
         "mynet",
@@ -180,7 +178,7 @@ fn a_network_mode_is_lossless() {
         ("container:a:b", Container(s("a:b"))),
         ("ns:/run/netns/x", Ns(s("/run/netns/x"))),
         ("ns:relative", Ns(s("relative"))),
-        ("provider:p", Provider(s("p"))),
+        ("provider:p", Network(s("provider:p"))),
         ("cni:mynet", Network(s("cni:mynet"))),
         ("a,b", Network(s("a,b"))),
         ("Host", Network(s("Host"))),
@@ -190,7 +188,6 @@ fn a_network_mode_is_lossless() {
     ] {
         assert_eq!(NetworkMode::parse(text), mode, "{text:?}");
     }
-    assert_eq!(NetworkMode::parse("provider:p").provider(), Some("p"));
     assert!(NetworkMode::parse("host").is_host() && !NetworkMode::parse("none").is_host());
     assert!(NetworkMode::parse("ns:/x").is_joined() && !NetworkMode::parse("none").is_joined());
     assert_eq!(NetworkMode::default().to_string(), "");

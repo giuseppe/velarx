@@ -92,7 +92,7 @@ pub enum Command {
     },
     /// Run the overlay network of the containers: a node of a swarm of its
     /// own (its own identity, port and DHT, with the swarm key or authority
-    /// of this one), the network provider (`org.velarx.Network`) the engine
+    /// of this one), the network driver (`org.velarx.Network`) the engine
     /// names, and the privileged helper that makes the veths.  It takes no
     /// part in the content: no chunks, no layers, no DHT records
     Overlay,

@@ -198,6 +198,7 @@ mod tests {
                 gateway: "10.151.0.1".into(),
                 lease_range: None,
             }],
+            driver: "bridge".into(),
             dns_enabled: true,
             ipam_options: [("driver".to_string(), "host-local".to_string())].into(),
             ..Default::default()

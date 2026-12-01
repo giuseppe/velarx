@@ -44,8 +44,8 @@ pub struct SettlePlan {
     pub storage_lock: PathBuf,
     /// Where the events are kept
     pub events: EventLog,
-    /// The release of the network; none: the engine sets none up
-    pub network: Option<Detach>,
+    /// The release of the network
+    pub network: Detach,
     pub removal: RemovalPlan,
     /// `--rmi`: the image the container goes with
     pub image: Option<ImageRef>,
@@ -95,4 +95,39 @@ pub struct RemovalPlan {
 /// The rfc 3339 time of nanoseconds since the epoch, as the rows keep it.
 pub fn rfc3339(ns: i64) -> String {
     chrono::DateTime::from_timestamp_nanos(ns).to_rfc3339()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::Path;
+    use velarx_netdetach::teardown::Detach;
+    use velarx_netkernel::bridge::BridgeOptions;
+    use velarx_netkernel::driver::Drivers;
+    use velarx_netkernel::firewall::Firewall;
+
+    /// The release of the networks of an engine whose run root is DIR.
+    pub(crate) fn detach(dir: &Path) -> Detach {
+        let run = dir.join("networks");
+        Detach {
+            run: run.clone(),
+            pool_dir: dir.join("netns-pool"),
+            state_dir: dir.to_path_buf(),
+            db: dir.join("db.sqlite"),
+            drivers: Drivers {
+                bridge: BridgeOptions {
+                    state_dir: run,
+                    firewall: Firewall {
+                        table: "velarx".into(),
+                    },
+                    helper_exe: "velarx".into(),
+                    netns: None,
+                    rootless: None,
+                },
+                cni: Default::default(),
+                remote: Default::default(),
+                supervisor: None,
+            },
+            cfg: Default::default(),
+        }
+    }
 }

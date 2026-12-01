@@ -243,7 +243,7 @@ impl ContainerNetworks {
 
     /// The published ports the monitor of the container holds: those of
     /// bridge networks (pasta binds its own).
-    pub async fn held_ports(&self, id: &str) -> NetworkResult<Vec<String>> {
+    pub(super) async fn held_ports(&self, id: &str) -> NetworkResult<Vec<String>> {
         Ok(match self.spec(id).await? {
             // Rootless, the forwarder holds them.
             // A port on ::1 is the forwarder's (see `setup`).

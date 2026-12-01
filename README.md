@@ -233,6 +233,7 @@ do.
 
 * `interfaces/*.varlink`: the varlink interfaces.
 * [docs/STORAGE.md](docs/STORAGE.md): the store and its guarantees.
+* [docs/NETWORK.md](docs/NETWORK.md): the networks and the network drivers.
 * [docs/SIGNING.md](docs/SIGNING.md): signed images.
 * [docs/USERNS.md](docs/USERNS.md): user namespaces and id mappings.
 * [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md): what is protected and from whom.

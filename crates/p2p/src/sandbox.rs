@@ -35,7 +35,7 @@
 //! The overlay node (`velarx-p2p overlay`, [`crate::overlay_service`]) is
 //! confined the same way for what it does and no more: it has no staging,
 //! writes no file, connects to no UNIX socket, serves no sockets but the
-//! network provider's, and makes no call of the stager (`openat2`, `linkat`,
+//! network driver's, and makes no call of the stager (`openat2`, `linkat`,
 //! fs-verity, sealed memory files, inotify on the store service's socket).
 //!
 //! The overlay network's privileged part (veths, routes, sysctls, packet

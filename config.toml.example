@@ -692,13 +692,13 @@ subnet = "10.90.0.0/24"
 # Bridge gateway
 gateway = "10.90.0.1"
 
-# A network provider: a separate process on a unix socket speaking
-# `org.velarx.Network` (interfaces for the container before it is created,
-# its network when it runs, and when it is gone).  A container uses it with
-# `--network provider:NAME`, through the engine service (the engine of a command
-# alone has no providers).  The provider runs as the user of the server or as
-# root.
-# [[network.providers]]
+# A network driver that is a separate process on a unix socket speaking
+# `org.velarx.Network` (docs/NETWORK.md): `network create --driver NAME`
+# makes a network of it, and a container joins that network by its name
+# (`--network NET`).  The driver runs as the user of the engine or as root;
+# NAME is none of the engine's drivers (bridge, macvlan, host, none, pasta,
+# cni).
+# [[network.driver]]
 # name = "overlay"
 # socket = "/run/velarx/services/p2p-network.sock"
 
@@ -1001,10 +1001,10 @@ upload_limit_mbit = 0
 # own: the swarm key or the authority of the settings above, but its own
 # identity, port and DHT, and none of the content (the containers' packets
 # do not compete with the layers, nor the other way).  It is a network
-# provider (`org.velarx.Network`) on `p2p-network.sock`; the engine's
-# configuration names it, and a container uses it with `--network
-# provider:overlay`:
-#   [[network.providers]]
+# driver (`org.velarx.Network`) on `p2p-network.sock`; the engine's
+# configuration names it, a network is created with `network create
+# --driver overlay NET` and a container joins it with `--network NET`:
+#   [[network.driver]]
 #   name = "overlay"
 #   socket = "/run/velarx/services/p2p-network.sock"
 # Where the overlay node listens (loopback by default, as above) and the

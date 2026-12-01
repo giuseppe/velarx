@@ -1,21 +1,55 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# The interface org.velarx.Network: a network provider, a process on a unix
-# socket that makes the network of the containers that name it
-# (`--network provider:NAME`, `[[network.providers]]` of config.toml).  The
-# engine calls Prepare before the spec of a container is made (the
-# interfaces of the host to move into it, its name server), Start once it
-# runs (with its network namespace as the one descriptor of the call: never
-# a pid, which could be reused) and Stop when it does not run any more.  A
-# client calls GetInfo on each connection and refuses a `proto` other than
-# its own (1).  Generated from the overlay provider of velarx-p2p
-# (crates/runtime/src/network/provider.rs, crates/p2p/src/overlay_service.rs) by the
-# test `service::tests::the_interface_files_are_current`:
-# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-p2p --lib service writes it.
+# The interface org.velarx.Network: a network driver that is a process of
+# its own, on a unix socket (`[[network.driver]]` of the configuration),
+# which makes the networks that name it.  The calls are those of the
+# trait NetDriver of velarx-netkernel, with its types.  A client calls
+# GetInfo on each connection and refuses a `proto` other than its own
+# (2).  Generated from the Rust types (crates/netkernel/src/remote.rs
+# and driver.rs) by the test `remote::tests::the_interface_file_is_current`:
+# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-netkernel --lib remote
+# writes it.
 # Who may call: a peer of the same user or root (SO_PEERCRED); any
 # accepted peer may make every call.
 
 interface org.velarx.Network
+
+# A container on a network, as the engine decided it.
+type Attachment (
+	# The id of the container
+	container: string,
+	# The name of the container, which the other containers resolve
+	name: string,
+	# The interface in the container, `eth0`...; empty: the driver's
+	ifname: string,
+	# None: the driver gives it
+	ip: ?string,
+	# On a dual-stack network
+	ip6: ?string,
+	# None: the kernel picks one
+	mac: ?string,
+	# The other names of the container on the network
+	aliases: []string,
+	# The ports published through this attachment
+	ports: []string,
+	# The network is the way out of the container (no other network
+	# is)
+	default_route: bool
+)
+
+# What becomes of the network namespace of a container the interfaces of
+# which are taken down.
+type NetnsFate (
+	# It stays (a network disconnected from a running container, a setup
+	# undone): the interfaces are deleted in it.
+	stays,
+	# It is released with the teardown, and nothing else holds it: the
+	# kernel takes the interfaces down with it, the veth in it with the
+	# port of the bridge it is the peer of, so they are not deleted here
+	# (deleting a veth waits for the kernel to be done with the device,
+	# the release of a namespace does not).
+	released
+)
 
 # An interface of the host to move into the container.
 type Device (
@@ -25,8 +59,11 @@ type Device (
 	container: string
 )
 
-# Who serves this interface and what it can do.  The first call of a
-# connection; a client refuses a `proto` other than its own.
+# Who serves this interface and what it can do: the first call of a
+# connection.  `capabilities`: the words of the driver (`ports`: it
+# publishes the ports of an attachment; `shareable`: an attachment can
+# stay in a pooled namespace; `live`: a container that runs can be
+# attached and detached); a client ignores those it does not know.
 method GetInfo() -> (
 	name: string,
 	# The version of the package
@@ -40,33 +77,44 @@ method GetInfo() -> (
 	limits: [string]int
 )
 
-# The interfaces of the host to move into the container, and the
-# name server it uses (the overlay's is this node's address: it
-# resolves the names of the containers of all nodes).
-method Prepare(id: string) -> (
+# Before the spec of the container is made: the interfaces of the host the
+# runtime moves into it, and its name server.
+method Prepare(
+	# The name of the network
+	network: string,
+	attachment: Attachment
+) -> (
 	# The interfaces of the host the runtime moves into the container
 	devices: []Device,
 	# The name server of the network, for `resolv.conf`
 	dns: ?string
 )
 
-# Route the container in its network namespace, the one
-# descriptor the call carries, and give it the name `name` (the
-# overlay tells the other nodes about it).  `default_route`: this
-# network is its way out (no other network is).
-method Start(id: string, name: string, default_route: bool) -> ()
+# Make the attachment in the network namespace of the container, the one
+# descriptor the call carries.  What was done is undone on failure.
+method Attach(
+	# The name of the network
+	network: string,
+	attachment: Attachment
+) -> ()
 
-# Undo the network of a container that does not run any more.
-# Idempotent: a `Stop` of a container that is not started, or was
-# stopped, is a success (the engine's reconcile and a monitor's
-# teardown may both call it).
-method Stop(id: string) -> ()
+# Undo `Prepare` and `Attach`, in the network namespace of the container,
+# the one descriptor the call carries when the namespace is still there.
+# Idempotent: the detach of an attachment that is not there, or was
+# detached, is a success (the engine and the monitor of the container may
+# both make it).
+method Detach(
+	# The name of the network
+	network: string,
+	attachment: Attachment,
+	fate: NetnsFate
+) -> ()
 
-# A request the provider does not take (an id it cannot use)
+# A request the driver does not take
 error InvalidArgument (reason: string)
 
-# The provider knows no such container (`Start` before `Prepare`)
+# The driver knows no such attachment
 error NotFound (reason: string)
 
-# The provider tried and failed
+# The driver tried and failed
 error Failed (reason: string)

@@ -781,7 +781,7 @@ impl ContainerService {
         bundle_path: &Path,
         config: &ContainerConfig,
         req: &CreateContainerRequest,
-        provider_dns: Option<std::net::Ipv4Addr>,
+        driver_dns: Option<std::net::Ipv4Addr>,
         net: &crate::network::engine::EtcInfo,
         inherited: Option<InheritedEtc>,
     ) -> ContainerResult<Vec<MountConfig>> {
@@ -819,9 +819,10 @@ impl ContainerService {
                     host_netns: true,
                     ..ResolvParams::default()
                 })
-            } else if let Some(dns) = provider_dns {
-                // only the name server of a network provider, which resolves the
-                // names of the containers of its network and forwards the others
+            } else if let Some(dns) = driver_dns {
+                // only the name server of a network driver that is a process
+                // of its own, which resolves the names of the containers of
+                // its network and forwards the others
                 // (as podman with the name server of a netavark network)
                 build_resolv_conf(&ResolvParams {
                     host: &host_resolv_conf(false, read_text),

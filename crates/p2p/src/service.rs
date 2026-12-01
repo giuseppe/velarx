@@ -702,30 +702,6 @@ pub async fn run_with(
 mod tests {
     use super::*;
 
-    /// The file is made from the types: when they change it changes.
-    /// `VELARX_WRITE_INTERFACES=1` writes it.
-    #[test]
-    fn the_interface_files_are_current() {
-        let name = "interfaces/org.velarx.Network.varlink";
-        let text = crate::overlay_service::network_definition();
-        velarx_base::testing::assert_interface_file(name, &text);
-        // (every type a field names is declared in the file)
-        let declared: std::collections::HashSet<&str> = text
-            .lines()
-            .filter_map(|l| l.strip_prefix("type ")?.split([' ', '(']).next())
-            .collect();
-        for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
-            for word in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
-                if word.starts_with(|c: char| c.is_ascii_uppercase())
-                    && line.contains(&format!(": {word}"))
-                        | line.contains(&format!("?{word}"))
-                        | line.contains(&format!("[]{word}"))
-                {
-                    assert!(declared.contains(word), "{name}: {word} is not declared");
-                }
-            }
-        }
-    }
     use libp2p::PeerId;
 
     /// A reply carries what the node knows: nothing in it is a constant or a

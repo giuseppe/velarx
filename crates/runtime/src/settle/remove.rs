@@ -446,7 +446,7 @@ mod tests {
                 path: dir.path().join("events"),
                 max_size: 0,
             },
-            network: None,
+            network: crate::settle::tests::detach(dir.path()),
             removal: RemovalPlan {
                 bundle,
                 mon_dir,

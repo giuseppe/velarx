@@ -199,6 +199,35 @@ pub fn format_mac(mac: &[u8; 6]) -> String {
         .join(":")
 }
 
+/// A MAC address that crosses as its text (`aa:bb:cc:dd:ee:ff`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mac(pub [u8; 6]);
+
+impl fmt::Display for Mac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&format_mac(&self.0))
+    }
+}
+
+impl serde::Serialize for Mac {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ser.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Mac {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(de)?;
+        parse_mac(&s)
+            .map(Mac)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid MAC address `{s}`")))
+    }
+}
+
+impl zlink_core::introspect::Type for Mac {
+    const TYPE: &'static zlink_core::idl::Type<'static> = &zlink_core::idl::Type::String;
+}
+
 /// The MAC address Docker derives from an IPv4 address: `02:42:` and the
 /// address, so that a container keeps it with its address.
 pub fn derive_mac(ip: Ipv4Addr) -> [u8; 6] {
@@ -280,6 +309,23 @@ fn parse_port_range(s: &str) -> Result<(u16, u16), String> {
         ));
     }
     Ok((a, b - a + 1))
+}
+
+/// A published port crosses as its text (`PortSpec::parse`).
+impl serde::Serialize for PortSpec {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        ser.collect_str(self)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PortSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        PortSpec::parse(&String::deserialize(de)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl zlink_core::introspect::Type for PortSpec {
+    const TYPE: &'static zlink_core::idl::Type<'static> = &zlink_core::idl::Type::String;
 }
 
 impl PortSpec {

@@ -563,7 +563,7 @@ fn build_service_with(
                 table: "velarx".into(),
                 helper_exe: "velarx".into(),
                 cni: Default::default(),
-                providers: Vec::new(),
+                remote: Default::default(),
             },
         )
         .unwrap(),
@@ -576,7 +576,6 @@ fn build_service_with(
             root_dir: dir.join("root"),
             state_dir: dir.join("state"),
             cgroup_manager: None,
-            network_providers: Default::default(),
             network: net,
             volume_service: volumes,
         })

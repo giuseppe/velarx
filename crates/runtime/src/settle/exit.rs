@@ -49,12 +49,10 @@ pub fn begin(
                 e.timed_out = timed_out;
             })?;
         }
-        if let Some(detach) = &plan.network {
-            begun = Some(match detach.begin(a, &plan.id, netns) {
-                Ok(b) => NetworkBegun::Begun(Box::new(b)),
-                Err(e) => NetworkBegun::Failed(e),
-            });
-        }
+        begun = Some(match plan.network.begin(a, &plan.id, netns) {
+            Ok(b) => NetworkBegun::Begun(Box::new(b)),
+            Err(e) => NetworkBegun::Failed(e),
+        });
     }
     // (its /dev/shm goes all the same when the row is gone: the remover may
     // be in another mount namespace, or of another store)
@@ -98,12 +96,10 @@ pub fn finish(a: &impl Access, plan: &SettlePlan, exiting: Exiting) -> SettleRes
     // The network goes before the state: whoever sees the container stopped
     // finds it detached.  A failure is logged: the exit is recorded all the
     // same, the next release finishes what is left.
-    let network_failure = match (&plan.network, begun) {
-        (Some(detach), Some(NetworkBegun::Begun(b))) => {
-            detach.finish(a, *b).err().map(|e| e.to_string())
-        }
-        (_, Some(NetworkBegun::Failed(e))) => Some(e.to_string()),
-        _ => None,
+    let network_failure = match begun {
+        Some(NetworkBegun::Begun(b)) => plan.network.finish(*b).err().map(|e| e.to_string()),
+        Some(NetworkBegun::Failed(e)) => Some(e.to_string()),
+        None => None,
     };
     if let Some(e) = &network_failure {
         tracing::warn!("Network cleanup of {}: {e}", plan.id);

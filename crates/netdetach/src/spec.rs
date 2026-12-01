@@ -15,7 +15,8 @@ pub struct NetSpec {
     /// The kind of its network: `bridge` for the networks the engine
     /// stores (each attachment by the driver of its network: bridge,
     /// macvlan), `pasta`, `cni`, `host`, `none`; None when the engine sets
-    /// nothing up (`container:`, `ns:`, a provider alone).
+    /// nothing up (`container:`, `ns:`, networks of `remote` drivers
+    /// alone).
     pub mode: Option<NetworkDriver>,
     #[serde(default)]
     pub name: String,
@@ -40,6 +41,19 @@ pub struct NetSpec {
     /// `cni:NAME` and what the plugins are told.
     #[serde(default)]
     pub cni: CniOptions,
+    /// The networks of drivers that are processes of their own, attached
+    /// after the others whatever the mode.
+    #[serde(default)]
+    pub remote: Vec<RemoteNet>,
+}
+
+/// A network of a driver that is a process of its own
+/// (`[[network.driver]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteNet {
+    /// The name of the network
+    pub network: String,
+    pub driver: String,
 }
 
 /// The setup of a container as the database has it.

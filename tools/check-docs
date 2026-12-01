@@ -90,6 +90,8 @@ STALE = [
     (r"system check --full", "docs", None),
     # velarx-cri is checked with critest and a kubelet, it is no probe
     (r"velarx-cri[^.\n]*\ba probe\b", "docs", None),
+    # a network driver on a socket is a [[network.driver]], with rows
+    (r"network\.providers|provider:NAME", "docs", r"are gone"),
 ]
 
 problems = []

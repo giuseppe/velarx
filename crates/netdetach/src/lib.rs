@@ -11,6 +11,5 @@
 pub mod def;
 pub mod input;
 pub mod pool;
-pub mod provider;
 pub mod spec;
 pub mod teardown;

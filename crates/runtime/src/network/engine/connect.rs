@@ -72,6 +72,10 @@ impl ContainerNetworks {
             aliases,
         } = *request;
         Self::check_id(id)?;
+        if let Some(r) = self.remote_network(name).await? {
+            self.connect_remote(id, container_name, r).await?;
+            return Ok(Ipv4Addr::UNSPECIFIED);
+        }
         let n = self.lookup(name).await?;
         let mut spec = self.spec(id).await?.unwrap_or_default();
         if !matches!(
@@ -84,6 +88,12 @@ impl ContainerNetworks {
         }
         self.bridge_opts()?;
         let running = self.live_netns(id).await.is_some();
+        if running && !self.drivers.network(n.net_def()).words()?.live {
+            return Err(NetworkError::InvalidConfig(format!(
+                "the network `{}` cannot connect a container that runs",
+                n.name
+            )));
+        }
         if running && spec.shareable {
             return Err(NetworkError::InvalidConfig(format!(
                 "the container `{container_name}` has a shareable network namespace, stop it first"
@@ -187,6 +197,9 @@ impl ContainerNetworks {
         container_name: &str,
     ) -> NetworkResult<()> {
         Self::check_id(id)?;
+        if let Some(r) = self.remote_network(name).await? {
+            return self.disconnect_remote(id, container_name, r).await;
+        }
         let n = self.lookup(name).await?;
         let spec = self.spec(id).await?.unwrap_or_default();
         let live = self.live_netns(id).await;
@@ -277,5 +290,94 @@ impl ContainerNetworks {
         })
         .await
         .map_err(|e| NetworkError::Netlink(e.to_string()))?
+    }
+
+    /// Store SPEC as the setup of the container ID.
+    async fn store_spec(&self, id: &str, spec: &NetSpec) -> NetworkResult<()> {
+        let s =
+            serde_json::to_string(spec).map_err(|e| NetworkError::InvalidConfig(e.to_string()))?;
+        Ok(self.db.net_set_container_spec(id, &s).await?)
+    }
+
+    /// The driver of R, a network of a driver that is a process of its own,
+    /// attaches and detaches the containers that were created (the word
+    /// `live`): `network connect` and `disconnect` are refused else.
+    async fn need_live(&self, r: &RemoteNet) -> NetworkResult<()> {
+        if self.remote_words(r).await?.live {
+            return Ok(());
+        }
+        Err(NetworkError::InvalidConfig(format!(
+            "the driver `{}` of the network `{}` attaches a container when it is created: \
+             it cannot connect or disconnect one that exists",
+            r.driver, r.network
+        )))
+    }
+
+    /// `connect` to R, a network of a driver that is a process of its own:
+    /// a container that runs is attached now, one that does not when it
+    /// starts.
+    async fn connect_remote(
+        &self,
+        id: &str,
+        container_name: &str,
+        r: RemoteNet,
+    ) -> NetworkResult<()> {
+        self.need_live(&r).await?;
+        let mut spec = self.spec(id).await?.unwrap_or_default();
+        let live = self.live_netns(id).await;
+        if spec.remote.contains(&r) {
+            return match live {
+                None => Ok(()),
+                Some(_) => Err(NetworkError::AlreadyConnected),
+            };
+        }
+        let stored = spec.clone();
+        if spec.name.is_empty() {
+            spec.name = container_name.to_string();
+        }
+        spec.remote.push(r);
+        self.store_spec(id, &spec).await?;
+        let Some(ns) = live else {
+            return Ok(());
+        };
+        let Some((driver, at)) = self.remote(id, &spec)?.pop() else {
+            return Ok(());
+        };
+        let attached = tokio::task::spawn_blocking(move || driver.attach(&ns.path(), &at))
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))?;
+        if attached.is_err() {
+            self.store_spec(id, &stored).await?;
+        }
+        attached
+    }
+
+    /// `disconnect` from R, a network of a driver that is a process of its
+    /// own.
+    async fn disconnect_remote(
+        &self,
+        id: &str,
+        container_name: &str,
+        r: RemoteNet,
+    ) -> NetworkResult<()> {
+        self.need_live(&r).await?;
+        let mut spec = self.spec(id).await?.unwrap_or_default();
+        let mut all = self.remote(id, &spec)?;
+        let Some(at) = spec.remote.iter().position(|o| *o == r) else {
+            return Err(NetworkError::Missing(format!(
+                "the container `{container_name}` is not connected to `{}`",
+                r.network
+            )));
+        };
+        if let Some(ns) = self.live_netns(id).await {
+            let (driver, attachment) = all.swap_remove(at);
+            tokio::task::spawn_blocking(move || {
+                detach(&driver, Some(&ns.path()), &attachment, NetnsFate::Stays)
+            })
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))??;
+        }
+        spec.remote.remove(at);
+        self.store_spec(id, &spec).await
     }
 }

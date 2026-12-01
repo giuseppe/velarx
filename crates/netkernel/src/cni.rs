@@ -169,11 +169,12 @@ impl Cni {
 }
 
 impl NetDriver for Cni {
-    fn words(&self) -> Words {
-        Words {
+    fn words(&self) -> NetworkResult<Words> {
+        Ok(Words {
             ports: true,
             shareable: false,
-        }
+            live: false,
+        })
     }
 
     /// ADD of the network in NETNS.

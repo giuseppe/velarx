@@ -84,14 +84,14 @@ use velarx_proto::workload::{
     ImageRemoved, ImageTreeChild, ImageTreeInspected, ImageTreeLayer, ImageTreeRecord,
     ImagesRemoved, InterfaceStats, LeaseRange, LogStream, ManifestDescriptor, ManifestInstance,
     ManifestListRecord, ManifestRemoved, MetricDescriptor, MetricDescriptorListed, MetricSample,
-    MountKind, NetworkCreated, NetworkDriver, NetworkInspected, NetworkListed, NetworkMember,
-    NetworkRecord, NetworkRoute, NetworkSpec, NetworkSubnet, PodInspected, PodListed, PodLogLine,
-    PodLogListed, PodMember, PodMetrics, PodMetricsListed, PodRecord, PodStatus, ProcessConfig,
-    ProcessUser, Pruned, PrunedImage, PullState, Pulled, PulledImage, PullingAnswer, PullsListed,
-    Pushed, PushedImage, PushedTag, Reclaimed, RegistryDigested, RemoteImage, Resources, RunState,
-    Scopes, SecretInspected, SecretListed, SecretRecord, StatsListed, StatsRecord,
-    TransferProgress, TransferStats, TransferStatus, Ulimit, VolumeInspected, VolumeListed,
-    VolumeRecord, VolumeSpec, VolumesPruned,
+    MountKind, NetworkCreated, NetworkInspected, NetworkListed, NetworkMember, NetworkRecord,
+    NetworkRoute, NetworkSpec, NetworkSubnet, PodInspected, PodListed, PodLogLine, PodLogListed,
+    PodMember, PodMetrics, PodMetricsListed, PodRecord, PodStatus, ProcessConfig, ProcessUser,
+    Pruned, PrunedImage, PullState, Pulled, PulledImage, PullingAnswer, PullsListed, Pushed,
+    PushedImage, PushedTag, Reclaimed, RegistryDigested, RemoteImage, Resources, RunState, Scopes,
+    SecretInspected, SecretListed, SecretRecord, StatsListed, StatsRecord, TransferProgress,
+    TransferStats, TransferStatus, Ulimit, VolumeInspected, VolumeListed, VolumeRecord, VolumeSpec,
+    VolumesPruned,
 };
 use velarx_proto::{DIGEST, INLINE_MAX, PROTO};
 
@@ -1818,7 +1818,7 @@ mod service {
         version = env!("CARGO_PKG_VERSION"),
         url = env!("CARGO_PKG_REPOSITORY"),
         types = [
-            Filter, RemovedContainer, LeaseRange, NetworkRoute, NetworkSpec, NetworkDriver, NetworkSubnet, NetworkMember, NetworkRecord, SecretRecord, LogOptions, PodLogOptions, PodLogLine, LogStream, ImagePlatform, InstanceSpec, ManifestArtifactSpec, ManifestDescriptor, ManifestInstance, ArtifactRecord,
+            Filter, RemovedContainer, LeaseRange, NetworkRoute, NetworkSpec, NetworkSubnet, NetworkMember, NetworkRecord, SecretRecord, LogOptions, PodLogOptions, PodLogLine, LogStream, ImagePlatform, InstanceSpec, ManifestArtifactSpec, ManifestDescriptor, ManifestInstance, ArtifactRecord,
             AttachOptions, SessionPhase, SessionOpened, SessionStreams, SessionReply, CheckpointFlags, CriuStatistics, PodResources, PodDeviceLimit, RestoreFlags, FileChange, SearchHit, PlatformSpec, PullSpec, NotLazyLayer, PushSpec, CommitSpec, ImportSpec, ArtifactAddSpec, Retry, SystemdSpec, UpdateSpec, UpdateDevice, UpdateBlockIo, UpdateHealth, Compression, PodAction, DeviceSpec, Resources, HugepageLimit, MountKind, ContainerMount, HealthStatus, HealthResult, Health, StartupHealthcheck, Healthcheck, OnFailure, CheckpointState, ProcessConfig, ProcessUser, Ulimit, HostSettings, DeviceLimit, ContainerPort, ContainerInterface, ContainerNetwork, ContainerPaths, ContainerRecord, RunState, PodStatus, PodMember, DeviceNode, PodRecord, PodSpec, PodExitPolicy, PodDnsConfig, PodSecurityContext, PodPortMapping, IdMapping, RestartPolicy, ImageConfigRecord, ImageHealthcheck, ImageHistoryEntry, ComposefsLayer, ImageRecord, PrunedImage, ImageTreeLayer, ImageTreeChild, ImageTreeRecord, PulledImage, BySource, TransferStats, PushedTag, PushedImage, Placed, PullState, NotLazy, StatsRecord, InterfaceStats, Pressure, Psi, PsiData, ExecSpec, ExecRecord, MetricDescriptor, MetricSample, ContainerMetrics, PodUsage, PodMetrics, TransferProgress, EventRecord, WaitCondition, VolumeSpec, VolumeRecord, ChangeKind, DiffType, CgroupManager, PullPolicy, ManifestFormat, LayerCompression, TransferStatus, EventKind, VersionRecord, HostTool, RuntimePath, OciRuntimeRecord, SystemdRecord, SubnetPool, CpuUtilization, HostRecord, StoreRecord, SystemRecord, ImageUsage, ContainerUsage, VolumeUsage, StoreUsage, DiskUsageRecord, PrunedVolume, SystemPruneReport, CheckSpec, CheckAction, CheckProblem, CheckRemovedContainer, CheckReport, GcReport, ComponentStatus, ComponentHealth, BuildSpec, BuildEvent, BuildEventKind, BuildStream, BuildClient, BuildPair, BuildEntitlement, BuildPull, BuildSecretKind, BuildSecretSpec, BuildContextKind, BuildContextSpec, BuildOutputKind, BuildOutput, BuildFlags, SbomFlags, req::BuildRun, req::CreateContainerRequest, req::SecurityOptions, req::ResourceLimits, req::HugepageLimit, req::WeightDevice, req::ThrottleDevice, req::PortMapping, req::Ulimit, req::LogConfig, req::DeviceMapping, req::MountConfig, req::BindMountRequest, req::ImageMountRequest, req::OverlayMountConfig, req::ImageMountConfig, req::SecretRef, req::DeviceNumbers, req::DeviceRule, req::Owner
         ]
     )]

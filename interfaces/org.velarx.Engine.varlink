@@ -86,25 +86,6 @@ type NetworkSpec (
 	routes: []NetworkRoute
 )
 
-# The kind of a network: the driver that makes it, or the namespace a
-# container has without one (`host`, `none`).  Networks are stored for
-# `bridge`, `macvlan`, `host` and `none`; `pasta` and `cni` make the
-# network of one container, with no stored network.
-type NetworkDriver (
-	# A bridge of the engine's, with NAT to the host's networks
-	bridge,
-	# The network of the host
-	host,
-	# Only a loopback
-	none,
-	# The LAN of a parent interface
-	macvlan,
-	# User mode networking: pasta in the namespace of the container
-	pasta,
-	# The plugins of a CNI configuration
-	cni
-)
-
 # A subnet of a network.
 type NetworkSubnet (
 	# CIDR
@@ -135,7 +116,9 @@ type NetworkMember (
 type NetworkRecord (
 	name: string,
 	id: string,
-	driver: NetworkDriver,
+	# `bridge`, `macvlan`, `host`, `none`, or the name of a driver that is
+	# a process of its own (`[[network.driver]]`)
+	driver: string,
 	# The bridge, or the parent of a macvlan network; empty for the
 	# other drivers
 	interface: string,

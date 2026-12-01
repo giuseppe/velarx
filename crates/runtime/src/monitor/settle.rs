@@ -593,10 +593,7 @@ fn record_thread(plan: &SettlePlan, rx: &mpsc::Receiver<RecordJob>) {
 
 /// What the thread of the end of a container reaches, from the plan.
 fn releasing_of(plan: &SettlePlan) -> confine::Releasing {
-    let state_dir = plan
-        .network
-        .as_ref()
-        .map_or_else(|| plan.removal.mon_dir.clone(), |d| d.state_dir.clone());
+    let state_dir = plan.network.state_dir.clone();
     let mut unix_dirs: Vec<PathBuf> = ["/run/dbus", "/run/systemd"]
         .into_iter()
         .map(PathBuf::from)
@@ -605,13 +602,14 @@ fn releasing_of(plan: &SettlePlan) -> confine::Releasing {
         unix_dirs.push(PathBuf::from(xdg).join("systemd"));
     }
     unix_dirs.push(state_dir.join("networks"));
-    if let Some(d) = &plan.network {
-        unix_dirs.extend(
-            d.providers
-                .iter()
-                .filter_map(|p| p.socket.parent().map(std::path::Path::to_path_buf)),
-        );
-    }
+    // (the network drivers that are processes of their own answer on theirs)
+    unix_dirs.extend(
+        plan.network
+            .drivers
+            .remote
+            .values()
+            .filter_map(|socket| socket.parent().map(std::path::Path::to_path_buf)),
+    );
     // (the monitors of the other members answer on their sockets)
     unix_dirs.extend(plan.pod.as_ref().map(|p| p.mon_root.clone()));
     confine::Releasing {
@@ -804,7 +802,7 @@ mod tests {
                 path: dir.join("events"),
                 max_size: 0,
             },
-            network: None,
+            network: crate::settle::tests::detach(dir),
             removal: RemovalPlan {
                 bundle: dir.join("bundle"),
                 mon_dir: dir.join("mon"),

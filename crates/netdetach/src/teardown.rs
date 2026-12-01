@@ -6,19 +6,20 @@
 //! [`Detach::begin`] does what a confined thread may not (the bind mount of
 //! the pool, the first half of the detach of each attachment, see
 //! `NetDriver::begin_detach`); [`Detach::finish`] the rest: the second
-//! halves, the record of the namespace and the providers.  Every step is idempotent and best effort: the first error is
-//! kept and the rest is done.
+//! halves (among them the detach of the networks of the drivers that are
+//! processes of their own) and the record of the namespace.  Every step is
+//! idempotent and best effort: the first error is kept and the rest is
+//! done.
 
-use crate::input::attachments;
-use crate::provider::{stop_blocking, ProviderRef};
+use crate::input::{attachments, remote_attachments};
 use crate::spec::read_spec;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tracing::{debug, warn};
+use tracing::debug;
 use velarx_config::BridgeConfig;
 use velarx_db::sync::Access;
 use velarx_netkernel::bridge::NetnsFate;
-use velarx_netkernel::driver::{begin_detach_all, finish_all, Drivers, Rest};
+use velarx_netkernel::driver::{begin_detach_all, finish_all, Drivers, NetDriver, Rest};
 use velarx_netkernel::error::{NetworkError, NetworkResult};
 use velarx_netkernel::netns::{Netns, Records};
 use velarx_proto::workload::NetworkDriver;
@@ -39,8 +40,6 @@ pub struct Detach {
     pub drivers: Drivers,
     /// The network of the configuration
     pub cfg: BridgeConfig,
-    /// The providers `Stop` is sent to
-    pub providers: Vec<ProviderRef>,
 }
 
 /// What [`Detach::begin`] did and [`Detach::finish`] goes on from.
@@ -66,8 +65,6 @@ pub struct Begun {
 pub struct Detached {
     /// The namespace went to the pool
     pub pooled: bool,
-    /// The providers that could not be told
-    pub providers_failed: Vec<String>,
 }
 
 pub fn check_id(id: &str) -> NetworkResult<()> {
@@ -133,11 +130,25 @@ impl Detach {
             }
         };
         let ns = self.namespace(a, id, held);
+        let pin = ns.as_ref().map(Netns::path);
+        // (the drivers that are processes of their own are told whatever
+        // became of the namespace: a container of theirs alone has no
+        // record of it)
+        match remote_attachments(&self.drivers, id, &spec) {
+            Ok(remote) => {
+                for (driver, at) in remote {
+                    match driver.begin_detach(pin.as_deref(), &at, NetnsFate::Released) {
+                        Ok(rest) => begun.rests.push(rest),
+                        Err(e) => begun.result = Err(e),
+                    }
+                }
+            }
+            Err(e) => begun.result = Err(e),
+        }
         // (nothing recorded and no namespace: no setup, or released already)
         if ns.is_none() && !self.records().exists(id) {
             return Ok(begun);
         }
-        let pin = ns.as_ref().map(Netns::path);
         let bridges = spec.mode == Some(NetworkDriver::Bridge);
         if bridges && spec.shareable {
             if let Some(pin) = &pin {
@@ -167,7 +178,7 @@ impl Detach {
         match attachments(a, &self.cfg, &self.drivers, id, &spec) {
             Ok(all) => {
                 let (rests, result) = begin_detach_all(pin.as_deref(), &all, fate);
-                begun.rests = rests;
+                begun.rests.extend(rests);
                 begun.ns = ns;
                 begun.result = begun.result.and(result);
             }
@@ -183,21 +194,8 @@ impl Detach {
         }
     }
 
-    /// The rest of the release.  The providers are told whatever the rest
-    /// came to.
-    pub fn finish(&self, a: &impl Access, begun: Begun) -> NetworkResult<Detached> {
-        let id = begun.id.clone();
-        let released = self.release_begun(begun);
-        let providers_failed = self.stop_providers(a, &id);
-        released.map(|pooled| Detached {
-            pooled,
-            providers_failed,
-        })
-    }
-
-    /// [`Self::finish`] but the providers: whether the namespace went to the
-    /// pool.
-    fn release_begun(&self, begun: Begun) -> NetworkResult<bool> {
+    /// The rest of the release.
+    pub fn finish(&self, begun: Begun) -> NetworkResult<Detached> {
         let Begun {
             id,
             result,
@@ -211,11 +209,11 @@ impl Detach {
             return Err(e);
         }
         if pooled {
-            return Ok(true);
+            return Ok(Detached { pooled: true });
         }
         let result = result.and(finish_all(rests));
         self.forget(&id);
-        result.map(|()| false)
+        result.map(|()| Detached { pooled: false })
     }
 
     /// Whether a container that is alive joins the network namespace of the
@@ -240,37 +238,6 @@ impl Detach {
         .unwrap_or(true)
     }
 
-    /// `Stop` of each provider the container's networks name; a failure is
-    /// logged, never fatal.
-    fn stop_providers(&self, a: &impl Access, id: &str) -> Vec<String> {
-        let mut failed = Vec::new();
-        if self.providers.is_empty() {
-            return failed;
-        }
-        let owned = id.to_string();
-        let Ok(container) = a.call(move |c| velarx_db::get_container(c, &owned)) else {
-            return failed;
-        };
-        let Ok(config) = serde_json::from_str::<ProviderNames>(&container.config) else {
-            return failed;
-        };
-        let names = crate::provider::names_of(&config.network_mode, &config.networks);
-        for p in self
-            .providers
-            .iter()
-            .filter(|p| names.contains(&p.name.as_str()))
-        {
-            if let Err(e) = stop_blocking(&p.socket, id) {
-                warn!(
-                    "Network provider {} could not stop the network of {id}: {e}",
-                    p.name
-                );
-                failed.push(p.name.clone());
-            }
-        }
-        failed
-    }
-
     /// Both halves in a row (the engine's paths).
     pub fn release(
         &self,
@@ -279,7 +246,7 @@ impl Detach {
         held: Option<Netns>,
     ) -> NetworkResult<Detached> {
         let begun = self.begin(a, id, held)?;
-        self.finish(a, begun)
+        self.finish(begun)
     }
 }
 
@@ -289,15 +256,6 @@ impl Detach {
 struct JoinedNetwork {
     #[serde(default)]
     network_mode: NetworkMode,
-}
-
-/// The part of a container's stored configuration that names its providers.
-#[derive(Deserialize)]
-struct ProviderNames {
-    #[serde(default)]
-    network_mode: NetworkMode,
-    #[serde(default)]
-    networks: Vec<String>,
 }
 
 #[cfg(test)]
@@ -323,13 +281,10 @@ pub(crate) mod tests {
                     rootless: None,
                 },
                 cni: velarx_netkernel::cni::CniConfig::default(),
+                remote: [("p".to_string(), "/run/p.sock".into())].into(),
                 supervisor: None,
             },
             cfg: velarx_config::Config::default().network.bridge,
-            providers: vec![ProviderRef {
-                name: "p".into(),
-                socket: "/run/p.sock".into(),
-            }],
         }
     }
 
@@ -339,7 +294,7 @@ pub(crate) mod tests {
         let d = detach(dir.path());
         let back: Detach = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
         assert_eq!(back.run, d.run);
-        assert_eq!(back.providers, d.providers);
+        assert_eq!(back.drivers.remote, d.drivers.remote);
         assert_eq!(back.cfg.default_bridge, d.cfg.default_bridge);
     }
 
@@ -369,7 +324,6 @@ pub(crate) mod tests {
         let store = velarx_db::sync::Store::open(&db).unwrap();
         let done = d.release(&store, "c1", None).unwrap();
         assert!(!done.pooled);
-        assert!(done.providers_failed.is_empty());
     }
 
     /// The interfaces of a container are deleted, not left to the kernel,

@@ -1339,14 +1339,6 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     container::set_runtime_args(runtime_args);
     velarx_base::features::keep_in(config.server.state_dir.clone());
 
-    // The networks of the providers (`--network provider:NAME`) need the
-    // server: it is told when the container is gone
-    let network_providers = if engine {
-        Default::default()
-    } else {
-        velarx_runtime::network::provider::Providers::of_config(&config)
-    };
-
     // Volumes survive a reboot.
     let volumes_dir = config.server.root_dir.join("volumes");
     let volume_service = Arc::new(services::VolumeService::new(db.clone(), volumes_dir)?);
@@ -1361,14 +1353,11 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             table: "velarx".into(),
             helper_exe: std::env::current_exe().unwrap_or_else(|_| "velarx".into()),
             cni: config.network.cni.clone(),
-            providers: config
+            remote: config
                 .network
-                .providers
+                .driver
                 .iter()
-                .map(|p| velarx_netdetach::provider::ProviderRef {
-                    name: p.name.clone(),
-                    socket: p.socket.clone(),
-                })
+                .map(|d| (d.name.clone(), d.socket.clone()))
                 .collect(),
         },
     )?);
@@ -1380,7 +1369,6 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             root_dir: config.server.root_dir.clone(),
             state_dir: config.server.state_dir.clone(),
             cgroup_manager,
-            network_providers,
             network: net_engine.clone(),
             volume_service: volume_service.clone(),
         })?

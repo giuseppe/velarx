@@ -98,7 +98,7 @@ impl ContainerNetworks {
     /// Before the runtime creates a container with a shareable namespace:
     /// make one for it (from the pool or a new one set up) and hold it.  None
     /// for the other containers.
-    pub async fn prepare(&self, id: &str) -> NetworkResult<Option<NetworkStatus>> {
+    pub(super) async fn prepare(&self, id: &str) -> NetworkResult<Option<NetworkStatus>> {
         let Some(spec) = self.spec(id).await? else {
             return Ok(None);
         };

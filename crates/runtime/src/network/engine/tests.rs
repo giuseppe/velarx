@@ -79,7 +79,7 @@ async fn a_container_disconnected_from_its_last_network_has_no_network() {
             table: "t".into(),
             helper_exe: "velarx".into(),
             cni: velarx_config::CniConfig::default(),
-            providers: Vec::new(),
+            remote: Default::default(),
         },
     )
     .unwrap();
@@ -131,7 +131,7 @@ async fn a_host_port_of_another_container_is_picked_again() {
             table: "t".into(),
             helper_exe: "velarx".into(),
             cni: velarx_config::CniConfig::default(),
-            providers: Vec::new(),
+            remote: Default::default(),
         },
     )
     .unwrap();
@@ -178,7 +178,7 @@ async fn rootless_without_pasta_fails_and_does_not_fall_back() {
             table: "t".into(),
             helper_exe: "velarx".into(),
             cni: velarx_config::CniConfig::default(),
-            providers: Vec::new(),
+            remote: Default::default(),
         },
     )
     .unwrap();
@@ -305,10 +305,6 @@ fn modes() {
         let err = m(slirp, &[]).unwrap_err().to_string();
         assert!(err.contains("slirp4netns is not supported"), "{err}");
     }
-    assert_eq!(
-        m("", &["pasta", "provider:x"]).unwrap().0,
-        Some(NetworkDriver::Pasta)
-    );
     assert_eq!(m("container:abc", &[]).unwrap().0, None);
     assert_eq!(
         m("cni:", &[]).unwrap(),
@@ -317,7 +313,8 @@ fn modes() {
     assert_eq!(m("", &["cni:k8s"]).unwrap().1, vec!["k8s".to_string()]);
     assert!(m("cni:a b", &[]).is_err());
     assert!(m("", &["cni:a", "host"]).is_err());
-    assert_eq!(m("provider:x", &[]).unwrap().0, None);
+    // (no mode `provider:`: a network `provider`, whose option `x` is none)
+    assert!(m("provider:x", &[]).is_err());
     assert!(m("host", &["host", "a"]).is_err());
     assert!(m("a;b", &[]).is_err());
     // (`pod` names a network, `bridge:` takes options; the words of the
@@ -481,4 +478,124 @@ fn records() {
     let mut other = rec("{}");
     other.driver = "overlay".into();
     assert!(NetworkDef::from_record(&other).unwrap().is_none());
+}
+
+/// A driver that records what it is asked.
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl NetDriver for Recorder {
+    fn words(&self) -> NetworkResult<Words> {
+        Ok(Words::default())
+    }
+
+    fn attach(&self, _netns: &std::path::Path, a: &Attachment) -> NetworkResult<()> {
+        let mut seen = self.0.lock().unwrap();
+        seen.push(format!(
+            "attach {} {} {}",
+            a.container, a.name, a.default_route
+        ));
+        Ok(())
+    }
+
+    fn begin_detach(
+        &self,
+        _netns: Option<&std::path::Path>,
+        a: &Attachment,
+        _fate: NetnsFate,
+    ) -> NetworkResult<velarx_netkernel::driver::Rest> {
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("detach {}", a.container));
+        Ok(Box::new(|| Ok(())))
+    }
+}
+
+/// A network of a driver that is a process of its own: a container that
+/// names it has it in its plan (and no network of the engine's), and is
+/// prepared, attached and detached through the socket of the driver,
+/// which refuses `network connect` without the word `live`.
+#[tokio::test]
+async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_in_memory().await.unwrap();
+    db.conn()
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at) VALUES ('i','m','c','{}','{}','now');
+                 INSERT INTO containers (id, image_id, config, created_at) VALUES ('c1','i','{}','now');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    db.insert_network(&NetworkRecord {
+        id: "f1".repeat(32),
+        name: "fnet".into(),
+        driver: "fake".into(),
+        subnet: None,
+        gateway: None,
+        options: None,
+        created_at: "now".into(),
+        subnet6: None,
+        gateway6: None,
+    })
+    .await
+    .unwrap();
+    let socket = dir.path().join("fake.sock");
+    let seen = std::sync::Arc::default();
+    velarx_netkernel::remote::testing::serve(
+        &socket,
+        Box::new(Recorder(std::sync::Arc::clone(&seen))),
+    )
+    .unwrap();
+    let nets = ContainerNetworks::new(
+        db.clone(),
+        EngineOptions {
+            state_dir: dir.path().to_path_buf(),
+            db_path: dir.path().join("db.sqlite"),
+            bridge: BridgeConfig::default(),
+            table: "t".into(),
+            helper_exe: "velarx".into(),
+            cni: velarx_config::CniConfig::default(),
+            remote: [("fake".to_string(), socket)].into(),
+        },
+    )
+    .unwrap();
+    let planned = nets
+        .plan(&NetRequest {
+            name: "web".into(),
+            networks: vec!["fnet".into()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(planned.spec.mode, None);
+    assert_eq!(
+        planned.spec.remote,
+        [RemoteNet {
+            network: "fnet".into(),
+            driver: "fake".into()
+        }]
+    );
+    let prepared = nets.prepare_remote("c1", &planned.spec).await.unwrap();
+    assert!(prepared.devices.is_empty() && prepared.dns.is_none());
+    nets.commit("c1", &planned).await.unwrap();
+    nets.attach_remote("c1", std::process::id() as i32)
+        .await
+        .unwrap();
+    let err = nets
+        .connect(
+            "fnet",
+            &ConnectRequest::parse(("c1", "web"), None, None, None, &[]).unwrap(),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("attaches a container when it is created"),
+        "{err}"
+    );
+    nets.release_remote("c1", &planned.spec).await;
+    assert_eq!(*seen.lock().unwrap(), ["attach c1 web true", "detach c1"]);
 }

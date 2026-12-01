@@ -4,7 +4,6 @@ pub mod dnsd;
 pub mod engine;
 mod pool;
 pub mod portfwd;
-pub mod provider;
 pub mod rootless_netns;
 pub mod spec_netns;
 
@@ -21,16 +20,6 @@ use velarx_netkernel::error::{NetworkError, NetworkResult};
 use velarx_proto::workload::NetworkDriver;
 use velarx_wire::addr::{self, Subnet, Subnet6};
 
-/// The driver of a stored network: records are written from
-/// `NetworkDriver::as_str`, so another name is a corrupt record.
-fn stored_driver(name: &str) -> NetworkResult<NetworkDriver> {
-    NetworkDriver::from_name(name).ok_or_else(|| {
-        NetworkError::InvalidConfig(format!(
-            "the stored network has the unknown driver `{name}`"
-        ))
-    })
-}
-
 /// Whether the engine attaches the containers of a network of `driver`
 /// (`connect` and `disconnect` go to it); the others attach nothing.
 fn attached_by_engine(driver: NetworkDriver) -> bool {
@@ -45,7 +34,8 @@ fn attached_by_engine(driver: NetworkDriver) -> bool {
 #[derive(Debug, Clone)]
 pub struct CreateNetworkRequest {
     pub name: String,
-    pub driver: NetworkDriver,
+    /// `bridge`, `macvlan`, ..., or the name of a `[[network.driver]]`
+    pub driver: String,
     pub subnet: Option<String>,
     pub gateway: Option<String>,
     /// The IPv6 subnet of a dual-stack network (also with the `ipv6`
@@ -435,12 +425,14 @@ impl NetworkService {
             req.subnet6 = req.subnet.take();
             req.gateway6 = req.gateway.take();
         }
-        if req.driver != NetworkDriver::Bridge && (req.subnet6.is_some() || req.gateway6.is_some())
+        let driver = NetworkDriver::from_name(&req.driver);
+        if driver != Some(NetworkDriver::Bridge)
+            && (req.subnet6.is_some() || req.gateway6.is_some())
         {
             return Err(bad("an IPv6 subnet needs the bridge driver"));
         }
-        match req.driver {
-            NetworkDriver::Bridge => {
+        match driver {
+            Some(NetworkDriver::Bridge) => {
                 let defs = network_defs(existing, builtin)?;
                 let subnet = match req.subnet.as_deref().filter(|s| !s.is_empty()) {
                     Some(s) => {
@@ -484,7 +476,7 @@ impl NetworkService {
                 req.subnet6 = v6.map(|(s, _)| s.to_string());
                 req.gateway6 = v6.map(|(_, g)| g.to_string());
             }
-            NetworkDriver::Macvlan => {
+            Some(NetworkDriver::Macvlan) => {
                 let defs = network_defs(existing, builtin)?;
                 // The subnet of the LAN: no DHCP here.
                 let s = req
@@ -512,18 +504,41 @@ impl NetworkService {
                 req.subnet = Some(subnet.to_string());
                 req.gateway = Some(gateway.to_string());
             }
-            NetworkDriver::Pasta | NetworkDriver::Cni => {
-                let mode = match req.driver {
+            Some(d @ (NetworkDriver::Pasta | NetworkDriver::Cni)) => {
+                let mode = match d {
                     NetworkDriver::Pasta => "pasta",
                     _ => "cni:NAME",
                 };
                 return Err(bad(format!(
                     "the {} driver makes the network of one container (`--network {mode}`): \
                      no network of it is created",
-                    req.driver.as_str()
+                    d.as_str()
                 )));
             }
-            NetworkDriver::Host | NetworkDriver::None => {
+            Some(NetworkDriver::Host | NetworkDriver::None) => {
+                if !req.routes.is_empty() {
+                    return Err(bad("the network option `route` needs the bridge driver"));
+                }
+                check_other_options(&req.options)?
+            }
+            // A driver that is a process of its own: it gives the addresses.
+            None => {
+                if !self.config.driver.iter().any(|d| d.name == req.driver) {
+                    return Err(bad(format!(
+                        "the network driver `{}` is not supported: no [[network.driver]] of \
+                         the configuration has that name",
+                        req.driver
+                    )));
+                }
+                if req.subnet.as_deref().is_some_and(|s| !s.is_empty())
+                    || req.gateway.as_deref().is_some_and(|g| !g.is_empty())
+                {
+                    return Err(bad(format!(
+                        "the network driver `{}` gives the addresses: a network of it has no \
+                         subnet",
+                        req.driver
+                    )));
+                }
                 if !req.routes.is_empty() {
                     return Err(bad("the network option `route` needs the bridge driver"));
                 }
@@ -534,7 +549,7 @@ impl NetworkService {
         Ok(NetworkRecord {
             id: id.to_string(),
             name: req.name.clone(),
-            driver: req.driver.as_str().to_string(),
+            driver: req.driver.clone(),
             subnet: req.subnet,
             gateway: req.gateway,
             options: Some(serde_json::to_string(&req.options).unwrap_or_default()),
@@ -764,12 +779,13 @@ impl NetworkService {
             }
             Err(e) => return Err(e),
         };
-        let driver = stored_driver(&network.driver)?;
-        if !attached_by_engine(driver) {
+        if let Some(d) =
+            NetworkDriver::from_name(&network.driver).filter(|d| !attached_by_engine(*d))
+        {
             return Err(NetworkError::InvalidConfig(no_interface(
                 "connect to",
                 &network.name,
-                driver,
+                d,
             )));
         }
         self.engine.connect(&network.id, request).await
@@ -790,12 +806,13 @@ impl NetworkService {
     ) -> NetworkResult<()> {
         match self.record(network_id).await {
             Ok(r) => {
-                let driver = stored_driver(&r.driver)?;
-                if !attached_by_engine(driver) {
+                if let Some(d) =
+                    NetworkDriver::from_name(&r.driver).filter(|d| !attached_by_engine(*d))
+                {
                     return Err(NetworkError::InvalidConfig(no_interface(
                         "disconnect from",
                         &r.name,
-                        driver,
+                        d,
                     )));
                 }
             }
@@ -947,15 +964,6 @@ mod ipv6_tests {
 mod driver_tests {
     use super::*;
 
-    #[test]
-    fn an_unknown_driver_is_refused() {
-        for d in ["bridge", "host", "none", "macvlan"] {
-            assert_eq!(stored_driver(d).unwrap().as_str(), d);
-        }
-        let e = stored_driver("bogus").unwrap_err();
-        assert!(e.to_string().contains("bogus"), "{e}");
-    }
-
     /// A container of a macvlan network is attached by the engine, as one
     /// of a bridge: `disconnect` detaches it the same way.
     #[test]
@@ -967,7 +975,7 @@ mod driver_tests {
             ("none", false),
         ] {
             assert_eq!(
-                attached_by_engine(stored_driver(d).unwrap()),
+                attached_by_engine(NetworkDriver::from_name(d).unwrap()),
                 attached,
                 "{d}"
             );
@@ -991,7 +999,7 @@ mod driver_tests {
                 table: "t".into(),
                 helper_exe: "velarx".into(),
                 cni: config.cni.clone(),
-                providers: Vec::new(),
+                remote: Default::default(),
             },
         )
         .unwrap();
@@ -1037,13 +1045,45 @@ mod driver_tests {
                     table: "t".into(),
                     helper_exe: "velarx".into(),
                     cni: config.cni.clone(),
-                    providers: Vec::new(),
+                    remote: Default::default(),
                 },
             )
             .unwrap(),
         );
         let svc = NetworkService::new(db.clone(), config, engine.clone());
         (dir, db, svc, engine)
+    }
+
+    /// A network of a driver that is a process of its own names it; it has
+    /// no subnet (the driver gives the addresses), and a driver no
+    /// `[[network.driver]]` defines is refused.
+    #[tokio::test]
+    async fn a_network_of_a_driver_of_the_configuration_names_it() {
+        let (_dir, db, mut svc, _engine) = service().await;
+        svc.config.driver = vec![velarx_config::NetworkDriverConfig {
+            name: "fake".into(),
+            socket: "/run/fake.sock".into(),
+        }];
+        let req = |driver: &str, subnet: Option<&str>| CreateNetworkRequest {
+            name: "f1".into(),
+            driver: driver.into(),
+            subnet: subnet.map(String::from),
+            gateway: None,
+            subnet6: None,
+            gateway6: None,
+            options: HashMap::new(),
+            routes: vec![],
+        };
+        let e = svc.create(req("other", None)).await.unwrap_err();
+        assert!(e.to_string().contains("no [[network.driver]]"), "{e}");
+        let e = svc
+            .create(req("fake", Some("10.213.52.0/24")))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("gives the addresses"), "{e}");
+        let id = svc.create(req("fake", None)).await.unwrap();
+        let r = db.get_network(&id).await.unwrap();
+        assert_eq!((r.driver.as_str(), r.subnet), ("fake", None));
     }
 
     fn row(name: &str, subnet: &str, options: Option<&str>) -> NetworkRecord {
@@ -1147,7 +1187,7 @@ mod driver_tests {
             .unwrap();
         let req = CreateNetworkRequest {
             name: "n2".into(),
-            driver: NetworkDriver::Bridge,
+            driver: "bridge".into(),
             subnet: Some("10.213.51.0/24".into()),
             gateway: None,
             subnet6: None,

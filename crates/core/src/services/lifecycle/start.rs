@@ -1830,50 +1830,27 @@ impl ContainerService {
         // Whatever fails from here until the container exists gives the
         // network set up back (the namespace, the pasta of it).
         let network: ContainerResult<Option<velarx_netkernel::netns::Netns>> = async {
-            let engine = &self.network;
-            let spec_file = bundle_path.join("config.json");
-            // A pooled namespace comes with its own address.
             // (a holder of the rootless network namespace started for a
             // container without cgroups stays in the caller's cgroup)
-            let disabled = config.cgroups == CgroupsMode::Disabled;
-            let mut prepared = crate::network::rootless_netns::in_caller_cgroup(
-                disabled,
-                engine.prepare(&container.id),
+            let made = crate::network::rootless_netns::in_caller_cgroup(
+                config.cgroups == CgroupsMode::Disabled,
+                self.network.before_create(
+                    &container.id,
+                    &config.network_mode,
+                    config.uid_mappings.is_empty(),
+                ),
             )
             .await?;
-            // A checkpoint of a container in a network namespace of the
-            // engine does not hold that namespace: the processes are
-            // restored into one set up again.
-            let own_netns = config.uid_mappings.is_empty();
-            if own_netns && prepared.is_none() {
-                prepared = crate::network::rootless_netns::in_caller_cgroup(
-                    disabled,
-                    engine.prepare_own(&container.id),
-                )
-                .await?;
-            }
-            if let Some(ip) = prepared
-                .as_ref()
-                .and_then(|s| s.interfaces.first())
-                .and_then(|i| i.ip)
-            {
+            if let Some(ip) = made.address {
                 self.update_hosts_address(&bundle_path, &config.hostname, &ip.to_string())?;
             }
-            let netns = match engine.shared_netns(&config.network_mode).await? {
-                Some(crate::network::engine::Shared::Path(path)) => {
-                    velarx_runtime::network::spec_netns::set_spec_netns(&spec_file, &path)?;
-                    None
-                }
-                Some(crate::network::engine::Shared::Held(ns)) => Some(ns),
-                None if prepared.is_some() => engine.held(&container.id),
-                // the network is set up in a namespace of its own (for a
-                // container in the user namespace of the engine: one in a
-                // user namespace of its own needs the network namespace to
-                // be its own, to set the sysctls)
-                None if own_netns => engine.prepare_netns(&container.id).await?,
-                None => None,
-            };
-            Ok(netns)
+            if let Some(path) = made.path {
+                velarx_runtime::network::spec_netns::set_spec_netns(
+                    &bundle_path.join("config.json"),
+                    &path,
+                )?;
+            }
+            Ok(made.netns)
         }
         .await;
         let netns = match network {
@@ -1903,12 +1880,9 @@ impl ContainerService {
                 .await?;
             let health_log_dir = open_health_log_dir(config).map(Arc::new);
             // (a rootless engine: the namespace of the bridge networks, which
-            // the monitor holds)
-            let bridge_netns = self
-                .network
-                .bridge_netns_for(&container.id)
-                .await?
-                .map(Arc::new);
+            // the monitor holds; the published ports it holds)
+            let for_monitor = self.network.for_monitor(&container.id).await?;
+            let bridge_netns = for_monitor.bridge_netns.map(Arc::new);
             mc.fds = velarx_base::spawn::InheritedFds::layout(
                 self.supervision.listen_fds.len(),
                 rootfs_fds.len(),
@@ -1924,7 +1898,7 @@ impl ContainerService {
                 .get_container_ext(&container.id)
                 .await?
                 .restart_count;
-            mc.hold_ports = self.network.held_ports(&container.id).await?;
+            mc.hold_ports = for_monitor.hold_ports;
             if let Some(parent) = mc.log.path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
@@ -2196,14 +2170,11 @@ impl ContainerService {
             // leaves its parent (a unit's) has its pid for good only once
             // it created the container: it is known after that.
             if let (Some(monitor), false) = (monitor_pid, mc.leave_parent) {
-                let engine = &self.network;
-                engine.monitor_started(&container.id, monitor as i32);
-                if own_monitor && netns.is_some() {
-                    engine
-                        .start_pasta(&container.id, monitor, netns_number)
-                        .await
-                        .map_err(|e| ContainerError::Io(io::Error::other(e.to_string())))?;
-                }
+                let pasta = (own_monitor && netns.is_some()).then_some(netns_number);
+                self.network
+                    .monitor_started(&container.id, monitor as i32, pasta)
+                    .await
+                    .map_err(|e| ContainerError::Io(io::Error::other(e.to_string())))?;
             }
             let mut events = daemon_end;
             velarx_base::trace::point("start monitor spawned");
@@ -2259,7 +2230,10 @@ impl ContainerService {
                     .ok()
                     .and_then(|p| p.trim().parse().ok())
                 {
-                    self.network.monitor_started(&container.id, monitor);
+                    self.network
+                        .monitor_started(&container.id, monitor, None)
+                        .await
+                        .map_err(|e| ContainerError::Io(io::Error::other(e.to_string())))?;
                 }
             }
             // a target that exited may have left its pid to another process

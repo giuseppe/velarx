@@ -8,50 +8,78 @@
 //! detach it.  Every call blocks.  A container is on its networks one
 //! [`Attachment`] at a time, each with the driver of its network.
 
-use crate::bridge::{self, Bridge, BridgeOptions, NetDef, NetnsFate};
+use crate::bridge::{Bridge, BridgeOptions, NetDef, NetnsFate};
 use crate::cni::{Cni, CniConfig, CniOptions};
+use crate::error::NetworkError;
 use crate::error::NetworkResult;
 use crate::macvlan::Macvlan;
 use crate::pasta::{Pasta, PastaOptions, Supervisor};
+use crate::remote::Remote;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use velarx_wire::addr::PortSpec;
+use velarx_wire::addr::{Mac, PortSpec};
+use zlink_core::introspect::CustomType;
 
 /// A container on a network, as the engine decided it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, CustomType)]
+#[zlink(crate = "zlink_core")]
 pub struct Attachment {
-    /// The container
+    /// The id of the container
     pub container: String,
+    /// The name of the container, which the other containers resolve
     pub name: String,
-    /// The interface in the container, `eth0`...
+    /// The interface in the container, `eth0`...; empty: the driver's
     pub ifname: String,
     /// None: the driver gives it
     #[serde(default)]
     pub ip: Option<Ipv4Addr>,
-    /// On a dual-stack network.
+    /// On a dual-stack network
     #[serde(default)]
     pub ip6: Option<Ipv6Addr>,
-    /// None: the kernel picks one.
+    /// None: the kernel picks one
     #[serde(default)]
-    pub mac: Option<[u8; 6]>,
+    pub mac: Option<Mac>,
+    /// The other names of the container on the network
     #[serde(default)]
     pub aliases: Vec<String>,
-    /// Published through this attachment.
-    #[serde(default, with = "bridge::ports_strings")]
+    /// The ports published through this attachment
+    #[serde(default)]
     pub ports: Vec<PortSpec>,
+    /// The network is the way out of the container (no other network
+    /// is)
+    #[serde(default)]
+    pub default_route: bool,
 }
 
 /// What a driver does beyond attach and detach: the engine refuses a
-/// request that needs a word the driver of its network lacks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// request that needs a word the driver of its network lacks.  A driver
+/// served over a socket says them in the `capabilities` of its `GetInfo`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Words {
-    /// It publishes ports of the container on the host.
+    /// `ports`: it publishes ports of the container on the host.
     pub ports: bool,
-    /// Its attachments can stay in a namespace of the pool, for the next
-    /// container (`io.velarx.shareableNetworkNamespace`).
+    /// `shareable`: its attachments can stay in a namespace of the pool,
+    /// for the next container (`io.velarx.shareableNetworkNamespace`).
     pub shareable: bool,
+    /// `live`: it attaches a container that runs (`network connect`) and
+    /// detaches one (`network disconnect`).
+    pub live: bool,
+}
+
+impl Words {
+    /// The words of the capabilities of a `GetInfo` (the others are
+    /// ignored).
+    pub fn of(capabilities: &[String]) -> Self {
+        let has = |w: &str| capabilities.iter().any(|c| c == w);
+        Self {
+            ports: has("ports"),
+            shareable: has("shareable"),
+            live: has("live"),
+        }
+    }
 }
 
 /// What is left of a detach once what a confined thread may not do is
@@ -59,7 +87,7 @@ pub struct Words {
 pub type Rest = Box<dyn FnOnce() -> NetworkResult<()> + Send>;
 
 pub trait NetDriver: Send {
-    fn words(&self) -> Words;
+    fn words(&self) -> NetworkResult<Words>;
 
     /// Make the attachment A in the network namespace NETNS.  What was done
     /// is undone on failure.
@@ -102,6 +130,9 @@ pub struct Drivers {
     /// pasta's too
     pub bridge: BridgeOptions,
     pub cni: CniConfig,
+    /// The drivers that are processes of their own: their sockets, by
+    /// name (`[[network.driver]]`)
+    pub remote: BTreeMap<String, PathBuf>,
     /// The watch of the pastas of the engine: none in a monitor
     #[serde(skip)]
     pub supervisor: Option<Arc<Supervisor>>,
@@ -127,6 +158,17 @@ impl Drivers {
 
     pub fn cni(&self, options: CniOptions) -> Box<dyn NetDriver> {
         Box::new(Cni::new(self.cni.clone(), options))
+    }
+
+    /// The driver DRIVER of the configuration, for its network NETWORK.
+    pub fn remote(&self, driver: &str, network: &str) -> NetworkResult<Remote> {
+        let socket = self.remote.get(driver).ok_or_else(|| {
+            NetworkError::InvalidConfig(format!(
+                "the network `{network}` has the driver `{driver}`, which no \
+                 [[network.driver]] of the configuration defines"
+            ))
+        })?;
+        Ok(Remote::new(driver, socket, network))
     }
 
     /// The attachments of the stored networks ON, each with its driver.

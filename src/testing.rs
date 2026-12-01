@@ -932,7 +932,7 @@ mod tests {
     /// The engine, the command line and the libraries know no p2p: the
     /// peers are a source of the pulls (`[[sources.external]]`, the
     /// interface `org.velarx.Fetcher`), the store a service
-    /// (`org.velarx.Store`), the overlay network a network provider
+    /// (`org.velarx.Store`), the overlay network a network driver
     /// (`org.velarx.Network`), its settings the `settings` of its source,
     /// which the configuration keeps as they are.  Only `crates/p2p` has the
     /// word in its code (`config.toml.example` documents the service).

@@ -594,8 +594,8 @@ impl ContainerService {
     }
 
     /// Undo the network of a container that is not running any more: the
-    /// release of `ContainerNetworks::teardown` also tells the providers its
-    /// networks name.
+    /// release of `ContainerNetworks::teardown` detaches it from every
+    /// network, those of the drivers that are processes of their own too.
     pub(super) async fn release_network(&self, container: &velarx_db::ContainerRecord) {
         let id = &container.id;
         if let Err(e) = self.network.teardown(id).await {

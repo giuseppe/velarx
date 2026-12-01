@@ -303,7 +303,7 @@ pub fn default_source_idle_secs() -> u64 {
 /// external source may not take.
 pub const BUILTIN_SOURCES: [&str; 1] = ["registry"];
 
-/// Whether `name` is a name of a source or a provider: 1 to 32 of `a-z`,
+/// Whether `name` is a name of a source or a network driver: 1 to 32 of `a-z`,
 /// `0-9`, `-` and `_`.
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -1341,10 +1341,11 @@ pub struct NetworkConfig {
     /// from; none: the /24s of 10.90.0.0/16.
     #[serde(default)]
     pub subnet_pools: Vec<SubnetPool>,
-    /// Network providers: services that make the network of the containers
-    /// that name them (`--network provider:NAME`), over `org.velarx.Network`
+    /// Network drivers that are processes of their own, over
+    /// `org.velarx.Network` (`[[network.driver]]`): a network created with
+    /// `--driver NAME` is theirs
     #[serde(default)]
-    pub providers: Vec<NetworkProviderConfig>,
+    pub driver: Vec<NetworkDriverConfig>,
     /// CNI networks (`--network cni:NAME`)
     #[serde(default)]
     pub cni: CniConfig,
@@ -1397,15 +1398,20 @@ fn default_cni_timeout_secs() -> u64 {
     60
 }
 
-/// A network provider: a separate process that serves `org.velarx.Network`
-/// on a unix socket.
+/// The drivers of the engine's own, whose names a `[[network.driver]]`
+/// may not take.
+pub const BUILTIN_NETWORK_DRIVERS: [&str; 6] =
+    ["bridge", "macvlan", "host", "none", "pasta", "cni"];
+
+/// A network driver that is a separate process, serving
+/// `org.velarx.Network` on a unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NetworkProviderConfig {
-    /// The name that `--network provider:NAME` uses
+pub struct NetworkDriverConfig {
+    /// The name that `network create --driver NAME` uses
     pub name: String,
-    /// The unix socket of the provider, an absolute path.  The provider
-    /// must run as the user of the process that asks, or as root.
+    /// The unix socket of the driver, an absolute path.  The driver must
+    /// run as the user of the process that asks, or as root.
     pub socket: PathBuf,
 }
 
@@ -1772,7 +1778,7 @@ impl Config {
                 "[pull] idle_timeout_secs must not be 0".into(),
             ));
         }
-        self.validate_network_providers()?;
+        self.validate_network_drivers()?;
         self.validate_cni()?;
         self.validate_sources()?;
         self.validate_sinks()
@@ -1798,23 +1804,28 @@ impl Config {
         Ok(())
     }
 
-    fn validate_network_providers(&self) -> Result<(), ConfigError> {
+    fn validate_network_drivers(&self) -> Result<(), ConfigError> {
         let invalid = |msg: String| Err(ConfigError::Invalid(msg));
         let mut seen: Vec<&str> = Vec::new();
-        for provider in &self.network.providers {
-            let name = provider.name.as_str();
+        for driver in &self.network.driver {
+            let name = driver.name.as_str();
             if !valid_name(name) {
                 return invalid(format!(
-                    "[[network.providers]] name `{name}`: use 1 to 32 of a-z, 0-9, - and _"
+                    "[[network.driver]] name `{name}`: use 1 to 32 of a-z, 0-9, - and _"
+                ));
+            }
+            if BUILTIN_NETWORK_DRIVERS.contains(&name) {
+                return invalid(format!(
+                    "[[network.driver]] `{name}` is the name of a driver of the engine"
                 ));
             }
             if seen.contains(&name) {
-                return invalid(format!("[[network.providers]] `{name}` is defined twice"));
+                return invalid(format!("[[network.driver]] `{name}` is defined twice"));
             }
-            if !provider.socket.is_absolute() {
+            if !driver.socket.is_absolute() {
                 return invalid(format!(
-                    "[[network.providers]] `{name}`: `{}` is not an absolute path",
-                    provider.socket.display()
+                    "[[network.driver]] `{name}`: `{}` is not an absolute path",
+                    driver.socket.display()
                 ));
             }
             seen.push(name);
@@ -2707,18 +2718,20 @@ mode = "ro"
     }
 
     #[test]
-    fn test_network_providers_are_checked() {
+    fn test_network_drivers_are_checked() {
         let err = |text: &str| parse(text).unwrap_err().to_string();
-        let ok = "[[network.providers]]\nname = \"overlay\"\nsocket = \"/run/o.sock\"\n";
+        let ok = "[[network.driver]]\nname = \"overlay\"\nsocket = \"/run/o.sock\"\n";
         let config = parse(ok).unwrap();
-        assert_eq!(config.network.providers[0].name, "overlay");
+        assert_eq!(config.network.driver[0].name, "overlay");
         for name in ["", "Over", "a:b", "a b", &"x".repeat(33)] {
             let e = err(&format!(
-                "[[network.providers]]\nname = \"{name}\"\nsocket = \"/s\"\n"
+                "[[network.driver]]\nname = \"{name}\"\nsocket = \"/s\"\n"
             ));
             assert!(e.contains("name"), "{name}: {e}");
         }
-        let e = err("[[network.providers]]\nname = \"a\"\nsocket = \"rel.sock\"\n");
+        let e = err("[[network.driver]]\nname = \"bridge\"\nsocket = \"/s\"\n");
+        assert!(e.contains("a driver of the engine"), "{e}");
+        let e = err("[[network.driver]]\nname = \"a\"\nsocket = \"rel.sock\"\n");
         assert!(e.contains("absolute"), "{e}");
         let e = err(&format!("{ok}{ok}"));
         assert!(e.contains("twice"), "{e}");

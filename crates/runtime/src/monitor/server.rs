@@ -3038,11 +3038,8 @@ impl Monitor {
         let (Some(_), Some(plan)) = (&self.bridge_netns, self.settler.plan()) else {
             return;
         };
-        let Some(detach) = &plan.network else {
-            return;
-        };
         if let Err(e) = velarx_netkernel::rootless_netns::add_monitor_holder(
-            &detach.db,
+            &plan.network.db,
             std::process::id() as i32,
         ) {
             diag(&format!(

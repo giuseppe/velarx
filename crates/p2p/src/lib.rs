@@ -10,8 +10,8 @@
 //! and it reads the store through `velarx_core::store_service`.  Its
 //! control is [`control`], its settings [`settings`].  The overlay network
 //! of the containers is here too: its packets travel between the nodes, and
-//! the engine reaches it as a network provider
-//! (`velarx_runtime::network::provider`).
+//! the engine reaches it as a network driver
+//! (`velarx_netkernel::remote`).
 
 pub mod authority;
 pub mod bootstrap;

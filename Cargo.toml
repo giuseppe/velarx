@@ -151,7 +151,7 @@ toml.workspace = true
 
 rusqlite = { workspace = true, optional = true }
 
-# varlink: the store service, the fetchers and the network providers,
+# varlink: the store service, the fetchers and the network drivers,
 # engine only
 zlink = { workspace = true, features = ["tokio", "proxy", "service", "tracing"], optional = true }
 
@@ -235,6 +235,7 @@ axum = { workspace = true, features = ["tokio", "http1", "query"] }
 hyper = { workspace = true, features = ["server", "http1"] }
 hyper-util.workspace = true
 velarx-storage = { path = "crates/storage", features = ["test-support"] }
+velarx-netkernel = { path = "crates/netkernel", features = ["test-support"] }
 # (the test-only driver with image volumes: a monitor started with what the
 # engine asked of a driver)
 velarx-graph = { path = "crates/graph", features = ["conformance"] }

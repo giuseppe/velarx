@@ -228,7 +228,7 @@ impl WithRuntime {
                     table: "velarx".into(),
                     helper_exe: "velarx".into(),
                     cni: Default::default(),
-                    providers: Vec::new(),
+                    remote: Default::default(),
                 },
             )
             .unwrap(),
@@ -241,7 +241,6 @@ impl WithRuntime {
                 root_dir: tmp.join("root"),
                 state_dir: tmp.join("state"),
                 cgroup_manager: None,
-                network_providers: Default::default(),
                 network: net,
                 volume_service: volumes.clone(),
             })

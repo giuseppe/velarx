@@ -5,8 +5,9 @@
 //! content's requests do not compete, and each is
 //! confined for what it does.  It starts the privileged overlay helper,
 //! carries the packets of the containers and the gossip of the subnets and
-//! names, and is the network provider (`org.velarx.Network`,
-//! `velarx_runtime::network::provider`) the engine names, on its own socket.
+//! names, and is a network driver of the engine (`org.velarx.Network`,
+//! `velarx_netkernel::remote`) on its own socket: the networks of the
+//! driver of its `[[network.driver]]` are the overlay.
 
 use crate::service::serve_on_thread;
 use crate::settings::Settings;
@@ -15,8 +16,10 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use tracing::{debug, info};
 use velarx_config::Config;
+use velarx_netkernel::bridge::NetnsFate;
+use velarx_netkernel::driver::Attachment;
+use velarx_netkernel::remote::{Device, Empty, Prepared};
 use velarx_proto::info::Info;
-use velarx_runtime::network::provider as netprov;
 
 /// The subcommand of `velarx-p2p` that is the privileged overlay helper
 /// (`network::overlay_helper::main`).
@@ -40,7 +43,7 @@ pub fn start_overlay_helper(
     Ok(helper)
 }
 
-/// The socket of the network provider, bound before the process confines
+/// The socket of the network driver, bound before the process confines
 /// itself (it makes no socket by name and removes none: they are removed
 /// when it is gone, `velarx_base::ipc::remove_when_gone`).
 pub fn bind_socket(
@@ -147,7 +150,7 @@ pub async fn run_overlay(
         .await
         .map_err(|e| anyhow::anyhow!("cannot announce the overlay: {e}"))?;
     let manager = Arc::new(manager);
-    // The overlay network is a network provider on a socket of its own
+    // The overlay network is a network driver on a socket of its own
     let _network = serve_on_thread(listener, "p2p-network", limits, network::Network(manager))?;
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -171,13 +174,25 @@ fn description(interface: &str) -> String {
     text.strip_suffix('\n').unwrap_or(text).to_string()
 }
 
+/// Why a call of `org.velarx.Network` failed.
+#[derive(Debug, Clone, PartialEq, zlink::ReplyError, zlink::introspect::ReplyError)]
+#[zlink(interface = "org.velarx.Network")]
+enum NetError {
+    /// A request the driver does not take
+    InvalidArgument { reason: String },
+    /// The driver knows no such attachment
+    NotFound { reason: String },
+    /// The driver tried and failed
+    Failed { reason: String },
+}
+
 /// The error of the overlay as the interface names it.
-fn provider_failed(e: std::io::Error) -> netprov::ProviderError {
+fn net_failed(e: std::io::Error) -> NetError {
     let reason = e.to_string();
     match e.kind() {
-        std::io::ErrorKind::InvalidInput => netprov::ProviderError::InvalidArgument { reason },
-        std::io::ErrorKind::NotFound => netprov::ProviderError::NotFound { reason },
-        _ => netprov::ProviderError::Failed { reason },
+        std::io::ErrorKind::InvalidInput => NetError::InvalidArgument { reason },
+        std::io::ErrorKind::NotFound => NetError::NotFound { reason },
+        _ => NetError::Failed { reason },
     }
 }
 
@@ -196,31 +211,35 @@ mod network {
         product = "velarx",
         version = env!("CARGO_PKG_VERSION"),
         url = env!("CARGO_PKG_REPOSITORY"),
-        types = [netprov::Device]
+        types = [Attachment, NetnsFate, Device]
     )]
     impl Network {
-        /// Who serves this interface and what it can do.  The first call of a
-        /// connection; a client refuses a `proto` other than its own.
+        /// Who serves this interface and what it can do: no words.
         async fn get_info(&self) -> Info {
             Info {
                 name: "overlay".into(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
-                proto: velarx_netdetach::provider::PROTO,
+                proto: velarx_netkernel::remote::PROTO,
                 ..Info::default()
             }
         }
 
-        /// The interfaces of the host to move into the container, and the
-        /// name server it uses (the overlay's is this node's address: it
-        /// resolves the names of the containers of all nodes).
-        async fn prepare(&self, id: String) -> Result<netprov::Prepared, netprov::ProviderError> {
+        /// The veth of the container, which the runtime moves into it, and
+        /// its name server (this node's address: it resolves the names of
+        /// the containers of all nodes).
+        async fn prepare(
+            &self,
+            network: String,
+            attachment: Attachment,
+        ) -> Result<Prepared, NetError> {
+            let _ = network;
             let (_, net) = self
                 .0
-                .prepare_container(&id)
+                .prepare_container(&attachment.container)
                 .await
-                .map_err(provider_failed)?;
-            Ok(netprov::Prepared {
-                devices: vec![netprov::Device {
+                .map_err(net_failed)?;
+            Ok(Prepared {
+                devices: vec![Device {
                     host: net.host_if_name,
                     container: net.container_if_name,
                 }],
@@ -229,52 +248,55 @@ mod network {
         }
 
         /// Route the container in its network namespace, the one
-        /// descriptor the call carries, and give it the name `name` (the
-        /// overlay tells the other nodes about it).  `default_route`: this
-        /// network is its way out (no other network is).
-        async fn start(
+        /// descriptor the call carries, and tell the other nodes its name.
+        async fn attach(
             &self,
-            id: String,
-            name: String,
-            default_route: bool,
+            network: String,
+            attachment: Attachment,
             #[zlink(fds)] netns: Vec<OwnedFd>,
-        ) -> Result<netprov::Ack, netprov::ProviderError> {
+        ) -> Result<Empty, NetError> {
+            let _ = network;
             let Ok([netns]) = <[OwnedFd; 1]>::try_from(netns) else {
-                return Err(netprov::ProviderError::InvalidArgument {
-                    reason: "a start carries one descriptor, the network namespace".into(),
+                return Err(NetError::InvalidArgument {
+                    reason: "an attach carries one descriptor, the network namespace".into(),
                 });
             };
+            let id = &attachment.container;
             self.0
-                .container_started(&id, netns, default_route)
+                .container_started(id, netns, attachment.default_route)
                 .await
-                .map_err(provider_failed)?;
-            if let Some(c) = self.0.get_container(&id).await {
+                .map_err(net_failed)?;
+            if let Some(c) = self.0.get_container(id).await {
                 info!(
                     "overlay network finalized for container {id}: ip={}, veth={}",
                     c.overlay_ip, c.veth_host
                 );
             }
-            let failed = |e: crate::P2PError| netprov::ProviderError::Failed {
+            let failed = |e: crate::P2PError| NetError::Failed {
                 reason: e.to_string(),
             };
             self.0.announce().await.map_err(failed)?;
-            self.0.register_dns(&id, &name).await.map_err(failed)?;
-            Ok(netprov::Ack {})
+            self.0
+                .register_dns(id, &attachment.name)
+                .await
+                .map_err(failed)?;
+            Ok(Empty {})
         }
 
-        /// Undo the network of a container that does not run any more.
-        /// Idempotent: a `Stop` of a container that is not started, or was
-        /// stopped, is a success (the engine's reconcile and a monitor's
-        /// teardown may both call it).
-        async fn stop(&self, id: String) -> Result<netprov::Ack, netprov::ProviderError> {
-            if let Err(e) = self.0.unregister_dns(&id).await {
+        /// Undo the network of the container.  Idempotent.
+        async fn detach(
+            &self,
+            network: String,
+            attachment: Attachment,
+            fate: NetnsFate,
+        ) -> Result<Empty, NetError> {
+            let (_, _) = (network, fate);
+            let id = &attachment.container;
+            if let Err(e) = self.0.unregister_dns(id).await {
                 debug!("Failed to unregister DNS for container {id}: {e}");
             }
-            self.0
-                .cleanup_container(&id)
-                .await
-                .map_err(provider_failed)?;
-            Ok(netprov::Ack {})
+            self.0.cleanup_container(id).await.map_err(net_failed)?;
+            Ok(Empty {})
         }
     }
 
@@ -285,41 +307,27 @@ mod network {
     }
 }
 
-/// The text of the interface definition `interfaces/org.velarx.Network.varlink`,
-/// as velarx-p2p serves it: the interface of every network provider.
-#[cfg(test)]
-pub(crate) fn network_definition() -> String {
-    format!(
-        "# SPDX-License-Identifier: Apache-2.0\n\
-         #\n\
-         # The interface org.velarx.Network: a network provider, a process on a unix\n\
-         # socket that makes the network of the containers that name it\n\
-         # (`--network provider:NAME`, `[[network.providers]]` of config.toml).  The\n\
-         # engine calls Prepare before the spec of a container is made (the\n\
-         # interfaces of the host to move into it, its name server), Start once it\n\
-         # runs (with its network namespace as the one descriptor of the call: never\n\
-         # a pid, which could be reused) and Stop when it does not run any more.  A\n\
-         # client calls GetInfo on each connection and refuses a `proto` other than\n\
-         # its own ({}).  Generated from the overlay provider of velarx-p2p\n\
-         # (crates/runtime/src/network/provider.rs, crates/p2p/src/overlay_service.rs) by the\n\
-         # test `service::tests::the_interface_files_are_current`:\n\
-         # VELARX_WRITE_INTERFACES=1 cargo test -p velarx-p2p --lib service writes it.\n\
-         # Who may call: a peer of the same user or root (SO_PEERCRED); any\n\
-         # accepted peer may make every call.\n\
-         \n{}\n",
-        velarx_netdetach::provider::PROTO,
-        network::description()
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The text a service sends for `GetInterfaceDescription` (the file,
-    /// embedded) is what the descriptors of the types and methods say.
+    /// The definition without its comments and spaces.
+    fn bare(text: &str) -> String {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .flat_map(str::chars)
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    }
+
+    /// The calls the overlay serves are those of the definition the types
+    /// of velarx-netkernel make (`interfaces/org.velarx.Network.varlink`),
+    /// which it sends for `GetInterfaceDescription`.
     #[test]
-    fn the_description_served_is_what_the_types_say() {
-        assert_eq!(description("org.velarx.Network"), network::description());
+    fn the_overlay_serves_the_interface_of_the_drivers() {
+        assert_eq!(
+            bare(&description("org.velarx.Network")),
+            bare(&network::description())
+        );
     }
 }

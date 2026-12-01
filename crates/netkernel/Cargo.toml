@@ -19,7 +19,8 @@ path = "src/lib.rs"
 doctest = false
 
 [features]
-# The helpers of the tests of the crates that use pasta (`pasta::testing`)
+# The helpers of the tests of the crates that use the drivers
+# (`pasta::testing`, `remote::testing`, `conformance`)
 test-support = []
 
 [dependencies]
@@ -38,6 +39,9 @@ tracing.workspace = true
 base64.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
+velarx-proto = { path = "../proto", default-features = false, features = ["proxy"] }
+# (the types of org.velarx.Network as the interface describes them)
+zlink-core = { workspace = true, features = ["std", "introspection"] }
 
 [dev-dependencies]
 rand.workspace = true

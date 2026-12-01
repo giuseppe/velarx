@@ -33,11 +33,12 @@ fn open_netns(netns: &Path) -> io::Result<File> {
 
 impl NetDriver for Macvlan {
     /// No port is published: the containers are on the LAN of the parent.
-    fn words(&self) -> Words {
-        Words {
+    fn words(&self) -> NetworkResult<Words> {
+        Ok(Words {
             ports: false,
             shareable: false,
-        }
+            live: true,
+        })
     }
 
     /// Make the interface of A in the namespace NETNS on the parent of the

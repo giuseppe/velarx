@@ -11,24 +11,17 @@ pub(super) struct CreateUndo {
     volumes: Vec<String>,
     /// The bundle and the writable layer.
     writable: Option<Writable>,
-    providers: Providers,
-}
-
-/// The network providers that made interfaces for a container.
-#[derive(Default)]
-pub(super) struct Providers {
-    /// The container.
-    id: String,
-    names: Vec<String>,
+    /// The container and its network setup, prepared by drivers that are
+    /// processes of their own.
+    remote: Option<(String, velarx_netdetach::spec::NetSpec)>,
 }
 
 impl CreateUndo {
     async fn rollback(self, svc: &ContainerService) {
-        // The network the providers made for a container that was not
-        // created (its address among it).
-        svc.network_providers
-            .stop(&self.providers.names, &self.providers.id)
-            .await;
+        // What those drivers made for a container that was not created
+        if let Some((id, spec)) = &self.remote {
+            svc.network.release_remote(id, spec).await;
+        }
         if let Some(writable) = self.writable {
             // What a create that failed halfway mounted and made.
             let (driver, b) = (svc.storage().clone(), writable.bundle().to_path_buf());
@@ -1284,18 +1277,18 @@ impl ContainerService {
             )?;
         }
 
-        // The network providers make their interfaces ready, before the
-        // spec is made: the interfaces are moved into the container with
-        // netDevices, and the first name server is the container's.
-        undo.providers.id = container_id.clone();
-        let (provider_devices, provider_dns) = self
-            .prepare_providers(
-                &req,
-                &config.network_mode,
-                &container_id,
-                &mut undo.providers.names,
-            )
-            .await?;
+        // The network drivers that are processes of their own make their
+        // interfaces ready, before the spec is made: the interfaces are
+        // moved into the container with netDevices, and the first name
+        // server is the container's.
+        let prepared = self
+            .network
+            .prepare_remote(&container_id, &net_plan.spec)
+            .await
+            .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))?;
+        if !net_plan.spec.remote.is_empty() {
+            undo.remote = Some((container_id.clone(), net_plan.spec.clone()));
+        }
 
         if req.hosts_file.as_deref() == Some("image") && !req.no_hosts {
             let hosts = match &rootfs_dir {
@@ -1316,7 +1309,7 @@ impl ContainerService {
             &bundle_path,
             &config,
             &req,
-            provider_dns,
+            prepared.dns,
             &net_plan.etc,
             inherited,
         )?;
@@ -1347,8 +1340,8 @@ impl ContainerService {
         apply_mount_idmaps(&mut spec_value, &config.mounts);
         crate::cdi::apply(&mut spec_value, &cdi_edits, config.options.bind_devices);
 
-        // The interfaces of the providers, with those CDI added
-        add_net_devices(&mut spec_value, &provider_devices)?;
+        // The interfaces of those drivers, with those CDI added
+        add_net_devices(&mut spec_value, &prepared.devices)?;
 
         // The OCI hooks of the hooks.d directories that apply.
         let hooks = crate::services::hooks::load(&crate::services::hooks::hook_dirs(
@@ -1571,8 +1564,6 @@ impl ContainerService {
             modes.iter().map(|m| m.to_string()).collect::<Vec<_>>()
         );
 
-        // The providers start their networks after the others
-        let mut providers: Vec<String> = Vec::new();
         // The first network the engine sets up (it sets up all of them at
         // once)
         let mut by_engine: Option<&NetworkMode> = None;
@@ -1587,7 +1578,6 @@ impl ContainerService {
                         ),
                     )));
                 }
-                NetworkMode::Provider(name) => providers.push(name.clone()),
                 // (the spec joined the namespace, resolved from the database
                 // when the container starts)
                 NetworkMode::Host | NetworkMode::Container(_) | NetworkMode::Ns(_) => {}
@@ -1626,126 +1616,24 @@ impl ContainerService {
             info!("Network '{named}' configured for container {container_id}");
         }
 
-        if !providers.is_empty() {
-            // A provider is not the way out when another network is
-            let default_route = !modes.iter().any(|m| {
-                matches!(
-                    m,
-                    NetworkMode::Pasta(None) | NetworkMode::Bridge(_) | NetworkMode::Host
-                )
-            });
-            self.start_providers(container_id, pid as u32, &providers, default_route)
-                .await?;
-        }
-
-        Ok(())
-    }
-
-    /// The providers `req` names, with their clients: an error for one that
-    /// is not configured.
-    fn providers_of<'a>(
-        &self,
-        network_mode: &'a NetworkMode,
-        networks: &'a [String],
-    ) -> ContainerResult<Vec<(&'a str, &crate::network::provider::ProviderClient)>> {
-        velarx_netdetach::provider::names_of(network_mode, networks)
-            .into_iter()
-            .map(|name| {
-                self.network_providers
-                    .get(name)
-                    .map(|client| (name, client))
-                    .ok_or_else(|| {
-                        ContainerError::Io(std::io::Error::new(
-                            std::io::ErrorKind::NotConnected,
-                            format!(
-                                "--network provider:{name}: no [[network.providers]] has that \
-                                 name (providers are used through the API server)"
-                            ),
-                        ))
-                    })
-            })
-            .collect()
-    }
-
-    /// `Prepare` of each provider the request names: the interfaces to move
-    /// into the container, and the name server of the first that has one.
-    /// The providers that made its network are added to `prepared`: they
-    /// are told to undo it when the create fails after all.
-    async fn prepare_providers(
-        &self,
-        req: &CreateContainerRequest,
-        network_mode: &NetworkMode,
-        container_id: &str,
-        prepared: &mut Vec<String>,
-    ) -> ContainerResult<(
-        Vec<crate::network::provider::Device>,
-        Option<std::net::Ipv4Addr>,
-    )> {
-        let names: Vec<&str> = self
-            .providers_of(network_mode, &req.networks)?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect();
-        // (the network was asked for: without it there is no container)
-        self.network_providers
-            .prepare(&names, container_id, prepared)
+        // (the networks of drivers that are processes of their own, after
+        // the others)
+        self.network
+            .attach_remote(container_id, pid)
             .await
-            .map_err(|(name, e)| {
-                ContainerError::Io(std::io::Error::other(format!(
-                    "--network provider:{name}: {e}"
-                )))
-            })
-    }
+            .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))?;
 
-    /// `Start` of each provider of the container, which runs as `pid`: each
-    /// is given the network namespace of the process, opened once here.
-    async fn start_providers(
-        &self,
-        container_id: &str,
-        pid: u32,
-        names: &[String],
-        default_route: bool,
-    ) -> ContainerResult<()> {
-        // what the other containers know it by: its name, else the start of its id
-        let name = match self.db.get_container(container_id).await {
-            Ok(c) => c.name,
-            Err(_) => None,
-        }
-        .unwrap_or_else(|| container_id[..12.min(container_id.len())].to_string());
-        let netns = std::fs::File::open(format!("/proc/{pid}/ns/net")).map_err(|e| {
-            ContainerError::Io(std::io::Error::new(
-                e.kind(),
-                format!("the network namespace of the container: {e}"),
-            ))
-        })?;
-        for provider in names {
-            let client = self.network_providers.get(provider).ok_or_else(|| {
-                ContainerError::Io(std::io::Error::new(
-                    std::io::ErrorKind::NotConnected,
-                    format!("network provider {provider} is not configured"),
-                ))
-            })?;
-            let netns = netns.try_clone().map_err(ContainerError::Io)?;
-            client
-                .start(container_id, &name, netns.into(), default_route)
-                .await
-                .map_err(|e| {
-                    ContainerError::Io(std::io::Error::other(format!(
-                        "Network provider {provider}: {e}"
-                    )))
-                })?;
-            info!("Network provider {provider} started the network of container {container_id}");
-        }
         Ok(())
     }
 }
 
-/// Add the interfaces of the network providers to the `netDevices` of the
-/// spec, next to those CDI put there: a host interface both name is refused
-/// (it can move into the container once).
+/// Add the interfaces of the network drivers that are processes of their
+/// own to the `netDevices` of the spec, next to those CDI put there: a
+/// host interface both name is refused (it can move into the container
+/// once).
 fn add_net_devices(
     spec: &mut serde_json::Value,
-    devices: &[crate::network::provider::Device],
+    devices: &[velarx_netkernel::remote::Device],
 ) -> ContainerResult<()> {
     if devices.is_empty() {
         return Ok(());
@@ -1763,7 +1651,7 @@ fn add_net_devices(
     for d in devices {
         if map.contains_key(&d.host) {
             return Err(ContainerError::InvalidArgument(format!(
-                "the interface {} of a network provider is also a CDI device",
+                "the interface {} of a network driver is also a CDI device",
                 d.host
             )));
         }
@@ -1821,7 +1709,7 @@ fn process_args(
 #[cfg(test)]
 mod net_device_tests {
     use super::*;
-    use crate::network::provider::Device;
+    use velarx_netkernel::remote::Device;
 
     fn device(host: &str, container: &str) -> Device {
         Device {
@@ -1830,10 +1718,10 @@ mod net_device_tests {
         }
     }
 
-    /// The interfaces of a provider go next to the CDI ones, and one that
+    /// The interfaces of a network driver go next to the CDI ones, and one
     /// both name is refused.
     #[test]
-    fn provider_devices_are_added_to_the_cdi_ones() {
+    fn driver_devices_are_added_to_the_cdi_ones() {
         let mut spec = serde_json::json!({"linux": {"netDevices": {"eth9": {"name": "cdi0"}}}});
         add_net_devices(&mut spec, &[device("veth1", "eth1")]).unwrap();
         assert_eq!(

@@ -790,18 +790,19 @@ impl Pasta {
 }
 
 impl NetDriver for Pasta {
-    fn words(&self) -> Words {
-        Words {
+    fn words(&self) -> NetworkResult<Words> {
+        Ok(Words {
             ports: true,
             shareable: false,
-        }
+            live: false,
+        })
     }
 
     /// Start pasta on NETNS, a path that lasts as long as the container,
     /// and watch it.
     fn attach(&self, netns: &Path, a: &Attachment) -> NetworkResult<()> {
         let prog = require_pasta()?;
-        let mac = a.mac.map(|m| velarx_wire::addr::format_mac(&m));
+        let mac = a.mac.map(|m| m.to_string());
         let plan = plan(
             &prog,
             &a.ports,

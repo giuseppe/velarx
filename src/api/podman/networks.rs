@@ -34,7 +34,9 @@ const LABEL: &str = "label.";
 struct Net {
     id: String,
     name: String,
-    driver: NetworkDriver,
+    /// `bridge`, `macvlan`, ..., or the name of a driver that is a process
+    /// of its own
+    driver: String,
     created_ns: i64,
     subnet: Option<String>,
     gateway: Option<String>,
@@ -63,16 +65,6 @@ fn route_of(r: &velarx_wire::addr::Route) -> NetworkRoute {
     }
 }
 
-/// The driver of a row: rows are written from the drivers' names, so
-/// another one is a corrupt row.
-fn driver_of(name: &str) -> ApiResult<NetworkDriver> {
-    NetworkDriver::from_name(name).ok_or_else(|| {
-        ApiError::internal(format!(
-            "the stored network has the unknown driver `{name}`"
-        ))
-    })
-}
-
 impl Net {
     fn from_row(r: &Row) -> ApiResult<Self> {
         let unreadable = |what: &str, e: &dyn std::fmt::Display| {
@@ -85,7 +77,7 @@ impl Net {
         let mut net = Net {
             id: r.id.clone(),
             name: r.name.clone(),
-            driver: driver_of(&r.driver)?,
+            driver: r.driver.clone(),
             created_ns: record_time_ns(&r.created_at),
             subnet: r.subnet.clone(),
             gateway: r.gateway.clone(),
@@ -175,12 +167,12 @@ impl Net {
 
     /// The bridge, or the parent of a macvlan network.
     fn interface_name(&self) -> String {
-        match self.driver {
-            NetworkDriver::Bridge => match &self.interface {
+        match NetworkDriver::from_name(&self.driver) {
+            Some(NetworkDriver::Bridge) => match &self.interface {
                 Some(i) => i.clone(),
                 None => velarx_netdetach::def::default_bridge_name(&self.id),
             },
-            NetworkDriver::Macvlan => self.options.get("parent").cloned().unwrap_or_default(),
+            Some(NetworkDriver::Macvlan) => self.options.get("parent").cloned().unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -204,7 +196,7 @@ impl Net {
         NetworkRecord {
             name: self.name.clone(),
             id: self.id.clone(),
-            driver: self.driver,
+            driver: self.driver.clone(),
             interface: self.interface_name(),
             created_ns: self.created_ns,
             subnets,
@@ -232,7 +224,7 @@ fn builtin(state: &AppState) -> Net {
     Net {
         id: velarx_netdetach::def::builtin_id(velarx_netdetach::def::DEFAULT_NETWORK),
         name: velarx_netdetach::def::DEFAULT_NETWORK.to_string(),
-        driver: NetworkDriver::Bridge,
+        driver: NetworkDriver::Bridge.as_str().to_string(),
         created_ns: 0,
         subnet: Some(b.subnet.clone()),
         gateway: Some(b.gateway.clone()),
@@ -302,7 +294,7 @@ async fn members(state: &AppState, net: &Net) -> ApiResult<Vec<NetworkMember>> {
         }
     }
     // The other drivers keep no attachment: the containers that name it.
-    if net.driver != NetworkDriver::Bridge {
+    if net.driver != NetworkDriver::Bridge.as_str() {
         for c in state.db.list_containers(true).await? {
             let Ok(cfg) = serde_json::from_str::<ContainerConfig>(&c.config) else {
                 continue;
@@ -463,10 +455,8 @@ pub(crate) async fn create_of(
         }
     }
     let driver = match spec.driver.as_str() {
-        "" => NetworkDriver::Bridge,
-        d => NetworkDriver::from_name(d).ok_or_else(|| {
-            ApiError::not_implemented(format!("the network driver `{d}` is not supported"))
-        })?,
+        "" => NetworkDriver::Bridge.as_str().to_string(),
+        d => d.to_string(),
     };
     if let Some(d) = spec.ipam_driver.as_deref().filter(|d| *d != "host-local") {
         return Err(ApiError::not_implemented(format!(
@@ -484,7 +474,7 @@ pub(crate) async fn create_of(
     let net = Net {
         id: String::new(),
         name: spec.name.clone(),
-        driver,
+        driver: driver.clone(),
         created_ns: 0,
         subnet: spec.subnet.clone(),
         gateway: spec.gateway.clone(),
@@ -809,9 +799,5 @@ mod tests {
         assert_eq!(r.created_ns, 1_767_323_045_000_000_000);
         assert_eq!(r.options["mtu"], "1400");
         assert_eq!(r.ipam_options["driver"], "host-local");
-        let mut bogus = row("{}");
-        bogus.driver = "bogus".into();
-        let e = Net::from_row(&bogus).unwrap_err();
-        assert!(e.message.contains("bogus"), "{}", e.message);
     }
 }

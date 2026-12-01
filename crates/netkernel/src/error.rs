@@ -60,6 +60,9 @@ pub enum NetworkError {
     /// A running container is connected to the network already.
     #[error("network is already connected")]
     AlreadyConnected,
+    /// A network driver served on a socket did not do what it was asked.
+    #[error("network driver {driver}: {reason}")]
+    Driver { driver: String, reason: String },
     /// The rootless network namespace was released before it was entered.
     #[error("the rootless network namespace is gone")]
     RootlessNetnsGone,
