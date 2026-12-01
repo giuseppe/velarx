@@ -48,7 +48,9 @@
 # container), velarx-registry (the registry fetcher: the package crates/registry-lib/bin,
 # which the engine finds next to itself and starts), velarx-kube (play, down,
 # generate and apply of Kubernetes YAML: the packages crates/kube and crates/kube/bin,
-# a frontend that calls the engine over varlink and links no engine code), velarx-p2p (the packages crates/p2p and crates/p2p/bin, the only one that links
+# a frontend that calls the engine over varlink and links no engine code), velarx-quadlet
+# (the packages crates/quadlet and crates/quadlet/bin: the Quadlet generator, list, print,
+# rm and install; it links no engine code), velarx-p2p (the packages crates/p2p and crates/p2p/bin, the only one that links
 # a peer-to-peer stack and QUIC; `cargo build` does not build it), velarx-cri (the packages
 # crates/cri and crates/cri/bin, the Kubernetes CRI frontend: gRPC, needs protoc to build) and
 # velarx-api (the packages crates/api and crates/api/bin: the REST API, a
@@ -126,7 +128,7 @@ export P2P_LOCK
 LEAN ?=
 VERIFY_CRATES ?= $(sort $(patsubst tools/verify/%/lean,%,$(wildcard tools/verify/*/lean)))
 # every binary the bats files may run, copied to E2E_BINDIR when built
-E2E_BINARIES = velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-api velarx-cri velarx-p2p
+E2E_BINARIES = velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-api velarx-cri velarx-p2p
 SUDO ?= $(if $(filter 0,$(shell id -u)),,sudo)
 FUZZ ?=
 FUZZ_TIME ?= 60
@@ -147,15 +149,15 @@ P2P ?= $(if $(wildcard $(TARGETDIR)/velarx-p2p),yes,)
 CRI ?= $(if $(wildcard $(TARGETDIR)/velarx-cri),yes,)
 # velarx-api and its units when it was built.
 API ?= $(if $(wildcard $(TARGETDIR)/velarx-api),yes,)
-BINARIES = velarx velarx-registry velarx-dir velarx-kube velarx-client velarx-monitor $(if $(P2P),velarx-p2p,) $(if $(CRI),velarx-cri,) $(if $(API),velarx-api,)
-# The Quadlet generators: podman's with PODMAN=velarx, once
-# `velarx quadlet enable` masked podman's.
+BINARIES = velarx velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-client velarx-monitor $(if $(P2P),velarx-p2p,) $(if $(CRI),velarx-cri,) $(if $(API),velarx-api,)
+# The Quadlet generators: links to velarx-quadlet, which runs podman's
+# generator on velarx's directories with PODMAN=velarx.
 GENERATORS = system user
 SYSTEM_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service velarx-p2p-overlay.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/system/*.service systemd/system/*.socket systemd/system/*.timer))))
 USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-api.service velarx-api.socket) $(if $(CRI),,velarx-cri.service velarx-cri.socket),$(sort $(notdir $(wildcard systemd/user/*.service systemd/user/*.socket systemd/user/*.timer))))
 
 .DEFAULT_GOAL := all
-.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands build build-debug build-default build-engine build-kube build-client build-p2p \
+.PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands build build-debug build-default build-engine build-kube build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
 	test test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests critest-root cri-kubelet test-workspace test-all \
@@ -203,7 +205,7 @@ unsetup-env: ## remove .velarx-dev.mk written by setup-env
 
 # ---- build ----
 
-build: build-engine build-kube build-client build-p2p build-api build-cri ## all binaries, per package (velarx, monitor, client, p2p, api, cri)
+build: build-engine build-kube build-quadlet build-client build-p2p build-api build-cri ## all binaries, per package (velarx, monitor, client, p2p, api, cri)
 
 build-debug: ## all binaries, debug profile (what the e2e tests run)
 	$(MAKE) build PROFILE=debug
@@ -228,6 +230,9 @@ build-p2p: ## velarx-p2p, the peer-to-peer service
 build-kube: ## velarx-kube, play, down, generate and apply of Kubernetes YAML
 	$(BUILD) -p velarx-kube-bin
 
+build-quadlet: ## velarx-quadlet, the Quadlet generator and its list, print, rm and install
+	$(BUILD) -p velarx-quadlet-bin
+
 build-api: ## velarx-api, the REST API frontend
 	$(BUILD) -p velarx-api-bin
 
@@ -245,7 +250,7 @@ build-pkg: ## one package: make build-pkg PKG=velarx-core
 # command line itself and the thin client in section 1;
 # crates/p2p/examples/generate-man-p2p.rs: the service of the peers in
 # section 8) go to $(GENMANDIR);
-# man/ holds the hand-written ones (velarx-kube(1), velarx-registry(1), velarx-dir(1), velarx-monitor(8), velarx-api(8),
+# man/ holds the hand-written ones (velarx-kube(1), velarx-registry(1), velarx-dir(1), velarx-quadlet(1), velarx-monitor(8), velarx-api(8),
 # velarx.conf(5)).  The completions come from the built `velarx` itself
 # (`velarx completion SHELL`, clap_complete): they need PROFILE's build of
 # it ($(TARGETDIR)/velarx), which `make install` has built already.  A
@@ -254,7 +259,7 @@ build-pkg: ## one package: make build-pkg PKG=velarx-core
 man: ## write the man pages of share/man and man/ and the completions (never in git)
 	$(CARGO) run $(CARGOFLAGS) -p velarx --no-default-features --example generate-man -- $(GENMANDIR)
 	$(if $(P2P),$(CARGO) run $(CARGOFLAGS) -p velarx-p2p --example generate-man-p2p -- $(GENMANDIR))
-	$(INSTALL) -m 0644 man/velarx-kube.1 man/velarx-registry.1 man/velarx-dir.1 man/velarx-monitor.8 man/velarx-api.8 man/velarx.conf.5 $(GENMANDIR)/
+	$(INSTALL) -m 0644 man/velarx-kube.1 man/velarx-quadlet.1 man/velarx-registry.1 man/velarx-dir.1 man/velarx-monitor.8 man/velarx-api.8 man/velarx.conf.5 $(GENMANDIR)/
 	$(if $(wildcard $(TARGETDIR)/velarx),,\
 		$(error make man needs $(TARGETDIR)/velarx (make build-engine or make install) for the completions))
 	for s in $(COMPLETIONS); do \
@@ -306,9 +311,7 @@ install-files: ## install what is already built into DESTDIR/PREFIX (make man fi
 		done)
 	for k in $(GENERATORS); do \
 		$(INSTALL) -d $(DESTDIR)$(SYSTEMDDIR)/$$k-generators && \
-		sed 's|/usr/bin/velarx|$(BINDIR)/velarx|g' systemd/generators/velarx-generator \
-			> $(DESTDIR)$(SYSTEMDDIR)/$$k-generators/velarx-$$k-generator && \
-		chmod 0755 $(DESTDIR)$(SYSTEMDDIR)/$$k-generators/velarx-$$k-generator || exit 1; \
+		ln -sf $(BINDIR)/velarx-quadlet $(DESTDIR)$(SYSTEMDDIR)/$$k-generators/velarx-$$k-generator || exit 1; \
 	done
 	for p in `cd $(GENMANDIR) && ls $(MANPAGES) 2>/dev/null`; do \
 		$(INSTALL) -d $(DESTDIR)$(MANDIR)/man$${p##*.} && \

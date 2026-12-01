@@ -393,7 +393,6 @@ fn run(cli: cli::Cli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
         Commands::Artifact(cmd) => cli::artifact::run(cmd, &get_client(&inv)?)?,
         Commands::Manifest(cmd) => cli::manifest::run(cmd, &get_client(&inv)?, &registry_access)?,
         Commands::Kube { .. } => unreachable!("run before the engine is chosen"),
-        Commands::Quadlet(cmd) => cli::quadlet::run(cmd)?,
         Commands::Version { format } => {
             // the server's too, if one answers
             let socket = get_socket_path(&global)?;

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-quadlet"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Velarx's Quadlet directories: the generator, list, print, rm and install"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Files and systemd only: it links no engine code, no interface of the
+# engine and no async runtime.
+
+[lib]
+name = "velarx_quadlet"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+velarx-base = { path = "../base" }
+anyhow.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

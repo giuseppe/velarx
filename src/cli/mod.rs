@@ -16,7 +16,6 @@ pub mod gpg;
 pub mod kube;
 pub mod manifest;
 pub mod progress;
-pub mod quadlet;
 pub mod run;
 pub mod sigstore_key;
 pub mod transport;
@@ -240,12 +239,6 @@ pub enum Commands {
 
     #[command(subcommand, about = "Manage registry authentication")]
     Registry(RegistryCommands),
-
-    #[command(
-        subcommand,
-        about = "Choose the generator of the Quadlet units (velarx's or podman's)"
-    )]
-    Quadlet(quadlet::QuadletCommands),
 
     #[command(subcommand, about = "Manage OCI artifacts")]
     Artifact(artifact::ArtifactCommands),

@@ -873,7 +873,7 @@ mod tests {
         match (name, ext) {
             (_, Some("rs")) => Some("//"),
             (_, Some("md")) => Some("<!--"),
-            ("Makefile" | "velarx-generator", _) => Some("#"),
+            ("Makefile", _) => Some("#"),
             (
                 _,
                 Some(
@@ -1506,7 +1506,7 @@ mod tests {
     ];
 
     /// The lines that may name them (file, text of the line, why).
-    const MAY_NAME_PODMAN_PLACES: [(&str, &str, &str); 7] = [
+    const MAY_NAME_PODMAN_PLACES: [(&str, &str, &str); 9] = [
         (
             "tests/e2e/bats/podman-apiv2.bats",
             "for f in \"\\${CONTAINERS_CONF:-}\"",
@@ -1542,6 +1542,16 @@ mod tests {
             "It never reads `/etc/containers`",
             "the requirements say so",
         ),
+        (
+            "README.md",
+            "mv /etc/containers/systemd",
+            "how to move podman's Quadlet files to velarx's directory",
+        ),
+        (
+            "tests/e2e/bats/quadlet.bats",
+            "mkdir -p /etc/velarx/systemd /etc/containers/systemd",
+            "the test that velarx's generator does not read podman's directory",
+        ),
     ];
 
     fn podman_place_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1562,8 +1572,7 @@ mod tests {
                 ]
                 .iter()
                 .any(|e| x == *e)
-            }) || name == "velarx-generator"
-            {
+            }) {
                 out.push(p);
             }
         }

@@ -45,6 +45,7 @@ PACKAGES = {
     "velarx-registry": ["-p", "velarx-registry-bin"],
     "velarx-dir": ["-p", "velarx-dir"],
     "velarx-kube": ["-p", "velarx-kube-bin"],
+    "velarx-quadlet": ["-p", "velarx-quadlet-bin"],
     "velarx-client": ["-p", "velarx-bin", "--no-default-features"],
     "velarx-api": ["-p", "velarx-api-bin"],
     "velarx-p2p": ["-p", "velarx-p2p-bin"],

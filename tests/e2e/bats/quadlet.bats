@@ -2,8 +2,9 @@
 # Quadlet units with velarx: podman's own generator writes the
 # units of .container, .volume, .network and .pod files with
 # PODMAN=velarx, and they run under systemd as with podman.  Then
-# velarx's generator (systemd/generators/velarx-generator) and
-# `velarx quadlet enable|disable` on a fake root.
+# velarx's generator (velarx-quadlet run as velarx-user-generator or
+# velarx-system-generator), which reads velarx's own directory and not
+# podman's, and the commands of velarx-quadlet on that directory.
 #
 #   VELARX_BINDIR=target/debug bats tests/e2e/bats/quadlet.bats               # user units, rootless
 #   VELARX_BINDIR=target/debug MODE=system bats tests/e2e/bats/quadlet.bats   # system units, as root
@@ -85,7 +86,7 @@ TOML
         # System services may only run binaries labelled as such.
         mkdir -p "$WORKDIR/bin"
         local b
-        for b in velarx velarx-monitor velarx-registry velarx-kube; do cp "$BIN/$b" "$WORKDIR/bin/"; done
+        for b in velarx velarx-monitor velarx-registry velarx-kube velarx-quadlet; do cp "$BIN/$b" "$WORKDIR/bin/"; done
         BIN=$WORKDIR/bin
         if command -v selinuxenabled > /dev/null && selinuxenabled; then
             chcon -t bin_t "$BIN"/*
@@ -96,7 +97,8 @@ TOML
     fi
     vars
 
-    "${SH[@]}" image pull --tls-verify=false "$IMAGE" > /dev/null 2>&1 || true
+    "${SH[@]}" image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.log" 2>&1 ||
+        e2e_pull_failed "$IMAGE" "$WORKDIR/pull.log"
 
     # The Quadlet files: what a user writes, with the scratch store of the test
     # (GlobalArgs=--config, the environment of the units).
@@ -316,32 +318,62 @@ teardown_file () {
     "${SCTL[@]}" stop "$P-am.service" "$P-art-artifact.service"
 }
 
-@test "velarx's generator and quadlet enable|disable on a fake root" {
-    FAKE=$WORKDIR/fake
+@test "velarx's generator reads velarx's directory and ignores podman's" {
     kind=${QMODE:+user}
     kind=${kind:-system}
-    mkdir -p "$FAKE/usr/lib/systemd/$kind-generators" "$FAKE/etc/systemd" "$WORKDIR/gen2"
-    : > "$FAKE/usr/lib/systemd/$kind-generators/podman-$kind-generator"
-    cp "$top_srcdir/systemd/generators/velarx-generator" "$FAKE/usr/lib/systemd/$kind-generators/velarx-$kind-generator"
-    gen=$FAKE/usr/lib/systemd/$kind-generators/velarx-$kind-generator
-    # the generator looks at the real paths: in a mount namespace of its own
-    # (a user namespace maps root), the fake root is bound over the
-    # directories of systemd
-    run_generator () {
-        QUADLET_UNIT_DIRS=$WORKDIR/quadlet unshare -rm sh -c \
-            'mount --bind "$1/usr/lib/systemd" /usr/lib/systemd && mount --bind "$1/etc/systemd" /etc/systemd && exec "$2" -no-kmsg-log "$3"' \
-            sh "$FAKE" "$gen" "$WORKDIR/gen2"
-    }
-    qflag=${QMODE:+--user}
-    check "status: podman's generator" podman "$("${SH[@]}" quadlet status $qflag --root "$FAKE")"
-    check "the generator runs on the fake root" 0 "$(run_generator >&2; echo $?)"
-    check "velarx's generator does nothing while podman's is active" 0 "$(ls "$WORKDIR/gen2" | wc -l)"
-    "${SH[@]}" quadlet enable $qflag --root "$FAKE" > /dev/null
-    check "enable masks podman's" /dev/null "$(readlink "$FAKE/etc/systemd/$kind-generators/podman-$kind-generator")"
-    check "status: velarx's generator" velarx "$("${SH[@]}" quadlet status $qflag --root "$FAKE")"
-    check "the generator runs on the fake root again" 0 "$(run_generator >&2; echo $?)"
-    check_match "then it makes the units, with velarx" "ExecStart=/usr/bin/velarx --config $CONF run " \
+    gen=$WORKDIR/velarx-$kind-generator
+    ln -s "$BIN/velarx-quadlet" "$gen"
+    mkdir -p "$WORKDIR/cfg/velarx/systemd" "$WORKDIR/cfg/containers/systemd" "$WORKDIR/gen2"
+    cp "$WORKDIR/quadlet/$P-web.container" "$WORKDIR/quadlet/$P-vol.volume" "$WORKDIR/quadlet/$P-net.network" \
+        "$WORKDIR/cfg/velarx/systemd/"
+    # a file in podman's own directory (the user's, or the system's below):
+    # not read
+    cp "$WORKDIR/quadlet/$P-hc.container" "$WORKDIR/cfg/containers/systemd/"
+    if [ -n "$QMODE" ]; then
+        XDG_CONFIG_HOME=$WORKDIR/cfg HOME=$WORKDIR/nohome \
+            "$gen" -no-kmsg-log "$WORKDIR/gen2"
+    else
+        # the system directory is /etc/velarx/systemd: in a mount namespace
+        # of its own (a user namespace maps root), an empty /etc with the
+        # directories bound over it
+        unshare -rm sh -c \
+            'mount -t tmpfs none /etc && mkdir -p /etc/velarx/systemd /etc/containers/systemd && mount --bind "$1/cfg/velarx/systemd" /etc/velarx/systemd && mount --bind "$1/cfg/containers/systemd" /etc/containers/systemd && exec "$2" -no-kmsg-log "$3"' \
+            sh "$WORKDIR" "$gen" "$WORKDIR/gen2"
+    fi
+    check_match "it makes the units of velarx's directory, with velarx" "ExecStart=$BIN/velarx --config $CONF run " \
         "$(grep ^ExecStart= "$WORKDIR/gen2/$P-web.service" 2> /dev/null)"
-    "${SH[@]}" quadlet disable $qflag --root "$FAKE" > /dev/null
-    check "disable unmasks it" podman "$("${SH[@]}" quadlet status $qflag --root "$FAKE")"
+    check "not those of another directory" 0 "$(ls "$WORKDIR/gen2/$P-hc.service" 2> /dev/null | wc -l)"
+}
+
+@test "velarx-quadlet installs, lists, prints and removes the files" {
+    # (names of their own: no unit of the tests above is theirs)
+    src=$WORKDIR/vq-src dir=$WORKDIR/vq
+    mkdir -p "$src"
+    cp "$WORKDIR/quadlet/$P-vol.volume" "$src/$P-q.volume"
+    cp "$WORKDIR/quadlet/$P-net.network" "$src/$P-q.network"
+    VQ=(env XDG_RUNTIME_DIR="$REAL_RUNTIME_DIR" QUADLET_UNIT_DIRS="$dir" "$BIN/velarx-quadlet" ${QMODE:+--user})
+    "${VQ[@]}" install --no-reload "$src/$P-q.volume" "$src/$P-q.network"
+    check "install copies the files" "$P-q.network $P-q.volume" "$(ls "$dir" | tr '\n' ' ' | sed 's/ $//')"
+    "${VQ[@]}" install --no-reload "$src/$P-q.volume" 2> /dev/null
+    check "install keeps a file that exists" 1 $?
+    "${VQ[@]}" install --replace --no-reload "$src/$P-q.volume"
+    check "install --replace replaces it" 0 $?
+    printf '[Container]\n' > "$src/bad.container"
+    "${VQ[@]}" install --no-reload "$src/bad.container" 2> /dev/null
+    check "install refuses a file the generator rejects" 1 $?
+    check "and leaves nothing of it" 0 "$(ls "$dir/bad.container" 2> /dev/null | wc -l)"
+    check_match "list shows the units" "\"name\":\"$P-q.volume\".*\"unit\":\"$P-q-volume.service\"" \
+        "$("${VQ[@]}" list --format json)"
+    check_match "and their states" "$P-q.network +$P-q-network.service +inactive\$" "$("${VQ[@]}" list)"
+    mkdir "$dir/$P-q.volume.d"
+    printf '[Volume]\nLabel=a=b\n' > "$dir/$P-q.volume.d/10-label.conf"
+    check_match "print shows the file and its drop-in" "# $dir/$P-q.volume\$" "$("${VQ[@]}" print "$P-q.volume")"
+    check_match "the drop-in too" "# $dir/$P-q.volume.d/10-label.conf\$" "$("${VQ[@]}" print "$P-q.volume")"
+    # a subdirectory, which podman's generator reads too
+    mkdir "$dir/sub"
+    cp "$src/$P-q.volume" "$dir/sub/$P-sub.volume"
+    check_match "list shows a file of a subdirectory" "sub/$P-sub.volume +$P-sub-volume.service " "$("${VQ[@]}" list)"
+    "${VQ[@]}" rm --no-reload "$P-q.volume" "$P-q.network" "sub/$P-sub.volume"
+    check "rm removes the files and the drop-ins" "sub" "$(ls "$dir")"
+    check "the one of the subdirectory too" "" "$(ls "$dir/sub")"
 }

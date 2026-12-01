@@ -1,0 +1,113 @@
+.\" SPDX-License-Identifier: Apache-2.0
+.\" Hand-written: the command is a binary of its own, not part of velarx(1).
+.TH VELARX-QUADLET 1 "" "velarx" "Velarx"
+.SH NAME
+velarx\-quadlet \- the Quadlet files of velarx: the systemd generator, list, print, remove and install
+.SH SYNOPSIS
+.B velarx\-quadlet
+.RB [ \-\-user ]
+.B list
+.RB [ \-\-format
+.IR table | json ]
+.br
+.B velarx\-quadlet
+.RB [ \-\-user ]
+.B print
+.I NAME
+.br
+.B velarx\-quadlet
+.RB [ \-\-user ]
+.B rm
+.RB [ \-\-force ]
+.RB [ \-\-no\-reload ]
+.IR NAME ...
+.br
+.B velarx\-quadlet
+.RB [ \-\-user ]
+.B install
+.RB [ \-\-replace ]
+.RB [ \-\-no\-reload ]
+.IR PATH ...
+.SH DESCRIPTION
+The Quadlet files (\fB.container\fR, \fB.volume\fR, \fB.network\fR,
+\fB.pod\fR, \fB.kube\fR, \fB.image\fR, \fB.build\fR and \fB.artifact\fR) are
+read from the directories of velarx, next to its configuration:
+.I /etc/velarx/systemd
+for the system units and
+.I $XDG_CONFIG_HOME/velarx/systemd
+(else
+.IR ~/.config/velarx/systemd )
+for the user units.  There is one directory per manager; its subdirectories
+are read too, as podman's generator does, and a file is named by its path in
+the directory, such as \fBweb.container\fR or \fBapps/web.container\fR.
+They make units that
+run
+.BR velarx (1).
+podman's directories are not read, and nothing of podman is used but its
+generator,
+.IR /usr/libexec/podman/quadlet ,
+which does the translation: without it no unit is made.
+.PP
+The commands work on the system units as root and on the user units
+otherwise.  The environment variable
+.B QUADLET_UNIT_DIRS
+names the directory instead (podman's variable).
+.PP
+The generator is this program run as
+.I velarx\-system\-generator
+or
+.IR velarx\-user\-generator ,
+the links that
+.B make install
+puts in the generator directories of systemd.  The units are made at the next
+.BR "systemctl [\-\-user] daemon\-reload" ,
+which the commands that change files run.  The user generator reads
+.B XDG_CONFIG_HOME
+and
+.B HOME
+of the user manager, not those of a login shell.
+.PP
+To use the files of podman, move them to velarx's directory and reload; do not
+copy them, or both generators make a unit of the same name.
+.SH COMMANDS
+.TP
+.B list
+The files of the directory with the unit each makes and its state; a file the
+generator rejects has no unit.  The unit is the one the generator makes of the
+files as they are now, which the manager has after a reload.
+.TP
+.B print
+The file NAME (such as \fBweb.container\fR) and its drop\-ins
+(\fBNAME.d/*.conf\fR), each after a line \fB# PATH\fR.
+.TP
+.B rm
+Remove files and their drop\-ins, then reload the manager once.  A file whose
+unit is active is refused.
+.TP
+.B install
+Copy files into the top of the directory, then run the generator on it; when
+it finds an error, in these files or in another, the directory is as it was
+and the message of the generator is printed.
+The manager is reloaded once.
+.SH OPTIONS
+.TP
+.B \-\-user
+Work on the user units, as root too.
+.TP
+.BI "\-\-format " table|json
+The format of \fBlist\fR (default table).
+.TP
+.B \-f, \-\-force
+Stop the active units of the files \fBrm\fR removes.
+.TP
+.B \-\-replace
+Let \fBinstall\fR replace the files that exist.
+.TP
+.B \-\-no\-reload
+Do not run \fBdaemon\-reload\fR.
+.TP
+.B \-V, \-\-version
+Print the version.
+.SH SEE ALSO
+.BR velarx (1),
+.BR systemd.generator (7)

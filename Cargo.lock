@@ -5347,6 +5347,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-quadlet"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tempfile",
+ "velarx-base",
+]
+
+[[package]]
+name = "velarx-quadlet-bin"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "rustix",
+ "serde_json",
+ "velarx-quadlet",
+]
+
+[[package]]
 name = "velarx-recv-core"
 version = "0.1.0"
 

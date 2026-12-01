@@ -29,6 +29,7 @@ AREAS=(
     "crates/cri/:cri cri-checkpoint"
     "contrib/velarx-kubeadm:kubeadm-script"
     "crates/kube/:kube"
+    "crates/quadlet/:quadlet"
     "crates/p2p/:lazy-peers lazy-peers-nodaemon names-peers"
     "crates/netkernel/:network pasta no-pasta"
     "crates/netdetach/:network pasta no-pasta"

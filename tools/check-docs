@@ -275,7 +275,7 @@ def commands(bindir):
 
 
 # The binaries whose commands the documents show.
-PROGRAMS = ("velarx", "velarx-kube", "velarx-p2p")
+PROGRAMS = ("velarx", "velarx-kube", "velarx-p2p", "velarx-quadlet")
 
 
 def check_commands(program, help_of, has_option, refused, absent):

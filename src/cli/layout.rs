@@ -538,7 +538,7 @@ pub(super) const REFUSED_COMMANDS: &[(&str, &str, &str)] = &[
     (
         "generate",
         "systemd",
-        "deprecated in podman; write Quadlet units (`velarx quadlet --help`)",
+        "deprecated in podman; write Quadlet units in /etc/velarx/systemd or ~/.config/velarx/systemd",
     ),
     ("generate", "spec", "velarx has no specgen files"),
     (
@@ -585,23 +585,10 @@ pub(super) const REFUSED_COMMANDS: &[(&str, &str, &str)] = &[
     ("system", "renumber", "velarx has no lock numbers"),
     (
         "quadlet",
-        "install",
-        "podman's Quadlet tooling; velarx runs podman's Quadlet units: `velarx quadlet enable`",
-    ),
-    (
-        "quadlet",
-        "list",
-        "podman's Quadlet tooling; velarx runs podman's Quadlet units: `velarx quadlet enable`",
-    ),
-    (
-        "quadlet",
-        "print",
-        "podman's Quadlet tooling; velarx runs podman's Quadlet units: `velarx quadlet enable`",
-    ),
-    (
-        "quadlet",
-        "rm",
-        "podman's Quadlet tooling; velarx runs podman's Quadlet units: `velarx quadlet enable`",
+        "",
+        "Quadlet is `velarx-quadlet` (list, print, rm, install); its files are in \
+         /etc/velarx/systemd (system units) or in ~/.config/velarx/systemd (user \
+         units), and `systemctl [--user] daemon-reload` applies them",
     ),
 ];
 
@@ -859,9 +846,14 @@ mod podman_layout_tests {
         assert!(e.contains("`machine` is not supported"), "{e}");
         let e = layout(&["velarx", "generate", "systemd", "c"]).unwrap_err();
         assert!(e.contains("`generate systemd` is not supported"), "{e}");
-        assert!(layout(&["velarx", "quadlet", "list"]).is_err());
-        // velarx's own quadlet commands are not podman's
-        assert!(layout(&["velarx", "quadlet", "enable"]).is_ok());
+        for sub in ["install", "list", "print", "rm"] {
+            let e = layout(&["velarx", "quadlet", sub]).unwrap_err();
+            assert!(e.contains("`quadlet` is not supported"), "{e}");
+            assert!(e.contains("velarx-quadlet"), "{e}");
+            assert!(e.contains("/etc/velarx/systemd"), "{e}");
+            assert!(e.contains("~/.config/velarx/systemd"), "{e}");
+            assert!(e.contains("daemon-reload"), "{e}");
+        }
         // (no command of velarx: clap's own unknown subcommand error)
         assert!(layout(&["velarx", "system", "service"]).is_ok());
         assert!(layout(&["velarx", "varlink"]).is_ok());

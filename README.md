@@ -72,6 +72,35 @@ With systemd, `systemctl --user enable --now velarx-engine.socket
 velarx-api.socket` starts the engine and the API on the first request.
 `velarx --help` lists the commands; the man pages are made by `make man`.
 
+### Quadlet units
+
+The Quadlet files (`.container`, `.volume`, `.network`, `.pod`, `.build`,
+`.kube`, `.image`, `.artifact`) are read from velarx's own directories:
+`/etc/velarx/systemd` for system units and `~/.config/velarx/systemd`
+(`$XDG_CONFIG_HOME/velarx/systemd`) for user units. `systemctl [--user]
+daemon-reload` makes the units, which run velarx. The translation is done
+by podman's `/usr/libexec/podman/quadlet` (the package podman is
+recommended, not required: without it no unit is made); no podman
+storage, configuration or service is used. `velarx-quadlet` is the
+generator and manages the files:
+
+```sh
+velarx-quadlet install web.container
+velarx-quadlet list
+velarx-quadlet print web.container
+velarx-quadlet rm web.container
+```
+
+`install` runs the generator on the result and undoes the copy when it
+finds an error; `rm` refuses a file whose unit is active unless `--force`
+stops it. To move existing files over, move them and reload; do not copy
+them, or both generators write the same unit:
+
+```sh
+mv /etc/containers/systemd/web.container /etc/velarx/systemd/
+systemctl daemon-reload
+```
+
 ## Building and installing
 
 You need Rust 1.99 (pinned in `rust-toolchain.toml`; use rustup where the
@@ -99,6 +128,7 @@ only when `protoc` is installed):
 | `velarx-api` | the REST API as a frontend of the engine |
 | `velarx-p2p` | the peer-to-peer service |
 | `velarx-kube` | `play`, `down`, `generate` and `apply` of Kubernetes YAML |
+| `velarx-quadlet` | the Quadlet generator, and `list`, `print`, `rm` and `install` of the Quadlet files |
 | `velarx-cri` | the Kubernetes CRI server |
 
 ## Requirements

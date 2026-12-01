@@ -99,9 +99,9 @@ EOF
 # debug info under fat LTO takes more than 10 GB of memory to link velarx:
 # unset.
 unset RUSTFLAGS
-make build-engine build-kube build-client build-api CARGOFLAGS="--locked --offline"
+make build-engine build-kube build-quadlet build-client build-api CARGOFLAGS="--locked --offline"
 # the licenses of the crates that the binaries link (cargo metadata, offline)
-make licenses-binary BINARIES="velarx velarx-registry velarx-dir velarx-kube velarx-client velarx-monitor velarx-api" \
+make licenses-binary BINARIES="velarx velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-client velarx-monitor velarx-api" \
 	CARGOFLAGS="--locked --offline"
 
 %install
@@ -115,6 +115,7 @@ target/release/velarx-monitor --version
 target/release/velarx-registry --version
 target/release/velarx-dir --version
 target/release/velarx-kube --version
+target/release/velarx-quadlet --version
 target/release/velarx-api --version
 
 # The units are not enabled by the package (no preset file): whoever wants
@@ -133,6 +134,7 @@ target/release/velarx-api --version
 %{_bindir}/velarx-registry
 %{_bindir}/velarx-dir
 %{_bindir}/velarx-kube
+%{_bindir}/velarx-quadlet
 %{_bindir}/velarx-api
 %{_unitdir}/velarx-api.service
 %{_unitdir}/velarx-api.socket
