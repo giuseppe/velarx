@@ -74,12 +74,16 @@ impl Fam {
     }
 }
 
-/// The subnet of N in FAM: the address and the length of the prefix.
+/// The subnet of N in FAM: the address and the length of the prefix.  A
+/// prefix longer than the address (a network file written by hand) is no
+/// subnet, as for a family the network has none: its rules and elements
+/// would match the whole address, or no interval at all.
 fn subnet_of(n: &NetDef, f: Fam) -> Option<(Vec<u8>, u8)> {
-    match f {
-        Fam::V4 => Some((n.subnet.addr.octets().to_vec(), n.subnet.prefix)),
-        Fam::V6 => n.subnet6.map(|s| (s.addr.octets().to_vec(), s.prefix)),
-    }
+    let (net, len) = match f {
+        Fam::V4 => (n.subnet.addr.octets().to_vec(), n.subnet.prefix),
+        Fam::V6 => n.subnet6.map(|s| (s.addr.octets().to_vec(), s.prefix))?,
+    };
+    (usize::from(len) <= net.len() * 8).then_some((net, len))
 }
 
 const TCP: u8 = 6;
@@ -133,11 +137,14 @@ fn cmp(data: Vec<u8>, ne: bool) -> Expr<'static> {
 }
 
 /// `ip daddr NET/LEN` (`!=` when NE), the way nft compares: the bytes that
-/// the prefix covers, masked when it ends inside one.
+/// the prefix covers, masked when it ends inside one.  A prefix longer than
+/// the address is the whole address, and `/0` is masked too (a load of no
+/// byte is no match of nothing).
 fn in_subnet(f: Fam, dst: bool, net: &[u8], len: u8, ne: bool) -> Vec<Expr<'static>> {
     let offset = f.offset(dst);
-    if len.is_multiple_of(8) {
-        let n = usize::from(len / 8);
+    let len = usize::from(len).min(net.len() * 8);
+    if len != 0 && len.is_multiple_of(8) {
+        let n = len / 8;
         return vec![
             network_load(offset, n as u32, REG_1),
             cmp(net[..n].to_vec(), ne),
@@ -145,7 +152,7 @@ fn in_subnet(f: Fam, dst: bool, net: &[u8], len: u8, ne: bool) -> Vec<Expr<'stat
     }
     let mut mask = vec![0u8; net.len()];
     for (i, m) in mask.iter_mut().enumerate() {
-        let bits = usize::from(len).saturating_sub(i * 8).min(8);
+        let bits = len.saturating_sub(i * 8).min(8);
         *m = (0xffu16 << (8 - bits)) as u8;
     }
     let masked = net.iter().zip(&mask).map(|(a, m)| a & m).collect();
@@ -1346,6 +1353,61 @@ mod tests {
             false,
         );
         assert_eq!(load(&v6[0]), (24, 8));
+    }
+
+    /// Every prefix length, longer than the address and zero as well,
+    /// gives expressions that load bytes the register can hold and compare
+    /// what the load has, for both families.
+    #[test]
+    fn a_subnet_of_any_prefix_is_matched_without_a_panic() {
+        let v4 = [10u8, 88, 7, 0];
+        let v6 = [0xfdu8, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (f, net) in [(Fam::V4, &v4[..]), (Fam::V6, &v6[..])] {
+            for len in 0..=255u8 {
+                for ne in [false, true] {
+                    let v = in_subnet(f, true, net, len, ne);
+                    let (n, cmp_len) = match &v[..] {
+                        [Expr::Payload { len: n, .. }, Expr::Cmp { data, .. }] => {
+                            (*n as usize, data.len())
+                        }
+                        [Expr::Payload { len: n, .. }, Expr::Bitwise { mask, .. }, Expr::Cmp { data, .. }] =>
+                        {
+                            assert_eq!(mask.len(), *n as usize, "{len}");
+                            (*n as usize, data.len())
+                        }
+                        v => panic!("{len}: {v:?}"),
+                    };
+                    assert!(n > 0 && n <= net.len(), "{len}: {n}");
+                    assert_eq!(n, cmp_len, "{len}");
+                }
+            }
+        }
+        // longer than the address: all of it
+        let v = in_subnet(Fam::V4, true, &v4, 40, false);
+        assert!(matches!(&v[0], Expr::Payload { len: 4, .. }));
+        assert!(matches!(&v[1], Expr::Cmp { data, .. } if data == &v4));
+        // /0: a mask of no bit, so everything matches (!= nothing does)
+        let v = in_subnet(Fam::V4, true, &v4, 0, false);
+        assert!(matches!(&v[1], Expr::Bitwise { mask, .. } if mask == &[0, 0, 0, 0]));
+        assert!(matches!(&v[2], Expr::Cmp { ne: false, data, .. } if data == &[0, 0, 0, 0]));
+    }
+
+    /// A prefix longer than the address (a network file written by hand)
+    /// is no subnet of that family: no rule, no interval.
+    #[test]
+    fn a_prefix_longer_than_the_address_is_no_subnet() {
+        let mut c = dual_stack(false);
+        let n = &mut c.attachments[0].net;
+        assert_eq!(subnet_of(n, Fam::V4), Some((vec![10, 88, 7, 0], 24)));
+        n.subnet.prefix = 32;
+        assert!(subnet_of(n, Fam::V4).is_some());
+        n.subnet.prefix = 33;
+        assert_eq!(subnet_of(n, Fam::V4), None);
+        assert!(Firewall::net_elems(n, Fam::V4, "c").is_empty());
+        n.subnet6.as_mut().unwrap().prefix = 128;
+        assert!(subnet_of(n, Fam::V6).is_some());
+        n.subnet6.as_mut().unwrap().prefix = 129;
+        assert_eq!(subnet_of(n, Fam::V6), None);
     }
 
     #[test]
