@@ -148,6 +148,9 @@ pub enum Failure {
     /// A plugin that must be connected is not.
     #[error("NRI plugin {0} is required and is not connected")]
     Missing(String),
+    /// Plugins answered what cannot be put together (two set one field).
+    #[error("NRI: {0}")]
+    Merge(String),
 }
 
 /// Why a plugin was not registered.
@@ -293,6 +296,12 @@ impl Adaptation {
     /// The plugins that are registered, in the order they are called.
     pub fn plugins(&self) -> Vec<Arc<Plugin>> {
         self.inner.plugins.lock().expect("the plugins").clone()
+    }
+
+    /// Change the containers as plugins asked in answer to a call of the
+    /// runtime: the host does it.  `who` is for its log.
+    pub async fn update(&self, who: &str, updates: Updates, evictions: Vec<Eviction>) {
+        self.inner.host.update(who, updates, evictions).await;
     }
 
     /// Whether any plugin is connected: when none is, there is nobody to
@@ -859,6 +868,10 @@ impl Notice {
             StopPodSandbox => (
                 "StopPodSandbox",
                 p::StopPodSandboxRequest { pod }.encode_to_vec(),
+            ),
+            StopContainer => (
+                "StopContainer",
+                p::StopContainerRequest { pod, container }.encode_to_vec(),
             ),
             RemovePodSandbox => (
                 "RemovePodSandbox",

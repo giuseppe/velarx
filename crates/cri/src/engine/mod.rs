@@ -45,11 +45,27 @@ pub enum EngineError {
     DataLoss(String),
     #[error("{0}")]
     DeadlineExceeded(String),
+    /// The configuration the engine makes of a container is not the one the
+    /// plugins of NRI were shown: they are asked again
+    #[error("{0}")]
+    Changed(String),
     #[error("{0}")]
     Other(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// What `container_preview` answers: the container the engine would make.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preview {
+    /// A digest of the configuration and the image: what the create that
+    /// applies the plugins' answers says they saw
+    pub draft: String,
+    pub image_id: String,
+    /// The OCI configuration (`config.json`), before the plugins and the
+    /// OCI hooks
+    pub spec: serde_json::Value,
+}
 
 /// What an answer found: `None` for an object that is not there, any other
 /// error as it is.
@@ -197,6 +213,12 @@ pub trait Engine: Send + Sync + 'static {
         &self,
         req: &CreateContainerRequest,
     ) -> impl Future<Output = Result<String>> + Send;
+    /// What `container_create` would make of the request, which has the
+    /// container's `id`: nothing is made.
+    fn container_preview(
+        &self,
+        req: &CreateContainerRequest,
+    ) -> impl Future<Output = Result<Preview>> + Send;
     fn container_start(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     fn container_stop(
         &self,

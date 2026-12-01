@@ -99,6 +99,9 @@ pub(super) fn refused(e: wire::EngineError) -> EngineError {
         | E::NoSuchExecSession { message, .. }
         | E::NoSuchObject { message, .. } => EngineError::NotFound(message),
         E::Conflict { message, .. } => EngineError::Conflict(message),
+        E::InvalidState { cause, message } if cause == velarx_proto::nri::DRAFT_CHANGED => {
+            EngineError::Changed(message)
+        }
         E::InvalidState { message, .. }
         | E::NoCheckpoint { message, .. }
         | E::NoPasta { message, .. }
@@ -582,6 +585,16 @@ impl Engine for Varlink {
     async fn container_create(&self, c: &CreateContainerRequest) -> Result<String> {
         let (_, spec) = json_pipe(c)?;
         Ok(raw_call!(self.container_create(0, vec![spec]))?.id)
+    }
+
+    async fn container_preview(&self, c: &CreateContainerRequest) -> Result<Preview> {
+        let (_, spec) = json_pipe(c)?;
+        let (made, fds) = raw_fds_call!(self.container_preview(0, vec![spec]));
+        Ok(Preview {
+            draft: made.draft,
+            image_id: made.image_id,
+            spec: document(made.spec, fds).await?,
+        })
     }
 
     async fn container_start(&self, id: &str) -> Result<()> {

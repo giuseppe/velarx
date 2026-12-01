@@ -7,6 +7,7 @@ mod internals;
 mod mock;
 mod nri;
 mod nri_containers;
+mod nri_create;
 mod nri_plugin;
 mod nri_pods;
 mod podcheckpoint;

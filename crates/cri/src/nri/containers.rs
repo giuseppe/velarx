@@ -3,18 +3,116 @@
 //! created, started, stopped (once, whoever stops it: a call of the
 //! kubelet, the stop of its pod, or its own end) and removed.
 
+use std::sync::Arc;
 use tracing::{debug, warn};
-use velarx_nri_core::Updates;
+use velarx_nri_core::{Adjustment, Merged, Spec, Updates};
 use velarx_nri_proto as p;
 use velarx_nri_proto::{Container, Event, PodSandbox};
 
-use super::adaptation::{Adaptation, Notice, Reply};
+use super::adaptation::{Adaptation, Eviction, Failure, Notice, Plugin, Reply};
 use super::host::apply_updates;
 use super::state::Nri;
 use super::view;
 use crate::engine::{found, Engine};
 
+/// What the plugins answered to the creation of a container.
+pub struct Created {
+    /// What they changed, with who owns what.
+    pub merged: Merged,
+    /// What they asked of the other containers.
+    pub updates: Updates,
+    pub evictions: Vec<Eviction>,
+    /// The answer of each plugin that gave one, in the order they were
+    /// asked.
+    pub answers: Vec<(String, Adjustment)>,
+}
+
 impl Adaptation {
+    /// Ask the plugins subscribed to the creation of the container `id` (in
+    /// the order of their index) what they change in it, each shown the
+    /// container as the plugins before changed it (`show` makes the
+    /// container of a configuration), merge their answers, and have the
+    /// validators say whether they accept the whole.  A plugin that fails
+    /// the call, two that set one field, and a validator that rejects fail
+    /// the creation.
+    pub async fn create_container(
+        &self,
+        pod: &PodSandbox,
+        id: &str,
+        spec: &Spec,
+        show: &(dyn Fn(&Spec) -> Container + Sync),
+    ) -> Result<Created, Failure> {
+        let merge = |e: &dyn std::fmt::Display| Failure::Merge(e.to_string());
+        let mut now = spec.clone();
+        let mut done = Created {
+            merged: Merged::new(),
+            updates: Updates::new(Some(id)),
+            evictions: Vec::new(),
+            answers: Vec::new(),
+        };
+        let mut consulted: Vec<Arc<Plugin>> = Vec::new();
+        for plugin in self.subscribers(Event::CreateContainer) {
+            let request = p::CreateContainerRequest {
+                pod: Some(pod.clone()),
+                container: Some(show(&now)),
+            };
+            match self
+                .ask::<_, p::CreateContainerResponse>(&plugin, "CreateContainer", &request)
+                .await?
+            {
+                Reply::Answer(r) => {
+                    let adjustment = super::convert::adjustment(r.adjust.as_ref());
+                    done.merged
+                        .merge(&plugin.id(), &adjustment)
+                        .map_err(|e| merge(&e))?;
+                    done.updates
+                        .merge(&plugin.id(), &super::convert::updates(&r.update))
+                        .map_err(|e| merge(&e))?;
+                    done.evictions.extend(r.evict.into_iter().map(|e| Eviction {
+                        container: e.container_id,
+                        reason: e.reason,
+                    }));
+                    velarx_nri_core::apply(&mut now, &adjustment);
+                    done.answers.push((plugin.id(), adjustment));
+                    consulted.push(plugin);
+                }
+                Reply::Unimplemented => {
+                    warn!("NRI plugin {}: no CreateContainer: skipped", plugin.id());
+                }
+                Reply::Gone => {}
+            }
+        }
+        if !self
+            .subscribers(Event::ValidateContainerAdjustment)
+            .is_empty()
+        {
+            let request = p::ValidateContainerAdjustmentRequest {
+                pod: Some(pod.clone()),
+                container: Some(show(spec)),
+                adjust: Some(super::convert::adjustment_to(&done.merged.adjustment())),
+                update: done
+                    .updates
+                    .updates()
+                    .iter()
+                    .map(super::convert::update_to)
+                    .collect(),
+                owners: Some(super::convert::owners_to(id, &done.merged.owners())),
+                plugins: super::adaptation::consulted(&consulted),
+            };
+            self.validate(&request).await?;
+        }
+        Ok(done)
+    }
+
+    /// The creation of a container failed after the plugins were asked: they
+    /// are told it stopped and was removed, and forget it.
+    pub async fn abort_container(&self, pod: &PodSandbox, container: &Container) {
+        for event in [Event::StopContainer, Event::RemoveContainer] {
+            let n = Notice::container(event, pod.clone(), container.clone());
+            let _ = self.notify(n, false).await;
+        }
+    }
+
     /// Tell the plugins the container stopped, and give back what they ask
     /// for the other containers in answer.  A plugin that fails is only
     /// logged.

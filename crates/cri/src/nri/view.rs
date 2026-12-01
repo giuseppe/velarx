@@ -106,6 +106,70 @@ pub fn container(r: &ContainerRecord) -> Result<Option<p::Container>, MetaError>
     }))
 }
 
+/// The container the plugins are shown before it exists: what the CRI says
+/// of it (its name, its labels and annotations) and the configuration the
+/// engine would make of it, which is `spec` (the plugins before have
+/// adjusted it already).
+pub fn draft(
+    id: &str,
+    pod: &str,
+    request: &velarx_proto::request::CreateContainerRequest,
+    spec: &velarx_nri_core::Spec,
+) -> Result<p::Container, MetaError> {
+    let (cm, labels): (ContainerMeta, _) = meta::decode(&request.labels)?;
+    let base = p::Container {
+        id: id.to_string(),
+        pod_sandbox_id: pod.to_string(),
+        name: cm.name,
+        state: p::ContainerState::ContainerCreated as i32,
+        labels: map(labels),
+        image: Some(p::Image {
+            name: cm.image,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    Ok(with_spec(base, spec))
+}
+
+/// `base` with what the configuration says of the container: what a plugin
+/// may see and change of it.
+pub fn with_spec(base: p::Container, spec: &velarx_nri_core::Spec) -> p::Container {
+    use super::convert as c;
+    use velarx_nri_core::Seccomp;
+    let linux = p::LinuxContainer {
+        namespaces: spec.namespaces.iter().map(c::namespace_to).collect(),
+        devices: spec.devices.iter().map(c::device_to).collect(),
+        resources: Some(c::resources_to(&spec.resources)),
+        oom_score_adj: spec.oom_score_adj.map(|value| p::OptionalInt { value }),
+        cgroups_path: spec.cgroups_path.clone(),
+        io_priority: spec.io_priority.as_ref().map(c::to_io_priority),
+        seccomp_policy: match &spec.seccomp {
+            Seccomp::Policy(policy) => Some(c::to_seccomp(policy)),
+            _ => None,
+        },
+        sysctl: map(spec.sysctl.clone()),
+        net_devices: spec
+            .net_devices
+            .iter()
+            .map(|(host, name)| (host.clone(), p::LinuxNetDevice { name: name.clone() }))
+            .collect(),
+        scheduler: spec.scheduler.as_ref().map(c::to_scheduler),
+        rdt: spec.rdt.as_ref().map(c::rdt_to),
+        ..Default::default()
+    };
+    p::Container {
+        annotations: map(spec.annotations.clone()),
+        args: spec.args.clone(),
+        env: spec.env.clone(),
+        mounts: spec.mounts.iter().map(c::mount_to).collect(),
+        hooks: c::hooks_to(&spec.hooks),
+        rlimits: spec.rlimits.iter().map(c::rlimit_to).collect(),
+        linux: Some(linux),
+        ..base
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -29,6 +29,20 @@ enum Each {
     BestEffort,
 }
 
+/// The error of a creation with the plugins of NRI: a plugin that is needed
+/// and is not there is a precondition, a refusal of the engine is its own.
+fn create_status(e: crate::nri::create::CreateError) -> Status {
+    use crate::nri::create::CreateError as C;
+    match e {
+        C::Plugins(crate::nri::Failure::Missing(m)) => {
+            Status::failed_precondition(crate::nri::Failure::Missing(m).to_string())
+        }
+        C::Plugins(f) => Status::internal(f.to_string()),
+        C::Engine(e) => status(e),
+        C::Meta(e) => e.into(),
+    }
+}
+
 /// The CRI event an event of the engine is, by the action the engine
 /// reports (`died`, for a container that ended); none for the others.
 fn event_type(action: &str, pod_event: bool) -> Option<ContainerEventType> {
@@ -705,7 +719,18 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let hugetlb = huge && self.has_controller("hugetlb").await?;
         let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
         keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
-        let id = self.engine.container_create(&spec).await.map_err(status)?;
+        let id = match &self.nri {
+            None => self.engine.container_create(&spec).await.map_err(status)?,
+            Some(nri) => {
+                let _held = nri.adaptation.hold().await;
+                let id = nri
+                    .create(self.engine.as_ref(), &pod.id, &spec)
+                    .await
+                    .map_err(create_status)?;
+                nri.container_created(self.engine.as_ref(), &id).await;
+                id
+            }
+        };
         Ok(Response::new(CreateContainerResponse { container_id: id }))
     }
 

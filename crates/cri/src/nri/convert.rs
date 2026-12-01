@@ -277,7 +277,7 @@ pub fn io_priority(p: &p::LinuxIoPriority) -> IoPriority {
     }
 }
 
-fn to_io_priority(i: &IoPriority) -> p::LinuxIoPriority {
+pub fn to_io_priority(i: &IoPriority) -> p::LinuxIoPriority {
     p::LinuxIoPriority {
         class: i.class,
         priority: i.priority,
@@ -296,7 +296,7 @@ pub fn scheduler(s: &p::LinuxScheduler) -> Scheduler {
     }
 }
 
-fn to_scheduler(s: &Scheduler) -> p::LinuxScheduler {
+pub fn to_scheduler(s: &Scheduler) -> p::LinuxScheduler {
     p::LinuxScheduler {
         policy: s.policy,
         nice: s.nice,
@@ -316,7 +316,7 @@ fn memory_policy(m: &p::LinuxMemoryPolicy) -> MemoryPolicy {
     }
 }
 
-fn to_memory_policy(m: &MemoryPolicy) -> p::LinuxMemoryPolicy {
+pub fn to_memory_policy(m: &MemoryPolicy) -> p::LinuxMemoryPolicy {
     p::LinuxMemoryPolicy {
         mode: m.mode,
         nodes: m.nodes.clone(),
@@ -330,6 +330,19 @@ fn rdt(r: &p::LinuxRdt) -> RdtEdit {
         clos_id: optional(&r.clos_id, |v| v.value.clone()),
         schemata: optional(&r.schemata, |v| v.value.clone()),
         enable_monitoring: optional(&r.enable_monitoring, |v| v.value),
+    }
+}
+
+/// The RDT group of a container, as the proto has it.
+pub fn rdt_to(r: &velarx_nri_core::Rdt) -> p::LinuxRdt {
+    p::LinuxRdt {
+        remove: false,
+        clos_id: r.clos_id.clone().map(|value| p::OptionalString { value }),
+        schemata: r
+            .schemata
+            .clone()
+            .map(|value| p::OptionalRepeatedString { value }),
+        enable_monitoring: r.enable_monitoring.map(|value| p::OptionalBool { value }),
     }
 }
 
@@ -375,7 +388,7 @@ pub fn seccomp(s: &p::LinuxSeccomp) -> SeccompPolicy {
     }
 }
 
-fn to_seccomp(s: &SeccompPolicy) -> p::LinuxSeccomp {
+pub fn to_seccomp(s: &SeccompPolicy) -> p::LinuxSeccomp {
     p::LinuxSeccomp {
         default_action: s.default_action.clone(),
         default_errno: s.default_errno.map(|value| p::OptionalUInt32 { value }),

@@ -14,6 +14,7 @@ use velarx_proto::workload::{
 #[derive(Clone)]
 pub enum Fail {
     Other(String),
+    Invalid(String),
     Unavailable,
     Precondition,
     Deadline,
@@ -23,6 +24,7 @@ impl Fail {
     fn error(&self) -> EngineError {
         match self {
             Fail::Other(m) => EngineError::Other(m.clone()),
+            Fail::Invalid(m) => EngineError::Invalid(m.clone()),
             Fail::Unavailable => EngineError::Unavailable("the engine is gone".into()),
             Fail::Precondition => EngineError::Precondition("not created yet".into()),
             Fail::Deadline => EngineError::DeadlineExceeded("it took too long".into()),
@@ -88,6 +90,14 @@ pub struct State {
     /// `events` keeps its stream open: its sender is kept here
     pub events_held: Option<tokio::sync::mpsc::Sender<EngineEvent>>,
     pub hold_events: bool,
+    /// The requests `container_preview` was asked
+    pub previews: Vec<CreateContainerRequest>,
+    /// The configuration `container_preview` answers (a small one without)
+    pub preview_spec: Option<serde_json::Value>,
+    /// The next creates that are refused as made differently from the preview
+    pub changed: u32,
+    /// `container_create` fails with this
+    pub create_fails: Option<Fail>,
 }
 
 #[derive(Default)]
@@ -246,8 +256,17 @@ impl Engine for Mock {
 
     async fn container_create(&self, spec: &CreateContainerRequest) -> Result<String> {
         let mut s = self.st.lock().unwrap();
+        if s.changed > 0 && spec.nri.is_some() {
+            s.changed -= 1;
+            return Err(EngineError::Changed(
+                "the draft is not the preview's".into(),
+            ));
+        }
+        if let Some(f) = &s.create_fails {
+            return Err(f.error());
+        }
         s.next += 1;
-        let id = format!("ctr{}", s.next);
+        let id = spec.id.clone().unwrap_or_else(|| format!("ctr{}", s.next));
         s.container_creates.push(spec.clone());
         s.containers.push(ContainerRecord {
             id: id.clone(),
@@ -274,6 +293,22 @@ impl Engine for Mock {
             ..Default::default()
         });
         Ok(id)
+    }
+
+    async fn container_preview(&self, req: &CreateContainerRequest) -> Result<Preview> {
+        let mut s = self.st.lock().unwrap();
+        s.previews.push(req.clone());
+        Ok(Preview {
+            draft: "draft".into(),
+            image_id: "imgid".into(),
+            spec: s.preview_spec.clone().unwrap_or_else(|| {
+                serde_json::json!({
+                    "ociVersion": "1.2.0",
+                    "process": {"args": ["sleep", "600"], "env": ["PATH=/usr/bin"]},
+                    "annotations": {"a": "2"},
+                })
+            }),
+        })
     }
 
     async fn container_start(&self, id: &str) -> Result<()> {

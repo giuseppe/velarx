@@ -189,6 +189,7 @@ pub(crate) fn status(e: EngineError) -> Status {
         EngineError::Unavailable(m) => Status::unavailable(m),
         EngineError::DataLoss(m) => Status::data_loss(m),
         EngineError::DeadlineExceeded(m) => Status::deadline_exceeded(m),
+        EngineError::Changed(m) => Status::aborted(m),
         EngineError::Other(m) => Status::internal(m),
     }
 }
