@@ -153,18 +153,8 @@ subnet takes one no other file uses; one that looks at the whole host
 (every process of root, every unit) goes in `ALONE`.  `make e2e-rootless`
 runs every file but the p2p ones as your user, five at a time, and `make
 e2e-p2p` the p2p ones one at a time, holding the lock file `P2P_LOCK`.
-The files that pull images use a registry that has an `alpine:chunked`
-image whose TOCs give the fs-verity digest of every file (what `velarx image push --compression-format
-zstd:chunked` writes; a zstd:chunked layer without those digests, as
-containers/storage writes it, is refused) and, for the tests of that refusal,
-an `alpine-plain:chunked` image made by containers/storage (they skip without
-it): `E2E_REGISTRY`
-(host:port, plain HTTP, default `localhost:5000`; `tests/e2e/bats/helpers.bash`
-reads it once and every file uses the variable, so a registry on another port
-needs no edit; `E2E_IMAGE` defaults to `$E2E_REGISTRY/alpine:chunked`, and
-`E2E_TLS_REGISTRY`, default `localhost:5001`, is the TLS one of the `--cert-dir`
-checks, with its CA file in `E2E_TLS_CA`); a test that cannot find what it needs is skipped,
-and says so.  Every file has a work directory, a daemon and a store of its
+The files that pull images need the registries of the tests ([below](#registries-of-the-tests)).
+Every file has a work directory, a daemon and a store of its
 own under `E2E_TMPDIR` (default `/var/tmp`), so `E2E_JOBS` of them run side
 by side; `E2E_LOGDIR` keeps the output of each.
 
@@ -172,6 +162,44 @@ by side; `E2E_LOGDIR` keeps the output of each.
 `target/debug`) through `tests/e2e/run-all.sh`, which runs the files several at
 a time with a timeout (do not use a plain `bats --jobs`). The tests wait for
 events, not for time; each file says in its header what it needs.
+
+### Registries of the tests
+
+The files that pull images need two registries, and fail with the command
+to run when they do not answer (nothing is skipped).  `tools/test-registries
+start` makes and starts both, from nothing, under
+`/var/tmp/velarx-test-registries` (a directory argument or
+`VELARX_TEST_REGISTRIES` names another; `stop`, `status` and `env` take
+the same).  It needs `/usr/bin/registry` (the distribution registry),
+`openssl`, `skopeo`, `curl`, the network for the first run, and the debug
+build (`VELARX_BINDIR`, default `target/debug`; build first); it runs as
+your user:
+
+```
+tools/test-registries start
+make e2e T="images"
+```
+
+`start` writes a throwaway CA and a certificate for `localhost`, starts a
+plain HTTP registry on `localhost:5000` and a TLS one on `localhost:5001`,
+waits until both answer and fills them: `alpine:chunked` (zstd:chunked
+made by `velarx image push`, whose TOCs give the fs-verity digest of every
+file; the image of the tests, also in the TLS registry),
+`alpine-plain:chunked` (as containers/storage writes it, without those
+digests: a layer like that is refused, and the tests of the refusal use
+it) and `e2e/alpine:gzip`, all from `VELARX_TEST_ALPINE` (alpine 3.22,
+pinned by digest).  Starting twice is harmless, and `stop` signals only
+the processes of its own pid files.
+
+The tests find the registries through `E2E_REGISTRY` (host:port, plain
+HTTP, default `localhost:5000`; `E2E_IMAGE` defaults to
+`$E2E_REGISTRY/alpine:chunked`), `E2E_TLS_REGISTRY` (the TLS one of the
+`--cert-dir` checks, default `localhost:5001`) and `E2E_TLS_CA` (its CA
+file, default the one of the default directory).  A second pair, in
+another directory and on other ports (`VELARX_TEST_PORT`,
+`VELARX_TEST_TLS_PORT`), runs beside the first; `eval
+"$(tools/test-registries env DIR)"`, with the same ports set, points the
+tests at it.
 
 ## Rules of the code
 

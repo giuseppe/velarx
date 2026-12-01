@@ -16,7 +16,7 @@ setup_file () {
     export REG=$E2E_REGISTRY
     command -v curl > /dev/null || skip "no curl"
     command -v python3 > /dev/null || skip "no python3"
-    curl -sf -m 5 "http://$REG/v2/" > /dev/null || skip "no registry at $REG"
+    e2e_need_registry "$REG"
     e2e_setup_file
     export IMG=$REG/alpine:chunked
     export REPO=velarx-e2e/layer-digests-$$

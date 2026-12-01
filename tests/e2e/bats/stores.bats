@@ -103,7 +103,7 @@ setup_file () {
     for t in crun curl; do
         command -v $t > /dev/null || skip "no $t"
     done
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     export IMAGE=$E2E_REGISTRY/alpine:chunked
     mkdir -p "$XDG_DATA_HOME"

@@ -20,7 +20,7 @@ setup_file () {
     for tool in podman gpg skopeo curl; do
         command -v $tool > /dev/null || skip "no $tool"
     done
-    curl -sf -m 5 "http://$REG/v2/" > /dev/null || skip "no registry at $REG"
+    e2e_need_registry "$REG"
     e2e_setup_file
     # (setup_file and teardown_file run in one process, which loaded this file
     # before there was a work directory)

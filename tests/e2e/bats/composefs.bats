@@ -73,7 +73,7 @@ setup_file () {
     for t in mkfs.ext4 crun curl; do
         command -v $t > /dev/null || skip "no $t"
     done
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     export IMAGE=$E2E_REGISTRY/alpine:chunked
     export MNT=$WORKDIR/mnt

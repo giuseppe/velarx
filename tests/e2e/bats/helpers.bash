@@ -27,10 +27,12 @@ E2E_HELPERS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # The registry of the images of the tests (host:port, plain HTTP; default
 # localhost:5000) and the TLS one of the --cert-dir checks (default
-# localhost:5001, its CA file is E2E_TLS_CA).  The tests name them through
-# these variables, never by address.
+# localhost:5001, its CA file is E2E_TLS_CA, by default the one of
+# tools/test-registries start).  The tests name them through these
+# variables, never by address.
 export E2E_REGISTRY=${E2E_REGISTRY:-localhost:5000}
 export E2E_TLS_REGISTRY=${E2E_TLS_REGISTRY:-localhost:5001}
+export E2E_TLS_CA=${E2E_TLS_CA:-${VELARX_TEST_REGISTRIES:-/var/tmp/velarx-test-registries}/ca.crt}
 
 # e2e_netns_records DB [SCOPE]: how many network namespaces the namespaces
 # tables of the store's database DB record for the scopes
@@ -118,9 +120,29 @@ e2e_bridge_release () {
     return 0
 }
 
-# e2e_registry_up: true when a registry answers at E2E_REGISTRY.
-e2e_registry_up () {
-    curl -s -m 2 "http://$E2E_REGISTRY/v2/" > /dev/null
+# e2e_fail_with MESSAGE: print "FAIL: MESSAGE" where bats shows it (file
+# descriptor 3: the standard error of setup_file is hidden) and end the test
+# or the file as failed.
+e2e_fail_with () {
+    { echo "# FAIL: $*" >&3; } 2> /dev/null || echo "FAIL: $*" >&2
+    exit 1
+}
+
+# e2e_need_registry [HOST:PORT]: a plain HTTP registry answers at HOST:PORT
+# (default E2E_REGISTRY).  When it does not, the file or test fails and says
+# how to start the registries of the tests.  Nothing is skipped: a test run
+# without them tests less than it says.
+e2e_need_registry () {
+    local reg=${1:-$E2E_REGISTRY}
+    curl -s -m 2 "http://$reg/v2/" > /dev/null && return 0
+    e2e_fail_with "no registry answers at $reg: tools/test-registries start makes the registries of the tests (CONTRIBUTING.md)"
+}
+
+# e2e_need_tls_registry: the TLS registry E2E_TLS_REGISTRY answers, and
+# E2E_TLS_CA is the CA file its certificate is signed by.
+e2e_need_tls_registry () {
+    [ -r "$E2E_TLS_CA" ] && curl -s -m 2 --cacert "$E2E_TLS_CA" "https://$E2E_TLS_REGISTRY/v2/" > /dev/null && return 0
+    e2e_fail_with "no TLS registry answers at $E2E_TLS_REGISTRY with the CA file $E2E_TLS_CA: tools/test-registries start makes the registries of the tests (CONTRIBUTING.md)"
 }
 
 # e2e_registry_lacks REF: the plain HTTP registry of REF (host:port/name:tag
@@ -147,15 +169,14 @@ e2e_registry_lacks () {
     [ "$code" = 404 ] || [ "$rc" = 7 ]
 }
 
-# e2e_pull_failed REF LOG: the pull of REF, logged to LOG, failed.  The only
-# honest skip is a registry that does not hold REF, or that does not run (the
-# test host was not seeded: the registry is outside what is tested); any
-# other failure is a failure of the pull, and fails the test or the file with
-# its log.
+# e2e_pull_failed REF LOG: the pull of REF, logged to LOG, failed.  A
+# registry that does not hold REF, or that does not run, is a registry not
+# made by tools/test-registries start (which puts the images there); any
+# other failure is a failure of the pull.  Either fails the test or the file.
 e2e_pull_failed () {
     local ref=$1 log=$2
     if e2e_registry_lacks "$ref"; then
-        skip "$ref is not in the registry (seed it with skopeo copy)"
+        e2e_fail_with "the registry of $ref does not run or does not hold it: tools/test-registries start makes the registries of the tests (CONTRIBUTING.md)"
     fi
     echo "cannot pull $ref, which the registry holds:" >&2
     cat "$log" >&2

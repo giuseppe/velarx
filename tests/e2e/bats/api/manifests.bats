@@ -110,7 +110,7 @@ test_manifest_artifact () { # REQUEST-JSON-FIELDS EXPECTED...
 }
 
 @test "manifest push to a registry" {
-    curl -s -m 2 "http://$reg/v2/" > /dev/null || skip "no registry"
+    e2e_need_registry "$reg"
     check "push (3.x)" 200 "$(req POST "/v3.4.0/libpod/manifests/abc:latest/push?destination=$reg%2Fvelarx-e2e%2Fabc:latest&tlsVerify=false&all=true")"
     check_match "pushed index digest" '^sha256:' "$(body .Id)"
     check "push (4.x)" 200 "$(req POST "/v4.0.0/libpod/manifests/xyz:latest/registry/$reg%2Fvelarx-e2e%2Fxyz:latest?tlsVerify=false&all=true")"
@@ -147,23 +147,22 @@ test_manifest_artifact () { # REQUEST-JSON-FIELDS EXPECTED...
     check_match "manifest inspect" "arm64" "$out"
     pm manifest exists mlist
     check "manifest exists" 0 $?
-    if curl -s -m 2 "http://$reg/v2/" > /dev/null; then
-        pm manifest push --all --tls-verify=false mlist "$reg/velarx-e2e/mlist:e2e" > /dev/null 2>&1
-        check "manifest push --all" 0 $?
-        # The pull of a list takes the instance of this host.
-        "$CLI" image pull --tls-verify=false "$reg/velarx-e2e/mlist:e2e" > /dev/null 2>&1
-        check "pull of a list" "$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')" \
-              "$(pm image inspect "$reg/velarx-e2e/mlist:e2e" --format '{{.Architecture}}' 2>&1)"
-        # The push of a list as an image: one instance by its platform.
-        check "tag a list" 201 "$(req POST "/v5.0.0/libpod/images/mlist/tag?repo=$reg/velarx-e2e/mtest&tag=latest")"
-        check "push an instance by its platform" 200 \
-              "$(req POST "/v5.0.0/libpod/images/$reg/velarx-e2e/mtest:latest/push?tlsVerify=false&os=linux&arch=arm64")"
-        out=$(curl -s -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://$reg/v2/velarx-e2e/mtest/manifests/latest" | jq -r .mediaType)
-        check "the registry has an image, not a list" "application/vnd.oci.image.manifest.v1+json" "$out"
-        check "push for a platform the list does not have" 400 \
-              "$(req POST "/v5.0.0/libpod/images/$reg/velarx-e2e/mtest:latest/push?tlsVerify=false&os=linux&arch=s390x")"
-        pm rmi "$reg/velarx-e2e/mlist:e2e" > /dev/null 2>&1
-    fi
+    e2e_need_registry "$reg"
+    pm manifest push --all --tls-verify=false mlist "$reg/velarx-e2e/mlist:e2e" > /dev/null 2>&1
+    check "manifest push --all" 0 $?
+    # The pull of a list takes the instance of this host.
+    "$CLI" image pull --tls-verify=false "$reg/velarx-e2e/mlist:e2e" > /dev/null 2>&1
+    check "pull of a list" "$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')" \
+          "$(pm image inspect "$reg/velarx-e2e/mlist:e2e" --format '{{.Architecture}}' 2>&1)"
+    # The push of a list as an image: one instance by its platform.
+    check "tag a list" 201 "$(req POST "/v5.0.0/libpod/images/mlist/tag?repo=$reg/velarx-e2e/mtest&tag=latest")"
+    check "push an instance by its platform" 200 \
+          "$(req POST "/v5.0.0/libpod/images/$reg/velarx-e2e/mtest:latest/push?tlsVerify=false&os=linux&arch=arm64")"
+    out=$(curl -s -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://$reg/v2/velarx-e2e/mtest/manifests/latest" | jq -r .mediaType)
+    check "the registry has an image, not a list" "application/vnd.oci.image.manifest.v1+json" "$out"
+    check "push for a platform the list does not have" 400 \
+          "$(req POST "/v5.0.0/libpod/images/$reg/velarx-e2e/mtest:latest/push?tlsVerify=false&os=linux&arch=s390x")"
+    pm rmi "$reg/velarx-e2e/mlist:e2e" > /dev/null 2>&1
     pm manifest rm mlist > /dev/null
 }
 
@@ -187,21 +186,18 @@ test_manifest_artifact () { # REQUEST-JSON-FIELDS EXPECTED...
     check "annotate --index" "x" "$("$CLI" manifest inspect clist | jq -r .annotations.top)"
     check_match "annotate without an instance" "--index" "$("$CLI" manifest annotate clist 2>&1)"
     "$CLI" manifest add clist containers-storage:$id2 > /dev/null
-    if curl -s -m 2 "http://$reg/v2/" > /dev/null; then
-        "$CLI" manifest add --tls-verify=false clist "docker://$IMG" > /dev/null
-        # The registry's image is the first instance: replaced, not added.
-        check "add of an image of a registry" "2 none" \
-              "$("$CLI" manifest inspect clist | jq -r "[(.manifests | length), (.manifests[] | select(.digest == \"$d1\") | (.annotations.k // \"none\"))] | join(\" \")")"
-        out=$("$CLI" manifest inspect --tls-verify=false "$IMG" | jq -r .schemaVersion)
-        check "inspect of a registry's manifest" 2 "$out"
-        "$CLI" manifest push -q --tls-verify=false --digestfile "$WORKDIR/clist.digest" clist "$reg/velarx-e2e/clist:$$"
-        check "velarx manifest push" 0 $?
-        want=$(curl -s -I -H 'Accept: application/vnd.oci.image.index.v1+json' "http://$reg/v2/velarx-e2e/clist/manifests/$$" \
-               | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p')
-        check "push --digestfile" "$want" "$(cat "$WORKDIR/clist.digest")"
-    else
-        note_skip "velarx manifest push" "no registry"
-    fi
+    e2e_need_registry "$reg"
+    "$CLI" manifest add --tls-verify=false clist "docker://$IMG" > /dev/null
+    # The registry's image is the first instance: replaced, not added.
+    check "add of an image of a registry" "2 none" \
+          "$("$CLI" manifest inspect clist | jq -r "[(.manifests | length), (.manifests[] | select(.digest == \"$d1\") | (.annotations.k // \"none\"))] | join(\" \")")"
+    out=$("$CLI" manifest inspect --tls-verify=false "$IMG" | jq -r .schemaVersion)
+    check "inspect of a registry's manifest" 2 "$out"
+    "$CLI" manifest push -q --tls-verify=false --digestfile "$WORKDIR/clist.digest" clist "$reg/velarx-e2e/clist:$$"
+    check "velarx manifest push" 0 $?
+    want=$(curl -s -I -H 'Accept: application/vnd.oci.image.index.v1+json' "http://$reg/v2/velarx-e2e/clist/manifests/$$" \
+           | tr -d '\r' | sed -n 's/^[Dd]ocker-[Cc]ontent-[Dd]igest: //p')
+    check "push --digestfile" "$want" "$(cat "$WORKDIR/clist.digest")"
     "$CLI" manifest remove clist "$d1" > /dev/null
     check "velarx manifest remove" "" \
           "$("$CLI" manifest inspect clist | jq -r ".manifests[] | select(.digest == \"$d1\") | .digest")"
@@ -244,7 +240,7 @@ Deleted: $cid" "$out"
 }
 
 @test "build --all-platforms" {
-    curl -s -m 2 "http://$reg/v2/" > /dev/null || skip "no registry"
+    e2e_need_registry "$reg"
     mctx=$WORKDIR/manifest-context
     local two=$reg/velarx-e2e/allp-two:$$ one=$reg/velarx-e2e/allp-one:$$
     pm manifest push --all --tls-verify=false localhost/built-list "$two" > /dev/null 2>&1
@@ -278,7 +274,7 @@ Deleted: $cid" "$out"
 }
 
 @test "manifest artifacts: the variants of the modify" {
-    curl -s -m 2 "http://$reg/v2/" > /dev/null || skip "no registry"
+    e2e_need_registry "$reg"
     truncate -s 20M "$WORKDIR/zeroes"
     echo "$$ $(date +%s%N)" >> "$WORKDIR/zeroes"
     local u=application/vnd.unknown.artifact.v1 e=application/vnd.oci.empty.v1+json c=application/vnd.oci.image.config.v1+json
@@ -307,7 +303,7 @@ $blobs" "$(test_manifest_artifact ',"artifact_type":"text/plain"' "$reg" "$t")"
 }
 
 @test "manifest artifact report, instance and a body without parts" {
-    curl -s -m 2 "http://$reg/v2/" > /dev/null || skip "no registry"
+    e2e_need_registry "$reg"
     # The list and its files go together.
     req POST /v6.0.0/libpod/manifests/artifacts > /dev/null
     aid=$(body .Id)
@@ -323,7 +319,7 @@ $blobs" "$(test_manifest_artifact ',"artifact_type":"text/plain"' "$reg" "$t")"
 }
 
 @test "velarx manifest add --artifact" {
-    curl -s -m 2 "http://$reg/v2/" > /dev/null || skip "no registry"
+    e2e_need_registry "$reg"
     t=$$
     # velarx manifest add --artifact.
     "$CLI" manifest create cart > /dev/null

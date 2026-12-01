@@ -41,15 +41,12 @@ teardown_file () {
 
 # (no daemon: the engine of each command)
 sh_ () { "$SH" "$@"; }
-skip_unless_registry () {
-    curl -s --max-time 2 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
-}
 skip_unless_auth_registry () {
     [ -n "${E2E_AUTH_REGISTRY:-}" ] || skip "no registry with credentials (E2E_AUTH_REGISTRY)"
 }
 
 @test "push goes through the fetcher and the image is pulled back" {
-    skip_unless_registry
+    e2e_need_registry
     out=$(sh_ push localhost/e2e-base:1 "$E2E_REGISTRY/$REPO:v1" 2>&1)
     check_match "push: the digest of the manifest" 'sha256:[0-9a-f]{64}' "$out"
     run sh_ pull "$E2E_REGISTRY/$REPO:v1"
@@ -59,7 +56,7 @@ skip_unless_auth_registry () {
 }
 
 @test "a push to a repository mounts or finds the blobs it has" {
-    skip_unless_registry
+    e2e_need_registry
     sh_ push localhost/e2e-base:1 "$E2E_REGISTRY/$REPO:v2" > /dev/null 2>&1
     out=$(sh_ push localhost/e2e-base:1 "$E2E_REGISTRY/$REPO-copy:v1" 2>&1)
     check_match "second push, other repository" 'sha256:[0-9a-f]{64}' "$out"
@@ -94,7 +91,7 @@ stop_dirsink () {
 }
 
 @test "push --sinks and manifest push --sinks: a helper sink is asked first, the destination's own pusher places" {
-    skip_unless_registry
+    e2e_need_registry
     start_dirsink
     local sh="$BIN/velarx --config $WORKDIR/sinks.toml" tar=$WORKDIR/sinkimg.tar
     # (an image whose blobs no repository has: the sink is asked for them)
@@ -140,7 +137,7 @@ stop_dirsink () {
 }
 
 @test "search lists the repositories and --list-tags the tags" {
-    skip_unless_registry
+    e2e_need_registry
     out=$(sh_ search --list-tags "$E2E_REGISTRY/$REPO" 2>&1)
     check_match "the tags" "$REPO +v1" "$out"
     check_match "the other tag" "$REPO +v2" "$out"
@@ -149,13 +146,13 @@ stop_dirsink () {
 }
 
 @test "the manifest of the remote image is inspected" {
-    skip_unless_registry
+    e2e_need_registry
     out=$(sh_ manifest inspect "$E2E_REGISTRY/$REPO:v1" 2>&1)
     check_match "a manifest" '"schemaVersion": *2' "$out"
 }
 
 @test "a refused repository is an error, in the words of the registry" {
-    skip_unless_registry
+    e2e_need_registry
     run sh_ search --list-tags "$E2E_REGISTRY/$REPO-nosuch"
     check "no such repository" 125 "$status"
 }

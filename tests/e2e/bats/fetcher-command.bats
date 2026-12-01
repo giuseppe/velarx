@@ -20,7 +20,7 @@ sc () { "$SH" "$@"; }
 
 setup_file () {
     e2e_setup_file
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     [ -x "$BIN/examples/dircache" ] || skip "no $BIN/examples/dircache (cargo build --example dircache)"
     chmod 700 "$XDG_RUNTIME_DIR"
     printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$E2E_REGISTRY" > "$XDG_CONFIG_HOME/velarx/registries.conf"

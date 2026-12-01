@@ -32,7 +32,7 @@ setup_file () {
     for t in curl zstd python3 sqlite3; do
         command -v $t > /dev/null || skip "no $t"
     done
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     mkdir -p "$XDG_DATA_HOME"
     printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$E2E_REGISTRY" > "$WORKDIR/registries.conf"
@@ -248,7 +248,7 @@ print(len(e) > 0 and ok)')
 
 @test "base: TOCs without fs-verity digests are refused, lazily or not" {
     local plain=$E2E_REGISTRY/alpine-plain:chunked
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/alpine-plain/manifests/chunked" -o /dev/null -H 'Accept: application/vnd.oci.image.manifest.v1+json' || skip "no $plain"
+    curl -sf -m 5 "http://$E2E_REGISTRY/v2/alpine-plain/manifests/chunked" -o /dev/null -H 'Accept: application/vnd.oci.image.manifest.v1+json' || e2e_fail_with "no $plain in the registry: tools/test-registries start makes the registries of the tests (CONTRIBUTING.md)"
     use_store plain
     for lazy in --lazy ""; do
         sh_ image pull $lazy --tls-verify=false "$plain" > "$WORKDIR/pull.out" 2>&1

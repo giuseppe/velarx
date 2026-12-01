@@ -32,7 +32,7 @@ as_root () {
 }
 
 setup_file () {
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     if as_root; then
         e2e_require_private_mounts FCONF_PRIVATE_MOUNTS
         # (root's auth file of the host comes before the helper of ~/.docker:
@@ -224,6 +224,7 @@ descends () { # pid
     rc=$?
     [ $rc = 0 ] || sed "s/^/# /" "$WORKDIR/pull.log"
     check "a pull through the fetcher" 0 $rc
+    echo "SEALED=$sealed" >> "$WORKDIR/vars"
     # (the fetcher leaves with the last connection of the engine service:
     # the layers of a pull that is not completed in the background
     # (`lazy_completers = 0`) stay staged, and the service keeps the list of
@@ -399,8 +400,18 @@ EOT
 @test "a fetcher whose resolver runner died ends and the next pull starts a new one" {
     local front= runner= d pid rc
     # (a lazy pull: the daemon keeps the connection to the fetcher of the
-    # layers it staged, `lazy_completers = 0`)
-    "$BIN/velarx" --config "$WORKDIR/sh.toml" --socket "$SOCKDIR/sh.sock" image pull --lazy --tls-verify=false "$IMAGE" > "$WORKDIR/renew.log" 2>&1
+    # layers it staged, `lazy_completers = 0`.  Of an image the daemon has
+    # not pulled: a pull of one it has, staged or stored, pulls nothing and
+    # starts no fetcher.  $IMAGE may be the image of the pull through the
+    # fetcher, as velarx pushes the same layers the same way: the sealed
+    # image again, with another compression level, is another image)
+    [ -n "${SEALED:-}" ] || { echo "no image of the pull through the fetcher (it failed or did not run)" >&2; exit 1; }
+    "$BIN/velarx" --config "$WORKDIR/seal.toml" image push --tls-verify=false --compression-format zstd:chunked \
+        --compression-level 1 "$SEALED:gzip" "$SEALED:renew" > "$WORKDIR/renew-push.log" 2>&1
+    rc=$?
+    [ $rc = 0 ] || sed "s/^/# /" "$WORKDIR/renew-push.log"
+    check "another image is pushed" 0 $rc
+    "$BIN/velarx" --config "$WORKDIR/sh.toml" --socket "$SOCKDIR/sh.sock" image pull --lazy --tls-verify=false "$SEALED:renew" > "$WORKDIR/renew.log" 2>&1
     rc=$?
     [ $rc = 0 ] || sed "s/^/# /" "$WORKDIR/renew.log"
     check "a lazy pull through the fetcher" 0 $rc
@@ -419,7 +430,7 @@ EOT
     e2e_wait_exit "$front"
     check "the fetcher ended with its runner" gone "$(e2e_alive "$front")"
     # (the rest of the layers the lazy pull staged: fetched by a new one)
-    "$BIN/velarx" --config "$WORKDIR/sh.toml" --socket "$SOCKDIR/sh.sock" image pull --tls-verify=false "$IMAGE" > "$WORKDIR/renewed.log" 2>&1
+    "$BIN/velarx" --config "$WORKDIR/sh.toml" --socket "$SOCKDIR/sh.sock" image pull --tls-verify=false "$SEALED:renew" > "$WORKDIR/renewed.log" 2>&1
     rc=$?
     [ $rc = 0 ] || sed "s/^/# /" "$WORKDIR/renewed.log"
     check "the next pull is served by a new fetcher" 0 $rc

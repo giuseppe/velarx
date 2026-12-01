@@ -14,7 +14,7 @@ load helpers
 setup_file () {
     command -v curl > /dev/null || skip "no curl"
     command -v sqlite3 > /dev/null || skip "no sqlite3"
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$E2E_REGISTRY" > "$WORKDIR/registries.conf"
     export VELARX_REGISTRIES_CONF=$WORKDIR/registries.conf

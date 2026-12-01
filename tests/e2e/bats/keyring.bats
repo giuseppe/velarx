@@ -12,7 +12,7 @@
 #
 #   VELARX_BINDIR=target/debug bats tests/e2e/bats/keyring.bats   # as a user, or as root
 #
-# Skipped without crun, curl or the registry.
+# Skipped without crun or curl; fails without the registry.
 
 load helpers
 load wait

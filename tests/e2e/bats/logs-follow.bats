@@ -14,7 +14,7 @@
 #                    and velarx-monitor (default: target/debug)
 #   E2E_REGISTRY     registry with alpine:chunked (default localhost:5000)
 #
-# Skipped when the registry, crun, curl or python3 is missing.  The pid of
+# Skipped when crun, curl or python3 is missing.  The pid of
 # the API server is in $WORKDIR/api.pid.
 
 load helpers
@@ -31,7 +31,7 @@ setup_file () {
     for c in crun curl python3; do
         command -v $c > /dev/null || skip "no $c"
     done
-    curl -s --max-time 2 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     RUN=$XDG_RUNTIME_DIR/velarx
     CONF=$XDG_CONFIG_HOME/velarx/config.toml

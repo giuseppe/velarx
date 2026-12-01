@@ -40,7 +40,6 @@
 #. PREFIX BINDIR LIBDIR SYSTEMDDIR TMPFILESDIR DOCDIR LICENSEDIR DESTDIR   install locations
 #. LICENSESOUT  licenses-binary: where THIRD-PARTY-LICENSES.<binary> go (default THIRD-PARTY-LICENSES/)
 #. MANDIR BASHCOMPDIR ZSHCOMPDIR FISHCOMPDIR   man pages and completions
-#. KACHE=0      (environment, read by tools/rustc-wrapper) bypass the kache build cache
 #. INSTALL_KACHE=1  setup-env: also `cargo install` kache when it is missing
 #
 # The binaries: velarx (the engine and the command line; the
@@ -193,7 +192,7 @@ setup-env: ## optional: detect mold and kache, write .velarx-dev.mk (INSTALL_KAC
 	  else echo "mold: not found (dnf install mold / apt install mold): the default linker is used" >&2; fi; \
 	} > $(DEVENV_MK); \
 	if command -v kache > /dev/null 2>&1 || [ -x "$$HOME/.local/bin/kache" ] || [ -x "$$HOME/.cargo/bin/kache" ]; then \
-	  echo "kache: found, every build uses it (KACHE=0 bypasses it)"; \
+	  echo "kache: found, every build uses it"; \
 	elif [ -n "$(INSTALL_KACHE)" ]; then \
 	  echo "kache: installing with cargo"; $(CARGO) install --locked kache; \
 	else echo "kache: not found (make setup-env INSTALL_KACHE=1, or cargo install --locked kache): builds are not cached" >&2; fi; \
@@ -500,6 +499,7 @@ e2e: e2e-man ## bats suites side by side: make e2e [T="run-lifecycle kube"] [BAT
 
 e2e-root: e2e-man ## as root (SUDO=... to change how): T's files, else the files with root tests side by side (tools/run-bats root)
 	$(SUDO) env VELARX_BINDIR=$(abspath $(VELARX_BINDIR)) $(if $(E2E_JOBS),E2E_JOBS=$(E2E_JOBS)) $(if $(E2E_TIMEOUT),E2E_TIMEOUT=$(E2E_TIMEOUT)) $(if $(E2E_LOGDIR),E2E_LOGDIR=$(E2E_LOGDIR)) \
+		$(foreach v,E2E_REGISTRY E2E_TLS_REGISTRY E2E_TLS_CA,$(if $($(v)),$(v)=$($(v)))) \
 		$(if $(T),$(RUNALL),tools/run-bats root $(if $(BATS_ARGS),-- $(BATS_ARGS)))
 
 e2e-rootless: ## every bats file but the p2p ones, as your user, 5 at a time (tools/run-bats rootless)

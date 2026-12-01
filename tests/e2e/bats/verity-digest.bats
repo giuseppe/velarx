@@ -63,7 +63,7 @@ setup_file () {
     command -v curl > /dev/null || skip "no curl"
     command -v python3 > /dev/null || skip "no python3"
     command -v crun > /dev/null || skip "no crun"
-    curl -sf -m 5 "http://$REG/v2/" > /dev/null || skip "no registry at $REG"
+    e2e_need_registry "$REG"
     e2e_setup_file
     export IMG=$REG/alpine:chunked
     export NAME=velarx-e2e/verity-digest-$$

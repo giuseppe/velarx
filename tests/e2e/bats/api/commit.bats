@@ -89,21 +89,20 @@ hi" "$out"
     pm rmi localhost/committed:docker > /dev/null 2>&1
     # On a base of gzip layers: an OCI manifest, and the Docker one is refused.
     reg=${IMG%%/*}
-    if curl -s -m 2 "http://$reg/v2/" > /dev/null; then
-        gz=$reg/velarx-e2e/gzbase:$$
-        "$CLI" push -q --tls-verify=false --compression-format gzip "$IMG" "$gz" > /dev/null 2>&1
-        "$CLI" image pull --tls-verify=false "$gz" > /dev/null 2>&1
-        pm run --name commitgz "$gz" sh -c 'echo gz > /gz' > /dev/null 2>&1
-        out=$(api -s -X POST 'http://d/v5.0.0/libpod/commit?container=commitgz&repo=localhost/committed&tag=v2s2&format=docker&comment=g' -w '\n%{http_code}')
-        check_match "a Docker image on gzip layers is refused" "Docker image formats are not supported" "$out"
-        check_match "a Docker image on gzip layers is refused: 501" "^501$" "$out"
-        out=$(api -s -X POST 'http://d/v5.0.0/libpod/commit?container=commitgz&repo=localhost/committed&tag=v2s2' | jq -r .Id)
-        check "an OCI image on gzip layers" "application/vnd.oci.image.manifest.v1+json" \
-              "$(api "http://d/v5.0.0/libpod/images/$out/json" | jq -r .ManifestType)"
-        check "its content" "gz" "$(pm run --rm localhost/committed:v2s2 cat /gz 2>&1)"
-        pm rm -t 0 -f commitgz > /dev/null 2>&1
-        pm rmi localhost/committed:v2s2 "$gz" > /dev/null 2>&1
-    fi
+    e2e_need_registry "$reg"
+    gz=$reg/velarx-e2e/gzbase:$$
+    "$CLI" push -q --tls-verify=false --compression-format gzip "$IMG" "$gz" > /dev/null 2>&1
+    "$CLI" image pull --tls-verify=false "$gz" > /dev/null 2>&1
+    pm run --name commitgz "$gz" sh -c 'echo gz > /gz' > /dev/null 2>&1
+    out=$(api -s -X POST 'http://d/v5.0.0/libpod/commit?container=commitgz&repo=localhost/committed&tag=v2s2&format=docker&comment=g' -w '\n%{http_code}')
+    check_match "a Docker image on gzip layers is refused" "Docker image formats are not supported" "$out"
+    check_match "a Docker image on gzip layers is refused: 501" "^501$" "$out"
+    out=$(api -s -X POST 'http://d/v5.0.0/libpod/commit?container=commitgz&repo=localhost/committed&tag=v2s2' | jq -r .Id)
+    check "an OCI image on gzip layers" "application/vnd.oci.image.manifest.v1+json" \
+          "$(api "http://d/v5.0.0/libpod/images/$out/json" | jq -r .ManifestType)"
+    check "its content" "gz" "$(pm run --rm localhost/committed:v2s2 cat /gz 2>&1)"
+    pm rm -t 0 -f commitgz > /dev/null 2>&1
+    pm rmi localhost/committed:v2s2 "$gz" > /dev/null 2>&1
 }
 
 @test "commit with a stream, with a configuration" {

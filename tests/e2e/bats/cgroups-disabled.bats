@@ -278,7 +278,7 @@ runtime_calls () { grep 'execve("[^"]*crun"' "$1" | grep -v '"features"\]'; }
     # an implicit pull: its workers get no scope either (the container itself
     # may fail to start here: strace cannot follow newuidmap)
     REGISTRY=$E2E_REGISTRY
-    curl -s --max-time 2 "http://$REGISTRY/v2/" > /dev/null || skip "no registry at $REGISTRY"
+    e2e_need_registry "$REGISTRY"
     printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$REGISTRY" > "$HOME/.config/velarx/registries.conf"
     export VELARX_REGISTRIES_CONF=$HOME/.config/velarx/registries.conf
     strace -f -o "$WORKDIR/st-pull" -e trace=execve,mkdir,mkdirat,connect \

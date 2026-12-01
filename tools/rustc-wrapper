@@ -5,9 +5,9 @@
 # through the kache build cache when kache is installed, and the plain
 # compiler otherwise, so a machine without kache builds unchanged.
 #
-# Bypass the cache for one command with KACHE=0 (or KACHE_DISABLED=1, which
-# kache itself reads). kache is looked up in PATH, then ~/.local/bin and
-# ~/.cargo/bin; KACHE_BIN=/path/to/kache names one explicitly.
+# kache is looked up in PATH, then ~/.local/bin and ~/.cargo/bin;
+# KACHE_BIN=/path/to/kache names one explicitly (an error when it is not
+# an executable).
 #
 # RUSTC_WRAPPER in the environment overrides the config file, and then this
 # script is not used at all.
@@ -17,14 +17,11 @@
 # names are not valid shell names, and cargo passes CARGO_BIN_EXE_velarx-client
 # to rustc this way: `env!("CARGO_BIN_EXE_...")` of a test then fails to compile.
 
-case "${KACHE:-}" in
-0 | false | no | off) exec "$@" ;;
-esac
-case "${KACHE_DISABLED:-}" in
-1 | true | yes | on) exec "$@" ;;
-esac
-
 kache=${KACHE_BIN:-}
+if [ -n "$kache" ] && [ ! -x "$kache" ]; then
+  echo "tools/rustc-wrapper: KACHE_BIN=$kache is not an executable" >&2
+  exit 1
+fi
 if [ -z "$kache" ]; then
   kache=$(command -v kache 2>/dev/null) || kache=
 fi
@@ -37,7 +34,7 @@ if [ -z "$kache" ]; then
   done
 fi
 
-if [ -n "$kache" ] && [ -x "$kache" ]; then
+if [ -n "$kache" ]; then
   exec "$kache" "$@"
 fi
 exec "$@"

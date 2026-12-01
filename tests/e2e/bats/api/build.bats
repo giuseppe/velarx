@@ -296,7 +296,8 @@ link
     # Pushed, the image is pulled by podman fully and partially
     # (zstd:chunked, the TOC checked against the tar-split).
     local reg=${IMG%%/*}
-    if command -v podman > /dev/null && curl -s -m 2 "http://$reg/v2/" > /dev/null; then
+    e2e_need_registry "$reg"
+    if command -v podman > /dev/null; then
         local compat=$bw/compat
         mkdir -p "$compat/ctx" "$compat/conf"
         {
@@ -346,7 +347,7 @@ EOT
             CONTAINERS_STORAGE_CONF=$compat/conf/$mode.conf $lp unshare rm -rf "$compat/$mode" 2> /dev/null 3>&-
         done
     else
-        note_skip "podman pull of a built image" "no podman or registry"
+        note_skip "podman pull of a built image" "no podman"
     fi
 }
 

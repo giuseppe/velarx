@@ -388,13 +388,13 @@ answer () { # socket method path [body]
 # 3. A store: the limits of the frontend
 
 @test "the image for the tests with a store is pulled" {
-    e2e_registry_up || skip "no registry on $E2E_REGISTRY: the tests with a store are skipped"
+    e2e_need_registry
     "$BIN/velarx" --config "$CONF" pull "$IMG" > "$WORKDIR/pull.log" 2>&1 || e2e_pull_failed "$IMG" "$WORKDIR/pull.log"
     : > "$WORKDIR/pulled"
 }
 
 @test "velarx-api and a store" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     for i in 1 2 3; do
         "$BIN/velarx" --config "$CONF" container create --name c$i --label k=v$((i % 2)) "$IMG" sleep 1 > /dev/null
     done
@@ -406,7 +406,7 @@ answer () { # socket method path [body]
 }
 
 @test "a pod spec over 1 MiB is refused" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     need_servers
     # (a spec over 1 MiB is refused with the words of a body over the limit)
     printf '{"name":"e2e-pod-huge","labels":{"k":"%s"}}' "$(head -c 1100000 /dev/zero | tr '\0' x)" > "$WORKDIR/pod-huge.json"
@@ -415,7 +415,7 @@ answer () { # socket method path [body]
 }
 
 @test "40 kB of labels: velarx-api answers 413" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     need_servers
     # (the arguments of a call to the engine are at most 32 kB of JSON: more
     # labels than that are a 413)
@@ -426,7 +426,7 @@ answer () { # socket method path [body]
 }
 
 @test "podman remote attach" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     need_servers
     # podman's own client: the input of `run -i` reaches the container and its
     # end ends it (it hangs if the server keeps the input open)
@@ -439,7 +439,7 @@ answer () { # socket method path [body]
 }
 
 @test "a passthrough container has no logs and no attach, in podman's words" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     need_servers
     ct_later hx-pt
     # (the command line runs it: the engine service cannot write to its
@@ -455,7 +455,7 @@ answer () { # socket method path [body]
 }
 
 @test "abandoned idle attaches leave no descriptor" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     need_servers
     # a client that leaves an idle attach (at once, or after it closed its
     # output: a half close first): the engine lets go of the monitor
@@ -481,7 +481,7 @@ answer () { # socket method path [body]
 }
 
 @test "the bytes of an attach and of an exec do not pass through the engine" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     need_servers
     # 100 MiB through `cat` by the REST API: all comes back in order, and the
     # engine neither holds more descriptors while they flow nor uses CPU for
@@ -509,7 +509,7 @@ answer () { # socket method path [body]
 }
 
 @test "the command of an exec whose client leaves goes on, as podman's" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     need_servers
     # podman 5: the command of a REST client that leaves (idle or writing, at
     # once or after a half close, even before the 101) goes on; a `cat` whose
@@ -553,7 +553,7 @@ PY
 }
 
 @test "an exec request over 1 MiB is refused" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     need_servers
     # an exec request body is at most 1 MiB here (MAX_EXEC_BODY: it crosses
     # to the engine in a pipe)
@@ -564,7 +564,7 @@ PY
 }
 
 @test "velarx-api stops" {
-    [ -e "$WORKDIR/pulled" ] || skip "no registry on $E2E_REGISTRY or no image from it: the tests with a store are skipped"
+    [ -e "$WORKDIR/pulled" ] || skip "the image of the tests with a store was not pulled (the test above failed)"
     stopping=$(cat "$WORKDIR/pids")
     kill $stopping 2> /dev/null
     for p in $stopping; do e2e_wait_exit "$p"; done

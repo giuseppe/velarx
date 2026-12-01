@@ -28,7 +28,7 @@ gone () { e2e_wait_exit "$1" 20; test "$(e2e_alive "$1")" = gone; }
 
 setup_file () {
     command -v curl > /dev/null || skip "no curl"
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     export IMAGE=$E2E_REGISTRY/alpine:chunked
     cat > "$WORKDIR/registries.conf" <<EOT

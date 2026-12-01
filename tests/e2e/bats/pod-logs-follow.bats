@@ -25,7 +25,7 @@ setup_file () {
         [ -x "${BIN:-${VELARX_BINDIR:-target/debug}}/$b" ] || skip "cannot find $b"
     done
     command -v crun > /dev/null || skip "crun is missing"
-    curl -s --max-time 2 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     chmod 700 "$XDG_RUNTIME_DIR"
     mkdir -p "$XDG_CONFIG_HOME/velarx" "$XDG_DATA_HOME"

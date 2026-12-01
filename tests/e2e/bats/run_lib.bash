@@ -21,7 +21,8 @@
 #                    need the service of the user fail)
 #
 # Run it as an ordinary user for the rootless daemon, or as root.  The files
-# are skipped when the registry or crun is missing.
+# are skipped when crun is missing, and fail when the registry does not
+# answer.
 
 . "$BATS_TEST_DIRNAME/../cleanup.sh"
 
@@ -34,7 +35,7 @@ run_setup_file () {
         [ -x "$BIN/$b" ] || skip "cannot find $BIN/$b"
     done
     command -v crun > /dev/null || skip "crun is missing"
-    curl -s --max-time 2 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     export IMAGE=$E2E_REGISTRY/alpine:chunked
     export PTY_RUN="python3 -I $E2E_DIR/pty_run.py"
     export CONFIG=$XDG_CONFIG_HOME/velarx/config.toml

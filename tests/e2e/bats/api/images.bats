@@ -20,11 +20,9 @@ teardown_file () {
     sh_cli () {
         timeout 120 "$CLI" --socket "$ESOCK" "$@"
     }
-    ca=${E2E_TLS_CA:-}
+    ca=$E2E_TLS_CA
     tlsimg=$E2E_TLS_REGISTRY/alpine:chunked
-    if ! test -r "$ca" || ! curl -s -m 2 --cacert "$ca" https://$E2E_TLS_REGISTRY/v2/ > /dev/null; then
-        skip "no TLS registry on $E2E_TLS_REGISTRY (E2E_TLS_CA is its CA file)"
-    fi
+    e2e_need_tls_registry
     mkdir -p "$WORKDIR/certs"
     cp "$ca" "$WORKDIR/certs/ca.crt"
     if curl -s -m 2 https://$E2E_TLS_REGISTRY/v2/ > /dev/null; then
@@ -37,6 +35,9 @@ teardown_file () {
     check "pull with --cert-dir" 0 $?
     sh_cli image pull --cert-dir "$WORKDIR/nope" "$tlsimg" > /dev/null 2>&1
     check "pull with a missing --cert-dir" 125 $?
+    # (the image is the one of the plain registry: its second name would
+    # show in the lists of the tests below)
+    sh_cli image untag "$tlsimg" "$tlsimg" > /dev/null
     # the registries need no credentials: they must only be accepted
     sh_cli image pull --tls-verify=false --creds u:p "$IMG" > /dev/null 2>&1
     check "pull with --creds" 0 $?
@@ -55,7 +56,7 @@ teardown_file () {
 }
 
 @test "pull, inspect, tag, filters, remove" {
-    e2e_registry_up || skip "no registry on $E2E_REGISTRY"
+    e2e_need_registry
     out=$(pm pull --tls-verify=false "$IMG" 2>&1 | tail -1)
     check_match "pull prints the id" "^[0-9a-f]{64}$" "$out"
     out=$(pm images --format '{{.Repository}}:{{.Tag}}' | grep -c "^${IMG%:*}:${IMG##*:}$")
@@ -266,7 +267,7 @@ teardown_file () {
 # image, 2 MiB here, not the whole image (podman's) with the layers of the
 # image it is made on
 @test "image prune reports what it freed, libpod's Size and Docker's SpaceReclaimed" {
-    e2e_registry_up || skip "no registry on $E2E_REGISTRY"
+    e2e_need_registry
     pm pull --tls-verify=false "$IMG" > /dev/null 2>&1
     pm image prune -f > /dev/null 2>&1
     for n in 1 2; do
@@ -430,49 +431,46 @@ teardown_file () {
     check "diffType container of an image" 404 "$code"
     check_match "image tree" "Top Layer of: \[localhost/apidiff:v1\]" "$(pm image tree localhost/apidiff:v1 2>&1)"
     reg=${IMG%%/*}
-    if curl -s -m 2 "http://$reg/v2/" > /dev/null; then
-        pm push -q --tls-verify=false localhost/apidiff:v1 "$reg/velarx-e2e/apidiff:v1" > /dev/null 2>&1
-        check "push of a committed image" 0 $?
-        check "the registry has it" 200 \
-              "$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://$reg/v2/velarx-e2e/apidiff/manifests/v1")"
-        # compressionFormat: the layers are written with it
-        code=$(api -o /dev/null -w '%{http_code}' -X POST \
-               "http://d/v5.0.0/libpod/images/localhost%2Fapidiff:v1/push?destination=$reg/velarx-e2e/apidiff:zstd&tlsVerify=false&compressionFormat=zstd")
-        check "push with a compression" 200 "$code"
-        out=$(curl -s -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://$reg/v2/velarx-e2e/apidiff/manifests/zstd" \
-              | jq -r '[.layers[].mediaType | endswith("+zstd")] | all')
-        check "the layers of a push with a compression" true "$out"
-        # retry: a push and a pull that fail on the way are tried again
-        t0=$(date +%s)
-        api -o /dev/null -X POST "http://d/v5.0.0/libpod/images/localhost%2Fapidiff:v1/push?destination=127.0.0.1:9/x/y:z&tlsVerify=false&retry=2&retryDelay=1s"
-        api -o /dev/null -X POST "http://d/v5.0.0/libpod/images/pull?reference=127.0.0.1:9/x/y:z&tlsVerify=false&retry=2&retrydelay=1s"
-        check "push and pull with retry wait between the attempts" true "$(test $(( $(date +%s) - t0 )) -ge 4 && echo true)"
-        code=$(api -o /dev/null -w '%{http_code}' -X POST "http://d/v5.0.0/libpod/images/pull?reference=127.0.0.1:9/x/y:z&retry=x")
-        check "pull with a bad retry" 400 "$code"
-        # podman push --format v2s2 (the Docker manifest) is refused, and nothing is pushed
-        out=$(pm push --tls-verify=false --format v2s2 localhost/apidiff:v1 "$reg/velarx-e2e/apidiff:docker$$" 2>&1)
-        check_match "push --format v2s2 is refused" "Docker image formats are not supported: only OCI images \(application/vnd.oci.image.\*\)" "$out"
-        check "no manifest of the refused push" 404 \
-              "$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://$reg/v2/velarx-e2e/apidiff/manifests/docker$$")"
-        out=$(api -s -X POST "http://d/v5.0.0/libpod/images/localhost%2Fapidiff:v1/push?destination=$reg/velarx-e2e/apidiff:docker$$&tlsVerify=false&format=docker" -w '\n%{http_code}')
-        check_match "libpod push format=docker is refused" "Docker image formats are not supported" "$out"
-        check_match "libpod push format=docker is refused: 501" "^501$" "$out"
-        # podman pull --all-tags: every tag of the repository
-        for t in a b; do
-            pm push -q --tls-verify=false localhost/apidiff:v1 "$reg/velarx-e2e/alltags:$t" > /dev/null 2>&1
-        done
-        pm pull -q --tls-verify=false --all-tags "$reg/velarx-e2e/alltags" > /dev/null 2>&1
-        check "pull --all-tags" 0 $?
-        # (images REPO lists every name of a matching image, as podman:
-        # localhost/apidiff:v1 too)
-        out=$(pm images --format '{{.Repository}} {{.Tag}}' "$reg/velarx-e2e/alltags" | sed -n "s|^$reg/velarx-e2e/alltags ||p" | sort | tr '\n' ' ')
-        check "pull --all-tags pulls each tag" "a b " "$out"
-        code=$(api -o /dev/null -w '%{http_code}' -X POST "http://d/v5.0.0/libpod/images/pull?reference=$reg/velarx-e2e/alltags:a&allTags=true&tlsVerify=false")
-        check "pull --all-tags of a tag" 400 "$code"
-        pm rmi "$reg/velarx-e2e/alltags:a" "$reg/velarx-e2e/alltags:b" > /dev/null 2>&1
-    else
-        note_skip "push of a committed image" "no registry"
-    fi
+    e2e_need_registry "$reg"
+    pm push -q --tls-verify=false localhost/apidiff:v1 "$reg/velarx-e2e/apidiff:v1" > /dev/null 2>&1
+    check "push of a committed image" 0 $?
+    check "the registry has it" 200 \
+          "$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://$reg/v2/velarx-e2e/apidiff/manifests/v1")"
+    # compressionFormat: the layers are written with it
+    code=$(api -o /dev/null -w '%{http_code}' -X POST \
+           "http://d/v5.0.0/libpod/images/localhost%2Fapidiff:v1/push?destination=$reg/velarx-e2e/apidiff:zstd&tlsVerify=false&compressionFormat=zstd")
+    check "push with a compression" 200 "$code"
+    out=$(curl -s -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://$reg/v2/velarx-e2e/apidiff/manifests/zstd" \
+          | jq -r '[.layers[].mediaType | endswith("+zstd")] | all')
+    check "the layers of a push with a compression" true "$out"
+    # retry: a push and a pull that fail on the way are tried again
+    t0=$(date +%s)
+    api -o /dev/null -X POST "http://d/v5.0.0/libpod/images/localhost%2Fapidiff:v1/push?destination=127.0.0.1:9/x/y:z&tlsVerify=false&retry=2&retryDelay=1s"
+    api -o /dev/null -X POST "http://d/v5.0.0/libpod/images/pull?reference=127.0.0.1:9/x/y:z&tlsVerify=false&retry=2&retrydelay=1s"
+    check "push and pull with retry wait between the attempts" true "$(test $(( $(date +%s) - t0 )) -ge 4 && echo true)"
+    code=$(api -o /dev/null -w '%{http_code}' -X POST "http://d/v5.0.0/libpod/images/pull?reference=127.0.0.1:9/x/y:z&retry=x")
+    check "pull with a bad retry" 400 "$code"
+    # podman push --format v2s2 (the Docker manifest) is refused, and nothing is pushed
+    out=$(pm push --tls-verify=false --format v2s2 localhost/apidiff:v1 "$reg/velarx-e2e/apidiff:docker$$" 2>&1)
+    check_match "push --format v2s2 is refused" "Docker image formats are not supported: only OCI images \(application/vnd.oci.image.\*\)" "$out"
+    check "no manifest of the refused push" 404 \
+          "$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://$reg/v2/velarx-e2e/apidiff/manifests/docker$$")"
+    out=$(api -s -X POST "http://d/v5.0.0/libpod/images/localhost%2Fapidiff:v1/push?destination=$reg/velarx-e2e/apidiff:docker$$&tlsVerify=false&format=docker" -w '\n%{http_code}')
+    check_match "libpod push format=docker is refused" "Docker image formats are not supported" "$out"
+    check_match "libpod push format=docker is refused: 501" "^501$" "$out"
+    # podman pull --all-tags: every tag of the repository
+    for t in a b; do
+        pm push -q --tls-verify=false localhost/apidiff:v1 "$reg/velarx-e2e/alltags:$t" > /dev/null 2>&1
+    done
+    pm pull -q --tls-verify=false --all-tags "$reg/velarx-e2e/alltags" > /dev/null 2>&1
+    check "pull --all-tags" 0 $?
+    # (images REPO lists every name of a matching image, as podman:
+    # localhost/apidiff:v1 too)
+    out=$(pm images --format '{{.Repository}} {{.Tag}}' "$reg/velarx-e2e/alltags" | sed -n "s|^$reg/velarx-e2e/alltags ||p" | sort | tr '\n' ' ')
+    check "pull --all-tags pulls each tag" "a b " "$out"
+    code=$(api -o /dev/null -w '%{http_code}' -X POST "http://d/v5.0.0/libpod/images/pull?reference=$reg/velarx-e2e/alltags:a&allTags=true&tlsVerify=false")
+    check "pull --all-tags of a tag" 400 "$code"
+    pm rmi "$reg/velarx-e2e/alltags:a" "$reg/velarx-e2e/alltags:b" > /dev/null 2>&1
     pm rmi localhost/apidiff:v1 > /dev/null 2>&1
 
 }
@@ -546,7 +544,7 @@ rc=125" "$out"
 # Docker's daemon treats the registries of the loopback as insecure and
 # libpod's routes do not, whatever compatMode says.
 @test "the loopback registries are insecure on Docker's routes only" {
-    e2e_registry_up || skip "no registry on $E2E_REGISTRY"
+    e2e_need_registry
     case $E2E_REGISTRY in
         localhost:*|127.0.0.1:*) ;;
         *) skip "$E2E_REGISTRY is not on the loopback" ;;

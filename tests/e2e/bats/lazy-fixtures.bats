@@ -20,7 +20,7 @@ setup_file () {
     command -v fsverity > /dev/null || skip "no fsverity (fsverity-utils)"
     command -v skopeo > /dev/null || skip "no skopeo"
     command -v zstd > /dev/null || skip "no zstd"
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     export LF=$BIN/examples/lazy_fixture
     [ -x "$LF" ] || skip "no $LF (cargo build -p velarx-content --example lazy_fixture)"

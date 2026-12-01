@@ -113,7 +113,7 @@ setup_file () {
     export MERGED_TREE_TEST=${MERGED_TREE_TEST:-$(cd "$BATS_TEST_DIRNAME/../../.." && cargo test --offline --test integration --no-run --message-format=json 2> /dev/null |
         python3 -I -c 'import json, sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable")][-1])')}
     [ -x "$MERGED_TREE_TEST" ] || skip "cannot build the test binary (cargo test --test integration --no-run)"
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     mkdir -p "$XDG_DATA_HOME"
     cat > "$WORKDIR/registries.conf" <<EOT

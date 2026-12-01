@@ -23,7 +23,7 @@ E2E_PUSH_REGISTRY=${E2E_PUSH_REGISTRY:-$E2E_REGISTRY}
 
 setup_file () {
     command -v curl > /dev/null || skip "no curl"
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     mkdir -p "$XDG_DATA_HOME"
     printf '[[registry]]\nlocation = "%s"\ninsecure = true\n[[registry]]\nlocation = "%s"\ninsecure = true\n' \

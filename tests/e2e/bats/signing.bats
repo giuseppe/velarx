@@ -17,7 +17,7 @@ setup_file () {
     for tool in skopeo curl; do
         command -v $tool > /dev/null || skip "no $tool"
     done
-    curl -sf -m 5 "http://$REG/v2/" > /dev/null || skip "no registry at $REG"
+    e2e_need_registry "$REG"
     e2e_setup_file
     mkdir -p "$XDG_CONFIG_HOME/velarx/registries.d"
     export REPO=$REG/velarx-e2e-signing/r$$-$RANDOM

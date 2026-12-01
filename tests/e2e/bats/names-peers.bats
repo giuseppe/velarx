@@ -20,7 +20,7 @@ PORT_A=${E2E_NAMES_PORT:-4331}
 setup_file () {
     [ -x "${BIN:-${VELARX_BINDIR:-target/debug}}/velarx-p2p" ] ||
         skip "no velarx-p2p (build with cargo build -p velarx-p2p-bin)"
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     mkdir -p "$XDG_DATA_HOME" "$WORKDIR/registries.d"
     printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$E2E_REGISTRY" > "$WORKDIR/registries.conf"

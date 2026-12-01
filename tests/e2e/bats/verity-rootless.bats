@@ -109,7 +109,7 @@ setup_file () {
         command -v $t > /dev/null || skip "no $t"
     done
     [ -d "${VELARX_VERITY_DIR:-}" ] || skip "VELARX_VERITY_DIR is not a directory on a file system with fs-verity"
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     export IMAGE=$E2E_REGISTRY/alpine:chunked
     export MNT

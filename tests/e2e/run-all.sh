@@ -14,7 +14,8 @@
 # reload the user manager, or to run a file alone as root (ALONE below).
 # At the end a table gives each file's result, time and tests passed,
 # failed and skipped.  The tests that need what this machine lacks
-# (root, a registry, podman's sources, velarx-p2p...) skip themselves.
+# (root, podman's sources, velarx-p2p...) skip themselves; the files that
+# pull images fail without the registries of tools/test-registries.
 #
 # VELARX_BINDIR is the directory of velarx, velarx-client and
 # velarx-monitor (default the debug build: $CARGO_TARGET_DIR/debug, else

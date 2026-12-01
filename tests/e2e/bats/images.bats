@@ -16,7 +16,7 @@ setup_file () {
     export REG=$E2E_REGISTRY
     command -v curl > /dev/null || skip "no curl"
     command -v python3 > /dev/null || skip "no python3"
-    curl -sf -m 5 "http://$REG/v2/" > /dev/null || skip "no registry at $REG"
+    e2e_need_registry "$REG"
     e2e_setup_file
     export PODMAN="podman --root $WORKDIR/podman/root --runroot $WORKDIR/podman/run --storage-driver vfs"
     cat >> "$XDG_CONFIG_HOME/velarx/config.toml" <<TOML
@@ -413,7 +413,7 @@ PY
 
 @test "an image of a table of contents without fs-verity digests is refused, lazily or not, and nothing is made" {
     local plain=$REG/alpine-plain:chunked
-    curl -sf -m 5 "http://$REG/v2/alpine-plain/manifests/chunked" -o /dev/null -H 'Accept: application/vnd.oci.image.manifest.v1+json' || skip "no $plain"
+    curl -sf -m 5 "http://$REG/v2/alpine-plain/manifests/chunked" -o /dev/null -H 'Accept: application/vnd.oci.image.manifest.v1+json' || e2e_fail_with "no $plain in the registry: tools/test-registries start makes the registries of the tests (CONTRIBUTING.md)"
     for id in $($SH image list -q); do $SH image remove --force "$id" > /dev/null 2>&1; done
     # (the zstd:chunked layers of containers/storage give no fs-verity
     # digest of their files: a layer with a table is pulled by it or not at
@@ -452,19 +452,20 @@ PY
     # a zstd:chunked layer is pulled by its table of contents or not at all,
     # and an archive, a layout or a directory gives none: refused, and no
     # image is named after it
-    names=$($SH image list --format '{{.Repository}}:{{.Tag}}' 2>&1)
     $SH image push "$IMG" "oci-archive:$t/chunked.tar:chunked" > /dev/null 2>&1
     check "push the chunked image to oci-archive:" 0 $?
     $SH image push "$IMG" "oci:$t/chunked:chunked" > /dev/null 2>&1
     check "push the chunked image to oci:" 0 $?
     $SH image push "$IMG" "dir:$t/chunked-dir" > /dev/null 2>&1
     check "push the chunked image to dir:" 0 $?
+    # (pulled into a store that does not hold the layer: one that holds it
+    # takes it from itself)
     for ref in "oci-archive:$t/chunked.tar:chunked" "oci:$t/chunked:chunked" "dir:$t/chunked-dir"; do
-        out=$($SH image pull "$ref" 2>&1)
+        out=$($SH --root "$t/fresh/root" --runroot "$t/fresh/run" image pull "$ref" 2>&1)
         check "pull $ref of a zstd:chunked layer" 125 $?
         check_match "...saying why" "layer sha256:[0-9a-f]{64}: it is zstd:chunked, which is pulled by its table of contents or not at all, and the source gives none" "$out"
     done
-    check "no image is named after them" "$names" "$($SH image list --format '{{.Repository}}:{{.Tag}}' 2>&1)"
+    check "no image is named after them" "" "$($SH --root "$t/fresh/root" --runroot "$t/fresh/run" image list -q 2>&1)"
 
     # the gzip layers of the same image are pulled from them
     $SH image push --compression-format gzip "$IMG" "oci-archive:$t/a.tar:v1" > /dev/null 2>&1

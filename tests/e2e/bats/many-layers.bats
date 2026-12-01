@@ -32,7 +32,7 @@ setup_file () {
     ulimit -Sn $SOFT
     command -v curl > /dev/null || skip "no curl"
     command -v crun > /dev/null || skip "no crun"
-    curl -sf -m 5 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
+    e2e_need_registry "$E2E_REGISTRY"
     e2e_setup_file
     mkdir -p "$XDG_DATA_HOME"
     printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$E2E_REGISTRY" > "$WORKDIR/registries.conf"

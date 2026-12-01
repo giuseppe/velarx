@@ -97,10 +97,8 @@ EOF
 # made).  rpm's %%build exports RUSTFLAGS (%%build_rustflags: -Cdebuginfo=2,
 # -Copt-level=3, -Cstrip=none), which would override that profile, and full
 # debug info under fat LTO takes more than 10 GB of memory to link velarx:
-# unset.  KACHE=0: tools/rustc-wrapper (.cargo/config.toml) never uses a
-# build cache that the builder happens to have.
+# unset.
 unset RUSTFLAGS
-export KACHE=0
 make build-engine build-kube build-client build-api CARGOFLAGS="--locked --offline"
 # the licenses of the crates that the binaries link (cargo metadata, offline)
 make licenses-binary BINARIES="velarx velarx-registry velarx-dir velarx-kube velarx-client velarx-monitor velarx-api" \

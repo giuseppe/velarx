@@ -47,9 +47,6 @@ teardown_file () {
 }
 
 sh_ () { "$SH" --config "$XDG_CONFIG_HOME/velarx/config.toml" "$@"; }
-skip_unless_registry () {
-    curl -s --max-time 2 "http://$E2E_REGISTRY/v2/" > /dev/null || skip "no registry at $E2E_REGISTRY"
-}
 
 local_commands () { # where
     local w=$1
@@ -164,12 +161,12 @@ IMAGE=$E2E_REGISTRY/alpine:chunked
 }
 
 @test "engine: push and pull against the registry" {
-    skip_unless_registry
+    e2e_need_registry
     registry_commands engine
 }
 
 @test "engine: artifact mounts in a container" {
-    skip_unless_registry
+    e2e_need_registry
     sh_ pull -q "$IMAGE" > /dev/null
     mount_commands engine
 }
@@ -183,12 +180,12 @@ IMAGE=$E2E_REGISTRY/alpine:chunked
 }
 
 @test "server: push and pull against the registry" {
-    skip_unless_registry
+    e2e_need_registry
     registry_commands server
 }
 
 @test "server: artifact mounts in a container" {
-    skip_unless_registry
+    e2e_need_registry
     mount_commands server
 }
 
@@ -205,11 +202,10 @@ IMAGE=$E2E_REGISTRY/alpine:chunked
     podman --remote --url "unix://$SOCK" artifact add localhost/e2e/remote2 "$F/three.txt" > /dev/null 2>&1
     check "podman --remote artifact add" "third" \
         "$(sh_ artifact extract localhost/e2e/remote2 "$WORKDIR/r2" && cat "$WORKDIR/r2")"
-    if curl -s --max-time 2 "http://$E2E_REGISTRY/v2/" > /dev/null; then
-        out=$(podman --remote --url "unix://$SOCK" run --rm --network none \
-            --mount type=artifact,src=localhost/e2e/remote,dst=/test "$IMAGE" cat /test 2>&1)
-        check "podman --remote run --mount type=artifact" "first file" "$out"
-    fi
+    e2e_need_registry
+    out=$(podman --remote --url "unix://$SOCK" run --rm --network none \
+        --mount type=artifact,src=localhost/e2e/remote,dst=/test "$IMAGE" cat /test 2>&1)
+    check "podman --remote run --mount type=artifact" "first file" "$out"
     podman --remote --url "unix://$SOCK" artifact rm localhost/e2e/remote localhost/e2e/remote2 > /dev/null 2>&1
     check "podman --remote artifact rm" "" "$(sh_ artifact ls -q 2>&1)"
 }

@@ -1,0 +1,218 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# The two registries of the end to end tests (tests/e2e), made from nothing,
+# so a run of the tests is the same on every machine:
+#
+#   tools/test-registries start [DIR]    # make and start both, fill them
+#   tools/test-registries stop [DIR]     # stop what `start` started
+#   tools/test-registries status [DIR]   # is each running, does it answer
+#   tools/test-registries env [DIR]      # the E2E_* exports for the tests
+#
+#   tools/test-registries start && make e2e T="images"
+#
+# The registries are `registry serve` of the distribution registry
+# (/usr/bin/registry): a plain HTTP one on localhost:5000 (E2E_REGISTRY) and
+# a TLS one on localhost:5001 (E2E_TLS_REGISTRY), both on 127.0.0.1, with
+# their files under DIR (default $VELARX_TEST_REGISTRIES, else
+# /var/tmp/velarx-test-registries, where tests/e2e/bats/helpers.bash looks
+# for the CA file):
+#
+#   ca.crt           the throwaway CA of the TLS registry (E2E_TLS_CA)
+#   srv.crt srv.key  its certificate, for localhost, 127.0.0.1 and ::1
+#   plain.yml tls.yml  the configuration of each (filesystem storage, deletes on)
+#   plain/ tls/      the storage;  plain.pid tls.pid, plain.log tls.log
+#
+# The key of the CA is not kept: a new certificate comes with a new CA.
+#
+# `start` is idempotent: what runs is left alone, what is made is kept, an
+# image that is in the registry is not made again.  It waits until `/v2/`
+# answers on both.  `stop` reads the pid files and signals a process only
+# when its command line is the registry of that configuration file, so it
+# never stops a process it did not start.  The ports can be changed with
+# VELARX_TEST_PORT and VELARX_TEST_TLS_PORT (a second pair, on other ports
+# and in another DIR, does not disturb the first; `env` prints them).
+#
+# The plain registry is filled with the images the tests pull without
+# pushing them first (from the network, once; they stay in DIR):
+#
+#   alpine:chunked        zstd:chunked, written by `velarx image push` (the
+#                         table of contents has the fs-verity digests)
+#   alpine-plain:chunked  zstd:chunked as containers/storage writes it (no
+#                         fs-verity digests; the tests of the refusal)
+#   e2e/alpine:gzip       the same image with gzip layers
+#
+# and the TLS one with alpine:chunked.  All are the image VELARX_TEST_ALPINE
+# (default alpine 3.22 by digest), copied with skopeo; the velarx that makes
+# alpine:chunked is the one the tests run, $VELARX_BINDIR/velarx (default
+# the debug build: $CARGO_TARGET_DIR/debug, else target/debug), so build
+# first.  The CRI tests (tests/cri) copy their own images.
+set -eu
+
+top_srcdir=$(cd "$(dirname "$0")/.." && pwd)
+port=${VELARX_TEST_PORT:-5000}
+tlsport=${VELARX_TEST_TLS_PORT:-5001}
+# alpine:3.22, the index of every architecture
+alpine=${VELARX_TEST_ALPINE:-docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f}
+velarx=${VELARX_BINDIR:-${CARGO_TARGET_DIR:-$top_srcdir/target}/debug}/velarx
+registry=/usr/bin/registry
+oci=application/vnd.oci.image.manifest.v1+json
+
+die () { echo "test-registries: $*" >&2; exit 1; }
+
+usage () {
+  sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//' >&2
+  exit 2
+}
+
+# quiet COMMAND...: run it, and show what it printed only when it fails
+quiet () {
+  local out
+  out=$("$@" 2>&1) || { echo "$out" >&2; die "$1 failed"; }
+}
+
+cmd=${1:-}
+[ -n "$cmd" ] || usage
+dir=${2:-${VELARX_TEST_REGISTRIES:-/var/tmp/velarx-test-registries}}
+case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
+
+# url NAME: the base URL of the registry NAME (plain or tls)
+url () {
+  if [ "$1" = plain ]; then echo "http://localhost:$port"; else echo "https://localhost:$tlsport"; fi
+}
+
+# get NAME PATH [CURL OPTIONS...]: a GET of PATH that succeeds
+get () {
+  local name=$1 path=$2
+  shift 2
+  [ "$name" = plain ] || set -- --cacert "$dir/ca.crt" "$@"
+  curl -sf -m 5 -o /dev/null "$@" "$(url "$name")$path"
+}
+
+# running_pid NAME: the pid of the registry NAME if it runs, from its pid
+# file, and only when the command line is `registry serve DIR/NAME.yml`.
+running_pid () {
+  local pid
+  pid=$(cat "$dir/$1.pid" 2> /dev/null) || return 1
+  [ "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2> /dev/null)" = "$registry serve $dir/$1.yml " ] || return 1
+  echo "$pid"
+}
+
+# The CA, and the certificate of the TLS registry that it signs (P-256
+# keys, readable by the user only, ten years).
+make_certs () {
+  [ -s "$dir/srv.crt" ] && [ -s "$dir/srv.key" ] && [ -s "$dir/ca.crt" ] && return 0
+  (umask 077 && openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$dir/ca.key" &&
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$dir/srv.key") ||
+    die "cannot make the keys"
+  quiet openssl req -x509 -new -key "$dir/ca.key" -days 3650 -subj /CN=velarx-test-ca -out "$dir/ca.crt"
+  quiet openssl req -new -key "$dir/srv.key" -subj /CN=localhost -out "$dir/srv.csr"
+  printf 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n' > "$dir/srv.ext"
+  quiet openssl x509 -req -in "$dir/srv.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
+    -set_serial 1 -days 3650 -extfile "$dir/srv.ext" -out "$dir/srv.crt"
+  rm -f "$dir/ca.key" "$dir/srv.csr" "$dir/srv.ext"
+}
+
+# start_one NAME PORT: write the configuration and start the registry,
+# unless one of ours runs already.
+start_one () {
+  local name=$1 addr=127.0.0.1:$2 tls=
+  running_pid "$name" > /dev/null && return 0
+  curl -s -k -m 2 -o /dev/null "$(url "$name")/v2/" &&
+    die "something else answers on port $2: stop it, or choose other ports (VELARX_TEST_PORT, VELARX_TEST_TLS_PORT)"
+  [ "$name" = tls ] && tls=", tls: {certificate: $dir/srv.crt, key: $dir/srv.key}"
+  mkdir -p "$dir/$name"
+  cat > "$dir/$name.yml" << EOF
+version: 0.1
+log: {level: warn, accesslog: {disabled: true}}
+storage: {filesystem: {rootdirectory: $dir/$name}, delete: {enabled: true}}
+http: {addr: "$addr", secret: velarx-test$tls}
+EOF
+  # (no traces sent to an OpenTelemetry collector)
+  OTEL_TRACES_EXPORTER=none setsid "$registry" serve "$dir/$name.yml" < /dev/null >> "$dir/$name.log" 2>&1 &
+  echo $! > "$dir/$name.pid"
+}
+
+# wait_one NAME: until the registry answers, 10 s at most
+wait_one () {
+  local _
+  for _ in $(seq 100); do
+    get "$1" /v2/ && return 0
+    running_pid "$1" > /dev/null || { tail "$dir/$1.log" >&2; die "the $1 registry exited (see $dir/$1.log)"; }
+    sleep 0.1
+  done
+  die "the $1 registry does not answer on $(url "$1") after 10 s (see $dir/$1.log)"
+}
+
+populate () {
+  local plain=localhost:$port
+  get plain /v2/e2e/alpine/manifests/gzip -H "Accept: $oci" ||
+    skopeo copy -q --format oci --dest-tls-verify=false \
+      "docker://$alpine" "docker://$plain/e2e/alpine:gzip"
+  get plain /v2/alpine-plain/manifests/chunked -H "Accept: $oci" ||
+    skopeo copy -q --format oci --src-tls-verify=false --dest-tls-verify=false --dest-compress-format zstd:chunked \
+      --dest-force-compress-format "docker://$plain/e2e/alpine:gzip" "docker://$plain/alpine-plain:chunked"
+  if ! get plain /v2/alpine/manifests/chunked -H "Accept: $oci"; then
+    [ -x "$velarx" ] || die "$velarx is not built (make build-debug, or set VELARX_BINDIR)"
+    # a store of its own and no configuration: nothing of the user's is read
+    local store=$dir/populate-store
+    local v=("$velarx" --config /dev/null --root "$store/root" --runroot "$store/run" --tmpdir "$store/tmp")
+    rm -rf "$store"
+    mkdir -p "$store/tmp"
+    quiet "${v[@]}" image pull --tls-verify=false "$plain/e2e/alpine:gzip"
+    quiet "${v[@]}" image push --tls-verify=false --compression-format zstd:chunked \
+      "$plain/e2e/alpine:gzip" "$plain/alpine:chunked"
+    rm -rf "$store"
+  fi
+  get tls /v2/alpine/manifests/chunked -H "Accept: $oci" ||
+    skopeo copy -q --src-tls-verify=false --dest-cert-dir "$dir/certs" \
+      "docker://$plain/alpine:chunked" "docker://localhost:$tlsport/alpine:chunked"
+}
+
+case $cmd in
+start)
+  for t in openssl curl skopeo; do
+    command -v $t > /dev/null || die "$t is needed"
+  done
+  [ -x "$registry" ] || die "$registry (the distribution registry) is needed"
+  mkdir -p "$dir/certs"
+  make_certs
+  # skopeo wants a directory of certificates
+  cp "$dir/ca.crt" "$dir/certs/ca.crt"
+  start_one plain "$port"
+  start_one tls "$tlsport"
+  wait_one plain
+  wait_one tls
+  populate
+  echo "registries ready: localhost:$port and localhost:$tlsport (TLS, CA $dir/ca.crt)"
+  ;;
+stop)
+  for name in plain tls; do
+    if pid=$(running_pid "$name"); then
+      kill "$pid"
+      for _ in $(seq 100); do kill -0 "$pid" 2> /dev/null || break; sleep 0.1; done
+      kill -0 "$pid" 2> /dev/null && die "the $name registry (pid $pid) does not stop"
+      rm -f "$dir/$name.pid"
+    else
+      echo "the $name registry of $dir is not running"
+    fi
+  done
+  ;;
+status)
+  rc=0
+  for name in plain tls; do
+    if pid=$(running_pid "$name"); then
+      if get "$name" /v2/; then echo "$name: running (pid $pid), answers"; else echo "$name: running (pid $pid), does not answer"; rc=1; fi
+    else
+      echo "$name: not running"
+      rc=1
+    fi
+  done
+  exit $rc
+  ;;
+env)
+  echo "export E2E_REGISTRY=localhost:$port"
+  echo "export E2E_TLS_REGISTRY=localhost:$tlsport"
+  echo "export E2E_TLS_CA=$dir/ca.crt"
+  ;;
+*) usage ;;
+esac
