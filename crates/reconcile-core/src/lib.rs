@@ -20,8 +20,9 @@
 //!    those the store lacks.
 //!
 //! A set is a list of keys in strictly increasing byte order (the order of
-//! [`compare`]): a merge is then one walk of both lists.  The functions
-//! assume it and keep it.
+//! [`compare`]): a merge is then one walk of both lists.  What a function
+//! takes away from a set (`difference`) assumes it; `union` collects the keys
+//! of both, in order when both are sets.
 //!
 //! Written to be translated (tools/verify): index loops, no closure, no
 //! iterator adapter, no library call but `Vec` and slices.
@@ -69,18 +70,6 @@ pub fn is_set(keys: &[Key]) -> bool {
         i += 1;
     }
     true
-}
-
-/// Whether the set `keys` has `key`.
-pub fn has(keys: &[Key], key: &[u8]) -> bool {
-    let mut i = 0;
-    while i < keys.len() {
-        if compare(&keys[i], key) == Order::Equal {
-            return true;
-        }
-        i += 1;
-    }
-    false
 }
 
 /// The set of the keys of `a` or of `b`.
@@ -167,9 +156,19 @@ pub fn retained_by_any(tenants: &[Tenant]) -> Vec<Key> {
     all
 }
 
-/// The keys of `held` the store may remove: those no tenant retains.
+/// The keys of `held` the store may remove: those no tenant retains.  Each
+/// set of each tenant is taken away from `held` in turn, as the sets are, so
+/// that the union of what all tenants retain is not made.
 pub fn removable(held: &[Key], tenants: &[Tenant]) -> Vec<Key> {
-    difference(held, &retained_by_any(tenants))
+    let mut left = difference(held, &[]);
+    let mut t = 0;
+    while t < tenants.len() {
+        left = difference(&left, &tenants[t].keep);
+        left = difference(&left, &tenants[t].live);
+        left = difference(&left, &tenants[t].journal);
+        t += 1;
+    }
+    left
 }
 
 /// `tenant` after its collection declared `keep`: its journal is over.

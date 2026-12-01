@@ -1,0 +1,40 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- What this file shows: the list of what is proved of crates/reconcile-core.  The statements are in
+-- ReconcileCore/Spec.lean, the proofs in ReconcileCore/Removable.lean, ReconcileCore/Tenants.lean,
+-- ReconcileCore/Verdict.lean and ReconcileCore/Missing.lean (which use the files before them in
+-- ReconcileCore/).
+-- ../../run ends on this file: it fails unless every line `#proved T` below prints "proved: T".
+--
+-- Why it is needed: Lean checks a proof when it is read, but nothing says that the theorem is the
+-- one of the statement or that no `sorry` or new axiom is behind it.  `#proved T`
+-- (../../Proved.lean) prints the axioms `T` rests on and fails unless they are the three of Lean
+-- and the library functions the crate has no model of (the run prints none for this crate).
+--
+-- Read before this file: ReconcileCore/Spec.lean.
+import Proved
+import ReconcileCore.Removable
+import ReconcileCore.Tenants
+import ReconcileCore.Verdict
+import ReconcileCore.Missing
+
+-- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each
+-- line below, so Theorems.lean and Spec.lean suffice.
+example : ReconcileCore.NothingRetainedIsRemoved :=
+  ReconcileCore.nothing_retained_is_removed
+example : ReconcileCore.ADeclarationTouchesOnlyItsTenant :=
+  ReconcileCore.a_declaration_touches_only_its_tenant
+example : ReconcileCore.APutIsKeptUntilItsTenantDeclares :=
+  ReconcileCore.a_put_is_kept_until_its_tenant_declares
+example : ReconcileCore.NoFalseAlarm :=
+  ReconcileCore.no_false_alarm
+example : ReconcileCore.BehindIsExact :=
+  ReconcileCore.behind_is_exact
+example : ReconcileCore.MissingIsExact :=
+  ReconcileCore.missing_is_exact
+
+#proved ReconcileCore.nothing_retained_is_removed
+#proved ReconcileCore.a_declaration_touches_only_its_tenant
+#proved ReconcileCore.a_put_is_kept_until_its_tenant_declares
+#proved ReconcileCore.no_false_alarm
+#proved ReconcileCore.behind_is_exact
+#proved ReconcileCore.missing_is_exact

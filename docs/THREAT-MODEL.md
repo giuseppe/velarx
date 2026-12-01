@@ -203,6 +203,17 @@ lengths before allocating and verifies every digest.
   the chain in every mode and the engine never mounts it as a lower
   layer: a writer of the store can change what a container sees there,
   and `run --rm` by digest starts from the image alone.
+* **A store in another process** (`[[store]] kind = "command"` or
+  `"socket"`) is trusted code of the same user or of root, as the OCI runtime
+  is: what it measured is a claim the engine checks.  Several engines may use
+  one; the store binds each tenant to the user that claimed it
+  (`SO_PEERCRED`), so that the engine of one user cannot drop what the engine
+  of another keeps on a store that root serves.  That is no boundary between
+  engines of one user: they can name each other's tenants.  A shared store
+  does not hide from a tenant what content exists in it (`HoldsObject` by
+  key), and a store that does not do what it says (removes what a tenant
+  retains) is a store that loses images, not one the engine believes
+  ([STORAGE.md](STORAGE.md)).
 * **A client of the API** that can connect is an administrator of the
   engine: there are no per-user permissions. The REST and CRI frontends are
   separate confined processes that decode requests and call the engine over

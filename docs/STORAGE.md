@@ -149,10 +149,80 @@ The directory of the store the engine writes to has a marker, `store.toml`,
 written at its first use and checked at every open.  It names the kind and an
 id of the store, which the database keeps too.  A store of another kind is
 not opened, and neither is one whose id this database does not know: another
-engine writes to it (the error names the store and both ids; if this engine
-is its writer, remove the marker).  The id goes with the directory, so a store
+engine writes to it (the error names the store and both ids).  If this
+engine is its writer and its database was lost, `velarx system check
+--repair` adopts the store: the new database takes the id of the marker, and
+what it does not name is removed by the next collection.  The id goes with
+the directory, so a store
 that is moved, bind mounted or reached in another mount namespace is still
 the same.  The read-only stores need no marker: nothing writes to them.
+
+### Several engines on one store
+
+A store in another process may be used by several engines, each a TENANT
+named by the id of its marker (the engine's database, `store_settings`
+`store`).  The first call of every connection after `GetInfo` is `Claim`;
+every call after it is about that tenant, and a call before it fails
+`unclaimed`.  The store binds a tenant to the user at the other end of the
+socket (`SO_PEERCRED`, also on the socketpair of a `command` store) at its
+first `Claim`, and refuses it to another user, and a tenant beyond the
+`tenants` of its capabilities: both fail `claimed`, naming the tenant.  A
+store written in a few lines declares `tenants: 1` and keeps one tenant.
+`velarx_graph::varlink::serve` does the rest of this for every Rust store, in
+its state directory (the example store's is `<root>/serve`): what a tenant
+declared, what it put, its generation and its user.
+
+*What a store removes.*  A key (a layer, an image of the profiles, a pull in
+progress, a file of the pool) is removed only when no tenant retains it.  A
+tenant retains what its last collection kept (`Collect`), what its last
+sweep named (`Sweep`: the files its rows name) and what it put since, which
+the store notes before it links anything (`Put`).  `Collect`, `Sweep` and
+`RemoveFiles` are about the tenant that calls them: they replace what it
+declared, end its journal, and remove what no tenant retains; the driver is
+given the union of the sets of all tenants, as it is given the one set of the
+one engine of a store of this process.  A dry run declares nothing.
+`Leftovers` finds as strays only what the engine does not record and no other
+tenant names (what it put and has no row for is its own to find: the grace
+protects a put in flight, and the lock of a repair ends it), and a recorded
+file that is gone is gone for the engine that records it.  `Destroy` (`system
+reset`) forgets the tenant and removes what no other retains; the last
+tenant removes everything.  What a mount holds is physical and counts for
+every tenant (`LockUnusedLayers`).  A tenant whose engine is gone for good
+(its directory deleted) retains its files until the store forgets it:
+`composefs-store --forget TENANT ROOT` for the example store, and its
+`Status` lists the tenants with their user and last claim.  There is no
+time limit: an engine that is down for a month does not lose its images.
+No count of users is kept: whether a key is retained is the union of sets, so
+what a crash leaves is exact.  A key put by an engine that died before its
+rows is the engine's own, and goes with its next declaration.
+
+*Whether the store went back.*  `Claim` and `Sync` answer the id of the
+store and the generation of the tenant, which is one more for each `Sync`
+that made layers of the tenant durable, and the same for a `Sync` of
+nothing.  The engine records both in the transaction of the rows of a pull,
+never less than before.  At its start the engine compares: a store it never
+wrote to is recorded; the same store at a smaller generation went back (a
+restore, a wiped root) and the engine warns once and marks the layers the
+store lacks (`HasLayers`) incomplete, so that the next pull brings them
+again; another store is refused with both ids, until `velarx system check
+--repair` adopts it.  A store whose `HasLayers` knows no layer of the engine
+(its rows are in the engine's database, as the reference store's are not)
+makes every layer pulled again, which is safe.
+
+*Locks.*  The engine's order is `users.lock`, `storage.lock`, the hold of a
+pull, then the call to the store.  The store holds `tenants.lock` for the
+length of one call (shared by what adds files, `Put` and the making of a
+layer or a volume; exclusive by a claim and by what removes) and a lock of
+its own for the generation of one tenant, in that order, then the layer locks
+of the driver, never blocking on one while it holds `tenants.lock`.  It
+never waits for the engine, which it cannot call, and never holds a lock
+after its reply, so no cycle is possible.  `Collect`, `Sweep`, `RemoveFiles`,
+`Leftovers` with `repair` and `Destroy` are made by an engine that holds its
+exclusive `storage.lock`, which is what ends the puts of its own tenant.
+Two engines that run from copies of one database are one tenant, and each
+one's collection removes what only the other put: a clone and a restored
+database cannot be told apart, and the restored one's behaviour is the right
+one.  A shared store shows by key what content exists (`HoldsObject`).
 
 ### Testing a store
 
@@ -426,7 +496,10 @@ remedy is to remove the store from the configuration and pull the image.
 
 ## Between versions
 
-Nothing is compatible between versions (README).  A database of another
+Nothing is compatible between versions (README); the version of
+`org.velarx.Storage` is a number that every change of the shape or of the
+meaning of a call raises (`PROTO`), and a store of another is refused, both
+numbers said.  A database of another
 schema version is not opened (`remove the store, or use the velarx that made
 it`); a store of another build with the same version fails at the first
 statement that needs what changed, and `system check` stops on a table of
