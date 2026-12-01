@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+# Fuzz targets of what the streaming server reads from its clients, for cargo-fuzz like
+# those of ../../fuzz (`make fuzz FUZZ=cri_websocket`).  Each target is a
+# function of velarx_cri::fuzzing; the seeds are in corpus/TARGET, replayed
+# by `cargo test -p velarx-cri --test cri fuzz_corpus`.
+[package]
+name = "velarx-cri-fuzz"
+version = "0.0.0"
+publish = false
+license = "Apache-2.0"
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+velarx-cri = { path = ".." }
+
+# not a member of the workspace above
+[workspace]
+members = ["."]
+
+# (a workspace of its own: the [patch] of the root Cargo.toml, here too;
+# `tools/check-patches` compares the two)
+[patch.crates-io]
+zlink-core = { path = "../../../vendor/zlink-core" }
+zlink-macros = { path = "../../../vendor/zlink-macros" }
+zlink-idl = { path = "../../../vendor/zlink-idl" }
+tar = { path = "../../../vendor/tar" }
+composefs = { path = "../../../vendor/composefs" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "cri_websocket"
+path = "fuzz_targets/cri_websocket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cri_spdy"
+path = "fuzz_targets/cri_spdy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cri_spdy_headers"
+path = "fuzz_targets/cri_spdy_headers.rs"
+test = false
+doc = false
+bench = false

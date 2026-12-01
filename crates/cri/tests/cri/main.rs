@@ -2,6 +2,7 @@
 //! The mapping of the CRI to the engine, with a mock engine: no daemon, no
 //! sleeps.
 
+mod fuzz_corpus;
 mod internals;
 mod mock;
 mod podcheckpoint;

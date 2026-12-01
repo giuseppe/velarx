@@ -158,7 +158,7 @@ pub enum Inbound {
 }
 
 /// Reads whole messages (data frames joined, pings answered through `pong`).
-async fn read_messages<R: AsyncReadExt + Unpin>(
+pub(crate) async fn read_messages<R: AsyncReadExt + Unpin>(
     mut rd: R,
     tx: mpsc::Sender<Inbound>,
     pong: mpsc::Sender<Vec<u8>>,

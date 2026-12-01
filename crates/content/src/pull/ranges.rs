@@ -370,6 +370,96 @@ impl<'a> Multipart<'a> {
 mod tests {
     use super::*;
 
+    /// What the members of a range are in a stream that ends where it
+    /// does: the complete ones with their bytes, and how many bytes are
+    /// no byte of a member (the bytes of the member the stream cuts are
+    /// held, not skipped).
+    fn oracle(members: &[(u64, usize)], stream: &[u8]) -> (Vec<(usize, Vec<u8>)>, u64) {
+        let (mut at, mut ready, mut held) = (0usize, Vec::new(), 0usize);
+        for (i, (gap, len)) in members.iter().enumerate() {
+            let start = at + *gap as usize;
+            at = start + len;
+            if at <= stream.len() {
+                if *len > 0 {
+                    ready.push((i, stream[start..at].to_vec()));
+                }
+            } else {
+                held = stream.len().saturating_sub(start);
+                break;
+            }
+        }
+        let members_bytes: usize = ready.iter().map(|(_, b)| b.len()).sum();
+        (ready, (stream.len() - members_bytes - held) as u64)
+    }
+
+    /// The members and the bytes skipped when `stream` is pushed in pieces of
+    /// the lengths `cuts` (what is left after them is one more).
+    fn run(members: &[(u64, usize)], stream: &[u8], cuts: &[usize]) -> (Vec<(usize, Bytes)>, u64) {
+        let mut a = Assembler::new(vec![members.to_vec()]);
+        let (mut got, mut skipped, mut from) = (Vec::new(), 0, 0);
+        for cut in cuts
+            .iter()
+            .copied()
+            .chain([stream.len() - cuts.iter().sum::<usize>()])
+        {
+            let (ready, s) = a
+                .push(0, Bytes::copy_from_slice(&stream[from..from + cut]))
+                .unwrap();
+            got.extend(ready);
+            skipped += s;
+            from += cut;
+        }
+        (got, skipped)
+    }
+
+    /// Every way of cutting a stream of `n` bytes in pieces (the empty
+    /// ones too, up to 2).
+    fn cuttings(n: usize) -> Vec<Vec<usize>> {
+        fn go(left: usize, empties: usize, out: &mut Vec<Vec<usize>>, cur: &mut Vec<usize>) {
+            out.push(cur.clone());
+            for piece in 0..=left {
+                if piece == 0 && empties == 2 {
+                    continue;
+                }
+                cur.push(piece);
+                go(left - piece, empties + usize::from(piece == 0), out, cur);
+                cur.pop();
+            }
+        }
+        let mut out = Vec::new();
+        go(n, 0, &mut out, &mut Vec::new());
+        out
+    }
+
+    /// The members of a range are the same bytes whatever way the stream
+    /// comes in pieces: for every small list of members and every stream
+    /// and every way of cutting it.
+    #[test]
+    fn the_members_are_the_same_whatever_the_pieces() {
+        let sizes = [(0u64, 1usize), (1, 1), (2, 2), (0, 3), (1, 2), (3, 1)];
+        let mut lists: Vec<Vec<(u64, usize)>> = vec![Vec::new()];
+        for a in &sizes {
+            lists.push(vec![*a]);
+            for b in &sizes {
+                lists.push(vec![*a, *b]);
+            }
+        }
+        for members in lists {
+            let total: usize = members.iter().map(|(g, l)| *g as usize + l).sum();
+            for n in 0..=total + 2 {
+                let stream: Vec<u8> = (0..n as u8).map(|b| b + 10).collect();
+                let (want, want_skipped) = oracle(&members, &stream);
+                for cuts in cuttings(n) {
+                    let (got, skipped) = run(&members, &stream, &cuts);
+                    let got: Vec<(usize, Vec<u8>)> =
+                        got.into_iter().map(|(i, b)| (i, b.to_vec())).collect();
+                    assert_eq!(got, want, "{members:?} {n} {cuts:?}");
+                    assert_eq!(skipped, want_skipped, "{members:?} {n} {cuts:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn assembler_skips_the_gaps() {
         // range 0: a gap of 2, a member of 3, a gap of 1, a member of 2;

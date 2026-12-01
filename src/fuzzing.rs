@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 32] = [
+pub const TARGETS: [&str; 34] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -44,6 +44,8 @@ pub const TARGETS: [&str; 32] = [
     "store",
     "answer",
     "pull_index",
+    "notify",
+    "ranges",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -81,6 +83,8 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "store" => store(data),
         "answer" => answer(data),
         "pull_index" => pull_index(data),
+        "notify" => notify(data),
+        "ranges" => ranges(data),
         _ => return false,
     }
     true
@@ -1002,4 +1006,146 @@ pub fn pull_index(data: &[u8]) {
     }
     let _ = index::decode(data, max_json);
     let _ = index::is_well_formed(data, max_json);
+}
+
+/// The messages a container sends to its `NOTIFY_SOCKET`: what is forwarded
+/// to the service manager is lines of the message, allowed ones only, in
+/// order, and the same lines are forwarded again as they are.
+pub fn notify(data: &[u8]) {
+    use velarx_runtime::monitor::notify::filter;
+    let Some(out) = filter(data) else {
+        return;
+    };
+    let text = std::str::from_utf8(data).expect("only UTF-8 is forwarded");
+    let out = String::from_utf8(out).expect("the output is UTF-8");
+    assert!(out.ends_with('\n'));
+    let mut lines = text.lines();
+    for line in out.lines() {
+        assert!(lines.any(|l| l == line), "{line:?} is not a line, in order");
+        let (key, value) = line.split_once('=').expect("a name and a value");
+        assert!(
+            matches!(
+                key,
+                "READY"
+                    | "STOPPING"
+                    | "RELOADING"
+                    | "WATCHDOG"
+                    | "STATUS"
+                    | "MONOTONIC_USEC"
+                    | "ERRNO"
+                    | "BUSERROR"
+                    | "WATCHDOG_USEC"
+            ),
+            "{key} is forwarded"
+        );
+        assert!(!value.bytes().any(|c| c == 0 || (c < b' ' && c != b'\t')));
+    }
+    assert_eq!(filter(out.as_bytes()).as_deref(), Some(out.as_bytes()));
+}
+
+/// The ranges of a blob a pull asks for and the bytes that come back: the
+/// content type of the answer, the members of a range cut out of a stream
+/// that is fed in pieces (the same bytes as when it is fed whole), and the
+/// merge of ranges under a policy.  The first byte says what the rest is.
+pub fn ranges(data: &[u8]) {
+    use velarx_content::pull::{merge, ranges as r};
+    let Some((&kind, rest)) = data.split_first() else {
+        return;
+    };
+    match kind % 3 {
+        0 => {
+            let Ok(text) = std::str::from_utf8(rest) else {
+                return;
+            };
+            if let Some(b) = r::boundary_of(text) {
+                assert!(!b.is_empty() && b.len() <= 200 && text.contains(&b));
+                let want = [0..1];
+                let _ = r::Multipart::new(&b, &want).is_done();
+            }
+            let _ = r::parse_content_range(text);
+        }
+        1 => {
+            // (gap, length) of up to 8 members, 2 bytes each; the bytes after
+            // are the stream, cut where the first bytes of it say
+            let n = usize::from(rest.first().copied().unwrap_or(0) % 8);
+            let body = rest.get(1..).unwrap_or_default();
+            let (spec, stream) = body.split_at((2 * n).min(body.len()));
+            let members: Vec<(u64, usize)> = spec
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| (u64::from(c[0] % 5), usize::from(c[1] % 6)))
+                .collect();
+            let mut at = 0usize;
+            let mut starts = Vec::new();
+            for (gap, len) in &members {
+                at += *gap as usize;
+                starts.push(at..at + len);
+                at += len;
+            }
+            let run = |cuts: &[usize]| {
+                let mut a = r::Assembler::new(vec![members.clone()]);
+                let (mut got, mut skipped) = (Vec::new(), 0);
+                let mut from = 0;
+                for &cut in cuts.iter().chain([&stream.len()]) {
+                    let cut = cut.clamp(from, stream.len());
+                    let (ready, s) = a
+                        .push(0, bytes::Bytes::copy_from_slice(&stream[from..cut]))
+                        .expect("a range that was asked");
+                    got.extend(ready);
+                    skipped += s;
+                    from = cut;
+                }
+                (got, skipped)
+            };
+            let whole = run(&[]);
+            for (i, bytes) in &whole.0 {
+                assert_eq!(&stream[starts[*i].clone()], &bytes[..], "member {i}");
+            }
+            let cuts: Vec<usize> = stream.iter().map(|&b| usize::from(b)).collect();
+            let pieces = run(&cuts);
+            // a member of no bytes is handed out when bytes follow it: the
+            // members are the same, and the bytes skipped are
+            assert_eq!(whole.0, pieces.0);
+            assert_eq!(whole.1, pieces.1);
+        }
+        _ => {
+            // a policy of 4 numbers of 2 bytes, then ranges: a start and a
+            // length of 2 bytes each, the starts in the order given
+            let word = |i: usize| {
+                let n = |k| u64::from(rest.get(k).copied().unwrap_or(0));
+                (n(2 * i) | n(2 * i + 1) << 8) << (n(8) % 49)
+            };
+            let policy = merge::Policy {
+                request_cost: word(0),
+                per_request: word(1) as usize % 100,
+                parallel: word(2) as usize % 10,
+                min_batch: word(3),
+            };
+            let mut at = 0u64;
+            let ranges: Vec<std::ops::Range<u64>> = rest
+                .get(9..)
+                .unwrap_or_default()
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .take(64)
+                .map(|c| {
+                    let gap = u64::from(c[0]) << (c[2] % 20);
+                    let len = u64::from(c[1]) << (c[2] / 16);
+                    let start = at.saturating_add(gap);
+                    at = start.saturating_add(len);
+                    start..at
+                })
+                .collect();
+            let Ok((merged, map)) = merge::merge(&ranges, &policy) else {
+                return;
+            };
+            assert_eq!(map.len(), ranges.len());
+            assert!(merged.windows(2).all(|w| w[0].end <= w[1].start));
+            for (r, &m) in ranges.iter().zip(&map) {
+                assert!(merged[m].start <= r.start && r.end <= merged[m].end);
+            }
+        }
+    }
 }

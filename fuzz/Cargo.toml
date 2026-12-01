@@ -280,3 +280,17 @@ path = "fuzz_targets/pull_index.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "notify"
+path = "fuzz_targets/notify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ranges"
+path = "fuzz_targets/ranges.rs"
+test = false
+doc = false
+bench = false

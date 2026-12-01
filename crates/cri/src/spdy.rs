@@ -103,14 +103,14 @@ impl Encoder {
 }
 
 /// The headers' decompressor of the frames received.
-struct Decoder(Decompress);
+pub(crate) struct Decoder(Decompress);
 
 impl Decoder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Decompress::new(true))
     }
 
-    fn block(&mut self, data: &[u8]) -> io::Result<Headers> {
+    pub(crate) fn block(&mut self, data: &[u8]) -> io::Result<Headers> {
         let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
         let mut out: Vec<u8> = Vec::with_capacity(1024);
         let mut fed = 0;
@@ -206,7 +206,7 @@ pub fn syn_stream(enc: &mut Encoder, id: u32, headers: &[(String, String)], fin:
 }
 
 /// What the writer task is asked.
-enum Out {
+pub(crate) enum Out {
     Reply(u32, Headers),
     Data(u32, Vec<u8>, bool),
     Reset(u32, u32),
@@ -217,7 +217,7 @@ enum Out {
 /// The side of the connection that sends: cloneable.
 #[derive(Clone)]
 pub struct Handle {
-    tx: mpsc::Sender<Out>,
+    pub(crate) tx: mpsc::Sender<Out>,
 }
 
 impl Handle {
@@ -283,7 +283,11 @@ async fn writer<W: AsyncWrite + Unpin>(mut wr: W, mut rx: mpsc::Receiver<Out>) {
     let _ = wr.shutdown().await;
 }
 
-async fn reader<R: AsyncRead + Unpin>(mut rd: R, events: mpsc::Sender<Event>, h: Handle) {
+pub(crate) async fn reader<R: AsyncRead + Unpin>(
+    mut rd: R,
+    events: mpsc::Sender<Event>,
+    h: Handle,
+) {
     let mut dec = Decoder::new();
     // the streams of a client have odd ids, each higher than the one before
     let mut last_id = 0u32;

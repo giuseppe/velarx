@@ -20,6 +20,7 @@ pub mod api {
 }
 
 pub mod engine;
+pub mod fuzzing;
 pub mod meta;
 pub mod peer;
 pub mod service;

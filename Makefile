@@ -132,7 +132,7 @@ E2E_BINARIES = velarx velarx-client velarx-monitor velarx-registry velarx-dir ve
 SUDO ?= $(if $(filter 0,$(shell id -u)),,sudo)
 FUZZ ?=
 FUZZ_TIME ?= 60
-FUZZ_DIRS = fuzz crates/p2p/fuzz
+FUZZ_DIRS = fuzz crates/p2p/fuzz crates/cri/fuzz
 FUZZ_TARGETS = $(sort $(basename $(notdir $(wildcard $(addsuffix /fuzz_targets/*.rs,$(FUZZ_DIRS))))))
 FUZZ_DIR = $(firstword $(foreach d,$(FUZZ_DIRS),$(if $(wildcard $(d)/fuzz_targets/$(FUZZ).rs),$(d))))
 # E2E_JOBS, E2E_TIMEOUT and E2E_LOGDIR are read by tests/e2e/run-all.sh
@@ -439,9 +439,10 @@ docs-check: ## fail on stale names and options, broken links and anchors and mis
 docs-commands: ## fail when a command or option shown in the documents is not in the --help of the binaries of VELARX_BINDIR
 	tools/check-docs --commands $(abspath $(VELARX_BINDIR))
 
-test-fuzz-corpus: ## replay and mutate the fuzz corpora without cargo-fuzz (the p2p targets too)
+test-fuzz-corpus: ## replay and mutate the fuzz corpora without cargo-fuzz (the p2p and cri targets too)
 	$(CARGO) test --features fuzzing --test integration fuzz_corpus:: $(CARGOFLAGS)
 	$(CARGO) test -p velarx-p2p --test p2p fuzz_corpus_tests:: $(CARGOFLAGS)
+	$(CARGO) test -p velarx-cri --test cri fuzz_corpus:: $(CARGOFLAGS)
 
 # The tests that need a directory on a file system with fs-verity (ext4,
 # btrfs or f2fs, the feature on, blocks of 4096 bytes): they skip their
