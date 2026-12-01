@@ -399,6 +399,59 @@ pub fn a_forgotten_tenant_is_told_so(store: &Store) {
     assert!(!holds(&b, &x));
 }
 
+/// The generation a sync of the tenant gives now.
+fn generation(driver: &Remote) -> u64 {
+    driver
+        .sync()
+        .unwrap()
+        .generation
+        .expect("a store that counts")
+}
+
+/// A sync that made something durable is one more, however many puts came
+/// before it; the engine's next claim says it.
+pub fn generation_grows_with_each_sync_that_put(store: &Store) {
+    let engine = store.tenant("counting").unwrap();
+    let start = engine.claimed().generation;
+    assert_eq!(generation(&engine), start);
+    for (n, content) in [b"one".as_slice(), b"two", b"three"].iter().enumerate() {
+        let key = object_of(content);
+        assert_eq!(try_put_object(&engine, content).unwrap(), key);
+        assert_eq!(
+            engine.sync().unwrap().generation,
+            Some(start + 1 + n as u64),
+            "{n}"
+        );
+    }
+    assert_eq!(
+        store.tenant("counting").unwrap().claimed().generation,
+        start + 3
+    );
+}
+
+/// A sync of nothing says the generation it was, and what one engine syncs
+/// is not another's count.
+pub fn generation_is_the_same_after_a_sync_of_nothing(store: &Store) {
+    let engine = store.tenant("counting").unwrap();
+    put_object(&engine, b"a layer");
+    let now = generation(&engine);
+    for _ in 0..3 {
+        assert_eq!(generation(&engine), now);
+    }
+    // (and the store says which store it is, as Claim did)
+    let synced = engine.sync().unwrap();
+    assert_eq!(
+        synced.store.as_deref(),
+        Some(engine.claimed().store.as_str())
+    );
+    if store.tenants() > 1 {
+        let other = store.tenant("other").unwrap();
+        assert_eq!(generation(&other), 0);
+        put_object(&other, b"another layer");
+        assert_eq!(generation(&engine), now);
+    }
+}
+
 /// The cases of this file, as the tests of a test harness: `$cases! { $store;
 /// case, case, }`.
 #[macro_export]
@@ -419,6 +472,8 @@ macro_rules! tenant_conformance_suite_with {
             leftovers_are_about_the_tenant_that_asks,
             destroy_of_one_tenant_leaves_the_others,
             a_forgotten_tenant_is_told_so,
+            generation_grows_with_each_sync_that_put,
+            generation_is_the_same_after_a_sync_of_nothing,
         }
     };
 }

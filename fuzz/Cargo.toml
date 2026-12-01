@@ -308,3 +308,10 @@ path = "fuzz_targets/cni.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tenants"
+path = "fuzz_targets/tenants.rs"
+test = false
+doc = false
+bench = false

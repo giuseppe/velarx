@@ -42,7 +42,7 @@
 //! question to it (`has_layers`).
 
 use crate::images::{write_layer_images_in, Durable, NewLayer};
-use crate::{LayerArtifact, LayerStore};
+use crate::{LayerArtifact, LayerStore, Synced};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::os::fd::AsFd;
@@ -266,6 +266,8 @@ pub struct Pulled<R> {
     pub artifacts: HashMap<LayerKey, LayerArtifact>,
     /// What the engine's check concluded.
     pub checked: R,
+    /// Where the store made the layers durable (what its sync said).
+    pub synced: Synced,
 }
 
 /// The progress a [`ContentFeed`] reports for a layer.
@@ -772,11 +774,12 @@ async fn pull_session<R: Send + 'static>(
                 .with_sync(velarx_base::sync::SyncMode::None);
             write_layer_images_in(&apart, stand_in.root(), Durable::new(&stand_in))?;
         }
+        let mut synced = Synced::default();
         if !own.is_empty() {
             let put = std::fs::File::open(session.put_dir())
                 .map_err(|e| ImageError::Storage(e.to_string()))?;
             store.put(put.as_fd(), &own)?;
-            store.sync()?;
+            synced = store.sync()?;
         }
         let artifacts = apart
             .into_iter()
@@ -787,6 +790,7 @@ async fn pull_session<R: Send + 'static>(
             layers: pulled,
             artifacts,
             checked,
+            synced,
         })
     })
     .await

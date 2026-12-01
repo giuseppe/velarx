@@ -675,6 +675,18 @@ pub struct PullCommit {
     /// The references the image was pulled by and the signatures found
     /// (JSON), recorded with the image: a stored image has them.
     pub pulled: Vec<(String, Vec<u8>)>,
+    /// The store in another process that made the layers durable, and how
+    /// far: recorded in the same transaction as the rows that name them.
+    pub seen: Option<StoreSeen>,
+}
+
+/// What an engine recorded of the store in another process it writes to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreSeen {
+    /// The id of the store.
+    pub store: String,
+    /// The generation of the engine in it, after a sync.
+    pub generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

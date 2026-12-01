@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 36] = [
+pub const TARGETS: [&str; 37] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -48,6 +48,7 @@ pub const TARGETS: [&str; 36] = [
     "ranges",
     "net_text",
     "cni",
+    "tenants",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -89,6 +90,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "ranges" => ranges(data),
         "net_text" => net_text(data),
         "cni" => cni(data),
+        "tenants" => tenants(data),
         _ => return false,
     }
     true
@@ -1443,4 +1445,77 @@ pub fn cni(data: &[u8]) {
     if let Some(net) = &network {
         let _ = check_requests(net, &Attachment::default());
     }
+}
+
+/// What a store of several engines is told and tells, as the client reads
+/// it, and what decides what it removes: messages split at their NULs, each
+/// read as the answers of `Claim` and `Sync`, and as the name of a tenant,
+/// which names a directory of the store and no other (letters, digits, `-`
+/// and `_`, at most 64); and the lines of the input as two sets of keys, on
+/// which the union, the difference, the retention of a tenant and the
+/// verdict on a store found again are those of plain sets of keys.
+pub fn tenants(data: &[u8]) {
+    use std::collections::BTreeSet;
+    use velarx_core::storage_driver::varlink::{answer, is_tenant_name, Claim, Synced};
+    use velarx_reconcile_core as core;
+
+    let mut halves = data.split(|&b| b == 0xff);
+    for message in halves
+        .next()
+        .unwrap_or_default()
+        .split(|&b| b == 0)
+        .take(64)
+    {
+        let _ = answer::<Claim>("fuzz", "Claim", message);
+        let _ = answer::<Synced>("fuzz", "Sync", message);
+        if let Ok(name) = std::str::from_utf8(message) {
+            if is_tenant_name(name) {
+                let dir = std::path::Path::new("/state/tenants").join(name);
+                assert_eq!(dir.parent(), Some(std::path::Path::new("/state/tenants")));
+                assert_eq!(dir.file_name().and_then(|n| n.to_str()), Some(name));
+            }
+        }
+    }
+
+    let set = |part: &[u8]| -> Vec<core::Key> {
+        let keys: BTreeSet<core::Key> = part
+            .split(|&b| b == b'\n')
+            .take(64)
+            .map(<[u8]>::to_vec)
+            .collect();
+        keys.into_iter().collect()
+    };
+    let sets: Vec<Vec<core::Key>> = halves.take(3).map(set).collect();
+    let [keep, live, journal] = [0, 1, 2].map(|i| sets.get(i).cloned().unwrap_or_default());
+    let model = |sets: &[&Vec<core::Key>]| -> Vec<core::Key> {
+        sets.iter()
+            .flat_map(|s| s.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    assert_eq!(core::union(&keep, &live), model(&[&keep, &live]));
+    let minus: Vec<core::Key> = keep.iter().filter(|k| !live.contains(k)).cloned().collect();
+    assert_eq!(core::difference(&keep, &live), minus);
+    let tenant = core::Tenant {
+        keep: keep.clone(),
+        live: live.clone(),
+        journal: journal.clone(),
+    };
+    assert_eq!(core::retained(&tenant), model(&[&keep, &live, &journal]));
+    let other = core::Tenant::default();
+    let all = [tenant, other];
+    for key in keep.iter().chain(&live).chain(&journal) {
+        assert!(!core::removable(std::slice::from_ref(key), &all).contains(key));
+    }
+    let recorded = core::Recorded {
+        store: keep.first().cloned().unwrap_or_default(),
+        generation: live.len() as u64,
+    };
+    let found = journal.first().cloned().unwrap_or_default();
+    let behind = core::verdict(Some(&recorded), &found, journal.len() as u64);
+    assert_eq!(
+        behind == core::Verdict::StoreBehind,
+        recorded.store == found && (journal.len() as u64) < recorded.generation
+    );
 }

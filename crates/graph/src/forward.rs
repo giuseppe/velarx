@@ -79,7 +79,7 @@ macro_rules! forward_storage_driver {
         }], [$($rest)*]);
     };
     (@one $tr:ident $f:ident sync; $ty:ty; [$($acc:tt)*]; [$($rest:ident)*]) => {
-        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn sync(&self) -> $crate::DriverResult<()> {
+        $crate::forward_storage_driver!(@go $tr, $ty, $f, [$($acc)* fn sync(&self) -> $crate::DriverResult<$crate::Synced> {
             self.$f.sync()
         }], [$($rest)*]);
     };

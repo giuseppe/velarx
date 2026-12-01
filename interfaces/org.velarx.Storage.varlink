@@ -451,8 +451,16 @@ method Status() -> (pairs: []Pair)
 # the image of each of `layers` written.  Durable after `Sync`.
 method Put(put: int, layers: []NewLayer) -> ()
 
-# Make durable what `Put` took, with one barrier.
-method Sync() -> ()
+# Make durable what `Put` took, with one barrier, and say how many
+# syncs of this tenant made layers durable: one more than before
+# when it put since the last.
+method Sync() -> (
+	# The id of the store, as `Claim` said.
+	store: string,
+	# How many syncs made layers of the tenant durable, this one included
+	# when it had any.
+	generation: int
+)
 
 # Whether the store has the object `key` whole, `size` bytes long.
 method HoldsObject(key: string, size: int) -> (yes: bool)

@@ -34,7 +34,7 @@ use zlink::introspect;
 mod remote;
 mod serve;
 pub use remote::{answer, Failed, Remote};
-pub use serve::{forget, main, serve, serve_listener, Served, Tenancy};
+pub use serve::{forget, is_tenant_name, main, serve, serve_listener, Served, Tenancy};
 
 /// The interface.
 pub const INTERFACE: &str = "org.velarx.Storage";
@@ -80,6 +80,16 @@ pub struct Claim {
     /// The id of the store, random, written at its first start.
     pub store: String,
     /// The tenant's generation: how many `Sync` made its layers durable.
+    pub generation: u64,
+}
+
+/// What `Sync` answers: the store, and the tenant's generation after it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+pub struct Synced {
+    /// The id of the store, as `Claim` said.
+    pub store: String,
+    /// How many syncs made layers of the tenant durable, this one included
+    /// when it had any.
     pub generation: u64,
 }
 

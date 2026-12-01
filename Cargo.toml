@@ -139,7 +139,7 @@ fuse = ["velarx-core/fuse"]
 # The functions the fuzz targets call (`velarx::fuzzing`): the fuzz crate and
 # the test of the corpora (`make test-fuzz-corpus`) turn it on, a build of the
 # engine and a build of the thin client do not have it.
-fuzzing = ["engine"]
+fuzzing = ["engine", "dep:velarx-reconcile-core"]
 
 [dependencies]
 velarx-sys = { path = "crates/sys", features = ["tokio"] }
@@ -179,6 +179,7 @@ velarx-config = { path = "crates/config", default-features = false }
 velarx-db = { path = "crates/db", optional = true }
 velarx-nsid = { path = "crates/nsid", optional = true }
 velarx-netkernel = { path = "crates/netkernel", optional = true }
+velarx-reconcile-core = { path = "crates/reconcile-core", optional = true }
 velarx-netdetach = { path = "crates/netdetach", optional = true }
 velarx-content = { path = "crates/content", optional = true }
 velarx-storage = { path = "crates/storage", optional = true }

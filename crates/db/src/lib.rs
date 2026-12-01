@@ -2257,6 +2257,42 @@ impl Database {
                     commit_layer(&tx, layer)?;
                 }
                 write_image(&tx, &pull)?;
+                if let Some(seen) = &pull.seen {
+                    record_store_seen(&tx, seen)?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+            .map_err(DbError::Sqlite)
+    }
+
+    /// The store in another process this engine wrote to, and the last
+    /// generation it recorded: none for a store of this process.
+    pub async fn store_seen(&self) -> DbResult<Option<StoreSeen>> {
+        self.conn
+            .call(|conn| Ok(read_store_seen(conn)?))
+            .await
+            .map_err(DbError::Sqlite)
+    }
+
+    /// Record the store in another process that was found, with the
+    /// generation it has, as an engine does when it adopts a store or
+    /// reconciles one that went back.
+    pub async fn set_store_seen(&self, seen: StoreSeen) -> DbResult<()> {
+        self.conn
+            .call(move |conn| {
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO store_settings (key, value) VALUES (?1, ?2), (?3, ?4)",
+                    rusqlite::params![
+                        STORE_REMOTE,
+                        seen.store,
+                        STORE_GENERATION,
+                        seen.generation.to_string()
+                    ],
+                )?;
                 tx.commit()?;
                 Ok(())
             })
@@ -3039,6 +3075,52 @@ pub fn set_gc_pending(
     } else {
         conn.execute("DELETE FROM store_settings WHERE key = 'gc_pending'", [])?;
     }
+    Ok(())
+}
+
+/// The settings that name the store in another process and the last
+/// generation of this engine in it.
+const STORE_REMOTE: &str = "store.remote";
+const STORE_GENERATION: &str = "store.generation";
+
+/// The store in another process recorded, and its last generation.
+fn read_store_seen(conn: &rusqlite::Connection) -> rusqlite::Result<Option<StoreSeen>> {
+    let get = |key: &str| -> rusqlite::Result<Option<String>> {
+        conn.query_row(
+            "SELECT value FROM store_settings WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()
+    };
+    let Some(store) = get(STORE_REMOTE)? else {
+        return Ok(None);
+    };
+    let generation = get(STORE_GENERATION)?
+        .and_then(|g| g.parse().ok())
+        .unwrap_or(0);
+    Ok(Some(StoreSeen { store, generation }))
+}
+
+/// What a pull records of the store that made its layers durable: its id,
+/// the first time, and the generation, never less than before.
+fn record_store_seen(
+    tx: &rusqlite::Transaction<'_>,
+    seen: &StoreSeen,
+) -> Result<(), tokio_rusqlite::Error> {
+    let recorded = read_store_seen(tx)?;
+    let generation = velarx_reconcile_core::record(
+        recorded.as_ref().map_or(0, |r| r.generation),
+        seen.generation,
+    );
+    tx.execute(
+        "INSERT OR IGNORE INTO store_settings (key, value) VALUES (?1, ?2)",
+        rusqlite::params![STORE_REMOTE, seen.store],
+    )?;
+    tx.execute(
+        "INSERT OR REPLACE INTO store_settings (key, value) VALUES (?1, ?2)",
+        rusqlite::params![STORE_GENERATION, generation.to_string()],
+    )?;
     Ok(())
 }
 

@@ -25,7 +25,7 @@ use super::{
     FilesChecked, IdmapWay, Keep, LayerArtifact, LayerRef, LayerStore, Leftover, Leftovers, Lower,
     Lowers, MountCaps, MountRequest, Mountable, MountsRequest, NewLayer, Planned, Prefs, Problem,
     ProblemKind, Purpose, Remedy, Root, Roots, StagedCommit, StagedLayer, StagedVerified, Swept,
-    Unaccepted, Unenabled, UnusedLayers, Usage, VerityAsk, VerityEnforcement, Writable,
+    Synced, Unaccepted, Unenabled, UnusedLayers, Usage, VerityAsk, VerityEnforcement, Writable,
     WritableOptions, WritablePaths,
 };
 use crate::services::image::seal;
@@ -1564,8 +1564,11 @@ impl LayerStore for ComposefsDriver {
         .map_err(storage_error)
     }
 
-    fn sync(&self) -> DriverResult<()> {
-        self.store.barrier(self.store.root()).map_err(storage_error)
+    fn sync(&self) -> DriverResult<Synced> {
+        self.store
+            .barrier(self.store.root())
+            .map(|()| Synced::default())
+            .map_err(storage_error)
     }
 
     fn holds_object(&self, key: &str, size: u64) -> DriverResult<bool> {
@@ -2594,6 +2597,15 @@ mod tests {
     /// The content of a file that is no object is its extent of the image of
     /// the layer that holds it: read back as an object by `open_object`, and
     /// not fetched again by a pull (`Session::have`, `holds`).
+    /// The driver of this process keeps no count of syncs: the engine
+    /// records nothing of a store with its rows.
+    #[tokio::test]
+    async fn a_sync_of_this_process_says_no_store_and_no_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver_for_tests(dir.path()).await;
+        assert_eq!(driver.sync().unwrap(), Synced::default());
+    }
+
     #[tokio::test]
     async fn a_file_an_image_holds_is_read_as_an_object_and_not_fetched() {
         use velarx_content::pull::session::Session;

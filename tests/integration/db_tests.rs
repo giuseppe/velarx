@@ -235,12 +235,50 @@ async fn the_pulls_of_an_image_are_recorded_with_it() {
         digest_names: Vec::new(),
         sources: Vec::new(),
         pulled: vec![("r.io/a:1".into(), b"sigs".to_vec())],
+        seen: Some(velarx_db::StoreSeen {
+            store: "s1".into(),
+            generation: 3,
+        }),
     };
     assert!(db.commit_pull(pull.clone()).await.is_err());
     assert!(db.list_images().await.unwrap().is_empty());
+    // (what names the store the layers are in is in the transaction of the rows)
+    assert_eq!(db.store_seen().await.unwrap(), None);
     assert!(db.pulled_image(&manifest).await.unwrap().is_empty());
     conn.execute_batch("DROP TRIGGER fault").unwrap();
-    db.commit_pull(pull).await.unwrap();
+    db.commit_pull(pull.clone()).await.unwrap();
+    let seen = |generation| velarx_db::StoreSeen {
+        store: "s1".into(),
+        generation,
+    };
+    assert_eq!(db.store_seen().await.unwrap(), Some(seen(3)));
+    // (the generation recorded is never less than it was)
+    for (returned, recorded) in [(2, 3), (3, 3), (7, 7), (5, 7)] {
+        let again = velarx_db::PullCommit {
+            seen: Some(seen(returned)),
+            ..pull.clone()
+        };
+        db.commit_pull(again).await.unwrap();
+        assert_eq!(db.store_seen().await.unwrap(), Some(seen(recorded)));
+    }
+    // (a pull that has no store of its own leaves what is recorded)
+    let local = velarx_db::PullCommit { seen: None, ..pull };
+    db.commit_pull(local).await.unwrap();
+    assert_eq!(db.store_seen().await.unwrap(), Some(seen(7)));
+    // (a store found again: adopted, with its generation)
+    db.set_store_seen(velarx_db::StoreSeen {
+        store: "s2".into(),
+        generation: 1,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.store_seen()
+            .await
+            .unwrap()
+            .map(|s| (s.store, s.generation)),
+        Some(("s2".into(), 1))
+    );
     assert_eq!(db.list_images().await.unwrap().len(), 1);
     assert_eq!(
         db.pulled_image(&manifest).await.unwrap(),
@@ -747,6 +785,7 @@ async fn test_a_layer_is_found_by_its_key_only() {
         digest_names: Vec::new(),
         sources: Vec::new(),
         pulled: Vec::new(),
+        seen: None,
     };
     let commit = |r: LayerRecord| checked(r, false);
     let (toc, whole) = (LayerKey::Toc(digest_of(2)), LayerKey::Whole(blob));

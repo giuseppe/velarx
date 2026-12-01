@@ -368,6 +368,17 @@ pub enum Unenabled {
     Damaged(String),
 }
 
+/// What [`LayerStore::sync`] answers: the store a driver keeps the layers in
+/// when it is another process's, and the generation of the engine in it, how
+/// many syncs made layers of the engine durable.  The engine records both
+/// with the rows that name the layers, so that it finds out when the store
+/// went back.  A driver of this process keeps no count.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Synced {
+    pub store: Option<String>,
+    pub generation: Option<u64>,
+}
+
 /// What a collection keeps: the driver removes the rest of what it holds,
 /// except the writable layers of the containers, which it never removes.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, introspect::CustomType)]
@@ -1278,8 +1289,10 @@ pub trait LayerStore: Send + Sync + 'static {
 
     /// Make durable what `put` took, with one barrier: the engine writes
     /// what it keeps beside it (the tables of contents and the tar-splits)
-    /// before, and the rows after.  Called on a thread that may block.
-    fn sync(&self) -> DriverResult<()>;
+    /// before, and the rows after.  Says which store it made it durable in,
+    /// and how far, when the store keeps count ([`Synced`]).  Called on a
+    /// thread that may block.
+    fn sync(&self) -> DriverResult<Synced>;
 
     /// Whether the store has the object `key` whole as a file of its own,
     /// `size` bytes long (and with fs-verity where it keeps it): a file a

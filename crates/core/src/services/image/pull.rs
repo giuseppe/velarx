@@ -1667,6 +1667,7 @@ impl ImageService {
         let Pulled {
             layers: driven_layers,
             checked,
+            synced,
             ..
         } = driven;
         let Checked {
@@ -1876,6 +1877,10 @@ impl ImageService {
                     tags,
                     digest_names,
                     pulled,
+                    seen: synced
+                        .store
+                        .zip(synced.generation)
+                        .map(|(store, generation)| velarx_db::StoreSeen { store, generation }),
                 })
                 .await?;
             drop(hold);

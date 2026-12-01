@@ -140,13 +140,10 @@ impl Shared {
         self.driver.put(dir, layers)
     }
 
-    /// Make durable what `tenant` put.
-    pub(super) fn sync(&self, tenant: &str) -> DriverResult<()> {
+    /// Make durable what `tenant` put, and give its generation.
+    pub(super) fn sync(&self, tenant: &str) -> DriverResult<u64> {
         self.driver.sync()?;
-        self.tenants
-            .sync_journal(tenant)
-            .map(drop)
-            .map_err(|e| self.state(e))
+        self.tenants.sync_journal(tenant).map_err(|e| self.state(e))
     }
 
     /// `f`, as what adds files to the store: no removal runs meanwhile.

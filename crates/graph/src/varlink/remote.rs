@@ -459,8 +459,11 @@ impl LayerStore for Remote {
         Ok(())
     }
 
-    fn sync(&self) -> DriverResult<()> {
-        self.ask::<Ack>("Sync", &No {}).map(drop)
+    fn sync(&self) -> DriverResult<crate::Synced> {
+        self.ask::<Synced>("Sync", &No {}).map(|s| crate::Synced {
+            store: Some(s.store),
+            generation: Some(s.generation),
+        })
     }
 
     fn holds_object(&self, key: &str, size: u64) -> DriverResult<bool> {

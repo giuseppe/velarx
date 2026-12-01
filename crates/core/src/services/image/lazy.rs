@@ -763,6 +763,7 @@ impl ImageService {
                         .iter()
                         .map(|p| (p.reference.clone(), p.signatures.clone()))
                         .collect(),
+                    seen: None,
                 },
                 started_at: pull.started_at.clone(),
             })

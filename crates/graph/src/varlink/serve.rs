@@ -12,7 +12,7 @@ use tracing::debug;
 
 mod retention;
 mod tenants;
-pub use tenants::Tenancy;
+pub use tenants::{is_tenant_name, Tenancy};
 use tenants::{Refusal, Tenants};
 
 /// What every connection of a store shares.
@@ -394,10 +394,15 @@ mod service {
             Ok(Ack {})
         }
 
-        /// Make durable what `Put` took, with one barrier.
-        pub async fn sync(&self) -> Result<Ack, StorageError> {
-            self.retaining(|shared, tenant| shared.sync(tenant)).await?;
-            Ok(Ack {})
+        /// Make durable what `Put` took, with one barrier, and say how many
+        /// syncs of this tenant made layers durable: one more than before
+        /// when it put since the last.
+        pub async fn sync(&self) -> Result<Synced, StorageError> {
+            let generation = self.retaining(|shared, tenant| shared.sync(tenant)).await?;
+            Ok(Synced {
+                store: self.shared.tenants.id().to_string(),
+                generation,
+            })
         }
 
         /// Whether the store has the object `key` whole, `size` bytes long.

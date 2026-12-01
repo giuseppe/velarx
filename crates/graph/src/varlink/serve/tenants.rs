@@ -10,6 +10,7 @@
 //! tenants/<tenant>/owner      the uid that claimed the tenant
 //! tenants/<tenant>/claimed    when it last claimed, in seconds
 //! tenants/<tenant>/generation how many syncs made its layers durable
+//! tenants/<tenant>/lock       flock: one change of its generation at a time
 //! tenants/<tenant>/keep       what its last collection kept, a key a line
 //! tenants/<tenant>/live       what its last sweep named, a key a line
 //! tenants/<tenant>/put-ID     what a put took, before it linked anything
@@ -82,7 +83,7 @@ const NAME_MAX: usize = 64;
 
 /// Whether `name` can name a tenant: letters, digits, `-` and `_`, as the
 /// ids of the markers are, and a directory name that leads nowhere else.
-pub fn valid_name(name: &str) -> bool {
+pub fn is_tenant_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= NAME_MAX
         && name
@@ -342,9 +343,10 @@ impl Tenants {
     }
 
     /// Make the journal of `tenant` durable: what it names was put and the
-    /// barrier of the store came after it.  Whether it had a file that was
-    /// not durable yet, which is what makes a generation.
-    pub(super) fn sync_journal(&self, tenant: &str) -> io::Result<bool> {
+    /// barrier of the store came after it.  When it had a file that was not
+    /// durable yet the generation of the tenant is one more, and durable
+    /// too; its generation.
+    pub(super) fn sync_journal(&self, tenant: &str) -> io::Result<u64> {
         let dir = self.tenant_dir(tenant);
         let mut dirty = false;
         for file in self.journal_files(tenant)? {
@@ -356,10 +358,20 @@ impl Tenants {
             std::fs::rename(&file, dir.join(format!("synced-{id}")))?;
             dirty = true;
         }
-        if dirty {
-            sync_dir(&dir)?;
+        if !dirty {
+            return self.generation(tenant);
         }
-        Ok(dirty)
+        sync_dir(&dir)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("lock"))?;
+        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+        let generation = self.generation(tenant)? + 1;
+        write_state(&dir.join("generation"), generation.to_string().as_bytes())?;
+        Ok(generation)
     }
 
     /// Forget `tenant`: what the store kept of it is removed, the lock held
@@ -397,7 +409,7 @@ impl Tenants {
     /// room for it, and give its generation.  A tenant of another user, or
     /// one more than the store keeps, is refused.
     pub(super) fn claim(&self, tenant: &str, uid: u32) -> Result<u64, Refusal> {
-        if !valid_name(tenant) {
+        if !is_tenant_name(tenant) {
             return Err(Refusal::BadName(format!(
                 "`{tenant}` is no name of a tenant: 1 to {NAME_MAX} letters, digits, - or _"
             )));
@@ -469,7 +481,7 @@ mod tests {
     #[test]
     fn names_are_ids_and_lead_nowhere_else() {
         for ok in ["a", "9", "A_b-c", &"x".repeat(NAME_MAX)] {
-            assert!(valid_name(ok), "{ok}");
+            assert!(is_tenant_name(ok), "{ok}");
         }
         for bad in [
             "",
@@ -482,7 +494,7 @@ mod tests {
             "é",
             &"x".repeat(NAME_MAX + 1),
         ] {
-            assert!(!valid_name(bad), "{bad:?}");
+            assert!(!is_tenant_name(bad), "{bad:?}");
         }
     }
 
@@ -576,8 +588,8 @@ mod tests {
         assert_eq!(a.journal, keys(&["x", "y", "z"]));
         assert!(a.keep.is_empty() && a.live.is_empty());
         // (a journal made durable is the same journal)
-        assert!(tenants.sync_journal("a").unwrap());
-        assert!(!tenants.sync_journal("a").unwrap());
+        assert_eq!(tenants.sync_journal("a").unwrap(), 1);
+        assert_eq!(tenants.sync_journal("a").unwrap(), 1);
         assert_eq!(tenants.load("a").unwrap(), a);
         // a declaration keeps its sets and ends the journal; b is not touched
         let declared = Tenant {
@@ -630,5 +642,33 @@ mod tests {
                 .starts_with("user 1234, generation 0, last claim 20"),
             "{status:?}"
         );
+    }
+
+    #[test]
+    fn a_generation_grows_with_a_sync_that_put_and_stays_for_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenants = Tenants::open(&Tenancy {
+            state_dir: dir.path().to_path_buf(),
+            tenants: 4,
+        })
+        .unwrap();
+        tenants.claim("a", 1).unwrap();
+        tenants.claim("b", 1).unwrap();
+        // (a sync of nothing is the generation it was)
+        assert_eq!(tenants.sync_journal("a").unwrap(), 0);
+        tenants.journal("a", &keys(&["x"])).unwrap();
+        tenants.journal("a", &keys(&["y"])).unwrap();
+        // (two puts, one sync: one more)
+        assert_eq!(tenants.sync_journal("a").unwrap(), 1);
+        assert_eq!(tenants.sync_journal("a").unwrap(), 1);
+        tenants.journal("a", &keys(&["z"])).unwrap();
+        assert_eq!(tenants.sync_journal("a").unwrap(), 2);
+        // the other tenant has its own, and a claim says it
+        assert_eq!(tenants.sync_journal("b").unwrap(), 0);
+        assert_eq!(tenants.claim("a", 1).unwrap(), 2);
+        assert_eq!(tenants.claim("b", 1).unwrap(), 0);
+        // (a declaration ends the journal, not the count)
+        tenants.declare("a", &Tenant::default()).unwrap();
+        assert_eq!(tenants.sync_journal("a").unwrap(), 2);
     }
 }

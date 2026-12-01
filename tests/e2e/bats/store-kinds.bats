@@ -211,6 +211,25 @@ sh2 () { engine second "$@"; }
     stop_engine second
 }
 
+# setting ENGINE NAME: the value of a setting of the database of the daemon ENGINE, or nothing
+setting () {
+    python3 -I -c 'import sqlite3, sys
+r = sqlite3.connect("file:%s?mode=ro" % sys.argv[1], uri=True).execute("select value from store_settings where key = ?", (sys.argv[2],)).fetchone()
+print(r[0] if r else "")' "$WORKDIR/$1-store/db.sqlite" "$2"
+}
+
+@test "the engine records the store and its generation with the rows of a pull" {
+    command -v python3 > /dev/null || skip "no python3"
+    start_engine recorder
+    check "no store is recorded before a pull" "" "$(setting recorder store.remote)"
+    engine recorder image pull --tls-verify=false "$IMAGE" > "$WORKDIR/pull.out" 2>&1 || { cat "$WORKDIR/pull.out" >&2; return 1; }
+    local generation
+    generation=$(setting recorder store.generation)
+    check_match "its generation, after a pull" "^[1-9][0-9]*$" "$generation"
+    check "the store counted it for this engine" "$generation" "$(cat "$WORKDIR/socket-store/serve/tenants/$(setting recorder store)/generation")"
+    stop_engine recorder
+}
+
 @test "a tenant whose engine is gone for good is forgotten by the store's own command" {
     start_daemon socket
     start_second
