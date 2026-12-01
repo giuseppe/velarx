@@ -290,7 +290,12 @@ YAML
     [ $? = 7 ] || fail "kubectl exec did not give the exit code 7"
     echo "kubectl exec (output, stdin, exit code)"
 
-    echo ping-attach | timeout 30 kubectl attach -i cat > "$W/attach.out" 2> "$W/attach.err"
+    # (without stdinOnce an attach ends with the input of its client, as containerd's
+    # does: what the container writes after that is not passed on, so the input stays
+    # open until the echo came back; the output file is read while it is written)
+    # shellcheck disable=SC2094
+    { echo ping-attach; wait_for 30 grep -qx ping-attach "$W/attach.out"; } |
+        timeout 30 kubectl attach -i cat > "$W/attach.out" 2> "$W/attach.err"
     [ "$(cat "$W/attach.out")" = ping-attach ] || fail "kubectl attach -i printed '$(cat "$W/attach.out")' and said '$(cat "$W/attach.err")'"
     echo "kubectl attach (stdin and stdout)"
 
