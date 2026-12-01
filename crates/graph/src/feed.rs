@@ -12,7 +12,7 @@
 //! plan of the layer is made) and it receives the bytes in the files of its
 //! own staging session (`Stage`).
 //!
-//! The flow of [`StorageDriver::pull`]:
+//! The flow of [`crate::LayerStore::pull`]:
 //!
 //! 1. the driver opens its pull ([`PullFeed::begin`]: the engine holds a
 //!    hold on it while it lives);
@@ -83,7 +83,7 @@ pub struct FeedLayer {
     /// The chain id of the layer below it in the image, none for the first:
     /// the one the layer is made on.
     pub parent: Option<Digest>,
-    /// The driver already has the layer (`StorageDriver::has_layers`): it is
+    /// The driver already has the layer (`LayerStore::has_layers`): it is
     /// in the list so that every layer knows its parent when only some are
     /// missing, and nothing of it is fetched.
     pub stored: bool,
@@ -302,7 +302,7 @@ pub trait PullFeed: Send + Sync {
 
 /// Prove the diff id of a pulled layer by reading it back from the driver that
 /// stores it: the tar stream is rebuilt from the layer's table of contents and
-/// tar-split with the bytes of its files that [`StorageDriver::read_objects`]
+/// tar-split with the bytes of its files that [`crate::LayerStore::read_objects`]
 /// gives, and hashed.  This is the proof of a driver that is not in the
 /// engine's process: what the proof must show is what the driver *stored*, not
 /// what the engine fetched, so the engine's replay of the fetch cannot stand in
@@ -311,7 +311,7 @@ pub trait PullFeed: Send + Sync {
 /// published.  A layer whose files are not all there yet (a lazy one) cannot be
 /// proved, and is refused.  Blocks: call it on a thread that may.
 pub fn prove_by_read_back(
-    driver: Arc<dyn crate::StorageDriver>,
+    driver: Arc<dyn crate::LayerStore>,
     layer: &LayerDone,
 ) -> DriverResult<()> {
     let objects = Arc::new(crate::DriverObjects::new(Arc::clone(&driver)));
@@ -513,7 +513,7 @@ pub struct Settlement {
     pub verdict: Verdict,
 }
 
-/// What [`StorageDriver::pull`] gives back.
+/// What [`crate::LayerStore::pull`] gives back.
 pub struct Pulled {
     /// The layers pulled, settled, in the order they were completed.
     pub layers: Vec<LayerDone>,

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Asking a driver which layers nothing uses, a batch at a time.
 //!
-//! [`StorageDriver::lock_unused_layers`] holds a descriptor for each layer it
+//! [`LayerStore::lock_unused_layers`] holds a descriptor for each layer it
 //! finds unused, until the caller is done with the layer.  Every caller that
 //! removes many layers goes through [`unused_batches`], so that none holds
 //! more than [`LOCK_BATCH`] of them at once: a removal of more layers than the
 //! limit of open files goes in turns instead of failing with `EMFILE`, and
 //! every such path answers for a layer in use the same way.
 
-use crate::{DriverResult, Hold, StorageDriver};
+use crate::{DriverResult, Hold, LayerStore};
 use velarx_db::LayerKey;
 
 /// The most layers a caller holds the lock of at once: far below the soft
@@ -30,7 +30,7 @@ pub struct UnusedBatch<T> {
 
 /// The batches of `items`, in order ([`unused_batches`]).
 pub struct UnusedBatches<'a, T, K> {
-    driver: &'a dyn StorageDriver,
+    driver: &'a dyn LayerStore,
     items: std::vec::IntoIter<T>,
     key: K,
 }
@@ -40,7 +40,7 @@ pub struct UnusedBatches<'a, T, K> {
 /// failure to tell is the error of its batch: the caller stops, nothing is
 /// removed on a guess.
 pub fn unused_batches<T, K: Fn(&T) -> Option<LayerKey>>(
-    driver: &dyn StorageDriver,
+    driver: &dyn LayerStore,
     items: Vec<T>,
     key: K,
 ) -> UnusedBatches<'_, T, K> {

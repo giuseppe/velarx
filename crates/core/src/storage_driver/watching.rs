@@ -26,9 +26,9 @@ impl Watching {
 }
 
 forward_storage_driver! {
-    impl StorageDriver for Watching {
+    impl LayerStore for Watching {
         inner: inner;
-        forward: [name graph_name graph_data status pull has_layers repair remake_staged read_objects open_object objects_in_order remove_image image_volume_create mounts image_view leftovers check writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view is_root_of usage lock_unused_layers];
+        forward: [name graph_name status pull has_layers repair remake_staged stage verify_staged commit_staged read_objects open_object objects_in_order remove_image image_view leftovers check usage lock_unused_layers];
         fn capabilities(&self) -> &Capabilities {
             &self.caps
         }
@@ -39,5 +39,12 @@ forward_storage_driver! {
                 .push(keep.clone());
             self.inner.collect(keep)
         }
+    }
+}
+
+forward_storage_driver! {
+    impl ContainerRoots for Watching {
+        inner: inner;
+        forward: [graph_data image_volume_create mounts writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view is_root_of];
     }
 }

@@ -11,7 +11,7 @@
 //! the same tree gives the same stream.
 //!
 //! This is the reading of the upper directory of an overlay: it is behind
-//! `StorageDriver::diff` and `changes` of the `composefs` driver; the engine
+//! `ContainerRoots::diff` and `changes` of the `composefs` driver; the engine
 //! calls it on a container's layer itself only for a squash (`record`, and
 //! `overlay_marks` in the build's merge, on the directory that
 //! `WritableDiff::directory` gives).  What does not depend on the

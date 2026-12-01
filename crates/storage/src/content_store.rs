@@ -498,7 +498,7 @@ impl FileStore {
 
 /// Where the bytes of the objects of a store are read back from: the file
 /// store itself, or a storage driver that holds them (the read-back seam of
-/// `velarx_graph::StorageDriver::read_objects`).  What reads the content of
+/// `velarx_graph::LayerStore::read_objects`).  What reads the content of
 /// a stored layer (the tar of a push, a save, an export) takes this, never a
 /// path of the engine's own store.
 pub trait ObjectOpener: Send + Sync {

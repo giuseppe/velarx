@@ -3,7 +3,7 @@
 //! keeps its pid from naming another process, and its root tells that it is
 //! the container's.
 
-use crate::storage_driver::{StorageDriver, Writable};
+use crate::storage_driver::{ContainerRoots, Writable};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -18,7 +18,7 @@ pub enum ContainerRoot<'a> {
     /// or a directory of the driver, which may be a new mount at every
     /// start), else the driver tells whether a process has it as its root
     /// (an overlay tells the mount of the root).
-    Writable(&'a dyn StorageDriver, &'a Writable, &'a Path),
+    Writable(&'a dyn ContainerRoots, &'a Writable, &'a Path),
     /// A bind of this directory (`--rootfs`): the root of the process is
     /// that directory.
     Bind(&'a Path),
@@ -29,7 +29,7 @@ impl<'a> ContainerRoot<'a> {
     /// root file system the driver made of its writable layer `w`.
     pub fn of(
         rootfs: Option<&'a crate::container::RootfsDir>,
-        driver: &'a dyn StorageDriver,
+        driver: &'a dyn ContainerRoots,
         w: &'a Writable,
         mon_dir: &'a Path,
     ) -> Self {
@@ -148,6 +148,7 @@ pub fn open_container_root(pid: i32, root: ContainerRoot<'_>) -> io::Result<Owne
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage_driver::StorageDriver;
 
     async fn driver(dir: &Path) -> std::sync::Arc<dyn StorageDriver> {
         std::sync::Arc::new(crate::storage_driver::composefs::driver_for_tests(dir).await)
@@ -176,9 +177,16 @@ mod tests {
     }
 
     velarx_graph::forward_storage_driver! {
-        impl StorageDriver for CannotTell {
+        impl LayerStore for CannotTell {
             inner: inner;
-            forward: [name graph_name capabilities graph_data status pull has_layers repair remake_staged read_objects open_object objects_in_order collect remove_image image_volume_create mounts image_view leftovers check writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view usage lock_unused_layers];
+            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged read_objects open_object objects_in_order collect remove_image image_view leftovers check usage lock_unused_layers];
+        }
+    }
+
+    velarx_graph::forward_storage_driver! {
+        impl ContainerRoots for CannotTell {
+            inner: inner;
+            forward: [graph_data image_volume_create mounts writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view];
             fn is_root_of(&self, _w: &Writable, _proc_dir: &Path) -> velarx_graph::DriverResult<bool> {
                 Err(velarx_graph::DriverError::of(
                     "test",

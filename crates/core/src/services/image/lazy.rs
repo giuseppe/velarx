@@ -3,14 +3,14 @@
 //! the layers once their files are staged.
 
 use super::*;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use velarx_content::fetcher::fetch::FileKind;
-use velarx_content::pull::commit::ImageStep;
+use velarx_content::pull::commit::{ImageStep, Refusal};
 use velarx_content::pull::staged::{StagedPull, Staging};
 use velarx_content::pull::{layer_commit, LayerDone};
 use velarx_db::LayerKey;
 use velarx_fuse::LazyFileFetcher;
-use velarx_graph::Inlining;
+use velarx_graph::{Inlining, StagedCommit, StagedLayer, StagedRefusal, StagedVerified};
 use velarx_registry::auth::RegistryAccess;
 
 /// The files fetched together by the retrieval, at most.
@@ -693,9 +693,10 @@ impl ImageService {
     ///
     /// 1. the files are written to the disk if `[storage] sync` says (one
     ///    `syncfs`: they are complete and sealed, nothing in progress is
-    ///    synced) and then linked into `objects/` with the very inode;
-    /// 2. the EROFS image of the layer is renamed into `composefs/` (inside
-    ///    the same two barriers);
+    ///    synced) and then linked into the store by the driver, with the
+    ///    very inode it measured;
+    /// 2. the driver renames the staged EROFS image of the layer into the
+    ///    store (inside the same two barriers);
     /// 3. one transaction records the layer, with no diff id: nothing claims
     ///    the stream before a recreation of it checks one.
     ///
@@ -969,44 +970,39 @@ impl ImageService {
     }
 
     /// The staging phase of [`LazyEngine::link_files`]: every staged file
-    /// and image is verified (once), with no lock held; the locked part
-    /// ([`LazyEngine::link_verified`]) only links, renames and syncs.
+    /// and image is verified (once) by the driver, with no lock held; the
+    /// locked part ([`LazyEngine::link_verified`]) only links, renames and
+    /// syncs.
     async fn verify_files(
         &self,
         layers: &[LazyLayer],
         digests: Vec<String>,
         images: Vec<&LazyLayer>,
     ) -> ImageResult<StagedFiles> {
-        let store = self.file_store.clone();
-        let fsverity = self.fsverity;
+        let storage = self.storage.clone();
         let area = self.staging_area();
         let dirs: Vec<PathBuf> = layers.iter().map(|l| area.layer_files(&l.key)).collect();
-        let objects = area.objects_stand_in();
         // (a layer whose image holds a file has no object of it to give:
         // its staged copy goes with its staging, which its commit removes)
         let owners: Vec<_> = layers.iter().map(LazyLayer::objects).collect();
-        let images: Vec<StagedImageOf> = images
-            .into_iter()
-            .filter_map(|l| {
-                let at = layers.iter().position(|o| o.key == l.key)?;
-                Some((
-                    at,
-                    l.key.file_stem(),
-                    l.key.digest().alg(),
-                    l.meta.erofs.clone(),
-                ))
+        let mut layers: Vec<StagedLayer> = layers
+            .iter()
+            .map(|l| StagedLayer {
+                key: l.key,
+                wanted: Vec::new(),
+                image: images
+                    .iter()
+                    .any(|i| i.key == l.key)
+                    .then(|| l.meta.erofs.clone()),
             })
             .collect();
         tokio::task::spawn_blocking(move || {
             let wanted = wanted_by_staging(&owners, &dirs, digests);
-            let verified = verify_staged(&dirs, &wanted, &store, fsverity, &images, &objects)?;
-            Ok::<_, ImageError>(StagedFiles {
-                dirs,
-                wanted,
-                images,
-                objects,
-                verified,
-            })
+            for (layer, wanted) in layers.iter_mut().zip(wanted) {
+                layer.wanted = wanted;
+            }
+            let verified = storage.verify_staged(&layers)?;
+            Ok::<_, ImageError>(StagedFiles { layers, verified })
         })
         .await
         .map_err(|e| ImageError::Storage(e.to_string()))?
@@ -1023,37 +1019,39 @@ impl ImageService {
         keep: Vec<LayerDone>,
         held: H,
     ) -> ImageResult<(Vec<velarx_storage::Object>, H)> {
-        let store = self.file_store.clone();
+        let storage = self.storage.clone();
         let (placed, held) = blocking_holding(held, move || {
-            let StagedFiles {
-                dirs,
-                wanted,
-                images,
-                objects,
-                verified,
-            } = staged;
-            place_staged(verified, &dirs, &wanted, &store, &images, &objects, &keep)
+            let StagedFiles { layers, verified } = staged;
+            storage.commit_staged(&layers, verified, &keep)
         })
         .await?;
-        let (done, steps, refused) = placed?;
+        let StagedCommit {
+            objects,
+            images,
+            refused,
+        } = placed?;
         // (a file that is gone, has wrong bytes or lacks the seal the store
         // asks for fails the completion, naming the fetcher that staged it)
         // (a file whose name is gone because another completion committed it
         // is in the store, and is no failure)
-        let refused: Vec<Refused> = refused
+        let refused: Vec<StagedRefusal> = refused
             .into_iter()
-            .filter(|r| !(r.why == GONE && self.file_store.contains(&r.key)))
+            .filter(|r| !(r.why == Refusal::Missing && self.file_store.contains(&r.key)))
             .collect();
-        if let Some(Refused { at, key, why }) = refused.first() {
+        if let Some(StagedRefusal { at, key, why }) = refused.first() {
             let layer = &layers[*at].key;
             let by = self.lazy_fetcher_of(layer, key).await;
+            let why = match why {
+                Refusal::Missing => "it is gone",
+                Refusal::Wrong(why) => why,
+            };
             return Err(ImageError::Contradicted(format!(
                 "the file {key} of layer {layer}{}: {why}",
                 by.map(|f| format!(", staged by the fetcher {f}"))
                     .unwrap_or_default()
             )));
         }
-        for step in steps {
+        for step in images {
             match step {
                 ImageStep::Moved => {}
                 ImageStep::Wrong => {
@@ -1069,7 +1067,7 @@ impl ImageService {
                 }
             }
         }
-        Ok((done, held))
+        Ok((objects, held))
     }
 
     /// Exclusive for the commit of one layer, across processes: held until
@@ -1100,6 +1098,12 @@ async fn blocking_holding<H: Send + 'static, R: Send + 'static>(
     tokio::task::spawn_blocking(move || (work(), held))
         .await
         .map_err(|e| ImageError::Storage(e.to_string()))
+}
+
+/// The files of some staged layers, verified, waiting for their names.
+struct StagedFiles {
+    layers: Vec<StagedLayer>,
+    verified: StagedVerified,
 }
 
 /// The files `digests` split by the staging each is asked of: of the layers
@@ -1183,206 +1187,9 @@ impl LazyFileFetcher for ImageService {
     }
 }
 
-/// Move the files of `files` (`ab/cdef...` by their fs-verity digest) into
-/// the store, each one after its content was checked against its name; the
-/// objects they are returned as are to be recorded.
-///
-/// A staged file that has fs-verity (the fetch enabled it, so nothing can
-/// open it for writing any more) is checked through the descriptor it was
-/// opened with, and that very inode gets the name of its object in the store
-/// (the fs-verity digest the kernel measures), never over an object that is
-/// there unless that one does not have the digest it is named by; its name in
-/// the staging goes after.  Any other file (no fs-verity, or another file
-/// system) is copied under no name, its fs-verity digest computed as it is
-/// copied, and the copy is linked after the barrier; its name in the staging
-/// goes too.
-#[cfg(test)]
-fn link_staged(
-    files: &std::path::Path,
-    store: &velarx_storage::FileStore,
-    fsverity: velarx_storage::VerityMode,
-) -> ImageResult<Vec<velarx_storage::Object>> {
-    use velarx_storage::Object;
-    let mut digests = Vec::new();
-    if let Ok(prefixes) = std::fs::read_dir(files) {
-        for prefix in prefixes.flatten() {
-            let Ok(entries) = std::fs::read_dir(prefix.path()) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let rel = format!(
-                    "{}/{}",
-                    prefix.file_name().to_string_lossy(),
-                    entry.file_name().to_string_lossy()
-                );
-                if let Some(named) = Object::from_rel(std::path::Path::new(&rel)) {
-                    digests.push(named.verity);
-                }
-            }
-        }
-    }
-    Ok(commit_staged(
-        &[files.to_path_buf()],
-        &[digests],
-        store,
-        fsverity,
-        &[],
-        Path::new(""),
-    )?
-    .0)
-}
-
-/// The files of some staging directories, verified, waiting for their names.
-struct StagedFiles {
-    dirs: Vec<PathBuf>,
-    wanted: Vec<Vec<String>>,
-    images: Vec<StagedImageOf>,
-    objects: PathBuf,
-    verified: velarx_content::pull::commit::Verified,
-}
-
-/// The image of a layer given to [`commit_staged`]: the index of its staging
-/// in the call, its name, its algorithm, its recorded digest.
-type StagedImageOf = (usize, String, velarx_types::digest::Algorithm, String);
-
-/// The commit of the files `wanted` (fs-verity digests; the files of
-/// `dirs[i]` are `wanted[i]`: a content is staged once, in the first layer
-/// that has it, and is asked of that staging only): checked and linked by
-/// `velarx_content::pull::commit::commit_layer`, the one routine that gives a
-/// staged file its name in the store.  The objects in the store are returned;
-/// one that is not there is the caller's to find.
-#[cfg(test)]
-fn commit_staged(
-    dirs: &[PathBuf],
-    wanted: &[Vec<String>],
-    store: &velarx_storage::FileStore,
-    fsverity: velarx_storage::VerityMode,
-    images: &[StagedImageOf],
-    objects: &Path,
-) -> ImageResult<Placed> {
-    let verified = verify_staged(dirs, wanted, store, fsverity, images, objects)?;
-    place_staged(verified, dirs, wanted, store, images, objects, &[])
-}
-
-/// The staging phase of [`commit_staged`]: every file is checked and
-/// verified, once, and the staged images against what the layers recorded.
-/// No lock is needed, and none is held by the caller: the reads and hashes
-/// of a commit are all here.
-fn verify_staged(
-    dirs: &[PathBuf],
-    wanted: &[Vec<String>],
-    store: &velarx_storage::FileStore,
-    fsverity: velarx_storage::VerityMode,
-    images: &[StagedImageOf],
-    objects: &Path,
-) -> ImageResult<velarx_content::pull::commit::Verified> {
-    let stagings = stagings_of(dirs, wanted, images, objects);
-    velarx_content::pull::commit::verify_layers(&stagings, store, fsverity.manager().as_ref())
-        .map_err(|e| ImageError::Storage(e.to_string()))
-}
-
-/// The staging directories of a commit.
-fn stagings_of<'a>(
-    dirs: &'a [PathBuf],
-    wanted: &[Vec<String>],
-    images: &'a [StagedImageOf],
-    objects: &'a Path,
-) -> Vec<velarx_content::pull::commit::Staging<'a>> {
-    use velarx_content::pull::commit::{StagedImage, Staging, Want};
-    dirs.iter()
-        .enumerate()
-        .map(|(i, dir)| Staging {
-            dir,
-            wants: wanted[i]
-                .iter()
-                .filter_map(|d| velarx_types::digest::Digest::parse_fsverity(d).ok())
-                .map(|digest| Want::by_verity(&digest, None))
-                .collect(),
-            image: images
-                .iter()
-                .find(|(at, ..)| *at == i)
-                .map(|(_, stem, alg, recorded)| StagedImage {
-                    objects,
-                    stem,
-                    alg: *alg,
-                    recorded,
-                }),
-        })
-        .collect()
-}
-
-/// What [`place_staged`] did: the objects in the store, the steps of the
-/// images, the files it refused, and the files the store had already.
-type Placed = (Vec<velarx_storage::Object>, Vec<ImageStep>, Vec<Refused>);
-
-/// The locked phase of [`commit_staged`]: the names, and nothing that reads,
-/// hashes or copies.
-fn place_staged(
-    verified: velarx_content::pull::commit::Verified,
-    dirs: &[PathBuf],
-    wanted: &[Vec<String>],
-    store: &velarx_storage::FileStore,
-    images: &[StagedImageOf],
-    objects: &Path,
-    keep: &[LayerDone],
-) -> ImageResult<Placed> {
-    use velarx_content::pull::commit::{commit_verified, Refusal};
-    let stagings = stagings_of(dirs, wanted, images, objects);
-    // (the files of the layers are written between the links and the barrier
-    // of the store, as the images are)
-    let mut write = |_: &[velarx_content::pull::commit::Linked]| {
-        for done in keep {
-            done.write_files(velarx_db::layer_files::root_of(store.root()))?;
-        }
-        Ok(!keep.is_empty())
-    };
-    let linked = commit_verified(&stagings, verified, store, Some(&mut write))
-        .map_err(|e| ImageError::Storage(e.to_string()))?;
-    let steps = linked.iter().filter_map(|l| l.image.clone()).collect();
-    // (the files of fetchers the commit refused)
-    let refused = linked
-        .iter()
-        .enumerate()
-        .flat_map(|(at, l)| {
-            let wants = &stagings[at].wants;
-            l.refused.iter().map(move |(i, why)| Refused {
-                at,
-                key: wants[*i].key.clone(),
-                why: match why {
-                    Refusal::Missing => GONE.to_string(),
-                    Refusal::Wrong(why) => why.clone(),
-                },
-            })
-        })
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    Ok((
-        linked
-            .into_iter()
-            .flat_map(|l| l.objects)
-            .map(|(_, o)| o)
-            .filter(|o| seen.insert(o.verity.clone()))
-            .collect(),
-        steps,
-        refused,
-    ))
-}
-
-/// Why the commit refused a file whose staged name is not there.
-const GONE: &str = "it is gone";
-
-/// A file a fetcher staged that the commit refused: the place of its layer
-/// among the staging directories, its key, and why.
-struct Refused {
-    at: usize,
-    key: String,
-    why: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::MetadataExt;
     use velarx_content::fetcher::fetch::Urgency;
 
     /// The locks of a commit are let go when the thread that links ends, not
@@ -1670,289 +1477,6 @@ mod tests {
         service.require_covered(&layers).await.unwrap();
     }
 
-    /// A directory of a file system with fs-verity (VELARX_VERITY_DIR).
-    fn verity_dir() -> Option<tempfile::TempDir> {
-        let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
-            eprintln!("VELARX_VERITY_DIR not set: skipped");
-            return None;
-        };
-        Some(tempfile::tempdir_in(dir).unwrap())
-    }
-
-    fn objects_store(dir: std::path::PathBuf) -> FileStore {
-        FileStore::new(dir).unwrap()
-    }
-
-    fn with_verity(path: &std::path::Path) {
-        velarx_storage::FsVerityManager::with_config(velarx_storage::FsVerityConfig {
-            required: true,
-            ..Default::default()
-        })
-        .enable(path)
-        .unwrap();
-    }
-
-    fn written(path: &std::path::Path) -> std::io::Result<()> {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(path)?
-            .write_all(b"evil")
-    }
-
-    #[test]
-    fn staged_files_are_copied_when_they_have_no_verity() {
-        let tmp = tempfile::tempdir().unwrap();
-        let staging = FileStore::new(tmp.path().join("staging/files")).unwrap();
-        let store = objects_store(tmp.path().join("store/objects"));
-        let good = staging
-            .put(velarx_types::digest::Algorithm::Sha256, b"a staged file")
-            .unwrap();
-        let known = staging
-            .put(
-                velarx_types::digest::Algorithm::Sha256,
-                b"a file the store has",
-            )
-            .unwrap();
-        store
-            .put(
-                velarx_types::digest::Algorithm::Sha256,
-                b"a file the store has",
-            )
-            .unwrap();
-        // a file that is not what its name says
-        let bad = format!("fsverity-sha256-12:{}", "ab".repeat(32));
-        let bad_path = staging.local_path(&bad).unwrap();
-        std::fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
-        std::fs::write(&bad_path, b"not that").unwrap();
-
-        link_staged(&tmp.path().join("staging/files"), &store, VerityMode::Off).unwrap();
-        let copy = store
-            .get_path(&good)
-            .expect("the staged file is in the store");
-        assert_eq!(std::fs::read(&copy).unwrap(), b"a staged file");
-        // a copy of its own (its pool name goes with the link: the file is
-        // the store's)
-        assert!(staging.get_path(&good).is_none());
-        assert!(store.get_path(&bad).is_none(), "an unchecked file went in");
-        // the store's own file is not replaced
-        assert!(staging.get_path(&known).is_none());
-        assert_eq!(
-            std::fs::read(store.get_path(&known).unwrap()).unwrap(),
-            b"a file the store has"
-        );
-        // again: nothing to do
-        link_staged(&tmp.path().join("staging/files"), &store, VerityMode::Off).unwrap();
-    }
-
-    /// Where fs-verity is required a file without it takes no name in the
-    /// store: a file system that cannot have it is an error, and the file
-    /// stays in the pool.
-    #[test]
-    fn a_required_fs_verity_that_cannot_be_enabled_gives_no_name() {
-        let tmp = tempfile::tempdir_in("/dev/shm").unwrap();
-        let staging = FileStore::new(tmp.path().join("staging/files")).unwrap();
-        let store = objects_store(tmp.path().join("store/objects"));
-        let digest = staging
-            .put(velarx_types::digest::Algorithm::Sha256, b"a staged file")
-            .unwrap();
-        let err = link_staged(
-            &tmp.path().join("staging/files"),
-            &store,
-            VerityMode::Require,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("fs-verity is required"), "{err}");
-        assert!(!store.contains_local(&digest));
-        assert!(staging.get_path(&digest).is_some());
-        // without the requirement the file takes its name
-        link_staged(&tmp.path().join("staging/files"), &store, VerityMode::On).unwrap();
-        assert!(store.contains_local(&digest));
-    }
-
-    #[test]
-    fn a_committed_file_cannot_be_written_from_the_staging() {
-        let Some(tmp) = verity_dir() else { return };
-        let staging = FileStore::new(tmp.path().join("staging/files")).unwrap();
-        let store = objects_store(tmp.path().join("store/objects"));
-        let digest = staging
-            .put(velarx_types::digest::Algorithm::Sha256, b"a staged file")
-            .unwrap();
-        let staged = staging.get_path(&digest).unwrap();
-        with_verity(&staged);
-        let reader = std::fs::File::open(&staged).unwrap();
-        let ino = std::fs::metadata(&staged).unwrap().ino();
-
-        let objects =
-            link_staged(&tmp.path().join("staging/files"), &store, VerityMode::On).unwrap();
-        let committed = store.get_path(&digest).unwrap();
-        assert_eq!(std::fs::metadata(&committed).unwrap().ino(), ino);
-        assert!(staging.get_path(&digest).is_none(), "the staging keeps it");
-        assert_eq!(objects.len(), 1);
-        assert_eq!(objects[0].verity, digest);
-        // the kernel measures the digest it is named by
-        assert!(objects[0].checked);
-        assert_eq!(committed, store.object_path(&objects[0]));
-        // the new name, and the descriptor from before (by /proc)
-        let by_fd = velarx_sys::fd::proc_path(&reader);
-        for path in [&by_fd, &committed] {
-            let e = written(path).unwrap_err();
-            assert!(
-                matches!(
-                    e.raw_os_error(),
-                    Some(libc::EPERM | libc::EACCES | libc::ETXTBSY)
-                ),
-                "{path:?}: {e}"
-            );
-        }
-        let mut ro = &reader;
-        let mut content = Vec::new();
-        std::io::Read::read_to_end(&mut ro, &mut content).unwrap();
-        assert_eq!(content, b"a staged file");
-        assert!(std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&committed)
-            .is_err());
-    }
-
-    /// A staged file without fs-verity is copied, and the copy gets it:
-    /// its object is the one the kernel measures, read-only.
-    #[test]
-    fn a_copy_gets_fs_verity() {
-        let Some(tmp) = verity_dir() else { return };
-        let staging = FileStore::new(tmp.path().join("staging/files")).unwrap();
-        let store = objects_store(tmp.path().join("store/objects"));
-        let digest = staging
-            .put(
-                velarx_types::digest::Algorithm::Sha256,
-                b"a staged file without fs-verity",
-            )
-            .unwrap();
-        let objects =
-            link_staged(&tmp.path().join("staging/files"), &store, VerityMode::On).unwrap();
-        assert_eq!(objects.len(), 1);
-        assert!(objects[0].checked, "the copy has no fs-verity");
-        let committed = store.get_path(&digest).unwrap();
-        let mode = std::os::unix::fs::PermissionsExt::mode(
-            &std::fs::metadata(&committed).unwrap().permissions(),
-        );
-        assert_eq!(mode & 0o777, 0o444);
-    }
-
-    /// A file with another name than the staging's is not what a fetcher
-    /// was asked to stage: it is refused, and the store takes none of it.
-    #[test]
-    fn a_staged_file_with_another_name_is_refused() {
-        let Some(tmp) = verity_dir() else { return };
-        let staging = FileStore::new(tmp.path().join("staging/files")).unwrap();
-        let store = objects_store(tmp.path().join("store/objects"));
-        let digest = staging
-            .put(
-                velarx_types::digest::Algorithm::Sha256,
-                b"a staged file with two names",
-            )
-            .unwrap();
-        let staged = staging.get_path(&digest).unwrap();
-        with_verity(&staged);
-        let other = tmp.path().join("workers-name");
-        std::fs::hard_link(&staged, &other).unwrap();
-        let objects =
-            link_staged(&tmp.path().join("staging/files"), &store, VerityMode::On).unwrap();
-        assert!(objects.is_empty());
-        assert!(store.get_path(&digest).is_none());
-        assert_eq!(
-            std::fs::read(&other).unwrap(),
-            b"a staged file with two names"
-        );
-    }
-
-    #[test]
-    fn a_file_the_store_has_is_kept_and_the_staged_one_goes() {
-        let Some(tmp) = verity_dir() else { return };
-        let staging = FileStore::new(tmp.path().join("staging/files")).unwrap();
-        let store = objects_store(tmp.path().join("store/objects"));
-        let digest = staging
-            .put(velarx_types::digest::Algorithm::Sha256, b"the same content")
-            .unwrap();
-        with_verity(&staging.get_path(&digest).unwrap());
-        store
-            .put(velarx_types::digest::Algorithm::Sha256, b"the same content")
-            .unwrap();
-        let before = std::fs::metadata(store.get_path(&digest).unwrap())
-            .unwrap()
-            .ino();
-        assert_ne!(
-            before,
-            std::fs::metadata(staging.get_path(&digest).unwrap())
-                .unwrap()
-                .ino()
-        );
-        link_staged(&tmp.path().join("staging/files"), &store, VerityMode::On).unwrap();
-        assert_eq!(
-            std::fs::metadata(store.get_path(&digest).unwrap())
-                .unwrap()
-                .ino(),
-            before
-        );
-        assert!(staging.get_path(&digest).is_none());
-    }
-
-    #[test]
-    fn commits_of_the_same_files_in_parallel() {
-        for verity in [false, true] {
-            let tmp = if verity {
-                let Some(tmp) = verity_dir() else { continue };
-                tmp
-            } else {
-                tempfile::tempdir().unwrap()
-            };
-            let mode = if verity {
-                VerityMode::On
-            } else {
-                VerityMode::Off
-            };
-            let staging = FileStore::new(tmp.path().join("staging/files")).unwrap();
-            let store = objects_store(tmp.path().join("store/objects"));
-            let mut contents = Vec::new();
-            for i in 0..40 {
-                let data = format!("file number {i}").repeat(i * 50 + 1);
-                let digest = staging
-                    .put(velarx_types::digest::Algorithm::Sha256, data.as_bytes())
-                    .unwrap();
-                if verity {
-                    with_verity(&staging.get_path(&digest).unwrap());
-                }
-                contents.push((digest, data));
-            }
-            let files = tmp.path().join("staging/files");
-            std::thread::scope(|s| {
-                for _ in 0..8 {
-                    s.spawn(|| {
-                        link_staged(&files, &store, mode).unwrap();
-                    });
-                }
-            });
-            for (digest, data) in &contents {
-                let path = store.get_path(digest).expect("committed");
-                assert_eq!(std::fs::read(&path).unwrap(), data.as_bytes());
-            }
-            let leftovers = std::fs::read_dir(tmp.path().join("store/objects"))
-                .unwrap()
-                .flatten()
-                .flat_map(|d| {
-                    if d.path().is_dir() {
-                        std::fs::read_dir(d.path()).unwrap().flatten().collect()
-                    } else {
-                        vec![d]
-                    }
-                })
-                .filter(|e| e.file_name().to_string_lossy().starts_with('.'))
-                .count();
-            assert_eq!(leftovers, 0, "temporary files are left");
-        }
-    }
-
     /// The completion of a lazy layer whose fetcher staged other bytes, or
     /// took the file away after it said `staged`: the transfer was complete
     /// and the file is not valid, so the completion fails naming the fetcher
@@ -2228,26 +1752,6 @@ mod tests {
         assert_eq!(service.pull_profile(&id, &names).await, [file]);
         service.pull_config.lazy_profile_secs = 0;
         assert!(service.pull_profile(&id, &names).await.is_empty());
-    }
-
-    #[test]
-    fn a_link_in_the_staging_is_not_committed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = objects_store(tmp.path().join("store/objects"));
-        let data = b"what the link points to";
-        let digest =
-            velarx_storage::fsverity_digest_of(velarx_types::digest::Algorithm::Sha256, data);
-        let outside = tmp.path().join("outside");
-        std::fs::write(&outside, data).unwrap();
-        let staged = tmp.path().join("staging/files");
-        let path = FileStore::new(&staged)
-            .unwrap()
-            .local_path(&digest)
-            .unwrap();
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(&outside, &path).unwrap();
-        link_staged(&staged, &store, VerityMode::Off).unwrap();
-        assert!(!store.contains_local(&digest));
     }
 
     /// Which layers of a lazy image the store has is the storage driver's

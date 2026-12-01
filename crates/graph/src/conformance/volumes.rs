@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The image volume API of the trait ([`StorageDriver::image_volume_create`],
-//! [`StorageDriver::mounts`], [`Capabilities::volume`]) and a test-only
+//! The image volume API of the driver ([`ContainerRoots::image_volume_create`],
+//! [`ContainerRoots::mounts`], [`Capabilities::volume`]) and a test-only
 //! driver that has volumes, [`VolumeFake`]: it wraps a driver, gives the
 //! containers per-container volumes (a directory in the bundle, handed over as a
 //! descriptor, a new one at each call) and declares the ways of mapping ids it is
@@ -174,9 +174,19 @@ impl VolumeFake {
 }
 
 forward_storage_driver! {
-    impl StorageDriver for VolumeFake {
+    impl LayerStore for VolumeFake {
         inner: inner;
-        forward: [name graph_name graph_data status pull has_layers repair remake_staged read_objects open_object objects_in_order remove_image image_view leftovers check collect writable_paths writable_root writable_size writable_exists diff changes apply stopped_view is_root_of usage lock_unused_layers];
+        forward: [name graph_name status pull has_layers repair remake_staged stage verify_staged commit_staged read_objects open_object objects_in_order remove_image image_view leftovers check collect usage lock_unused_layers];
+        fn capabilities(&self) -> &Capabilities {
+            &self.caps
+        }
+    }
+}
+
+forward_storage_driver! {
+    impl ContainerRoots for VolumeFake {
+        inner: inner;
+        forward: [graph_data writable_paths writable_root writable_size writable_exists diff changes apply stopped_view is_root_of];
         fn image_volume_create(&self, req: &MountRequest<'_>) -> DriverResult<Planned> {
             let index = self.index(req)?;
             // (a mapping it cannot honour is refused now, not at a start)
@@ -221,9 +231,6 @@ forward_storage_driver! {
             }
         }
 
-        fn capabilities(&self) -> &Capabilities {
-            &self.caps
-        }
         fn writable_create(
             &self,
             w: &Writable,

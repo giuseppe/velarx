@@ -1302,9 +1302,9 @@ mod layer_tests {
     }
 
     forward_storage_driver! {
-        impl StorageDriver for Counting {
+        impl LayerStore for Counting {
             inner: inner;
-            forward: [name graph_name capabilities graph_data status pull has_layers repair remake_staged read_objects open_object objects_in_order collect remove_image image_volume_create mounts image_view leftovers check writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view is_root_of usage];
+            forward: [name graph_name capabilities status pull has_layers repair remake_staged stage verify_staged commit_staged read_objects open_object objects_in_order collect remove_image image_view leftovers check usage];
             fn lock_unused_layers(
                 &self,
                 layers: &[velarx_types::LayerKey],
@@ -1313,6 +1313,13 @@ mod layer_tests {
                     .fetch_max(layers.len(), std::sync::atomic::Ordering::Relaxed);
                 self.inner.lock_unused_layers(layers)
             }
+        }
+    }
+
+    forward_storage_driver! {
+        impl ContainerRoots for Counting {
+            inner: inner;
+            forward: [graph_data image_volume_create mounts writable_create writable_paths writable_root writable_size writable_remove writable_exists diff changes apply stopped_view is_root_of];
         }
     }
 

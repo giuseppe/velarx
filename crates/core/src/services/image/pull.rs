@@ -467,7 +467,7 @@ impl ImageService {
     /// of a TOC never stands for one pulled whole, nor the other way round.
     ///
     /// Whether a layer is in the store is the storage driver's answer
-    /// ([`StorageDriver::has_layers`], one call, one answer per position): a
+    /// ([`LayerStore::has_layers`], one call, one answer per position): a
     /// layer it has is neither fetched nor looked at again, and a
     /// driver that is not the engine's files says so by key.  The engine's own
     /// check is of its index only: an image is recorded from the table of
@@ -2248,7 +2248,7 @@ pub(super) fn per_position(asked: usize, have: Vec<bool>) -> ImageResult<Vec<boo
 }
 
 /// The layers of an image as the engine asks the driver about them
-/// ([`StorageDriver::has_layers`]): one per position of the image, in order,
+/// ([`LayerStore::has_layers`]): one per position of the image, in order,
 /// with the key each is looked up by (`keys`), its diff id (`diff_ids`, those
 /// of its configuration) and its chain id.  The same layer twice in an image
 /// is asked twice: to a chain it is two layers.
@@ -2265,7 +2265,7 @@ pub(super) fn layer_refs(keys: &[LayerKey], diff_ids: &[Digest]) -> Vec<LayerRef
 }
 
 /// The layers of an image as the pull offers them to the driver
-/// ([`StorageDriver::pull`]): all of them, in the order of the manifest, each
+/// ([`LayerStore::pull`]): all of them, in the order of the manifest, each
 /// with its chain id and the chain id of the layer below it, and marked
 /// `stored` for those the driver has (`stored`, one for each position, from
 /// [`ImageService::stored_layers`]).

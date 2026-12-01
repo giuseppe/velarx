@@ -210,7 +210,7 @@ pub async fn open_layer_expecting(
 
 /// The tables of contents of `layers` as the engine's records have them: what
 /// a driver that keeps its layers in the engine's database makes the
-/// artifacts of the layers again from ([`crate::StorageDriver::repair`]).
+/// artifacts of the layers again from ([`crate::LayerStore::repair`]).
 pub async fn tocs_of(
     driver: &str,
     db: &Database,
@@ -253,7 +253,7 @@ pub fn image_owners(layers: &[velarx_db::LayerRecord]) -> (Vec<u32>, Vec<u32>) {
 }
 
 /// Which of `layers` a driver that keeps its layers in the engine's database
-/// has (see [`crate::StorageDriver::has_layers`]): one answer for each layer
+/// has (see [`crate::LayerStore::has_layers`]): one answer for each layer
 /// asked, in order, true for a layer that has a row proven against the diff id
 /// asked, with its tar-split.  One batched query that reads no table of
 /// contents and no bytes.
@@ -485,7 +485,7 @@ fn printable(key: &str) -> String {
 }
 
 /// The file `key` of `size` bytes as a regular file, what the file-based
-/// drivers answer `StorageDriver::open_object` with: the object, opened as
+/// drivers answer `LayerStore::open_object` with: the object, opened as
 /// [`find_content`] does and its size checked, else a copy of the extent of the
 /// EROFS image that holds the file, as an unnamed file of `staging`.
 pub fn open_object(
@@ -526,7 +526,7 @@ pub fn open_object(
     }
 }
 
-/// `StorageDriver::read_objects` of the drivers that keep the objects in a
+/// `LayerStore::read_objects` of the drivers that keep the objects in a
 /// `FileStore`: each range is read from the content of the file ([`find_content`]:
 /// an object, or an extent of the EROFS image of a layer) with `pread`, in
 /// pieces of 256 KiB from one buffer.

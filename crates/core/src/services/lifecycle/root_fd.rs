@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The descriptors and plans of the root file system and of the image mounts
 //! (`--mount type=image`) of a container at a start: what the storage driver
-//! answers to [`velarx_graph::StorageDriver::mounts`], checked, and written
+//! answers to [`velarx_graph::ContainerRoots::mounts`], checked, and written
 //! in the bundle for the monitor to read.
 //!
 //! The monitor uses a descriptor (`RootfsPlan::MountFd`) once, for the start of

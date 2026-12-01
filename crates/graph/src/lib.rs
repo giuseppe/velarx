@@ -2,7 +2,7 @@
 //! The storage driver: what holds the content of the images of the store and
 //! makes the root file system of a container from it.
 //!
-//! A [`StorageDriver`] owns the whole on-disk layout of image content: how a
+//! A storage driver owns the whole on-disk layout of image content: how a
 //! layer is pulled (stored, deduplicated, made durable), what artifacts it
 //! gets, how it is read back as the tar stream of its diff id (push, save),
 //! how an image is read without a container (`image_view`, an
@@ -38,14 +38,19 @@
 //! EROFS or fs-verity at run time: a driver whose verity is checked only at
 //! pull (`VerityEnforcement::PullOnly`) is described by them.
 //!
-//! The trait holds the groups the engine routes through it today (layers,
-//! images, the writable layer of a container, maintenance, availability).
+//! Two traits hold the groups the engine routes through a driver today:
+//! [`LayerStore`] the layers, images, maintenance and availability,
+//! [`ContainerRoots`] the writable layer of a container and the mounts made
+//! for it.  They are apart because what a container has can be made in
+//! another way (a copy, a snapshot) over the same layers.  [`StorageDriver`]
+//! is a driver that has both: the engine holds one and hands each caller the
+//! part it uses.
 //! The writable layer is named by [`Writable`] and answered by
-//! [`StorageDriver::writable_create`], `writable_paths`, `writable_size`,
+//! [`ContainerRoots::writable_create`], `writable_paths`, `writable_size`,
 //! `writable_remove` and `is_root_of`: the engine builds no path of the
 //! upper and work directories and reads no mount table of a container's
 //! process itself.  What a container changed in the layer is read through
-//! the driver too: [`StorageDriver::diff`] (the tar stream of the layer, for
+//! the driver too: [`ContainerRoots::diff`] (the tar stream of the layer, for
 //! `commit`, a build step and the rootfs diff of a checkpoint),
 //! `changes` (the list of `container diff`), `apply` (the restore of that
 //! rootfs diff), `stopped_view` (the layer over its image, for `cp`, `export`
@@ -64,26 +69,26 @@
 //! still the bundle's `rootfs` the engine names.
 //! The plan is the driver's: `velarx_fuse::plan::RootfsPlan`, one kind per
 //! way to make the root file system (`MountFd`), in the
-//! bundle file `rootfs.json`; [`StorageDriver::mounts`] answers a [`Rootfs`] for
+//! bundle file `rootfs.json`; [`ContainerRoots::mounts`] answers a [`Rootfs`] for
 //! the root and each image mount, the plan and,
 //! for `MountFd`, the detached mount the engine hands to the monitor (new at
 //! every call: the monitor uses it once).  The engine reads and writes the
-//! files of a root through [`StorageDriver::writable_root`], a directory
+//! files of a root through [`ContainerRoots::writable_root`], a directory
 //! descriptor, not through `WritablePaths::upper`.  The performance rules stay: no driver call
 //! per file at run time (`mounts` gets layer records without their table
 //! of contents, so its cost cannot depend on the number of files), the EROFS of
 //! a layer is made once at pull and reused, a pull makes durable with one
 //! barrier.
 //!
-//! The pull is the driver's: [`StorageDriver::pull`] gets a [`PullFeed`], the
+//! The pull is the driver's: [`LayerStore::pull`] gets a [`PullFeed`], the
 //! engine's side of the network (the registry, the peers, the merge of the
 //! ranges, the checks), says what it wants of each layer and receives the
 //! bytes ([`Incoming`]); [`feed`] has the flow, and the pull of the drivers
 //! that keep their store in this process.
 //!
-//! What the engine does itself, whatever the driver, is not in the trait: the
+//! What the engine does itself, whatever the driver, is not in the traits: the
 //! stream of a layer's diff id (`velarx_graph::objects::open_layer`, the
-//! engine's tar-split over [`StorageDriver::read_objects`]), the owners of the
+//! engine's tar-split over [`LayerStore::read_objects`]), the owners of the
 //! files of the layers, the digest of the merged image of a sealed manifest,
 //! the objects of the store service and the scan of the objects for leftovers.
 //! What the engine records of a layer is [`LayerArtifact`] (the columns `erofs`
@@ -329,7 +334,7 @@ pub struct Keep {
 /// ([`UnusedLayers::hold`]): dropped, it lets them go.
 pub type Hold = Vec<Box<dyn std::any::Any + Send>>;
 
-/// The answer of [`StorageDriver::lock_unused_layers`]: the layers a mount or
+/// The answer of [`LayerStore::lock_unused_layers`]: the layers a mount or
 /// a server uses, and the hold on the others.
 #[derive(Default)]
 pub struct UnusedLayers {
@@ -381,7 +386,7 @@ pub use velarx_fuse::plan::VerityDone;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelDone {
     /// The driver did nothing about the label (or none was asked): the engine
-    /// labels the files of the root through [`StorageDriver::writable_root`]
+    /// labels the files of the root through [`ContainerRoots::writable_root`]
     /// when one was asked.
     None,
     /// The mount carries the label as its `context=`.
@@ -467,7 +472,7 @@ pub struct MountsRequest<'a> {
     pub volumes: Vec<MountRequest<'a>>,
 }
 
-/// What [`StorageDriver::mounts`] answers: the root file system when it was
+/// What [`ContainerRoots::mounts`] answers: the root file system when it was
 /// asked, and the volumes in the order they were asked.
 #[derive(Debug, Default)]
 pub struct Mounts {
@@ -476,8 +481,8 @@ pub struct Mounts {
 }
 
 /// What a mount is going to be, as the driver says it when it makes what it
-/// keeps for the container ([`StorageDriver::writable_create`],
-/// [`StorageDriver::image_volume_create`]): the engine writes the plan of the
+/// keeps for the container ([`ContainerRoots::writable_create`],
+/// [`ContainerRoots::image_volume_create`]): the engine writes the plan of the
 /// bundle from it, with no descriptor made.  The driver answers the same plan
 /// at every start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,7 +499,7 @@ pub struct Planned {
 /// detached mount, which the engine hands to the monitor at the spawn
 /// (`SpawnOptions::rootfs_fds`).  A monitor uses its descriptor once, so the
 /// engine asks the driver again at **every** start, restart of the engine and
-/// restore ([`StorageDriver::mounts`]), and never keeps a descriptor: each
+/// restore ([`ContainerRoots::mounts`]), and never keeps a descriptor: each
 /// call gives a new one (a plan with no descriptor, `None`, is the same plan
 /// every time).
 ///
@@ -558,7 +563,7 @@ impl From<RootfsPlan> for Rootfs {
 /// The writable layer of one container: what the driver is asked to make,
 /// find, measure and remove.  It names the container and its bundle; where
 /// the layer is, and what it is made of, is the driver's to say
-/// ([`StorageDriver::writable_paths`]): the engine never builds those paths.
+/// ([`ContainerRoots::writable_paths`]): the engine never builds those paths.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Writable {
@@ -702,14 +707,14 @@ impl WritableDiff {
         }
     }
 
-    /// The changes as the tar stream of a layer ([`StorageDriver::diff`]).
+    /// The changes as the tar stream of a layer ([`ContainerRoots::diff`]).
     pub fn write(&self, walk: &dirtar::Options, out: &mut dyn HoleWrite) -> std::io::Result<()> {
         self.driver
             .diff(&self.writable, self.lower.clone(), &walk.into(), out)
             .map_err(DriverError::into_io)
     }
 
-    /// The list of the changes, sorted by path ([`StorageDriver::changes`]).
+    /// The list of the changes, sorted by path ([`ContainerRoots::changes`]).
     pub fn changes(&self, walk: &dirtar::Options) -> std::io::Result<Vec<(String, Change)>> {
         self.driver
             .changes(&self.writable, self.lower.clone(), &walk.into())
@@ -717,7 +722,7 @@ impl WritableDiff {
     }
 
     /// Write the layer `tar` into the writable layer
-    /// ([`StorageDriver::apply`]).
+    /// ([`ContainerRoots::apply`]).
     pub fn apply(&self, walk: &dirtar::Options, tar: &mut dyn Read) -> std::io::Result<()> {
         self.driver
             .apply(&self.writable, &walk.into(), tar)
@@ -944,7 +949,7 @@ impl From<DriverError> for ImageError {
 pub type DriverResult<T> = Result<T, DriverError>;
 
 /// A range of the bytes of one stored object: the read-back of
-/// [`StorageDriver::read_objects`].
+/// [`LayerStore::read_objects`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectRange {
     /// The key of the object, as the table of contents of a layer names it
@@ -970,7 +975,7 @@ impl ObjectRange {
     }
 }
 
-/// What [`StorageDriver::read_objects`] gives the bytes to.
+/// What [`LayerStore::read_objects`] gives the bytes to.
 pub trait ObjectSink {
     /// The next bytes of the range `range` (its index in the request): the
     /// bytes of each range come in order and the ranges in the order asked,
@@ -985,8 +990,8 @@ impl<F: FnMut(usize, &[u8]) -> std::io::Result<()>> ObjectSink for F {
 }
 
 /// The object `key` of `size` bytes as an unnamed temporary file, read with
-/// `read` (a [`StorageDriver::read_objects`]): the default of
-/// [`StorageDriver::open_object`] for a driver whose bytes are not local
+/// `read` (a [`LayerStore::read_objects`]): the default of
+/// [`LayerStore::open_object`] for a driver whose bytes are not local
 /// files.
 pub fn spool_object(
     driver: &str,
@@ -1045,15 +1050,15 @@ pub fn spool_object_into(
 
 /// The objects a driver holds, as what reads a layer back from its table of
 /// contents takes them ([`velarx_storage::ObjectOpener`]): every read goes
-/// through the driver ([`StorageDriver::open_object`]), never to a path of
+/// through the driver ([`LayerStore::open_object`]), never to a path of
 /// the engine's own store.
 #[derive(Clone)]
 pub struct DriverObjects {
-    driver: Arc<dyn StorageDriver>,
+    driver: Arc<dyn LayerStore>,
 }
 
 impl DriverObjects {
-    pub fn new(driver: Arc<dyn StorageDriver>) -> Self {
+    pub fn new(driver: Arc<dyn LayerStore>) -> Self {
         Self { driver }
     }
 }
@@ -1080,7 +1085,7 @@ impl velarx_storage::ObjectOpener for DriverObjects {
     }
 }
 
-/// A layer the engine asks the driver about ([`StorageDriver::has_layers`]):
+/// A layer the engine asks the driver about ([`LayerStore::has_layers`]):
 /// the key the driver stores it under, the diff id its image's
 /// configuration states for it, and its chain id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1093,13 +1098,50 @@ pub struct LayerRef {
     pub chain_id: Digest,
 }
 
-/// A storage driver.  See the module documentation.
+/// A layer of a lazy pull whose files the completion staged, for
+/// [`LayerStore::verify_staged`].
+#[derive(Debug)]
+pub struct StagedLayer {
+    pub key: LayerKey,
+    /// The files to name in the store (fs-verity digests) that are asked of
+    /// the staging of this layer: a content is staged once, in one layer
+    pub wanted: Vec<String>,
+    /// The EROFS image the pull made for the layer while it was staged is
+    /// to be named in the store too: the digest the pull recorded for it
+    pub image: Option<String>,
+}
+
+/// The files of [`StagedLayer`]s, verified ([`LayerStore::verify_staged`]).
+pub use velarx_content::pull::commit::Verified as StagedVerified;
+
+/// A file of the staging of a layer that the commit did not name.
+#[derive(Debug)]
+pub struct StagedRefusal {
+    /// The index of the layer in the call
+    pub at: usize,
+    /// The file's fs-verity digest
+    pub key: String,
+    pub why: velarx_content::pull::commit::Refusal,
+}
+
+/// What [`LayerStore::commit_staged`] named.
+#[derive(Debug)]
+pub struct StagedCommit {
+    /// The objects of the store the files are now, each once
+    pub objects: Vec<velarx_storage::Object>,
+    /// What became of the staged image of each layer that had one
+    pub images: Vec<velarx_content::pull::commit::ImageStep>,
+    pub refused: Vec<StagedRefusal>,
+}
+
+/// The layer part of a storage driver: pull, the layers it keeps, reading
+/// them back, checks and collection.  See the module documentation.
 ///
 /// The methods that work on files are `async` where they cross onto the
 /// blocking pool (they take it themselves, as the code they replace did);
 /// the others are plain calls.
 #[async_trait]
-pub trait StorageDriver: Send + Sync + 'static {
+pub trait LayerStore: Send + Sync + 'static {
     /// The name of the driver (`[storage] driver` when there is a choice).
     fn name(&self) -> &str;
 
@@ -1110,10 +1152,6 @@ pub trait StorageDriver: Send + Sync + 'static {
     fn graph_name(&self) -> &str;
 
     fn capabilities(&self) -> &Capabilities;
-
-    /// What `inspect` of a container reports as `GraphDriver.Data`, as
-    /// (name, value) pairs.
-    fn graph_data(&self, w: &Writable) -> Vec<(String, String)>;
 
     /// What the driver reports of itself, as (name, value) pairs.
     fn status(&self) -> Vec<(String, String)>;
@@ -1198,6 +1236,32 @@ pub trait StorageDriver: Send + Sync + 'static {
     /// they must be the ones the pull recorded.
     async fn remake_staged(&self, pull: &str) -> DriverResult<()>;
 
+    /// A staging session of the driver for a layer the engine makes itself (a
+    /// commit, a build, a load): the producer writes the files of the layer
+    /// into it, and the pull of the layer ([`ContentFeed::made`]) is where
+    /// the driver names them in its store: the session is the driver's
+    /// because what it stages is linked into the driver's store.
+    fn stage(&self) -> DriverResult<Arc<velarx_content::pull::session::Session>>;
+
+    /// Verify the files and the images that the completion of lazy layers
+    /// staged ([`StagedLayer`]): every file is measured against its name,
+    /// once, and nothing is named in the store.  Takes no lock and may read a
+    /// whole file; called on a thread that may block.
+    fn verify_staged(&self, layers: &[StagedLayer]) -> DriverResult<StagedVerified>;
+
+    /// Name what [`LayerStore::verify_staged`] verified in the store, by the
+    /// descriptors it measured: the files are linked, the staged images
+    /// renamed into the store and the files of `done` (the table of contents
+    /// and the tar-split of each layer) written, all made durable by one
+    /// barrier.  The caller holds the locks of the commit; this only links,
+    /// renames and syncs.  Called on a thread that may block.
+    fn commit_staged(
+        &self,
+        layers: &[StagedLayer],
+        verified: StagedVerified,
+        done: &[LayerDone],
+    ) -> DriverResult<StagedCommit>;
+
     /// Read back the bytes of stored objects: each range of each object, by
     /// the key the table of contents of a layer names it by, is given to
     /// `sink` in order.  This is how the engine reads what a driver stores
@@ -1219,7 +1283,7 @@ pub trait StorageDriver: Send + Sync + 'static {
     /// The object `key`, which the index says has `size` bytes, as a regular
     /// file that holds exactly them (what reads it with a file's calls: the
     /// stream of a layer, the copy of a file out of an image, holes seen).
-    /// The default reads it with [`StorageDriver::read_objects`] into an
+    /// The default reads it with [`LayerStore::read_objects`] into an
     /// unnamed temporary file, which is right for a driver whose bytes are
     /// not local files; a driver that has them as files returns the file
     /// itself, opened as safely as `read_objects` does, with no copy.  The
@@ -1232,7 +1296,7 @@ pub trait StorageDriver: Send + Sync + 'static {
 
     /// The objects of a reader that will take `order` (key and size, each
     /// once) in that order, as [`velarx_storage::ObjectOpener`] reads them
-    /// (`ordered`), when that is cheaper than [`StorageDriver::open_object`]
+    /// (`ordered`), when that is cheaper than [`LayerStore::open_object`]
     /// for each.  The default
     /// is `None`: the reader opens each object, a driver of local files
     /// opens them with no copy.  `order` is called only if the driver uses it.
@@ -1247,7 +1311,61 @@ pub trait StorageDriver: Send + Sync + 'static {
     /// the artifacts of its layers go with the layers, at a collection).
     fn remove_image(&self, image_id: &str) -> DriverResult<()>;
 
-    // images
+    /// The root file system of the image as its containers see it, read
+    /// without mounting a lookup at a time.
+    fn image_view(
+        &self,
+        image_id: &str,
+        layers: &[LayerRecord],
+    ) -> DriverResult<Arc<dyn ImageTree>>;
+
+    // maintenance
+
+    /// What is wrong with what the driver made of the layers of `image`;
+    /// `full` reads it and compares it with what the tables of contents
+    /// make.
+    async fn check(
+        &self,
+        image: &ImageRecord,
+        layers: &[LayerRecord],
+        full: bool,
+    ) -> DriverResult<Vec<Problem>>;
+
+    /// The files of the driver's own artifacts that nothing accounts for and
+    /// that have not changed for `grace` (a pull that runs may be writing
+    /// one), with why each is one.  The objects of the engine's store are the
+    /// engine's to scan.
+    async fn leftovers(&self, grace: std::time::Duration) -> DriverResult<Vec<(PathBuf, String)>>;
+
+    /// Remove what the driver holds that is not of what `keep` names, and
+    /// what an interrupted pull left.
+    fn collect(&self, keep: &Keep) -> DriverResult<Collected>;
+
+    /// Which of `layers` something uses right now (a kernel mount of the
+    /// image of the layer, an image server that serves it), found without
+    /// waiting and without a race with a mount: for the others it takes
+    /// what a new use would have to take first and gives it back in
+    /// [`UnusedLayers::hold`], so the caller removes them with no mount made
+    /// meanwhile.  A failure to tell is an error: a layer is never taken for
+    /// unused when it is not known to be.  A driver that mounts nothing uses
+    /// none.
+    fn lock_unused_layers(&self, layers: &[LayerKey]) -> DriverResult<UnusedLayers> {
+        let _ = layers;
+        Ok(UnusedLayers::default())
+    }
+
+    /// What the driver holds on the disk for itself (the engine measures the
+    /// content of the images).
+    fn usage(&self) -> DriverResult<Usage>;
+}
+
+/// The container part of a storage driver: the writable layer of each
+/// container, the root file system and the image volumes it is mounted
+/// from, and the changes of the writable layer.
+pub trait ContainerRoots: Send + Sync + 'static {
+    /// What `inspect` of a container reports as `GraphDriver.Data`, as
+    /// (name, value) pairs.
+    fn graph_data(&self, w: &Writable) -> Vec<(String, String)>;
 
     /// Make what the driver keeps for the image mounted in a container as
     /// its `--mount type=image` number `req.purpose` when the container is
@@ -1257,20 +1375,13 @@ pub trait StorageDriver: Send + Sync + 'static {
     /// descriptor made: the engine writes the plan of the bundle from it and
     /// counts the descriptors a start will pass).  Made again without harm
     /// when it is there.  Costs what a copy costs: this is create time, the
-    /// start only calls [`StorageDriver::mounts`].  The volume is removed by
-    /// [`StorageDriver::writable_remove`].
+    /// start only calls [`ContainerRoots::mounts`].  The volume is removed by
+    /// [`ContainerRoots::writable_remove`].
     ///
     /// A driver whose `Capabilities::volume` is `None` answers `Unsupported`
     /// (the engine does not ask it: `negotiate` refuses the mount first), and a
     /// request whose purpose is not a volume is a `Storage` error.
-    fn image_volume_create(&self, _req: &MountRequest<'_>) -> DriverResult<Planned> {
-        let name = self.name();
-        Err(DriverError::of(
-            name,
-            DriverErrorKind::Unsupported,
-            format!("the storage driver {name} does not mount images in containers (--mount type=image): use the composefs driver, or copy the files in with --volume"),
-        ))
-    }
+    fn image_volume_create(&self, req: &MountRequest<'_>) -> DriverResult<Planned>;
 
     /// The root file system of a container and the images mounted in it, as
     /// the monitor mounts them for this start: **the only source of mount
@@ -1285,14 +1396,6 @@ pub trait StorageDriver: Send + Sync + 'static {
     /// order asked; a volume that was never made is `Missing` with the remedy
     /// [`Remedy::RecreateContainer`].
     fn mounts(&self, req: &MountsRequest<'_>) -> DriverResult<Mounts>;
-
-    /// The root file system of the image as its containers see it, read
-    /// without mounting a lookup at a time.
-    fn image_view(
-        &self,
-        image_id: &str,
-        layers: &[LayerRecord],
-    ) -> DriverResult<Arc<dyn ImageTree>>;
 
     // the writable layer of a container
     //
@@ -1322,7 +1425,7 @@ pub trait StorageDriver: Send + Sync + 'static {
 
     /// Where the writable layer is (it need not exist yet).  The engine
     /// reads `upper` as the overlay's upper directory; it
-    /// reaches the files of the root through [`StorageDriver::writable_root`].
+    /// reaches the files of the root through [`ContainerRoots::writable_root`].
     fn writable_paths(&self, w: &Writable) -> WritablePaths;
 
     /// The root of the writable layer as a directory descriptor: the root
@@ -1415,46 +1518,13 @@ pub trait StorageDriver: Send + Sync + 'static {
     /// (`velarx_wire::monitor::rootid`), since a driver may make a new mount at
     /// every start, and a later `mounts` is another one.
     fn is_root_of(&self, w: &Writable, proc_dir: &Path) -> DriverResult<bool>;
-
-    // maintenance
-
-    /// What is wrong with what the driver made of the layers of `image`;
-    /// `full` reads it and compares it with what the tables of contents
-    /// make.
-    async fn check(
-        &self,
-        image: &ImageRecord,
-        layers: &[LayerRecord],
-        full: bool,
-    ) -> DriverResult<Vec<Problem>>;
-
-    /// The files of the driver's own artifacts that nothing accounts for and
-    /// that have not changed for `grace` (a pull that runs may be writing
-    /// one), with why each is one.  The objects of the engine's store are the
-    /// engine's to scan.
-    async fn leftovers(&self, grace: std::time::Duration) -> DriverResult<Vec<(PathBuf, String)>>;
-
-    /// Remove what the driver holds that is not of what `keep` names, and
-    /// what an interrupted pull left.
-    fn collect(&self, keep: &Keep) -> DriverResult<Collected>;
-
-    /// Which of `layers` something uses right now (a kernel mount of the
-    /// image of the layer, an image server that serves it), found without
-    /// waiting and without a race with a mount: for the others it takes
-    /// what a new use would have to take first and gives it back in
-    /// [`UnusedLayers::hold`], so the caller removes them with no mount made
-    /// meanwhile.  A failure to tell is an error: a layer is never taken for
-    /// unused when it is not known to be.  A driver that mounts nothing uses
-    /// none.
-    fn lock_unused_layers(&self, layers: &[LayerKey]) -> DriverResult<UnusedLayers> {
-        let _ = layers;
-        Ok(UnusedLayers::default())
-    }
-
-    /// What the driver holds on the disk for itself (the engine measures the
-    /// content of the images).
-    fn usage(&self) -> DriverResult<Usage>;
 }
+
+/// A storage driver: both parts.  The engine holds one and hands each caller
+/// the part it uses.
+pub trait StorageDriver: LayerStore + ContainerRoots {}
+
+impl<T: LayerStore + ContainerRoots> StorageDriver for T {}
 
 #[cfg(test)]
 mod tests {

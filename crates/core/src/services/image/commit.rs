@@ -4,7 +4,7 @@
 //!
 //! The changes (the writable layer of a container, read through its storage
 //! driver, or a directory a build step filled) become a tar stream
-//! (`StorageDriver::diff`, `layer::dirtar`), the layer writer compresses it
+//! (`ContainerRoots::diff`, `layer::dirtar`), the layer writer compresses it
 //! into a blob of the staging area, and the blob is installed like a layer
 //! of an archive: decompressed, checked against its digest and diff id, and
 //! stored with its tar-split.  The parent's layers are shared.
@@ -313,11 +313,7 @@ impl ImageService {
         cancel: crate::services::Cancel,
     ) -> ImageResult<Blob> {
         use velarx_content::pull::Limits;
-        std::fs::create_dir_all(&self.staging_dir)?;
-        let session = velarx_content::pull::session::Session::create(
-            &self.staging_dir,
-            self.file_store.clone(),
-        )?;
+        let session = self.storage.stage()?;
         let max = Limits::from_config(&self.pull_config).max_layer_bytes;
         let sink: Arc<dyn velarx_content::pull::sink::Sink> = session.clone();
         let made = tokio::task::spawn_blocking(move || {

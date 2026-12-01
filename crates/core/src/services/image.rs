@@ -656,7 +656,7 @@ impl ImageService {
 
     /// The objects the storage driver holds, as everything that reads the
     /// content of a stored layer or image back takes them: through the driver
-    /// ([`StorageDriver::open_object`]), never through a path of the engine's
+    /// ([`velarx_graph::LayerStore::open_object`]), never through a path of the engine's
     /// own file store.
     pub fn objects(&self) -> velarx_graph::DriverObjects {
         velarx_graph::DriverObjects::new(self.storage.clone())

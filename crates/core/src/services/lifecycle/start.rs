@@ -1533,7 +1533,7 @@ impl ContainerService {
 
     /// The root file system and the images mounted in the container for this
     /// start of the monitor, asked of the driver in one call
-    /// ([`velarx_graph::StorageDriver::mounts`]: the only source of mount
+    /// ([`velarx_graph::ContainerRoots::mounts`]: the only source of mount
     /// descriptors), and the descriptors to pass.  The monitor uses a
     /// descriptor once, so every start asks the driver again: a start after a
     /// stop, a restore, an engine that was restarted (it has only the plan

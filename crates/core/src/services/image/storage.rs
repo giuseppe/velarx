@@ -181,7 +181,7 @@ impl ImageService {
     }
 
     /// The mounts of a container, as the monitor mounts them
-    /// ([`velarx_graph::StorageDriver::mounts`]): plans, and the descriptors
+    /// ([`velarx_graph::ContainerRoots::mounts`]): plans, and the descriptors
     /// of the mounts the driver hands over.  An image whose artifacts are
     /// missing is an error.
     pub fn mounts(&self, req: &MountsRequest<'_>) -> ImageResult<velarx_graph::Mounts> {

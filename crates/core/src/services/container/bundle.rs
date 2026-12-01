@@ -215,7 +215,7 @@ pub(super) fn resolve_container_user_later(
 /// writable root, so that the file is the container's own (not a bind
 /// mount, `adduser` can rename over it) and `diff` and `commit` see it.
 ///
-/// The root is the descriptor the driver gives (`StorageDriver::writable_root`):
+/// The root is the descriptor the driver gives (`ContainerRoots::writable_root`):
 /// every name is opened relative to it, beneath it, without following a link
 /// (`openat2`), so no path of the host is resolved while the files are
 /// written, and a link that the container's image or a racing process put at

@@ -87,16 +87,20 @@ the store, and a store recorded with another driver is not opened (the error
 names the driver and the store: use the velarx that made it, or remove the
 store).
 
-## The driver trait
+## The driver traits
 
 The engine owns the network, the identities (diff ids, EROFS digests, owners)
 and the reachability of everything (what is kept).  The **storage driver**
 owns where the bytes live and how a root file system is made of them.  The
-interface is the Rust trait `StorageDriver` (`crates/graph/src/lib.rs`); the
-driver, `composefs`, is in the engine's process, and the conformance suite of
-`crates/graph` is run against it.
+interface is two Rust traits (`crates/graph/src/lib.rs`): `LayerStore`, the
+layers (pull, read back, check, collect, usage), and `ContainerRoots`, what a
+container has (its writable layer, the mount plan of its root and of its image
+volumes, the changes of the layer).  They are apart because a container's
+root can be made in another way over the same layers.  `StorageDriver` is a
+driver that implements both; the driver, `composefs`, is in the engine's process, and the
+conformance suite of `crates/graph` is run against it.
 
-What is not in the trait because it is the engine's own: the stream of a
+What is not in the traits because it is the engine's own: the stream of a
 layer's diff id (`objects::open_layer`, from the tar-split and `read_objects`, or
 from the table of contents alone for a layer that is a canonical tar, which has
 no tar-split),
