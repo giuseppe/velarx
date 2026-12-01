@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-ttrpc-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The two headers of ttrpc over a multiplexed socket: the 8-byte mux head and the 10-byte message head"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes: no dependency, no I/O.  `velarx-ttrpc` reads the
+# sockets and asks these what a head is.
+
+[lib]
+name = "velarx_ttrpc_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

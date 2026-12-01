@@ -5662,6 +5662,10 @@ name = "velarx-tarsplit-header"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-ttrpc-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-types"
 version = "0.1.0"
 dependencies = [
