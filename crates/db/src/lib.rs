@@ -58,6 +58,9 @@ pub struct Database {
     /// The databases of the read-only stores under this one, whose
     /// images, layers and files are found when this one has not got them
     more: Arc<Vec<Database>>,
+    /// The additional stores that could not be read when this one was
+    /// opened (their root, and why): see [`Database::missing_stores`]
+    missing: Arc<Vec<(std::path::PathBuf, String)>>,
 }
 
 /// A container by its ID or its name (`?2`: the name without the `/` that
@@ -364,6 +367,7 @@ impl Database {
             files: layer_files::of_directory(path.parent()),
             path: Some(Arc::new(path)),
             more: Arc::new(Vec::new()),
+            missing: Arc::new(Vec::new()),
         };
         db.init_pragmas().await?;
         db.init_schema().await?;
@@ -381,6 +385,7 @@ impl Database {
             path: None,
             files: layer_files::of_directory(None),
             more: Arc::new(Vec::new()),
+            missing: Arc::new(Vec::new()),
         };
         db.init_pragmas().await?;
         db.init_schema().await?;

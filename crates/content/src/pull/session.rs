@@ -1632,7 +1632,7 @@ mod tests {
                 .unwrap()
                 .permissions(),
         );
-        assert_eq!(mode & 0o777, 0o444);
+        assert_eq!(mode & 0o777, velarx_storage::OBJECT_MODE);
         assert_eq!(s.staged_totals(), (0, 0));
     }
 

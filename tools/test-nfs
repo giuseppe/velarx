@@ -1,0 +1,46 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# A loopback NFS export for tests/e2e/bats/nfs-stores.bats, as root:
+#
+#   tools/test-nfs start [DIR]    # export DIR/export to this host, mount it on DIR/mnt
+#   tools/test-nfs stop [DIR]     # unmount it and remove the export
+#
+#   eval "$(sudo tools/test-nfs start)" && make e2e T=nfs-stores
+#
+# DIR defaults to /var/tmp/velarx-test-nfs.  The export is read-write, to
+# 127.0.0.1 only, with no_root_squash (the root tests write their stores to
+# it); DIR/mnt/rw is a directory every user can write to (sticky, as /tmp).
+# VERS is the NFS version of the mount (default 4.2; 3 works too).  `start`
+# prints the line that exports VELARX_NFS_DIR for the tests.  It needs the
+# NFS server of the host (nfs-utils), running: it does not start it, it says
+# how.  `stop` removes only the export and the mount it made.
+set -eu
+
+[ $# -ge 1 ] || { echo "usage: tools/test-nfs start|stop [DIR]" >&2; exit 2; }
+cmd=$1
+dir=${2:-/var/tmp/velarx-test-nfs}
+
+[ "$(id -u)" = 0 ] || { echo "tools/test-nfs: run it as root" >&2; exit 2; }
+command -v exportfs > /dev/null || { echo "tools/test-nfs: no exportfs (install nfs-utils)" >&2; exit 1; }
+
+case $cmd in
+start)
+    [ -e /proc/fs/nfsd/versions ] && systemctl is-active --quiet nfs-server ||
+        { echo "tools/test-nfs: the NFS server of this host does not run (systemctl start nfs-server)" >&2; exit 1; }
+    mkdir -p "$dir/export" "$dir/mnt"
+    exportfs -o rw,sync,no_root_squash,insecure,no_subtree_check,fsid=7317 "127.0.0.1:$dir/export"
+    mountpoint -q "$dir/mnt" ||
+        mount -t nfs -o "vers=${VERS:-4.2}" "127.0.0.1:$dir/export" "$dir/mnt"
+    install -d -m 1777 "$dir/mnt/rw"
+    echo "export VELARX_NFS_DIR=$dir/mnt/rw"
+    ;;
+stop)
+    ! mountpoint -q "$dir/mnt" || umount "$dir/mnt"
+    exportfs -u "127.0.0.1:$dir/export" 2> /dev/null || true
+    rm -rf "$dir"
+    ;;
+*)
+    echo "usage: tools/test-nfs start|stop [DIR]" >&2
+    exit 2
+    ;;
+esac

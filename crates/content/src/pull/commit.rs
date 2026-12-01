@@ -1156,7 +1156,7 @@ fn prepare_one(
         return settle_staged(rel, &file, meta, object, store);
     };
     // read-only after: enabling fs-verity needs write access
-    tmp.set_permissions(std::fs::Permissions::from_mode(0o444))?;
+    tmp.set_permissions(std::fs::Permissions::from_mode(velarx_storage::OBJECT_MODE))?;
     if copies.take() {
         return Ok(Prepared::Copy {
             rel: rel.to_string(),
@@ -1180,7 +1180,7 @@ fn settle_staged(
     object: Object,
     store: &FileStore,
 ) -> io::Result<Prepared> {
-    file.set_permissions(std::fs::Permissions::from_mode(0o444))
+    file.set_permissions(std::fs::Permissions::from_mode(velarx_storage::OBJECT_MODE))
         .map_err(|e| storage_error(store, format!("cannot make {rel} read-only: {e}")))?;
     Ok(Prepared::Staged {
         rel: rel.to_string(),
@@ -1570,7 +1570,7 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), b"hello");
         assert_eq!(
             std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
-            0o444
+            velarx_storage::OBJECT_MODE
         );
     }
 

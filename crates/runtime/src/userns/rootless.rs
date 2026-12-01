@@ -212,6 +212,9 @@ pub fn join(config: &Path, role: &str, register: bool) -> io::Result<()> {
         return Ok(());
     }
     let config = velarx_config::Config::load_or_default(config).map_err(io::Error::other)?;
+    // (the namespaces are recorded in the database of the store: a store
+    // that cannot be written is refused before it is made)
+    velarx_content::pull::unnamed::check_written_store(&config.paths().store)?;
     let db = config.paths().database();
     if inside {
         velarx_nsid::tree::remember(db)?;

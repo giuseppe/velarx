@@ -1973,8 +1973,10 @@ fn check_staged(dir: &File, key: &str, verity: bool) -> ImageResult<File> {
 /// `chmod`); one an eager pull gives to its session is made so by the commit,
 /// which may enable fs-verity on it first (that needs write permission).
 fn lazy_read_only(file: &File) -> ImageResult<()> {
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o444))
-        .map_err(ImageError::from)
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(
+        velarx_storage::OBJECT_MODE,
+    ))
+    .map_err(ImageError::from)
 }
 
 /// Whether a file with the kernel's measure `measured` (none: the kernel

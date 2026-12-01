@@ -315,10 +315,32 @@ of other machines, rootful or rootless:
 
 Fill it with `pull` (or `build`, `commit`, `load`) while the setting is on,
 then export it.  The readers write nothing to it.  With N larger than 0 the
-objects of the files above N are read from the export too.  NFS has no
-fs-verity: the files and the images there are held to nothing (see below),
-and an unmounted export under a read is an `EIO` of the file.  A reader can
-pull a lazy image into its own store whose base layers are in the export.
+objects of the files above N are read from the export too (NFS asks the
+server for the right to execute an object a container executes, which is
+why objects have the execute bits).  NFS has no fs-verity: the files and
+the images there are held to nothing (see below), and enforced digests
+refuse its images, naming the store.  A reader can pull a lazy image into
+its own store whose base layers are in the export.  NFSv3 and NFSv4 both
+work.
+
+The export is read at every start of an engine (its database) and by every
+container of its images.  On a `hard` mount (the default) a server that
+does not answer blocks them until it answers again; on a `soft` one they
+fail with the error of the mount (`EIO`, `ETIMEDOUT`).  An engine that
+starts while the export cannot be read (or is not mounted) goes on without
+it and pulls nothing until it is back (see "Security properties and
+limits").  A store the server
+replaced while it was mounted may be seen as it was until the client looks
+again (the `actimeo` of the mount).  A container that runs keeps the files
+it has open, on NFSv4; on NFSv3 a file removed on the server is `ESTALE`.
+
+The store velarx writes to cannot be on NFS: every file added to a store
+starts as a file without a name (`O_TMPFILE`), which NFS does not have.
+Nor can `[server] root_dir`: the writable layer of a container is the upper
+directory of an overlay, which refuses one on a network file system, and a
+volume is put in place with a rename NFS does not have.  The engine refuses
+either at its start, before it makes anything there, and the error says
+so.
 
 ### Additional image stores are the driver's business
 
@@ -378,7 +400,7 @@ What the design gives:
   untrusted: everything they send is verified, and a lazy file is verified
   chunk by chunk and as a whole.
 * **Immutability where the file system has fs-verity.**  Files of the store
-  (0444) and the images in `composefs/` have fs-verity enabled before they
+  (0555: read-only, executable for an overlay on NFS) and the images in `composefs/` have fs-verity enabled before they
   have their names.  No process can write them, including by an old
   descriptor, and the kernel checks every page against the Merkle tree.
 * **The kernel enforces the image.**  With `verity=on` overlayfs refuses a file
@@ -568,5 +590,11 @@ object name.
   back at its end).  The log holds changes that are not in the database file, which is
   all that is read, so the store would show an old state.  Any command that
   writes nothing, run by its owner when no other velarx runs on the store,
-  writes the log back and removes it.  A store that is absent, of another
-  schema version or without a composefs store fails the start.
+  writes the log back and removes it.  A store whose database cannot be
+  reached (absent, an export that is not mounted, or that does not answer)
+  is skipped with a warning too, and remembered: what is in the store of
+  the engine works (its images, its containers: `ps`, `rm`, `stop`,
+  `logs`, a run of a local image), and every pull is refused, naming the
+  store, while it is missing, since the image may be one of it and a pull
+  would copy it into every store that shares it.  A store of another schema
+  version or without a composefs store fails the start.

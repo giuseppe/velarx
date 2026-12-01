@@ -23,6 +23,13 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
+/// The mode of a stored object: read-only, and executable, because the
+/// overlay opens the object of an executable file of a layer for the
+/// `execve` with its own credentials, and NFS refuses such an open of a
+/// file without an execute bit (it asks the server for the right to
+/// execute).  The mode a container sees is the one of the layer image.
+pub const OBJECT_MODE: u32 = 0o555;
+
 /// The fs-verity digest of a file of the store, which is also its name in
 /// the objects (`xx/yyyy...`, as the repository of composefs-rs has them):
 /// with SHA-256 (`xx/` and 62 digits) or SHA-512 (`xx/` and 126), two

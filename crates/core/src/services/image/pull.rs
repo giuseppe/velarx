@@ -1140,6 +1140,9 @@ impl ImageService {
         progress_tx: mpsc::Sender<TransferProgress>,
         options: &EngineOptions,
     ) -> ImageResult<PullResult> {
+        if let Some(why) = self.db.refuse_pull_while_missing(reference) {
+            return Err(ImageError::Storage(why));
+        }
         let EngineOptions {
             lazy,
             reach,

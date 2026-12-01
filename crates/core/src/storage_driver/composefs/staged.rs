@@ -346,7 +346,7 @@ mod tests {
         let mode = std::os::unix::fs::PermissionsExt::mode(
             &std::fs::metadata(&committed).unwrap().permissions(),
         );
-        assert_eq!(mode & 0o777, 0o444);
+        assert_eq!(mode & 0o777, velarx_storage::OBJECT_MODE);
     }
 
     /// A file with another name than the staging's is not what a fetcher

@@ -222,16 +222,32 @@ pub mod users {
             }
         };
         match velarx_sys::fs::lock_file_for_process(file.as_fd(), exclusive, !exclusive) {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                Err(match velarx_sys::fs::lock_holder(file.as_fd()) {
-                    Ok(Some(pid)) => {
-                        io::Error::new(e.kind(), format!("process {pid} uses the store"))
-                    }
-                    _ => io::Error::new(e.kind(), "another process uses the store"),
-                })
-            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(io::Error::new(
+                e.kind(),
+                user_of(velarx_sys::fs::lock_holder(file.as_fd())),
+            )),
             taken => taken,
         }
+    }
+
+    /// Who uses the store, from the holder of its lock: the kernel names no
+    /// pid for a process of another pid namespace, nor for one of another
+    /// machine that holds the lock of a store on NFS.
+    fn user_of(holder: io::Result<Option<u32>>) -> String {
+        match holder {
+            Ok(Some(pid)) => format!("process {pid} uses the store"),
+            _ => "a process of another pid namespace, or of another machine (a store \
+                  on NFS), uses the store"
+                .to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_user_with_no_pid_may_be_on_another_machine() {
+        assert_eq!(user_of(Ok(Some(7))), "process 7 uses the store");
+        let other = user_of(Err(io::Error::other("no pid")));
+        assert!(other.contains("another machine"), "{other}");
     }
 
     /// Use the store `store` until this process ends: waits while it is

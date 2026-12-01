@@ -1047,15 +1047,10 @@ impl ComposefsDriver {
         // that has none, when the file system takes fs-verity.  The create is
         // refused here, with the store named.
         if enforce && !has_verity && !(at_start && !Self::unmeasurable(first_image.as_deref())) {
-            let first = first_image.as_ref().map(|i| i.display().to_string());
             return Err(DriverError::of(
                 NAME,
                 DriverErrorKind::DigestEnforced,
-                format!(
-                    "the digests of the EROFS images are enforced and the image {} has no fs-verity (the store, {}, needs a file system with fs-verity)",
-                    first.unwrap_or_default(),
-                    self.store.root().display()
-                ),
+                no_verity_refusal(first_image.as_deref(), self.store.root()),
             ));
         }
         Ok(prepared)
@@ -2155,6 +2150,22 @@ fn stray_images(composefs: &Path, grace: Duration) -> std::io::Result<Vec<Leftov
     Ok(found)
 }
 
+/// Why enforced digests refuse an image whose `first` layer image has no
+/// fs-verity: the store named is the one that holds that image
+/// (`<store>/composefs/layer-*.erofs`), which may be an additional store
+/// and not the one whose pool is `own`.
+fn no_verity_refusal(first: Option<&Path>, own: &Path) -> String {
+    let store = first
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .unwrap_or_else(|| cfs::root_of(own));
+    format!(
+        "the digests of the EROFS images are enforced and the image {} has no fs-verity (its store, {}, needs a file system with fs-verity)",
+        first.map(|i| i.display().to_string()).unwrap_or_default(),
+        store.display()
+    )
+}
+
 /// The options of a driver on a scratch store in `dir`, for the tests of what
 /// uses one: the image server is the monitor next to the test (the unit tests
 /// of this package do not start it; the integration tests build and use the
@@ -2190,6 +2201,16 @@ mod tests {
     use std::os::unix::fs::MetadataExt;
     use velarx_storage::{FileStore, Toc, TocEntry, TocEntryType};
     use velarx_types::OciDescriptor;
+
+    #[test]
+    fn a_refusal_for_no_verity_names_the_store_of_the_image() {
+        let own = cfs::pool_dir(Path::new("/var/lib/velarx"));
+        let nfs = cfs::layer_image_path(&cfs::pool_dir(Path::new("/mnt/images")), "abc");
+        let why = no_verity_refusal(Some(&nfs), &own);
+        assert!(why.contains("its store, /mnt/images,"), "{why}");
+        let why = no_verity_refusal(None, &own);
+        assert!(why.contains("its store, /var/lib/velarx,"), "{why}");
+    }
 
     fn entry(name: &str, t: TocEntryType) -> TocEntry {
         let mut e = velarx_fuse::dir_entry(name);

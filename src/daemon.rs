@@ -1161,8 +1161,11 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             .mode(0o700)
             .create(&config.server.state_dir)?;
     }
-    velarx_base::ipc::create_private_dirs(&config.server.root_dir)?;
     let paths = config.paths();
+    // (before anything is made in the store or in root_dir)
+    velarx_content::pull::unnamed::check_written_store(&paths.store)?;
+    velarx_content::pull::unnamed::check_root_dir(&config.server.root_dir)?;
+    velarx_base::ipc::create_private_dirs(&config.server.root_dir)?;
     velarx_base::ipc::create_private_dirs(&paths.root)?;
     velarx_base::ipc::create_private_dirs(&paths.store)?;
     // The store is used for as long as this process lives (a reset waits for

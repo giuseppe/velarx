@@ -36,6 +36,17 @@ fn uri_path(path: &Path) -> String {
     out
 }
 
+/// What `e` says, without the words of its kind ("database error: "), for
+/// an error that is said again inside another one.
+fn bare(e: &DbError) -> String {
+    match e {
+        DbError::Sqlite(tokio_rusqlite::Error::Other(m)) => m.to_string(),
+        DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(r)) => r.to_string(),
+        DbError::NotFound(m) => m.clone(),
+        e => e.to_string(),
+    }
+}
+
 fn other(msg: String) -> DbError {
     DbError::Sqlite(tokio_rusqlite::Error::Other(msg.into()))
 }
@@ -74,11 +85,18 @@ impl Database {
     /// read-only media.  An owner that writes while this is open is not
     /// supported: a checkpoint of its WAL can be read half done.
     pub async fn open_read_only(path: &Path) -> DbResult<Self> {
-        if !path.is_file() {
-            return Err(DbError::NotFound(format!(
-                "{}: no database of a store",
-                path.display()
-            )));
+        // (an export that does not answer is not a store without a database)
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() => {}
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(other(format!("{}: {e}", path.display())));
+            }
+            _ => {
+                return Err(DbError::NotFound(format!(
+                    "{}: no database of a store",
+                    path.display()
+                )))
+            }
         }
         if let Some(what) = side_file(path) {
             return Err(other(format!(
@@ -112,6 +130,7 @@ impl Database {
             files: layer_files::of_directory(path.parent()),
             path: Some(Arc::new(path.to_path_buf())),
             more: Arc::new(Vec::new()),
+            missing: Arc::new(Vec::new()),
         })
     }
 
@@ -119,9 +138,11 @@ impl Database {
     /// the files of the layers in the store directory, with those of the
     /// additional image stores `additional` under it.  An additional store that is busy (its
     /// database has a write-ahead log or a journal: another velarx runs on
-    /// it, or one ended and left it) is skipped with a warning; one that
-    /// cannot be used otherwise (absent, or of another schema version)
-    /// fails the open and the error names it.
+    /// it, or one ended and left it) is skipped with a warning; so is one
+    /// whose database cannot be reached (an export not mounted, or that does
+    /// not answer), which is remembered ([`Database::missing_stores`]); one
+    /// that cannot be used otherwise (of another schema version) fails the
+    /// open and the error names it.
     pub async fn open_store(
         paths: &velarx_config::StorePaths,
         additional: &[std::path::PathBuf],
@@ -131,12 +152,30 @@ impl Database {
             .with_layer_files(Arc::new(layer_files::Directory(paths.store.clone())));
         let own = std::fs::canonicalize(&paths.root).ok();
         let mut more = Vec::new();
+        let mut missing = Vec::new();
         for root in additional {
             if own.is_some() && std::fs::canonicalize(root).ok() == own {
                 tracing::warn!(
                     "The additional image store {} is the store itself: not used",
                     root.display()
                 );
+                continue;
+            }
+            // (one that cannot be reached, an export that is not mounted or
+            // does not answer, is skipped and remembered: the commands that
+            // need none of its images go on; a pull is refused meanwhile)
+            if let Err(e) = std::fs::metadata(root.join("db.sqlite")) {
+                let why = if e.kind() == std::io::ErrorKind::NotFound {
+                    "it has no database (not mounted?)".to_string()
+                } else {
+                    e.to_string()
+                };
+                tracing::warn!(
+                    "additional image store {} is not used: {why}; while it is \
+                     missing no image is pulled",
+                    root.display()
+                );
+                missing.push((root.clone(), why));
                 continue;
             }
             if let Some(what) = side_file(&root.join("db.sqlite")) {
@@ -153,14 +192,40 @@ impl Database {
                 .await
                 .map_err(|e| {
                     other(format!(
-                        "additional image store {}: {e} (to start without it, \
+                        "additional image store {}: {} (to start without it, \
                          remove it from [[store]])",
-                        root.display()
+                        root.display(),
+                        bare(&e)
                     ))
                 })?;
             more.push(db);
         }
-        Ok(main.with_additional(more))
+        let mut db = main.with_additional(more);
+        db.missing = Arc::new(missing);
+        Ok(db)
+    }
+
+    /// The additional stores that could not be read when the store was
+    /// opened: their root, and why.  Their images are not known, so an image
+    /// that is not in the store may be one of theirs; a pull of it would put
+    /// a copy here, for every engine of every machine that shares the store,
+    /// while it is gone for a moment.  So nothing is pulled meanwhile (see
+    /// [`Database::refuse_pull_while_missing`]).
+    pub fn missing_stores(&self) -> &[(std::path::PathBuf, String)] {
+        &self.missing
+    }
+
+    /// The refusal of a pull of `reference` while an additional store is
+    /// missing, none when none is.
+    pub fn refuse_pull_while_missing(&self, reference: &str) -> Option<String> {
+        let (root, why) = self.missing.first()?;
+        Some(format!(
+            "{reference} is not pulled: the additional image store {} could not \
+             be read ({why}), and it may have the image, so nothing is pulled \
+             while it is missing; make it readable again (mount it), or remove \
+             it from [[store]], and run the command again",
+            root.display()
+        ))
     }
 
     /// The layer, of this store only (not of the read-only stores).
@@ -701,11 +766,11 @@ mod tests {
         assert_eq!(both.get_own_layer_states(&[key(1)]).await.unwrap().len(), 1);
     }
 
-    /// An additional store that cannot be opened fails the open, and the
-    /// error names it.  A busy one is skipped and the others are still
-    /// used.
+    /// An additional store that is not there is skipped and remembered; one
+    /// that is there and cannot be used fails the open, and the error names
+    /// it.  A busy one is skipped and the others are still used.
     #[tokio::test]
-    async fn an_unusable_additional_store_is_refused_a_busy_one_skipped() {
+    async fn an_unusable_additional_store_is_refused_a_busy_or_missing_one_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let store = |name: &str| dir.path().join(name);
         for name in ["old", "same"] {
@@ -725,13 +790,43 @@ mod tests {
             .unwrap();
         assert!(db.get_image("old").await.is_ok());
         assert!(db.get_image("same").await.is_ok());
-        let e = Database::open_store(&storage, &stores(&["nowhere"]))
+        // A store that cannot be reached is skipped and remembered: the
+        // others are used, and a pull is refused naming it.
+        let db = Database::open_store(&storage, &stores(&["nowhere", "old"]))
+            .await
+            .unwrap();
+        assert!(db.get_image("old").await.is_ok());
+        assert_eq!(db.missing_stores().len(), 1);
+        assert_eq!(db.missing_stores()[0].0, store("nowhere"));
+        let refusal = db.refuse_pull_while_missing("img").unwrap();
+        assert!(
+            refusal.contains("img is not pulled")
+                && refusal.contains(&format!("store {} could not", store("nowhere").display())),
+            "{refusal}"
+        );
+        assert!(Database::open_store(&storage, &stores(&["old"]))
+            .await
+            .unwrap()
+            .refuse_pull_while_missing("img")
+            .is_none());
+        // One that is there and is not a store of this version fails the
+        // open, said once (not again by the error of its database).
+        std::fs::create_dir_all(store("future")).unwrap();
+        rusqlite::Connection::open(store("future").join("db.sqlite"))
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 99; CREATE TABLE t (a);")
+            .unwrap();
+        let e = Database::open_store(&storage, &stores(&["future"]))
             .await
             .err()
             .unwrap()
             .to_string();
-        assert!(e.contains("nowhere"), "{e}");
+        assert!(
+            e.contains("future") && e.contains("schema version 99"),
+            "{e}"
+        );
         assert!(e.contains("remove it from [[store]]"), "{e}");
+        assert_eq!(e.matches("database error").count(), 1, "{e}");
         // A busy store (its owner has changes in the log) is skipped.
         let owner = Database::open(store("same").join("db.sqlite"))
             .await
@@ -1077,9 +1172,22 @@ mod tests {
     #[tokio::test]
     async fn a_store_of_another_schema_version_or_none_is_refused() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(Database::open_read_only(&dir.path().join("none.sqlite"))
+        let e = Database::open_read_only(&dir.path().join("none.sqlite"))
             .await
-            .is_err());
+            .err()
+            .unwrap();
+        assert!(matches!(e, DbError::NotFound(_)), "{e}");
+        // (one that cannot be looked at, as an NFS export that does not
+        // answer, says why, and not that it has no database)
+        std::fs::write(dir.path().join("file"), b"").unwrap();
+        let e = Database::open_read_only(&dir.path().join("file/db.sqlite"))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            !e.to_string().contains("no database") && e.to_string().contains("directory"),
+            "{e}"
+        );
         let p = dir.path().join("other.sqlite");
         {
             let db = Database::open(&p).await.unwrap();

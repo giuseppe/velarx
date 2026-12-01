@@ -340,12 +340,14 @@ pub fn stats_json(items: &[Value]) -> anyhow::Result<String> {
 
 /// The rows of podman's `system df` from libpod's report: Images,
 /// Containers, Local Volumes, with its fields (`Type`, `Total`, `Active`,
-/// `RawSize`, `RawReclaimable`, `Size`, `Reclaimable`).
-pub fn df_summary(report: &Value) -> Vec<Value> {
+/// `RawSize`, `RawReclaimable`, `Size`, `Reclaimable`).  What the images
+/// free is the engine's `images_reclaimable`: it knows the layers they
+/// share and the images of read-only stores, which nothing removes.
+pub fn df_summary(report: &Value, images_reclaimable: i64) -> Vec<Value> {
     let list = |k: &str| report[k].as_array().cloned().unwrap_or_default();
     let int = |v: &Value, k: &str| v[k].as_i64().unwrap_or(0);
     let mut seen = std::collections::HashSet::new();
-    let (mut active, mut used) = (0, 0);
+    let mut active = 0;
     let images = list("Images");
     for i in &images {
         if !seen.insert(i["ImageID"].as_str().unwrap_or_default().to_string()) {
@@ -353,7 +355,6 @@ pub fn df_summary(report: &Value) -> Vec<Value> {
         }
         if int(i, "Containers") > 0 {
             active += 1;
-            used += int(i, "UniqueSize");
         }
     }
     let images_size = int(report, "ImagesSize");
@@ -380,7 +381,7 @@ pub fn df_summary(report: &Value) -> Vec<Value> {
             images.len() as i64,
             active,
             images_size,
-            images_size - used,
+            images_reclaimable,
         ),
         (
             "Containers",
@@ -423,11 +424,15 @@ pub fn system_df(client: &EngineClient, verbose: bool, format: Option<&str>) -> 
     if format.is_some() && verbose {
         anyhow::bail!("cannot combine --format and --verbose flags");
     }
-    let report = velarx_shape::system::libpod_df(&client.disk_usage(false)?).value();
+    let usage = client.disk_usage(false)?;
+    let report = velarx_shape::system::libpod_df(&usage).value();
     if verbose {
         return df_verbose(&report);
     }
-    let rows = df_summary(&report);
+    let rows = df_summary(
+        &report,
+        i64::try_from(usage.images_reclaimable).unwrap_or(i64::MAX),
+    );
     let format =
         format.unwrap_or("table {{.Type}}\t{{.Total}}\t{{.Active}}\t{{.Size}}\t{{.Reclaimable}}");
     // (a row as podman's JSON has it: its fields in Go's order)
@@ -2108,7 +2113,7 @@ mod tests {
             ],
             "Volumes": [{"Links": 2, "Size": 7, "ReclaimableSize": 0}],
         });
-        let rows = df_summary(&report);
+        let rows = df_summary(&report, 600);
         let row = |i: usize| {
             let r = &rows[i];
             (

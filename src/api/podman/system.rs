@@ -593,6 +593,11 @@ pub(crate) struct Df {
     layers: HashMap<String, (i64, Vec<(String, i64)>)>,
     /// What each container wrote (its upper directory), by its id.
     rw: HashMap<String, i64>,
+    /// The ids of the images of read-only stores, which no removal frees.
+    read_only: std::collections::HashSet<String>,
+    /// The layers that an additional store has (an image of this store may
+    /// be made of them too): no removal frees them either.
+    elsewhere: std::collections::HashSet<String>,
     /// podman's state of each container (`exited`, not the record's
     /// `stopped`), by its id.
     states: HashMap<String, velarx_proto::workload::RunState>,
@@ -660,7 +665,12 @@ async fn df_collect(state: &AppState) -> ApiResult<Df> {
     }
     let mut images = Vec::new();
     let mut by_image = HashMap::new();
+    let mut read_only = std::collections::HashSet::new();
+    let mut elsewhere = std::collections::HashSet::new();
     for rec in state.image_service.list().await? {
+        if state.db.read_only_store_of(&rec.id).await.is_some() {
+            read_only.insert(rec.id.clone());
+        }
         // (an image removed since the list is left out)
         let Some(rows) = super::images::Rows::read(&state.db, &rec)
             .await
@@ -673,6 +683,9 @@ async fn df_collect(state: &AppState) -> ApiResult<Df> {
         let mut size = meta;
         let mut sized = Vec::new();
         for l in &layers {
+            if state.db.additional_root_of(&l.key).await.is_some() {
+                elsewhere.insert(l.key.to_string());
+            }
             let n = super::images::layer_size(l)?;
             size += n;
             sized.push((l.key.to_string(), n));
@@ -700,6 +713,8 @@ async fn df_collect(state: &AppState) -> ApiResult<Df> {
         volumes,
         layers: by_image,
         rw,
+        read_only,
+        elsewhere,
         states,
     })
 }
@@ -734,11 +749,16 @@ fn command_of(c: &velarx_db::ContainerRecord) -> ApiResult<Vec<String>> {
 
 impl Df {
     /// What removing the images no container uses frees: their metadata
-    /// and the layers no used image has, each counted once.
+    /// and the layers no used image has, each counted once.  An image of a
+    /// read-only store is never removed: it is counted as a used one; nor
+    /// is a layer that an additional store has.
     fn reclaimable_images(&self) -> i64 {
-        let mut keep = std::collections::HashSet::new();
+        let kept = |rec: &velarx_db::ImageRecord| {
+            image_users(self, rec) > 0 || self.read_only.contains(&rec.id)
+        };
+        let mut keep = self.elsewhere.clone();
         for (rec, _, _) in &self.images {
-            if image_users(self, rec) > 0 {
+            if kept(rec) {
                 if let Some((_, layers)) = self.layers.get(&rec.id) {
                     keep.extend(layers.iter().map(|(d, _)| d.clone()));
                 }
@@ -746,7 +766,7 @@ impl Df {
         }
         let mut total = 0;
         for (rec, _, _) in &self.images {
-            if image_users(self, rec) > 0 {
+            if kept(rec) {
                 continue;
             }
             let Some((meta, layers)) = self.layers.get(&rec.id) else {
@@ -1254,6 +1274,8 @@ mod df_tests {
                 ("child".to_string(), (20, vec![l("a", 1000), l("b", 300)])),
             ]),
             rw: HashMap::from([("c1".to_string(), 7)]),
+            read_only: Default::default(),
+            elsewhere: Default::default(),
             states: HashMap::new(),
         };
         // the base has nothing of its own but its metadata
@@ -1262,5 +1284,47 @@ mod df_tests {
         assert_eq!(d.unique_size("nosuch"), 0);
         assert_eq!(d.images_size(), 10 + 20 + 1000 + 300);
         assert_eq!((d.rw_size("c1"), d.rw_size("c2")), (7, 0));
+    }
+
+    #[test]
+    fn what_an_additional_store_has_is_not_reclaimable() {
+        let l = |d: &str, n: i64| (d.to_string(), n);
+        let image = |id: &str| velarx_db::ImageRecord {
+            id: id.to_string(),
+            manifest_digest: velarx_types::digest::Digest::empty(
+                velarx_types::digest::Algorithm::Sha256,
+            ),
+            config_digest: velarx_types::digest::Digest::empty(
+                velarx_types::digest::Algorithm::Sha256,
+            ),
+            manifest: String::new(),
+            config: String::new(),
+            created_at: String::new(),
+            is_lazy: false,
+        };
+        let mut d = Df {
+            containers: Vec::new(),
+            images: vec![
+                (image("ro"), 1010, Vec::new()),
+                (image("own"), 1320, Vec::new()),
+            ],
+            volumes: Vec::new(),
+            layers: HashMap::from([
+                ("ro".to_string(), (10, vec![l("a", 1000)])),
+                ("own".to_string(), (20, vec![l("a", 1000), l("b", 300)])),
+            ]),
+            rw: HashMap::new(),
+            read_only: Default::default(),
+            elsewhere: Default::default(),
+            states: HashMap::new(),
+        };
+        assert_eq!(d.reclaimable_images(), 10 + 20 + 1000 + 300);
+        // (the layer the read-only image has stays too)
+        d.read_only.insert("ro".to_string());
+        assert_eq!(d.reclaimable_images(), 20 + 300);
+        // (an image of this store whose layer an additional store has)
+        d.read_only.clear();
+        d.elsewhere.insert("b".to_string());
+        assert_eq!(d.reclaimable_images(), 10 + 20 + 1000);
     }
 }

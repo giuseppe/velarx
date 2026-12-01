@@ -335,14 +335,35 @@ db_side_files () { # store root
     check "which is closed" "" "$(db_side_files "$WORKDIR/unclean")"
 }
 
-@test "a store that is not one fails the start" {
+@test "a store that cannot be reached is skipped: what is local works, nothing is pulled" {
+    # (an image of the daemon's own store, and a container of it)
+    local own=$E2E_REGISTRY/e2e/alpine:gzip
+    config bad "$WORKDIR/bad" ""
+    start_daemon bad || { echo "the daemon does not start"; cat "$WORKDIR/bad.log"; exit 1; }
+    sh_ image pull --tls-verify=false "$own" > /dev/null 2>&1
+    check "an image of its own is pulled" 0 $?
+    sh_ container create --name local1 --network none "$own" true > /dev/null 2>&1
+    stop_daemon
+    # an export that is not mounted: a directory without a store
+    mkdir -p "$WORKDIR/nowhere"
     config bad "$WORKDIR/bad" "additional = [\"$WORKDIR/nowhere\"]"
-    ! start_daemon bad || e2e_die "the daemon starts"
-    check_match "the error names it and how to start without it" \
-        "additional image store .*nowhere: .*remove it from \[\[store\]\]" "$(cat "$WORKDIR/bad.log")"
-    out=$("$BIN/velarx" --config "$WORKDIR/bad.toml" image list 2>&1)
-    check "a command without a daemon fails" 1 "$([ $? != 0 ] && echo 1 || echo 0)"
-    check_match "with the same error" "additional image store .*nowhere: " "$out"
+    start_daemon bad || { echo "the daemon does not start"; cat "$WORKDIR/bad.log"; exit 1; }
+    check_match "the log names it, says why and that nothing is pulled" \
+        "additional image store .*nowhere is not used: it has no database.*no image is pulled" "$(cat "$WORKDIR/bad.log")"
+    check "the image of its own is listed" "$own" "$(sh_ image list --format '{{.Repository}}:{{.Tag}}' 2>&1)"
+    sh_ container run --rm --pull=never --network none "$own" true > /dev/null 2>&1
+    check "and runs" 0 $?
+    check "its container is listed" local1 "$(sh_ container ps -a --format '{{.Names}}' 2>&1)"
+    sh_ container rm local1 > /dev/null 2>&1
+    check "and removed" 0 $?
+    out=$(sh_ image pull --tls-verify=false "$IMAGE" 2>&1) && e2e_die "the pull is made"
+    check_match "a pull is refused, naming the store" \
+        "is not pulled: the additional image store .*nowhere could not be read .*remove it from \[\[store\]\]" "$out"
+    out=$(sh_ container run --rm --tls-verify=false --network none "$IMAGE" true 2>&1) && e2e_die "the container runs"
+    check_match "so is the run of an image that is not here" "is not pulled: the additional image store .*nowhere" "$out"
+    stop_daemon
+    out=$("$BIN/velarx" --config "$WORKDIR/bad.toml" image list --format '{{.Repository}}:{{.Tag}}' 2>/dev/null)
+    check "a command without a daemon works too" "$own" "$out"
 }
 
 @test "a store of another schema version fails the start" {
