@@ -632,3 +632,140 @@ async fn test_a_volume_renamed_after_the_request_is_not_found() {
         with.volumes.remove("w", true).await.unwrap();
     }
 }
+
+/// A request for a container of the directory `rootfs`, with the id `id`
+/// (a preview is for the id the container is created with: its cgroup path
+/// has it).
+fn create_with_id(
+    rootfs: &std::path::Path,
+    id: &str,
+) -> velarx_wire::request::CreateContainerRequest {
+    velarx_wire::request::CreateContainerRequest {
+        id: Some(id.into()),
+        image: rootfs.display().to_string(),
+        rootfs: true,
+        ..Default::default()
+    }
+}
+
+const NRI_ID: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+
+fn nri_env(draft: &str, plugin: &str, name: &str, value: &str) -> velarx_proto::nri::NriAdjust {
+    use velarx_nri_core::{Adjustment, Edit, KeyValue};
+    velarx_proto::nri::NriAdjust {
+        draft: draft.into(),
+        answers: vec![velarx_proto::nri::NriAnswer {
+            plugin: plugin.into(),
+            adjustment: Adjustment {
+                env: vec![Edit::Set(KeyValue::new(name, value))],
+                ..Adjustment::default()
+            },
+        }],
+    }
+}
+
+/// A preview makes nothing: no container, no bundle, no volume; and what it
+/// shows is what a create of the same request makes, which is told by its
+/// draft.
+#[tokio::test]
+async fn test_a_preview_keeps_nothing_and_shows_what_the_create_makes() {
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+
+    let bundle = with.containers.bundle_dir(NRI_ID);
+    let seen = with
+        .containers
+        .preview(create_with_id(&rootfs, NRI_ID))
+        .await
+        .unwrap();
+    assert!(!bundle.exists(), "the preview left its bundle");
+    assert!(with.containers.list(true).await.unwrap().is_empty());
+    assert!(seen.spec["process"]["args"].is_array());
+
+    // the same again: the same draft
+    let again = with
+        .containers
+        .preview(create_with_id(&rootfs, NRI_ID))
+        .await
+        .unwrap();
+    assert_eq!(again.draft, seen.draft);
+
+    let id = with
+        .containers
+        .create(create_with_id(&rootfs, NRI_ID))
+        .await
+        .unwrap();
+    assert_eq!(id, NRI_ID);
+    let made: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap()).unwrap();
+    assert_eq!(
+        velarx_core::services::draft_of(&made, &seen.image_id),
+        seen.draft
+    );
+    assert_eq!(
+        made["linux"]["cgroupsPath"],
+        seen.spec["linux"]["cgroupsPath"]
+    );
+}
+
+/// The answers of the plugins are applied to the configuration, and a create
+/// that is refused leaves nothing.
+#[tokio::test]
+async fn test_a_create_applies_the_answers_of_the_plugins_and_a_refused_one_leaves_nothing() {
+    use velarx_core::services::ContainerError;
+    use velarx_nri_core::{Adjustment, Edit, Namespace};
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    let bundle = with.containers.bundle_dir(NRI_ID);
+
+    let seen = with
+        .containers
+        .preview(create_with_id(&rootfs, NRI_ID))
+        .await
+        .unwrap();
+
+    // a draft that is not the one the plugins saw
+    let mut req = create_with_id(&rootfs, NRI_ID);
+    req.nri = Some(nri_env("not-the-draft", "10-a", "X", "1"));
+    let err = with.containers.create(req).await.unwrap_err();
+    assert!(matches!(err, ContainerError::NriDraftChanged(_)), "{err}");
+    assert_eq!(err.cause(), Some(velarx_proto::nri::DRAFT_CHANGED));
+
+    // what the policy refuses
+    let mut req = create_with_id(&rootfs, NRI_ID);
+    let mut nri = nri_env(&seen.draft, "10-a", "X", "1");
+    nri.answers[0].adjustment = Adjustment {
+        namespaces: vec![Edit::Set(Namespace {
+            kind: "network".into(),
+            path: "/proc/1/ns/net".into(),
+        })],
+        ..Adjustment::default()
+    };
+    req.nri = Some(nri);
+    let err = with.containers.create(req).await.unwrap_err();
+    assert!(matches!(err, ContainerError::InvalidArgument(_)), "{err}");
+    assert!(err.to_string().contains("10-a"), "{err}");
+
+    // nothing was made by either
+    assert!(!bundle.exists());
+    assert!(with.containers.list(true).await.unwrap().is_empty());
+
+    // the answers, applied before the engine's own work and kept in the
+    // configuration of the container, not in its saved request
+    let mut req = create_with_id(&rootfs, NRI_ID);
+    req.nri = Some(nri_env(&seen.draft, "10-a", "FROM_NRI", "yes"));
+    with.containers.create(req).await.unwrap();
+    let made: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap()).unwrap();
+    assert!(made["process"]["env"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("FROM_NRI=yes")));
+}

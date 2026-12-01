@@ -29,6 +29,7 @@ velarx = { path = "..", features = ["fuzzing"] }
 velarx-kube = { path = "../crates/kube" }
 velarx-ttrpc = { path = "../crates/ttrpc" }
 velarx-nri-core = { path = "../crates/nri-core" }
+velarx-proto = { path = "../crates/proto", default-features = false }
 
 # not a member of the package above
 [workspace]
@@ -342,6 +343,13 @@ bench = false
 [[bin]]
 name = "nri_apply"
 path = "fuzz_targets/nri_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nri_oci"
+path = "fuzz_targets/nri_oci.rs"
 test = false
 doc = false
 bench = false

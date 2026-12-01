@@ -75,11 +75,9 @@ where
 }
 
 impl ContainerService {
-    pub async fn create(
-        self: &Arc<Self>,
-        mut req: CreateContainerRequest,
-    ) -> ContainerResult<String> {
-        velarx_base::trace::point("create start");
+    /// The request made ready to create a container from: its name checked,
+    /// the cgroups mode it has.
+    fn prepared(&self, req: &mut CreateContainerRequest) -> ContainerResult<()> {
         if let Some(name) = &req.name {
             let bare = name.strip_prefix('/').unwrap_or(name);
             if !valid_container_name(bare) {
@@ -100,14 +98,22 @@ impl ContainerService {
             &mut req.cgroup_mode,
             req.cgroup_parent.as_deref(),
         )
-        .map_err(ContainerError::InvalidArgument)?;
+        .map_err(ContainerError::InvalidArgument)
+    }
+
+    pub async fn create(
+        self: &Arc<Self>,
+        mut req: CreateContainerRequest,
+    ) -> ContainerResult<String> {
+        velarx_base::trace::point("create start");
+        self.prepared(&mut req)?;
         let _store = self.lock_store().await?;
         let image_name = req.image.clone();
         let result = retry_on_level_taken(|| async {
             let mut undo = CreateUndo::default();
             // (boxed: the future of a create is large, and the stack of a
             // thread that polls it is not)
-            let result = Box::pin(self.create_inner(req.clone(), &mut undo)).await;
+            let result = Box::pin(self.create_inner(req.clone(), &mut undo, None)).await;
             if result.is_err() {
                 undo.rollback(self).await;
             }
@@ -133,10 +139,35 @@ impl ContainerService {
         result
     }
 
+    /// What a create of `req` would make, and does not make: everything it
+    /// made is undone.
+    pub async fn preview(
+        self: &Arc<Self>,
+        mut req: CreateContainerRequest,
+    ) -> ContainerResult<super::nri::Previewed> {
+        self.prepared(&mut req)?;
+        let _store = self.lock_store().await?;
+        let (spec, image_id) = retry_on_level_taken(|| async {
+            let mut undo = CreateUndo::default();
+            let mut seen = None;
+            let result = Box::pin(self.create_inner(req.clone(), &mut undo, Some(&mut seen))).await;
+            undo.rollback(self).await;
+            result.map(|_| seen.expect("a preview stops with the configuration"))
+        })
+        .await?;
+        let draft = super::nri::draft_of(&spec, &image_id);
+        Ok(super::nri::Previewed {
+            spec,
+            image_id,
+            draft,
+        })
+    }
+
     pub(super) async fn create_inner(
         self: &Arc<Self>,
         mut req: CreateContainerRequest,
         undo: &mut CreateUndo,
+        preview: Option<&mut Option<(serde_json::Value, String)>>,
     ) -> ContainerResult<String> {
         // The id names the bundle and is the runtime's last argument: only
         // the form the engine makes.
@@ -1343,6 +1374,18 @@ impl ContainerService {
 
         // The interfaces of those drivers, with those CDI added
         add_net_devices(&mut spec_value, &prepared.devices)?;
+
+        // A preview stops here: what the plugins of NRI are shown.
+        if let Some(seen) = preview {
+            *seen = Some((spec_value, image.id.clone()));
+            return Ok(container_id);
+        }
+        // What the plugins of NRI asked for, before the OCI hooks of the
+        // engine (the order of CRI-O).
+        if let Some(nri) = &req.nri {
+            self.apply_nri(nri, &req, &config, &image.id, &mut spec_value)
+                .await?;
+        }
 
         // The OCI hooks of the hooks.d directories that apply.
         let hooks = crate::services::hooks::load(&crate::services::hooks::hook_dirs(

@@ -27,12 +27,14 @@ mod bundle;
 mod commit;
 mod create;
 mod mounts;
+mod nri;
 mod options;
 mod stats;
 mod top;
 pub use bundle::*;
 pub use commit::*;
 use mounts::*;
+pub use nri::{draft_of, Previewed};
 use options::*;
 pub use top::*;
 
@@ -88,6 +90,10 @@ pub enum ContainerError {
     Network(#[from] velarx_netkernel::error::NetworkError),
     #[error("{0}")]
     InvalidArgument(String),
+    /// The container is not what the NRI plugins were shown (its preview):
+    /// the frontend asks the plugins again.
+    #[error("{0}")]
+    NriDraftChanged(String),
     /// Every pick of a SELinux level was taken by a container created at
     /// the same time.
     #[error("cannot pick a free SELinux level: {0} picks in a row were taken by containers created at the same time; try again")]
@@ -132,6 +138,15 @@ impl ContainerError {
             command_missing: false,
             message,
         })
+    }
+
+    /// The cause the error is told with, when the condition is not enough
+    /// to tell it from the others of its kind.
+    pub fn cause(&self) -> Option<&'static str> {
+        match self {
+            Self::NriDraftChanged(_) => Some(velarx_proto::nri::DRAFT_CHANGED),
+            _ => None,
+        }
     }
 
     /// The condition of the engine's interface the error is, when its status
@@ -263,6 +278,8 @@ pub struct ContainerService {
     /// The `scope` or `unit` of a container that asks for none (`[containers]
     /// cgroups`).
     pub(crate) default_scope: bool,
+    /// What the plugins of NRI may change (`[nri]` of the configuration).
+    pub(crate) nri_policy: velarx_nri_core::Policy,
 }
 
 /// What a [`ContainerService`] is made of.
@@ -386,6 +403,7 @@ impl ContainerService {
             pod_slices: Default::default(),
             default_cgroups: CgroupsMode::Unset,
             default_scope: false,
+            nri_policy: Default::default(),
         })
     }
 
@@ -419,6 +437,15 @@ impl ContainerService {
 
     pub fn with_containers_config(mut self, config: velarx_config::ContainersConfig) -> Self {
         self.containers_config = config;
+        self
+    }
+
+    /// What the plugins of NRI may change, from `[nri]` of the configuration.
+    pub fn with_nri(mut self, config: &velarx_config::NriConfig) -> Self {
+        self.nri_policy = velarx_nri_core::Policy {
+            allow_hooks: config.allow_hooks,
+            allow_seccomp: config.allow_seccomp,
+        };
         self
     }
 

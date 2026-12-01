@@ -46,9 +46,9 @@ use velarx_proto::engine::{
     ContainerCreated, ContainersPruned, DiffType, Document, Documents, EngineError, FileChange,
     Filter, Id, ImportSpec, InfoReply, InstanceSpec, LayerCompression, LogOptions, LoginReply,
     ManifestArtifactSpec, ManifestFormat, Mounted, MountedList, Names, NetworkRemoved,
-    NotLazyLayer, PathStat, PlatformSpec, PodLogOptions, PodRan, PodRemoved, Processes, PullPolicy,
-    PullSpec, PushSpec, Removed, RemovedContainer, Restarted, RestoreFlags, Restored, RuntimeInfo,
-    SearchHit, SearchHits, SessionOpened, SessionPhase, SessionReply, SessionStreams,
+    NotLazyLayer, PathStat, PlatformSpec, PodLogOptions, PodRan, PodRemoved, Preview, Processes,
+    PullPolicy, PullSpec, PushSpec, Removed, RemovedContainer, Restarted, RestoreFlags, Restored,
+    RuntimeInfo, SearchHit, SearchHits, SessionOpened, SessionPhase, SessionReply, SessionStreams,
     StartedAttached, Stopped, StorageUsage, Stream, SystemdSpec, Units, UpdateBlockIo,
     UpdateDevice, UpdateHealth, UpdateSpec, VolumeRemoved, Waited, MAX_CONTAINER_SPEC, MAX_FILTERS,
     MAX_POD_SPEC,
@@ -1743,6 +1743,18 @@ pub fn document(value: Value) -> Result<(Document, Vec<OwnedFd>), EngineError> {
 
 /// The reply that carries the JSON `bytes`: inline when small, else the
 /// content of a pipe, as [`document`].
+/// What a failed create (or preview) of a container is to the interface.
+fn container_failure(e: crate::api::ops::Error) -> ApiError {
+    match (e.no_such, e.condition, e.cause) {
+        // (the CRI tells a missing image from a container)
+        (Some(kind), _, _) => ApiError::no_such(kind, e.message),
+        (None, Some(c), _) => ApiError::new(e.status.as_u16(), e.message).with_condition(c),
+        // (a cause: what the caller tells this one from the others by)
+        (None, None, Some(cause)) => ApiError::invalid_state(e.message).with_cause(cause),
+        (None, None, None) => ApiError::new(e.status.as_u16(), e.message),
+    }
+}
+
 fn document_of_bytes(bytes: Vec<u8>) -> Result<(Document, Vec<OwnedFd>), EngineError> {
     let failed =
         |e: &dyn std::fmt::Display| EngineError::failed(format!("cannot encode the document: {e}"));
@@ -3546,18 +3558,53 @@ mod service {
                 crate::api::ops::container::create(&state, request)
                     .await
                     .map(|id| Id { id })
-                    .map_err(|e| match e.no_such {
-                        // (the CRI tells a missing image from a container)
-                        Some(kind) => ApiError::no_such(kind, e.message),
-                        None => match e.condition {
-                            Some(c) => {
-                                ApiError::new(e.status.as_u16(), e.message).with_condition(c)
-                            }
-                            None => ApiError::new(e.status.as_u16(), e.message),
-                        },
-                    })
+                    .map_err(container_failure)
             })
             .await
+        }
+
+        /// What `ContainerCreate` would make of the request, and does not
+        /// make: its OCI configuration, the image it is made from and the
+        /// draft the create that applies the answers of NRI plugins says it
+        /// saw (a create whose draft is another is refused with the cause
+        /// `nri-draft-changed`).  The call carries one descriptor, the read
+        /// end of a pipe that `spec` names: the request of `ContainerCreate`
+        /// as JSON.  The configuration is in `spec.inline`, or when it is
+        /// large the content of the pipe the reply carries (descriptor
+        /// `spec.fd`).
+        #[zlink(return_fds)]
+        async fn container_preview(
+            &self,
+            spec: u32,
+            #[zlink(fds)] fds: Vec<OwnedFd>,
+        ) -> (Result<Preview, EngineError>, Vec<OwnedFd>) {
+            let preview = async {
+                let request =
+                    document_of(fds, spec, MAX_CONTAINER_SPEC, "a container request").await?;
+                let request: velarx_proto::request::CreateContainerRequest =
+                    serde_json::from_slice(&request)
+                        .map_err(|e| EngineError::invalid(format!("a container request: {e}")))?;
+                let made = self
+                    .api(ErrorKind::Container, |state| async move {
+                        crate::api::ops::container::preview(&state, request)
+                            .await
+                            .map_err(container_failure)
+                    })
+                    .await?;
+                let (spec, fds) =
+                    document_of_bytes(serde_json::to_vec(&made.spec).map_err(|e| {
+                        EngineError::failed(format!("cannot encode the document: {e}"))
+                    })?)?;
+                Ok((
+                    Preview {
+                        draft: made.draft,
+                        image_id: made.image_id,
+                        spec,
+                    },
+                    fds,
+                ))
+            };
+            with_fds(preview.await)
         }
 
         /// Create a container as another was made: the request of the
@@ -5314,6 +5361,34 @@ fn start_check(
 
 #[cfg(test)]
 mod tests {
+    /// A create that is refused because the NRI plugins were shown another
+    /// container is an `InvalidState` with the cause the CRI frontend asks
+    /// them again by; a refusal of the policy is an `InvalidArgument`.
+    #[test]
+    fn a_changed_draft_is_an_invalid_state_with_its_cause() {
+        use crate::api::ops::container::{container_state, container_status};
+        use velarx_core::services::ContainerError;
+        let failed = |e: ContainerError| {
+            let (status, state, cause) = (container_status(&e), container_state(&e), e.cause());
+            let op = crate::api::ops::Error::new(status, e.to_string())
+                .with_state(state)
+                .with_cause(cause);
+            api_error(container_failure(op), ErrorKind::Container)
+        };
+        match failed(ContainerError::NriDraftChanged("changed".into())) {
+            EngineError::InvalidState { cause, .. } => {
+                assert_eq!(cause, velarx_proto::nri::DRAFT_CHANGED)
+            }
+            e => panic!("{e:?}"),
+        }
+        match failed(ContainerError::InvalidArgument(
+            "NRI plugin 10-a: no".into(),
+        )) {
+            EngineError::InvalidArgument { message, .. } => assert!(message.contains("10-a")),
+            e => panic!("{e:?}"),
+        }
+    }
+
     use super::*;
     use crate::daemon::{build_services, Role};
     use std::io::Read;

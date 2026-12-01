@@ -1371,6 +1371,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             volume_service: volume_service.clone(),
         })?
         .with_containers_config(config.containers.clone())
+        .with_nri(&config.nri)
         .with_base_hosts_file(&config.containers.base_hosts_file)
         .with_default_cgroups(&config.containers.cgroups)
         .with_monitor_env((*config).clone())

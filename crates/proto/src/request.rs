@@ -100,10 +100,14 @@ impl CreateContainerRequest {
     }
 
     /// The request without the values of its secrets: the variables the
-    /// API added for them and the files of `secrets_dir` it mounts.
+    /// API added for them and the files of `secrets_dir` it mounts, and the
+    /// answers of the NRI plugins (they are for the one create).
     pub fn without_secret_values(&self, secrets_dir: &std::path::Path) -> Self {
         let mut r = self.clone();
         r.secrets.clear();
+        // (the plugins' answers are for this create: a request made again
+        // is shown to the plugins again)
+        r.nri = None;
         r.env.retain(|e| !self.secret_env.contains(e));
         r.mounts
             .retain(|m| !std::path::Path::new(&m.source).starts_with(secrets_dir));
@@ -471,6 +475,11 @@ pub struct CreateContainerRequest {
     /// it, else one is allocated
     #[serde(skip)]
     pub preferred_selinux_level: Option<String>,
+    /// What the NRI plugins of the CRI frontend asked for, to apply to the
+    /// spec the engine makes (it refuses what its policy does not allow, and
+    /// a draft that is not the one the plugins saw)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nri: Option<crate::nri::NriAdjust>,
     /// `image` is the directory of the root file system (`PATH[:O]`)
     #[serde(default)]
     pub rootfs: bool,
@@ -1223,6 +1232,7 @@ impl Default for CreateContainerRequest {
             resolved_secrets: Vec::new(),
             secret_env: Vec::new(),
             preferred_selinux_level: None,
+            nri: None,
             rootfs: false,
             sdnotify: String::new(),
             cgroups: CgroupsMode::Unset,
@@ -1590,5 +1600,29 @@ mod namespace_tests {
             }),
             None
         );
+    }
+
+    /// The answers of the NRI plugins are for one create: the request kept
+    /// to ask for the container again has none.
+    #[test]
+    fn the_request_kept_has_no_answers_of_plugins() {
+        let r = CreateContainerRequest {
+            nri: Some(crate::nri::NriAdjust {
+                draft: "d".into(),
+                answers: vec![],
+            }),
+            ..Default::default()
+        };
+        let kept = r.without_secret_values(std::path::Path::new("/secrets"));
+        assert!(kept.nri.is_none());
+        assert!(r
+            .with_secrets_by_name(Some(std::path::Path::new("/s")))
+            .nri
+            .is_none());
+        // (and a request without them has no word of them on the wire)
+        assert!(!serde_json::to_string(&kept).unwrap().contains("nri"));
+        let back: CreateContainerRequest =
+            serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.nri, r.nri);
     }
 }

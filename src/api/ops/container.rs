@@ -25,6 +25,7 @@ pub(crate) fn container_status(e: &ContainerError) -> StatusCode {
         E::NotRunning(_)
         | E::AlreadyRunning(_)
         | E::InvalidState(_)
+        | E::NriDraftChanged(_)
         | E::MonitorLost(_)
         | E::MonitorVersion { .. } => StatusCode::CONFLICT,
         E::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
@@ -42,6 +43,7 @@ pub(crate) fn container_state(e: &ContainerError) -> bool {
         E::NotRunning(_)
         | E::AlreadyRunning(_)
         | E::InvalidState(_)
+        | E::NriDraftChanged(_)
         | E::MonitorLost(_)
         | E::MonitorVersion { .. } => true,
         E::Network(n) => network_state(n),
@@ -90,7 +92,8 @@ fn failure(e: ContainerError) -> Error {
     let image = matches!(e, ContainerError::ImageNotFound(_));
     let mut failed = Error::new(container_status(&e), e.to_string())
         .with_state(container_state(&e))
-        .with_condition(e.condition());
+        .with_condition(e.condition())
+        .with_cause(e.cause());
     if image {
         failed.no_such = Some(crate::api::podman::error::Kind::Image);
     }
@@ -151,6 +154,24 @@ pub(crate) async fn create(state: &AppState, mut req: CreateContainerRequest) ->
             Err(failure(e))
         }
     }
+}
+
+/// What a create of the request would make, and does not: the request
+/// takes the way of [`create`] up to the container service (a member of a
+/// pod joins the namespaces the pod shares).
+pub(crate) async fn preview(
+    state: &AppState,
+    mut req: CreateContainerRequest,
+) -> Result<velarx_core::services::Previewed> {
+    if let Some(why) = req.namespace_conflict() {
+        return Err(Error::bad_request(why));
+    }
+    let _pod = state
+        .pod_service
+        .prepare_member(&mut req)
+        .await
+        .map_err(|e| Error::new(super::pod::pod_status(&e), e.to_string()))?;
+    state.container_service.preview(req).await.map_err(failure)
 }
 
 /// A container made as CONTAINER was asked for, as podman's `container

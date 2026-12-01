@@ -29,6 +29,8 @@ pub struct Error {
     /// The condition of the engine's interface, when the status does not
     /// name it (a container that could not start)
     pub condition: Option<velarx_proto::engine::Condition>,
+    /// What tells the error from the others of its condition
+    pub cause: Option<&'static str>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -41,7 +43,14 @@ impl Error {
             state: false,
             no_such: None,
             condition: None,
+            cause: None,
         }
+    }
+
+    /// The error has the cause `cause`.
+    pub fn with_cause(mut self, cause: Option<&'static str>) -> Self {
+        self.cause = cause;
+        self
     }
 
     /// The error is of `condition`, which has its own status.

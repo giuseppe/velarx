@@ -1216,6 +1216,14 @@ impl OciRuntime {
             .oci()?;
 
         let mut v = serde_json::to_value(&spec)?;
+        // (the sets are hash sets: their order is another for each creation
+        // of the same container, and two configurations of one request must
+        // be the same text)
+        if let Some(sets) = v["process"]["capabilities"].as_object_mut() {
+            for set in sets.values_mut().filter_map(|s| s.as_array_mut()) {
+                set.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+            }
+        }
         if let Some(s) = config
             .selinux
             .as_ref()
@@ -2924,6 +2932,35 @@ mod tests {
             assert!(resources
                 .and_then(|r| r.devices().as_ref())
                 .is_none_or(|d| d.is_empty()));
+        }
+
+        /// The capabilities are sets: the same container is the same text,
+        /// whatever the order the sets are iterated in.
+        #[test]
+        fn test_the_capabilities_of_a_spec_are_sorted() {
+            let (runtime, temp_dir) = create_test_runtime();
+            let config = create_test_config();
+            let caps = |_: usize| {
+                runtime
+                    .generate_spec_json(&config, temp_dir.path())
+                    .unwrap()["process"]["capabilities"]
+                    .clone()
+            };
+            let first = caps(0);
+            let sets = first.as_object().unwrap();
+            assert!(!sets["bounding"].as_array().unwrap().is_empty());
+            for set in sets.values() {
+                let names: Vec<&str> = set
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|n| n.as_str())
+                    .collect();
+                assert!(names.is_sorted(), "{names:?}");
+            }
+            for i in 1..20 {
+                assert_eq!(caps(i), first);
+            }
         }
 
         #[test]

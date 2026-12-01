@@ -53,6 +53,9 @@ pub struct Config {
     pub containers: ContainersConfig,
     #[serde(default)]
     pub build: BuildConfig,
+    /// What the NRI plugins of the CRI frontend may change in a container.
+    #[serde(default)]
+    pub nri: NriConfig,
     /// The engine service (`org.velarx.Engine`).
     #[serde(default)]
     pub engine: EngineConfig,
@@ -115,6 +118,29 @@ impl Default for ApiConfig {
             tls_client_ca: None,
             allow_unauthenticated: false,
             compat_api_enforce_docker_hub: true,
+        }
+    }
+}
+
+/// `[nri]`: what the plugins of NRI (which the CRI frontend runs) may do
+/// that the other rules of the engine leave to the operator.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct NriConfig {
+    /// A plugin may add OCI hooks (they run on the host as root, like those
+    /// of `hooks_dir`)
+    pub allow_hooks: bool,
+    /// A plugin may replace the seccomp profile of a container (never
+    /// remove it)
+    pub allow_seccomp: bool,
+}
+
+impl Default for NriConfig {
+    fn default() -> Self {
+        Self {
+            allow_hooks: true,
+            allow_seccomp: false,
         }
     }
 }
@@ -2985,6 +3011,17 @@ mode = "ro"
         }
         let e = parse("[build]\ndigest = 512\n").unwrap_err().to_string();
         assert!(e.contains("invalid type"), "{e}");
+    }
+
+    #[test]
+    fn the_nri_policy_is_checked() {
+        let d = Config::default().nri;
+        assert!(d.allow_hooks && !d.allow_seccomp);
+        let c = parse("[nri]\nallow_hooks = false\nallow_seccomp = true\n").unwrap();
+        assert!(!c.nri.allow_hooks && c.nri.allow_seccomp);
+        for bad in ["[nri]\nallow_hooks = 1\n", "[nri]\nallow_cgroups = true\n"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

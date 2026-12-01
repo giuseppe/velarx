@@ -227,6 +227,8 @@ openssl.workspace = true
 # (the tests make registry requests of their own)
 reqwest = { workspace = true, features = ["blocking"] }
 velarx-registry = { path = "crates/registry", features = ["net"] }
+# (the answers of the NRI plugins of a create)
+velarx-nri-core = { path = "crates/nri-core" }
 # (the registry fetcher of the tests, in this process or its binary's)
 velarx-registry-lib = { path = "crates/registry-lib" }
 # (the tests of tests/integration: the seccomp profiles, the EROFS images)

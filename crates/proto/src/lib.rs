@@ -44,6 +44,7 @@ pub mod duration;
 pub mod health;
 pub mod info;
 pub mod modes;
+pub mod nri;
 
 /// What a call that changes something is told while the engine restarts:
 /// ask again, the next connection is served by the engine that follows.

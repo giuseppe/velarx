@@ -545,6 +545,17 @@ insecure_entitlements = []
 # path = "/usr/local/bin/runsc"
 # args = ["--rootless", "--ignore-cgroups"]
 
+# What the plugins of NRI may change in a container.  NRI is run by the CRI
+# frontend (velarx-cri); the engine applies what the plugins ask for and
+# refuses the rest (their mounts over the image or /proc, namespaces, the
+# cgroup path, devices of the device cgroup, unrestricted devices, reserved
+# annotations), whatever these settings say.
+[nri]
+# OCI hooks a plugin adds (they run on the host as root, like hooks_dir)
+# allow_hooks = true
+# A plugin may replace the seccomp profile of a container (never remove it)
+# allow_seccomp = false
+
 [containers]
 # What the signature policy must say of the image of a container.  "policy":
 # when the container is created, the signedBy and sigstoreSigned rules of

@@ -317,6 +317,17 @@ reads the settings of the source named
 .BR \-\-source );
 its keys are in
 .BR config.toml.example .
+.TP
+.B nri
+What the engine lets the NRI plugins of
+.BR velarx\-cri
+change in a container:
+.B allow_hooks
+(OCI hooks a plugin adds, on by default) and
+.B allow_seccomp
+(a plugin may replace the seccomp profile of a container, never remove
+it; off by default).  The other rules of what a plugin may change are not
+settings.
 .SH SEE ALSO
 .BR velarx (1),
 .BR velarx\-api (8)

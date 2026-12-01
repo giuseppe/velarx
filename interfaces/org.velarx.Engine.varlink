@@ -2900,6 +2900,10 @@ type CreateContainerRequest (
 	# keep their labels), taken only when no container's level overlaps
 	# it, else one is allocated
 	preferred_selinux_level: ?string,
+	# What the NRI plugins of the CRI frontend asked for, to apply to the
+	# spec the engine makes (it refuses what its policy does not allow, and
+	# a draft that is not the one the plugins saw)
+	nri: ?object,
 	# `image` is the directory of the root file system (`PATH[:O]`)
 	rootfs: bool,
 	# sd_notify: `container`, `conmon` or `ignore`
@@ -3649,6 +3653,26 @@ method RuntimeInspect() -> (
 # The call carries one descriptor, the read end of a pipe that
 # `spec` names: the request as JSON, read to its end (at most 4 MiB).
 method ContainerCreate(spec: int) -> (id: string)
+
+# What `ContainerCreate` would make of the request, and does not
+# make: its OCI configuration, the image it is made from and the
+# draft the create that applies the answers of NRI plugins says it
+# saw (a create whose draft is another is refused with the cause
+# `nri-draft-changed`).  The call carries one descriptor, the read
+# end of a pipe that `spec` names: the request of `ContainerCreate`
+# as JSON.  The configuration is in `spec.inline`, or when it is
+# large the content of the pipe the reply carries (descriptor
+# `spec.fd`).
+method ContainerPreview(spec: int) -> (
+	# A digest of the configuration and of the image: what the create that
+	# follows (`CreateContainerRequest::nri`) says the plugins saw.
+	draft: string,
+	# The id of the image the container is made from.
+	image_id: string,
+	# The OCI configuration (`config.json`), before the adjustment of the
+	# plugins and the OCI hooks.
+	spec: (inline: ?object, fd: ?int)
+)
 
 # Create a container as another was made: the request of the
 # original again, under `new_name` (`NAME-clone` without), with

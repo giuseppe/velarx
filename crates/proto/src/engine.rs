@@ -151,6 +151,19 @@ pub struct Document {
     pub fd: Option<u32>,
 }
 
+/// What `ContainerPreview` answers: the container the engine would make.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
+pub struct Preview {
+    /// A digest of the configuration and of the image: what the create that
+    /// follows (`CreateContainerRequest::nri`) says the plugins saw.
+    pub draft: String,
+    /// The id of the image the container is made from.
+    pub image_id: String,
+    /// The OCI configuration (`config.json`), before the adjustment of the
+    /// plugins and the OCI hooks.
+    pub spec: Document,
+}
+
 /// A stream the engine opens: the reply carries the read end of a pipe
 /// (descriptor 0) the engine writes to until the stream ends, and closes.
 /// It ends when the reader closes its end: the engine stops producing, and
@@ -2344,6 +2357,18 @@ pub trait EngineProxy {
         spec: u32,
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<Result<Id, EngineError>>;
+
+    /// What [`EngineProxy::container_create`] would make of the request the
+    /// pipe `spec` names, and does not make: its configuration, the image
+    /// and the `draft` the create that applies the answers of NRI plugins
+    /// says it saw (a different draft is refused with the condition
+    /// [`crate::nri::DRAFT_CHANGED`]).  The request has the container's `id`.
+    #[zlink(return_fds)]
+    async fn container_preview(
+        &mut self,
+        spec: u32,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<(Result<Preview, EngineError>, Vec<OwnedFd>)>;
 
     /// Create a container as another was made (podman's `container
     /// clone`): the request of the original again, under `new_name`
