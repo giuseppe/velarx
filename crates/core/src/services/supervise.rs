@@ -199,26 +199,6 @@ impl ContainerService {
         Ok(())
     }
 
-    /// A count that changes when the containers this process follows
-    /// change (one is followed, or the following of one ended): `followed`
-    /// is asked again then.
-    pub fn subscribe_followed(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.lifecycle.followed.subscribe()
-    }
-
-    /// The running (or paused) containers whose monitors this process
-    /// observes: their processes are there, in the engine's unit with
-    /// `--cgroups=split`, which a stop of the unit would take with it.
-    pub async fn followed(&self) -> Vec<String> {
-        let mut ids = Vec::new();
-        for id in self.lifecycle.watched() {
-            if matches!(self.db.get_container(&id).await, Ok(c) if c.state.is_alive()) {
-                ids.push(id);
-            }
-        }
-        ids
-    }
-
     /// Observe the running containers that this process does not yet (the
     /// service: those a command started).
     pub async fn observe_unobserved(self: &Arc<Self>) -> ContainerResult<()> {

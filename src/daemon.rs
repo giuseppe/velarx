@@ -840,37 +840,6 @@ async fn run_daemon(
         .as_ref()
         .map(|s| rustix::io::fcntl_dupfd_cloexec(s, 10))
         .transpose()?;
-    // The engine service holds itself while a container is followed: when
-    // the containers it follows change, or a container changes state.
-    let hold = {
-        let activity = engine_server.activity.clone();
-        let containers = state.container_service.clone();
-        let mut followed = containers.subscribe_followed();
-        let mut changes = state.db.watch_changes().ok();
-        tokio::spawn(async move {
-            loop {
-                activity.hold(!containers.followed().await.is_empty());
-                let changed = async {
-                    match changes.as_mut() {
-                        Some(c) => {
-                            if c.changed().await.is_err() {
-                                std::future::pending::<()>().await;
-                            }
-                        }
-                        None => std::future::pending().await,
-                    }
-                };
-                tokio::select! {
-                    r = followed.changed() => {
-                        if r.is_err() {
-                            return;
-                        }
-                    }
-                    () = changed => {}
-                }
-            }
-        })
-    };
     let left = engine_server.left();
     // The frontend that started the engine lives as long as it holds its end
     // of the lifeline.
@@ -930,7 +899,6 @@ async fn run_daemon(
 
     let _ = shutdown_tx.send(());
 
-    hold.abort();
     // From here nothing new starts: a restart takes no more connections (a
     // client that comes waits for the engine that follows), nor does an
     // engine on a socket of systemd's (it keeps the connections that come

@@ -414,7 +414,6 @@ impl ContainerService {
         let key = id.clone();
         self.lifecycle.set_orphan(&id, true);
         let task = tokio::spawn(async move {
-            let _end = svc.lifecycle.followed_end(&id);
             if let Err(e) = svc.follow_to_the_end(&id, pidfd, started_ns).await {
                 warn!("Cannot follow the process of container {}: {}", id, e);
             }
@@ -578,7 +577,6 @@ impl ContainerService {
         let key = id.clone();
         self.lifecycle.set_foreign(&id, Some(why));
         let task = tokio::spawn(async move {
-            let _end = svc.lifecycle.followed_end(&id);
             let ended = super::ended(pidfd).await;
             svc.lifecycle.set_foreign(&id, None);
             // (a monitor that cannot be waited for is not one that ended)

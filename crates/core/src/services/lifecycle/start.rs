@@ -2422,7 +2422,6 @@ impl ContainerService {
         let svc = Arc::clone(self);
         let key = id.clone();
         let task = tokio::spawn(async move {
-            let _end = svc.lifecycle.followed_end(&id);
             // (a hang up, or what is no reply, ends it)
             while let Ok(Some(r)) = events
                 .next::<velarx_wire::monitor::iface::Subscribed>()

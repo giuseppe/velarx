@@ -4,8 +4,8 @@
 //! of one) is the service's (`velarx_core::services::PullHandOff`).  The
 //! service is found on the engine's socket or started there, under the lock
 //! of the socket (one per store), as `velarx varlink` with the engine's idle
-//! time (`[engine] idle_exit`): it stays while it completes a pull or
-//! follows a container, and leaves when it has nothing to do.  The call is
+//! time (`[engine] idle_exit`): it stays while it completes a pull, and
+//! leaves when it has nothing to do, whatever containers run.  The call is
 //! made on the connection made under the lock, so that a service that
 //! leaves meanwhile serves it all the same.
 //!

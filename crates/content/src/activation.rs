@@ -184,9 +184,6 @@ pub struct Activity {
     /// connection between two calls ends then, so that its client (a
     /// frontend keeps its connections) connects again, to that process
     handed_over: tokio::sync::watch::Sender<bool>,
-    /// Something else keeps the service from leaving (the engine follows
-    /// running containers)
-    held: AtomicBool,
     /// Work of the service that is not a connection keeps it ([`Keep`])
     kept: std::sync::atomic::AtomicUsize,
     /// The connections of each client
@@ -206,7 +203,6 @@ impl Activity {
             draining: tokio::sync::Notify::new(),
             closed: tokio::sync::watch::channel(false).0,
             handed_over: tokio::sync::watch::channel(false).0,
-            held: AtomicBool::new(false),
             kept: std::sync::atomic::AtomicUsize::new(0),
             clients: Mutex::new(std::collections::HashMap::new()),
             served: AtomicBool::new(false),
@@ -219,20 +215,15 @@ impl Activity {
         self.limits
     }
 
-    /// While `on`, the service does not leave, whatever the connections:
-    /// the time to leave counts from the moment it is released.
-    pub fn hold(&self, on: bool) {
-        if self.held.swap(on, Ordering::SeqCst) && !on {
-            *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            self.ended.notify_one();
-        }
-    }
-
     /// Keep the service from leaving while the result lives (work of its
     /// own, such as the completion of a lazy pull): it is no connection, so
     /// the end of the service does not wait for it.
     pub fn keep(self: &Arc<Self>) -> Keep {
-        self.kept.fetch_add(1, Ordering::SeqCst);
+        // (the serve loop may wait for a deadline set while nothing was
+        // kept: it is told to look again)
+        if self.kept.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.ended.notify_one();
+        }
         Keep {
             activity: self.clone(),
         }
@@ -256,10 +247,7 @@ impl Activity {
 
     /// Since when nothing was served (`None`: something is).
     fn idle_since(&self) -> Option<Instant> {
-        if self.active() > 0
-            || self.held.load(Ordering::SeqCst)
-            || self.kept.load(Ordering::SeqCst) > 0
-        {
+        if self.active() > 0 || self.kept.load(Ordering::SeqCst) > 0 {
             return None;
         }
         Some(*self.last.lock().unwrap_or_else(|e| e.into_inner()))
@@ -312,8 +300,10 @@ pub struct Keep {
 
 impl Drop for Keep {
     fn drop(&mut self) {
+        // (the time first: the serve loop that sees nothing kept any more
+        // reads it to know when to leave)
+        *self.activity.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
         if self.activity.kept.fetch_sub(1, Ordering::SeqCst) == 1 {
-            *self.activity.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             self.activity.ended.notify_one();
         }
     }
@@ -538,7 +528,15 @@ pub async fn serve_loop_refusing(
             }
             _ = activity.ended.notified() => {}
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
-                if deadline.is_some() => break,
+                if deadline.is_some() => {
+                // (something may have been kept or served since the deadline
+                // was computed, on another thread: leave only if it still is
+                // the time)
+                let now = tokio::time::Instant::now();
+                if idle.as_ref().and_then(|i| i.deadline(&activity, started)).is_some_and(|d| d <= now) {
+                    break;
+                }
+            }
         }
     }
     debug!("{what}: leaving");
@@ -1194,21 +1192,20 @@ mod tests {
             .await;
     }
 
-    /// A service that is held does not leave when idle; released, it leaves
-    /// after the idle time counted from the release.
-    #[tokio::test]
-    async fn a_held_service_does_not_leave_when_idle() {
+    /// Work kept once the service is idle (a lazy pull it made, whose
+    /// completion it starts after the answer) keeps it past the idle time
+    /// counted from its last connection.
+    #[tokio::test(start_paused = true)]
+    async fn work_kept_after_the_last_connection_keeps_the_service() {
         let local = tokio::task::LocalSet::new();
         local
             .run_until(async {
                 let dir = tempfile::tempdir().unwrap();
-                // (a private directory, as a service's socket is in)
                 let dir_path = dir.path().join("private");
                 velarx_base::ipc::ensure_private_dir(&dir_path).unwrap();
                 let socket = dir_path.join("s.sock");
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let activity = Activity::new(Limits::default());
-                activity.hold(true);
                 let idle = IdleExit {
                     after: Duration::from_millis(200),
                     socket: Some(socket.clone()),
@@ -1223,21 +1220,24 @@ mod tests {
                     "test",
                     |_, _| {},
                 ));
-                // (held: not leaving after several idle times)
+                // (the loop waits for its deadline, idle)
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), &mut left)
+                        .await
+                        .is_err(),
+                    "the service left before its idle time"
+                );
+                let work = activity.keep();
                 assert!(
                     tokio::time::timeout(Duration::from_millis(700), &mut left)
                         .await
                         .is_err(),
-                    "the service left while held"
+                    "the service left with work kept"
                 );
-                assert!(socket.exists());
-                let released = Instant::now();
-                activity.hold(false);
+                drop(work);
                 tokio::time::timeout(Duration::from_secs(5), &mut left)
                     .await
-                    .expect("the service leaves once released");
-                assert!(released.elapsed() >= Duration::from_millis(150));
-                assert!(!socket.exists(), "the socket it bound is taken away");
+                    .expect("the service leaves once nothing is kept");
             })
             .await;
     }

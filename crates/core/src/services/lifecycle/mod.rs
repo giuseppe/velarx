@@ -109,7 +109,7 @@ pub struct Lifecycle {
     /// What happens to the containers, for the clients that want to tell.
     notices: tokio::sync::broadcast::Sender<ContainerNotice>,
     /// The tasks that follow the events of each monitor.
-    watchers: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    watchers: Mutex<HashMap<String, AbortHandle>>,
     /// The containers whose monitor is gone while they run: this process
     /// follows their process (no exec, attach or health checks).
     orphans: Mutex<std::collections::HashSet<String>>,
@@ -122,32 +122,6 @@ pub struct Lifecycle {
     foreign: Mutex<HashMap<String, String>>,
     /// Cleanups under way, which a process that exits waits for.
     pending: Arc<Pending>,
-    /// Counts the changes of the set of the containers this process follows
-    /// (one starts to be followed, or the task that follows it ended)
-    pub(super) followed: Arc<tokio::sync::watch::Sender<u64>>,
-}
-
-/// Counts a change of the followed containers when it is dropped: the end
-/// of a task that follows one (also when it is aborted).  The task is not
-/// finished yet when it drops this: it takes itself out of the followed
-/// ones first, so that whoever the count wakes does not find it there.
-pub(super) struct FollowedEnd {
-    followed: Arc<tokio::sync::watch::Sender<u64>>,
-    watchers: Arc<Mutex<HashMap<String, AbortHandle>>>,
-    id: String,
-}
-
-impl Drop for FollowedEnd {
-    fn drop(&mut self) {
-        if let Some(task) = tokio::task::try_id() {
-            let mut w = self.watchers.lock().unwrap_or_else(|p| p.into_inner());
-            // (not the task that follows it now, if another replaced it)
-            if w.get(&self.id).is_some_and(|h| h.id() == task) {
-                w.remove(&self.id);
-            }
-        }
-        self.followed.send_modify(|n| *n += 1);
-    }
 }
 
 #[derive(Default)]
@@ -179,7 +153,6 @@ impl Default for Lifecycle {
             exit_codes: Default::default(),
             foreign: Default::default(),
             pending: Default::default(),
-            followed: Arc::new(tokio::sync::watch::channel(0).0),
         }
     }
 }
@@ -210,27 +183,6 @@ impl Lifecycle {
         if let Some(old) = self.watchers.lock().unwrap().insert(id.to_string(), handle) {
             old.abort();
         }
-        self.followed.send_modify(|n| *n += 1);
-    }
-
-    /// Counted when dropped: put it in the task that follows a container.
-    pub(super) fn followed_end(&self, id: &str) -> FollowedEnd {
-        FollowedEnd {
-            followed: self.followed.clone(),
-            watchers: self.watchers.clone(),
-            id: id.to_string(),
-        }
-    }
-
-    /// The containers whose monitors this process follows.
-    pub(super) fn watched(&self) -> Vec<String> {
-        self.watchers
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, h)| !h.is_finished())
-            .map(|(id, _)| id.clone())
-            .collect()
     }
 
     pub(super) fn is_watched(&self, id: &str) -> bool {
@@ -266,7 +218,6 @@ impl Lifecycle {
     pub(super) fn unwatch(&self, id: &str) {
         if let Some(h) = self.watchers.lock().unwrap().remove(id) {
             h.abort();
-            self.followed.send_modify(|n| *n += 1);
         }
     }
 }
