@@ -348,7 +348,11 @@ impl<'a> Gen<'a> {
                 ("/l/x".to_string(), "/l".to_string()),
                 ("/p".to_string(), "/p".to_string()),
             ]),
+            // (a mount of the container that is where a link of the image
+            // leads, and one that is under a volume)
+            own_places: BTreeMap::from([("/var/run/s".to_string(), "/run/s".to_string())]),
             own_linked: self.chance(8).then(|| "/v".to_string()),
+            own_nested: self.chance(8).then(|| "/data/n".to_string()),
         }
     }
 

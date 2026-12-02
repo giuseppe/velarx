@@ -333,7 +333,14 @@ them is a symbolic link of the root file system (the image, or the directory of 
 .BR \-\-rootfs ,
 as it is when the plugins are judged): the runtime follows links in the order it makes the mounts, so
 no link is followed and a path through one is refused, naming it.  A mount of the container itself
-at a path with a link in it closes the mounts and devices of the adjustment.  The rules are not a
+(a volume of the kubelet at
+.BR /var/run/secrets/... ,
+with
+.B /var/run
+a link to
+.BR /run )
+is judged at the place its links lead to, found by following them in the image; where that cannot
+be found, or when a volume is under another volume that can hold links, the mounts of the adjustment that can hold links, or all of them, are refused.  The rules are not a
 sandbox: a bind mount may have any path of the host as its source, a device any major and minor, and
 .B allow_hooks
 lets a plugin run hooks on the host; see

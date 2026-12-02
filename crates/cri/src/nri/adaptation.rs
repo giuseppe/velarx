@@ -843,6 +843,56 @@ pub(crate) fn crowded(bytes: &[u8]) -> bool {
     crowded_in(bytes, 0, &mut { MAX_FIELDS })
 }
 
+/// How many bytes of a payload that is no message count as one field: the
+/// bytes of a packed list of enums are a value each, which the decoder keeps
+/// and the policy then sees; the policy refuses the lists that are longer
+/// than any of NRI is (the flags of a scheduler and of a memory policy).
+const PACKED_BYTES: usize = 8;
+
+/// Whether `payload` is a protobuf message from end to end: every key and
+/// length is well formed and in range, and every group that is opened is
+/// closed (no deeper than [`MAX_DEPTH`]).  A string that merely starts with
+/// bytes that look like a key is not one.
+fn whole_message(mut payload: &[u8]) -> bool {
+    fn varint(bytes: &mut &[u8]) -> Option<u64> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let b = *bytes.get(i)?;
+            v |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                *bytes = &bytes[i + 1..];
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut groups = 0usize;
+    while !payload.is_empty() {
+        let Some(key) = varint(&mut payload) else {
+            return false;
+        };
+        let skipped = match key & 7 {
+            0 => varint(&mut payload).map(|_| ()),
+            1 => payload.get(8..).map(|r| payload = r),
+            5 => payload.get(4..).map(|r| payload = r),
+            2 => varint(&mut payload)
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| payload.get(n..))
+                .map(|r| payload = r),
+            3 => {
+                groups += 1;
+                (groups <= MAX_DEPTH).then_some(())
+            }
+            4 => groups.checked_sub(1).map(|g| groups = g),
+            _ => None,
+        };
+        if skipped.is_none() {
+            return false;
+        }
+    }
+    groups == 0
+}
+
 fn crowded_in(mut bytes: &[u8], depth: usize, left: &mut usize) -> bool {
     fn varint(bytes: &mut &[u8]) -> Option<u64> {
         let mut v = 0u64;
@@ -891,8 +941,19 @@ fn crowded_in(mut bytes: &[u8], depth: usize, left: &mut usize) -> bool {
                     return false;
                 };
                 bytes = &bytes[n..];
-                if crowded_in(payload, depth + 1, left) {
-                    return true;
+                if whole_message(payload) {
+                    if crowded_in(payload, depth + 1, left) {
+                        return true;
+                    }
+                } else {
+                    // (a string, bytes, or a packed list of numbers: not
+                    // nested, its bytes are no groups; but a packed list of
+                    // enums is a value for each byte, which is why a long
+                    // one is not free)
+                    match left.checked_sub(payload.len() / PACKED_BYTES) {
+                        Some(rest) => *left = rest,
+                        None => return true,
+                    }
                 }
             }
             3 => {
@@ -1214,6 +1275,52 @@ mod tests {
         assert!(!crowded(&[0x0a, 0xff, 0xff]));
         assert!(!crowded(&[0x07]));
         assert!(!crowded(&[]));
+    }
+
+    #[test]
+    fn a_packed_list_of_enums_is_counted_by_its_bytes() {
+        // (the bytes 0x07 are the values 7 of a packed list, and read as the
+        // key of a field they are no wire type: the list of flags of a
+        // scheduler, a byte a flag)
+        let flags = |n: usize| {
+            created(p::ContainerAdjustment {
+                linux: Some(p::LinuxContainerAdjustment {
+                    scheduler: Some(p::LinuxScheduler {
+                        flags: vec![7; n],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        assert!(!crowded(&flags(16)));
+        assert!(crowded(&flags(MAX_FIELDS * PACKED_BYTES)));
+    }
+
+    #[test]
+    fn a_string_of_bytes_that_look_like_groups_is_no_crowd() {
+        // (shell banners and the like in an env value, an argument, an
+        // annotation: bytes that start groups when read as keys)
+        for text in [
+            "#".repeat(25),
+            "{".repeat(30),
+            "s".repeat(26),
+            "=".repeat(200),
+        ] {
+            let adjust = p::ContainerAdjustment {
+                env: vec![p::KeyValue {
+                    key: "BANNER".into(),
+                    value: text.clone(),
+                }],
+                annotations: [("a".to_string(), text.clone())].into(),
+                args: vec![text.clone()],
+                ..Default::default()
+            };
+            assert!(!crowded(&created(adjust)), "{}", &text[..4]);
+        }
+        // (and the bypasses that are real groups stay refused)
+        assert!(crowded(&[0x7b; MAX_DEPTH + 2]));
     }
 
     #[test]

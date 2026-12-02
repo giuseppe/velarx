@@ -42,14 +42,19 @@
 -- refuses: a path of the model is a list of names);
 -- that no name of a path of a mount or of a device is a symbolic link of the image or of the
 -- directory of a `--rootfs` container (the engine looks the names up one at a time, in the layers
--- or below a descriptor of the directory, and follows no link: where a link would lead is not
--- computed and not modelled, so the paths of the model are the places the Rust policy judges as
--- text, and the policy is not proved to refuse a path through a link: an adversarial image or
--- directory is tested; a path of more than 64 names, a name the engine cannot read and a directory
--- of another mount than the root's are refused; a link made after the plugins were judged, by
--- another container that shares the directory, by the operator, or by the container itself in its
--- writable layer after a first run, is not seen; a mount of the container itself that is at a path
--- with a link in it closes the mounts and devices of the adjustment altogether); that a mount the
+-- or below a descriptor of the directory: the paths of the model are the places the Rust policy
+-- judges as text, and the policy is not proved to refuse a path through a link: an adversarial
+-- image or directory is tested; a path of more than 64 names or of a name of more than 255 bytes,
+-- a name the engine cannot read and a directory of another mount than the root's are refused; a
+-- link made after the plugins were judged, by another container that shares the directory, by the
+-- operator, or by the container itself in its writable layer after a first run, is not seen); where
+-- the mounts of the container itself are when a link of the image is in their path (the engine
+-- follows the links of the image to their place, up to 40, and the Rust policy compares with that
+-- place; the following is tested, not proved, and a place it cannot find, or a mount under a volume
+-- that can hold links, closes the mounts that can hold links, or all of them, of the adjustment);
+-- that the links of the image under what a fresh file system of the container hides are not
+-- looked at; that the flags of a scheduler and of a memory policy are at most 16;
+-- that a mount the
 -- container has is removed only when no mount or device is under it (the model has no such
 -- dependency of one mount on another); that the name of an
 -- RDT group is a plain name, not a file of resctrl and not an existing group when schemata are

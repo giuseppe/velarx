@@ -493,6 +493,94 @@ fn io_priority_scheduler_and_limits_are_allowed() {
 }
 
 #[test]
+fn the_flags_of_a_scheduler_and_of_a_memory_policy_are_few() {
+    use velarx_nri_core::policy::MAX_FLAGS;
+    let sched = |n: usize| Adjustment {
+        scheduler: Some(Scheduler {
+            flags: vec![7; n],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let policy = |n: usize| Adjustment {
+        memory_policy: Some(MemoryPolicy {
+            flags: vec![7; n],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    allowed(sched(MAX_FLAGS));
+    allowed(policy(MAX_FLAGS));
+    assert_eq!(refused(sched(MAX_FLAGS + 1)), Rule::TooManyFlags);
+    assert_eq!(refused(policy(MAX_FLAGS + 1)), Rule::TooManyFlags);
+    // (before anything is decoded or applied)
+    let m = merged(&[("10-p", sched(1 << 20))]).unwrap();
+    assert!(velarx_nri_core::policy::check_size(&m).is_err());
+}
+
+#[test]
+fn a_mount_under_a_volume_that_holds_links_closes_the_mounts_that_hold_links() {
+    let mut f = facts();
+    f.own_nested = Some("/data/a/b is under /data".into());
+    let pol = Policy::default();
+    let bind = |d: &str| Edit::Set(mount(d));
+    let e = verdict(pol, &f, mounts(vec![bind("/target")])).unwrap_err();
+    assert_eq!(e.rule, Rule::LinkInPath);
+    // (a fresh tmpfs and a device hold no links of the volume's)
+    let tmpfs = Mount {
+        kind: "tmpfs".into(),
+        source: "tmpfs".into(),
+        options: vec![],
+        ..mount("/scratch")
+    };
+    assert!(verdict(pol, &f, mounts(vec![Edit::Set(tmpfs.clone())])).is_ok());
+    assert!(verdict(
+        pol,
+        &f,
+        Adjustment {
+            devices: vec![Edit::Set(dev("/dev/x", "c"))],
+            ..Default::default()
+        }
+    )
+    .is_ok());
+    // the result
+    let before = Spec {
+        mounts: vec![mount("/data")],
+        ..Default::default()
+    };
+    let mut more = before.clone();
+    more.mounts.push(mount("/target"));
+    assert!(kept(&pol, &f, &before, &more).is_err());
+    more.mounts[1] = tmpfs;
+    assert!(kept(&pol, &f, &before, &more).is_ok());
+}
+
+#[test]
+fn a_mount_of_the_container_that_is_where_a_link_leads_is_judged_there() {
+    let mut f = facts();
+    f.own_places = [(
+        "/var/run/secrets/sa".to_string(),
+        "/run/secrets/sa".to_string(),
+    )]
+    .into();
+    f.link_holders = vec![f.place("/var/run/secrets/sa")];
+    f.placed = vec![f.place("/var/run/secrets/sa")];
+    let pol = Policy::default();
+    // (unrelated mounts and devices pass; over or under the real place do not)
+    assert!(verdict(pol, &f, mounts(vec![Edit::Set(mount("/opt/x"))])).is_ok());
+    for dest in ["/run/secrets/sa/x", "/run/secrets"] {
+        let e = verdict(pol, &f, mounts(vec![Edit::Set(mount(dest))])).unwrap_err();
+        assert_eq!(e.rule, Rule::MountUnderMount, "{dest}");
+    }
+    // (`/proc` at another place than its name)
+    let mut f = facts();
+    f.own_places = [("/proc".to_string(), "/fp".to_string())].into();
+    let e = verdict(pol, &f, mounts(vec![Edit::Set(mount("/fp/sys/kernel"))])).unwrap_err();
+    assert_eq!(e.rule, Rule::MountSystem);
+    assert!(verdict(pol, &f, mounts(vec![Edit::Set(mount("/x"))])).is_ok());
+}
+
+#[test]
 fn a_memory_policy_needs_the_runtime_to_have_it() {
     let a = Adjustment {
         memory_policy: Some(MemoryPolicy::default()),

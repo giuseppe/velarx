@@ -429,6 +429,41 @@ YAML
     wait_plugin 33-device-injector gone
 }
 
+@test "a pod whose image has /var/run -> /run keeps the devices of a plugin next to its service account" {
+    # (the kubelet mounts the service account at /var/run/secrets/..., and the
+    # images of most distributions have /var/run -> /run: the mount is at
+    # /run/secrets/..., where the engine finds it by following the link, and
+    # the device of a plugin elsewhere is not refused for it)
+    e2e_make_rootfs
+    mkdir -p "$WORKDIR/rootfs/var" "$WORKDIR/rootfs/run"
+    ln -sfn /run "$WORKDIR/rootfs/var/run"
+    tar -C "$WORKDIR/rootfs" -cf "$WORKDIR/varrun.tar" .
+    sc image import "$WORKDIR/varrun.tar" localhost/nri-varrun:1 > /dev/null
+    external 35 device-injector
+    mkdir -p "$WORKDIR/sa"
+    pod_json varrun "{\"devices.noderesource.dev/container.main\": \"- path: /dev/nrinull\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
+    cat > "$WORKDIR/main.ctr.json" <<JSON
+{"metadata": {"name": "main"}, "image": {"image": "localhost/nri-varrun:1"}, "log_path": "main.log",
+ "annotations": {}, "command": ["sleep", "300"],
+ "mounts": [{"container_path": "/var/run/secrets/kubernetes.io/serviceaccount", "host_path": "$WORKDIR/sa", "readonly": true}]}
+JSON
+    pod=$(cc runp "$WORKDIR/varrun.pod.json")
+    ctr=$(cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/varrun.pod.json")
+    check "the creation" 0 $?
+    cc start "$ctr" > /dev/null
+    check "the start" 0 $?
+    check_match "the device is there" "^c.* 1, +3 .*/dev/nrinull" "$(cc exec -s "$ctr" ls -l /dev/nrinull)"
+    # (a device over the real place of the mount is not accepted)
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    pod_json varrun2 "{\"devices.noderesource.dev/container.main\": \"- path: /run/secrets/kubernetes.io/serviceaccount/x\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
+    pod=$(cc runp "$WORKDIR/varrun2.pod.json")
+    cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/varrun2.pod.json" > /dev/null
+    check "the creation under the mount fails" 1 $(( $? != 0 ? 1 : 0 ))
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    kill_plugin device-injector
+    wait_plugin 35-device-injector gone
+}
+
 @test "a symbolic link of a directory root does not take the mount or the device of a plugin into /proc" {
     # (a container of a directory, /alias -> /proc in it, which the text of /alias/nrinull does not show)
     e2e_make_rootfs
