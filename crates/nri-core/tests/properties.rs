@@ -373,7 +373,6 @@ fn what_the_check_refuses_does_break_the_rules_when_applied_anyway() {
         "a reserved annotation was set",
         "a cgroup file that may not be set was set",
         "hooks were added",
-        "a mount is under a mount that holds links",
     ] {
         assert!(
             broke.contains_key(what),
@@ -382,9 +381,7 @@ fn what_the_check_refuses_does_break_the_rules_when_applied_anyway() {
     }
 }
 
-/// A path with a `.` or `..` component, wherever it is and whatever the
-/// links of the image lead (the runtime follows a link before it applies a
-/// `..`), is refused for a mount or a device, as a result and as a
+/// A path with a `.` or `..` component, wherever it is, is refused for a mount or a device, as a result and as a
 /// request; one without is judged by the rest of the rules only.
 #[test]
 fn a_path_with_a_dot_or_dot_dot_component_is_never_where_a_plugin_may_put_something() {
@@ -392,7 +389,6 @@ fn a_path_with_a_dot_or_dot_dot_component_is_never_where_a_plugin_may_put_someth
     let mut g = rand::rngs::StdRng::seed_from_u64(7);
     let facts = Facts {
         image_mounts: vec!["/img".into()],
-        linked: BTreeMap::from([("/l".to_string(), "/l".to_string())]),
         ..Default::default()
     };
     let pol = Policy::default();

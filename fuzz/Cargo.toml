@@ -353,10 +353,3 @@ path = "fuzz_targets/nri_oci.rs"
 test = false
 doc = false
 bench = false
-
-[[bin]]
-name = "nri_links"
-path = "fuzz_targets/nri_links.rs"
-test = false
-doc = false
-bench = false

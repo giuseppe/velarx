@@ -193,40 +193,6 @@ impl ImageTree for MountedImage {
         }
     }
 
-    /// A name the mount does not have is not one it cannot read: `EACCES`
-    /// on a directory of mode 0700, a mount below the image (`EXDEV`), a
-    /// failure of the service behind it, are errors.
-    fn lookup_checked(&self, dir: usize, name: &str) -> Result<Option<usize>, String> {
-        use rustix::io::Errno;
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-            return Ok(None);
-        }
-        let parent = self
-            .nodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .paths
-            .get(dir)
-            .cloned()
-            .ok_or_else(|| "a directory that is not known".to_string())?;
-        let path = if parent.is_empty() {
-            name.to_string()
-        } else {
-            format!("{parent}/{name}")
-        };
-        match open_in(self.root.as_fd(), &path, Beneath::Path) {
-            Ok(_) => {
-                let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
-                match nodes.by_path.get(path.as_str()) {
-                    Some(id) => Ok(Some(*id)),
-                    None => nodes.intern(path).map(Some).map_err(|e| e.to_string()),
-                }
-            }
-            Err(BeneathError::Errno(Errno::NOENT | Errno::NOTDIR)) => Ok(None),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
     fn children(&self, dir: usize) -> io::Result<Vec<(String, usize)>> {
         let fd = self.open(dir, Beneath::Directory)?;
         // (a name that is not UTF-8 is not one the engine can ask for)

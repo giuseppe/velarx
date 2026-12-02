@@ -328,19 +328,26 @@ change in a container:
 and does not change the environment, arguments, annotations, mounts or devices of a container such a hook runs for, which a hook reads; the resources, rlimits, sysctls, net devices and RDT group are not refused, and a hook may read them) and
 .B allow_seccomp
 (a plugin may replace the seccomp profile of a container, never remove
-it; off by default).  The paths of the mounts and devices a plugin adds or removes are accepted only when no name of
-them is a symbolic link of the root file system (the image, or the directory of a container made with
-.BR \-\-rootfs ,
-as it is when the plugins are judged): the runtime follows links in the order it makes the mounts, so
-no link is followed and a path through one is refused, naming it.  A mount of the container itself
-(a volume of the kubelet at
-.BR /var/run/secrets/... ,
-with
-.B /var/run
-a link to
-.BR /run )
-is judged at the place its links lead to, found by following them in the image; where that cannot
-be found, or when a volume is under another volume that can hold links, the mounts of the adjustment that can hold links, or all of them, are refused.  The rules are not a
+it; off by default).  The paths of the mounts and devices a plugin adds or removes are judged as clean text, as podman
+does (absolute, no NUL byte, no
+.B .
+or
+.B ..
+component, not at or under
+.B /proc
+or
+.B /sys
+unless privileged, not at, under or over a mount of an image).  Where a symbolic link of an image or
+of a volume leads a mount is the OCI runtime's: crun resolves each destination below the root of the
+container with
+.BR openat2 (2)
+(a kernel of 5.6 or later), makes the mounts in the order of the specification and applies the masked
+and read-only paths after them, so a mount does not leave the root of the container; a link in an
+image or a volume can lead a later mount onto the container's own
+.B /proc
+or
+.BR /sys .
+The rules are not a
 sandbox: a bind mount may have any path of the host as its source, a device any major and minor, and
 .B allow_hooks
 lets a plugin run hooks on the host; see

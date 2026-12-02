@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 38] = [
+pub const TARGETS: [&str; 37] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -49,7 +49,6 @@ pub const TARGETS: [&str; 38] = [
     "net_text",
     "cni",
     "tenants",
-    "nri_links",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -92,7 +91,6 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "net_text" => net_text(data),
         "cni" => cni(data),
         "tenants" => tenants(data),
-        "nri_links" => nri_links(data),
         _ => return false,
     }
     true
@@ -1521,131 +1519,4 @@ pub fn tenants(data: &[u8]) {
         behind == core::Verdict::StoreBehind,
         recorded.store == found && (journal.len() as u64) < recorded.generation
     );
-}
-
-/// The links of an image that a plugin's path goes through
-/// (`ImageTree::first_link` of the view the engine reads images with, and
-/// where those links lead, `nri_real_place` of the engine): the input
-/// chooses the entries of a small image of up to three layers (directories,
-/// files, links to targets of text, hard links to links, whiteouts, in names
-/// of a small set) and a path.  What is told is checked against a model of
-/// the tree that the layers make, written apart: a link on the path is
-/// never missed, the link told is the first one on the way, and every name
-/// before it is a directory.
-pub fn nri_links(data: &[u8]) {
-    use std::collections::BTreeMap;
-    use velarx_fuse::view::{ImageTree, ImageView, MAX_LINK_DEPTH};
-    use velarx_storage::{TocEntry, TocEntryType};
-    const NAMES: [&str; 8] = ["a", "b", "proc", "sys", "..", ".", "", "x"];
-    let Some((&count, rest)) = data.split_first() else {
-        return;
-    };
-    let name = |b: u8| NAMES[usize::from(b) % NAMES.len()];
-    let (made_by, path_bytes) = rest.split_at(rest.len().min(usize::from(count) * 3));
-    let mut layers: Vec<Vec<TocEntry>> = vec![Vec::new()];
-    // (the tree the layers make: a path and what it is)
-    let mut model: BTreeMap<String, TocEntryType> = BTreeMap::new();
-    let drop_under = |model: &mut BTreeMap<String, TocEntryType>, p: &str| {
-        model.retain(|k, _| k != p && !k.starts_with(&format!("{p}/")));
-    };
-    let mut made = std::collections::BTreeSet::new();
-    for c in made_by.chunks_exact(3) {
-        let (first, second) = (name(c[0]), name(c[1]));
-        if [first, second]
-            .iter()
-            .any(|n| matches!(*n, "." | ".." | ""))
-        {
-            continue;
-        }
-        let kind = c[2] % 6;
-        // (a new layer, now and then)
-        if c[2] / 6 % 4 == 0 && layers.len() < 3 {
-            layers.push(Vec::new());
-            made.clear();
-        }
-        let layer = layers.last_mut().unwrap();
-        if made.insert(first.to_string()) {
-            layer.push(TocEntry::new(first.to_string(), TocEntryType::Dir));
-            if model.get(first) != Some(&TocEntryType::Dir) {
-                drop_under(&mut model, first);
-                model.insert(first.to_string(), TocEntryType::Dir);
-            }
-        }
-        let path = format!("{first}/{second}");
-        if !made.insert(path.clone()) {
-            continue;
-        }
-        match kind {
-            0 | 1 => {
-                let t = if kind == 0 {
-                    TocEntryType::Dir
-                } else {
-                    TocEntryType::Reg
-                };
-                layer.push(TocEntry::new(path.clone(), t));
-                if t != TocEntryType::Dir || model.get(&path) != Some(&TocEntryType::Dir) {
-                    drop_under(&mut model, &path);
-                    model.insert(path, t);
-                }
-            }
-            2 => {
-                let mut e = TocEntry::new(path.clone(), TocEntryType::Symlink);
-                e.link_name = Some(format!("/{}", name(c[2] / 6)));
-                layer.push(e);
-                drop_under(&mut model, &path);
-                model.insert(path, TocEntryType::Symlink);
-            }
-            3 => {
-                // (a hard link to what the lower layers or this one have
-                // at a path of the same kind of names)
-                let target = format!("{}/{}", name(c[2] / 6), second);
-                let mut e = TocEntry::new(path.clone(), TocEntryType::Hardlink);
-                e.link_name = Some(target.clone());
-                if model.get(&target).is_some_and(|t| *t != TocEntryType::Dir)
-                    && layer.iter().any(|l| l.name == target)
-                {
-                    layer.push(e);
-                    drop_under(&mut model, &path);
-                    let t = model[&target];
-                    model.insert(path, t);
-                }
-            }
-            _ => {
-                layer.push(TocEntry::new(
-                    format!("{first}/.wh.{second}"),
-                    TocEntryType::Reg,
-                ));
-                drop_under(&mut model, &path);
-            }
-        }
-    }
-    let layers: Vec<&[TocEntry]> = layers.iter().map(Vec::as_slice).collect();
-    let Ok(tree) = ImageView::from_entries(&layers) else {
-        return;
-    };
-    let names: Vec<&str> = path_bytes.iter().take(80).map(|b| name(*b)).collect();
-    let path = format!("/{}", names.join("/"));
-    let judged = names.iter().any(|n| matches!(*n, "." | ".."))
-        || names.iter().filter(|n| !n.is_empty()).count() > MAX_LINK_DEPTH;
-    let clean: Vec<&str> = names.iter().copied().filter(|n| !n.is_empty()).collect();
-    // (what the model says: the first link on the way)
-    let expected = (!judged).then(|| {
-        let mut at = String::new();
-        for n in &clean {
-            if !at.is_empty() {
-                at.push('/');
-            }
-            at.push_str(n);
-            match model.get(&at) {
-                Some(TocEntryType::Dir) => {}
-                Some(TocEntryType::Symlink) => return Some(format!("/{at}")),
-                _ => return None,
-            }
-        }
-        None
-    });
-    match tree.first_link(&path) {
-        Err(_) => assert!(judged, "{path}: refused for nothing"),
-        Ok(found) => assert_eq!(Some(found), expected, "{path}"),
-    }
 }

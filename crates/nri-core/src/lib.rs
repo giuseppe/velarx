@@ -26,17 +26,12 @@
 //! 1. makes the CDI devices the plugins name (it resolves them with its
 //!    own trust check), so that the next steps see what they add;
 //! 2. calls [`apply`] on the spec with them;
-//! 3. fills [`Facts::linked`] and [`Facts::own_linked`] with the paths of
-//!    mounts and devices that have a symbolic link of the image (or of the
-//!    directory of a `--rootfs` container) among their components (the
-//!    policy compares text and refuses such a path: it does not follow a
-//!    link);
-//! 4. calls [`policy::check`] on the [`Merged`] with the [`Policy`] of its
+//! 3. calls [`policy::check`] on the [`Merged`] with the [`Policy`] of its
 //!    configuration and the [`Facts`] of the container: a
 //!    [`Refusal`] names the plugin and the rule and fails the creation (and
 //!    [`policy::check_update`] on the [`Updates`], before the engine amends
 //!    running containers);
-//! 5. calls [`policy::kept`] on the spec as the engine generated it (before
+//! 4. calls [`policy::kept`] on the spec as the engine generated it (before
 //!    the CDI devices) and the result: the invariants that the
 //!    check is meant to give, as a function of the two specs, which also
 //!    hold what the CDI devices added to the rules of what a plugin adds.  It states

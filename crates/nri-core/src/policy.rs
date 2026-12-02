@@ -24,26 +24,24 @@
 //!   refused too;
 //! - paths (of mounts, devices and hooks) are absolute and have no NUL
 //!   byte, where the runtime, which reads them as C strings, would end
-//!   them; those of mounts and devices (also the removal of a mount)
-//!   have no `.` or `..` component either, and no component of them is a
-//!   symbolic link of the image (or of the directory of a container made of
-//!   one) as the engine looks them up ([`Facts::linked`], [`Rule::LinkInPath`]):
-//!   the runtime follows the links of the container's file system as it
-//!   makes a mount or a node, and in the order it makes them, so the text of
-//!   such a path does not say where it leads, and the rules here judge text.
-//!   Nothing models where a link leads for a path of a plugin: a path whose
-//!   text is not where it goes is refused.  The mounts of the container
-//!   itself (a volume, a mount of an image, a bind of a file, `/proc`,
-//!   `/sys`, the device nodes) are the engine's, at paths of the operator or
-//!   the kubelet that may have a link in them (`/var/run/secrets/x` where
-//!   `/var/run` is a link to `/run`): their places are looked up by following
-//!   the links of the image ([`Facts::own_places`]) and the rules judge
-//!   what is over, at or under them there.  What cannot be placed (a loop, a
-//!   name that cannot be read, a `..`) closes the mounts and devices of the
-//!   adjustment ([`Facts::own_linked`]), and a mount under a volume or a
-//!   bind that can hold links is where that content leads, so no mount that
-//!   can hold links is added ([`Facts::own_nested`]);
-//!   hooks are paths of the host, which the image does not hold;
+//!   them; those of mounts and devices (also the removal of a mount) have
+//!   no `.` or `..` component either.  That is all the engine checks of a
+//!   path: clean text, as podman does.  Where a symbolic link of the image or
+//!   of a volume leads a path is the runtime's to decide: crun makes the
+//!   mounts in the order of the specification (shallow first, by the number
+//!   of `/` of the clean destination, then by destination, as podman sorts
+//!   them), resolves each destination below the root of the container with
+//!   `openat2(RESOLVE_IN_ROOT)`, makes the missing directories with
+//!   `mkdirat` on descriptors, mounts on the descriptor and applies
+//!   `maskedPaths` and `readonlyPaths` after the last mount, so a mount never
+//!   leaves the root of the container, whatever links an image, a volume or
+//!   an earlier mount holds.  What Velarx depends on: a kernel of 5.6 or
+//!   later (`openat2`), the new mount API, and the masked and read-only paths
+//!   in the specification.  What stays (the same as podman with crun): a
+//!   link in an image or in a volume can lead a later mount onto the
+//!   container's own view of `/proc` or `/sys` (a bind that lands at
+//!   `/proc/sys/kernel`, read-only after the masks), never out of the
+//!   container;
 //! - mounts: `bind` or `tmpfs`; a bind (the type, or the option `bind` or
 //!   `rbind`) has an absolute source (any path of the host: the rules do not
 //!   look at it); the destination is not `/`; none at, under or over (an
@@ -51,18 +49,8 @@
 //!   `/sys` unless the container is privileged; the removal of a mount is
 //!   refused under the same conditions, and when a mount or a device of the
 //!   container is under it (what is under it would be made in the directory
-//!   of the image: [`kept`]);
-//! - nothing is mounted or made as a device node under another mount of
-//!   the container that can hold links ([`holds_links`]: a bind mount
-//!   wherever it is, also one at `/dev`, `/dev/pts`, `/proc`; a volume;
-//!   whatever is at `/dev/shm`; not a fresh `tmpfs`, `proc`, `sysfs`,
-//!   `devpts` or `mqueue`), whether the mount is the container's own
-//!   ([`Facts::link_holders`]) or one the adjustment adds, nor at or under
-//!   a link the runtime makes in `/dev` (`/dev/fd`, `/dev/stdout`, ...):
-//!   the runtime follows a link inside a mount, which the engine cannot
-//!   look up.  And no mount or device node the container has already
-//!   ([`Facts::placed`]) is under a mount the adjustment adds that can hold
-//!   links: the runtime makes the shallower mount first;
+//!   of the image: [`kept`]); a mount at the destination of another replaces
+//!   it;
 //! - an adjustment has at most [`MAX_PLACED`] mounts and devices together,
 //!   and every rule that looks at them is linear in their number;
 //! - OCI hooks: only when the policy allows them; their paths are absolute;
@@ -110,7 +98,7 @@
 //!   what they add (mounts, devices, hooks, an RDT group) is held to the
 //!   rules above by [`kept`], like what the plugin adds itself.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 
 use crate::field::Field;
@@ -155,40 +143,6 @@ pub struct Facts {
     /// descriptors (not the root, which no mount may be at: a `/` here is
     /// ignored).
     pub image_mounts: Vec<String>,
-    /// The clean paths of mounts and devices (those the adjustment and the
-    /// CDI devices add or remove) that have a symbolic link of the image, or
-    /// of the directory of the container, among their components, as the
-    /// engine looked them up, each with the path of the first link: the
-    /// runtime follows a link as it makes a mount or a node, so the text of
-    /// the path is not where it goes and the path is refused.
-    pub linked: BTreeMap<String, String>,
-    /// Where the mounts of the container itself (a volume, a mount of an
-    /// image, a bind of a file, `/proc`, `/sys`) that have a link of the
-    /// image among the names of their destination really are: the clean
-    /// destination and the clean path the runtime reaches by following the
-    /// links, which the engine looked up (see [`Facts::place`]).  The places
-    /// the rules compare are these.
-    pub own_places: BTreeMap<String, String>,
-    /// The destination of the first mount of the container itself that is
-    /// somewhere the engine could not find out (a link that loops, a name it
-    /// cannot read, a destination the rules cannot read), with why: the text
-    /// of no other path is judged against it and no mount or device is added
-    /// or removed.
-    pub own_linked: Option<String>,
-    /// A mount of the container itself that is under another one (a volume,
-    /// a bind) that can hold links, with that one: what the runtime follows
-    /// there is in the content of the volume, which the engine cannot look
-    /// at, so where the mount goes is not known and no mount of the
-    /// adjustment is one that can hold links.
-    pub own_nested: Option<String>,
-    /// Where the mounts of the container itself are that can hold symbolic
-    /// links (see [`holds_links`]): the runtime follows a link of a bind
-    /// mount, so nothing is mounted under one.
-    pub link_holders: Vec<String>,
-    /// Where the mounts and the device nodes of the container itself are
-    /// (before the adjustment): none is under a mount of the adjustment that
-    /// can hold links, which the runtime would make first.
-    pub placed: Vec<String>,
     /// The names in the resctrl file system of the host (its groups and
     /// its own files), which the engine read: a group of a container is
     /// never one of them when schemata are written to it.
@@ -196,23 +150,6 @@ pub struct Facts {
     /// The engine found resctrl mounted but could not read its names: no
     /// schemata are written to a group that is named.
     pub resctrl_unknown: bool,
-}
-
-impl Facts {
-    /// The place the runtime makes a mount of the container itself at, for
-    /// its destination `dest`: where its links lead ([`Facts::own_places`]),
-    /// or the clean path.  For the mounts of the container itself only: a
-    /// path a plugin names is never one with a link in it.
-    pub fn place(&self, dest: &str) -> String {
-        let d = clean(dest);
-        self.own_places.get(&d).cloned().unwrap_or(d)
-    }
-
-    /// The path of the first link among the components of `path`, if the
-    /// engine found one.
-    fn link_in(&self, path: &str) -> Option<&str> {
-        self.linked.get(&clean(path)).map(String::as_str)
-    }
 }
 
 /// The rule that a refusal is of.
@@ -224,8 +161,6 @@ pub enum Rule {
     MountDestination,
     MountOverImage,
     MountSystem,
-    MountUnderMount,
-    LinkInPath,
     TooMany,
     TooManyFlags,
     HooksDenied,
@@ -260,8 +195,6 @@ impl Rule {
             Rule::MountDestination => "a mount needs an absolute destination other than / with no NUL byte and no . or .. in it",
             Rule::MountOverImage => "mounts of the image cannot be mounted over, under or removed",
             Rule::MountSystem => "mounts at or under /proc and /sys need a privileged container",
-            Rule::MountUnderMount => "a mount or a device cannot be under another mount, whose links the runtime would follow, or under a link of /dev",
-            Rule::LinkInPath => "a mount or a device cannot be at a path that has a symbolic link of the image in it (name the real path)",
             Rule::TooMany => "an adjustment has at most 4096 mounts and devices together",
             Rule::TooManyFlags => "the flags of a scheduler or of a memory policy are at most 16",
             Rule::HooksDenied => "OCI hooks are not allowed (nri.allow_hooks)",
@@ -410,28 +343,9 @@ impl Checker<'_> {
     fn adjustment(&self, a: &Adjustment) -> Verdict {
         self.size(a)?;
         self.annotations(a)?;
-        self.own_links(a)?;
-        self.nested_holders(a)?;
-        // (the mounts that can hold links: the container's own and the
-        // adjustment's; nothing is under one that the adjustment adds, which
-        // the runtime makes before those under it, nor is anything the
-        // container already has)
-        let added = self.added_holders(a);
-        let holders = Holders::new(
-            self.facts
-                .link_holders
-                .iter()
-                .map(String::as_str)
-                .chain(added.paths.iter().map(String::as_str)),
-        );
-        self.mounts(a, &holders)?;
+        self.mounts(a)?;
         self.hooks(a)?;
-        self.devices(a, &holders)?;
-        for p in &self.facts.placed {
-            if added.over(&clean(p)) {
-                return self.refuse(Rule::MountUnderMount, Field::Mounts, None, Some(p));
-            }
-        }
+        self.devices(a)?;
         self.rdt(a)?;
         self.resources(&a.resources)?;
         if !a.cgroups_path.is_empty() {
@@ -524,12 +438,12 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// The places of the mounts of the image.
+    /// The clean places of the mounts of the image (not the root).
     fn image_mounts(&self) -> impl Iterator<Item = String> + '_ {
         self.facts
             .image_mounts
             .iter()
-            .map(|t| self.facts.place(t))
+            .map(|t| clean(t))
             .filter(|t| t != "/")
     }
 
@@ -554,91 +468,13 @@ impl Checker<'_> {
 
     fn in_system(&self, dest: &str) -> bool {
         let d = clean(dest);
-        // (the places the runtime makes them at, where the image has a link)
-        !self.facts.privileged
-            && ["/proc", "/sys"]
-                .iter()
-                .any(|s| at_or_under(&d, s) || at_or_under(&d, &self.facts.place(s)))
+        !self.facts.privileged && ["/proc", "/sys"].iter().any(|s| at_or_under(&d, s))
     }
 
-    /// Refuse the path `dest` of a mount or a device when the engine found a
-    /// link of the image among its components.
-    fn linked(&self, dest: &str, field: Field, key: Option<&str>) -> Verdict {
-        match self.facts.link_in(dest) {
-            None => Ok(()),
-            Some(link) => {
-                let what = format!("{dest}: {link} is a symbolic link");
-                self.refuse(Rule::LinkInPath, field, key, Some(&what))
-            }
-        }
-    }
-
-    /// Refuse any mount or device when a mount of the container itself is
-    /// at a path with a link in it ([`Facts::own_linked`]).
-    fn own_links(&self, a: &Adjustment) -> Verdict {
-        match &self.facts.own_linked {
-            Some(link) if !a.mounts.is_empty() || !a.devices.is_empty() => self.refuse(
-                Rule::LinkInPath,
-                Field::Mounts,
-                None,
-                Some(&format!("a mount of the container is at {link}")),
-            ),
-            _ => Ok(()),
-        }
-    }
-
-    /// The places of the mounts that the adjustment adds and that can hold
-    /// links.
-    fn added_holders(&self, a: &Adjustment) -> Holders {
-        Holders::new(a.mounts.iter().filter_map(|e| match e {
-            Edit::Set(m) if holds_links(m) => Some(m.destination.as_str()),
-            _ => None,
-        }))
-    }
-
-    /// Whether `dest` is at or under a link the runtime makes in /dev, or
-    /// under (not at) a place of `holders`.
-    fn under_link(&self, dest: &str, holders: &Holders) -> bool {
-        let d = clean(dest);
-        // (in `/dev` as the runtime makes it: where the image has a link
-        // for `/dev`, at the place the link leads to)
-        let dev = self.facts.place("/dev");
-        let moved = |l: &str| format!("{dev}{}", l.trim_start_matches("/dev"));
-        RUNTIME_LINKS
-            .iter()
-            .any(|l| at_or_under(&d, l) || (dev != "/dev" && at_or_under(&d, &moved(l))))
-            || holders.over(&d)
-    }
-
-    /// Refuse a mount that can hold links when a mount of the container
-    /// itself is somewhere that depends on the content of another
-    /// ([`Facts::own_nested`]): the runtime would make it where a link of
-    /// that content leads, maybe into the mount of the plugin.
-    fn nested_holders(&self, a: &Adjustment) -> Verdict {
-        match &self.facts.own_nested {
-            Some(why) => match a.mounts.iter().find_map(|e| match e {
-                Edit::Set(m) if holds_links(m) => Some(m),
-                _ => None,
-            }) {
-                Some(m) => self.refuse(
-                    Rule::LinkInPath,
-                    Field::Mounts,
-                    Some(&m.destination),
-                    Some(&format!(
-                        "{}: a mount of the container is under a volume that can hold links ({why})",
-                        m.destination
-                    )),
-                ),
-                None => Ok(()),
-            },
-            None => Ok(()),
-        }
-    }
-
-    fn mounts(&self, a: &Adjustment, holders: &Holders) -> Verdict {
+    fn mounts(&self, a: &Adjustment) -> Verdict {
         for e in &a.mounts {
             match e {
-                Edit::Set(m) => self.mount(m, holders)?,
+                Edit::Set(m) => self.mount(m)?,
                 Edit::Remove(dest) => {
                     if !dest_ok(dest) {
                         return self.refuse(
@@ -648,7 +484,6 @@ impl Checker<'_> {
                             Some(dest),
                         );
                     }
-                    self.linked(dest, Field::Mounts, Some(dest))?;
                     let d = clean(dest);
                     if self.in_image(&d) {
                         return self.refuse(
@@ -672,7 +507,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn mount(&self, m: &Mount, holders: &Holders) -> Verdict {
+    fn mount(&self, m: &Mount) -> Verdict {
         let key = Some(m.destination.as_str());
         let field = Field::Mounts;
         if m.kind != "bind" && m.kind != "tmpfs" {
@@ -684,16 +519,12 @@ impl Checker<'_> {
         if !dest_ok(&m.destination) || self.is_root(&m.destination) {
             return self.refuse(Rule::MountDestination, field, key, key);
         }
-        self.linked(&m.destination, field, key)?;
         let dest = clean(&m.destination);
         if self.over_image(&dest) {
             return self.refuse(Rule::MountOverImage, field, key, key);
         }
         if self.in_system(&dest) {
             return self.refuse(Rule::MountSystem, field, key, key);
-        }
-        if self.under_link(&dest, holders) {
-            return self.refuse(Rule::MountUnderMount, field, key, key);
         }
         Ok(())
     }
@@ -730,7 +561,7 @@ impl Checker<'_> {
         }
     }
 
-    fn devices(&self, a: &Adjustment, holders: &Holders) -> Verdict {
+    fn devices(&self, a: &Adjustment) -> Verdict {
         for e in &a.devices {
             let Edit::Set(d) = e else {
                 if let Edit::Remove(path) = e {
@@ -756,13 +587,9 @@ impl Checker<'_> {
             if d.major < 0 || d.minor < 0 {
                 return self.refuse(Rule::DeviceNumber, field, key, key);
             }
-            self.linked(&d.path, field, key)?;
             let p = clean(&d.path);
             if self.in_image(&p) || self.in_system(&p) {
                 return self.refuse(Rule::DevicePlacement, field, key, key);
-            }
-            if self.under_link(&p, holders) {
-                return self.refuse(Rule::MountUnderMount, field, key, key);
             }
         }
         Ok(())
@@ -847,45 +674,11 @@ fn path_ok(path: &str) -> bool {
 }
 
 /// A path of a mount or a device in the container: absolute, no NUL byte
-/// and no `.` or `..` component.  The runtime follows the links of the
-/// container's file system before it applies a `..`, so the text of such a
-/// path does not say where it leads (`/l/../x` is not `/x` when `/l` is a
-/// link), and the checks here compare text.
+/// and no `.` or `..` component, so that the clean text of a path is what the
+/// checks here compare (the runtime resolves a `..` after the links before
+/// it, which the text does not say).
 pub fn dest_ok(path: &str) -> bool {
     path_ok(path) && !path.split('/').any(|c| c == "." || c == "..")
-}
-
-/// The links the runtime makes in `/dev` (to `/proc` and to the terminal):
-/// nothing is mounted at or under them.
-const RUNTIME_LINKS: [&str; 6] = [
-    "/dev/fd",
-    "/dev/stdin",
-    "/dev/stdout",
-    "/dev/stderr",
-    "/dev/ptmx",
-    "/dev/core",
-];
-
-/// Places of mounts that can hold links, to ask of a path whether it is under
-/// one.
-struct Holders {
-    /// The places as written (clean or not).
-    paths: Vec<String>,
-    /// The clean places.
-    places: BTreeSet<String>,
-}
-
-impl Holders {
-    fn new<'a>(paths: impl Iterator<Item = &'a str>) -> Holders {
-        let paths: Vec<String> = paths.map(str::to_string).collect();
-        let places = paths.iter().map(|p| clean(p)).collect();
-        Holders { paths, places }
-    }
-
-    /// Whether `dest` (clean) is under a place here, not at it.
-    fn over(&self, dest: &str) -> bool {
-        !self.places.is_empty() && parents(dest).any(|p| self.places.contains(p))
-    }
 }
 
 /// The directories above the clean path `path`: `/a/b` has `/a` and `/`.
@@ -899,61 +692,6 @@ fn parents(path: &str) -> impl Iterator<Item = &str> {
         rest = if at == 0 { "/" } else { &rest[..at] };
         Some(rest)
     })
-}
-
-/// Whether a mount of the container can hold a symbolic link that the
-/// runtime follows when it mounts under it: a bind mount (a directory of
-/// the host or a volume, wherever it is: a bind of a host directory at
-/// `/dev`, `/dev/pts`, `/proc` is one too), any type but the fresh file
-/// systems of the runtime (`tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`,
-/// `cgroup`), and what is at `/dev/shm` whatever it is: the engine makes it
-/// a bind of the shared memory of the pod after the policy, where the other
-/// containers of the pod can write links.
-pub fn holds_links(m: &Mount) -> bool {
-    is_bind(m) || !FRESH.contains(&m.kind.as_str()) || clean(&m.destination) == "/dev/shm"
-}
-
-/// The first mount, device or mount of an image of the container itself
-/// (`own` has its mounts and devices, [`Facts::image_mounts`] the others)
-/// that is under a mount of the container that can hold links (a volume, a
-/// bind; not what is at or under `/proc` or `/sys`, whose content is the
-/// kernel's), at the places the runtime makes them ([`Facts::place`]), with
-/// that mount: [`Facts::own_nested`].
-pub fn nested_own(facts: &Facts, own: &Spec) -> Option<String> {
-    let holders: BTreeMap<String, &str> = own
-        .mounts
-        .iter()
-        .filter(|m| holds_links(m))
-        .map(|m| (facts.place(&m.destination), m.destination.as_str()))
-        .filter(|(p, _)| !at_or_under(p, "/proc") && !at_or_under(p, "/sys"))
-        .collect();
-    if holders.is_empty() {
-        return None;
-    }
-    own.mounts
-        .iter()
-        .map(|m| m.destination.as_str())
-        .chain(own.devices.iter().map(|d| d.path.as_str()))
-        .chain(facts.image_mounts.iter().map(String::as_str))
-        .find_map(|dest| {
-            let place = facts.place(dest);
-            let holder = parents(&place).find_map(|q| holders.get(q));
-            holder.map(|h| format!("{dest} is under {h}"))
-        })
-}
-
-/// The file systems the runtime makes empty (the content of a bind or of a
-/// volume is not).
-const FRESH: [&str; 7] = [
-    "tmpfs", "proc", "sysfs", "devpts", "mqueue", "cgroup", "cgroup2",
-];
-
-/// Whether a mount of the container hides what the image has at its
-/// destination and under it: a fresh file system (`/dev`, `/dev/shm`,
-/// `--tmpfs`) that is not told to copy it up (`tmpcopyup`).  The links of the
-/// image under such a mount are not seen by the container.
-pub fn hides_image(m: &Mount) -> bool {
-    !is_bind(m) && FRESH.contains(&m.kind.as_str()) && !m.options.iter().any(|o| o == "tmpcopyup")
 }
 
 /// The names resctrl has in its root that are not groups of a container.
@@ -1082,27 +820,14 @@ pub struct Violation(pub &'static str);
 ///   those went;
 /// - no mount of `before` went (and none took its place) that a mount or a
 ///   device of `after` is under: a plugin that removes `/dev` makes
-///   `/dev/pts` and the nodes in the directory `/dev` of the image, whose
-///   links the checks did not follow;
+///   `/dev/pts` and the nodes in the directory `/dev` of the image;
 /// - the rules of the device cgroup of `before` come first and the ones that
 ///   follow allow one device node, never a wildcard;
 /// - a container that is not privileged and had a seccomp filter has one,
 ///   and a plugin's policy is only there if the policy allows it and it does
 ///   not allow everything;
-/// - no mount or device that `before` did not have is under another mount
-///   that can hold links ([`holds_links`]) or at or under a link of `/dev`
-///   (`/dev/fd`, ...): the runtime follows a link of a mount or of its
-///   own, so the place the text says is not where the mount goes; and no
-///   mount or device of `after`, one `before` had or not, is under a mount
-///   that holds links and that `before` did not have (a plugin's bind at
-///   `/data` over the volume `/data/cache`, which the runtime makes
-///   first); there are at most [`MAX_PLACED`] more mounts and devices
-///   together than `before` had;
-/// - no mount or device that `before` did not have is at a path with a
-///   symbolic link of the image in it ([`Facts::linked`]), and when a mount
-///   of the container is at one ([`Facts::own_linked`]) the mounts and the
-///   devices are those of `before`, and when one is under a mount that can
-///   hold links ([`Facts::own_nested`]) none that can hold links was added;
+/// - there are at most [`MAX_PLACED`] more mounts and devices together than
+///   `before` had;
 /// - the supplementary groups of the process (which NRI cannot express, and
 ///   a CDI device can add) are those of `before`;
 /// - an RDT group that changed has a plain name, and one that gets schemata
@@ -1129,32 +854,6 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
     // (what `before` had is looked up in sets: the checks are linear)
     let had_mount: HashSet<&Mount> = before.mounts.iter().collect();
     let had_device: HashSet<&Device> = before.devices.iter().collect();
-    // (the container's own mounts are where their links lead)
-    let place = |m: &Mount| {
-        holds_links(m).then(|| {
-            if had_mount.contains(m) {
-                facts.place(&m.destination)
-            } else {
-                m.destination.clone()
-            }
-        })
-    };
-    let places: Vec<String> = after.mounts.iter().filter_map(place).collect();
-    let holders = Holders::new(places.iter().map(String::as_str));
-    // (the mounts that hold links and that are not the container's own: the
-    // runtime makes them before what is under them, whoever put it there)
-    let new_places: Vec<String> = after
-        .mounts
-        .iter()
-        .filter(|m| !had_mount.contains(m))
-        .filter_map(place)
-        .collect();
-    if facts.own_nested.is_some() && !new_places.is_empty() {
-        return Err(Violation(
-            "a mount of the container is under a volume that can hold links and a mount that can hold links was added",
-        ));
-    }
-    let added = Holders::new(new_places.iter().map(String::as_str));
     if after.mounts.len() + after.devices.len()
         > MAX_PLACED + before.mounts.len() + before.devices.len()
     {
@@ -1163,21 +862,10 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
     for m in &after.mounts {
         let d = clean(&m.destination);
         if had_mount.contains(m) {
-            if added.over(&d) {
-                return Err(Violation(
-                    "a mount of the container is under a mount that holds links and is not its own",
-                ));
-            }
             continue;
         }
         if !dest_ok(&m.destination) || c.is_root(&d) || c.over_image(&d) || c.in_system(&d) {
             return Err(Violation("a mount is where none may be"));
-        }
-        if facts.link_in(&d).is_some() {
-            return Err(Violation("a mount is at a path with a symbolic link in it"));
-        }
-        if c.under_link(&d, &holders) {
-            return Err(Violation("a mount is under a mount that holds links"));
         }
         if (m.kind != "bind" && m.kind != "tmpfs") || (is_bind(m) && !path_ok(&m.source)) {
             return Err(Violation("a mount is not a bind or a tmpfs of a path"));
@@ -1186,11 +874,6 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
     for d in &after.devices {
         let p = clean(&d.path);
         if had_device.contains(d) {
-            if added.over(&p) {
-                return Err(Violation(
-                    "a device of the container is under a mount that holds links and is not its own",
-                ));
-            }
             continue;
         }
         if !["c", "b", "u"].contains(&d.kind.as_str())
@@ -1202,14 +885,6 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
             || c.in_system(&p)
         {
             return Err(Violation("a device is where none may be, or not one"));
-        }
-        if facts.link_in(&p).is_some() {
-            return Err(Violation(
-                "a device is at a path with a symbolic link in it",
-            ));
-        }
-        if c.under_link(&p, &holders) {
-            return Err(Violation("a device is under a mount that holds links"));
         }
     }
     let (b, a) = (before.hooks.lists(), after.hooks.lists());
@@ -1244,15 +919,6 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
         return Err(Violation("supplementary groups were added"));
     }
     let have: HashSet<&Mount> = after.mounts.iter().collect();
-    // (a mount of the container is somewhere else than its text says: no
-    // mount or device is added or removed)
-    if facts.own_linked.is_some()
-        && (have != had_mount || after.devices.iter().collect::<HashSet<_>>() != had_device)
-    {
-        return Err(Violation(
-            "a mount of the container is at a path with a link in it and the mounts or devices changed",
-        ));
-    }
     for m in &before.mounts {
         let d = clean(&m.destination);
         if !have.contains(m) && (c.in_image(&d) || c.in_system(&d)) {
@@ -1260,8 +926,7 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
         }
     }
     // (a mount that went, and none took its place: what is under it is
-    // made in the directory of the image there, in the links of which
-    // the checks above did not look, as they look in the mounts that stay)
+    // made in the directory of the image there)
     let kept_places: HashSet<String> = after.mounts.iter().map(|m| clean(&m.destination)).collect();
     let gone: HashSet<String> = before
         .mounts

@@ -35,14 +35,14 @@ teardown () {
 # (an adjustment that changes nothing: the fields of ADJUSTMENT-JSON replace its own)
 NRI_EMPTY='{"annotations":[],"mounts":[],"env":[],"args":null,"hooks":{"prestart":[],"create_runtime":[],"create_container":[],"start_container":[],"poststart":[],"poststop":[]},"cdi_devices":[],"rlimits":[],"devices":[],"resources":{"memory":{"limit":null,"reservation":null,"swap":null,"kernel":null,"kernel_tcp":null,"swappiness":null,"disable_oom_killer":null,"use_hierarchy":null},"cpu":{"shares":null,"quota":null,"period":null,"realtime_runtime":null,"realtime_period":null,"cpus":"","mems":""},"hugepage_limits":[],"blockio_class":null,"rdt_class":null,"unified":{},"devices":[],"pids":null},"cgroups_path":"","oom_score_adj":null,"io_priority":null,"seccomp_policy":null,"namespaces":[],"sysctl":[],"net_devices":[],"scheduler":null,"rdt":null,"memory_policy":null}'
 
-# nri_dir NAME ADJUSTMENT-JSON: what the engine makes of a container of the directory $WORKDIR/rootfs
-# (--rootfs) that a plugin adjusts as ADJUSTMENT-JSON says: the preview, then the create with the
-# answer.  The CRI makes no container of a directory, so the engine is called as the CRI does
+# nri_dir NAME ADJUSTMENT-JSON [BIND-MOUNTS-JSON]: what the engine makes of a container of the
+# directory $WORKDIR/rootfs (--rootfs), with these bind mounts (the volumes of the kubelet), that a
+# plugin adjusts as ADJUSTMENT-JSON says: the preview, then the create with the answer.  The CRI makes no container of a directory, so the engine is called as the CRI does
 # (varlink, the request in a pipe); the error of the create is in $WORKDIR/nri-dir.err.
 nri_dir () {
     local id req draft
     id=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
-    req=$(python3 -I -c 'import json, sys; print(json.dumps({"id": sys.argv[1], "name": sys.argv[2], "image": sys.argv[3], "rootfs": True, "command": ["sleep", "300"]}))' "$id" "$1" "$WORKDIR/rootfs")
+    req=$(python3 -I -c 'import json, sys; print(json.dumps({"id": sys.argv[1], "name": sys.argv[2], "image": sys.argv[3], "rootfs": True, "command": ["sleep", "300"], "bind_mounts": json.loads(sys.argv[4])}))' "$id" "$1" "$WORKDIR/rootfs" "${3:-[]}")
     draft=$(varlinkctl --json=short --push-fd=7 call "unix:$ESOCK" org.velarx.Engine.ContainerPreview '{"spec": 0}' 7< <(printf %s "$req") |
         python3 -I -c 'import json, sys; print(json.load(sys.stdin)["draft"])') || return 1
     req=$(python3 -I -c 'import json, sys; r = json.loads(sys.argv[1]); a = json.loads(sys.argv[4]); a.update(json.loads(sys.argv[3])); r["nri"] = {"draft": sys.argv[2], "answers": [{"plugin": "10-p", "adjustment": a}]}; print(json.dumps(r))' "$req" "$draft" "$2" "$NRI_EMPTY")
@@ -400,100 +400,52 @@ YAML
     wait_plugin 32-device-injector gone
 }
 
-@test "a symbolic link of the image does not take the device of a plugin into /proc" {
-    # (an image with /alias -> /proc, which the text of /alias/nrinull does not show)
-    e2e_make_rootfs
-    ln -s /proc "$WORKDIR/rootfs/alias"
-    tar -C "$WORKDIR/rootfs" -cf "$WORKDIR/link.tar" .
-    sc image import "$WORKDIR/link.tar" localhost/nri-link:1 > /dev/null
-    external 33 device-injector
-    local path why
-    for path in /proc/nrinull /alias/nrinull; do
-        pod_json link "{\"devices.noderesource.dev/container.main\": \"- path: $path\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
-        ctr_json main '' localhost/nri-link:1
-        pod=$(cc runp "$WORKDIR/link.pod.json")
-        cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/link.pod.json" > /dev/null
-        check "the creation of $path fails" 1 $(( $? != 0 ? 1 : 0 ))
-        # (a path in /proc is refused as it says, one through a link of the image as one with a link in it)
-        why="a device cannot be at or under a mount of the image, /proc or /sys \\($path\\)"
-        [ "$path" = /alias/nrinull ] && why="a mount or a device cannot be at a path that has a symbolic link of the image in it .*\\($path: /alias is a symbolic link\\)"
-        check_match "the error says why the device may not be there" "NRI plugin 33-device-injector: $why" \
-            "$(cat "$WORKDIR/crictl.err")"
-        cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
-    done
-    # (a place the link does not lead is fine)
-    run_ctr link2 main "{\"devices.noderesource.dev/container.main\": \"- path: /dev/nrinull\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}" '' localhost/nri-link:1
-    check "run" 0 $?
-    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
-    kill_plugin device-injector
-    wait_plugin 33-device-injector gone
-}
-
-@test "a pod whose image has /var/run -> /run keeps the devices of a plugin next to its service account" {
-    # (the kubelet mounts the service account at /var/run/secrets/..., and the
-    # images of most distributions have /var/run -> /run: the mount is at
-    # /run/secrets/..., where the engine finds it by following the link, and
-    # the device of a plugin elsewhere is not refused for it)
+@test "a path of a plugin through a link of the image is judged as text: the image has /var/run -> /run" {
+    # (the kubelet mounts the service account at /var/run/secrets/..., the
+    # images of most distributions have /var/run -> /run, and a volume lies
+    # under the service account: the engine judges clean text, like podman,
+    # and leaves the places of the mounts to crun)
     e2e_make_rootfs
     mkdir -p "$WORKDIR/rootfs/var" "$WORKDIR/rootfs/run"
     ln -sfn /run "$WORKDIR/rootfs/var/run"
     tar -C "$WORKDIR/rootfs" -cf "$WORKDIR/varrun.tar" .
     sc image import "$WORKDIR/varrun.tar" localhost/nri-varrun:1 > /dev/null
     external 35 device-injector
-    mkdir -p "$WORKDIR/sa"
-    pod_json varrun "{\"devices.noderesource.dev/container.main\": \"- path: /dev/nrinull\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
+    mkdir -p "$WORKDIR/sa" "$WORKDIR/sa-token"
+    pod_json varrun "{\"devices.noderesource.dev/container.main\": \"- path: /dev/nvidia0\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
     cat > "$WORKDIR/main.ctr.json" <<JSON
 {"metadata": {"name": "main"}, "image": {"image": "localhost/nri-varrun:1"}, "log_path": "main.log",
  "annotations": {}, "command": ["sleep", "300"],
- "mounts": [{"container_path": "/var/run/secrets/kubernetes.io/serviceaccount", "host_path": "$WORKDIR/sa", "readonly": true}]}
+ "mounts": [{"container_path": "/var/run/secrets/kubernetes.io/serviceaccount", "host_path": "$WORKDIR/sa", "readonly": false},
+  {"container_path": "/var/run/secrets/kubernetes.io/serviceaccount/token", "host_path": "$WORKDIR/sa-token", "readonly": true}]}
 JSON
     pod=$(cc runp "$WORKDIR/varrun.pod.json")
     ctr=$(cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/varrun.pod.json")
     check "the creation" 0 $?
     cc start "$ctr" > /dev/null
     check "the start" 0 $?
-    check_match "the device is there" "^c.* 1, +3 .*/dev/nrinull" "$(cc exec -s "$ctr" ls -l /dev/nrinull)"
-    # (a device over the real place of the mount is not accepted)
-    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
-    pod_json varrun2 "{\"devices.noderesource.dev/container.main\": \"- path: /run/secrets/kubernetes.io/serviceaccount/x\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
-    pod=$(cc runp "$WORKDIR/varrun2.pod.json")
-    cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/varrun2.pod.json" > /dev/null
-    check "the creation under the mount fails" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "the device is there" "^c.* 1, +3 .*/dev/nvidia0" "$(cc exec -s "$ctr" ls -l /dev/nvidia0)"
     cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
     kill_plugin device-injector
     wait_plugin 35-device-injector gone
 }
 
-@test "a symbolic link of a directory root does not take the mount or the device of a plugin into /proc" {
-    # (a container of a directory, /alias -> /proc in it, which the text of /alias/nrinull does not show)
+@test "a plugin adds a device and a bind to a container whose volumes are nested under a link, and /proc stays refused" {
+    # (a container of a directory with /var/run -> /run, the service account
+    # of the kubelet at /var/run/secrets/x and a volume under it)
     e2e_make_rootfs
-    ln -sfn /proc "$WORKDIR/rootfs/alias"
-    local path
-    for path in /proc/nrinull /alias/nrinull; do
-        run nri_dir "dir-dev" "{\"devices\": [{\"Set\": {\"path\": \"$path\", \"kind\": \"c\", \"major\": 1, \"minor\": 3, \"file_mode\": null, \"uid\": null, \"gid\": null}}]}"
-        check "the creation of the device $path fails" 1 $(( status != 0 ? 1 : 0 ))
-        check_match "the error says why the device may not be there" "(a device cannot be at or under a mount of the image, /proc or /sys \\($path\\)|a symbolic link of the image in it \\(name the real path\\) \\($path: /alias is a symbolic link\\))" \
-            "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
-    done
-    run nri_dir "dir-mnt" '{"mounts": [{"Set": {"destination": "/alias/sys", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}'
-    check "the creation of the mount fails" 1 $(( status != 0 ? 1 : 0 ))
-    check_match "the error says the path has a link in it" "a symbolic link of the image in it .*\\(/alias/sys: /alias is a symbolic link\\)" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
-    # (a place the link does not lead is fine)
-    run nri_dir "dir-ok" '{"devices": [{"Set": {"path": "/dev/nrinull", "kind": "c", "major": 1, "minor": 3, "file_mode": null, "uid": null, "gid": null}}]}'
-    check "a device elsewhere is made" 0 "$status"
-    # (a link that loops is a link in the path: none is followed)
-    ln -s loop2 "$WORKDIR/rootfs/loop1"
-    ln -s loop1 "$WORKDIR/rootfs/loop2"
-    run nri_dir "dir-loop" '{"mounts": [{"Set": {"destination": "/loop1/x", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}'
-    check "a loop of links is refused" 1 $(( status != 0 ? 1 : 0 ))
-    check_match "the error names the link" "/loop1 is a symbolic link" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
+    mkdir -p "$WORKDIR/rootfs/var" "$WORKDIR/rootfs/run"
+    ln -sfn /run "$WORKDIR/rootfs/var/run"
+    local adjust='{"devices": [{"Set": {"path": "/dev/nvidia0", "kind": "c", "major": 1, "minor": 3, "file_mode": null, "uid": null, "gid": null}}], "mounts": [{"Set": {"destination": "/opt/x", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}'
+    run nri_dir "dir-nested" "$adjust" '[{"source": "/etc", "target": "/var/run/secrets/x", "options": ["ro"]}, {"source": "/usr", "target": "/var/run/secrets/x/y", "options": ["ro"]}]'
+    check "the device and the bind are accepted" 0 "$status"
+    run nri_dir "dir-proc" '{"mounts": [{"Set": {"destination": "/proc/x", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}' '[{"source": "/etc", "target": "/var/run/secrets/x", "options": ["ro"]}]'
+    check "a mount over /proc is refused" 1 $(( status != 0 ? 1 : 0 ))
+    check_match "the error says why" "mounts at or under /proc and /sys need a privileged container" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
 }
 
-@test "a .. after a link of the image does not take the device of a plugin where none may be" {
-    # (/alias is a link to /proc in the image, and the runtime goes through it before the ..:
-    # /alias/../nrinull is not /nrinull, so no path with a .. is accepted)
+@test "a .. in the path of a device of a plugin is refused" {
     e2e_make_rootfs
-    ln -s /proc "$WORKDIR/rootfs/alias"
     tar -C "$WORKDIR/rootfs" -cf "$WORKDIR/dots.tar" .
     sc image import "$WORKDIR/dots.tar" localhost/nri-dots:1 > /dev/null
     external 34 device-injector

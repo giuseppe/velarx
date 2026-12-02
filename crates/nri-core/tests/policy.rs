@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use velarx_nri_core::policy::{check, holds_links, kept};
+use velarx_nri_core::policy::{check, kept};
 use velarx_nri_core::*;
 
 fn facts() -> Facts {
@@ -519,68 +519,6 @@ fn the_flags_of_a_scheduler_and_of_a_memory_policy_are_few() {
 }
 
 #[test]
-fn a_mount_under_a_volume_that_holds_links_closes_the_mounts_that_hold_links() {
-    let mut f = facts();
-    f.own_nested = Some("/data/a/b is under /data".into());
-    let pol = Policy::default();
-    let bind = |d: &str| Edit::Set(mount(d));
-    let e = verdict(pol, &f, mounts(vec![bind("/target")])).unwrap_err();
-    assert_eq!(e.rule, Rule::LinkInPath);
-    // (a fresh tmpfs and a device hold no links of the volume's)
-    let tmpfs = Mount {
-        kind: "tmpfs".into(),
-        source: "tmpfs".into(),
-        options: vec![],
-        ..mount("/scratch")
-    };
-    assert!(verdict(pol, &f, mounts(vec![Edit::Set(tmpfs.clone())])).is_ok());
-    assert!(verdict(
-        pol,
-        &f,
-        Adjustment {
-            devices: vec![Edit::Set(dev("/dev/x", "c"))],
-            ..Default::default()
-        }
-    )
-    .is_ok());
-    // the result
-    let before = Spec {
-        mounts: vec![mount("/data")],
-        ..Default::default()
-    };
-    let mut more = before.clone();
-    more.mounts.push(mount("/target"));
-    assert!(kept(&pol, &f, &before, &more).is_err());
-    more.mounts[1] = tmpfs;
-    assert!(kept(&pol, &f, &before, &more).is_ok());
-}
-
-#[test]
-fn a_mount_of_the_container_that_is_where_a_link_leads_is_judged_there() {
-    let mut f = facts();
-    f.own_places = [(
-        "/var/run/secrets/sa".to_string(),
-        "/run/secrets/sa".to_string(),
-    )]
-    .into();
-    f.link_holders = vec![f.place("/var/run/secrets/sa")];
-    f.placed = vec![f.place("/var/run/secrets/sa")];
-    let pol = Policy::default();
-    // (unrelated mounts and devices pass; over or under the real place do not)
-    assert!(verdict(pol, &f, mounts(vec![Edit::Set(mount("/opt/x"))])).is_ok());
-    for dest in ["/run/secrets/sa/x", "/run/secrets"] {
-        let e = verdict(pol, &f, mounts(vec![Edit::Set(mount(dest))])).unwrap_err();
-        assert_eq!(e.rule, Rule::MountUnderMount, "{dest}");
-    }
-    // (`/proc` at another place than its name)
-    let mut f = facts();
-    f.own_places = [("/proc".to_string(), "/fp".to_string())].into();
-    let e = verdict(pol, &f, mounts(vec![Edit::Set(mount("/fp/sys/kernel"))])).unwrap_err();
-    assert_eq!(e.rule, Rule::MountSystem);
-    assert!(verdict(pol, &f, mounts(vec![Edit::Set(mount("/x"))])).is_ok());
-}
-
-#[test]
 fn a_memory_policy_needs_the_runtime_to_have_it() {
     let a = Adjustment {
         memory_policy: Some(MemoryPolicy::default()),
@@ -902,101 +840,6 @@ fn what_is_new_in_the_result_is_held_to_the_rules_of_what_a_plugin_adds() {
     .is_ok());
 }
 
-#[test]
-fn a_path_with_a_link_of_the_image_in_it_is_refused() {
-    use std::collections::BTreeMap;
-    let mut f = facts();
-    // (the engine found a link in these, as it is the first of each)
-    f.linked = BTreeMap::from([
-        ("/alias".to_string(), "/alias".to_string()),
-        ("/alias/x".to_string(), "/alias".to_string()),
-        ("/p/sys".to_string(), "/p".to_string()),
-        ("/p/null".to_string(), "/p".to_string()),
-    ]);
-    fn v(f: &Facts, dest: &str) -> Result<(), Refusal> {
-        verdict(Policy::default(), f, mounts(vec![Edit::Set(mount(dest))]))
-    }
-    for dest in ["/alias/x", "/alias", "/alias//x", "/p/sys", "/alias/"] {
-        let e = v(&f, dest).unwrap_err();
-        assert_eq!(e.rule, Rule::LinkInPath, "{dest}");
-        assert!(e.to_string().contains("is a symbolic link"), "{e}");
-    }
-    let e = v(&f, "/p/sys").unwrap_err();
-    assert!(e.to_string().contains("/p is a symbolic link"), "{e}");
-    // (a path with none is as it says)
-    assert!(v(&f, "/elsewhere").is_ok());
-    // a removal and a device node, the same
-    let removal = verdict(
-        Policy::default(),
-        &f,
-        mounts(vec![Edit::Remove("/alias/x".into())]),
-    );
-    assert_eq!(removal.unwrap_err().rule, Rule::LinkInPath);
-    let node = |path: &str| {
-        verdict(
-            Policy::default(),
-            &f,
-            Adjustment {
-                devices: vec![Edit::Set(dev(path, "c"))],
-                ..Default::default()
-            },
-        )
-    };
-    assert_eq!(node("/p/null").unwrap_err().rule, Rule::LinkInPath);
-    assert!(node("/q/null").is_ok());
-    // and the result is held to the same
-    let before = Spec::default();
-    for (mounts, devices) in [
-        (vec![mount("/p/sys")], vec![]),
-        (vec![], vec![dev("/p/null", "c")]),
-    ] {
-        let after = Spec {
-            mounts,
-            devices,
-            ..Default::default()
-        };
-        assert!(kept(&Policy::default(), &f, &before, &after).is_err());
-    }
-}
-
-#[test]
-fn a_mount_of_the_container_at_a_path_with_a_link_in_it_closes_the_mounts_and_devices() {
-    // (/proc is a link of the image to /fp: procfs is at /fp, and the text
-    // of a path says nothing of whether it is under it)
-    let mut f = facts();
-    f.own_linked = Some("/proc".into());
-    let pol = Policy::default();
-    let e = verdict(pol, &f, mounts(vec![Edit::Set(mount("/fp/sys/kernel"))])).unwrap_err();
-    assert_eq!(e.rule, Rule::LinkInPath);
-    assert!(e.to_string().contains("/proc"), "{e}");
-    for adj in [
-        mounts(vec![Edit::Remove("/x".into())]),
-        Adjustment {
-            devices: vec![Edit::Set(dev("/dev/x", "c"))],
-            ..Default::default()
-        },
-    ] {
-        assert_eq!(verdict(pol, &f, adj).unwrap_err().rule, Rule::LinkInPath);
-    }
-    // (nothing asked, nothing refused)
-    assert!(verdict(pol, &f, Adjustment::default()).is_ok());
-    // the result: what the container had is what it has
-    let before = Spec {
-        mounts: vec![mount("/vol")],
-        devices: vec![dev("/dev/null", "c")],
-        ..Default::default()
-    };
-    assert!(kept(&pol, &f, &before, &before).is_ok());
-    let mut more = before.clone();
-    more.mounts.push(mount("/fp/sys/kernel"));
-    assert!(kept(&pol, &f, &before, &more).is_err());
-    let mut fewer = before.clone();
-    fewer.devices.clear();
-    assert!(kept(&pol, &f, &before, &fewer).is_err());
-    f.own_linked = None;
-    assert!(kept(&pol, &f, &before, &more).is_ok());
-}
-
 fn updates_of(f: impl FnOnce(&mut Resources)) -> Updates {
     let mut u = Updates::new(None);
     let mut upd = Update {
@@ -1100,261 +943,6 @@ fn a_dot_or_dot_dot_in_the_destination_of_a_mount_or_a_device_is_refused() {
     for d in ["/a/.b", "/a/b..c", "/a/...", "/..a/b", "/a//b", "/a/b/"] {
         allowed(mounts(vec![Edit::Set(mount(d))]));
     }
-}
-
-#[test]
-fn nothing_is_mounted_under_a_mount_that_may_hold_links() {
-    let (pol, mut f) = (Policy::default(), facts());
-    f.link_holders = vec!["/vol".into()];
-    fn v(f: &Facts, adj: Adjustment) -> Option<Rule> {
-        verdict(Policy::default(), f, adj).err().map(|r| r.rule)
-    }
-    // under a volume of the container, the one of a plugin, a device too
-    assert_eq!(
-        v(&f, mounts(vec![Edit::Set(mount("/vol/l/m2"))])),
-        Some(Rule::MountUnderMount)
-    );
-    assert_eq!(
-        v(
-            &f,
-            mounts(vec![Edit::Set(mount("/a")), Edit::Set(mount("/a/l/m2"))])
-        ),
-        Some(Rule::MountUnderMount)
-    );
-    assert_eq!(
-        v(
-            &f,
-            Adjustment {
-                devices: vec![Edit::Set(dev("/vol/d", "c"))],
-                ..Default::default()
-            }
-        ),
-        Some(Rule::MountUnderMount)
-    );
-    // and at or under a link the runtime makes in /dev
-    for d in ["/dev/fd/3", "/dev/stdout", "/dev/ptmx", "/dev/core"] {
-        assert_eq!(
-            v(&f, mounts(vec![Edit::Set(mount(d))])),
-            Some(Rule::MountUnderMount),
-            "{d}"
-        );
-    }
-    // not at it, not beside it, not under a fresh tmpfs or the standard
-    // places, and the order of the entries does not matter
-    assert_eq!(v(&f, mounts(vec![Edit::Set(mount("/vol"))])), None);
-    assert_eq!(v(&f, mounts(vec![Edit::Set(mount("/volume/x"))])), None);
-    let tmpfs = Mount {
-        kind: "tmpfs".into(),
-        source: "tmpfs".into(),
-        options: vec![],
-        ..mount("/t")
-    };
-    assert_eq!(
-        v(&f, mounts(vec![Edit::Set(tmpfs), Edit::Set(mount("/t/x"))])),
-        None
-    );
-    assert_eq!(v(&f, mounts(vec![Edit::Set(mount("/dev/nri0"))])), None);
-    // the result: the same, for what CDI added, whatever the order
-    let before = Spec {
-        mounts: vec![mount("/vol"), mount("/proc")],
-        ..Default::default()
-    };
-    let with = |m: Mount| Spec {
-        mounts: [before.mounts.clone(), vec![m]].concat(),
-        ..before.clone()
-    };
-    assert!(kept(&pol, &f, &before, &with(mount("/vol/l/m2"))).is_err());
-    let mut reordered = with(mount("/vol/l/m2"));
-    reordered.mounts.rotate_right(1);
-    assert!(kept(&pol, &f, &before, &reordered).is_err());
-    assert!(kept(&pol, &f, &before, &with(mount("/other/m2"))).is_ok());
-    let mut node = before.clone();
-    node.devices.push(dev("/vol/l/d", "c"));
-    assert!(kept(&pol, &f, &before, &node).is_err());
-    // (a volume the container had under another is not the plugin's)
-    let nested = Spec {
-        mounts: vec![mount("/vol"), mount("/vol/sub")],
-        ..Default::default()
-    };
-    assert!(kept(&pol, &f, &nested, &nested).is_ok());
-}
-
-/// The container's own mounts, as the runtime makes them, and a bind of a
-/// host directory in place of one of them (the directory holds links the
-/// runtime follows).
-fn standard_spec() -> Spec {
-    let fresh = |dest: &str, kind: &str| Mount {
-        destination: dest.into(),
-        kind: kind.into(),
-        source: kind.into(),
-        options: vec![],
-    };
-    Spec {
-        mounts: vec![
-            fresh("/proc", "proc"),
-            fresh("/dev", "tmpfs"),
-            fresh("/dev/pts", "devpts"),
-            fresh("/dev/shm", "tmpfs"),
-            fresh("/dev/mqueue", "mqueue"),
-            fresh("/sys", "sysfs"),
-            mount("/vol"),
-        ],
-        devices: vec![dev("/dev/null", "c")],
-        ..Default::default()
-    }
-}
-
-#[test]
-fn a_bind_at_a_standard_place_is_a_mount_that_holds_links() {
-    let mut f = facts();
-    f.privileged = true;
-    let before = standard_spec();
-    f.link_holders = vec!["/vol".into(), "/dev/shm".into()];
-    f.placed = before
-        .mounts
-        .iter()
-        .map(|m| m.destination.clone())
-        .collect();
-    // the fresh mounts of the runtime do not hold links, but what is at
-    // /dev/shm does (the engine makes it a bind of the pod's shared memory)
-    for m in &before.mounts {
-        let want = matches!(m.destination.as_str(), "/dev/shm" | "/vol");
-        assert_eq!(holds_links(m), want, "{}", m.destination);
-    }
-    for dest in [
-        "/dev",
-        "/dev/shm",
-        "/dev/pts",
-        "/dev/mqueue",
-        "/proc",
-        "/sys",
-        "/dev//shm/",
-        "/dev/./pts",
-    ] {
-        let clean = velarx_nri_core::path::clean(dest);
-        let bind = mount(dest);
-        assert!(holds_links(&bind), "{dest}");
-        let under = format!("{clean}/l/m2");
-        // as a request: the bind and, under it, a mount or a device
-        for adj in [
-            mounts(vec![Edit::Set(bind.clone()), Edit::Set(mount(&under))]),
-            Adjustment {
-                mounts: vec![Edit::Set(bind.clone())],
-                devices: vec![Edit::Set(dev(&format!("{clean}/d"), "c"))],
-                ..Default::default()
-            },
-        ] {
-            let at = dest.contains("..") || dest.contains("/./");
-            let v = verdict(Policy::default(), &f, adj).err().map(|r| r.rule);
-            // (a path with a dot component is refused for that)
-            assert!(
-                v == Some(Rule::MountUnderMount) || (at && v == Some(Rule::MountDestination)),
-                "{dest}: {v:?}"
-            );
-        }
-        // as a result: what was there, a bind in its place, and a mount or
-        // a device under it
-        let mut after = before.clone();
-        after.mounts.retain(|m| m.destination != clean);
-        after.mounts.push(Mount {
-            destination: dest.into(),
-            ..bind.clone()
-        });
-        let mut with_mount = after.clone();
-        with_mount.mounts.push(mount(&under));
-        let mut with_device = after.clone();
-        with_device.devices.push(dev(&format!("{clean}/d"), "c"));
-        for (what, a) in [("mount", with_mount), ("device", with_device)] {
-            assert!(
-                kept(&Policy::default(), &f, &before, &a).is_err(),
-                "{dest}: a {what} under the bind"
-            );
-        }
-    }
-    // a tmpfs a plugin puts at /dev/shm holds links as well: it becomes the
-    // bind of the pod's shared memory after the policy
-    let tmpfs = |dest: &str| Mount {
-        kind: "tmpfs".into(),
-        source: "tmpfs".into(),
-        options: vec![],
-        ..mount(dest)
-    };
-    assert!(holds_links(&tmpfs("/dev//shm")));
-    assert!(!holds_links(&tmpfs("/dev/pts")));
-    assert_eq!(
-        verdict(
-            Policy::default(),
-            &f,
-            mounts(vec![
-                Edit::Set(tmpfs("/dev/shm")),
-                Edit::Set(mount("/dev/shm/x"))
-            ])
-        )
-        .err()
-        .map(|r| r.rule),
-        Some(Rule::MountUnderMount)
-    );
-    // (the type that is fresh but with the option `bind` is a bind)
-    let mut optioned = tmpfs("/dev/pts");
-    optioned.options = vec!["rbind".into()];
-    assert!(holds_links(&optioned));
-}
-
-#[test]
-fn a_mount_the_container_has_is_not_put_under_a_mount_a_plugin_adds() {
-    let (pol, mut f) = (Policy::default(), facts());
-    let before = Spec {
-        mounts: vec![mount("/data/cache")],
-        devices: vec![dev("/data/dev0", "c")],
-        ..Default::default()
-    };
-    f.placed = vec!["/data/cache".into(), "/data/dev0".into()];
-    // a bind at /data, whose own /data/cache is a link the runtime follows
-    // (it makes the shallower mount first)
-    let over = mounts(vec![Edit::Set(mount("/data"))]);
-    assert_eq!(
-        verdict(Policy::default(), &f, over).err().map(|r| r.rule),
-        Some(Rule::MountUnderMount)
-    );
-    let mut after = before.clone();
-    after.mounts.push(mount("/data"));
-    assert!(kept(&pol, &f, &before, &after).is_err());
-    // the device node the container has, too
-    let mut node = Spec {
-        devices: before.devices.clone(),
-        ..Default::default()
-    };
-    node.mounts.push(mount("/data"));
-    assert!(kept(&pol, &f, &node, &node).is_ok(), "(its own)");
-    assert!(kept(
-        &pol,
-        &f,
-        &Spec {
-            devices: node.devices.clone(),
-            ..Default::default()
-        },
-        &node
-    )
-    .is_err());
-    // a mount that holds no links does not; one beside, or over (not under)
-    // does not either
-    let tmpfs = Mount {
-        kind: "tmpfs".into(),
-        source: "tmpfs".into(),
-        options: vec![],
-        ..mount("/data")
-    };
-    after.mounts.pop();
-    after.mounts.push(tmpfs);
-    assert!(kept(&pol, &f, &before, &after).is_ok());
-    let mut beside = before.clone();
-    beside.mounts.push(mount("/data2"));
-    assert!(kept(&pol, &f, &before, &beside).is_ok());
-    let mut above = before.clone();
-    above.mounts.push(mount("/data/cache/sub"));
-    assert!(kept(&pol, &f, &before, &above).is_err(), "under a volume");
-    // what the container had stays where it was, with or without the holder
-    assert!(kept(&pol, &f, &before, &before).is_ok());
 }
 
 #[test]
@@ -1577,4 +1165,41 @@ fn a_mount_that_goes_leaves_nothing_under_it_in_the_image() {
         ..Default::default()
     };
     assert!(kept(&pol, &f, &alone, &Spec::default()).is_ok());
+}
+
+#[test]
+fn mounts_under_other_mounts_and_links_are_the_runtimes_to_place() {
+    // the engine judges clean text, as podman does: a mount under a volume,
+    // under another mount of the plugin, at a standard place or at a path
+    // the image has a link in is accepted (crun resolves each destination
+    // below the root of the container, shallow mounts first)
+    let (pol, f) = (Policy::default(), facts());
+    for adj in [
+        mounts(vec![Edit::Set(mount("/vol/l/m2"))]),
+        mounts(vec![Edit::Set(mount("/a")), Edit::Set(mount("/a/l/m2"))]),
+        mounts(vec![Edit::Set(mount("/var/run/secrets/x/y"))]),
+        mounts(vec![Edit::Set(mount("/dev/fd/3"))]),
+        mounts(vec![Edit::Set(mount("/dev/shm/x"))]),
+        Adjustment {
+            devices: vec![Edit::Set(dev("/dev/nvidia0", "c"))],
+            mounts: vec![Edit::Set(mount("/opt/x"))],
+            ..Default::default()
+        },
+    ] {
+        assert!(verdict(pol, &f, adj).is_ok());
+    }
+    // and the same for the result
+    let before = Spec {
+        mounts: vec![mount("/var/run/secrets/x"), mount("/var/run/secrets/x/y")],
+        ..Default::default()
+    };
+    let mut after = before.clone();
+    after.mounts.push(mount("/opt/x"));
+    after.devices.push(dev("/dev/nvidia0", "c"));
+    assert!(kept(&pol, &f, &before, &after).is_ok());
+    // /proc stays refused
+    assert_eq!(
+        refused(mounts(vec![Edit::Set(mount("/proc"))])),
+        Rule::MountSystem
+    );
 }

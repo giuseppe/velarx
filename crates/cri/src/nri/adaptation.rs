@@ -845,9 +845,14 @@ pub(crate) fn crowded(bytes: &[u8]) -> bool {
 
 /// How many bytes of a payload that is no message count as one field: the
 /// bytes of a packed list of enums are a value each, which the decoder keeps
-/// and the policy then sees; the policy refuses the lists that are longer
-/// than any of NRI is (the flags of a scheduler and of a memory policy).
-const PACKED_BYTES: usize = 8;
+/// and the policy then sees (the policy refuses the lists that are longer
+/// than any of NRI is: the flags of a scheduler and of a memory policy).  A
+/// payload that is not a message from end to end may still be read by the
+/// decoder as a run of two-byte entries followed by groups too deep for
+/// [`whole_message`], or never closed, so it counts as much as such a run:
+/// what a payload that is no message costs in memory is bounded by its size
+/// whatever its bytes are.
+const PACKED_BYTES: usize = 2;
 
 /// Whether `payload` is a protobuf message from end to end: every key and
 /// length is well formed and in range, and every group that is opened is
@@ -1340,6 +1345,46 @@ mod tests {
         assert!(crowded(&[0x7b; MAX_DEPTH + 2]));
         // (and a group in a small answer is not)
         assert!(!crowded(&[0x7b, 0x7c]));
+    }
+
+    #[test]
+    fn deep_groups_after_empty_entries_do_not_hide_the_entries() {
+        // (a run of two-byte empty entries, and then groups nested deeper
+        // than `whole_message` reads, closed or not: the payload is no
+        // message to it, and the entries are what the decoder expands)
+        let entries = 200_000;
+        let run = [0x0a, 0x00].repeat(entries);
+        for depth in [MAX_DEPTH + 1, 40, 90] {
+            for closed in [false, true] {
+                let mut body = run.clone();
+                body.extend([0x7b].repeat(depth));
+                if closed {
+                    body.extend([0x7c].repeat(depth));
+                }
+                let answer = [&[0x0a][..], &varint_of(body.len()), &body].concat();
+                assert!(crowded(&answer), "depth {depth}, closed {closed}");
+            }
+        }
+        // (the same entries without the groups are a message of 200,000
+        // fields: also too many)
+        assert!(crowded(&created(p::ContainerAdjustment {
+            mounts: vec![p::Mount::default(); entries],
+            ..Default::default()
+        })));
+    }
+
+    /// The length of a field as the wire has it.
+    fn varint_of(mut n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(b);
+                return out;
+            }
+            out.push(b | 0x80);
+        }
     }
 
     #[test]

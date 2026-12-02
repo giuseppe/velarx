@@ -40,29 +40,22 @@
 -- that it is not negative, the range of the OOM score, the text of a refusal); the text of a path
 -- (its cleaning, a NUL byte the runtime would end it at, a `.` or `..` component the Rust policy
 -- refuses: a path of the model is a list of names);
--- that no name of a path of a mount or of a device is a symbolic link of the image or of the
--- directory of a `--rootfs` container (the engine looks the names up one at a time, in the layers
--- or below a descriptor of the directory: the paths of the model are the places the Rust policy
--- judges as text, and the policy is not proved to refuse a path through a link: an adversarial
--- image or directory is tested; a path of more than 64 names or of a name of more than 255 bytes,
--- a name the engine cannot read and a directory of another mount than the root's are refused; a
--- link made after the plugins were judged, by another container that shares the directory, by the
--- operator, or by the container itself in its writable layer after a first run, is not seen); where
--- the mounts of the container itself are when a link of the image is in their path (the engine
--- follows the links of the image to their place, up to 40, and the Rust policy compares with that
--- place; the following is tested, not proved, and a place it cannot find, or a mount under a volume
--- that can hold links, closes the mounts that can hold links, or all of them, of the adjustment);
--- that the links of the image under what a fresh file system of the container hides are not
--- looked at; that the flags of a scheduler and of a memory policy are at most 16;
+-- where a symbolic link of an image, of a `--rootfs` directory or of a volume leads a mount: the
+-- engine checks clean text only, like podman (the paths of the model are lists of names), and the
+-- links are the runtime's (crun resolves each destination below the root of the container with
+-- `openat2(RESOLVE_IN_ROOT)`, makes the mounts in the order of the specification, mounts on a
+-- descriptor and applies the masked and read-only paths after the last mount, which needs a kernel
+-- of 5.6 or later); what stays, as with podman, is that a link in an image or a volume can lead a
+-- later mount onto the container's own view of /proc or /sys, never out of its root; that the
+-- sources of binds, the numbers of devices and the hooks are the plugin's (the rules are not a
+-- sandbox); that the flags of a scheduler and of a memory policy are at most 16;
 -- that a mount the
 -- container has is removed only when no mount or device is under it (the model has no such
 -- dependency of one mount on another); that the name of an
 -- RDT group is a plain name, not a file of resctrl and not an existing group when schemata are
 -- written (and that a new group, with schemata or without, is named for its container, that the
 -- name the engine writes is a name of resctrl, that the group is removed with the container, or
--- that the names of resctrl could be read), that the supplementary groups are not added to, and that nothing is
--- mounted under a mount that can hold links, that no mount or device the container has is put
--- under such a mount of the adjustment, or under a link of /dev, and that an adjustment has at
+-- that the names of resctrl could be read), that the supplementary groups are not added to, and that an adjustment has at
 -- most 4096 mounts and devices (the model has no such fields, no mount types and no sizes); that
 -- the CDI devices a plugin names are
 -- made before the check and that what they add is judged too (the model has no CDI); which hooks of

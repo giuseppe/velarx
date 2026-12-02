@@ -62,12 +62,6 @@ const OPAQUE_MARKER: &str = ".wh..wh..opq";
 
 pub const XATTR_METACOPY: &str = "trusted.overlay.metacopy";
 pub const XATTR_REDIRECT: &str = "trusted.overlay.redirect";
-/// The marker of a directory that hides those below it, as the images of
-/// the layers store it (always `trusted.`): the server that serves them to an
-/// overlay of a user namespace (`userxattr`) renames it to `user.overlay.opaque`
-/// as it serves it (`erofs_tree`), so what the engine reads of an image
-/// (here, [`crate::view::ImageView`]) is the same whether the overlay is
-/// mounted rootless or not.
 pub const XATTR_OPAQUE: &str = "trusted.overlay.opaque";
 
 /// The names of the ACLs, which EROFS knows by their index alone.

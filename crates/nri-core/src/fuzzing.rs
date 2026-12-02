@@ -291,8 +291,8 @@ impl<'a> Gen<'a> {
         for dest in ["/proc", "/sys", "/img", "/img/x", "/data"] {
             if self.chance(2) {
                 // (/proc and /sys are the fresh file systems of the runtime;
-                // the others are binds, and `Gen::facts` knows /data holds
-                // links; the image's, /img, are judged by other rules)
+                // the others are binds; the image's, /img, are judged by
+                // other rules)
                 let (kind, source) = match dest {
                     "/proc" => ("proc", "proc"),
                     "/sys" => ("sysfs", "sysfs"),
@@ -337,22 +337,8 @@ impl<'a> Gen<'a> {
             hugetlb: self.chance(2),
             memory_policy: self.chance(2),
             image_mounts: vec!["/img".into(), "/img/x".into()],
-            // (a volume of the container that may hold links)
-            link_holders: vec!["/data".into()],
-            placed: vec!["/proc".into(), "/sys".into(), "/img".into(), "/data".into()],
             resctrl_unknown: self.chance(5),
             resctrl_groups: vec!["shared".into()],
-            // (paths with a link of the image in them)
-            linked: BTreeMap::from([
-                ("/l".to_string(), "/l".to_string()),
-                ("/l/x".to_string(), "/l".to_string()),
-                ("/p".to_string(), "/p".to_string()),
-            ]),
-            // (a mount of the container that is where a link of the image
-            // leads, and one that is under a volume)
-            own_places: BTreeMap::from([("/var/run/s".to_string(), "/run/s".to_string())]),
-            own_linked: self.chance(8).then(|| "/v".to_string()),
-            own_nested: self.chance(8).then(|| "/data/n".to_string()),
         }
     }
 

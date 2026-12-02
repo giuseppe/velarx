@@ -82,17 +82,6 @@ impl ImageView {
         }
     }
 
-    /// The layers made of the entries of tables of contents (the lowest
-    /// first), as a store makes their images: for the tests and the fuzz
-    /// targets of what reads an image.
-    pub fn from_entries(layers: &[&[TocEntry]]) -> Result<Self, String> {
-        let layers = layers
-            .iter()
-            .map(|l| Layer::open(Box::new(crate::layer_erofs::layer_image(l)?.image)))
-            .collect::<Result<Vec<_>, String>>()?;
-        Ok(Self::new(layers))
-    }
-
     /// The images of the layers, open (the lowest first), mapped.
     pub fn from_files(files: Vec<std::fs::File>) -> std::io::Result<Self> {
         let verity = files
@@ -112,69 +101,6 @@ impl ImageView {
         let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
         nodes.all.get(id).map(|m| (m.path.clone(), m.parts.clone()))
     }
-
-    /// `name` in `dir`; a name that is not there is remembered only for
-    /// `keep_misses` (the names of the engine's own walks are bounded by the
-    /// image, those of a plugin are not).
-    fn lookup_keeping(&self, dir: usize, name: &str, keep_misses: bool) -> Option<usize> {
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            return None;
-        }
-        let key = (dir, name.to_string());
-        {
-            let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(found) = nodes.by_name.get(&key) {
-                return *found;
-            }
-        }
-        let (path, dirs) = self.parts(dir)?;
-        let mut parts: Vec<(usize, u64)> = Vec::new();
-        for (i, d) in dirs {
-            let layer = &self.layers[i];
-            if !layer.is_dir(d) {
-                continue;
-            }
-            let Some(c) = layer.lookup(d, name.as_bytes()) else {
-                continue;
-            };
-            if layer.is_whiteout(c) {
-                break;
-            }
-            // (a directory that is not under the one it is reached from: a
-            // corrupt image, whose directories would loop for the walkers)
-            if layer.is_dir(c) && (c == d || layer.parent(c) != Some(d)) {
-                break;
-            }
-            if !layer.is_dir(c) {
-                // a file hides what is below it, and is hidden by a
-                // directory above it
-                if parts.is_empty() {
-                    parts.push((i, c));
-                }
-                break;
-            }
-            parts.push((i, c));
-            if layer.is_opaque(c) {
-                break;
-            }
-        }
-        let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
-        let found = (!parts.is_empty()).then(|| {
-            nodes.all.push(Merged {
-                path: if path.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{path}/{name}")
-                },
-                parts,
-            });
-            nodes.all.len() - 1
-        });
-        if found.is_some() || keep_misses {
-            nodes.by_name.insert(key, found);
-        }
-        found
-    }
 }
 
 /// The root file system of an image as its container sees it, read without
@@ -189,16 +115,6 @@ impl ImageView {
 pub trait ImageTree: Send + Sync {
     /// `name` in the directory `dir`.
     fn lookup(&self, dir: usize, name: &str) -> Option<usize>;
-
-    /// `name` in the directory `dir`, for a caller that judges what it
-    /// finds: `Ok(None)` is a name the image does not have, and an error is
-    /// a name that cannot be read (a mount that answers with an error for
-    /// it), which is not the same.  A view that keeps what it learns does not
-    /// keep a name that is not there, for the names are the caller's (a
-    /// plugin's), and there is no end to them.
-    fn lookup_checked(&self, dir: usize, name: &str) -> Result<Option<usize>, String> {
-        Ok(self.lookup(dir, name))
-    }
 
     /// The names of a directory, sorted, with their nodes; an error when the
     /// image does not have its entries whole (a damaged image).
@@ -271,73 +187,66 @@ pub trait ImageTree: Send + Sync {
         }
         stack.last().copied()
     }
-
-    /// The path of the first symbolic link of the image among the names of
-    /// `path` (a clean absolute path: no `.` and no `..`, which are an
-    /// error), as written: `/a/l` when `l` of `/a` is one, also when it is
-    /// the last name.  No link is followed, so nothing is said of where one
-    /// leads.  The names the image does not have (the place of a mount) and
-    /// what is under a file that is not a directory have no links: the rest
-    /// of the path is not looked at.
-    ///
-    /// An error (a text to put in a refusal) if the path has more than
-    /// [`MAX_LINK_DEPTH`] names or a name that cannot be read: the caller
-    /// refuses what it cannot judge.
-    fn first_link(&self, path: &str) -> Result<Option<String>, String> {
-        let mut at = VIEW_ROOT;
-        let mut seen = String::new();
-        // (the names of a path are judged whether the image has them or not)
-        let names = || path.split('/').filter(|c| !c.is_empty());
-        if names().count() > MAX_LINK_DEPTH {
-            return Err(format!("it is more than {MAX_LINK_DEPTH} names deep"));
-        }
-        if names().any(|n| n == "." || n == "..") {
-            return Err("a . or .. name cannot be judged".to_string());
-        }
-        if let Some(long) = names().find(|n| n.len() > MAX_NAME) {
-            return Err(format!("a name of {} bytes is not one", long.len()));
-        }
-        for name in names() {
-            seen.push('/');
-            seen.push_str(name);
-            let Some(next) = self
-                .lookup_checked(at, name)
-                .map_err(|e| format!("{seen} cannot be read: {e}"))?
-            else {
-                return Ok(None);
-            };
-            // (a node the image has but cannot be read is not a name that
-            // is not there)
-            let node = self
-                .node(next)
-                .ok_or_else(|| format!("{seen} cannot be read"))?;
-            match node.entry.entry_type {
-                TocEntryType::Symlink => return Ok(Some(seen)),
-                TocEntryType::Dir => at = next,
-                _ => return Ok(None),
-            }
-        }
-        Ok(None)
-    }
 }
-
-/// The most names deep a path is looked at for links: a plugin's mount is
-/// nowhere near it, and a deeper path is refused.
-pub const MAX_LINK_DEPTH: usize = 64;
-
-/// The longest name of a path that is looked at: a longer one is not a name
-/// of a file system, and is refused.
-pub const MAX_NAME: usize = 255;
 
 impl ImageTree for ImageView {
     /// `name` in the directory `dir`.
     fn lookup(&self, dir: usize, name: &str) -> Option<usize> {
-        self.lookup_keeping(dir, name, true)
-    }
-
-    /// The same, and a name that is not there is not kept.
-    fn lookup_checked(&self, dir: usize, name: &str) -> Result<Option<usize>, String> {
-        Ok(self.lookup_keeping(dir, name, false))
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return None;
+        }
+        let key = (dir, name.to_string());
+        {
+            let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(found) = nodes.by_name.get(&key) {
+                return *found;
+            }
+        }
+        let (path, dirs) = self.parts(dir)?;
+        let mut parts: Vec<(usize, u64)> = Vec::new();
+        for (i, d) in dirs {
+            let layer = &self.layers[i];
+            if !layer.is_dir(d) {
+                continue;
+            }
+            let Some(c) = layer.lookup(d, name.as_bytes()) else {
+                continue;
+            };
+            if layer.is_whiteout(c) {
+                break;
+            }
+            // (a directory that is not under the one it is reached from: a
+            // corrupt image, whose directories would loop for the walkers)
+            if layer.is_dir(c) && (c == d || layer.parent(c) != Some(d)) {
+                break;
+            }
+            if !layer.is_dir(c) {
+                // a file hides what is below it, and is hidden by a
+                // directory above it
+                if parts.is_empty() {
+                    parts.push((i, c));
+                }
+                break;
+            }
+            parts.push((i, c));
+            if layer.is_opaque(c) {
+                break;
+            }
+        }
+        let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let found = (!parts.is_empty()).then(|| {
+            nodes.all.push(Merged {
+                path: if path.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{path}/{name}")
+                },
+                parts,
+            });
+            nodes.all.len() - 1
+        });
+        nodes.by_name.insert(key, found);
+        found
     }
 
     /// The names of a directory, sorted, with their nodes; an error when a
@@ -542,93 +451,6 @@ mod tests {
         }
         out.sort();
         out
-    }
-
-    fn link(name: &str, to: &str) -> TocEntry {
-        let mut e = entry(name, TocEntryType::Symlink);
-        e.link_name = Some(to.into());
-        e
-    }
-
-    /// The first link of a path is the one of the layers as they are
-    /// stacked: a link of a lower layer under a directory of a higher one, a
-    /// whiteout, and a hard link to a symbolic link are what the overlay
-    /// shows.
-    #[test]
-    fn first_link_sees_what_the_stacked_layers_show() {
-        let mut hard = entry("h", TocEntryType::Hardlink);
-        hard.link_name = Some("l".into());
-        let l0 = [
-            link("l", "/x"),
-            hard,
-            entry("d", TocEntryType::Dir),
-            link("d/inner", "/y"),
-            entry("g", TocEntryType::Dir),
-            link("g/k", "/z"),
-            entry("w", TocEntryType::Dir),
-            link("w/k", "/z"),
-        ];
-        let l1 = [
-            file("d/f", 1, 1),
-            // (the directory is made of a file in the layer above)
-            file("g", 2, 1),
-            entry("w/.wh.k", TocEntryType::Reg),
-        ];
-        let v = view(&[&l0, &l1]);
-        let first = |p: &str| v.first_link(p);
-        assert_eq!(first("/l/q"), Ok(Some("/l".into())));
-        assert_eq!(first("/h"), Ok(Some("/h".into())), "a hard link to a link");
-        assert_eq!(first("/d/inner/x"), Ok(Some("/d/inner".into())));
-        assert_eq!(first("/d/f/x"), Ok(None));
-        assert_eq!(first("/g/k"), Ok(None), "hidden by a file above");
-        assert_eq!(first("/w/k"), Ok(None), "whited out");
-        assert_eq!(first("/nothing/x"), Ok(None));
-    }
-
-    /// A name that is not one is refused, and the names a plugin asks for do
-    /// not stay in the memory of the view.
-    #[test]
-    fn first_link_refuses_long_names_and_keeps_no_misses() {
-        let v = view(&[&[entry("d", TocEntryType::Dir)]]);
-        let kept = || v.nodes.lock().unwrap().by_name.len();
-        let before = kept();
-        for i in 0..100 {
-            assert_eq!(v.first_link(&format!("/d/missing{i}/x")), Ok(None));
-        }
-        assert_eq!(kept(), before + 1, "only /d is kept");
-        let long = format!("/d/{}", "n".repeat(MAX_NAME + 1));
-        assert!(v.first_link(&long).is_err());
-        let longest = format!("/d/{}", "n".repeat(MAX_NAME));
-        assert_eq!(v.first_link(&longest), Ok(None));
-        assert_eq!(kept(), before + 1);
-    }
-
-    /// A name the tree cannot read is not a name it does not have.
-    #[test]
-    fn first_link_refuses_what_cannot_be_read() {
-        struct Unreadable;
-        impl ImageTree for Unreadable {
-            fn lookup(&self, _: usize, _: &str) -> Option<usize> {
-                None
-            }
-            fn lookup_checked(&self, _: usize, name: &str) -> Result<Option<usize>, String> {
-                Err(format!("{name}: permission denied"))
-            }
-            fn children(&self, _: usize) -> std::io::Result<Vec<(String, usize)>> {
-                Ok(Vec::new())
-            }
-            fn node(&self, _: usize) -> Option<ViewNode> {
-                None
-            }
-            fn has_verity(&self) -> bool {
-                false
-            }
-        }
-        let e = Unreadable.first_link("/a/b").unwrap_err();
-        assert!(
-            e.contains("/a cannot be read") && e.contains("permission denied"),
-            "{e}"
-        );
     }
 
     /// Layers that list their directories make, through their images, the

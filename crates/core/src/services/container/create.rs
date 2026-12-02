@@ -1391,19 +1391,7 @@ impl ContainerService {
         let mut chosen = crate::services::hooks::Chooser::of(&spec_value, has_bind_mounts);
         let seen_before = crate::services::hooks::seen_by_hooks(&spec_value);
         if let Some(nri) = &req.nri {
-            // (the links of the image, or of the directory of a container
-            // of one, that the paths of the plugins are looked at for)
-            let tree = if rootfs_dir.is_none() {
-                Some(self.image_view(&layers)?)
-            } else {
-                None
-            };
-            let links = match (&tree, &rootfs_dir) {
-                (Some(tree), _) => Some(super::nri::OwnedLinks::Image(tree.clone())),
-                (None, Some(dir)) => Some(super::nri::OwnedLinks::Dir(dir.path.clone())),
-                (None, None) => None,
-            };
-            self.apply_nri(nri, &req, &config, &image.id, links, &mut spec_value)
+            self.apply_nri(nri, &req, &config, &image.id, &mut spec_value)
                 .await?;
             // A hook of hooks.d is chosen by the annotations and the command;
             // plugins that may not add hooks may not choose one either (nor

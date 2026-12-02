@@ -387,53 +387,6 @@ mod tests {
     }
 
     #[test]
-    fn test_first_link_finds_a_link_among_the_names_of_a_path() {
-        let link = |name: &str, to: &str| {
-            let mut l = e(name, TocEntryType::Symlink);
-            l.link_name = Some(to.into());
-            l
-        };
-        let mut deep = String::new();
-        let mut entries = vec![
-            e("usr", TocEntryType::Dir),
-            e("usr/lib", TocEntryType::Dir),
-            e("etc", TocEntryType::Dir),
-            e("etc/file", TocEntryType::Reg),
-            link("alias", "/proc"),
-            link("etc/up", "../usr/lib"),
-            link("self", "self"),
-            link("usr/lib/l", "/nowhere"),
-        ];
-        for i in 0..70 {
-            deep.push_str(&format!("d{i}/"));
-            entries.push(e(deep.trim_end_matches('/'), TocEntryType::Dir));
-        }
-        let l = toc(entries);
-        use crate::view::{ImageTree, MAX_LINK_DEPTH};
-        let t = crate::MergedView::new(&[&l]).unwrap();
-        let first = |p: &str| t.first_link(p);
-        // a link at the end, in the middle, and in the layers' merge
-        assert_eq!(first("/alias"), Ok(Some("/alias".into())));
-        assert_eq!(first("/alias/sys/x"), Ok(Some("/alias".into())));
-        assert_eq!(first("/etc/up/x"), Ok(Some("/etc/up".into())));
-        assert_eq!(first("/self"), Ok(Some("/self".into())));
-        assert_eq!(first("/usr/lib/l/x"), Ok(Some("/usr/lib/l".into())));
-        // none: directories, names the image does not have, what is under
-        // a file, and the root
-        assert_eq!(first("/usr/lib"), Ok(None));
-        assert_eq!(first("/nosuch/alias"), Ok(None));
-        assert_eq!(first("/etc/file/alias"), Ok(None));
-        assert_eq!(first("/"), Ok(None));
-        assert_eq!(first("//usr//lib/"), Ok(None));
-        // `.` and `..` are not judged, and a path that is too deep is not
-        assert!(first("/usr/../alias").is_err());
-        assert!(first("/usr/./lib").is_err());
-        let path = |n: usize| format!("/{}", deep.split('/').take(n).collect::<Vec<_>>().join("/"));
-        assert_eq!(first(&path(MAX_LINK_DEPTH)), Ok(None));
-        assert!(first(&path(MAX_LINK_DEPTH + 1)).is_err());
-    }
-
-    #[test]
     fn test_layers_override_and_add() {
         let l0 = toc(vec![
             e("etc", TocEntryType::Dir),
