@@ -52,3 +52,152 @@ fn open_in_root(root: BorrowedFd<'_>, path: &str, flags: OFlags) -> io::Result<O
         Err(e) => Err(io::Error::from(e)),
     }
 }
+
+/// What [`lookup_in_root`] found: a descriptor that only names it (`O_PATH`)
+/// and what it is.
+pub struct Found {
+    pub fd: OwnedFd,
+    pub is_dir: bool,
+}
+
+/// `rel` inside the directory `root` (a volume's data directory, or another
+/// directory a container may write to), as if `root` was the root of the file
+/// system: a link, absolute or not, and `..` cannot lead out of it, and no
+/// magic link is followed.  The descriptor is what is mounted afterwards
+/// (`open_tree` of it), so a link that is put in the place of a component
+/// after this call changes nothing: the source is the inode found here.
+/// `want_dir` refuses a file.
+pub fn lookup_in_root(root: &std::path::Path, rel: &str, want_dir: bool) -> io::Result<Found> {
+    let dir =
+        open_dir(root).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", root.display())))?;
+    let fd = open_path_in_root(std::os::fd::AsFd::as_fd(&dir), rel)?
+        .ok_or_else(|| io::Error::other(format!("{} has no {rel}", root.display())))?;
+    let is_dir = fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == fs::FileType::Directory;
+    if want_dir && !is_dir {
+        return Err(io::Error::other(format!(
+            "{} of {} is not a directory",
+            rel,
+            root.display()
+        )));
+    }
+    Ok(Found { fd, is_dir })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A volume with `a/b/file`, `outside` next to it (the host) and links.
+    fn volume() -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("volume");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/file"), "inside").unwrap();
+        std::fs::create_dir_all(d.path().join("outside")).unwrap();
+        std::fs::write(d.path().join("outside/secret"), "host").unwrap();
+        (d, root)
+    }
+
+    /// What the descriptor found says: its text, or the error.
+    fn read(root: &std::path::Path, rel: &str) -> Result<String, String> {
+        let f = lookup_in_root(root, rel, false).map_err(|e| e.to_string())?;
+        std::fs::read_to_string(velarx_sys::fd::proc_path(&f.fd)).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_path_of_the_volume_is_found() {
+        let (_d, root) = volume();
+        assert_eq!(read(&root, "a/b/file").unwrap(), "inside");
+        assert!(lookup_in_root(&root, "a/b", true).unwrap().is_dir);
+        assert!(!lookup_in_root(&root, "a/b/file", false).unwrap().is_dir);
+        assert!(lookup_in_root(&root, "/a/./b", true).unwrap().is_dir);
+    }
+
+    #[test]
+    fn a_link_to_a_place_of_the_volume_is_followed_inside_it() {
+        let (_d, root) = volume();
+        symlink("b/file", root.join("a/rel")).unwrap();
+        symlink("/a/b/file", root.join("abs")).unwrap();
+        symlink("../a", root.join("a/up")).unwrap();
+        assert_eq!(read(&root, "a/rel").unwrap(), "inside");
+        // (an absolute link is the volume's root, not the host's)
+        assert_eq!(read(&root, "abs").unwrap(), "inside");
+        assert_eq!(read(&root, "a/up/b/file").unwrap(), "inside");
+    }
+
+    #[test]
+    fn a_link_that_goes_out_of_the_volume_finds_nothing_of_the_host() {
+        let (d, root) = volume();
+        let host = d.path().join("outside");
+        // swapped in the place of a component, as another container may
+        symlink(&host, root.join("a/swapped")).unwrap();
+        symlink(host.join("secret"), root.join("a/file-swapped")).unwrap();
+        symlink("../../outside", root.join("a/relative")).unwrap();
+        symlink("/etc/passwd", root.join("passwd")).unwrap();
+        for rel in [
+            "a/swapped/secret",
+            "a/file-swapped",
+            "a/relative/secret",
+            "passwd",
+        ] {
+            let e = read(&root, rel).unwrap_err();
+            assert!(e.contains("has no"), "{rel}: {e}");
+        }
+        // `..` stops at the root of the volume
+        assert!(read(&root, "../outside/secret")
+            .unwrap_err()
+            .contains("has no"));
+        assert!(read(&root, "a/../../outside/secret")
+            .unwrap_err()
+            .contains("has no"));
+    }
+
+    #[test]
+    fn a_link_that_goes_out_finds_what_the_volume_has_in_that_place() {
+        let (d, root) = volume();
+        // the volume's /outside is not the host's: the link has the host's
+        // path, and the volume has the same in it
+        let host = d.path().join("outside");
+        let same = root.join(host.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(&same).unwrap();
+        std::fs::write(same.join("secret"), "the volume's").unwrap();
+        symlink(&host, root.join("a/swapped")).unwrap();
+        assert_eq!(read(&root, "a/swapped/secret").unwrap(), "the volume's");
+    }
+
+    #[test]
+    fn a_magic_link_is_not_followed() {
+        let (_d, root) = volume();
+        symlink("/proc/self/root", root.join("a/magic")).unwrap();
+        symlink("/proc/self/fd/0", root.join("a/fd")).unwrap();
+        for rel in ["a/magic", "a/magic/etc", "a/fd"] {
+            assert!(lookup_in_root(&root, rel, false).is_err(), "{rel}");
+        }
+        // (the descriptor of a file in /proc is not found through the volume
+        // either: the link is read in it, where /proc has nothing)
+        assert!(lookup_in_root(&root, "proc/self/root", false).is_err());
+    }
+
+    #[test]
+    fn what_is_not_there_or_not_of_the_type_is_refused() {
+        let (_d, root) = volume();
+        let e = lookup_in_root(&root, "a/none", false).err().unwrap();
+        assert!(e.to_string().contains("has no a/none"), "{e}");
+        let e = lookup_in_root(&root, "a/b/file", true).err().unwrap();
+        assert!(e.to_string().contains("not a directory"), "{e}");
+        // (a file is not a directory to look in)
+        assert!(lookup_in_root(&root, "a/b/file/x", false).is_err());
+        let e = lookup_in_root(&root.join("missing"), "a", false)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("missing"), "{e}");
+    }
+
+    #[test]
+    fn a_root_that_is_a_link_is_not_followed() {
+        let (d, root) = volume();
+        symlink(&root, d.path().join("link")).unwrap();
+        assert!(lookup_in_root(&d.path().join("link"), "a", false).is_err());
+    }
+}

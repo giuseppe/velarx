@@ -1154,6 +1154,7 @@ impl ContainerService {
                 };
                 Some(crate::monitor::config::OverlayVolume {
                     lower: lower.into(),
+                    lower_root: ov.lower_root.as_ref().map(Into::into),
                     upper,
                     work,
                     target,
@@ -1172,6 +1173,7 @@ impl ContainerService {
                     target: m.source.clone().into(),
                 })
             })
+            .chain(config.pinned_sources.iter().cloned())
             .collect();
         let rootfs_dir = config
             .rootfs

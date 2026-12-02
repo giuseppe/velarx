@@ -477,6 +477,10 @@ impl ContainerService {
                         gid: host_of(&config.gid_mappings, 0, "gid")?,
                     });
                     ov.lower = Some(m.source.clone());
+                    ov.lower_root = self
+                        .volume_service
+                        .inside_volume(&lower)?
+                        .map(|(root, _)| root.to_string_lossy().into_owned());
                     let merged = bundle.join("ovol").join(overlay_index.to_string());
                     fs::create_dir_all(&merged)?;
                     m.source = merged.to_string_lossy().into_owned();
@@ -772,6 +776,55 @@ impl ContainerService {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The sources of the mounts of the final specification that are inside
+    /// a volume: a container that has the volume can put a link in the place
+    /// of a component of the path between the check of the engine and the
+    /// mount of the runtime, and the bind would come from outside of the
+    /// volume.  The source is looked up inside the volume when the container
+    /// starts, and the bundle has a mount of what was found at
+    /// `bundle/pin/N`, which the specification names instead (podman does as
+    /// much for the sub path of a volume).  Binds of the user, of CDI and of
+    /// the plugins of NRI are all in `spec`.
+    pub(super) fn pin_spec_mounts(
+        &self,
+        config: &mut ContainerConfig,
+        spec: &mut serde_json::Value,
+        bundle: &Path,
+    ) -> ContainerResult<()> {
+        let Some(mounts) = spec.get_mut("mounts").and_then(|m| m.as_array_mut()) else {
+            return Ok(());
+        };
+        for m in mounts {
+            let is_bind = m["type"] == "bind"
+                || m["options"]
+                    .as_array()
+                    .is_some_and(|o| o.iter().any(|o| o == "bind" || o == "rbind"));
+            let Some(source) = m["source"]
+                .as_str()
+                .filter(|s| is_bind && s.starts_with('/'))
+            else {
+                continue;
+            };
+            let Some((volume, subpath)) = self.volume_service.inside_volume(Path::new(source))?
+            else {
+                continue;
+            };
+            let target = bundle
+                .join("pin")
+                .join(config.pinned_sources.len().to_string());
+            fs::create_dir_all(&target)?;
+            m["source"] = serde_json::json!(target);
+            config
+                .pinned_sources
+                .push(crate::monitor::config::SubpathVolume {
+                    volume,
+                    subpath,
+                    target,
+                });
         }
         Ok(())
     }

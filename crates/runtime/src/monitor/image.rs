@@ -410,16 +410,10 @@ mod imp {
     /// clone of the mount at that descriptor), so another container of the
     /// volume that swaps it for a link cannot lead the mount out of it.
     fn mount_subpath_volume(v: &SubpathVolume) -> io::Result<()> {
-        use rustix::fs::FileType;
         use rustix::mount::{move_mount, open_tree, MoveMountFlags, OpenTreeFlags};
         let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
-        let root = crate::fsdir::open_dir(&v.volume)
-            .map_err(|e| io_err(format!("{}: {e}", v.volume.display())))?;
-        let found =
-            crate::fsdir::open_path_in_root(std::os::fd::AsFd::as_fd(&root), &v.subpath)?
-                .ok_or_else(|| io_err(format!("{} has no {}", v.volume.display(), v.subpath)))?;
-        let is_dir = FileType::from_raw_mode(rustix::fs::fstat(&found).map_err(io_err)?.st_mode)
-            == FileType::Directory;
+        let found = crate::fsdir::lookup_in_root(&v.volume, &v.subpath, false)?;
+        let (is_dir, found) = (found.is_dir, found.fd);
         let tree = open_tree(
             &found,
             "",
@@ -469,10 +463,23 @@ mod imp {
         };
         use std::os::fd::AsFd;
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let lower = std::fs::metadata(&v.lower)?;
-        if !lower.is_dir() {
-            return Err(io_err(format!("{} is not a directory", v.lower.display())));
-        }
+        // (a lower layer that is inside a volume is looked up inside it: the
+        // mount is of what was found, whatever is put in its place later)
+        let lower_dir = match &v.lower_root {
+            Some(root) => {
+                let rel = v.lower.strip_prefix(root).map_err(io_err)?;
+                crate::fsdir::lookup_in_root(root, &rel.to_string_lossy(), true)?.fd
+            }
+            None => rustix::fs::open(
+                &v.lower,
+                rustix::fs::OFlags::PATH
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .map_err(|e| io_err(format!("{}: {e}", v.lower.display())))?,
+        };
+        let lower = std::fs::metadata(velarx_sys::fd::proc_path(&lower_dir))?;
         if v.discard {
             // what the previous run wrote is gone
             for d in [&v.upper, &v.work] {
@@ -499,7 +506,7 @@ mod imp {
         velarx_fuse::detach_stale(&v.target)?;
         std::fs::create_dir_all(&v.target)?;
         let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
-        let lower = crate::imagemount::clone_dir(&v.lower)?;
+        let lower = crate::imagemount::clone_fd(lower_dir.as_fd())?;
         let mut stack = crate::imagemount::Stack::default();
         let lower = stack.layer(&crate::imagemount::Layer::root(lower.as_fd()));
         stack.writable(&v.upper, &v.work);
@@ -678,6 +685,7 @@ mod imp {
             let [lower, upper, work] = dirs;
             let v = OverlayVolume {
                 lower,
+                lower_root: None,
                 upper,
                 work,
                 target: base.join("target"),
@@ -717,6 +725,45 @@ mod imp {
                     d.path(),
                     [deep.join("lower"), far.join("upper"), far.join("w/work")],
                 );
+            });
+        }
+
+        /// A lower layer inside a volume is looked up in it: a link put in
+        /// the place of a component, to a directory of the host, is not
+        /// followed out of the volume.
+        #[test]
+        fn a_lower_layer_inside_a_volume_is_not_a_link_to_the_host() {
+            velarx_base::testing::in_child(|| {
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let volume = d.path().join("volume");
+                let host = d.path().join("host");
+                std::fs::create_dir_all(volume.join("a/lower")).unwrap();
+                std::fs::write(volume.join("a/lower/file"), "lower").unwrap();
+                std::fs::create_dir_all(&host).unwrap();
+                std::fs::write(host.join("file"), "host").unwrap();
+                let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
+                    "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": "/b/rootfs",
+                }))
+                .unwrap();
+                let at = |lower: &str, n: u32| OverlayVolume {
+                    lower: volume.join(lower),
+                    lower_root: Some(volume.clone()),
+                    upper: d.path().join(format!("u{n}")),
+                    work: d.path().join(format!("w{n}")),
+                    target: d.path().join(format!("t{n}")),
+                    discard: true,
+                    owner: None,
+                };
+                let v = at("a/lower", 0);
+                mount_overlay_volume(&v, &cfg).unwrap();
+                assert_eq!(std::fs::read(v.target.join("file")).unwrap(), b"lower");
+                // the component is swapped for a link to the host
+                std::os::unix::fs::symlink(&host, volume.join("a/swapped")).unwrap();
+                let e = mount_overlay_volume(&at("a/swapped", 1), &cfg).unwrap_err();
+                assert!(e.to_string().contains("has no a/swapped"), "{e}");
             });
         }
 

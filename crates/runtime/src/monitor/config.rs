@@ -178,6 +178,10 @@ pub struct SubpathVolume {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OverlayVolume {
     pub lower: PathBuf,
+    /// The volume `lower` is inside of (a directory a container may write
+    /// to): it is looked up in it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_root: Option<PathBuf>,
     pub upper: PathBuf,
     pub work: PathBuf,
     pub target: PathBuf,

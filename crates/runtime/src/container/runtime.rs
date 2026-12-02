@@ -141,6 +141,12 @@ pub struct ContainerConfig {
     #[serde(default)]
     pub requires: Vec<String>,
     pub mounts: Vec<MountConfig>,
+    /// Sources of the mounts of the specification that are inside a volume
+    /// (a place another container may change): the monitor looks each up
+    /// inside its volume and mounts what it found at `target`, the source
+    /// the specification names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_sources: Vec<crate::monitor::config::SubpathVolume>,
     pub read_only_rootfs: bool,
     pub privileged: bool,
     pub cap_add: Vec<String>,
@@ -2594,6 +2600,7 @@ mod tests {
                 selinux: None,
                 requires: vec![],
                 mounts: vec![],
+                pinned_sources: vec![],
                 read_only_rootfs: false,
                 privileged: false,
                 cap_add: vec![],

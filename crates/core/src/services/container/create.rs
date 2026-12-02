@@ -950,6 +950,7 @@ impl ContainerService {
             selinux: None,
             requires,
             mounts,
+            pinned_sources: Vec::new(),
             read_only_rootfs: req.read_only_rootfs,
             privileged: req.privileged,
             cap_add: req.cap_add.clone(),
@@ -1441,6 +1442,9 @@ impl ContainerService {
             }
         }
 
+        // The binds from inside a volume are looked up in it at the start
+        // (after the plugins and the hooks: they see the paths they gave)
+        self.pin_spec_mounts(&mut config, &mut spec_value, &bundle_path)?;
         crate::container::spec_file::write(&spec_path, &spec_value)?;
         velarx_base::trace::point("create spec");
 

@@ -1248,10 +1248,72 @@ fn random_name() -> String {
     )
 }
 
+/// [`VolumeService::inside_volume`] for the volumes of `volumes_dir`.
+fn inside_volume_of(volumes_dir: &Path, source: &Path) -> VolumeResult<Option<(PathBuf, String)>> {
+    use std::path::Component;
+    let Ok(rest) = source.strip_prefix(volumes_dir) else {
+        return Ok(None);
+    };
+    let mut parts = rest.components();
+    let (Some(Component::Normal(name)), Some(Component::Normal(data))) =
+        (parts.next(), parts.next())
+    else {
+        return Ok(None);
+    };
+    if data != VOLUME_DATA {
+        return Ok(None);
+    }
+    let (mut depth, mut inside) = (0usize, Vec::new());
+    for c in parts {
+        match c {
+            Component::Normal(c) => {
+                depth += 1;
+                inside.push(c.to_string_lossy().into_owned());
+            }
+            Component::ParentDir if depth > 0 => {
+                depth -= 1;
+                inside.push("..".into());
+            }
+            _ => {
+                return Err(VolumeError::Parse(format!(
+                    "{} leaves the volume it is in",
+                    source.display()
+                )))
+            }
+        }
+    }
+    if inside.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((
+        volumes_dir.join(name).join(VOLUME_DATA),
+        inside.join("/"),
+    )))
+}
+
 impl VolumeService {
     /// The directory of the volumes the service made.
     pub fn volumes_dir(&self) -> &Path {
         &self.volumes_dir
+    }
+
+    /// `source` as a place inside a volume: the data directory of the volume
+    /// and the path from it (`None` when `source` is not under a data
+    /// directory, or is one).  A container that has the volume can put a
+    /// link in the place of any component of that path while the engine
+    /// hands it to the runtime, so what is mounted from it is looked up
+    /// inside the data directory and mounted from what was found
+    /// (`velarx_runtime::fsdir::lookup_in_root`).  The text is judged as it
+    /// is written, `..` and all: a path that leaves the data directory is an
+    /// error.
+    pub fn inside_volume(&self, source: &Path) -> VolumeResult<Option<(PathBuf, String)>> {
+        let canonical = fs::canonicalize(&self.volumes_dir).ok();
+        for dir in std::iter::once(&self.volumes_dir).chain(&canonical) {
+            if let Some(found) = inside_volume_of(dir, source)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
     }
 
     pub fn new(db: Database, volumes_dir: PathBuf) -> io::Result<Self> {
@@ -1863,6 +1925,54 @@ fn mount_volume(m: &VolumeMount, target: &Path) -> VolumeResult<()> {
         Some(data.as_c_str()),
     )
     .map_err(err)
+}
+
+#[cfg(test)]
+mod inside_volume_tests {
+    use super::*;
+
+    fn inside(source: &str) -> VolumeResult<Option<(String, String)>> {
+        Ok(
+            inside_volume_of(Path::new("/s/volumes"), Path::new(source))?
+                .map(|(r, p)| (r.display().to_string(), p)),
+        )
+    }
+
+    #[test]
+    fn a_place_under_the_data_directory_of_a_volume_is_inside_it() {
+        let want = |p: &str| Some(("/s/volumes/v/_data".to_string(), p.to_string()));
+        assert_eq!(inside("/s/volumes/v/_data/a/b").unwrap(), want("a/b"));
+        assert_eq!(inside("/s/volumes/v/_data/a/./b/").unwrap(), want("a/b"));
+        // (`..` that stays inside is kept: a link may be in the way)
+        assert_eq!(inside("/s/volumes/v/_data/a/../b").unwrap(), want("a/../b"));
+    }
+
+    #[test]
+    fn other_places_are_not_inside_a_volume() {
+        for source in [
+            "/s/volumes/v/_data",
+            "/s/volumes/v",
+            "/s/volumes",
+            "/s/volumes/v/other/a",
+            "/s/volumesx/v/_data/a",
+            "/srv/a",
+            "/s/containers/c/a",
+        ] {
+            assert_eq!(inside(source).unwrap(), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_leaves_the_volume_is_refused() {
+        for source in [
+            "/s/volumes/v/_data/..",
+            "/s/volumes/v/_data/../w/_data/a",
+            "/s/volumes/v/_data/a/../../b",
+        ] {
+            let e = inside(source).unwrap_err().to_string();
+            assert!(e.contains("leaves the volume"), "{source}: {e}");
+        }
+    }
 }
 
 #[cfg(test)]

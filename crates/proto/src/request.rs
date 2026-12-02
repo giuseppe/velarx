@@ -1315,6 +1315,10 @@ pub struct OverlayMountConfig {
     /// the source of the mount is then where the monitor mounts the overlay
     #[serde(default)]
     pub lower: Option<String>,
+    /// The volume the lower layer is inside of, when it is: the monitor
+    /// looks it up there at each start
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lower_root: Option<String>,
     /// The owner of a new upper layer: the root of the container
     #[serde(default)]
     pub owner: Option<Owner>,
