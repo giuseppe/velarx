@@ -34,13 +34,18 @@
 //!   `/sys` unless the container is privileged; the removal of a mount is
 //!   refused under the same conditions;
 //! - nothing is mounted or made as a device node under another mount of
-//!   the container that can hold links ([`holds_links`]: a bind mount, a
-//!   volume, not a fresh `tmpfs` or the standard `/proc`, `/dev`, `/sys`
-//!   ones), whether the mount is the container's own
+//!   the container that can hold links ([`holds_links`]: a bind mount
+//!   wherever it is, also one at `/dev`, `/dev/pts`, `/proc`; a volume;
+//!   whatever is at `/dev/shm`; not a fresh `tmpfs`, `proc`, `sysfs`,
+//!   `devpts` or `mqueue`), whether the mount is the container's own
 //!   ([`Facts::link_holders`]) or one the adjustment adds, nor at or under
 //!   a link the runtime makes in `/dev` (`/dev/fd`, `/dev/stdout`, ...):
 //!   the runtime follows a link inside a mount, which the engine cannot
-//!   look up;
+//!   look up.  And no mount or device node the container has already
+//!   ([`Facts::placed`]) is under a mount the adjustment adds that can hold
+//!   links: the runtime makes the shallower mount first;
+//! - an adjustment has at most [`MAX_PLACED`] mounts and devices together,
+//!   and every rule that looks at them is linear in their number;
 //! - OCI hooks: only when the policy allows them; their paths are absolute;
 //! - devices: block or character, an absolute path that is not under a
 //!   mount of an image, `/proc` or `/sys` (unless privileged), and
@@ -72,20 +77,23 @@
 //!   `..`, no `/`, no NUL byte), as it is a directory of resctrl, and none
 //!   of the files of resctrl; and a group that gets schemata (also those
 //!   of a CDI device, `l3CacheSchema` and `memBwSchema`) is not one of the
-//!   names the engine found in resctrl ([`Facts::resctrl_groups`]), so
-//!   that no plugin writes the schemata of the root group or of the
-//!   group of another container;
+//!   names the engine found in resctrl ([`Facts::resctrl_groups`]; none
+//!   is written when it could not read them, [`Facts::resctrl_unknown`]),
+//!   so that no plugin writes the schemata of the root group or of the
+//!   group of another container; a name is at most [`MAX_GROUP_NAME`] bytes
+//!   because the engine names a new group that gets schemata for its
+//!   container (two containers created at once cannot share it);
 //! - the supplementary groups of the process, which NRI cannot express
 //!   and a CDI device can add, are not added to by the result;
 //! - the CDI devices a plugin names are resolved by the engine first, and
 //!   what they add (mounts, devices, hooks, an RDT group) is held to the
 //!   rules above by [`kept`], like what the plugin adds itself.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use crate::field::Field;
-use crate::model::{Adjustment, Edit, Mount, Resources, Seccomp, SeccompPolicy, Spec};
+use crate::model::{Adjustment, Device, Edit, Mount, Resources, Seccomp, SeccompPolicy, Spec};
 use crate::owners::{Merged, Owners, Updates};
 use crate::path::{at_or_under, clean};
 
@@ -136,10 +144,17 @@ pub struct Facts {
     /// links (see [`holds_links`]): the runtime follows a link of a bind
     /// mount, so nothing is mounted under one.
     pub link_holders: Vec<String>,
+    /// Where the mounts and the device nodes of the container itself are
+    /// (before the adjustment): none is under a mount of the adjustment that
+    /// can hold links, which the runtime would make first.
+    pub placed: Vec<String>,
     /// The names in the resctrl file system of the host (its groups and
     /// its own files), which the engine read: a group of a container is
     /// never one of them when schemata are written to it.
     pub resctrl_groups: Vec<String>,
+    /// The engine found resctrl mounted but could not read its names: no
+    /// schemata are written to a group that is named.
+    pub resctrl_unknown: bool,
 }
 
 impl Facts {
@@ -162,6 +177,7 @@ pub enum Rule {
     MountOverImage,
     MountSystem,
     MountUnderMount,
+    TooMany,
     HooksDenied,
     HookPath,
     DeviceType,
@@ -195,6 +211,7 @@ impl Rule {
             Rule::MountOverImage => "mounts of the image cannot be mounted over, under or removed",
             Rule::MountSystem => "mounts at or under /proc and /sys need a privileged container",
             Rule::MountUnderMount => "a mount or a device cannot be under another mount, whose links the runtime would follow, or under a link of /dev",
+            Rule::TooMany => "an adjustment has at most 4096 mounts and devices together",
             Rule::HooksDenied => "OCI hooks are not allowed (nri.allow_hooks)",
             Rule::HookPath => "a hook needs an absolute path with no NUL byte",
             Rule::DeviceType => "only block and character devices can be added",
@@ -205,7 +222,7 @@ impl Rule {
             Rule::Hugepages => "hugepage limits need the hugetlb cgroup controller",
             Rule::UnifiedFile => "cgroup files other than those of cpu, cpuset, memory, io, pids and hugetlb cannot be set",
             Rule::Class => "classes of block I/O and RDT are not supported",
-            Rule::RdtClosId => "an RDT group is a plain name: not empty, not . or .., no / and no NUL byte, not a file of resctrl, and no group that exists when schemata are written",
+            Rule::RdtClosId => "an RDT group is a plain name: not empty, not . or .., no / and no NUL byte, not a file of resctrl, at most 128 bytes, and no group that exists (or that cannot be told from one) when schemata are written",
             Rule::CgroupsPath => "the cgroups path cannot be adjusted",
             Rule::OomScoreAdj => "the score of the OOM killer is from -1000 to 1000",
             Rule::PidsLimit => "a pids limit is -1 (none) or more",
@@ -263,6 +280,22 @@ pub fn check(policy: &Policy, facts: &Facts, merged: &Merged) -> Result<(), Refu
     .adjustment(&adj)
 }
 
+/// Whether the merged adjustment is of a size the other rules are made for
+/// ([`MAX_PLACED`]): the engine asks before it applies the adjustment, whose
+/// application is linear in it but need not be done for what is refused.
+pub fn check_size(merged: &Merged) -> Result<(), Refusal> {
+    let owners = merged.owners();
+    Checker {
+        policy: &Policy::default(),
+        facts: &Facts::default(),
+        owners: &owners,
+    }
+    .size(&merged.adjustment())
+}
+
+/// The most mounts and devices (together) that an adjustment has.
+pub const MAX_PLACED: usize = 4096;
+
 /// The first rule that the updates of other containers break: the rules
 /// of the resources, which are the only thing an update changes.  The
 /// engine amends a running container with them, so a plugin must not be
@@ -318,10 +351,29 @@ impl Checker<'_> {
     }
 
     fn adjustment(&self, a: &Adjustment) -> Verdict {
+        self.size(a)?;
         self.annotations(a)?;
-        self.mounts(a)?;
+        // (the mounts that can hold links: the container's own and the
+        // adjustment's; nothing is under one that the adjustment adds, which
+        // the runtime makes before those under it, nor is anything the
+        // container already has)
+        let added = self.added_holders(a);
+        let holders = Holders::new(
+            self.facts,
+            self.facts
+                .link_holders
+                .iter()
+                .map(String::as_str)
+                .chain(added.paths.iter().map(String::as_str)),
+        );
+        self.mounts(a, &holders)?;
         self.hooks(a)?;
-        self.devices(a)?;
+        self.devices(a, &holders)?;
+        for p in &self.facts.placed {
+            if added.over(&self.facts.places(p)) {
+                return self.refuse(Rule::MountUnderMount, Field::Mounts, None, Some(p));
+            }
+        }
         self.rdt(a)?;
         self.resources(&a.resources)?;
         if !a.cgroups_path.is_empty() {
@@ -365,6 +417,16 @@ impl Checker<'_> {
                 Edit::Remove(k) => k,
             };
             return self.refuse(Rule::Namespaces, Field::Namespace, Some(kind), Some(kind));
+        }
+        Ok(())
+    }
+
+    /// The number of mounts and devices an adjustment may have: every rule
+    /// that looks at them is linear in it.
+    fn size(&self, a: &Adjustment) -> Verdict {
+        if a.mounts.len() + a.devices.len() > MAX_PLACED {
+            let n = (a.mounts.len() + a.devices.len()).to_string();
+            return self.refuse(Rule::TooMany, Field::Mounts, None, Some(&n));
         }
         Ok(())
     }
@@ -433,40 +495,33 @@ impl Checker<'_> {
                 .any(|d| at_or_under(d, "/proc") || at_or_under(d, "/sys"))
     }
 
-    /// The places of the mounts of the container that can hold links: its
-    /// own, and those the adjustment adds.
-    fn holders(&self, a: &Adjustment) -> Vec<String> {
-        let added = a.mounts.iter().filter_map(|e| match e {
-            Edit::Set(m) if holds_links(m) => Some(m.destination.clone()),
-            _ => None,
-        });
-        self.facts
-            .link_holders
-            .iter()
-            .cloned()
-            .chain(added)
-            .collect()
+    /// The places of the mounts that the adjustment adds and that can hold
+    /// links.
+    fn added_holders(&self, a: &Adjustment) -> Holders {
+        Holders::new(
+            self.facts,
+            a.mounts.iter().filter_map(|e| match e {
+                Edit::Set(m) if holds_links(m) => Some(m.destination.as_str()),
+                _ => None,
+            }),
+        )
     }
 
-    /// Whether `dest` is under a place of `holders` (not at it), or at or
-    /// under a link the runtime makes in /dev, as the engine says it is
-    /// here or where the links of the image lead it.
-    fn under_link(&self, dest: &str, holders: &[String]) -> bool {
+    /// Whether `dest` is at or under a link the runtime makes in /dev, or
+    /// under (not at) a place of `holders`, as the engine says it is here or
+    /// where the links of the image lead it.
+    fn under_link(&self, dest: &str, holders: &Holders) -> bool {
         let dests = self.facts.places(dest);
         dests
             .iter()
             .any(|d| RUNTIME_LINKS.iter().any(|l| at_or_under(d, l)))
-            || holders
-                .iter()
-                .flat_map(|h| self.facts.places(h))
-                .any(|h| dests.iter().any(|d| *d != h && at_or_under(d, &h)))
+            || holders.over(&dests)
     }
 
-    fn mounts(&self, a: &Adjustment) -> Verdict {
-        let holders = self.holders(a);
+    fn mounts(&self, a: &Adjustment, holders: &Holders) -> Verdict {
         for e in &a.mounts {
             match e {
-                Edit::Set(m) => self.mount(m, &holders)?,
+                Edit::Set(m) => self.mount(m, holders)?,
                 Edit::Remove(dest) => {
                     if !dest_ok(dest) {
                         return self.refuse(
@@ -499,7 +554,7 @@ impl Checker<'_> {
         Ok(())
     }
 
-    fn mount(&self, m: &Mount, holders: &[String]) -> Verdict {
+    fn mount(&self, m: &Mount, holders: &Holders) -> Verdict {
         let key = Some(m.destination.as_str());
         let field = Field::Mounts;
         if m.kind != "bind" && m.kind != "tmpfs" {
@@ -546,7 +601,9 @@ impl Checker<'_> {
                 self.refuse(Rule::RdtClosId, Field::RdtClosID, None, Some(id))
             }
             Some(id)
-                if r.schemata.is_some() && self.facts.resctrl_groups.iter().any(|g| g == id) =>
+                if r.schemata.is_some()
+                    && (self.facts.resctrl_unknown
+                        || self.facts.resctrl_groups.iter().any(|g| g == id)) =>
             {
                 self.refuse(Rule::RdtClosId, Field::RdtClosID, None, Some(id))
             }
@@ -554,8 +611,7 @@ impl Checker<'_> {
         }
     }
 
-    fn devices(&self, a: &Adjustment) -> Verdict {
-        let holders = self.holders(a);
+    fn devices(&self, a: &Adjustment, holders: &Holders) -> Verdict {
         for e in &a.devices {
             let Edit::Set(d) = e else {
                 if let Edit::Remove(path) = e {
@@ -585,7 +641,7 @@ impl Checker<'_> {
             if self.in_image(&p) || self.in_system(&p) {
                 return self.refuse(Rule::DevicePlacement, field, key, key);
             }
-            if self.under_link(&p, &holders) {
+            if self.under_link(&p, holders) {
                 return self.refuse(Rule::MountUnderMount, field, key, key);
             }
         }
@@ -690,26 +746,57 @@ const RUNTIME_LINKS: [&str; 6] = [
     "/dev/core",
 ];
 
+/// Places of mounts that can hold links, as written and as the links of the
+/// image lead them, to ask of a path whether it is under one.
+struct Holders {
+    /// The places as written (clean or not).
+    paths: Vec<String>,
+    /// The clean places, and those the links of the image lead them to.
+    places: BTreeSet<String>,
+}
+
+impl Holders {
+    fn new<'a>(facts: &Facts, paths: impl Iterator<Item = &'a str>) -> Holders {
+        let paths: Vec<String> = paths.map(str::to_string).collect();
+        let places = paths.iter().flat_map(|p| facts.places(p)).collect();
+        Holders { paths, places }
+    }
+
+    /// Whether one of `dests` (clean) is under a place here, not at it.
+    fn over(&self, dests: &[String]) -> bool {
+        !self.places.is_empty()
+            && dests
+                .iter()
+                .any(|d| parents(d).any(|p| self.places.contains(p)))
+    }
+}
+
+/// The directories above the clean path `path`: `/a/b` has `/a` and `/`.
+fn parents(path: &str) -> impl Iterator<Item = &str> {
+    let mut rest = path;
+    std::iter::from_fn(move || {
+        if rest == "/" || rest.is_empty() {
+            return None;
+        }
+        let at = rest.rfind('/')?;
+        rest = if at == 0 { "/" } else { &rest[..at] };
+        Some(rest)
+    })
+}
+
 /// Whether a mount of the container can hold a symbolic link that the
 /// runtime follows when it mounts under it: a bind mount (a directory of
-/// the host or a volume), or any type but the fresh file systems of the
-/// runtime (`tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`, `cgroup`), and
-/// not `/proc`, `/dev`, `/sys` and what the runtime makes of them.
+/// the host or a volume, wherever it is: a bind of a host directory at
+/// `/dev`, `/dev/pts`, `/proc` is one too), any type but the fresh file
+/// systems of the runtime (`tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`,
+/// `cgroup`), and what is at `/dev/shm` whatever it is: the engine makes it
+/// a bind of the shared memory of the pod after the policy, where the other
+/// containers of the pod can write links.
 pub fn holds_links(m: &Mount) -> bool {
     const FRESH: [&str; 7] = [
         "tmpfs", "proc", "sysfs", "devpts", "mqueue", "cgroup", "cgroup2",
     ];
-    const STANDARD: [&str; 7] = [
-        "/proc",
-        "/sys",
-        "/dev",
-        "/dev/pts",
-        "/dev/shm",
-        "/dev/mqueue",
-        "/sys/fs/cgroup",
-    ];
-    (is_bind(m) || !FRESH.contains(&m.kind.as_str()))
-        && !STANDARD.contains(&clean(&m.destination).as_str())
+    is_bind(m) || !FRESH.contains(&m.kind.as_str()) || clean(&m.destination) == "/dev/shm"
 }
 
 /// The names resctrl has in its root that are not groups of a container.
@@ -732,10 +819,14 @@ fn group_name(name: &str) -> bool {
     plain_name(name) && !RESCTRL_NAMES.contains(&name)
 }
 
+/// The longest name of an RDT group: the engine adds the id of the container
+/// to the name of a group that gets schemata, so the result is a name.
+pub const MAX_GROUP_NAME: usize = 128;
+
 /// A name of one file in a directory (the RDT group is a directory of
 /// resctrl): not empty, not `.` or `..`, no `/` and no NUL byte.
 fn plain_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
+    !matches!(name, "" | "." | "..") && name.len() <= MAX_GROUP_NAME && !name.contains(['/', '\0'])
 }
 
 /// A bind mount: of the type `bind`, or of another type with the option
@@ -824,11 +915,17 @@ pub struct Violation(pub &'static str);
 /// - no mount or device that `before` did not have is under another mount
 ///   that can hold links ([`holds_links`]) or at or under a link of `/dev`
 ///   (`/dev/fd`, ...): the runtime follows a link of a mount or of its
-///   own, so the place the text says is not where the mount goes;
+///   own, so the place the text says is not where the mount goes; and no
+///   mount or device of `after`, one `before` had or not, is under a mount
+///   that holds links and that `before` did not have (a plugin's bind at
+///   `/data` over the volume `/data/cache`, which the runtime makes
+///   first); there are at most [`MAX_PLACED`] more mounts and devices
+///   together than `before` had;
 /// - the supplementary groups of the process (which NRI cannot express, and
 ///   a CDI device can add) are those of `before`;
 /// - an RDT group that changed has a plain name, and one that gets schemata
-///   is not one that exists (`Facts::resctrl_groups`, the files of resctrl);
+///   is not one that exists (`Facts::resctrl_groups`, the files of resctrl)
+///   and the groups are known (`Facts::resctrl_unknown`);
 /// - the annotations under `run.oci.`, `io.velarx.` and `org.criu.` are those
 ///   of `before`;
 /// - the cgroup files that were set or changed are of the allowed controllers;
@@ -847,17 +944,38 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
         facts,
         owners: &Owners::default(),
     };
-    let holders: Vec<String> = after
-        .mounts
-        .iter()
-        .filter(|m| holds_links(m))
-        .map(|m| m.destination.clone())
-        .collect();
+    // (what `before` had is looked up in sets: the checks are linear)
+    let had_mount: HashSet<&Mount> = before.mounts.iter().collect();
+    let had_device: HashSet<&Device> = before.devices.iter().collect();
+    fn place(m: &Mount) -> Option<&str> {
+        holds_links(m).then_some(m.destination.as_str())
+    }
+    let holders = Holders::new(facts, after.mounts.iter().filter_map(place));
+    // (the mounts that hold links and that are not the container's own: the
+    // runtime makes them before what is under them, whoever put it there)
+    let added = Holders::new(
+        facts,
+        after
+            .mounts
+            .iter()
+            .filter(|m| !had_mount.contains(m))
+            .filter_map(place),
+    );
+    if after.mounts.len() + after.devices.len()
+        > MAX_PLACED + before.mounts.len() + before.devices.len()
+    {
+        return Err(Violation("there are too many mounts and devices"));
+    }
     for m in &after.mounts {
-        if before.mounts.contains(m) {
+        let d = clean(&m.destination);
+        if had_mount.contains(m) {
+            if added.over(&facts.places(&d)) {
+                return Err(Violation(
+                    "a mount of the container is under a mount that holds links and is not its own",
+                ));
+            }
             continue;
         }
-        let d = clean(&m.destination);
         if !dest_ok(&m.destination) || c.is_root(&d) || c.over_image(&d) || c.in_system(&d) {
             return Err(Violation("a mount is where none may be"));
         }
@@ -868,8 +986,16 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
             return Err(Violation("a mount is not a bind or a tmpfs of a path"));
         }
     }
-    for d in after.devices.iter().filter(|d| !before.devices.contains(d)) {
+    for d in &after.devices {
         let p = clean(&d.path);
+        if had_device.contains(d) {
+            if added.over(&facts.places(&p)) {
+                return Err(Violation(
+                    "a device of the container is under a mount that holds links and is not its own",
+                ));
+            }
+            continue;
+        }
         if !["c", "b", "u"].contains(&d.kind.as_str())
             || !dest_ok(&d.path)
             || c.is_root(&p)
@@ -901,7 +1027,9 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
                 r.schemata.is_some() || r.l3_cache_schema.is_some() || r.mem_bw_schema.is_some();
             if writes
                 && id.is_some_and(|id| {
-                    !group_name(id) || facts.resctrl_groups.iter().any(|g| g == id)
+                    !group_name(id)
+                        || facts.resctrl_unknown
+                        || facts.resctrl_groups.iter().any(|g| g == id)
                 })
             {
                 return Err(Violation("schemata are written to a group that is not new"));
@@ -915,9 +1043,10 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
     {
         return Err(Violation("supplementary groups were added"));
     }
+    let have: HashSet<&Mount> = after.mounts.iter().collect();
     for m in &before.mounts {
         let d = clean(&m.destination);
-        if !after.mounts.contains(m) && (c.in_image(&d) || c.in_system(&d)) {
+        if !have.contains(m) && (c.in_image(&d) || c.in_system(&d)) {
             return Err(Violation("a mount that none may remove went"));
         }
     }

@@ -44,12 +44,16 @@
 -- looks the links up and the Rust policy judges both places; a path of the model is the one place,
 -- and the lookup is not modelled: an adversarial image is tested, not proved); that the name of an
 -- RDT group is a plain name, not a file of resctrl and not an existing group when schemata are
--- written, that the supplementary groups are not added to, and that nothing is mounted under a
--- mount that can hold links or under a link of /dev (the model has no such fields and no mount
--- types); that the CDI devices a plugin names are
+-- written (and that a new group that gets schemata is named for its container, or that the names
+-- of resctrl could be read), that the supplementary groups are not added to, and that nothing is
+-- mounted under a mount that can hold links, that no mount or device the container has is put
+-- under such a mount of the adjustment, or under a link of /dev, and that an adjustment has at
+-- most 4096 mounts and devices (the model has no such fields, no mount types and no sizes); that
+-- the CDI devices a plugin names are
 -- made before the check and that what they add is judged too (the model has no CDI); which hooks of
--- hooks.d are chosen, and that a plugin does not change what a hook that runs reads (that is the
--- engine's, after the plugins); that the shell converts
+-- hooks.d are chosen, and that a plugin does not change what a hook that runs reads, the
+-- environment, the arguments, the annotations, the mounts and the devices (that is the engine's,
+-- after the plugins); that the shell converts
 -- the protobuf of a plugin and the OCI spec of the engine to the model and
 -- back faithfully; that `Facts` says what is true of the container; the order of the mounts (they
 -- are sorted by depth after the edits).

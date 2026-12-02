@@ -325,7 +325,7 @@ change in a container:
 .B allow_hooks
 (OCI hooks a plugin adds, on by default; when off, a plugin does not choose or silence a hook of
 .B hooks.d
-and does not change the environment, arguments or annotations of a container such a hook runs for) and
+and does not change the environment, arguments, annotations, mounts or devices of a container such a hook runs for, which a hook reads) and
 .B allow_seccomp
 (a plugin may replace the seccomp profile of a container, never remove
 it; off by default).  The other rules of what a plugin may change are not

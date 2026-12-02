@@ -1424,15 +1424,22 @@ impl ContainerService {
             // The hooks that run read the environment, the arguments and the
             // annotations of the container (its state and its config.json),
             // which cannot be held back from them: where plugins may not
-            // add hooks, they may not change what a hook that runs reads.
+            // add hooks, they may not change what a hook that runs reads
+            // (the environment, the arguments, the annotations, the mounts
+            // and the devices).
             if req.nri.is_some()
                 && !self.nri_policy.allow_hooks
-                && crate::services::hooks::any_applies(&hooks, &chosen)
-                && crate::services::hooks::seen_by_hooks(&spec_value) != seen_before
+                && crate::services::hooks::changed_what_hooks_read(
+                    &hooks,
+                    &chosen,
+                    &seen_before,
+                    &spec_value,
+                )
             {
                 return Err(ContainerError::InvalidArgument(
-                    "NRI plugins changed the environment, the arguments or the annotations of a \
-                     container that hooks of hooks.d run for, and nri.allow_hooks is off"
+                    "NRI plugins changed the environment, the arguments, the annotations, the \
+                     mounts or the devices of a container that hooks of hooks.d run for, and \
+                     nri.allow_hooks is off"
                         .into(),
                 ));
             }

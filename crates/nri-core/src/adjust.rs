@@ -20,6 +20,7 @@ use crate::model::{
     Adjustment, Device, DeviceRule, Edit, KeyValue, Mount, Namespace, Rdt, Rlimit, Seccomp, Spec,
 };
 use crate::path::clean;
+use std::collections::HashSet;
 
 /// Apply `adj` to `spec`.
 pub fn apply(spec: &mut Spec, adj: &Adjustment) {
@@ -179,15 +180,32 @@ fn access(d: &Device) -> String {
     a
 }
 
+/// The edits that count: the last one of each key (the earlier ones are
+/// replaced by it), found with one pass, so that a long list of edits is
+/// not a long list of passes over the container's own.
+fn last_of<'a, T>(
+    edits: &'a [Edit<T>],
+    key: impl Fn(&'a Edit<T>) -> &'a str,
+) -> (HashSet<&'a str>, Vec<bool>) {
+    let mut seen = HashSet::new();
+    let mut last = vec![false; edits.len()];
+    for (i, e) in edits.iter().enumerate().rev() {
+        last[i] = seen.insert(key(e));
+    }
+    (seen, last)
+}
+
 fn devices(spec: &mut Spec, edits: &[Edit<Device>]) {
-    for e in edits {
-        let path = match e {
-            Edit::Set(d) => &d.path,
-            Edit::Remove(p) => p,
-        };
-        spec.devices.retain(|d| d.path != *path);
+    let (keys, last) = last_of(edits, |e| match e {
+        Edit::Set(d) => &d.path,
+        Edit::Remove(p) => p,
+    });
+    spec.devices.retain(|d| !keys.contains(d.path.as_str()));
+    for (e, last) in edits.iter().zip(last) {
         if let Edit::Set(d) = e {
-            spec.devices.push(d.clone());
+            if last {
+                spec.devices.push(d.clone());
+            }
             spec.resources.devices.push(DeviceRule {
                 allow: true,
                 kind: d.kind.clone(),
@@ -232,19 +250,17 @@ fn mounts(spec: &mut Spec, edits: &[Edit<Mount>]) {
     if edits.is_empty() {
         return;
     }
-    for e in edits {
-        let dest = match e {
-            Edit::Set(m) => &m.destination,
-            Edit::Remove(d) => d,
-        };
-        spec.mounts.retain(|m| m.destination != *dest);
-        if let Edit::Set(m) = e {
+    let (keys, last) = last_of(edits, |e| match e {
+        Edit::Set(m) => &m.destination,
+        Edit::Remove(d) => d,
+    });
+    spec.mounts
+        .retain(|m| !keys.contains(m.destination.as_str()));
+    for (e, last) in edits.iter().zip(last) {
+        if let (Edit::Set(m), true) = (e, last) {
             spec.mounts.push(m.clone());
         }
     }
-    spec.mounts.sort_by(|a, b| {
-        depth(a)
-            .cmp(&depth(b))
-            .then(a.destination.cmp(&b.destination))
-    });
+    spec.mounts
+        .sort_by_cached_key(|m| (depth(m), m.destination.clone()));
 }

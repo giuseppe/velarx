@@ -336,7 +336,7 @@ hook_file () {
     pod=$(cc runp "$WORKDIR/hk3.pod.json")
     cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/hk3.pod.json" > /dev/null
     check "the creation fails" 1 $(( $? != 0 ? 1 : 0 ))
-    check_match "the error says what the plugins changed" "NRI plugins changed the environment, the arguments or the annotations of a container that hooks of hooks.d run for" \
+    check_match "the error says what the plugins changed" "NRI plugins changed the environment, the arguments, the annotations, the mounts or the devices of a container that hooks of hooks.d run for" \
         "$(cat "$WORKDIR/crictl.err")"
     check "the hook did not run" "" "$([ -e "$WORKDIR/own.ran" ] && echo yes)"
     cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null

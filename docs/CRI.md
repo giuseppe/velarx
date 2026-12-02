@@ -255,11 +255,10 @@ not a container of another frontend.
 | annotations | allowed, but `run.oci.`, `io.velarx.` and `org.criu.` (also removing them) |
 | environment, arguments, I/O priority, scheduler, rlimits, OOM score | allowed |
 | CDI devices | allowed; the engine resolves the names with its own trust check, applies them first, and holds what they add (mounts, devices, hooks, an RDT group) to the rules of this table, as what the plugin adds itself |
-| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte, not a file of resctrl (`info`, `tasks`, ...); schemata (also `l3CacheSchema` and `memBwSchema` of a CDI device) are never written to a group that exists (the engine reads the names in `/sys/fs/resctrl`) or to `/`, even when the pod's own CDI device chose that group |
-| supplementary groups | NRI cannot express them; the groups a CDI device a plugin names adds (`additionalGids`) are refused unless the container had them |
+| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte, at most 128 bytes, not a file of resctrl (`info`, `tasks`, ...); schemata (also `l3CacheSchema` and `memBwSchema` of a CDI device) are never written to a group that exists (the engine reads the names where `/proc/self/mountinfo` says resctrl is mounted, and refuses schemata for a named group when it cannot read them) or to `/`, even when the pod's own CDI device chose that group; a new group that gets schemata is named for its container (`gold` becomes `gold-<container id>`), so two containers created at the same time that ask for `gold` have a group each |
 | paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices (and the removal of a mount) have no `.` or `..` component, and are also checked where the symbolic links of the image lead them |
-| mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged; none (and no device node) under another mount that can hold links (a bind mount or a volume, one of the container or of the plugin; not a fresh `tmpfs` or `/proc`, `/dev`, `/sys` and their standard mounts) or at or under `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/core` |
-| OCI hooks | allowed when `[nri] allow_hooks` (default true); with it off, a hook of `hooks.d` is chosen by the annotations, the command and the bind mounts the container had before the plugins, so a plugin neither selects a hook nor silences one, and a plugin may not change the environment, the arguments or the annotations of a container that a hook of `hooks.d` runs for |
+| mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged; none (and no device node) under another mount that can hold links (a bind mount wherever it is, also one at `/dev`, `/dev/pts`, `/proc`, a volume, whatever is at `/dev/shm`; not a fresh `tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`; one of the container or of the plugin) or at or under `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/core`; and no mount or device node of the container itself under a mount that a plugin or a CDI device adds and that can hold links (the runtime makes the shallower mount first); at most 4096 mounts and devices in one adjustment |
+| OCI hooks | allowed when `[nri] allow_hooks` (default true); with it off, a hook of `hooks.d` is chosen by the annotations, the command and the bind mounts the container had before the plugins, so a plugin neither selects a hook nor silences one, and a plugin may not change the environment, the arguments, the annotations, the mounts or the devices of a container that a hook of `hooks.d` runs for |
 | devices | block and character nodes with their numbers; the deny-all rule of the device cgroup stays; its rules cannot be changed |
 | resources | CPU, memory, pids, hugepages (with the `hugetlb` controller); cgroup v2 files of `cpu`, `cpuset`, `memory`, `io`, `pids`, `hugetlb`; no `blockio_class` or `rdt_class` |
 | sysctls, net devices | only those of the container's own namespaces |
@@ -291,9 +290,13 @@ its state and its `config.json`, so what a plugin can change in them is
 visible to it, as root on the host.  The engine cannot give a hook the container
 as it was before the plugins (the runtime reads the bundle, not the engine),
 so it refuses the creation when a plugin (or a CDI device a plugin names)
-changed the environment, the arguments or the annotations of a container for
-which some hook of `hooks.d` is chosen (an `always` hook counts).  What stays
-steerable is the rest of the adjustment: mounts, devices, resources, rlimits,
+changed the environment, the arguments, the annotations, the mounts or the
+devices of a container for which some hook of `hooks.d` is chosen (an
+`always` hook counts; a hook such as the NVIDIA one reads the destinations of
+the mounts, and the nodes, to decide what it makes visible).  Where a hook
+runs, then, a plugin that adds mounts or devices is refused while `allow_hooks`
+is off: an operator who wants both turns `allow_hooks` on.  What stays
+steerable is the rest of the adjustment: resources, rlimits,
 the OOM score, the I/O priority, the scheduler and the sysctls, which a hook
 may read and which no rule hides from it.  The conditions of a hook of
 `hooks.d` of version 1 all hold, the command among them (a file that has

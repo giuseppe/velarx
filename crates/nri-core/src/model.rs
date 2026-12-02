@@ -36,7 +36,7 @@ impl KeyValue {
 
 /// A mount: `destination` is where it is, and its key.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Mount {
     pub destination: String,
     /// `type` in the proto: `bind`, `tmpfs`, ...
@@ -47,7 +47,7 @@ pub struct Mount {
 
 /// A device node.  `path` is its key.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct Device {
     pub path: String,
     /// `c`, `b`, `u` or `p`.

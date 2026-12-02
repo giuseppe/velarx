@@ -290,10 +290,18 @@ impl<'a> Gen<'a> {
         let mut s = Spec::default();
         for dest in ["/proc", "/sys", "/img", "/img/x", "/data"] {
             if self.chance(2) {
+                // (/proc and /sys are the fresh file systems of the runtime;
+                // the others are binds, and `Gen::facts` knows /data holds
+                // links; the image's, /img, are judged by other rules)
+                let (kind, source) = match dest {
+                    "/proc" => ("proc", "proc"),
+                    "/sys" => ("sysfs", "sysfs"),
+                    _ => ("bind", "/h"),
+                };
                 s.mounts.push(Mount {
                     destination: dest.into(),
-                    kind: "bind".into(),
-                    source: "/h".into(),
+                    kind: kind.into(),
+                    source: source.into(),
                     options: vec![],
                 });
             }
@@ -332,6 +340,8 @@ impl<'a> Gen<'a> {
             // (links of the image: into a mount of the image, into /proc)
             // (a volume of the container that may hold links)
             link_holders: vec!["/data".into()],
+            placed: vec!["/proc".into(), "/sys".into(), "/img".into(), "/data".into()],
+            resctrl_unknown: self.chance(5),
             resctrl_groups: vec!["shared".into()],
             resolved: BTreeMap::from([
                 ("/l".to_string(), "/img/x".to_string()),

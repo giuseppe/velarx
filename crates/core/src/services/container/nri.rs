@@ -81,6 +81,7 @@ impl ContainerService {
             &dirs,
             config.options.bind_devices,
             image_id,
+            &config.id,
             tree,
             spec,
         )
@@ -106,6 +107,13 @@ fn facts_of(
             .any(|n| NetworkMode::parse(n).is_joined());
     let features: serde_json::Value =
         serde_json::from_str(features).unwrap_or(serde_json::Value::Null);
+    let (resctrl_groups, resctrl_unknown) = match resctrl_root() {
+        None => (Vec::new(), false),
+        Some(root) => match resctrl_names(&root) {
+            Some(names) => (names, false),
+            None => (Vec::new(), true),
+        },
+    };
     Facts {
         privileged: req.privileged,
         own_net: own(joined_net, req.has_network_mode(&NetworkMode::Host)),
@@ -123,20 +131,58 @@ fn facts_of(
         // (the volumes of the container: `adjust` reads them from its
         // configuration)
         link_holders: Vec::new(),
-        resctrl_groups: resctrl_names(std::path::Path::new("/sys/fs/resctrl")),
+        placed: Vec::new(),
+        resctrl_groups,
+        resctrl_unknown,
     }
 }
 
+/// Where the resctrl file system is mounted, by the mounts of the process
+/// (it is not always at `/sys/fs/resctrl`); none when it is not mounted.
+fn resctrl_root() -> Option<std::path::PathBuf> {
+    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    resctrl_mount(&table)
+}
+
+/// The mount point of the first `resctrl` file system of a mountinfo table
+/// (its fifth field, in which a space, tab, newline and backslash are
+/// octal escapes, and the type, after the ` - ` that ends the options).
+fn resctrl_mount(table: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    table.lines().find_map(|line| {
+        let (head, tail) = line.split_once(" - ")?;
+        (tail.split(' ').next() == Some("resctrl")).then_some(())?;
+        let b = head.split(' ').nth(4)?.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            let octal = b.get(i + 1..i + 4).filter(|_| b[i] == b'\\');
+            let byte = octal
+                .and_then(|o| std::str::from_utf8(o).ok())
+                .and_then(|o| u8::from_str_radix(o, 8).ok());
+            match byte {
+                Some(c) => {
+                    out.push(c);
+                    i += 4;
+                }
+                None => {
+                    out.push(b[i]);
+                    i += 1;
+                }
+            }
+        }
+        Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(out)))
+    })
+}
+
 /// The names in the resctrl file system at `root`: its groups and its own
-/// files (nothing when it is not mounted), which no group of a container
-/// that gets schemata may be.
-fn resctrl_names(root: &std::path::Path) -> Vec<String> {
+/// files, which no group of a container that gets schemata may be; none
+/// when they cannot be read.
+fn resctrl_names(root: &std::path::Path) -> Option<Vec<String>> {
     std::fs::read_dir(root)
-        .map(|d| {
-            d.filter_map(|e| e.ok()?.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default()
+        .ok()?
+        .map(|e| e.ok()?.file_name().into_string().ok())
+        .collect()
 }
 
 /// `facts` with where the symbolic links of the image lead the places of
@@ -191,6 +237,27 @@ fn led(
     Ok(facts)
 }
 
+/// The RDT group of the container, when it is new and gets schemata, is named
+/// for the container (`gold` is `gold-<id>`): two containers created at the
+/// same time that name the same new group would both pass the check (it asks
+/// resctrl for the groups that exist), and the runtime of the second would
+/// write its schemata to the group of the first.  A group that the
+/// container had before the adjustment is as it was.
+fn unique_group(after: &mut Spec, original: &Spec, container: &str) {
+    if after.rdt == original.rdt {
+        return;
+    }
+    let Some(rdt) = after.rdt.as_mut() else {
+        return;
+    };
+    let writes =
+        rdt.schemata.is_some() || rdt.l3_cache_schema.is_some() || rdt.mem_bw_schema.is_some();
+    if let (true, Some(id)) = (writes, rdt.clos_id.as_mut()) {
+        id.push('-');
+        id.push_str(container);
+    }
+}
+
 /// Apply the answers of the plugins to `spec`: the draft must be the one the
 /// plugins were shown, the answers must not conflict, and the policy must
 /// allow them; `cdi_dirs` are where the names of CDI devices are looked
@@ -210,6 +277,7 @@ pub(crate) fn adjust(
     cdi_dirs: &[std::path::PathBuf],
     bind_devices: bool,
     image_id: &str,
+    container: &str,
     tree: Option<&dyn velarx_fuse::view::ImageTree>,
     spec: &mut serde_json::Value,
 ) -> ContainerResult<()> {
@@ -225,6 +293,8 @@ pub(crate) fn adjust(
             .merge(&answer.plugin, &answer.adjustment)
             .map_err(|c| ContainerError::InvalidArgument(c.to_string()))?;
     }
+    // (before anything is done with it)
+    policy::check_size(&merged).map_err(|r| ContainerError::InvalidArgument(r.to_string()))?;
     let adjustment = merged.adjustment();
     let mut made = spec.clone();
     if !adjustment.cdi_devices.is_empty() {
@@ -246,6 +316,13 @@ pub(crate) fn adjust(
         .filter(|m| policy::holds_links(m))
         .map(|m| m.destination.clone())
         .collect();
+    // (and the places of all of them, which no mount of a plugin may be over)
+    facts.placed = original
+        .mounts
+        .iter()
+        .map(|m| m.destination.clone())
+        .chain(original.devices.iter().map(|d| d.path.clone()))
+        .collect();
     policy::check(policy, &facts, &merged)
         .map_err(|r| ContainerError::InvalidArgument(r.to_string()))?;
     // (`check` judged what the plugins ask; this judges the result, with
@@ -254,6 +331,7 @@ pub(crate) fn adjust(
         ContainerError::InvalidArgument(format!("NRI: the adjustment breaks a rule: {}", v.0))
     })?;
     let before = with_cdi;
+    unique_group(&mut after, &original, container);
     write_oci(&mut made, &before, &after);
     *spec = made;
     Ok(())
@@ -303,7 +381,7 @@ mod tests {
             draft: draft_of(spec, "img"),
             answers,
         };
-        adjust(&nri, policy, facts, &[], false, "img", None, spec)
+        adjust(&nri, policy, facts, &[], false, "img", "c1", None, spec)
     }
 
     fn refused(adj: Adjustment, policy: &Policy, facts: &Facts) -> String {
@@ -457,6 +535,7 @@ mod tests {
             &[],
             false,
             "another",
+            "c1",
             None,
             &mut spec,
         )
@@ -473,6 +552,7 @@ mod tests {
             &[],
             false,
             "img",
+            "c1",
             None,
             &mut spec,
         )
@@ -640,6 +720,7 @@ mod tests {
             &[dir.path().into()],
             false,
             "img",
+            "c1",
             None,
             &mut spec,
         )
@@ -668,6 +749,7 @@ mod tests {
             &[dir.path().into()],
             false,
             "img",
+            "c1",
             None,
             &mut other,
         )
@@ -719,6 +801,7 @@ mod tests {
             &[dir.path().into()],
             false,
             "img",
+            "c1",
             tree,
             spec,
         )
@@ -784,6 +867,125 @@ mod tests {
             .any(|m| m["destination"] == "/mnt/etc"));
     }
 
+    /// A container that has a volume at `/data/cache`, which a plugin (or
+    /// a CDI device) puts a mount over at `/data`: the runtime makes `/data`
+    /// first, so `/data/cache` would be what the new mount has there, a link
+    /// that it follows.
+    #[test]
+    fn a_mount_a_plugin_or_a_cdi_device_adds_is_not_over_the_mounts_of_the_container() {
+        let with_volume = || {
+            let mut spec = generated();
+            spec["mounts"].as_array_mut().unwrap().push(json!({
+                "destination": "/data/cache", "type": "bind", "source": "/srv",
+                "options": ["rbind"]
+            }));
+            spec
+        };
+        // (a CDI device that binds a host directory at /data)
+        let dir = cdi_dir(
+            "      mounts:\n        - hostPath: /etc\n          containerPath: /data\n          options: [ro, bind]\n",
+        );
+        let mut spec = with_volume();
+        let before = spec.clone();
+        let e = named_cdi(&dir, &mut spec, &Policy::default(), &facts(), None).unwrap_err();
+        assert!(e.to_string().contains("holds links"), "{e}");
+        assert_eq!(spec, before);
+        // (a plugin that binds it at /data, and one that binds /dev, which
+        // has the devices the container has)
+        for dest in ["/data", "/dev"] {
+            let adj = Adjustment {
+                mounts: vec![Edit::Set(Mount {
+                    destination: dest.into(),
+                    kind: "bind".into(),
+                    source: "/srv/h".into(),
+                    options: vec!["rbind".into()],
+                })],
+                ..Adjustment::default()
+            };
+            let mut spec = with_volume();
+            let e = adjusted(
+                &mut spec,
+                &Policy::default(),
+                &facts(),
+                vec![answer("10-p", adj)],
+            )
+            .unwrap_err();
+            assert!(e.to_string().contains("under"), "{dest}: {e}");
+        }
+        // (a CDI device that is the holder and a plugin that mounts under it)
+        let dir = cdi_dir(
+            "      mounts:\n        - hostPath: /etc\n          containerPath: /cdi\n          options: [ro, bind]\n",
+        );
+        let nri = |spec: &Value| NriAdjust {
+            draft: draft_of(spec, "img"),
+            answers: vec![answer(
+                "10-p",
+                Adjustment {
+                    cdi_devices: vec!["fake.vendor.com/dev=d0".into()],
+                    mounts: vec![Edit::Set(Mount {
+                        destination: "/cdi/l/m2".into(),
+                        kind: "tmpfs".into(),
+                        source: "tmpfs".into(),
+                        options: vec![],
+                    })],
+                    ..Adjustment::default()
+                },
+            )],
+        };
+        let mut spec = generated();
+        let before = spec.clone();
+        let e = adjust(
+            &nri(&spec),
+            &Policy::default(),
+            &facts(),
+            &[dir.path().into()],
+            false,
+            "img",
+            "c1",
+            None,
+            &mut spec,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("holds links"), "{e}");
+        assert_eq!(spec, before);
+        // (the same without the holder is fine: a plugin's mount of its own)
+        let mut spec = with_volume();
+        let plain = Adjustment {
+            mounts: vec![Edit::Set(Mount {
+                destination: "/data2".into(),
+                kind: "bind".into(),
+                source: "/srv/h".into(),
+                options: vec!["rbind".into()],
+            })],
+            ..Adjustment::default()
+        };
+        adjusted(
+            &mut spec,
+            &Policy::default(),
+            &facts(),
+            vec![answer("10-p", plain)],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_adjustment_of_too_many_mounts_is_refused_before_it_is_applied() {
+        let adj = Adjustment {
+            mounts: (0..4097)
+                .map(|i| {
+                    Edit::Set(Mount {
+                        destination: format!("/m{i}"),
+                        kind: "tmpfs".into(),
+                        source: "tmpfs".into(),
+                        options: vec![],
+                    })
+                })
+                .collect(),
+            ..Adjustment::default()
+        };
+        assert!(refused(adj, &Policy::default(), &facts()).contains("at most 4096"));
+    }
+
     /// The tree of an image whose links lead to the places a plugin must
     /// not mount at.
     fn adversarial_image() -> velarx_fuse::MergedView {
@@ -803,7 +1005,8 @@ mod tests {
                 dir("mnt"),
                 link("mnt/data", "/img"),
                 link("mnt/sys", "../sys"),
-                link("mnt/dev", "/dev/shm"),
+                link("mnt/dev", "/dev/pts"),
+                link("mnt/shm", "/dev/shm"),
                 link("mnt/top", ".."),
                 link("outside", "/proc"),
             ],
@@ -842,6 +1045,7 @@ mod tests {
                     &[],
                     false,
                     "img",
+                    "c1",
                     tree,
                     spec,
                 )
@@ -853,6 +1057,7 @@ mod tests {
             ("/outside", "in /proc"),
             ("/mnt/sys/kernel", "in /sys"),
             ("/mnt/top", "the root"),
+            ("/mnt/shm/x", "under what is at /dev/shm"),
         ] {
             // (the text of the path is fine without the image)
             let mut spec = generated();
@@ -936,6 +1141,7 @@ mod tests {
             &[],
             false,
             "img",
+            "c1",
             tree,
             spec,
         )
@@ -1133,12 +1339,15 @@ mod tests {
             &[dir.path().into()],
             false,
             "img",
+            "c1",
             None,
             &mut spec,
         )
         .unwrap();
         let rdt = &spec["linux"]["intelRdt"];
-        assert_eq!(rdt["closID"], "gold");
+        // (a new group that gets schemata is the container's: two that
+        // name `gold` at once do not share it)
+        assert_eq!(rdt["closID"], "gold-c1");
         assert_eq!(rdt["l3CacheSchema"], "L3:0=f");
         assert_eq!(rdt["memBwSchema"], "MB:0=50");
         assert_eq!(rdt["enableMonitoring"], true);
@@ -1149,10 +1358,35 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir(d.path().join("shared")).unwrap();
         std::fs::write(d.path().join("tasks"), "").unwrap();
-        let mut names = resctrl_names(d.path());
+        let mut names = resctrl_names(d.path()).unwrap();
         names.sort();
         assert_eq!(names, ["shared", "tasks"]);
-        assert!(resctrl_names(&d.path().join("missing")).is_empty());
+        // (names that cannot be read are not none: they are not known)
+        assert!(resctrl_names(&d.path().join("missing")).is_none());
+    }
+
+    #[test]
+    fn resctrl_is_found_by_the_mounts_of_the_process() {
+        let table = "\
+24 1 8:2 / / rw - ext4 /dev/sda2 rw
+30 24 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw
+41 24 0:50 / /mnt/rdt\\040dir rw,relatime shared:2 - resctrl resctrl rw
+42 24 0:51 / /sys/fs/resctrl rw - resctrl resctrl rw
+";
+        assert_eq!(
+            resctrl_mount(table),
+            Some(std::path::PathBuf::from("/mnt/rdt dir"))
+        );
+        assert_eq!(
+            resctrl_mount("42 24 0:51 / /sys/fs/resctrl rw - resctrl resctrl rw\n"),
+            Some(std::path::PathBuf::from("/sys/fs/resctrl"))
+        );
+        // (a mount whose point is named resctrl is not one)
+        assert_eq!(
+            resctrl_mount("24 1 8:2 / /sys/fs/resctrl rw - ext4 /dev/sda2 rw\n"),
+            None
+        );
+        assert_eq!(resctrl_mount(""), None);
     }
 
     #[test]

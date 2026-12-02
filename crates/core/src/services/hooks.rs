@@ -375,13 +375,32 @@ pub fn any_applies(hooks: &BTreeMap<String, HookFile>, by: &Chooser) -> bool {
 
 /// What the hooks that run see of the container and that a plugin of NRI
 /// can change: the environment, the arguments and the annotations of the
-/// configuration (the hooks get its state, and read `config.json`).
-pub fn seen_by_hooks(spec: &Value) -> [Option<Value>; 3] {
+/// configuration (the hooks get its state, and read `config.json`), and its
+/// mounts and device nodes (a hook such as the NVIDIA one reads the
+/// destinations of the mounts to decide what it makes visible).
+pub type Seen = [Option<Value>; 5];
+
+pub fn seen_by_hooks(spec: &Value) -> Seen {
     [
         spec.pointer("/process/env").cloned(),
         spec.pointer("/process/args").cloned(),
         spec.get("annotations").cloned(),
+        spec.get("mounts").cloned(),
+        spec.pointer("/linux/devices").cloned(),
     ]
+}
+
+/// Whether plugins that may not add hooks changed, in `spec`, what a hook of
+/// `hooks` that runs for the container (chosen by `by`, which the caller
+/// holds from before the plugins) reads of it, given what it `seen` before
+/// them: the creation is refused then.
+pub fn changed_what_hooks_read(
+    hooks: &BTreeMap<String, HookFile>,
+    by: &Chooser,
+    seen: &Seen,
+    spec: &Value,
+) -> bool {
+    any_applies(hooks, by) && seen_by_hooks(spec) != *seen
 }
 
 /// Add the hooks that apply to a container chosen by `by` to the `hooks` of
@@ -733,9 +752,10 @@ mod tests {
     }
 
     /// What the hooks that run see of the container: the environment, the
-    /// arguments and the annotations, and nothing else.
+    /// arguments, the annotations, the mounts and the devices, and nothing
+    /// else.
     #[test]
-    fn what_the_hooks_see_is_the_environment_the_arguments_and_the_annotations() {
+    fn what_the_hooks_see_is_what_a_plugin_can_change_of_the_container_they_read() {
         let mut base = spec();
         base["process"]["env"] = json!(["PATH=/bin"]);
         let seen = seen_by_hooks(&base);
@@ -745,13 +765,69 @@ mod tests {
         args["process"]["args"] = json!(["x"]);
         let mut annotations = base.clone();
         annotations["annotations"]["k"] = json!("v");
-        for (what, changed) in [("env", env), ("args", args), ("annotations", annotations)] {
+        let mut mounts = base.clone();
+        mounts["mounts"] = json!([{"destination": "/x"}]);
+        let mut devices = base.clone();
+        devices["linux"] = json!({"devices": [{"path": "/dev/x"}]});
+        for (what, changed) in [
+            ("env", env),
+            ("args", args),
+            ("annotations", annotations),
+            ("mounts", mounts),
+            ("devices", devices),
+        ] {
             assert_ne!(seen_by_hooks(&changed), seen, "{what}");
         }
         let mut other = base.clone();
-        other["linux"] = json!({"devices": []});
-        other["mounts"] = json!([{"destination": "/x"}]);
+        other["linux"] = json!({"resources": {}});
+        other["hooks"] = json!({"poststop": []});
         assert_eq!(seen_by_hooks(&other), seen);
+    }
+
+    /// Where plugins may not add hooks, the creation is refused when a hook
+    /// of hooks.d runs for the container and a plugin changed what it reads
+    /// (and the hook is the one the container as it was chose, so a plugin
+    /// that silences it by an annotation or the command does not escape).
+    #[test]
+    fn plugins_cannot_change_what_a_hook_that_runs_reads_nor_silence_it() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("10-pod.json"),
+            r#"{"version":"1.0.0","hook":{"path":"/bin/true"},
+            "when":{"annotations":{"^io\\.example/trace$":"^on$"}},"stages":["poststop"]}"#,
+        )
+        .unwrap();
+        let hooks = load(&[d.path().to_path_buf()]).unwrap();
+        let before = spec();
+        let seen = seen_by_hooks(&before);
+        let chosen = Chooser::of(&before, false);
+        assert!(any_applies(&hooks, &chosen));
+        let refused = |plugins: &Value| changed_what_hooks_read(&hooks, &chosen, &seen, plugins);
+        // nothing changed: nothing refused
+        assert!(!refused(&before));
+        // each thing that is read, changed
+        let mut env = before.clone();
+        env["process"]["env"] = json!(["A=1"]);
+        let mut mounts = before.clone();
+        mounts["mounts"] = json!([{"destination": "/run/nvidia-container-devices/all"}]);
+        let mut devices = before.clone();
+        devices["linux"] = json!({"devices": [{"path": "/dev/x"}]});
+        for (what, changed) in [("env", env), ("mounts", mounts), ("devices", devices)] {
+            assert!(refused(&changed), "{what}");
+        }
+        // the annotation that silences the hook: still chosen by the chooser
+        // of before, and the annotations changed
+        let mut silenced = before.clone();
+        silenced["annotations"] = json!({});
+        silenced["process"]["args"] = json!(["/bin/sh"]);
+        assert!(!any_applies(&hooks, &Chooser::of(&silenced, false)));
+        assert!(refused(&silenced));
+        // a container no hook runs for is not held to it
+        let none = Chooser::of(
+            &json!({"annotations": {}, "process": {"args": ["x"]}}),
+            false,
+        );
+        assert!(!changed_what_hooks_read(&hooks, &none, &seen, &silenced));
     }
 
     /// The conditions of a file of version 1 all hold; the command is one
