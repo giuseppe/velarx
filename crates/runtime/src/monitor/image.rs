@@ -34,6 +34,9 @@ mod imp {
         rootfs: Option<PathBuf>,
         /// The mounts of images, bound where the OCI mounts expect them.
         bound: Vec<PathBuf>,
+        /// The directories of the bundle that hold the mounts of places
+        /// inside volumes (`pin`, `subvol`), each a private mount of its own.
+        anchors: Vec<PathBuf>,
     }
 
     fn io_err(e: impl std::fmt::Display) -> io::Error {
@@ -126,6 +129,7 @@ mod imp {
         let mut rootfs = Rootfs {
             rootfs: None,
             bound: Vec::new(),
+            anchors: Vec::new(),
         };
         let root = match cfg.mount_rootfs {
             true => Some(
@@ -170,6 +174,7 @@ mod imp {
             mount_overlay_volume(v, cfg)?;
             rootfs.bound.push(v.target.clone());
         }
+        rootfs.anchor_subpath_volumes(cfg)?;
         for v in &cfg.subpath_volumes {
             if mount_subpath_volume(v)? {
                 rootfs.bound.push(v.target.clone());
@@ -597,15 +602,37 @@ mod imp {
     }
 
     impl Rootfs {
+        /// The directories that hold the mounts of places inside volumes are
+        /// each a mount of their own and private: what is mounted in them
+        /// (a clone of a shared source is a peer of it) reaches no other
+        /// namespace, so nothing of it is left there when it is unmounted.
+        fn anchor_subpath_volumes(&mut self, cfg: &ImageConfig) -> io::Result<()> {
+            for dir in cfg.subpath_volumes.iter().filter_map(|v| v.target.parent()) {
+                if self.anchors.iter().any(|a| a == dir) {
+                    continue;
+                }
+                if !velarx_sys::statmount::is_mount_point(dir)? {
+                    rustix::mount::mount_bind(dir, dir).map_err(io_err)?;
+                    self.anchors.push(dir.to_path_buf());
+                }
+                rustix::mount::mount_change(dir, rustix::mount::MountPropagationFlags::PRIVATE)
+                    .map_err(io_err)?;
+            }
+            Ok(())
+        }
+
         /// A restart looks the places inside volumes up again (what is
         /// mounted from them is of the place now, as for a new start, and as
         /// a runtime that binds the path again): the old mounts go, and the
         /// root file system and the images stay as they are.
         pub fn remount_subpath_volumes(&mut self, cfg: &ImageConfig) -> io::Result<()> {
+            self.anchor_subpath_volumes(cfg)?;
             for v in &cfg.subpath_volumes {
                 velarx_fuse::unmount_or_detach(&v.target);
-                let mounted = mount_subpath_volume(v)?;
-                if mounted && !self.bound.contains(&v.target) {
+                // (a mount point that is a link now is no mount: nothing of
+                // it is unmounted at the end, whatever it names)
+                self.bound.retain(|t| t != &v.target);
+                if mount_subpath_volume(v)? {
                     self.bound.push(v.target.clone());
                 }
             }
@@ -618,6 +645,9 @@ mod imp {
         fn drop(&mut self) {
             for target in self.bound.drain(..) {
                 velarx_fuse::unmount_or_detach(&target);
+            }
+            for anchor in self.anchors.drain(..) {
+                velarx_fuse::unmount_or_detach(&anchor);
             }
             if let Some(rootfs) = &self.rootfs {
                 velarx_fuse::unmount_or_detach(rootfs);
@@ -823,6 +853,7 @@ mod imp {
                 let mut rootfs = Rootfs {
                     rootfs: None,
                     bound: Vec::new(),
+                    anchors: Vec::new(),
                 };
                 assert!(mount_subpath_volume(v).unwrap());
                 rootfs.bound.push(target.clone());
@@ -833,6 +864,100 @@ mod imp {
                 rootfs.remount_subpath_volumes(&cfg).unwrap();
                 assert_eq!(std::fs::read_to_string(target.join("f")).unwrap(), "new");
                 assert_eq!(rootfs.bound.len(), 1);
+            });
+        }
+    }
+
+    #[cfg(test)]
+    mod link_at_mount_point_tests {
+        use super::*;
+
+        fn config(volume: &Path, target: &Path, no_follow: bool) -> ImageConfig {
+            serde_json::from_value(serde_json::json!({
+                "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": "/b/rootfs",
+                "subpath_volumes": [{"volume": volume, "subpath": "sub", "target": target,
+                                      "no_follow": no_follow}],
+            }))
+            .unwrap()
+        }
+
+        fn victim(d: &Path) -> PathBuf {
+            use rustix::mount::{mount, MountFlags};
+            let victim = d.join("victim");
+            std::fs::create_dir(&victim).unwrap();
+            mount("t", &victim, "tmpfs", MountFlags::empty(), None).unwrap();
+            victim
+        }
+
+        /// A link at the mount point (left by an earlier start, with the text
+        /// a volume gave it) names a mount of the host: the restart and the
+        /// end of the monitor unmount nothing it names.
+        #[test]
+        fn a_restart_and_the_end_do_not_unmount_what_a_link_names() {
+            velarx_base::testing::in_child(|| {
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let volume = d.path().join("volume");
+                std::fs::create_dir_all(volume.join("sub")).unwrap();
+                let victim = victim(d.path());
+                let (pins, target) = (d.path().join("pin"), d.path().join("pin/0"));
+                std::fs::create_dir_all(&pins).unwrap();
+                // (the restart: the link is there, the volume has a directory)
+                std::os::unix::fs::symlink(&victim, &target).unwrap();
+                let cfg = config(&volume, &target, false);
+                let mut rootfs = Rootfs {
+                    rootfs: None,
+                    bound: vec![target.clone()],
+                    anchors: Vec::new(),
+                };
+                rootfs.remount_subpath_volumes(&cfg).unwrap();
+                assert!(velarx_sys::statmount::is_mount_point(&victim).unwrap());
+                assert!(velarx_sys::statmount::is_mount_point(&target).unwrap());
+                // (the volume makes a link of what was a directory, and the
+                // next restart mounts nothing at the mount point)
+                std::fs::remove_dir(volume.join("sub")).unwrap();
+                std::os::unix::fs::symlink(&victim, volume.join("sub")).unwrap();
+                let cfg = config(&volume, &target, true);
+                rootfs.remount_subpath_volumes(&cfg).unwrap();
+                assert!(std::fs::symlink_metadata(&target)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert!(rootfs.bound.is_empty(), "{:?}", rootfs.bound);
+                drop(rootfs);
+                assert!(
+                    velarx_sys::statmount::is_mount_point(&victim).unwrap(),
+                    "the end of the monitor unmounted what the link names"
+                );
+            });
+        }
+
+        /// The directories that hold the mounts are mounts of their own, so
+        /// the end of the monitor takes the anchor away and nothing else.
+        #[test]
+        fn the_directory_of_the_mount_points_is_a_private_mount_of_its_own() {
+            velarx_base::testing::in_child(|| {
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let volume = d.path().join("volume");
+                std::fs::create_dir_all(volume.join("sub")).unwrap();
+                let (pins, target) = (d.path().join("pin"), d.path().join("pin/0"));
+                std::fs::create_dir_all(&target).unwrap();
+                let cfg = config(&volume, &target, false);
+                let mut rootfs = Rootfs {
+                    rootfs: None,
+                    bound: Vec::new(),
+                    anchors: Vec::new(),
+                };
+                rootfs.anchor_subpath_volumes(&cfg).unwrap();
+                assert!(velarx_sys::statmount::is_mount_point(&pins).unwrap());
+                assert_eq!(rootfs.anchors, std::slice::from_ref(&pins));
+                drop(rootfs);
+                assert!(!velarx_sys::statmount::is_mount_point(&pins).unwrap());
             });
         }
     }
@@ -1026,6 +1151,15 @@ mod imp {
                 // two file systems
                 let e = mount_overlay_volume(&at(&v1, true, &other, true, 2), &cfg).unwrap_err();
                 assert!(e.to_string().contains("same file system"), "{e}");
+                // two mounts of one file system (the kernel: "must reside
+                // under the same mount")
+                let (b1, b2) = (d.path().join("b1"), d.path().join("b2"));
+                for b in [&b1, &b2] {
+                    std::fs::create_dir(b).unwrap();
+                    rustix::mount::mount_bind(&v1, b).unwrap();
+                }
+                let e = mount_overlay_volume(&at(&b1, true, &b2, true, 3), &cfg).unwrap_err();
+                assert!(e.to_string().contains("same mount"), "{e}");
             });
         }
 

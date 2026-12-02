@@ -815,3 +815,82 @@ inside" "$out"
     umount "$vdir/sub"
     sh_ volume rm -f pinp > /dev/null 2>&1
 }
+
+@test "a link at the mount point of a pin names a mount of the host: the restart and the end unmount nothing of it" {
+    skip_unless_root
+    sh_ volume create pinl > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pinl)
+    mkdir -p "$vdir/sub" "$vdir/d"
+    # (a shared source puts the monitor in the namespace of the host: what it
+    # unmounts propagates)
+    mount --bind "$vdir/sub" "$vdir/sub"
+    mount --make-rshared "$vdir/sub"
+    victim=$WORKDIR/pinl-victim
+    mkdir -p "$victim"
+    mount -t tmpfs t "$victim"
+    # A: the volume has a link to the host's mount; the restart finds the link
+    # at the mount point the first start made
+    ln -s "$victim" "$vdir/l"
+    sh_ container run -d --name pinl-a --restart on-failure:2 -v "$vdir/sub:/d:rshared" -v "$vdir/l:/x:no-dereference" \
+        "$IMAGE" sh -c 'sleep 2; exit 1' > /dev/null 2>&1
+    for i in $(seq 1 40); do
+        sh_ container inspect -f '{{.State.Status}}' pinl-a 2>&1 | grep -q exited && break
+        sleep 1
+    done
+    check "A: the host's mount is there after the restarts and the end" 1 "$(mountpoint -q "$victim" && echo 1)"
+    sh_ container rm -f pinl-a > /dev/null 2>&1
+    # C: the container makes a link of its own directory, and exits
+    sh_ container run -d --name pinl-c --restart on-failure:2 -v pinl:/vol -v "$vdir/sub:/d:rshared" -v "$vdir/d:/x:no-dereference" \
+        "$IMAGE" sh -c "[ -L /vol/d ] || { mv /vol/d /vol/d.old; ln -s $victim /vol/d; }; sleep 1; exit 1" > /dev/null 2>&1
+    for i in $(seq 1 40); do
+        sh_ container inspect -f '{{.State.Status}}' pinl-c 2>&1 | grep -q exited && break
+        sleep 1
+    done
+    check "C: the host's mount is there after the link is made and the end" 1 "$(mountpoint -q "$victim" && echo 1)"
+    sh_ container rm -f pinl-c > /dev/null 2>&1
+    umount "$victim"
+    umount "$vdir/sub"
+    sh_ volume rm -f pinl > /dev/null 2>&1
+}
+
+@test "a pin leaves nothing in another namespace after the stop, and a pod's two containers share an rshared bind" {
+    skip_unless_root
+    sh_ volume create pinn > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pinn)
+    mkdir -p "$vdir/sub"
+    mount --bind "$vdir/sub" "$vdir/sub"
+    mount --make-rshared "$vdir/sub"
+    # a namespace that follows the host's mounts (a service, another monitor)
+    unshare -m --propagation slave sleep 300 &
+    holder=$!
+    sleep 1
+    sh_ container create --name pinn-c -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+    sh_ container start pinn-c > /dev/null 2>&1
+    mkdir "$vdir/sub/op"
+    mount -t tmpfs t "$vdir/sub/op"
+    check "while it runs the container's mount is seen" 1 "$(sh_ container exec pinn-c grep -c ' /d/op ' /proc/mounts 2>&1)"
+    sh_ container stop -t 0 pinn-c > /dev/null 2>&1
+    check "the host's mount stays" 1 "$(mountpoint -q "$vdir/sub/op" && echo 1)"
+    check "no copy of the pin is left in the other namespace" 0 "$(nsenter -t $holder -m grep -c '/pin/' /proc/self/mountinfo)"
+    sh_ container rm -f pinn-c > /dev/null 2>&1
+    kill $holder
+    umount "$vdir/sub/op"
+
+    # two containers of a pod have the same rshared bind: the stop of one
+    # takes nothing from the host or from the other
+    sh_ pod create --name pinn-pod > /dev/null
+    for n in 1 2; do
+        sh_ container create --name pinn-p$n --pod pinn-pod --privileged -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+        sh_ container start pinn-p$n > /dev/null 2>&1
+    done
+    mount -t tmpfs t "$vdir/sub/op"
+    sh_ container stop -t 0 pinn-p1 > /dev/null 2>&1
+    check "the host's mount stays when one of the pod stops" 1 "$(mountpoint -q "$vdir/sub/op" && echo 1)"
+    check "and the other container sees it" 1 "$(sh_ container exec pinn-p2 grep -c ' /d/op ' /proc/mounts 2>&1)"
+    sh_ container exec pinn-p2 sh -c 'mkdir /d/cm && mount -t tmpfs t /d/cm' > /dev/null 2>&1
+    check "and its own mounts are the host's" 1 "$(mountpoint -q "$vdir/sub/cm" && echo 1)"
+    sh_ pod rm -f pinn-pod > /dev/null 2>&1
+    umount "$vdir/sub/op" "$vdir/sub/cm"
+    umount "$vdir/sub"
+    sh_ volume rm -f pinn > /dev/null 2>&1
+}

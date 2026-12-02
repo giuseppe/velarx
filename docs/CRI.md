@@ -324,17 +324,24 @@ directories are the operator's.  Done that way:
 - the lower layer of an overlay volume (`:O`), and its `upperdir` and
   `workdir` when the user put them inside a volume: the same (the directories
   are made and opened below the data directory, in the mount namespace of the
-  overlay; a `..` in them is resolved in the text and never goes above the data
+  overlay; a `..` in them is the kernel's (the parent of what the names before it
+  lead to, links followed inside the volume) and never goes above the data
   directory; they may be in two volumes or one of them elsewhere, but the kernel
-  wants both on one file system and the engine says so when they are not);
+  wants both on one mount, and one file system, and the engine says so when they
+  are not);
 - `:U` (when the container is created and at every start) and `:z` and `:Z`:
   on the descriptor found in the volume;
 - a hostPath of type `DirectoryOrCreate` or `FileOrCreate` made by `velarx-kube`:
   each component is made below the data directory with `openat2`, and what is
   there must be a directory or a regular file as the type says; a `..` in the
-  path inside the volume is refused.
+  path is the kernel's, as above, and one that would go above the data directory
+  is refused.
 
-The look is made again at every start and at every restart of a restart
+The mount points of the pins are in directories of the bundle (`pin`, `subvol`)
+that are private mounts of their own, so nothing of a pin reaches another
+namespace, and the monitor never unmounts or changes the propagation of a
+mount point that is a link (a `no-dereference` pin is one, with the text the
+volume gave it).  The look is made again at every start and at every restart of a restart
 policy, so a directory replaced while the container runs is what the next run
 sees, as with a bind by path.  The mount at `bundle/pin/N` is a clone of the
 source, so it shares the propagation of the source (`rshared` binds see what is
@@ -350,6 +357,11 @@ bundle is never followed either: a link the monitor made there for a
 `no-dereference` mount, with a text another container chose, is removed
 before the next start touches the path, and stale mounts are detached without
 following a link.
+At a restart of a restart policy the owner of `:U` and the label of `:z`/`:Z` are
+not given again (the engine does that when the container starts, and a
+restart is the monitor's), and the lower layer of an overlay volume is not
+looked up again (its upper layer is kept across restarts): a start of the
+container does both.
 
 What counts as a volume: a data directory the engine has in its database
 (the volumes of the engine, of the volume path it had before, and for

@@ -1219,12 +1219,17 @@ impl ImageMounts {
 pub fn unmount_or_detach(path: &Path) {
     use rustix::io::Errno;
     use rustix::mount::{unmount, UnmountFlags};
+    // (a link is no mount point, and what it names is not ours: a link made
+    // at a path of the bundle has the text a volume gave it)
+    if is_link(path) {
+        return;
+    }
     leave_peers(path);
-    match unmount(path, UnmountFlags::empty()) {
+    match unmount(path, UnmountFlags::NOFOLLOW) {
         Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => return,
         Err(_) => {}
     }
-    match unmount(path, UnmountFlags::DETACH) {
+    match unmount(path, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
         Ok(()) => debug!("{} was busy: detached", path.display()),
         Err(Errno::INVAL) | Err(Errno::NOENT) => {}
         Err(e) => warn!("Cannot unmount {}: {}", path.display(), e),
@@ -1235,7 +1240,14 @@ pub fn unmount_or_detach(path: &Path) {
 /// A mount that is a peer of another (a clone of a shared directory) takes
 /// the unmounts of what is under it to its peers, and what is under it came
 /// from them: unmounting it must not unmount what the host has.
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
 fn leave_peers(path: &Path) {
+    if is_link(path) {
+        return;
+    }
     let _ = rustix::mount::mount_change(path, rustix::mount::MountPropagationFlags::PRIVATE);
 }
 
@@ -1270,7 +1282,7 @@ pub fn detach_stale(path: &Path) -> io::Result<()> {
     let mut detached = 0;
     while velarx_sys::statmount::is_mount_point(&path)? {
         leave_peers(&path);
-        match unmount(&path, UnmountFlags::DETACH) {
+        match unmount(&path, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
             Ok(()) => detached += 1,
             // (gone with another process's unmount meanwhile)
             Err(Errno::INVAL) | Err(Errno::NOENT) => break,
@@ -1385,6 +1397,37 @@ mod tests {
                 assert!(velarx_sys::statmount::is_mount_point(&src.join("op")).unwrap());
             });
         }
+    }
+
+    /// A link at the path is not followed to unmount or to change the
+    /// propagation of what it names.
+    #[test]
+    fn a_link_at_the_path_is_not_followed_to_what_it_names() {
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::MountPropagationFlags as P;
+            use rustix::mount::{mount, mount_change, MountFlags};
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            let d = tempfile::tempdir().unwrap();
+            let victim = d.path().join("victim");
+            std::fs::create_dir(&victim).unwrap();
+            mount("t", &victim, "tmpfs", MountFlags::empty(), None).unwrap();
+            mount_change(&victim, P::SHARED).unwrap();
+            let shared = || {
+                std::fs::read_to_string("/proc/self/mountinfo")
+                    .unwrap()
+                    .lines()
+                    .any(|l| l.contains(victim.to_str().unwrap()) && l.contains(" shared:"))
+            };
+            assert!(shared());
+            let link = d.path().join("link");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            unmount_or_detach(&link);
+            detach_stale(&link).unwrap();
+            assert!(velarx_sys::statmount::is_mount_point(&victim).unwrap());
+            assert!(shared(), "the propagation of what the link names changed");
+        });
     }
 
     #[test]

@@ -505,13 +505,35 @@ impl<'a> Stack<'a> {
                 }
                 None => Vec::new(),
             };
-            // (the kernel wants the upper and the work directory on one file
-            // system, and says only that the arguments are invalid)
+            // (the kernel wants the upper and the work directory on one mount,
+            // and says only that the arguments are invalid; two mounts of one
+            // file system are refused, and two file systems are too: the
+            // copy up would fail between them)
             if let [(_, upper), (_, work)] = &writable[..] {
-                let dev = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|st| st.st_dev);
-                if dev(upper).map_err(io::Error::from)? != dev(work).map_err(io::Error::from)? {
+                let id = |fd: &OwnedFd| {
+                    rustix::fs::statx(
+                        fd,
+                        "",
+                        rustix::fs::AtFlags::EMPTY_PATH,
+                        rustix::fs::StatxFlags::MNT_ID,
+                    )
+                    .map(|st| {
+                        let dev = (st.stx_dev_major, st.stx_dev_minor);
+                        let mnt = (st.stx_mask & rustix::fs::StatxFlags::MNT_ID.bits() != 0)
+                            .then_some(st.stx_mnt_id);
+                        (dev, mnt)
+                    })
+                    .map_err(io::Error::from)
+                };
+                let ((du, mu), (dw, mw)) = (id(upper)?, id(work)?);
+                if du != dw {
                     return Err(io_err(
                         "the upperdir and the workdir of an overlay must be on the same file system",
+                    ));
+                }
+                if mu.is_some() && mu != mw {
+                    return Err(io_err(
+                        "the upperdir and the workdir of an overlay must be on the same mount",
                     ));
                 }
             }

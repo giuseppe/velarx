@@ -90,25 +90,6 @@ pub fn locate(roots: &[PathBuf], source: &Path) -> io::Result<Option<(PathBuf, S
     Ok(None)
 }
 
-/// The names of `rel` with `.` and `..` resolved in the text (what is made is
-/// what the path names when its directories are made); a `..` above the root
-/// is an error.
-fn collapse(rel: &str) -> io::Result<Vec<&str>> {
-    let mut parts: Vec<&str> = Vec::new();
-    for c in rel.split('/').filter(|c| !c.is_empty() && *c != ".") {
-        if c == ".." {
-            if parts.pop().is_none() {
-                return Err(io::Error::other(format!(
-                    "{rel} leaves the volume it is in"
-                )));
-            }
-        } else {
-            parts.push(c);
-        }
-    }
-    Ok(parts)
-}
-
 /// What [`make_in_root`] makes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Make {
@@ -120,9 +101,11 @@ pub enum Make {
 /// file at the end for [`Make::File`]), each component looked up as if `root`
 /// was the root of the file system (`openat2` with `RESOLVE_IN_ROOT`): a link
 /// that another container put in the path leads nowhere but inside `root`.
-/// What is already at the end must be of the kind asked for.  A `..` in `rel`
-/// is resolved in the text; one that goes above `root` is refused.
-pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<()> {
+/// `..` is what the kernel makes of it: the parent of what the components
+/// before it are, links followed, never above `root` (that is an error).  What
+/// is already at the end must be of the kind asked for.  The path from `root`
+/// of what is there when it is done (no link in it) is the answer.
+pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<Vec<String>> {
     use rustix::fs::{mkdirat, openat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
     use rustix::io::Errno;
     let dir = openat(
@@ -132,71 +115,122 @@ pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<()> {
         Mode::empty(),
     )?;
     let beneath = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
-    let parts = collapse(rel)?;
-    for (i, name) in parts.iter().enumerate() {
-        let parent = if i == 0 {
+    let real_of = |fd: &std::os::fd::OwnedFd| {
+        std::fs::read_link(format!(
+            "/proc/self/fd/{}",
+            std::os::fd::AsRawFd::as_raw_fd(fd)
+        ))
+    };
+    let root_real = real_of(&dir)?;
+    let at = |phys: &[String]| {
+        if phys.is_empty() {
             ".".to_string()
         } else {
-            parts[..i].join("/")
+            phys.join("/")
+        }
+    };
+    let parts: Vec<&str> = rel
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    let mut phys: Vec<String> = Vec::new();
+    for (i, name) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        if *name == ".." {
+            if phys.pop().is_none() {
+                return Err(io::Error::other(format!(
+                    "{rel} leaves the volume it is in"
+                )));
+            }
+            continue;
+        }
+        let want = if phys.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{name}", phys.join("/"))
         };
-        let parent = openat2(
+        match openat2(
             &dir,
-            &parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            &want,
+            OFlags::PATH | OFlags::CLOEXEC,
             Mode::empty(),
             beneath,
-        )?;
-        let last = i + 1 == parts.len();
-        let made = if last && make == Make::File {
-            openat(
-                &parent,
-                *name,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o644),
-            )
-            .map(drop)
-        } else {
-            mkdirat(&parent, *name, Mode::from_raw_mode(0o755))
-        };
-        match made {
-            Ok(()) => {}
-            Err(Errno::EXIST) if !last => {}
-            Err(Errno::EXIST) => {
-                // (made meanwhile, or there: it is what was asked for)
-                let found = openat2(
+        ) {
+            Ok(fd) => {
+                // (what is there, where it really is)
+                let real = real_of(&fd)?;
+                let under = real.strip_prefix(&root_real).map_err(|_| {
+                    io::Error::other(format!("{rel} is not inside {}", root.display()))
+                })?;
+                phys = under
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+            }
+            Err(Errno::NOENT) => {
+                let parent = openat2(
                     &dir,
-                    parts.join("/"),
-                    OFlags::PATH | OFlags::CLOEXEC,
+                    at(&phys),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                     Mode::empty(),
                     beneath,
                 )?;
-                let kind = FileType::from_raw_mode(rustix::fs::fstat(&found)?.st_mode);
-                let (ok, what) = match make {
-                    Make::Dir => (kind == FileType::Directory, "a directory"),
-                    Make::File => (kind == FileType::RegularFile, "a regular file"),
+                let made = if last && make == Make::File {
+                    openat(
+                        &parent,
+                        *name,
+                        OFlags::WRONLY
+                            | OFlags::CREATE
+                            | OFlags::EXCL
+                            | OFlags::NOFOLLOW
+                            | OFlags::CLOEXEC,
+                        Mode::from_raw_mode(0o644),
+                    )
+                    .map(drop)
+                } else {
+                    mkdirat(&parent, *name, Mode::from_raw_mode(0o755))
                 };
-                if !ok {
-                    return Err(io::Error::other(format!("{rel} exists and is not {what}")));
+                match made {
+                    // (made meanwhile: it is what is checked below)
+                    Ok(()) | Err(Errno::EXIST) => phys.push(name.to_string()),
+                    Err(e) => return Err(e.into()),
                 }
             }
             Err(e) => return Err(e.into()),
         }
+        if last {
+            let found = openat2(
+                &dir,
+                at(&phys),
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                beneath,
+            )?;
+            let kind = FileType::from_raw_mode(rustix::fs::fstat(&found)?.st_mode);
+            let (ok, what) = match make {
+                Make::Dir => (kind == FileType::Directory, "a directory"),
+                Make::File => (kind == FileType::RegularFile, "a regular file"),
+            };
+            if !ok {
+                return Err(io::Error::other(format!("{rel} exists and is not {what}")));
+            }
+        }
     }
-    Ok(())
+    Ok(phys)
 }
 
 /// [`make_in_root`] of a directory, opened: a descriptor that names it
 /// (`O_PATH`), looked up inside `root` as well.
 pub fn make_dir_in_root(root: &Path, rel: &str) -> io::Result<std::os::fd::OwnedFd> {
     use rustix::fs::{openat, openat2, Mode, OFlags, ResolveFlags, CWD};
-    make_in_root(root, rel, Make::Dir)?;
+    let phys = make_in_root(root, rel, Make::Dir)?;
     let dir = openat(
         CWD,
         root,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let joined = collapse(rel)?.join("/");
+    let joined = phys.join("/");
     let rel = if joined.is_empty() {
         "."
     } else {
@@ -385,9 +419,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("leaves the volume"), "{e}");
+        // `..` is the kernel's: the parent of what a link leads to
+        std::fs::create_dir_all(data.join("d1/d2")).unwrap();
+        symlink("d1/d2", data.join("lnk")).unwrap();
+        make_in_root(&data, "lnk/../z", Make::Dir).unwrap();
+        assert!(data.join("d1/z").is_dir() && !data.join("z").exists());
         // the directory, opened
         let fd = make_dir_in_root(&data, "n/m/z/../y/x/..").unwrap();
-        assert!(data.join("n/m/y").is_dir() && !data.join("n/m/z").exists());
+        assert!(data.join("n/m/y").is_dir());
         assert!(std::fs::metadata(velarx_sys_proc(&fd)).unwrap().is_dir());
     }
 
