@@ -349,6 +349,9 @@ or
 .B /sys
 (read-only there only under the read-only paths) or onto the path of a mount of an image, of a volume
 or of the engine, never out of the root of the container.
+A bind whose source is a path inside the data directory of a volume is looked up inside the volume
+when the container starts and mounted from what was found, so a link another container puts there
+cannot lead it out of the volume; the engine does not do that for any other source.
 The rules are not a
 sandbox: a bind mount may have any path of the host as its source, a device any major and minor, and
 .B allow_hooks

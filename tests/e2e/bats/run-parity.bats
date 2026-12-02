@@ -622,3 +622,53 @@ options ndots:2" "$out"
     rm -f "/dev/shm/$marker"
     check_match "the file of the host's /dev/shm is there" "$marker" "$out"
 }
+
+@test "a bind from inside a volume never comes from outside it, whatever another container puts there" {
+    sh_ volume create pinv > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pinv)
+    host=$WORKDIR/pin-host
+    mkdir -p "$host" "$vdir/sub" "$vdir/../other"
+    echo host > "$host/f"
+    echo inside > "$vdir/sub/f"
+    # (as a container that has the volume would: links to the host)
+    ln -s "$host" "$vdir/swapped"
+    ln -s sub "$vdir/inlink"
+    ln -s .. "$vdir/sub/up"
+
+    out=$(sh_ container run --rm -v "$vdir/sub:/d" "$IMAGE" cat /d/f 2>&1)
+    check "a directory of the volume" "inside" "$out"
+    out=$(sh_ container run --rm --mount "type=bind,src=$vdir/sub/f,dst=/f" "$IMAGE" cat /f 2>&1)
+    check "a file of the volume" "inside" "$out"
+    out=$(sh_ container run --rm -v "$vdir/inlink:/d" "$IMAGE" cat /d/f 2>&1)
+    check "a link to a place of the volume is followed inside it" "inside" "$out"
+    out=$(sh_ container run --rm -v "$vdir/sub/up/sub:/d" "$IMAGE" cat /d/f 2>&1)
+    check ".. through a link stays in the volume" "inside" "$out"
+    out=$(sh_ container run --rm -v "$vdir/swapped:/d" "$IMAGE" cat /d/f 2>&1)
+    check_match "a link to the host is not followed out of the volume" "has no swapped" "$out"
+    out=$(sh_ container create -v "$vdir/sub/../../other:/d" "$IMAGE" true 2>&1)
+    check_match ".. out of the volume is refused" "leaves the volume" "$out"
+
+    # (a container that swaps a link for a directory while others start:
+    # the host is never what is mounted)
+    ( while :; do
+          ln -sfn "$host" "$vdir/race.tmp" && mv -T "$vdir/race.tmp" "$vdir/race"
+          rm -f "$vdir/race"; mkdir -p "$vdir/race"; echo inside > "$vdir/race/f"
+          rm -rf "$vdir/race"
+      done ) &
+    swapper=$!
+    for i in 1 2 3 4 5 6 7 8; do
+        out=$(sh_ container run --rm -v "$vdir/race:/d" "$IMAGE" cat /d/f 2>&1)
+        case "$out" in host) kill $swapper; echo "FAIL: mounted the host's directory" >&2; exit 1 ;; esac
+    done
+    kill $swapper
+    wait $swapper 2> /dev/null || true
+
+    # the volume itself, nested volumes and sub paths still work
+    sh_ volume create pinw > /dev/null
+    out=$(sh_ container run --rm -v pinv:/a -v pinw:/a/w -v "$vdir/sub:/a/sub2" "$IMAGE" sh -c 'echo w > /a/w/x; cat /a/sub2/f /a/sub/f' 2>&1)
+    check "nested volumes, a bind of a place of the first" "inside
+inside" "$out"
+    out=$(sh_ container run --rm --mount "type=volume,src=pinv,dst=/s,subpath=sub" "$IMAGE" cat /s/f 2>&1)
+    check "a sub path of a volume" "inside" "$out"
+    sh_ volume rm -f pinv pinw > /dev/null 2>&1
+}

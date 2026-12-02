@@ -301,6 +301,26 @@ container, and never onto the host's.  A volume at `/var/run/secrets/x` in an im
 to `/run`, another volume under it, and a device and a bind of a plugin
 elsewhere are all accepted: nearly every pod of Kubernetes has that shape.
 
+Sources are another matter, and the engine does not leave them all to the
+runtime.  A bind whose source is a path inside the data directory of a volume
+(`<root>/volumes/NAME/_data/...`: a bind of the user, of CDI, or of a plugin)
+is a place another container that has the volume can change, so a link put in
+the place of a component between the check and the mount would make the bind
+come from outside the volume.  Such a source is looked up inside the volume
+when the container starts (`openat2` with `RESOLVE_IN_ROOT` and
+`RESOLVE_NO_MAGICLINKS` below the data directory, as for the sub path of a
+volume, which podman looks up with `pathrs` and mounts from `/proc/self/fd`)
+and what was found is mounted at `bundle/pin/N`, the source `crun` is given:
+a link, absolute or not, and `..` lead nowhere but inside the volume, and a
+path that leaves the volume by `..` is refused when the container is created.
+The lower layer of an overlay volume (`:O`) inside a volume is looked up the
+same way.  These sources are pinned; the others (a path of the host that is
+not inside a volume, in a bind of the user or of a plugin) are not: the engine
+judges their text only, and the host is the operator's.  Not pinned either:
+the `upperdir` and `workdir` of an overlay volume, the files the engine
+changes itself (`U`, `:z` and `:Z` follow the path as it is), and a `--rootfs`
+inside a volume.
+
 What this does not cover.  The names are those of the root file system when the
 runtime makes the mounts, and the engine does not look at them (another
 container that shares a `--rootfs` directory, or the operator, can make or
@@ -321,7 +341,8 @@ the cgroups path of a container, touch its read-only root, its mounts of images,
 adds, the reserved annotations and what `velarx-caps-core` and `velarx-mcs-core`
 decide, or take the seccomp profile away, by the text of the paths, and the
 answers are held to that by the engine itself, not by the frontend.  It is not
-a claim about where a link leads (above), about the sources of binds, the
+a claim about where a link leads (above), about the sources of binds that are not
+inside a volume (those are pinned, above, by the engine, and not claimed in Lean), the
 numbers of devices or hooks, which are the plugin's.  A plugin answer is read with a cap of 65,536 fields
 in all: every key of a message counts, at every level (list entries, the parts
 of a field that arrives in pieces, groups the decoder skips), and a payload that
