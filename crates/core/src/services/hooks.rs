@@ -254,8 +254,15 @@ impl When {
             }
         }
         if !self.commands.is_empty() {
-            if let Some(cmd) = command {
-                return self.commands.iter().any(|c| c.is_match(cmd));
+            // (a condition like the others: with the other ones all must
+            // hold, and a container with no command matches none)
+            if command.is_some_and(|cmd| self.commands.iter().any(|c| c.is_match(cmd))) {
+                if self.or {
+                    return true;
+                }
+                matches += 1;
+            } else if !self.or {
+                return false;
             }
         }
         matches > 0
@@ -314,58 +321,81 @@ pub fn load(dirs: &[PathBuf]) -> Result<BTreeMap<String, HookFile>, String> {
     Ok(hooks)
 }
 
-/// The annotations of the configuration `spec` of a container.
-pub fn annotations_of(spec: &Value) -> HashMap<String, String> {
-    spec.get("annotations")
-        .and_then(Value::as_object)
-        .map(|o| {
-            o.iter()
-                .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                .collect()
-        })
-        .unwrap_or_default()
+/// What chooses the hooks of hooks.d for a container: its annotations and
+/// its command (the first argument of the process), and whether it has bind
+/// mounts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Chooser {
+    pub annotations: HashMap<String, String>,
+    pub command: Option<String>,
+    pub has_bind_mounts: bool,
 }
 
-/// The annotations of `after` that `before` had with the same value: what
-/// a plugin of NRI that may not add hooks may not use to choose one (an
-/// annotation it set or changed), while the ones it left (a pod's own) and
-/// the ones it removed keep their effect.
-pub fn unchanged(
-    before: &HashMap<String, String>,
-    after: HashMap<String, String>,
-) -> HashMap<String, String> {
-    after
+impl Chooser {
+    /// What the configuration `spec` of a container says now.
+    pub fn of(spec: &Value, has_bind_mounts: bool) -> Chooser {
+        Chooser {
+            annotations: spec
+                .get("annotations")
+                .and_then(Value::as_object)
+                .map(|o| {
+                    o.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            command: spec
+                .pointer("/process/args/0")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            has_bind_mounts,
+        }
+    }
+}
+
+/// The hooks that apply to a container chosen by `by`, in the order of the
+/// lowercase names of their files.
+fn selected<'a>(hooks: &'a BTreeMap<String, HookFile>, by: &Chooser) -> Vec<&'a HookFile> {
+    let mut named: Vec<(&String, &HookFile)> = hooks.iter().collect();
+    named.sort_by_key(|(n, _)| n.to_lowercase());
+    named
         .into_iter()
-        .filter(|(k, v)| before.get(k) == Some(v))
+        .map(|(_, h)| h)
+        .filter(|h| {
+            h.when
+                .matches(&by.annotations, by.command.as_deref(), by.has_bind_mounts)
+        })
         .collect()
 }
 
-/// Add the hooks that apply to the configuration `spec` of a container to
-/// its `hooks`, by the lowercase name of their files; the `precreate` ones
-/// are returned, to be run on the configuration before it is written.  The
-/// hooks that are chosen by annotations are chosen by `annotations`, which
-/// is those of `spec` ([`annotations_of`]) unless the caller holds some
-/// back.
+/// Whether some hook applies to a container chosen by `by`.
+pub fn any_applies(hooks: &BTreeMap<String, HookFile>, by: &Chooser) -> bool {
+    !selected(hooks, by).is_empty()
+}
+
+/// What the hooks that run see of the container and that a plugin of NRI
+/// can change: the environment, the arguments and the annotations of the
+/// configuration (the hooks get its state, and read `config.json`).
+pub fn seen_by_hooks(spec: &Value) -> [Option<Value>; 3] {
+    [
+        spec.pointer("/process/env").cloned(),
+        spec.pointer("/process/args").cloned(),
+        spec.get("annotations").cloned(),
+    ]
+}
+
+/// Add the hooks that apply to a container chosen by `by` to the `hooks` of
+/// its configuration `spec`, by the lowercase name of their files; the
+/// `precreate` ones are returned, to be run on the configuration before it
+/// is written.  `by` is what `spec` says ([`Chooser::of`]) unless the caller
+/// holds some back.
 pub fn inject(
     spec: &mut Value,
     hooks: &BTreeMap<String, HookFile>,
-    has_bind_mounts: bool,
-    annotations: &HashMap<String, String>,
+    by: &Chooser,
 ) -> Vec<HookCommand> {
-    let command = spec
-        .pointer("/process/args/0")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let mut named: Vec<(&String, &HookFile)> = hooks.iter().collect();
-    named.sort_by_key(|(n, _)| n.to_lowercase());
     let mut precreate = Vec::new();
-    for (_, h) in named {
-        if !h
-            .when
-            .matches(annotations, command.as_deref(), has_bind_mounts)
-        {
-            continue;
-        }
+    for h in selected(hooks, by) {
         for stage in &h.stages {
             let key = match stage.as_str() {
                 "precreate" => {
@@ -633,7 +663,7 @@ mod tests {
         let hooks = load(&[a.clone(), b.clone(), d.path().join("missing")]).unwrap();
         assert_eq!(hooks.len(), 2);
         let mut s = spec();
-        let pre = inject(&mut s, &hooks, false, &annotations_of(&spec()));
+        let pre = inject(&mut s, &hooks, &Chooser::of(&spec(), false));
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0].path, "/bin/echo");
         assert_eq!(s["hooks"]["createRuntime"], json!([{"path": "/bin/true"}]));
@@ -649,44 +679,111 @@ mod tests {
         assert!(load(&[a]).is_err());
     }
 
-    /// A hook that annotations choose is not chosen by an annotation that a
-    /// plugin of NRI set or changed when hooks are not allowed; one the
-    /// container had still is.
+    /// What chooses the hooks is read from the configuration as the caller
+    /// has it: the annotations and the command the plugins of NRI left are
+    /// not the ones they set, when the caller holds the first ones.
     #[test]
-    fn a_plugin_does_not_choose_a_hook_by_an_annotation_it_set() {
+    fn the_hooks_are_chosen_by_the_chooser_it_is_given() {
         let d = tempfile::tempdir().unwrap();
-        let file = |name: &str, key: &str| {
+        let file = |name: &str, when: &str| {
             std::fs::write(
                 d.path().join(name),
                 format!(
                     r#"{{"version":"1.0.0","hook":{{"path":"/bin/true"}},
-                    "when":{{"annotations":{{"^{key}$":"^on$"}}}},"stages":["poststop"]}}"#
+                    "when":{when},"stages":["poststop"]}}"#
                 ),
             )
             .unwrap();
         };
-        file("10-pod.json", "io\\\\.example/trace");
-        file("20-plugin.json", "plugin\\\\.io/hook");
+        file(
+            "10-pod.json",
+            r#"{"annotations":{"^io\\.example/trace$":"^on$"}}"#,
+        );
+        file(
+            "20-plugin.json",
+            r#"{"annotations":{"^plugin\\.io/hook$":"^on$"}}"#,
+        );
+        file("30-cmd.json", r#"{"commands":["sleep$"]}"#);
         let hooks = load(&[d.path().to_path_buf()]).unwrap();
-        let before = annotations_of(&spec());
-        let mut after = before.clone();
-        after.insert("plugin.io/hook".into(), "on".into());
-        // allowed: both
-        let mut s = spec();
-        inject(&mut s, &hooks, false, &after);
-        assert_eq!(s["hooks"]["poststop"].as_array().unwrap().len(), 2);
-        // not allowed: the pod's annotation only
-        let mut s = spec();
-        let held = unchanged(&before, after.clone());
-        assert_eq!(held, before);
-        inject(&mut s, &hooks, false, &held);
-        assert_eq!(s["hooks"]["poststop"].as_array().unwrap().len(), 1);
-        // a value a plugin changed does not count, nor does a removed one
-        let mut changed = before.clone();
-        changed.insert("io.example/trace".into(), "off".into());
-        assert!(!unchanged(&before, changed).contains_key("io.example/trace"));
-        let removed: HashMap<_, _> = [("other".to_string(), "x".to_string())].into();
-        assert_eq!(unchanged(&before, removed.clone()), removed);
+        let count = |by: &Chooser| {
+            let mut s = spec();
+            inject(&mut s, &hooks, by);
+            s["hooks"]["poststop"].as_array().map_or(0, Vec::len)
+        };
+        let before = Chooser::of(&spec(), false);
+        // the pod's annotation and the command of the pod
+        assert_eq!(count(&before), 2);
+        assert!(any_applies(&hooks, &before));
+        // what a plugin set (an annotation, a command) chooses a hook where
+        // the caller lets the container say it
+        let mut set = spec();
+        set["annotations"]["plugin.io/hook"] = json!("on");
+        assert_eq!(count(&Chooser::of(&set, false)), 3);
+        let mut other = spec();
+        other["process"]["args"] = json!(["/bin/sh"]);
+        assert_eq!(count(&Chooser::of(&other, false)), 1);
+        // (and a hook of the pod that a plugin silenced stays chosen when the
+        // caller holds the first chooser)
+        let mut silenced = spec();
+        silenced["annotations"] = json!({});
+        silenced["process"]["args"] = json!(["/bin/sh"]);
+        assert_eq!(count(&Chooser::of(&silenced, false)), 0);
+        assert!(!any_applies(&hooks, &Chooser::of(&silenced, false)));
+        assert_eq!(count(&before), 2);
+    }
+
+    /// What the hooks that run see of the container: the environment, the
+    /// arguments and the annotations, and nothing else.
+    #[test]
+    fn what_the_hooks_see_is_the_environment_the_arguments_and_the_annotations() {
+        let mut base = spec();
+        base["process"]["env"] = json!(["PATH=/bin"]);
+        let seen = seen_by_hooks(&base);
+        let mut env = base.clone();
+        env["process"]["env"] = json!(["PATH=/bin", "A=1"]);
+        let mut args = base.clone();
+        args["process"]["args"] = json!(["x"]);
+        let mut annotations = base.clone();
+        annotations["annotations"]["k"] = json!("v");
+        for (what, changed) in [("env", env), ("args", args), ("annotations", annotations)] {
+            assert_ne!(seen_by_hooks(&changed), seen, "{what}");
+        }
+        let mut other = base.clone();
+        other["linux"] = json!({"devices": []});
+        other["mounts"] = json!([{"destination": "/x"}]);
+        assert_eq!(seen_by_hooks(&other), seen);
+    }
+
+    /// The conditions of a file of version 1 all hold; the command is one
+    /// of them, as are the others.
+    #[test]
+    fn the_command_is_one_of_the_conditions_that_all_hold() {
+        let h = parse(
+            br#"{"version":"1.0.0","hook":{"path":"/bin/true"},
+            "when":{"always":true,"commands":["sleep$"]},"stages":["poststart"]}"#,
+        )
+        .unwrap();
+        let none = HashMap::new();
+        assert!(h.when.matches(&none, Some("/usr/bin/sleep"), false));
+        assert!(!h.when.matches(&none, Some("/bin/sh"), false));
+        assert!(!h.when.matches(&none, None, false));
+        let h = parse(
+            br#"{"version":"1.0.0","hook":{"path":"/bin/true"},
+            "when":{"hasBindMounts":true,"commands":["sleep$"]},"stages":["poststart"]}"#,
+        )
+        .unwrap();
+        assert!(h.when.matches(&none, Some("/usr/bin/sleep"), true));
+        assert!(!h.when.matches(&none, Some("/usr/bin/sleep"), false));
+        assert!(!h.when.matches(&none, Some("/bin/sh"), true));
+        let h = parse(
+            br#"{"version":"1.0.0","hook":{"path":"/bin/true"},
+            "when":{"annotations":{"^a$":"^b$"},"commands":["sleep$"]},"stages":["poststart"]}"#,
+        )
+        .unwrap();
+        let ann: HashMap<String, String> = [("a".to_string(), "b".to_string())].into();
+        assert!(h.when.matches(&ann, Some("/usr/bin/sleep"), false));
+        assert!(!h.when.matches(&none, Some("/usr/bin/sleep"), false));
+        assert!(!h.when.matches(&ann, Some("/bin/sh"), false));
     }
 
     /// A precreate hook has the limit of open files the engine's user gave,

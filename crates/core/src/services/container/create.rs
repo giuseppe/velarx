@@ -1382,7 +1382,14 @@ impl ContainerService {
         }
         // What the plugins of NRI asked for, before the OCI hooks of the
         // engine (the order of CRI-O).
-        let mut hook_annotations = crate::services::hooks::annotations_of(&spec_value);
+        let has_bind_mounts = !req.volumes.is_empty()
+            || !req.mount.is_empty()
+            || !req.bind_mounts.is_empty()
+            || !req.image_mounts.is_empty();
+        // (what chooses the hooks of hooks.d, and what they see: before the
+        // plugins)
+        let mut chosen = crate::services::hooks::Chooser::of(&spec_value, has_bind_mounts);
+        let seen_before = crate::services::hooks::seen_by_hooks(&spec_value);
         if let Some(nri) = &req.nri {
             // (the links of the image, which the paths of the plugins are
             // followed through; a container of a directory has none)
@@ -1400,15 +1407,12 @@ impl ContainerService {
                 &mut spec_value,
             )
             .await?;
-            // A hook of hooks.d is chosen by the annotations; plugins that
-            // may not add hooks may not choose one either, so they count
-            // for it as they were before the plugins: unchanged ones only.
-            let now = crate::services::hooks::annotations_of(&spec_value);
-            hook_annotations = if self.nri_policy.allow_hooks {
-                now
-            } else {
-                crate::services::hooks::unchanged(&hook_annotations, now)
-            };
+            // A hook of hooks.d is chosen by the annotations and the command;
+            // plugins that may not add hooks may not choose one either (nor
+            // silence one), so the container as it was before them chooses.
+            if self.nri_policy.allow_hooks {
+                chosen = crate::services::hooks::Chooser::of(&spec_value, has_bind_mounts);
+            }
         }
 
         // The OCI hooks of the hooks.d directories that apply.
@@ -1417,16 +1421,22 @@ impl ContainerService {
         )?)
         .map_err(ContainerError::InvalidArgument)?;
         if !hooks.is_empty() {
-            let has_bind_mounts = !req.volumes.is_empty()
-                || !req.mount.is_empty()
-                || !req.bind_mounts.is_empty()
-                || !req.image_mounts.is_empty();
-            let precreate = crate::services::hooks::inject(
-                &mut spec_value,
-                &hooks,
-                has_bind_mounts,
-                &hook_annotations,
-            );
+            // The hooks that run read the environment, the arguments and the
+            // annotations of the container (its state and its config.json),
+            // which cannot be held back from them: where plugins may not
+            // add hooks, they may not change what a hook that runs reads.
+            if req.nri.is_some()
+                && !self.nri_policy.allow_hooks
+                && crate::services::hooks::any_applies(&hooks, &chosen)
+                && crate::services::hooks::seen_by_hooks(&spec_value) != seen_before
+            {
+                return Err(ContainerError::InvalidArgument(
+                    "NRI plugins changed the environment, the arguments or the annotations of a \
+                     container that hooks of hooks.d run for, and nri.allow_hooks is off"
+                        .into(),
+                ));
+            }
+            let precreate = crate::services::hooks::inject(&mut spec_value, &hooks, &chosen);
             if !precreate.is_empty() {
                 let (hooks_dir, mut v) = (bundle_path.clone(), spec_value);
                 spec_value = tokio::task::spawn_blocking(move || {

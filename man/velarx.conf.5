@@ -323,9 +323,9 @@ What the engine lets the NRI plugins of
 .BR velarx\-cri
 change in a container:
 .B allow_hooks
-(OCI hooks a plugin adds, on by default; when off, a plugin does not choose a hook of
+(OCI hooks a plugin adds, on by default; when off, a plugin does not choose or silence a hook of
 .B hooks.d
-by an annotation it set either) and
+and does not change the environment, arguments or annotations of a container such a hook runs for) and
 .B allow_seccomp
 (a plugin may replace the seccomp profile of a container, never remove
 it; off by default).  The other rules of what a plugin may change are not

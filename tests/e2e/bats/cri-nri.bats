@@ -317,15 +317,35 @@ hook_file () {
     cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
 }
 
-@test "without allow_hooks a plugin does not choose a hook of hooks.d, the container's own annotations still do" {
+@test "without allow_hooks a plugin does not choose a hook of hooks.d, nor change what the hook that runs reads" {
     hook_file own '^io\\.example/trace$' '^on$'
     engine_with "hooks_dir = [\"$WORKDIR/hooks.d\"]" "allow_hooks = false"
     wait_plugin 10-logger
-    rm -f "$WORKDIR/chosen.ran"
-    run_ctr hk2 main '' '{"io.example/trace": "on"}'
+    rm -f "$WORKDIR/chosen.ran" "$WORKDIR/own.ran"
+    # (the hook the annotation of the plugin chooses is not chosen: it does not run, and nothing
+    # of what the hooks read is changed for the others)
+    run_ctr hk2 main
     check "run" 0 $?
     check "the hook the plugin's annotation chooses did not run" "" "$([ -e "$WORKDIR/chosen.ran" ] && echo yes)"
-    check "the hook the container's annotation chooses ran" yes "$([ -e "$WORKDIR/own.ran" ] && echo yes)"
+    check "nor the hook of the container's own annotation, which it does not have" "" "$([ -e "$WORKDIR/own.ran" ] && echo yes)"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    # a hook that the container's own annotation chooses reads its environment and annotations,
+    # which the plugin (it adds a variable and an annotation) would change: the creation is refused
+    pod_json hk3 '{}'
+    ctr_json main '{"io.example/trace": "on"}'
+    pod=$(cc runp "$WORKDIR/hk3.pod.json")
+    cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/hk3.pod.json" > /dev/null
+    check "the creation fails" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "the error says what the plugins changed" "NRI plugins changed the environment, the arguments or the annotations of a container that hooks of hooks.d run for" \
+        "$(cat "$WORKDIR/crictl.err")"
+    check "the hook did not run" "" "$([ -e "$WORKDIR/own.ran" ] && echo yes)"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    # with hooks allowed it runs, with what the plugin set
+    engine_with "hooks_dir = [\"$WORKDIR/hooks.d\"]" "allow_hooks = true"
+    wait_plugin 10-logger
+    run_ctr hk4 main '' '{"io.example/trace": "on"}'
+    check "run" 0 $?
+    check "the hook ran" yes "$([ -e "$WORKDIR/own.ran" ] && echo yes)"
     cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
 }
 

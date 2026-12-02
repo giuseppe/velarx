@@ -44,7 +44,8 @@
 -- and the lookup is not modelled: an adversarial image is tested, not proved); that the name of an
 -- RDT group is a plain name (the model has no such field); that the CDI devices a plugin names are
 -- made before the check and that what they add is judged too (the model has no CDI); which hooks of
--- hooks.d an annotation chooses (that is the engine's, after the plugins); that the shell converts
+-- hooks.d are chosen, and that a plugin does not change what a hook that runs reads (that is the
+-- engine's, after the plugins); that the shell converts
 -- the protobuf of a plugin and the OCI spec of the engine to the model and
 -- back faithfully; that `Facts` says what is true of the container; the order of the mounts (they
 -- are sorted by depth after the edits).
