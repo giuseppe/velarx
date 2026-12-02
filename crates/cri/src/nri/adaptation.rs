@@ -861,76 +861,6 @@ fn varint(bytes: &mut &[u8]) -> Option<u64> {
     None
 }
 
-/// Whether the longest well formed beginning of `bytes`, a payload that is
-/// no message from end to end (a string, bytes, a packed list), has more
-/// than `left` fields, which each count as one; where it stops being well
-/// formed the decoder reads no more of it (a string is never decoded), so
-/// what is after counts for nothing.  What the decoder keeps of such a
-/// payload is bounded by its size, and the payload by the message.
-fn crowded_prefix(mut bytes: &[u8], left: &mut usize) -> bool {
-    let mut groups = 0usize;
-    while !bytes.is_empty() {
-        let Some(key) = varint(&mut bytes) else {
-            return false;
-        };
-        let read = match key & 7 {
-            0 => varint(&mut bytes).map(|_| ()),
-            1 => bytes.get(8..).map(|r| bytes = r),
-            5 => bytes.get(4..).map(|r| bytes = r),
-            2 => varint(&mut bytes)
-                .and_then(|n| usize::try_from(n).ok())
-                .and_then(|n| bytes.get(n..))
-                .map(|r| bytes = r),
-            3 => {
-                groups += 1;
-                (groups <= MAX_GROUPS).then_some(())
-            }
-            4 => groups.checked_sub(1).map(|g| groups = g),
-            _ => None,
-        };
-        if read.is_none() {
-            return false;
-        }
-        match left.checked_sub(1) {
-            Some(rest) => *left = rest,
-            None => return true,
-        }
-    }
-    false
-}
-
-/// Whether `payload` is a protobuf message from end to end: every key and
-/// length is well formed and in range, and every group that is opened is
-/// closed (no deeper than [`MAX_GROUPS`]).  A string that merely starts with
-/// bytes that look like a key is not one.
-fn whole_message(mut payload: &[u8]) -> bool {
-    let mut groups = 0usize;
-    while !payload.is_empty() {
-        let Some(key) = varint(&mut payload) else {
-            return false;
-        };
-        let skipped = match key & 7 {
-            0 => varint(&mut payload).map(|_| ()),
-            1 => payload.get(8..).map(|r| payload = r),
-            5 => payload.get(4..).map(|r| payload = r),
-            2 => varint(&mut payload)
-                .and_then(|n| usize::try_from(n).ok())
-                .and_then(|n| payload.get(n..))
-                .map(|r| payload = r),
-            3 => {
-                groups += 1;
-                (groups <= MAX_GROUPS).then_some(())
-            }
-            4 => groups.checked_sub(1).map(|g| groups = g),
-            _ => None,
-        };
-        if skipped.is_none() {
-            return false;
-        }
-    }
-    groups == 0
-}
-
 fn crowded_in(mut bytes: &[u8], depth: usize, left: &mut usize) -> bool {
     if depth > MAX_DEPTH {
         return true;
@@ -967,13 +897,13 @@ fn crowded_in(mut bytes: &[u8], depth: usize, left: &mut usize) -> bool {
                     return false;
                 };
                 bytes = &bytes[n..];
-                if whole_message(payload) {
-                    if crowded_in(payload, depth + 1, left) {
-                        return true;
-                    }
-                } else if crowded_prefix(payload, left) {
-                    // (a string, bytes, or a packed list of numbers: not
-                    // nested; what the decoder reads of it is counted)
+                // (a payload that is no message from end to end is a string,
+                // bytes or a packed list, or a message the decoder fails on
+                // after it decoded what is before the first malformed byte:
+                // it is read as far as it is well formed, and what was read
+                // counts; a string is never decoded, so what is after counts
+                // for nothing)
+                if crowded_in(payload, depth + 1, left) {
                     return true;
                 }
             }
@@ -1372,6 +1302,27 @@ mod tests {
         assert!(crowded(&created(adjust)));
     }
 
+    /// A message the decoder fails on only after it decoded a whole
+    /// sub-message before the malformed byte: the sub-message counts.
+    #[test]
+    fn a_crowded_message_before_a_malformed_byte_is_crowd() {
+        let linux = p::LinuxContainerAdjustment {
+            devices: vec![p::LinuxDevice::default(); MAX_FIELDS * 2],
+            ..Default::default()
+        };
+        let adjust = p::ContainerAdjustment {
+            linux: Some(linux),
+            ..Default::default()
+        };
+        let mut payload = adjust.encode_to_vec();
+        payload.push(0x07);
+        // (the field `adjust` of the answer, 4 MB long, that is no message)
+        let mut answer = vec![0x0a];
+        prost::encode_length_delimiter(payload.len(), &mut answer).unwrap();
+        answer.extend(payload);
+        assert!(crowded(&answer));
+    }
+
     #[test]
     fn the_start_of_a_group_does_not_hide_the_entries_after_it() {
         // (the decoder skips a group it does not know and goes on: bytes
@@ -1394,7 +1345,7 @@ mod tests {
     #[test]
     fn deep_groups_after_empty_entries_do_not_hide_the_entries() {
         // (a run of two-byte empty entries, and then groups nested deeper
-        // than `whole_message` reads, closed or not: the payload is no
+        // than the decoder reads, closed or not: the payload is no
         // message to it, and the entries are what the decoder expands)
         let entries = 200_000;
         let run = [0x0a, 0x00].repeat(entries);
