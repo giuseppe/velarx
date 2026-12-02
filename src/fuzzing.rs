@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 37] = [
+pub const TARGETS: [&str; 38] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -49,6 +49,7 @@ pub const TARGETS: [&str; 37] = [
     "net_text",
     "cni",
     "tenants",
+    "nri_links",
 ];
 
 /// Run the target `name` on `data`; false for a name that is no target.
@@ -91,6 +92,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "net_text" => net_text(data),
         "cni" => cni(data),
         "tenants" => tenants(data),
+        "nri_links" => nri_links(data),
         _ => return false,
     }
     true
@@ -1519,4 +1521,89 @@ pub fn tenants(data: &[u8]) {
         behind == core::Verdict::StoreBehind,
         recorded.store == found && (journal.len() as u64) < recorded.generation
     );
+}
+
+/// The links of an image that a plugin's path goes through
+/// (`ImageTree::first_link`): the input chooses the entries of a small
+/// image (directories, files and links, in names of a small set, to targets
+/// of text) and a path, and what is told is checked against the image: a
+/// path is judged whether or not the image has its names, the link told is
+/// the first one on the way, and every name before it is a directory.
+pub fn nri_links(data: &[u8]) {
+    use velarx_fuse::view::{ImageTree, MAX_LINK_DEPTH};
+    use velarx_storage::{Toc, TocEntry, TocEntryType};
+    const NAMES: [&str; 8] = ["a", "b", "proc", "sys", "..", ".", "", "x"];
+    let Some((&count, rest)) = data.split_first() else {
+        return;
+    };
+    let name = |b: u8| NAMES[usize::from(b) % NAMES.len()];
+    let mut entries: Vec<TocEntry> = Vec::new();
+    let mut made = std::collections::BTreeSet::new();
+    let (made_by, path_bytes) = rest.split_at(rest.len().min(usize::from(count) * 3));
+    for c in made_by.chunks_exact(3) {
+        // (a name of two parts below a directory of the first, which is
+        // made first; `.`, `..` and empty names are not names of an image)
+        let (first, second) = (name(c[0]), name(c[1]));
+        if [first, second]
+            .iter()
+            .any(|n| matches!(*n, "." | ".." | ""))
+        {
+            continue;
+        }
+        if made.insert(first.to_string()) {
+            entries.push(TocEntry::new(first.to_string(), TocEntryType::Dir));
+        }
+        let path = format!("{first}/{second}");
+        if made.insert(path.clone()) {
+            let kind = match c[2] % 3 {
+                0 => TocEntryType::Dir,
+                1 => TocEntryType::Reg,
+                _ => TocEntryType::Symlink,
+            };
+            let mut e = TocEntry::new(path, kind);
+            if kind == TocEntryType::Symlink {
+                e.link_name = Some(format!("/{}", name(c[2] / 3)));
+            }
+            entries.push(e);
+        }
+    }
+    let toc = Toc {
+        version: 1,
+        entries,
+        tar_split_digest: None,
+    };
+    let Ok(tree) = velarx_fuse::MergedView::new(&[&toc]) else {
+        return;
+    };
+    let names: Vec<&str> = path_bytes.iter().take(80).map(|b| name(*b)).collect();
+    let path = format!("/{}", names.join("/"));
+    let judged = names.iter().any(|n| matches!(*n, "." | ".."))
+        || names.iter().filter(|n| !n.is_empty()).count() > MAX_LINK_DEPTH;
+    match tree.first_link(&path) {
+        Err(_) => assert!(judged, "{path}: refused for nothing"),
+        Ok(None) => {}
+        Ok(Some(link)) => {
+            assert!(!judged, "{path}");
+            let clean: Vec<&str> = names.iter().copied().filter(|n| !n.is_empty()).collect();
+            assert!(
+                format!("/{}", clean.join("/")).starts_with(&link),
+                "{path}: {link}"
+            );
+            // (the node is a link, and no name before it is one)
+            let is_link = |p: &str| {
+                tree.resolve(p)
+                    .and_then(|id| tree.node(id))
+                    .is_some_and(|n| n.entry.entry_type == TocEntryType::Symlink)
+            };
+            assert!(is_link(&link), "{path}: {link}");
+            let mut before = String::new();
+            for n in link.split('/').filter(|n| !n.is_empty()) {
+                if is_link(&before) && !before.is_empty() {
+                    panic!("{path}: {before} is a link before {link}");
+                }
+                before.push('/');
+                before.push_str(n);
+            }
+        }
+    }
 }

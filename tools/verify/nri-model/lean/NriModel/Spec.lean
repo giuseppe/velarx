@@ -40,20 +40,22 @@
 -- that it is not negative, the range of the OOM score, the text of a refusal); the text of a path
 -- (its cleaning, a NUL byte the runtime would end it at, a `.` or `..` component the Rust policy
 -- refuses: a path of the model is a list of names);
--- that a path is as the plugin wrote it or as the symbolic links of the image or of the directory of
--- a `--rootfs` container lead it (the engine looks the links up, in the layers or name by name in
--- the directory as it is when the plugins are judged, and the Rust policy judges both places; a
--- path of the model is the one place, and the lookup is not modelled: an adversarial image or
--- directory is tested, not proved; a link another container or the operator makes in a shared
--- directory after the plugins were judged is not seen; the walk follows no link at or under a mount
--- of the container, which the runtime makes over what the image holds, and takes at most 4096
--- links; in a directory it refuses to go into another mount of the file system); that a mount the
+-- that no name of a path of a mount or of a device is a symbolic link of the image or of the
+-- directory of a `--rootfs` container (the engine looks the names up one at a time, in the layers
+-- or below a descriptor of the directory, and follows no link: where a link would lead is not
+-- computed and not modelled, so the paths of the model are the places the Rust policy judges as
+-- text, and the policy is not proved to refuse a path through a link: an adversarial image or
+-- directory is tested; a path of more than 64 names, a name the engine cannot read and a directory
+-- of another mount than the root's are refused; a link made after the plugins were judged, by
+-- another container that shares the directory, by the operator, or by the container itself in its
+-- writable layer after a first run, is not seen; a mount of the container itself that is at a path
+-- with a link in it closes the mounts and devices of the adjustment altogether); that a mount the
 -- container has is removed only when no mount or device is under it (the model has no such
 -- dependency of one mount on another); that the name of an
 -- RDT group is a plain name, not a file of resctrl and not an existing group when schemata are
--- written (and that a new group that gets schemata is named for its container, that the name
--- the engine writes is a name of resctrl, that the group is removed with the container, or that
--- the names of resctrl could be read), that the supplementary groups are not added to, and that nothing is
+-- written (and that a new group, with schemata or without, is named for its container, that the
+-- name the engine writes is a name of resctrl, that the group is removed with the container, or
+-- that the names of resctrl could be read), that the supplementary groups are not added to, and that nothing is
 -- mounted under a mount that can hold links, that no mount or device the container has is put
 -- under such a mount of the adjustment, or under a link of /dev, and that an adjustment has at
 -- most 4096 mounts and devices (the model has no such fields, no mount types and no sizes); that

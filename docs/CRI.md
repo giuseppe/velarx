@@ -241,7 +241,9 @@ infra container of a pod is not a container of NRI.
 
 Plugins are code of the node, as OCI hooks are, and these rules are not a
 sandbox against a malicious one: they keep what `velarx` states of a
-container true after any plugin, and a plugin that breaks one fails the
+container true after any plugin (its namespaces, its mounts of images, `/proc`
+and `/sys`, the device cgroup that allows exactly the nodes added, the
+seccomp profile), and a plugin that breaks one fails the
 creation loudly (`InvalidArgument`: `NRI plugin 10-foo: namespaces cannot be
 adjusted`).  At a creation the engine checks the answers itself, whatever
 the frontend sends it.  The changes of a running container that a plugin
@@ -255,9 +257,9 @@ not a container of another frontend.
 | annotations | allowed, but `run.oci.`, `io.velarx.` and `org.criu.` (also removing them) |
 | environment, arguments, I/O priority, scheduler, rlimits, OOM score | allowed |
 | CDI devices | allowed; the engine resolves the names with its own trust check, applies them first, and holds what they add (mounts, devices, hooks, an RDT group) to the rules of this table, as what the plugin adds itself |
-| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte, at most 128 bytes, not a file of resctrl (`info`, `tasks`, ...); schemata (also `l3CacheSchema` and `memBwSchema` of a CDI device) are never written to a group that exists (the engine reads the names where `/proc/self/mountinfo` says resctrl is mounted, and refuses schemata for a named group when it cannot read them) or to `/`, even when the pod's own CDI device chose that group; a new group that gets schemata is named for its container (`gold` becomes `gold-<container id>`, judged as a name of resctrl, at most 255 bytes), so two containers created at the same time that ask for `gold` have a group each; the engine removes the groups named for a container when the container is deleted (the OCI runtime removes only a group it named itself), so the classes of service of the node do not run out |
-| paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices (and the removal of a mount) have no `.` or `..` component, and are also checked where the symbolic links of the root file system (the image, or the directory of `--rootfs`) lead them |
-| mounts | `bind` and `tmpfs`; a mount the container has is removed only when no mount or device node is under it (a plugin that removes `/dev` would have `/dev/pts` and the nodes made in the `/dev` of the image, whose links the rules do not follow); a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged; none (and no device node) under another mount that can hold links (a bind mount wherever it is, also one at `/dev`, `/dev/pts`, `/proc`, a volume, whatever is at `/dev/shm`; not a fresh `tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`; one of the container or of the plugin) or at or under `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/core`; and no mount or device node of the container itself under a mount that a plugin or a CDI device adds and that can hold links (the runtime makes the shallower mount first); at most 4096 mounts and devices in one adjustment |
+| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte, at most 128 bytes, not a file of resctrl (`info`, `tasks`, ...); schemata (also `l3CacheSchema` and `memBwSchema` of a CDI device) are never written to a group that exists (the engine reads the names where `/proc/self/mountinfo` says resctrl is mounted, and refuses schemata for a named group when it cannot read them) or to `/`, even when the pod's own CDI device chose that group; a new group (one resctrl does not have, whether it gets schemata or not) is named for its container (`gold` becomes `gold-<container id>`, judged as a name of resctrl, at most 255 bytes), so two containers created at the same time that ask for `gold` have a group each, and a plugin that asks for `foo-<id of another container>` gets `foo-<id of another container>-<its own id>`, which the other container's removal does not take; a group that exists and gets no schemata is joined as it is; the engine removes the groups named `-<id>` when the container with that id is deleted (the OCI runtime removes only a group it named itself), so the classes of service of the node do not run out |
+| paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices (and the removal of a mount) have no `.` or `..` component, and no name of them is a symbolic link of the root file system (the image, or the directory of `--rootfs`): the rule `a mount or a device cannot be at a path that has a symbolic link of the image in it` names the link (`/mnt/data/x: /mnt/data is a symbolic link`); a plugin names the real path |
+| mounts | `bind` and `tmpfs`; a mount the container has is removed only when no mount or device node is under it (a plugin that removes `/dev` would have `/dev/pts` and the nodes made in the `/dev` of the image); a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged; none (and no device node) under another mount that can hold links (a bind mount wherever it is, also one at `/dev`, `/dev/pts`, `/proc`, a volume, whatever is at `/dev/shm`; not a fresh `tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`; one of the container or of the plugin) or at or under `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/core`; and no mount or device node of the container itself under a mount that a plugin or a CDI device adds and that can hold links (the runtime makes the shallower mount first); at most 4096 mounts and devices in one adjustment |
 | OCI hooks | allowed when `[nri] allow_hooks` (default true); with it off, a hook of `hooks.d` is chosen by the annotations, the command and the bind mounts the container had before the plugins, so a plugin neither selects a hook nor silences one, and a plugin may not change the environment, the arguments, the annotations, the mounts or the devices of a container that a hook of `hooks.d` runs for |
 | devices | block and character nodes with their numbers; the deny-all rule of the device cgroup stays; its rules cannot be changed |
 | resources | CPU, memory, pids, hugepages (with the `hugetlb` controller); cgroup v2 files of `cpu`, `cpuset`, `memory`, `io`, `pids`, `hugetlb`; no `blockio_class` or `rdt_class` |
@@ -266,45 +268,71 @@ not a container of another frontend.
 | namespaces, the cgroups path | refused |
 
 The paths of mounts and devices are looked up in the root file system before
-they are judged: the runtime follows its symbolic links when it makes a mount
-or a node, so a link of an adversarial image (`/data` to `/proc`, or to a mount
-of the image) cannot take a mount or a device where the rules say none may be.
-For an image the links are followed in the layers, which is what the runtime
-finds in the root file system when the container is created.  For a container
-made of a directory (`--rootfs`) they are followed in the directory itself,
-name by name below a descriptor of it (an absolute target restarts at the
-directory, a `..` stays in it, at most 40 links, never out of the directory),
-and a name the directory does not hold is kept as written; this is exact for
-what the directory holds when the plugins are judged, and no more: another
-container that shares the directory (or the operator) can make or replace a
-link afterwards, before the runtime makes the mounts, and the engine does not
-look again (a container cannot do it to itself: the runtime makes the mounts
-of the container before its process runs, and a container of an overlay
-(`PATH:O`) starts with an empty upper layer, so the links of the directory
-below are what is judged).  The links are followed only where the
-root file system shows them as the runtime will: the runtime makes the mounts
-of the container (`/proc`, `/sys`, `/dev`, the volumes, the bind mounts, the
-mounts of the image, those of the plugins and of CDI devices) over the root
-file system, so what the image holds under one is hidden.  A walk follows no
-link at or under such a place (a link that leads to it is followed, and the
-walk stops there): the rest of the path is text, which the rules judge as it
-says.  Without this an image with `x` to `/proc/sys`, and below its `/proc` a
-link `sys` to `/ok`, would make a plugin's mount at `/x/kernel` look like one
-at `/ok/kernel`, where the runtime goes to the real `/proc/sys/kernel`.  A walk
-takes at most 4096 links in all (per pass: one for where the links lead the
-mounts of the container, one for the paths), and more is refused.  In a
-directory of `--rootfs` a walk that comes to a directory of another mount than
-the directory's own is refused (the overlay of `PATH:O` does not show what is
-mounted under its lower directory, and a mount of the directory is not what an
-image holds), unless that is the place of a mount of the container.  The
-contents of volumes and of mounts of the container are not looked into.  A path that has a `.` or a
-`..` component is refused rather than judged, because the runtime follows the
-links on the way before it applies a `..`; a path the links of the image loop
-in, one through a link whose target is not UTF-8, one through a file or directory the
-engine cannot read and a directory that cannot be opened are refused too.  The links inside a mount of the
-container (a volume, a bind mount of a plugin, the links the runtime makes in
-`/dev`) cannot be looked up, so nothing is mounted under such a mount.  A hook
-is a path of the host, which the image does not hold.  Outside NRI nothing changes:
+they are judged, and the rule is plain: a path is accepted only when no name of
+it is a symbolic link, so that what the text says is where the runtime goes.
+The runtime follows the links of the root file system as it makes a mount or a
+node, and in the order it makes them (a link that leads into a directory that
+holds a link, a `..` after a link, a link below a mount), so the engine does not
+try to say where a link leads: it looks at the names of the clean path one at a
+time and refuses the path at the first link, naming it (an image whose `/data` is a
+link to `/proc`; a plugin that writes `/var/run/x` where `/var/run` is a link
+to `/run`).  For an image the names are looked up in its layers, which is
+what the runtime finds in the root file system when the container is created.
+For a container made of a directory (`--rootfs`) they are looked up in the
+directory itself, one name at a time below a descriptor of it, never at a path,
+so nothing is followed out of it and a magic link is never opened.  A path that
+has a `.` or a `..` component, one of more than 64 names, one through a name the
+engine cannot read, and (in a directory) one that goes into a directory of
+another mount than the directory's own are refused (the overlay of `PATH:O`
+does not show what is mounted under its lower directory, and the kernel must
+tell the mount of a directory, or the path is refused).  The same holds for the
+paths of what a CDI device adds and for the removal of a mount.  What the image
+does not hold (the place of a mount, a directory the runtime makes) has no link.
+When a mount of the container itself (a volume, a mount of an image, `/proc`,
+`/sys`; not a bind of a file, such as `/etc/resolv.conf`, which images often have as
+a link) is at a path that has a link in it, it is not where its text says and
+the text of no other path can be judged against it: no mount or device of the
+adjustment is accepted then (an image whose `/proc` is a link, or a volume at
+`/var/run/x` when `/var/run` is a link, is no image for plugins that mount).  An
+adjustment that adds, removes or sets no mount or device, and names no CDI
+device, is not looked at.  At most four creations look names up at once.
+
+What this does not cover.  The names are those of the root file system when the
+plugins are judged, and no more: another container that shares the directory (or
+the operator) can make or replace a link afterwards, before the runtime makes
+the mounts, and the engine does not look again; and a container that has run
+keeps what it wrote in its writable layer, which the engine does not look at
+(the walk is of the image or of the directory, not of the upper layer): on a
+restart the mounts of the plugins are made as at the creation, where a link that
+the container left in its writable layer may take one of them to another place
+of the container's own root file system (the runtime resolves it inside that
+root, never out of it), so "a container cannot do it to itself" holds for the
+first start only (a container of an overlay `PATH:O` starts with an empty upper
+layer, and a first start has no links the container made).  The engine does not
+look again at a restart because the answers of the plugins are not kept: the
+mounts of the first creation are what the runtime makes again.  The contents of
+volumes and of mounts of the container are not looked into, so nothing is
+mounted under a mount that can hold links (a volume, a bind mount, the links the
+runtime makes in `/dev`).  A hook is a path of the host, which the image does not
+hold.
+
+What the rules are not.  They are not a sandbox.  A bind mount may have any path
+of the host as its source (an absolute path is all that is asked: a plugin can
+bind `/` of the host into the container), a device node any major and minor (the
+device cgroup then allows exactly that device), and `allow_hooks`, on by
+default, lets a plugin add OCI hooks that run on the host as root.  A plugin
+that is malicious, as opposed to buggy, is a plugin that can reach the host
+through those, and an operator who does not trust a plugin does not run it (or
+turns `allow_hooks` off, and still trusts it with the sources of its binds).
+What holds is that no plugin changes the namespaces or the cgroups path of a
+container, touches its read-only root, its mounts of images, `/proc` and `/sys`
+(unless privileged), the device cgroup beyond the nodes it adds, the reserved
+annotations and what `velarx-caps-core` and `velarx-mcs-core` decide, or takes
+the seccomp profile away, whatever it answers; and that the answers are held to
+that by the engine itself, not by the frontend.  A plugin answer is read with a
+cap of 65,536 fields in all (every field of the message counts, at every level:
+list entries, strings of lists, the parts of a field that arrives in pieces and
+groups the decoder skips), and refused above it.  Outside NRI nothing changes:
 the hooks of `hooks.d` are chosen by all the annotations of the container, as
 before, and the request of a user is not judged by these rules.
 

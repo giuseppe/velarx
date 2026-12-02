@@ -387,96 +387,50 @@ mod tests {
     }
 
     #[test]
-    fn test_lead_follows_the_links_of_the_image_into_a_path() {
+    fn test_first_link_finds_a_link_among_the_names_of_a_path() {
         let link = |name: &str, to: &str| {
             let mut l = e(name, TocEntryType::Symlink);
             l.link_name = Some(to.into());
             l
         };
-        let l = toc(vec![
+        let mut deep = String::new();
+        let mut entries = vec![
             e("usr", TocEntryType::Dir),
             e("usr/lib", TocEntryType::Dir),
             e("etc", TocEntryType::Dir),
+            e("etc/file", TocEntryType::Reg),
             link("alias", "/proc"),
             link("etc/up", "../usr/lib"),
-            link("lib", "/usr/lib"),
             link("self", "self"),
-            link("tail", "/nosuch/dir"),
-            // (a target that is not UTF-8 reads with U+FFFD in it)
-            link("bad", "/\u{FFFD}/x"),
-        ]);
-        use crate::view::ImageTree;
+            link("usr/lib/l", "/nowhere"),
+        ];
+        for i in 0..70 {
+            deep.push_str(&format!("d{i}/"));
+            entries.push(e(deep.trim_end_matches('/'), TocEntryType::Dir));
+        }
+        let l = toc(entries);
+        use crate::view::{ImageTree, MAX_LINK_DEPTH};
         let t = crate::MergedView::new(&[&l]).unwrap();
-        let lead = |p: &str| t.lead(p, &Default::default(), &mut 4096);
-        // a link in the middle or at the end, and what follows it is text
-        assert_eq!(lead("/alias/sys").as_deref(), Some("/proc/sys"));
-        assert_eq!(lead("/alias").as_deref(), Some("/proc"));
-        assert_eq!(lead("/etc/up/x/y").as_deref(), Some("/usr/lib/x/y"));
-        assert_eq!(lead("/lib/../../etc/up").as_deref(), Some("/usr/lib"));
-        assert_eq!(lead("/tail/x").as_deref(), Some("/nosuch/dir/x"));
-        // a path with no link is cleaned, `..` stays in the root
-        assert_eq!(lead("/usr//lib/./x/../y").as_deref(), Some("/usr/lib/y"));
-        assert_eq!(lead("/../../etc").as_deref(), Some("/etc"));
-        // (`..` after a link goes up from where the link leads)
-        assert_eq!(lead("/lib/../etc/up").as_deref(), Some("/usr/etc/up"));
-        assert_eq!(lead("/nosuch/alias").as_deref(), Some("/nosuch/alias"));
-        assert_eq!(lead("/").as_deref(), Some("/"));
-        assert_eq!(lead("/self"), None);
-        assert_eq!(lead("/bad/y"), None);
-        assert_eq!(lead("/bad"), None);
-    }
-
-    #[test]
-    fn test_lead_does_not_look_into_what_a_mount_hides() {
-        let link = |name: &str, to: &str| {
-            let mut l = e(name, TocEntryType::Symlink);
-            l.link_name = Some(to.into());
-            l
-        };
-        let l = toc(vec![
-            e("proc", TocEntryType::Dir),
-            // (the link below /proc is hidden when procfs is mounted)
-            link("proc/sys", "/ok"),
-            link("x", "/proc/sys"),
-            link("y", "/proc"),
-            e("a", TocEntryType::Dir),
-            link("a/l", "/ok"),
-            link("two", "/a"),
-        ]);
-        use crate::view::ImageTree;
-        let t = crate::MergedView::new(&[&l]).unwrap();
-        let none = Default::default();
-        let at = |m: &[&str]| -> std::collections::BTreeSet<String> {
-            m.iter().map(|m| m.to_string()).collect()
-        };
-        let lead = |p: &str, m: &std::collections::BTreeSet<String>| t.lead(p, m, &mut 4096);
-        // without the mount the link of the image is followed ...
-        assert_eq!(lead("/x/kernel", &none).as_deref(), Some("/ok/kernel"));
-        // ... with it, the walk stops at /proc and the rest is text
-        let proc = at(&["/proc"]);
-        assert_eq!(
-            lead("/x/kernel", &proc).as_deref(),
-            Some("/proc/sys/kernel")
-        );
-        assert_eq!(
-            lead("/y/sys/kernel", &proc).as_deref(),
-            Some("/proc/sys/kernel")
-        );
-        assert_eq!(lead("/proc/sys/k", &proc).as_deref(), Some("/proc/sys/k"));
-        // a `..` out of the mount is the image's again
-        assert_eq!(
-            lead("/proc/sys/../../x", &proc).as_deref(),
-            Some("/proc/sys")
-        );
-        assert_eq!(lead("/proc/sys/..", &proc).as_deref(), Some("/proc"));
-        // a mount that is not on the way changes nothing
-        assert_eq!(lead("/a/l/k", &at(&["/other"])).as_deref(), Some("/ok/k"));
-        // and the links are counted: two for /two/l, one left or none
-        assert_eq!(t.lead("/two/l", &none, &mut 2).as_deref(), Some("/ok"));
-        assert_eq!(t.lead("/two/l", &none, &mut 1), None);
-        let mut left = 5;
-        t.lead("/two/l", &none, &mut left).unwrap();
-        assert_eq!(left, 3);
+        let first = |p: &str| t.first_link(p);
+        // a link at the end, in the middle, and in the layers' merge
+        assert_eq!(first("/alias"), Ok(Some("/alias".into())));
+        assert_eq!(first("/alias/sys/x"), Ok(Some("/alias".into())));
+        assert_eq!(first("/etc/up/x"), Ok(Some("/etc/up".into())));
+        assert_eq!(first("/self"), Ok(Some("/self".into())));
+        assert_eq!(first("/usr/lib/l/x"), Ok(Some("/usr/lib/l".into())));
+        // none: directories, names the image does not have, what is under
+        // a file, and the root
+        assert_eq!(first("/usr/lib"), Ok(None));
+        assert_eq!(first("/nosuch/alias"), Ok(None));
+        assert_eq!(first("/etc/file/alias"), Ok(None));
+        assert_eq!(first("/"), Ok(None));
+        assert_eq!(first("//usr//lib/"), Ok(None));
+        // `.` and `..` are not judged, and a path that is too deep is not
+        assert!(first("/usr/../alias").is_err());
+        assert!(first("/usr/./lib").is_err());
+        let path = |n: usize| format!("/{}", deep.split('/').take(n).collect::<Vec<_>>().join("/"));
+        assert_eq!(first(&path(MAX_LINK_DEPTH)), Ok(None));
+        assert!(first(&path(MAX_LINK_DEPTH + 1)).is_err());
     }
 
     #[test]

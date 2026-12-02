@@ -133,7 +133,7 @@ pub fn nri_message(data: &[u8]) {
             // (the count of the entries, which walks the wire format before
             // anything is decoded, never panics, and a message that has
             // more than the most is not one the engine would take)
-            let crowded = crate::nri::adaptation::crowded::<p::CreateContainerResponse>(bytes);
+            let crowded = crate::nri::adaptation::crowded(bytes);
             if let (false, Ok(m)) = (crowded, p::CreateContainerResponse::decode(bytes)) {
                 let adj = convert::adjustment(m.adjust.as_ref());
                 assert_eq!(

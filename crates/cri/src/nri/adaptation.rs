@@ -665,13 +665,11 @@ impl Adaptation {
                 Reply::Answer(bytes) => {
                     // (before the decoding expands the entries, which are
                     // two bytes each on the wire and a hundred in memory)
-                    if crowded::<Resp>(&bytes) {
+                    if crowded(&bytes) {
                         return Err(Failure::Rejected {
                             plugin: plugin.id(),
                             call: method.into(),
-                            message: format!(
-                                "bad answer: more than {MAX_ENTRIES} entries in a list"
-                            ),
+                            message: format!("bad answer: more than {MAX_FIELDS} fields"),
                         });
                     }
                     Reply::Answer(Resp::decode(bytes.as_slice()).map_err(|e| {
@@ -818,45 +816,34 @@ impl Adaptation {
     }
 }
 
-/// The most entries a message of a plugin has in one list (the fields of
-/// one level of it): an entry of a repeated field is two bytes on the wire
-/// when it is empty and about a hundred in the decoded message, so a
-/// payload of 4 MiB (the most a message has) would be hundreds of
-/// megabytes.
-const MAX_ENTRIES: usize = 16_384;
+/// The most fields a message of a plugin has in all, at every level of it:
+/// an entry of a repeated field is two bytes on the wire when it is empty
+/// and about a hundred in the decoded message, so a payload of 4 MiB (the
+/// most a message has) would be hundreds of megabytes.  Every field counts
+/// (a list entry, a string of a list, one of the many parts a message of
+/// one field is split in, which the decoder merges), so what is counted does
+/// not depend on which field is a list.
+const MAX_FIELDS: usize = 65_536;
 
-/// Where the lists are in a message of a plugin: the fields of a message
-/// that hold messages with lists of their own.
-struct Shape(&'static [(u64, &'static Shape)]);
+/// The deepest a message of a plugin is nested for [`crowded`]: the
+/// messages of NRI are about eight levels deep, and the decoder gives up at
+/// a hundred.
+const MAX_DEPTH: usize = 24;
 
-const FLAT: Shape = Shape(&[]);
-const RESOURCES_OF_UPDATE: Shape = Shape(&[(1, &FLAT)]);
-const UPDATE: Shape = Shape(&[(2, &RESOURCES_OF_UPDATE)]);
-const UPDATES: Shape = Shape(&[(1, &UPDATE)]);
-const LINUX: Shape = Shape(&[(2, &FLAT)]);
-const ADJUSTMENT: Shape = Shape(&[(5, &FLAT), (6, &LINUX)]);
-const CREATED: Shape = Shape(&[(1, &ADJUSTMENT), (2, &UPDATE)]);
-
-/// The shape of the answer `Resp`.
-fn shape_of<Resp: 'static>() -> &'static Shape {
-    use std::any::TypeId;
-    let id = TypeId::of::<Resp>();
-    if id == TypeId::of::<p::CreateContainerResponse>() {
-        &CREATED
-    } else if id == TypeId::of::<p::StopContainerResponse>()
-        || id == TypeId::of::<p::UpdateContainerResponse>()
-        || id == TypeId::of::<p::SynchronizeResponse>()
-    {
-        &UPDATES
-    } else {
-        &FLAT
-    }
+/// Whether `bytes`, a protobuf message, has more than [`MAX_FIELDS`] fields
+/// in all, or is nested deeper than [`MAX_DEPTH`].  It is read as the
+/// decoder reads it, without the schema: the payload of every
+/// length-delimited field is read as a message too (a string or bytes that
+/// is not one ends where it stops being well formed, and what was read of it
+/// counts), the start and the end of a group are fields (the decoder skips
+/// what is in a group it does not know, which is all of them), and the
+/// counter is one for the whole message.  Where a message is not well formed
+/// it ends there: the decoding says why.
+pub(crate) fn crowded(bytes: &[u8]) -> bool {
+    crowded_in(bytes, 0, &mut { MAX_FIELDS })
 }
 
-/// The fields of the protobuf message `bytes`, as (number, payload of a
-/// length-delimited one); it ends at the first one that is not well formed
-/// (the decoding says why).
-fn wire_fields(mut bytes: &[u8]) -> impl Iterator<Item = (u64, Option<&[u8]>)> {
+fn crowded_in(mut bytes: &[u8], depth: usize, left: &mut usize) -> bool {
     fn varint(bytes: &mut &[u8]) -> Option<u64> {
         let mut v = 0u64;
         for i in 0..10 {
@@ -869,50 +856,59 @@ fn wire_fields(mut bytes: &[u8]) -> impl Iterator<Item = (u64, Option<&[u8]>)> {
         }
         None
     }
-    std::iter::from_fn(move || {
-        let key = varint(&mut bytes)?;
-        let payload = match key & 7 {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    // (the groups that are open: the decoder reads their fields as the
+    // others, and gives up at a hundred of them)
+    let mut groups = 0usize;
+    while !bytes.is_empty() {
+        let Some(key) = varint(&mut bytes) else {
+            return false;
+        };
+        match *left {
+            0 => return true,
+            n => *left = n - 1,
+        }
+        match key & 7 {
             0 => {
-                varint(&mut bytes)?;
-                None
+                if varint(&mut bytes).is_none() {
+                    return false;
+                }
             }
             1 | 5 => {
                 let n = if key & 7 == 1 { 8 } else { 4 };
-                bytes = bytes.get(n..)?;
-                None
+                let Some(rest) = bytes.get(n..) else {
+                    return false;
+                };
+                bytes = rest;
             }
             2 => {
-                let n = usize::try_from(varint(&mut bytes)?).ok()?;
-                let (payload, rest) = (bytes.get(..n)?, &bytes[n..]);
-                bytes = rest;
-                Some(payload)
+                let Some(n) = varint(&mut bytes).and_then(|n| usize::try_from(n).ok()) else {
+                    return false;
+                };
+                let Some(payload) = bytes.get(..n) else {
+                    return false;
+                };
+                bytes = &bytes[n..];
+                if crowded_in(payload, depth + 1, left) {
+                    return true;
+                }
             }
-            _ => return None,
-        };
-        Some((key >> 3, payload))
-    })
-}
-
-/// Whether `bytes`, a message of the shape `shape`, has more than
-/// [`MAX_ENTRIES`] fields in it or in a message of the shape inside it.
-fn crowded_in(bytes: &[u8], shape: &Shape) -> bool {
-    let mut seen = 0usize;
-    for (number, payload) in wire_fields(bytes) {
-        seen += 1;
-        if seen > MAX_ENTRIES {
-            return true;
-        }
-        let inner = payload.zip(shape.0.iter().find(|(n, _)| *n == number));
-        if inner.is_some_and(|(p, (_, shape))| crowded_in(p, shape)) {
-            return true;
+            3 => {
+                groups += 1;
+                if groups > MAX_DEPTH {
+                    return true;
+                }
+            }
+            4 => match groups.checked_sub(1) {
+                Some(g) => groups = g,
+                None => return false,
+            },
+            _ => return false,
         }
     }
     false
-}
-
-/// [`crowded_in`] for the answer `Resp`.
-pub(crate) fn crowded<Resp: 'static>(bytes: &[u8]) -> bool {
-    crowded_in(bytes, shape_of::<Resp>())
 }
 
 fn too_large(e: &CallError) -> bool {
@@ -1123,10 +1119,10 @@ impl Runtime {
     }
 
     async fn update_containers(&self, payload: &[u8]) -> Answer {
-        if crowded_in(payload, &UPDATES) {
+        if crowded(payload) {
             return Err(Status::new(
                 Code::InvalidArgument,
-                format!("more than {MAX_ENTRIES} entries in a list"),
+                format!("more than {MAX_FIELDS} fields"),
             ));
         }
         let r = p::UpdateContainersRequest::decode(payload)
@@ -1171,58 +1167,173 @@ mod tests {
         .encode_to_vec()
     }
 
-    #[test]
-    fn a_list_of_entries_that_expands_in_memory_is_counted_before_it_is_decoded() {
-        let mounts = |n: usize| p::ContainerAdjustment {
+    /// An answer with `n` empty mounts in its adjustment.
+    fn mounts(n: usize) -> Vec<u8> {
+        created(p::ContainerAdjustment {
             mounts: vec![p::Mount::default(); n],
             ..Default::default()
-        };
-        let devices = |n: usize| p::ContainerAdjustment {
-            linux: Some(p::LinuxContainerAdjustment {
-                devices: vec![p::LinuxDevice::default(); n],
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        })
+    }
+
+    #[test]
+    fn what_expands_in_memory_is_counted_before_it_is_decoded() {
         // (an empty entry is two bytes on the wire)
-        assert_eq!(created(mounts(3)).len(), 2 + 3 * 2);
-        for adjust in [mounts as fn(usize) -> _, devices] {
-            assert!(!crowded::<p::CreateContainerResponse>(&created(adjust(
-                MAX_ENTRIES
-            ))));
-            assert!(crowded::<p::CreateContainerResponse>(&created(adjust(
-                MAX_ENTRIES + 1
-            ))));
-        }
+        assert_eq!(mounts(3).len(), 2 + 3 * 2);
+        // (the answer has the field of its adjustment, and one more for each
+        // mount)
+        assert!(!crowded(&mounts(MAX_FIELDS - 1)));
+        assert!(crowded(&mounts(MAX_FIELDS)));
+        let devices = |n: usize| {
+            created(p::ContainerAdjustment {
+                linux: Some(p::LinuxContainerAdjustment {
+                    devices: vec![p::LinuxDevice::default(); n],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        assert!(!crowded(&devices(MAX_FIELDS - 2)));
+        assert!(crowded(&devices(MAX_FIELDS - 1)));
         // the updates of other containers, in the answer and in the others
         let updates = |n: usize| p::CreateContainerResponse {
             update: vec![p::ContainerUpdate::default(); n],
             ..Default::default()
         };
-        assert!(!crowded::<p::CreateContainerResponse>(
-            &updates(MAX_ENTRIES).encode_to_vec()
-        ));
-        assert!(crowded::<p::CreateContainerResponse>(
-            &updates(MAX_ENTRIES + 1).encode_to_vec()
-        ));
-        let stop = |n: usize| p::StopContainerResponse {
-            update: vec![p::ContainerUpdate::default(); n],
+        assert!(!crowded(&updates(MAX_FIELDS).encode_to_vec()));
+        assert!(crowded(&updates(MAX_FIELDS + 1).encode_to_vec()));
+        let stop = p::StopContainerResponse {
+            update: vec![p::ContainerUpdate::default(); MAX_FIELDS + 1],
         };
-        assert!(crowded::<p::StopContainerResponse>(
-            &stop(MAX_ENTRIES + 1).encode_to_vec()
-        ));
-        assert!(!crowded::<p::StopContainerResponse>(
-            &stop(MAX_ENTRIES).encode_to_vec()
-        ));
+        assert!(crowded(&stop.encode_to_vec()));
         let request = p::UpdateContainersRequest {
-            update: vec![p::ContainerUpdate::default(); MAX_ENTRIES + 1],
+            update: vec![p::ContainerUpdate::default(); MAX_FIELDS + 1],
             ..Default::default()
         };
-        assert!(crowded_in(&request.encode_to_vec(), &UPDATES));
-        // an answer of the kind that has no lists is not looked into
-        assert!(!crowded::<p::Empty>(&created(mounts(MAX_ENTRIES + 1))));
+        assert!(crowded(&request.encode_to_vec()));
         // and a message that is not well formed is the decoder's to refuse
-        assert!(!crowded::<p::CreateContainerResponse>(&[0x0a, 0xff, 0xff]));
-        assert!(!crowded::<p::CreateContainerResponse>(&[0x07]));
+        assert!(!crowded(&[0x0a, 0xff, 0xff]));
+        assert!(!crowded(&[0x07]));
+        assert!(!crowded(&[]));
+    }
+
+    #[test]
+    fn the_start_of_a_group_does_not_hide_the_entries_after_it() {
+        // (the decoder skips a group it does not know and goes on: bytes
+        // 0x7b 0x7c are the start and the end of the group 15)
+        let n = MAX_FIELDS;
+        let body = mounts(n);
+        let hidden = [&[0x7b, 0x7c][..], &body].concat();
+        let decoded = p::CreateContainerResponse::decode(hidden.as_slice()).unwrap();
+        assert_eq!(decoded.adjust.unwrap().mounts.len(), n);
+        assert!(crowded(&hidden));
+        // (a group that never ends is no better)
+        let open = [&[0x7b][..], &body].concat();
+        assert!(crowded(&open));
+        // (a group nested deeper than the decoder reads is crowded too)
+        assert!(crowded(&[0x7b; MAX_DEPTH + 2]));
+        // (and a group in a small answer is not)
+        assert!(!crowded(&[0x7b, 0x7c]));
+    }
+
+    #[test]
+    fn the_parts_of_a_field_that_is_split_are_added_up() {
+        // (the decoder merges the parts of a message field that comes more
+        // than once: 8 parts of a quarter of the most are the most and a
+        // half)
+        let part = mounts(MAX_FIELDS / 4);
+        let split = part.repeat(8);
+        let decoded = p::CreateContainerResponse::decode(split.as_slice()).unwrap();
+        assert_eq!(decoded.adjust.unwrap().mounts.len(), 8 * (MAX_FIELDS / 4));
+        assert!(crowded(&split));
+        assert!(!crowded(&part));
+        // (the same one level down: the parts of `linux` of an adjustment)
+        let linux = p::LinuxContainerAdjustment {
+            devices: vec![p::LinuxDevice::default(); MAX_FIELDS / 4],
+            ..Default::default()
+        };
+        let parts = created(p::ContainerAdjustment {
+            linux: Some(linux),
+            ..Default::default()
+        });
+        assert!(crowded(&parts.repeat(8)));
+    }
+
+    #[test]
+    fn the_lists_inside_an_entry_are_counted() {
+        let many = MAX_FIELDS + 1;
+        // (options of a mount, one empty string each: two bytes)
+        let options = created(p::ContainerAdjustment {
+            mounts: vec![p::Mount {
+                options: vec![String::new(); many],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(crowded(&options));
+        // (arguments and environment of a hook, names and arguments of a
+        // system call of a seccomp policy, the schemata of a group)
+        let hook = |h: p::Hook| p::Hooks {
+            prestart: vec![h],
+            ..Default::default()
+        };
+        let hooks = [
+            hook(p::Hook {
+                args: vec![String::new(); many],
+                ..Default::default()
+            }),
+            hook(p::Hook {
+                env: vec![String::new(); many],
+                ..Default::default()
+            }),
+        ];
+        for h in hooks {
+            let adjust = p::ContainerAdjustment {
+                hooks: Some(h),
+                ..Default::default()
+            };
+            assert!(crowded(&created(adjust)));
+        }
+        let linux = |l: p::LinuxContainerAdjustment| {
+            created(p::ContainerAdjustment {
+                linux: Some(l),
+                ..Default::default()
+            })
+        };
+        let syscalls = linux(p::LinuxContainerAdjustment {
+            seccomp_policy: Some(p::LinuxSeccomp {
+                syscalls: vec![p::LinuxSyscall {
+                    names: vec![String::new(); many],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(crowded(&syscalls));
+        let schemata = linux(p::LinuxContainerAdjustment {
+            rdt: Some(p::LinuxRdt {
+                schemata: Some(p::OptionalRepeatedString {
+                    value: vec![String::new(); many],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(crowded(&schemata));
+        // (the same lists, short, are an answer like any other)
+        let few = created(p::ContainerAdjustment {
+            mounts: vec![p::Mount {
+                options: vec!["ro".into(); 3],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert!(!crowded(&few));
+        // (and a text of a string that is no message is not many fields)
+        let text = created(p::ContainerAdjustment {
+            args: vec!["a long argument, as a person would write one".repeat(100)],
+            ..Default::default()
+        });
+        assert!(!crowded(&text));
     }
 }

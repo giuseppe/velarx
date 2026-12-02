@@ -1392,7 +1392,7 @@ impl ContainerService {
         let seen_before = crate::services::hooks::seen_by_hooks(&spec_value);
         if let Some(nri) = &req.nri {
             // (the links of the image, or of the directory of a container
-            // of one, which the paths of the plugins are followed through)
+            // of one, that the paths of the plugins are looked at for)
             let tree = if rootfs_dir.is_none() {
                 Some(self.image_view(&layers)?)
             } else {

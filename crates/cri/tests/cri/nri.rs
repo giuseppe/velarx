@@ -659,7 +659,7 @@ async fn a_validator_that_rejects_fails_the_creation_with_its_reason() {
     let no = Arc::new(MockPlugin::new(&[Event::ValidateContainerAdjustment]));
     let silent = Arc::new(MockPlugin::new(&[Event::CreateContainer]));
     connect(&a, &ok, "10", "ok").await.0.unwrap();
-    connect(&a, &no, "20", "no").await.0.unwrap();
+    connect(&a, &no, "20", "deny").await.0.unwrap();
     connect(&a, &silent, "30", "silent").await.0.unwrap();
     a.validate(&validate_request()).await.unwrap();
     no.on("ValidateContainerAdjustment", |_| {
@@ -674,7 +674,7 @@ async fn a_validator_that_rejects_fails_the_creation_with_its_reason() {
     assert_eq!(
         e,
         Failure::Rejected {
-            plugin: "20-no".into(),
+            plugin: "20-deny".into(),
             call: "ValidateContainerAdjustment".into(),
             message: "no hooks here".into()
         }

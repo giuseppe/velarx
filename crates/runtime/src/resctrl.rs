@@ -55,7 +55,10 @@ pub fn names(root: &std::path::Path) -> Option<Vec<String>> {
 /// runtime removes only a group it named itself (by the id), so the groups
 /// of the engine would stay, and the classes of service of the node (a few
 /// dozens) would run out.  Best effort: where resctrl is not mounted there
-/// is nothing to do, and a group that cannot be removed stays.
+/// is nothing to do, and a group that cannot be removed stays.  The engine
+/// makes a group only with the id of its container at the end of the name
+/// (a plugin's `foo-<other id>` becomes `foo-<other id>-<id>`), so the name
+/// tells whose it is.
 pub fn remove_groups_of(id: &str) {
     if let Some(root) = root() {
         remove_groups_in(&root, id);
@@ -148,6 +151,15 @@ mod tests {
                 "gold-other0123456789".into()
             ]
         );
+        // (a group a plugin named for the id of another container is the
+        // container's own, with its id at the end: not the other's)
+        let other = "fedcba9876543210fedcba9876543210";
+        let named = format!("foo-{other}-{id}");
+        std::fs::create_dir(d.path().join(&named)).unwrap();
+        remove_groups_in(d.path(), other);
+        assert!(d.path().join(&named).exists());
+        remove_groups_in(d.path(), id);
+        assert!(!d.path().join(&named).exists());
         // (a short id matches nothing)
         std::fs::create_dir(d.path().join("x-abc")).unwrap();
         remove_groups_in(d.path(), "abc");

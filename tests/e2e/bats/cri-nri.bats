@@ -407,13 +407,17 @@ YAML
     tar -C "$WORKDIR/rootfs" -cf "$WORKDIR/link.tar" .
     sc image import "$WORKDIR/link.tar" localhost/nri-link:1 > /dev/null
     external 33 device-injector
+    local path why
     for path in /proc/nrinull /alias/nrinull; do
         pod_json link "{\"devices.noderesource.dev/container.main\": \"- path: $path\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
         ctr_json main '' localhost/nri-link:1
         pod=$(cc runp "$WORKDIR/link.pod.json")
         cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/link.pod.json" > /dev/null
         check "the creation of $path fails" 1 $(( $? != 0 ? 1 : 0 ))
-        check_match "the error says where the device may not be" "NRI plugin 33-device-injector: a device cannot be at or under a mount of the image, /proc or /sys \\($path\\)" \
+        # (a path in /proc is refused as it says, one through a link of the image as one with a link in it)
+        why="a device cannot be at or under a mount of the image, /proc or /sys \\($path\\)"
+        [ "$path" = /alias/nrinull ] && why="a mount or a device cannot be at a path that has a symbolic link of the image in it .*\\($path: /alias is a symbolic link\\)"
+        check_match "the error says why the device may not be there" "NRI plugin 33-device-injector: $why" \
             "$(cat "$WORKDIR/crictl.err")"
         cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
     done
@@ -433,21 +437,21 @@ YAML
     for path in /proc/nrinull /alias/nrinull; do
         run nri_dir "dir-dev" "{\"devices\": [{\"Set\": {\"path\": \"$path\", \"kind\": \"c\", \"major\": 1, \"minor\": 3, \"file_mode\": null, \"uid\": null, \"gid\": null}}]}"
         check "the creation of the device $path fails" 1 $(( status != 0 ? 1 : 0 ))
-        check_match "the error says where the device may not be" "a device cannot be at or under a mount of the image, /proc or /sys \\($path\\)" \
+        check_match "the error says why the device may not be there" "(a device cannot be at or under a mount of the image, /proc or /sys \\($path\\)|a symbolic link of the image in it \\(name the real path\\) \\($path: /alias is a symbolic link\\))" \
             "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
     done
     run nri_dir "dir-mnt" '{"mounts": [{"Set": {"destination": "/alias/sys", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}'
     check "the creation of the mount fails" 1 $(( status != 0 ? 1 : 0 ))
-    check_match "the error says where the mount may not be" "at or under /proc and /sys need a privileged container \\(/alias/sys\\)" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
+    check_match "the error says the path has a link in it" "a symbolic link of the image in it .*\\(/alias/sys: /alias is a symbolic link\\)" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
     # (a place the link does not lead is fine)
     run nri_dir "dir-ok" '{"devices": [{"Set": {"path": "/dev/nrinull", "kind": "c", "major": 1, "minor": 3, "file_mode": null, "uid": null, "gid": null}}]}'
     check "a device elsewhere is made" 0 "$status"
-    # (a link that loops cannot be judged)
+    # (a link that loops is a link in the path: none is followed)
     ln -s loop2 "$WORKDIR/rootfs/loop1"
     ln -s loop1 "$WORKDIR/rootfs/loop2"
     run nri_dir "dir-loop" '{"mounts": [{"Set": {"destination": "/loop1/x", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}'
     check "a loop of links is refused" 1 $(( status != 0 ? 1 : 0 ))
-    check_match "the error says the path cannot be followed" "cannot be followed in the root directory" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
+    check_match "the error names the link" "/loop1 is a symbolic link" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
 }
 
 @test "a .. after a link of the image does not take the device of a plugin where none may be" {

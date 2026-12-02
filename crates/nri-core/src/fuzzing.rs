@@ -337,17 +337,18 @@ impl<'a> Gen<'a> {
             hugetlb: self.chance(2),
             memory_policy: self.chance(2),
             image_mounts: vec!["/img".into(), "/img/x".into()],
-            // (links of the image: into a mount of the image, into /proc)
             // (a volume of the container that may hold links)
             link_holders: vec!["/data".into()],
             placed: vec!["/proc".into(), "/sys".into(), "/img".into(), "/data".into()],
             resctrl_unknown: self.chance(5),
             resctrl_groups: vec!["shared".into()],
-            resolved: BTreeMap::from([
-                ("/l".to_string(), "/img/x".to_string()),
-                ("/l/x".to_string(), "/img/x/x".to_string()),
-                ("/p".to_string(), "/proc".to_string()),
+            // (paths with a link of the image in them)
+            linked: BTreeMap::from([
+                ("/l".to_string(), "/l".to_string()),
+                ("/l/x".to_string(), "/l".to_string()),
+                ("/p".to_string(), "/p".to_string()),
             ]),
+            own_linked: self.chance(8).then(|| "/v".to_string()),
         }
     }
 

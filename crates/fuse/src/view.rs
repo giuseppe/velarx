@@ -188,97 +188,52 @@ pub trait ImageTree: Send + Sync {
         stack.last().copied()
     }
 
-    /// The clean absolute path that `path` leads to: the symbolic links
-    /// that the image holds on the way are followed as the kernel follows
-    /// them in the root of the image (`..` stays in it, and a link's own
-    /// `..` goes up from where the link is); what the image does not hold
-    /// (the place of a mount) is kept as written.
+    /// The path of the first symbolic link of the image among the names of
+    /// `path` (a clean absolute path: no `.` and no `..`, which are an
+    /// error), as written: `/a/l` when `l` of `/a` is one, also when it is
+    /// the last name.  No link is followed, so nothing is said of where one
+    /// leads.  The names the image does not have (the place of a mount) and
+    /// what is under a file that is not a directory have no links: the rest
+    /// of the path is not looked at.
     ///
-    /// `mounts` are the clean places of the mounts the container has (the
-    /// runtime makes them over the image, so what the image holds under one
-    /// is hidden): the walk follows no link at or under one, the rest of the
-    /// path is text there and the rules look at the place it says.  A link
-    /// that leads to a mount is followed, and the walk stops at the mount.
-    /// `budget` is how many links may still be followed in all (by this and
-    /// the other walks of the caller): each followed link takes one, and
-    /// the walk ends when none is left.
-    ///
-    /// None if the links loop, the budget is spent, a target is not UTF-8
-    /// or the image cannot be read: the caller refuses what it cannot judge.
-    fn lead(
-        &self,
-        path: &str,
-        mounts: &std::collections::BTreeSet<String>,
-        budget: &mut usize,
-    ) -> Option<String> {
-        let mut todo: Vec<String> = path
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .rev()
-            .map(str::to_string)
-            .collect();
-        // (the names walked, and the node of the last while the image has
-        // them: past the first name it lacks, the rest is only text)
-        let mut names: Vec<String> = Vec::new();
-        let mut nodes: Vec<usize> = vec![VIEW_ROOT];
-        let mut links = 0;
-        while let Some(c) = todo.pop() {
-            if c == "." {
-                continue;
-            }
-            if c == ".." {
-                names.pop();
-                nodes.truncate(names.len() + 1);
-                continue;
-            }
-            // (at a mount, what the image holds is hidden)
-            let found = (nodes.len() == names.len() + 1 && !at_mount(mounts, &names))
-                .then(|| nodes.last().and_then(|d| self.lookup(*d, &c)))
-                .flatten();
-            let Some(next) = found else {
-                names.push(c);
-                continue;
-            };
-            // (a node the image has but cannot be read is not a name
-            // that is not there)
-            let node = self.node(next)?;
-            if node.entry.entry_type == TocEntryType::Symlink {
-                links += 1;
-                *budget = budget.checked_sub(1)?;
-                if links > 40 {
-                    return None;
-                }
-                let target = node.entry.link_name.as_deref().unwrap_or_default();
-                // (a target that is not UTF-8 reads with U+FFFD in it: the
-                // names after it are not the ones the kernel looks up)
-                if target.contains('\u{FFFD}') {
-                    return None;
-                }
-                if target.starts_with('/') {
-                    names.clear();
-                    nodes.truncate(1);
-                }
-                todo.extend(
-                    target
-                        .split('/')
-                        .filter(|p| !p.is_empty())
-                        .rev()
-                        .map(str::to_string),
-                );
-                continue;
-            }
-            names.push(c);
-            nodes.push(next);
+    /// An error (a text to put in a refusal) if the path has more than
+    /// [`MAX_LINK_DEPTH`] names or a name that cannot be read: the caller
+    /// refuses what it cannot judge.
+    fn first_link(&self, path: &str) -> Result<Option<String>, String> {
+        let mut at = VIEW_ROOT;
+        let mut seen = String::new();
+        // (the names of a path are judged whether the image has them or not)
+        let names = || path.split('/').filter(|c| !c.is_empty());
+        if names().count() > MAX_LINK_DEPTH {
+            return Err(format!("it is more than {MAX_LINK_DEPTH} names deep"));
         }
-        Some(format!("/{}", names.join("/")))
+        if names().any(|n| n == "." || n == "..") {
+            return Err("a . or .. name cannot be judged".to_string());
+        }
+        for name in names() {
+            seen.push('/');
+            seen.push_str(name);
+            let Some(next) = self.lookup(at, name) else {
+                return Ok(None);
+            };
+            // (a node the image has but cannot be read is not a name that
+            // is not there)
+            let node = self
+                .node(next)
+                .ok_or_else(|| format!("{seen} cannot be read"))?;
+            match node.entry.entry_type {
+                TocEntryType::Symlink => return Ok(Some(seen)),
+                TocEntryType::Dir => at = next,
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
     }
 }
 
-/// Whether the names walked (from the root) are the place of one of
-/// `mounts`.
-fn at_mount(mounts: &std::collections::BTreeSet<String>, names: &[String]) -> bool {
-    !names.is_empty() && !mounts.is_empty() && mounts.contains(&format!("/{}", names.join("/")))
-}
+/// The most names deep a path is looked at for links: a plugin's mount is
+/// nowhere near it, and a deeper path is refused.
+pub const MAX_LINK_DEPTH: usize = 64;
 
 impl ImageTree for ImageView {
     /// `name` in the directory `dir`.

@@ -392,7 +392,7 @@ fn a_path_with_a_dot_or_dot_dot_component_is_never_where_a_plugin_may_put_someth
     let mut g = rand::rngs::StdRng::seed_from_u64(7);
     let facts = Facts {
         image_mounts: vec!["/img".into()],
-        resolved: BTreeMap::from([("/l".to_string(), "/img/sub".to_string())]),
+        linked: BTreeMap::from([("/l".to_string(), "/l".to_string())]),
         ..Default::default()
     };
     let pol = Policy::default();

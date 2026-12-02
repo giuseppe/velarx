@@ -815,65 +815,98 @@ fn what_is_new_in_the_result_is_held_to_the_rules_of_what_a_plugin_adds() {
 }
 
 #[test]
-fn a_link_of_the_image_leads_a_path_where_the_rules_are_applied() {
+fn a_path_with_a_link_of_the_image_in_it_is_refused() {
     use std::collections::BTreeMap;
     let mut f = facts();
-    f.resolved = BTreeMap::from([
-        ("/alias".to_string(), "/img/lib".to_string()),
-        ("/alias/x".to_string(), "/img/lib/x".to_string()),
-        ("/p".to_string(), "/proc".to_string()),
-        ("/root".to_string(), "/".to_string()),
-        // (the mount of an image the link of which leads it elsewhere)
-        ("/link/img".to_string(), "/real/img".to_string()),
+    // (the engine found a link in these, as it is the first of each)
+    f.linked = BTreeMap::from([
+        ("/alias".to_string(), "/alias".to_string()),
+        ("/alias/x".to_string(), "/alias".to_string()),
+        ("/p/sys".to_string(), "/p".to_string()),
+        ("/p/null".to_string(), "/p".to_string()),
     ]);
     fn v(f: &Facts, dest: &str) -> Result<(), Refusal> {
         verdict(Policy::default(), f, mounts(vec![Edit::Set(mount(dest))]))
     }
-    assert_eq!(v(&f, "/alias/x").unwrap_err().rule, Rule::MountOverImage);
-    assert_eq!(v(&f, "/alias").unwrap_err().rule, Rule::MountOverImage);
-    assert_eq!(v(&f, "/p").unwrap_err().rule, Rule::MountSystem);
-    assert_eq!(v(&f, "/root").unwrap_err().rule, Rule::MountDestination);
-    // (a path no link leads is as it says; the clean one is looked up)
+    for dest in ["/alias/x", "/alias", "/alias//x", "/p/sys", "/alias/"] {
+        let e = v(&f, dest).unwrap_err();
+        assert_eq!(e.rule, Rule::LinkInPath, "{dest}");
+        assert!(e.to_string().contains("is a symbolic link"), "{e}");
+    }
+    let e = v(&f, "/p/sys").unwrap_err();
+    assert!(e.to_string().contains("/p is a symbolic link"), "{e}");
+    // (a path with none is as it says)
     assert!(v(&f, "/elsewhere").is_ok());
-    assert_eq!(v(&f, "/alias//x").unwrap_err().rule, Rule::MountOverImage);
+    // a removal and a device node, the same
     let removal = verdict(
         Policy::default(),
         &f,
         mounts(vec![Edit::Remove("/alias/x".into())]),
     );
-    assert_eq!(removal.unwrap_err().rule, Rule::MountOverImage);
-    let node = verdict(
-        Policy::default(),
-        &f,
-        Adjustment {
-            devices: vec![Edit::Set(dev("/p/null", "c"))],
-            ..Default::default()
-        },
-    );
-    // (`/p/null` is not in the table: only the paths the engine looked up)
-    assert!(node.is_ok());
-    f.resolved.insert("/p/null".into(), "/proc/null".into());
-    let node = verdict(
-        Policy::default(),
-        &f,
-        Adjustment {
-            devices: vec![Edit::Set(dev("/p/null", "c"))],
-            ..Default::default()
-        },
-    );
-    assert_eq!(node.unwrap_err().rule, Rule::DevicePlacement);
-    // an image mount that a link leads elsewhere guards both places
-    f.image_mounts = vec!["/link/img".into()];
-    assert_eq!(v(&f, "/real/img/x").unwrap_err().rule, Rule::MountOverImage);
-    assert_eq!(v(&f, "/link/img/x").unwrap_err().rule, Rule::MountOverImage);
+    assert_eq!(removal.unwrap_err().rule, Rule::LinkInPath);
+    let node = |path: &str| {
+        verdict(
+            Policy::default(),
+            &f,
+            Adjustment {
+                devices: vec![Edit::Set(dev(path, "c"))],
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(node("/p/null").unwrap_err().rule, Rule::LinkInPath);
+    assert!(node("/q/null").is_ok());
     // and the result is held to the same
     let before = Spec::default();
-    let after = Spec {
-        mounts: vec![mount("/p/sys")],
+    for (mounts, devices) in [
+        (vec![mount("/p/sys")], vec![]),
+        (vec![], vec![dev("/p/null", "c")]),
+    ] {
+        let after = Spec {
+            mounts,
+            devices,
+            ..Default::default()
+        };
+        assert!(kept(&Policy::default(), &f, &before, &after).is_err());
+    }
+}
+
+#[test]
+fn a_mount_of_the_container_at_a_path_with_a_link_in_it_closes_the_mounts_and_devices() {
+    // (/proc is a link of the image to /fp: procfs is at /fp, and the text
+    // of a path says nothing of whether it is under it)
+    let mut f = facts();
+    f.own_linked = Some("/proc".into());
+    let pol = Policy::default();
+    let e = verdict(pol, &f, mounts(vec![Edit::Set(mount("/fp/sys/kernel"))])).unwrap_err();
+    assert_eq!(e.rule, Rule::LinkInPath);
+    assert!(e.to_string().contains("/proc"), "{e}");
+    for adj in [
+        mounts(vec![Edit::Remove("/x".into())]),
+        Adjustment {
+            devices: vec![Edit::Set(dev("/dev/x", "c"))],
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(verdict(pol, &f, adj).unwrap_err().rule, Rule::LinkInPath);
+    }
+    // (nothing asked, nothing refused)
+    assert!(verdict(pol, &f, Adjustment::default()).is_ok());
+    // the result: what the container had is what it has
+    let before = Spec {
+        mounts: vec![mount("/vol")],
+        devices: vec![dev("/dev/null", "c")],
         ..Default::default()
     };
-    f.resolved.insert("/p/sys".into(), "/proc/sys".into());
-    assert!(kept(&Policy::default(), &f, &before, &after).is_err());
+    assert!(kept(&pol, &f, &before, &before).is_ok());
+    let mut more = before.clone();
+    more.mounts.push(mount("/fp/sys/kernel"));
+    assert!(kept(&pol, &f, &before, &more).is_err());
+    let mut fewer = before.clone();
+    fewer.devices.clear();
+    assert!(kept(&pol, &f, &before, &fewer).is_err());
+    f.own_linked = None;
+    assert!(kept(&pol, &f, &before, &more).is_ok());
 }
 
 fn updates_of(f: impl FnOnce(&mut Resources)) -> Updates {
@@ -1056,12 +1089,6 @@ fn nothing_is_mounted_under_a_mount_that_may_hold_links() {
         ..Default::default()
     };
     assert!(kept(&pol, &f, &nested, &nested).is_ok());
-    // where an image's link leads a path counts: /l leads under /vol
-    f.resolved.insert("/l/m2".into(), "/vol/m2".into());
-    assert_eq!(
-        v(&f, mounts(vec![Edit::Set(mount("/l/m2"))])),
-        Some(Rule::MountUnderMount)
-    );
 }
 
 /// The container's own mounts, as the runtime makes them, and a bind of a
@@ -1240,11 +1267,6 @@ fn a_mount_the_container_has_is_not_put_under_a_mount_a_plugin_adds() {
     assert!(kept(&pol, &f, &before, &above).is_err(), "under a volume");
     // what the container had stays where it was, with or without the holder
     assert!(kept(&pol, &f, &before, &before).is_ok());
-    // where an image's link leads the holder counts: /h is /data
-    f.resolved.insert("/h".into(), "/data".into());
-    let mut led = before.clone();
-    led.mounts.push(mount("/h"));
-    assert!(kept(&pol, &f, &before, &led).is_err());
 }
 
 #[test]
@@ -1456,14 +1478,11 @@ fn a_mount_that_goes_leaves_nothing_under_it_in_the_image() {
         ..tmpfs("/dev")
     });
     assert_eq!(why(&replaced), None);
-    // where the links of the image lead /dev, the same
-    let mut led = f.clone();
-    led.resolved.insert("/d".into(), "/dev".into());
+    // a device under it, with nothing else of the container there
     let mut under = without("/dev");
     under.mounts = vec![mount("/data")];
-    under.devices = vec![dev("/d/zero", "c")];
-    led.resolved.insert("/d/zero".into(), "/dev/zero".into());
-    assert!(kept(&pol, &led, &before, &under).is_err());
+    under.devices = vec![dev("/dev/zero", "c")];
+    assert!(kept(&pol, &f, &before, &under).is_err());
     // nothing is under a /dev that has nothing under it
     let alone = Spec {
         mounts: vec![tmpfs("/dev")],
