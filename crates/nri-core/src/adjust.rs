@@ -244,8 +244,9 @@ fn depth(m: &Mount) -> usize {
 }
 
 /// Mounts that are set replace the mounts of their destination; then, if
-/// there was an edit, all the mounts are sorted by depth and destination, so
-/// that a mount is made before those under it.
+/// one was added, all the mounts are sorted by depth and destination, so
+/// that a mount is made before those under it (removing one leaves the
+/// order as it was).
 fn mounts(spec: &mut Spec, edits: &[Edit<Mount>]) {
     if edits.is_empty() {
         return;
@@ -256,11 +257,14 @@ fn mounts(spec: &mut Spec, edits: &[Edit<Mount>]) {
     });
     spec.mounts
         .retain(|m| !keys.contains(m.destination.as_str()));
+    let kept = spec.mounts.len();
     for (e, last) in edits.iter().zip(last) {
         if let (Edit::Set(m), true) = (e, last) {
             spec.mounts.push(m.clone());
         }
     }
-    spec.mounts
-        .sort_by_cached_key(|m| (depth(m), m.destination.clone()));
+    if spec.mounts.len() > kept {
+        spec.mounts
+            .sort_by_cached_key(|m| (depth(m), m.destination.clone()));
+    }
 }

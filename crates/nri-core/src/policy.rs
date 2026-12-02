@@ -27,13 +27,18 @@
 //!   made of one) lead them ([`Facts::resolved`]: the engine looks them up
 //!   there, as the runtime will follow them), so a link of an adversarial
 //!   image cannot take a mount over a mount of the image, into `/proc` or
-//!   `/sys`, or to `/`.  Text is compared here;
+//!   `/sys`, or to `/`.  Text is compared here; the walk of the links
+//!   follows none at or under a mount of the container, which the runtime
+//!   makes over what the image holds, so a path through one is judged where
+//!   the runtime goes;
 //!   hooks are paths of the host, which the image does not hold;
 //! - mounts: `bind` or `tmpfs`; a bind (the type, or the option `bind` or
 //!   `rbind`) has an absolute source; the destination is not `/`; none at, under or over (an
 //!   ancestor of) a mount of an image, and none at or under `/proc` or
 //!   `/sys` unless the container is privileged; the removal of a mount is
-//!   refused under the same conditions;
+//!   refused under the same conditions, and when a mount or a device of the
+//!   container is under it (what is under it would be made in the directory
+//!   of the image, whose links are not looked at: [`kept`]);
 //! - nothing is mounted or made as a device node under another mount of
 //!   the container that can hold links ([`holds_links`]: a bind mount
 //!   wherever it is, also one at `/dev`, `/dev/pts`, `/proc`; a volume;
@@ -94,7 +99,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 
 use crate::field::Field;
-use crate::model::{Adjustment, Device, Edit, Mount, Resources, Seccomp, SeccompPolicy, Spec};
+use crate::model::{Adjustment, Device, Edit, Mount, Rdt, Resources, Seccomp, SeccompPolicy, Spec};
 use crate::owners::{Merged, Owners, Updates};
 use crate::path::{at_or_under, clean};
 
@@ -599,7 +604,7 @@ impl Checker<'_> {
     fn rdt(&self, a: &Adjustment) -> Verdict {
         let Some(r) = &a.rdt else { return Ok(()) };
         match r.clos_id.as_deref() {
-            Some(id) if !group_name(id) => {
+            Some(id) if !group_name(id, MAX_GROUP_NAME) => {
                 self.refuse(Rule::RdtClosId, Field::RdtClosID, None, Some(id))
             }
             Some(id)
@@ -817,18 +822,34 @@ const RESCTRL_NAMES: [&str; 10] = [
 
 /// The name of an RDT group: a plain name that is none of the files of
 /// resctrl.
-fn group_name(name: &str) -> bool {
-    plain_name(name) && !RESCTRL_NAMES.contains(&name)
+fn group_name(name: &str, longest: usize) -> bool {
+    plain_name(name, longest) && !RESCTRL_NAMES.contains(&name)
 }
 
-/// The longest name of an RDT group: the engine adds the id of the container
-/// to the name of a group that gets schemata, so the result is a name.
+/// Whether the group gets schemata (also those of a CDI device).
+fn writes_schemata(r: &Rdt) -> bool {
+    r.schemata.is_some() || r.l3_cache_schema.is_some() || r.mem_bw_schema.is_some()
+}
+
+/// The longest name of an RDT group that a plugin chooses: the engine adds
+/// the id of the container to the name of a group that gets schemata, so the
+/// result is a name of resctrl ([`group_written`]).
 pub const MAX_GROUP_NAME: usize = 128;
+
+/// The longest name of a file in resctrl, a group as the engine writes it.
+const MAX_FILE_NAME: usize = 255;
+
+/// Whether `name`, the name of an RDT group as the engine writes it (the
+/// one a plugin chose and the id of the container after it), is a name the
+/// file system has: a plain one, no longer than a file name.
+pub fn group_written(name: &str) -> bool {
+    group_name(name, MAX_FILE_NAME)
+}
 
 /// A name of one file in a directory (the RDT group is a directory of
 /// resctrl): not empty, not `.` or `..`, no `/` and no NUL byte.
-fn plain_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && name.len() <= MAX_GROUP_NAME && !name.contains(['/', '\0'])
+fn plain_name(name: &str, longest: usize) -> bool {
+    !matches!(name, "" | "." | "..") && name.len() <= longest && !name.contains(['/', '\0'])
 }
 
 /// A bind mount: of the type `bind`, or of another type with the option
@@ -909,6 +930,10 @@ pub struct Violation(pub &'static str);
 ///   under a mount of the image, or at or under `/proc` or `/sys` of a
 ///   container that is not privileged; no mount of `before` that is one of
 ///   those went;
+/// - no mount of `before` went (and none took its place) that a mount or a
+///   device of `after` is under: a plugin that removes `/dev` makes
+///   `/dev/pts` and the nodes in the directory `/dev` of the image, whose
+///   links the checks did not follow;
 /// - the rules of the device cgroup of `before` come first and the ones that
 ///   follow allow one device node, never a wildcard;
 /// - a container that is not privileged and had a seccomp filter has one,
@@ -1022,14 +1047,12 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
         if let Some(r) = &after.rdt {
             let id = r.clos_id.as_deref();
             let was = before.rdt.as_ref().and_then(|b| b.clos_id.as_deref());
-            if id != was && id.is_some_and(|id| !group_name(id)) {
+            if id != was && id.is_some_and(|id| !group_name(id, MAX_GROUP_NAME)) {
                 return Err(Violation("an RDT group is not a plain name"));
             }
-            let writes =
-                r.schemata.is_some() || r.l3_cache_schema.is_some() || r.mem_bw_schema.is_some();
-            if writes
+            if writes_schemata(r)
                 && id.is_some_and(|id| {
-                    !group_name(id)
+                    !group_name(id, MAX_GROUP_NAME)
                         || facts.resctrl_unknown
                         || facts.resctrl_groups.iter().any(|g| g == id)
                 })
@@ -1051,6 +1074,33 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
         if !have.contains(m) && (c.in_image(&d) || c.in_system(&d)) {
             return Err(Violation("a mount that none may remove went"));
         }
+    }
+    // (a mount that went, and none took its place: what is under it is
+    // made in the directory of the image there, in the links of which
+    // the checks above did not look, as they look in the mounts that stay)
+    let kept_places: HashSet<String> = after.mounts.iter().map(|m| clean(&m.destination)).collect();
+    let gone: HashSet<String> = before
+        .mounts
+        .iter()
+        .filter(|m| !have.contains(m) && !kept_places.contains(&clean(&m.destination)))
+        .flat_map(|m| facts.places(&m.destination))
+        .collect();
+    if !gone.is_empty()
+        && after
+            .mounts
+            .iter()
+            .map(|m| m.destination.as_str())
+            .chain(after.devices.iter().map(|d| d.path.as_str()))
+            .any(|p| {
+                facts
+                    .places(p)
+                    .iter()
+                    .any(|p| parents(p).any(|q| gone.contains(q)))
+            })
+    {
+        return Err(Violation(
+            "a mount went that mounts or devices of the container are under",
+        ));
     }
     let (b, a) = (&before.resources.devices, &after.resources.devices);
     if a.len() < b.len() || a[..b.len()] != b[..] {

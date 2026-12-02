@@ -461,6 +461,12 @@ fn valid_path(what: &str, p: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An absolute path without repeated or final `/` (`/data////` is `/data`).
+fn tidy(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    format!("/{}", parts.join("/"))
+}
+
 /// A path in the container (of a device node or of a mount): absolute, and
 /// with no `.` or `..` component, which the runtime would apply after it
 /// followed the links on the way, not as the text says.
@@ -989,13 +995,16 @@ pub fn apply(spec: &mut Value, e: &Edits, bind_devices: bool) {
     if !e.mounts.is_empty() {
         let mounts = ensure_array(spec, "mounts");
         for m in &e.mounts {
-            mounts.retain(|x| x["destination"] != m.container_path.as_str());
+            // (the destination without repeated or final slashes: the sort
+            // below counts them, and `/data////` is as deep as `/data`)
+            let dest = tidy(&m.container_path);
+            mounts.retain(|x| x["destination"] != dest.as_str());
             let typ = if m.typ.is_empty() { "bind" } else { &m.typ };
             let mut opts = m.options.clone();
             if typ == "bind" && !opts.iter().any(|o| o == "bind" || o == "rbind") {
                 opts.push("rbind".into());
             }
-            mounts.push(json!({"destination": m.container_path, "type": typ,
+            mounts.push(json!({"destination": dest, "type": typ,
                 "source": m.host_path, "options": opts}));
         }
         let depth = |m: &Value| m["destination"].as_str().unwrap_or("").matches('/').count();
@@ -1594,6 +1603,37 @@ containerEdits:
         apply(&mut s, &Edits::default(), false);
         assert_eq!(s, before);
         assert!(Edits::default().is_empty());
+    }
+
+    #[test]
+    fn a_mount_with_repeated_slashes_is_as_deep_as_its_clean_path() {
+        let mut s = json!({"mounts": [{"destination": "/data/cache", "type": "tmpfs"}]});
+        let mount = |path: &str| Mount {
+            host_path: "/h".into(),
+            container_path: path.into(),
+            options: vec![],
+            typ: "bind".into(),
+        };
+        let e = Edits {
+            mounts: vec![mount("/data////")],
+            ..Default::default()
+        };
+        apply(&mut s, &e, false);
+        let dests: Vec<&str> = s["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["destination"].as_str().unwrap())
+            .collect();
+        // (`/data` is made before `/data/cache`, and is written cleanly)
+        assert_eq!(dests, ["/data", "/data/cache"]);
+        // the same mount again replaces it, whatever the slashes
+        let e = Edits {
+            mounts: vec![mount("//data")],
+            ..Default::default()
+        };
+        apply(&mut s, &e, false);
+        assert_eq!(s["mounts"].as_array().unwrap().len(), 2);
     }
 
     #[test]

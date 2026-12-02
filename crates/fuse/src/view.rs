@@ -192,10 +192,25 @@ pub trait ImageTree: Send + Sync {
     /// that the image holds on the way are followed as the kernel follows
     /// them in the root of the image (`..` stays in it, and a link's own
     /// `..` goes up from where the link is); what the image does not hold
-    /// (the place of a mount) is kept as written.  None if the links loop,
-    /// if a target is not UTF-8 or if the image cannot be read: the
-    /// caller refuses what it cannot judge.
-    fn lead(&self, path: &str) -> Option<String> {
+    /// (the place of a mount) is kept as written.
+    ///
+    /// `mounts` are the clean places of the mounts the container has (the
+    /// runtime makes them over the image, so what the image holds under one
+    /// is hidden): the walk follows no link at or under one, the rest of the
+    /// path is text there and the rules look at the place it says.  A link
+    /// that leads to a mount is followed, and the walk stops at the mount.
+    /// `budget` is how many links may still be followed in all (by this and
+    /// the other walks of the caller): each followed link takes one, and
+    /// the walk ends when none is left.
+    ///
+    /// None if the links loop, the budget is spent, a target is not UTF-8
+    /// or the image cannot be read: the caller refuses what it cannot judge.
+    fn lead(
+        &self,
+        path: &str,
+        mounts: &std::collections::BTreeSet<String>,
+        budget: &mut usize,
+    ) -> Option<String> {
         let mut todo: Vec<String> = path
             .split('/')
             .filter(|c| !c.is_empty() && *c != ".")
@@ -216,7 +231,8 @@ pub trait ImageTree: Send + Sync {
                 nodes.truncate(names.len() + 1);
                 continue;
             }
-            let found = (nodes.len() == names.len() + 1)
+            // (at a mount, what the image holds is hidden)
+            let found = (nodes.len() == names.len() + 1 && !at_mount(mounts, &names))
                 .then(|| nodes.last().and_then(|d| self.lookup(*d, &c)))
                 .flatten();
             let Some(next) = found else {
@@ -228,6 +244,7 @@ pub trait ImageTree: Send + Sync {
             let node = self.node(next)?;
             if node.entry.entry_type == TocEntryType::Symlink {
                 links += 1;
+                *budget = budget.checked_sub(1)?;
                 if links > 40 {
                     return None;
                 }
@@ -255,6 +272,12 @@ pub trait ImageTree: Send + Sync {
         }
         Some(format!("/{}", names.join("/")))
     }
+}
+
+/// Whether the names walked (from the root) are the place of one of
+/// `mounts`.
+fn at_mount(mounts: &std::collections::BTreeSet<String>, names: &[String]) -> bool {
+    !names.is_empty() && !mounts.is_empty() && mounts.contains(&format!("/{}", names.join("/")))
 }
 
 impl ImageTree for ImageView {

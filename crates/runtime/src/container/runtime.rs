@@ -1349,6 +1349,14 @@ impl OciRuntime {
                 String::from_utf8_lossy(&output.stderr)
             )));
         }
+        // (the groups of resctrl that the engine made for it, which the
+        // runtime does not remove)
+        let id = id.to_string();
+        let _ = crate::off_thread(move || {
+            crate::resctrl::remove_groups_of(&id);
+            Ok(())
+        })
+        .await;
         Ok(())
     }
 

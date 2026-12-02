@@ -45,10 +45,15 @@
 -- the directory as it is when the plugins are judged, and the Rust policy judges both places; a
 -- path of the model is the one place, and the lookup is not modelled: an adversarial image or
 -- directory is tested, not proved; a link another container or the operator makes in a shared
--- directory after the plugins were judged is not seen); that the name of an
+-- directory after the plugins were judged is not seen; the walk follows no link at or under a mount
+-- of the container, which the runtime makes over what the image holds, and takes at most 4096
+-- links; in a directory it refuses to go into another mount of the file system); that a mount the
+-- container has is removed only when no mount or device is under it (the model has no such
+-- dependency of one mount on another); that the name of an
 -- RDT group is a plain name, not a file of resctrl and not an existing group when schemata are
--- written (and that a new group that gets schemata is named for its container, or that the names
--- of resctrl could be read), that the supplementary groups are not added to, and that nothing is
+-- written (and that a new group that gets schemata is named for its container, that the name
+-- the engine writes is a name of resctrl, that the group is removed with the container, or that
+-- the names of resctrl could be read), that the supplementary groups are not added to, and that nothing is
 -- mounted under a mount that can hold links, that no mount or device the container has is put
 -- under such a mount of the adjustment, or under a link of /dev, and that an adjustment has at
 -- most 4096 mounts and devices (the model has no such fields, no mount types and no sizes); that

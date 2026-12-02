@@ -655,7 +655,7 @@ impl Adaptation {
     ) -> Result<Reply<Resp>, Failure>
     where
         Req: Message,
-        Resp: Message + Default,
+        Resp: Message + Default + 'static,
     {
         Ok(
             match self
@@ -663,6 +663,17 @@ impl Adaptation {
                 .await?
             {
                 Reply::Answer(bytes) => {
+                    // (before the decoding expands the entries, which are
+                    // two bytes each on the wire and a hundred in memory)
+                    if crowded::<Resp>(&bytes) {
+                        return Err(Failure::Rejected {
+                            plugin: plugin.id(),
+                            call: method.into(),
+                            message: format!(
+                                "bad answer: more than {MAX_ENTRIES} entries in a list"
+                            ),
+                        });
+                    }
                     Reply::Answer(Resp::decode(bytes.as_slice()).map_err(|e| {
                         Failure::Rejected {
                             plugin: plugin.id(),
@@ -801,10 +812,107 @@ impl Adaptation {
     ) -> Result<Reply<Resp>, Failure>
     where
         Req: Message,
-        Resp: Message + Default,
+        Resp: Message + Default + 'static,
     {
         self.ask(plugin, method, request).await
     }
+}
+
+/// The most entries a message of a plugin has in one list (the fields of
+/// one level of it): an entry of a repeated field is two bytes on the wire
+/// when it is empty and about a hundred in the decoded message, so a
+/// payload of 4 MiB (the most a message has) would be hundreds of
+/// megabytes.
+const MAX_ENTRIES: usize = 16_384;
+
+/// Where the lists are in a message of a plugin: the fields of a message
+/// that hold messages with lists of their own.
+struct Shape(&'static [(u64, &'static Shape)]);
+
+const FLAT: Shape = Shape(&[]);
+const RESOURCES_OF_UPDATE: Shape = Shape(&[(1, &FLAT)]);
+const UPDATE: Shape = Shape(&[(2, &RESOURCES_OF_UPDATE)]);
+const UPDATES: Shape = Shape(&[(1, &UPDATE)]);
+const LINUX: Shape = Shape(&[(2, &FLAT)]);
+const ADJUSTMENT: Shape = Shape(&[(5, &FLAT), (6, &LINUX)]);
+const CREATED: Shape = Shape(&[(1, &ADJUSTMENT), (2, &UPDATE)]);
+
+/// The shape of the answer `Resp`.
+fn shape_of<Resp: 'static>() -> &'static Shape {
+    use std::any::TypeId;
+    let id = TypeId::of::<Resp>();
+    if id == TypeId::of::<p::CreateContainerResponse>() {
+        &CREATED
+    } else if id == TypeId::of::<p::StopContainerResponse>()
+        || id == TypeId::of::<p::UpdateContainerResponse>()
+        || id == TypeId::of::<p::SynchronizeResponse>()
+    {
+        &UPDATES
+    } else {
+        &FLAT
+    }
+}
+
+/// The fields of the protobuf message `bytes`, as (number, payload of a
+/// length-delimited one); it ends at the first one that is not well formed
+/// (the decoding says why).
+fn wire_fields(mut bytes: &[u8]) -> impl Iterator<Item = (u64, Option<&[u8]>)> {
+    fn varint(bytes: &mut &[u8]) -> Option<u64> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let b = *bytes.get(i)?;
+            v |= u64::from(b & 0x7f) << (7 * i);
+            if b & 0x80 == 0 {
+                *bytes = &bytes[i + 1..];
+                return Some(v);
+            }
+        }
+        None
+    }
+    std::iter::from_fn(move || {
+        let key = varint(&mut bytes)?;
+        let payload = match key & 7 {
+            0 => {
+                varint(&mut bytes)?;
+                None
+            }
+            1 | 5 => {
+                let n = if key & 7 == 1 { 8 } else { 4 };
+                bytes = bytes.get(n..)?;
+                None
+            }
+            2 => {
+                let n = usize::try_from(varint(&mut bytes)?).ok()?;
+                let (payload, rest) = (bytes.get(..n)?, &bytes[n..]);
+                bytes = rest;
+                Some(payload)
+            }
+            _ => return None,
+        };
+        Some((key >> 3, payload))
+    })
+}
+
+/// Whether `bytes`, a message of the shape `shape`, has more than
+/// [`MAX_ENTRIES`] fields in it or in a message of the shape inside it.
+fn crowded_in(bytes: &[u8], shape: &Shape) -> bool {
+    let mut seen = 0usize;
+    for (number, payload) in wire_fields(bytes) {
+        seen += 1;
+        if seen > MAX_ENTRIES {
+            return true;
+        }
+        let inner = payload.zip(shape.0.iter().find(|(n, _)| *n == number));
+        if inner.is_some_and(|(p, (_, shape))| crowded_in(p, shape)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`crowded_in`] for the answer `Resp`.
+pub(crate) fn crowded<Resp: 'static>(bytes: &[u8]) -> bool {
+    crowded_in(bytes, shape_of::<Resp>())
 }
 
 fn too_large(e: &CallError) -> bool {
@@ -1015,6 +1123,12 @@ impl Runtime {
     }
 
     async fn update_containers(&self, payload: &[u8]) -> Answer {
+        if crowded_in(payload, &UPDATES) {
+            return Err(Status::new(
+                Code::InvalidArgument,
+                format!("more than {MAX_ENTRIES} entries in a list"),
+            ));
+        }
         let r = p::UpdateContainersRequest::decode(payload)
             .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
         let plugin = self.plugin.lock().expect("the plugin").clone();
@@ -1042,5 +1156,73 @@ impl Plugin {
             name: self.name.clone(),
             index: self.idx.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn created(adjust: p::ContainerAdjustment) -> Vec<u8> {
+        p::CreateContainerResponse {
+            adjust: Some(adjust),
+            ..Default::default()
+        }
+        .encode_to_vec()
+    }
+
+    #[test]
+    fn a_list_of_entries_that_expands_in_memory_is_counted_before_it_is_decoded() {
+        let mounts = |n: usize| p::ContainerAdjustment {
+            mounts: vec![p::Mount::default(); n],
+            ..Default::default()
+        };
+        let devices = |n: usize| p::ContainerAdjustment {
+            linux: Some(p::LinuxContainerAdjustment {
+                devices: vec![p::LinuxDevice::default(); n],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // (an empty entry is two bytes on the wire)
+        assert_eq!(created(mounts(3)).len(), 2 + 3 * 2);
+        for adjust in [mounts as fn(usize) -> _, devices] {
+            assert!(!crowded::<p::CreateContainerResponse>(&created(adjust(
+                MAX_ENTRIES
+            ))));
+            assert!(crowded::<p::CreateContainerResponse>(&created(adjust(
+                MAX_ENTRIES + 1
+            ))));
+        }
+        // the updates of other containers, in the answer and in the others
+        let updates = |n: usize| p::CreateContainerResponse {
+            update: vec![p::ContainerUpdate::default(); n],
+            ..Default::default()
+        };
+        assert!(!crowded::<p::CreateContainerResponse>(
+            &updates(MAX_ENTRIES).encode_to_vec()
+        ));
+        assert!(crowded::<p::CreateContainerResponse>(
+            &updates(MAX_ENTRIES + 1).encode_to_vec()
+        ));
+        let stop = |n: usize| p::StopContainerResponse {
+            update: vec![p::ContainerUpdate::default(); n],
+        };
+        assert!(crowded::<p::StopContainerResponse>(
+            &stop(MAX_ENTRIES + 1).encode_to_vec()
+        ));
+        assert!(!crowded::<p::StopContainerResponse>(
+            &stop(MAX_ENTRIES).encode_to_vec()
+        ));
+        let request = p::UpdateContainersRequest {
+            update: vec![p::ContainerUpdate::default(); MAX_ENTRIES + 1],
+            ..Default::default()
+        };
+        assert!(crowded_in(&request.encode_to_vec(), &UPDATES));
+        // an answer of the kind that has no lists is not looked into
+        assert!(!crowded::<p::Empty>(&created(mounts(MAX_ENTRIES + 1))));
+        // and a message that is not well formed is the decoder's to refuse
+        assert!(!crowded::<p::CreateContainerResponse>(&[0x0a, 0xff, 0xff]));
+        assert!(!crowded::<p::CreateContainerResponse>(&[0x07]));
     }
 }

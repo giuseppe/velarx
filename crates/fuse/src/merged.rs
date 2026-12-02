@@ -407,7 +407,7 @@ mod tests {
         ]);
         use crate::view::ImageTree;
         let t = crate::MergedView::new(&[&l]).unwrap();
-        let lead = |p: &str| t.lead(p);
+        let lead = |p: &str| t.lead(p, &Default::default(), &mut 4096);
         // a link in the middle or at the end, and what follows it is text
         assert_eq!(lead("/alias/sys").as_deref(), Some("/proc/sys"));
         assert_eq!(lead("/alias").as_deref(), Some("/proc"));
@@ -424,6 +424,59 @@ mod tests {
         assert_eq!(lead("/self"), None);
         assert_eq!(lead("/bad/y"), None);
         assert_eq!(lead("/bad"), None);
+    }
+
+    #[test]
+    fn test_lead_does_not_look_into_what_a_mount_hides() {
+        let link = |name: &str, to: &str| {
+            let mut l = e(name, TocEntryType::Symlink);
+            l.link_name = Some(to.into());
+            l
+        };
+        let l = toc(vec![
+            e("proc", TocEntryType::Dir),
+            // (the link below /proc is hidden when procfs is mounted)
+            link("proc/sys", "/ok"),
+            link("x", "/proc/sys"),
+            link("y", "/proc"),
+            e("a", TocEntryType::Dir),
+            link("a/l", "/ok"),
+            link("two", "/a"),
+        ]);
+        use crate::view::ImageTree;
+        let t = crate::MergedView::new(&[&l]).unwrap();
+        let none = Default::default();
+        let at = |m: &[&str]| -> std::collections::BTreeSet<String> {
+            m.iter().map(|m| m.to_string()).collect()
+        };
+        let lead = |p: &str, m: &std::collections::BTreeSet<String>| t.lead(p, m, &mut 4096);
+        // without the mount the link of the image is followed ...
+        assert_eq!(lead("/x/kernel", &none).as_deref(), Some("/ok/kernel"));
+        // ... with it, the walk stops at /proc and the rest is text
+        let proc = at(&["/proc"]);
+        assert_eq!(
+            lead("/x/kernel", &proc).as_deref(),
+            Some("/proc/sys/kernel")
+        );
+        assert_eq!(
+            lead("/y/sys/kernel", &proc).as_deref(),
+            Some("/proc/sys/kernel")
+        );
+        assert_eq!(lead("/proc/sys/k", &proc).as_deref(), Some("/proc/sys/k"));
+        // a `..` out of the mount is the image's again
+        assert_eq!(
+            lead("/proc/sys/../../x", &proc).as_deref(),
+            Some("/proc/sys")
+        );
+        assert_eq!(lead("/proc/sys/..", &proc).as_deref(), Some("/proc"));
+        // a mount that is not on the way changes nothing
+        assert_eq!(lead("/a/l/k", &at(&["/other"])).as_deref(), Some("/ok/k"));
+        // and the links are counted: two for /two/l, one left or none
+        assert_eq!(t.lead("/two/l", &none, &mut 2).as_deref(), Some("/ok"));
+        assert_eq!(t.lead("/two/l", &none, &mut 1), None);
+        let mut left = 5;
+        t.lead("/two/l", &none, &mut left).unwrap();
+        assert_eq!(left, 3);
     }
 
     #[test]

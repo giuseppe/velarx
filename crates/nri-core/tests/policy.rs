@@ -1264,6 +1264,27 @@ fn an_adjustment_has_a_number_of_mounts_and_devices_a_check_can_afford() {
         velarx_nri_core::policy::check_size(&merged(&[("10-p", many(4096))]).unwrap()).is_err()
     );
     assert!(velarx_nri_core::policy::check_size(&merged(&[("10-p", many(4095))]).unwrap()).is_ok());
+    // exactly 4096 mounts are accepted, and 4097 are not (devices count too)
+    let only = |n: usize| Adjustment {
+        mounts: (0..n)
+            .map(|i| Edit::Set(mount(&format!("/m{i}"))))
+            .collect(),
+        ..Default::default()
+    };
+    assert_eq!(v(only(4096)), None);
+    assert_eq!(v(only(4097)), Some(Rule::TooMany));
+    let both = |m: usize, d: usize| Adjustment {
+        devices: (0..d)
+            .map(|i| Edit::Set(dev(&format!("/dev/d{i}"), "c")))
+            .collect(),
+        ..only(m)
+    };
+    assert_eq!(v(both(2048, 2048)), None);
+    assert_eq!(v(both(2048, 2049)), Some(Rule::TooMany));
+    let m4096 = merged(&[("10-p", only(4096))]).unwrap();
+    assert!(velarx_nri_core::policy::check_size(&m4096).is_ok());
+    let m4097 = merged(&[("10-p", only(4097))]).unwrap();
+    assert!(velarx_nri_core::policy::check_size(&m4097).is_err());
     // the result of too many (a CDI device adds them) is refused too
     let after = Spec {
         mounts: (0..4097).map(|i| mount(&format!("/m{i}"))).collect(),
@@ -1393,4 +1414,60 @@ fn schemata_are_written_to_a_new_group_of_a_plain_name_only() {
         assert_eq!(e.rule, Rule::RdtClosId, "{id}");
     }
     assert!(verdict(pol, &f, edit("gold")).is_ok());
+}
+
+#[test]
+fn a_mount_that_goes_leaves_nothing_under_it_in_the_image() {
+    let (pol, f) = (Policy::default(), facts());
+    let tmpfs = |d: &str| Mount {
+        kind: "tmpfs".into(),
+        source: "tmpfs".into(),
+        options: vec![],
+        ..mount(d)
+    };
+    let before = Spec {
+        mounts: vec![tmpfs("/dev"), tmpfs("/dev/shm"), mount("/data")],
+        devices: vec![dev("/dev/null", "c")],
+        ..Default::default()
+    };
+    let without = |dest: &str| Spec {
+        mounts: before
+            .mounts
+            .iter()
+            .filter(|m| m.destination != dest)
+            .cloned()
+            .collect(),
+        ..before.clone()
+    };
+    let why = |after: &Spec| kept(&pol, &f, &before, after).err().map(|v| v.0);
+    // /dev goes, with /dev/shm and a node under it: they would be made in
+    // the /dev of the image, in the links of which the checks did not look
+    assert_eq!(
+        why(&without("/dev")),
+        Some("a mount went that mounts or devices of the container are under")
+    );
+    // a mount with nothing under it goes
+    assert_eq!(why(&without("/dev/shm")), None);
+    assert_eq!(why(&without("/data")), None);
+    // one that is replaced by another stays a mount
+    let mut replaced = without("/dev");
+    replaced.mounts.push(Mount {
+        options: vec!["nosuid".into()],
+        ..tmpfs("/dev")
+    });
+    assert_eq!(why(&replaced), None);
+    // where the links of the image lead /dev, the same
+    let mut led = f.clone();
+    led.resolved.insert("/d".into(), "/dev".into());
+    let mut under = without("/dev");
+    under.mounts = vec![mount("/data")];
+    under.devices = vec![dev("/d/zero", "c")];
+    led.resolved.insert("/d/zero".into(), "/dev/zero".into());
+    assert!(kept(&pol, &led, &before, &under).is_err());
+    // nothing is under a /dev that has nothing under it
+    let alone = Spec {
+        mounts: vec![tmpfs("/dev")],
+        ..Default::default()
+    };
+    assert!(kept(&pol, &f, &alone, &Spec::default()).is_ok());
 }

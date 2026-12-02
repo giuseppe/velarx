@@ -325,14 +325,14 @@ change in a container:
 .B allow_hooks
 (OCI hooks a plugin adds, on by default; when off, a plugin does not choose or silence a hook of
 .B hooks.d
-and does not change the environment, arguments, annotations, mounts or devices of a container such a hook runs for, which a hook reads) and
+and does not change the environment, arguments, annotations, mounts or devices of a container such a hook runs for, which a hook reads; the resources, rlimits, sysctls, net devices and RDT group are not refused, and a hook may read them) and
 .B allow_seccomp
 (a plugin may replace the seccomp profile of a container, never remove
 it; off by default).  The paths of the mounts and devices a plugin adds are
 judged where the symbolic links of the root file system lead them: those of the
 image, or of the directory of a container made with
 .BR \-\-rootfs ,
-as the directory is when the plugins are judged.  The other rules of what a
+as the directory is when the plugins are judged; a walk does not follow a link at or under a mount of the container, which the runtime makes over the root, and takes at most 4096 links in all.  The other rules of what a
 plugin may change are not settings.
 .SH SEE ALSO
 .BR velarx (1),

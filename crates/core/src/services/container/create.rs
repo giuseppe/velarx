@@ -1399,8 +1399,8 @@ impl ContainerService {
                 None
             };
             let links = match (&tree, &rootfs_dir) {
-                (Some(tree), _) => Some(super::nri::Links::Image(tree.as_ref())),
-                (None, Some(dir)) => Some(super::nri::Links::Dir(&dir.path)),
+                (Some(tree), _) => Some(super::nri::OwnedLinks::Image(tree.clone())),
+                (None, Some(dir)) => Some(super::nri::OwnedLinks::Dir(dir.path.clone())),
                 (None, None) => None,
             };
             self.apply_nri(nri, &req, &config, &image.id, links, &mut spec_value)

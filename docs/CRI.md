@@ -255,9 +255,9 @@ not a container of another frontend.
 | annotations | allowed, but `run.oci.`, `io.velarx.` and `org.criu.` (also removing them) |
 | environment, arguments, I/O priority, scheduler, rlimits, OOM score | allowed |
 | CDI devices | allowed; the engine resolves the names with its own trust check, applies them first, and holds what they add (mounts, devices, hooks, an RDT group) to the rules of this table, as what the plugin adds itself |
-| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte, at most 128 bytes, not a file of resctrl (`info`, `tasks`, ...); schemata (also `l3CacheSchema` and `memBwSchema` of a CDI device) are never written to a group that exists (the engine reads the names where `/proc/self/mountinfo` says resctrl is mounted, and refuses schemata for a named group when it cannot read them) or to `/`, even when the pod's own CDI device chose that group; a new group that gets schemata is named for its container (`gold` becomes `gold-<container id>`), so two containers created at the same time that ask for `gold` have a group each |
+| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte, at most 128 bytes, not a file of resctrl (`info`, `tasks`, ...); schemata (also `l3CacheSchema` and `memBwSchema` of a CDI device) are never written to a group that exists (the engine reads the names where `/proc/self/mountinfo` says resctrl is mounted, and refuses schemata for a named group when it cannot read them) or to `/`, even when the pod's own CDI device chose that group; a new group that gets schemata is named for its container (`gold` becomes `gold-<container id>`, judged as a name of resctrl, at most 255 bytes), so two containers created at the same time that ask for `gold` have a group each; the engine removes the groups named for a container when the container is deleted (the OCI runtime removes only a group it named itself), so the classes of service of the node do not run out |
 | paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices (and the removal of a mount) have no `.` or `..` component, and are also checked where the symbolic links of the root file system (the image, or the directory of `--rootfs`) lead them |
-| mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged; none (and no device node) under another mount that can hold links (a bind mount wherever it is, also one at `/dev`, `/dev/pts`, `/proc`, a volume, whatever is at `/dev/shm`; not a fresh `tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`; one of the container or of the plugin) or at or under `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/core`; and no mount or device node of the container itself under a mount that a plugin or a CDI device adds and that can hold links (the runtime makes the shallower mount first); at most 4096 mounts and devices in one adjustment |
+| mounts | `bind` and `tmpfs`; a mount the container has is removed only when no mount or device node is under it (a plugin that removes `/dev` would have `/dev/pts` and the nodes made in the `/dev` of the image, whose links the rules do not follow); a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged; none (and no device node) under another mount that can hold links (a bind mount wherever it is, also one at `/dev`, `/dev/pts`, `/proc`, a volume, whatever is at `/dev/shm`; not a fresh `tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`; one of the container or of the plugin) or at or under `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/core`; and no mount or device node of the container itself under a mount that a plugin or a CDI device adds and that can hold links (the runtime makes the shallower mount first); at most 4096 mounts and devices in one adjustment |
 | OCI hooks | allowed when `[nri] allow_hooks` (default true); with it off, a hook of `hooks.d` is chosen by the annotations, the command and the bind mounts the container had before the plugins, so a plugin neither selects a hook nor silences one, and a plugin may not change the environment, the arguments, the annotations, the mounts or the devices of a container that a hook of `hooks.d` runs for |
 | devices | block and character nodes with their numbers; the deny-all rule of the device cgroup stays; its rules cannot be changed |
 | resources | CPU, memory, pids, hugepages (with the `hugetlb` controller); cgroup v2 files of `cpu`, `cpuset`, `memory`, `io`, `pids`, `hugetlb`; no `blockio_class` or `rdt_class` |
@@ -281,8 +281,23 @@ link afterwards, before the runtime makes the mounts, and the engine does not
 look again (a container cannot do it to itself: the runtime makes the mounts
 of the container before its process runs, and a container of an overlay
 (`PATH:O`) starts with an empty upper layer, so the links of the directory
-below are what is judged).  The contents of volumes and of mounts of the
-container are not looked into.  A path that has a `.` or a `.` or
+below are what is judged).  The links are followed only where the
+root file system shows them as the runtime will: the runtime makes the mounts
+of the container (`/proc`, `/sys`, `/dev`, the volumes, the bind mounts, the
+mounts of the image, those of the plugins and of CDI devices) over the root
+file system, so what the image holds under one is hidden.  A walk follows no
+link at or under such a place (a link that leads to it is followed, and the
+walk stops there): the rest of the path is text, which the rules judge as it
+says.  Without this an image with `x` to `/proc/sys`, and below its `/proc` a
+link `sys` to `/ok`, would make a plugin's mount at `/x/kernel` look like one
+at `/ok/kernel`, where the runtime goes to the real `/proc/sys/kernel`.  A walk
+takes at most 4096 links in all (per pass: one for where the links lead the
+mounts of the container, one for the paths), and more is refused.  In a
+directory of `--rootfs` a walk that comes to a directory of another mount than
+the directory's own is refused (the overlay of `PATH:O` does not show what is
+mounted under its lower directory, and a mount of the directory is not what an
+image holds), unless that is the place of a mount of the container.  The
+contents of volumes and of mounts of the container are not looked into.  A path that has a `.` or a
 `..` component is refused rather than judged, because the runtime follows the
 links on the way before it applies a `..`; a path the links of the image loop
 in, one through a link whose target is not UTF-8, one through a file or directory the
@@ -304,9 +319,12 @@ devices of a container for which some hook of `hooks.d` is chosen (an
 the mounts, and the nodes, to decide what it makes visible).  Where a hook
 runs, then, a plugin that adds mounts or devices is refused while `allow_hooks`
 is off: an operator who wants both turns `allow_hooks` on.  What stays
-steerable is the rest of the adjustment: resources, rlimits,
-the OOM score, the I/O priority, the scheduler and the sysctls, which a hook
-may read and which no rule hides from it.  The conditions of a hook of
+steerable, and not refused, is the rest of the adjustment: the resources, the
+rlimits, the OOM score, the I/O priority, the scheduler, the sysctls, the net
+devices and the RDT group (`closID` and schemata), which a hook may read in
+`config.json` and which no rule hides from it: an operator who runs hooks that
+decide on those turns `allow_hooks` on and trusts the plugins with them, or
+runs no NRI plugin.  The conditions of a hook of
 `hooks.d` of version 1 all hold, the command among them (a file that has
 `always` and `commands` runs only for those commands).
 

@@ -1135,6 +1135,7 @@ fn redirect_stdio(dir: &Path) -> io::Result<()> {
 
 /// Delete what the runtime holds of a container that failed to start.
 fn forget_failed(cfg: &MonitorConfig) {
+    crate::resctrl::remove_groups_of(&cfg.id);
     match run_runtime(cfg, &["delete", "--force", &cfg.id]) {
         Ok((true, _)) => {}
         Ok((false, text)) => diag(&format!("delete of {} failed: {}", cfg.id, text.trim())),
@@ -3081,6 +3082,8 @@ impl Monitor {
             Ok((false, text)) => diag(&format!("delete: {text}")),
             Err(e) => diag(&format!("delete: {e}")),
         }
+        // (the groups of resctrl that the engine made for it)
+        crate::resctrl::remove_groups_of(&id);
     }
 
     fn tell_clients_exit(&mut self) {
@@ -3599,6 +3602,7 @@ impl Monitor {
                 }
                 let cid = self.cfg.id.clone();
                 let _ = run_runtime(&self.cfg, &["delete", "--force", &cid]);
+                crate::resctrl::remove_groups_of(&cid);
                 self.done = true;
                 Some(empty())
             }

@@ -59,7 +59,7 @@ impl ContainerService {
         req: &CreateContainerRequest,
         config: &ContainerConfig,
         image_id: &str,
-        links: Option<Links<'_>>,
+        links: Option<OwnedLinks>,
         spec: &mut serde_json::Value,
     ) -> ContainerResult<()> {
         let runtime = self.runtime_for(config);
@@ -74,17 +74,36 @@ impl ContainerService {
             .is_some_and(|m| m.controllers().iter().any(|c| c == "hugetlb"));
         let facts = facts_of(req, config, hugetlb, &features);
         let dirs = crate::cdi::spec_dirs(&self.containers_config.cdi_spec_dirs);
-        adjust(
-            nri,
-            &self.nri_policy,
-            &facts,
-            &dirs,
+        // (the policy reads directories, mountinfo and resctrl, and looks
+        // up the links of an image: not on an async thread)
+        let (nri, policy) = (nri.clone(), self.nri_policy);
+        let (bind_devices, image_id, id) = (
             config.options.bind_devices,
-            image_id,
-            &config.id,
-            links,
-            spec,
-        )
+            image_id.to_string(),
+            config.id.clone(),
+        );
+        let mut made = spec.clone();
+        let made = crate::off_thread(move || {
+            let mut facts = facts;
+            (facts.resctrl_groups, facts.resctrl_unknown) = resctrl_state();
+            let links = links.as_ref().map(OwnedLinks::borrow);
+            let done = adjust(
+                &nri,
+                &policy,
+                &facts,
+                &dirs,
+                bind_devices,
+                &image_id,
+                &id,
+                links,
+                &mut made,
+            );
+            Ok(done.map(|()| made))
+        })
+        .await
+        .map_err(|e| ContainerError::InvalidArgument(format!("NRI: {e}")))??;
+        *spec = made;
+        Ok(())
     }
 }
 
@@ -107,13 +126,6 @@ fn facts_of(
             .any(|n| NetworkMode::parse(n).is_joined());
     let features: serde_json::Value =
         serde_json::from_str(features).unwrap_or(serde_json::Value::Null);
-    let (resctrl_groups, resctrl_unknown) = match resctrl_root() {
-        None => (Vec::new(), false),
-        Some(root) => match resctrl_names(&root) {
-            Some(names) => (names, false),
-            None => (Vec::new(), true),
-        },
-    };
     Facts {
         privileged: req.privileged,
         own_net: own(joined_net, req.has_network_mode(&NetworkMode::Host)),
@@ -132,57 +144,21 @@ fn facts_of(
         // configuration)
         link_holders: Vec::new(),
         placed: Vec::new(),
-        resctrl_groups,
-        resctrl_unknown,
+        // (read where the policy runs: `resctrl_state`)
+        resctrl_groups: Vec::new(),
+        resctrl_unknown: false,
     }
 }
 
-/// Where the resctrl file system is mounted, by the mounts of the process
-/// (it is not always at `/sys/fs/resctrl`); none when it is not mounted.
-fn resctrl_root() -> Option<std::path::PathBuf> {
-    let table = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    resctrl_mount(&table)
-}
-
-/// The mount point of the first `resctrl` file system of a mountinfo table
-/// (its fifth field, in which a space, tab, newline and backslash are
-/// octal escapes, and the type, after the ` - ` that ends the options).
-fn resctrl_mount(table: &str) -> Option<std::path::PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    table.lines().find_map(|line| {
-        let (head, tail) = line.split_once(" - ")?;
-        (tail.split(' ').next() == Some("resctrl")).then_some(())?;
-        let b = head.split(' ').nth(4)?.as_bytes();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < b.len() {
-            let octal = b.get(i + 1..i + 4).filter(|_| b[i] == b'\\');
-            let byte = octal
-                .and_then(|o| std::str::from_utf8(o).ok())
-                .and_then(|o| u8::from_str_radix(o, 8).ok());
-            match byte {
-                Some(c) => {
-                    out.push(c);
-                    i += 4;
-                }
-                None => {
-                    out.push(b[i]);
-                    i += 1;
-                }
-            }
-        }
-        Some(std::path::PathBuf::from(std::ffi::OsString::from_vec(out)))
-    })
-}
-
-/// The names in the resctrl file system at `root`: its groups and its own
-/// files, which no group of a container that gets schemata may be; none
-/// when they cannot be read.
-fn resctrl_names(root: &std::path::Path) -> Option<Vec<String>> {
-    std::fs::read_dir(root)
-        .ok()?
-        .map(|e| e.ok()?.file_name().into_string().ok())
-        .collect()
+/// The names in resctrl and whether it is mounted but could not be read.
+fn resctrl_state() -> (Vec<String>, bool) {
+    match velarx_runtime::resctrl::root() {
+        None => (Vec::new(), false),
+        Some(root) => match velarx_runtime::resctrl::names(&root) {
+            Some(names) => (names, false),
+            None => (Vec::new(), true),
+        },
+    }
 }
 
 /// Where the symbolic links are that the paths of the plugins are followed
@@ -195,14 +171,39 @@ pub(crate) enum Links<'a> {
     Dir(&'a std::path::Path),
 }
 
+/// What `links` is, owned, to carry the lookup to a blocking thread.
+pub(crate) enum OwnedLinks {
+    Image(std::sync::Arc<dyn velarx_fuse::view::ImageTree>),
+    Dir(std::path::PathBuf),
+}
+
+impl OwnedLinks {
+    fn borrow(&self) -> Links<'_> {
+        match self {
+            OwnedLinks::Image(tree) => Links::Image(tree.as_ref()),
+            OwnedLinks::Dir(dir) => Links::Dir(dir),
+        }
+    }
+}
+
+/// The most links the walks of one pass of [`led`] follow together.
+const MAX_LINK_STEPS: usize = 4096;
+
 /// `facts` with where the symbolic links of the root file system lead the
 /// places of the mounts of the image and of the mounts and devices in
 /// `specs` and in the adjustment: the runtime follows them when it makes a
 /// mount or a node, so the policy must look at where they lead (`links`
 /// are those of the image, or of the directory of a container of one; with
-/// none, nothing is followed).  A path that the links loop in, or that
-/// cannot be judged, is an error: the runtime would not make it where the
-/// text says either.
+/// none, nothing is followed).  A path that the links loop in, that
+/// cannot be judged or that takes more than [`MAX_LINK_STEPS`] links is an
+/// error: the runtime would not make it where the text says either.
+///
+/// The runtime makes the mounts of the container over the root, so what
+/// the root holds under one is not what a path through it reaches: the
+/// walks follow no link at or under the place of a mount (those of `specs`,
+/// of the image and of the adjustment, `/proc` and `/sys`, and where the
+/// links of the root lead the first of them), and the rest of the path is
+/// text there, which the rules judge as it says.
 fn led(
     facts: &Facts,
     links: Option<Links<'_>>,
@@ -225,39 +226,73 @@ fn led(
             (Some(root), "the root directory")
         }
     };
-    let mut paths: std::collections::BTreeSet<&str> =
-        facts.image_mounts.iter().map(String::as_str).collect();
     fn edited(e: &Edit<Mount>) -> &str {
         match e {
             Edit::Set(m) => &m.destination,
             Edit::Remove(d) => d,
         }
     }
-    paths.extend(adjustment.mounts.iter().map(edited));
+    let mut mount_paths: std::collections::BTreeSet<&str> =
+        facts.image_mounts.iter().map(String::as_str).collect();
+    mount_paths.extend(adjustment.mounts.iter().map(edited));
+    for spec in specs {
+        mount_paths.extend(spec.mounts.iter().map(|m| m.destination.as_str()));
+    }
+    let mut paths = mount_paths.clone();
     paths.extend(adjustment.devices.iter().filter_map(|e| match e {
         Edit::Set(d) => Some(d.path.as_str()),
         Edit::Remove(_) => None,
     }));
     for spec in specs {
-        paths.extend(spec.mounts.iter().map(|m| m.destination.as_str()));
         paths.extend(spec.devices.iter().map(|d| d.path.as_str()));
     }
-    for path in paths
-        .into_iter()
-        .filter(|p| p.starts_with('/') && !p.contains('\0'))
-    {
-        let clean = velarx_nri_core::path::clean(path);
-        let to = match (&links, &root) {
-            (Links::Image(tree), _) => tree.lead(&clean),
-            (Links::Dir(_), Some(root)) => lead_in_dir(root, &clean),
+    let judged = |p: &str| p.starts_with('/') && !p.contains('\0');
+    let clean_of = |p: &str| velarx_nri_core::path::clean(p);
+    let walk = |path: &str,
+                mounts: &std::collections::BTreeSet<String>,
+                budget: &mut usize|
+     -> Result<String, String> {
+        let clean = clean_of(path);
+        match (&links, &root) {
+            (Links::Image(tree), _) => tree.lead(&clean, mounts, budget),
+            (Links::Dir(_), Some(root)) => lead_in_dir(root, &clean, mounts, budget),
             (Links::Dir(_), None) => None,
         }
         .ok_or_else(|| {
-            format!(
-                "NRI: the path {path:?} cannot be followed in {what} (a loop of links, \
-                 a link that is not UTF-8, or a file that cannot be read)"
-            )
-        })?;
+            if *budget == 0 {
+                format!(
+                    "NRI: the path {path:?} cannot be followed in {what}: the paths of the \
+                     adjustment take more than {MAX_LINK_STEPS} links in all"
+                )
+            } else {
+                format!(
+                    "NRI: the path {path:?} cannot be followed in {what} (a loop of links, \
+                     a link that is not UTF-8, a mount point of the directory, or a file \
+                     that cannot be read)"
+                )
+            }
+        })
+    };
+    // (a first pass for where the links lead the mounts themselves: a mount
+    // at a link is at the place the link leads to, which hides what the
+    // image holds under it too)
+    let mut mounts: std::collections::BTreeSet<String> = mount_paths
+        .iter()
+        .filter(|p| judged(p))
+        .map(|p| clean_of(p))
+        .chain(["/proc".to_string(), "/sys".to_string()])
+        .filter(|p| p != "/")
+        .collect();
+    let written = mounts.clone();
+    let mut budget = MAX_LINK_STEPS;
+    for path in mount_paths.iter().filter(|p| judged(p)) {
+        mounts.insert(walk(path, &written, &mut budget)?);
+    }
+    mounts.remove("/");
+    let mut budget = MAX_LINK_STEPS;
+    for path in paths.into_iter().filter(|p| judged(p)) {
+        let to = walk(path, &mounts, &mut budget)?;
+        let clean = clean_of(path);
         if to != clean {
             facts.resolved.insert(clean, to);
         }
@@ -275,55 +310,104 @@ fn lead_in_dir_root(dir: &std::path::Path) -> std::io::Result<std::os::fd::Owned
     )?)
 }
 
+/// Whether the names walked (from the root) are the place of one of
+/// `mounts`.
+/// (`next` is one more name after them, when there is.)
+fn at_mount(
+    mounts: &std::collections::BTreeSet<String>,
+    names: &[Vec<u8>],
+    next: Option<&[u8]>,
+) -> bool {
+    if (names.is_empty() && next.is_none()) || mounts.is_empty() {
+        return false;
+    }
+    let mut path = Vec::new();
+    for n in names.iter().map(Vec::as_slice).chain(next) {
+        path.push(b'/');
+        path.extend_from_slice(n);
+    }
+    std::str::from_utf8(&path).is_ok_and(|p| mounts.contains(p))
+}
+
+/// The most directories deep a walk of [`lead_in_dir`] holds open.
+const MAX_HELD: usize = 512;
+
 /// The clean absolute path that `path` leads to in the directory `root`,
-/// as [`velarx_fuse::view::ImageTree::lead`] does it in an image: the
+/// as [`velarx_fuse::view::ImageTree::lead`] does it in an image (with the
+/// same `mounts` and `budget`): the
 /// symbolic links on the way are followed as the kernel follows them in a
 /// root (`..` stays in it, an absolute target restarts at it, a link's own
 /// `..` goes up from where the link is), by looking at one name at a time
 /// below a descriptor of the directory, never at a path (so nothing is
-/// followed out of it, and a magic link is never opened).  What the
-/// directory does not hold, and what is under a file that is not a
-/// directory, is kept as written.  None if the links loop (more than 40
-/// are followed), if a target is not UTF-8 or if the directory cannot be
+/// followed out of it, and a magic link is never opened).  A `..` goes
+/// back to the descriptor of the parent that the walk holds, never to the
+/// `..` of the file system, which another process could move out of the
+/// root.  What the directory does not hold, and what is under a file that
+/// is not a directory, is kept as written.  None if the links loop (more
+/// than 40 are followed), if a target is not UTF-8, if the walk goes into a
+/// directory of another mount than the root's (the overlay of `--rootfs
+/// PATH:O` does not show the mounts under its lower directory, so what is
+/// there is not what the container sees) or if the directory cannot be
 /// read: the caller refuses what it cannot judge.
 ///
 /// This is what the directory holds now.  A change between this and the
 /// start of the container (a link made or replaced by another container
 /// that shares the directory, or by the operator) is not seen; see
 /// docs/CRI.md.
-fn lead_in_dir(root: &std::os::fd::OwnedFd, path: &str) -> Option<String> {
-    use rustix::fs::{openat, readlinkat, statat, AtFlags, FileType, Mode, OFlags};
+fn lead_in_dir(
+    root: &std::os::fd::OwnedFd,
+    path: &str,
+    mounts: &std::collections::BTreeSet<String>,
+    budget: &mut usize,
+) -> Option<String> {
+    use rustix::fs::{openat, readlinkat, statx, AtFlags, FileType, Mode, OFlags, StatxFlags};
+    use std::os::fd::{AsFd, OwnedFd};
     let mut todo: Vec<Vec<u8>> = path
         .split('/')
         .filter(|c| !c.is_empty() && *c != ".")
         .rev()
         .map(|c| c.as_bytes().to_vec())
         .collect();
-    // (the names walked, the first `held` of which are directories of the
-    // root held by `cur`: past the first name it lacks, the rest is only
-    // text)
+    // (the names walked, the first `dirs.len()` of which are directories of
+    // the root, held: past the first name it lacks, the rest is only text)
     let mut names: Vec<Vec<u8>> = Vec::new();
-    let mut held = 0;
-    let mut cur = rustix::io::fcntl_dupfd_cloexec(root, 0).ok()?;
+    let mut dirs: Vec<OwnedFd> = Vec::new();
     let mut links = 0;
     let open = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let what = |fd: &OwnedFd| {
+        statx(
+            fd,
+            "",
+            AtFlags::EMPTY_PATH,
+            StatxFlags::TYPE | StatxFlags::MNT_ID,
+        )
+        .ok()
+    };
+    // (the mount of the root: a directory of another is not one the
+    // container's root holds as the walk reads it)
+    let of_root = what(root)?;
+    let same_mount = |x: &rustix::fs::Statx| {
+        (x.stx_dev_major, x.stx_dev_minor) == (of_root.stx_dev_major, of_root.stx_dev_minor)
+            && x.stx_mnt_id == of_root.stx_mnt_id
+    };
     while let Some(c) = todo.pop() {
         if c == b"." {
             continue;
         }
         if c == b".." {
-            if names.pop().is_some() && names.len() < held {
-                held = names.len();
-                cur = openat(&cur, "..", open | OFlags::DIRECTORY, Mode::empty()).ok()?;
+            if names.pop().is_some() && names.len() < dirs.len() {
+                dirs.pop();
             }
             continue;
         }
-        if held < names.len() {
+        // (at the place of a mount, what the root holds is hidden)
+        if names.len() > dirs.len() || at_mount(mounts, &names, None) {
             names.push(c);
             continue;
         }
         let name = std::ffi::CString::new(c.clone()).ok()?;
-        let fd = match openat(&cur, name.as_c_str(), open, Mode::empty()) {
+        let cur = dirs.last().map_or(root.as_fd(), |d| d.as_fd());
+        let fd = match openat(cur, name.as_c_str(), open, Mode::empty()) {
             Ok(fd) => fd,
             Err(rustix::io::Errno::NOENT) => {
                 names.push(c);
@@ -331,9 +415,11 @@ fn lead_in_dir(root: &std::os::fd::OwnedFd, path: &str) -> Option<String> {
             }
             Err(_) => return None,
         };
-        match FileType::from_raw_mode(statat(&fd, "", AtFlags::EMPTY_PATH).ok()?.st_mode) {
+        let stat = what(&fd)?;
+        match FileType::from_raw_mode(stat.stx_mode.into()) {
             FileType::Symlink => {
                 links += 1;
+                *budget = budget.checked_sub(1)?;
                 if links > 40 {
                     return None;
                 }
@@ -343,8 +429,7 @@ fn lead_in_dir(root: &std::os::fd::OwnedFd, path: &str) -> Option<String> {
                 std::str::from_utf8(&target).ok()?;
                 if target.first() == Some(&b'/') {
                     names.clear();
-                    held = 0;
-                    cur = rustix::io::fcntl_dupfd_cloexec(root, 0).ok()?;
+                    dirs.clear();
                 }
                 todo.extend(
                     target
@@ -355,9 +440,14 @@ fn lead_in_dir(root: &std::os::fd::OwnedFd, path: &str) -> Option<String> {
                 );
             }
             FileType::Directory => {
+                // (the place of a mount of the container is where the walk
+                // stops: what is in it is not the root's)
+                let ours = at_mount(mounts, &names, Some(&c));
+                if !(same_mount(&stat) || ours) || dirs.len() >= MAX_HELD {
+                    return None;
+                }
                 names.push(c);
-                held += 1;
-                cur = fd;
+                dirs.push(fd);
             }
             _ => names.push(c),
         }
@@ -376,19 +466,25 @@ fn lead_in_dir(root: &std::os::fd::OwnedFd, path: &str) -> Option<String> {
 /// resctrl for the groups that exist), and the runtime of the second would
 /// write its schemata to the group of the first.  A group that the
 /// container had before the adjustment is as it was.
-fn unique_group(after: &mut Spec, original: &Spec, container: &str) {
+fn unique_group(after: &mut Spec, original: &Spec, container: &str) -> ContainerResult<()> {
     if after.rdt == original.rdt {
-        return;
+        return Ok(());
     }
     let Some(rdt) = after.rdt.as_mut() else {
-        return;
+        return Ok(());
     };
     let writes =
         rdt.schemata.is_some() || rdt.l3_cache_schema.is_some() || rdt.mem_bw_schema.is_some();
     if let (true, Some(id)) = (writes, rdt.clos_id.as_mut()) {
         id.push('-');
         id.push_str(container);
+        if !policy::group_written(id) {
+            return Err(ContainerError::InvalidArgument(format!(
+                "NRI: the RDT group {id:?} is not a name resctrl has"
+            )));
+        }
     }
+    Ok(())
 }
 
 /// Apply the answers of the plugins to `spec`: the draft must be the one the
@@ -464,7 +560,8 @@ pub(crate) fn adjust(
         ContainerError::InvalidArgument(format!("NRI: the adjustment breaks a rule: {}", v.0))
     })?;
     let before = with_cdi;
-    unique_group(&mut after, &original, container);
+    // (and the name of an RDT group is judged as the engine writes it)
+    unique_group(&mut after, &original, container)?;
     write_oci(&mut made, &before, &after);
     *spec = made;
     Ok(())
@@ -487,6 +584,11 @@ mod tests {
         };
         let root = tempfile::tempdir().unwrap();
         serde_json::to_value(rt.generate_spec(&config, root.path()).unwrap()).unwrap()
+    }
+
+    /// The walk of [`lead_in_dir`] with no mount to stop at.
+    fn lead_dir(root: &std::os::fd::OwnedFd, path: &str) -> Option<String> {
+        lead_in_dir(root, path, &Default::default(), &mut 4096)
     }
 
     fn facts() -> Facts {
@@ -1043,7 +1145,10 @@ mod tests {
                 vec![answer("10-p", adj)],
             )
             .unwrap_err();
-            assert!(e.to_string().contains("under"), "{dest}: {e}");
+            assert!(
+                e.to_string().contains(policy::Rule::MountUnderMount.text()),
+                "{dest}: {e}"
+            );
         }
         // (a CDI device that is the holder and a plugin that mounts under it)
         let dir = cdi_dir(
@@ -1354,20 +1459,21 @@ mod tests {
             ("/mid/new/../deep/x", "/real/deep/x"),
             ("/nothing/../outside/x", "/proc/x"),
             ("/real/nothing/../planted", "/sys"),
-            // (under a file: text)
-            ("/file/x/..", "/file"),
+            // (under a file: text; a `..` there only goes up, where the
+            // kernel would say ENOTDIR and the runtime fail)
+            ("/file/x", "/file/x"),
             ("/file/outside", "/file/outside"),
             ("/./a//b/./", "/a/b"),
         ] {
-            assert_eq!(lead_in_dir(&root, path).as_deref(), Some(leads), "{path}");
+            assert_eq!(lead_dir(&root, path).as_deref(), Some(leads), "{path}");
         }
         // (loops, links that go through a file and links that are not
         // UTF-8 cannot be judged)
         for path in ["/loop1", "/loop1/x", "/self", "/latin", "/latin/x"] {
-            assert_eq!(lead_in_dir(&root, path), None, "{path}");
+            assert_eq!(lead_dir(&root, path), None, "{path}");
         }
         // (a link to a name under a file is text under it)
-        assert_eq!(lead_in_dir(&root, "/viafile").as_deref(), Some("/file/x"));
+        assert_eq!(lead_dir(&root, "/viafile").as_deref(), Some("/file/x"));
     }
 
     #[test]
@@ -1383,11 +1489,7 @@ mod tests {
         let root = lead_in_dir_root(&host.path().join("root")).unwrap();
         // (`/etc` of the host is a directory, `/etc` of the root a link)
         for path in ["/etc/x", "/abs/x", "/up/x"] {
-            assert_eq!(
-                lead_in_dir(&root, path).as_deref(),
-                Some("/proc/x"),
-                "{path}"
-            );
+            assert_eq!(lead_dir(&root, path).as_deref(), Some("/proc/x"), "{path}");
         }
     }
 
@@ -1542,6 +1644,302 @@ mod tests {
         assert!(e.to_string().contains("no . or .. component"), "{e}");
     }
 
+    /// The tree of an image whose links lead through places that are
+    /// mounts when the container runs: `x` leads into `/proc/sys`, which
+    /// is a link of the image below the `/proc` that procfs hides, and `y`
+    /// into `/vol/sub`, the same below a volume.
+    fn hidden_image() -> velarx_fuse::MergedView {
+        use velarx_storage::{Toc, TocEntry, TocEntryType};
+        let dir = |name: &str| TocEntry {
+            mode: 0o755,
+            ..TocEntry::new(name.to_string(), TocEntryType::Dir)
+        };
+        let link = |name: &str, to: &str| {
+            let mut e = TocEntry::new(name.to_string(), TocEntryType::Symlink);
+            e.link_name = Some(to.into());
+            e
+        };
+        let toc = Toc {
+            version: 1,
+            entries: vec![
+                dir("proc"),
+                link("proc/sys", "/ok"),
+                link("x", "/proc/sys"),
+                dir("vol"),
+                link("vol/sub", "/ok"),
+                link("y", "/vol/sub"),
+            ],
+            tar_split_digest: None,
+        };
+        velarx_fuse::MergedView::new(&[&toc]).unwrap()
+    }
+
+    /// The same, as a directory.
+    fn hidden_dir() -> tempfile::TempDir {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        std::fs::create_dir(r.join("proc")).unwrap();
+        std::fs::create_dir(r.join("vol")).unwrap();
+        for (name, to) in [
+            ("proc/sys", "/ok"),
+            ("x", "/proc/sys"),
+            ("vol/sub", "/ok"),
+            ("y", "/vol/sub"),
+        ] {
+            symlink(to, r.join(name)).unwrap();
+        }
+        dir
+    }
+
+    /// `generated()` with the volume `/vol`, which holds links.
+    fn with_vol() -> Value {
+        let mut spec = generated();
+        spec["mounts"].as_array_mut().unwrap().push(json!({
+            "destination": "/vol", "type": "bind", "source": "/srv", "options": ["rbind"]
+        }));
+        spec
+    }
+
+    #[test]
+    fn a_link_through_a_mount_is_judged_where_the_runtime_goes() {
+        let tree = hidden_image();
+        let dir = hidden_dir();
+        let tree: &dyn velarx_fuse::view::ImageTree = &tree;
+        let device = |path: &str| Adjustment {
+            devices: vec![Edit::Set(Device {
+                path: path.into(),
+                kind: "c".into(),
+                major: 1,
+                minor: 3,
+                ..Device::default()
+            })],
+            ..Adjustment::default()
+        };
+        let cases: [(&str, Adjustment, &str); 4] = [
+            // (/x is /proc/sys, a real procfs when the container runs: not
+            // the /ok that the image holds below the /proc that is hidden)
+            (
+                "/x/kernel",
+                mount_at("/x/kernel"),
+                policy::Rule::MountSystem.text(),
+            ),
+            (
+                "/x/null",
+                device("/x/null"),
+                policy::Rule::DevicePlacement.text(),
+            ),
+            // (and /y is /vol/sub, in a volume that a sibling writes)
+            (
+                "/y/k",
+                mount_at("/y/k"),
+                policy::Rule::MountUnderMount.text(),
+            ),
+            ("/y/d", device("/y/d"), policy::Rule::MountUnderMount.text()),
+        ];
+        for (name, adj, rule) in cases {
+            for links in [Links::Image(tree), Links::Dir(dir.path())] {
+                let kind = if matches!(links, Links::Image(_)) {
+                    "image"
+                } else {
+                    "directory"
+                };
+                // (without the links, the text is fine)
+                let mut spec = with_vol();
+                adjust_with_links(&mut spec, &facts(), None, adj.clone())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                let mut spec = with_vol();
+                let before = spec.clone();
+                let e =
+                    adjust_with_links(&mut spec, &facts(), Some(links), adj.clone()).unwrap_err();
+                assert!(e.to_string().contains(rule), "{name} ({kind}): {e}");
+                assert_eq!(spec, before, "{name} ({kind})");
+            }
+        }
+        // (the walk, where the /proc of the container hides what the image
+        // holds below it, and without that)
+        let mounts = ["/proc".to_string()].into_iter().collect();
+        assert_eq!(
+            tree.lead("/x/kernel", &mounts, &mut 4096).as_deref(),
+            Some("/proc/sys/kernel")
+        );
+        assert_eq!(
+            tree.lead("/x/kernel", &Default::default(), &mut 4096)
+                .as_deref(),
+            Some("/ok/kernel")
+        );
+        let root = lead_in_dir_root(dir.path()).unwrap();
+        assert_eq!(
+            lead_in_dir(&root, "/x/kernel", &mounts, &mut 4096).as_deref(),
+            Some("/proc/sys/kernel")
+        );
+        assert_eq!(lead_dir(&root, "/x/kernel").as_deref(), Some("/ok/kernel"));
+        // (a place no mount hides is followed as before)
+        let mut spec = with_vol();
+        adjust_with_links(
+            &mut spec,
+            &facts(),
+            Some(Links::Image(tree)),
+            mount_at("/z/k"),
+        )
+        .unwrap();
+    }
+
+    /// A plugin's answer that adds `adj`, with the links `links`.
+    fn adjust_with_links(
+        spec: &mut Value,
+        facts: &Facts,
+        links: Option<Links<'_>>,
+        adj: Adjustment,
+    ) -> ContainerResult<()> {
+        let nri = NriAdjust {
+            draft: draft_of(spec, "img"),
+            answers: vec![answer("10-p", adj)],
+        };
+        adjust(
+            &nri,
+            &Policy::default(),
+            facts,
+            &[],
+            false,
+            "img",
+            "c1",
+            links,
+            spec,
+        )
+    }
+
+    #[test]
+    fn a_mount_that_went_leaves_nothing_under_it_in_the_image() {
+        // (a plugin that removes /dev, the tmpfs of the runtime: /dev/pts
+        // and the nodes would be made in the /dev of the image, whose links
+        // the checks do not follow)
+        let remove = |dest: &str| Adjustment {
+            mounts: vec![Edit::Remove(dest.into())],
+            ..Adjustment::default()
+        };
+        let mut spec = generated();
+        let before = spec.clone();
+        let e = adjust_with_links(&mut spec, &facts(), None, remove("/dev")).unwrap_err();
+        assert!(e.to_string().contains("went that mounts or devices"), "{e}");
+        assert_eq!(spec, before);
+        // (one with nothing under it goes: the container's /dev/mqueue)
+        let mut spec = generated();
+        adjust_with_links(&mut spec, &facts(), None, remove("/dev/mqueue")).unwrap();
+        // (and the same through a link that leads to /dev)
+        let mut spec = generated();
+        let tree = hidden_image();
+        let tree: &dyn velarx_fuse::view::ImageTree = &tree;
+        let e = adjust_with_links(
+            &mut spec,
+            &facts(),
+            Some(Links::Image(tree)),
+            remove("/dev"),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("went that mounts or devices"), "{e}");
+    }
+
+    #[test]
+    fn the_links_of_an_adjustment_are_bounded() {
+        use velarx_storage::{Toc, TocEntry, TocEntryType};
+        let link = |name: &str, to: &str| {
+            let mut e = TocEntry::new(name.to_string(), TocEntryType::Symlink);
+            e.link_name = Some(to.into());
+            e
+        };
+        // (every path below /a takes two links)
+        let toc = Toc {
+            version: 1,
+            entries: vec![link("a", "/b"), link("b", "/c")],
+            tar_split_digest: None,
+        };
+        let tree = velarx_fuse::MergedView::new(&[&toc]).unwrap();
+        let tree: &dyn velarx_fuse::view::ImageTree = &tree;
+        let many = |n: usize| Adjustment {
+            mounts: (0..n)
+                .map(|i| {
+                    Edit::Set(Mount {
+                        destination: format!("/a/{i}"),
+                        kind: "tmpfs".into(),
+                        source: "tmpfs".into(),
+                        options: vec![],
+                    })
+                })
+                .collect(),
+            ..Adjustment::default()
+        };
+        // (2000 paths of two links are under the 4096 in all, and 2100 are
+        // over it)
+        adjust_with_links(
+            &mut generated(),
+            &facts(),
+            Some(Links::Image(tree)),
+            many(2000),
+        )
+        .unwrap();
+        let mut spec = generated();
+        let before = spec.clone();
+        let e = adjust_with_links(&mut spec, &facts(), Some(Links::Image(tree)), many(2100))
+            .unwrap_err();
+        assert!(e.to_string().contains("more than 4096 links"), "{e}");
+        assert_eq!(spec, before);
+    }
+
+    #[test]
+    fn the_walk_of_a_directory_does_not_go_above_what_it_holds_when_a_directory_moves() {
+        // (`..` goes back to the directory the walk holds, not to the `..`
+        // of the file system: a directory that another process moves
+        // away while the walk is in it takes it nowhere)
+        let host = tempfile::tempdir().unwrap();
+        let (root_dir, elsewhere) = (host.path().join("root"), host.path().join("elsewhere"));
+        std::fs::create_dir_all(root_dir.join("a/b")).unwrap();
+        std::fs::create_dir_all(elsewhere.join("keep")).unwrap();
+        // (what the out of the root has, which the walk must never read)
+        std::os::unix::fs::symlink("/proc", elsewhere.join("z")).unwrap();
+        let root = lead_in_dir_root(&root_dir).unwrap();
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // (the directory `a` of the root goes out and comes back)
+                while !stop.load(Ordering::Relaxed) {
+                    if std::fs::rename(root_dir.join("a"), elsewhere.join("a")).is_ok() {
+                        let _ = std::fs::rename(elsewhere.join("a"), root_dir.join("a"));
+                    }
+                }
+            });
+            for _ in 0..3000 {
+                // (`a` may be there or not: the answer is the text, or a
+                // refusal, but never what is out of the root)
+                if let Some(to) = lead_dir(&root, "/a/b/../../z") {
+                    assert_eq!(to, "/z");
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+    }
+
+    #[test]
+    fn a_walk_that_goes_into_another_mount_of_a_directory_is_refused() {
+        // (`/` holds `/proc`, a mount of its own: the overlay of `--rootfs
+        // PATH:O` does not show what is mounted under its lower
+        // directory, so what the walk reads there is not what the container
+        // sees)
+        let root = lead_in_dir_root(std::path::Path::new("/")).unwrap();
+        assert_eq!(lead_dir(&root, "/proc/self/x"), None);
+        assert_eq!(lead_dir(&root, "/proc"), None);
+        // (a file system whose root is that of the directory is fine, and
+        // names that are not there are text)
+        assert_eq!(lead_dir(&root, "/nothing/x").as_deref(), Some("/nothing/x"));
+        // (unless the mount is one of the container's: text from there)
+        let mounts = ["/proc".to_string()].into_iter().collect();
+        assert_eq!(
+            lead_in_dir(&root, "/proc/self/x", &mounts, &mut 4096).as_deref(),
+            Some("/proc/self/x")
+        );
+    }
+
     #[test]
     fn a_path_that_the_links_of_the_image_loop_in_is_refused() {
         use velarx_storage::{Toc, TocEntry, TocEntryType};
@@ -1604,6 +2002,53 @@ mod tests {
         // a link the runtime makes in /dev
         let e = adjust_plain(&mut generated(), &facts(), None, mount_at("/dev/fd/3")).unwrap_err();
         assert!(e.to_string().contains("under a link of /dev"), "{e}");
+    }
+
+    #[test]
+    fn an_rdt_group_is_judged_by_the_name_the_engine_writes() {
+        let edit = Adjustment {
+            rdt: Some(velarx_nri_core::RdtEdit {
+                clos_id: Some("g".repeat(128)),
+                schemata: Some(vec!["L3:0=f".into()]),
+                ..Default::default()
+            }),
+            ..Adjustment::default()
+        };
+        let run = |container: &str| {
+            let mut spec = generated();
+            let nri = NriAdjust {
+                draft: draft_of(&spec, "img"),
+                answers: vec![answer("10-p", edit.clone())],
+            };
+            let done = adjust(
+                &nri,
+                &Policy::default(),
+                &facts(),
+                &[],
+                false,
+                "img",
+                container,
+                None,
+                &mut spec,
+            );
+            (done, spec)
+        };
+        // (the name and the id of the container: a name of the file system)
+        let (done, spec) = run("c1");
+        done.unwrap();
+        assert_eq!(
+            spec["linux"]["intelRdt"]["closID"],
+            format!("{}-c1", "g".repeat(128))
+        );
+        // (and not one that is too long for it)
+        let before = generated();
+        let (done, spec) = run(&"c".repeat(200));
+        let e = done.unwrap_err();
+        assert!(e.to_string().contains("not a name resctrl has"), "{e}");
+        assert_eq!(
+            spec["linux"].get("intelRdt"),
+            before["linux"].get("intelRdt")
+        );
     }
 
     #[test]
@@ -1673,42 +2118,6 @@ mod tests {
         assert_eq!(rdt["l3CacheSchema"], "L3:0=f");
         assert_eq!(rdt["memBwSchema"], "MB:0=50");
         assert_eq!(rdt["enableMonitoring"], true);
-    }
-
-    #[test]
-    fn the_names_of_resctrl_are_read() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir(d.path().join("shared")).unwrap();
-        std::fs::write(d.path().join("tasks"), "").unwrap();
-        let mut names = resctrl_names(d.path()).unwrap();
-        names.sort();
-        assert_eq!(names, ["shared", "tasks"]);
-        // (names that cannot be read are not none: they are not known)
-        assert!(resctrl_names(&d.path().join("missing")).is_none());
-    }
-
-    #[test]
-    fn resctrl_is_found_by_the_mounts_of_the_process() {
-        let table = "\
-24 1 8:2 / / rw - ext4 /dev/sda2 rw
-30 24 0:27 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw
-41 24 0:50 / /mnt/rdt\\040dir rw,relatime shared:2 - resctrl resctrl rw
-42 24 0:51 / /sys/fs/resctrl rw - resctrl resctrl rw
-";
-        assert_eq!(
-            resctrl_mount(table),
-            Some(std::path::PathBuf::from("/mnt/rdt dir"))
-        );
-        assert_eq!(
-            resctrl_mount("42 24 0:51 / /sys/fs/resctrl rw - resctrl resctrl rw\n"),
-            Some(std::path::PathBuf::from("/sys/fs/resctrl"))
-        );
-        // (a mount whose point is named resctrl is not one)
-        assert_eq!(
-            resctrl_mount("24 1 8:2 / /sys/fs/resctrl rw - ext4 /dev/sda2 rw\n"),
-            None
-        );
-        assert_eq!(resctrl_mount(""), None);
     }
 
     #[test]

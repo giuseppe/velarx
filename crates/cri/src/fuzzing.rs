@@ -130,7 +130,11 @@ pub fn nri_message(data: &[u8]) {
     let mut merged = Merged::new();
     match which % 8 {
         0 => {
-            if let Ok(m) = p::CreateContainerResponse::decode(bytes) {
+            // (the count of the entries, which walks the wire format before
+            // anything is decoded, never panics, and a message that has
+            // more than the most is not one the engine would take)
+            let crowded = crate::nri::adaptation::crowded::<p::CreateContainerResponse>(bytes);
+            if let (false, Ok(m)) = (crowded, p::CreateContainerResponse::decode(bytes)) {
                 let adj = convert::adjustment(m.adjust.as_ref());
                 assert_eq!(
                     convert::adjustment(Some(&convert::adjustment_to(&adj))),

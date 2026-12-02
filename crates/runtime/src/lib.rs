@@ -12,6 +12,7 @@ pub mod imagemount;
 pub mod monitor;
 pub mod network;
 pub mod pods;
+pub mod resctrl;
 pub mod settle;
 pub mod userns;
 
