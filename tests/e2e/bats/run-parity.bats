@@ -738,6 +738,8 @@ inside" "$out"
     out=$(sh_ container run --rm -v "$vdir/low:/o:O,upperdir=$vdir/up,workdir=$vdir/wk" "$IMAGE" sh -c 'echo w > /o/new; cat /o/f' 2>&1)
     check "upperdir and workdir inside a volume" "lower" "$out"
     check "the upper layer is in the volume" "w" "$(cat "$vdir/up/new" 2>&1)"
+    out=$(sh_ container run --rm -v "$vdir/low:/o:O,upperdir=$vdir/up2/x/..,workdir=$vdir/wk2/../wk3" "$IMAGE" sh -c 'echo w > /o/new; cat /o/f' 2>&1)
+    check ".. in the upperdir and the workdir stays in the volume" "lower" "$out"
     ln -s "$host" "$vdir/swap"
     sh_ container run --rm -v "$vdir/low:/o:O,upperdir=$vdir/swap/up,workdir=$vdir/swap/wk" "$IMAGE" sh -c 'echo w > /o/new' > /dev/null 2>&1
     check "an upperdir through a link to the host: nothing in the host's directory" "c" "$(ls "$host")"
@@ -771,4 +773,45 @@ inside" "$out"
     check "nothing was made where the old link led" 1 "$(test ! -e "$victim" && echo 1)"
     sh_ container rm -f pinq-c > /dev/null 2>&1
     sh_ volume rm -f pinq > /dev/null 2>&1
+}
+
+@test "an rshared bind from inside a volume: the mounts under it are the host's and survive the stop, and a restart looks the place up again" {
+    skip_unless_root
+    sh_ volume create pinp > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pinp)
+    mkdir -p "$vdir/sub"
+    mount --bind "$vdir/sub" "$vdir/sub"
+    mount --make-rshared "$vdir/sub"
+    sh_ container create --name pinp-c --privileged -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+    sh_ container start pinp-c > /dev/null 2>&1
+    # a mount of the host under the source is seen in the container, and a
+    # mount of the container is the host's
+    mkdir "$vdir/sub/op"
+    mount -t tmpfs t "$vdir/sub/op"
+    check "the host's mount is in the container" 1 "$(sh_ container exec pinp-c grep -c ' /d/op ' /proc/mounts 2>&1)"
+    sh_ container exec pinp-c sh -c 'mkdir /d/cm && mount -t tmpfs t /d/cm' > /dev/null 2>&1
+    check "the container's mount is the host's" 1 "$(mountpoint -q "$vdir/sub/cm" && echo 1)"
+    sh_ container stop -t 0 pinp-c > /dev/null 2>&1
+    check "the host's mount stays when the container stops" 1 "$(mountpoint -q "$vdir/sub/op" && echo 1)"
+    check "so does the container's" 1 "$(mountpoint -q "$vdir/sub/cm" && echo 1)"
+    umount "$vdir/sub/op" "$vdir/sub/cm"
+    sh_ container rm -f pinp-c > /dev/null 2>&1
+
+    # a restart policy looks the place up again: a directory replaced while
+    # the container runs is what the next run reads
+    mkdir -p "$vdir/r"
+    echo old > "$vdir/r/f"
+    sh_ container run -d --name pinp-r --restart on-failure:2 -v "$vdir/r:/d" "$IMAGE" sh -c 'cat /d/f; sleep 2; exit 1' > /dev/null
+    sleep 1
+    mv "$vdir/r" "$vdir/r.old"
+    mkdir "$vdir/r"
+    echo new > "$vdir/r/f"
+    for i in $(seq 1 30); do
+        sh_ container logs pinp-r 2>&1 | grep -q new && break
+        sleep 1
+    done
+    check_match "a restarted run reads the new directory" "new" "$(sh_ container logs pinp-r 2>&1)"
+    sh_ container rm -f pinp-r > /dev/null 2>&1
+    umount "$vdir/sub"
+    sh_ volume rm -f pinp > /dev/null 2>&1
 }

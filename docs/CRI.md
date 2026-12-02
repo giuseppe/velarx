@@ -324,8 +324,9 @@ directories are the operator's.  Done that way:
 - the lower layer of an overlay volume (`:O`), and its `upperdir` and
   `workdir` when the user put them inside a volume: the same (the directories
   are made and opened below the data directory, in the mount namespace of the
-  overlay; both must be below the same data directory, as the kernel wants them
-  on one mount);
+  overlay; a `..` in them is resolved in the text and never goes above the data
+  directory; they may be in two volumes or one of them elsewhere, but the kernel
+  wants both on one file system and the engine says so when they are not);
 - `:U` (when the container is created and at every start) and `:z` and `:Z`:
   on the descriptor found in the volume;
 - a hostPath of type `DirectoryOrCreate` or `FileOrCreate` made by `velarx-kube`:
@@ -333,8 +334,16 @@ directories are the operator's.  Done that way:
   there must be a directory or a regular file as the type says; a `..` in the
   path inside the volume is refused.
 
-Where the look in the volume fails (a link that leads nowhere in it, a path
-that is not there) the start or the play fails and says so; at `:U` of a later
+The look is made again at every start and at every restart of a restart
+policy, so a directory replaced while the container runs is what the next run
+sees, as with a bind by path.  The mount at `bundle/pin/N` is a clone of the
+source, so it shares the propagation of the source (`rshared` binds see what is
+mounted below the source), and it is taken out of its peer group before it is
+unmounted: stopping a container never unmounts what the host mounted under the
+source.  Where the look in the volume fails (a link that leads nowhere in it, a path
+that is not there, a source removed between the create and the start) the start
+or the play fails with the engine's own error ("has no ...", status 125) and
+not with the runtime's words; a command that is really missing is still 127; at `:U` of a later
 start a source that is not there is skipped (the runtime reports it), and one
 that leaves the volume is never followed.  The way to a mount point of the
 bundle is never followed either: a link the monitor made there for a

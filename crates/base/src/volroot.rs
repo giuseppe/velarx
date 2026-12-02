@@ -90,6 +90,25 @@ pub fn locate(roots: &[PathBuf], source: &Path) -> io::Result<Option<(PathBuf, S
     Ok(None)
 }
 
+/// The names of `rel` with `.` and `..` resolved in the text (what is made is
+/// what the path names when its directories are made); a `..` above the root
+/// is an error.
+fn collapse(rel: &str) -> io::Result<Vec<&str>> {
+    let mut parts: Vec<&str> = Vec::new();
+    for c in rel.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        if c == ".." {
+            if parts.pop().is_none() {
+                return Err(io::Error::other(format!(
+                    "{rel} leaves the volume it is in"
+                )));
+            }
+        } else {
+            parts.push(c);
+        }
+    }
+    Ok(parts)
+}
+
 /// What [`make_in_root`] makes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Make {
@@ -113,21 +132,7 @@ pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<()> {
         Mode::empty(),
     )?;
     let beneath = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
-    // (`..` is resolved in the text, as the path is made: what is made is
-    // what the path names when its directories are made; it never goes above
-    // `root`)
-    let mut parts: Vec<&str> = Vec::new();
-    for c in rel.split('/').filter(|c| !c.is_empty() && *c != ".") {
-        if c == ".." {
-            if parts.pop().is_none() {
-                return Err(io::Error::other(format!(
-                    "{rel} leaves the volume it is in"
-                )));
-            }
-        } else {
-            parts.push(c);
-        }
-    }
+    let parts = collapse(rel)?;
     for (i, name) in parts.iter().enumerate() {
         let parent = if i == 0 {
             ".".to_string()
@@ -191,10 +196,11 @@ pub fn make_dir_in_root(root: &Path, rel: &str) -> io::Result<std::os::fd::Owned
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let rel = if rel.trim_matches('/').is_empty() {
+    let joined = collapse(rel)?.join("/");
+    let rel = if joined.is_empty() {
         "."
     } else {
-        rel.trim_start_matches('/')
+        joined.as_str()
     };
     Ok(openat2(
         &dir,
@@ -380,7 +386,8 @@ mod tests {
             .to_string();
         assert!(e.contains("leaves the volume"), "{e}");
         // the directory, opened
-        let fd = make_dir_in_root(&data, "n/m/z").unwrap();
+        let fd = make_dir_in_root(&data, "n/m/z/../y/x/..").unwrap();
+        assert!(data.join("n/m/y").is_dir() && !data.join("n/m/z").exists());
         assert!(std::fs::metadata(velarx_sys_proc(&fd)).unwrap().is_dir());
     }
 
