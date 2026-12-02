@@ -843,34 +843,67 @@ pub(crate) fn crowded(bytes: &[u8]) -> bool {
     crowded_in(bytes, 0, &mut { MAX_FIELDS })
 }
 
-/// How many bytes of a payload that is no message count as one field: the
-/// bytes of a packed list of enums are a value each, which the decoder keeps
-/// and the policy then sees (the policy refuses the lists that are longer
-/// than any of NRI is: the flags of a scheduler and of a memory policy).  A
-/// payload that is not a message from end to end may still be read by the
-/// decoder as a run of two-byte entries followed by groups too deep for
-/// [`whole_message`], or never closed, so it counts as much as such a run:
-/// what a payload that is no message costs in memory is bounded by its size
-/// whatever its bytes are.
-const PACKED_BYTES: usize = 2;
+/// The most groups open at once that the decoder reads (its recursion limit:
+/// beyond it the decoding fails).
+const MAX_GROUPS: usize = 100;
+
+/// A varint, as the decoder reads it: at most ten bytes.
+fn varint(bytes: &mut &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for i in 0..10 {
+        let b = *bytes.get(i)?;
+        v |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            *bytes = &bytes[i + 1..];
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Whether the longest well formed beginning of `bytes`, a payload that is
+/// no message from end to end (a string, bytes, a packed list), has more
+/// than `left` fields, which each count as one; where it stops being well
+/// formed the decoder reads no more of it (a string is never decoded), so
+/// what is after counts for nothing.  What the decoder keeps of such a
+/// payload is bounded by its size, and the payload by the message.
+fn crowded_prefix(mut bytes: &[u8], left: &mut usize) -> bool {
+    let mut groups = 0usize;
+    while !bytes.is_empty() {
+        let Some(key) = varint(&mut bytes) else {
+            return false;
+        };
+        let read = match key & 7 {
+            0 => varint(&mut bytes).map(|_| ()),
+            1 => bytes.get(8..).map(|r| bytes = r),
+            5 => bytes.get(4..).map(|r| bytes = r),
+            2 => varint(&mut bytes)
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| bytes.get(n..))
+                .map(|r| bytes = r),
+            3 => {
+                groups += 1;
+                (groups <= MAX_GROUPS).then_some(())
+            }
+            4 => groups.checked_sub(1).map(|g| groups = g),
+            _ => None,
+        };
+        if read.is_none() {
+            return false;
+        }
+        match left.checked_sub(1) {
+            Some(rest) => *left = rest,
+            None => return true,
+        }
+    }
+    false
+}
 
 /// Whether `payload` is a protobuf message from end to end: every key and
 /// length is well formed and in range, and every group that is opened is
-/// closed (no deeper than [`MAX_DEPTH`]).  A string that merely starts with
+/// closed (no deeper than [`MAX_GROUPS`]).  A string that merely starts with
 /// bytes that look like a key is not one.
 fn whole_message(mut payload: &[u8]) -> bool {
-    fn varint(bytes: &mut &[u8]) -> Option<u64> {
-        let mut v = 0u64;
-        for i in 0..10 {
-            let b = *bytes.get(i)?;
-            v |= u64::from(b & 0x7f) << (7 * i);
-            if b & 0x80 == 0 {
-                *bytes = &bytes[i + 1..];
-                return Some(v);
-            }
-        }
-        None
-    }
     let mut groups = 0usize;
     while !payload.is_empty() {
         let Some(key) = varint(&mut payload) else {
@@ -886,7 +919,7 @@ fn whole_message(mut payload: &[u8]) -> bool {
                 .map(|r| payload = r),
             3 => {
                 groups += 1;
-                (groups <= MAX_DEPTH).then_some(())
+                (groups <= MAX_GROUPS).then_some(())
             }
             4 => groups.checked_sub(1).map(|g| groups = g),
             _ => None,
@@ -899,18 +932,6 @@ fn whole_message(mut payload: &[u8]) -> bool {
 }
 
 fn crowded_in(mut bytes: &[u8], depth: usize, left: &mut usize) -> bool {
-    fn varint(bytes: &mut &[u8]) -> Option<u64> {
-        let mut v = 0u64;
-        for i in 0..10 {
-            let b = *bytes.get(i)?;
-            v |= u64::from(b & 0x7f) << (7 * i);
-            if b & 0x80 == 0 {
-                *bytes = &bytes[i + 1..];
-                return Some(v);
-            }
-        }
-        None
-    }
     if depth > MAX_DEPTH {
         return true;
     }
@@ -950,20 +971,15 @@ fn crowded_in(mut bytes: &[u8], depth: usize, left: &mut usize) -> bool {
                     if crowded_in(payload, depth + 1, left) {
                         return true;
                     }
-                } else {
+                } else if crowded_prefix(payload, left) {
                     // (a string, bytes, or a packed list of numbers: not
-                    // nested, its bytes are no groups; but a packed list of
-                    // enums is a value for each byte, which is why a long
-                    // one is not free)
-                    match left.checked_sub(payload.len() / PACKED_BYTES) {
-                        Some(rest) => *left = rest,
-                        None => return true,
-                    }
+                    // nested; what the decoder reads of it is counted)
+                    return true;
                 }
             }
             3 => {
                 groups += 1;
-                if groups > MAX_DEPTH {
+                if groups > MAX_GROUPS {
                     return true;
                 }
             }
@@ -1300,7 +1316,9 @@ mod tests {
             })
         };
         assert!(!crowded(&flags(16)));
-        assert!(crowded(&flags(MAX_FIELDS * PACKED_BYTES)));
+        // (a byte a value, which is bounded by the size of the message: the
+        // policy refuses a list longer than any of NRI is)
+        assert!(!crowded(&flags(MAX_FIELDS * 2)));
     }
 
     #[test]
@@ -1325,7 +1343,33 @@ mod tests {
             assert!(!crowded(&created(adjust)), "{}", &text[..4]);
         }
         // (and the bypasses that are real groups stay refused)
-        assert!(crowded(&[0x7b; MAX_DEPTH + 2]));
+        assert!(crowded(&[0x7b; MAX_GROUPS + 2]));
+    }
+
+    #[test]
+    fn a_long_string_that_is_no_message_is_no_crowd() {
+        // (a base64 annotation and an environment value of 200 KB: the
+        // bytes are no fields, and where they stop being well formed the
+        // decoder reads no more)
+        let text = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=".repeat(6000);
+        assert!(text.len() > 200_000);
+        let adjust = p::ContainerAdjustment {
+            env: vec![p::KeyValue {
+                key: "BLOB".into(),
+                value: text.clone(),
+            }],
+            annotations: [("blob".to_string(), text.clone())].into(),
+            ..Default::default()
+        };
+        assert!(!crowded(&created(adjust)));
+        // (and the empty entries of a message, in a string that is not one
+        // from end to end, are read as far as it goes)
+        let entries = [[0x0a, 0x00].repeat(MAX_FIELDS), vec![0x07]].concat();
+        let adjust = p::ContainerAdjustment {
+            args: vec![String::from_utf8(entries).unwrap()],
+            ..Default::default()
+        };
+        assert!(crowded(&created(adjust)));
     }
 
     #[test]
@@ -1342,7 +1386,7 @@ mod tests {
         let open = [&[0x7b][..], &body].concat();
         assert!(crowded(&open));
         // (a group nested deeper than the decoder reads is crowded too)
-        assert!(crowded(&[0x7b; MAX_DEPTH + 2]));
+        assert!(crowded(&[0x7b; MAX_GROUPS + 2]));
         // (and a group in a small answer is not)
         assert!(!crowded(&[0x7b, 0x7c]));
     }
@@ -1354,7 +1398,7 @@ mod tests {
         // message to it, and the entries are what the decoder expands)
         let entries = 200_000;
         let run = [0x0a, 0x00].repeat(entries);
-        for depth in [MAX_DEPTH + 1, 40, 90] {
+        for depth in [25, 40, 90] {
             for closed in [false, true] {
                 let mut body = run.clone();
                 body.extend([0x7b].repeat(depth));
