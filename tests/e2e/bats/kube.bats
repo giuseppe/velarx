@@ -260,6 +260,45 @@ YAML
     kc down "$WORKDIR/hsub.yaml" > /dev/null
 }
 
+@test "kube play: a hostPath inside a volume is looked up in it, whatever links are there" {
+    sc volume create khv > /dev/null
+    vdir=$(sc volume inspect -f '{{.Mountpoint}}' khv)
+    host=$WORKDIR/hvsrc
+    mkdir -p "$host/y" "$vdir/ok/y"
+    echo host > "$host/y/f"
+    echo inside > "$vdir/ok/y/f"
+    # as another container with the volume would: a link to the host
+    ln -s "$host" "$vdir/x"
+    for n in ok x; do
+        cat > "$WORKDIR/hv-$n.yaml" <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: khv$n
+spec:
+  containers:
+  - name: c
+    image: $IMAGE
+    command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
+    volumeMounts:
+    - {name: h, mountPath: /d, subPath: y}
+  volumes:
+  - name: h
+    hostPath: {path: $vdir/$n}
+YAML
+    done
+    kc play --tls-verify=false "$WORKDIR/hv-ok.yaml" > /dev/null 2>&1
+    check "play of a hostPath inside a volume" 0 $?
+    check "a sub path of it" inside "$(sc container exec khvok-c cat /d/f 2>&1)"
+    out=$(kc play --tls-verify=false "$WORKDIR/hv-x.yaml" 2>&1)
+    check "play through a link to the host fails" 1 "$(test $? -ne 0 && echo 1)"
+    check "and the host's file is not shown" 0 "$(echo "$out" | grep -c '^host$')"
+    check_match "it says where it stopped" "has no" "$out"
+    kc down "$WORKDIR/hv-ok.yaml" > /dev/null 2>&1
+    kc down "$WORKDIR/hv-x.yaml" > /dev/null 2>&1
+    sc volume rm -f khv > /dev/null 2>&1
+}
+
 @test "kube play of an existing pod fails, --replace and --start=false" {
     kc play --tls-verify=false "$WORKDIR/kube.yaml" > /dev/null 2>&1
     check "kube play of an existing pod fails" 125 $?

@@ -50,8 +50,8 @@
 -- container has readonlyPaths), or onto the path of a mount of an image, of a volume or of the
 -- engine (an image link /opt/drv to /models/lib, with /models a mount of an image, and a bind of a
 -- plugin at /opt/drv), never out of its root; that the
--- sources of binds (the engine pins those inside a volume when it creates the container, which
--- this model does not say; the others are the host's), the numbers of devices and the hooks are the plugin's (the rules are not a
+-- sources of binds (the engine looks up those inside a volume in it when the container starts,
+-- which this model does not say; the others are the host's), the numbers of devices and the hooks are the plugin's (the rules are not a
 -- sandbox); that the flags of a scheduler and of a memory policy are at most 16;
 -- that a mount the
 -- container has is removed only when no mount or device is under it (the model has no such

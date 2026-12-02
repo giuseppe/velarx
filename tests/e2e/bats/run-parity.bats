@@ -649,7 +649,9 @@ options ndots:2" "$out"
     check_match ".. out of the volume is refused" "leaves the volume" "$out"
 
     # (a container that swaps a link for a directory while others start:
-    # the host is never what is mounted)
+    # the host is never what is mounted.  No SELinux label: a bypass must
+    # not be hidden by a denial.  What the container gets is the volume's
+    # file or an error that names the volume, nothing else)
     ( while :; do
           ln -sfn "$host" "$vdir/race.tmp" && mv -T "$vdir/race.tmp" "$vdir/race"
           rm -f "$vdir/race"; mkdir -p "$vdir/race"; echo inside > "$vdir/race/f"
@@ -657,11 +659,29 @@ options ndots:2" "$out"
       done ) &
     swapper=$!
     for i in 1 2 3 4 5 6 7 8; do
-        out=$(sh_ container run --rm -v "$vdir/race:/d" "$IMAGE" cat /d/f 2>&1)
-        case "$out" in host) kill $swapper; echo "FAIL: mounted the host's directory" >&2; exit 1 ;; esac
+        out=$(sh_ container run --rm --security-opt label=disable -v "$vdir/race:/d" "$IMAGE" cat /d/f 2>&1)
+        case "$out" in
+            inside | *"has no"* | *"no such file"* | *"No such file"*) ;;
+            *) kill $swapper; echo "FAIL: the container got '$out'" >&2; exit 1 ;;
+        esac
     done
     kill $swapper
     wait $swapper 2> /dev/null || true
+
+    # the path may reach the volume with a .. before its data directory
+    out=$(sh_ container run --rm -v "$(dirname "$vdir")/../pinv/_data/sub:/d" "$IMAGE" cat /d/f 2>&1)
+    check ".. before the data directory" "inside" "$out"
+    ln -s "$vdir/sub" "$WORKDIR/pin-alias"
+    out=$(sh_ container run --rm -v "$WORKDIR/pin-alias/up/sub:/d" "$IMAGE" cat /d/f 2>&1)
+    check "a link of the operator to the volume" "inside" "$out"
+
+    # no-dereference: the link itself, in a volume and out of it
+    ln -s sub/f "$vdir/cl"
+    ln -s "$host/f" "$WORKDIR/pin-cl"
+    out=$(sh_ container run --rm -v "$vdir/cl:/cl:no-dereference" "$IMAGE" readlink /cl 2>&1)
+    check "no-dereference of a link inside a volume" "sub/f" "$out"
+    out=$(sh_ container run --rm -v "$WORKDIR/pin-cl:/cl:no-dereference" "$IMAGE" readlink /cl 2>&1)
+    check "no-dereference of a link outside a volume" "$host/f" "$out"
 
     # the volume itself, nested volumes and sub paths still work
     sh_ volume create pinw > /dev/null
@@ -671,4 +691,45 @@ inside" "$out"
     out=$(sh_ container run --rm --mount "type=volume,src=pinv,dst=/s,subpath=sub" "$IMAGE" cat /s/f 2>&1)
     check "a sub path of a volume" "inside" "$out"
     sh_ volume rm -f pinv pinw > /dev/null 2>&1
+}
+
+@test "a bind from inside a volume with :U, :z and :O does not act through a link of the volume" {
+    skip_unless_root
+    sh_ volume create pinu > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pinu)
+    host=$WORKDIR/pinu-host
+    mkdir -p "$host" "$vdir/sub"
+    echo host > "$host/c"
+    echo inside > "$vdir/sub/c"
+    chown 0:0 "$host" "$host/c"
+    ln -s "$host" "$vdir/u"
+    before=$(stat -c %u:%g "$host/c")
+    # (the owner is changed through the descriptor looked up in the volume:
+    # the link leads nowhere there, and the host's file keeps its owner)
+    out=$(sh_ container run --rm --user 1:1 -v "$vdir/u/c:/c:U" "$IMAGE" true 2>&1)
+    check "U through a link: refused" 1 "$(test $? -ne 0 && echo 1)"
+    check "U through a link: the host's file is the same" "$before" "$(stat -c %u:%g "$host/c")"
+    out=$(sh_ container run --rm --user 1:1 -v "$vdir/sub:/c:U" "$IMAGE" stat -c %u /c/c 2>&1)
+    check "U inside the volume" 1 "$out"
+    check "U inside the volume: not the host's" "$before" "$(stat -c %u:%g "$host/c")"
+    # a container made with U changes the owner again at each start
+    sh_ container create --name pinu-c --user 1:1 -v "$vdir/sub:/c:U" "$IMAGE" sleep 100 > /dev/null
+    rm -rf "$vdir/sub"
+    ln -s "$host" "$vdir/sub"
+    out=$(sh_ container start pinu-c 2>&1)
+    check "the start through a swapped link fails" 1 "$(test $? -ne 0 && echo 1)"
+    check "and the host's file is the same" "$before" "$(stat -c %u:%g "$host/c")"
+    sh_ container rm -f pinu-c > /dev/null 2>&1
+    # an overlay volume: the lower layer is looked up in the volume, the
+    # upper and work directories cannot be inside one
+    mkdir -p "$vdir/low"
+    echo lower > "$vdir/low/f"
+    ln -s "$host" "$vdir/lowlink"
+    out=$(sh_ container run --rm -v "$vdir/low:/o:O" "$IMAGE" cat /o/f 2>&1)
+    check "an overlay volume from inside a volume" "lower" "$out"
+    out=$(sh_ container run --rm -v "$vdir/lowlink:/o:O" "$IMAGE" cat /o/c 2>&1)
+    check_match "the lower layer is not a link to the host" "has no lowlink|no such file|Error" "$out"
+    out=$(sh_ container create -v "$vdir/low:/o:O,upperdir=$vdir/up,workdir=$vdir/wk" "$IMAGE" true 2>&1)
+    check_match "an upperdir inside a volume is refused" "cannot be inside a volume" "$out"
+    sh_ volume rm -f pinu > /dev/null 2>&1
 }

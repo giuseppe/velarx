@@ -49,11 +49,12 @@
 //!   the path of a mount of an image, of a volume or of the engine (an image
 //!   link `/opt/drv` to `/models/lib`, `/models` a mount of an image, and a
 //!   bind of a plugin at `/opt/drv`), never out of the container.  The
-//!   sources are not judged here either, but the engine pins those inside
-//!   the data directory of a volume when it creates the container: they are
-//!   looked up inside the volume at the start and mounted from what was
-//!   found, so a link put there by another container cannot lead the bind
-//!   out of it; a source elsewhere is the host's and stays as it is;
+//!   sources are not judged here either.  The engine, after the plugins and
+//!   the hooks, looks up a source that is inside the data directory of a
+//!   volume in it when the container starts (and does what it does to it, `:U`
+//!   and `:z`, through the descriptor found), so a link put there by another
+//!   container cannot lead the bind out of the volume; a source elsewhere is
+//!   the host's and stays as it is;
 //! - mounts: `bind` or `tmpfs`; a bind (the type, or the option `bind` or
 //!   `rbind`) has an absolute source (any path of the host: the rules do not
 //!   look at it); the destination is not `/`; none at, under or over (an

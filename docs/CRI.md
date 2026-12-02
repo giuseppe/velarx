@@ -301,25 +301,42 @@ container, and never onto the host's.  A volume at `/var/run/secrets/x` in an im
 to `/run`, another volume under it, and a device and a bind of a plugin
 elsewhere are all accepted: nearly every pod of Kubernetes has that shape.
 
-Sources are another matter, and the engine does not leave them all to the
-runtime.  A bind whose source is a path inside the data directory of a volume
-(`<root>/volumes/NAME/_data/...`: a bind of the user, of CDI, or of a plugin)
-is a place another container that has the volume can change, so a link put in
-the place of a component between the check and the mount would make the bind
-come from outside the volume.  Such a source is looked up inside the volume
-when the container starts (`openat2` with `RESOLVE_IN_ROOT` and
-`RESOLVE_NO_MAGICLINKS` below the data directory, as for the sub path of a
-volume, which podman looks up with `pathrs` and mounts from `/proc/self/fd`)
-and what was found is mounted at `bundle/pin/N`, the source `crun` is given:
-a link, absolute or not, and `..` lead nowhere but inside the volume, and a
-path that leaves the volume by `..` is refused when the container is created.
-The lower layer of an overlay volume (`:O`) inside a volume is looked up the
-same way.  These sources are pinned; the others (a path of the host that is
-not inside a volume, in a bind of the user or of a plugin) are not: the engine
-judges their text only, and the host is the operator's.  Not pinned either:
-the `upperdir` and `workdir` of an overlay volume, the files the engine
-changes itself (`U`, `:z` and `:Z` follow the path as it is), and a `--rootfs`
-inside a volume.
+Sources are another matter, and the engine does not leave all of them to the
+runtime.  A path inside the data directory of a volume
+(`<root>/volumes/NAME/_data/...`, or the directory a volume of the database
+has) is a place another container that has the volume can change at any time,
+so a link put in the place of a component between the engine's look and the
+mount would lead a bind out of the volume.  What the engine does with such a
+path goes through the data directory, looked up as the root (`openat2` with
+`RESOLVE_IN_ROOT` and `RESOLVE_NO_MAGICLINKS` below it, as podman does for the
+sub path of a volume with `pathrs`): a link, absolute or not, and `..` lead
+nowhere but inside the volume, and a path that leaves the volume by `..` is
+refused when the container is created.  The way to the data directory (a `..`
+before it, a link of the operator to it) is resolved as the kernel does: those
+directories are the operator's.  Done that way:
+
+- the bind (of the user, of CDI, of a plugin, a hostPath and its sub path):
+  looked up when the container starts, and a mount of what was found at
+  `bundle/pin/N` is the source `crun` gets (a mount, not
+  `/proc/self/fd/N`, as the sub path of a volume has been); with
+  `no-dereference` the link itself is what is found, and `bundle/pin/N` is a
+  link of the same text;
+- the lower layer of an overlay volume (`:O`): the same;
+- `:U` (when the container is created and at every start) and `:z` and `:Z`:
+  on the descriptor found in the volume;
+- a hostPath of type `DirectoryOrCreate` or `FileOrCreate` made by `velarx-kube`:
+  each component is made below the data directory with `openat2`.
+
+Where the look in the volume fails (a link that leads nowhere in it, a path
+that is not there) the create, the start or the play fails and says so.  What
+stays the host's: a source that is not inside a volume (the engine judges its
+text only, and the host is the operator's), and a `--rootfs` inside a volume.
+The `upperdir` and `workdir` of an overlay volume cannot be inside a volume
+(the monitor makes and writes them by path): that is refused when the
+container is created.  The engine's own look at a source to tell that it exists
+(at the parse of `-v`) reads through links and decides nothing.  The look is
+at the start of the container, not at its creation: what the plugins and the
+hooks saw is the path they gave.
 
 What this does not cover.  The names are those of the root file system when the
 runtime makes the mounts, and the engine does not look at them (another
@@ -341,8 +358,9 @@ the cgroups path of a container, touch its read-only root, its mounts of images,
 adds, the reserved annotations and what `velarx-caps-core` and `velarx-mcs-core`
 decide, or take the seccomp profile away, by the text of the paths, and the
 answers are held to that by the engine itself, not by the frontend.  It is not
-a claim about where a link leads (above), about the sources of binds that are not
-inside a volume (those are pinned, above, by the engine, and not claimed in Lean), the
+a claim about where a link leads (above), about the sources of binds (those inside a
+volume are looked up in it by the engine, above, which is not claimed in Lean; the others
+are the host's), the
 numbers of devices or hooks, which are the plugin's.  A plugin answer is read with a cap of 65,536 fields
 in all: every key of a message counts, at every level (list entries, the parts
 of a field that arrives in pieces, groups the decoder skips), and a payload that
