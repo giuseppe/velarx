@@ -412,6 +412,50 @@ fn the_rdt_group_is_allowed() {
 }
 
 #[test]
+fn the_rdt_group_is_a_plain_name() {
+    let clos = |id: &str| Adjustment {
+        rdt: Some(RdtEdit {
+            clos_id: Some(id.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for id in ["", ".", "..", "a/b", "/", "/x", "../x", "x/", "a\0b", "a\0"] {
+        let e = verdict(Policy::default(), &facts(), clos(id)).unwrap_err();
+        assert_eq!(e.rule, Rule::RdtClosId, "{id:?}");
+        assert_eq!(e.subject.as_deref(), Some(id));
+    }
+    for id in ["c", "gold", "a.b", "...", ".x", "a-b_c", "x y", "\u{e9}"] {
+        allowed(clos(id));
+    }
+    // (the other parts of the group are not names)
+    allowed(Adjustment {
+        rdt: Some(RdtEdit {
+            schemata: Some(vec!["L3:0=f".into()]),
+            enable_monitoring: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    // and the result is held to it as well, whoever set it (a CDI device)
+    let before = Spec::default();
+    let after = |id: &str| Spec {
+        rdt: Some(Rdt {
+            clos_id: Some(id.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (pol, f) = (Policy::default(), facts());
+    assert!(kept(&pol, &f, &before, &after("gold")).is_ok());
+    for id in ["", "..", "a/b"] {
+        assert!(kept(&pol, &f, &before, &after(id)).is_err(), "{id:?}");
+    }
+    // (one that was there is not the plugin's)
+    assert!(kept(&pol, &f, &after("a/b"), &after("a/b")).is_ok());
+}
+
+#[test]
 fn the_cgroups_path_is_refused() {
     let a = Adjustment {
         cgroups_path: "/other".into(),
@@ -687,7 +731,10 @@ fn a_result_that_keeps_the_rules_is_told_so_and_one_that_does_not_is_not() {
         ..pol
     };
     let mut hooked = before.clone();
-    hooked.hooks.poststop.push(Hook::default());
+    hooked.hooks.poststop.push(Hook {
+        path: "/usr/bin/true".into(),
+        ..Hook::default()
+    });
     assert!(kept(&pol, &f, &before, &hooked).is_ok());
     assert!(kept(&no_hooks, &f, &before, &hooked).is_err());
     // a privileged container may lose its filter and have any mount
@@ -699,6 +746,143 @@ fn a_result_that_keeps_the_rules_is_told_so_and_one_that_does_not_is_not() {
     after.seccomp = Seccomp::None;
     after.mounts.push(mount("/proc/x"));
     assert!(kept(&pol, &privileged, &before, &after).is_ok());
+}
+
+#[test]
+fn what_is_new_in_the_result_is_held_to_the_rules_of_what_a_plugin_adds() {
+    let before = Spec {
+        mounts: vec![mount("/data")],
+        devices: vec![dev("/dev/null", "c")],
+        ..Default::default()
+    };
+    let (pol, f) = (Policy::default(), facts());
+    let with = |f: &dyn Fn(&mut Spec)| {
+        let mut after = before.clone();
+        f(&mut after);
+        after
+    };
+    let why = |edit: &dyn Fn(&mut Spec)| kept(&pol, &facts(), &before, &with(edit)).unwrap_err().0;
+    // a mount of another type or of a relative source
+    let mut odd = mount("/mnt/x");
+    odd.kind = "overlay".into();
+    assert!(why(&|s| s.mounts.push(odd.clone())).contains("bind or a tmpfs"));
+    let mut relative = mount("/mnt/x");
+    relative.source = "host".into();
+    assert!(why(&|s| s.mounts.push(relative.clone())).contains("bind or a tmpfs"));
+    let mut tmpfs = mount("/mnt/x");
+    tmpfs.kind = "tmpfs".into();
+    tmpfs.source = "tmpfs".into();
+    tmpfs.options.clear();
+    assert!(kept(&pol, &f, &before, &with(&|s| s.mounts.push(tmpfs.clone()))).is_ok());
+    // devices
+    for path in ["/proc/x", "/sys/x", "/img/x", "/", "dev/x", "/dev/x\0"] {
+        assert!(
+            why(&|s| s.devices.push(dev(path, "c"))).contains("device"),
+            "{path:?}"
+        );
+    }
+    assert!(why(&|s| s.devices.push(dev("/dev/x", "x"))).contains("device"));
+    let mut negative = dev("/dev/x", "c");
+    negative.major = -1;
+    assert!(why(&|s| s.devices.push(negative.clone())).contains("device"));
+    assert!(kept(
+        &pol,
+        &f,
+        &before,
+        &with(&|s| s.devices.push(dev("/dev/x", "c")))
+    )
+    .is_ok());
+    // a privileged container may have a device of /proc (as it may mount there)
+    let privileged = Facts {
+        privileged: true,
+        ..f.clone()
+    };
+    assert!(kept(
+        &pol,
+        &privileged,
+        &before,
+        &with(&|s| s.devices.push(dev("/proc/x", "c")))
+    )
+    .is_ok());
+    // a hook of a relative path, when hooks are allowed
+    let hook = |path: &str| Hook {
+        path: path.into(),
+        ..Hook::default()
+    };
+    assert!(why(&|s| s.hooks.poststop.push(hook("true"))).contains("hook"));
+    assert!(why(&|s| s.hooks.prestart.push(hook("/x\0"))).contains("hook"));
+    assert!(kept(
+        &pol,
+        &f,
+        &before,
+        &with(&|s| s.hooks.poststop.push(hook("/bin/true")))
+    )
+    .is_ok());
+}
+
+#[test]
+fn a_link_of_the_image_leads_a_path_where_the_rules_are_applied() {
+    use std::collections::BTreeMap;
+    let mut f = facts();
+    f.resolved = BTreeMap::from([
+        ("/alias".to_string(), "/img/lib".to_string()),
+        ("/alias/x".to_string(), "/img/lib/x".to_string()),
+        ("/p".to_string(), "/proc".to_string()),
+        ("/root".to_string(), "/".to_string()),
+        // (the mount of an image the link of which leads it elsewhere)
+        ("/link/img".to_string(), "/real/img".to_string()),
+    ]);
+    fn v(f: &Facts, dest: &str) -> Result<(), Refusal> {
+        verdict(Policy::default(), f, mounts(vec![Edit::Set(mount(dest))]))
+    }
+    assert_eq!(v(&f, "/alias/x").unwrap_err().rule, Rule::MountOverImage);
+    assert_eq!(v(&f, "/alias").unwrap_err().rule, Rule::MountOverImage);
+    assert_eq!(v(&f, "/p").unwrap_err().rule, Rule::MountSystem);
+    assert_eq!(v(&f, "/root").unwrap_err().rule, Rule::MountDestination);
+    // (a path no link leads is as it says; the clean one is looked up)
+    assert!(v(&f, "/elsewhere").is_ok());
+    assert_eq!(
+        v(&f, "/alias//x/../x").unwrap_err().rule,
+        Rule::MountOverImage
+    );
+    let removal = verdict(
+        Policy::default(),
+        &f,
+        mounts(vec![Edit::Remove("/alias/x".into())]),
+    );
+    assert_eq!(removal.unwrap_err().rule, Rule::MountOverImage);
+    let node = verdict(
+        Policy::default(),
+        &f,
+        Adjustment {
+            devices: vec![Edit::Set(dev("/p/null", "c"))],
+            ..Default::default()
+        },
+    );
+    // (`/p/null` is not in the table: only the paths the engine looked up)
+    assert!(node.is_ok());
+    f.resolved.insert("/p/null".into(), "/proc/null".into());
+    let node = verdict(
+        Policy::default(),
+        &f,
+        Adjustment {
+            devices: vec![Edit::Set(dev("/p/null", "c"))],
+            ..Default::default()
+        },
+    );
+    assert_eq!(node.unwrap_err().rule, Rule::DevicePlacement);
+    // an image mount that a link leads elsewhere guards both places
+    f.image_mounts = vec!["/link/img".into()];
+    assert_eq!(v(&f, "/real/img/x").unwrap_err().rule, Rule::MountOverImage);
+    assert_eq!(v(&f, "/link/img/x").unwrap_err().rule, Rule::MountOverImage);
+    // and the result is held to the same
+    let before = Spec::default();
+    let after = Spec {
+        mounts: vec![mount("/p/sys")],
+        ..Default::default()
+    };
+    f.resolved.insert("/p/sys".into(), "/proc/sys".into());
+    assert!(kept(&Policy::default(), &f, &before, &after).is_err());
 }
 
 fn updates_of(f: impl FnOnce(&mut Resources)) -> Updates {

@@ -253,8 +253,10 @@ not a container of another frontend.
 | field | rule |
 |---|---|
 | annotations | allowed, but `run.oci.`, `io.velarx.` and `org.criu.` (also removing them) |
-| environment, arguments, CDI devices, I/O priority, scheduler, rlimits, RDT groups, OOM score | allowed |
-| paths | of mounts, devices and hooks: absolute, with no NUL byte |
+| environment, arguments, I/O priority, scheduler, rlimits, OOM score | allowed |
+| CDI devices | allowed; the engine resolves the names with its own trust check, applies them first, and holds what they add (mounts, devices, hooks, an RDT group) to the rules of this table, as what the plugin adds itself |
+| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte (a `closID` of `/` in a CDI specification a plugin names is refused too) |
+| paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices are also checked where the symbolic links of the image lead them |
 | mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged |
 | OCI hooks | allowed when `[nri] allow_hooks` (default true) |
 | devices | block and character nodes with their numbers; the deny-all rule of the device cgroup stays; its rules cannot be changed |
@@ -262,6 +264,17 @@ not a container of another frontend.
 | sysctls, net devices | only those of the container's own namespaces |
 | seccomp | refused unless `[nri] allow_seccomp`; and a profile must remain: none that allows or only logs everything, none with a listener |
 | namespaces, the cgroups path | refused |
+
+The paths of mounts and devices are looked up in the image before they are
+judged: the runtime follows the symbolic links of the image when it makes a
+mount or a node, so a link of an adversarial image (`/data` to `/proc`, or to
+a mount of the image) cannot take a mount or a device where the rules say none
+may be.  The links are followed in the layers of the image, which is what the
+runtime finds in the root file system when the container is created; the
+contents of volumes and of mounts of the container are not looked into, and a
+container made of a directory (`--rootfs`) has no links followed.  A hook is a
+path of the host, which the image does not hold.  The request of a
+user is not judged by these rules.
 
 NRI cannot express the root file system, the user, capabilities, SELinux and
 AppArmor labels or the masked paths at all, so no plugin touches them.  A

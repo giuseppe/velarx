@@ -100,18 +100,19 @@ pod_json () {
 JSON
 }
 
-# ctr_json NAME: a container of the image that sleeps
+# ctr_json NAME [ANNOTATIONS-JSON [IMAGE]]: a container of the image that sleeps
 ctr_json () {
     cat > "$WORKDIR/$1.ctr.json" <<JSON
-{"metadata": {"name": "$1"}, "image": {"image": "$IMAGE"}, "log_path": "$1.log",
- "command": ["sleep", "300"]}
+{"metadata": {"name": "$1"}, "image": {"image": "${3:-$IMAGE}"}, "log_path": "$1.log",
+ "annotations": ${2:-{\}}, "command": ["sleep", "300"]}
 JSON
 }
 
-# run_ctr POD-NAME CTR-NAME [ANNOTATIONS-JSON]: pod, container, started; $pod and $ctr
+# run_ctr POD-NAME CTR-NAME [POD-ANNOTATIONS-JSON [CTR-ANNOTATIONS-JSON [IMAGE]]]: pod, container,
+# started; $pod and $ctr
 run_ctr () {
     pod_json "$1" "${3:-}"
-    ctr_json "$2"
+    ctr_json "$2" "${4:-}" "${5:-}"
     pod=$(cc runp "$WORKDIR/$1.pod.json") || { cat "$WORKDIR/crictl.err" >&2; return 1; }
     ctr=$(cc create "$pod" "$WORKDIR/$2.ctr.json" "$WORKDIR/$1.pod.json") || { cat "$WORKDIR/crictl.err" >&2; return 1; }
     cc start "$ctr" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; return 1; }
@@ -279,4 +280,77 @@ teardown_file () {
     wait "$pid"
     check "--nri with a socket that cannot be bound does not start" 1 $(( $? != 0 ? 1 : 0 ))
     start_cri
+}
+
+# engine_with CONTAINERS-LINES NRI-LINES: the engine and the frontend again, with these lines at the
+# end of [containers] and in [nri] of the configuration (the engine reads them when it starts)
+engine_with () {
+    local cfg=$XDG_CONFIG_HOME/velarx/config.toml pid
+    [ -f "$cfg.orig" ] || cp "$cfg" "$cfg.orig"
+    { cat "$cfg.orig"; printf '%s\n' "$1" '[nri]' "$2"; } > "$cfg"
+    stop_cri
+    pid=$(cat "$WORKDIR/daemon.pid")
+    kill -INT "$pid" 2> /dev/null
+    e2e_wait_exit "$pid" 10 || kill -KILL "$pid" 2> /dev/null
+    e2e_start_daemon
+    start_cri
+}
+
+@test "without allow_hooks the hooks of a CDI device a plugin names are refused like its own" {
+    mkdir -p "$WORKDIR/cdi"
+    cat > "$WORKDIR/cdi/fake.yaml" <<YAML
+cdiVersion: "0.6.0"
+kind: fake.vendor.com/dev
+devices:
+  - name: d0
+    containerEdits:
+      env: ["FAKE_DEV=d0"]
+      hooks:
+        - hookName: poststop
+          path: /usr/bin/true
+YAML
+    chmod 644 "$WORKDIR/cdi/fake.yaml"
+    engine_with "cdi_spec_dirs = [\"$WORKDIR/cdi\"]" "allow_hooks = false"
+    external 32 device-injector
+    pod_json cdi '{"cdi-devices.nri.io/container.main": "- fake.vendor.com/dev=d0\n"}'
+    ctr_json main
+    pod=$(cc runp "$WORKDIR/cdi.pod.json")
+    cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/cdi.pod.json" > /dev/null
+    check "the creation fails" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "the error says a rule is broken" "the adjustment breaks a rule: hooks were added" "$(cat "$WORKDIR/crictl.err")"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    # (with hooks allowed the device is made)
+    engine_with "cdi_spec_dirs = [\"$WORKDIR/cdi\"]" "allow_hooks = true"
+    external 32 device-injector
+    run_ctr cdi2 main '{"cdi-devices.nri.io/container.main": "- fake.vendor.com/dev=d0\n"}'
+    check "run" 0 $?
+    check_match "the variable of the device" "^FAKE_DEV=d0$" "$(cc exec -s "$ctr" env)"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    kill_plugin device-injector
+    wait_plugin 32-device-injector gone
+}
+
+@test "a symbolic link of the image does not take the device of a plugin into /proc" {
+    # (an image with /alias -> /proc, which the text of /alias/nrinull does not show)
+    e2e_make_rootfs
+    ln -s /proc "$WORKDIR/rootfs/alias"
+    tar -C "$WORKDIR/rootfs" -cf "$WORKDIR/link.tar" .
+    sc image import "$WORKDIR/link.tar" localhost/nri-link:1 > /dev/null
+    external 33 device-injector
+    for path in /proc/nrinull /alias/nrinull; do
+        pod_json link "{\"devices.noderesource.dev/container.main\": \"- path: $path\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
+        ctr_json main '' localhost/nri-link:1
+        pod=$(cc runp "$WORKDIR/link.pod.json")
+        cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/link.pod.json" > /dev/null
+        check "the creation of $path fails" 1 $(( $? != 0 ? 1 : 0 ))
+        check_match "the error says where the device may not be" "NRI plugin 33-device-injector: a device cannot be at or under a mount of the image, /proc or /sys \\($path\\)" \
+            "$(cat "$WORKDIR/crictl.err")"
+        cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    done
+    # (a place the link does not lead is fine)
+    run_ctr link2 main "{\"devices.noderesource.dev/container.main\": \"- path: /dev/nrinull\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}" '' localhost/nri-link:1
+    check "run" 0 $?
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    kill_plugin device-injector
+    wait_plugin 33-device-injector gone
 }

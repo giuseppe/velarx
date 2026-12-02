@@ -1383,8 +1383,22 @@ impl ContainerService {
         // What the plugins of NRI asked for, before the OCI hooks of the
         // engine (the order of CRI-O).
         if let Some(nri) = &req.nri {
-            self.apply_nri(nri, &req, &config, &image.id, &mut spec_value)
-                .await?;
+            // (the links of the image, which the paths of the plugins are
+            // followed through; a container of a directory has none)
+            let tree = if rootfs_dir.is_none() {
+                Some(self.image_view(&layers)?)
+            } else {
+                None
+            };
+            self.apply_nri(
+                nri,
+                &req,
+                &config,
+                &image.id,
+                tree.as_deref(),
+                &mut spec_value,
+            )
+            .await?;
         }
 
         // The OCI hooks of the hooks.d directories that apply.

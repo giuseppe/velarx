@@ -23,14 +23,21 @@
 //!
 //! The engine, with the [`Spec`] it generated and its [`Facts`]:
 //!
-//! 1. calls [`policy::check`] on the [`Merged`] with the [`Policy`] of its
+//! 1. makes the CDI devices the plugins name (it resolves them with its
+//!    own trust check), so that the next steps see what they add;
+//! 2. calls [`apply`] on the spec with them;
+//! 3. fills [`Facts::resolved`] with where the symbolic links of the
+//!    image lead the paths of the mounts and devices (the policy compares
+//!    text);
+//! 4. calls [`policy::check`] on the [`Merged`] with the [`Policy`] of its
 //!    configuration and the [`Facts`] of the container: a
 //!    [`Refusal`] names the plugin and the rule and fails the creation (and
 //!    [`policy::check_update`] on the [`Updates`], before the engine amends
 //!    running containers);
-//! 2. calls [`apply`];
-//! 3. may call [`policy::kept`] on the result: the invariants that the
-//!    check is meant to give, as a function of the two specs.  It states
+//! 5. calls [`policy::kept`] on the spec as the engine generated it (before
+//!    the CDI devices) and the result: the invariants that the
+//!    check is meant to give, as a function of the two specs, which also
+//!    hold what the CDI devices added to the rules of what a plugin adds.  It states
 //!    in Rust what `tools/verify/nri-model` proves of a model of the rules
 //!    written by hand; `kept` itself is tested, not proved.
 //!

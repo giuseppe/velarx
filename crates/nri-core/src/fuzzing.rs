@@ -55,6 +55,9 @@ const DESTS: &[&str] = &[
     "rel",
     "",
     "/data",
+    "/l",
+    "/l/x",
+    "/p",
 ];
 const PLUGINS: &[&str] = &["10-a", "20-b", "30-c"];
 const PAGES: &[&str] = &["2MB", "1GB"];
@@ -197,15 +200,16 @@ impl<'a> Gen<'a> {
             }),
             cdi_devices: self.list(|g| g.word(&["v/c=a", "v/c=b"])),
             devices: self.list(|g| {
-                g.edit(&["/dev/a", "/dev/b", "/proc/x", "/img/d", "rel"], |g, p| {
-                    Device {
+                g.edit(
+                    &["/dev/a", "/dev/b", "/proc/x", "/img/d", "rel", "/l"],
+                    |g, p| Device {
                         path: p,
                         kind: g.word(&["c", "b", "x"]),
                         major: g.number(),
                         minor: g.number(),
                         ..Default::default()
-                    }
-                })
+                    },
+                )
             }),
             net_devices: self.list(|g| {
                 g.edit(&["eth1", "eth2"], |g, h| NetDevice {
@@ -268,7 +272,9 @@ impl<'a> Gen<'a> {
         if self.chance(5) {
             a.rdt = Some(RdtEdit {
                 remove: self.chance(2),
-                clos_id: self.chance(2).then(|| "c".to_string()),
+                clos_id: self
+                    .chance(2)
+                    .then(|| self.word(&["c", "", "..", "a/b", "x"])),
                 schemata: self.chance(3).then(|| vec!["s".to_string()]),
                 enable_monitoring: self.chance(3).then_some(true),
             });
@@ -319,6 +325,12 @@ impl<'a> Gen<'a> {
             hugetlb: self.chance(2),
             memory_policy: self.chance(2),
             image_mounts: vec!["/img".into(), "/img/x".into()],
+            // (links of the image: into a mount of the image, into /proc)
+            resolved: BTreeMap::from([
+                ("/l".to_string(), "/img/x".to_string()),
+                ("/l/x".to_string(), "/img/x/x".to_string()),
+                ("/p".to_string(), "/proc".to_string()),
+            ]),
         }
     }
 
@@ -371,6 +383,12 @@ fn tame_adjustment(a: &mut Adjustment) {
         }
         Edit::Remove(_) => true,
     });
+    for r in a.rdt.iter_mut() {
+        r.clos_id = r
+            .clos_id
+            .take()
+            .filter(|c| !["", "..", "a/b"].contains(&c.as_str()));
+    }
     a.resources.devices.clear();
     a.resources.blockio_class = None;
     a.resources.rdt_class = None;

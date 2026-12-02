@@ -19,6 +19,12 @@
 //! - paths (of mounts, devices and hooks) are absolute and have no NUL
 //!   byte, where the runtime, which reads them as C strings, would end
 //!   them;
+//! - the paths of mounts and devices are checked where they say and where
+//!   the symbolic links of the image lead them ([`Facts::resolved`]: the
+//!   engine looks them up in the image, as the runtime will follow them),
+//!   so a link of an adversarial image cannot take a mount over a mount of
+//!   the image, into `/proc` or `/sys`, or to `/`.  Text is compared here;
+//!   hooks are paths of the host, which the image does not hold;
 //! - mounts: `bind` or `tmpfs`; a bind (the type, or the option `bind` or
 //!   `rbind`) has an absolute source; the destination is not `/`; none at, under or over (an
 //!   ancestor of) a mount of an image, and none at or under `/proc` or
@@ -50,8 +56,14 @@
 //!   the engine's);
 //! - environment, arguments, CDI devices (whose names the engine resolves
 //!   with its own trust check), I/O priority, scheduler, resource limits,
-//!   RDT groups, the limits of memory, CPU and pids: allowed.
+//!   the limits of memory, CPU and pids: allowed;
+//! - the RDT group: its `closID` is a plain name (not empty, not `.` or
+//!   `..`, no `/`, no NUL byte), as it is a directory of resctrl;
+//! - the CDI devices a plugin names are resolved by the engine first, and
+//!   what they add (mounts, devices, hooks, an RDT group) is held to the
+//!   rules above by [`kept`], like what the plugin adds itself.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::field::Field;
@@ -96,6 +108,22 @@ pub struct Facts {
     /// descriptors (not the root, which no mount may be at: a `/` here is
     /// ignored).
     pub image_mounts: Vec<String>,
+    /// Where the symbolic links of the image lead a path of a mount or of
+    /// a device, as the engine looked them up (the key is the clean path as
+    /// the plugin or the mount wrote it): the runtime follows them, so a
+    /// path is checked at the place it says and at the place it leads to.
+    /// A path that is not here leads where it says.
+    pub resolved: BTreeMap<String, String>,
+}
+
+impl Facts {
+    /// The clean path and, when the image's links lead it elsewhere, the
+    /// place it leads to.
+    fn places(&self, path: &str) -> Vec<String> {
+        let path = clean(path);
+        let led = self.resolved.get(&path).cloned();
+        std::iter::once(path).chain(led).collect()
+    }
 }
 
 /// The rule that a refusal is of.
@@ -117,6 +145,7 @@ pub enum Rule {
     Hugepages,
     UnifiedFile,
     Class,
+    RdtClosId,
     CgroupsPath,
     OomScoreAdj,
     PidsLimit,
@@ -148,6 +177,7 @@ impl Rule {
             Rule::Hugepages => "hugepage limits need the hugetlb cgroup controller",
             Rule::UnifiedFile => "cgroup files other than those of cpu, cpuset, memory, io, pids and hugetlb cannot be set",
             Rule::Class => "classes of block I/O and RDT are not supported",
+            Rule::RdtClosId => "an RDT group is a plain name: not empty, not . or .., no / and no NUL byte",
             Rule::CgroupsPath => "the cgroups path cannot be adjusted",
             Rule::OomScoreAdj => "the score of the OOM killer is from -1000 to 1000",
             Rule::PidsLimit => "a pids limit is -1 (none) or more",
@@ -264,6 +294,7 @@ impl Checker<'_> {
         self.mounts(a)?;
         self.hooks(a)?;
         self.devices(a)?;
+        self.rdt(a)?;
         self.resources(&a.resources)?;
         if !a.cgroups_path.is_empty() {
             return self.refuse(
@@ -331,29 +362,47 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// The clean places of the mounts of the image.
+    /// The places of the mounts of the image, as written and as the
+    /// links of the image lead them.
     fn image_mounts(&self) -> impl Iterator<Item = String> + '_ {
         self.facts
             .image_mounts
             .iter()
-            .map(|t| clean(t))
+            .flat_map(|t| self.facts.places(t))
             .filter(|t| t != "/")
     }
 
-    /// Whether a mount at `dest` is over, at or under a mount of the image.
+    /// Whether a mount at `dest` is over, at or under a mount of the image,
+    /// at the place it says or at the one it leads to.
     fn over_image(&self, dest: &str) -> bool {
-        self.image_mounts()
-            .any(|t| at_or_under(dest, &t) || at_or_under(&t, dest))
+        let dests = self.facts.places(dest);
+        self.image_mounts().any(|t| {
+            dests
+                .iter()
+                .any(|d| at_or_under(d, &t) || at_or_under(&t, d))
+        })
     }
 
     /// Whether `dest` is at or under a mount of the image (what a removal
     /// or a device node is checked against).
     fn in_image(&self, dest: &str) -> bool {
-        self.image_mounts().any(|t| at_or_under(dest, &t))
+        let dests = self.facts.places(dest);
+        self.image_mounts()
+            .any(|t| dests.iter().any(|d| at_or_under(d, &t)))
+    }
+
+    /// Whether `dest` is the root, or leads to it.
+    fn is_root(&self, dest: &str) -> bool {
+        self.facts.places(dest).iter().any(|d| d == "/")
     }
 
     fn in_system(&self, dest: &str) -> bool {
-        !self.facts.privileged && (at_or_under(dest, "/proc") || at_or_under(dest, "/sys"))
+        !self.facts.privileged
+            && self
+                .facts
+                .places(dest)
+                .iter()
+                .any(|d| at_or_under(d, "/proc") || at_or_under(d, "/sys"))
     }
 
     fn mounts(&self, a: &Adjustment) -> Verdict {
@@ -393,7 +442,7 @@ impl Checker<'_> {
         if is_bind(m) && !path_ok(&m.source) {
             return self.refuse(Rule::MountSource, field, key, Some(&m.source));
         }
-        if !path_ok(&m.destination) || clean(&m.destination) == "/" {
+        if !path_ok(&m.destination) || self.is_root(&m.destination) {
             return self.refuse(Rule::MountDestination, field, key, key);
         }
         let dest = clean(&m.destination);
@@ -421,6 +470,15 @@ impl Checker<'_> {
         Ok(())
     }
 
+    fn rdt(&self, a: &Adjustment) -> Verdict {
+        match a.rdt.as_ref().and_then(|r| r.clos_id.as_deref()) {
+            Some(id) if !plain_name(id) => {
+                self.refuse(Rule::RdtClosId, Field::RdtClosID, None, Some(id))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn devices(&self, a: &Adjustment) -> Verdict {
         for e in &a.devices {
             let Edit::Set(d) = e else { continue };
@@ -429,7 +487,7 @@ impl Checker<'_> {
             if !["c", "b", "u"].contains(&d.kind.as_str()) {
                 return self.refuse(Rule::DeviceType, field, key, Some(&d.kind));
             }
-            if !path_ok(&d.path) || clean(&d.path) == "/" {
+            if !path_ok(&d.path) || self.is_root(&d.path) {
                 return self.refuse(Rule::DevicePath, field, key, key);
             }
             if d.major < 0 || d.minor < 0 {
@@ -521,6 +579,12 @@ fn path_ok(path: &str) -> bool {
     path.starts_with('/') && !path.contains('\0')
 }
 
+/// A name of one file in a directory (the RDT group is a directory of
+/// resctrl): not empty, not `.` or `..`, no `/` and no NUL byte.
+fn plain_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
+}
+
 /// A bind mount: of the type `bind`, or of another type with the option
 /// `bind` or `rbind`, which the runtime mounts as a bind of its source.
 fn is_bind(m: &Mount) -> bool {
@@ -588,6 +652,13 @@ pub struct Violation(pub &'static str);
 /// every result):
 ///
 /// - the namespaces and the cgroups path are those of `before`;
+/// - every device, hook and RDT group of `after` that `before` did not have
+///   obeys the rules of [`check`] (a device is not at the root, under a
+///   mount of the image, `/proc` or `/sys`; a hook has an absolute path; the
+///   RDT group is a plain name), and so does every mount (a bind or a
+///   tmpfs, of an absolute source); the engine runs it on the container
+///   that the plugins' answers and the CDI devices they name made, so what
+///   a CDI specification adds is held to the rules of what a plugin adds;
 /// - no mount of `after` that `before` did not have is at `/`, over, at or
 ///   under a mount of the image, or at or under `/proc` or `/sys` of a
 ///   container that is not privileged; no mount of `before` that is one of
@@ -620,9 +691,35 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
             continue;
         }
         let d = clean(&m.destination);
-        if !path_ok(&m.destination) || d == "/" || c.over_image(&d) || c.in_system(&d) {
+        if !path_ok(&m.destination) || c.is_root(&d) || c.over_image(&d) || c.in_system(&d) {
             return Err(Violation("a mount is where none may be"));
         }
+        if (m.kind != "bind" && m.kind != "tmpfs") || (is_bind(m) && !path_ok(&m.source)) {
+            return Err(Violation("a mount is not a bind or a tmpfs of a path"));
+        }
+    }
+    for d in after.devices.iter().filter(|d| !before.devices.contains(d)) {
+        let p = clean(&d.path);
+        if !["c", "b", "u"].contains(&d.kind.as_str())
+            || !path_ok(&d.path)
+            || c.is_root(&p)
+            || d.major < 0
+            || d.minor < 0
+            || c.in_image(&p)
+            || c.in_system(&p)
+        {
+            return Err(Violation("a device is where none may be, or not one"));
+        }
+    }
+    let (b, a) = (before.hooks.lists(), after.hooks.lists());
+    for (b, a) in b.into_iter().zip(a) {
+        if a.iter().any(|h| !b.contains(h) && !path_ok(&h.path)) {
+            return Err(Violation("a hook has no absolute path"));
+        }
+    }
+    let clos = |s: &Spec| s.rdt.as_ref().and_then(|r| r.clos_id.clone());
+    if clos(after) != clos(before) && clos(after).is_some_and(|id| !plain_name(&id)) {
+        return Err(Violation("an RDT group is not a plain name"));
     }
     for m in &before.mounts {
         let d = clean(&m.destination);

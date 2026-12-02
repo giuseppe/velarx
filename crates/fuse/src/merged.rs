@@ -387,6 +387,42 @@ mod tests {
     }
 
     #[test]
+    fn test_lead_follows_the_links_of_the_image_into_a_path() {
+        let link = |name: &str, to: &str| {
+            let mut l = e(name, TocEntryType::Symlink);
+            l.link_name = Some(to.into());
+            l
+        };
+        let l = toc(vec![
+            e("usr", TocEntryType::Dir),
+            e("usr/lib", TocEntryType::Dir),
+            e("etc", TocEntryType::Dir),
+            link("alias", "/proc"),
+            link("etc/up", "../usr/lib"),
+            link("lib", "/usr/lib"),
+            link("self", "self"),
+            link("tail", "/nosuch/dir"),
+        ]);
+        use crate::view::ImageTree;
+        let t = crate::MergedView::new(&[&l]).unwrap();
+        let lead = |p: &str| t.lead(p);
+        // a link in the middle or at the end, and what follows it is text
+        assert_eq!(lead("/alias/sys").as_deref(), Some("/proc/sys"));
+        assert_eq!(lead("/alias").as_deref(), Some("/proc"));
+        assert_eq!(lead("/etc/up/x/y").as_deref(), Some("/usr/lib/x/y"));
+        assert_eq!(lead("/lib/../../etc/up").as_deref(), Some("/usr/lib"));
+        assert_eq!(lead("/tail/x").as_deref(), Some("/nosuch/dir/x"));
+        // a path with no link is cleaned, `..` stays in the root
+        assert_eq!(lead("/usr//lib/./x/../y").as_deref(), Some("/usr/lib/y"));
+        assert_eq!(lead("/../../etc").as_deref(), Some("/etc"));
+        // (`..` after a link goes up from where the link leads)
+        assert_eq!(lead("/lib/../etc/up").as_deref(), Some("/usr/etc/up"));
+        assert_eq!(lead("/nosuch/alias").as_deref(), Some("/nosuch/alias"));
+        assert_eq!(lead("/").as_deref(), Some("/"));
+        assert_eq!(lead("/self"), None);
+    }
+
+    #[test]
     fn test_layers_override_and_add() {
         let l0 = toc(vec![
             e("etc", TocEntryType::Dir),

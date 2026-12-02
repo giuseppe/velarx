@@ -187,6 +187,65 @@ pub trait ImageTree: Send + Sync {
         }
         stack.last().copied()
     }
+
+    /// The clean absolute path that `path` leads to: the symbolic links
+    /// that the image holds on the way are followed as the kernel follows
+    /// them in the root of the image (`..` stays in it, and a link's own
+    /// `..` goes up from where the link is); what the image does not hold
+    /// (the place of a mount) is kept as written.  None if the links loop.
+    fn lead(&self, path: &str) -> Option<String> {
+        let mut todo: Vec<String> = path
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .rev()
+            .map(str::to_string)
+            .collect();
+        // (the names walked, and the node of the last while the image has
+        // them: past the first name it lacks, the rest is only text)
+        let mut names: Vec<String> = Vec::new();
+        let mut nodes: Vec<usize> = vec![VIEW_ROOT];
+        let mut links = 0;
+        while let Some(c) = todo.pop() {
+            if c == "." {
+                continue;
+            }
+            if c == ".." {
+                names.pop();
+                nodes.truncate(names.len() + 1);
+                continue;
+            }
+            let found = (nodes.len() == names.len() + 1)
+                .then(|| nodes.last().and_then(|d| self.lookup(*d, &c)))
+                .flatten()
+                .and_then(|n| self.node(n).map(|v| (n, v)));
+            let Some((next, node)) = found else {
+                names.push(c);
+                continue;
+            };
+            if node.entry.entry_type == TocEntryType::Symlink {
+                links += 1;
+                if links > 40 {
+                    return None;
+                }
+                let target = node.entry.link_name.as_deref().unwrap_or_default();
+                if target.starts_with('/') {
+                    names.clear();
+                    nodes.truncate(1);
+                }
+                todo.extend(
+                    target
+                        .split('/')
+                        .filter(|p| !p.is_empty())
+                        .rev()
+                        .map(str::to_string),
+                );
+                continue;
+            }
+            names.push(c);
+            nodes.push(next);
+        }
+        Some(format!("/{}", names.join("/")))
+    }
 }
 
 impl ImageTree for ImageView {

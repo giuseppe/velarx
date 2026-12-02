@@ -11,7 +11,7 @@
 
 use super::*;
 use sha2::{Digest, Sha256};
-use velarx_nri_core::{apply, policy, Facts, Merged, Policy};
+use velarx_nri_core::{apply, policy, Adjustment, Edit, Facts, Merged, Mount, Policy, Spec};
 use velarx_proto::nri::{spec_of_oci, write_oci, NriAdjust};
 
 /// What a preview made: the configuration, the image and the draft.
@@ -59,6 +59,7 @@ impl ContainerService {
         req: &CreateContainerRequest,
         config: &ContainerConfig,
         image_id: &str,
+        tree: Option<&dyn velarx_fuse::view::ImageTree>,
         spec: &mut serde_json::Value,
     ) -> ContainerResult<()> {
         let runtime = self.runtime_for(config);
@@ -80,6 +81,7 @@ impl ContainerService {
             &dirs,
             config.options.bind_devices,
             image_id,
+            tree,
             spec,
         )
     }
@@ -116,13 +118,65 @@ fn facts_of(
             .filter(|m| m.image.is_some())
             .map(|m| m.target.clone())
             .collect(),
+        // (where the links of the image lead them: `led` looks it up)
+        resolved: Default::default(),
     }
+}
+
+/// `facts` with where the symbolic links of the image lead the places of
+/// the mounts of the image and of the mounts and devices in `specs` and in
+/// the adjustment: the runtime follows them when it makes a mount or a
+/// node, so the policy must look at where they lead (`tree` is the image;
+/// without one, a container of a directory, nothing is followed).
+fn led(
+    facts: &Facts,
+    tree: Option<&dyn velarx_fuse::view::ImageTree>,
+    adjustment: &Adjustment,
+    specs: [&Spec; 3],
+) -> Facts {
+    let mut facts = facts.clone();
+    let Some(tree) = tree else { return facts };
+    let mut paths: std::collections::BTreeSet<&str> =
+        facts.image_mounts.iter().map(String::as_str).collect();
+    fn edited(e: &Edit<Mount>) -> &str {
+        match e {
+            Edit::Set(m) => &m.destination,
+            Edit::Remove(d) => d,
+        }
+    }
+    paths.extend(adjustment.mounts.iter().map(edited));
+    paths.extend(adjustment.devices.iter().filter_map(|e| match e {
+        Edit::Set(d) => Some(d.path.as_str()),
+        Edit::Remove(_) => None,
+    }));
+    for spec in specs {
+        paths.extend(spec.mounts.iter().map(|m| m.destination.as_str()));
+        paths.extend(spec.devices.iter().map(|d| d.path.as_str()));
+    }
+    for path in paths
+        .into_iter()
+        .filter(|p| p.starts_with('/') && !p.contains('\0'))
+    {
+        let clean = velarx_nri_core::path::clean(path);
+        if let Some(to) = tree.lead(&clean).filter(|to| *to != clean) {
+            facts.resolved.insert(clean, to);
+        }
+    }
+    facts
 }
 
 /// Apply the answers of the plugins to `spec`: the draft must be the one the
 /// plugins were shown, the answers must not conflict, and the policy must
 /// allow them; `cdi_dirs` are where the names of CDI devices are looked
-/// up.  `spec` is left as it was when this fails.
+/// up, `tree` is the image, whose links the paths are followed through
+/// (see [`led`]).  `spec` is left as it was when this fails.
+///
+/// The devices of CDI the plugins name are made first, so that the policy
+/// is run on the whole: what a plugin's CDI specification adds (mounts,
+/// devices, hooks, an RDT group) is held to the rules of what a plugin adds
+/// itself, which is what [`policy::kept`] checks of the container before
+/// the CDI devices and the one after the adjustment.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn adjust(
     nri: &NriAdjust,
     policy: &Policy,
@@ -130,6 +184,7 @@ pub(crate) fn adjust(
     cdi_dirs: &[std::path::PathBuf],
     bind_devices: bool,
     image_id: &str,
+    tree: Option<&dyn velarx_fuse::view::ImageTree>,
     spec: &mut serde_json::Value,
 ) -> ContainerResult<()> {
     if draft_of(spec, image_id) != nri.draft {
@@ -144,25 +199,26 @@ pub(crate) fn adjust(
             .merge(&answer.plugin, &answer.adjustment)
             .map_err(|c| ContainerError::InvalidArgument(c.to_string()))?;
     }
-    policy::check(policy, facts, &merged)
-        .map_err(|r| ContainerError::InvalidArgument(r.to_string()))?;
     let adjustment = merged.adjustment();
     let mut made = spec.clone();
-    // (the devices of CDI, by the engine's trust check, before the plugins'
-    // view of the container: they may be removed or replaced)
     if !adjustment.cdi_devices.is_empty() {
         let edits = crate::cdi::resolve(&adjustment.cdi_devices, cdi_dirs)
             .map_err(ContainerError::InvalidArgument)?;
         crate::cdi::apply(&mut made, &edits, bind_devices);
     }
-    let before = spec_of_oci(&made);
-    let mut after = before.clone();
+    let original = spec_of_oci(spec);
+    let with_cdi = spec_of_oci(&made);
+    let mut after = with_cdi.clone();
     apply(&mut after, &adjustment);
-    // (the policy checked the merge; this checks the result of applying it,
-    // and a failure of it is a bug of the rules, not a plugin's)
-    policy::kept(policy, facts, &before, &after).map_err(|v| {
+    let facts = led(facts, tree, &adjustment, [&original, &with_cdi, &after]);
+    policy::check(policy, &facts, &merged)
+        .map_err(|r| ContainerError::InvalidArgument(r.to_string()))?;
+    // (`check` judged what the plugins ask; this judges the result, with
+    // what the CDI devices added)
+    policy::kept(policy, &facts, &original, &after).map_err(|v| {
         ContainerError::InvalidArgument(format!("NRI: the adjustment breaks a rule: {}", v.0))
     })?;
+    let before = with_cdi;
     write_oci(&mut made, &before, &after);
     *spec = made;
     Ok(())
@@ -172,9 +228,7 @@ pub(crate) fn adjust(
 mod tests {
     use super::*;
     use serde_json::{json, Value};
-    use velarx_nri_core::{
-        Adjustment, Device, Edit, Hook, KeyValue, Mount, Namespace, Rlimit, SeccompPolicy,
-    };
+    use velarx_nri_core::{Device, Hook, KeyValue, Namespace, Rlimit, SeccompPolicy};
     use velarx_proto::nri::NriAnswer;
 
     /// The configuration the engine makes of a plain container.
@@ -214,7 +268,7 @@ mod tests {
             draft: draft_of(spec, "img"),
             answers,
         };
-        adjust(&nri, policy, facts, &[], false, "img", spec)
+        adjust(&nri, policy, facts, &[], false, "img", None, spec)
     }
 
     fn refused(adj: Adjustment, policy: &Policy, facts: &Facts) -> String {
@@ -368,6 +422,7 @@ mod tests {
             &[],
             false,
             "another",
+            None,
             &mut spec,
         )
         .unwrap_err();
@@ -383,6 +438,7 @@ mod tests {
             &[],
             false,
             "img",
+            None,
             &mut spec,
         )
         .unwrap_err();
@@ -549,6 +605,7 @@ mod tests {
             &[dir.path().into()],
             false,
             "img",
+            None,
             &mut spec,
         )
         .unwrap();
@@ -576,11 +633,254 @@ mod tests {
             &[dir.path().into()],
             false,
             "img",
+            None,
             &mut other,
         )
         .unwrap_err();
         assert!(matches!(e, ContainerError::InvalidArgument(_)), "{e}");
         assert_eq!(other, before);
+    }
+
+    /// A directory of one CDI specification, `device` of the kind
+    /// `fake.vendor.com/dev` having the edits `edits` (YAML).
+    fn cdi_dir(edits: &str) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("fake.yaml");
+        std::fs::write(
+            &file,
+            format!(
+                "cdiVersion: \"0.8.0\"\nkind: fake.vendor.com/dev\ndevices:\n  - name: d0\n    containerEdits:\n{edits}"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        dir
+    }
+
+    /// What a plugin that names the CDI device `d0` of [`cdi_dir`] gets of
+    /// `policy` and `facts`: the configuration it makes, or the refusal.
+    fn named_cdi(
+        dir: &tempfile::TempDir,
+        spec: &mut Value,
+        policy: &Policy,
+        facts: &Facts,
+        tree: Option<&dyn velarx_fuse::view::ImageTree>,
+    ) -> ContainerResult<()> {
+        let nri = NriAdjust {
+            draft: draft_of(spec, "img"),
+            answers: vec![answer(
+                "10-p",
+                Adjustment {
+                    cdi_devices: vec!["fake.vendor.com/dev=d0".into()],
+                    ..Adjustment::default()
+                },
+            )],
+        };
+        adjust(
+            &nri,
+            policy,
+            facts,
+            &[dir.path().into()],
+            false,
+            "img",
+            tree,
+            spec,
+        )
+    }
+
+    #[test]
+    fn what_a_cdi_device_of_an_answer_adds_is_held_to_the_policy() {
+        // (hooks, with the policy that forbids them)
+        let hook =
+            cdi_dir("      hooks:\n        - hookName: poststop\n          path: /usr/bin/true\n");
+        let no_hooks = Policy {
+            allow_hooks: false,
+            ..Policy::default()
+        };
+        let mut spec = generated();
+        let before = spec.clone();
+        let e = named_cdi(&hook, &mut spec, &no_hooks, &facts(), None).unwrap_err();
+        assert!(e.to_string().contains("breaks a rule"), "{e}");
+        assert_eq!(spec, before, "a refused adjustment changes nothing");
+        // (and the policy that allows them gets the hook)
+        named_cdi(&hook, &mut spec, &Policy::default(), &facts(), None).unwrap();
+        assert_eq!(spec["hooks"]["poststop"][0]["path"], "/usr/bin/true");
+
+        // (a mount over a mount of the image, one in /proc)
+        for target in ["/data/x", "/proc/x"] {
+            let dir = cdi_dir(&format!(
+                "      mounts:\n        - hostPath: /etc\n          containerPath: {target}\n          options: [ro, bind]\n"
+            ));
+            let facts = Facts {
+                image_mounts: vec!["/data".into()],
+                ..facts()
+            };
+            let mut spec = generated();
+            let e = named_cdi(&dir, &mut spec, &Policy::default(), &facts, None).unwrap_err();
+            assert!(
+                e.to_string().contains("a mount is where none may be"),
+                "{target}: {e}"
+            );
+        }
+        // (a device node in /sys)
+        let dir = cdi_dir(
+            "      deviceNodes:\n        - path: /sys/null\n          hostPath: /dev/null\n",
+        );
+        let mut spec = generated();
+        let e = named_cdi(&dir, &mut spec, &Policy::default(), &facts(), None).unwrap_err();
+        // (a mount at it, or the node: either way it is where none may be)
+        assert!(e.to_string().contains("where none may be"), "{e}");
+        // (an RDT group that is not a name, which the CDI library lets by)
+        let dir = cdi_dir("      intelRdt:\n        closID: \"a\\0b\"\n");
+        let mut spec = generated();
+        let e = named_cdi(&dir, &mut spec, &Policy::default(), &facts(), None).unwrap_err();
+        assert!(e.to_string().contains("RDT group"), "{e}");
+        // (a mount at a place of its own is fine)
+        let dir = cdi_dir(
+            "      mounts:\n        - hostPath: /etc\n          containerPath: /mnt/etc\n          options: [ro, bind]\n",
+        );
+        let mut spec = generated();
+        named_cdi(&dir, &mut spec, &Policy::default(), &facts(), None).unwrap();
+        assert!(spec["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["destination"] == "/mnt/etc"));
+    }
+
+    /// The tree of an image whose links lead to the places a plugin must
+    /// not mount at.
+    fn adversarial_image() -> velarx_fuse::MergedView {
+        use velarx_storage::{Toc, TocEntry, TocEntryType};
+        let dir = |name: &str| TocEntry {
+            mode: 0o755,
+            ..TocEntry::new(name.to_string(), TocEntryType::Dir)
+        };
+        let link = |name: &str, to: &str| {
+            let mut e = TocEntry::new(name.to_string(), TocEntryType::Symlink);
+            e.link_name = Some(to.into());
+            e
+        };
+        let toc = Toc {
+            version: 1,
+            entries: vec![
+                dir("mnt"),
+                link("mnt/data", "/img"),
+                link("mnt/sys", "../sys"),
+                link("mnt/dev", "/dev/shm"),
+                link("mnt/top", ".."),
+                link("outside", "/proc"),
+            ],
+            tar_split_digest: None,
+        };
+        velarx_fuse::MergedView::new(&[&toc]).unwrap()
+    }
+
+    #[test]
+    fn a_link_of_the_image_does_not_take_a_mount_where_none_may_be() {
+        let tree = adversarial_image();
+        let tree: &dyn velarx_fuse::view::ImageTree = &tree;
+        let facts = Facts {
+            image_mounts: vec!["/img".into()],
+            ..facts()
+        };
+        let mount = |dest: &str| Adjustment {
+            mounts: vec![Edit::Set(Mount {
+                destination: dest.into(),
+                kind: "bind".into(),
+                source: "/etc".into(),
+                options: vec!["rbind".into()],
+            })],
+            ..Adjustment::default()
+        };
+        let adjust_with =
+            |spec: &mut Value, adj: Adjustment, tree: Option<&dyn velarx_fuse::view::ImageTree>| {
+                let nri = NriAdjust {
+                    draft: draft_of(spec, "img"),
+                    answers: vec![answer("10-p", adj)],
+                };
+                adjust(
+                    &nri,
+                    &Policy::default(),
+                    &facts,
+                    &[],
+                    false,
+                    "img",
+                    tree,
+                    spec,
+                )
+            };
+        for (dest, why) in [
+            ("/mnt/data/x", "over a mount of the image"),
+            ("/mnt/data", "over a mount of the image"),
+            ("/outside/sys", "in /proc"),
+            ("/outside", "in /proc"),
+            ("/mnt/sys/kernel", "in /sys"),
+            ("/mnt/top", "the root"),
+        ] {
+            // (the text of the path is fine without the image)
+            let mut spec = generated();
+            adjust_with(&mut spec, mount(dest), None).unwrap_or_else(|e| panic!("{dest}: {e}"));
+            // (and wrong with it)
+            let mut spec = generated();
+            let before = spec.clone();
+            let e = adjust_with(&mut spec, mount(dest), Some(tree)).unwrap_err();
+            assert!(
+                matches!(e, ContainerError::InvalidArgument(_)),
+                "{dest} ({why}): {e}"
+            );
+            assert_eq!(spec, before, "{dest}");
+        }
+        // a place no link leads astray is fine, and so is a mount where a
+        // link leads that none guards
+        for dest in ["/mnt/other", "/mnt/dev/x"] {
+            let mut spec = generated();
+            adjust_with(&mut spec, mount(dest), Some(tree))
+                .unwrap_or_else(|e| panic!("{dest}: {e}"));
+        }
+        // a device node, and the removal of a mount, the same way
+        let device = Adjustment {
+            devices: vec![Edit::Set(Device {
+                path: "/outside/null".into(),
+                kind: "c".into(),
+                major: 1,
+                minor: 3,
+                ..Device::default()
+            })],
+            ..Adjustment::default()
+        };
+        let mut spec = generated();
+        adjust_with(&mut spec, device.clone(), None).unwrap();
+        let mut spec = generated();
+        assert!(adjust_with(&mut spec, device, Some(tree)).is_err());
+        let remove = Adjustment {
+            mounts: vec![Edit::Remove("/mnt/data".into())],
+            ..Adjustment::default()
+        };
+        let mut spec = generated();
+        assert!(adjust_with(&mut spec, remove, Some(tree)).is_err());
+    }
+
+    #[test]
+    fn a_link_of_the_image_does_not_hide_what_a_cdi_device_adds() {
+        let tree = adversarial_image();
+        let tree: &dyn velarx_fuse::view::ImageTree = &tree;
+        let facts = Facts {
+            image_mounts: vec!["/img".into()],
+            ..facts()
+        };
+        let dir = cdi_dir(
+            "      mounts:\n        - hostPath: /etc\n          containerPath: /mnt/data/x\n          options: [ro, bind]\n",
+        );
+        let mut spec = generated();
+        named_cdi(&dir, &mut spec, &Policy::default(), &facts, None).unwrap();
+        let mut spec = generated();
+        let e = named_cdi(&dir, &mut spec, &Policy::default(), &facts, Some(tree)).unwrap_err();
+        assert!(
+            e.to_string().contains("a mount is where none may be"),
+            "{e}"
+        );
     }
 
     #[test]

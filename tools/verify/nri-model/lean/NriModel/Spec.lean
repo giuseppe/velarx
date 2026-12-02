@@ -39,7 +39,13 @@
 -- that are not paths or sets of keys (the type and source of a mount, the numbers of a device and
 -- that it is not negative, the range of the OOM score, the text of a refusal); the text of a path
 -- (its cleaning, a NUL byte the runtime would end it at: a path of the model is a list of names);
--- that the shell converts the protobuf of a plugin and the OCI spec of the engine to the model and
+-- that a path is as the plugin wrote it or as the symbolic links of the image lead it (the engine
+-- looks the links up and the Rust policy judges both places; a path of the model is the one place,
+-- and the lookup is not modelled: an adversarial image is tested, not proved); that the name of an
+-- RDT group is a plain name (the model has no such field); that the CDI devices a plugin names are
+-- made before the check and that what they add is judged too (the model has no CDI); which hooks of
+-- hooks.d an annotation chooses (that is the engine's, after the plugins); that the shell converts
+-- the protobuf of a plugin and the OCI spec of the engine to the model and
 -- back faithfully; that `Facts` says what is true of the container; the order of the mounts (they
 -- are sorted by depth after the edits).
 --
