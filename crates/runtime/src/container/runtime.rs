@@ -2922,6 +2922,29 @@ mod tests {
             assert!(d.iter().any(|x| x == "/dev/mqueue"), "{d:?}");
         }
 
+        /// A user `--tmpfs /dev/shm:size=1m` (or /dev/pts, /dev/mqueue) is
+        /// the only mount there, with its own options, after the others of
+        /// its depth are made.
+        #[test]
+        fn a_user_dev_mount_is_the_one_at_its_destination() {
+            for t in ["/dev/shm", "/dev/pts", "/dev/mqueue"] {
+                let (runtime, dir) = create_test_runtime();
+                let mut config = create_test_config();
+                let mut m = user_mount(t, "tmpfs");
+                m.options = vec!["size=1m".into()];
+                config.mounts = vec![m];
+                let spec = runtime.generate_spec(&config, dir.path()).unwrap();
+                let at: Vec<_> = spec
+                    .mounts()
+                    .iter()
+                    .flatten()
+                    .filter(|m| m.destination().to_str() == Some(t))
+                    .collect();
+                assert_eq!(at.len(), 1, "{t}");
+                assert_eq!(at[0].options().clone().unwrap(), ["size=1m"], "{t}");
+            }
+        }
+
         /// The mounts the options add (the tmpfs of systemd) are sorted with
         /// the others, so they are made over a volume at /var/log or /run
         /// (as podman).

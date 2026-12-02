@@ -1326,6 +1326,9 @@ impl ContainerService {
     ) -> ContainerResult<ShmMount> {
         let o = &config.options;
         let mut mounted = ShmMount(None);
+        if user_has_dev_shm(config) {
+            return Ok(mounted);
+        }
         let dir = match o.ipc_ns.strip_prefix("container:") {
             Some(target) => {
                 // (the container whose /dev/shm the target has)
@@ -2563,6 +2566,18 @@ impl ContainerService {
     }
 }
 
+/// Whether a mount of the user is at /dev/shm or at /dev (`--tmpfs
+/// /dev/shm:size=1m`, `-v /dev:/dev`): the runtime made no default one, and
+/// the engine leaves the user's as it is.
+fn user_has_dev_shm(config: &ContainerConfig) -> bool {
+    config.mounts.iter().any(|m| {
+        matches!(
+            velarx_nri_core::path::clean(&m.target).as_str(),
+            "/dev" | "/dev/shm"
+        )
+    })
+}
+
 /// The directory of the /dev/shm of a shareable container: a tmpfs of the
 /// size of the container's `--shm-size`, with the label of the container's
 /// files (it goes with [`release_shm_dir`] when the container exits, and
@@ -2894,6 +2909,31 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(spec["linux"]["namespaces"][1]["path"], "/proc/7/ns/ipc");
         assert!(spec["linux"]["namespaces"][0].get("path").is_none());
+    }
+
+    #[test]
+    fn a_user_dev_shm_is_not_shared() {
+        let mount = |t: &str| velarx_wire::request::MountConfig {
+            target: t.to_string(),
+            ..Default::default()
+        };
+        for (t, shared) in [
+            ("/dev/shm", true),
+            ("/dev/shm/", true),
+            ("/dev", true),
+            ("/dev/pts", false),
+            ("/dev/mqueue", false),
+            ("/data", false),
+        ] {
+            let config = crate::container::ContainerConfig {
+                mounts: vec![mount(t)],
+                ..Default::default()
+            };
+            assert_eq!(super::user_has_dev_shm(&config), shared, "{t}");
+        }
+        assert!(!super::user_has_dev_shm(
+            &crate::container::ContainerConfig::default()
+        ));
     }
 
     #[test]

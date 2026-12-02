@@ -5,7 +5,8 @@
 # openat2(RESOLVE_IN_ROOT) below the root of the container, the missing
 # directories made on descriptors, the mount made on the descriptor.  So no
 # link of a volume, written before or by another mount, takes a mount out of
-# the root of the container, a link that is a magic link is refused, and the
+# the root of the container, a magic link is refused or leads to the root of
+# the container itself, and the
 # one thing that stays is a link to /proc or /sys, which leads a mount onto the
 # container's own view of them (read-only after the masked and read-only paths
 # of the specification).
@@ -90,11 +91,18 @@ EOT
     [ -d "$W/bundle/rootfs$W/host/x" ]
 }
 
-@test "a mount through a magic link is refused" {
+@test "a mount through a magic link never leaves the root of the container" {
     MOUNTS="s1=/data/magic/z"
     run run_with
-    [ "$status" -ne 0 ]
-    [[ "$output" == *"Invalid cross-device link"* ]]
+    # (crun refuses it (`Invalid cross-device link`) when it runs with a user
+    # namespace of its own, as a user; as root it lets the link lead to the
+    # /etc of the container's own root, where the mount is harmless: either
+    # way the mount is not made anywhere else)
+    if [ "$status" -ne 0 ]; then
+        [[ "$output" == *"Invalid cross-device link"* ]]
+    else
+        [ -d "$W/bundle/rootfs/etc/z" ]
+    fi
     # (nothing was made through the link on the host: not in /etc of the host
     # (where it leads for a process that is not confined), not in the volume,
     # not in the directory of the host; what crun made before it refused is a

@@ -278,8 +278,9 @@ does what is needed for them: it makes the mounts in the order of the
 specification (which is the order of the sort above), resolves the destination
 of each at its turn with `openat2(RESOLVE_IN_ROOT)` below the root of the
 container, makes the missing directories with `mkdirat` on descriptors, mounts
-on the descriptor (`move_mount`, or `/proc/self/fd`), refuses a magic link
-(`Invalid cross-device link`) and applies `maskedPaths` and `readonlyPaths`
+on the descriptor (`move_mount`, or `/proc/self/fd`), does not follow a magic link out of the root (a rootless crun refuses it,
+`Invalid cross-device link`; one run as root lets it lead to the container's
+own root) and applies `maskedPaths` and `readonlyPaths`
 after the last mount.  So a mount never leaves the root of the container,
 whatever links an image, a volume or another mount holds, also those written
 later by the container's own mounts.  `tests/e2e/bats/crun-contract.bats` pins
