@@ -295,12 +295,14 @@ impl Prepared {
     /// Check or make the host paths of the pods as their types say (as
     /// Kubernetes does).  Before the process confines itself: it may then
     /// make no file.
-    pub fn make_host_paths(&self) -> Result<()> {
+    /// `volumes` are the data directories of the volumes of the engine: a
+    /// path inside one is made through it.
+    pub fn make_host_paths(&self, volumes: &[PathBuf]) -> Result<()> {
         self.plan
             .pods
             .iter()
             .flat_map(|p| &p.host_paths)
-            .try_for_each(prepare_host_path)
+            .try_for_each(|h| prepare_host_path(h, volumes))
     }
 }
 
@@ -332,16 +334,16 @@ pub struct DownReport {
 }
 
 /// Check or make a host path as its type says, as Kubernetes does.
-fn prepare_host_path(h: &HostPath) -> Result<()> {
+fn prepare_host_path(h: &HostPath, roots: &[PathBuf]) -> Result<()> {
     use std::os::unix::fs::FileTypeExt;
     let p = Path::new(&h.path);
     let st = std::fs::metadata(p);
     let fail = |what: &str| Err(Error::new(format!("the hostPath {} {what}", h.path)));
     match (h.kind.as_str(), &st) {
         ("", _) => Ok(()),
-        ("DirectoryOrCreate", Err(_)) => make_host(p, false)
+        ("DirectoryOrCreate", Err(_)) => make_host(p, false, roots)
             .map_err(|e| Error::new(format!("cannot make the hostPath {}: {e}", h.path))),
-        ("FileOrCreate", Err(_)) => make_host(p, true)
+        ("FileOrCreate", Err(_)) => make_host(p, true, roots)
             .map_err(|e| Error::new(format!("cannot make the hostPath {}: {e}", h.path))),
         (_, Err(_)) => fail("does not exist"),
         ("Directory" | "DirectoryOrCreate", Ok(m)) if !m.is_dir() => fail("is not a directory"),
@@ -359,9 +361,10 @@ fn prepare_host_path(h: &HostPath) -> Result<()> {
 /// inside the data directory of a volume is made through the volume (another
 /// container that has it may put a link in the path), anything else as the
 /// path says.
-fn make_host(p: &Path, file: bool) -> std::io::Result<()> {
-    match velarx_base::volroot::locate(&[], p)? {
-        Some((root, rel)) => make_in_root(&root, &rel, file),
+fn make_host(p: &Path, file: bool, roots: &[PathBuf]) -> std::io::Result<()> {
+    use velarx_base::volroot::{locate, make_in_root, Make};
+    match locate(roots, p)? {
+        Some((root, rel)) => make_in_root(&root, &rel, if file { Make::File } else { Make::Dir }),
         None if file => make_host_file(p),
         None => {
             use std::os::unix::fs::DirBuilderExt;
@@ -371,56 +374,6 @@ fn make_host(p: &Path, file: bool) -> std::io::Result<()> {
                 .create(p)
         }
     }
-}
-
-/// `rel` made below the directory `root`, each component looked up as if
-/// `root` was the root of the file system (`openat2` with `RESOLVE_IN_ROOT`).
-fn make_in_root(root: &Path, rel: &str, file: bool) -> std::io::Result<()> {
-    use rustix::fs::{mkdirat, openat, openat2, Mode, OFlags, ResolveFlags, CWD};
-    use rustix::io::Errno;
-    let dir = openat(
-        CWD,
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let parts: Vec<&str> = rel
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
-    for (i, name) in parts.iter().enumerate() {
-        if *name == ".." {
-            return Err(std::io::Error::other("a path with .. is not made"));
-        }
-        let parent = if i == 0 {
-            ".".to_string()
-        } else {
-            parts[..i].join("/")
-        };
-        let parent = openat2(
-            &dir,
-            &parent,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
-        )?;
-        let made = if file && i + 1 == parts.len() {
-            openat(
-                &parent,
-                *name,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o644),
-            )
-            .map(drop)
-        } else {
-            mkdirat(&parent, *name, Mode::from_raw_mode(0o755))
-        };
-        match made {
-            Ok(()) | Err(Errno::EXIST) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(())
 }
 
 /// The file a `FileOrCreate` hostPath names, made when it is not there.  A play
@@ -910,15 +863,15 @@ mod tests {
             kind: kind.into(),
         };
         let d = dir.path().join("a/b");
-        assert!(prepare_host_path(&host(&d, "Directory")).is_err());
-        prepare_host_path(&host(&d, "DirectoryOrCreate")).unwrap();
+        assert!(prepare_host_path(&host(&d, "Directory"), &[]).is_err());
+        prepare_host_path(&host(&d, "DirectoryOrCreate"), &[]).unwrap();
         assert!(d.is_dir());
         let f = dir.path().join("f");
-        prepare_host_path(&host(&f, "FileOrCreate")).unwrap();
+        prepare_host_path(&host(&f, "FileOrCreate"), &[]).unwrap();
         assert!(f.is_file());
-        assert!(prepare_host_path(&host(&f, "Directory")).is_err());
-        assert!(prepare_host_path(&host(&d, "File")).is_err());
-        prepare_host_path(&host(&d, "")).unwrap();
+        assert!(prepare_host_path(&host(&f, "Directory"), &[]).is_err());
+        assert!(prepare_host_path(&host(&d, "File"), &[]).is_err());
+        prepare_host_path(&host(&d, ""), &[]).unwrap();
     }
 
     #[test]
@@ -935,15 +888,41 @@ mod tests {
             path: p.to_string_lossy().into_owned(),
             kind: kind.into(),
         };
-        prepare_host_path(&host(data.join("plain/a/b"), "DirectoryOrCreate")).unwrap();
+        prepare_host_path(&host(data.join("plain/a/b"), "DirectoryOrCreate"), &[]).unwrap();
         assert!(data.join("plain/a/b").is_dir());
         // (the link is read below the volume, where the host's path is
         // nothing: nothing is made, and the host has nothing new)
+        assert!(prepare_host_path(
+            &host(data.join("swapped/new/dir"), "DirectoryOrCreate"),
+            &[]
+        )
+        .is_err());
         assert!(
-            prepare_host_path(&host(data.join("swapped/new/dir"), "DirectoryOrCreate")).is_err()
+            prepare_host_path(&host(data.join("swapped/new/file"), "FileOrCreate"), &[]).is_err()
         );
-        assert!(prepare_host_path(&host(data.join("swapped/new/file"), "FileOrCreate")).is_err());
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
-        assert!(prepare_host_path(&host(data.join("a/../../x"), "DirectoryOrCreate")).is_err());
+        assert!(
+            prepare_host_path(&host(data.join("a/../../x"), "DirectoryOrCreate"), &[]).is_err()
+        );
+        // (the type of what is there is checked, as outside a volume)
+        let e = prepare_host_path(&host(data.join("plain/a"), "FileOrCreate"), &[]);
+        assert!(e.is_err(), "a directory is not a FileOrCreate");
+        prepare_host_path(&host(data.join("plain/file"), "FileOrCreate"), &[]).unwrap();
+        prepare_host_path(&host(data.join("plain/file"), "FileOrCreate"), &[]).unwrap();
+        let e = prepare_host_path(&host(data.join("plain/file"), "DirectoryOrCreate"), &[]);
+        assert!(e.is_err(), "a file is not a DirectoryOrCreate");
+        let e =
+            prepare_host_path(&host(data.join("a/../../x"), "DirectoryOrCreate"), &[]).unwrap_err();
+        assert!(e.to_string().contains("leaves the volume"), "{e}");
+        // a volume the engine knows by its record, wherever it is
+        let moved = base.join("elsewhere");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::os::unix::fs::symlink(&outside, moved.join("swapped")).unwrap();
+        let h = host(moved.join("swapped/new"), "DirectoryOrCreate");
+        assert!(prepare_host_path(&h, std::slice::from_ref(&moved)).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        // (and by the layout alone it is the host's: made through the link)
+        prepare_host_path(&h, &[]).unwrap();
+        assert!(outside.join("new").is_dir());
     }
 }

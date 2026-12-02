@@ -1469,7 +1469,9 @@ impl Monitor {
 
         // A restart finds them mounted.
         if let (Some(image), None) = (&cfg.image, &self.rootfs) {
-            self.rootfs = Some(super::image::mount(image, &self.dir_path)?);
+            self.rootfs = Some(super::image::mount(image, &self.dir_path).map_err(|e| {
+                io::Error::new(e.kind(), format!("{}{e}", crate::container::MONITOR_SETUP))
+            })?);
             velarx_base::trace::point("monitor rootfs mounted");
         }
         // A restart holds them already.  (after the mount: the limit of open

@@ -489,8 +489,12 @@ pub fn chown_in_root(
     }
     if found.is_dir {
         let dir = open_dir(root)?;
-        let dir = open_dir_in_root(dir.as_fd(), rel)?
-            .ok_or_else(|| io::Error::other(format!("{} has no {rel}", root.display())))?;
+        let dir = open_dir_in_root(dir.as_fd(), rel)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} has no {rel}", root.display()),
+            )
+        })?;
         return chown_tree(&dir, uid, gid);
     }
     let (u, g) = owner(uid, gid)?;

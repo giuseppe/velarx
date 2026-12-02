@@ -196,6 +196,26 @@ fn expand_glob_mount(arg: &str) -> ContainerResult<Option<Vec<String>>> {
     ))
 }
 
+/// The root a sub path of a bind is looked up in: the directory itself, as the
+/// host has it; when it is inside a volume, the data directory of the volume
+/// and the path to it (the whole path is looked up in the volume, so no link
+/// in it leads out).
+pub(super) fn host_subpath(m: &mut MountConfig, roots: &[PathBuf]) -> ContainerResult<()> {
+    let io_err = |e: String| ContainerError::Io(std::io::Error::other(e));
+    match velarx_base::volroot::locate(roots, Path::new(&m.source))? {
+        Some((root, via)) => {
+            m.subpath_root = Some(root.to_string_lossy().into_owned());
+            m.subpath_via = Some(via);
+        }
+        None => {
+            let root = fs::canonicalize(&m.source)
+                .map_err(|e| io_err(format!("the source {}: {e}", m.source)))?;
+            m.subpath_root = Some(root.to_string_lossy().into_owned());
+        }
+    }
+    Ok(())
+}
+
 /// The binds of `spec` whose source is inside a volume of `roots`: the
 /// source of each becomes a directory of `bundle/pin` that the monitor mounts
 /// from what it looks up in the volume (`pinned` says how).
@@ -527,17 +547,17 @@ impl ContainerService {
                         gid: host_of(&config.gid_mappings, 0, "gid")?,
                     });
                     ov.lower = Some(m.source.clone());
-                    ov.lower_root =
-                        inside(&m.source)?.map(|(root, _)| root.to_string_lossy().into_owned());
-                    // (the monitor makes and writes these: not through a
-                    // link another container may have put in a volume)
-                    for dir in [&ov.upperdir, &ov.workdir].into_iter().flatten() {
-                        if inside(dir)?.is_some() {
-                            return Err(io_err(format!(
-                                "{dir}: the upperdir and the workdir of an overlay volume cannot be inside a volume"
-                            )));
-                        }
-                    }
+                    // (a place inside a volume is looked up in it by the monitor,
+                    // the lower, the upper and the work directory alike)
+                    let to = |p: &str| -> ContainerResult<Option<velarx_wire::request::InVolume>> {
+                        Ok(inside(p)?.map(|(r, path)| velarx_wire::request::InVolume {
+                            root: r.to_string_lossy().into_owned(),
+                            path,
+                        }))
+                    };
+                    ov.lower_in = to(&m.source)?;
+                    ov.upper_in = ov.upperdir.as_deref().map(to).transpose()?.flatten();
+                    ov.work_in = ov.workdir.as_deref().map(to).transpose()?.flatten();
                     let merged = bundle.join("ovol").join(overlay_index.to_string());
                     fs::create_dir_all(&merged)?;
                     m.source = merged.to_string_lossy().into_owned();
@@ -798,17 +818,7 @@ impl ContainerService {
                     // as in a volume; when it is inside a volume, the whole
                     // path is looked up in the volume (no link in it is
                     // followed out of it)
-                    match inside(&m.source)? {
-                        Some((root, via)) => {
-                            m.subpath_root = Some(root.to_string_lossy().into_owned());
-                            m.subpath_via = Some(via);
-                        }
-                        None => {
-                            let root = fs::canonicalize(&m.source)
-                                .map_err(|e| io_err(format!("the source {}: {e}", m.source)))?;
-                            m.subpath_root = Some(root.to_string_lossy().into_owned());
-                        }
-                    }
+                    host_subpath(m, &roots)?;
                 }
                 if m.subpath_root.is_some() {
                     // the monitor mounts the directory or file at
@@ -922,7 +932,12 @@ impl ContainerService {
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 use std::os::unix::fs::MetadataExt;
                 if let Some((root, rel)) = placed {
-                    return volcopy::chown_in_root(&root, &rel, host_uid, host_gid, true);
+                    // (a source that is gone is the runtime's to report; a
+                    // look that leaves the volume is refused)
+                    return match volcopy::chown_in_root(&root, &rel, host_uid, host_gid, true) {
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        r => r,
+                    };
                 }
                 // a sub path is looked up inside the volume again
                 if let (Some(root), Some(sub)) = (root, sub) {
@@ -1273,5 +1288,30 @@ mod pin_tests {
             ..Default::default()
         };
         assert_eq!(m.subpath_in_root().as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn the_sub_path_of_a_hostpath_inside_a_volume_is_looked_up_from_the_volume() {
+        let (_d, data, base) = laid();
+        // a link another container put in the volume, to a host directory
+        let host = base.join("host");
+        fs::create_dir_all(host.join("y")).unwrap();
+        std::os::unix::fs::symlink(&host, data.join("x")).unwrap();
+        let bind = |source: PathBuf| velarx_wire::request::MountConfig {
+            source: source.to_string_lossy().into_owned(),
+            subpath: Some("y".into()),
+            ..Default::default()
+        };
+        let mut m = bind(data.join("x"));
+        host_subpath(&mut m, &[]).unwrap();
+        // (not the canonical path of the link: the host's directory)
+        assert_eq!(m.subpath_root.as_deref(), data.to_str());
+        assert_eq!(m.subpath_via.as_deref(), Some("x"));
+        assert_eq!(m.subpath_in_root().as_deref(), Some("x/y"));
+        // a host directory is its own root, followed as the host has it
+        let mut m = bind(base.join("host"));
+        host_subpath(&mut m, &[]).unwrap();
+        assert_eq!(m.subpath_root.as_deref(), host.to_str());
+        assert_eq!(m.subpath_via, None);
     }
 }

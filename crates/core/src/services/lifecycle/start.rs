@@ -1154,7 +1154,18 @@ impl ContainerService {
                 };
                 Some(crate::monitor::config::OverlayVolume {
                     lower: lower.into(),
-                    lower_root: ov.lower_root.as_ref().map(Into::into),
+                    lower_in: ov
+                        .lower_in
+                        .as_ref()
+                        .map(|i| (i.root.clone().into(), i.path.clone())),
+                    upper_in: ov
+                        .upper_in
+                        .as_ref()
+                        .map(|i| (i.root.clone().into(), i.path.clone())),
+                    work_in: ov
+                        .work_in
+                        .as_ref()
+                        .map(|i| (i.root.clone().into(), i.path.clone())),
                     upper,
                     work,
                     target,

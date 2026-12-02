@@ -1496,6 +1496,11 @@ pub fn oci_error_for(name: &str, message: &str) -> String {
     oci_failure(name, message).0
 }
 
+/// What the monitor puts before the error of what it set up for the runtime
+/// (the mounts of the root file system and of the volumes): it is not read as
+/// the words of the runtime.
+pub const MONITOR_SETUP: &str = "the monitor: ";
+
 /// [`oci_error_for`] as the error of a container that could not be started:
 /// the one place the words of the runtime are read.
 pub fn not_started_for(name: &str, message: &str) -> RuntimeError {
@@ -1509,6 +1514,11 @@ pub fn not_started_for(name: &str, message: &str) -> RuntimeError {
 /// The message of [`oci_error_for`], and whether the runtime says the
 /// command it was to run is not there.
 fn oci_failure(name: &str, message: &str) -> (String, bool) {
+    // what the monitor failed to set up before it ran the runtime is not the
+    // runtime's word, and no command was missing
+    if let Some(own) = message.trim().strip_prefix(MONITOR_SETUP) {
+        return (own.to_string(), false);
+    }
     let logged: Vec<String> = message.lines().filter_map(logged_message).collect();
     let m = if logged.is_empty() {
         message.trim()
@@ -2026,6 +2036,34 @@ mod tests {
             // (a path names no table)
             assert_eq!(default.with_runtime(runsc, None).args(), ["--debug"]);
         });
+    }
+
+    #[test]
+    fn what_the_monitor_failed_to_mount_is_not_a_command_that_was_not_found() {
+        let e = not_started_for(
+            "crun",
+            "the monitor: /v/_data has no low (prefix not found)",
+        );
+        match e {
+            RuntimeError::NotStarted {
+                command_missing,
+                message,
+            } => {
+                assert!(!command_missing);
+                assert!(message.starts_with("/v/_data has no low"), "{message}");
+                assert!(!message.contains("OCI runtime"), "{message}");
+            }
+            e => panic!("{e}"),
+        }
+        // (the runtime's own words are read as before)
+        let e = not_started_for("crun", "crun: x: No such file or directory");
+        assert!(matches!(
+            e,
+            RuntimeError::NotStarted {
+                command_missing: true,
+                ..
+            }
+        ));
     }
 
     #[test]

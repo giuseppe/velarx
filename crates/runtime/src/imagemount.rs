@@ -398,7 +398,17 @@ pub(crate) struct Stack<'a> {
     /// The mounts of the layers, each with its name.
     mounts: Vec<(BorrowedFd<'a>, String)>,
     /// The upper and the work directory.
-    writable: Option<(PathBuf, PathBuf)>,
+    writable: Option<(Writable, Writable)>,
+}
+
+/// The upper or the work directory of an overlay of a [`Stack`].
+pub(crate) enum Writable {
+    /// A directory of the host, opened in the namespace of the stack.
+    Path(PathBuf),
+    /// A directory inside the directory (the data directory of a volume),
+    /// made if it is not there and looked up in the namespace of the stack
+    /// as if that was the root of the file system.
+    InRoot(PathBuf, String),
 }
 
 impl<'a> Stack<'a> {
@@ -436,7 +446,12 @@ impl<'a> Stack<'a> {
     /// The upper and the work directory of the overlay, which `build` of
     /// [`Stack::run`] gets by their names.
     pub(crate) fn writable(&mut self, upper: &Path, work: &Path) {
-        self.writable = Some((upper.into(), work.into()));
+        self.writable = Some((Writable::Path(upper.into()), Writable::Path(work.into())));
+    }
+
+    /// [`Stack::writable`] for directories that may be inside a volume.
+    pub(crate) fn writable_dirs(&mut self, upper: Writable, work: Writable) {
+        self.writable = Some((upper, work));
     }
 
     /// `build` in a mount namespace made for it, where the mounts are
@@ -473,7 +488,21 @@ impl<'a> Stack<'a> {
                 .map_err(|e| io_err(format!("open {} failed: {e}", dir.display())))
             };
             let writable = match &self.writable {
-                Some((upper, work)) => vec![("upperdir", open(upper)?), ("workdir", open(work)?)],
+                Some((upper, work)) => {
+                    let mut dirs = Vec::new();
+                    for (key, dir) in [("upperdir", upper), ("workdir", work)] {
+                        dirs.push((
+                            key,
+                            match dir {
+                                Writable::Path(p) => open(p)?,
+                                Writable::InRoot(root, rel) => {
+                                    velarx_base::volroot::make_dir_in_root(root, rel)?
+                                }
+                            },
+                        ));
+                    }
+                    dirs
+                }
                 None => Vec::new(),
             };
             // (what is attached below must not reach the namespace it was

@@ -1235,11 +1235,29 @@ pub fn unmount_or_detach(path: &Path) {
 pub fn detach_stale(path: &Path) -> io::Result<()> {
     use rustix::io::Errno;
     use rustix::mount::{unmount, UnmountFlags};
-    let path = match std::fs::canonicalize(path) {
+    // (the directories above are the engine's; the last name is not followed:
+    // a link there, which a container may have caused to be made, is no
+    // mount point, and what it names is not ours to detach)
+    let resolved = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        })
+        .map(|p| p.join(name)),
+        _ => std::fs::canonicalize(path),
+    };
+    let path = match resolved {
         Ok(p) => p,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_symlink() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
     let mut detached = 0;
     while velarx_sys::statmount::is_mount_point(&path)? {
         match unmount(&path, UnmountFlags::DETACH) {
@@ -1303,6 +1321,27 @@ mod tests {
                 // (none: fine)
                 detach_stale(&at).unwrap();
             }
+        });
+    }
+
+    /// A link to a mount is not the mount: it is not detached through it.
+    #[test]
+    fn a_mount_named_by_a_stale_link_is_not_detached() {
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::{mount, MountFlags};
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            let d = tempfile::tempdir().unwrap();
+            let victim = d.path().join("victim");
+            std::fs::create_dir(&victim).unwrap();
+            mount("t", &victim, "tmpfs", MountFlags::empty(), None).unwrap();
+            let link = d.path().join("link");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            detach_stale(&link).unwrap();
+            assert!(velarx_sys::statmount::is_mount_point(&victim).unwrap());
+            detach_stale(&victim).unwrap();
+            assert!(!velarx_sys::statmount::is_mount_point(&victim).unwrap());
         });
     }
 

@@ -86,8 +86,17 @@ fn lookup(root: &std::path::Path, rel: &str, want_dir: bool, follow: bool) -> io
     if !follow {
         flags |= OFlags::NOFOLLOW;
     }
-    let fd = open_in_root(std::os::fd::AsFd::as_fd(&dir), rel, flags)?
-        .ok_or_else(|| io::Error::other(format!("{} has no {rel}", root.display())))?;
+    let fd = open_in_root(std::os::fd::AsFd::as_fd(&dir), rel, flags)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "{} has no {rel} (a path inside the data directory of a volume, \
+             or of a directory laid out as one, `volumes/NAME/_data`, is \
+             looked up inside it: a link in it does not leave it)",
+                root.display()
+            ),
+        )
+    })?;
     let kind = fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode);
     let is_dir = kind == fs::FileType::Directory;
     if want_dir && !is_dir {
@@ -102,6 +111,46 @@ fn lookup(root: &std::path::Path, rel: &str, want_dir: bool, follow: bool) -> io
         is_dir,
         is_link: kind == fs::FileType::Symlink,
     })
+}
+
+/// Make `path`, a place in the bundle where a mount is made, a directory or
+/// (`dir` false) a file: what is there that is another kind is removed, and a
+/// link there never followed.  A link may be there from an earlier start, made
+/// for a link of a volume (`no-dereference`) whose text another container chose.
+pub fn mountpoint(path: &std::path::Path, dir: bool) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() && dir => return Ok(()),
+        Ok(m) if m.is_dir() => std::fs::remove_dir(path)?,
+        Ok(m) if m.file_type().is_file() && !dir => return Ok(()),
+        Ok(_) => std::fs::remove_file(path)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if dir {
+        std::fs::create_dir_all(path)
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .map(drop)
+    }
+}
+
+/// Remove a link at `path` (never what it names): where a mount is to be made
+/// and an earlier start left a link.  Anything else is left.
+pub fn remove_link(path: &std::path::Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -220,5 +269,50 @@ mod tests {
         let (d, root) = volume();
         symlink(&root, d.path().join("link")).unwrap();
         assert!(lookup_in_root(&d.path().join("link"), "a", false).is_err());
+    }
+
+    #[test]
+    fn a_mountpoint_is_never_made_through_a_link_left_by_an_earlier_start() {
+        use std::os::unix::fs::FileTypeExt;
+        let d = tempfile::tempdir().unwrap();
+        let outside = d.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let fifo = d.path().join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        let target = d.path().join("pin");
+        // a link to a host file that is not there, to a fifo, to a directory
+        for (to, dir) in [
+            (outside.join("new"), false),
+            (fifo.clone(), false),
+            (outside.clone(), true),
+        ] {
+            let _ = std::fs::remove_file(&target);
+            symlink(&to, &target).unwrap();
+            mountpoint(&target, dir).unwrap();
+            let m = std::fs::symlink_metadata(&target).unwrap();
+            assert!(!m.file_type().is_symlink());
+            assert_eq!(m.is_dir(), dir);
+            assert!(!outside.join("new").exists());
+            assert!(std::fs::symlink_metadata(&fifo)
+                .unwrap()
+                .file_type()
+                .is_fifo());
+            if dir {
+                std::fs::remove_dir(&target).unwrap();
+            }
+        }
+        // a directory where a file is wanted, and the reverse
+        mountpoint(&target, false).unwrap();
+        mountpoint(&target, true).unwrap();
+        assert!(target.is_dir());
+        mountpoint(&target, false).unwrap();
+        assert!(target.is_file());
     }
 }

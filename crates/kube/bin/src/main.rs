@@ -320,7 +320,8 @@ async fn run(
             let prepared = commands::prepare(&engine, &docs, args).await?;
             // (what needs a file or a program is done before: the host paths
             // are made, the credentials read, helpers run)
-            prepared.make_host_paths()?;
+            let volumes = engine.volume_mountpoints().await?;
+            prepared.make_host_paths(&volumes)?;
             let resolved = access.resolve(&engine, &prepared).await?;
             confine::enter(&needs)?;
             if wait {

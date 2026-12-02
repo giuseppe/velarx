@@ -182,12 +182,18 @@ pub struct SubpathVolume {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OverlayVolume {
     pub lower: PathBuf,
-    /// The volume `lower` is inside of (a directory a container may write
-    /// to): it is looked up in it
+    /// The data directory of the volume `lower` is inside of and the path in
+    /// it (a directory a container may write to): it is looked up there
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lower_root: Option<PathBuf>,
+    pub lower_in: Option<(PathBuf, String)>,
     pub upper: PathBuf,
     pub work: PathBuf,
+    /// The same for the upper and the work directory the user gave, which are
+    /// made and opened inside the volume
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_in: Option<(PathBuf, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_in: Option<(PathBuf, String)>,
     pub target: PathBuf,
     /// The upper layer is the container's: emptied at each start
     #[serde(default)]

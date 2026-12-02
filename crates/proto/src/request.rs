@@ -1318,6 +1318,15 @@ impl MountConfig {
     }
 }
 
+/// A place inside the data directory of a volume: the directory and the path
+/// in it.  It is looked up there, never by its whole path.
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct InVolume {
+    pub root: String,
+    pub path: String,
+}
+
 /// An overlay volume (`-v SRC:DST:O`): the source is the lower layer, the
 /// container writes to an upper layer that is its own (discarded when it
 /// stops) or the user's (`upperdir=`, `workdir=`).
@@ -1332,10 +1341,15 @@ pub struct OverlayMountConfig {
     /// the source of the mount is then where the monitor mounts the overlay
     #[serde(default)]
     pub lower: Option<String>,
-    /// The volume the lower layer is inside of, when it is: the monitor
-    /// looks it up there at each start
+    /// The data directory of the volume the lower layer is inside of, and the
+    /// path in it, when it is inside one: the monitor looks it up there at
+    /// each start; the same for the upper and the work directory
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lower_root: Option<String>,
+    pub lower_in: Option<InVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upper_in: Option<InVolume>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_in: Option<InVolume>,
     /// The owner of a new upper layer: the root of the container
     #[serde(default)]
     pub owner: Option<Owner>,

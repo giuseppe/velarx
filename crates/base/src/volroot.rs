@@ -90,6 +90,115 @@ pub fn locate(roots: &[PathBuf], source: &Path) -> io::Result<Option<(PathBuf, S
     Ok(None)
 }
 
+/// What [`make_in_root`] makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Make {
+    Dir,
+    File,
+}
+
+/// `rel` made below the directory `root` (the missing directories, and the
+/// file at the end for [`Make::File`]), each component looked up as if `root`
+/// was the root of the file system (`openat2` with `RESOLVE_IN_ROOT`): a link
+/// that another container put in the path leads nowhere but inside `root`.
+/// What is already at the end must be of the kind asked for.  A `..` in `rel`
+/// is refused.
+pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<()> {
+    use rustix::fs::{mkdirat, openat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
+    use rustix::io::Errno;
+    let dir = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let beneath = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
+    let parts: Vec<&str> = rel
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    for (i, name) in parts.iter().enumerate() {
+        if *name == ".." {
+            return Err(io::Error::other(
+                "a path with .. is not made inside a volume",
+            ));
+        }
+        let parent = if i == 0 {
+            ".".to_string()
+        } else {
+            parts[..i].join("/")
+        };
+        let parent = openat2(
+            &dir,
+            &parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            beneath,
+        )?;
+        let last = i + 1 == parts.len();
+        let made = if last && make == Make::File {
+            openat(
+                &parent,
+                *name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )
+            .map(drop)
+        } else {
+            mkdirat(&parent, *name, Mode::from_raw_mode(0o755))
+        };
+        match made {
+            Ok(()) => {}
+            Err(Errno::EXIST) if !last => {}
+            Err(Errno::EXIST) => {
+                // (made meanwhile, or there: it is what was asked for)
+                let found = openat2(
+                    &dir,
+                    parts.join("/"),
+                    OFlags::PATH | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    beneath,
+                )?;
+                let kind = FileType::from_raw_mode(rustix::fs::fstat(&found)?.st_mode);
+                let (ok, what) = match make {
+                    Make::Dir => (kind == FileType::Directory, "a directory"),
+                    Make::File => (kind == FileType::RegularFile, "a regular file"),
+                };
+                if !ok {
+                    return Err(io::Error::other(format!("{rel} exists and is not {what}")));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// [`make_in_root`] of a directory, opened: a descriptor that names it
+/// (`O_PATH`), looked up inside `root` as well.
+pub fn make_dir_in_root(root: &Path, rel: &str) -> io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{openat, openat2, Mode, OFlags, ResolveFlags, CWD};
+    make_in_root(root, rel, Make::Dir)?;
+    let dir = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let rel = if rel.trim_matches('/').is_empty() {
+        "."
+    } else {
+        rel.trim_start_matches('/')
+    };
+    Ok(openat2(
+        &dir,
+        rel,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )?)
+}
+
 /// The rest of the path, below the data directory `root`.
 fn inside(
     root: &Path,
@@ -227,6 +336,48 @@ mod tests {
             found(locate(std::slice::from_ref(&moved), &moved.join("a"))),
             Some((moved.clone(), "a".into()))
         );
+    }
+
+    #[test]
+    fn what_is_made_in_a_volume_is_made_in_it_whatever_links_are_there() {
+        let (d, r) = volumes();
+        let data = r.join("volumes/v/_data");
+        let outside = d.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink("..", data.join("up")).unwrap();
+        symlink(&outside, data.join("abs")).unwrap();
+        // (new directories and a file, in plain places and through a link
+        // that stays inside)
+        make_in_root(&data, "n/m/k", Make::Dir).unwrap();
+        make_in_root(&data, "up/a/f", Make::File).unwrap();
+        assert!(data.join("n/m/k").is_dir() && data.join("a/f").is_file());
+        // a link to the host's directory is read in the volume
+        let e = make_in_root(&data, "abs/x", Make::Dir);
+        assert!(e.is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        // what is there must be of the kind asked for
+        let e = make_in_root(&data, "a/f", Make::Dir)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not a directory"), "{e}");
+        let e = make_in_root(&data, "n", Make::File)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not a regular file"), "{e}");
+        make_in_root(&data, "n/m", Make::Dir).unwrap();
+        make_in_root(&data, "a/f", Make::File).unwrap();
+        let e = make_in_root(&data, "a/../x", Make::Dir)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(".."), "{e}");
+        // the directory, opened
+        let fd = make_dir_in_root(&data, "n/m/z").unwrap();
+        assert!(std::fs::metadata(velarx_sys_proc(&fd)).unwrap().is_dir());
+    }
+
+    fn velarx_sys_proc(fd: &std::os::fd::OwnedFd) -> PathBuf {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
     }
 
     #[test]

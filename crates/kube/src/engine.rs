@@ -350,6 +350,21 @@ impl Engine {
         found(call!(self, volume_inspect(name)).map(|r| r.volume))
     }
 
+    /// Where the content of each volume is on the host.
+    pub async fn volume_mountpoints(&self) -> Result<Vec<PathBuf>> {
+        use zlink::futures_util::StreamExt;
+        let mut conn = self.conn().await?;
+        let replies = conn.volume_list(Vec::new()).await?;
+        let mut replies = std::pin::pin!(replies);
+        let mut found = Vec::new();
+        while let Some(reply) = replies.next().await {
+            if let Some(v) = reply?.map_err(Error::from)?.volume {
+                found.push(PathBuf::from(v.mountpoint));
+            }
+        }
+        Ok(found)
+    }
+
     pub async fn volume_create(&self, spec: &VolumeSpec) -> Result<()> {
         call!(self, volume_create(spec, false)).map(|_| ())
     }
