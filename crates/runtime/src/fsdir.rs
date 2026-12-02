@@ -58,6 +58,8 @@ fn open_in_root(root: BorrowedFd<'_>, path: &str, flags: OFlags) -> io::Result<O
 pub struct Found {
     pub fd: OwnedFd,
     pub is_dir: bool,
+    /// A link (only when the last component was not followed)
+    pub is_link: bool,
 }
 
 /// `rel` inside the directory `root` (a volume's data directory, or another
@@ -68,11 +70,26 @@ pub struct Found {
 /// after this call changes nothing: the source is the inode found here.
 /// `want_dir` refuses a file.
 pub fn lookup_in_root(root: &std::path::Path, rel: &str, want_dir: bool) -> io::Result<Found> {
+    lookup(root, rel, want_dir, true)
+}
+
+/// [`lookup_in_root`] that does not follow a link at the end of `rel`: the
+/// link is what is found.
+pub fn lookup_link_in_root(root: &std::path::Path, rel: &str) -> io::Result<Found> {
+    lookup(root, rel, false, false)
+}
+
+fn lookup(root: &std::path::Path, rel: &str, want_dir: bool, follow: bool) -> io::Result<Found> {
     let dir =
         open_dir(root).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", root.display())))?;
-    let fd = open_path_in_root(std::os::fd::AsFd::as_fd(&dir), rel)?
+    let mut flags = OFlags::PATH | OFlags::CLOEXEC;
+    if !follow {
+        flags |= OFlags::NOFOLLOW;
+    }
+    let fd = open_in_root(std::os::fd::AsFd::as_fd(&dir), rel, flags)?
         .ok_or_else(|| io::Error::other(format!("{} has no {rel}", root.display())))?;
-    let is_dir = fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode) == fs::FileType::Directory;
+    let kind = fs::FileType::from_raw_mode(fs::fstat(&fd)?.st_mode);
+    let is_dir = kind == fs::FileType::Directory;
     if want_dir && !is_dir {
         return Err(io::Error::other(format!(
             "{} of {} is not a directory",
@@ -80,7 +97,11 @@ pub fn lookup_in_root(root: &std::path::Path, rel: &str, want_dir: bool) -> io::
             root.display()
         )));
     }
-    Ok(Found { fd, is_dir })
+    Ok(Found {
+        fd,
+        is_dir,
+        is_link: kind == fs::FileType::Symlink,
+    })
 }
 
 #[cfg(test)]

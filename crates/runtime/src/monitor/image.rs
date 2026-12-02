@@ -171,8 +171,9 @@ mod imp {
             rootfs.bound.push(v.target.clone());
         }
         for v in &cfg.subpath_volumes {
-            mount_subpath_volume(v)?;
-            rootfs.bound.push(v.target.clone());
+            if mount_subpath_volume(v)? {
+                rootfs.bound.push(v.target.clone());
+            }
         }
         Ok(rootfs)
     }
@@ -409,10 +410,30 @@ mod imp {
     /// up inside the volume, and what was looked up is what is mounted (a
     /// clone of the mount at that descriptor), so another container of the
     /// volume that swaps it for a link cannot lead the mount out of it.
-    fn mount_subpath_volume(v: &SubpathVolume) -> io::Result<()> {
+    fn mount_subpath_volume(v: &SubpathVolume) -> io::Result<bool> {
         use rustix::mount::{move_mount, open_tree, MoveMountFlags, OpenTreeFlags};
         let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
-        let found = crate::fsdir::lookup_in_root(&v.volume, &v.subpath, false)?;
+        let found = if v.no_follow {
+            crate::fsdir::lookup_link_in_root(&v.volume, &v.subpath)?
+        } else {
+            crate::fsdir::lookup_in_root(&v.volume, &v.subpath, false)?
+        };
+        if found.is_link {
+            // a link cannot be mounted: the runtime copies a link at the
+            // source (`copy-symlink`), which is made the same as the one found
+            let text = rustix::fs::readlinkat(&found.fd, "", Vec::new()).map_err(io_err)?;
+            velarx_fuse::detach_stale(&v.target)?;
+            match std::fs::symlink_metadata(&v.target) {
+                Ok(m) if m.is_dir() => std::fs::remove_dir(&v.target)?,
+                Ok(_) => std::fs::remove_file(&v.target)?,
+                Err(_) => {}
+            }
+            std::os::unix::fs::symlink(
+                <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(text.to_bytes()),
+                &v.target,
+            )?;
+            return Ok(false);
+        }
         let (is_dir, found) = (found.is_dir, found.fd);
         let tree = open_tree(
             &found,
@@ -450,7 +471,8 @@ mod imp {
             &v.target,
             MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
         )
-        .map_err(|e| fail("move_mount", e))
+        .map_err(|e| fail("move_mount", e))?;
+        Ok(true)
     }
 
     /// An overlay volume: the lower layer as the user gave it (never written
@@ -637,8 +659,9 @@ mod imp {
                         volume: volume.clone(),
                         subpath: sub.into(),
                         target: target.clone(),
+                        no_follow: false,
                     };
-                    mount_subpath_volume(&v).map(|()| target)
+                    mount_subpath_volume(&v).map(|_| target)
                 };
                 // an ordinary sub path is that directory
                 let at = mount("a", 0).unwrap();
@@ -659,6 +682,21 @@ mod imp {
                 assert_eq!(std::fs::read_to_string(&at).unwrap(), "inside");
                 // ... and a link to a host file is not the host's
                 assert!(mount("to-passwd", 5).is_err());
+                // `copy-symlink`: the link itself is what the runtime gets,
+                // made the same (not what it leads to, inside the volume or
+                // out of it)
+                for (sub, text, n) in [("to-file", "a/b/file", 6), ("to-passwd", "/etc/passwd", 7)]
+                {
+                    let target = d.path().join(format!("t{n}"));
+                    let v = SubpathVolume {
+                        volume: volume.clone(),
+                        subpath: sub.into(),
+                        target: target.clone(),
+                        no_follow: true,
+                    };
+                    assert!(!mount_subpath_volume(&v).unwrap());
+                    assert_eq!(std::fs::read_link(&target).unwrap().to_str().unwrap(), text);
+                }
                 // the next start mounts what the sub path is now: a
                 // directory where a file was (the mount point follows)
                 let at = d.path().join("t3");

@@ -172,6 +172,10 @@ pub struct SubpathVolume {
     pub volume: PathBuf,
     pub subpath: String,
     pub target: PathBuf,
+    /// A link at the end of the path is what is mounted (`copy-symlink`):
+    /// the runtime copies it, so `target` is made a link of the same text
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_follow: bool,
 }
 
 /// An overlay volume: `lower` under an upper layer, mounted at `target`.

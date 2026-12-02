@@ -196,6 +196,49 @@ fn expand_glob_mount(arg: &str) -> ContainerResult<Option<Vec<String>>> {
     ))
 }
 
+/// The binds of `spec` whose source is inside a volume of `roots`: the
+/// source of each becomes a directory of `bundle/pin` that the monitor mounts
+/// from what it looks up in the volume (`pinned` says how).
+pub(super) fn pin_mounts(
+    spec: &mut serde_json::Value,
+    pinned: &mut Vec<crate::monitor::config::SubpathVolume>,
+    bundle: &Path,
+    roots: &[PathBuf],
+) -> ContainerResult<()> {
+    let Some(mounts) = spec.get_mut("mounts").and_then(|m| m.as_array_mut()) else {
+        return Ok(());
+    };
+    for m in mounts {
+        let has = |o: &str| {
+            m["options"]
+                .as_array()
+                .is_some_and(|l| l.iter().any(|x| x == o))
+        };
+        let is_bind = m["type"] == "bind" || has("bind") || has("rbind");
+        let Some(source) = m["source"]
+            .as_str()
+            .filter(|s| is_bind && s.starts_with('/'))
+        else {
+            continue;
+        };
+        let Some((volume, subpath)) = velarx_base::volroot::locate(roots, Path::new(source))?
+        else {
+            continue;
+        };
+        let target = bundle.join("pin").join(pinned.len().to_string());
+        fs::create_dir_all(&target)?;
+        let no_follow = has("copy-symlink");
+        m["source"] = serde_json::json!(target);
+        pinned.push(crate::monitor::config::SubpathVolume {
+            volume,
+            subpath,
+            target,
+            no_follow,
+        });
+    }
+    Ok(())
+}
+
 impl ContainerService {
     /// The mounts of a new container: those already worked out, `-v`,
     /// `--mount`, `--tmpfs`, and the volumes of the image that nothing else
@@ -428,6 +471,13 @@ impl ContainerService {
             host_of(&config.gid_mappings, gid, "gid")?,
         );
 
+        // (a place inside a volume is the volume's to look up: a container
+        // that has it changes the links in it at any time)
+        let roots = self.volume_service.volume_roots().await?;
+        let inside = |p: &str| -> ContainerResult<Option<(PathBuf, String)>> {
+            Ok(velarx_base::volroot::locate(&roots, Path::new(p))?)
+        };
+
         let mut image_index = 0;
         // the image mounts the driver hands over as mount descriptors
         let mut mount_fds = 0usize;
@@ -477,10 +527,17 @@ impl ContainerService {
                         gid: host_of(&config.gid_mappings, 0, "gid")?,
                     });
                     ov.lower = Some(m.source.clone());
-                    ov.lower_root = self
-                        .volume_service
-                        .inside_volume(&lower)?
-                        .map(|(root, _)| root.to_string_lossy().into_owned());
+                    ov.lower_root =
+                        inside(&m.source)?.map(|(root, _)| root.to_string_lossy().into_owned());
+                    // (the monitor makes and writes these: not through a
+                    // link another container may have put in a volume)
+                    for dir in [&ov.upperdir, &ov.workdir].into_iter().flatten() {
+                        if inside(dir)?.is_some() {
+                            return Err(io_err(format!(
+                                "{dir}: the upperdir and the workdir of an overlay volume cannot be inside a volume"
+                            )));
+                        }
+                    }
                     let merged = bundle.join("ovol").join(overlay_index.to_string());
                     fs::create_dir_all(&merged)?;
                     m.source = merged.to_string_lossy().into_owned();
@@ -738,10 +795,20 @@ impl ContainerService {
                     }
                 } else if m.subpath.is_some() {
                     // a host directory: its sub path is looked up inside it
-                    // as in a volume
-                    let root = fs::canonicalize(&m.source)
-                        .map_err(|e| io_err(format!("the source {}: {e}", m.source)))?;
-                    m.subpath_root = Some(root.to_string_lossy().into_owned());
+                    // as in a volume; when it is inside a volume, the whole
+                    // path is looked up in the volume (no link in it is
+                    // followed out of it)
+                    match inside(&m.source)? {
+                        Some((root, via)) => {
+                            m.subpath_root = Some(root.to_string_lossy().into_owned());
+                            m.subpath_via = Some(via);
+                        }
+                        None => {
+                            let root = fs::canonicalize(&m.source)
+                                .map_err(|e| io_err(format!("the source {}: {e}", m.source)))?;
+                            m.subpath_root = Some(root.to_string_lossy().into_owned());
+                        }
+                    }
                 }
                 if m.subpath_root.is_some() {
                     // the monitor mounts the directory or file at
@@ -758,6 +825,15 @@ impl ContainerService {
                         Some("tmpfs") => {
                             m.options.push(format!("uid={uid}"));
                             m.options.push(format!("gid={gid}"));
+                        }
+                        _ if m.volume.is_none() && inside(&m.source)?.is_some() => {
+                            // through the descriptor looked up in the volume
+                            let (root, rel) = inside(&m.source)?.expect("inside");
+                            tokio::task::spawn_blocking(move || {
+                                volcopy::chown_in_root(&root, &rel, host_uid, host_gid, false)
+                            })
+                            .await
+                            .map_err(|e| io_err(e.to_string()))??;
                         }
                         _ => {
                             let source = PathBuf::from(&m.source);
@@ -789,44 +865,14 @@ impl ContainerService {
     /// `bundle/pin/N`, which the specification names instead (podman does as
     /// much for the sub path of a volume).  Binds of the user, of CDI and of
     /// the plugins of NRI are all in `spec`.
-    pub(super) fn pin_spec_mounts(
+    pub(super) async fn pin_spec_mounts(
         &self,
         config: &mut ContainerConfig,
         spec: &mut serde_json::Value,
         bundle: &Path,
     ) -> ContainerResult<()> {
-        let Some(mounts) = spec.get_mut("mounts").and_then(|m| m.as_array_mut()) else {
-            return Ok(());
-        };
-        for m in mounts {
-            let is_bind = m["type"] == "bind"
-                || m["options"]
-                    .as_array()
-                    .is_some_and(|o| o.iter().any(|o| o == "bind" || o == "rbind"));
-            let Some(source) = m["source"]
-                .as_str()
-                .filter(|s| is_bind && s.starts_with('/'))
-            else {
-                continue;
-            };
-            let Some((volume, subpath)) = self.volume_service.inside_volume(Path::new(source))?
-            else {
-                continue;
-            };
-            let target = bundle
-                .join("pin")
-                .join(config.pinned_sources.len().to_string());
-            fs::create_dir_all(&target)?;
-            m["source"] = serde_json::json!(target);
-            config
-                .pinned_sources
-                .push(crate::monitor::config::SubpathVolume {
-                    volume,
-                    subpath,
-                    target,
-                });
-        }
-        Ok(())
+        let roots = self.volume_service.volume_roots().await?;
+        pin_mounts(spec, &mut config.pinned_sources, bundle, &roots)
     }
 
     /// `U` at every start but the first (podman's ChangeHostPathOwnership):
@@ -861,14 +907,23 @@ impl ContainerService {
             host(&config.uid_mappings, uid)?,
             host(&config.gid_mappings, gid)?,
         );
+        let roots = self.volume_service.volume_roots().await?;
         for m in todo {
             let (source, root, sub) = (
                 PathBuf::from(&m.source),
                 m.subpath_root.clone().map(PathBuf::from),
-                m.subpath.clone(),
+                m.subpath_in_root(),
             );
+            // a bind of a place inside a volume: through the volume
+            let placed = match (&root, m.volume.is_none()) {
+                (None, true) => velarx_base::volroot::locate(&roots, &source)?,
+                _ => None,
+            };
             tokio::task::spawn_blocking(move || -> std::io::Result<()> {
                 use std::os::unix::fs::MetadataExt;
+                if let Some((root, rel)) = placed {
+                    return volcopy::chown_in_root(&root, &rel, host_uid, host_gid, true);
+                }
                 // a sub path is looked up inside the volume again
                 if let (Some(root), Some(sub)) = (root, sub) {
                     let vol = volcopy::open_dir(&root)?;
@@ -1007,7 +1062,11 @@ impl ContainerService {
     /// Relabel what the container mounts: the files of its bundle and its
     /// secrets with its own label, the `:z` sources with the shared one, the
     /// `:Z` ones with its own.
-    pub(super) fn relabel_mounts(
+    async fn volume_roots_for_relabel(&self) -> ContainerResult<Vec<PathBuf>> {
+        Ok(self.volume_service.volume_roots().await?)
+    }
+
+    pub(super) async fn relabel_mounts(
         &self,
         config: &ContainerConfig,
         bundle_path: &Path,
@@ -1020,6 +1079,7 @@ impl ContainerService {
         else {
             return Ok(());
         };
+        let roots = self.volume_roots_for_relabel().await?;
         let engine = [self.state_dir.clone(), self.root_dir.clone()];
         let secrets = self.secrets_dir();
         let fail = |src: &str, e: std::io::Error| {
@@ -1041,7 +1101,18 @@ impl ContainerService {
             } else {
                 &engine
             };
-            selinux::relabel_path(src, &l, forbidden).map_err(|e| fail(&m.source, e))?;
+            // (a bind of a place inside a volume is looked up in it)
+            let placed = match (own, m.volume.is_none(), m.subpath_root.is_none()) {
+                (false, true, true) => {
+                    velarx_base::volroot::locate(&roots, src).map_err(|e| fail(&m.source, e))?
+                }
+                _ => None,
+            };
+            match placed {
+                Some((root, rel)) => selinux::relabel_in_root(&root, &rel, &l, forbidden),
+                None => selinux::relabel_path(src, &l, forbidden),
+            }
+            .map_err(|e| fail(&m.source, e))?;
         }
         Ok(())
     }
@@ -1092,5 +1163,115 @@ mod glob_tests {
         );
         let none = expand_glob_mount("type=glob,dst=/d").unwrap_err();
         assert_eq!(none.to_string(), "no file paths matching glob \"\"");
+    }
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A volume `v` laid out as the engine does, and a bundle.
+    fn laid() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(d.path()).unwrap();
+        let data = base.join("volumes/v/_data");
+        fs::create_dir_all(data.join("a")).unwrap();
+        fs::create_dir_all(base.join("bundle")).unwrap();
+        (d, data, base)
+    }
+
+    fn pin(
+        spec: &mut serde_json::Value,
+        base: &Path,
+    ) -> ContainerResult<Vec<crate::monitor::config::SubpathVolume>> {
+        let mut pinned = Vec::new();
+        pin_mounts(spec, &mut pinned, &base.join("bundle"), &[])?;
+        Ok(pinned)
+    }
+
+    #[test]
+    fn the_binds_of_a_volume_are_looked_up_in_it_whoever_added_them() {
+        let (_d, data, base) = laid();
+        // (a bind of the user, one of CDI with the option, one of a plugin
+        // with the type, a tmpfs, a path of the host and the volume itself)
+        let mut spec = json!({"mounts": [
+            {"destination": "/1", "type": "bind", "source": data.join("a/x"), "options": ["rbind"]},
+            {"destination": "/2", "type": "none", "source": data.join("a"), "options": ["rbind", "ro"]},
+            {"destination": "/3", "type": "bind", "source": data.join("l"), "options": ["rbind", "copy-symlink"]},
+            {"destination": "/4", "type": "tmpfs", "source": "tmpfs", "options": []},
+            {"destination": "/5", "type": "bind", "source": base.join("elsewhere"), "options": ["rbind"]},
+            {"destination": "/6", "type": "bind", "source": data, "options": ["rbind"]},
+            {"destination": "/7", "type": "bind", "source": base.join("volumes/v/../v/_data/b"), "options": ["rbind"]},
+        ]});
+        let pinned = pin(&mut spec, &base).unwrap();
+        let sources: Vec<_> = spec["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["source"].as_str().unwrap().to_string())
+            .collect();
+        let pin_at = |n: usize| base.join("bundle/pin").join(n.to_string());
+        assert_eq!(sources[0], pin_at(0).to_str().unwrap());
+        assert_eq!(sources[1], pin_at(1).to_str().unwrap());
+        assert_eq!(sources[2], pin_at(2).to_str().unwrap());
+        assert_eq!(sources[3], "tmpfs");
+        assert_eq!(sources[4], base.join("elsewhere").to_str().unwrap());
+        assert_eq!(sources[5], data.to_str().unwrap());
+        assert_eq!(sources[6], pin_at(3).to_str().unwrap());
+        let got: Vec<_> = pinned
+            .iter()
+            .map(|p| (p.subpath.as_str(), p.no_follow, p.volume == data))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a/x", false, true),
+                ("a", false, true),
+                ("l", true, true),
+                ("b", false, true)
+            ]
+        );
+        assert!(pin_at(0).is_dir());
+    }
+
+    #[test]
+    fn a_bind_that_leaves_the_volume_is_refused() {
+        let (_d, data, base) = laid();
+        let mut spec = json!({"mounts": [
+            {"destination": "/1", "type": "bind", "source": data.join("a/../../x"), "options": ["rbind"]},
+        ]});
+        let e = pin(&mut spec, &base).unwrap_err().to_string();
+        assert!(e.contains("leaves the volume"), "{e}");
+    }
+
+    #[test]
+    fn a_bind_reached_through_a_link_of_the_operator_is_pinned() {
+        let (_d, data, base) = laid();
+        std::os::unix::fs::symlink(&data, base.join("alias")).unwrap();
+        let mut spec = json!({"mounts": [
+            {"destination": "/1", "type": "bind", "source": base.join("alias/a"), "options": ["rbind"]},
+        ]});
+        let pinned = pin(&mut spec, &base).unwrap();
+        assert_eq!(
+            (pinned[0].volume.clone(), pinned[0].subpath.as_str()),
+            (data, "a")
+        );
+    }
+
+    #[test]
+    fn a_hostpath_inside_a_volume_has_its_sub_path_looked_up_with_it() {
+        let m = velarx_wire::request::MountConfig {
+            subpath: Some("y".into()),
+            subpath_root: Some("/v/_data".into()),
+            subpath_via: Some("x".into()),
+            ..Default::default()
+        };
+        assert_eq!(m.subpath_in_root().as_deref(), Some("x/y"));
+        let m = velarx_wire::request::MountConfig {
+            subpath: Some("y".into()),
+            ..Default::default()
+        };
+        assert_eq!(m.subpath_in_root().as_deref(), Some("y"));
     }
 }

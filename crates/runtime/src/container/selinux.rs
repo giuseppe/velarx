@@ -853,6 +853,24 @@ pub fn relabel_path(path: &Path, label: &str, engine_dirs: &[PathBuf]) -> std::i
     relabel_fd(&fd, label, engine_dirs)
 }
 
+/// [`relabel_path`] of `rel` inside the directory `root` (a data directory of
+/// a volume): looked up inside it, so a link that another container put in
+/// the path relabels nothing of the host.
+pub fn relabel_in_root(
+    root: &Path,
+    rel: &str,
+    label: &str,
+    engine_dirs: &[PathBuf],
+) -> std::io::Result<()> {
+    let found = crate::fsdir::lookup_in_root(root, rel, false)?;
+    let target = std::fs::read_link(velarx_sys::fd::proc_path(&found.fd))?;
+    let t = target.to_string_lossy();
+    if !t.starts_with('/') || path_forbidden(&t, engine_dirs) {
+        return Err(not_allowed(&t));
+    }
+    relabel_fd(&found.fd, label, engine_dirs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

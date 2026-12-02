@@ -1291,6 +1291,11 @@ pub struct MountConfig {
     /// each start, the source is then where it mounts it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subpath_root: Option<String>,
+    /// The path inside `subpath_root` that the source (a hostPath inside a
+    /// volume) is, and `subpath` is below: the lookup in the volume is of
+    /// both
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath_via: Option<String>,
     /// A secret file of the container: its owner, ids of the container
     /// (`--secret ...,uid=,gid=`), given through the user namespace
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1299,6 +1304,18 @@ pub struct MountConfig {
     /// notify socket): the inspect does not list it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub engine: bool,
+}
+
+impl MountConfig {
+    /// The path below `subpath_root` that is mounted: the place of the
+    /// source in the volume (if it is inside one) and the sub path.
+    pub fn subpath_in_root(&self) -> Option<String> {
+        let sub = self.subpath.as_deref()?;
+        Some(match self.subpath_via.as_deref() {
+            Some(via) => format!("{via}/{sub}"),
+            None => sub.to_string(),
+        })
+    }
 }
 
 /// An overlay volume (`-v SRC:DST:O`): the source is the lower layer, the

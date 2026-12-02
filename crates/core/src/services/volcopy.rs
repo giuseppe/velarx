@@ -471,6 +471,32 @@ pub fn chown_path(path: &std::path::Path, uid: u32, gid: u32) -> io::Result<()> 
 
 pub use velarx_runtime::fsdir::{open_dir, open_dir_in_root, open_path_in_root};
 
+/// [`chown_path`] of `rel` inside the directory `root` (a data directory of
+/// a volume), through the descriptor looked up inside it: a link that another
+/// container put in the path changes the owner of nothing outside.  With
+/// `only_if_other`, nothing is done when the owner is already that one.
+pub fn chown_in_root(
+    root: &std::path::Path,
+    rel: &str,
+    uid: u32,
+    gid: u32,
+    only_if_other: bool,
+) -> io::Result<()> {
+    let found = velarx_runtime::fsdir::lookup_in_root(root, rel, false)?;
+    let st = fs::fstat(&found.fd)?;
+    if only_if_other && (st.st_uid, st.st_gid) == (uid, gid) {
+        return Ok(());
+    }
+    if found.is_dir {
+        let dir = open_dir(root)?;
+        let dir = open_dir_in_root(dir.as_fd(), rel)?
+            .ok_or_else(|| io::Error::other(format!("{} has no {rel}", root.display())))?;
+        return chown_tree(&dir, uid, gid);
+    }
+    let (u, g) = owner(uid, gid)?;
+    fs::chownat(&found.fd, "", Some(u), Some(g), AtFlags::EMPTY_PATH).map_err(io::Error::from)
+}
+
 /// Whether a directory has no entry.
 pub fn is_empty(dir: BorrowedFd<'_>) -> io::Result<bool> {
     Ok(names(dir)?.is_empty())
@@ -852,6 +878,37 @@ mod tests {
             "/var/lib/mine",
         ] {
             assert!(chown_allowed(Path::new(yes)), "{yes}");
+        }
+    }
+
+    #[test]
+    fn the_owner_is_changed_inside_the_volume_whatever_links_are_there() {
+        use std::os::unix::fs::MetadataExt;
+        let me = (
+            rustix::process::getuid().as_raw(),
+            rustix::process::getgid().as_raw(),
+        );
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("volume");
+        let host = d.path().join("host");
+        std::fs::create_dir_all(root.join("dir")).unwrap();
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("f"), "host").unwrap();
+        std::fs::write(root.join("dir/f"), "inside").unwrap();
+        std::os::unix::fs::symlink(&host, root.join("swapped")).unwrap();
+        // the same owner: the walk and the file are fine, nothing to do
+        chown_in_root(&root, "dir", me.0, me.1, true).unwrap();
+        chown_in_root(&root, "dir/f", me.0, me.1, false).unwrap();
+        // a link to the host is read below the volume, where it leads
+        // nowhere: an error, and the host's file is as it was
+        assert!(chown_in_root(&root, "swapped/f", me.0, me.1, false).is_err());
+        assert_eq!(std::fs::metadata(host.join("f")).unwrap().uid(), me.0);
+        // (as root: the owner of the file in the volume changes)
+        if me.0 == 0 {
+            chown_in_root(&root, "dir/f", 12345, 12345, false).unwrap();
+            assert_eq!(std::fs::metadata(root.join("dir/f")).unwrap().uid(), 12345);
+            assert_eq!(std::fs::metadata(host.join("f")).unwrap().uid(), 0);
+            chown_in_root(&root, "swapped", 12345, 12345, false).unwrap_err();
         }
     }
 }

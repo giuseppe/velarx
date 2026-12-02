@@ -333,18 +333,15 @@ pub struct DownReport {
 
 /// Check or make a host path as its type says, as Kubernetes does.
 fn prepare_host_path(h: &HostPath) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+    use std::os::unix::fs::FileTypeExt;
     let p = Path::new(&h.path);
     let st = std::fs::metadata(p);
     let fail = |what: &str| Err(Error::new(format!("the hostPath {} {what}", h.path)));
     match (h.kind.as_str(), &st) {
         ("", _) => Ok(()),
-        ("DirectoryOrCreate", Err(_)) => std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(p)
+        ("DirectoryOrCreate", Err(_)) => make_host(p, false)
             .map_err(|e| Error::new(format!("cannot make the hostPath {}: {e}", h.path))),
-        ("FileOrCreate", Err(_)) => make_host_file(p)
+        ("FileOrCreate", Err(_)) => make_host(p, true)
             .map_err(|e| Error::new(format!("cannot make the hostPath {}: {e}", h.path))),
         (_, Err(_)) => fail("does not exist"),
         ("Directory" | "DirectoryOrCreate", Ok(m)) if !m.is_dir() => fail("is not a directory"),
@@ -356,6 +353,74 @@ fn prepare_host_path(h: &HostPath) -> Result<()> {
         ("BlockDevice", Ok(m)) if !m.file_type().is_block_device() => fail("is not a block device"),
         _ => Ok(()),
     }
+}
+
+/// The directory or file of a hostPath that is not there, made.  A place
+/// inside the data directory of a volume is made through the volume (another
+/// container that has it may put a link in the path), anything else as the
+/// path says.
+fn make_host(p: &Path, file: bool) -> std::io::Result<()> {
+    match velarx_base::volroot::locate(&[], p)? {
+        Some((root, rel)) => make_in_root(&root, &rel, file),
+        None if file => make_host_file(p),
+        None => {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o755)
+                .create(p)
+        }
+    }
+}
+
+/// `rel` made below the directory `root`, each component looked up as if
+/// `root` was the root of the file system (`openat2` with `RESOLVE_IN_ROOT`).
+fn make_in_root(root: &Path, rel: &str, file: bool) -> std::io::Result<()> {
+    use rustix::fs::{mkdirat, openat, openat2, Mode, OFlags, ResolveFlags, CWD};
+    use rustix::io::Errno;
+    let dir = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let parts: Vec<&str> = rel
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
+    for (i, name) in parts.iter().enumerate() {
+        if *name == ".." {
+            return Err(std::io::Error::other("a path with .. is not made"));
+        }
+        let parent = if i == 0 {
+            ".".to_string()
+        } else {
+            parts[..i].join("/")
+        };
+        let parent = openat2(
+            &dir,
+            &parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+        )?;
+        let made = if file && i + 1 == parts.len() {
+            openat(
+                &parent,
+                *name,
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )
+            .map(drop)
+        } else {
+            mkdirat(&parent, *name, Mode::from_raw_mode(0o755))
+        };
+        match made {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// The file a `FileOrCreate` hostPath names, made when it is not there.  A play
@@ -854,5 +919,31 @@ mod tests {
         assert!(prepare_host_path(&host(&f, "Directory")).is_err());
         assert!(prepare_host_path(&host(&d, "File")).is_err());
         prepare_host_path(&host(&d, "")).unwrap();
+    }
+
+    #[test]
+    fn host_paths_inside_a_volume_are_made_in_it_whatever_links_are_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let data = base.join("volumes/v/_data");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // links as another container with the volume would put in it
+        std::os::unix::fs::symlink(&outside, data.join("swapped")).unwrap();
+        let host = |p: PathBuf, kind: &str| HostPath {
+            path: p.to_string_lossy().into_owned(),
+            kind: kind.into(),
+        };
+        prepare_host_path(&host(data.join("plain/a/b"), "DirectoryOrCreate")).unwrap();
+        assert!(data.join("plain/a/b").is_dir());
+        // (the link is read below the volume, where the host's path is
+        // nothing: nothing is made, and the host has nothing new)
+        assert!(
+            prepare_host_path(&host(data.join("swapped/new/dir"), "DirectoryOrCreate")).is_err()
+        );
+        assert!(prepare_host_path(&host(data.join("swapped/new/file"), "FileOrCreate")).is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(prepare_host_path(&host(data.join("a/../../x"), "DirectoryOrCreate")).is_err());
     }
 }

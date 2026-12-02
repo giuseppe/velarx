@@ -1358,7 +1358,7 @@ impl ContainerService {
             }
         }
         config.mounts.extend(etc_mounts);
-        self.relabel_mounts(&config, &bundle_path)?;
+        self.relabel_mounts(&config, &bundle_path).await?;
 
         // the path the runtime is given for the root file system
         let spec_root = crate::userns::rootless::public_rootfs(
@@ -1444,7 +1444,8 @@ impl ContainerService {
 
         // The binds from inside a volume are looked up in it at the start
         // (after the plugins and the hooks: they see the paths they gave)
-        self.pin_spec_mounts(&mut config, &mut spec_value, &bundle_path)?;
+        self.pin_spec_mounts(&mut config, &mut spec_value, &bundle_path)
+            .await?;
         crate::container::spec_file::write(&spec_path, &spec_value)?;
         velarx_base::trace::point("create spec");
 

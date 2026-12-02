@@ -1169,8 +1169,9 @@ impl ContainerService {
             .filter_map(|m| {
                 Some(crate::monitor::config::SubpathVolume {
                     volume: m.subpath_root.as_ref()?.into(),
-                    subpath: m.subpath.clone()?,
+                    subpath: m.subpath_in_root()?,
                     target: m.source.clone().into(),
+                    no_follow: false,
                 })
             })
             .chain(config.pinned_sources.iter().cloned())

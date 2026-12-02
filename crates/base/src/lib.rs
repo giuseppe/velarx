@@ -26,6 +26,7 @@ pub mod sync;
 pub mod testing;
 pub mod trace;
 pub mod tree;
+pub mod volroot;
 pub mod walk;
 
 #[cfg(test)]
