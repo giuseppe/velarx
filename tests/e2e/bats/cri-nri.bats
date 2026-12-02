@@ -296,6 +296,39 @@ engine_with () {
     start_cri
 }
 
+# hook_file NAME ANNOTATION-KEY-REGEXP VALUE-REGEXP: a hook of hooks.d, chosen by that annotation, that
+# makes the file $WORKDIR/NAME.ran when it runs
+hook_file () {
+    printf '#!/bin/sh\ntouch %s\n' "$WORKDIR/$1.ran" > "$WORKDIR/$1.sh"
+    chmod 755 "$WORKDIR/$1.sh"
+    mkdir -p "$WORKDIR/hooks.d"
+    printf '{"version": "1.0.0", "hook": {"path": "%s"}, "when": {"annotations": {"%s": "%s"}}, "stages": ["prestart"]}\n' \
+        "$WORKDIR/$1.sh" "$2" "$3" > "$WORKDIR/hooks.d/$1.json"
+    rm -f "$WORKDIR/$1.ran"
+}
+
+@test "a hook of hooks.d that an annotation of a plugin chooses runs when hooks are allowed" {
+    hook_file chosen '^nri\\.logger$' '^logger-pid-'
+    engine_with "hooks_dir = [\"$WORKDIR/hooks.d\"]" "allow_hooks = true"
+    wait_plugin 10-logger
+    run_ctr hk1 main
+    check "run" 0 $?
+    check "the hook ran" yes "$([ -e "$WORKDIR/chosen.ran" ] && echo yes)"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+}
+
+@test "without allow_hooks a plugin does not choose a hook of hooks.d, the container's own annotations still do" {
+    hook_file own '^io\\.example/trace$' '^on$'
+    engine_with "hooks_dir = [\"$WORKDIR/hooks.d\"]" "allow_hooks = false"
+    wait_plugin 10-logger
+    rm -f "$WORKDIR/chosen.ran"
+    run_ctr hk2 main '' '{"io.example/trace": "on"}'
+    check "run" 0 $?
+    check "the hook the plugin's annotation chooses did not run" "" "$([ -e "$WORKDIR/chosen.ran" ] && echo yes)"
+    check "the hook the container's annotation chooses ran" yes "$([ -e "$WORKDIR/own.ran" ] && echo yes)"
+    cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+}
+
 @test "without allow_hooks the hooks of a CDI device a plugin names are refused like its own" {
     mkdir -p "$WORKDIR/cdi"
     cat > "$WORKDIR/cdi/fake.yaml" <<YAML

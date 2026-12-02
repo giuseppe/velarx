@@ -1382,6 +1382,7 @@ impl ContainerService {
         }
         // What the plugins of NRI asked for, before the OCI hooks of the
         // engine (the order of CRI-O).
+        let mut hook_annotations = crate::services::hooks::annotations_of(&spec_value);
         if let Some(nri) = &req.nri {
             // (the links of the image, which the paths of the plugins are
             // followed through; a container of a directory has none)
@@ -1399,6 +1400,15 @@ impl ContainerService {
                 &mut spec_value,
             )
             .await?;
+            // A hook of hooks.d is chosen by the annotations; plugins that
+            // may not add hooks may not choose one either, so they count
+            // for it as they were before the plugins: unchanged ones only.
+            let now = crate::services::hooks::annotations_of(&spec_value);
+            hook_annotations = if self.nri_policy.allow_hooks {
+                now
+            } else {
+                crate::services::hooks::unchanged(&hook_annotations, now)
+            };
         }
 
         // The OCI hooks of the hooks.d directories that apply.
@@ -1411,8 +1421,12 @@ impl ContainerService {
                 || !req.mount.is_empty()
                 || !req.bind_mounts.is_empty()
                 || !req.image_mounts.is_empty();
-            let precreate =
-                crate::services::hooks::inject(&mut spec_value, &hooks, has_bind_mounts);
+            let precreate = crate::services::hooks::inject(
+                &mut spec_value,
+                &hooks,
+                has_bind_mounts,
+                &hook_annotations,
+            );
             if !precreate.is_empty() {
                 let (hooks_dir, mut v) = (bundle_path.clone(), spec_value);
                 spec_value = tokio::task::spawn_blocking(move || {

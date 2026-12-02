@@ -833,7 +833,7 @@ pub fn hooks(data: &[u8]) {
         let _ = h.when.matches(&annotations, None, false);
         let mut spec = serde_json::json!({"annotations": {"a": "b"}, "process": {"args": ["x"]}});
         let all = std::collections::BTreeMap::from([("h".to_string(), h)]);
-        let _ = hooks::inject(&mut spec, &all, true);
+        let _ = hooks::inject(&mut spec, &all, true, &annotations);
     }
 }
 

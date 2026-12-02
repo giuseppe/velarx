@@ -258,7 +258,7 @@ not a container of another frontend.
 | RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte (a `closID` of `/` in a CDI specification a plugin names is refused too) |
 | paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices are also checked where the symbolic links of the image lead them |
 | mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged |
-| OCI hooks | allowed when `[nri] allow_hooks` (default true) |
+| OCI hooks | allowed when `[nri] allow_hooks` (default true); with it off, a hook of `hooks.d` is not chosen by an annotation a plugin set or changed either (the annotations the container had still choose theirs) |
 | devices | block and character nodes with their numbers; the deny-all rule of the device cgroup stays; its rules cannot be changed |
 | resources | CPU, memory, pids, hugepages (with the `hugetlb` controller); cgroup v2 files of `cpu`, `cpuset`, `memory`, `io`, `pids`, `hugetlb`; no `blockio_class` or `rdt_class` |
 | sysctls, net devices | only those of the container's own namespaces |
@@ -273,8 +273,9 @@ may be.  The links are followed in the layers of the image, which is what the
 runtime finds in the root file system when the container is created; the
 contents of volumes and of mounts of the container are not looked into, and a
 container made of a directory (`--rootfs`) has no links followed.  A hook is a
-path of the host, which the image does not hold.  The request of a
-user is not judged by these rules.
+path of the host, which the image does not hold.  Outside NRI nothing changes:
+the hooks of `hooks.d` are chosen by all the annotations of the container, as
+before, and the request of a user is not judged by these rules.
 
 NRI cannot express the root file system, the user, capabilities, SELinux and
 AppArmor labels or the masked paths at all, so no plugin touches them.  A

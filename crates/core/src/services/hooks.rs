@@ -314,23 +314,44 @@ pub fn load(dirs: &[PathBuf]) -> Result<BTreeMap<String, HookFile>, String> {
     Ok(hooks)
 }
 
-/// Add the hooks that apply to the configuration `spec` of a container to
-/// its `hooks`, by the lowercase name of their files; the `precreate` ones
-/// are returned, to be run on the configuration before it is written.
-pub fn inject(
-    spec: &mut Value,
-    hooks: &BTreeMap<String, HookFile>,
-    has_bind_mounts: bool,
-) -> Vec<HookCommand> {
-    let annotations: HashMap<String, String> = spec
-        .get("annotations")
+/// The annotations of the configuration `spec` of a container.
+pub fn annotations_of(spec: &Value) -> HashMap<String, String> {
+    spec.get("annotations")
         .and_then(Value::as_object)
         .map(|o| {
             o.iter()
                 .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// The annotations of `after` that `before` had with the same value: what
+/// a plugin of NRI that may not add hooks may not use to choose one (an
+/// annotation it set or changed), while the ones it left (a pod's own) and
+/// the ones it removed keep their effect.
+pub fn unchanged(
+    before: &HashMap<String, String>,
+    after: HashMap<String, String>,
+) -> HashMap<String, String> {
+    after
+        .into_iter()
+        .filter(|(k, v)| before.get(k) == Some(v))
+        .collect()
+}
+
+/// Add the hooks that apply to the configuration `spec` of a container to
+/// its `hooks`, by the lowercase name of their files; the `precreate` ones
+/// are returned, to be run on the configuration before it is written.  The
+/// hooks that are chosen by annotations are chosen by `annotations`, which
+/// is those of `spec` ([`annotations_of`]) unless the caller holds some
+/// back.
+pub fn inject(
+    spec: &mut Value,
+    hooks: &BTreeMap<String, HookFile>,
+    has_bind_mounts: bool,
+    annotations: &HashMap<String, String>,
+) -> Vec<HookCommand> {
     let command = spec
         .pointer("/process/args/0")
         .and_then(Value::as_str)
@@ -341,7 +362,7 @@ pub fn inject(
     for (_, h) in named {
         if !h
             .when
-            .matches(&annotations, command.as_deref(), has_bind_mounts)
+            .matches(annotations, command.as_deref(), has_bind_mounts)
         {
             continue;
         }
@@ -612,7 +633,7 @@ mod tests {
         let hooks = load(&[a.clone(), b.clone(), d.path().join("missing")]).unwrap();
         assert_eq!(hooks.len(), 2);
         let mut s = spec();
-        let pre = inject(&mut s, &hooks, false);
+        let pre = inject(&mut s, &hooks, false, &annotations_of(&spec()));
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0].path, "/bin/echo");
         assert_eq!(s["hooks"]["createRuntime"], json!([{"path": "/bin/true"}]));
@@ -626,6 +647,46 @@ mod tests {
         // a hook whose program is not there
         file(&a, "30-c.json", "/nonexistent/hook", r#"["prestart"]"#);
         assert!(load(&[a]).is_err());
+    }
+
+    /// A hook that annotations choose is not chosen by an annotation that a
+    /// plugin of NRI set or changed when hooks are not allowed; one the
+    /// container had still is.
+    #[test]
+    fn a_plugin_does_not_choose_a_hook_by_an_annotation_it_set() {
+        let d = tempfile::tempdir().unwrap();
+        let file = |name: &str, key: &str| {
+            std::fs::write(
+                d.path().join(name),
+                format!(
+                    r#"{{"version":"1.0.0","hook":{{"path":"/bin/true"}},
+                    "when":{{"annotations":{{"^{key}$":"^on$"}}}},"stages":["poststop"]}}"#
+                ),
+            )
+            .unwrap();
+        };
+        file("10-pod.json", "io\\\\.example/trace");
+        file("20-plugin.json", "plugin\\\\.io/hook");
+        let hooks = load(&[d.path().to_path_buf()]).unwrap();
+        let before = annotations_of(&spec());
+        let mut after = before.clone();
+        after.insert("plugin.io/hook".into(), "on".into());
+        // allowed: both
+        let mut s = spec();
+        inject(&mut s, &hooks, false, &after);
+        assert_eq!(s["hooks"]["poststop"].as_array().unwrap().len(), 2);
+        // not allowed: the pod's annotation only
+        let mut s = spec();
+        let held = unchanged(&before, after.clone());
+        assert_eq!(held, before);
+        inject(&mut s, &hooks, false, &held);
+        assert_eq!(s["hooks"]["poststop"].as_array().unwrap().len(), 1);
+        // a value a plugin changed does not count, nor does a removed one
+        let mut changed = before.clone();
+        changed.insert("io.example/trace".into(), "off".into());
+        assert!(!unchanged(&before, changed).contains_key("io.example/trace"));
+        let removed: HashMap<_, _> = [("other".to_string(), "x".to_string())].into();
+        assert_eq!(unchanged(&before, removed.clone()), removed);
     }
 
     /// A precreate hook has the limit of open files the engine's user gave,
