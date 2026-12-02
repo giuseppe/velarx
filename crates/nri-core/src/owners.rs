@@ -839,6 +839,7 @@ impl From<&RdtEdit> for Rdt {
             clos_id: r.clos_id.clone(),
             schemata: r.schemata.clone(),
             enable_monitoring: r.enable_monitoring,
+            ..Rdt::default()
         }
     }
 }

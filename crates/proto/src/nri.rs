@@ -391,6 +391,14 @@ pub fn spec_of_oci(oci: &Value) -> Spec {
         clos_id: r.get("closID").and_then(Value::as_str).map(str::to_string),
         schemata: r.get("schemata").map(|_| strings(r.get("schemata"))),
         enable_monitoring: r.get("enableMonitoring").and_then(Value::as_bool),
+        l3_cache_schema: r
+            .get("l3CacheSchema")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        mem_bw_schema: r
+            .get("memBwSchema")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     });
     Spec {
         annotations: string_map(oci.get("annotations")),
@@ -441,6 +449,15 @@ pub fn spec_of_oci(oci: &Value) -> Spec {
             })
             .unwrap_or_default(),
         rdt,
+        additional_gids: process(&["user", "additionalGids"])
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_u64)
+                    .filter_map(|g| u32::try_from(g).ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
         memory_policy: linux(&["memoryPolicy"]).map(|m| MemoryPolicy {
             mode: number(&MPOL_MODES, &text(m.get("mode"))),
             nodes: text(m.get("nodes")),
@@ -794,6 +811,12 @@ fn write_rest(oci: &mut Value, before: &Spec, after: &Spec) {
             let mut o = Map::new();
             if let Some(c) = &r.clos_id {
                 o.insert("closID".into(), c.clone().into());
+            }
+            if let Some(s) = &r.l3_cache_schema {
+                o.insert("l3CacheSchema".into(), json!(s));
+            }
+            if let Some(s) = &r.mem_bw_schema {
+                o.insert("memBwSchema".into(), json!(s));
             }
             if let Some(s) = &r.schemata {
                 o.insert("schemata".into(), json!(s));

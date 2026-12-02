@@ -38,11 +38,15 @@
 -- values the plugins set are sensible (resources, environment, arguments); the check of the things
 -- that are not paths or sets of keys (the type and source of a mount, the numbers of a device and
 -- that it is not negative, the range of the OOM score, the text of a refusal); the text of a path
--- (its cleaning, a NUL byte the runtime would end it at: a path of the model is a list of names);
+-- (its cleaning, a NUL byte the runtime would end it at, a `.` or `..` component the Rust policy
+-- refuses: a path of the model is a list of names);
 -- that a path is as the plugin wrote it or as the symbolic links of the image lead it (the engine
 -- looks the links up and the Rust policy judges both places; a path of the model is the one place,
 -- and the lookup is not modelled: an adversarial image is tested, not proved); that the name of an
--- RDT group is a plain name (the model has no such field); that the CDI devices a plugin names are
+-- RDT group is a plain name, not a file of resctrl and not an existing group when schemata are
+-- written, that the supplementary groups are not added to, and that nothing is mounted under a
+-- mount that can hold links or under a link of /dev (the model has no such fields and no mount
+-- types); that the CDI devices a plugin names are
 -- made before the check and that what they add is judged too (the model has no CDI); which hooks of
 -- hooks.d are chosen, and that a plugin does not change what a hook that runs reads (that is the
 -- engine's, after the plugins); that the shell converts

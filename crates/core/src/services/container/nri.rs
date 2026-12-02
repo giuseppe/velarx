@@ -120,22 +120,42 @@ fn facts_of(
             .collect(),
         // (where the links of the image lead them: `led` looks it up)
         resolved: Default::default(),
+        // (the volumes of the container: `adjust` reads them from its
+        // configuration)
+        link_holders: Vec::new(),
+        resctrl_groups: resctrl_names(std::path::Path::new("/sys/fs/resctrl")),
     }
+}
+
+/// The names in the resctrl file system at `root`: its groups and its own
+/// files (nothing when it is not mounted), which no group of a container
+/// that gets schemata may be.
+fn resctrl_names(root: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(root)
+        .map(|d| {
+            d.filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// `facts` with where the symbolic links of the image lead the places of
 /// the mounts of the image and of the mounts and devices in `specs` and in
 /// the adjustment: the runtime follows them when it makes a mount or a
 /// node, so the policy must look at where they lead (`tree` is the image;
-/// without one, a container of a directory, nothing is followed).
+/// without one, a container of a directory, nothing is followed: the
+/// directory is the operator's own, not an image, and its links are not
+/// looked at).  A path that the links of the image loop in, or that
+/// cannot be judged, is an error: the runtime would not make it where the
+/// text says either.
 fn led(
     facts: &Facts,
     tree: Option<&dyn velarx_fuse::view::ImageTree>,
     adjustment: &Adjustment,
     specs: [&Spec; 3],
-) -> Facts {
+) -> Result<Facts, String> {
     let mut facts = facts.clone();
-    let Some(tree) = tree else { return facts };
+    let Some(tree) = tree else { return Ok(facts) };
     let mut paths: std::collections::BTreeSet<&str> =
         facts.image_mounts.iter().map(String::as_str).collect();
     fn edited(e: &Edit<Mount>) -> &str {
@@ -158,11 +178,17 @@ fn led(
         .filter(|p| p.starts_with('/') && !p.contains('\0'))
     {
         let clean = velarx_nri_core::path::clean(path);
-        if let Some(to) = tree.lead(&clean).filter(|to| *to != clean) {
+        let to = tree.lead(&clean).ok_or_else(|| {
+            format!(
+                "NRI: the path {path:?} cannot be followed in the image (a loop of links, \
+                 a link that is not UTF-8, or a file that cannot be read)"
+            )
+        })?;
+        if to != clean {
             facts.resolved.insert(clean, to);
         }
     }
-    facts
+    Ok(facts)
 }
 
 /// Apply the answers of the plugins to `spec`: the draft must be the one the
@@ -210,7 +236,16 @@ pub(crate) fn adjust(
     let with_cdi = spec_of_oci(&made);
     let mut after = with_cdi.clone();
     apply(&mut after, &adjustment);
-    let facts = led(facts, tree, &adjustment, [&original, &with_cdi, &after]);
+    let mut facts = led(facts, tree, &adjustment, [&original, &with_cdi, &after])
+        .map_err(ContainerError::InvalidArgument)?;
+    // (the mounts of the container that hold links: nothing of a plugin or
+    // of a CDI device is mounted under them)
+    facts.link_holders = original
+        .mounts
+        .iter()
+        .filter(|m| policy::holds_links(m))
+        .map(|m| m.destination.clone())
+        .collect();
     policy::check(policy, &facts, &merged)
         .map_err(|r| ContainerError::InvalidArgument(r.to_string()))?;
     // (`check` judged what the plugins ask; this judges the result, with
@@ -881,6 +916,243 @@ mod tests {
             e.to_string().contains("a mount is where none may be"),
             "{e}"
         );
+    }
+
+    /// A plugin's answer that adds `adj`, on the configuration `spec`.
+    fn adjust_plain(
+        spec: &mut Value,
+        facts: &Facts,
+        tree: Option<&dyn velarx_fuse::view::ImageTree>,
+        adj: Adjustment,
+    ) -> ContainerResult<()> {
+        let nri = NriAdjust {
+            draft: draft_of(spec, "img"),
+            answers: vec![answer("10-p", adj)],
+        };
+        adjust(
+            &nri,
+            &Policy::default(),
+            facts,
+            &[],
+            false,
+            "img",
+            tree,
+            spec,
+        )
+    }
+
+    fn mount_at(dest: &str) -> Adjustment {
+        Adjustment {
+            mounts: vec![Edit::Set(Mount {
+                destination: dest.into(),
+                kind: "bind".into(),
+                source: "/etc".into(),
+                options: vec!["rbind".into()],
+            })],
+            ..Adjustment::default()
+        }
+    }
+
+    #[test]
+    fn a_dot_dot_after_a_link_does_not_take_a_mount_where_none_may_be() {
+        // (`/mnt/data` is a link to `/img`, a mount of the image: the
+        // runtime goes through it before the `..`, to `/img/marker`)
+        let tree = adversarial_image();
+        let tree: &dyn velarx_fuse::view::ImageTree = &tree;
+        let facts = Facts {
+            image_mounts: vec!["/img".into()],
+            ..facts()
+        };
+        for dest in ["/mnt/data/../marker", "/mnt/./other", "/mnt/data/.."] {
+            for tree in [Some(tree), None] {
+                let mut spec = generated();
+                let before = spec.clone();
+                let e = adjust_plain(&mut spec, &facts, tree, mount_at(dest)).unwrap_err();
+                assert!(
+                    matches!(e, ContainerError::InvalidArgument(_)),
+                    "{dest}: {e}"
+                );
+                assert!(e.to_string().contains(dest), "{e}");
+                assert_eq!(spec, before);
+            }
+        }
+        // a device node and a mount of a CDI device, the same
+        let device = Adjustment {
+            devices: vec![Edit::Set(Device {
+                path: "/mnt/data/../null".into(),
+                kind: "c".into(),
+                major: 1,
+                minor: 3,
+                ..Device::default()
+            })],
+            ..Adjustment::default()
+        };
+        assert!(adjust_plain(&mut generated(), &facts, Some(tree), device).is_err());
+        let dir = cdi_dir(
+            "      deviceNodes:\n        - path: /mnt/data/../null\n          hostPath: /dev/null\n",
+        );
+        let e = named_cdi(
+            &dir,
+            &mut generated(),
+            &Policy::default(),
+            &facts,
+            Some(tree),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no . or .. component"), "{e}");
+        let dir = cdi_dir(
+            "      mounts:\n        - hostPath: /etc\n          containerPath: /mnt/data/../m\n",
+        );
+        let e = named_cdi(
+            &dir,
+            &mut generated(),
+            &Policy::default(),
+            &facts,
+            Some(tree),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("no . or .. component"), "{e}");
+    }
+
+    #[test]
+    fn a_path_that_the_links_of_the_image_loop_in_is_refused() {
+        use velarx_storage::{Toc, TocEntry, TocEntryType};
+        let link = |name: &str, to: &str| {
+            let mut e = TocEntry::new(name.to_string(), TocEntryType::Symlink);
+            e.link_name = Some(to.into());
+            e
+        };
+        let toc = Toc {
+            version: 1,
+            entries: vec![link("a", "/b"), link("b", "/a")],
+            tar_split_digest: None,
+        };
+        let tree = velarx_fuse::MergedView::new(&[&toc]).unwrap();
+        let tree: &dyn velarx_fuse::view::ImageTree = &tree;
+        // (judged as text without the image, refused with it: the runtime
+        // would fail on the loop, and the text says nothing of where)
+        adjust_plain(&mut generated(), &facts(), None, mount_at("/a/x")).unwrap();
+        let mut spec = generated();
+        let before = spec.clone();
+        let e = adjust_plain(&mut spec, &facts(), Some(tree), mount_at("/a/x")).unwrap_err();
+        assert!(e.to_string().contains("cannot be followed"), "{e}");
+        assert_eq!(spec, before);
+    }
+
+    #[test]
+    fn nothing_is_mounted_under_a_volume_of_the_container() {
+        let volume = |spec: &mut Value| {
+            spec["mounts"].as_array_mut().unwrap().push(json!({
+                "destination": "/vol", "type": "bind", "source": "/h", "options": ["rbind"]
+            }));
+        };
+        // (a link of the volume, which the runtime follows, to the mount
+        // of an image: the text of the path says nothing of it)
+        let mut spec = generated();
+        volume(&mut spec);
+        let before = spec.clone();
+        let e = adjust_plain(&mut spec, &facts(), None, mount_at("/vol/l/m2")).unwrap_err();
+        assert!(e.to_string().contains("under another mount"), "{e}");
+        assert_eq!(spec, before);
+        adjust_plain(&mut spec, &facts(), None, mount_at("/other/m2")).unwrap();
+        // and what a CDI device mounts there
+        let dir = cdi_dir(
+            "      mounts:\n        - hostPath: /etc\n          containerPath: /vol/l/m2\n          options: [ro, bind]\n",
+        );
+        let mut spec = generated();
+        volume(&mut spec);
+        let e = named_cdi(&dir, &mut spec, &Policy::default(), &facts(), None).unwrap_err();
+        assert!(
+            e.to_string().contains("under a mount that holds links"),
+            "{e}"
+        );
+        // two mounts of a plugin, one under the other, in either order
+        for order in [["/a", "/a/l/m2"], ["/a/l/m2", "/a"]] {
+            let mut adj = mount_at(order[0]);
+            adj.mounts.extend(mount_at(order[1]).mounts);
+            let e = adjust_plain(&mut generated(), &facts(), None, adj).unwrap_err();
+            assert!(e.to_string().contains("under another mount"), "{e}");
+        }
+        // a link the runtime makes in /dev
+        let e = adjust_plain(&mut generated(), &facts(), None, mount_at("/dev/fd/3")).unwrap_err();
+        assert!(e.to_string().contains("under a link of /dev"), "{e}");
+    }
+
+    #[test]
+    fn a_cdi_device_does_not_add_groups_or_write_schemata_of_a_group_that_exists() {
+        let gids = cdi_dir("      additionalGids: [44]\n");
+        let mut spec = generated();
+        let before = spec.clone();
+        let e = named_cdi(&gids, &mut spec, &Policy::default(), &facts(), None).unwrap_err();
+        assert!(e.to_string().contains("supplementary groups"), "{e}");
+        assert_eq!(spec, before);
+        // (a group the container had stays: nothing is added)
+        let mut with = generated();
+        with["process"]["user"]["additionalGids"] = json!([44]);
+        named_cdi(&gids, &mut with, &Policy::default(), &facts(), None).unwrap();
+        // the group `/` and a group of another container, with schemata
+        for id in ["\"/\"", "shared", "info"] {
+            let dir = cdi_dir(&format!(
+                "      intelRdt:\n        closID: {id}\n        l3CacheSchema: \"L3:0=f\"\n"
+            ));
+            let facts = Facts {
+                resctrl_groups: vec!["shared".into()],
+                ..facts()
+            };
+            let e =
+                named_cdi(&dir, &mut generated(), &Policy::default(), &facts, None).unwrap_err();
+            assert!(
+                e.to_string().contains("RDT group") || e.to_string().contains("schemata"),
+                "{id}: {e}"
+            );
+        }
+        // a new group is fine, and a plugin that changes the group of the
+        // device keeps the schemata the device wrote (the model has them)
+        let dir = cdi_dir(
+            "      intelRdt:\n        closID: gold\n        l3CacheSchema: \"L3:0=f\"\n        memBwSchema: \"MB:0=50\"\n",
+        );
+        let mut spec = generated();
+        let nri = NriAdjust {
+            draft: draft_of(&spec, "img"),
+            answers: vec![answer(
+                "10-p",
+                Adjustment {
+                    cdi_devices: vec!["fake.vendor.com/dev=d0".into()],
+                    rdt: Some(velarx_nri_core::RdtEdit {
+                        enable_monitoring: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Adjustment::default()
+                },
+            )],
+        };
+        adjust(
+            &nri,
+            &Policy::default(),
+            &facts(),
+            &[dir.path().into()],
+            false,
+            "img",
+            None,
+            &mut spec,
+        )
+        .unwrap();
+        let rdt = &spec["linux"]["intelRdt"];
+        assert_eq!(rdt["closID"], "gold");
+        assert_eq!(rdt["l3CacheSchema"], "L3:0=f");
+        assert_eq!(rdt["memBwSchema"], "MB:0=50");
+        assert_eq!(rdt["enableMonitoring"], true);
+    }
+
+    #[test]
+    fn the_names_of_resctrl_are_read() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("shared")).unwrap();
+        std::fs::write(d.path().join("tasks"), "").unwrap();
+        let mut names = resctrl_names(d.path());
+        names.sort();
+        assert_eq!(names, ["shared", "tasks"]);
+        assert!(resctrl_names(&d.path().join("missing")).is_empty());
     }
 
     #[test]

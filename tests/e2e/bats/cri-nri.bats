@@ -407,3 +407,25 @@ YAML
     kill_plugin device-injector
     wait_plugin 33-device-injector gone
 }
+
+@test "a .. after a link of the image does not take the device of a plugin where none may be" {
+    # (/alias is a link to /proc in the image, and the runtime goes through it before the ..:
+    # /alias/../nrinull is not /nrinull, so no path with a .. is accepted)
+    e2e_make_rootfs
+    ln -s /proc "$WORKDIR/rootfs/alias"
+    tar -C "$WORKDIR/rootfs" -cf "$WORKDIR/dots.tar" .
+    sc image import "$WORKDIR/dots.tar" localhost/nri-dots:1 > /dev/null
+    external 34 device-injector
+    for path in /alias/../nrinull /dev/./nrinull; do
+        pod_json dots "{\"devices.noderesource.dev/container.main\": \"- path: $path\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
+        ctr_json main '' localhost/nri-dots:1
+        pod=$(cc runp "$WORKDIR/dots.pod.json")
+        cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/dots.pod.json" > /dev/null
+        check "the creation of $path fails" 1 $(( $? != 0 ? 1 : 0 ))
+        check_match "the error says the path is refused" "NRI plugin 34-device-injector: a device needs an absolute path other than / with no NUL byte and no . or .. in it \\($path\\)" \
+            "$(cat "$WORKDIR/crictl.err")"
+        cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
+    done
+    kill_plugin device-injector
+    wait_plugin 34-device-injector gone
+}

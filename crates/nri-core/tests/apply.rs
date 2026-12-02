@@ -355,6 +355,7 @@ fn rdt_is_removed_then_set() {
             clos_id: Some("old".into()),
             schemata: Some(vec!["s".into()]),
             enable_monitoring: Some(true),
+            ..Default::default()
         }),
         ..Default::default()
     };

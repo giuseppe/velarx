@@ -255,9 +255,10 @@ not a container of another frontend.
 | annotations | allowed, but `run.oci.`, `io.velarx.` and `org.criu.` (also removing them) |
 | environment, arguments, I/O priority, scheduler, rlimits, OOM score | allowed |
 | CDI devices | allowed; the engine resolves the names with its own trust check, applies them first, and holds what they add (mounts, devices, hooks, an RDT group) to the rules of this table, as what the plugin adds itself |
-| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte (a `closID` of `/` in a CDI specification a plugin names is refused too) |
-| paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices are also checked where the symbolic links of the image lead them |
-| mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged |
+| RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte, not a file of resctrl (`info`, `tasks`, ...); schemata (also `l3CacheSchema` and `memBwSchema` of a CDI device) are never written to a group that exists (the engine reads the names in `/sys/fs/resctrl`) or to `/`, even when the pod's own CDI device chose that group |
+| supplementary groups | NRI cannot express them; the groups a CDI device a plugin names adds (`additionalGids`) are refused unless the container had them |
+| paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices (and the removal of a mount) have no `.` or `..` component, and are also checked where the symbolic links of the image lead them |
+| mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged; none (and no device node) under another mount that can hold links (a bind mount or a volume, one of the container or of the plugin; not a fresh `tmpfs` or `/proc`, `/dev`, `/sys` and their standard mounts) or at or under `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/core` |
 | OCI hooks | allowed when `[nri] allow_hooks` (default true); with it off, a hook of `hooks.d` is chosen by the annotations, the command and the bind mounts the container had before the plugins, so a plugin neither selects a hook nor silences one, and a plugin may not change the environment, the arguments or the annotations of a container that a hook of `hooks.d` runs for |
 | devices | block and character nodes with their numbers; the deny-all rule of the device cgroup stays; its rules cannot be changed |
 | resources | CPU, memory, pids, hugepages (with the `hugetlb` controller); cgroup v2 files of `cpu`, `cpuset`, `memory`, `io`, `pids`, `hugetlb`; no `blockio_class` or `rdt_class` |
@@ -272,8 +273,16 @@ a mount of the image) cannot take a mount or a device where the rules say none
 may be.  The links are followed in the layers of the image, which is what the
 runtime finds in the root file system when the container is created; the
 contents of volumes and of mounts of the container are not looked into, and a
-container made of a directory (`--rootfs`) has no links followed.  A hook is a
-path of the host, which the image does not hold.  Outside NRI nothing changes:
+container made of a directory (`--rootfs`) has no links followed (its
+directory is the operator's own, not an image; the engine has no cheap and
+exact way to follow its links as the runtime will).  A path that has a `.` or
+`..` component is refused rather than judged, because the runtime follows the
+links on the way before it applies a `..`; a path the links of the image loop
+in, one through a link whose target is not UTF-8 and one through a file the
+engine cannot read are refused too.  The links inside a mount of the
+container (a volume, a bind mount of a plugin, the links the runtime makes in
+`/dev`) cannot be looked up, so nothing is mounted under such a mount.  A hook
+is a path of the host, which the image does not hold.  Outside NRI nothing changes:
 the hooks of `hooks.d` are chosen by all the annotations of the container, as
 before, and the request of a user is not judged by these rules.
 

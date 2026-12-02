@@ -55,6 +55,10 @@ const DESTS: &[&str] = &[
     "rel",
     "",
     "/data",
+    "/data/s",
+    "/dev/fd/3",
+    "/l/../a",
+    "/a/./b",
     "/l",
     "/l/x",
     "/p",
@@ -274,7 +278,7 @@ impl<'a> Gen<'a> {
                 remove: self.chance(2),
                 clos_id: self
                     .chance(2)
-                    .then(|| self.word(&["c", "", "..", "a/b", "x"])),
+                    .then(|| self.word(&["c", "", "..", "a/b", "x", "info", "shared"])),
                 schemata: self.chance(3).then(|| vec!["s".to_string()]),
                 enable_monitoring: self.chance(3).then_some(true),
             });
@@ -326,6 +330,9 @@ impl<'a> Gen<'a> {
             memory_policy: self.chance(2),
             image_mounts: vec!["/img".into(), "/img/x".into()],
             // (links of the image: into a mount of the image, into /proc)
+            // (a volume of the container that may hold links)
+            link_holders: vec!["/data".into()],
+            resctrl_groups: vec!["shared".into()],
             resolved: BTreeMap::from([
                 ("/l".to_string(), "/img/x".to_string()),
                 ("/l/x".to_string(), "/img/x/x".to_string()),
@@ -387,7 +394,7 @@ fn tame_adjustment(a: &mut Adjustment) {
         r.clos_id = r
             .clos_id
             .take()
-            .filter(|c| !["", "..", "a/b"].contains(&c.as_str()));
+            .filter(|c| !["", "..", "a/b", "info", "shared"].contains(&c.as_str()));
     }
     a.resources.devices.clear();
     a.resources.blockio_class = None;

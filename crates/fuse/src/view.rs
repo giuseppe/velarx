@@ -192,7 +192,9 @@ pub trait ImageTree: Send + Sync {
     /// that the image holds on the way are followed as the kernel follows
     /// them in the root of the image (`..` stays in it, and a link's own
     /// `..` goes up from where the link is); what the image does not hold
-    /// (the place of a mount) is kept as written.  None if the links loop.
+    /// (the place of a mount) is kept as written.  None if the links loop,
+    /// if a target is not UTF-8 or if the image cannot be read: the
+    /// caller refuses what it cannot judge.
     fn lead(&self, path: &str) -> Option<String> {
         let mut todo: Vec<String> = path
             .split('/')
@@ -216,18 +218,25 @@ pub trait ImageTree: Send + Sync {
             }
             let found = (nodes.len() == names.len() + 1)
                 .then(|| nodes.last().and_then(|d| self.lookup(*d, &c)))
-                .flatten()
-                .and_then(|n| self.node(n).map(|v| (n, v)));
-            let Some((next, node)) = found else {
+                .flatten();
+            let Some(next) = found else {
                 names.push(c);
                 continue;
             };
+            // (a node the image has but cannot be read is not a name
+            // that is not there)
+            let node = self.node(next)?;
             if node.entry.entry_type == TocEntryType::Symlink {
                 links += 1;
                 if links > 40 {
                     return None;
                 }
                 let target = node.entry.link_name.as_deref().unwrap_or_default();
+                // (a target that is not UTF-8 reads with U+FFFD in it: the
+                // names after it are not the ones the kernel looks up)
+                if target.contains('\u{FFFD}') {
+                    return None;
+                }
                 if target.starts_with('/') {
                     names.clear();
                     nodes.truncate(1);

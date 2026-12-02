@@ -373,10 +373,57 @@ fn what_the_check_refuses_does_break_the_rules_when_applied_anyway() {
         "a reserved annotation was set",
         "a cgroup file that may not be set was set",
         "hooks were added",
+        "a mount is under a mount that holds links",
     ] {
         assert!(
             broke.contains_key(what),
             "no case breaks `{what}`: {broke:?}"
         );
     }
+}
+
+/// A path with a `.` or `..` component, wherever it is and whatever the
+/// links of the image lead (the runtime follows a link before it applies a
+/// `..`), is refused for a mount or a device, as a result and as a
+/// request; one without is judged by the rest of the rules only.
+#[test]
+fn a_path_with_a_dot_or_dot_dot_component_is_never_where_a_plugin_may_put_something() {
+    const NAMES: [&str; 8] = ["a", "l", "img", "proc", "..", ".", "x", ""];
+    let mut g = rand::rngs::StdRng::seed_from_u64(7);
+    let facts = Facts {
+        image_mounts: vec!["/img".into()],
+        resolved: BTreeMap::from([("/l".to_string(), "/img/sub".to_string())]),
+        ..Default::default()
+    };
+    let pol = Policy::default();
+    let mut dotted = 0;
+    for _ in 0..20_000 {
+        let n = g.gen_range(1..6);
+        let path: String = (0..n)
+            .map(|_| format!("/{}", NAMES[g.gen_range(0..NAMES.len())]))
+            .collect();
+        let dots = path.split('/').any(|c| c == "." || c == "..");
+        dotted += usize::from(dots);
+        let adj = Adjustment {
+            mounts: vec![Edit::Set(mount(&path)), Edit::Remove(path.clone())],
+            devices: vec![Edit::Set(dev(&path, "c"))],
+            ..Default::default()
+        };
+        let m = merged(&[("10-p", adj)]).unwrap();
+        let as_request = check(&pol, &facts, &m);
+        let added = Spec {
+            mounts: vec![mount(&path)],
+            devices: vec![dev(&path, "c")],
+            ..Default::default()
+        };
+        let as_result = kept(&pol, &facts, &Spec::default(), &added);
+        if dots {
+            assert!(as_request.is_err() && as_result.is_err(), "{path}");
+        }
+        // (and the other way: a refusal of a request is one of the result)
+        if as_request.is_ok() {
+            assert!(as_result.is_ok(), "{path}");
+        }
+    }
+    assert!(dotted > 2000, "{dotted}");
 }

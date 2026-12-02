@@ -402,6 +402,8 @@ mod tests {
             link("lib", "/usr/lib"),
             link("self", "self"),
             link("tail", "/nosuch/dir"),
+            // (a target that is not UTF-8 reads with U+FFFD in it)
+            link("bad", "/\u{FFFD}/x"),
         ]);
         use crate::view::ImageTree;
         let t = crate::MergedView::new(&[&l]).unwrap();
@@ -420,6 +422,8 @@ mod tests {
         assert_eq!(lead("/nosuch/alias").as_deref(), Some("/nosuch/alias"));
         assert_eq!(lead("/").as_deref(), Some("/"));
         assert_eq!(lead("/self"), None);
+        assert_eq!(lead("/bad/y"), None);
+        assert_eq!(lead("/bad"), None);
     }
 
     #[test]

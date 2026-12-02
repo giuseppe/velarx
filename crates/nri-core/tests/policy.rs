@@ -161,13 +161,7 @@ fn a_mount_needs_an_absolute_destination_that_is_not_the_root() {
 
 #[test]
 fn a_mount_over_under_or_at_a_mount_of_the_image_is_refused() {
-    for d in [
-        "/img",
-        "/img/x",
-        "/img/lib/deep",
-        "/img//lib",
-        "/other/../img/x",
-    ] {
+    for d in ["/img", "/img/x", "/img/lib/deep", "/img//lib"] {
         assert_eq!(
             refused(mounts(vec![Edit::Set(mount(d))])),
             Rule::MountOverImage,
@@ -178,7 +172,7 @@ fn a_mount_over_under_or_at_a_mount_of_the_image_is_refused() {
     let mut f = facts();
     // (a root in the list is ignored: no mount is at the root anyway)
     f.image_mounts = vec!["/".into(), "/usr/lib/x".into()];
-    for d in ["/usr", "/usr/lib", "/usr/lib/x/y", "/usr/./lib"] {
+    for d in ["/usr", "/usr/lib", "/usr/lib/x/y", "/usr//lib"] {
         let v = verdict(Policy::default(), &f, mounts(vec![Edit::Set(mount(d))]));
         assert_eq!(v.unwrap_err().rule, Rule::MountOverImage, "{d}");
     }
@@ -210,7 +204,7 @@ fn a_mount_at_or_under_proc_or_sys_needs_a_privileged_container() {
         "/proc/sys",
         "/sys",
         "/sys/fs/cgroup",
-        "/x/../proc/y",
+        "/proc//y",
         "/sys/",
     ] {
         assert_eq!(
@@ -841,10 +835,7 @@ fn a_link_of_the_image_leads_a_path_where_the_rules_are_applied() {
     assert_eq!(v(&f, "/root").unwrap_err().rule, Rule::MountDestination);
     // (a path no link leads is as it says; the clean one is looked up)
     assert!(v(&f, "/elsewhere").is_ok());
-    assert_eq!(
-        v(&f, "/alias//x/../x").unwrap_err().rule,
-        Rule::MountOverImage
-    );
+    assert_eq!(v(&f, "/alias//x").unwrap_err().rule, Rule::MountOverImage);
     let removal = verdict(
         Policy::default(),
         &f,
@@ -942,4 +933,210 @@ fn the_updates_of_other_containers_have_the_rules_of_resources() {
         ..f
     };
     assert_eq!(verdict(&no_hugetlb, &hp).unwrap_err().rule, Rule::Hugepages);
+}
+
+#[test]
+fn a_dot_or_dot_dot_in_the_destination_of_a_mount_or_a_device_is_refused() {
+    // (the runtime follows the links of the container before it applies a
+    // `..`: with `/l` a link into a mount of the image, `/l/../marker` is
+    // not `/marker`, and the text of the check is not where it goes)
+    for d in [
+        "/l/../marker",
+        "/a/../b",
+        "/a/./b",
+        "/a/..",
+        "/./a",
+        "/a/b/../../c",
+        "/..",
+    ] {
+        assert_eq!(
+            refused(mounts(vec![Edit::Set(mount(d))])),
+            Rule::MountDestination,
+            "{d:?}"
+        );
+        assert_eq!(
+            refused(mounts(vec![Edit::Remove(d.into())])),
+            Rule::MountDestination,
+            "{d:?} removed"
+        );
+        assert_eq!(
+            refused(Adjustment {
+                devices: vec![Edit::Set(dev(d, "c"))],
+                ..Default::default()
+            }),
+            Rule::DevicePath,
+            "{d:?}"
+        );
+        let (pol, f) = (Policy::default(), facts());
+        let added = Spec {
+            mounts: vec![mount(d)],
+            devices: vec![dev(d, "c")],
+            ..Default::default()
+        };
+        assert!(kept(&pol, &f, &Spec::default(), &added).is_err(), "{d:?}");
+    }
+    // names that merely contain dots are names
+    for d in ["/a/.b", "/a/b..c", "/a/...", "/..a/b", "/a//b", "/a/b/"] {
+        allowed(mounts(vec![Edit::Set(mount(d))]));
+    }
+}
+
+#[test]
+fn nothing_is_mounted_under_a_mount_that_may_hold_links() {
+    let (pol, mut f) = (Policy::default(), facts());
+    f.link_holders = vec!["/vol".into()];
+    fn v(f: &Facts, adj: Adjustment) -> Option<Rule> {
+        verdict(Policy::default(), f, adj).err().map(|r| r.rule)
+    }
+    // under a volume of the container, the one of a plugin, a device too
+    assert_eq!(
+        v(&f, mounts(vec![Edit::Set(mount("/vol/l/m2"))])),
+        Some(Rule::MountUnderMount)
+    );
+    assert_eq!(
+        v(
+            &f,
+            mounts(vec![Edit::Set(mount("/a")), Edit::Set(mount("/a/l/m2"))])
+        ),
+        Some(Rule::MountUnderMount)
+    );
+    assert_eq!(
+        v(
+            &f,
+            Adjustment {
+                devices: vec![Edit::Set(dev("/vol/d", "c"))],
+                ..Default::default()
+            }
+        ),
+        Some(Rule::MountUnderMount)
+    );
+    // and at or under a link the runtime makes in /dev
+    for d in ["/dev/fd/3", "/dev/stdout", "/dev/ptmx", "/dev/core"] {
+        assert_eq!(
+            v(&f, mounts(vec![Edit::Set(mount(d))])),
+            Some(Rule::MountUnderMount),
+            "{d}"
+        );
+    }
+    // not at it, not beside it, not under a fresh tmpfs or the standard
+    // places, and the order of the entries does not matter
+    assert_eq!(v(&f, mounts(vec![Edit::Set(mount("/vol"))])), None);
+    assert_eq!(v(&f, mounts(vec![Edit::Set(mount("/volume/x"))])), None);
+    let tmpfs = Mount {
+        kind: "tmpfs".into(),
+        source: "tmpfs".into(),
+        options: vec![],
+        ..mount("/t")
+    };
+    assert_eq!(
+        v(&f, mounts(vec![Edit::Set(tmpfs), Edit::Set(mount("/t/x"))])),
+        None
+    );
+    assert_eq!(v(&f, mounts(vec![Edit::Set(mount("/dev/nri0"))])), None);
+    // the result: the same, for what CDI added, whatever the order
+    let before = Spec {
+        mounts: vec![mount("/vol"), mount("/proc")],
+        ..Default::default()
+    };
+    let with = |m: Mount| Spec {
+        mounts: [before.mounts.clone(), vec![m]].concat(),
+        ..before.clone()
+    };
+    assert!(kept(&pol, &f, &before, &with(mount("/vol/l/m2"))).is_err());
+    let mut reordered = with(mount("/vol/l/m2"));
+    reordered.mounts.rotate_right(1);
+    assert!(kept(&pol, &f, &before, &reordered).is_err());
+    assert!(kept(&pol, &f, &before, &with(mount("/other/m2"))).is_ok());
+    let mut node = before.clone();
+    node.devices.push(dev("/vol/l/d", "c"));
+    assert!(kept(&pol, &f, &before, &node).is_err());
+    // (a volume the container had under another is not the plugin's)
+    let nested = Spec {
+        mounts: vec![mount("/vol"), mount("/vol/sub")],
+        ..Default::default()
+    };
+    assert!(kept(&pol, &f, &nested, &nested).is_ok());
+    // where an image's link leads a path counts: /l leads under /vol
+    f.resolved.insert("/l/m2".into(), "/vol/m2".into());
+    assert_eq!(
+        v(&f, mounts(vec![Edit::Set(mount("/l/m2"))])),
+        Some(Rule::MountUnderMount)
+    );
+}
+
+#[test]
+fn the_supplementary_groups_of_a_cdi_device_are_not_a_plugins_to_add() {
+    let (pol, f) = (Policy::default(), facts());
+    let groups = |g: &[u32]| Spec {
+        additional_gids: g.to_vec(),
+        ..Default::default()
+    };
+    assert!(kept(&pol, &f, &groups(&[5]), &groups(&[5])).is_ok());
+    assert!(kept(&pol, &f, &groups(&[5, 6]), &groups(&[6])).is_ok());
+    assert!(kept(&pol, &f, &groups(&[]), &groups(&[44])).is_err());
+    assert!(kept(&pol, &f, &groups(&[5]), &groups(&[5, 44])).is_err());
+}
+
+#[test]
+fn schemata_are_written_to_a_new_group_of_a_plain_name_only() {
+    let (pol, mut f) = (Policy::default(), facts());
+    f.resctrl_groups = vec!["shared".into(), "mon_groups".into()];
+    let rdt = |id: Option<&str>, schemata: bool, l3: bool| Spec {
+        rdt: Some(Rdt {
+            clos_id: id.map(str::to_string),
+            schemata: schemata.then(|| vec!["L3:0=f".to_string()]),
+            l3_cache_schema: l3.then(|| "L3:0=f".to_string()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let none = Spec::default();
+    // the names of resctrl and the groups that exist, with schemata
+    for id in [
+        "info",
+        "mon_groups",
+        "tasks",
+        "schemata",
+        "shared",
+        "/",
+        "a/b",
+    ] {
+        for (s, l3) in [(true, false), (false, true)] {
+            assert!(
+                kept(&pol, &f, &none, &rdt(Some(id), s, l3)).is_err(),
+                "{id}"
+            );
+        }
+    }
+    // the same names, without schemata, are for the names of resctrl only
+    assert!(kept(&pol, &f, &none, &rdt(Some("shared"), false, false)).is_ok());
+    assert!(kept(&pol, &f, &none, &rdt(Some("info"), false, false)).is_err());
+    // a new group, and one with no name (the engine names it), are fine
+    assert!(kept(&pol, &f, &none, &rdt(Some("gold"), true, true)).is_ok());
+    assert!(kept(&pol, &f, &none, &rdt(None, true, false)).is_ok());
+    // the group of the pod's own CDI device is `/`: a plugin changing
+    // anything of the group with schemata in it is refused, though it did
+    // not change the name; the group left alone is not the plugin's
+    let pod = rdt(Some("/"), true, false);
+    assert!(kept(&pol, &f, &pod, &pod).is_ok());
+    let mut changed = pod.clone();
+    changed.rdt.as_mut().unwrap().schemata = Some(vec!["L3:0=1".into()]);
+    assert!(kept(&pol, &f, &pod, &changed).is_err());
+    let mut monitored = pod.clone();
+    monitored.rdt.as_mut().unwrap().enable_monitoring = Some(true);
+    assert!(kept(&pol, &f, &pod, &monitored).is_err());
+    // the check of the adjustment: the name of the group named with schemata
+    let edit = |id: &str| Adjustment {
+        rdt: Some(RdtEdit {
+            clos_id: Some(id.into()),
+            schemata: Some(vec!["L3:0=f".into()]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for id in ["info", "shared"] {
+        let e = verdict(pol, &f, edit(id)).unwrap_err();
+        assert_eq!(e.rule, Rule::RdtClosId, "{id}");
+    }
+    assert!(verdict(pol, &f, edit("gold")).is_ok());
 }

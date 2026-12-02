@@ -461,6 +461,19 @@ fn valid_path(what: &str, p: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A path in the container (of a device node or of a mount): absolute, and
+/// with no `.` or `..` component, which the runtime would apply after it
+/// followed the links on the way, not as the text says.
+fn valid_container_path(what: &str, p: &str) -> Result<(), String> {
+    valid_path(what, p)?;
+    if p.split('/').any(|c| c == "." || c == "..") {
+        return Err(format!(
+            "invalid {what} {p:?}: no . or .. component is allowed"
+        ));
+    }
+    Ok(())
+}
+
 impl ContainerEdits {
     fn is_empty(&self) -> bool {
         self.env.is_empty()
@@ -478,7 +491,7 @@ impl ContainerEdits {
             if n.path.is_empty() {
                 return Err("invalid (empty) device path".into());
             }
-            valid_path("device path", &n.path)?;
+            valid_container_path("device path", &n.path)?;
             if !n.host_path.is_empty() {
                 valid_path("device host path", &n.host_path)?;
             }
@@ -543,7 +556,7 @@ impl ContainerEdits {
                 return Err("invalid mount, empty container path".into());
             }
             valid_path("mount host path", &m.host_path)?;
-            valid_path("mount container path", &m.container_path)?;
+            valid_container_path("mount container path", &m.container_path)?;
         }
         if let Some(i) = &self.intel_rdt {
             let c = i.clos_id.as_str();
@@ -1279,6 +1292,18 @@ containerEdits:
         );
         assert!(err(r#"{"mounts":[{"hostPath":"/a","containerPath":""}]}"#)
             .contains("empty container path"));
+        // (the runtime follows the links of the container before it
+        // applies a `..`: no such component in a path of the container)
+        for p in ["/a/../b", "/a/./b", "/..", "/l/.."] {
+            assert!(err(&format!(
+                r#"{{"mounts":[{{"hostPath":"/a","containerPath":"{p}"}}]}}"#
+            ))
+            .contains("no . or .. component"));
+            assert!(err(&format!(r#"{{"deviceNodes":[{{"path":"{p}"}}]}}"#))
+                .contains("no . or .. component"));
+        }
+        // (the paths of the host are the host's)
+        assert!(edits(r#"{"mounts":[{"hostPath":"/a/../b","containerPath":"/b"}]}"#).is_ok());
         assert!(err(r#"{"intelRdt":{"closID":"a/b"}}"#).contains("ClosID"));
         assert!(err(r#"{"netDevices":[{"hostInterfaceName":"a","name":"x"},{"hostInterfaceName":"a","name":"y"}]}"#)
             .contains("duplicate HostInterfaceName"));

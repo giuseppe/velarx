@@ -299,6 +299,10 @@ pub struct Rdt {
     pub clos_id: Option<String>,
     pub schemata: Option<Vec<String>>,
     pub enable_monitoring: Option<bool>,
+    /// `l3CacheSchema` and `memBwSchema` of a CDI device, which a plugin
+    /// cannot send; the engine reads them so that it can judge them.
+    pub l3_cache_schema: Option<String>,
+    pub mem_bw_schema: Option<String>,
 }
 
 /// What a plugin asks for of the RDT group.
@@ -381,7 +385,7 @@ pub struct Update {
 /// The parts of a container that an [`Adjustment`] changes: what the engine
 /// generated before the plugins, and what `apply` makes of it.  The
 /// engine fills it from its spec and writes back what changed; it holds
-/// nothing a plugin cannot see or change except that `seccomp` says which
+/// nothing a plugin cannot see or change except `additional_gids`, `l3_cache_schema` and `mem_bw_schema` (which only CDI devices set) and that `seccomp` says which
 /// filter there is, not what is in it.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -406,6 +410,9 @@ pub struct Spec {
     pub net_devices: BTreeMap<String, String>,
     pub rdt: Option<Rdt>,
     pub memory_policy: Option<MemoryPolicy>,
+    /// The supplementary groups of the process: a CDI device adds some, a
+    /// plugin cannot.
+    pub additional_gids: Vec<u32>,
 }
 
 #[cfg(all(test, feature = "serde"))]
