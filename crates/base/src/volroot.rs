@@ -102,7 +102,7 @@ pub enum Make {
 /// was the root of the file system (`openat2` with `RESOLVE_IN_ROOT`): a link
 /// that another container put in the path leads nowhere but inside `root`.
 /// What is already at the end must be of the kind asked for.  A `..` in `rel`
-/// is refused.
+/// is resolved in the text; one that goes above `root` is refused.
 pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<()> {
     use rustix::fs::{mkdirat, openat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
     use rustix::io::Errno;
@@ -113,16 +113,22 @@ pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<()> {
         Mode::empty(),
     )?;
     let beneath = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
-    let parts: Vec<&str> = rel
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .collect();
-    for (i, name) in parts.iter().enumerate() {
-        if *name == ".." {
-            return Err(io::Error::other(
-                "a path with .. is not made inside a volume",
-            ));
+    // (`..` is resolved in the text, as the path is made: what is made is
+    // what the path names when its directories are made; it never goes above
+    // `root`)
+    let mut parts: Vec<&str> = Vec::new();
+    for c in rel.split('/').filter(|c| !c.is_empty() && *c != ".") {
+        if c == ".." {
+            if parts.pop().is_none() {
+                return Err(io::Error::other(format!(
+                    "{rel} leaves the volume it is in"
+                )));
+            }
+        } else {
+            parts.push(c);
         }
+    }
+    for (i, name) in parts.iter().enumerate() {
         let parent = if i == 0 {
             ".".to_string()
         } else {
@@ -366,10 +372,13 @@ mod tests {
         assert!(e.contains("not a regular file"), "{e}");
         make_in_root(&data, "n/m", Make::Dir).unwrap();
         make_in_root(&data, "a/f", Make::File).unwrap();
-        let e = make_in_root(&data, "a/../x", Make::Dir)
+        // (`..` is resolved in the text, never above the root)
+        make_in_root(&data, "n/m/../q/./r", Make::Dir).unwrap();
+        assert!(data.join("n/q/r").is_dir() && !data.join("n/m/q").exists());
+        let e = make_in_root(&data, "a/../../x", Make::Dir)
             .unwrap_err()
             .to_string();
-        assert!(e.contains(".."), "{e}");
+        assert!(e.contains("leaves the volume"), "{e}");
         // the directory, opened
         let fd = make_dir_in_root(&data, "n/m/z").unwrap();
         assert!(std::fs::metadata(velarx_sys_proc(&fd)).unwrap().is_dir());

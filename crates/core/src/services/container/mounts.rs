@@ -1314,4 +1314,18 @@ mod pin_tests {
         assert_eq!(m.subpath_root.as_deref(), host.to_str());
         assert_eq!(m.subpath_via, None);
     }
+
+    /// `prepare_mounts` cannot be run without the whole engine, so the call
+    /// site is read: the sub path of a bind is placed by `host_subpath` (a
+    /// look in the volume), and nothing there canonicalizes a source, which
+    /// would follow a link another container put in a volume.
+    #[test]
+    fn prepare_mounts_places_the_sub_path_of_a_bind_with_host_subpath() {
+        let src = include_str!("mounts.rs");
+        let from = src.find("pub(super) async fn prepare_mounts").unwrap();
+        let to = src.find("pub(crate) async fn chown_mounts_again").unwrap();
+        let body = &src[from..to];
+        assert!(body.contains("host_subpath(m, &roots)?;"));
+        assert!(!body.contains("canonicalize"));
+    }
 }

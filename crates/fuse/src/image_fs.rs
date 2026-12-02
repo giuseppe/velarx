@@ -1219,6 +1219,7 @@ impl ImageMounts {
 pub fn unmount_or_detach(path: &Path) {
     use rustix::io::Errno;
     use rustix::mount::{unmount, UnmountFlags};
+    leave_peers(path);
     match unmount(path, UnmountFlags::empty()) {
         Ok(()) | Err(Errno::INVAL) | Err(Errno::NOENT) => return,
         Err(_) => {}
@@ -1228,6 +1229,14 @@ pub fn unmount_or_detach(path: &Path) {
         Err(Errno::INVAL) | Err(Errno::NOENT) => {}
         Err(e) => warn!("Cannot unmount {}: {}", path.display(), e),
     }
+}
+
+/// Take the mount at `path` out of its peer group (it is no mount: nothing).
+/// A mount that is a peer of another (a clone of a shared directory) takes
+/// the unmounts of what is under it to its peers, and what is under it came
+/// from them: unmounting it must not unmount what the host has.
+fn leave_peers(path: &Path) {
+    let _ = rustix::mount::mount_change(path, rustix::mount::MountPropagationFlags::PRIVATE);
 }
 
 /// Detach every mount stacked on `path` of this process's mount namespace
@@ -1260,6 +1269,7 @@ pub fn detach_stale(path: &Path) -> io::Result<()> {
     }
     let mut detached = 0;
     while velarx_sys::statmount::is_mount_point(&path)? {
+        leave_peers(&path);
         match unmount(&path, UnmountFlags::DETACH) {
             Ok(()) => detached += 1,
             // (gone with another process's unmount meanwhile)
@@ -1343,6 +1353,38 @@ mod tests {
             detach_stale(&victim).unwrap();
             assert!(!velarx_sys::statmount::is_mount_point(&victim).unwrap());
         });
+    }
+
+    /// The clone of a shared directory is a peer of it: what is unmounted
+    /// under the clone when it goes is not unmounted under the directory.
+    #[test]
+    fn unmounting_a_peer_leaves_the_mounts_of_the_others() {
+        use rustix::mount::MountPropagationFlags as P;
+        use rustix::mount::{mount, mount_bind_recursive, mount_change, MountFlags};
+        for stale in [false, true] {
+            velarx_base::testing::in_child(move || {
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let (src, pin) = (d.path().join("src"), d.path().join("pin"));
+                std::fs::create_dir_all(&src).unwrap();
+                std::fs::create_dir_all(&pin).unwrap();
+                mount("t", &src, "tmpfs", MountFlags::empty(), None).unwrap();
+                mount_change(&src, P::SHARED).unwrap();
+                mount_bind_recursive(&src, &pin).unwrap();
+                std::fs::create_dir(src.join("op")).unwrap();
+                mount("t", src.join("op"), "tmpfs", MountFlags::empty(), None).unwrap();
+                assert!(velarx_sys::statmount::is_mount_point(&pin.join("op")).unwrap());
+                if stale {
+                    detach_stale(&pin).unwrap();
+                } else {
+                    unmount_or_detach(&pin);
+                }
+                assert!(!velarx_sys::statmount::is_mount_point(&pin).unwrap());
+                assert!(velarx_sys::statmount::is_mount_point(&src.join("op")).unwrap());
+            });
+        }
     }
 
     #[test]

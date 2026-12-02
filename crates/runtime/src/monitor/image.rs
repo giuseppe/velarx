@@ -596,6 +596,23 @@ mod imp {
             .map_err(|e| io_err(format!("creating /etc/mtab failed: {e}")))
     }
 
+    impl Rootfs {
+        /// A restart looks the places inside volumes up again (what is
+        /// mounted from them is of the place now, as for a new start, and as
+        /// a runtime that binds the path again): the old mounts go, and the
+        /// root file system and the images stay as they are.
+        pub fn remount_subpath_volumes(&mut self, cfg: &ImageConfig) -> io::Result<()> {
+            for v in &cfg.subpath_volumes {
+                velarx_fuse::unmount_or_detach(&v.target);
+                let mounted = mount_subpath_volume(v)?;
+                if mounted && !self.bound.contains(&v.target) {
+                    self.bound.push(v.target.clone());
+                }
+            }
+            Ok(())
+        }
+    }
+
     impl Drop for Rootfs {
         /// Unmount what was bound, then the root file system.
         fn drop(&mut self) {
@@ -781,6 +798,46 @@ mod imp {
     }
 
     #[cfg(test)]
+    mod restart_tests {
+        use super::*;
+
+        /// A restart mounts what the place is now, not the inode of the
+        /// first start.
+        #[test]
+        fn a_restart_looks_the_places_in_the_volume_up_again() {
+            velarx_base::testing::in_child(|| {
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let volume = d.path().join("volume");
+                std::fs::create_dir_all(volume.join("sub")).unwrap();
+                std::fs::write(volume.join("sub/f"), "old").unwrap();
+                let target = d.path().join("pin");
+                let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
+                    "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": "/b/rootfs",
+                    "subpath_volumes": [{"volume": volume, "subpath": "sub", "target": target}],
+                }))
+                .unwrap();
+                let v = &cfg.subpath_volumes[0];
+                let mut rootfs = Rootfs {
+                    rootfs: None,
+                    bound: Vec::new(),
+                };
+                assert!(mount_subpath_volume(v).unwrap());
+                rootfs.bound.push(target.clone());
+                assert_eq!(std::fs::read_to_string(target.join("f")).unwrap(), "old");
+                std::fs::rename(volume.join("sub"), volume.join("sub.old")).unwrap();
+                std::fs::create_dir(volume.join("sub")).unwrap();
+                std::fs::write(volume.join("sub/f"), "new").unwrap();
+                rootfs.remount_subpath_volumes(&cfg).unwrap();
+                assert_eq!(std::fs::read_to_string(target.join("f")).unwrap(), "new");
+                assert_eq!(rootfs.bound.len(), 1);
+            });
+        }
+    }
+
+    #[cfg(test)]
     mod overlay_volume_tests {
         use super::*;
 
@@ -923,6 +980,52 @@ mod imp {
                 std::fs::write(v.target.join("new"), "upper").unwrap();
                 assert!(volume.join(abs).join("up/new").exists());
                 assert_eq!(std::fs::read_dir(&host).unwrap().count(), 0);
+            });
+        }
+
+        /// The upper and the work directory on two file systems are refused
+        /// in words; in two volumes (two mounts) of one file system, or one
+        /// inside a volume and one not, the overlay is made.
+        #[test]
+        fn the_upper_and_work_directories_are_on_one_file_system() {
+            velarx_base::testing::in_child(|| {
+                use rustix::mount::{mount, MountFlags};
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let (v1, v2, other) = (
+                    d.path().join("v1"),
+                    d.path().join("v2"),
+                    d.path().join("other"),
+                );
+                for p in [&v1, &v2, &other, &d.path().join("lower")] {
+                    std::fs::create_dir_all(p).unwrap();
+                }
+                mount("t", &other, "tmpfs", MountFlags::empty(), None).unwrap();
+                let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
+                    "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": "/b/rootfs",
+                }))
+                .unwrap();
+                let at = |up: &Path, upin: bool, wk: &Path, wkin: bool, n: u32| OverlayVolume {
+                    lower: d.path().join("lower"),
+                    lower_in: None,
+                    upper: up.to_path_buf(),
+                    work: wk.to_path_buf(),
+                    upper_in: upin.then(|| (up.to_path_buf(), ".".into())),
+                    work_in: wkin.then(|| (wk.to_path_buf(), ".".into())),
+                    target: d.path().join(format!("t{n}")),
+                    discard: false,
+                    owner: None,
+                };
+                // two volumes; one in a volume and one outside it
+                mount_overlay_volume(&at(&v1, true, &v2, true, 0), &cfg).unwrap();
+                let w = d.path().join("w");
+                std::fs::create_dir(&w).unwrap();
+                mount_overlay_volume(&at(&v1, true, &w, false, 1), &cfg).unwrap();
+                // two file systems
+                let e = mount_overlay_volume(&at(&v1, true, &other, true, 2), &cfg).unwrap_err();
+                assert!(e.to_string().contains("same file system"), "{e}");
             });
         }
 
@@ -1137,6 +1240,12 @@ mod imp {
     use super::*;
 
     pub struct Rootfs;
+
+    impl Rootfs {
+        pub fn remount_subpath_volumes(&mut self, _cfg: &ImageConfig) -> io::Result<()> {
+            Ok(())
+        }
+    }
 
     pub fn mount(_cfg: &ImageConfig, _run_dir: &Path) -> io::Result<Rootfs> {
         Err(io::Error::other("built without FUSE"))

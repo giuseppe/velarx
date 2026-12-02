@@ -142,6 +142,10 @@ pub fn mountpoint(path: &std::path::Path, dir: bool) -> io::Result<()> {
     }
 }
 
+/// (`mountpoint` removes a link as well: this one is a second line of defence
+/// for the callers that detach what is at the path before they make it, and
+/// costs one `lstat`.)
+///
 /// Remove a link at `path` (never what it names): where a mount is to be made
 /// and an earlier start left a link.  Anything else is left.
 pub fn remove_link(path: &std::path::Path) -> io::Result<()> {

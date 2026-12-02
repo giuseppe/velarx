@@ -1474,6 +1474,12 @@ impl Monitor {
             })?);
             velarx_base::trace::point("monitor rootfs mounted");
         }
+        // (a restart looks the places inside volumes up again)
+        if let (Some(image), Some(rootfs), true) = (&cfg.image, &mut self.rootfs, self.restarted) {
+            rootfs.remount_subpath_volumes(image).map_err(|e| {
+                io::Error::new(e.kind(), format!("{}{e}", crate::container::MONITOR_SETUP))
+            })?;
+        }
         // A restart holds them already.  (after the mount: the limit of open
         // files is raised for the ports over what the layers hold)
         if self.held_ports.is_empty() && !cfg.hold_ports.is_empty() {

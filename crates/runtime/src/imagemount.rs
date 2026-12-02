@@ -505,6 +505,16 @@ impl<'a> Stack<'a> {
                 }
                 None => Vec::new(),
             };
+            // (the kernel wants the upper and the work directory on one file
+            // system, and says only that the arguments are invalid)
+            if let [(_, upper), (_, work)] = &writable[..] {
+                let dev = |fd: &OwnedFd| rustix::fs::fstat(fd).map(|st| st.st_dev);
+                if dev(upper).map_err(io::Error::from)? != dev(work).map_err(io::Error::from)? {
+                    return Err(io_err(
+                        "the upperdir and the workdir of an overlay must be on the same file system",
+                    ));
+                }
+            }
             // (what is attached below must not reach the namespace it was
             // copied from)
             mount_change(
