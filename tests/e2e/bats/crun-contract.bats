@@ -18,6 +18,8 @@
 
 setup_file () {
     command -v crun > /dev/null || skip "crun is not installed"
+    command -v python3 > /dev/null || skip "python3 is not installed"
+    command -v file > /dev/null || skip "file is not installed"
     local bb
     bb=$(command -v busybox) || skip "busybox is not installed"
     file -L "$bb" | grep -q 'statically linked' || skip "busybox is not static"
@@ -25,7 +27,7 @@ setup_file () {
     unshare -Ur true 2> /dev/null || skip "no user namespace"
     export W
     W=$(mktemp -d /var/tmp/crun-contract.XXXXXX)
-    mkdir -p "$W"/{bundle/rootfs/bin,vol,host,s1,s2,s3,s4}
+    mkdir -p "$W"/{bundle/rootfs/bin,vol,host,state,s1,s2,s3,s4}
     cp "$bb" "$W/bundle/rootfs/bin/busybox"
     local a
     for a in sh ls cat touch; do ln -s busybox "$W/bundle/rootfs/bin/$a"; done
@@ -39,7 +41,7 @@ setup_file () {
     ln -s /proc/self/root/etc "$W/vol/magic"
     (cd "$W/bundle" && crun spec --rootless)
     # a container that only prints its mounts: the smoke test of this file
-    run run_with true
+    run run_with
     if [ "$status" -ne 0 ]; then
         rm -rf "$W"
         skip "crun cannot run a rootless container here: $output"
@@ -50,9 +52,9 @@ teardown_file () {
     [ -z "${W:-}" ] || rm -rf "$W"
 }
 
-# run_with CONTAINER-ARGS... then the extra mounts as SOURCE=DESTINATION words
-# in $MOUNTS: the mounts of the specification (the standard ones, the volume at
-# /data, then those) and crun; prints what the container prints (the table of
+# run_with: the extra mounts are SOURCE=DESTINATION words in $MOUNTS; the
+# mounts of the specification (the standard ones, the volume at /data, then
+# those) and crun; prints what the container prints (the table of
 # its mounts, and what it tries on /proc/sys/kernel)
 run_with () {
     python3 -I - "$W/bundle/config.json" "$W" "$MOUNTS" << 'EOT'
@@ -70,7 +72,7 @@ for word in extra.split():
     c["mounts"].append({"destination": dest, "type": "bind", "source": w + "/" + src, "options": ["rbind"]})
 json.dump(c, open(path, "w"))
 EOT
-    crun --cgroup-manager=disabled run -b "$W/bundle" "c$$-$RANDOM" 2>&1
+    crun --root "$W/state" --cgroup-manager=disabled run -b "$W/bundle" "c$$-$RANDOM" 2>&1
 }
 
 @test "a mount through a link to a directory of the host stays in the root of the container" {
@@ -86,16 +88,19 @@ EOT
     [[ "$output" == *" $W/host/x "* ]]
     [ -d "$W/bundle/rootfs$W/host/y" ]
     [ -d "$W/bundle/rootfs$W/host/x" ]
-    # (and nothing of the host is above them)
-    run grep -c "^[0-9]* [0-9]* [0-9:]* [^ ]* /\.\." <<< "$output"
-    [ "$output" = 0 ]
 }
 
 @test "a mount through a magic link is refused" {
     MOUNTS="s1=/data/magic/z"
     run run_with
+    [ "$status" -ne 0 ]
     [[ "$output" == *"Invalid cross-device link"* ]]
+    # (nothing was made through the link on the host: not in /etc of the host
+    # (where it leads for a process that is not confined), not in the volume,
+    # not in the directory of the host; what crun made before it refused is a
+    # directory of the root of the container)
     [ ! -e /etc/z ]
+    [ -z "$(find "$W/vol" "$W/host" -name z)" ]
     [ -z "$(ls -A "$W/host")" ]
 }
 

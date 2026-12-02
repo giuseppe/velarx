@@ -28,6 +28,20 @@ pub fn clean(path: &str) -> String {
     }
 }
 
+/// The number of components of the clean `path`: `/` has none.
+pub fn depth(path: &str) -> usize {
+    clean(path).split('/').filter(|c| !c.is_empty()).count()
+}
+
+/// Sort `mounts` by the depth of their destination (`dest` gives it), the
+/// way podman's `sortMounts` does: a mount is made before those under it,
+/// and mounts of one depth keep their order.  The one order of the
+/// spec the engine generates, of an adjustment of a plugin and of the
+/// injection of a CDI device.
+pub fn sort_mounts<T>(mounts: &mut [T], dest: impl Fn(&T) -> &str) {
+    mounts.sort_by_cached_key(|m| depth(dest(m)));
+}
+
 /// Whether the clean path `path` is `base` or below it.
 pub fn at_or_under(path: &str, base: &str) -> bool {
     if base == "/" {
@@ -69,5 +83,46 @@ mod tests {
         assert!(!at_or_under("/pro", "/proc"));
         assert!(at_or_under("/anything", "/"));
         assert!(!at_or_under("relative", "/"));
+    }
+
+    fn sorted(dests: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = dests.iter().map(|d| d.to_string()).collect();
+        sort_mounts(&mut v, |d| d);
+        v
+    }
+
+    #[test]
+    fn depth_counts_the_components_of_the_clean_path() {
+        assert_eq!(depth("/"), 0);
+        assert_eq!(depth("/proc"), 1);
+        assert_eq!(depth("/data//a/"), 2);
+        assert_eq!(depth("/a/./b/../c/d"), 3);
+    }
+
+    #[test]
+    fn a_parent_is_before_what_is_under_it_and_equals_keep_their_order() {
+        assert_eq!(
+            sorted(&["/data/a", "/z", "/data", "/dev/pts", "/dev", "/proc", "/"]),
+            ["/", "/z", "/data", "/dev", "/proc", "/data/a", "/dev/pts"]
+        );
+    }
+
+    #[test]
+    fn the_image_volume_and_a_nested_bind_of_the_user() {
+        // -v cfg:/var/lib/mysql/my.cnf, then the image's VOLUME
+        assert_eq!(
+            sorted(&["/var/lib/mysql/my.cnf", "/var/lib/mysql"]),
+            ["/var/lib/mysql", "/var/lib/mysql/my.cnf"]
+        );
+    }
+
+    #[test]
+    fn secrets_under_a_directory_that_is_mounted_later() {
+        assert_eq!(sorted(&["/srv/secrets", "/srv"]), ["/srv", "/srv/secrets"]);
+    }
+
+    #[test]
+    fn mounts_given_in_reverse_order_by_a_frontend() {
+        assert_eq!(sorted(&["/a/b/c", "/a/b", "/a"]), ["/a", "/a/b", "/a/b/c"]);
     }
 }

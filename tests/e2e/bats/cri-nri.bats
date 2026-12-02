@@ -412,12 +412,17 @@ YAML
     sc image import "$WORKDIR/varrun.tar" localhost/nri-varrun:1 > /dev/null
     external 35 device-injector
     mkdir -p "$WORKDIR/sa" "$WORKDIR/sa-token"
+    echo account > "$WORKDIR/sa/account"
+    echo secret > "$WORKDIR/sa-token/value"
+    chmod -R a+rX "$WORKDIR/sa" "$WORKDIR/sa-token"
+    e2e_label_for_containers "$WORKDIR/sa"
+    e2e_label_for_containers "$WORKDIR/sa-token"
     pod_json varrun "{\"devices.noderesource.dev/container.main\": \"- path: /dev/nvidia0\\n  type: c\\n  major: 1\\n  minor: 3\\n\"}"
     cat > "$WORKDIR/main.ctr.json" <<JSON
 {"metadata": {"name": "main"}, "image": {"image": "localhost/nri-varrun:1"}, "log_path": "main.log",
  "annotations": {}, "command": ["sleep", "300"],
- "mounts": [{"container_path": "/var/run/secrets/kubernetes.io/serviceaccount", "host_path": "$WORKDIR/sa", "readonly": false},
-  {"container_path": "/var/run/secrets/kubernetes.io/serviceaccount/token", "host_path": "$WORKDIR/sa-token", "readonly": true}]}
+ "mounts": [{"container_path": "/var/run/secrets/kubernetes.io/serviceaccount/token", "host_path": "$WORKDIR/sa-token", "readonly": true},
+  {"container_path": "/var/run/secrets/kubernetes.io/serviceaccount", "host_path": "$WORKDIR/sa", "readonly": false}]}
 JSON
     pod=$(cc runp "$WORKDIR/varrun.pod.json")
     ctr=$(cc create "$pod" "$WORKDIR/main.ctr.json" "$WORKDIR/varrun.pod.json")
@@ -425,6 +430,16 @@ JSON
     cc start "$ctr" > /dev/null
     check "the start" 0 $?
     check_match "the device is there" "^c.* 1, +3 .*/dev/nvidia0" "$(cc exec -s "$ctr" ls -l /dev/nvidia0)"
+    # (the kubelet lists the token first and the service account after it: the
+    # mounts are made shallow first, so the token is not covered by the
+    # directory it is in)
+    check "the service account is there" account "$(cc exec -s "$ctr" cat /var/run/secrets/kubernetes.io/serviceaccount/account)"
+    check "the token is there, over the service account" secret "$(cc exec -s "$ctr" cat /var/run/secrets/kubernetes.io/serviceaccount/token/value)"
+    check "the mounts are in the order of their depth" ok "$(cc inspect "$ctr" | python3 -I -c 'import json, sys
+d = [m["destination"] for m in json.load(sys.stdin)["info"]["runtimeSpec"]["mounts"]]
+n = [x.count("/") for x in d]
+sa, tok = "/var/run/secrets/kubernetes.io/serviceaccount", "/var/run/secrets/kubernetes.io/serviceaccount/token"
+print("ok" if n == sorted(n) and d.index(sa) < d.index(tok) else d)')"
     cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
     kill_plugin device-injector
     wait_plugin 35-device-injector gone
@@ -437,8 +452,20 @@ JSON
     mkdir -p "$WORKDIR/rootfs/var" "$WORKDIR/rootfs/run"
     ln -sfn /run "$WORKDIR/rootfs/var/run"
     local adjust='{"devices": [{"Set": {"path": "/dev/nvidia0", "kind": "c", "major": 1, "minor": 3, "file_mode": null, "uid": null, "gid": null}}], "mounts": [{"Set": {"destination": "/opt/x", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}'
-    run nri_dir "dir-nested" "$adjust" '[{"source": "/etc", "target": "/var/run/secrets/x", "options": ["ro"]}, {"source": "/usr", "target": "/var/run/secrets/x/y", "options": ["ro"]}]'
+    run nri_dir "dir-nested" "$adjust" '[{"source": "/usr", "target": "/var/run/secrets/x/y", "options": ["ro"]}, {"source": "/etc", "target": "/var/run/secrets/x", "options": ["ro"]}]'
     check "the device and the bind are accepted" 0 "$status"
+    # (and they are in the specification of the container, the mounts shallow first:
+    # the bind of the plugin and the volume that was listed last come after their parent)
+    local id spec
+    id=$(python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])' < "$WORKDIR/nri-dir.out")
+    spec=$(find "$XDG_DATA_HOME" -path "*/bundles/$id/config.json" | head -1)
+    check "the bundle has the device, the bind and the volumes in order" ok "$(python3 -I -c 'import json, sys
+s = json.load(open(sys.argv[1]))
+d = [m["destination"] for m in s["mounts"]]
+n = [x.count("/") for x in d]
+devices = [x["path"] for x in s["linux"].get("devices", [])] + d
+ok = "/dev/nvidia0" in devices and "/opt/x" in d and n == sorted(n) and d.index("/var/run/secrets/x") < d.index("/var/run/secrets/x/y")
+print("ok" if ok else (d, devices))' "$spec")"
     run nri_dir "dir-proc" '{"mounts": [{"Set": {"destination": "/proc/x", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}' '[{"source": "/etc", "target": "/var/run/secrets/x", "options": ["ro"]}]'
     check "a mount over /proc is refused" 1 $(( status != 0 ? 1 : 0 ))
     check_match "the error says why" "mounts at or under /proc and /sys need a privileged container" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"

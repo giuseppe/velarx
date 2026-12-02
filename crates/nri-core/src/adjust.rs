@@ -19,7 +19,7 @@
 use crate::model::{
     Adjustment, Device, DeviceRule, Edit, KeyValue, Mount, Namespace, Rdt, Rlimit, Seccomp, Spec,
 };
-use crate::path::clean;
+use crate::path::{clean, sort_mounts};
 use std::collections::HashSet;
 
 /// Apply `adj` to `spec`.
@@ -238,33 +238,37 @@ fn rlimit(list: &mut Vec<Rlimit>, l: &Rlimit) {
     }
 }
 
-/// The depth of a mount: the slashes of its destination, cleaned.
-fn depth(m: &Mount) -> usize {
-    clean(&m.destination).matches('/').count()
-}
-
 /// Mounts that are set replace the mounts of their destination; then, if
-/// one was added, all the mounts are sorted by depth and destination, so
+/// one was added, all the mounts are sorted by depth ([`sort_mounts`]), so
 /// that a mount is made before those under it (removing one leaves the
 /// order as it was).
 fn mounts(spec: &mut Spec, edits: &[Edit<Mount>]) {
     if edits.is_empty() {
         return;
     }
-    let (keys, last) = last_of(edits, |e| match e {
-        Edit::Set(m) => &m.destination,
-        Edit::Remove(d) => d,
-    });
+    // (the destination as it is cleaned: `/data//` is `/data`, in the
+    // spec and for the mount it replaces)
+    let cleaned: Vec<String> = edits
+        .iter()
+        .map(|e| match e {
+            Edit::Set(m) => clean(&m.destination),
+            Edit::Remove(d) => clean(d),
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let last: Vec<bool> = cleaned.iter().rev().map(|d| seen.insert(d)).collect();
     spec.mounts
-        .retain(|m| !keys.contains(m.destination.as_str()));
+        .retain(|m| !seen.contains(&clean(&m.destination)));
     let kept = spec.mounts.len();
-    for (e, last) in edits.iter().zip(last) {
+    for ((e, dest), last) in edits.iter().zip(&cleaned).zip(last.into_iter().rev()) {
         if let (Edit::Set(m), true) = (e, last) {
-            spec.mounts.push(m.clone());
+            spec.mounts.push(Mount {
+                destination: dest.clone(),
+                ..m.clone()
+            });
         }
     }
     if spec.mounts.len() > kept {
-        spec.mounts
-            .sort_by_cached_key(|m| (depth(m), m.destination.clone()));
+        sort_mounts(&mut spec.mounts, |m| &m.destination);
     }
 }

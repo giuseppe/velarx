@@ -1263,6 +1263,13 @@ impl OciRuntime {
             &config.options,
             crate::userns::rootless::in_user_namespace()?,
         )?;
+        // Every mount is in the spec now (the defaults, those of the request
+        // and of the image, the engine's, those the options add): the order
+        // of the spec is the order they are made in, a parent before what is
+        // under it, as for the adjustment of a plugin and a CDI device.
+        if let Some(mounts) = v["mounts"].as_array_mut() {
+            velarx_nri_core::path::sort_mounts(mounts, |m| m["destination"].as_str().unwrap_or(""));
+        }
         // no cgroup is made for the container: nothing of the spec names one
         // (a device rule or a limit is applied to a cgroup)
         if config.cgroups == CgroupsMode::Disabled {
@@ -2794,6 +2801,56 @@ mod tests {
             assert!(
                 opts.contains(&"rw".into()) && !opts.contains(&"ro".into()),
                 "{opts:?}"
+            );
+        }
+
+        /// The mounts are in the spec by the depth of their destination,
+        /// whatever the order they were gathered in: the parent of a nested
+        /// bind is made first (image VOLUME after `-v` of a file in it, the
+        /// secrets of a pod before the directory over them), the defaults
+        /// keep `/proc` before what is under it, and equal depths keep their order.
+        #[test]
+        fn the_mounts_are_sorted_by_depth_and_keep_the_order_of_equals() {
+            let (runtime, dir) = create_test_runtime();
+            let mut config = create_test_config();
+            let bind = |t: &str| MountConfig {
+                source: "/x".into(),
+                target: t.into(),
+                mount_type: Some("bind".into()),
+                options: vec!["rbind".into()],
+                ..Default::default()
+            };
+            config.mounts = [
+                "/data/a",
+                "/b",
+                "/srv/secrets",
+                "/proc/x/y",
+                "/data",
+                "/a",
+                "/srv",
+            ]
+            .map(bind)
+            .to_vec();
+            let spec = runtime.generate_spec(&config, dir.path()).unwrap();
+            let dests: Vec<&str> = spec
+                .mounts()
+                .iter()
+                .flatten()
+                .map(|m| m.destination().to_str().unwrap())
+                .collect();
+            let at = |d: &str| dests.iter().position(|x| *x == d).unwrap();
+            assert!(at("/data") < at("/data/a"), "{dests:?}");
+            assert!(at("/srv") < at("/srv/secrets"), "{dests:?}");
+            assert!(at("/proc") < at("/proc/x/y"), "{dests:?}");
+            assert!(at("/dev") < at("/dev/pts"), "{dests:?}");
+            assert!(
+                at("/b") < at("/data") && at("/data") < at("/a"),
+                "{dests:?}"
+            );
+            let depth = |d: &&str| d.matches('/').count();
+            assert!(
+                dests.windows(2).all(|w| depth(&w[0]) <= depth(&w[1])),
+                "{dests:?}"
             );
         }
 

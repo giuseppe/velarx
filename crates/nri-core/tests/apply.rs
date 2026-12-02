@@ -155,7 +155,7 @@ fn hooks_are_added_after_the_hooks_there() {
 }
 
 #[test]
-fn mounts_replace_by_destination_and_are_sorted_by_depth_then_destination() {
+fn mounts_replace_by_destination_and_are_sorted_by_depth() {
     let spec = spec_with_mounts(&["/z", "/a/b/c", "/proc"]);
     let mut replaced = mount("/z");
     replaced.source = "/other".into();
@@ -182,8 +182,42 @@ fn the_depth_of_a_mount_is_that_of_its_clean_destination() {
         mounts: vec![Edit::Set(mount("/a/./b/../c"))],
         ..Default::default()
     };
-    // /x//y and /a/./b/../c are two deep, /q is one
-    assert_eq!(dests(&applied(spec, adj)), ["/q", "/a/./b/../c", "/x//y"]);
+    // /x//y and /a/./b/../c are two deep, /q is one; the new one is written
+    // clean, and the two of one depth keep their order
+    assert_eq!(dests(&applied(spec, adj)), ["/q", "/x//y", "/a/c"]);
+}
+
+#[test]
+fn mounts_of_one_depth_keep_their_order() {
+    let spec = spec_with_mounts(&["/z", "/m", "/a"]);
+    let adj = Adjustment {
+        mounts: vec![Edit::Set(mount("/k")), Edit::Set(mount("/b/c"))],
+        ..Default::default()
+    };
+    assert_eq!(dests(&applied(spec, adj)), ["/z", "/m", "/a", "/k", "/b/c"]);
+}
+
+#[test]
+fn a_mount_set_with_an_unclean_destination_replaces_the_one_there() {
+    let spec = spec_with_mounts(&["/dev/pts", "/data"]);
+    let mut pts = mount("/dev/pts/");
+    pts.source = "/other".into();
+    let adj = Adjustment {
+        mounts: vec![Edit::Set(pts), Edit::Set(mount("/data//")), gone("/data/")],
+        ..Default::default()
+    };
+    let got = applied(spec, adj);
+    assert_eq!(dests(&got), ["/dev/pts"]);
+    assert_eq!(got.mounts[0].source, "/other");
+}
+
+#[test]
+fn the_last_edit_of_a_destination_counts_whatever_its_spelling() {
+    let adj = Adjustment {
+        mounts: vec![Edit::Set(mount("/data//")), Edit::Set(mount("/data"))],
+        ..Default::default()
+    };
+    assert_eq!(dests(&applied(Spec::default(), adj)), ["/data"]);
 }
 
 #[test]

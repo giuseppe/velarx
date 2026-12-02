@@ -46,7 +46,10 @@
 -- `openat2(RESOLVE_IN_ROOT)`, makes the mounts in the order of the specification, mounts on a
 -- descriptor and applies the masked and read-only paths after the last mount, which needs a kernel
 -- of 5.6 or later); what stays, as with podman, is that a link in an image or a volume can lead a
--- later mount onto the container's own view of /proc or /sys, never out of its root; that the
+-- later mount onto the container's own view of /proc or /sys (read-only there only when the
+-- container has readonlyPaths), or onto the path of a mount of an image, of a volume or of the
+-- engine (an image link /opt/drv to /models/lib, with /models a mount of an image, and a bind of a
+-- plugin at /opt/drv), never out of its root; that the
 -- sources of binds, the numbers of devices and the hooks are the plugin's (the rules are not a
 -- sandbox); that the flags of a scheduler and of a memory policy are at most 16;
 -- that a mount the
@@ -64,7 +67,7 @@
 -- after the plugins); that the shell converts
 -- the protobuf of a plugin and the OCI spec of the engine to the model and
 -- back faithfully; that `Facts` says what is true of the container; the order of the mounts (they
--- are sorted by depth after the edits).
+-- are sorted by depth, equal depths in their order, after the edits).
 --
 -- Notation: `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and",
 -- `∨` is "or", `→` is "if ... then", `¬` is "not", `≠` is "is not equal to"; `x ∈ l` is "x is an

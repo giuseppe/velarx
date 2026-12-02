@@ -5547,6 +5547,7 @@ dependencies = [
  "velarx-netdetach",
  "velarx-netkernel",
  "velarx-notify-core",
+ "velarx-nri-core",
  "velarx-nsid",
  "velarx-proto",
  "velarx-storage",

@@ -13,9 +13,12 @@
 //!
 //! NRI cannot express several things at all (`root.path`, `root.readonly`,
 //! the user, the capabilities, `noNewPrivileges`, the SELinux and AppArmor
-//! labels, the masked and read-only paths): the read-only root, the root and
-//! the image mounts attached from checked descriptors, and the decisions of
-//! `velarx-caps-core` and `velarx-mcs-core` cannot be touched through it.
+//! labels, the masked and read-only paths): the read-only root, the root,
+//! the decisions of `velarx-caps-core` and `velarx-mcs-core` and the
+//! attachment of the image mounts from checked descriptors cannot be
+//! touched through it (the rules keep a mount from being made at, under or
+//! over an image mount as the text of its destination says; a link of the
+//! image can still lead a later mount onto that path: see below).
 //!
 //! The rules ([`Rule`]), for the merged adjustment:
 //!
@@ -29,8 +32,10 @@
 //!   path: clean text, as podman does.  Where a symbolic link of the image or
 //!   of a volume leads a path is the runtime's to decide: crun makes the
 //!   mounts in the order of the specification (shallow first, by the number
-//!   of `/` of the clean destination, then by destination, as podman sorts
-//!   them), resolves each destination below the root of the container with
+//!   of components of the clean destination, equal ones in their order, as
+//!   podman sorts them; the engine sorts the mounts of the container it
+//!   generates by the same rule, whatever its source), resolves each
+//!   destination below the root of the container with
 //!   `openat2(RESOLVE_IN_ROOT)`, makes the missing directories with
 //!   `mkdirat` on descriptors, mounts on the descriptor and applies
 //!   `maskedPaths` and `readonlyPaths` after the last mount, so a mount never
@@ -40,8 +45,10 @@
 //!   in the specification.  What stays (the same as podman with crun): a
 //!   link in an image or in a volume can lead a later mount onto the
 //!   container's own view of `/proc` or `/sys` (a bind that lands at
-//!   `/proc/sys/kernel`, read-only after the masks), never out of the
-//!   container;
+//!   `/proc/sys/kernel`, read-only there only under `readonlyPaths`), or onto
+//!   the path of a mount of an image, of a volume or of the engine (an image
+//!   link `/opt/drv` to `/models/lib`, `/models` a mount of an image, and a
+//!   bind of a plugin at `/opt/drv`), never out of the container;
 //! - mounts: `bind` or `tmpfs`; a bind (the type, or the option `bind` or
 //!   `rbind`) has an absolute source (any path of the host: the rules do not
 //!   look at it); the destination is not `/`; none at, under or over (an

@@ -393,6 +393,27 @@ Created at: +[0-9-]+ [0-9:.]+ [+-][0-9]{4} " "$out"
     sh_ volume rm hv > /dev/null
 }
 
+@test "-v with a nested destination listed after its parent's child: the child is visible, as podman's" {
+    mkdir -p "$WORKDIR/nest-top/a" "$WORKDIR/nest-sub"
+    echo top > "$WORKDIR/nest-top/in-top"
+    echo sub > "$WORKDIR/nest-sub/in-sub"
+    chmod -R a+rX "$WORKDIR/nest-top" "$WORKDIR/nest-sub"
+    e2e_label_for_containers "$WORKDIR/nest-top"
+    e2e_label_for_containers "$WORKDIR/nest-sub"
+    ls_ () { sh_ container run --rm "$@" "$IMAGE" sh -c 'ls /data /data/a' 2>&1; }
+    # (the child first, the parent after it: the mounts are made shallow
+    # first, so the parent does not cover the child)
+    out=$(ls_ -v "$WORKDIR/nest-sub:/data/a" -v "$WORKDIR/nest-top:/data")
+    check_match "the child is visible" "in-sub" "$out"
+    check_match "the parent is visible" "in-top" "$out"
+    out=$(ls_ -v "$WORKDIR/nest-top:/data" -v "$WORKDIR/nest-sub:/data/a")
+    check_match "the same, parent first" "in-sub" "$out"
+    # (and the spec lists the parent first, whatever the order of the options)
+    id=$(sh_ container create -v "$WORKDIR/nest-sub:/data/a" -v "$WORKDIR/nest-top:/data" "$IMAGE" true)
+    check "the parent is before the child in the spec" ok "$(spec_of "$id" '"ok" if [m["destination"] for m in d["mounts"]].index("/data") < [m["destination"] for m in d["mounts"]].index("/data/a") else "no"')"
+    sh_ container rm "$id" > /dev/null
+}
+
 @test "rootless --network host: /sys/kernel is masked; --privileged binds no ptmx and no console" {
     skip_if_root
     # (what the runtime masks with is empty or cannot be read: either way nothing is listed)

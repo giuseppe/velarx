@@ -346,7 +346,9 @@ and read-only paths after them, so a mount does not leave the root of the contai
 image or a volume can lead a later mount onto the container's own
 .B /proc
 or
-.BR /sys .
+.B /sys
+(read-only there only under the read-only paths) or onto the path of a mount of an image, of a volume
+or of the engine, never out of the root of the container.
 The rules are not a
 sandbox: a bind mount may have any path of the host as its source, a device any major and minor, and
 .B allow_hooks
