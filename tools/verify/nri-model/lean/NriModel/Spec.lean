@@ -40,9 +40,12 @@
 -- that it is not negative, the range of the OOM score, the text of a refusal); the text of a path
 -- (its cleaning, a NUL byte the runtime would end it at, a `.` or `..` component the Rust policy
 -- refuses: a path of the model is a list of names);
--- that a path is as the plugin wrote it or as the symbolic links of the image lead it (the engine
--- looks the links up and the Rust policy judges both places; a path of the model is the one place,
--- and the lookup is not modelled: an adversarial image is tested, not proved); that the name of an
+-- that a path is as the plugin wrote it or as the symbolic links of the image or of the directory of
+-- a `--rootfs` container lead it (the engine looks the links up, in the layers or name by name in
+-- the directory as it is when the plugins are judged, and the Rust policy judges both places; a
+-- path of the model is the one place, and the lookup is not modelled: an adversarial image or
+-- directory is tested, not proved; a link another container or the operator makes in a shared
+-- directory after the plugins were judged is not seen); that the name of an
 -- RDT group is a plain name, not a file of resctrl and not an existing group when schemata are
 -- written (and that a new group that gets schemata is named for its container, or that the names
 -- of resctrl could be read), that the supplementary groups are not added to, and that nothing is

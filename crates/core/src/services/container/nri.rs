@@ -59,7 +59,7 @@ impl ContainerService {
         req: &CreateContainerRequest,
         config: &ContainerConfig,
         image_id: &str,
-        tree: Option<&dyn velarx_fuse::view::ImageTree>,
+        links: Option<Links<'_>>,
         spec: &mut serde_json::Value,
     ) -> ContainerResult<()> {
         let runtime = self.runtime_for(config);
@@ -82,7 +82,7 @@ impl ContainerService {
             config.options.bind_devices,
             image_id,
             &config.id,
-            tree,
+            links,
             spec,
         )
     }
@@ -185,23 +185,46 @@ fn resctrl_names(root: &std::path::Path) -> Option<Vec<String>> {
         .collect()
 }
 
-/// `facts` with where the symbolic links of the image lead the places of
-/// the mounts of the image and of the mounts and devices in `specs` and in
-/// the adjustment: the runtime follows them when it makes a mount or a
-/// node, so the policy must look at where they lead (`tree` is the image;
-/// without one, a container of a directory, nothing is followed: the
-/// directory is the operator's own, not an image, and its links are not
-/// looked at).  A path that the links of the image loop in, or that
+/// Where the symbolic links are that the paths of the plugins are followed
+/// through.
+#[derive(Clone, Copy)]
+pub(crate) enum Links<'a> {
+    /// The image of the container.
+    Image(&'a dyn velarx_fuse::view::ImageTree),
+    /// The directory of a container made of one (`--rootfs`).
+    Dir(&'a std::path::Path),
+}
+
+/// `facts` with where the symbolic links of the root file system lead the
+/// places of the mounts of the image and of the mounts and devices in
+/// `specs` and in the adjustment: the runtime follows them when it makes a
+/// mount or a node, so the policy must look at where they lead (`links`
+/// are those of the image, or of the directory of a container of one; with
+/// none, nothing is followed).  A path that the links loop in, or that
 /// cannot be judged, is an error: the runtime would not make it where the
 /// text says either.
 fn led(
     facts: &Facts,
-    tree: Option<&dyn velarx_fuse::view::ImageTree>,
+    links: Option<Links<'_>>,
     adjustment: &Adjustment,
     specs: [&Spec; 3],
 ) -> Result<Facts, String> {
     let mut facts = facts.clone();
-    let Some(tree) = tree else { return Ok(facts) };
+    let Some(links) = links else {
+        return Ok(facts);
+    };
+    let (root, what) = match links {
+        Links::Image(_) => (None, "the image"),
+        Links::Dir(dir) => {
+            let root = lead_in_dir_root(dir).map_err(|e| {
+                format!(
+                    "NRI: the root directory {} cannot be read: {e}",
+                    dir.display()
+                )
+            })?;
+            (Some(root), "the root directory")
+        }
+    };
     let mut paths: std::collections::BTreeSet<&str> =
         facts.image_mounts.iter().map(String::as_str).collect();
     fn edited(e: &Edit<Mount>) -> &str {
@@ -224,9 +247,14 @@ fn led(
         .filter(|p| p.starts_with('/') && !p.contains('\0'))
     {
         let clean = velarx_nri_core::path::clean(path);
-        let to = tree.lead(&clean).ok_or_else(|| {
+        let to = match (&links, &root) {
+            (Links::Image(tree), _) => tree.lead(&clean),
+            (Links::Dir(_), Some(root)) => lead_in_dir(root, &clean),
+            (Links::Dir(_), None) => None,
+        }
+        .ok_or_else(|| {
             format!(
-                "NRI: the path {path:?} cannot be followed in the image (a loop of links, \
+                "NRI: the path {path:?} cannot be followed in {what} (a loop of links, \
                  a link that is not UTF-8, or a file that cannot be read)"
             )
         })?;
@@ -235,6 +263,111 @@ fn led(
         }
     }
     Ok(facts)
+}
+
+/// The directory `dir`, opened to follow links from it.
+fn lead_in_dir_root(dir: &std::path::Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags};
+    Ok(rustix::fs::open(
+        dir,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// The clean absolute path that `path` leads to in the directory `root`,
+/// as [`velarx_fuse::view::ImageTree::lead`] does it in an image: the
+/// symbolic links on the way are followed as the kernel follows them in a
+/// root (`..` stays in it, an absolute target restarts at it, a link's own
+/// `..` goes up from where the link is), by looking at one name at a time
+/// below a descriptor of the directory, never at a path (so nothing is
+/// followed out of it, and a magic link is never opened).  What the
+/// directory does not hold, and what is under a file that is not a
+/// directory, is kept as written.  None if the links loop (more than 40
+/// are followed), if a target is not UTF-8 or if the directory cannot be
+/// read: the caller refuses what it cannot judge.
+///
+/// This is what the directory holds now.  A change between this and the
+/// start of the container (a link made or replaced by another container
+/// that shares the directory, or by the operator) is not seen; see
+/// docs/CRI.md.
+fn lead_in_dir(root: &std::os::fd::OwnedFd, path: &str) -> Option<String> {
+    use rustix::fs::{openat, readlinkat, statat, AtFlags, FileType, Mode, OFlags};
+    let mut todo: Vec<Vec<u8>> = path
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .rev()
+        .map(|c| c.as_bytes().to_vec())
+        .collect();
+    // (the names walked, the first `held` of which are directories of the
+    // root held by `cur`: past the first name it lacks, the rest is only
+    // text)
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    let mut held = 0;
+    let mut cur = rustix::io::fcntl_dupfd_cloexec(root, 0).ok()?;
+    let mut links = 0;
+    let open = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    while let Some(c) = todo.pop() {
+        if c == b"." {
+            continue;
+        }
+        if c == b".." {
+            if names.pop().is_some() && names.len() < held {
+                held = names.len();
+                cur = openat(&cur, "..", open | OFlags::DIRECTORY, Mode::empty()).ok()?;
+            }
+            continue;
+        }
+        if held < names.len() {
+            names.push(c);
+            continue;
+        }
+        let name = std::ffi::CString::new(c.clone()).ok()?;
+        let fd = match openat(&cur, name.as_c_str(), open, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                names.push(c);
+                continue;
+            }
+            Err(_) => return None,
+        };
+        match FileType::from_raw_mode(statat(&fd, "", AtFlags::EMPTY_PATH).ok()?.st_mode) {
+            FileType::Symlink => {
+                links += 1;
+                if links > 40 {
+                    return None;
+                }
+                let target = readlinkat(&fd, "", Vec::new()).ok()?.into_bytes();
+                // (a target that is not UTF-8 is read with other names than
+                // the kernel's: refuse it)
+                std::str::from_utf8(&target).ok()?;
+                if target.first() == Some(&b'/') {
+                    names.clear();
+                    held = 0;
+                    cur = rustix::io::fcntl_dupfd_cloexec(root, 0).ok()?;
+                }
+                todo.extend(
+                    target
+                        .split(|b| *b == b'/')
+                        .filter(|p| !p.is_empty())
+                        .rev()
+                        .map(<[u8]>::to_vec),
+                );
+            }
+            FileType::Directory => {
+                names.push(c);
+                held += 1;
+                cur = fd;
+            }
+            _ => names.push(c),
+        }
+    }
+    let names: Vec<&str> = names
+        .iter()
+        .map(|n| std::str::from_utf8(n))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some(format!("/{}", names.join("/")))
 }
 
 /// The RDT group of the container, when it is new and gets schemata, is named
@@ -261,8 +394,8 @@ fn unique_group(after: &mut Spec, original: &Spec, container: &str) {
 /// Apply the answers of the plugins to `spec`: the draft must be the one the
 /// plugins were shown, the answers must not conflict, and the policy must
 /// allow them; `cdi_dirs` are where the names of CDI devices are looked
-/// up, `tree` is the image, whose links the paths are followed through
-/// (see [`led`]).  `spec` is left as it was when this fails.
+/// up, `links` is where the symbolic links are that the paths are
+/// followed through (see [`led`]).  `spec` is left as it was when this fails.
 ///
 /// The devices of CDI the plugins name are made first, so that the policy
 /// is run on the whole: what a plugin's CDI specification adds (mounts,
@@ -278,7 +411,7 @@ pub(crate) fn adjust(
     bind_devices: bool,
     image_id: &str,
     container: &str,
-    tree: Option<&dyn velarx_fuse::view::ImageTree>,
+    links: Option<Links<'_>>,
     spec: &mut serde_json::Value,
 ) -> ContainerResult<()> {
     if draft_of(spec, image_id) != nri.draft {
@@ -306,7 +439,7 @@ pub(crate) fn adjust(
     let with_cdi = spec_of_oci(&made);
     let mut after = with_cdi.clone();
     apply(&mut after, &adjustment);
-    let mut facts = led(facts, tree, &adjustment, [&original, &with_cdi, &after])
+    let mut facts = led(facts, links, &adjustment, [&original, &with_cdi, &after])
         .map_err(ContainerError::InvalidArgument)?;
     // (the mounts of the container that hold links: nothing of a plugin or
     // of a CDI device is mounted under them)
@@ -802,7 +935,7 @@ mod tests {
             false,
             "img",
             "c1",
-            tree,
+            tree.map(Links::Image),
             spec,
         )
     }
@@ -1046,7 +1179,7 @@ mod tests {
                     false,
                     "img",
                     "c1",
-                    tree,
+                    tree.map(Links::Image),
                     spec,
                 )
             };
@@ -1142,7 +1275,7 @@ mod tests {
             false,
             "img",
             "c1",
-            tree,
+            tree.map(Links::Image),
             spec,
         )
     }
@@ -1157,6 +1290,195 @@ mod tests {
             })],
             ..Adjustment::default()
         }
+    }
+
+    /// A directory root whose links lead to the places a plugin must not
+    /// mount at (and a few that lead nowhere wrong).
+    fn adversarial_dir() -> tempfile::TempDir {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        for d in ["mnt", "real/deep", "a/b"] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        std::fs::write(r.join("file"), "").unwrap();
+        for (name, to) in [
+            ("outside", "/proc"),
+            ("mnt/data", "/img"),
+            ("mnt/sys", "../sys"),
+            ("mnt/top", ".."),
+            ("escape", "../../../../proc"),
+            ("a/b/up", "../.."),
+            ("loop1", "loop2"),
+            ("loop2", "loop1"),
+            ("self", "self"),
+            ("mid", "real"),
+            ("real/planted", "/sys"),
+            ("viafile", "file/x"),
+            ("dots", "/real/deep/../../mnt/./data"),
+        ] {
+            symlink(to, r.join(name)).unwrap();
+        }
+        symlink(std::ffi::OsStr::from_bytes(b"/pr\xffoc"), r.join("latin")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_links_of_a_directory_lead_where_the_kernel_leads_them() {
+        let dir = adversarial_dir();
+        let root = lead_in_dir_root(dir.path()).unwrap();
+        for (path, leads) in [
+            ("/", "/"),
+            ("/real/deep", "/real/deep"),
+            // (links, absolute and relative)
+            ("/outside", "/proc"),
+            ("/outside/sys/x", "/proc/sys/x"),
+            ("/mnt/data/x", "/img/x"),
+            ("/mnt/sys/kernel", "/sys/kernel"),
+            ("/mnt/top", "/"),
+            ("/mnt/top/outside", "/proc"),
+            // (a `..` that goes up out of the root stays in it)
+            ("/escape/sys", "/proc/sys"),
+            ("/a/b/up/outside", "/proc"),
+            ("/dots/x", "/img/x"),
+            // (a link in a middle component)
+            ("/mid/planted/kernel", "/sys/kernel"),
+            ("/mid/deep/x", "/real/deep/x"),
+            // (a `..` after a link goes up from the link's target)
+            ("/outside/..", "/"),
+            ("/mnt/data/../x", "/x"),
+            // (names that are not there: the existing prefix, led, and text)
+            ("/nothing/here", "/nothing/here"),
+            ("/mid/new/dir", "/real/new/dir"),
+            ("/mid/new/../deep/x", "/real/deep/x"),
+            ("/nothing/../outside/x", "/proc/x"),
+            ("/real/nothing/../planted", "/sys"),
+            // (under a file: text)
+            ("/file/x/..", "/file"),
+            ("/file/outside", "/file/outside"),
+            ("/./a//b/./", "/a/b"),
+        ] {
+            assert_eq!(lead_in_dir(&root, path).as_deref(), Some(leads), "{path}");
+        }
+        // (loops, links that go through a file and links that are not
+        // UTF-8 cannot be judged)
+        for path in ["/loop1", "/loop1/x", "/self", "/latin", "/latin/x"] {
+            assert_eq!(lead_in_dir(&root, path), None, "{path}");
+        }
+        // (a link to a name under a file is text under it)
+        assert_eq!(lead_in_dir(&root, "/viafile").as_deref(), Some("/file/x"));
+    }
+
+    #[test]
+    fn a_link_of_a_directory_is_not_followed_out_of_it() {
+        // (an absolute link restarts at the root of the directory, not at
+        // the root of the host)
+        let host = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host.path().join("root")).unwrap();
+        std::fs::create_dir_all(host.path().join("etc")).unwrap();
+        std::os::unix::fs::symlink("/proc", host.path().join("root/etc")).unwrap();
+        std::os::unix::fs::symlink("/etc", host.path().join("root/abs")).unwrap();
+        std::os::unix::fs::symlink("../../etc", host.path().join("root/up")).unwrap();
+        let root = lead_in_dir_root(&host.path().join("root")).unwrap();
+        // (`/etc` of the host is a directory, `/etc` of the root a link)
+        for path in ["/etc/x", "/abs/x", "/up/x"] {
+            assert_eq!(
+                lead_in_dir(&root, path).as_deref(),
+                Some("/proc/x"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_of_a_directory_does_not_take_a_mount_where_none_may_be() {
+        let dir = adversarial_dir();
+        let facts = Facts {
+            image_mounts: vec!["/img".into()],
+            ..facts()
+        };
+        let adjust_dir = |spec: &mut Value, links: Option<Links<'_>>, adj: Adjustment| {
+            let nri = NriAdjust {
+                draft: draft_of(spec, "img"),
+                answers: vec![answer("10-p", adj)],
+            };
+            adjust(
+                &nri,
+                &Policy::default(),
+                &facts,
+                &[],
+                false,
+                "img",
+                "c1",
+                links,
+                spec,
+            )
+        };
+        let device = |path: &str| Adjustment {
+            devices: vec![Edit::Set(Device {
+                path: path.into(),
+                kind: "c".into(),
+                major: 1,
+                minor: 3,
+                ..Device::default()
+            })],
+            ..Adjustment::default()
+        };
+        for dest in [
+            "/mnt/data/x",
+            "/mnt/data",
+            "/outside/sys",
+            "/outside",
+            "/mid/planted/kernel",
+            "/mnt/sys/kernel",
+            "/mnt/top",
+            "/escape/sys",
+            "/dots/x",
+        ] {
+            // (the text of the path is fine on its own)
+            adjust_dir(&mut generated(), None, mount_at(dest))
+                .unwrap_or_else(|e| panic!("{dest}: {e}"));
+            let mut spec = generated();
+            let before = spec.clone();
+            let e =
+                adjust_dir(&mut spec, Some(Links::Dir(dir.path())), mount_at(dest)).unwrap_err();
+            assert!(
+                matches!(e, ContainerError::InvalidArgument(_)),
+                "{dest}: {e}"
+            );
+            assert_eq!(spec, before, "{dest}: the configuration is left as it was");
+        }
+        // (a device node is judged the same)
+        let mut spec = generated();
+        assert!(adjust_dir(
+            &mut spec,
+            Some(Links::Dir(dir.path())),
+            device("/outside/mem")
+        )
+        .is_err());
+        // (what cannot be judged is refused, what is missing is not)
+        for dest in ["/loop1/x", "/self", "/latin/x"] {
+            let e = adjust_dir(
+                &mut generated(),
+                Some(Links::Dir(dir.path())),
+                mount_at(dest),
+            )
+            .unwrap_err();
+            assert!(e.to_string().contains("cannot be followed"), "{dest}: {e}");
+        }
+        for dest in ["/nothing/here", "/mid/new", "/real/deep/x", "/a/b/c"] {
+            adjust_dir(
+                &mut generated(),
+                Some(Links::Dir(dir.path())),
+                mount_at(dest),
+            )
+            .unwrap_or_else(|e| panic!("{dest}: {e}"));
+        }
+        // (a directory that cannot be opened is refused)
+        let gone = dir.path().join("gone");
+        let e = adjust_dir(&mut generated(), Some(Links::Dir(&gone)), mount_at("/x")).unwrap_err();
+        assert!(e.to_string().contains("cannot be read"), "{e}");
     }
 
     #[test]

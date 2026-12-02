@@ -256,7 +256,7 @@ not a container of another frontend.
 | environment, arguments, I/O priority, scheduler, rlimits, OOM score | allowed |
 | CDI devices | allowed; the engine resolves the names with its own trust check, applies them first, and holds what they add (mounts, devices, hooks, an RDT group) to the rules of this table, as what the plugin adds itself |
 | RDT groups | allowed; a `closID` is a plain name: not empty, not `.` or `..`, no `/`, no NUL byte, at most 128 bytes, not a file of resctrl (`info`, `tasks`, ...); schemata (also `l3CacheSchema` and `memBwSchema` of a CDI device) are never written to a group that exists (the engine reads the names where `/proc/self/mountinfo` says resctrl is mounted, and refuses schemata for a named group when it cannot read them) or to `/`, even when the pod's own CDI device chose that group; a new group that gets schemata is named for its container (`gold` becomes `gold-<container id>`), so two containers created at the same time that ask for `gold` have a group each |
-| paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices (and the removal of a mount) have no `.` or `..` component, and are also checked where the symbolic links of the image lead them |
+| paths | of mounts, devices and hooks: absolute, with no NUL byte; those of mounts and devices (and the removal of a mount) have no `.` or `..` component, and are also checked where the symbolic links of the root file system (the image, or the directory of `--rootfs`) lead them |
 | mounts | `bind` and `tmpfs`; a bind (also by its options) of an absolute source; none at, under or over a mount of the image, none under `/proc` or `/sys` unless privileged; none (and no device node) under another mount that can hold links (a bind mount wherever it is, also one at `/dev`, `/dev/pts`, `/proc`, a volume, whatever is at `/dev/shm`; not a fresh `tmpfs`, `proc`, `sysfs`, `devpts`, `mqueue`; one of the container or of the plugin) or at or under `/dev/fd`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/ptmx`, `/dev/core`; and no mount or device node of the container itself under a mount that a plugin or a CDI device adds and that can hold links (the runtime makes the shallower mount first); at most 4096 mounts and devices in one adjustment |
 | OCI hooks | allowed when `[nri] allow_hooks` (default true); with it off, a hook of `hooks.d` is chosen by the annotations, the command and the bind mounts the container had before the plugins, so a plugin neither selects a hook nor silences one, and a plugin may not change the environment, the arguments, the annotations, the mounts or the devices of a container that a hook of `hooks.d` runs for |
 | devices | block and character nodes with their numbers; the deny-all rule of the device cgroup stays; its rules cannot be changed |
@@ -265,20 +265,28 @@ not a container of another frontend.
 | seccomp | refused unless `[nri] allow_seccomp`; and a profile must remain: none that allows or only logs everything, none with a listener |
 | namespaces, the cgroups path | refused |
 
-The paths of mounts and devices are looked up in the image before they are
-judged: the runtime follows the symbolic links of the image when it makes a
-mount or a node, so a link of an adversarial image (`/data` to `/proc`, or to
-a mount of the image) cannot take a mount or a device where the rules say none
-may be.  The links are followed in the layers of the image, which is what the
-runtime finds in the root file system when the container is created; the
-contents of volumes and of mounts of the container are not looked into, and a
-container made of a directory (`--rootfs`) has no links followed (its
-directory is the operator's own, not an image; the engine has no cheap and
-exact way to follow its links as the runtime will).  A path that has a `.` or
+The paths of mounts and devices are looked up in the root file system before
+they are judged: the runtime follows its symbolic links when it makes a mount
+or a node, so a link of an adversarial image (`/data` to `/proc`, or to a mount
+of the image) cannot take a mount or a device where the rules say none may be.
+For an image the links are followed in the layers, which is what the runtime
+finds in the root file system when the container is created.  For a container
+made of a directory (`--rootfs`) they are followed in the directory itself,
+name by name below a descriptor of it (an absolute target restarts at the
+directory, a `..` stays in it, at most 40 links, never out of the directory),
+and a name the directory does not hold is kept as written; this is exact for
+what the directory holds when the plugins are judged, and no more: another
+container that shares the directory (or the operator) can make or replace a
+link afterwards, before the runtime makes the mounts, and the engine does not
+look again (a container cannot do it to itself: the runtime makes the mounts
+of the container before its process runs, and a container of an overlay
+(`PATH:O`) starts with an empty upper layer, so the links of the directory
+below are what is judged).  The contents of volumes and of mounts of the
+container are not looked into.  A path that has a `.` or a `.` or
 `..` component is refused rather than judged, because the runtime follows the
 links on the way before it applies a `..`; a path the links of the image loop
-in, one through a link whose target is not UTF-8 and one through a file the
-engine cannot read are refused too.  The links inside a mount of the
+in, one through a link whose target is not UTF-8, one through a file or directory the
+engine cannot read and a directory that cannot be opened are refused too.  The links inside a mount of the
 container (a volume, a bind mount of a plugin, the links the runtime makes in
 `/dev`) cannot be looked up, so nothing is mounted under such a mount.  A hook
 is a path of the host, which the image does not hold.  Outside NRI nothing changes:

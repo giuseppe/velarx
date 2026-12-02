@@ -1391,22 +1391,20 @@ impl ContainerService {
         let mut chosen = crate::services::hooks::Chooser::of(&spec_value, has_bind_mounts);
         let seen_before = crate::services::hooks::seen_by_hooks(&spec_value);
         if let Some(nri) = &req.nri {
-            // (the links of the image, which the paths of the plugins are
-            // followed through; a container of a directory has none)
+            // (the links of the image, or of the directory of a container
+            // of one, which the paths of the plugins are followed through)
             let tree = if rootfs_dir.is_none() {
                 Some(self.image_view(&layers)?)
             } else {
                 None
             };
-            self.apply_nri(
-                nri,
-                &req,
-                &config,
-                &image.id,
-                tree.as_deref(),
-                &mut spec_value,
-            )
-            .await?;
+            let links = match (&tree, &rootfs_dir) {
+                (Some(tree), _) => Some(super::nri::Links::Image(tree.as_ref())),
+                (None, Some(dir)) => Some(super::nri::Links::Dir(&dir.path)),
+                (None, None) => None,
+            };
+            self.apply_nri(nri, &req, &config, &image.id, links, &mut spec_value)
+                .await?;
             // A hook of hooks.d is chosen by the annotations and the command;
             // plugins that may not add hooks may not choose one either (nor
             // silence one), so the container as it was before them chooses.

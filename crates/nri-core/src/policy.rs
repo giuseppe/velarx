@@ -23,10 +23,11 @@
 //!   of the container before it applies a `..`, so the text of such a path
 //!   does not say where it leads;
 //! - the paths of mounts and devices are checked where they say and where
-//!   the symbolic links of the image lead them ([`Facts::resolved`]: the
-//!   engine looks them up in the image, as the runtime will follow them),
-//!   so a link of an adversarial image cannot take a mount over a mount of
-//!   the image, into `/proc` or `/sys`, or to `/`.  Text is compared here;
+//!   the symbolic links of the image (or of the directory of a container
+//!   made of one) lead them ([`Facts::resolved`]: the engine looks them up
+//!   there, as the runtime will follow them), so a link of an adversarial
+//!   image cannot take a mount over a mount of the image, into `/proc` or
+//!   `/sys`, or to `/`.  Text is compared here;
 //!   hooks are paths of the host, which the image does not hold;
 //! - mounts: `bind` or `tmpfs`; a bind (the type, or the option `bind` or
 //!   `rbind`) has an absolute source; the destination is not `/`; none at, under or over (an
@@ -134,8 +135,9 @@ pub struct Facts {
     /// descriptors (not the root, which no mount may be at: a `/` here is
     /// ignored).
     pub image_mounts: Vec<String>,
-    /// Where the symbolic links of the image lead a path of a mount or of
-    /// a device, as the engine looked them up (the key is the clean path as
+    /// Where the symbolic links of the image, or of the directory of the
+    /// container, lead a path of a mount or of a device, as the engine
+    /// looked them up (the key is the clean path as
     /// the plugin or the mount wrote it): the runtime follows them, so a
     /// path is checked at the place it says and at the place it leads to.
     /// A path that is not here leads where it says.

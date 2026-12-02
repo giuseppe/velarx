@@ -32,6 +32,23 @@ teardown () {
     return 0
 }
 
+# (an adjustment that changes nothing: the fields of ADJUSTMENT-JSON replace its own)
+NRI_EMPTY='{"annotations":[],"mounts":[],"env":[],"args":null,"hooks":{"prestart":[],"create_runtime":[],"create_container":[],"start_container":[],"poststart":[],"poststop":[]},"cdi_devices":[],"rlimits":[],"devices":[],"resources":{"memory":{"limit":null,"reservation":null,"swap":null,"kernel":null,"kernel_tcp":null,"swappiness":null,"disable_oom_killer":null,"use_hierarchy":null},"cpu":{"shares":null,"quota":null,"period":null,"realtime_runtime":null,"realtime_period":null,"cpus":"","mems":""},"hugepage_limits":[],"blockio_class":null,"rdt_class":null,"unified":{},"devices":[],"pids":null},"cgroups_path":"","oom_score_adj":null,"io_priority":null,"seccomp_policy":null,"namespaces":[],"sysctl":[],"net_devices":[],"scheduler":null,"rdt":null,"memory_policy":null}'
+
+# nri_dir NAME ADJUSTMENT-JSON: what the engine makes of a container of the directory $WORKDIR/rootfs
+# (--rootfs) that a plugin adjusts as ADJUSTMENT-JSON says: the preview, then the create with the
+# answer.  The CRI makes no container of a directory, so the engine is called as the CRI does
+# (varlink, the request in a pipe); the error of the create is in $WORKDIR/nri-dir.err.
+nri_dir () {
+    local id req draft
+    id=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    req=$(python3 -I -c 'import json, sys; print(json.dumps({"id": sys.argv[1], "name": sys.argv[2], "image": sys.argv[3], "rootfs": True, "command": ["sleep", "300"]}))' "$id" "$1" "$WORKDIR/rootfs")
+    draft=$(varlinkctl --json=short --push-fd=7 call "unix:$ESOCK" org.velarx.Engine.ContainerPreview '{"spec": 0}' 7< <(printf %s "$req") |
+        python3 -I -c 'import json, sys; print(json.load(sys.stdin)["draft"])') || return 1
+    req=$(python3 -I -c 'import json, sys; r = json.loads(sys.argv[1]); a = json.loads(sys.argv[4]); a.update(json.loads(sys.argv[3])); r["nri"] = {"draft": sys.argv[2], "answers": [{"plugin": "10-p", "adjustment": a}]}; print(json.dumps(r))' "$req" "$draft" "$2" "$NRI_EMPTY")
+    varlinkctl --json=short --push-fd=7 call "unix:$ESOCK" org.velarx.Engine.ContainerCreate '{"spec": 0}' 7< <(printf %s "$req") > "$WORKDIR/nri-dir.out" 2> "$WORKDIR/nri-dir.err"
+}
+
 # start_cri: velarx-cri with NRI, on the files of this test
 start_cri () {
     "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
@@ -406,6 +423,31 @@ YAML
     cc stopp "$pod" > /dev/null; cc rmp "$pod" > /dev/null
     kill_plugin device-injector
     wait_plugin 33-device-injector gone
+}
+
+@test "a symbolic link of a directory root does not take the mount or the device of a plugin into /proc" {
+    # (a container of a directory, /alias -> /proc in it, which the text of /alias/nrinull does not show)
+    e2e_make_rootfs
+    ln -sfn /proc "$WORKDIR/rootfs/alias"
+    local path
+    for path in /proc/nrinull /alias/nrinull; do
+        run nri_dir "dir-dev" "{\"devices\": [{\"Set\": {\"path\": \"$path\", \"kind\": \"c\", \"major\": 1, \"minor\": 3, \"file_mode\": null, \"uid\": null, \"gid\": null}}]}"
+        check "the creation of the device $path fails" 1 $(( status != 0 ? 1 : 0 ))
+        check_match "the error says where the device may not be" "a device cannot be at or under a mount of the image, /proc or /sys \\($path\\)" \
+            "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
+    done
+    run nri_dir "dir-mnt" '{"mounts": [{"Set": {"destination": "/alias/sys", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}'
+    check "the creation of the mount fails" 1 $(( status != 0 ? 1 : 0 ))
+    check_match "the error says where the mount may not be" "at or under /proc and /sys need a privileged container \\(/alias/sys\\)" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
+    # (a place the link does not lead is fine)
+    run nri_dir "dir-ok" '{"devices": [{"Set": {"path": "/dev/nrinull", "kind": "c", "major": 1, "minor": 3, "file_mode": null, "uid": null, "gid": null}}]}'
+    check "a device elsewhere is made" 0 "$status"
+    # (a link that loops cannot be judged)
+    ln -s loop2 "$WORKDIR/rootfs/loop1"
+    ln -s loop1 "$WORKDIR/rootfs/loop2"
+    run nri_dir "dir-loop" '{"mounts": [{"Set": {"destination": "/loop1/x", "kind": "bind", "source": "/etc", "options": ["rbind"]}}]}'
+    check "a loop of links is refused" 1 $(( status != 0 ? 1 : 0 ))
+    check_match "the error says the path cannot be followed" "cannot be followed in the root directory" "$(cat "$WORKDIR/nri-dir.err" "$WORKDIR/nri-dir.out")"
 }
 
 @test "a .. after a link of the image does not take the device of a plugin where none may be" {

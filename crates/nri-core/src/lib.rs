@@ -27,8 +27,8 @@
 //!    own trust check), so that the next steps see what they add;
 //! 2. calls [`apply`] on the spec with them;
 //! 3. fills [`Facts::resolved`] with where the symbolic links of the
-//!    image lead the paths of the mounts and devices (the policy compares
-//!    text);
+//!    image (or of the directory of a `--rootfs` container) lead the
+//!    paths of the mounts and devices (the policy compares text);
 //! 4. calls [`policy::check`] on the [`Merged`] with the [`Policy`] of its
 //!    configuration and the [`Facts`] of the container: a
 //!    [`Refusal`] names the plugin and the rule and fails the creation (and
