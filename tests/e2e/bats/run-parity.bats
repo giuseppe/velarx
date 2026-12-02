@@ -614,3 +614,11 @@ options ndots:2" "$out"
     check "pasta: the host's search domains" "$hostsearch" "$(echo "$out" | sed -n 's/^search//p' | tr ' ' '\n' | grep -v '^\.\?$' | tr '\n' ' ')"
     check_match "pasta: and a server after the forwarder" "^nameserver [0-9a-f.:]+$" "$(echo "$out" | grep '^nameserver' | sed -n 2p)"
 }
+
+@test "-v /dev:/dev: the default /dev mounts are not made over it, the container sees the host's /dev/shm" {
+    marker="velarx-dev-$$-$RANDOM"
+    touch "/dev/shm/$marker"
+    out=$(sh_ container run --rm -v /dev:/dev "$IMAGE" ls /dev/shm 2>&1)
+    rm -f "/dev/shm/$marker"
+    check_match "the file of the host's /dev/shm is there" "$marker" "$out"
+}

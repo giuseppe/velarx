@@ -291,22 +291,13 @@ pub fn clean_target(target: &str) -> VolumeResult<String> {
             "invalid container path `{target}`, it must be an absolute path"
         )));
     }
-    let mut parts: Vec<&str> = Vec::new();
-    for c in target.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            c => parts.push(c),
-        }
-    }
-    if parts.is_empty() {
+    let clean = velarx_nri_core::path::clean(target);
+    if clean == "/" {
         return Err(VolumeError::Parse(
             "a mount cannot replace the root of the container".into(),
         ));
     }
-    Ok(format!("/{}", parts.join("/")))
+    Ok(clean)
 }
 
 /// A boolean option value: `--mount ...,ro`, `ro=true`, `ro=false`.

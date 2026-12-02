@@ -973,6 +973,7 @@ impl OciRuntime {
                 _ => {}
             }
         }
+        supersede_default_mounts(&mut mounts, &config.mounts);
         for m in &config.mounts {
             let mut builder = MountBuilder::default()
                 .destination(m.target.clone())
@@ -1525,6 +1526,23 @@ fn oci_failure(name: &str, message: &str) -> (String, bool) {
             )
         };
     (format!("{name}: {m}: {cause}"), command_missing)
+}
+
+/// Drop the default mounts a mount of the user takes the place of, as
+/// podman's `SupersedeUserMounts` does: one with the destination of a user
+/// mount, and all those under `/dev/` when the user mounts `/dev` (`-v
+/// /dev:/dev`, `--tmpfs /dev`: its /dev/pts and /dev/shm are what the
+/// container sees, not new ones over them).
+fn supersede_default_mounts(defaults: &mut Vec<Mount>, user: &[MountConfig]) {
+    let dests: Vec<String> = user
+        .iter()
+        .map(|m| velarx_nri_core::path::clean(&m.target))
+        .collect();
+    let user_dev = dests.iter().any(|d| d == "/dev");
+    defaults.retain(|m| {
+        let d = velarx_nri_core::path::clean(&m.destination().to_string_lossy());
+        !(dests.contains(&d) || (user_dev && d.starts_with("/dev/")))
+    });
 }
 
 fn default_mounts() -> Vec<Mount> {
@@ -2852,6 +2870,75 @@ mod tests {
                 dests.windows(2).all(|w| depth(&w[0]) <= depth(&w[1])),
                 "{dests:?}"
             );
+        }
+
+        fn dests_of(f: &dyn Fn(&mut ContainerConfig)) -> Vec<String> {
+            let (runtime, dir) = create_test_runtime();
+            let mut config = create_test_config();
+            f(&mut config);
+            let spec = runtime.generate_spec(&config, dir.path()).unwrap();
+            spec.mounts()
+                .iter()
+                .flatten()
+                .map(|m| velarx_nri_core::path::clean(&m.destination().to_string_lossy()))
+                .collect()
+        }
+
+        fn user_mount(t: &str, typ: &str) -> MountConfig {
+            MountConfig {
+                source: "/x".into(),
+                target: t.into(),
+                mount_type: Some(typ.into()),
+                options: vec![],
+                ..Default::default()
+            }
+        }
+
+        /// A user mount of `/dev` (`-v /dev:/dev`, `--tmpfs /dev`) is what
+        /// the container sees: the default /dev/pts, /dev/shm and
+        /// /dev/mqueue are not mounted over it (as podman), and a default
+        /// with the destination of another user mount is replaced.
+        #[test]
+        fn a_user_dev_takes_the_place_of_the_default_dev_mounts() {
+            for typ in ["bind", "tmpfs"] {
+                let d = dests_of(&|c| c.mounts = vec![user_mount("/dev/", typ)]);
+                assert_eq!(d.iter().filter(|x| *x == "/dev").count(), 1, "{d:?}");
+                for gone in ["/dev/pts", "/dev/shm", "/dev/mqueue"] {
+                    assert!(!d.iter().any(|x| x == gone), "{gone} in {d:?}");
+                }
+                assert!(d.iter().any(|x| x == "/proc"), "{d:?}");
+            }
+            // a mount of the user under /dev is kept, once
+            let d = dests_of(&|c| {
+                c.mounts = vec![user_mount("/dev", "bind"), user_mount("/dev/pts", "bind")];
+            });
+            assert_eq!(d.iter().filter(|x| *x == "/dev/pts").count(), 1, "{d:?}");
+            let d = dests_of(&|c| c.mounts = vec![user_mount("/proc/", "bind")]);
+            assert_eq!(d.iter().filter(|x| *x == "/proc").count(), 1, "{d:?}");
+            assert!(d.iter().any(|x| x == "/dev/pts"), "{d:?}");
+            // /dev/shm of the user alone: the other defaults stay
+            let d = dests_of(&|c| c.mounts = vec![user_mount("/dev/shm", "bind")]);
+            assert_eq!(d.iter().filter(|x| *x == "/dev/shm").count(), 1, "{d:?}");
+            assert!(d.iter().any(|x| x == "/dev/mqueue"), "{d:?}");
+        }
+
+        /// The mounts the options add (the tmpfs of systemd) are sorted with
+        /// the others, so they are made over a volume at /var/log or /run
+        /// (as podman).
+        #[test]
+        fn the_mounts_of_the_options_are_sorted_with_the_others() {
+            let d = dests_of(&|c| {
+                c.mounts = vec![user_mount("/var/log", "bind"), user_mount("/run", "bind")];
+                c.options.systemd = true;
+            });
+            let at = |p: &str| d.iter().position(|x| x == p);
+            for (parent, child) in [("/var/log", "/var/log/journal"), ("/run", "/run/lock")] {
+                assert!(at(parent).unwrap() < at(child).unwrap(), "{d:?}");
+            }
+            let depths: Vec<usize> = d.iter().map(|x| velarx_nri_core::path::depth(x)).collect();
+            assert!(depths.windows(2).all(|w| w[0] <= w[1]), "{d:?}");
+            // (the volume is /run: systemd makes no tmpfs of its own there)
+            assert_eq!(d.iter().filter(|x| *x == "/run").count(), 1, "{d:?}");
         }
 
         #[test]
