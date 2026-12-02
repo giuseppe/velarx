@@ -321,22 +321,44 @@ directories are the operator's.  Done that way:
   `/proc/self/fd/N`, as the sub path of a volume has been); with
   `no-dereference` the link itself is what is found, and `bundle/pin/N` is a
   link of the same text;
-- the lower layer of an overlay volume (`:O`): the same;
+- the lower layer of an overlay volume (`:O`), and its `upperdir` and
+  `workdir` when the user put them inside a volume: the same (the directories
+  are made and opened below the data directory, in the mount namespace of the
+  overlay; both must be below the same data directory, as the kernel wants them
+  on one mount);
 - `:U` (when the container is created and at every start) and `:z` and `:Z`:
   on the descriptor found in the volume;
 - a hostPath of type `DirectoryOrCreate` or `FileOrCreate` made by `velarx-kube`:
-  each component is made below the data directory with `openat2`.
+  each component is made below the data directory with `openat2`, and what is
+  there must be a directory or a regular file as the type says; a `..` in the
+  path inside the volume is refused.
 
 Where the look in the volume fails (a link that leads nowhere in it, a path
-that is not there) the create, the start or the play fails and says so.  What
-stays the host's: a source that is not inside a volume (the engine judges its
-text only, and the host is the operator's), and a `--rootfs` inside a volume.
-The `upperdir` and `workdir` of an overlay volume cannot be inside a volume
-(the monitor makes and writes them by path): that is refused when the
-container is created.  The engine's own look at a source to tell that it exists
-(at the parse of `-v`) reads through links and decides nothing.  The look is
-at the start of the container, not at its creation: what the plugins and the
-hooks saw is the path they gave.
+that is not there) the start or the play fails and says so; at `:U` of a later
+start a source that is not there is skipped (the runtime reports it), and one
+that leaves the volume is never followed.  The way to a mount point of the
+bundle is never followed either: a link the monitor made there for a
+`no-dereference` mount, with a text another container chose, is removed
+before the next start touches the path, and stale mounts are detached without
+following a link.
+
+What counts as a volume: a data directory the engine has in its database
+(the volumes of the engine, of the volume path it had before, and for
+`velarx-kube` the list of the engine), and any path laid out as one,
+`.../volumes/NAME/_data`, anywhere on the host, also the volumes of another
+tool or of another user.  That is on purpose and fails closed: a path laid out
+so that is looked up as a root, and a link in it that leads out (an `etc` that
+is a link to `/etc` in `/var/tmp/x/volumes/x/_data`) is read inside that
+directory, where it leads nowhere (the error names the data directory).  What
+is not recognised as inside a volume, and stays by path as the host has it:
+a path reached through `/proc/PID/root` or through a bind mount of the data
+directory made by the operator, a directory of a file system that folds case,
+and a `--rootfs` inside a volume.  What stays the host's: a source that is not
+inside a volume (the engine judges its text only, and the host is the
+operator's).  The engine's own look at a source to tell that it exists (at the
+parse of `-v`) reads through links and decides nothing.  The look is at the
+start of the container, not at its creation: what the plugins and the hooks
+saw is the path they gave.
 
 What this does not cover.  The names are those of the root file system when the
 runtime makes the mounts, and the engine does not look at them (another

@@ -353,7 +353,9 @@ A path inside the data directory of a volume (a bind, its owner with
 .BR :U ,
 its label with
 .BR :z ,
-the lower layer of an overlay volume) is looked up inside the volume, so a link another container
+the lower, upper and work directories of an overlay volume) is looked up inside the volume (any path laid out as
+.BR volumes/NAME/_data
+is taken for one), so a link another container
 puts there cannot lead it out of the volume; a source that is not inside a volume is the host\(aqs, as
 the engine judges its text only.
 The rules are not a

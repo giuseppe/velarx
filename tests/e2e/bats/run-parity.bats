@@ -720,8 +720,7 @@ inside" "$out"
     check "the start through a swapped link fails" 1 "$(test $? -ne 0 && echo 1)"
     check "and the host's file is the same" "$before" "$(stat -c %u:%g "$host/c")"
     sh_ container rm -f pinu-c > /dev/null 2>&1
-    # an overlay volume: the lower layer is looked up in the volume, the
-    # upper and work directories cannot be inside one
+    # an overlay volume: the lower layer is looked up in the volume
     mkdir -p "$vdir/low"
     echo lower > "$vdir/low/f"
     ln -s "$host" "$vdir/lowlink"
@@ -729,7 +728,47 @@ inside" "$out"
     check "an overlay volume from inside a volume" "lower" "$out"
     out=$(sh_ container run --rm -v "$vdir/lowlink:/o:O" "$IMAGE" cat /o/c 2>&1)
     check_match "the lower layer is not a link to the host" "has no lowlink|no such file|Error" "$out"
-    out=$(sh_ container create -v "$vdir/low:/o:O,upperdir=$vdir/up,workdir=$vdir/wk" "$IMAGE" true 2>&1)
-    check_match "an upperdir inside a volume is refused" "cannot be inside a volume" "$out"
+    # the monitor did not set up the mount: the status is not that of a
+    # command that was not found
+    sh_ container run --rm -v "$vdir/lowlink:/o:O" "$IMAGE" true > /dev/null 2>&1
+    rc=$?
+    check "a mount the monitor refuses is not a missing command" 1 "$(test $rc -ne 127 && test $rc -ne 0 && echo 1)"
+    # an upper and a work directory inside a volume work, and a link in
+    # their place is read in the volume
+    out=$(sh_ container run --rm -v "$vdir/low:/o:O,upperdir=$vdir/up,workdir=$vdir/wk" "$IMAGE" sh -c 'echo w > /o/new; cat /o/f' 2>&1)
+    check "upperdir and workdir inside a volume" "lower" "$out"
+    check "the upper layer is in the volume" "w" "$(cat "$vdir/up/new" 2>&1)"
+    ln -s "$host" "$vdir/swap"
+    sh_ container run --rm -v "$vdir/low:/o:O,upperdir=$vdir/swap/up,workdir=$vdir/swap/wk" "$IMAGE" sh -c 'echo w > /o/new' > /dev/null 2>&1
+    check "an upperdir through a link to the host: nothing in the host's directory" "c" "$(ls "$host")"
     sh_ volume rm -f pinu > /dev/null 2>&1
+}
+
+@test "an overlay lower layer reached through a link or .. is looked up in the volume, and a no-dereference mount point left by a start is not followed" {
+    sh_ volume create pinq > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pinq)
+    mkdir -p "$vdir/low"
+    echo lower > "$vdir/low/f"
+    ln -s "$vdir" "$WORKDIR/pinq-alias"
+    out=$(sh_ container run --rm -v "$WORKDIR/pinq-alias/low:/o:O" "$IMAGE" cat /o/f 2>&1)
+    check "a lower layer reached through a link of the operator" "lower" "$out"
+    out=$(sh_ container run --rm -v "$(dirname "$vdir")/../$(basename "$(dirname "$vdir")")/_data/low:/o:O" "$IMAGE" cat /o/f 2>&1)
+    check "a lower layer reached with .. before the data directory" "lower" "$out"
+
+    # the mount point of a link of the volume is a link of the text that
+    # another container chose; at the next start the volume has a file there
+    victim=$WORKDIR/pinq-victim
+    echo keep > "$victim"
+    ln -s "$victim" "$vdir/l"
+    sh_ container create --name pinq-c -v "$vdir/l:/x:no-dereference" "$IMAGE" sleep 100 > /dev/null
+    sh_ container start pinq-c > /dev/null 2>&1
+    check "the link is copied" "$victim" "$(sh_ container exec pinq-c readlink /x 2>&1)"
+    sh_ container stop -t 0 pinq-c > /dev/null 2>&1
+    rm "$vdir/l" "$victim"
+    echo regular > "$vdir/l"
+    sh_ container start pinq-c > /dev/null 2>&1
+    check "the next start mounts the file" "regular" "$(sh_ container exec pinq-c cat /x 2>&1)"
+    check "nothing was made where the old link led" 1 "$(test ! -e "$victim" && echo 1)"
+    sh_ container rm -f pinq-c > /dev/null 2>&1
+    sh_ volume rm -f pinq > /dev/null 2>&1
 }
