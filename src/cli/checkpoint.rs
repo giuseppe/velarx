@@ -515,7 +515,7 @@ fn each(
         return Ok(());
     };
     for e in &errors {
-        eprintln!("Error: {e}");
+        eprintln!("{}", crate::cli::error_line(format!("{e}")));
     }
     Err(last.into())
 }

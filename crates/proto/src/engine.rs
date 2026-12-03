@@ -1666,31 +1666,57 @@ impl EngineError {
     }
 }
 
-/// `text` as it is shown to a person: the control characters (C0 but a tab,
-/// DEL, C1: the escape that starts a sequence of the terminal among them) and
-/// the characters that change the direction of the text or are not seen (the
-/// marks and embeddings of Unicode, the zero width ones and the byte order
-/// mark) are written as escapes, and so is every newline but the last: a name
-/// of a file with one in it does not make a line of its own that looks like an
-/// answer.  The text of an error may hold a name of a file of a container or an
-/// image, which is not the user's.  Text that has none of these is as it was.
+/// Whether `c` hides text or turns it round: the marks and embeddings of
+/// Unicode that change the direction of a text or are not seen (the Arabic
+/// letter mark, the zero width ones, the word joiner and the invisible
+/// operators, the soft hyphen, the Mongolian vowel separator, the interlinear
+/// annotation marks, the tags, the byte order mark).  The joiner of an emoji
+/// sequence and the variation selectors are shown: a name with one is a name.
+fn hides(c: char) -> bool {
+    matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{180e}'
+        | '\u{200b}'..='\u{200c}' | '\u{200e}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
+        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+}
+
+/// `text` as it is printed for a person: the control characters (C0 but a
+/// newline and a tab, DEL, C1: the escape that starts a sequence of the
+/// terminal among them) and the characters that are invisible or reorder text are written as escapes.  A newline is
+/// the text's own: the messages of the engine that have several lines keep
+/// them, and a name that is not the engine's own (a file of a container, a line
+/// the runtime printed) is put in with [`printable_line`] where it is put in.
+/// Text that has none of these is as it was.
 pub fn printable(text: &str) -> std::borrow::Cow<'_, str> {
-    let hidden = |c: char| {
-        matches!(c,
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
-            | '\u{2066}'..='\u{2069}' | '\u{feff}')
-    };
-    let last = text.char_indices().last().map(|(i, _)| i);
-    let shown = |(i, c): (usize, char)| {
-        !hidden(c) && (!c.is_control() || c == '\t' || (c == '\n' && Some(i) == last))
-    };
-    if text.char_indices().all(shown) {
+    let shown = |c: char| !hides(c) && (!c.is_control() || c == '\t' || c == '\n');
+    if text.chars().all(shown) {
         return text.into();
     }
-    text.char_indices()
-        .map(|ic| match shown(ic) {
-            true => ic.1.to_string(),
-            false => ic.1.escape_default().to_string(),
+    text.chars()
+        .map(|c| match shown(c) {
+            true => c.to_string(),
+            false => c.escape_default().to_string(),
+        })
+        .collect::<String>()
+        .into()
+}
+
+/// `text`, a piece that is not the engine's (a name of a file of a container,
+/// a line of the runtime), for the middle of a line of a message: no newline
+/// either, so that it cannot make a line of its own that looks like an answer,
+/// and the backslash is written as two, so that a name that has `\n` typed in it
+/// is not taken for one with a newline.  Not applied twice (the second would
+/// double the backslashes of the first).
+pub fn printable_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let shown = |c: char| !hides(c) && !c.is_control() && c != '\\';
+    if text.chars().all(shown) {
+        return text.into();
+    }
+    text.chars()
+        .map(|c| match (c, shown(c)) {
+            ('\\', _) => "\\\\".to_string(),
+            (_, true) => c.to_string(),
+            (_, false) => c.escape_default().to_string(),
         })
         .collect::<String>()
         .into()
@@ -3100,26 +3126,55 @@ mod health_update_tests {
 
 #[cfg(test)]
 mod printable_tests {
-    use super::printable;
+    use super::{printable, printable_line};
 
     #[test]
-    fn the_controls_of_a_text_are_escaped_and_the_rest_is_as_it_was() {
+    fn the_controls_of_a_message_are_escaped_and_its_lines_are_its_own() {
         assert_eq!(
-            printable("a file: etc/passwd\ttwo\n"),
-            "a file: etc/passwd\ttwo\n"
+            printable("a file: etc/passwd\ttwo\nline two\n"),
+            "a file: etc/passwd\ttwo\nline two\n"
         );
         assert_eq!(printable("x\u{1b}[31mred\u{7}"), "x\\u{1b}[31mred\\u{7}");
         assert_eq!(printable("c1\u{9b}m del\u{7f}"), "c1\\u{9b}m del\\u{7f}");
-        assert_eq!(printable("ünïcode ✓ 日本"), "ünïcode ✓ 日本");
-        // a newline inside is not a line of its own
-        assert_eq!(printable("name\nError: fake\n"), "name\\nError: fake\n");
-        // the marks that turn the text round, and those that are not seen
         assert_eq!(
-            printable("a\u{202e}b\u{2066}c\u{200b}d\u{feff}"),
-            "a\\u{202e}b\\u{2066}c\\u{200b}d\\u{feff}"
+            printable("ünïcode ✓ 日本 👩\u{200d}👩\u{fe0f}"),
+            "ünïcode ✓ 日本 👩\u{200d}👩\u{fe0f}"
         );
-        // (escaped once is as it is escaped)
-        let once = printable("x\u{1b}y").into_owned();
-        assert_eq!(printable(&once), once);
+        for hidden in [
+            '\u{202e}',
+            '\u{2066}',
+            '\u{200b}',
+            '\u{feff}',
+            '\u{061c}',
+            '\u{2060}',
+            '\u{00ad}',
+            '\u{e0041}',
+            '\u{fff9}',
+            '\u{180e}',
+        ] {
+            let shown = printable(&format!("a{hidden}b")).into_owned();
+            assert!(!shown.contains(hidden), "{hidden:?}");
+        }
+    }
+
+    #[test]
+    fn a_piece_that_is_not_the_engines_has_no_line_of_its_own() {
+        assert_eq!(printable_line("a/b c.txt ✓"), "a/b c.txt ✓");
+        // a backslash is written as two, always
+        assert_eq!(printable_line("C:\\dir"), "C:\\\\dir");
+        let hostile = printable_line("name\nError: forged\u{1b}[31m\\n").into_owned();
+        assert!(
+            !hostile.contains('\n') && !hostile.contains('\u{1b}'),
+            "{hostile}"
+        );
+        // (a newline that was there and a `\n` that was typed are not the same)
+        assert_ne!(printable_line("a\nb"), printable_line("a\\nb"));
+        // the lines of a message made of two such pieces stay two lines
+        let message = format!(
+            "{}\n{}",
+            printable_line("one\ntwo"),
+            printable_line("three")
+        );
+        assert_eq!(message.lines().count(), 2);
     }
 }

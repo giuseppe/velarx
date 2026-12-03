@@ -332,7 +332,7 @@ pub fn run(cmd: SecretCommands, client: &EngineClient) -> anyhow::Result<()> {
                     Err(e) => Err(e),
                 },
                 |n, e| {
-                    eprintln!("Error: {n}: {e}");
+                    eprintln!("{}", crate::cli::error_line(format!("{n}: {e}")));
                     failed += 1;
                 },
             )?;

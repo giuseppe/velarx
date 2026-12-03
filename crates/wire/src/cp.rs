@@ -730,7 +730,7 @@ fn set_xattrs(
     rel: &Path,
 ) -> io::Result<()> {
     for (name, value) in xattrs {
-        let shown = String::from_utf8_lossy(name);
+        let xname = String::from_utf8_lossy(name);
         let name = OsStr::from_bytes(name);
         let flags = rustix::fs::XattrFlags::empty();
         let r = if follow {
@@ -744,15 +744,12 @@ fn set_xattrs(
                 if e == rustix::io::Errno::NOTSUP
                     || (e == rustix::io::Errno::PERM && !rustix::process::geteuid().is_root()) =>
             {
-                tracing::warn!(
-                    "the xattr `{shown}` of `/{}` is not set: {e}",
-                    rel.display()
-                );
+                tracing::warn!("the xattr `{xname}` of `/{}` is not set: {e}", shown(&rel));
             }
             Err(e) => {
                 return Err(io::Error::new(
                     io::Error::from(e).kind(),
-                    format!("setting the xattr `{shown}` of `/{}`: {e}", rel.display()),
+                    format!("setting the xattr `{xname}` of `/{}`: {e}", shown(&rel)),
                 ))
             }
         }
@@ -788,6 +785,13 @@ pub type CopyUp<'a> = &'a dyn Fn(&Path, BorrowedFd<'_>) -> io::Result<()>;
 /// The directory below `base` that holds the entry `rel`, its missing
 /// directories created (`made` is told of each); returns it and the last
 /// component.
+/// A path of the archive or of the tree for the middle of a message: the name
+/// of a file of a container is not the engine's, and a newline or a sequence of
+/// the terminal in it must not reach the person that reads the error.
+fn shown(path: &Path) -> String {
+    velarx_proto::engine::printable_line(&path.to_string_lossy()).into_owned()
+}
+
 fn parent_dir(
     base: BorrowedFd<'_>,
     rel: &Path,
@@ -796,14 +800,14 @@ fn parent_dir(
 ) -> io::Result<(OwnedFd, OsString)> {
     let name = rel
         .file_name()
-        .ok_or_else(|| invalid(format!("invalid path `{}`", rel.display())))?
+        .ok_or_else(|| invalid(format!("invalid path `{}`", shown(&rel))))?
         .to_owned();
     let mut cur = rustix::io::fcntl_dupfd_cloexec(base, 0)?;
     if let Some(parent) = rel.parent() {
         let mut at = PathBuf::new();
         for c in parent.components() {
             let Component::Normal(c) = c else {
-                return Err(invalid(format!("invalid path `{}`", rel.display())));
+                return Err(invalid(format!("invalid path `{}`", shown(&rel))));
             };
             at.push(c);
             cur = match open_dir_beneath(&cur, c) {
@@ -824,7 +828,7 @@ fn parent_dir(
 
 /// The path of an entry below the destination, its first component renamed.
 fn entry_path(raw: &Path, rename: &HashMap<String, String>) -> io::Result<PathBuf> {
-    let bad = || invalid(format!("invalid path in the archive: {}", raw.display()));
+    let bad = || invalid(format!("invalid path in the archive: {}", shown(&raw)));
     let mut rel = PathBuf::new();
     let mut depth = 0;
     for c in raw.components() {
@@ -868,7 +872,7 @@ fn make_room(
             io::ErrorKind::AlreadyExists,
             format!(
                 "error creating \"/{}\": cannot overwrite directory with {kind}: file exists",
-                rel.display()
+                shown(&rel)
             ),
         )),
         Ok(_) => unlinkat(dir, name, AtFlags::empty()).map_err(io::Error::from),
@@ -896,7 +900,7 @@ fn set_link_times(dir: &OwnedFd, name: &OsStr, stamp: &Timestamps) -> io::Result
 /// and Docker's extraction).
 pub fn extract<R: Read>(r: R, base: BorrowedFd<'_>, opts: &ExtractOptions) -> io::Result<()> {
     for (rel, kind) in extract_with(r, base, opts, &|_, _| Ok(()))? {
-        tracing::warn!("cp: entry {} of type {kind:?} skipped", rel.display());
+        tracing::warn!("cp: entry {} of type {kind:?} skipped", shown(&rel));
     }
     Ok(())
 }
@@ -962,7 +966,7 @@ pub fn extract_with<R: Read>(
                 }
                 let hidden = OsStr::from_bytes(hidden);
                 if hidden.is_empty() || hidden == "." || hidden == ".." {
-                    return Err(invalid(format!("invalid whiteout `{}`", rel.display())));
+                    return Err(invalid(format!("invalid whiteout `{}`", shown(&rel))));
                 }
                 if opts.whiteouts == Whiteouts::Remove {
                     match remove_tree_at(&dir, hidden) {
@@ -986,9 +990,7 @@ pub fn extract_with<R: Read>(
             if entry.header().entry_type() == tar::EntryType::Link {
                 let target = entry
                     .link_name()?
-                    .ok_or_else(|| {
-                        invalid(format!("hard link `{}` without target", rel.display()))
-                    })?
+                    .ok_or_else(|| invalid(format!("hard link `{}` without target", shown(&rel))))?
                     .into_owned();
                 let target = entry_path(&target, &opts.rename)?;
                 let (tdir, tname) = parent_dir(base, &target, opts.owner, made)?;
@@ -1034,7 +1036,7 @@ pub fn extract_with<R: Read>(
                             io::ErrorKind::AlreadyExists,
                             format!(
                                 "error creating \"/{}\": cannot overwrite non-directory with a directory: file exists",
-                                rel.display()
+                                shown(&rel)
                             ),
                         ))
                     }
@@ -1142,7 +1144,7 @@ pub fn extract_with<R: Read>(
                 {
                     tracing::warn!(
                         "cp: the device 0:0 `/{}` of the layer is skipped: it would be a whiteout",
-                        rel.display()
+                        shown(&rel)
                     );
                     continue;
                 }
@@ -1160,7 +1162,7 @@ pub fn extract_with<R: Read>(
                     {
                         tracing::warn!(
                             "cp: the device `/{}` of the layer is not made here: {e}",
-                            rel.display()
+                            shown(&rel)
                         );
                         continue;
                     }
@@ -1204,7 +1206,7 @@ pub fn extract_with<R: Read>(
                     let target = entry
                         .link_name()?
                         .ok_or_else(|| {
-                            invalid(format!("hard link `{}` without target", rel.display()))
+                            invalid(format!("hard link `{}` without target", shown(&rel)))
                         })?
                         .into_owned();
                     let target = entry_path(&target, &opts.rename)?;
@@ -2254,6 +2256,38 @@ mod tests {
                 assert_eq!(mode, want, "mask_setid {mask_setid}");
             }
         });
+    }
+
+    /// The name of a file of the archive in the text of an error is a piece of
+    /// one line with no sequence of the terminal in it, in an extraction that the
+    /// command line makes of what a container holds.
+    #[test]
+    fn the_name_of_an_entry_in_an_error_has_no_line_and_no_escape() {
+        let hostile = "..\u{1b}]0;PWNED\u{7}\nError: forged line";
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_size(1);
+        h.set_cksum();
+        // (a name that cannot be made by the library: the bytes of the entry)
+        let mut raw = [0u8; 100];
+        raw[..hostile.len().min(99)].copy_from_slice(&hostile.as_bytes()[..hostile.len().min(99)]);
+        h.as_old_mut().name = raw;
+        h.set_cksum();
+        b.append(&h, &b"x"[..]).unwrap();
+        let tar = b.into_inner().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let fd = dir_fd(d.path());
+        let mut messages = Vec::new();
+        match extract(&tar[..], fd.as_fd(), &ExtractOptions::default()) {
+            Ok(()) => {}
+            Err(e) => messages.push(e.to_string()),
+        }
+        for m in messages {
+            assert!(
+                !m.contains('\u{1b}') && !m.contains('\u{7}') && !m.contains('\n'),
+                "{m:?}"
+            );
+        }
     }
 
     /// Files that are one file (hard links) are one entry and links to it.

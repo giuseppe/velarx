@@ -52,7 +52,7 @@ pub(super) fn each_container(
         return Ok(());
     };
     for e in errors {
-        eprintln!("Error: {e}");
+        eprintln!("{}", crate::cli::error_line(format!("{e}")));
     }
     Err(cli::run::Failed {
         status: 125,
@@ -762,7 +762,10 @@ pub(super) fn run_container_command(
                 }
                 let code = client.finish_exec(&session)?;
                 if timeout.is_some() && code == 124 {
-                    eprintln!("Error: the command timed out");
+                    eprintln!(
+                        "{}",
+                        crate::cli::error_line(format!("the command timed out"))
+                    );
                 }
                 exit_with(code);
             }
@@ -790,7 +793,10 @@ pub(super) fn run_container_command(
                 println!("{}", result.session_id);
             }
             if timeout.is_some() && result.exit_code == 124 {
-                eprintln!("Error: the command timed out");
+                eprintln!(
+                    "{}",
+                    crate::cli::error_line(format!("the command timed out"))
+                );
             }
             exit_with(result.exit_code);
         }

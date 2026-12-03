@@ -353,7 +353,7 @@ pub(super) fn run_pod_command(cmd: PodCommands, inv: &Invocation<'_>) -> anyhow:
                         .map(|()| println!("{pod}"))
                 },
                 |_, e| {
-                    eprintln!("Error: {e}");
+                    eprintln!("{}", crate::cli::error_line(format!("{e}")));
                     failed = true;
                 },
             )?;
@@ -446,7 +446,7 @@ pub(super) fn run_pod_command(cmd: PodCommands, inv: &Invocation<'_>) -> anyhow:
                 Ok(p) => pod_ids(&client, p),
                 // (podman's status for no pod to remove)
                 Err(e) if targets.latest && e.to_string() == "no such pod" => {
-                    eprintln!("Error: no such pod");
+                    eprintln!("{}", crate::cli::error_line(format!("no such pod")));
                     exit_with(1);
                 }
                 Err(e) => return Err(e),
@@ -661,7 +661,7 @@ fn each_pod(
         pods,
         |pod| op(pod).map(|()| println!("{pod}")),
         |_, e| {
-            eprintln!("Error: {e}");
+            eprintln!("{}", crate::cli::error_line(format!("{e}")));
             failed = true;
         },
     )?;

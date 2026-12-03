@@ -99,17 +99,24 @@ fn exit_on_error(result: anyhow::Result<()>) -> anyhow::Result<()> {
         if let Some(client::ClientError::Interrupted(sig)) = e.downcast_ref() {
             std::process::exit(128 + sig);
         }
-        // (an error that only repeats its cause says it once)
-        let mut texts: Vec<String> = e.chain().map(|c| c.to_string()).collect();
-        texts.dedup();
-        if texts.len() == 1 {
-            eprintln!("Error: {}", texts[0]);
-        } else {
-            eprintln!("Error: {e:?}");
-        }
+        eprintln!("{}", error_message(&e));
         std::process::exit(error_status(&e));
     }
     Ok(())
+}
+
+/// The line of the error as the command prints it: `Error: ` and its text
+/// (once, if it only repeats its cause), with the controls of what a container
+/// or an image put in a name escaped.
+fn error_message(e: &anyhow::Error) -> String {
+    // (an error that only repeats its cause says it once)
+    let mut texts: Vec<String> = e.chain().map(|c| c.to_string()).collect();
+    texts.dedup();
+    if texts.len() == 1 {
+        crate::cli::error_line(&texts[0])
+    } else {
+        crate::cli::error_line(format!("{e:?}"))
+    }
 }
 
 fn error_status(e: &anyhow::Error) -> i32 {
@@ -1131,5 +1138,44 @@ mod tests {
         assert!(names.contains(&"secret.env".to_string()), "{names:?}");
         let missing = d.path().join("nonexistent-ignore");
         assert!(context_tar(p, Some(&missing), Vec::new(), &[], &[], &mut Vec::new()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod error_message_tests {
+    use super::error_message;
+
+    /// A file name of a container in the text of an error never reaches the
+    /// terminal as a sequence, whatever error it is in, and a name put in the way
+    /// the engine puts them in (`printable_line`) is no line of its own either.
+    #[test]
+    fn a_hostile_name_makes_neither_a_sequence_nor_a_line() {
+        let name = "evil\u{1b}]0;PWNED\u{7}\u{1b}[31mRED\nError: forged line";
+        let embedded = velarx_proto::engine::printable_line(name);
+        for e in [
+            anyhow::anyhow!("copying {name}: file exists"),
+            anyhow::anyhow!("a").context(format!("while {name}")),
+        ] {
+            let line = error_message(&e);
+            assert!(line.starts_with("Error: "), "{line}");
+            assert!(
+                !line.contains('\u{1b}') && !line.contains('\u{7}'),
+                "{line:?}"
+            );
+        }
+        for e in [
+            anyhow::anyhow!("copying {embedded}: file exists"),
+            anyhow::anyhow!("a").context(format!("while {embedded}")),
+        ] {
+            let line = error_message(&e);
+            assert!(
+                !line.lines().any(|l| l.starts_with("Error: forged")),
+                "{line:?}"
+            );
+            assert!(
+                line.lines().filter(|l| l.starts_with("Error:")).count() == 1,
+                "{line:?}"
+            );
+        }
     }
 }

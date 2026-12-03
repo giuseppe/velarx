@@ -479,12 +479,23 @@ fn try_parse_with(
     Cli::from_arg_matches_mut(&mut matches)
 }
 
+/// The line of an error as it is printed: `Error: ` and the text with its
+/// controls escaped (`velarx_proto::engine::printable`).  Every `Error:` line of
+/// the command line is made by this, once: the text may hold the name of a file
+/// of a container or an image.
+pub(crate) fn error_line(text: impl std::fmt::Display) -> String {
+    format!(
+        "Error: {}",
+        velarx_proto::engine::printable(&text.to_string())
+    )
+}
+
 pub fn parse() -> Cli {
     print_version_if_asked(&std::env::args_os().collect::<Vec<_>>());
     let args = match podman_layout(std::env::args_os().collect()) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("Error: {e}");
+            eprintln!("{}", crate::cli::error_line(format!("{e}")));
             std::process::exit(125);
         }
     };
@@ -517,18 +528,18 @@ pub fn parse() -> Cli {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(why) => {
-                            eprintln!("Error: {why}");
+                            eprintln!("{}", crate::cli::error_line(format!("{why}")));
                             std::process::exit(125);
                         }
                     }
                 }
                 if let Some(words) = layout::go_operand_error(&e, &args) {
-                    eprintln!("Error: {words}");
+                    eprintln!("{}", crate::cli::error_line(format!("{words}")));
                     std::process::exit(125);
                 }
                 let typed: Vec<_> = std::env::args_os().collect();
                 if let Some(words) = layout::go_flag_error(&e, &args, &typed) {
-                    eprintln!("Error: {words}");
+                    eprintln!("{}", crate::cli::error_line(format!("{words}")));
                     std::process::exit(125);
                 }
                 let _ = e.print();
@@ -543,7 +554,10 @@ pub fn parse() -> Cli {
         cli.global.hooks_dir.append(&mut extra.hooks_dir);
     }
     if cli.global.signature_policy.is_some() && !takes_signature_policy(&cli.command) {
-        eprintln!("Error: unknown flag: --signature-policy");
+        eprintln!(
+            "{}",
+            crate::cli::error_line(format!("unknown flag: --signature-policy"))
+        );
         std::process::exit(125);
     }
     // (before they are exported: the settings of the files)
@@ -565,12 +579,15 @@ pub fn parse() -> Cli {
     match out {
         Some(Ok(f)) => {
             if let Err(e) = rustix::stdio::dup2_stdout(&f) {
-                eprintln!("Error: redirecting the output: {e}");
+                eprintln!(
+                    "{}",
+                    crate::cli::error_line(format!("redirecting the output: {e}"))
+                );
                 std::process::exit(125);
             }
         }
         Some(Err(e)) => {
-            eprintln!("Error: {e}");
+            eprintln!("{}", crate::cli::error_line(format!("{e}")));
             std::process::exit(125);
         }
         None => {}
@@ -578,7 +595,10 @@ pub fn parse() -> Cli {
     // podman --remote (or --url) has no flags of the engine
     if cli.global.remote || cli.global.url.is_some() {
         if let Some(flag) = engine_only_flag(&cli.global) {
-            eprintln!("Error: unknown flag: {flag}");
+            eprintln!(
+                "{}",
+                crate::cli::error_line(format!("unknown flag: {flag}"))
+            );
             std::process::exit(125);
         }
     }
@@ -595,7 +615,7 @@ pub fn parse() -> Cli {
             match socket_of_host(&url) {
                 Ok(p) => cli.global.socket = Some(p),
                 Err(e) => {
-                    eprintln!("Error: --url: {e}");
+                    eprintln!("{}", crate::cli::error_line(format!("--url: {e}")));
                     std::process::exit(125);
                 }
             }
@@ -620,7 +640,7 @@ pub fn parse() -> Cli {
             match socket_of_host(&v.to_string_lossy()) {
                 Ok(p) => cli.global.socket = Some(p),
                 Err(e) => {
-                    eprintln!("Error: VELARX_HOST: {e}");
+                    eprintln!("{}", crate::cli::error_line(format!("VELARX_HOST: {e}")));
                     std::process::exit(125);
                 }
             }
@@ -642,7 +662,7 @@ pub fn parse() -> Cli {
         match velarx_config::Config::load_or_default(&cli.global.config) {
             Ok(config) => cli.global.socket = Some(config.engine_socket()),
             Err(e) => {
-                eprintln!("Error: {e}");
+                eprintln!("{}", crate::cli::error_line(format!("{e}")));
                 std::process::exit(125);
             }
         }
@@ -737,7 +757,7 @@ fn engine_setting(global: &GlobalArgs) -> Option<&'static str> {
 fn export_global_options(global: &GlobalArgs) {
     use velarx_config as c;
     let refuse = |what: String| -> ! {
-        eprintln!("Error: {what}");
+        eprintln!("{}", crate::cli::error_line(format!("{what}")));
         std::process::exit(125);
     };
     if let Some(b) = &global.events_backend {

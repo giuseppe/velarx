@@ -1327,7 +1327,7 @@ impl OciRuntime {
             }
             return Err(RuntimeError::Runtime(format!(
                 "Failed to kill container: {}",
-                stderr
+                said(&stderr)
             )));
         }
         Ok(())
@@ -1345,7 +1345,7 @@ impl OciRuntime {
         if !output.status.success() {
             return Err(RuntimeError::Runtime(format!(
                 "resume: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                said(String::from_utf8_lossy(&output.stderr).trim())
             )));
         }
         Ok(())
@@ -1386,10 +1386,10 @@ impl OciRuntime {
         // the status file before the directory, and a delete that comes in
         // between says that the container does not exist while the directory is
         // still there: the other delete is waited for, a little.
-        let said = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        let told = String::from_utf8_lossy(&output.stderr).to_lowercase();
         // (a delete that is not forced does not meet another one: it is the
         // user's, and a container that is not there is what it says)
-        if force && !output.status.success() && said.contains("does not exist") {
+        if force && !output.status.success() && told.contains("does not exist") {
             for _ in 0..40 {
                 if !self.keeps(id) {
                     break;
@@ -1400,7 +1400,7 @@ impl OciRuntime {
         if !output.status.success() && self.keeps(id) {
             return Err(RuntimeError::Runtime(format!(
                 "Failed to delete container: {}",
-                String::from_utf8_lossy(&output.stderr)
+                said(&String::from_utf8_lossy(&output.stderr))
             )));
         }
         // (the groups of resctrl that the engine made for it, which the
@@ -1428,7 +1428,7 @@ impl OciRuntime {
             }
             return Err(RuntimeError::Runtime(format!(
                 "Failed to get state: {}",
-                stderr
+                said(&stderr)
             )));
         }
 
@@ -1553,6 +1553,16 @@ pub fn not_started_for(name: &str, message: &str) -> RuntimeError {
 
 /// The message of [`oci_error_for`], and whether the runtime says the
 /// command it was to run is not there.
+/// What the runtime said, for the middle of a message: each line of it with
+/// the controls and the newline-like of its text escaped (the runtime prints
+/// names and strings a container gave), the lines kept as lines.
+fn said(text: &str) -> String {
+    text.lines()
+        .map(|l| velarx_proto::engine::printable_line(l).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn oci_failure(name: &str, message: &str) -> (String, bool) {
     // what the monitor failed to set up before it ran the runtime is not the
     // runtime's word, and no command was missing
@@ -1581,7 +1591,7 @@ fn oci_failure(name: &str, message: &str) -> (String, bool) {
                 lower.contains("executable path is empty"),
             )
         };
-    (format!("{name}: {m}: {cause}"), command_missing)
+    (format!("{name}: {}: {cause}", said(m)), command_missing)
 }
 
 /// Drop the default mounts a mount of the user takes the place of, as
@@ -2076,6 +2086,23 @@ mod tests {
             // (a path names no table)
             assert_eq!(default.with_runtime(runsc, None).args(), ["--debug"]);
         });
+    }
+
+    /// The lines the runtime printed stay lines, and what a container put in
+    /// them (a name with a newline or a sequence of the terminal) is neither a
+    /// line nor a sequence.
+    #[test]
+    fn the_words_of_the_runtime_keep_their_lines_and_not_the_escapes_of_a_name() {
+        let two = oci_failure("crun", "line one\nline two");
+        assert_eq!(two.0.lines().count(), 2, "{}", two.0);
+        let hostile = oci_failure("crun", "open `a\u{1b}[31mb\nError: forged`: no\nsecond");
+        assert!(!hostile.0.contains('\u{1b}'), "{:?}", hostile.0);
+        // (a newline in what the runtime printed is a line of its words: its
+        // output cannot tell one inside a name from its own)
+        assert_eq!(hostile.0.lines().count(), 3, "{:?}", hostile.0);
+        // a backslash and an n that were typed are not a newline
+        let typed = oci_failure("crun", "open `a\\nb`: no");
+        assert!(typed.0.contains("a\\\\nb"), "{:?}", typed.0);
     }
 
     #[test]

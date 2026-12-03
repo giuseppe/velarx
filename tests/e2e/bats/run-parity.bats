@@ -1318,3 +1318,31 @@ deep_kept () {
     sh_ container rm -f pinf-tmpfs > /dev/null 2>&1
     umount "$t"
 }
+
+@test "a hostile file name in the error of a copy reaches the terminal as text, both ways" {
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot-cp
+    rm -rf "$r" "$WORKDIR/cph" "$WORKDIR/cpsrc"
+    mkdir -p "$r/bin" "$r/src"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
+    e2e_label_for_containers "$r"
+    evil=$(printf 'evil\033]0;PWNED\007\033[31mRED\nError: forged line')
+    echo data > "$r/src/$evil"
+    sh_ container create --name pincp-c --rootfs "$r" /bin/true > /dev/null
+    # container to host: a directory of that name where the file goes
+    mkdir -p "$WORKDIR/cph/dest/$evil"
+    out=$(sh_ container cp "pincp-c:/src/$evil" "$WORKDIR/cph/dest" 2>&1)
+    check "out: it fails" 125 $?
+    check "out: no escape reaches the terminal" 0 "$(printf '%s' "$out" | grep -c $'\033')"
+    check "out: no line of its own that looks like an answer" 0 "$(printf '%s\n' "$out" | grep -c '^Error: forged')"
+    # host to container: a directory of that name in the container
+    mkdir -p "$r/in/$evil"
+    mkdir -p "$WORKDIR/cpsrc"
+    echo x > "$WORKDIR/cpsrc/$evil"
+    out=$(sh_ container cp "$WORKDIR/cpsrc/$evil" "pincp-c:/in" 2>&1)
+    check "in: it fails" 125 $?
+    check "in: no escape reaches the terminal" 0 "$(printf '%s' "$out" | grep -c $'\033')"
+    check "in: no line of its own that looks like an answer" 0 "$(printf '%s\n' "$out" | grep -c '^Error: forged')"
+    sh_ container rm -f pincp-c > /dev/null 2>&1
+}

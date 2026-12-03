@@ -496,7 +496,7 @@ pub fn run(cmd: ManifestCommands, client: &EngineClient, access: &AccessFn) -> a
                     Ok(())
                 },
                 |l, e| {
-                    eprintln!("Error: {l}: {e}");
+                    eprintln!("{}", crate::cli::error_line(format!("{l}: {e}")));
                     failed = Some(e);
                 },
             )?;
