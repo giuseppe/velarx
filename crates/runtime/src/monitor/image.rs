@@ -1084,6 +1084,98 @@ mod imp {
             });
         }
 
+        /// The idmapped mount of a `--rootfs` is of the directory that was
+        /// checked, not of what its path names a moment later (the making of the
+        /// id mapping takes a child process): a path swapped for a link to
+        /// another directory in a loop never gives the mount of the other.
+        #[test]
+        fn an_idmapped_rootfs_is_the_directory_that_was_checked_whatever_the_path_becomes() {
+            velarx_base::testing::in_child(|| {
+                use std::os::unix::fs::MetadataExt;
+                if !rustix::process::geteuid().is_root()
+                    || !velarx_base::testing::private_namespace()
+                {
+                    eprintln!("SKIPPED: idmapped mounts need root");
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let (real, other, link) = (
+                    d.path().join("real"),
+                    d.path().join("other"),
+                    d.path().join("link"),
+                );
+                let (path, mounted) = (d.path().join("root"), d.path().join("mounted"));
+                std::fs::create_dir(&real).unwrap();
+                std::fs::create_dir(&other).unwrap();
+                std::fs::write(real.join("marker"), "real").unwrap();
+                std::fs::write(other.join("marker"), "other").unwrap();
+                std::fs::rename(&real, &path).unwrap();
+                let meta = std::fs::metadata(&path).unwrap();
+                let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
+                    "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": mounted,
+                }))
+                .unwrap();
+                let one = crate::container::IdMapping {
+                    container_id: 0,
+                    host_id: 0,
+                    size: 1,
+                };
+                let dir = crate::monitor::config::RootfsMount {
+                    path: path.clone(),
+                    overlay: false,
+                    uid_mappings: vec![one.clone()],
+                    gid_mappings: vec![one],
+                    identity: Some((meta.dev(), meta.ino())),
+                    stable: None,
+                };
+                // the path is the directory, a link to the other one, the
+                // directory, ... as fast as a process can
+                std::os::unix::fs::symlink(&other, &link).unwrap();
+                let (stop, swapped) = {
+                    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let (s2, p2, l2, o2) = (
+                        stop.clone(),
+                        path.clone(),
+                        link.clone(),
+                        d.path().join("hold"),
+                    );
+                    let t = std::thread::spawn(move || {
+                        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+                            // (the directory away, the link in its place, and back)
+                            if std::fs::rename(&p2, &o2).is_ok() {
+                                let _ = std::fs::rename(&l2, &p2);
+                                std::thread::sleep(std::time::Duration::from_micros(300));
+                                let _ = std::fs::rename(&p2, &l2);
+                                let _ = std::fs::rename(&o2, &p2);
+                            }
+                        }
+                    });
+                    (stop, t)
+                };
+                let mut mounts = 0;
+                for _ in 0..200 {
+                    match mount_rootfs_dir(&dir, &cfg) {
+                        Ok(()) => {
+                            mounts += 1;
+                            let seen = std::fs::read_to_string(mounted.join("marker")).unwrap();
+                            assert_eq!(seen, "real", "the mount is of the other directory");
+                            velarx_fuse::unmount_or_detach(&mounted);
+                        }
+                        // (refused: a link or no directory there at that moment, or
+                        // no idmapped mounts here)
+                        Err(e) if e.to_string().contains("idmapped mount") => {
+                            eprintln!("SKIPPED: {e}");
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                swapped.join().unwrap();
+                assert!(mounts > 0, "no mount was made");
+            });
+        }
+
         /// The bind of a `--rootfs` directory is private: the host's mount on
         /// the directory is not stacked on it, and its end takes nothing of the
         /// host's.
