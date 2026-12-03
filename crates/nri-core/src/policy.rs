@@ -52,7 +52,7 @@
 //!   sources are not judged here either.  The engine, after the plugins and
 //!   the hooks, looks up a source that is inside the data directory of a
 //!   volume in it when the container starts (and does what it does to it, `:U`
-//!   and `:z`, through the descriptor found), so a link put there by another
+//!   and `:z`, each on a descriptor looked up in the volume), so a link put there by another
 //!   container cannot lead the bind out of the volume; a source elsewhere is
 //!   the host's and stays as it is;
 //! - mounts: `bind` or `tmpfs`; a bind (the type, or the option `bind` or

@@ -841,7 +841,12 @@ inside" "$out"
     sleep 15
     check "A: the host's mount is there after the restarts and the end" 1 "$(mountpoint -q "$victim" && echo 1)"
     sh_ container rm -f pinl-a > /dev/null 2>&1
-    # C: the container makes a link of its own directory, and exits
+    # C: the container makes a link of its own directory, and exits.  The
+    # restart finds a link where the mount was; crun (as under podman) cannot
+    # copy a link over the directory the first run left at the destination, so
+    # the restart fails and the monitor ends: what is looked at is that the
+    # end of the monitor unmounts nothing through the link that was a mount
+    # point (the unit tests have the restart that reaches the link)
     sh_ container run -d --name pinl-c --restart on-failure:2 -v pinl:/vol -v "$vdir/sub:/d:rshared" -v "$vdir/d:/x:no-dereference" \
         "$IMAGE" sh -c "[ -L /vol/d ] || { mv /vol/d /vol/d.old; ln -s $victim /vol/d; }; sleep 1; exit 1" > /dev/null 2>&1
     for i in $(seq 1 40); do
@@ -875,7 +880,8 @@ inside" "$out"
     check "while it runs the container's mount is seen" 1 "$(sh_ container exec pinn-c grep -c ' /d/op ' /proc/mounts 2>&1)"
     sh_ container stop -t 0 pinn-c > /dev/null 2>&1
     check "the host's mount stays" 1 "$(mountpoint -q "$vdir/sub/op" && echo 1)"
-    check "no copy of the pin is left in the other namespace" 0 "$(nsenter -t $holder -m grep -c '/pin/' /proc/self/mountinfo)"
+    cid=$(id_of pinn-c)
+    check "no copy of the pin is left in the other namespace" 0 "$(nsenter -t $holder -m grep -c "/$cid/pin" /proc/self/mountinfo)"
     sh_ container rm -f pinn-c > /dev/null 2>&1
     kill $holder
     umount "$vdir/sub/op"
@@ -897,4 +903,67 @@ inside" "$out"
     umount "$vdir/sub/op" "$vdir/sub/cm"
     umount "$vdir/sub"
     sh_ volume rm -f pinn > /dev/null 2>&1
+}
+
+# host_deep DIR: the mounts two and three levels below DIR, the host's
+host_deep () {
+    mkdir -p "$1/op"
+    mount -t tmpfs t "$1/op"
+    mkdir "$1/op/x"
+    mount -t tmpfs t "$1/op/x"
+    mkdir "$1/op/x/y"
+    mount -t tmpfs t "$1/op/x/y"
+}
+# deep_kept DIR: how many of those mounts are still there
+deep_kept () {
+    local n=0 d
+    for d in op op/x op/x/y; do mountpoint -q "$1/$d" && n=$((n + 1)); done
+    echo $n
+}
+
+@test "the host's mounts at any depth below an rshared bind survive the stop, a restart, a pod's stop and the cleanup after a monitor that was killed" {
+    skip_unless_root
+    sh_ volume create pind > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pind)
+    mkdir -p "$vdir/sub"
+    mount --bind "$vdir/sub" "$vdir/sub"
+    mount --make-rshared "$vdir/sub"
+    host_deep "$vdir/sub"
+
+    sh_ container create --name pind-s -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+    sh_ container start pind-s > /dev/null 2>&1
+    check "stop: the container sees the deepest" 1 "$(sh_ container exec pind-s grep -c ' /d/op/x/y ' /proc/mounts 2>&1)"
+    sh_ container stop -t 0 pind-s > /dev/null 2>&1
+    check "stop: the host keeps the three mounts" 3 "$(deep_kept "$vdir/sub")"
+    sh_ container rm -f pind-s > /dev/null 2>&1
+
+    sh_ container run -d --name pind-r --restart on-failure:2 -v "$vdir/sub:/d:rshared" "$IMAGE" sh -c 'sleep 2; exit 1' > /dev/null 2>&1
+    sleep 15
+    check "restarts: the host keeps the three mounts" 3 "$(deep_kept "$vdir/sub")"
+    sh_ container rm -f pind-r > /dev/null 2>&1
+
+    sh_ pod create --name pind-pod > /dev/null
+    for n in 1 2; do
+        sh_ container create --name pind-p$n --pod pind-pod -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+        sh_ container start pind-p$n > /dev/null 2>&1
+    done
+    sh_ container stop -t 0 pind-p1 > /dev/null 2>&1
+    check "pod: the host keeps the three mounts" 3 "$(deep_kept "$vdir/sub")"
+    check "pod: the other container still sees the deepest" 1 "$(sh_ container exec pind-p2 grep -c ' /d/op/x/y ' /proc/mounts 2>&1)"
+    sh_ pod rm -f pind-pod > /dev/null 2>&1
+
+    # the monitor is killed, and the engine cleans up what it left
+    sh_ container create --name pind-k -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+    sh_ container start pind-k > /dev/null 2>&1
+    init=$(sh_ container inspect -f '{{.State.Pid}}' pind-k)
+    monitor=$(ps -o ppid= -p "$init" | tr -d ' ')
+    kill -9 "$monitor"
+    sleep 1
+    sh_ container stop -t 0 pind-k > /dev/null 2>&1
+    sh_ container rm -f pind-k > /dev/null 2>&1
+    check "killed monitor: the host keeps the three mounts" 3 "$(deep_kept "$vdir/sub")"
+
+    umount "$vdir/sub/op/x/y" "$vdir/sub/op/x" "$vdir/sub/op"
+    umount "$vdir/sub"
+    sh_ volume rm -f pind > /dev/null 2>&1
 }

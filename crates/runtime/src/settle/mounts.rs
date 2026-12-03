@@ -58,6 +58,12 @@ pub fn detach_mounts_below(dir: &Path) -> bool {
             return false;
         }
         before = mounts.len();
+        // (what a monitor in the namespace of the host left under a shared
+        // source is a peer of the host's mounts: they are taken out of the
+        // peer groups, the shallowest first, or the unmounts reach the host)
+        for point in mounts.iter().rev() {
+            velarx_fuse::leave_peers(point);
+        }
         for point in mounts {
             // (one that is busy goes when its last user does; one that is
             // hidden, or went with another, fails here; a link at the end
@@ -167,6 +173,43 @@ mod tests {
                 assert!(!is_mount_point(&x), "{x:?}");
                 assert!(!is_mount_point(&y), "{y:?}");
                 assert!(is_mount_point(&beside), "{beside:?}");
+            }
+        });
+    }
+
+    /// What a killed monitor left of a clone of a shared directory: the
+    /// mounts below it are peers of the host's, at every depth, and their
+    /// cleanup does not unmount the host's.
+    #[test]
+    fn the_cleanup_of_a_peer_clone_leaves_the_mounts_of_the_source() {
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::MountPropagationFlags as P;
+            use rustix::mount::{mount, mount_bind_recursive, mount_change, MountFlags};
+            if velarx_sys::namespace::unshare_user_mapped_to_root(
+                rustix::thread::UnshareFlags::NEWNS,
+            )
+            .is_err()
+            {
+                return;
+            }
+            mount_change("/", P::REC | P::PRIVATE).unwrap();
+            let d = tempfile::tempdir().unwrap();
+            let (src, pin) = (d.path().join("src"), d.path().join("pin"));
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&pin).unwrap();
+            let tmpfs = |at: &Path| mount("t", at, "tmpfs", MountFlags::empty(), None).unwrap();
+            tmpfs(&src);
+            mount_change(&src, P::SHARED).unwrap();
+            for deep in ["op", "op/x", "op/x/y"] {
+                fs::create_dir(src.join(deep)).unwrap();
+                tmpfs(&src.join(deep));
+            }
+            mount_bind_recursive(&src, &pin).unwrap();
+            assert!(is_mount_point(&pin.join("op/x/y")));
+            assert!(detach_mounts_below(&pin));
+            assert!(!is_mount_point(&pin));
+            for deep in ["op", "op/x", "op/x/y"] {
+                assert!(is_mount_point(&src.join(deep)), "{deep} of the source went");
             }
         });
     }

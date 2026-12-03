@@ -330,7 +330,9 @@ directories are the operator's.  Done that way:
   wants both on one mount, and one file system, and the engine says so when they
   are not);
 - `:U` (when the container is created and at every start) and `:z` and `:Z`:
-  on the descriptor found in the volume;
+  on a descriptor the engine looks up in the volume for the purpose (the
+  mount the monitor makes at the start is a second, separate look; neither
+  uses the path as it was typed);
 - a hostPath of type `DirectoryOrCreate` or `FileOrCreate` made by `velarx-kube`:
   each component is made below the data directory with `openat2`, and what is
   there must be a directory or a regular file as the type says; a `..` in the
@@ -341,7 +343,11 @@ The mount points of the pins are in directories of the bundle (`pin`, `subvol`)
 that are private mounts of their own, so nothing of a pin reaches another
 namespace, and the monitor never unmounts or changes the propagation of a
 mount point that is a link (a `no-dereference` pin is one, with the text the
-volume gave it).  The look is made again at every start and at every restart of a restart
+volume gave it).  At the end of a mount of a pin, whether the container stops, restarts or the
+monitor is killed and the engine cleans up what it left, the pin and everything
+mounted below it are taken out of their peer groups before they are unmounted:
+the mounts the host has below an `rshared` source, at any depth, survive the
+stop, the restart and the cleanup.  The look is made again at every start and at every restart of a restart
 policy, so a directory replaced while the container runs is what the next run
 sees, as with a bind by path.  The mount at `bundle/pin/N` is a clone of the
 source, so it shares the propagation of the source (`rshared` binds see what is

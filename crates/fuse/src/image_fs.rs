@@ -1236,19 +1236,25 @@ pub fn unmount_or_detach(path: &Path) {
     }
 }
 
-/// Take the mount at `path` out of its peer group (it is no mount: nothing).
-/// A mount that is a peer of another (a clone of a shared directory) takes
-/// the unmounts of what is under it to its peers, and what is under it came
-/// from them: unmounting it must not unmount what the host has.
 fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-fn leave_peers(path: &Path) {
+/// Take the mount at `path` and everything mounted below it out of their peer
+/// groups (it is no mount, or a link: nothing).  The clone of a shared
+/// directory is a peer of it, and so is each mount below it that came with the
+/// clone: unmounting what is under the clone takes the unmounts to the peers,
+/// at every depth, and what is there came from them.  Done at the end of a
+/// mount, not while it is used: what the mount sees and shows is its
+/// propagation.
+pub fn leave_peers(path: &Path) {
     if is_link(path) {
         return;
     }
-    let _ = rustix::mount::mount_change(path, rustix::mount::MountPropagationFlags::PRIVATE);
+    let _ = rustix::mount::mount_change(
+        path,
+        rustix::mount::MountPropagationFlags::PRIVATE | rustix::mount::MountPropagationFlags::REC,
+    );
 }
 
 /// Detach every mount stacked on `path` of this process's mount namespace
@@ -1387,14 +1393,25 @@ mod tests {
                 mount_bind_recursive(&src, &pin).unwrap();
                 std::fs::create_dir(src.join("op")).unwrap();
                 mount("t", src.join("op"), "tmpfs", MountFlags::empty(), None).unwrap();
-                assert!(velarx_sys::statmount::is_mount_point(&pin.join("op")).unwrap());
+                // (two and three levels below the source too: each of them
+                // came with the clone, and is a peer of the host's)
+                std::fs::create_dir(src.join("op/x")).unwrap();
+                mount("t", src.join("op/x"), "tmpfs", MountFlags::empty(), None).unwrap();
+                std::fs::create_dir(src.join("op/x/y")).unwrap();
+                mount("t", src.join("op/x/y"), "tmpfs", MountFlags::empty(), None).unwrap();
+                assert!(velarx_sys::statmount::is_mount_point(&pin.join("op/x/y")).unwrap());
                 if stale {
                     detach_stale(&pin).unwrap();
                 } else {
                     unmount_or_detach(&pin);
                 }
                 assert!(!velarx_sys::statmount::is_mount_point(&pin).unwrap());
-                assert!(velarx_sys::statmount::is_mount_point(&src.join("op")).unwrap());
+                for deep in ["op", "op/x", "op/x/y"] {
+                    assert!(
+                        velarx_sys::statmount::is_mount_point(&src.join(deep)).unwrap(),
+                        "{deep} of the source was unmounted"
+                    );
+                }
             });
         }
     }
