@@ -18,7 +18,11 @@ pub enum ContainerRoot<'a> {
     Writable(&'a Path),
     /// A bind of this directory (`--rootfs`): the root of the process is
     /// that directory.
-    Bind(&'a Path, Option<(u64, u64)>),
+    Bind(
+        &'a Path,
+        Option<(u64, u64)>,
+        Option<&'a velarx_runtime::fsdir::StableId>,
+    ),
 }
 
 impl<'a> ContainerRoot<'a> {
@@ -26,7 +30,7 @@ impl<'a> ContainerRoot<'a> {
     /// root file system the monitor of `mon_dir` made of its writable layer.
     pub fn of(rootfs: Option<&'a crate::container::RootfsDir>, mon_dir: &'a Path) -> Self {
         match rootfs.filter(|r| !r.overlay) {
-            Some(r) => Self::Bind(&r.path, r.identity),
+            Some(r) => Self::Bind(&r.path, r.identity, r.stable.as_ref()),
             None => Self::Writable(mon_dir),
         }
     }
@@ -36,13 +40,39 @@ impl<'a> ContainerRoot<'a> {
 /// directory of `--rootfs` as its root: a bind mount shares the inode of its
 /// source.  With the `identity` recorded when the container was made it is
 /// that inode, whatever the path names now (the directory may have been
-/// replaced while the container runs, and the device number is not stable);
-/// without one, the inode of what `dir` names.
-fn root_is_bind_of(root: &Path, dir: &Path, identity: Option<(u64, u64)>) -> io::Result<bool> {
+/// replaced while the container runs, and the device number is not stable); and
+/// as the inode of the root of a file system is the same in every file system of
+/// its kind (128 for xfs, 256 for btrfs, 2 for ext4: `/` of the host among
+/// them), it is on the file system that was recorded when that can be told
+/// (`stable`).  Without an identity, the inode of what `dir` names.
+fn root_is_bind_of(
+    root: &Path,
+    dir: &Path,
+    identity: Option<(u64, u64)>,
+    stable: Option<&velarx_runtime::fsdir::StableId>,
+) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let r = std::fs::metadata(root)?;
     Ok(match identity {
-        Some((_, ino)) => r.ino() == ino,
+        Some((_, ino)) => {
+            r.ino() == ino
+                && match stable {
+                    Some(saved) => {
+                        let fd = rustix::fs::openat(
+                            rustix::fs::CWD,
+                            root,
+                            rustix::fs::OFlags::PATH
+                                | rustix::fs::OFlags::DIRECTORY
+                                | rustix::fs::OFlags::CLOEXEC,
+                            rustix::fs::Mode::empty(),
+                        )?;
+                        saved
+                            .same_as(&velarx_runtime::fsdir::StableId::of(&fd))
+                            .is_ok()
+                    }
+                    None => true,
+                }
+        }
         None => {
             let d = std::fs::metadata(dir)?;
             (r.dev(), r.ino()) == (d.dev(), d.ino())
@@ -96,9 +126,12 @@ fn pin_if_container_process(pid: i32, root: ContainerRoot<'_>) -> io::Result<Opt
                 None => false,
             }
         }
-        ContainerRoot::Bind(dir, identity) => {
-            root_is_bind_of(Path::new(&format!("/proc/{pid}/root")), dir, identity)?
-        }
+        ContainerRoot::Bind(dir, identity, stable) => root_is_bind_of(
+            Path::new(&format!("/proc/{pid}/root")),
+            dir,
+            identity,
+            stable,
+        )?,
     };
     if !ours || !pidfd_alive(&pidfd)? {
         return Ok(None);
@@ -158,10 +191,12 @@ mod tests {
         // another process on this pid, and no process at all
         assert!(!container_process_runs(me, root).unwrap());
         assert!(!container_process_runs(i32::MAX, root).unwrap());
-        assert!(!container_process_runs(me, ContainerRoot::Bind(tmp.path(), None)).unwrap());
+        assert!(!container_process_runs(me, ContainerRoot::Bind(tmp.path(), None, None)).unwrap());
         // and the process whose root is the one of the container: this
         // one, for a container whose root is a bind of /
-        assert!(container_process_runs(me, ContainerRoot::Bind(Path::new("/"), None)).unwrap());
+        assert!(
+            container_process_runs(me, ContainerRoot::Bind(Path::new("/"), None, None)).unwrap()
+        );
         // with the identity recorded it is the directory of the container,
         // not what the path names now: another directory in its place does not
         // make the container not run, and the wrong inode is not its root
@@ -169,9 +204,39 @@ mod tests {
         let root = std::fs::metadata("/").unwrap();
         let elsewhere = Path::new("/nonexistent-replaced");
         let id = Some((root.dev() + 1, root.ino()));
-        assert!(container_process_runs(me, ContainerRoot::Bind(elsewhere, id)).unwrap());
+        assert!(container_process_runs(me, ContainerRoot::Bind(elsewhere, id, None)).unwrap());
+        // a file system that is not the one recorded, whose root has the same
+        // inode as `/` (the inode of the root of a file system is the same in
+        // every one of its kind): not the container's, the host's own process
+        let other = velarx_runtime::fsdir::StableId {
+            fsid: Some("uuid:not-this-one".into()),
+        };
+        let here = velarx_runtime::fsdir::StableId::of(
+            &rustix::fs::openat(
+                rustix::fs::CWD,
+                "/",
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap(),
+        );
+        let same_id = Some((root.dev(), root.ino()));
+        assert!(container_process_runs(
+            me,
+            ContainerRoot::Bind(Path::new("/"), same_id, Some(&here))
+        )
+        .unwrap());
+        if here.fsid.is_some() {
+            assert!(!container_process_runs(
+                me,
+                ContainerRoot::Bind(Path::new("/"), same_id, Some(&other))
+            )
+            .unwrap());
+        }
         let wrong = Some((root.dev(), root.ino() + 1));
-        assert!(!container_process_runs(me, ContainerRoot::Bind(Path::new("/"), wrong)).unwrap());
+        assert!(
+            !container_process_runs(me, ContainerRoot::Bind(Path::new("/"), wrong, None)).unwrap()
+        );
     }
 
     /// Only "no such process of the container" means it does not run: a
@@ -210,7 +275,9 @@ mod tests {
         let pid = std::process::id() as i32;
         let tmp = tempfile::tempdir().unwrap();
         assert!(pin_container_process(pid, ContainerRoot::Writable(tmp.path())).is_err());
-        assert!(pin_container_process(0, ContainerRoot::Bind(Path::new("/x"), None)).is_err());
+        assert!(
+            pin_container_process(0, ContainerRoot::Bind(Path::new("/x"), None, None)).is_err()
+        );
         let me = rustix::process::pidfd_open(
             rustix::process::Pid::from_raw(pid).unwrap(),
             rustix::process::PidfdFlags::empty(),
@@ -244,7 +311,7 @@ mod tests {
     fn a_bind_root_is_the_inode_of_its_directory() {
         let me = std::process::id();
         let root = format!("/proc/{me}/root");
-        assert!(root_is_bind_of(Path::new(&root), Path::new("/"), None).unwrap());
-        assert!(!root_is_bind_of(Path::new(&root), Path::new("/proc"), None).unwrap());
+        assert!(root_is_bind_of(Path::new(&root), Path::new("/"), None, None).unwrap());
+        assert!(!root_is_bind_of(Path::new(&root), Path::new("/proc"), None, None).unwrap());
     }
 }

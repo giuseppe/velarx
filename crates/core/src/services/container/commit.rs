@@ -325,6 +325,7 @@ mod commit_tests {
         config.rootfs = Some(velarx_runtime::container::RootfsDir {
             path: "/r".into(),
             identity: None,
+            stable: None,
             overlay: false,
             idmap: None,
             uid_mappings: Vec::new(),

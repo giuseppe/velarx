@@ -168,6 +168,19 @@ pub fn remove_link(path: &std::path::Path) -> io::Result<()> {
 /// removed and replaced by a link (to `/etc`, say) or by another directory is
 /// not the root file system of the container.
 pub fn open_same_dir(path: &std::path::Path, identity: Option<(u64, u64)>) -> io::Result<OwnedFd> {
+    open_same_dir_with(path, identity, None)
+}
+
+/// [`open_same_dir`] that also compares the file system (`stable`, when it was
+/// recorded and one can be told now): the inode of the root of a file system
+/// is the same in every file system of its kind (2 for ext4, 128 for xfs, 256
+/// for btrfs, 1 for tmpfs), so the inode alone takes a file system mounted in
+/// its place for the directory.
+pub fn open_same_dir_with(
+    path: &std::path::Path,
+    identity: Option<(u64, u64)>,
+    stable: Option<&StableId>,
+) -> io::Result<OwnedFd> {
     let fd = fs::openat2(
         fs::CWD,
         path,
@@ -195,7 +208,90 @@ pub fn open_same_dir(path: &std::path::Path, identity: Option<(u64, u64)>) -> io
             )));
         }
     }
+    if let Some(saved) = stable {
+        if let Err(why) = saved.same_as(&StableId::of(&fd)) {
+            return Err(io::Error::other(format!(
+                "{} is not the directory the container was made with ({why}); make the container again to use it",
+                path.display()
+            )));
+        }
+    }
     Ok(fd)
+}
+
+/// What tells the file system of a directory from another when its device
+/// number does not (that changes with the activation of a loop or a
+/// device-mapper device and, for btrfs, NFS, overlay and FUSE, with each
+/// mount): the UUID of the file system (`FS_IOC_GETFSUUID`), else its
+/// `f_fsid` (btrfs: one for each subvolume).  What is not told is none: it
+/// is not compared.  A tmpfs has a new UUID at each mount: a `--rootfs` on one
+/// is another directory after a remount, and is refused.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StableId {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fsid: Option<String>,
+}
+
+/// `struct fsuuid` of `FS_IOC_GETFSUUID`.
+#[repr(C)]
+struct FsUuid {
+    len: u8,
+    uuid: [u8; 16],
+}
+
+/// `_IOR(0x15, 1, struct fsuuid)`.
+const FS_IOC_GETFSUUID: libc::c_ulong = 0x8011_1501;
+
+impl StableId {
+    /// The id of the file system of the directory open as `fd`.
+    pub fn of(fd: &OwnedFd) -> Self {
+        let from_ioctl = || -> Option<String> {
+            // (a descriptor to ask with: an `O_PATH` one cannot)
+            let dir = fs::openat(
+                fd,
+                ".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
+            let mut arg = FsUuid {
+                len: 0,
+                uuid: [0; 16],
+            };
+            velarx_sys::ioctl::fill_arg(std::os::fd::AsFd::as_fd(&dir), FS_IOC_GETFSUUID, &mut arg)
+                .ok()?;
+            let len = usize::from(arg.len).min(16);
+            (len > 0 && arg.uuid[..len].iter().any(|b| *b != 0)).then(|| {
+                format!(
+                    "uuid:{}",
+                    arg.uuid[..len]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                )
+            })
+        };
+        let from_statfs = || -> Option<String> {
+            let st = fs::fstatfs(fd).ok()?;
+            let id = format!("{:?}", st.f_fsid);
+            // (none where the file system has none: zeroes)
+            (!id.contains("[0, 0]")).then(|| format!("fsid:{id}"))
+        };
+        StableId {
+            fsid: from_ioctl().or_else(from_statfs),
+        }
+    }
+
+    /// Whether `now` is the file system that was recorded in `self`; what is
+    /// not known on either side matches.
+    pub fn same_as(&self, now: &StableId) -> Result<(), &'static str> {
+        match (&self.fsid, &now.fsid) {
+            (Some(a), Some(b)) if a != b => {
+                Err("it is on another file system, or the same one mounted again where each mount is a new one, as a tmpfs")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -359,6 +455,36 @@ mod tests {
         assert!(target.is_dir());
         mountpoint(&target, false).unwrap();
         assert!(target.is_file());
+    }
+
+    #[test]
+    fn the_file_system_of_the_directory_is_told_and_compared() {
+        let d = tempfile::tempdir().unwrap();
+        let fd = open_same_dir(d.path(), None).unwrap();
+        let now = StableId::of(&fd);
+        // (the same file system: the same id, as the directory is opened again)
+        assert_eq!(now, StableId::of(&open_same_dir(d.path(), None).unwrap()));
+        let other = |id: &str| StableId {
+            fsid: Some(id.into()),
+        };
+        // an id that was recorded and is not the one now: refused, said
+        let saved = other("uuid:0123");
+        if now.fsid.is_some() {
+            let e = open_same_dir_with(d.path(), None, Some(&saved))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains("another file system") && e.contains("make the container again"),
+                "{e}"
+            );
+            // the same one: accepted
+            open_same_dir_with(d.path(), None, Some(&now)).unwrap();
+        }
+        // not recorded (a container of before), or not told: not compared
+        open_same_dir_with(d.path(), None, Some(&StableId::default())).unwrap();
+        assert_eq!(saved.same_as(&StableId::default()), Ok(()));
+        assert!(saved.same_as(&other("uuid:0124")).is_err());
+        assert_eq!(saved.same_as(&saved.clone()), Ok(()));
     }
 
     #[test]

@@ -369,7 +369,7 @@ mod imp {
         // The directory the container was made with, and no other: a path
         // that is a link now, or another directory, is refused, and the mount
         // is made of what was opened.
-        let held = crate::fsdir::open_same_dir(&dir.path, dir.identity)?;
+        let held = crate::fsdir::open_same_dir_with(&dir.path, dir.identity, dir.stable.as_ref())?;
         // (kept until the file system is mounted)
         let mut mapped = None;
         if !dir.uid_mappings.is_empty() {
@@ -1121,6 +1121,7 @@ mod imp {
                         uid_mappings: Vec::new(),
                         gid_mappings: Vec::new(),
                         identity: None,
+                        stable: None,
                     };
                     mount_rootfs_dir(&dir, &cfg).unwrap();
                     assert!(velarx_sys::statmount::is_mount_point(&rootfs.join("mnt")).unwrap());

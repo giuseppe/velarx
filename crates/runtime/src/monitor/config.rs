@@ -166,6 +166,9 @@ pub struct RootfsMount {
     /// The device and inode of the directory when the container was made.
     #[serde(default)]
     pub identity: Option<(u64, u64)>,
+    /// The file system of the directory when the container was made.
+    #[serde(default)]
+    pub stable: Option<crate::fsdir::StableId>,
 }
 
 /// A directory of a volume, looked up inside it (a link cannot lead out of

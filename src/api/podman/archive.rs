@@ -1213,6 +1213,7 @@ mod tests {
         let rootfs = |path: &str, overlay: bool| RootfsDir {
             path: path.into(),
             identity: None,
+            stable: None,
             overlay,
             idmap: None,
             uid_mappings: Vec::new(),

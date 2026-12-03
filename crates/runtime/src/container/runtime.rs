@@ -360,6 +360,10 @@ pub struct RootfsDir {
     /// later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<(u64, u64)>,
+    /// The file system of the directory when the container was made (see
+    /// [`crate::fsdir::StableId`]); not there for a container of before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable: Option<crate::fsdir::StableId>,
     #[serde(default)]
     pub overlay: bool,
     /// `idmap` or `idmap=uids=..;gids=..` as given
@@ -404,8 +408,12 @@ impl RootfsDir {
             return Err(format!("rootfs {} is not a directory", path.display()));
         }
         use std::os::unix::fs::MetadataExt;
+        let stable = crate::fsdir::open_same_dir(&path, None)
+            .ok()
+            .map(|fd| crate::fsdir::StableId::of(&fd));
         Ok(Self {
             identity: Some((meta.dev(), meta.ino())),
+            stable,
             path,
             overlay,
             idmap,
@@ -417,7 +425,7 @@ impl RootfsDir {
     /// The directory, open as a descriptor: the one the container was made
     /// with, not what the path names now.
     pub fn open(&self) -> std::io::Result<std::os::fd::OwnedFd> {
-        crate::fsdir::open_same_dir(&self.path, self.identity)
+        crate::fsdir::open_same_dir_with(&self.path, self.identity, self.stable.as_ref())
     }
 
     /// The passwd and group files of the directory, looked up in it.
