@@ -91,6 +91,10 @@ impl std::fmt::Display for Endpoint {
     }
 }
 
+/// The header of the frame that ends a download that failed: the length of
+/// the text of the error follows, then the text.
+const ERROR_FRAME: usize = u32::MAX as usize;
+
 /// The frames of a download, as the bytes they hold.  A pipe that ends
 /// before the empty frame is a download that was cut: a read error.
 struct Frames {
@@ -114,6 +118,18 @@ impl Read for Frames {
             let mut head = [0u8; 4];
             self.pipe.read_exact(&mut head).map_err(|_| cut())?;
             self.left = u32::from_be_bytes(head) as usize;
+            if self.left == ERROR_FRAME {
+                // the engine could not go on: why, as the error of the read
+                let mut len = [0u8; 4];
+                self.pipe.read_exact(&mut len).map_err(|_| cut())?;
+                let len = (u32::from_be_bytes(len) as usize).min(MAX_FRAME);
+                let mut text = vec![0u8; len];
+                self.pipe.read_exact(&mut text).map_err(|_| cut())?;
+                self.done = true;
+                return Err(std::io::Error::other(
+                    String::from_utf8_lossy(&text).into_owned(),
+                ));
+            }
             if self.left == 0 {
                 self.done = true;
                 return Ok(0);
@@ -3907,5 +3923,48 @@ mod tests {
             });
             assert!(!matches!(e, ClientError::Request(_)), "{name}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn frames(bytes: &[u8]) -> Frames {
+        let (r, w) = std::io::pipe().unwrap();
+        let mut w = std::fs::File::from(std::os::fd::OwnedFd::from(w));
+        w.write_all(bytes).unwrap();
+        drop(w);
+        Frames {
+            pipe: std::fs::File::from(std::os::fd::OwnedFd::from(r)),
+            left: 0,
+            done: false,
+        }
+    }
+
+    #[test]
+    fn a_download_that_failed_says_why() {
+        let text = b"the --rootfs is gone";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(b"ab");
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        bytes.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(text);
+        let mut got = Vec::new();
+        let e = frames(&bytes).read_to_end(&mut got).unwrap_err();
+        assert_eq!(e.to_string(), "the --rootfs is gone");
+        // (a download that ends with the empty frame is whole, one that stops is cut)
+        let mut whole = 1u32.to_be_bytes().to_vec();
+        whole.push(b'x');
+        whole.extend_from_slice(&0u32.to_be_bytes());
+        let mut out = Vec::new();
+        frames(&whole).read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"x");
+        let e = frames(&1u32.to_be_bytes())
+            .read_to_end(&mut out)
+            .unwrap_err();
+        assert!(e.to_string().contains("stopped before the end"), "{e}");
     }
 }

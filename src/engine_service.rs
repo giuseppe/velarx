@@ -1460,7 +1460,9 @@ impl Engine {
 }
 
 /// The bytes of a download as frames, ended by the empty frame: a download
-/// that failed or stopped has no end, and the reader takes it for cut.
+/// that stopped has no end, and the reader takes it for cut; one that failed
+/// ends with a frame of length 0xFFFFFFFF, the length of the text of the error
+/// and the text.
 async fn write_frames(mut stream: crate::api::ops::ByteStream, mut sink: PipeSink) {
     use futures::StreamExt;
     use podman::stream::Sink;
@@ -1483,6 +1485,14 @@ async fn write_frames(mut stream: crate::api::ops::ByteStream, mut sink: PipeSin
             }
             Some(Err(e)) => {
                 debug!("a download ended with an error: {e}");
+                // (the reader is told why: the frame that is no length)
+                let text = e.to_string();
+                let text = &text.as_bytes()[..text.len().min(MAX_FRAME)];
+                let mut frame = Vec::with_capacity(8 + text.len());
+                frame.extend_from_slice(&u32::MAX.to_be_bytes());
+                frame.extend_from_slice(&(text.len() as u32).to_be_bytes());
+                frame.extend_from_slice(text);
+                let _ = sink.write_all(&frame).await;
                 return;
             }
             None => {
