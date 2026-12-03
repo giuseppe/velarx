@@ -94,8 +94,9 @@ pub(crate) enum Reach {
     /// To pull: the mirrors, then the registry; workers without credentials,
     /// which the fetcher answers for
     Pull,
-    /// To search: the registry itself
-    Search,
+    /// To search, or to read the destination of a push: the registry
+    /// itself, never a mirror
+    Own,
     /// To push: the registry itself, workers with the credentials of its
     /// endpoint
     Push,
@@ -296,7 +297,7 @@ impl RegistryService {
         };
         let target = match reach {
             Reach::Pull => client.target(&reference),
-            Reach::Search | Reach::Push => client.push_target(&reference),
+            Reach::Own | Reach::Push => client.push_target(&reference),
         }
         .map_err(failed)?;
         let host = target.endpoint.host.clone();
@@ -304,7 +305,7 @@ impl RegistryService {
             "{}|{repository}|{tls_verify}",
             match reach {
                 Reach::Pull => "pull",
-                Reach::Search => "search",
+                Reach::Own => "own",
                 Reach::Push => "push",
             }
         );
@@ -326,7 +327,7 @@ impl RegistryService {
             ),
             // the credentials stay with the fetcher and the worker of
             // each endpoint
-            Reach::Pull | Reach::Search => {
+            Reach::Pull | Reach::Own => {
                 let (specs, auth) = client.brokered_specs(&target).map_err(failed)?;
                 Pool::new_brokered(exe, specs, auth, self.pull.max_workers)
             }
@@ -420,7 +421,7 @@ impl RegistryCalls for RegistryService {
         limit: u64,
         out: &Out<Hit>,
     ) -> Result<(), RegistryError> {
-        let (pool, _) = self.remote_pool(&call, Reach::Search)?;
+        let (pool, _) = self.remote_pool(&call, Reach::Own)?;
         let cancelled = call.cancel.clone();
         let host = call.remote.repository.split('/').next().unwrap_or_default();
         let docker = matches!(host, "docker.io" | "index.docker.io");

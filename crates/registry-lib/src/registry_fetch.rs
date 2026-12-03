@@ -293,7 +293,11 @@ impl RegistryFetch {
                 repository,
                 scope.tls_verify.unwrap_or(true),
                 scope.access.as_deref().map(Vec::as_slice),
-                Reach::Pull,
+                if scope.mirrors {
+                    Reach::Pull
+                } else {
+                    Reach::Own
+                },
             )
             .map_err(failed)?;
         kept.insert(
@@ -1435,6 +1439,7 @@ mod tests {
             verity: false,
             source: Some("registry.invalid/r/app".into()),
             tls_verify: None,
+            mirrors: true,
             target: None,
             access: Some(access.to_vec().into()),
             idle: std::time::Duration::from_secs(1),
@@ -1570,6 +1575,7 @@ mod tests {
             verity: false,
             source: Some("registry.invalid/r/app".into()),
             tls_verify: None,
+            mirrors: true,
             target: None,
             access: None,
             idle: std::time::Duration::from_secs(1),
@@ -1741,6 +1747,7 @@ mod tests {
             verity: false,
             source: Some("registry.invalid/r/app".into()),
             tls_verify: None,
+            mirrors: true,
             target: None,
             access: None,
             idle: std::time::Duration::from_secs(1),

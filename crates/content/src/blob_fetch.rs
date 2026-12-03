@@ -207,6 +207,7 @@ mod tests {
             verity: false,
             source: None,
             tls_verify: None,
+            mirrors: true,
             target: None,
             access: None,
             idle: std::time::Duration::from_secs(30),

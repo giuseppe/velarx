@@ -73,6 +73,9 @@ pub struct Scoping<'a> {
     /// origin
     pub source: Option<&'a str>,
     pub tls_verify: Option<bool>,
+    /// A network origin is reached through its mirrors (default); not when
+    /// what is read is the state of the destination of a push
+    pub mirrors: bool,
     /// The origin the client opened, for an origin that is a path
     pub target: Option<OwnedFd>,
     /// The credentials, a sealed memory file
@@ -89,6 +92,7 @@ impl Scoping<'static> {
             verity: false,
             source: None,
             tls_verify: None,
+            mirrors: true,
             target: None,
             access: None,
             idle,
@@ -405,6 +409,7 @@ impl FetchConn {
             verity,
             source,
             tls_verify,
+            mirrors,
             target,
             access,
             idle,
@@ -424,6 +429,7 @@ impl FetchConn {
                 verity,
                 source,
                 tls_verify,
+                (!mirrors).then_some(false),
                 target,
                 access,
                 idle.as_millis() as u64,

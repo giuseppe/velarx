@@ -58,6 +58,10 @@ pub struct Scope {
     /// What the origin's transport names (`registry/name`, `oci:PATH`, ...)
     pub source: Option<String>,
     pub tls_verify: Option<bool>,
+    /// A network origin is reached through the mirrors registries.conf has
+    /// for it (default): not when the scope is the destination of a push,
+    /// whose own state is what is read
+    pub mirrors: bool,
     /// The origin the client opened, for an origin that is a path
     pub target: Option<Arc<File>>,
     /// The JSON of a `RegistryAccess`, from a sealed memory file
@@ -1033,7 +1037,11 @@ mod service {
         /// `GetInfo`.  `source`: what the origin's transport names
         /// (`registry/name`, `oci:PATH`, `oci-archive:`, `SCHEME://...`);
         /// absent for a fetcher that is not the origin.  `tls_verify`
-        /// (default yes) is how a network origin is reached.  `target`: the
+        /// (default yes) is how a network origin is reached; `mirrors`
+        /// (default yes) whether through its mirrors: no for what is read
+        /// of the destination of a push (the index of the referrers, the
+        /// manifest of the signatures it is about to extend), whose state
+        /// is the registry's own.  `target`: the
         /// origin the client opened, for an origin that is a path (a
         /// directory, or a file open for reading).  `access`: the
         /// credentials, a sealed memory file.  `idle_ms`: the most this
@@ -1044,6 +1052,7 @@ mod service {
             verity: bool,
             source: Option<String>,
             tls_verify: Option<bool>,
+            mirrors: Option<bool>,
             target: Option<u32>,
             access: Option<u32>,
             idle_ms: u64,
@@ -1065,6 +1074,7 @@ mod service {
                 verity,
                 source,
                 tls_verify,
+                mirrors: mirrors.unwrap_or(true),
                 target,
                 access,
                 idle,
@@ -2282,7 +2292,8 @@ mod tests {
     }
 
     async fn open(e: &FetchEndpoint) -> Result<Ack, FetcherError> {
-        e.open(Vec::new(), true, None, None, None, None, 1000).await
+        e.open(Vec::new(), true, None, None, None, None, None, 1000)
+            .await
     }
 
     /// The drop of a fetcher served by a thread of this process returns
@@ -2541,7 +2552,7 @@ mod tests {
     #[tokio::test]
     async fn a_descriptor_is_named_by_position_and_nothing_else_is_taken() {
         let e = endpoint();
-        let open = |fds, target, access| e.open(fds, true, None, None, target, access, 1000);
+        let open = |fds, target, access| e.open(fds, true, None, None, None, target, access, 1000);
         let nobody = open(vec![dir()], None, None).await;
         assert!(
             matches!(nobody, Err(FetcherError::InvalidArgument { .. })),

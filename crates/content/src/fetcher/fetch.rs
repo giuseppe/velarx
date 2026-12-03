@@ -493,6 +493,7 @@ mod proxy {
             verity: bool,
             source: Option<&str>,
             tls_verify: Option<bool>,
+            mirrors: Option<bool>,
             target: Option<u32>,
             access: Option<u32>,
             idle_ms: u64,

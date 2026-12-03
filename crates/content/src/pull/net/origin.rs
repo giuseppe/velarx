@@ -60,6 +60,7 @@ impl PathOrigin {
             verity,
             source: Some(source),
             tls_verify: None,
+            mirrors: true,
             target: Some(target),
             access: None,
             idle: origin.idle(),
@@ -152,6 +153,9 @@ pub struct OriginNet {
     via: Via,
     repository: String,
     tls_verify: bool,
+    /// The registry is reached through its mirrors (the pull of an image);
+    /// not when what is read is the state of the destination of a push
+    mirrors: bool,
     /// The credentials and certificates of the command, for the scope
     access: Option<Access>,
     /// fs-verity is enabled on the files of the process before they have
@@ -186,6 +190,7 @@ impl OriginNet {
             via: Via::Registry(origin),
             repository,
             tls_verify,
+            mirrors: true,
             access: None,
             verity: false,
             conn: Arc::default(),
@@ -200,6 +205,7 @@ impl OriginNet {
             via: Via::Path(path),
             repository: String::new(),
             tls_verify: false,
+            mirrors: true,
             access: None,
             verity: false,
             conn: Arc::default(),
@@ -220,6 +226,7 @@ impl OriginNet {
             via: Via::Transport(reach, idle),
             repository: location,
             tls_verify,
+            mirrors: true,
             access: None,
             verity: false,
             conn: Arc::default(),
@@ -267,6 +274,14 @@ impl OriginNet {
         self
     }
 
+    /// The scope reaches the registry itself, never through its mirrors:
+    /// what is read of the destination of a push (the manifest and the
+    /// index it extends) is its own state, not a copy of it.
+    pub fn without_mirrors(mut self) -> Self {
+        self.mirrors = false;
+        self
+    }
+
     /// The scope has fs-verity enabled on the files the process writes
     /// before they have their name.
     pub fn with_verity(mut self, verity: bool) -> Self {
@@ -305,6 +320,7 @@ impl OriginNet {
                 verity: self.verity,
                 source: Some(&self.repository),
                 tls_verify: Some(self.tls_verify),
+                mirrors: self.mirrors,
                 target: None,
                 access: Access::fds(self.access.as_ref()).into_iter().next(),
                 idle,

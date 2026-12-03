@@ -318,12 +318,16 @@ method GetInfo() -> (
 # `GetInfo`.  `source`: what the origin's transport names
 # (`registry/name`, `oci:PATH`, `oci-archive:`, `SCHEME://...`);
 # absent for a fetcher that is not the origin.  `tls_verify`
-# (default yes) is how a network origin is reached.  `target`: the
+# (default yes) is how a network origin is reached; `mirrors`
+# (default yes) whether through its mirrors: no for what is read
+# of the destination of a push (the index of the referrers, the
+# manifest of the signatures it is about to extend), whose state
+# is the registry's own.  `target`: the
 # origin the client opened, for an origin that is a path (a
 # directory, or a file open for reading).  `access`: the
 # credentials, a sealed memory file.  `idle_ms`: the most this
 # connection's calls stay silent.
-method Open(verity: bool, source: ?string, tls_verify: ?bool, target: ?int, access: ?int, idle_ms: int) -> ()
+method Open(verity: bool, source: ?string, tls_verify: ?bool, mirrors: ?bool, target: ?int, access: ?int, idle_ms: int) -> ()
 
 # Another connection with the scope of this one: the reply carries
 # its descriptor.
