@@ -163,6 +163,9 @@ pub struct RootfsMount {
     pub uid_mappings: Vec<crate::container::IdMapping>,
     #[serde(default)]
     pub gid_mappings: Vec<crate::container::IdMapping>,
+    /// The device and inode of the directory when the container was made.
+    #[serde(default)]
+    pub identity: Option<(u64, u64)>,
 }
 
 /// A directory of a volume, looked up inside it (a link cannot lead out of

@@ -50,6 +50,24 @@ fn open_process_root(pid: u32, rootfs: Option<&RootfsDir>, mon_dir: &Path) -> io
     open_container_root(pid, ContainerRoot::of(rootfs, mon_dir))
 }
 
+/// The ids of a directory as the container has them: `mount` maps the ids on
+/// the disk (first) to the ids of the parent namespace (second), `userns` the
+/// ids of the container (first) to those of the parent namespace (second);
+/// the result maps the container's (first) to the disk's (second), as the
+/// translation of the owners of a read has them.
+fn compose(mount: &[(u32, u32, u32)], userns: &[(u32, u32, u32)]) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
+    for &(disk, parent, n) in mount {
+        for &(container, host, m) in userns {
+            let (lo, hi) = (parent.max(host), (parent + n).min(host + m));
+            if lo < hi {
+                out.push((container + (lo - host), disk + (lo - parent), hi - lo));
+            }
+        }
+    }
+    out
+}
+
 /// What a copy needs of a container.
 struct Target {
     /// The pid of a running container.
@@ -122,7 +140,7 @@ impl Target {
     ) -> ApiResult<Target> {
         let st = lifecycle::status(state, rec).await;
         let cfg = lifecycle::config_of(rec)?;
-        let maps = |m: &[velarx_wire::request::IdMapping]| {
+        let maps = |m: &[velarx_wire::request::IdMapping]| -> Vec<(u32, u32, u32)> {
             m.iter()
                 .map(|m| (m.container_id, m.host_id, m.size))
                 .collect()
@@ -177,9 +195,21 @@ impl Target {
             driver: state.container_service.storage().clone(),
             rootfs: cfg.rootfs.clone(),
             mon_dir: state.container_service.mon_dir(&rec.id),
-            ids: IdMaps {
-                uids: maps(&cfg.uid_mappings),
-                gids: maps(&cfg.gid_mappings),
+            ids: match cfg
+                .rootfs
+                .as_ref()
+                .filter(|d| d.idmap.is_some() && !d.uid_mappings.is_empty())
+            {
+                // (an idmapped directory shows its ids as the mapping of the
+                // mount makes them, and the container as those of its namespace)
+                Some(d) => IdMaps {
+                    uids: compose(&maps(&d.uid_mappings), &maps(&cfg.uid_mappings)),
+                    gids: compose(&maps(&d.gid_mappings), &maps(&cfg.gid_mappings)),
+                },
+                None => IdMaps {
+                    uids: maps(&cfg.uid_mappings),
+                    gids: maps(&cfg.gid_mappings),
+                },
             },
             user: cfg.user,
             image,
@@ -215,7 +245,7 @@ impl Target {
                     "the root file system of a container made with an overlay of its --rootfs is not read while it does not run",
                 ));
             }
-            return open_dir(&dir.path).map(Root::Process);
+            return dir.open().map(Root::Process);
         }
         let image = self
             .image
@@ -750,8 +780,27 @@ pub(crate) async fn export_of(state: &Arc<AppState>, name: &str) -> ApiResult<By
     let rec = lifecycle::resolve(state, name).await?;
     let (body, tx) = body_channel();
     // the root file system alone (its upper directory over its image): not
-    // the mounts of a running container
+    // the mounts of a running container.  One made with the overlay of a
+    // `--rootfs` has its files in a writable layer that is merged only in the
+    // mount of the container, and the root of its process is not read by the
+    // engine (as a copy out of it): it is refused, running or not.
+    if lifecycle::config_of(&rec)?
+        .rootfs
+        .as_ref()
+        .is_some_and(|d| d.overlay)
+    {
+        return Err(ApiError::internal(format!(
+            "exporting {name}: the root file system of a container made with an overlay of its --rootfs is not exported"
+        )));
+    }
     let target = Target::of(state, &rec, false).await?;
+    // (what can be told before the data starts is told now: an error in the
+    // stream is only a stream that stops)
+    if target.rootfs.is_some() {
+        target
+            .open()
+            .map_err(|e| ApiError::internal(format!("exporting {name}: {e}")))?;
+    }
     tokio::task::spawn_blocking(move || {
         let result = (|| -> io::Result<()> {
             let root = target.open()?;
@@ -974,6 +1023,18 @@ pub(crate) async fn show_mounted_of(state: &Arc<AppState>) -> ApiResult<Vec<(Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_ids_of_an_idmapped_directory_are_those_of_the_container() {
+        // the directory has root's files at 0, its mount maps 0.. to 100000..,
+        // and the container's 0.. is 100000.. too: the files are root's
+        let m = [(0, 100000, 65536)];
+        assert_eq!(super::compose(&m, &m), [(0, 0, 65536)]);
+        // a mapping of the container that starts later or is shorter
+        let u = [(1000, 101000, 100)];
+        assert_eq!(super::compose(&m, &u), [(1000, 1000, 100)]);
+        // ids of the mount that the container does not have are not there
+        assert!(super::compose(&[(0, 5, 10)], &m).is_empty());
+    }
     use super::*;
 
     #[tokio::test]
@@ -1150,6 +1211,7 @@ mod tests {
         // another
         let rootfs = |path: &str, overlay: bool| RootfsDir {
             path: path.into(),
+            identity: None,
             overlay,
             idmap: None,
             uid_mappings: Vec::new(),

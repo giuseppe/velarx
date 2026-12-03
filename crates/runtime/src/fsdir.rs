@@ -157,6 +157,43 @@ pub fn remove_link(path: &std::path::Path) -> io::Result<()> {
     }
 }
 
+/// The directory `path` as a descriptor that names it (`O_PATH`), when it is
+/// still the directory that was meant: the last name is not followed (a link
+/// put there is refused) and, when `identity` is given, the device and inode
+/// are those recorded.  The path of a `--rootfs` is made real when the
+/// container is made; a directory that was removed and replaced by a link
+/// (to `/etc`, say) is not the root file system of the container.
+pub fn open_same_dir(path: &std::path::Path, identity: Option<(u64, u64)>) -> io::Result<OwnedFd> {
+    let fd = fs::openat2(
+        fs::CWD,
+        path,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        fs::ResolveFlags::NO_MAGICLINKS,
+    )
+    .map_err(|e| match e {
+        // (a link, or a file, where the directory was)
+        Errno::NOTDIR | Errno::LOOP => io::Error::other(format!(
+            "{} is not the directory the container was made with (it was replaced)",
+            path.display()
+        )),
+        e => io::Error::new(
+            io::Error::from(e).kind(),
+            format!("{}: {e}", path.display()),
+        ),
+    })?;
+    if let Some(want) = identity {
+        let st = fs::fstat(&fd)?;
+        if (st.st_dev as u64, st.st_ino as u64) != want {
+            return Err(io::Error::other(format!(
+                "{} is not the directory the container was made with (it was replaced)",
+                path.display()
+            )));
+        }
+    }
+    Ok(fd)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +355,30 @@ mod tests {
         assert!(target.is_dir());
         mountpoint(&target, false).unwrap();
         assert!(target.is_file());
+    }
+
+    #[test]
+    fn a_directory_replaced_by_a_link_or_another_directory_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let m = std::fs::metadata(&root).unwrap();
+        let id = Some((m.dev(), m.ino()));
+        open_same_dir(&root, id).unwrap();
+        // replaced by a link to a directory of the host
+        std::fs::remove_dir(&root).unwrap();
+        symlink(d.path(), &root).unwrap();
+        let e = open_same_dir(&root, id).unwrap_err().to_string();
+        assert!(e.contains("replaced"), "{e}");
+        assert!(open_same_dir(&root, None).is_err());
+        // replaced by another directory
+        std::fs::remove_file(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let other = std::fs::metadata(&root).unwrap();
+        if (other.dev(), other.ino()) != (m.dev(), m.ino()) {
+            let e = open_same_dir(&root, id).unwrap_err().to_string();
+            assert!(e.contains("replaced"), "{e}");
+        }
     }
 }

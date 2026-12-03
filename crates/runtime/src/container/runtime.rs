@@ -355,6 +355,11 @@ pub struct TakenSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RootfsDir {
     pub path: std::path::PathBuf,
+    /// The device and inode of the directory when the container was made: it
+    /// is the directory the container uses, whatever the path is made of
+    /// later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<(u64, u64)>,
     #[serde(default)]
     pub overlay: bool,
     /// `idmap` or `idmap=uids=..;gids=..` as given
@@ -393,16 +398,26 @@ impl RootfsDir {
         }
         let path =
             std::fs::canonicalize(path).map_err(|e| format!("rootfs {}: {e}", path.display()))?;
-        if !path.is_dir() {
+        let meta =
+            std::fs::metadata(&path).map_err(|e| format!("rootfs {}: {e}", path.display()))?;
+        if !meta.is_dir() {
             return Err(format!("rootfs {} is not a directory", path.display()));
         }
+        use std::os::unix::fs::MetadataExt;
         Ok(Self {
+            identity: Some((meta.dev(), meta.ino())),
             path,
             overlay,
             idmap,
             uid_mappings: Vec::new(),
             gid_mappings: Vec::new(),
         })
+    }
+
+    /// The directory, open as a descriptor: the one the container was made
+    /// with, not what the path names now.
+    pub fn open(&self) -> std::io::Result<std::os::fd::OwnedFd> {
+        crate::fsdir::open_same_dir(&self.path, self.identity)
     }
 
     /// The passwd and group files of the directory, looked up in it.

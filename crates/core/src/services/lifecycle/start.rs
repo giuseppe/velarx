@@ -1195,6 +1195,7 @@ impl ContainerService {
                 overlay: d.overlay,
                 uid_mappings: d.uid_mappings.clone(),
                 gid_mappings: d.gid_mappings.clone(),
+                identity: d.identity,
             });
         if !mount_rootfs
             && rootfs_dir.is_none()

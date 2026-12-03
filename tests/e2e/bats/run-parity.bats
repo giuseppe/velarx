@@ -1155,3 +1155,41 @@ deep_kept () {
     check_match "in podman's words" "cannot commit a container that uses an exploded rootfs" "$out"
     sh_ container rm -f pinc-c > /dev/null 2>&1
 }
+
+@test "the export of an overlay --rootfs says what it cannot do before it starts, and one whose directory is gone says so" {
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot
+    mkdir -p "$r/bin"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
+    e2e_label_for_containers "$r"
+    sh_ container run -d --name pinz-o --rootfs "$r:O" /bin/sleep 100 > /dev/null
+    out=$(sh_ container export -o "$WORKDIR/pinz.tar" pinz-o 2>&1)
+    check "a running overlay rootfs is refused" 125 $?
+    check_match "in words" "overlay of its --rootfs" "$out"
+    sh_ container stop -t 0 pinz-o > /dev/null 2>&1
+    out=$(sh_ container export -o "$WORKDIR/pinz2.tar" pinz-o 2>&1)
+    check "and so is a stopped one" 125 $?
+    check_match "in words too" "overlay of its --rootfs" "$out"
+    sh_ container rm -f pinz-o > /dev/null 2>&1
+    sh_ container create --name pinz-g --rootfs "$r" /bin/true > /dev/null
+    mv "$r" "$r.gone"
+    out=$(sh_ container export -o "$WORKDIR/pinz3.tar" pinz-g 2>&1)
+    check "a directory that is gone" 125 $?
+    check_match "says which" "bbroot" "$out"
+    # replaced by a link to a directory of the host
+    ln -s /etc "$r"
+    out=$(sh_ container export -o "$WORKDIR/pinz4.tar" pinz-g 2>&1)
+    check "a link in its place is refused" 125 $?
+    check_match "as not the directory of the container" "replaced" "$out"
+    check "and nothing of /etc was read" 0 "$(tar tf "$WORKDIR/pinz4.tar" 2> /dev/null | grep -c passwd)"
+    echo x > "$WORKDIR/pinz-f"
+    out=$(sh_ container cp "$WORKDIR/pinz-f" pinz-g:/ 2>&1)
+    check "a copy into it is refused" 125 $?
+    check "and wrote nothing in /etc" 0 "$(test -e /etc/pinz-f && echo 1 || echo 0)"
+    rm -f /etc/pinz-f 2> /dev/null
+    out=$(sh_ container start pinz-g 2>&1)
+    check "so is the start" 1 "$(test $? -ne 0 && echo 1)"
+    rm -f "$r"
+    sh_ container rm -f pinz-g > /dev/null 2>&1
+}

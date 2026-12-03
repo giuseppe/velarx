@@ -366,6 +366,10 @@ mod imp {
     ) -> io::Result<()> {
         use rustix::mount::{move_mount, MoveMountFlags};
         use std::os::fd::AsFd;
+        // The directory the container was made with, and no other: a path
+        // that is a link now, or another directory, is refused, and the mount
+        // is made of what was opened.
+        let held = crate::fsdir::open_same_dir(&dir.path, dir.identity)?;
         // (kept until the file system is mounted)
         let mut mapped = None;
         if !dir.uid_mappings.is_empty() {
@@ -392,7 +396,7 @@ mod imp {
             // (podman mounts the overlay of a `--rootfs` directory without it)
             let lower = match mapped {
                 Some(fd) => fd,
-                None => crate::imagemount::clone_dir(&dir.path)?,
+                None => crate::imagemount::clone_fd(held.as_fd())?,
             };
             return mount_overlay(&[crate::imagemount::Layer::root(lower.as_fd())], cfg);
         }
@@ -410,10 +414,11 @@ mod imp {
         let tree = match mapped {
             Some(fd) => fd,
             None => rustix::mount::open_tree(
-                rustix::fs::CWD,
-                &dir.path,
+                held.as_fd(),
+                "",
                 rustix::mount::OpenTreeFlags::OPEN_TREE_CLONE
                     | rustix::mount::OpenTreeFlags::OPEN_TREE_CLOEXEC
+                    | rustix::mount::OpenTreeFlags::AT_EMPTY_PATH
                     | rustix::mount::OpenTreeFlags::AT_RECURSIVE,
             )
             .map_err(|e| io_err(format!("open_tree of {} failed: {e}", dir.path.display())))?,
@@ -1116,6 +1121,7 @@ mod imp {
                         overlay: false,
                         uid_mappings: Vec::new(),
                         gid_mappings: Vec::new(),
+                        identity: None,
                     };
                     mount_rootfs_dir(&dir, &cfg).unwrap();
                     assert!(velarx_sys::statmount::is_mount_point(&rootfs.join("mnt")).unwrap());
