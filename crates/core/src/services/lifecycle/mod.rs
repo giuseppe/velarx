@@ -395,20 +395,17 @@ pub use crate::monitor::MONITOR_PID_FILE;
 /// processes, when the server made cgroups for it (to remove them with it).
 const CGROUP_FILE: &str = "cgroup";
 
-/// Whether the mounts of the container must reach the host (a shared root
-/// propagation, a `shared`/`rshared` volume): its monitor then mounts in
-/// the namespace it was started in, so that it stays a peer.
+/// Whether the mounts of the container must reach the host (a `shared` or
+/// `rshared` volume): its monitor then mounts in the namespace it was started
+/// in, so that it stays a peer.  (`--rootfs-propagation` is not one: the bind of
+/// a `--rootfs` directory is private, and the runtime does not keep a peer
+/// link of it to the host, whatever the value.)
 pub(crate) fn mounts_reach_the_host(config: &ContainerConfig) -> bool {
     let shared = |o: &str| matches!(o, "shared" | "rshared");
     config
-        .options
-        .rootfs_propagation
-        .as_deref()
-        .is_some_and(shared)
-        || config
-            .mounts
-            .iter()
-            .any(|m| m.options.iter().any(|o| shared(o)))
+        .mounts
+        .iter()
+        .any(|m| m.options.iter().any(|o| shared(o)))
 }
 
 impl ContainerService {
@@ -565,6 +562,31 @@ pub fn read_exit_file(dir: &Path) -> Option<ExitInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shared volume puts the monitor in the namespace of the host; a shared
+    /// propagation of the root file system of a `--rootfs` does not (its bind
+    /// is private).
+    #[test]
+    fn only_a_shared_volume_puts_the_monitor_in_the_namespace_of_the_host() {
+        let mut config = ContainerConfig::default();
+        assert!(!mounts_reach_the_host(&config));
+        for p in ["shared", "rshared", "private", "slave"] {
+            config.options.rootfs_propagation = Some(p.into());
+            assert!(!mounts_reach_the_host(&config), "{p}");
+        }
+        for (option, reaches) in [
+            ("rshared", true),
+            ("shared", true),
+            ("ro", false),
+            ("rslave", false),
+        ] {
+            config.mounts = vec![crate::container::MountConfig {
+                options: vec![option.into()],
+                ..Default::default()
+            }];
+            assert_eq!(mounts_reach_the_host(&config), reaches, "{option}");
+        }
+    }
 
     /// A monitor that ends while it is called (the connection is reset or
     /// closed) is gone; another failure is a failure.
