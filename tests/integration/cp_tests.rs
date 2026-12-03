@@ -31,6 +31,7 @@ fn archive_in(root: &Path, path: &str) -> std::io::Result<Vec<u8>> {
     TreeWriter {
         builder: &mut b,
         ids: None,
+        links: Default::default(),
     }
     .add_tree(node, Path::new(&name), false)?;
     b.into_inner()

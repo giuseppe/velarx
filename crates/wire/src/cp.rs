@@ -298,6 +298,9 @@ impl<R: Read> Read for Exact<R> {
 pub struct TreeWriter<'a, W: Write> {
     pub builder: &'a mut tar::Builder<W>,
     pub ids: Option<&'a IdMaps>,
+    /// The first path in the archive of each file with more than one link
+    /// (device and inode): the others are hard links to it.
+    pub links: std::collections::HashMap<(u64, u64), PathBuf>,
 }
 
 impl<W: Write> TreeWriter<'_, W> {
@@ -331,6 +334,15 @@ impl<W: Write> TreeWriter<'_, W> {
                 Ok(true)
             }
             FileType::RegularFile => {
+                if st.st_nlink > 1 {
+                    let key = (st.st_dev as u64, st.st_ino as u64);
+                    if let Some(first) = self.links.get(&key) {
+                        let mut h = self.header(&st, tar::EntryType::Link);
+                        self.builder.append_link(&mut h, tar_path, first)?;
+                        return Ok(false);
+                    }
+                    self.links.insert(key, tar_path.to_path_buf());
+                }
                 let file = std::fs::File::from(reopen(&fd, &st, OFlags::RDONLY)?);
                 let size = st.st_size.max(0) as u64;
                 let mut h = self.header(&st, tar::EntryType::Regular);
@@ -1233,6 +1245,7 @@ mod tests {
         TreeWriter {
             builder: &mut b,
             ids,
+            links: Default::default(),
         }
         .add_tree(path_fd(p), Path::new(name), contents)?;
         b.into_inner()
@@ -1840,11 +1853,63 @@ mod tests {
         TreeWriter {
             builder: &mut b,
             ids: None,
+            links: Default::default(),
         }
         .add_tree_excluding(path_fd(d.path()), Path::new(""), true, &ROOT_EXCLUDES)
         .unwrap();
         let out = b.into_inner().unwrap();
         assert_eq!(names(&out), ["etc", "usr", "usr/dev"]);
+    }
+
+    /// Files that are one file (hard links) are one entry and links to it.
+    #[test]
+    fn hard_links_are_links_in_the_archive() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("sub")).unwrap();
+        std::fs::write(d.path().join("a"), "data").unwrap();
+        std::fs::hard_link(d.path().join("a"), d.path().join("sub/b")).unwrap();
+        std::fs::hard_link(d.path().join("a"), d.path().join("c")).unwrap();
+        std::fs::write(d.path().join("alone"), "x").unwrap();
+        let mut b = tar::Builder::new(Vec::new());
+        TreeWriter {
+            builder: &mut b,
+            ids: None,
+            links: Default::default(),
+        }
+        .add_tree(path_fd(d.path()), Path::new(""), true)
+        .unwrap();
+        let out = b.into_inner().unwrap();
+        let mut got = Vec::new();
+        for e in tar::Archive::new(&out[..]).entries().unwrap() {
+            let e = e.unwrap();
+            let kind = e.header().entry_type();
+            let link = e.link_name().unwrap().map(|l| l.display().to_string());
+            got.push((
+                e.path().unwrap().display().to_string(),
+                kind,
+                link,
+                e.size(),
+            ));
+        }
+        let regular: Vec<_> = got
+            .iter()
+            .filter(|g| g.1 == tar::EntryType::Regular)
+            .collect();
+        let links: Vec<_> = got.iter().filter(|g| g.1 == tar::EntryType::Link).collect();
+        // (one of the three has the data, the other two are links to it)
+        assert_eq!(regular.len(), 2, "{got:?}");
+        assert_eq!(links.len(), 2, "{got:?}");
+        let first = regular
+            .iter()
+            .find(|g| g.3 == 4)
+            .expect("the entry that has the data");
+        assert!(
+            links
+                .iter()
+                .all(|l| l.2.as_deref() == Some(first.0.as_str())),
+            "{got:?}"
+        );
+        assert!(links.iter().all(|l| l.3 == 0));
     }
 
     #[test]

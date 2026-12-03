@@ -420,6 +420,7 @@ pub(crate) fn write_volume_tar(dir: &Path, w: impl Write) -> io::Result<()> {
         &mut Tar(TreeWriter {
             builder: &mut b,
             ids: None,
+            links: Default::default(),
         }),
     )?;
     b.into_inner()?.flush()

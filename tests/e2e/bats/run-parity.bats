@@ -1130,11 +1130,13 @@ deep_kept () {
     mkdir -p "$r/bin"
     cp "$(command -v busybox)" "$r/bin/busybox"
     for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
+    ln "$r/bin/busybox" "$r/bin/hardlinked"
     e2e_label_for_containers "$r"
     sh_ container run -d --name pinx-c --rootfs "$r" /bin/sleep 100 > /dev/null
     sh_ container export -o "$WORKDIR/pinx.tar" pinx-c > /dev/null 2>&1
     check "export" 0 $?
     check_match "the tar has the files of the directory" "bin/busybox" "$(tar tf "$WORKDIR/pinx.tar" 2>&1)"
+    check "a hard link is a link in the archive" 1 "$(tar tvf "$WORKDIR/pinx.tar" 2>&1 | grep -c 'link to')"
     sh_ container stop -t 0 pinx-c > /dev/null 2>&1
     sh_ container export -o "$WORKDIR/pinx2.tar" pinx-c > /dev/null 2>&1
     check "export of a container that stopped" 0 $?

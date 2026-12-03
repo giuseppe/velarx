@@ -447,6 +447,7 @@ fn write_archive<W: Write>(
         Node::Process(real) => TreeWriter {
             builder: b,
             ids: Some(ids),
+            links: Default::default(),
         }
         .add_tree_excluding(real, name, contents, exclude),
         Node::Stopped(v) => v.archive_excluding(b, &at.path, name, contents, ids, exclude),

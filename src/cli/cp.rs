@@ -275,6 +275,7 @@ fn copy_in(
                 TreeWriter {
                     builder: &mut b,
                     ids: None,
+                    links: Default::default(),
                 }
                 .add_tree(node, Path::new(&name), contents)?;
                 b.finish()
