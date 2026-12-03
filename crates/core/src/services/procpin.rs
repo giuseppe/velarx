@@ -209,7 +209,8 @@ mod tests {
         // inode as `/` (the inode of the root of a file system is the same in
         // every one of its kind): not the container's, the host's own process
         let other = velarx_runtime::fsdir::StableId {
-            fsid: Some("uuid:not-this-one".into()),
+            uuid: Some([0xab; 16]),
+            fsid: None,
         };
         let here = velarx_runtime::fsdir::StableId::of(
             &rustix::fs::openat(
@@ -226,7 +227,7 @@ mod tests {
             ContainerRoot::Bind(Path::new("/"), same_id, Some(&here))
         )
         .unwrap());
-        if here.fsid.is_some() {
+        if here.uuid.is_some() {
             assert!(!container_process_runs(
                 me,
                 ContainerRoot::Bind(Path::new("/"), same_id, Some(&other))

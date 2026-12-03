@@ -49,6 +49,21 @@ pub fn handle_of(fd: BorrowedFd<'_>) -> Option<FileHandle> {
     })
 }
 
+/// The type of the file system of `fd` (`f_type` of `fstatfs`) and its
+/// `f_fsid`, as the two numbers the kernel gives.
+pub fn statfs_ids(fd: BorrowedFd<'_>) -> std::io::Result<(i64, [i32; 2])> {
+    // SAFETY: a zeroed struct statfs is a valid value to be filled; the kernel
+    // writes at most its size; the descriptor is open while borrowed.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fsid_t is two C ints (`__val`), what `f_fsid` is read as.
+    let id: [i32; 2] = unsafe { std::mem::transmute_copy(&st.f_fsid) };
+    Ok((st.f_type as i64, id))
+}
+
 /// Open the file a handle names (`open_by_handle_at`) with `O_RDONLY |
 /// O_CLOEXEC`.  `mount_fd` is a descriptor of the file system the handle
 /// is of; for the handle of a namespace file, [`NSFS_ROOT`].  The kernel

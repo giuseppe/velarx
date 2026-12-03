@@ -222,14 +222,41 @@ pub fn open_same_dir_with(
 /// What tells the file system of a directory from another when its device
 /// number does not (that changes with the activation of a loop or a
 /// device-mapper device and, for btrfs, NFS, overlay and FUSE, with each
-/// mount): the UUID of the file system (`FS_IOC_GETFSUUID`), else its
-/// `f_fsid` (btrfs: one for each subvolume).  What is not told is none: it
-/// is not compared.  A tmpfs has a new UUID at each mount: a `--rootfs` on one
-/// is another directory after a remount, and is refused.
+/// mount): the UUID of the file system (`FS_IOC_GETFSUUID`), and for btrfs,
+/// which has none to give that way, its `f_fsid` (one for each subvolume).
+/// The `f_fsid` of other file systems is not used: xfs makes it of the device
+/// number, and an overlay has the one of its upper file system.  Each is kept
+/// as the number the kernel gave and each is compared when both sides have it
+/// (the UUID first): what is not told is not compared, so that a kernel that
+/// tells more later, or a file system that cannot be asked at one time, does not
+/// make a container refuse its directory.  A tmpfs has a new UUID at each mount: a
+/// `--rootfs` on one is another directory after a remount, and is refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StableId {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fsid: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub uuid: Option<[u8; 16]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient"
+    )]
+    pub fsid: Option<[i32; 2]>,
+}
+
+/// A field that is what it should be, else none (a record written as text by
+/// an earlier version has none, and loads).
+fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    use serde::Deserialize;
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// `struct fsuuid` of `FS_IOC_GETFSUUID`.
@@ -242,10 +269,13 @@ struct FsUuid {
 /// `_IOR(0x15, 0, struct fsuuid)`.
 const FS_IOC_GETFSUUID: libc::c_ulong = 0x8011_1500;
 
+/// `BTRFS_SUPER_MAGIC`.
+const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
+
 impl StableId {
     /// The id of the file system of the directory open as `fd`.
     pub fn of(fd: &OwnedFd) -> Self {
-        let from_ioctl = || -> Option<String> {
+        let uuid = || -> Option<[u8; 16]> {
             // (a descriptor to ask with: an `O_PATH` one cannot)
             let dir = fs::openat(
                 fd,
@@ -260,35 +290,34 @@ impl StableId {
             };
             velarx_sys::ioctl::fill_arg(std::os::fd::AsFd::as_fd(&dir), FS_IOC_GETFSUUID, &mut arg)
                 .ok()?;
-            let len = usize::from(arg.len).min(16);
-            (len > 0 && arg.uuid[..len].iter().any(|b| *b != 0)).then(|| {
-                format!(
-                    "uuid:{}",
-                    arg.uuid[..len]
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
-                )
-            })
+            (arg.len == 16).then_some(arg.uuid)
         };
-        let from_statfs = || -> Option<String> {
-            let st = fs::fstatfs(fd).ok()?;
-            let id = format!("{:?}", st.f_fsid);
-            // (none where the file system has none: zeroes)
-            (!id.contains("[0, 0]")).then(|| format!("fsid:{id}"))
-        };
-        StableId {
-            fsid: from_ioctl().or_else(from_statfs),
-        }
+        let (fs_type, fsid) = velarx_sys::fs::statfs_ids(std::os::fd::AsFd::as_fd(fd))
+            .map(|(t, id)| (t, Some(id)))
+            .unwrap_or((0, None));
+        Self::from_parts(uuid(), fs_type, fsid)
     }
 
-    /// Whether `now` is the file system that was recorded in `self`; what is
-    /// not known on either side matches.
+    /// The id from what the kernel said: the UUID if there is one (not zero),
+    /// else, for btrfs only, the `f_fsid`.
+    pub fn from_parts(uuid: Option<[u8; 16]>, fs_type: i64, fsid: Option<[i32; 2]>) -> Self {
+        let uuid = uuid.filter(|u| u.iter().any(|b| *b != 0));
+        let fsid = match (&uuid, fs_type) {
+            (None, BTRFS_SUPER_MAGIC) => fsid.filter(|id| *id != [0, 0]),
+            _ => None,
+        };
+        StableId { uuid, fsid }
+    }
+
+    /// Whether `now` is the file system that was recorded in `self`: the UUIDs
+    /// when both have one, else the `f_fsid` when both have one; what is not
+    /// known on either side matches.
     pub fn same_as(&self, now: &StableId) -> Result<(), &'static str> {
-        match (&self.fsid, &now.fsid) {
-            (Some(a), Some(b)) if a != b => {
-                Err("it is on another file system, or the same one mounted again where each mount is a new one, as a tmpfs")
-            }
+        const WHY: &str = "it is on another file system, or the same one mounted again where each mount is a new one, as a tmpfs";
+        match (&self.uuid, &now.uuid, &self.fsid, &now.fsid) {
+            (Some(a), Some(b), _, _) if a != b => Err(WHY),
+            (Some(_), Some(_), _, _) => Ok(()),
+            (_, _, Some(a), Some(b)) if a != b => Err(WHY),
             _ => Ok(()),
         }
     }
@@ -464,12 +493,12 @@ mod tests {
         let now = StableId::of(&fd);
         // (the same file system: the same id, as the directory is opened again)
         assert_eq!(now, StableId::of(&open_same_dir(d.path(), None).unwrap()));
-        let other = |id: &str| StableId {
-            fsid: Some(id.into()),
-        };
         // an id that was recorded and is not the one now: refused, said
-        let saved = other("uuid:0123");
-        if now.fsid.is_some() {
+        let saved = StableId {
+            uuid: Some([7; 16]),
+            fsid: None,
+        };
+        if now.uuid.is_some() {
             let e = open_same_dir_with(d.path(), None, Some(&saved))
                 .unwrap_err()
                 .to_string();
@@ -477,14 +506,76 @@ mod tests {
                 e.contains("another file system") && e.contains("make the container again"),
                 "{e}"
             );
-            // the same one: accepted
-            open_same_dir_with(d.path(), None, Some(&now)).unwrap();
         }
+        open_same_dir_with(d.path(), None, Some(&now)).unwrap();
         // not recorded (a container of before), or not told: not compared
         open_same_dir_with(d.path(), None, Some(&StableId::default())).unwrap();
-        assert_eq!(saved.same_as(&StableId::default()), Ok(()));
-        assert!(saved.same_as(&other("uuid:0124")).is_err());
-        assert_eq!(saved.same_as(&saved.clone()), Ok(()));
+    }
+
+    #[test]
+    fn what_is_compared_is_what_both_sides_know() {
+        let id = |uuid: Option<u8>, fsid: Option<i32>| StableId {
+            uuid: uuid.map(|b| [b; 16]),
+            fsid: fsid.map(|f| [f, f]),
+        };
+        // a UUID that both have decides
+        assert!(id(Some(1), None).same_as(&id(Some(1), None)).is_ok());
+        assert!(id(Some(1), None).same_as(&id(Some(2), None)).is_err());
+        // the UUID that appears later (the kernel learned the ioctl for this
+        // file system): the recorded f_fsid is compared, not a UUID it never had
+        assert!(id(None, Some(5)).same_as(&id(Some(9), Some(5))).is_ok());
+        assert!(id(None, Some(5)).same_as(&id(Some(9), Some(6))).is_err());
+        // the ioctl that was there and is not (or cannot be asked now): nothing
+        // to compare it with, as a recorded f_fsid that is not there now
+        assert!(id(Some(1), None).same_as(&id(None, Some(5))).is_ok());
+        assert!(id(Some(1), Some(5)).same_as(&id(None, Some(5))).is_ok());
+        assert!(id(Some(1), Some(5)).same_as(&id(None, Some(6))).is_err());
+        // only the f_fsid, on both sides
+        assert!(id(None, Some(5)).same_as(&id(None, Some(5))).is_ok());
+        assert!(id(None, Some(5)).same_as(&id(None, Some(6))).is_err());
+        // nothing known: matches
+        assert!(StableId::default().same_as(&id(Some(1), Some(2))).is_ok());
+    }
+
+    #[test]
+    fn the_f_fsid_is_used_for_btrfs_alone_and_only_without_a_uuid() {
+        let fsid = Some([0x1111, 0x2222]);
+        let btrfs = StableId::from_parts(None, BTRFS_SUPER_MAGIC, fsid);
+        assert_eq!(btrfs.fsid, fsid);
+        // (xfs makes it of the device number, an overlay has the one of its
+        // upper file system: not a name of the directory)
+        for other in [
+            0x5846_5342i64, /* xfs */
+            0x794c_7630,    /* overlay */
+            0xef53,         /* ext4 */
+        ] {
+            assert_eq!(
+                StableId::from_parts(None, other, fsid),
+                StableId::default(),
+                "{other:x}"
+            );
+        }
+        // a UUID is there: it is the id
+        let with = StableId::from_parts(Some([3; 16]), BTRFS_SUPER_MAGIC, fsid);
+        assert_eq!((with.uuid, with.fsid), (Some([3; 16]), None));
+        // (a UUID of zeroes is none)
+        assert_eq!(
+            StableId::from_parts(Some([0; 16]), 0xef53, None),
+            StableId::default()
+        );
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_version_loads() {
+        // (the ids were text: they are none, and nothing else is lost)
+        let old: StableId = serde_json::from_str(r#"{"fsid":"uuid:0123abcd"}"#).unwrap();
+        assert_eq!(old, StableId::default());
+        let new = StableId {
+            uuid: Some([1; 16]),
+            fsid: Some([2, 3]),
+        };
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(serde_json::from_str::<StableId>(&text).unwrap(), new);
     }
 
     #[test]
