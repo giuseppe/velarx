@@ -9,6 +9,7 @@ pub mod name;
 pub mod openpgp;
 mod policy;
 pub mod reference;
+pub mod referrers;
 pub mod registries_d;
 pub mod sign;
 pub mod sigstore;
