@@ -415,7 +415,11 @@ type PodResources (
 	# `--device-read-bps`: bytes per second
 	device_read_bps: []PodDeviceLimit,
 	# `--device-write-bps`: bytes per second
-	device_write_bps: []PodDeviceLimit
+	device_write_bps: []PodDeviceLimit,
+	# The memory files the kubelet sets for a pod (`memory.high`,
+	# `memory.min`, `memory.low`) in bytes or `max`; one that is gone from
+	# an update has its default back
+	unified: [string]string
 )
 
 # A limit of a block device of the pod's cgroup: the device is the one of

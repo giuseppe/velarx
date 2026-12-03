@@ -1273,6 +1273,7 @@ fn pod_resources(
         blkio_weight_device: block_limits(&a.blkio_weight_device, "--blkio-weight-device")?,
         device_read_bps: block_limits(&a.device_read_bps, "--device-read-bps")?,
         device_write_bps: block_limits(&a.device_write_bps, "--device-write-bps")?,
+        unified: Default::default(),
     };
     // (0, podman's default, is no limit)
     if let Some(cpus) = a.cpus.filter(|c| *c != 0.0) {

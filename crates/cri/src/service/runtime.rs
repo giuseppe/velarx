@@ -1619,7 +1619,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         };
         let resources = sandbox_resources_of(lin, "a pod")?;
         let overhead = match &r.overhead {
-            Some(o) => sandbox_resources_of(o, "the overhead of a pod")?,
+            Some(o) => overhead_resources_of(o)?,
             None => Default::default(),
         };
         let _held = match &self.nri {

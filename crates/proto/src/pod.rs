@@ -274,7 +274,18 @@ pub struct PodResources {
     pub device_read_bps: Vec<PodDeviceLimit>,
     /// `--device-write-bps`: bytes per second
     pub device_write_bps: Vec<PodDeviceLimit>,
+    /// The memory files the kubelet sets for a pod (`memory.high`,
+    /// `memory.min`, `memory.low`) in bytes or `max`; one that is gone from
+    /// an update has its default back
+    pub unified: std::collections::BTreeMap<String, String>,
 }
+
+/// The `unified` files of a pod and what each has when it is not set.
+pub const POD_UNIFIED: [(&str, &str); 3] = [
+    ("memory.high", "max"),
+    ("memory.min", "0"),
+    ("memory.low", "0"),
+];
 
 /// A limit of a block device of the pod's cgroup: the device is the one of
 /// the OCI `major` and `minor` (the command line gives a path, which the
@@ -451,6 +462,20 @@ impl PodResources {
             .is_some_and(|w| w != 0 && !(10..=1000).contains(&w))
         {
             return bad("the block IO weight is from 10 to 1000");
+        }
+        for (file, value) in &self.unified {
+            if !POD_UNIFIED.iter().any(|(f, _)| f == file) {
+                let known: Vec<&str> = POD_UNIFIED.iter().map(|(f, _)| *f).collect();
+                return bad(&format!(
+                    "the cgroup file {file:?} of a pod is not one of {}",
+                    known.join(", ")
+                ));
+            }
+            if value != "max"
+                && !(value.bytes().all(|b| b.is_ascii_digit()) && value.parse::<u64>().is_ok())
+            {
+                return bad(&format!("{file} is a number of bytes or max"));
+            }
         }
         for set in [&self.cpuset_cpus, &self.cpuset_mems].into_iter().flatten() {
             if cpuset_mask(set.as_bytes(), &mut [0; MASK_BYTES]).is_none() {
@@ -983,5 +1008,37 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pod_unified_tests {
+    use super::*;
+
+    #[test]
+    fn the_memory_files_of_a_pod_are_three_and_their_values_bytes_or_max() {
+        let with = |file: &str, value: &str| PodResources {
+            unified: [(file.to_string(), value.to_string())].into(),
+            ..Default::default()
+        };
+        for (file, value) in [
+            ("memory.high", "max"),
+            ("memory.min", "0"),
+            ("memory.low", "1048576"),
+        ] {
+            with(file, value).check().unwrap();
+        }
+        for (file, value) in [
+            ("memory.max", "1"),
+            ("cpu.weight", "1"),
+            ("memory.high", "1M"),
+            ("memory.high", "-1"),
+            ("memory.high", "+5"),
+            ("memory.high", ""),
+        ] {
+            let e = with(file, value).check().unwrap_err();
+            assert!(e.contains("pod"), "{e}");
+        }
+        assert!(!with("memory.high", "max").is_empty());
     }
 }

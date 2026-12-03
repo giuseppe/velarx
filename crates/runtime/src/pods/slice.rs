@@ -117,6 +117,23 @@ pub fn properties(limits: &PodResources, all: bool) -> Result<Vec<Property>, Str
         Swap::Invalid => return Err(invalid("memory and swap", swap)),
     };
     put("MemorySwapMax", swap_max);
+    // (the memory files of the pod: `max` is no limit, the unit's infinity;
+    // the protections have 0 when they are not set)
+    for (property, file, none) in [
+        ("MemoryHigh", "memory.high", UNSET),
+        ("MemoryMin", "memory.min", 0),
+        ("MemoryLow", "memory.low", 0),
+    ] {
+        let value =
+            match limits.unified.get(file).map(String::as_str) {
+                Some("max") => Some(UNSET),
+                Some(bytes) => Some(bytes.parse().map_err(|_| {
+                    format!("{file} {bytes:?} of the pod is not a number of bytes")
+                })?),
+                None => all.then_some(none),
+            };
+        put(property, value);
+    }
     // (CPU shares are 2 to 262144, the weight 1 to 10000)
     put(
         "CPUWeight",
@@ -377,12 +394,20 @@ mod tests {
             }],
             ..Default::default()
         };
+        let mut l = l;
+        l.unified = [
+            ("memory.high".to_string(), "90".to_string()),
+            ("memory.low".to_string(), "max".to_string()),
+        ]
+        .into();
         let p = properties(&l, false).unwrap();
         assert_eq!(
             p,
             [
                 Property::U64("MemoryMax", 100),
                 Property::U64("MemorySwapMax", 50),
+                Property::U64("MemoryHigh", 90),
+                Property::U64("MemoryLow", u64::MAX),
                 Property::U64("CPUWeight", 100),
                 Property::U64("CPUQuotaPerSecUSec", 250_000),
                 Property::U64("CPUQuotaPeriodUSec", 200_000),
@@ -403,7 +428,9 @@ mod tests {
             .unwrap()
             .is_empty());
         let unset = properties(&PodResources::default(), true).unwrap();
-        assert_eq!(unset.len(), 11);
+        assert_eq!(unset.len(), 14);
+        assert!(unset.contains(&Property::U64("MemoryHigh", u64::MAX)));
+        assert!(unset.contains(&Property::U64("MemoryMin", 0)));
         assert!(unset.contains(&Property::U64("MemoryMax", u64::MAX)));
         assert!(unset.contains(&Property::Bytes("AllowedMemoryNodes", vec![])));
     }

@@ -415,7 +415,8 @@ JSON
 {"metadata": {"name": "limits", "namespace": "default", "uid": "u5", "attempt": 0},
  "log_directory": "$WORKDIR/logs",
  "linux": {"resources": {"memory_limit_in_bytes": 134217728, "cpu_quota": 50000, "cpu_period": 100000,
-                         "cpu_shares": 512, "oom_score_adj": 500, "unified": {"memory.oom.group": "1"}}}}
+                         "cpu_shares": 512, "oom_score_adj": 500,
+                         "unified": {"memory.oom.group": "1", "memory.high": "117440512"}}}}
 JSON
     cat > "$WORKDIR/lctr.json" <<JSON
 {"metadata": {"name": "limited"}, "image": {"image": "$IMAGE"}, "log_path": "limited.log",
@@ -443,6 +444,7 @@ JSON
     fi
     check "memory.max of the cgroup of the pod" 134217728 "$(cat "$pcg/memory.max")"
     check "cpu.max of the cgroup of the pod" "50000 100000" "$(cat "$pcg/cpu.max")"
+    check "memory.high of the cgroup of the pod (the kubelet's, at its creation)" 117440512 "$(cat "$pcg/memory.high")"
     # (the engine writes the weight of the pod: 512 shares are 59 in the quadratic conversion
     # of limit-core's weight_of_shares, crun's convert_shares_to_weight, where 1024 is 100)
     check "cpu.weight of the cgroup of the pod" 59 "$(cat "$pcg/cpu.weight")"
@@ -457,6 +459,24 @@ JSON
     check "memory.max after the update" 201326592 "$(cat "$pcg/memory.max")"
     check "cpu.max after the update" "25000 100000" "$(cat "$pcg/cpu.max")"
     check "cpu.weight after the update (none is the default)" 100 "$(cat "$pcg/cpu.weight")"
+    check "memory.high after an update that has none (the default)" max "$(cat "$pcg/memory.high")"
+    # the update of the kubelet on cgroup v2 has the memory files of the pod with the limits
+    varlinkctl call "unix:$ESOCK" org.velarx.Engine.PodUpdate \
+        "{\"name\": \"$pod\", \"resources\": {\"memory\": 268435456, \"cpu_quota\": 25000, \"cpu_period\": 100000,
+          \"unified\": {\"memory.high\": \"234881024\", \"memory.low\": \"1048576\"}}}" > /dev/null
+    check "update of the pod with its memory files" 0 $?
+    check "memory.max after it" 268435456 "$(cat "$pcg/memory.max")"
+    check "memory.high after it" 234881024 "$(cat "$pcg/memory.high")"
+    check "memory.low after it" 1048576 "$(cat "$pcg/memory.low")"
+    varlinkctl call "unix:$ESOCK" org.velarx.Engine.PodUpdate \
+        "{\"name\": \"$pod\", \"resources\": {\"unified\": {\"memory.max\": \"1\"}}}" > /dev/null 2>&1
+    check "a file of the pod that is not one of the three is refused" 1 $?
+    check "memory.max after the refusal" 268435456 "$(cat "$pcg/memory.max")"
+    # a limit of the update that the kernel refuses after the first: the pod's cgroup is as it was
+    varlinkctl call "unix:$ESOCK" org.velarx.Engine.PodUpdate \
+        "{\"name\": \"$pod\", \"resources\": {\"memory\": 536870912, \"cpuset_cpus\": \"1000\"}}" > /dev/null 2>&1
+    check "an update of the pod that the kernel refuses in part" 1 $?
+    check "memory.max after it" 268435456 "$(cat "$pcg/memory.max")"
     cc update --memory 67108864 "$ctr" > /dev/null
     check "an update of the memory limit" 0 $?
     check "memory.max of the container after it" 67108864 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.max)"

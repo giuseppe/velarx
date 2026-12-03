@@ -500,6 +500,18 @@ written).  A file whose value the kernel will not take back is logged and the
 others are still restored.  Writing back a lower `memory.max` can OOM-kill the
 processes that grew meanwhile (inherent).
 
+`UpdatePodSandboxResources` replaces the limits of the cgroup of the pod,
+`memory.max` and the CPU files among them, and takes the memory files the
+kubelet sets for a pod (pod-level resources, memory QoS and the tiered memory
+reservation): `memory.high`, `memory.min` and `memory.low`, in bytes or `max`.
+The same files are accepted when the pod is made.  A file that an update does
+not give has its default back (`max`, 0, 0), as a limit it does not give has
+none.  When the kernel refuses one of the limits, those written before it
+have their values again (not the block IO files).  `memory.oom.group` is
+accepted and not written (the containers have it, the pod's infra container
+is one process).  Any other file of a pod, and any `unified` file of the
+overhead but `memory.oom.group`, is refused with the name of the key.
+
 The `oom_score_adj` of an update is the one exception to "nothing is ignored"
 below: it is not applied.  The score of a running process is not set again
 (containerd and CRI-O do the same), so a Burstable container whose memory
@@ -519,7 +531,11 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
 * `PortForward` to a port that is not a TCP port;
 * `PullImage` for a `runtime_handler` (there is one image store);
 * a hugepage limit that is not 0 where the engine's cgroups have no
-  `hugetlb`, and in a sandbox or an update of a running container;
+  `hugetlb`, and in a sandbox or an update of a running container, and a
+  `hugetlb.*` file of the `unified` map of an update;
+* a `unified` file of a sandbox other than `memory.high`, `memory.min`,
+  `memory.low` (and `memory.oom.group`, not written), and any of its overhead
+  but `memory.oom.group`;
 * an ID-mapped mount with uid mappings and no gid mappings (or the reverse),
   or a mapping of length 0.
 

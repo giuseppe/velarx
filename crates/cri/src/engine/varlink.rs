@@ -390,6 +390,7 @@ pub fn pod_resources(r: &Resources) -> Result<PodResources> {
         cpu_period: u64::try_from(r.cpu_period).ok().filter(|p| *p > 0),
         cpuset_cpus: Some(r.cpuset_cpus.clone()).filter(|c| !c.is_empty()),
         cpuset_mems: Some(r.cpuset_mems.clone()).filter(|m| !m.is_empty()),
+        unified: r.unified.clone().into_iter().collect(),
         ..Default::default()
     })
 }
@@ -913,6 +914,18 @@ impl Varlink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memory_files_of_a_pod_reach_its_resources() {
+        let r = Resources {
+            memory_limit: 1 << 20,
+            unified: [("memory.high".to_string(), "max".to_string())].into(),
+            ..Default::default()
+        };
+        let p = pod_resources(&r).unwrap();
+        assert_eq!(p.unified["memory.high"], "max");
+        assert_eq!(p.memory, Some(1 << 20));
+    }
 
     #[test]
     fn demux_frames() {

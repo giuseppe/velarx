@@ -1813,7 +1813,7 @@ async fn the_resources_of_a_sandbox_are_the_limits_of_its_pod() {
         .resources
         .as_mut()
         .unwrap()
-        .unified = [("memory.high".to_string(), "1".to_string())].into();
+        .unified = [("cpu.weight".to_string(), "1".to_string())].into();
     let e = cri
         .run_pod_sandbox(Request::new(RunPodSandboxRequest {
             config: Some(bad),
@@ -1834,6 +1834,98 @@ async fn the_resources_of_a_sandbox_are_the_limits_of_its_pod() {
     }))
     .await
     .unwrap();
+    // the memory files of the kubelet for the cgroup of a pod, at its creation
+    // and in the update of its resources (they are not the overhead's)
+    let files: std::collections::HashMap<String, String> = [
+        ("memory.oom.group", "1"),
+        ("memory.high", "100663296"),
+        ("memory.min", "0"),
+        ("memory.low", "max"),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .into();
+    let mut tiered = cfg.clone();
+    tiered
+        .linux
+        .as_mut()
+        .unwrap()
+        .resources
+        .as_mut()
+        .unwrap()
+        .unified = files.clone();
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(tiered.clone()),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap();
+    fn pod_files(unified: &std::collections::BTreeMap<String, String>) -> Vec<(&str, &str)> {
+        unified
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect()
+    }
+    assert_eq!(
+        pod_files(
+            &mock
+                .st
+                .lock()
+                .unwrap()
+                .pod_creates
+                .last()
+                .unwrap()
+                .resources
+                .unified
+        ),
+        [
+            ("memory.high", "100663296"),
+            ("memory.low", "max"),
+            ("memory.min", "0")
+        ]
+    );
+    cri.update_pod_sandbox_resources(Request::new(UpdatePodSandboxResourcesRequest {
+        pod_sandbox_id: pod.clone(),
+        resources: Some(LinuxContainerResources {
+            memory_limit_in_bytes: 256 << 20,
+            unified: files.clone(),
+            ..Default::default()
+        }),
+        overhead: None,
+    }))
+    .await
+    .unwrap();
+    {
+        let s = mock.st.lock().unwrap();
+        let (_, update) = s.pod_updates.last().unwrap();
+        assert_eq!(update.memory_limit, 256 << 20);
+        assert_eq!(pod_files(&update.unified).len(), 3);
+    }
+    let e = cri
+        .update_pod_sandbox_resources(Request::new(UpdatePodSandboxResourcesRequest {
+            pod_sandbox_id: pod.clone(),
+            resources: Some(LinuxContainerResources {
+                unified: [("memory.max".to_string(), "1".to_string())].into(),
+                ..Default::default()
+            }),
+            overhead: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::Unimplemented);
+    assert!(e.message().contains("memory.max"), "{e}");
+    tiered.linux.as_mut().unwrap().overhead = Some(LinuxContainerResources {
+        unified: files,
+        ..Default::default()
+    });
+    let e = cri
+        .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+            config: Some(tiered),
+            runtime_handler: String::new(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::Unimplemented);
+    assert!(e.message().contains("overhead"), "{e}");
     let id = cri
         .create_container(Request::new(CreateContainerRequest {
             pod_sandbox_id: pod,

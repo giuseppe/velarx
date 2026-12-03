@@ -11,7 +11,7 @@ use velarx_base::spawn::DAEMON_CGROUP;
 use velarx_limit_core::{
     cpu_max, io_weight_of_blkio, limit_of, swap_max, weight_of_shares, CpuMax, Limit, Swap,
 };
-use velarx_proto::pod::PodResources;
+use velarx_proto::pod::{PodResources, POD_UNIFIED};
 
 #[derive(Error, Debug)]
 pub enum CgroupError {
@@ -140,9 +140,37 @@ fn invalid_limit(what: &str, value: i64) -> io::Error {
     )
 }
 
+/// The files of the cgroup of a pod that hold one value, which the limits
+/// of the pod write.
+const POD_FILES: [&str; 6] = [
+    "memory.max",
+    "memory.swap.max",
+    "cpu.weight",
+    "cpu.max",
+    "cpuset.cpus",
+    "cpuset.mems",
+];
+
 /// Write the limits of a pod to its cgroup `dir`; what is not set is the
-/// default of the cgroup (no limit).
+/// default of the cgroup (no limit).  When the kernel refuses one, those
+/// written before it have what they had again (the block IO files, of a line
+/// for each device, are not given back), so that a refused change is no
+/// change.
 fn write_pod_limits(dir: &Path, l: &PodResources) -> io::Result<()> {
+    let files = POD_FILES.iter().chain(POD_UNIFIED.iter().map(|(f, _)| f));
+    let before: Vec<(&str, String)> = files
+        .filter_map(|f| Some((*f, fs::read_to_string(dir.join(f)).ok()?)))
+        .collect();
+    write_pod_files(dir, l).inspect_err(|_| {
+        for (file, text) in before.iter().rev() {
+            if let Err(e) = write_limit(dir, file, text.trim_end_matches('\n'), "") {
+                tracing::warn!("Cannot give {file} of {} back: {e}", dir.display());
+            }
+        }
+    })
+}
+
+fn write_pod_files(dir: &Path, l: &PodResources) -> io::Result<()> {
     let (memory, swap) = (l.memory.unwrap_or(0), l.memory_swap.unwrap_or(0));
     let memory_max = match limit_of(memory) {
         Limit::Bytes(m) => m.to_string(),
@@ -182,6 +210,11 @@ fn write_pod_limits(dir: &Path, l: &PodResources) -> io::Result<()> {
         l.cpuset_mems.as_deref().unwrap_or(""),
         "",
     )?;
+    // (a file that is not given has its default back)
+    for (file, default) in POD_UNIFIED {
+        let value = l.unified.get(file).map_or(default, String::as_str);
+        write_limit(dir, file, value, default)?;
+    }
     write_io_limits(dir, l)
 }
 
@@ -437,12 +470,14 @@ impl CgroupManager {
         let _starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
         let mut pods = self.pods.lock().unwrap_or_else(|e| e.into_inner());
         if limits.is_empty() {
-            // (an empty cgroup of the pod is not worth making)
-            if pods.remove(pod).is_some() {
+            // (an empty cgroup of the pod is not worth making; the pod is
+            // forgotten when its limits are gone, not before)
+            if pods.contains_key(pod) {
                 let dir = self.base_path.join(path.trim_start_matches('/'));
                 if dir.exists() {
                     write_pod_limits(&dir, limits)?;
                 }
+                pods.remove(pod);
             }
             return Ok(());
         }
@@ -1150,6 +1185,9 @@ mod tests {
         for (f, v) in [
             ("memory.max", "max"),
             ("memory.swap.max", "max"),
+            ("memory.high", "max"),
+            ("memory.min", "0"),
+            ("memory.low", "0"),
             ("cpu.weight", "100"),
             ("cpu.max", "max 100000"),
             ("cpuset.cpus", ""),
@@ -1163,6 +1201,35 @@ mod tests {
 
     fn read(dir: &Path, f: &str) -> String {
         fs::read_to_string(dir.join(f)).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn a_pod_limit_the_kernel_refuses_leaves_the_files_as_they_were() {
+        let dir = tempfile::tempdir().unwrap();
+        controller_files(dir.path());
+        write_pod_limits(
+            dir.path(),
+            &PodResources {
+                memory: Some(100 << 20),
+                cpuset_cpus: Some("0".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // (a file that cannot be written: cpuset.mems, after memory.max)
+        fs::remove_file(dir.path().join("cpuset.mems")).unwrap();
+        fs::create_dir(dir.path().join("cpuset.mems")).unwrap();
+        let more = PodResources {
+            memory: Some(256 << 20),
+            cpu_quota: Some(20_000),
+            cpuset_cpus: Some("1".into()),
+            cpuset_mems: Some("0".into()),
+            ..Default::default()
+        };
+        write_pod_limits(dir.path(), &more).unwrap_err();
+        assert_eq!(read(dir.path(), "memory.max"), (100u64 << 20).to_string());
+        assert_eq!(read(dir.path(), "cpu.max"), "max 100000");
+        assert_eq!(read(dir.path(), "cpuset.cpus"), "0");
     }
 
     #[test]
@@ -1190,6 +1257,22 @@ mod tests {
         assert_eq!(read(dir.path(), "cpu.max"), "50000 200000");
         assert_eq!(read(dir.path(), "cpuset.cpus"), "0-1");
         assert_eq!(read(dir.path(), "cpuset.mems"), "0");
+        // the memory files of the kubelet, and the default back for one that is gone
+        let l = PodResources {
+            unified: [
+                ("memory.high".to_string(), "1048576".to_string()),
+                ("memory.low".to_string(), "4096".to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        write_pod_limits(dir.path(), &l).unwrap();
+        assert_eq!(read(dir.path(), "memory.high"), "1048576");
+        assert_eq!(read(dir.path(), "memory.low"), "4096");
+        assert_eq!(read(dir.path(), "memory.min"), "0");
+        write_pod_limits(dir.path(), &PodResources::default()).unwrap();
+        assert_eq!(read(dir.path(), "memory.high"), "max");
+        assert_eq!(read(dir.path(), "memory.low"), "0");
         // none is the default of the cgroup
         write_pod_limits(dir.path(), &PodResources::default()).unwrap();
         assert_eq!(read(dir.path(), "memory.max"), "max");
@@ -1312,6 +1395,31 @@ mod tests {
         // a path that leaves the hierarchy is refused
         assert!(cm.set_pod_limits(Some("/a/../b"), P, &l).is_err());
         assert!(cm.set_pod_limits(Some("rel"), P, &l).is_err());
+    }
+
+    #[test]
+    fn a_pod_whose_limits_could_not_be_taken_away_keeps_them_to_be_taken_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cm = manager(dir.path(), "/u/s.service");
+        let made = dir.path().join("u/s.service").join(P);
+        fs::create_dir_all(&made).unwrap();
+        controller_files(&made);
+        let l = PodResources {
+            memory: Some(1 << 30),
+            ..Default::default()
+        };
+        cm.set_pod_limits(None, P, &l).unwrap();
+        // (a file the kernel refuses to write: the limits stay, the pod too)
+        fs::remove_file(made.join("cpuset.mems")).unwrap();
+        fs::create_dir(made.join("cpuset.mems")).unwrap();
+        cm.set_pod_limits(None, P, &PodResources::default())
+            .unwrap_err();
+        assert_eq!(read(&made, "memory.max"), (1u64 << 30).to_string());
+        fs::remove_dir(made.join("cpuset.mems")).unwrap();
+        fs::write(made.join("cpuset.mems"), "").unwrap();
+        cm.set_pod_limits(None, P, &PodResources::default())
+            .unwrap();
+        assert_eq!(read(&made, "memory.max"), "max");
     }
 
     #[test]

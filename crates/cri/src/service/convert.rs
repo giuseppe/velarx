@@ -106,11 +106,13 @@ fn oom_score_of(v: i64) -> Result<Option<i32>> {
         .ok_or_else(|| Status::invalid_argument("oom_score_adj is out of range"))
 }
 
-/// The resources of a sandbox (or its overhead): its `unified` settings are
-/// refused but `memory.oom.group`, which the kubelet sends for every sandbox
-/// on cgroup v2 (`singleProcessOOMKill` false): the containers get it in their
+/// The resources of a sandbox: its `unified` settings are those of the
+/// memory files of the cgroup of the pod the kubelet sets (`memory.high`
+/// and, with the tiered memory reservation, `memory.min` and `memory.low`)
+/// and `memory.oom.group`, which the kubelet sends for every sandbox on
+/// cgroup v2 (`singleProcessOOMKill` false): the containers get it in their
 /// own resources, and the infra container is one process, which a kill of
-/// its group is the kill of.
+/// its group is the kill of.  Any other file is refused by name.
 pub fn sandbox_resources_of(r: &cri::LinuxContainerResources, what: &str) -> Result<Resources> {
     let mut resources = resources_of(r)?;
     if resources.hugepage_limits.iter().any(|h| h.limit != 0) {
@@ -118,10 +120,29 @@ pub fn sandbox_resources_of(r: &cri::LinuxContainerResources, what: &str) -> Res
     }
     resources.hugepage_limits.clear();
     resources.unified.remove("memory.oom.group");
+    let others: Vec<&str> = resources
+        .unified
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !velarx_proto::pod::POD_UNIFIED.iter().any(|(f, _)| f == k))
+        .collect();
+    if !others.is_empty() {
+        return Err(unsupported(&format!(
+            "unified cgroup settings of {what} ({})",
+            others.join(", ")
+        )));
+    }
+    Ok(resources)
+}
+
+/// The resources of the overhead of a sandbox: those of a sandbox, with no
+/// `unified` files (the overhead is added to the limits, not set).
+pub fn overhead_resources_of(r: &cri::LinuxContainerResources) -> Result<Resources> {
+    let resources = sandbox_resources_of(r, "the overhead of a pod")?;
     if !resources.unified.is_empty() {
         let keys: Vec<&str> = resources.unified.keys().map(String::as_str).collect();
         return Err(unsupported(&format!(
-            "unified cgroup settings of {what} ({})",
+            "unified cgroup settings of the overhead of a pod ({})",
             keys.join(", ")
         )));
     }
@@ -182,6 +203,7 @@ pub fn sandbox_limits(resources: &Resources, overhead: &Resources) -> Resources 
         cpu_period: sandbox_period(resources.cpu_period, overhead.cpu_period),
         cpuset_cpus: resources.cpuset_cpus.clone(),
         cpuset_mems: resources.cpuset_mems.clone(),
+        unified: resources.unified.clone(),
         ..Default::default()
     }
 }
@@ -268,7 +290,7 @@ pub fn pod_create_of(
             resources = sandbox_resources_of(r, "a pod")?;
         }
         let overhead = match &l.overhead {
-            Some(o) => sandbox_resources_of(o, "the overhead of a pod")?,
+            Some(o) => overhead_resources_of(o)?,
             None => Resources::default(),
         };
         p.resources = sandbox_limits(&resources, &overhead);
@@ -2143,7 +2165,7 @@ mod tests {
         assert!(pod(|c| {
             c.linux = Some(cri::LinuxPodSandboxConfig {
                 resources: Some(cri::LinuxContainerResources {
-                    unified: [("memory.high".to_string(), "1".to_string())].into(),
+                    unified: [("memory.max".to_string(), "1".to_string())].into(),
                     ..Default::default()
                 }),
                 ..Default::default()
