@@ -2263,7 +2263,7 @@ mod tests {
     /// command line makes of what a container holds.
     #[test]
     fn the_name_of_an_entry_in_an_error_has_no_line_and_no_escape() {
-        let hostile = "..\u{1b}]0;PWNED\u{7}\nError: forged line";
+        let hostile = "../\u{1b}]0;PWNED\u{7}\nError: forged line";
         let mut b = tar::Builder::new(Vec::new());
         let mut h = tar::Header::new_gnu();
         h.set_size(1);
@@ -2282,7 +2282,9 @@ mod tests {
             Ok(()) => {}
             Err(e) => messages.push(e.to_string()),
         }
+        assert!(!messages.is_empty(), "the entry is accepted");
         for m in messages {
+            assert!(m.contains("PWNED"), "the name is in the message: {m:?}");
             assert!(
                 !m.contains('\u{1b}') && !m.contains('\u{7}') && !m.contains('\n'),
                 "{m:?}"
