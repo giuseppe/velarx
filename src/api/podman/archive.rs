@@ -1219,8 +1219,13 @@ mod tests {
             uid_mappings: Vec::new(),
             gid_mappings: Vec::new(),
         };
-        assert!(open_process_root(me, Some(&rootfs("/", false)), none).is_ok());
-        assert!(open_process_root(me, Some(&rootfs("/proc", false)), none).is_err());
+        // (the directory of its monitor is there, and recorded nothing of the
+        // start of the init: the root decides; without that directory, a
+        // reboot, no process of this boot is the container's)
+        let mon = tempfile::tempdir().unwrap();
+        assert!(open_process_root(me, Some(&rootfs("/", false)), mon.path()).is_ok());
+        assert!(open_process_root(me, Some(&rootfs("/", false)), none).is_err());
+        assert!(open_process_root(me, Some(&rootfs("/proc", false)), mon.path()).is_err());
         // with the overlay option it is the overlay's
         assert!(open_process_root(me, Some(&rootfs("/", true)), none).is_err());
     }

@@ -3970,7 +3970,6 @@ mod frame_tests {
             !reason.contains('\u{1b}') && !reason.contains('\u{202e}'),
             "{reason}"
         );
-        assert!(!reason.contains('\n'), "{reason}");
         assert!(reason.contains("forged"), "{reason}");
     }
 

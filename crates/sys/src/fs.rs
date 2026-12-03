@@ -52,9 +52,10 @@ pub fn handle_of(fd: BorrowedFd<'_>) -> Option<FileHandle> {
 /// The type of the file system of `fd` (`f_type` of `fstatfs`) and its
 /// `f_fsid`, as the two numbers the kernel gives.
 pub fn statfs_ids(fd: BorrowedFd<'_>) -> std::io::Result<(i64, [i32; 2])> {
-    // SAFETY: a zeroed struct statfs is a valid value to be filled; the kernel
-    // writes at most its size; the descriptor is open while borrowed.
+    // SAFETY: a zeroed struct statfs is a valid value to be filled.
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: the kernel writes at most the size of the struct; the descriptor
+    // is open while borrowed.
     let r = unsafe { libc::fstatfs(fd.as_raw_fd(), &mut st) };
     if r != 0 {
         return Err(std::io::Error::last_os_error());

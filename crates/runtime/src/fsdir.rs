@@ -233,30 +233,10 @@ pub fn open_same_dir_with(
 /// `--rootfs` on one is another directory after a remount, and is refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StableId {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<[u8; 16]>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "lenient"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fsid: Option<[i32; 2]>,
-}
-
-/// A field that is what it should be, else none (a record written as text by
-/// an earlier version has none, and loads).
-fn lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    use serde::Deserialize;
-    let v = Option::<serde_json::Value>::deserialize(d)?;
-    Ok(v.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// `struct fsuuid` of `FS_IOC_GETFSUUID`.
@@ -566,16 +546,17 @@ mod tests {
     }
 
     #[test]
-    fn a_record_of_an_earlier_version_loads() {
-        // (the ids were text: they are none, and nothing else is lost)
-        let old: StableId = serde_json::from_str(r#"{"fsid":"uuid:0123abcd"}"#).unwrap();
-        assert_eq!(old, StableId::default());
+    fn the_id_is_saved_and_read_back() {
         let new = StableId {
             uuid: Some([1; 16]),
             fsid: Some([2, 3]),
         };
         let text = serde_json::to_string(&new).unwrap();
         assert_eq!(serde_json::from_str::<StableId>(&text).unwrap(), new);
+        assert_eq!(
+            serde_json::from_str::<StableId>("{}").unwrap(),
+            StableId::default()
+        );
     }
 
     #[test]
