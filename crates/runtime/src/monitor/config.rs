@@ -163,6 +163,11 @@ pub struct RootfsMount {
     pub uid_mappings: Vec<crate::container::IdMapping>,
     #[serde(default)]
     pub gid_mappings: Vec<crate::container::IdMapping>,
+    /// The bind of the directory is private (no `--rootfs-propagation` that
+    /// is shared): a mount of the host on the directory is not stacked on it,
+    /// and its unmount reaches no peer.
+    #[serde(default)]
+    pub private: bool,
 }
 
 /// A directory of a volume, looked up inside it (a link cannot lead out of

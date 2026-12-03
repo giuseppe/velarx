@@ -343,15 +343,23 @@ The mount points of the pins are in directories of the bundle (`pin`, `subvol`)
 that are private mounts of their own, so a namespace that exists when the pin is
 mounted (a service, another monitor) gets no copy of it.  A namespace made
 while a pin exists is a copy of the mounts of its parent as they are then, the
-pin and what is below it included, and keeps them after the stop (a copy in a
-namespace cannot change the host's mounts, and the monitor does not reach it); they end when the container is removed.  The monitor never unmounts or changes the propagation of a
+pin and what is below it included, and keeps them after the stop (a copy in a private
+or slave namespace cannot change the host's mounts, and the monitor does not
+reach it; one made without changing the propagation is a peer of the host's,
+as that namespace's own root is, so a mount made in its copy of a pin reaches
+the source); they end when the container is removed.  The monitor never unmounts or changes the propagation of a
 mount point that is a link (a `no-dereference` pin is one, with the text the
 volume gave it).  At the end of a mount of a pin, whether the container stops, restarts or the
 monitor is killed and the engine cleans up what it left, the pin and everything
 mounted below it are taken out of their peer groups before they are unmounted:
 the mounts the host has below an `rshared` source, at any depth, and a mount it
 makes on the source itself (it is stacked on the pin), survive the stop, the
-restart and the cleanup.  The look is made again at every start and at every restart of a restart
+restart and the cleanup.  The bind of a `--rootfs` directory is
+private on the host, so a mount of the host on the directory is not stacked on
+it and its end takes nothing of the host's; with a shared
+`--rootfs-propagation` it is a peer on purpose (the mounts of the container
+reach the host), and a mount the host makes on the directory itself is then
+stacked on it and may be lost at the end of the container.  The look is made again at every start and at every restart of a restart
 policy, so a directory replaced while the container runs is what the next run
 sees, as with a bind by path.  The mount at `bundle/pin/N` is a clone of the
 source, so it shares the propagation of the source (`rshared` binds see what is

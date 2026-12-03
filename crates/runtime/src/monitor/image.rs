@@ -408,7 +408,18 @@ mod imp {
             )
             .map_err(io_err),
             None => rustix::mount::mount_bind_recursive(&dir.path, &cfg.rootfs).map_err(io_err),
+        }?;
+        if dir.private {
+            // (a bind that is a peer of the directory has the mounts of the
+            // host on it stacked, and its unmount takes them from the host)
+            rustix::mount::mount_change(
+                &cfg.rootfs,
+                rustix::mount::MountPropagationFlags::PRIVATE
+                    | rustix::mount::MountPropagationFlags::REC,
+            )
+            .map_err(io_err)?;
         }
+        Ok(())
     }
 
     /// A directory or a file of a volume (or of a host directory): looked
@@ -994,6 +1005,106 @@ mod imp {
                 drop(rootfs);
                 assert!(src.join("marker").exists(), "the end unmounted the host's");
                 assert!(!velarx_sys::statmount::is_mount_point(&pins).unwrap());
+            });
+        }
+
+        /// The setup of an anchor takes what is below it out of the peer
+        /// groups (a pin a monitor that was killed left, and the host's mount
+        /// stacked on it), and records an anchor that is a mount already.
+        #[test]
+        fn the_setup_of_an_anchor_privatises_what_a_stale_one_holds() {
+            velarx_base::testing::in_child(|| {
+                use rustix::mount::MountPropagationFlags as P;
+                use rustix::mount::{
+                    mount, mount_bind, mount_bind_recursive, mount_change, MountFlags,
+                };
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let src = d.path().join("src");
+                std::fs::create_dir_all(&src).unwrap();
+                let tmpfs = |at: &Path| mount("t", at, "tmpfs", MountFlags::empty(), None).unwrap();
+                tmpfs(&src);
+                mount_change(&src, P::SHARED).unwrap();
+                let (anchor, target) = (d.path().join("pin"), d.path().join("pin/0"));
+                std::fs::create_dir_all(&target).unwrap();
+                // (what a killed monitor left: the anchor, a shared pin in it,
+                // and a mount of the host stacked on the pin)
+                mount_bind(&anchor, &anchor).unwrap();
+                mount_change(&anchor, P::PRIVATE).unwrap();
+                mount_bind_recursive(&src, &target).unwrap();
+                tmpfs(&src);
+                let shared_below = || {
+                    let a = anchor.to_str().unwrap();
+                    std::fs::read_to_string("/proc/self/mountinfo")
+                        .unwrap()
+                        .lines()
+                        .filter(|l| l.split(' ').nth(4).is_some_and(|p| p.starts_with(a)))
+                        .filter(|l| l.contains(" shared:"))
+                        .count()
+                };
+                assert!(shared_below() > 0, "the pin is a peer");
+                let cfg = config(&src, &target, false);
+                let mut rootfs = Rootfs {
+                    rootfs: None,
+                    bound: Vec::new(),
+                    anchors: Vec::new(),
+                };
+                rootfs.anchor_subpath_volumes(&cfg).unwrap();
+                assert_eq!(
+                    rootfs.anchors,
+                    std::slice::from_ref(&anchor),
+                    "the stale anchor is recorded"
+                );
+                assert_eq!(shared_below(), 0, "what the anchor holds is still shared");
+            });
+        }
+
+        /// The bind of a `--rootfs` directory is private: the host's mount on
+        /// the directory is not stacked on it, and its end takes nothing of the
+        /// host's.
+        #[test]
+        fn a_host_mount_on_the_rootfs_directory_stays_when_the_container_ends() {
+            velarx_base::testing::in_child(|| {
+                use rustix::mount::MountPropagationFlags as P;
+                use rustix::mount::{mount, mount_change, MountFlags};
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                for private in [true, false] {
+                    let d = tempfile::tempdir().unwrap();
+                    let (src, rootfs) = (d.path().join("src"), d.path().join("rootfs"));
+                    std::fs::create_dir_all(&src).unwrap();
+                    let tmpfs =
+                        |at: &Path| mount("t", at, "tmpfs", MountFlags::empty(), None).unwrap();
+                    tmpfs(&src);
+                    mount_change(&src, P::SHARED).unwrap();
+                    let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
+                        "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": rootfs,
+                    }))
+                    .unwrap();
+                    let dir = crate::monitor::config::RootfsMount {
+                        path: src.clone(),
+                        overlay: false,
+                        uid_mappings: Vec::new(),
+                        gid_mappings: Vec::new(),
+                        private,
+                    };
+                    mount_rootfs_dir(&dir, &cfg).unwrap();
+                    tmpfs(&src);
+                    std::fs::write(src.join("marker"), "host").unwrap();
+                    // (private: the host's mount is not on the bind)
+                    assert_eq!(rootfs.join("marker").exists(), !private);
+                    drop(Rootfs {
+                        rootfs: Some(rootfs.clone()),
+                        bound: Vec::new(),
+                        anchors: Vec::new(),
+                    });
+                    if private {
+                        assert!(src.join("marker").exists(), "the end took the host's mount");
+                    }
+                }
             });
         }
 

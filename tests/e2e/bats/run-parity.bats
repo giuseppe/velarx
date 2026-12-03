@@ -1051,3 +1051,46 @@ deep_kept () {
     out=$(sh_ container rm quiet-c 2>&1)
     check "rm" "quiet-c" "$out"
 }
+
+@test "a host mount on the --rootfs directory survives the stop and the cleanup after a killed monitor" {
+    skip_unless_root
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot
+    mkdir -p "$r/bin"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
+    e2e_label_for_containers "$r"
+    mkdir -p "$WORKDIR/rsub"
+    mount --bind "$WORKDIR/rsub" "$WORKDIR/rsub"
+    mount --make-rshared "$WORKDIR/rsub"
+    mount --bind "$r" "$r"
+    mount --make-rshared "$r"
+    # (a shared volume puts the monitor in the namespace of the host)
+    out=$(sh_ container run --rm --rootfs "$r" /bin/busybox echo up 2>&1)
+    check "the rootfs runs" "up" "$out"
+    sh_ container create --name pinr-s -v "$WORKDIR/rsub:/d:rshared" --rootfs "$r" /bin/sleep 100 > /dev/null
+    sh_ container start pinr-s > /dev/null 2>&1
+    check "the container runs" true "$(sh_ container inspect -f '{{.State.Running}}' pinr-s)"
+    mount -t tmpfs t "$r"
+    touch "$r/marker"
+    sh_ container stop -t 0 pinr-s > /dev/null 2>&1
+    check "stop: the host's mount is there" 1 "$(test -e "$r/marker" && echo 1)"
+    sh_ container rm -f pinr-s > /dev/null 2>&1
+    umount "$r"
+
+    sh_ container create --name pinr-k -v "$WORKDIR/rsub:/d:rshared" --rootfs "$r" /bin/sleep 100 > /dev/null
+    sh_ container start pinr-k > /dev/null 2>&1
+    check "the second container runs" true "$(sh_ container inspect -f '{{.State.Running}}' pinr-k)"
+    mount -t tmpfs t "$r"
+    touch "$r/marker"
+    init=$(sh_ container inspect -f '{{.State.Pid}}' pinr-k)
+    monitor=$(ps -o ppid= -p "$init" | tr -d ' ')
+    kill -9 "$monitor"
+    sleep 1
+    sh_ container stop -t 0 pinr-k > /dev/null 2>&1
+    sh_ container rm -f pinr-k > /dev/null 2>&1
+    check "killed monitor: the host's mount is there" 1 "$(test -e "$r/marker" && echo 1)"
+    umount "$r"
+    umount "$r"
+    umount "$WORKDIR/rsub"
+}
