@@ -837,6 +837,8 @@ inside" "$out"
         sh_ container inspect -f '{{.State.Status}}' pinl-a 2>&1 | grep -q exited && break
         sleep 1
     done
+    # (the restarts: each run is two seconds, and the policy waits between)
+    sleep 15
     check "A: the host's mount is there after the restarts and the end" 1 "$(mountpoint -q "$victim" && echo 1)"
     sh_ container rm -f pinl-a > /dev/null 2>&1
     # C: the container makes a link of its own directory, and exits
@@ -846,6 +848,8 @@ inside" "$out"
         sh_ container inspect -f '{{.State.Status}}' pinl-c 2>&1 | grep -q exited && break
         sleep 1
     done
+    # (the restarts: each run is two seconds, and the policy waits between)
+    sleep 15
     check "C: the host's mount is there after the link is made and the end" 1 "$(mountpoint -q "$victim" && echo 1)"
     sh_ container rm -f pinl-c > /dev/null 2>&1
     umount "$victim"
