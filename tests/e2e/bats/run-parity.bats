@@ -1052,7 +1052,7 @@ deep_kept () {
     check "rm" "quiet-c" "$out"
 }
 
-@test "a host mount on the --rootfs directory survives the stop and the cleanup after a killed monitor" {
+@test "a host mount on the --rootfs directory survives the stop and the cleanup after a killed monitor, whatever the propagation" {
     skip_unless_root
     command -v busybox > /dev/null || skip "no busybox"
     r=$WORKDIR/bbroot
@@ -1065,32 +1065,37 @@ deep_kept () {
     mount --make-rshared "$WORKDIR/rsub"
     mount --bind "$r" "$r"
     mount --make-rshared "$r"
-    # (a shared volume puts the monitor in the namespace of the host)
+    # a mount of the host below the directory, there before the start
+    mkdir -p "$r/mnt"
+    mount -t tmpfs t "$r/mnt"
     out=$(sh_ container run --rm --rootfs "$r" /bin/busybox echo up 2>&1)
     check "the rootfs runs" "up" "$out"
-    sh_ container create --name pinr-s -v "$WORKDIR/rsub:/d:rshared" --rootfs "$r" /bin/sleep 100 > /dev/null
-    sh_ container start pinr-s > /dev/null 2>&1
-    check "the container runs" true "$(sh_ container inspect -f '{{.State.Running}}' pinr-s)"
-    mount -t tmpfs t "$r"
-    touch "$r/marker"
-    sh_ container stop -t 0 pinr-s > /dev/null 2>&1
-    check "stop: the host's mount is there" 1 "$(test -e "$r/marker" && echo 1)"
-    sh_ container rm -f pinr-s > /dev/null 2>&1
-    umount "$r"
-
-    sh_ container create --name pinr-k -v "$WORKDIR/rsub:/d:rshared" --rootfs "$r" /bin/sleep 100 > /dev/null
-    sh_ container start pinr-k > /dev/null 2>&1
-    check "the second container runs" true "$(sh_ container inspect -f '{{.State.Running}}' pinr-k)"
-    mount -t tmpfs t "$r"
-    touch "$r/marker"
-    init=$(sh_ container inspect -f '{{.State.Pid}}' pinr-k)
-    monitor=$(ps -o ppid= -p "$init" | tr -d ' ')
-    kill -9 "$monitor"
-    sleep 1
-    sh_ container stop -t 0 pinr-k > /dev/null 2>&1
-    sh_ container rm -f pinr-k > /dev/null 2>&1
-    check "killed monitor: the host's mount is there" 1 "$(test -e "$r/marker" && echo 1)"
-    umount "$r"
+    for prop in shared slave private rshared rslave rprivate unbindable; do
+        for how in stop kill; do
+            n=pinr-$prop-$how
+            # (a shared volume puts the monitor in the namespace of the host)
+            sh_ container create --name "$n" --rootfs-propagation "$prop" -v "$WORKDIR/rsub:/d:rshared" --rootfs "$r" /bin/sleep 100 > /dev/null
+            cid=$(id_of "$n")
+            sh_ container start "$n" > /dev/null 2>&1
+            check "$prop $how: the container runs" true "$(sh_ container inspect -f '{{.State.Running}}' "$n")"
+            # a mount of the host on the directory itself, while it runs
+            mount -t tmpfs t "$r"
+            touch "$r/marker"
+            if [ "$how" = kill ]; then
+                init=$(sh_ container inspect -f '{{.State.Pid}}' "$n")
+                monitor=$(ps -o ppid= -p "$init" | tr -d ' ')
+                kill -9 "$monitor"
+                sleep 1
+            fi
+            sh_ container stop -t 0 "$n" > /dev/null 2>&1
+            check "$prop $how: the host's mount on the directory is there" 1 "$(test -e "$r/marker" && echo 1)"
+            umount "$r"
+            check "$prop $how: and the one below it" 1 "$(mountpoint -q "$r/mnt" && echo 1)"
+            sh_ container rm -f "$n" > /dev/null 2>&1
+            check "$prop $how: nothing of the container is mounted" 0 "$(grep -c "/$cid/" /proc/self/mountinfo)"
+        done
+    done
+    umount "$r/mnt"
     umount "$r"
     umount "$WORKDIR/rsub"
 }

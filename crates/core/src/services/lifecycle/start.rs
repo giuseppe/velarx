@@ -1195,10 +1195,6 @@ impl ContainerService {
                 overlay: d.overlay,
                 uid_mappings: d.uid_mappings.clone(),
                 gid_mappings: d.gid_mappings.clone(),
-                private: !matches!(
-                    config.options.rootfs_propagation.as_deref(),
-                    Some("shared" | "rshared")
-                ),
             });
         if !mount_rootfs
             && rootfs_dir.is_none()

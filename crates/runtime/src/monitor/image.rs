@@ -398,28 +398,45 @@ mod imp {
         }
         velarx_fuse::detach_stale(&cfg.rootfs)?;
         std::fs::create_dir_all(&cfg.rootfs)?;
-        match &mapped {
-            Some(fd) => move_mount(
-                fd.as_fd(),
-                "",
+        // The bind is made private before it is attached, whatever
+        // `--rootfs-propagation` says (the runtime does not keep a peer
+        // link of the bind of a directory to the host: neither the container's
+        // mounts reach the host nor the host's the container).  A bind that
+        // is a peer of the directory would have the mounts of the host
+        // stacked on it, and its unmount would take them from the host; made
+        // private while it is detached there is no moment when it is a peer.
+        let tree = match mapped {
+            Some(fd) => fd,
+            None => rustix::mount::open_tree(
                 rustix::fs::CWD,
-                &cfg.rootfs,
-                MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+                &dir.path,
+                rustix::mount::OpenTreeFlags::OPEN_TREE_CLONE
+                    | rustix::mount::OpenTreeFlags::OPEN_TREE_CLOEXEC
+                    | rustix::mount::OpenTreeFlags::AT_RECURSIVE,
             )
-            .map_err(io_err),
-            None => rustix::mount::mount_bind_recursive(&dir.path, &cfg.rootfs).map_err(io_err),
-        }?;
-        if dir.private {
-            // (a bind that is a peer of the directory has the mounts of the
-            // host on it stacked, and its unmount takes them from the host)
-            rustix::mount::mount_change(
-                &cfg.rootfs,
-                rustix::mount::MountPropagationFlags::PRIVATE
-                    | rustix::mount::MountPropagationFlags::REC,
-            )
-            .map_err(io_err)?;
-        }
-        Ok(())
+            .map_err(|e| io_err(format!("open_tree of {} failed: {e}", dir.path.display())))?,
+        };
+        velarx_sys::mount::setattr_fd_recursive(
+            tree.as_fd(),
+            &velarx_sys::mount::MountAttr {
+                propagation: libc::MS_PRIVATE,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| {
+            io_err(format!(
+                "mount_setattr of {} failed: {e}",
+                dir.path.display()
+            ))
+        })?;
+        move_mount(
+            tree.as_fd(),
+            "",
+            rustix::fs::CWD,
+            &cfg.rootfs,
+            MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+        )
+        .map_err(io_err)
     }
 
     /// A directory or a file of a volume (or of a host directory): looked
@@ -1072,7 +1089,7 @@ mod imp {
                 if !velarx_base::testing::private_namespace() {
                     return;
                 }
-                for private in [true, false] {
+                {
                     let d = tempfile::tempdir().unwrap();
                     let (src, rootfs) = (d.path().join("src"), d.path().join("rootfs"));
                     std::fs::create_dir_all(&src).unwrap();
@@ -1080,6 +1097,9 @@ mod imp {
                         |at: &Path| mount("t", at, "tmpfs", MountFlags::empty(), None).unwrap();
                     tmpfs(&src);
                     mount_change(&src, P::SHARED).unwrap();
+                    // (a mount below the directory comes with the bind)
+                    std::fs::create_dir(src.join("mnt")).unwrap();
+                    tmpfs(&src.join("mnt"));
                     let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
                         "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": rootfs,
                     }))
@@ -1089,21 +1109,28 @@ mod imp {
                         overlay: false,
                         uid_mappings: Vec::new(),
                         gid_mappings: Vec::new(),
-                        private,
                     };
                     mount_rootfs_dir(&dir, &cfg).unwrap();
+                    assert!(velarx_sys::statmount::is_mount_point(&rootfs.join("mnt")).unwrap());
                     tmpfs(&src);
                     std::fs::write(src.join("marker"), "host").unwrap();
-                    // (private: the host's mount is not on the bind)
-                    assert_eq!(rootfs.join("marker").exists(), !private);
+                    // (the host's mount is not on the bind)
+                    assert!(!rootfs.join("marker").exists());
                     drop(Rootfs {
                         rootfs: Some(rootfs.clone()),
                         bound: Vec::new(),
                         anchors: Vec::new(),
                     });
-                    if private {
-                        assert!(src.join("marker").exists(), "the end took the host's mount");
-                    }
+                    assert!(src.join("marker").exists(), "the end took the host's mount");
+                    // (below the host's mount on the directory: in the table)
+                    let at = format!(" {}/mnt ", src.display());
+                    assert!(
+                        std::fs::read_to_string("/proc/self/mountinfo")
+                            .unwrap()
+                            .lines()
+                            .any(|l| l.contains(&at)),
+                        "the end took the host's mount below the directory"
+                    );
                 }
             });
         }

@@ -355,11 +355,11 @@ mounted below it are taken out of their peer groups before they are unmounted:
 the mounts the host has below an `rshared` source, at any depth, and a mount it
 makes on the source itself (it is stacked on the pin), survive the stop, the
 restart and the cleanup.  The bind of a `--rootfs` directory is
-private on the host, so a mount of the host on the directory is not stacked on
-it and its end takes nothing of the host's; with a shared
-`--rootfs-propagation` it is a peer on purpose (the mounts of the container
-reach the host), and a mount the host makes on the directory itself is then
-stacked on it and may be lost at the end of the container.  The look is made again at every start and at every restart of a restart
+private on the host, whatever `--rootfs-propagation` says (made private while
+it is detached, so it is never a peer): the runtime does not keep the bind of a
+directory as a peer of the host's, and a peer would only have the mounts of the
+host stacked on it, taken from the host when the container ends.  A restart
+keeps the bind it has.  The look is made again at every start and at every restart of a restart
 policy, so a directory replaced while the container runs is what the next run
 sees, as with a bind by path.  The mount at `bundle/pin/N` is a clone of the
 source, so it shares the propagation of the source (`rshared` binds see what is
