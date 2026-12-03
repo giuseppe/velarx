@@ -328,6 +328,14 @@ pub enum Request {
     Warm,
     /// A manifest by tag or digest; its bytes come in one data frame.
     Manifest { reference: String },
+    /// The referrers of a manifest of the repository of the hello, of the
+    /// artifact type asked, as one OCI index in one data frame (at most
+    /// `max_descriptors` descriptors); the reply is a [`ReferrersReply`].
+    Referrers {
+        digest: Digest,
+        artifact_type: String,
+        max_descriptors: usize,
+    },
     /// A layer, decompressed, in data frames; the reply tells what the
     /// compressed bytes were.
     Layer {
@@ -425,6 +433,13 @@ pub struct MountReply {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestReply {
     pub digest: Digest,
+}
+
+/// The reply to a Referrers request: whether the registry serves the
+/// endpoint (else there is no data frame).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReferrersReply {
+    pub served: bool,
 }
 
 /// The reply to a search: whether the data is the v1 answer (else the

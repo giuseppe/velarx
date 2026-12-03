@@ -390,6 +390,27 @@ impl State {
             .map_err(failed)
     }
 
+    async fn referrers(
+        &self,
+        digest: &Digest,
+        artifact_type: &str,
+        max_descriptors: usize,
+    ) -> Result<(), ErrorMsg> {
+        let listing = self
+            .client
+            .referrers(&self.target, digest, artifact_type, max_descriptors)
+            .await
+            .map_err(image_failed)?;
+        let served = listing.is_some();
+        if let Some(body) = listing {
+            self.out.whole(0, 0, &body).await.map_err(failed)?;
+        }
+        self.out
+            .reply(&super::proto::ReferrersReply { served })
+            .await
+            .map_err(failed)
+    }
+
     async fn tags(&self) -> Result<(), ErrorMsg> {
         let body = self
             .client
@@ -787,6 +808,14 @@ async fn serve(socket: tokio::net::UnixStream) -> io::Result<()> {
             }
             (Request::Manifest { reference }, Some(s)) => s.manifest(&reference).await,
             (Request::Tags, Some(s)) => s.tags().await,
+            (
+                Request::Referrers {
+                    digest,
+                    artifact_type,
+                    max_descriptors,
+                },
+                Some(s),
+            ) => s.referrers(&digest, &artifact_type, max_descriptors).await,
             (Request::Blob { digest, size }, Some(s)) => s.blob(&digest, size).await,
             (Request::BlobExists { digest }, Some(s)) => s.blob_exists(&digest).await,
             (Request::Mount { digest, from }, Some(s)) => s.mount(&digest, &from).await,

@@ -24,7 +24,7 @@ use tracing::debug;
 use velarx_content::pull::net::origin::{UrlError, UrlTrailer};
 use velarx_content::pull::ranges::{Piece, RangesError};
 use velarx_registry::netpolicy::Resolver;
-use velarx_registry::target::EndpointSpec;
+use velarx_registry::target::{EndpointSpec, MAX_MANIFEST_SIZE};
 use velarx_sys::spawner::Spawner;
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{printable, ImageError, ImageResult};
@@ -151,6 +151,12 @@ struct Conn {
     tail: Arc<Mutex<Vec<u8>>>,
     /// The kills for memory of the cgroup before the worker was put in it
     kills_before: u64,
+}
+
+/// The referrers of a manifest as the registry has them.
+pub struct Listing {
+    /// An OCI index, not yet parsed: it comes from the registry
+    pub index: Option<Bytes>,
 }
 
 pub struct Pool {
@@ -1281,6 +1287,76 @@ impl Pool {
         Ok(Bytes::from(x.one_blob().await?))
     }
 
+    /// The referrers of the manifest `digest` as an OCI index: those the
+    /// endpoint lists, else (a registry without it, or one whose endpoint
+    /// fails or answers what is not understood: a proxy's 5xx, a 400) the
+    /// index tagged with the digest, the referrers tag schema, which Velarx
+    /// writes itself where the registry does not say it listed what was
+    /// put; the index is None when the registry has none.  Nothing is
+    /// remembered: the next call asks the endpoint again (a pool outlives
+    /// the pull, and a registry may change).
+    pub async fn referrers(
+        self: &Arc<Self>,
+        digest: &Digest,
+        artifact_type: &str,
+        max_descriptors: usize,
+    ) -> ImageResult<Listing> {
+        match self.listed(digest, artifact_type, max_descriptors).await {
+            Ok(Some(index)) => {
+                return Ok(Listing {
+                    index: Some(Bytes::from(index)),
+                })
+            }
+            Ok(None) => {}
+            Err(e) => debug!(
+                "The referrers endpoint gave no listing of {digest}: {}",
+                printable(&e.to_string())
+            ),
+        }
+        let index = match velarx_signature::referrers::tag_schema_tag(&digest.to_string()) {
+            Some(tag) => self
+                .manifest_opt(&tag, MAX_MANIFEST_SIZE)
+                .await?
+                .map(|(body, _)| body),
+            None => None,
+        };
+        Ok(Listing { index })
+    }
+
+    /// What the referrers endpoint of the registry lists, None when it does
+    /// not serve it.
+    async fn listed(
+        self: &Arc<Self>,
+        digest: &Digest,
+        artifact_type: &str,
+        max_descriptors: usize,
+    ) -> ImageResult<Option<Vec<u8>>> {
+        let request = Request::Referrers {
+            digest: *digest,
+            artifact_type: artifact_type.to_string(),
+            max_descriptors,
+        };
+        let max = MAX_MANIFEST_SIZE;
+        let mut x = self.begin(&request, max as usize, max).await?;
+        let mut index = None;
+        loop {
+            match x.next().await? {
+                Event::Data {
+                    tag: 0, offset: 0, ..
+                } if index.is_none() => index = Some(x.payload().await?),
+                Event::Data { .. } => return Err(worker_failed("more than one answer")),
+                Event::Reply(r) => {
+                    let r: super::proto::ReferrersReply = parse(&r).map_err(lost)?;
+                    return match (r.served, index) {
+                        (true, Some(index)) => Ok(Some(index)),
+                        (false, None) => Ok(None),
+                        _ => Err(worker_failed("the listing does not match its reply")),
+                    };
+                }
+            }
+        }
+    }
+
     /// A search of the registry of the pool: whether the body is the v1
     /// answer, and the body.
     pub async fn search(
@@ -1898,6 +1974,188 @@ pub(crate) mod tests {
 
     fn reply() -> Vec<u8> {
         b"{}".to_vec()
+    }
+
+    /// The frames a worker sends for a request: its data, then its reply or
+    /// error.
+    type Frames = Vec<(Kind, Vec<u8>, Vec<u8>)>;
+
+    /// A pool with one idle worker, a task of the test, that answers each
+    /// request with the frames `answer` makes of it; the requests it got
+    /// are kept.
+    async fn pool_answering(
+        answer: impl Fn(&Request) -> Frames + Send + 'static,
+    ) -> (Arc<Pool>, Arc<Mutex<Vec<Request>>>) {
+        let pool = Pool::new(spawner(), Vec::new(), 2);
+        let (mine, theirs) = UnixStream::pair().unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        tokio::spawn(async move {
+            let mut w = theirs;
+            while let Ok(h) = read_header(&mut w, 0).await {
+                let json = read_bytes(&mut w, h.json_len).await.unwrap();
+                let request: Request = parse(&json).unwrap();
+                let frames = answer(&request);
+                seen.lock().unwrap().push(request);
+                for (kind, json, payload) in frames {
+                    write_data(&mut w, kind, &json, 0, 0, &payload)
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        pool.idle.lock().unwrap().push(Conn {
+            stream: mine,
+            worker: None,
+            tail: Arc::default(),
+            kills_before: 0,
+        });
+        (pool, asked)
+    }
+
+    const INDEX: &[u8] = br#"{"schemaVersion":2,"manifests":[]}"#;
+
+    fn data_and_reply(body: &[u8], reply: &[u8]) -> Frames {
+        vec![
+            (Kind::Data, Vec::new(), body.to_vec()),
+            (Kind::Reply, reply.to_vec(), Vec::new()),
+        ]
+    }
+
+    /// A registry that serves the endpoint gives its listing, and the tag
+    /// schema is not read.
+    #[tokio::test]
+    async fn test_the_referrers_of_a_registry_that_serves_them() {
+        let (pool, asked) = pool_answering(|r| match r {
+            Request::Referrers { .. } => data_and_reply(INDEX, br#"{"served":true}"#),
+            other => panic!("unexpected {other:?}"),
+        })
+        .await;
+        let listing = pool
+            .referrers(&crate::sha256(b"m"), "application/x-sig", 10)
+            .await
+            .unwrap();
+        assert_eq!(&listing.index.unwrap()[..], INDEX);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    /// A registry without the endpoint is read by the index of the tag
+    /// schema, and asked for the endpoint again by the next call.  The tag
+    /// of a sha512 is cut to 64 digits.
+    #[tokio::test]
+    async fn test_the_referrers_of_a_registry_without_the_endpoint_are_in_a_tag() {
+        let (pool, asked) = pool_answering(|r| match r {
+            Request::Referrers { .. } => {
+                vec![(Kind::Reply, br#"{"served":false}"#.to_vec(), Vec::new())]
+            }
+            Request::Manifest { .. } => data_and_reply(INDEX, &reply()),
+            other => panic!("unexpected {other:?}"),
+        })
+        .await;
+        let first = crate::sha256(b"m");
+        let listing = pool.referrers(&first, "t", 10).await.unwrap();
+        assert_eq!(&listing.index.unwrap()[..], INDEX);
+        let second = Digest::of(Algorithm::Sha512, b"m");
+        let listing = pool.referrers(&second, "t", 10).await.unwrap();
+        assert_eq!(&listing.index.unwrap()[..], INDEX);
+        let asked = asked.lock().unwrap();
+        let kinds: Vec<String> = asked
+            .iter()
+            .map(|r| match r {
+                Request::Referrers { .. } => "endpoint".into(),
+                Request::Manifest { reference } => reference.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(kinds.len(), 4, "{kinds:?}");
+        assert_eq!(kinds[0], "endpoint");
+        assert_eq!(kinds[1], format!("sha256-{}", first.hex()));
+        assert_eq!(kinds[2], "endpoint");
+        assert_eq!(kinds[3], format!("sha512-{}", &second.hex()[..64]));
+    }
+
+    /// A pool is kept for the next pull: a registry that did not serve the
+    /// endpoint once (an error page of a proxy, a registry being upgraded)
+    /// is asked again, and what it serves then is found.
+    #[tokio::test]
+    async fn test_a_kept_pool_asks_the_endpoint_again() {
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let (pool, _) = pool_answering(move |r| match r {
+            Request::Referrers { .. } => {
+                if asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    vec![(Kind::Reply, br#"{"served":false}"#.to_vec(), Vec::new())]
+                } else {
+                    data_and_reply(INDEX, br#"{"served":true}"#)
+                }
+            }
+            Request::Manifest { .. } => vec![(
+                Kind::Error,
+                br#"{"kind":"missing","status":404,"message":"no"}"#.to_vec(),
+                Vec::new(),
+            )],
+            other => panic!("unexpected {other:?}"),
+        })
+        .await;
+        let digest = crate::sha256(b"m");
+        let first = pool.referrers(&digest, "t", 10).await.unwrap();
+        assert!(first.index.is_none());
+        let second = pool.referrers(&digest, "t", 10).await.unwrap();
+        assert_eq!(&second.index.unwrap()[..], INDEX);
+    }
+
+    /// No tag either: no index.
+    #[tokio::test]
+    async fn test_a_registry_with_no_referrers_at_all_gives_no_index() {
+        let (pool, _) = pool_answering(|r| match r {
+            Request::Referrers { .. } => {
+                vec![(Kind::Reply, br#"{"served":false}"#.to_vec(), Vec::new())]
+            }
+            _ => vec![(
+                Kind::Error,
+                br#"{"kind":"missing","status":404,"message":"no"}"#.to_vec(),
+                Vec::new(),
+            )],
+        })
+        .await;
+        let listing = pool.referrers(&crate::sha256(b"m"), "t", 10).await.unwrap();
+        assert!(listing.index.is_none());
+    }
+
+    /// A worker whose reply does not fit its data, or an endpoint that fails
+    /// (a proxy's 500), is not believed: the index tagged with the digest is
+    /// read, which holds what Velarx wrote there.
+    #[tokio::test]
+    async fn test_a_listing_that_fails_or_does_not_match_its_reply_falls_back_to_the_tag() {
+        let failing = vec![(
+            Kind::Error,
+            br#"{"kind":"failed","status":500,"message":"proxy"}"#.to_vec(),
+            Vec::new(),
+        )];
+        for (frames, what) in [
+            (
+                data_and_reply(INDEX, br#"{"served":false}"#),
+                "data and not served",
+            ),
+            (
+                vec![(Kind::Reply, br#"{"served":true}"#.to_vec(), Vec::new())],
+                "served and no data",
+            ),
+            (failing, "a failure"),
+        ] {
+            let (pool, asked) = pool_answering(move |r| match r {
+                Request::Referrers { .. } => frames.clone(),
+                Request::Manifest { .. } => data_and_reply(INDEX, &reply()),
+                other => panic!("unexpected {other:?}"),
+            })
+            .await;
+            let digest = crate::sha256(b"m");
+            let listing = pool.referrers(&digest, "t", 10).await.unwrap();
+            assert_eq!(&listing.index.unwrap()[..], INDEX, "{what}");
+            assert!(
+                matches!(&asked.lock().unwrap()[1], Request::Manifest { reference } if *reference == format!("sha256-{}", digest.hex())),
+                "{what}"
+            );
+        }
     }
 
     #[tokio::test]
