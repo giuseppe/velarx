@@ -251,6 +251,23 @@ events_logfile_path = \"$WORKDIR/ev/events.log\""
         "$(sh_ events --stream=false --since "$since" --filter type=volume | awk '{print $6}' | tr '\n' ' ' | sed 's/ $//')"
 }
 
+# The annotations the engine writes (the stop signal) are in the
+# specification, and in no inspection of the container.
+@test "the annotations of the engine are in the specification, not in the inspection" {
+    sh_ container create --name ann1 --stop-signal USR1 --annotation mine=1 --network none "$IMAGE" sleep 300 > /dev/null
+    check "create" 0 $?
+    id=$(inspect_of ann1 id)
+    key=org.opencontainers.image.stopSignal
+    spec=$XDG_DATA_HOME/velarx/bundles/$id/config.json
+    check "the specification has the stop signal" 1 "$(python3 -I -c 'import json, sys; print(int(sys.argv[2] in json.load(open(sys.argv[1]))["annotations"]))' "$spec" "$key")"
+    check "and the annotation of the request" 1 "$(python3 -I -c 'import json, sys; print(int(json.load(open(sys.argv[1]))["annotations"].get("mine") == "1"))' "$spec")"
+    check "the inspection has the annotation of the request" 1 "$(sh_ container inspect --format '{{.Config.Annotations.mine}}' ann1)"
+    check "and not the stop signal" 0 "$(sh_ container inspect --format '{{json .Config.Annotations}}' ann1 | grep -c "$key")"
+    check "ps --filter annotation does not find it" "" "$(sh_ ps -a --format '{{.Names}}' --filter "annotation=$key" 2>&1)"
+    check "kube generate does not have it" 0 "$(sh_ kube generate ann1 2>&1 | grep -c "$key")"
+    sh_ container rm -f -t 0 ann1 > /dev/null
+}
+
 # OCI hooks from hooks.d directories: each stage runs, the
 # conditions select, precreate edits the configuration.
 @test "OCI hooks" {

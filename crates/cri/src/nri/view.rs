@@ -62,6 +62,29 @@ fn state(c: &ContainerRecord) -> p::ContainerState {
     }
 }
 
+/// The container, as NRI has it, with the annotations of its configuration
+/// (`config.json`), which is what the plugins are shown at every event, as
+/// CRI-O shows them: those of the request, the engine's and what the plugins
+/// added.  A container whose configuration cannot be read has those of its
+/// record.
+pub async fn container_of<E: crate::engine::Engine>(
+    engine: &E,
+    r: &ContainerRecord,
+) -> Result<Option<p::Container>, MetaError> {
+    let Some(mut c) = container(r)? else {
+        return Ok(None);
+    };
+    if let Ok(spec) = engine.container_runtime_spec(&r.id).await {
+        if let Some(annotations) = spec.get("annotations").and_then(|a| a.as_object()) {
+            c.annotations = annotations
+                .iter()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                .collect();
+        }
+    }
+    Ok(Some(c))
+}
+
 /// The container, as NRI has it; `None` for one that is not the CRI's.
 pub fn container(r: &ContainerRecord) -> Result<Option<p::Container>, MetaError> {
     if !meta::is_kind(&r.labels, "container") {
@@ -75,7 +98,7 @@ pub fn container(r: &ContainerRecord) -> Result<Option<p::Container>, MetaError>
         name: cm.name,
         state: state(r) as i32,
         labels: map(labels),
-        annotations: map(cm.annotations),
+        annotations: map(r.annotations.clone()),
         args: args.cloned().collect(),
         env: r.process.env.clone(),
         mounts: r
@@ -272,6 +295,25 @@ mod tests {
         r.started_ns = 5;
         let c = container(&r).unwrap().unwrap();
         assert_eq!(c.state, p::ContainerState::ContainerStopped as i32);
+    }
+
+    /// The annotations plugins see of a container are those of its record,
+    /// which have what the plugins added to it.
+    #[test]
+    fn the_annotations_of_a_container_are_its_records() {
+        let r = ContainerRecord {
+            labels: labels(
+                "container",
+                r#"{"name":"web","attempt":1,"annotations":{"cri":"1"},"log_path":"","image":"","stop_signal":0}"#,
+            ),
+            annotations: [("cri", "1"), ("plugin", "2")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+            ..Default::default()
+        };
+        let c = container(&r).unwrap().unwrap();
+        assert_eq!(c.annotations["plugin"], "2");
+        assert_eq!(c.annotations["cri"], "1");
     }
 
     #[test]

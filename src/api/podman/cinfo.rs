@@ -313,11 +313,10 @@ impl Info {
         a
     }
 
-    /// The annotations of the create.
+    /// The annotations of the create, as the plugins of NRI left them (the
+    /// options of the container start from those of the request).
     pub fn annotations(&self) -> std::collections::HashMap<String, String> {
-        self.req()
-            .map(|r| r.annotations.clone().into_iter().collect())
-            .unwrap_or_default()
+        self.cfg.options.annotations.clone()
     }
 
     /// The restart policy of the create (none: empty).
@@ -1228,6 +1227,53 @@ mod tests {
         assert!(with_size(&state, record(), "img-a", &mut HashMap::new())
             .await
             .is_err());
+    }
+
+    /// The annotations of a container are those of its options, as the
+    /// plugins of NRI left them: one a plugin removed is not the request's
+    /// again, and the annotations the engine writes are not in them.
+    #[tokio::test]
+    async fn the_annotations_are_the_options_after_the_plugins() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        test_store::image(&state, "img-a").await;
+        let mut config = velarx_runtime::container::ContainerConfig {
+            id: "c1".into(),
+            ..Default::default()
+        };
+        config.options.annotations = [("kept".to_string(), "1".to_string())].into();
+        config.options.engine_annotations = [(
+            "org.opencontainers.image.stopSignal".to_string(),
+            "SIGRTMIN+3".to_string(),
+        )]
+        .into();
+        test_store::container(
+            &state,
+            "c1",
+            "img-a",
+            &serde_json::to_string(&config).unwrap(),
+        )
+        .await;
+        let rec = state.db.get_container("c1").await.unwrap();
+        let mut info = load(&state, rec).await.unwrap();
+        let request = velarx_wire::request::CreateContainerRequest {
+            annotations: [("kept", "1"), ("removed", "1")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+            ..Default::default()
+        };
+        info.api = Some(ApiRecord {
+            request,
+            body: serde_json::Value::Null,
+            docker: false,
+            image_name: String::new(),
+            asked: None,
+        });
+        assert_eq!(
+            info.annotations().into_iter().collect::<Vec<_>>(),
+            [("kept".to_string(), "1".to_string())]
+        );
     }
 
     #[test]

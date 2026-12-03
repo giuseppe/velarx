@@ -361,7 +361,8 @@ impl Engine for Mock {
         if let Some(f) = &self.st.lock().unwrap().spec_fails {
             return Err(f.error());
         }
-        Ok(serde_json::json!({"ociVersion": "1.2.0", "process": {
+        Ok(serde_json::json!({"ociVersion": "1.2.0",
+            "annotations": {"from.spec": "1", "empty": ""}, "process": {
             "user": {"uid": 1000, "gid": 100, "additionalGids": [100, 10]}, "args": ["sh"],
             "oomScoreAdj": -997}}))
     }

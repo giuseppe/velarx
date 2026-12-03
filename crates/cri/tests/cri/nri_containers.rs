@@ -121,6 +121,68 @@ async fn plugins_are_told_a_container_starts_stops_and_goes_in_order() {
     );
 }
 
+/// The plugins are shown the annotations of the configuration of a container
+/// at every event (CRI-O's), the empty ones too.
+#[tokio::test]
+async fn the_annotations_of_a_container_are_those_of_its_configuration() {
+    let (_, cri, a) = cri_with_nri();
+    let m = Arc::new(MockPlugin::new(&CONTAINER_EVENTS));
+    connect(&a, &m, "00", "events").await.0.unwrap();
+    let pod = run_pod(&cri).await;
+    let id = made(&cri, &pod).await;
+    start(&cri, &id).await;
+    stop(&cri, &id).await;
+    let seen: Vec<_> = m
+        .calls_raw()
+        .into_iter()
+        .filter_map(|(method, bytes)| match method.as_str() {
+            "StartContainer" => {
+                p::StartContainerRequest::decode(bytes.as_slice())
+                    .unwrap()
+                    .container
+            }
+            "StopContainer" => {
+                p::StopContainerRequest::decode(bytes.as_slice())
+                    .unwrap()
+                    .container
+            }
+            _ => None,
+        })
+        .map(|c| c.annotations.into_iter().collect::<Vec<_>>())
+        .collect();
+    let want: Vec<(String, String)> = vec![
+        ("empty".into(), String::new()),
+        ("from.spec".into(), "1".into()),
+    ];
+    assert_eq!(seen.len(), 2);
+    for mut annotations in seen {
+        annotations.sort();
+        assert_eq!(annotations, want);
+    }
+}
+
+/// A plugin that connects later is synchronized with the same annotations
+/// of the containers: those of their configurations.
+#[tokio::test]
+async fn the_snapshot_has_the_annotations_of_the_configurations() {
+    let (mock, cri, _) = cri_with_nri();
+    let pod = run_pod(&cri).await;
+    let id = made(&cri, &pod).await;
+    let snapshot = velarx_cri::nri::host::snapshot(mock.as_ref())
+        .await
+        .unwrap();
+    let c = snapshot.containers.iter().find(|c| c.id == id).unwrap();
+    let mut annotations: Vec<_> = c.annotations.clone().into_iter().collect();
+    annotations.sort();
+    assert_eq!(
+        annotations,
+        [
+            ("empty".to_string(), String::new()),
+            ("from.spec".to_string(), "1".to_string())
+        ]
+    );
+}
+
 #[tokio::test]
 async fn a_container_that_is_stopped_twice_is_told_once() {
     let (_, cri, a) = cri_with_nri();

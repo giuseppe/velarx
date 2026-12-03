@@ -692,7 +692,6 @@ pub fn container_create_of(
         annotations: cm
             .annotations
             .iter()
-            .filter(|(_, v)| !v.is_empty())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
         tty: cfg.tty,
@@ -1662,7 +1661,15 @@ mod tests {
             c.caps_any_user,
             "the capability sets do not depend on the user"
         );
-        assert_eq!(c.annotations, [("k".to_string(), "v".to_string())].into());
+        // (an empty value too: the configuration has what the kubelet sent)
+        assert_eq!(
+            c.annotations,
+            [
+                ("k".to_string(), "v".to_string()),
+                ("e".to_string(), String::new())
+            ]
+            .into()
+        );
         // (the metadata of the CRI)
         assert!(!c.labels.is_empty());
         let log = c.log_config.clone().unwrap();

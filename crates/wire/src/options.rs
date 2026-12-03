@@ -78,6 +78,11 @@ pub struct CreateOptions {
     pub device_rules: Vec<DeviceRule>,
     #[serde(default)]
     pub annotations: HashMap<String, String>,
+    /// The annotations the engine writes (podman's record of the options, the
+    /// stop signal of the image): in the specification after those of the
+    /// request, which they replace, and in no inspection of the container
+    #[serde(default)]
+    pub engine_annotations: HashMap<String, String>,
     #[serde(default)]
     pub pid_ns: NsMode,
     #[serde(default)]
@@ -701,11 +706,11 @@ pub fn apply(
         .map(|r| json!({"type": r.typ, "soft": r.soft, "hard": r.hard}))
         .collect();
 
-    if !o.annotations.is_empty() {
+    if !o.annotations.is_empty() || !o.engine_annotations.is_empty() {
         if !spec["annotations"].is_object() {
             spec["annotations"] = json!({});
         }
-        for (k, v) in &o.annotations {
+        for (k, v) in o.annotations.iter().chain(&o.engine_annotations) {
             spec["annotations"][k] = json!(v);
         }
     }
@@ -1551,6 +1556,24 @@ mod tests {
             ids(&owned_by(null(), None, None)),
             (Some(5), Some(6), false)
         );
+    }
+
+    /// The annotations the engine writes are in the specification after the
+    /// request's, which they replace.
+    #[test]
+    fn the_annotations_of_the_engine_replace_the_requests() {
+        let o = CreateOptions {
+            annotations: [("a", "request"), ("b", "request")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+            engine_annotations: [("a", "engine")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into(),
+            ..Default::default()
+        };
+        let mut s = json!({});
+        apply(&mut s, &o, false).unwrap();
+        assert_eq!(s["annotations"], json!({"a": "engine", "b": "request"}));
     }
 
     #[test]

@@ -84,7 +84,10 @@ pub async fn snapshot<E: Engine>(engine: &E) -> Result<Snapshot, String> {
         }
     }
     for c in engine.container_list().await.map_err(|e| e.to_string())? {
-        if let Some(c) = view::container(&c).map_err(|e| e.to_string())? {
+        if let Some(c) = view::container_of(engine, &c)
+            .await
+            .map_err(|e| e.to_string())?
+        {
             out.containers.push(c);
         }
     }

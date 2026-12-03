@@ -111,6 +111,45 @@ impl ContainerService {
     }
 }
 
+/// Make the annotations of the container's options the ones the plugins left
+/// in the configuration (`before`, `after`): what they set or changed is
+/// added, what they removed is dropped.  The options are what the inspection
+/// of a container the API did not make reads its annotations from.  An
+/// annotation the engine writes itself (`engine`: the record of the options of
+/// podman, the stop signal) is not the plugins' to change: it is written to the
+/// specification again with the engine's value whenever that is made, so a
+/// plugin that changes or removes one is refused.
+pub(super) fn follow_annotations(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    annotations: &mut std::collections::HashMap<String, String>,
+    engine: &std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    let of = |spec: &serde_json::Value| -> std::collections::BTreeMap<String, String> {
+        spec["annotations"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (was, now) = (of(before), of(after));
+    if let Some(k) = engine.keys().find(|k| was.get(*k) != now.get(*k)) {
+        return Err(format!(
+            "NRI: the annotation {k} is the engine's, not the plugins'"
+        ));
+    }
+    annotations.retain(|k, _| now.contains_key(k) || !was.contains_key(k));
+    for (k, v) in now {
+        if was.get(&k) != Some(&v) {
+            annotations.insert(k, v);
+        }
+    }
+    Ok(())
+}
+
 /// What the rules of NRI need to know of the container: `hugetlb` says the
 /// cgroups of the engine have that controller, `features` is what the OCI
 /// runtime prints of itself.
@@ -290,6 +329,57 @@ mod tests {
             own_ipc: true,
             ..Facts::default()
         }
+    }
+
+    /// What a plugin set, changed or removed in the annotations of the
+    /// configuration is so in the request's; the rest stays.
+    #[test]
+    fn the_options_follow_the_annotations_the_plugins_left() {
+        let spec = |a: Value| json!({ "annotations": a });
+        let mut annotations: std::collections::HashMap<String, String> =
+            [("kept", "1"), ("changed", "old"), ("removed", "1")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .into();
+        let engine = [("engine".to_string(), "e".to_string())].into();
+        follow_annotations(
+            &spec(json!({"kept": "1", "changed": "old", "removed": "1", "engine": "e"})),
+            &spec(json!({"kept": "1", "changed": "new", "added": "a", "engine": "e"})),
+            &mut annotations,
+            &engine,
+        )
+        .unwrap();
+        let mut left: Vec<_> = annotations.into_iter().collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [("added", "a"), ("changed", "new"), ("kept", "1")]
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+    }
+
+    /// A plugin that changes or removes an annotation the engine writes
+    /// itself is refused, whatever else it does.
+    #[test]
+    fn the_annotations_of_the_engine_are_not_the_plugins() {
+        let spec = |a: Value| json!({ "annotations": a });
+        let engine = [("engine".to_string(), "e".to_string())].into();
+        let before = spec(json!({"engine": "e", "other": "1"}));
+        for after in [
+            spec(json!({"engine": "plugin", "other": "1"})),
+            spec(json!({"other": "1"})),
+        ] {
+            let mut annotations = Default::default();
+            let e = follow_annotations(&before, &after, &mut annotations, &engine).unwrap_err();
+            assert!(e.contains("annotation engine is the engine's"), "{e}");
+        }
+        let mut annotations = Default::default();
+        assert!(follow_annotations(
+            &before,
+            &spec(json!({"engine": "e", "other": "2"})),
+            &mut annotations,
+            &engine
+        )
+        .is_ok());
     }
 
     fn answer(plugin: &str, adjustment: Adjustment) -> NriAnswer {

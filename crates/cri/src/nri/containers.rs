@@ -166,7 +166,7 @@ impl Nri {
                 return None;
             }
         };
-        let container = match view::container(&record) {
+        let container = match view::container_of(engine, &record).await {
             Ok(Some(c)) => c,
             Ok(None) => return None,
             Err(e) => {

@@ -1117,7 +1117,7 @@ JSON
     check "runp" 0 $?
     # devctr SECURITY_CONTEXT: a started container with the node at /dev/owned and /blk/out
     devctr () {
-        local base="\"metadata\": {\"name\": \"dev\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"devices\": [{\"container_path\": \"/dev/owned\", \"host_path\": \"$WORKDIR/blk0600\", \"permissions\": \"rw\"}, {\"container_path\": \"/blk/out\", \"host_path\": \"$WORKDIR/blk0600\", \"permissions\": \"rw\"}]"
+        local base="\"metadata\": {\"name\": \"dev\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"annotations\": {\"empty\": \"\"}, \"devices\": [{\"container_path\": \"/dev/owned\", \"host_path\": \"$WORKDIR/blk0600\", \"permissions\": \"rw\"}, {\"container_path\": \"/blk/out\", \"host_path\": \"$WORKDIR/blk0600\", \"permissions\": \"rw\"}]"
         echo "{$base, \"linux\": {\"security_context\": {$1}}}" > "$WORKDIR/d1.json"
         ctr=$(cc create "$pod" "$WORKDIR/d1.json" "$WORKDIR/dpod.json") || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
         cc start "$ctr" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }

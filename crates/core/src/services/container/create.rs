@@ -889,7 +889,7 @@ impl ContainerService {
         // the specs are read now, at each create
         let cdi_edits = self.cdi_edits(&req)?;
         if !stop_signal.is_empty() {
-            options.annotations.insert(
+            options.engine_annotations.insert(
                 "org.opencontainers.image.stopSignal".into(),
                 stop_signal.clone(),
             );
@@ -904,17 +904,17 @@ impl ContainerService {
         ] {
             if on {
                 options
-                    .annotations
+                    .engine_annotations
                     .insert(format!("io.podman.annotations.{key}"), "TRUE".into());
             }
         }
         if let Some(f) = req.cidfile.as_ref().filter(|f| !f.is_empty()) {
             options
-                .annotations
+                .engine_annotations
                 .insert("io.podman.annotations.cid-file".into(), f.clone());
         }
         options
-            .annotations
+            .engine_annotations
             .extend(podman_security_annotations(&req.security_opts));
         let (runtime, runtime_name) = match req.runtime.as_deref().filter(|r| !r.is_empty()) {
             None => (None, None),
@@ -1395,8 +1395,16 @@ impl ContainerService {
         let mut chosen = crate::services::hooks::Chooser::of(&spec_value, has_bind_mounts);
         let seen_before = crate::services::hooks::seen_by_hooks(&spec_value);
         if let Some(nri) = &req.nri {
+            let before = spec_value.clone();
             self.apply_nri(nri, &req, &config, &image.id, &mut spec_value)
                 .await?;
+            super::nri::follow_annotations(
+                &before,
+                &spec_value,
+                &mut config.options.annotations,
+                &config.options.engine_annotations,
+            )
+            .map_err(ContainerError::InvalidArgument)?;
             // A hook of hooks.d is chosen by the annotations and the command;
             // plugins that may not add hooks may not choose one either (nor
             // silence one), so the container as it was before them chooses.
