@@ -2142,14 +2142,6 @@ mod tests {
                 tv_sec: 1000,
                 tv_nsec: 0,
             };
-            futimens(
-                &dir_fd(&a.parent().unwrap().to_path_buf()).as_fd(),
-                &Timestamps {
-                    last_access: when,
-                    last_modification: when,
-                },
-            )
-            .ok();
             let f = openat(rustix::fs::CWD, &a, OFlags::RDONLY, Mode::empty()).unwrap();
             futimens(
                 &f,
