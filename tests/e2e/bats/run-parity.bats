@@ -967,3 +967,48 @@ deep_kept () {
     umount "$vdir/sub"
     sh_ volume rm -f pind > /dev/null 2>&1
 }
+
+@test "a host mount on an rshared source itself survives the stop, a restart and the cleanup after a killed monitor" {
+    skip_unless_root
+    sh_ volume create pins > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pins)
+    mkdir -p "$vdir/sub"
+    mount --bind "$vdir/sub" "$vdir/sub"
+    mount --make-rshared "$vdir/sub"
+    host_on () { # a mount of the host on the source, with a file in it
+        mount -t tmpfs t "$vdir/sub"
+        touch "$vdir/sub/marker"
+    }
+    host_off () { umount "$vdir/sub"; }
+
+    sh_ container create --name pins-s -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+    sh_ container start pins-s > /dev/null 2>&1
+    host_on
+    check "the container sees the mount" 1 "$(sh_ container exec pins-s test -e /d/marker && echo 1)"
+    sh_ container stop -t 0 pins-s > /dev/null 2>&1
+    check "stop: the host's mount is there" 1 "$(test -e "$vdir/sub/marker" && echo 1)"
+    sh_ container rm -f pins-s > /dev/null 2>&1
+    host_off
+
+    sh_ container run -d --name pins-r --restart on-failure:2 -v "$vdir/sub:/d:rshared" "$IMAGE" sh -c 'sleep 3; exit 1' > /dev/null 2>&1
+    sleep 1
+    host_on
+    sleep 18
+    check "restarts: the host's mount is there" 1 "$(test -e "$vdir/sub/marker" && echo 1)"
+    sh_ container rm -f pins-r > /dev/null 2>&1
+    host_off
+
+    sh_ container create --name pins-k -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+    sh_ container start pins-k > /dev/null 2>&1
+    host_on
+    init=$(sh_ container inspect -f '{{.State.Pid}}' pins-k)
+    monitor=$(ps -o ppid= -p "$init" | tr -d ' ')
+    kill -9 "$monitor"
+    sleep 1
+    sh_ container stop -t 0 pins-k > /dev/null 2>&1
+    sh_ container rm -f pins-k > /dev/null 2>&1
+    check "killed monitor: the host's mount is there" 1 "$(test -e "$vdir/sub/marker" && echo 1)"
+    host_off
+    umount "$vdir/sub"
+    sh_ volume rm -f pins > /dev/null 2>&1
+}

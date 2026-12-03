@@ -613,10 +613,17 @@ mod imp {
                 }
                 if !velarx_sys::statmount::is_mount_point(dir)? {
                     rustix::mount::mount_bind(dir, dir).map_err(io_err)?;
-                    self.anchors.push(dir.to_path_buf());
                 }
-                rustix::mount::mount_change(dir, rustix::mount::MountPropagationFlags::PRIVATE)
-                    .map_err(io_err)?;
+                self.anchors.push(dir.to_path_buf());
+                // (everything below, a stale pin or a host mount stacked on
+                // the root of one included, not only the top of each stack:
+                // what is private here is not unmounted in the peers)
+                rustix::mount::mount_change(
+                    dir,
+                    rustix::mount::MountPropagationFlags::PRIVATE
+                        | rustix::mount::MountPropagationFlags::REC,
+                )
+                .map_err(io_err)?;
             }
             Ok(())
         }
@@ -627,6 +634,9 @@ mod imp {
         /// root file system and the images stay as they are.
         pub fn remount_subpath_volumes(&mut self, cfg: &ImageConfig) -> io::Result<()> {
             self.anchor_subpath_volumes(cfg)?;
+            for anchor in &self.anchors {
+                velarx_fuse::leave_peers(anchor);
+            }
             for v in &cfg.subpath_volumes {
                 velarx_fuse::unmount_or_detach(&v.target);
                 // (a mount point that is a link now is no mount: nothing of
@@ -643,6 +653,12 @@ mod imp {
     impl Drop for Rootfs {
         /// Unmount what was bound, then the root file system.
         fn drop(&mut self) {
+            // (the mounts below the anchors leave their peer groups first, the
+            // stacks on a pin included: the unmount of a pin that is a peer
+            // takes the host's mounts on its source away)
+            for anchor in &self.anchors {
+                velarx_fuse::leave_peers(anchor);
+            }
             for target in self.bound.drain(..) {
                 velarx_fuse::unmount_or_detach(&target);
             }
@@ -931,6 +947,53 @@ mod imp {
                     velarx_sys::statmount::is_mount_point(&victim).unwrap(),
                     "the end of the monitor unmounted what the link names"
                 );
+            });
+        }
+
+        /// A mount of the host on the source itself, while the pin is used,
+        /// is stacked on the pin too (they are peers): the end takes the
+        /// whole stack out of the peer group, not only its top, and the
+        /// host's mount stays.
+        #[test]
+        fn a_host_mount_on_the_source_stays_when_the_pin_goes() {
+            velarx_base::testing::in_child(|| {
+                use rustix::mount::MountPropagationFlags as P;
+                use rustix::mount::{mount, mount_change, MountFlags};
+                if !velarx_base::testing::private_namespace() {
+                    return;
+                }
+                let d = tempfile::tempdir().unwrap();
+                let src = d.path().join("src");
+                std::fs::create_dir_all(&src).unwrap();
+                let tmpfs = |at: &Path| mount("t", at, "tmpfs", MountFlags::empty(), None).unwrap();
+                tmpfs(&src);
+                mount_change(&src, P::SHARED).unwrap();
+                let (pins, target) = (d.path().join("pin"), d.path().join("pin/0"));
+                std::fs::create_dir_all(&target).unwrap();
+                let mut cfg = config(&src, &target, false);
+                cfg.subpath_volumes[0].subpath = ".".into();
+                let mut rootfs = Rootfs {
+                    rootfs: None,
+                    bound: Vec::new(),
+                    anchors: Vec::new(),
+                };
+                rootfs.anchor_subpath_volumes(&cfg).unwrap();
+                assert!(mount_subpath_volume(&cfg.subpath_volumes[0]).unwrap());
+                rootfs.bound.push(target.clone());
+                // the host mounts on the source: it is stacked on the pin
+                tmpfs(&src);
+                std::fs::write(src.join("marker"), "host").unwrap();
+                assert!(target.join("marker").exists());
+                // a restart, then the end
+                rootfs.remount_subpath_volumes(&cfg).unwrap();
+                assert!(
+                    src.join("marker").exists(),
+                    "the restart unmounted the host's"
+                );
+                assert!(target.join("marker").exists());
+                drop(rootfs);
+                assert!(src.join("marker").exists(), "the end unmounted the host's");
+                assert!(!velarx_sys::statmount::is_mount_point(&pins).unwrap());
             });
         }
 
