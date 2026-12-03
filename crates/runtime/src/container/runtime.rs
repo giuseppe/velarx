@@ -1362,10 +1362,7 @@ impl OciRuntime {
         // took its state directory first, has what it asked for)
         // (whatever crun says of it: it read or removed a file of a state
         // directory that is not there any more)
-        if !output.status.success()
-            && self.keeps(id)
-            && !delete_found_it_gone(&String::from_utf8_lossy(&output.stderr))
-        {
+        if !output.status.success() && self.keeps(id) {
             return Err(RuntimeError::Runtime(format!(
                 "Failed to delete container: {}",
                 String::from_utf8_lossy(&output.stderr)
@@ -1421,19 +1418,6 @@ impl OciRuntime {
             pid: state.pid,
         })
     }
-}
-
-/// Whether what a failed `delete --force` says is that the state of the
-/// container is not there (any more): crun removes the state directory in a few
-/// steps, and a second delete that comes in the middle of them reads or
-/// removes what the first took ("cannot rm state directory ...: No such file
-/// or directory", "cannot open directory ...", "container ... does not
-/// exist").
-fn delete_found_it_gone(stderr: &str) -> bool {
-    let l = stderr.to_lowercase();
-    (l.contains("no such file or directory")
-        && (l.contains("state directory") || l.contains("cannot open directory")))
-        || l.contains("does not exist")
 }
 
 /// Whether the answer of `state` says that the file with the state of the
@@ -2087,24 +2071,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_delete_that_finds_the_container_gone_has_what_it_asked_for() {
-        for gone in [
-            "crun: cannot rm state directory `/run/velarx/containers/x`: No such file or directory",
-            "crun: cannot open directory `/run/velarx/containers/x`: No such file or directory",
-            "container x does not exist",
-        ] {
-            assert!(delete_found_it_gone(gone), "{gone}");
-        }
-        for failed in [
-            "crun: cannot rm state directory `/x`: Permission denied",
-            "crun: executable file not found: No such file or directory",
-            "crun: the container is running",
-        ] {
-            assert!(!delete_found_it_gone(failed), "{failed}");
-        }
-    }
-
     #[tokio::test]
     async fn a_force_delete_of_a_container_another_delete_took_is_ok() {
         use std::os::unix::fs::PermissionsExt;
@@ -2145,6 +2111,12 @@ mod tests {
         std::fs::create_dir(dir.path().join("x")).unwrap();
         assert!(denied.delete("x", true).await.is_err());
         assert!(other.delete("x", true).await.is_err());
+        // (a message that says it does not exist is not enough with the
+        // state directory there)
+        let says = script("says", 1, "container x does not exist");
+        assert!(says.delete("x", true).await.is_err());
+        std::fs::remove_dir(dir.path().join("x")).unwrap();
+        says.delete("x", true).await.unwrap();
     }
 
     #[test]
