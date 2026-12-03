@@ -3,6 +3,7 @@
 //! instances are images of the store or of a registry, pushed with them.
 
 use super::archive::local_reference;
+use super::push::signing::{Signed, Sink};
 use super::*;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -737,20 +738,19 @@ impl ImageService {
             None => None,
         };
         let mut index = list.index.clone();
-        // a list that cannot be signed whole is refused before anything is
-        // pushed
-        if signing.is_some() && opts.all {
-            for d in index["manifests"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|m| m["digest"].as_str())
-            {
-                let d: Digest = d.parse().map_err(|e| {
-                    invalid(format!("the instance {d} of the list is not a digest: {e}"))
-                })?;
-                Self::check_signable(&d)?;
-            }
+        // (the digest of the list the destination gets: in the algorithm of
+        // the one it names, if it names one)
+        let alg = dest
+            .as_ref()
+            .and_then(|d| d.digest)
+            .map_or(list.alg, |d| d.alg());
+        // a list, or an instance of it, that cannot be signed is refused
+        // before anything is pushed
+        if let Some(signing) = &signing {
+            signing.sink.check_signable(alg)?;
+        }
+        if let (Some(signing), true) = (&signing, opts.all) {
+            check_instances_signable(&signing.sink, &index)?;
         }
         let mut variants = Vec::new();
         if let Some(manifests) = index["manifests"].as_array_mut() {
@@ -768,9 +768,9 @@ impl ImageService {
                 };
                 if self.artifact_blob(&list.id, &d_typed).is_some() {
                     let dest = registry("an artifact")?;
-                    self.push_artifact(&list.id, &d_typed, dest, opts).await?;
+                    let signed = self.push_artifact(&list.id, &d_typed, dest, opts).await?;
                     if let Some(signing) = &signing {
-                        self.sign_digest(signing, dest, d_typed, opts.tls_verify, &opts.access)
+                        self.sign_digest(signing, dest, signed, opts.tls_verify, &opts.access)
                             .await?;
                     }
                     continue;
@@ -792,17 +792,18 @@ impl ImageService {
                         })?;
                         let dest =
                             registry("a copy of an instance from the registry it was added from")?;
-                        self.copy_remote_manifest(
-                            source,
-                            &d_typed,
-                            dest,
-                            opts.tls_verify,
-                            &opts.access,
-                            opts.sinks.as_deref(),
-                        )
-                        .await?;
+                        let signed = self
+                            .copy_remote_manifest(
+                                source,
+                                &d_typed,
+                                dest,
+                                opts.tls_verify,
+                                &opts.access,
+                                opts.sinks.as_deref(),
+                            )
+                            .await?;
                         if let Some(signing) = &signing {
-                            self.sign_digest(signing, dest, d_typed, opts.tls_verify, &opts.access)
+                            self.sign_digest(signing, dest, signed, opts.tls_verify, &opts.access)
                                 .await?;
                         }
                         continue;
@@ -854,7 +855,7 @@ impl ImageService {
             .resolver
             .with_tls_verify(opts.tls_verify)
             .with_access(&opts.access);
-        let (tag, alg, staged) = match (&dest, external) {
+        let (tag, staged) = match (&dest, external) {
             (Some(dest), _) => {
                 // (refuses a blocked registry or a name that is not valid)
                 client.push_target(dest)?;
@@ -863,12 +864,10 @@ impl ImageService {
                     .map(|d| d.to_string())
                     .or(dest.tag.clone())
                     .unwrap_or_else(|| "latest".into());
-                // (the digest of the bytes in the algorithm of the destination's, if it names one)
-                let alg = dest.digest.map_or(list.alg, |d| d.alg());
                 let staged = self
                     .staged_push(dest, opts.tls_verify, &opts.access, opts.sinks.as_deref())
                     .await?;
-                (tag, alg, staged)
+                (tag, staged)
             }
             (None, scheme) => {
                 let scheme = scheme.unwrap_or_default();
@@ -888,14 +887,15 @@ impl ImageService {
                     .await?;
                 // (the name the destination gives the list; none: its digest)
                 let tag = ImageLocation::external_name(destination).unwrap_or_default();
-                (tag, list.alg, staged)
+                (tag, staged)
             }
         };
         let (digest, placed) =
             super::push::put_manifest_as(&staged, &tag, &media_type, &body, alg).await?;
         staged.finish().await?;
         if let (Some(signing), Some(dest)) = (&signing, &dest) {
-            self.sign_digest(signing, dest, digest, opts.tls_verify, &opts.access)
+            let signed = Signed::new(digest, &media_type, body.len() as u64);
+            self.sign_digest(signing, dest, signed, opts.tls_verify, &opts.access)
                 .await?;
         }
         info!(
@@ -906,6 +906,23 @@ impl ImageService {
         );
         Ok((digest, placed))
     }
+}
+
+/// Every instance of `index` has a digest the signature can be written for,
+/// before the first one is pushed, not after some are.
+fn check_instances_signable(sink: &Sink, index: &Value) -> ImageResult<()> {
+    for d in index["manifests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["digest"].as_str())
+    {
+        let d: Digest = d
+            .parse()
+            .map_err(|e| invalid(format!("the instance {d} of the list is not a digest: {e}")))?;
+        sink.check_signable(d.alg())?;
+    }
+    Ok(())
 }
 
 /// The annotation of the instances of an index whose layers are zstd
@@ -935,6 +952,27 @@ fn compression_variant(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Before anything is pushed, a list is refused for signing when an
+    /// instance has a digest the signature cannot be written for (a sha512
+    /// has no cosign tag), or is not a digest.
+    #[test]
+    fn an_instance_that_cannot_be_signed_refuses_the_list() {
+        use velarx_signature::registries_d::WriteMode;
+        let sha256 = Digest::of(velarx_types::digest::Algorithm::Sha256, b"a");
+        let sha512 = Digest::of(velarx_types::digest::Algorithm::Sha512, b"a");
+        let list = |d: &str| json!({"manifests": [{"digest": d}]});
+        let tag = Sink::Attachments(WriteMode::CosignTag);
+        let both = Sink::Attachments(WriteMode::Both);
+        let referrers = Sink::Attachments(WriteMode::Referrers);
+        for sink in [&tag, &referrers, &both] {
+            assert!(check_instances_signable(sink, &list(&sha256.to_string())).is_ok());
+        }
+        assert!(check_instances_signable(&tag, &list(&sha512.to_string())).is_err());
+        assert!(check_instances_signable(&both, &list(&sha512.to_string())).is_err());
+        assert!(check_instances_signable(&referrers, &list(&sha512.to_string())).is_ok());
+        assert!(check_instances_signable(&tag, &list("not a digest")).is_err());
+    }
 
     #[test]
     fn test_a_compression_variant_is_its_instance_with_its_digest() {

@@ -71,9 +71,18 @@ impl Dirs {
     /// Attachments are written and read for the registry `host`; its
     /// repository `repo` needs the signature of the key.
     fn allow(&self, host: &str, repo: &str) {
+        self.allow_writing(host, repo, None);
+    }
+
+    /// [`allow`](Self::allow), the signatures written as `mode`
+    /// (`sigstore-attachments-write`).
+    fn allow_writing(&self, host: &str, repo: &str, mode: Option<&str>) {
+        let write = mode.map_or(String::new(), |m| {
+            format!("    sigstore-attachments-write: {m}\n")
+        });
         std::fs::write(
             self.dir.path().join("registries.d/e.yaml"),
-            format!("docker:\n  {host}:\n    use-sigstore-attachments: true\n"),
+            format!("docker:\n  {host}:\n    use-sigstore-attachments: true\n{write}"),
         )
         .unwrap();
         let key = self.dir.path().join("key.pub");
@@ -415,6 +424,614 @@ async fn test_a_signature_that_is_only_a_referrer_is_accepted_by_the_policy() {
     let e = pulled(&a.host, &dirs, &name).await.unwrap_err().to_string();
     assert!(e.contains("Source image rejected"), "{e}");
     assert_eq!(a.reg.logged("GET-REFERRERS"), before);
+}
+
+/// The manifests of `reg` whose subject is `digest`, by their digests.
+fn referrers_of(reg: &Registry, digest: &Digest) -> Vec<(String, serde_json::Value)> {
+    let blobs = reg.blobs.lock().unwrap();
+    let mut found: std::collections::BTreeMap<String, serde_json::Value> = Default::default();
+    for (key, body) in blobs.iter() {
+        let Some(own) = key.strip_prefix("manifest:sha256:") else {
+            continue;
+        };
+        let Ok(m) = serde_json::from_slice::<serde_json::Value>(body) else {
+            continue;
+        };
+        if m["subject"]["digest"] == digest.to_string().as_str() {
+            found.insert(format!("sha256:{own}"), m);
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The index tagged with the digest (the referrers tag schema), if any.
+fn tag_schema_of(reg: &Registry, digest: &Digest) -> Option<serde_json::Value> {
+    let body = reg
+        .blobs
+        .lock()
+        .unwrap()
+        .get(&format!("manifest:sha256-{}", digest.hex()))?
+        .clone();
+    Some(serde_json::from_slice(&body).unwrap())
+}
+
+async fn signed_push(
+    a: &Env,
+    dirs: &Dirs,
+    mode: Option<&str>,
+    tag: &str,
+) -> velarx_core::services::PushResult {
+    dirs.allow_writing(&a.host, "copy", mode);
+    a.service
+        .push_with_client(
+            &a.client(),
+            &format!("{}/test:latest", a.host),
+            &PushOptions {
+                destination: Some(format!("{}/copy:{tag}", a.host)),
+                sign: Some(signer()),
+                ..PushOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// `sigstore-attachments-write: referrers` writes the signature as an
+/// artifact manifest of the signed manifest, not as the cosign tag: on a
+/// registry with no endpoint the index tagged with the digest lists it, on
+/// one that serves the endpoint and says it indexed the manifest nothing is
+/// tagged, one that serves the endpoint without saying so gets the tag
+/// too, and one whose listing fails but which says it indexed the manifest
+/// gets none (the header alone decides).  A pull under the policy accepts the
+/// image where the listing works.
+#[tokio::test]
+async fn test_a_signature_is_written_as_a_referrer() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (api, tag_schema, readable) in [
+        (REFERRERS_NONE, true, true),
+        (REFERRERS_SERVED, false, true),
+        (REFERRERS_NO_SUBJECT_HEADER, true, true),
+        (REFERRERS_BROKEN, false, false),
+    ] {
+        let dirs = Dirs::new();
+        let a = source(&dirs).await;
+        a.reg.referrers_api.store(api, SeqCst);
+        let pushed = signed_push(&a, &dirs, Some("referrers"), "v1").await;
+        assert!(
+            attachments(&a.reg, &pushed.digest).is_none(),
+            "{api}: no cosign tag"
+        );
+        let referrers = referrers_of(&a.reg, &pushed.digest);
+        assert_eq!(referrers.len(), 1, "{api}");
+        let (digest, manifest) = &referrers[0];
+        assert_eq!(
+            manifest["artifactType"],
+            "application/vnd.dev.cosign.artifact.sig.v1+json"
+        );
+        assert_eq!(
+            manifest["config"]["mediaType"],
+            "application/vnd.oci.empty.v1+json"
+        );
+        // (the empty configuration is in the registry: it is the blob the
+        // manifest names, and the registry refuses a manifest without it)
+        assert!(a
+            .reg
+            .blobs
+            .lock()
+            .unwrap()
+            .contains_key(velarx_signature::referrers::EMPTY_DIGEST));
+        assert_eq!(manifest["subject"]["size"], pushed.size);
+        assert_eq!(manifest["subject"]["mediaType"], pushed.media_type);
+        assert_eq!(manifest["layers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            manifest["layers"][0]["mediaType"],
+            sigstore::SIGSTORE_MEDIA_TYPE
+        );
+        let index = tag_schema_of(&a.reg, &pushed.digest);
+        assert_eq!(index.is_some(), tag_schema, "{api}: the tag schema index");
+        if let Some(index) = index {
+            assert_eq!(index["manifests"].as_array().unwrap().len(), 1);
+            assert_eq!(index["manifests"][0]["digest"], digest.as_str());
+        }
+        if readable {
+            pulled(&a.host, &dirs, &format!("{}/copy:v1", a.host))
+                .await
+                .unwrap();
+        }
+
+        // another signature of the same manifest is another referrer, and
+        // the index lists both
+        signed_push(&a, &dirs, Some("referrers"), "v2").await;
+        assert_eq!(referrers_of(&a.reg, &pushed.digest).len(), 2, "{api}");
+        if tag_schema {
+            let index = tag_schema_of(&a.reg, &pushed.digest).unwrap();
+            assert_eq!(index["manifests"].as_array().unwrap().len(), 2, "{api}");
+        }
+    }
+}
+
+/// What Velarx wrote in the index tagged with the digest is read even when
+/// the referrers endpoint of the registry (or the proxy before it) answers
+/// with a failure: the signatures are verified anyway.
+#[tokio::test]
+async fn test_a_failing_referrers_endpoint_does_not_hide_the_tag_schema_index() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dirs = Dirs::new();
+    let a = source(&dirs).await;
+    a.reg.referrers_api.store(REFERRERS_NONE, SeqCst);
+    let pushed = signed_push(&a, &dirs, Some("referrers"), "v1").await;
+    assert!(tag_schema_of(&a.reg, &pushed.digest).is_some());
+    a.reg.referrers_api.store(REFERRERS_BROKEN, SeqCst);
+    let before = a.reg.logged("GET-REFERRERS");
+    pulled(&a.host, &dirs, &format!("{}/copy:v1", a.host))
+        .await
+        .unwrap();
+    assert!(a.reg.logged("GET-REFERRERS") > before);
+}
+
+/// A destination that names a digest is asked for the referrers of the
+/// manifest as `NAME@DIGEST`, not `NAME@DIGEST@DIGEST` (which no registry
+/// can be asked): the listing of the registry is read before the signature
+/// is written.
+#[tokio::test]
+async fn test_a_destination_with_a_digest_is_asked_for_its_referrers() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dirs = Dirs::new();
+    let a = source(&dirs).await;
+    a.reg.referrers_api.store(REFERRERS_SERVED, SeqCst);
+    dirs.allow_writing(&a.host, "copy", Some("referrers"));
+    let image = a
+        .service
+        .get(&format!("{}/test:latest", a.host))
+        .await
+        .unwrap();
+    let before = a.reg.logged("GET-REFERRERS");
+    let pushed = a
+        .service
+        .push_with_client(
+            &a.client(),
+            &format!("{}/test:latest", a.host),
+            &PushOptions {
+                destination: Some(format!("{}/copy@{}", a.host, image.manifest_digest)),
+                sign: Some(signer()),
+                ..PushOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(referrers_of(&a.reg, &pushed.digest).len(), 1);
+    assert_eq!(a.reg.logged("GET-REFERRERS"), before + 1);
+}
+
+/// `both` writes the cosign tag and a referrer, the default only the tag.
+#[tokio::test]
+async fn test_the_write_mode_chooses_the_layout() {
+    let dirs = Dirs::new();
+    let a = source(&dirs).await;
+    let default = signed_push(&a, &dirs, None, "v1").await;
+    assert!(attachments(&a.reg, &default.digest).is_some());
+    assert!(referrers_of(&a.reg, &default.digest).is_empty());
+    assert!(tag_schema_of(&a.reg, &default.digest).is_none());
+
+    let dirs = Dirs::new();
+    let a = source(&dirs).await;
+    let both = signed_push(&a, &dirs, Some("both"), "v1").await;
+    assert_eq!(attachments(&a.reg, &both.digest).unwrap().layers.len(), 1);
+    assert_eq!(referrers_of(&a.reg, &both.digest).len(), 1);
+    pulled(&a.host, &dirs, &format!("{}/copy:v1", a.host))
+        .await
+        .unwrap();
+}
+
+/// A list of sha512 digests is refused before anything is pushed where
+/// its signature would be a cosign tag, and signed where it is a referrer.
+#[tokio::test]
+async fn test_a_sha512_list_is_refused_before_anything_is_pushed() {
+    for (mode, refused) in [
+        (None, true),
+        (Some("both"), true),
+        (Some("referrers"), false),
+    ] {
+        let dirs = Dirs::new();
+        let a = source(&dirs).await;
+        dirs.allow_writing(&a.host, "listed", mode);
+        let svc = &a.service;
+        let image = svc.get(&format!("{}/test:latest", a.host)).await.unwrap();
+        svc.manifest_create(
+            "big",
+            &[format!("containers-storage:{}", image.id)],
+            &AddOptions::default(),
+            &Default::default(),
+            false,
+            Some("sha512"),
+        )
+        .await
+        .unwrap();
+        let before = a.reg.logged("PUT");
+        let pushed = svc
+            .manifest_push(
+                "big",
+                &format!("{}/listed:v1", a.host),
+                &ListPushOptions {
+                    tls_verify: false,
+                    sign: Some(signer()),
+                    ..ListPushOptions::default()
+                },
+            )
+            .await;
+        if refused {
+            let e = pushed.unwrap_err().to_string();
+            assert!(e.contains("sha512 manifest digest"), "{mode:?}: {e}");
+            assert_eq!(a.reg.logged("PUT"), before, "{mode:?}: nothing is pushed");
+        } else {
+            pushed.unwrap();
+        }
+    }
+}
+
+/// Signing the manifest of a list that was just pushed reads nothing of the
+/// registry for its descriptor (its media type and size), in either layout.
+#[tokio::test]
+async fn test_the_manifest_to_sign_is_not_read_from_the_registry() {
+    for mode in [None, Some("referrers")] {
+        let dirs = Dirs::new();
+        let a = source(&dirs).await;
+        dirs.allow_writing(&a.host, "listed", mode);
+        let svc = &a.service;
+        let image = svc.get(&format!("{}/test:latest", a.host)).await.unwrap();
+        svc.manifest_create(
+            "mlist",
+            &[format!("containers-storage:{}", image.id)],
+            &AddOptions::default(),
+            &Default::default(),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let digest = svc
+            .manifest_push(
+                "mlist",
+                &format!("{}/listed:v1", a.host),
+                &ListPushOptions {
+                    tls_verify: false,
+                    sign: Some(signer()),
+                    ..ListPushOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            a.reg.logged(&format!("GET-MANIFEST {digest}")),
+            0,
+            "{mode:?}"
+        );
+        if mode.is_some() {
+            let referrers = referrers_of(&a.reg, &digest);
+            assert_eq!(referrers.len(), 1);
+            let list = a.reg.blobs.lock().unwrap()[&format!("manifest:{digest}")].len();
+            assert_eq!(referrers[0].1["subject"]["size"], list);
+            assert_eq!(
+                referrers[0].1["subject"]["mediaType"],
+                "application/vnd.oci.image.index.v1+json"
+            );
+        }
+    }
+}
+
+/// A list whose entries have no media type and no size is signed with the
+/// cosign tag, the instance and the list, as it was: only a signature that is
+/// a referrer needs the descriptor of what it signs, and the instances
+/// pushed from the store have the one of what is pushed anyway.
+#[tokio::test]
+async fn test_a_list_whose_entries_have_no_descriptor_is_signed_with_the_tag() {
+    let dirs = Dirs::new();
+    let a = source(&dirs).await;
+    dirs.allow(&a.host, "listed");
+    let svc = &a.service;
+    let image = svc.get(&format!("{}/test:latest", a.host)).await.unwrap();
+    svc.manifest_create(
+        "mlist",
+        &[format!("containers-storage:{}", image.id)],
+        &AddOptions::default(),
+        &Default::default(),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    // (the entries as a list made by another tool may have them)
+    let record =
+        a.db.list_manifest_lists()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+    let mut index: serde_json::Value = serde_json::from_str(&record.manifest).unwrap();
+    for entry in index["manifests"].as_array_mut().unwrap() {
+        entry.as_object_mut().unwrap().remove("mediaType");
+        entry.as_object_mut().unwrap().remove("size");
+    }
+    assert!(a
+        .db
+        .swap_manifest_list(&record.id, &record.manifest, &index.to_string())
+        .await
+        .unwrap());
+    let digest = svc
+        .manifest_push(
+            "mlist",
+            &format!("{}/listed:v1", a.host),
+            &ListPushOptions {
+                tls_verify: false,
+                sign: Some(signer()),
+                ..ListPushOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(attachments(&a.reg, &digest).is_some());
+    assert!(attachments(&a.reg, &image.manifest_digest).is_some());
+}
+
+/// The subject of the signature of an instance that is an artifact is the
+/// descriptor of the manifest that was pushed, not what the entry of the
+/// list says of it (a stored size can be wrong, or missing).
+#[tokio::test]
+async fn test_the_subject_of_an_artifacts_signature_is_what_was_pushed() {
+    let dirs = Dirs::new();
+    let a = source(&dirs).await;
+    dirs.allow_writing(&a.host, "listed", Some("referrers"));
+    let svc = &a.service;
+    svc.manifest_create(
+        "arts",
+        &[],
+        &AddOptions::default(),
+        &Default::default(),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let file = a._tmp.path().join("payload.txt");
+    std::fs::write(&file, b"an artifact\n").unwrap();
+    svc.manifest_add_artifact(
+        "arts",
+        &[("payload.txt".to_string(), file)],
+        &velarx_core::services::ArtifactOptions::default(),
+        &velarx_core::services::InstanceOptions::default(),
+        false,
+        &velarx_registry::auth::RegistryAccess::default(),
+    )
+    .await
+    .unwrap();
+    let record =
+        a.db.list_manifest_lists()
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+    let mut index: serde_json::Value = serde_json::from_str(&record.manifest).unwrap();
+    let entry = &mut index["manifests"][0];
+    let instance: Digest = entry["digest"].as_str().unwrap().parse().unwrap();
+    entry["size"] = serde_json::json!(1);
+    entry.as_object_mut().unwrap().remove("mediaType");
+    assert!(a
+        .db
+        .swap_manifest_list(&record.id, &record.manifest, &index.to_string())
+        .await
+        .unwrap());
+    svc.manifest_push(
+        "arts",
+        &format!("{}/listed:v1", a.host),
+        &ListPushOptions {
+            tls_verify: false,
+            sign: Some(signer()),
+            ..ListPushOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let pushed = a.reg.blobs.lock().unwrap()[&format!("manifest:{instance}")].len();
+    let referrers = referrers_of(&a.reg, &instance);
+    assert_eq!(referrers.len(), 1);
+    assert_eq!(referrers[0].1["subject"]["size"], pushed);
+    assert_eq!(
+        referrers[0].1["subject"]["mediaType"],
+        "application/vnd.oci.image.manifest.v1+json"
+    );
+}
+
+/// [`source`], its fetcher reading the registry through a mirror too: the
+/// mirror, and its registry.
+async fn source_mirrored(dirs: &Dirs) -> (Env, Arc<Registry>) {
+    let (mirror, mirror_reg) = start_registry().await;
+    let a = env_with(dirs.config()).await;
+    a.mirror(&mirror);
+    a.publish(
+        &[&build_gzip(&[Item::File {
+            name: "etc/hello",
+            data: b"hello\n".to_vec(),
+            chunk: 4096,
+        }])],
+        &[GZIP],
+    );
+    a.pull().await.unwrap();
+    (a, mirror_reg)
+}
+
+/// What a push reads to extend the tag schema index is the index of the
+/// destination, not the one of a stale mirror of it: the mirror's would be
+/// merged and put back, and the signatures of the destination dropped.
+#[tokio::test]
+async fn test_the_index_a_push_extends_is_the_destinations_not_a_mirrors() {
+    let dirs = Dirs::new();
+    let (a, mirror) = source_mirrored(&dirs).await;
+    let first = signed_push(&a, &dirs, Some("referrers"), "v1").await;
+    let index = tag_schema_of(&a.reg, &first.digest).unwrap();
+    assert_eq!(index["manifests"].as_array().unwrap().len(), 1);
+    let kept = index["manifests"][0]["digest"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // the mirror has an older index of the same tag
+    let stale = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": format!("sha256:{}", "ab".repeat(32)),
+            "size": 1,
+            "artifactType": "application/vnd.dev.cosign.artifact.sig.v1+json",
+        }],
+    });
+    mirror.blobs.lock().unwrap().insert(
+        format!("manifest:sha256-{}", first.digest.hex()),
+        stale.to_string().into_bytes(),
+    );
+    signed_push(&a, &dirs, Some("referrers"), "v2").await;
+    let index = tag_schema_of(&a.reg, &first.digest).unwrap();
+    let listed: Vec<&str> = index["manifests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["digest"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    assert!(listed.contains(&kept.as_str()), "{listed:?}");
+    assert!(!listed.iter().any(|d| d.contains(&"ab".repeat(32))));
+}
+
+/// The same for the cosign tag: the layers a push adds its signature to are
+/// those of the destination's manifest, not a mirror's.
+#[tokio::test]
+async fn test_the_cosign_tag_a_push_extends_is_the_destinations_not_a_mirrors() {
+    let dirs = Dirs::new();
+    let (a, mirror) = source_mirrored(&dirs).await;
+    let first = signed_push(&a, &dirs, None, "v1").await;
+    let kept = attachments(&a.reg, &first.digest).unwrap().layers[0]
+        .digest
+        .to_string();
+    let stale = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "digest": format!("sha256:{}", "cd".repeat(32)),
+            "size": 2,
+        },
+        "layers": [{
+            "mediaType": sigstore::SIGSTORE_MEDIA_TYPE,
+            "digest": format!("sha256:{}", "ab".repeat(32)),
+            "size": 1,
+        }],
+    });
+    mirror.blobs.lock().unwrap().insert(
+        tag_of(&first.digest.to_string()),
+        stale.to_string().into_bytes(),
+    );
+    signed_push(&a, &dirs, None, "v2").await;
+    let layers: Vec<String> = attachments(&a.reg, &first.digest)
+        .unwrap()
+        .layers
+        .iter()
+        .map(|l| l.digest.to_string())
+        .collect();
+    assert_eq!(layers.len(), 2, "{layers:?}");
+    assert!(layers.contains(&kept), "{layers:?}");
+    assert!(!layers.iter().any(|d| d.contains(&"ab".repeat(32))));
+}
+
+/// A pull by digest through the fetcher, which has `mirror` as a mirror for
+/// digests only.
+async fn pulled_through_digest_mirror(
+    host: &str,
+    mirror: &str,
+    dirs: &Dirs,
+    reference: &str,
+) -> Result<(), velarx_types::ImageError> {
+    let reader = reader_of(dirs, host).await;
+    reader.mirror_for_digests(mirror);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    reader
+        .service
+        .pull_with_client(&client_for(&[host]), reference, tx)
+        .await
+        .map(|_| ())
+}
+
+/// A mirror for digests only is asked for the manifest of the image by its
+/// digest, not for the tags of its signatures: a stale copy of the cosign
+/// tag (or of the tag of the referrers) there must not hide what the
+/// registry has, which is what a pull by digest under a sigstoreSigned
+/// policy needs.
+#[tokio::test]
+async fn test_a_mirror_for_digests_does_not_hide_the_signatures_of_the_registry() {
+    for mode in [None, Some("referrers")] {
+        let dirs = Dirs::new();
+        let a = source(&dirs).await;
+        let pushed = signed_push(&a, &dirs, mode, "v1").await;
+        let (mirror, mirror_reg) = start_registry().await;
+        // (the stale copy: the tag is there, with nothing that is a signature)
+        let stale = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [],
+            "layers": [],
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": format!("sha256:{}", "cd".repeat(32)),
+                "size": 2,
+            },
+        });
+        mirror_reg.blobs.lock().unwrap().insert(
+            // (the cosign tag, or the tag of the referrers)
+            match mode {
+                None => tag_of(&pushed.digest.to_string()),
+                Some(_) => format!("manifest:sha256-{}", pushed.digest.hex()),
+            },
+            stale.to_string().into_bytes(),
+        );
+        let name = format!("{}/copy@{}", a.host, pushed.digest);
+        pulled_through_digest_mirror(&a.host, &mirror, &dirs, &name)
+            .await
+            .unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+        assert!(mirror_reg.logged("GET-MANIFEST sha256-") == 0, "{mode:?}");
+    }
+}
+
+/// The tag of the tag schema is not overwritten when it is not an index.
+#[tokio::test]
+async fn test_a_tag_that_is_not_an_index_is_not_overwritten() {
+    let dirs = Dirs::new();
+    let a = source(&dirs).await;
+    dirs.allow_writing(&a.host, "copy", Some("referrers"));
+    let first = signed_push(&a, &dirs, Some("referrers"), "v1").await;
+    let tag = format!("manifest:sha256-{}", first.digest.hex());
+    let junk = br#"{"schemaVersion":2,"layers":[]}"#.to_vec();
+    a.reg
+        .blobs
+        .lock()
+        .unwrap()
+        .insert(tag.clone(), junk.clone());
+    let e = a
+        .service
+        .push_with_client(
+            &a.client(),
+            &format!("{}/test:latest", a.host),
+            &PushOptions {
+                destination: Some(format!("{}/copy:v2", a.host)),
+                sign: Some(signer()),
+                ..PushOptions::default()
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not an OCI index"), "{e}");
+    assert_eq!(a.reg.blobs.lock().unwrap()[&tag], junk);
 }
 
 #[tokio::test]

@@ -442,7 +442,8 @@ pub struct Registry {
     pub tamper: Mutex<Option<(String, Tamper)>>,
     /// What `/referrers/DIGEST` does: [`REFERRERS_NONE`] (a 404, as a
     /// registry that has only the referrers tag schema), [`REFERRERS_SERVED`]
-    /// or [`REFERRERS_BROKEN`] (a 500)
+    /// or [`REFERRERS_BROKEN`] (a 500 for the listing; the puts still say
+    /// that they indexed a manifest by its subject)
     pub referrers_api: std::sync::atomic::AtomicU8,
 }
 
@@ -822,21 +823,54 @@ pub async fn put_manifest(
         .unwrap_or("application/vnd.oci.image.manifest.v1+json")
         .to_string();
     let mut blobs = reg.blobs.lock().unwrap();
+    // (a registry refuses a manifest that refers to a blob it does not have:
+    // an artifact manifest is put after its layer and its empty configuration)
+    if let Ok(m) = serde_json::from_slice::<serde_json::Value>(&body) {
+        if m["subject"].is_object() {
+            let referred = m["layers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain([&m["config"]])
+                .filter_map(|d| d["digest"].as_str());
+            for d in referred {
+                if !blobs.contains_key(d) {
+                    return StatusCode::BAD_REQUEST.into_response();
+                }
+            }
+        }
+    }
     blobs.insert(format!("manifest:{reference}"), body.to_vec());
     blobs.insert(format!("manifest:{digest}"), body.to_vec());
     let mut types = reg.manifest_types.lock().unwrap();
     types.insert(reference, media.clone());
     types.insert(digest.to_string(), media);
-    (
+    let mut resp = (
         StatusCode::CREATED,
         [("docker-content-digest", digest.to_string())],
     )
-        .into_response()
+        .into_response();
+    // (a registry that indexes the manifest under its subject says so)
+    if matches!(
+        reg.referrers_api.load(Ordering::SeqCst),
+        REFERRERS_SERVED | REFERRERS_BROKEN
+    ) {
+        if let Some(subject) = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|m| m["subject"]["digest"].as_str().map(str::to_string))
+        {
+            resp.headers_mut()
+                .insert("oci-subject", subject.parse().unwrap());
+        }
+    }
+    resp
 }
 
 pub const REFERRERS_NONE: u8 = 0;
 pub const REFERRERS_SERVED: u8 = 1;
 pub const REFERRERS_BROKEN: u8 = 2;
+/// Serves the endpoint, but does not say it indexed a manifest by its subject
+pub const REFERRERS_NO_SUBJECT_HEADER: u8 = 3;
 
 /// The index of the manifests whose `subject` is `digest`, of the artifact
 /// type asked, when the registry serves the endpoint.
@@ -1223,6 +1257,29 @@ impl Env {
         let path = self._tmp.path().join("registries.conf");
         let mut conf = std::fs::read_to_string(&path).unwrap();
         conf.push_str(&conf_for(hosts));
+        std::fs::write(&path, conf).unwrap();
+    }
+
+    /// The registry fetcher of this environment reads the registry of the
+    /// environment through the mirror `host` too, plain http (before its
+    /// first pull, as `trust`).
+    pub fn mirror(&self, host: &str) {
+        let path = self._tmp.path().join("registries.conf");
+        let mut conf = std::fs::read_to_string(&path).unwrap();
+        conf.push_str(&format!(
+            "[[registry.mirror]]\nlocation = \"{host}\"\ninsecure = true\n"
+        ));
+        std::fs::write(&path, conf).unwrap();
+    }
+
+    /// [`mirror`](Self::mirror), a mirror for references by digest only
+    /// (`pull-from-mirror = "digest-only"`).
+    pub fn mirror_for_digests(&self, host: &str) {
+        let path = self._tmp.path().join("registries.conf");
+        let mut conf = std::fs::read_to_string(&path).unwrap();
+        conf.push_str(&format!(
+            "[[registry.mirror]]\nlocation = \"{host}\"\ninsecure = true\npull-from-mirror = \"digest-only\"\n"
+        ));
         std::fs::write(&path, conf).unwrap();
     }
 

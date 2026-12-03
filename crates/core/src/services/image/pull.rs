@@ -985,6 +985,28 @@ impl ImageService {
         ))
     }
 
+    /// [`inspect_net`](Self::inspect_net) of the destination of a push: the
+    /// registry itself, never through a mirror, which may be stale (a push
+    /// extends what the registry has, not what a copy of it has).
+    pub(super) fn inspect_destination(
+        &self,
+        image_ref: &ImageReference,
+        tls_verify: bool,
+        access: &velarx_registry::auth::RegistryAccess,
+    ) -> ImageResult<Net> {
+        let access =
+            velarx_content::fetcher::fetch_client::Access::new(access).map_err(ImageError::Io)?;
+        Ok(Net::Origin(
+            velarx_content::pull::net::origin::OriginNet::new(
+                self.origin()?.clone(),
+                image_ref.full_name(),
+                tls_verify,
+            )
+            .with_access(access)
+            .without_mirrors(),
+        ))
+    }
+
     /// An image of another platform than the one asked for is taken with
     /// podman's warning: the selection in an index fails for a platform it
     /// lacks, so this is a single image.

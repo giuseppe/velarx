@@ -10,7 +10,7 @@
 
 use super::meter::{Meter, Subject};
 use super::*;
-mod signing;
+pub(super) mod signing;
 use std::io::BufWriter;
 use tokio::task::JoinSet;
 use velarx_content::layer::reproduce::StoredLayer;
@@ -148,6 +148,23 @@ pub(super) async fn put_manifest_as(
     body: &[u8],
     alg: Algorithm,
 ) -> ImageResult<(Digest, Vec<velarx_proto::transfer::Placed>)> {
+    let reply = put_manifest_reply(staged, reference, media_type, body, alg).await?;
+    Ok((Digest::of(alg_of(reference, alg), body), reply.placed))
+}
+
+fn alg_of(reference: &str, alg: Algorithm) -> Algorithm {
+    reference.parse::<Digest>().map_or(alg, |named| named.alg())
+}
+
+/// [`put_manifest_as`] with the whole reply of the pusher (the subject the
+/// destination says it indexed the manifest under, among others).
+pub(super) async fn put_manifest_reply(
+    staged: &StagedPush,
+    reference: &str,
+    media_type: &str,
+    body: &[u8],
+    alg: Algorithm,
+) -> ImageResult<velarx_content::pusher::push::CommitReply> {
     let (name, alg) = match reference.parse::<Digest>() {
         Ok(named) => {
             let ours = Digest::of(named.alg(), body);
@@ -163,8 +180,7 @@ pub(super) async fn put_manifest_as(
         Err(_) => (Some(reference), alg),
     };
     let names: Vec<String> = name.map(str::to_string).into_iter().collect();
-    let reply = staged.put_manifest(media_type, body, alg, &names).await?;
-    Ok((Digest::of(alg, body), reply.placed))
+    staged.put_manifest(media_type, body, alg, &names).await
 }
 
 /// How a blob got to the registry.
@@ -673,8 +689,8 @@ impl ImageService {
         (destination, signing): (Option<&ImageReference>, Option<&signing::Signing>),
     ) -> ImageResult<PushResult> {
         let image = self.get(image_ref).await?;
-        if signing.is_some() {
-            Self::check_signable(&image.manifest_digest)?;
+        if let Some(signing) = signing {
+            signing.sink.check_signable(image.manifest_digest.alg())?;
         }
         let manifest: OciManifest = serde_json::from_str(&image.manifest)?;
         let config: OciConfig = serde_json::from_str(&image.config)?;
@@ -886,7 +902,8 @@ impl ImageService {
                 tls_verify: options.tls_verify,
                 access: &options.access,
             };
-            self.sign_pushed(signing, &remote, result.digest).await?;
+            let signed = signing::Signed::new(result.digest, &media_type, body.len() as u64);
+            self.sign_pushed(signing, &remote, signed).await?;
         }
 
         for p in layers.iter().map(|l| l.placed).chain([placed]) {
@@ -920,7 +937,7 @@ impl ImageService {
         tls_verify: bool,
         access: &velarx_registry::auth::RegistryAccess,
         sinks: Option<&[String]>,
-    ) -> ImageResult<()> {
+    ) -> ImageResult<signing::Signed> {
         let client = self
             .resolver
             .with_tls_verify(tls_verify)
@@ -998,7 +1015,11 @@ impl ImageService {
                 actual: pushed.to_string(),
             });
         }
-        Ok(())
+        Ok(signing::Signed::new(
+            *digest,
+            &media_type,
+            body.len() as u64,
+        ))
     }
 
     /// Push the artifact `digest` of the list `list_id` (its blobs, then
@@ -1009,7 +1030,7 @@ impl ImageService {
         digest: &Digest,
         dest: &ImageReference,
         opts: &super::ListPushOptions,
-    ) -> ImageResult<()> {
+    ) -> ImageResult<signing::Signed> {
         let path = self
             .artifact_blob(list_id, digest)
             .ok_or_else(|| ImageError::NotFound(format!("the artifact {digest} is gone")))?;
@@ -1073,7 +1094,11 @@ impl ImageService {
                 actual: pushed.to_string(),
             });
         }
-        Ok(())
+        Ok(signing::Signed::new(
+            *digest,
+            OCI_MANIFEST,
+            body.len() as u64,
+        ))
     }
 
     /// The parts of the service a push task needs.
