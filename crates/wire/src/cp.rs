@@ -419,6 +419,47 @@ impl<W: Write> TreeWriter<'_, W> {
     }
 }
 
+/// The regular file `from` of the directory `from_dir` as a new file `to` of
+/// `to_dir`: its content, mode and owner (what a hard link to it between two
+/// file systems cannot be).
+fn copy_in_place(from_dir: &OwnedFd, from: &OsStr, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
+    let source = openat(
+        from_dir,
+        from,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    copy_open(source, to_dir, to)
+}
+
+/// [`copy_in_place`] of the file open as `source`.
+fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
+    let st = fstat(&source)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(io::Error::other(
+            "a hard link to what is not a regular file",
+        ));
+    }
+    let dest = openat(
+        to_dir,
+        to,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    io::copy(
+        &mut std::fs::File::from(source),
+        &mut std::fs::File::from(dest.try_clone()?),
+    )?;
+    fchmod(&dest, Mode::from_raw_mode(st.st_mode & 0o7777))?;
+    // (the owner when it may be given; a copy that is the user's is not an error)
+    let _ = fchown(
+        &dest,
+        Some(Uid::from_raw(st.st_uid)),
+        Some(Gid::from_raw(st.st_gid)),
+    );
+    Ok(())
+}
+
 /// What a copy out of the root of a container leaves out of it, as podman's
 /// `copier.GetOptions.Excludes` does (`dev`, `proc`, `sys`: the devices and
 /// the kernel's files are not the container's).
@@ -773,10 +814,11 @@ fn set_link_times(dir: &OwnedFd, name: &OsStr, stamp: &Timestamps) -> io::Result
     }
 }
 
-/// Extract the tar read from `r` below the directory `base`.  Hard links,
-/// devices and fifos are skipped with a warning, but for a layer
-/// (`opts.layer`), whose hard links, fifos and devices are made (a device
-/// only where this process may make one).  The directories get the times of
+/// Extract the tar read from `r` below the directory `base`.  Devices and fifos
+/// are skipped with a warning, and a hard link is a copy of the regular file
+/// it names (skipped when it names none), but for a layer (`opts.layer`),
+/// whose hard links, fifos and devices are made (a device only where this
+/// process may make one).  The directories get the times of
 /// the archive at the end, when nothing more is made in them (as podman's
 /// and Docker's extraction).
 pub fn extract<R: Read>(r: R, base: BorrowedFd<'_>, opts: &ExtractOptions) -> io::Result<()> {
@@ -879,7 +921,14 @@ pub fn extract_with<R: Read>(
                 let (tdir, tname) = parent_dir(base, &target, opts.owner, made)?;
                 make_room(&dir, &name, &rel, "a hard link", opts.overwrite_dir_non_dir)?;
                 // (no flag: a link at the target is linked, not followed)
-                rustix::fs::linkat(&tdir, &tname, &dir, &name, AtFlags::empty())?;
+                match rustix::fs::linkat(&tdir, &tname, &dir, &name, AtFlags::empty()) {
+                    Ok(()) => {}
+                    // another file system (a volume under the directory of the
+                    // link, say): the file is copied, as a copy of a tree of
+                    // two mounts has it
+                    Err(rustix::io::Errno::XDEV) => copy_in_place(&tdir, &tname, &dir, &name)?,
+                    Err(e) => return Err(e.into()),
+                }
                 continue;
             }
         }
@@ -1066,6 +1115,37 @@ pub fn extract_with<R: Read>(
             | tar::EntryType::XHeader
             | tar::EntryType::GNULongName
             | tar::EntryType::GNULongLink => {}
+            // A hard link of a copy (not of a layer, which makes them) is the
+            // file it names when that is a regular file of the tree below the
+            // base (looked up with no link in the way): the data twice, as the
+            // archive of a tree with hard links was before it had them.  What
+            // is not is skipped.
+            tar::EntryType::Link if !opts.layer => {
+                let copied = (|| -> io::Result<()> {
+                    let target = entry
+                        .link_name()?
+                        .ok_or_else(|| {
+                            invalid(format!("hard link `{}` without target", rel.display()))
+                        })?
+                        .into_owned();
+                    let target = entry_path(&target, &opts.rename)?;
+                    let source = rustix::fs::openat2(
+                        base,
+                        &target,
+                        OFlags::RDONLY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        ResolveFlags::BENEATH
+                            | ResolveFlags::NO_SYMLINKS
+                            | ResolveFlags::NO_MAGICLINKS,
+                    )?;
+                    let (dir, name) = parent_dir(base, &rel, opts.owner, made)?;
+                    make_room(&dir, &name, &rel, "a hard link", opts.overwrite_dir_non_dir)?;
+                    copy_open(source, &dir, &name)
+                })();
+                if copied.is_err() {
+                    skipped.push((rel, tar::EntryType::Link));
+                }
+            }
             other => skipped.push((rel, other)),
         }
     }
@@ -1859,6 +1939,63 @@ mod tests {
         .unwrap();
         let out = b.into_inner().unwrap();
         assert_eq!(names(&out), ["etc", "usr", "usr/dev"]);
+    }
+
+    /// A hard link of the archive: the file it names when there is one, a link
+    /// in a layer, and across two file systems (a volume under the directory
+    /// the copy goes to) a copy of the file, not an error.
+    #[test]
+    fn a_hard_link_is_a_copy_in_a_copy_and_a_link_or_a_copy_in_a_layer() {
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::{mount, MountFlags};
+            use std::os::unix::fs::MetadataExt;
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            let mut b = tar::Builder::new(Vec::new());
+            let mut h = tar::Header::new_gnu();
+            h.set_size(4);
+            h.set_mode(0o640);
+            h.set_cksum();
+            b.append_data(&mut h, "a", &b"data"[..]).unwrap();
+            for (name, target) in [("vol/b", "a"), ("c", "a"), ("lost", "nothing")] {
+                let mut l = tar::Header::new_gnu();
+                l.set_entry_type(tar::EntryType::Link);
+                l.set_size(0);
+                b.append_link(&mut l, name, target).unwrap();
+            }
+            let tar = b.into_inner().unwrap();
+            for layer in [false, true] {
+                let d = tempfile::tempdir().unwrap();
+                let base = d.path().join("root");
+                std::fs::create_dir_all(base.join("vol")).unwrap();
+                mount("t", base.join("vol"), "tmpfs", MountFlags::empty(), None).unwrap();
+                let fd = dir_fd(&base);
+                let opts = ExtractOptions {
+                    layer,
+                    ..Default::default()
+                };
+                let skipped = extract_with(&tar[..], fd.as_fd(), &opts, &|_, _| Ok(()));
+                if layer {
+                    // (a layer has what its hard links name: the one that names
+                    // nothing is an error there)
+                    assert!(skipped.is_err() || !base.join("lost").exists());
+                } else {
+                    let skipped = skipped.unwrap();
+                    assert_eq!(skipped.len(), 1, "{skipped:?}");
+                }
+                assert_eq!(
+                    std::fs::read(base.join("vol/b")).unwrap(),
+                    b"data",
+                    "{layer}"
+                );
+                assert_eq!(std::fs::read(base.join("c")).unwrap(), b"data", "{layer}");
+                // (across two file systems it is a copy; on one, a link only in a layer)
+                assert_eq!(std::fs::metadata(base.join("vol/b")).unwrap().nlink(), 1);
+                let links = std::fs::metadata(base.join("c")).unwrap().nlink();
+                assert_eq!(links, if layer { 2 } else { 1 }, "{layer}");
+            }
+        });
     }
 
     /// Files that are one file (hard links) are one entry and links to it.
