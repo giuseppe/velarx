@@ -130,6 +130,8 @@ impl Target {
         let pid = (want_process && st.alive() && st.pid > 0).then_some(st.pid as u32);
         let image = match pid {
             Some(_) => None,
+            // (a directory is its root: there is no image to read)
+            None if cfg.rootfs.is_some() => None,
             None => {
                 let svc = &state.container_service;
                 let record = state.db.get_image(&rec.image_id).await?;
@@ -203,6 +205,17 @@ impl Target {
     fn open(&self) -> io::Result<Root<'_>> {
         if let Some(pid) = self.pid {
             return open_process_root(pid, self.rootfs.as_ref(), &self.mon_dir).map(Root::Process);
+        }
+        // (a container made from a directory has no image: that directory is
+        // its root file system.  With the overlay of `--rootfs` the files it
+        // wrote are in the writable layer, which is not merged here)
+        if let Some(dir) = &self.rootfs {
+            if dir.overlay {
+                return Err(io::Error::other(
+                    "the root file system of a container made with an overlay of its --rootfs is not read while it does not run",
+                ));
+            }
+            return open_dir(&dir.path).map(Root::Process);
         }
         let image = self
             .image

@@ -1123,3 +1123,21 @@ deep_kept () {
     umount "$r"
     umount "$WORKDIR/rsub"
 }
+
+@test "the export of a container made with --rootfs is its directory" {
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot
+    mkdir -p "$r/bin"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
+    e2e_label_for_containers "$r"
+    sh_ container run -d --name pinx-c --rootfs "$r" /bin/sleep 100 > /dev/null
+    sh_ container export -o "$WORKDIR/pinx.tar" pinx-c > /dev/null 2>&1
+    check "export" 0 $?
+    check_match "the tar has the files of the directory" "bin/busybox" "$(tar tf "$WORKDIR/pinx.tar" 2>&1)"
+    sh_ container stop -t 0 pinx-c > /dev/null 2>&1
+    sh_ container export -o "$WORKDIR/pinx2.tar" pinx-c > /dev/null 2>&1
+    check "export of a container that stopped" 0 $?
+    check_match "and has them too" "bin/busybox" "$(tar tf "$WORKDIR/pinx2.tar" 2>&1)"
+    sh_ container rm -f pinx-c > /dev/null 2>&1
+}
