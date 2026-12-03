@@ -156,6 +156,25 @@ sandbox annotations, the bandwidth annotations
 or that is not a positive quantity, refuses the sandbox; a pod CIDR is
 refused when the pods are on the engine's own networks.
 
+## Devices and their owner
+
+The `devices` of a container (a raw block volume of a `volumeDevices`, the
+node of a device plugin) are made in the container with the owner of the
+host's node, and a container that does not run as that user cannot open a
+node that is `0660 root:disk`.  With
+`[containers] device_ownership_from_security_context = true` in the
+engine's `config.toml` (off by default, as in CRI-O and containerd, which
+call it `device_ownership_from_security_context` too) the nodes belong to the
+`run_as_user` and `run_as_group` of the container's security context, as in
+CRI-O: an id that is not set or is 0 leaves the owner of the host's node
+(runAsUser 1000 alone gives `1000:disk`).  The owner is given to the nodes
+of privileged containers too, and the node is made where `devicePath` says,
+also outside `/dev` (without an owner asked for, a device outside `/dev` is a
+bind mount of the host's node, which is never changed).  The CDI devices keep
+the owners their spec gives, and a container with a user namespace of its own
+keeps the owner of the host's node: its devices are bind mounts.  The fsGroup
+and the supplemental groups do not change an owner.
+
 ## exec, attach and port-forward
 
 The RPCs answer with a URL of the streaming server of `velarx-cri`

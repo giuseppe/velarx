@@ -570,14 +570,19 @@ impl ContainerService {
             .filter(|d| d.path_on_host.starts_with('/'))
         {
             let (host, path) = (&d.path_on_host, &d.path_in_container);
-            let path = if path.is_empty() { host } else { path };
+            let path = &device_path(host, path).map_err(inv)?;
             let access = if d.cgroup_permissions.is_empty() {
                 "rwm"
             } else {
                 &d.cgroup_permissions
             };
-            out.devices
-                .extend(o::resolve_device(host, path, access).map_err(inv)?);
+            let devices = o::resolve_device(host, path, access).map_err(inv)?;
+            out.devices.extend(owned_when(
+                self.containers_config
+                    .device_ownership_from_security_context,
+                devices,
+                d,
+            ));
         }
         if req.privileged {
             // no device cgroup: every device is allowed
@@ -735,6 +740,100 @@ fn text_files(
             None => Ok(Vec::new()),
         })
         .collect()
+}
+
+/// The path of a device in the container, as its own text: `//` and `.` are
+/// gone, and a `..` is refused (a path outside `/dev` is judged by its text).
+/// Without one it is the path of the host's device, cleaned, `..` resolved
+/// as podman does (`/dev/disk/../sda` is `/dev/sda`).
+fn device_path(host: &str, path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Ok(velarx_nri_core::path::clean(host));
+    }
+    if path.split('/').any(|c| c == "..") {
+        return Err(format!("invalid device path `{path}`: no `..`"));
+    }
+    Ok(velarx_nri_core::path::clean(path))
+}
+
+/// The devices of a request with the owner the request asks for, when the
+/// configuration honours it (`[containers]
+/// device_ownership_from_security_context`); the host's owners otherwise.
+fn owned_when(
+    honour: bool,
+    devices: Vec<velarx_wire::options::HostDevice>,
+    asked: &velarx_wire::request::DeviceMapping,
+) -> Vec<velarx_wire::options::HostDevice> {
+    if honour {
+        velarx_wire::options::owned_by(devices, asked.uid, asked.gid)
+    } else {
+        devices
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    /// A device that is a bind mount outside `/dev` and was given an owner
+    /// is a node of the engine's with that owner; the host's node, a device
+    /// in `/dev` and one that was not asked for are as they were.  Root only
+    /// (it makes device nodes).
+    #[test]
+    fn an_owned_device_outside_dev_is_a_node_of_the_engine() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        if !rustix::process::geteuid().is_root() {
+            println!("skipped: it makes device nodes");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let device =
+            |path: &str| velarx_wire::options::resolve_device("/dev/null", path, "rw").unwrap();
+        let mut devices = device("/blk/out");
+        devices.extend(device("/dev/in"));
+        devices.extend(device("/blk/other"));
+        devices = velarx_wire::options::owned_by(devices, Some(1000), Some(2000));
+        devices[2].owned = false;
+        let before = std::fs::metadata("/dev/null").unwrap();
+        super::super::bundle::own_device_nodes(&mut devices, &dir.path().join("devices")).unwrap();
+        let md = std::fs::metadata(&devices[0].host).unwrap();
+        assert!(md.file_type().is_char_device());
+        assert_eq!((md.uid(), md.gid(), md.rdev()), (1000, 2000, before.rdev()));
+        assert!(devices[0].host.starts_with(dir.path().to_str().unwrap()));
+        assert_eq!(devices[1].host, "/dev/null");
+        assert_eq!(devices[2].host, "/dev/null");
+        let after = std::fs::metadata("/dev/null").unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    }
+
+    /// The path of a device is cleaned and has no `..`, so that `/dev/` is
+    /// judged for what it is.
+    #[test]
+    fn the_path_of_a_device_is_clean() {
+        assert_eq!(device_path("/h", "/dev//./x").unwrap(), "/dev/x");
+        assert_eq!(device_path("/h", "/blk/out").unwrap(), "/blk/out");
+        assert!(device_path("/h", "/dev/../blk").is_err());
+        assert!(device_path("/h", "/dev/x/..").is_err());
+        // (the host's path alone: its `..` resolved)
+        assert_eq!(device_path("/dev/disk/../sda", "").unwrap(), "/dev/sda");
+        assert_eq!(device_path("/dev//sda", "").unwrap(), "/dev/sda");
+    }
+
+    /// The owner a request asks for is given only when the configuration
+    /// says so.
+    #[test]
+    fn the_owner_of_a_device_is_honoured_only_when_configured() {
+        let mut asked = velarx_wire::request::DeviceMapping::parse("/dev/null");
+        (asked.uid, asked.gid) = (Some(1000), Some(2000));
+        let devices = || velarx_wire::options::resolve_device("/dev/null", "/dev/n", "rw").unwrap();
+        let host = devices();
+        let on = owned_when(true, devices(), &asked);
+        assert_eq!((on[0].uid, on[0].gid), (Some(1000), Some(2000)));
+        assert!(on[0].owned);
+        let off = owned_when(false, devices(), &asked);
+        assert_eq!(off, host);
+        assert!(!off[0].owned);
+    }
 }
 
 #[cfg(test)]

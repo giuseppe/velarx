@@ -3073,7 +3073,12 @@ type RequestDevice (
 	# Path in container
 	path_in_container: string,
 	# Cgroup permissions (r, w, m)
-	cgroup_permissions: string
+	cgroup_permissions: string,
+	# The owner of the device node in the container, when the engine
+	# is configured to honour it (`[containers]
+	# device_ownership_from_security_context`); unset or 0: the host node's
+	uid: ?int,
+	gid: ?int
 )
 
 # Mount configuration for container volumes

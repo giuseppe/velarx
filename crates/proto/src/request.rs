@@ -970,6 +970,13 @@ pub struct DeviceMapping {
     /// Cgroup permissions (r, w, m)
     #[serde(default = "default_device_cgroup_permissions")]
     pub cgroup_permissions: String,
+    /// The owner of the device node in the container, when the engine
+    /// is configured to honour it (`[containers]
+    /// device_ownership_from_security_context`); unset or 0: the host node's
+    #[serde(default)]
+    pub uid: Option<u32>,
+    #[serde(default)]
+    pub gid: Option<u32>,
 }
 
 /// The annotation that makes a container an init container of its pod
@@ -1096,6 +1103,8 @@ impl DeviceMapping {
             path_on_host: parts[0].to_string(),
             path_in_container: parts.get(1).unwrap_or(&parts[0]).to_string(),
             cgroup_permissions: parts.get(2).unwrap_or(&"rwm").to_string(),
+            uid: None,
+            gid: None,
         }
     }
 
@@ -1106,6 +1115,8 @@ impl DeviceMapping {
             path_on_host: name.to_string(),
             path_in_container: String::new(),
             cgroup_permissions: default_device_cgroup_permissions(),
+            uid: None,
+            gid: None,
         }
     }
 }

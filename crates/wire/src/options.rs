@@ -33,11 +33,17 @@ pub struct HostDevice {
     pub mode: u32,
     /// cgroup access (`rwm`); none for the devices of `--privileged`
     pub access: Option<String>,
-    /// The owner of the node (the CDI devices say; root otherwise)
+    /// The owner of the node (the host's node has it, the CDI devices say;
+    /// root when none is known)
     #[serde(default)]
     pub uid: Option<u32>,
     #[serde(default)]
     pub gid: Option<u32>,
+    /// The owner was asked for (the security context of a container): the
+    /// engine makes a node of its own with it for a device that is a bind
+    /// mount outside `/dev` (the host's node is never changed)
+    #[serde(default)]
+    pub owned: bool,
 }
 
 /// The block IO weight of a device.
@@ -290,7 +296,7 @@ pub fn default_rlimits() -> Result<Vec<Rlimit>, velarx_base::ids::IdsError> {
 }
 
 /// A device of the host: its type and numbers.
-fn stat_device(host: &str) -> Result<(String, u64, u64, u32), String> {
+fn stat_device(host: &str) -> Result<(String, u64, u64, u32, u32, u32), String> {
     let md = std::fs::metadata(host).map_err(|e| format!("device `{host}`: {e}"))?;
     let ft = md.file_type();
     let typ = if ft.is_char_device() {
@@ -306,6 +312,8 @@ fn stat_device(host: &str) -> Result<(String, u64, u64, u32), String> {
         rustix::fs::major(rdev) as u64,
         rustix::fs::minor(rdev) as u64,
         md.mode() & 0o777,
+        md.uid(),
+        md.gid(),
     ))
 }
 
@@ -334,7 +342,7 @@ pub fn resolve_device(host: &str, path: &str, access: &str) -> Result<Vec<HostDe
         }
         return Ok(out);
     }
-    let (typ, major, minor, mode) = stat_device(host)?;
+    let (typ, major, minor, mode, uid, gid) = stat_device(host)?;
     Ok(vec![HostDevice {
         host: host.to_string(),
         path: path.to_string(),
@@ -343,9 +351,27 @@ pub fn resolve_device(host: &str, path: &str, access: &str) -> Result<Vec<HostDe
         minor,
         mode,
         access: Some(access.to_string()),
-        uid: None,
-        gid: None,
+        uid: Some(uid),
+        gid: Some(gid),
+        owned: false,
     }])
+}
+
+/// The devices with the owner `uid` and `gid` of their nodes in the
+/// container, as CRI-O gives it: an id that is not given, or is 0, leaves the
+/// owner of the host's node.  (A device that is a bind mount, with a user
+/// namespace of its own, keeps the owner of the host's node.)
+pub fn owned_by(devices: Vec<HostDevice>, uid: Option<u32>, gid: Option<u32>) -> Vec<HostDevice> {
+    let asked = |id: Option<u32>| id.filter(|i| *i > 0);
+    devices
+        .into_iter()
+        .map(|d| HostDevice {
+            uid: asked(uid).or(d.uid),
+            gid: asked(gid).or(d.gid),
+            owned: d.owned || asked(uid).is_some() || asked(gid).is_some(),
+            ..d
+        })
+        .collect()
 }
 
 /// The devices below `dir` (`/dev` for `--privileged`), as podman: the
@@ -398,7 +424,7 @@ fn host_devices(
         let (Some(h), Some(p)) = (host.to_str(), path.to_str()) else {
             continue;
         };
-        if let Ok((typ, major, minor, mode)) = stat_device(h) {
+        if let Ok((typ, major, minor, mode, uid, gid)) = stat_device(h) {
             out.push(HostDevice {
                 host: h.to_string(),
                 path: p.to_string(),
@@ -407,8 +433,9 @@ fn host_devices(
                 minor,
                 mode,
                 access: access.map(String::from),
-                uid: None,
-                gid: None,
+                uid: Some(uid),
+                gid: Some(gid),
+                owned: false,
             });
         }
     }
@@ -446,7 +473,7 @@ pub fn privileged_devices(bind: bool, systemd: bool) -> Vec<HostDevice> {
 
 /// A block IO limit of the device at `path`.
 pub fn throttle(path: &str, rate: u64) -> Result<Throttle, String> {
-    let (typ, major, minor, _) = stat_device(path)?;
+    let (typ, major, minor, ..) = stat_device(path)?;
     if typ != "b" {
         return Err(format!("{path}: not a block device"));
     }
@@ -466,7 +493,7 @@ pub fn weight_device(
     let (major, minor) = match numbers {
         Some(n) => n,
         None => {
-            let (typ, major, minor, _) = stat_device(path)?;
+            let (typ, major, minor, ..) = stat_device(path)?;
             if typ != "b" {
                 return Err(format!("{path}: not a block device"));
             }
@@ -1030,6 +1057,35 @@ mod tests {
         assert!(d.iter().all(|r| r.soft == r.hard && r.hard > 0));
     }
 
+    /// The owner given to a device is the one of its node in the spec; none
+    /// given, or 0, the host's.
+    #[test]
+    fn a_device_node_is_owned_as_asked() {
+        use std::os::unix::fs::MetadataExt;
+        let host = std::fs::metadata("/dev/null").unwrap();
+        let (huid, hgid) = (u64::from(host.uid()), u64::from(host.gid()));
+        let node = |devices: Vec<HostDevice>| {
+            let mut spec = json!({});
+            add_devices(&mut spec, &devices, false, &[]);
+            let n = spec["linux"]["devices"][0].clone();
+            (n["uid"].as_u64(), n["gid"].as_u64())
+        };
+        let null = || resolve_device("/dev/null", "/dev/n", "rw").unwrap();
+        assert_eq!(node(null()), (Some(huid), Some(hgid)));
+        assert_eq!(
+            node(owned_by(null(), Some(1000), Some(2000))),
+            (Some(1000), Some(2000))
+        );
+        assert_eq!(
+            node(owned_by(null(), Some(1000), None)),
+            (Some(1000), Some(hgid))
+        );
+        assert_eq!(
+            node(owned_by(null(), Some(0), Some(0))),
+            (Some(huid), Some(hgid))
+        );
+    }
+
     #[test]
     fn devices() {
         let d = resolve_device("/dev/null", "/dev/mynull", "rw").unwrap();
@@ -1468,6 +1524,35 @@ mod tests {
         assert_eq!(m.iter().filter(|m| m["destination"] == "/tmp").count(), 1);
     }
 
+    /// An owner that is not given, or is 0, leaves the owner of the host's
+    /// node; a given one is the node's, and the device says it was asked for.
+    #[test]
+    fn an_owner_is_given_to_the_devices_asked() {
+        let null = || {
+            let mut d = resolve_device("/dev/null", "/dev/in", "rw").unwrap();
+            d[0].uid = Some(5);
+            d[0].gid = Some(6);
+            d
+        };
+        let ids = |d: &[HostDevice]| (d[0].uid, d[0].gid, d[0].owned);
+        assert_eq!(
+            ids(&owned_by(null(), Some(1000), Some(2000))),
+            (Some(1000), Some(2000), true)
+        );
+        assert_eq!(
+            ids(&owned_by(null(), Some(1000), None)),
+            (Some(1000), Some(6), true)
+        );
+        assert_eq!(
+            ids(&owned_by(null(), Some(0), None)),
+            (Some(5), Some(6), false)
+        );
+        assert_eq!(
+            ids(&owned_by(null(), None, None)),
+            (Some(5), Some(6), false)
+        );
+    }
+
     #[test]
     fn a_device_outside_dev_is_a_bind_mount_with_its_rule() {
         let dev = |path: &str| HostDevice {
@@ -1480,6 +1565,7 @@ mod tests {
             access: Some("rwm".into()),
             uid: None,
             gid: None,
+            owned: false,
         };
         let mut s =
             json!({"linux": {"resources": {"devices": [{"allow": false, "access": "rwm"}]}}});

@@ -782,6 +782,8 @@ pub fn container_create_of(
             } else {
                 d.permissions.clone()
             },
+            uid: None,
+            gid: None,
         });
     }
     // a container with no security context: the engine's defaults
@@ -819,6 +821,24 @@ pub fn container_create_of(
                 }
             }
             c.user = user_of(cfg)?;
+            // (the engine gives them to the nodes when it is configured to:
+            // `[containers] device_ownership_from_security_context`; a
+            // privileged container too, as CRI-O does)
+            let owner = |v: &Option<cri::Int64Value>, what: &str| {
+                v.as_ref().map(|v| id_of(v.value, what)).transpose()
+            };
+            let (uid, gid) = (
+                owner(&sc.run_as_user, "run_as_user")?,
+                owner(&sc.run_as_group, "run_as_group")?,
+            );
+            for d in c
+                .devices
+                .iter_mut()
+                .filter(|d| d.path_on_host.starts_with('/'))
+            {
+                d.uid = uid;
+                d.gid = gid;
+            }
             c.groups_strict =
                 cri::SupplementalGroupsPolicy::try_from(sc.supplemental_groups_policy)
                     == Ok(cri::SupplementalGroupsPolicy::Strict);
@@ -2357,6 +2377,56 @@ mod tests {
         assert_eq!(
             status("r.io/a@sha256:0", &untagged),
             ("r.io/a@sha256:0".into(), "r.io/a@sha256:0".into())
+        );
+    }
+
+    /// The devices of a container carry the user and the group of its
+    /// security context, also those of a privileged container (CRI-O's);
+    /// the CDI devices (named) do not.
+    #[test]
+    fn the_devices_carry_the_owner_of_the_security_context() {
+        let with = |privileged: bool, uid: Option<i64>, gid: Option<i64>| {
+            container(|c| {
+                c.devices.push(cri::Device {
+                    container_path: "/dev/blk".into(),
+                    host_path: "/dev/null".into(),
+                    permissions: "rw".into(),
+                });
+                c.cdi_devices.push(cri::CdiDevice {
+                    name: "vendor.com/gpu=0".into(),
+                });
+                c.linux.get_or_insert_default().security_context =
+                    Some(cri::LinuxContainerSecurityContext {
+                        privileged,
+                        run_as_user: uid.map(|value| cri::Int64Value { value }),
+                        run_as_group: gid.map(|value| cri::Int64Value { value }),
+                        ..Default::default()
+                    });
+            })
+            .unwrap()
+            .devices
+            .iter()
+            .map(|d| (d.path_on_host.clone(), d.uid, d.gid))
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            with(false, Some(1000), Some(2000)),
+            [
+                ("vendor.com/gpu=0".to_string(), None, None),
+                ("/dev/null".to_string(), Some(1000), Some(2000)),
+            ]
+        );
+        assert_eq!(
+            with(false, Some(1000), None)[1],
+            ("/dev/null".to_string(), Some(1000), None)
+        );
+        assert_eq!(
+            with(true, Some(1000), Some(2000))[1],
+            ("/dev/null".to_string(), Some(1000), Some(2000))
+        );
+        assert_eq!(
+            with(false, None, None)[1],
+            ("/dev/null".to_string(), None, None)
         );
     }
 

@@ -891,6 +891,7 @@ fn host_device(n: &DeviceNode) -> Result<HostDevice, String> {
         access: Some(access.to_string()),
         uid: n.uid,
         gid: n.gid,
+        owned: false,
     })
 }
 

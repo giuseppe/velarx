@@ -1263,6 +1263,9 @@ impl ContainerService {
             image.config_digest.hex()
         };
         add_containerenv(&mut config, &bundle_path, &req.image, &image_id)?;
+        if !config.options.bind_devices {
+            own_device_nodes(&mut config.options.devices, &bundle_path.join("devices"))?;
+        }
 
         let rootfs_path = bundle_path.join("rootfs");
         fs::create_dir_all(&rootfs_path)?;

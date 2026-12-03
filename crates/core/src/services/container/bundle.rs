@@ -409,6 +409,76 @@ pub(super) fn host_identity(uid: u32, gid: u32) -> Option<(String, String)> {
     Some((name_of("/etc/passwd", uid)?, name_of("/etc/group", gid)?))
 }
 
+/// The devices whose owner was asked for (`owned`) and that are bind mounts
+/// outside `/dev` (a node made in the root file system opens nothing) are
+/// bind mounts of a node of the engine's: `dir` has one for each, made with
+/// the numbers, the mode and the owner of the device, and the host's node is
+/// never changed.  The nodes go when the bundle does.
+pub(super) fn own_device_nodes(
+    devices: &mut [velarx_wire::options::HostDevice],
+    dir: &Path,
+) -> io::Result<()> {
+    use rustix::fs::{chmodat, chownat, makedev, mknodat, AtFlags, FileType, Gid, Mode, Uid, CWD};
+    for (n, d) in devices.iter_mut().enumerate() {
+        if !d.owned || d.path.starts_with("/dev/") {
+            continue;
+        }
+        let kind = match d.typ.as_str() {
+            "b" => FileType::BlockDevice,
+            "c" => FileType::CharacterDevice,
+            _ => continue,
+        };
+        fs::create_dir_all(dir)?;
+        let node = dir.join(format!("node-{n}"));
+        let _ = fs::remove_file(&node);
+        let mode = Mode::from_bits_truncate(d.mode);
+        mknodat(
+            CWD,
+            &node,
+            kind,
+            mode,
+            makedev(d.major as u32, d.minor as u32),
+        )?;
+        chmodat(CWD, &node, mode, AtFlags::empty())?;
+        chownat(
+            CWD,
+            &node,
+            d.uid.map(Uid::from_raw),
+            d.gid.map(Gid::from_raw),
+            AtFlags::empty(),
+        )?;
+        copy_selinux_label(Path::new(&d.host), &node)?;
+        d.host = node.to_string_lossy().into_owned();
+    }
+    Ok(())
+}
+
+/// The SELinux label of the host's node is the one of the engine's copy: the
+/// policy lets a container open the types of devices, not that of the
+/// directory of its bundle.  A host without labels has none to copy.
+fn copy_selinux_label(from: &Path, to: &Path) -> io::Result<()> {
+    use rustix::fs::{getxattr, setxattr, XattrFlags};
+    use rustix::io::Errno;
+    const LABEL: &str = "security.selinux";
+    // (the size first; a label that grew meanwhile asks again)
+    loop {
+        let size = match getxattr(from, LABEL, &mut [0u8; 0][..]) {
+            Ok(size) => size,
+            Err(Errno::NODATA | Errno::OPNOTSUPP) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut label = vec![0u8; size];
+        match getxattr(from, LABEL, &mut label) {
+            Ok(len) => {
+                setxattr(to, LABEL, &label[..len], XattrFlags::empty())?;
+                return Ok(());
+            }
+            Err(Errno::RANGE) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// `/run/.containerenv`, which tools look for to know they run in a
 /// container: empty for an unprivileged container (nothing about the host
 /// leaks), the engine, name, id, image and whether it is rootless for a

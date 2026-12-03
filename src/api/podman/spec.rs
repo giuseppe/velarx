@@ -262,6 +262,8 @@ fn parse_device(path: &str) -> DeviceMapping {
         path_on_host: host,
         path_in_container: ctr,
         cgroup_permissions: perm,
+        uid: None,
+        gid: None,
     }
 }
 
@@ -1710,6 +1712,8 @@ pub async fn from_docker(
             path_in_container: nonempty(s(d, "PathInContainer"))
                 .unwrap_or_else(|| host_path.to_string()),
             cgroup_permissions: nonempty(s(d, "CgroupPermissions")).unwrap_or_else(|| "rwm".into()),
+            uid: None,
+            gid: None,
         });
     }
     // the devices of the `cdi` driver are CDI devices, as podman's compat API

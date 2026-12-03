@@ -158,6 +158,13 @@ pub struct ContainersConfig {
     /// (empty: /etc/cdi and /var/run/cdi)
     #[serde(default)]
     pub cdi_spec_dirs: Vec<String>,
+    /// Give the device nodes a Kubernetes pod asks for (the CRI's
+    /// `devices`) the owner of the container's security context (`run_as_user`,
+    /// `run_as_group`), so that a user that is not root can open them
+    /// (containerd's and CRI-O's `device_ownership_from_security_context`).
+    /// Off: the nodes have the owner of the host's node.
+    #[serde(default)]
+    pub device_ownership_from_security_context: bool,
     /// Whether the runtime gives each container a session keyring of its
     /// own (podman's `keyring`); false starts the containers with
     /// `--no-new-keyring`, and they share the session keyring of their
@@ -259,6 +266,7 @@ impl Default for ContainersConfig {
             detach_keys: None,
             hooks_dir: Vec::new(),
             cdi_spec_dirs: Vec::new(),
+            device_ownership_from_security_context: false,
             keyring: true,
             pids_limit: default_pids_limit(),
         }

@@ -617,6 +617,17 @@ log_compress = false
 # neither it nor its directory is writable by others: its hooks are programs the
 # runtime runs and its mounts and nodes reach the host.
 # cdi_spec_dirs = ["/etc/cdi", "/var/run/cdi"]
+# The device nodes that a Kubernetes pod asks for (the `devices` of the CRI: a
+# raw block volume, the node of a device plugin) have the owner of the host's
+# node.  On, they belong to the user and the group of the security context of
+# the container (run_as_user, run_as_group; one that is not set or is 0 keeps
+# the owner of the host's node), as with CRI-O and containerd
+# (device_ownership_from_security_context), so that a container that does not
+# run as root can open them; the node is made at the path of the device, and
+# privileged containers get it too.  A device bound into a container with a
+# user namespace of its own keeps the owner of the host's node, and so do the
+# CDI devices (their spec says the owner).
+# device_ownership_from_security_context = false
 # After a container exits, how long its monitor waits for the rest of its
 # output, in milliseconds
 output_drain_ms = 1000

@@ -2409,6 +2409,9 @@ mode = "ro"
         assert!(c.containers.no_hosts);
         assert_eq!(c.containers.detach_keys.as_deref(), Some("ctrl-a"));
         assert_eq!(c.containers.cdi_spec_dirs, ["/cdi"]);
+        assert!(!c.containers.device_ownership_from_security_context);
+        let on = parse("[containers]\ndevice_ownership_from_security_context = true\n").unwrap();
+        assert!(on.containers.device_ownership_from_security_context);
         assert_eq!(c.server.effective_events_logger(), "file");
         assert!(!c.api.compat_api_enforce_docker_hub);
         assert!(Config::default().api.compat_api_enforce_docker_hub);

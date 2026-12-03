@@ -53,6 +53,8 @@ setup_file () {
     mkdir -p "$WORKDIR/logs"
     chmod 700 "$XDG_RUNTIME_DIR"
     mkdir -p "$WORKDIR/cni/bin" "$WORKDIR/cni/conf"
+    # (the last table of the file is [containers])
+    printf 'device_ownership_from_security_context = true\n' >> "$XDG_CONFIG_HOME/velarx/config.toml"
     cat >> "$XDG_CONFIG_HOME/velarx/config.toml" <<TOML
 [runtimes]
 logged = "$WORKDIR/logged-runtime"
@@ -1098,6 +1100,67 @@ JSON
 @test "remove the image" {
     cc rmi "$IMAGE" > /dev/null
     check "rmi" 0 $?
+}
+
+@test "the owner of a device: the security context's with the option, the host's without; outside /dev too, root only" {
+    # a node only its owner opens, and not root's
+    mknod -m 600 "$WORKDIR/blk0600" c 1 3
+    chown 4242:4343 "$WORKDIR/blk0600"
+    # (the label of a device, which a container may open)
+    chcon --reference=/dev/null "$WORKDIR/blk0600" 2> /dev/null || true
+    cat > "$WORKDIR/dpod.json" <<JSON
+{"metadata": {"name": "dev", "namespace": "default", "uid": "u-dev", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    cc pull "$IMAGE" > /dev/null
+    pod=$(cc runp "$WORKDIR/dpod.json")
+    check "runp" 0 $?
+    # devctr SECURITY_CONTEXT: a started container with the node at /dev/owned and /blk/out
+    devctr () {
+        local base="\"metadata\": {\"name\": \"dev\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"devices\": [{\"container_path\": \"/dev/owned\", \"host_path\": \"$WORKDIR/blk0600\", \"permissions\": \"rw\"}, {\"container_path\": \"/blk/out\", \"host_path\": \"$WORKDIR/blk0600\", \"permissions\": \"rw\"}]"
+        echo "{$base, \"linux\": {\"security_context\": {$1}}}" > "$WORKDIR/d1.json"
+        ctr=$(cc create "$pod" "$WORKDIR/d1.json" "$WORKDIR/dpod.json") || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+        cc start "$ctr" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    }
+    owner () { cc exec -s "$ctr" stat -c %u:%g "$1"; }
+    writes () { cc exec -s "$ctr" sh -c "echo x > $1" > /dev/null 2>&1; echo $?; }
+    stopctr () { cc stop "$ctr" > /dev/null; cc rm "$ctr" > /dev/null; }
+
+    devctr '"run_as_user": {"value": 1000}, "run_as_group": {"value": 2000}'
+    for d in /dev/owned /blk/out; do
+        check "$d is the user's and the group's of the security context" "1000:2000" "$(owner $d)"
+        check "and the user writes it ($d)" 0 "$(writes $d)"
+    done
+    check "the node of the host is not changed" "4242:4343" "$(stat -c %u:%g "$WORKDIR/blk0600")"
+    stopctr
+    devctr '"run_as_user": {"value": 1000}'
+    check "a group that is not set is the host node's" "1000:4343" "$(owner /dev/owned)"
+    check "also outside /dev" "1000:4343" "$(owner /blk/out)"
+    stopctr
+
+    # the engine again, without the option
+    local engine; engine=$(cat "$WORKDIR/daemon.pid")
+    kill -INT "$engine"
+    tail --pid="$engine" -f /dev/null
+    timeout 30 tail --pid="$CRI_PID" -f /dev/null
+    sed -i '/^device_ownership_from_security_context/d' "$XDG_CONFIG_HOME/velarx/config.toml"
+    # (an earlier test opened the directory for another user)
+    chmod 700 "$WORKDIR"
+    e2e_start_daemon
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
+        >> "$WORKDIR/cri.log" 2>&1 3>&- &
+    CRI_PID=$!
+    echo "$CRI_PID" > "$WORKDIR/cri.pid"
+    export CRI_PID
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    devctr '"run_as_user": {"value": 1000}, "run_as_group": {"value": 2000}'
+    for d in /dev/owned /blk/out; do
+        check "without the option $d keeps the host node's owner" "4242:4343" "$(owner $d)"
+        check "and the user cannot write it ($d)" 1 "$(writes $d)"
+    done
+    stopctr
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
 }
 
 @test "the frontend ends when the engine is gone" {
