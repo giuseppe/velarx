@@ -1201,3 +1201,24 @@ deep_kept () {
     rmdir "$r"
     sh_ container rm -f pinz-g > /dev/null 2>&1
 }
+
+@test "no lock file is left for a container that was removed, whichever process saw it go" {
+    skip_unless_root
+    mkdir -p "$WORKDIR/lsub"
+    mount --bind "$WORKDIR/lsub" "$WORKDIR/lsub"
+    mount --make-rshared "$WORKDIR/lsub"
+    for i in 1 2 3 4 5 6 7 8; do
+        n=lock-$i
+        # (an rshared volume: the monitor of the container is in the namespace
+        # of the host, and a kill of it leaves the work to the engine)
+        sh_ container run -d --rm --name "$n" -v "$WORKDIR/lsub:/d:rshared" "$IMAGE" sleep 100 > /dev/null 2>&1
+        init=$(sh_ container inspect -f '{{.State.Pid}}' "$n")
+        monitor=$(ps -o ppid= -p "$init" | tr -d ' ')
+        kill -9 "$monitor"
+        sleep 1
+        sh_ container stop -t 0 "$n" > /dev/null 2>&1
+        sleep 1
+    done
+    check "no lock file in the directory of the monitors" 0 "$(find "$XDG_RUNTIME_DIR/velarx/mon" -name '*.lock' 2> /dev/null | wc -l)"
+    umount "$WORKDIR/lsub"
+}

@@ -2499,7 +2499,17 @@ impl ContainerService {
     /// while what the monitor says is recorded: a file of the monitors'
     /// directory, locked with `flock` (released when the process ends).
     pub(in crate::services) async fn start_lock(&self, id: &str) -> ContainerResult<StartLock> {
-        let _file = self.mon_lock(self.start_lock_file(id)).await?;
+        let path = self.start_lock_file(id);
+        let _file = self.mon_lock(path.clone()).await?;
+        // (a container that was removed while this waited, or that a command
+        // names after its removal: the file of the lock made again is not left
+        // behind)
+        if matches!(
+            self.db.get_container(id).await,
+            Err(velarx_types::DbError::NotFound(_))
+        ) {
+            let _ = std::fs::remove_file(&path);
+        }
         Ok(StartLock { _file })
     }
 
