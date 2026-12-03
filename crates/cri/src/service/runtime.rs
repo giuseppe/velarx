@@ -896,29 +896,16 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 "velarx: hugepage limits cannot be changed in a running container",
             ));
         }
-        if !resources.unified.is_empty() {
-            return Err(Status::unimplemented(
-                "velarx: unified cgroup settings cannot be changed in a running container",
-            ));
-        }
         // (the kubelet sends the score of the container's QoS class with every
-        // update: the score it has is no change; another one is refused, as
-        // the score of its running processes is not set again)
+        // update, and another one when the memory request is resized: as
+        // containerd and CRI-O do, the score of the running processes is not
+        // set again)
         if resources.oom_score_adj != 0 {
-            let spec = self
-                .engine
-                .container_runtime_spec(&r.container_id)
-                .await
-                .map_err(status)?;
-            let current = spec
-                .pointer("/process/oomScoreAdj")
-                .and_then(serde_json::Value::as_i64)
-                .unwrap_or(0);
-            if resources.oom_score_adj != current {
-                return Err(Status::unimplemented(
-                    "velarx: oom_score_adj cannot be changed in a running container",
-                ));
-            }
+            tracing::debug!(
+                container = %r.container_id,
+                oom_score_adj = resources.oom_score_adj,
+                "the oom_score_adj of a running container is not changed"
+            );
         }
         // (what the kubelet leaves at zero is not changed)
         let asked_of_plugins = crate::nri::view::resources(&resources);
@@ -930,6 +917,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             cpu_shares: u64::try_from(resources.cpu_shares).ok().filter(|s| *s > 0),
             cpuset_cpus: Some(resources.cpuset_cpus).filter(|c| !c.is_empty()),
             cpuset_mems: Some(resources.cpuset_mems).filter(|m| !m.is_empty()),
+            unified: resources.unified.into_iter().collect(),
             ..Default::default()
         };
         let _held = match &self.nri {

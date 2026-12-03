@@ -104,7 +104,6 @@ pub fn update_spec(r: &Resources) -> Result<UpdateSpec, String> {
         ("cpu.realtime_runtime", r.cpu.realtime_runtime.is_some()),
         ("cpu.realtime_period", r.cpu.realtime_period.is_some()),
         ("hugepage_limits", !r.hugepage_limits.is_empty()),
-        ("unified", !r.unified.is_empty()),
         ("blockio_class", r.blockio_class.is_some()),
         ("rdt_class", r.rdt_class.is_some()),
         ("devices", !r.devices.is_empty()),
@@ -124,6 +123,7 @@ pub fn update_spec(r: &Resources) -> Result<UpdateSpec, String> {
         cpuset_cpus: Some(r.cpu.cpus.clone()).filter(|c| !c.is_empty()),
         cpuset_mems: Some(r.cpu.mems.clone()).filter(|c| !c.is_empty()),
         pids_limit: r.pids,
+        unified: r.unified.clone(),
         ..Default::default()
     })
 }
@@ -161,4 +161,21 @@ pub async fn apply_updates<E: Engine>(engine: &E, updates: &Updates) -> Vec<Upda
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_unified_files_of_a_plugin_reach_the_update_and_hugepages_do_not() {
+        let mut r = Resources::default();
+        r.unified.insert("memory.high".into(), "max".into());
+        r.unified.insert("cpu.weight".into(), "100".into());
+        let spec = update_spec(&r).unwrap();
+        assert_eq!(spec.unified, r.unified);
+        r.hugepage_limits.push(Default::default());
+        let e = update_spec(&r).unwrap_err();
+        assert!(e.contains("hugepage_limits"), "{e}");
+    }
 }

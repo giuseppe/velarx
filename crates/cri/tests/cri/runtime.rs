@@ -1805,7 +1805,7 @@ async fn the_resources_of_a_sandbox_are_the_limits_of_its_pod() {
         mock.st.lock().unwrap().pod_creates[2].resources,
         Resources::default()
     );
-    // what cannot be changed in a running container is refused
+    // what a sandbox cannot be given is refused
     let mut bad = cfg.clone();
     bad.linux
         .as_mut()
@@ -1844,23 +1844,51 @@ async fn the_resources_of_a_sandbox_are_the_limits_of_its_pod() {
         .unwrap()
         .into_inner()
         .container_id;
-    let e = cri
-        .update_container_resources(Request::new(UpdateContainerResourcesRequest {
-            container_id: id.clone(),
-            linux: Some(LinuxContainerResources {
-                unified: [("memory.high".to_string(), "1".to_string())].into(),
-                ..Default::default()
-            }),
-            windows: None,
-            annotations: Default::default(),
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), Code::Unimplemented);
-    // the score the container has, which the kubelet sends with every update,
-    // is no change
+    // the update of the kubelet on cgroup v2 (a CPU and a memory resize): its
+    // unified files are given to the runtime with the limits, and the score of
+    // another QoS class is not an error
     cri.update_container_resources(Request::new(UpdateContainerResourcesRequest {
         container_id: id.clone(),
+        linux: Some(LinuxContainerResources {
+            cpu_period: 100_000,
+            cpu_quota: 50_000,
+            cpu_shares: 512,
+            memory_limit_in_bytes: 256 << 20,
+            oom_score_adj: -500,
+            unified: [
+                ("memory.oom.group".to_string(), "1".to_string()),
+                ("memory.high".to_string(), "max".to_string()),
+                ("memory.swap.max".to_string(), "0".to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        }),
+        windows: None,
+        annotations: Default::default(),
+    }))
+    .await
+    .unwrap();
+    let spec = mock.st.lock().unwrap().updates.last().unwrap().1.clone();
+    assert_eq!(
+        (
+            spec.memory,
+            spec.cpu_quota,
+            spec.cpu_period,
+            spec.cpu_shares
+        ),
+        (Some(256 << 20), Some(50_000), Some(100_000), Some(512))
+    );
+    assert_eq!(
+        spec.unified,
+        std::collections::BTreeMap::from([
+            ("memory.high".to_string(), "max".to_string()),
+            ("memory.oom.group".to_string(), "1".to_string()),
+            ("memory.swap.max".to_string(), "0".to_string()),
+        ])
+    );
+    // the score the container has is no change either
+    cri.update_container_resources(Request::new(UpdateContainerResourcesRequest {
+        container_id: id,
         linux: Some(LinuxContainerResources {
             oom_score_adj: -997,
             ..Default::default()
@@ -1870,22 +1898,9 @@ async fn the_resources_of_a_sandbox_are_the_limits_of_its_pod() {
     }))
     .await
     .unwrap();
-    // another OOM score of a running container is not set: refused, not
-    // dropped in silence
-    let e = cri
-        .update_container_resources(Request::new(UpdateContainerResourcesRequest {
-            container_id: id,
-            linux: Some(LinuxContainerResources {
-                oom_score_adj: -500,
-                ..Default::default()
-            }),
-            windows: None,
-            annotations: Default::default(),
-        }))
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), Code::Unimplemented);
-    assert!(e.message().contains("oom_score_adj"), "{e}");
+    // (a score is not a limit: nothing of it is asked of the engine)
+    let spec = mock.st.lock().unwrap().updates.last().unwrap().1.clone();
+    assert_eq!(spec, velarx_proto::engine::UpdateSpec::default());
 }
 
 #[tokio::test]

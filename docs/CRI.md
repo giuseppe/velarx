@@ -462,8 +462,9 @@ runs no NRI plugin.  The conditions of a hook of
 NRI cannot express the root file system, the user, capabilities, SELinux and
 AppArmor labels or the masked paths at all, so no plugin touches them.  A
 running container is changed live only in what the engine can change (CPU,
-memory, pids, cpuset); a plugin that asks more (hugepages, unified files)
-gets the update in `failed`.  `config.toml`:
+memory, pids, cpuset, the unified files of the controllers `cpu`, `cpuset`,
+`memory`, `io` (three files) and `pids`); a plugin that asks more (hugepages,
+`hugetlb.*`, `rdma.*`, `misc.*`) gets the update in `failed`.  `config.toml`:
 
 ```toml
 [nri]
@@ -471,10 +472,44 @@ allow_hooks = true     # OCI hooks that a plugin adds
 allow_seccomp = false  # a plugin may replace the seccomp profile (never remove it)
 ```
 
+## In-place resize
+
+`UpdateContainerResources` is the kubelet's in-place pod resize.  On cgroup v2
+the kubelet sends the `unified` files of the container with every update
+(`memory.oom.group`, `memory.high`, `memory.swap.max`); they are written to
+the cgroup of the running container with the limits, as the engine's update
+does for the OCI `resources.unified` (the libpod REST update takes them too;
+`velarx update` has no flag for them).  A file is of the controllers `cpu`,
+`cpuset`, `memory`, `io` (`io.max`, `io.weight` and `io.bfq.weight` only) or
+`pids` and is named without a `/` or `..`, and a value is one line: anything
+else is refused with the name of the key, so `cgroup.*` files are never
+written.  The huge pages are not changed in a running container, in
+`hugepage_limits` or as `hugetlb.*` files, whoever asks (the kubelet, a
+plugin).  The settings are kept for the next start, and a limit of a later
+update (the memory limit, the CPU quota, ...) replaces the file of it that an
+earlier update set (a line of a device of `io.weight` or `io.max` stays,
+unless the update sets the same limit of that device).  The limits of the
+devices an update gives replace those of the same devices in what is kept, and
+the other devices stay, as they do in the cgroup (a disk named twice has all
+its entries replaced).  A line of `io.max` the update gives for a device is
+merged with the stored line of that device: the fields it sets win, the others
+stay.  An update the runtime refuses leaves the files it set as they were:
+each limit and file it names has the value it read before, and a device line
+it added is reset (the other lines of `io.max` and `io.weight` are not
+written).  A file whose value the kernel will not take back is logged and the
+others are still restored.  Writing back a lower `memory.max` can OOM-kill the
+processes that grew meanwhile (inherent).
+
+The `oom_score_adj` of an update is the one exception to "nothing is ignored"
+below: it is not applied.  The score of a running process is not set again
+(containerd and CRI-O do the same), so a Burstable container whose memory
+request is resized keeps the score it was created with.  It is logged at the
+debug level.
+
 ## Requests that are refused
 
-Nothing that cannot be given is ignored: it is answered with a code and a
-reason.
+Nothing that cannot be given is ignored (but the OOM score of an update, see
+"In-place resize"): it is answered with a code and a reason.
 
 * a container's `namespace_options` other than its pod's (the host's network
   or IPC namespace in a pod that has its own, a namespace of the container);
