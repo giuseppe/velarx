@@ -50,6 +50,9 @@ docker:
   $DIST:
     lookaside: file://$WORKDIR/sigstore
     use-sigstore-attachments: true
+  $ZOT:
+    use-sigstore-attachments: true
+    sigstore-attachments-write: referrers
 YAML
     cat >> "$XDG_CONFIG_HOME/velarx/config.toml" <<TOML
 [pull]
@@ -247,8 +250,36 @@ EOT
     "$SH" image generate-sigstore-key --output-prefix "$WORKDIR/key" --passphrase-file "$WORKDIR/pass" > /dev/null 2>&1 || exit 1
     out=$(shs "$store" image push --tls-verify=false --sign-by-sigstore-private-key "$WORKDIR/key.private" --sign-passphrase-file "$WORKDIR/pass" "$DIST/$REPO:mixed@$MIXED" "$DIST/$REPO:signed" 2>&1)
     check "refused" 125 $?
-    check_match "named" "signing an image with a sha512 manifest digest is not supported yet" "$out"
+    check_match "named" "signing an image with a sha512 manifest digest needs .sigstore-attachments-write: referrers. in registries.d" "$out"
     check "nothing pushed" 404 "$(curl -s -o /dev/null -w '%{http_code}' "http://$DIST/v2/$REPO/manifests/signed")"
+}
+
+@test "an image with a sha512 manifest digest is signed as a referrer, and a sigstoreSigned policy accepts it" {
+    store=$WORKDIR/sign512
+    shs "$store" image pull --tls-verify=false "$ZOT/$REPO@$MIXED_ZOT" > /dev/null 2>&1 || exit 1
+    printf 'pass' > "$WORKDIR/pass"
+    "$SH" image generate-sigstore-key --output-prefix "$WORKDIR/key512" --passphrase-file "$WORKDIR/pass" > /dev/null 2>&1 || exit 1
+    "$SH" image generate-sigstore-key --output-prefix "$WORKDIR/other512" --passphrase-file "$WORKDIR/pass" > /dev/null 2>&1 || exit 1
+    out=$(shs "$store" image push --tls-verify=false --sign-by-sigstore-private-key "$WORKDIR/key512.private" --sign-passphrase-file "$WORKDIR/pass" "$ZOT/$REPO@$MIXED_ZOT" "$ZOT/$REPO:signed512" 2>&1)
+    check "the push is signed: $(printf %s "$out" | tr '\r' '\n' | grep -i 'error' | tail -1)" 0 $?
+    listing=$(curl -sf "http://$ZOT/v2/$REPO/referrers/$MIXED_ZOT")
+    check "the registry lists one referrer of the sha512 manifest" 1 "$(printf %s "$listing" | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)["manifests"]))')"
+    check_match "of the signature type" "application/vnd.dev.cosign.artifact.sig.v1\\+json" "$listing"
+    ! [[ "$(curl -sf "http://$ZOT/v2/$REPO/tags/list")" == *sha512-* ]]
+    check "no tag of the digest: a sha512 digest cannot make the cosign tag, and the registry indexed the referrer" 0 $?
+    cat > "$WORKDIR/policy512.json" <<JSON
+{"default": [{"type": "insecureAcceptAnything"}],
+ "transports": {"docker": {"$ZOT/$REPO": [{"type": "sigstoreSigned", "keyPath": "$WORKDIR/key512.pub"}]}}}
+JSON
+    cat > "$WORKDIR/policy512-other.json" <<JSON
+{"default": [{"type": "insecureAcceptAnything"}],
+ "transports": {"docker": {"$ZOT/$REPO": [{"type": "sigstoreSigned", "keyPath": "$WORKDIR/other512.pub"}]}}}
+JSON
+    out=$(shs "$WORKDIR/accept512" image pull --tls-verify=false --signature-policy "$WORKDIR/policy512.json" "$ZOT/$REPO:signed512@$MIXED_ZOT" 2>&1)
+    check "a policy of the key accepts it: $(printf %s "$out" | tr '\r' '\n' | tail -1)" 0 $?
+    out=$(shs "$WORKDIR/refuse512" image pull --tls-verify=false --signature-policy "$WORKDIR/policy512-other.json" "$ZOT/$REPO:signed512@$MIXED_ZOT" 2>&1)
+    check "a policy of another key refuses it" 125 $?
+    check_match "it says why" "Source image rejected" "$out"
 }
 
 @test "an enforced run by NAME@sha512:D verifies every link with its own algorithm and says so" {

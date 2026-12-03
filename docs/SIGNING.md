@@ -42,11 +42,21 @@ What it does not give you, as [THREAT-MODEL.md](THREAT-MODEL.md) says:
   of `sigstoreSigned` (`fulcio`, `rekorPublicKeyPath`, `pki`) when written
   by hand, so an image signed keyless by `cosign` is verified, and this
   document uses keys only.
-* **No signing of a sha512 image yet.** A push that signs an image whose
-  manifest digest is a sha512 is refused before anything is pushed
-  (`signing an image with a sha512 manifest digest is not supported yet`):
-  the attachment tag of a signature is the text of the digest, and
-  `sha512-` and 128 digits do not fit a tag.
+* **A sha512 image is signed as a referrer only.** A push that signs an
+  image whose manifest digest is a sha512 is refused before anything is
+  pushed unless registries.d says `sigstore-attachments-write: referrers`
+  ([below](#where-the-signature-is-written)): the cosign tag of a signature
+  is the text of the digest, and `sha512-` and 128 digits do not fit a tag.
+  The signature is the same, over the sha512 digest.  What was checked is
+  Velarx's own writing and reading of it, against a registry of the test
+  suite that behaves as zot does (it lists referrers and answers
+  `OCI-Subject`), and the shape of the manifest against the OCI image and
+  distribution specs.  What was not: a real `cosign`, or a real registry.
+  podman and skopeo (containers/image) compute the digest of a manifest with
+  go-digest's canonical algorithm, sha256 (`manifest.Digest`, which
+  `MatchesDigest` compares with), and look for the signatures of that digest
+  of the manifest's bytes, not of its sha512 one: they do not find a
+  signature made over a sha512 digest.
 * **Not "this is the newest".** A signature says that this manifest was
   signed.  Whoever controls the registry (or the node's store) can put back an
   older manifest, correctly signed, under the same name.  Among peers
@@ -137,6 +147,48 @@ The tag list of the repository shows the attachment next to the tag.  The
 signature is over the digest the push printed.  A pusher needs the
 `use-sigstore-attachments: true` line, and so does every consumer that
 checks signatures from that registry (see [the consumer](#the-consumer-require-the-signature)).
+
+### Where the signature is written
+
+`sigstore-attachments-write` of the same registries.d entry says where a
+push that signs puts the signature:
+
+```yaml
+docker:
+  localhost:5077:
+    use-sigstore-attachments: true
+    sigstore-attachments-write: referrers
+```
+
+* `cosign-tag` (the default): the layers of the manifest tagged
+  `sha256-D.sig`, as above.
+* `referrers`: one artifact manifest for the signature (the empty
+  configuration, the signature as its only layer, cosign's artifact type, and
+  the signed manifest as its `subject`), which a pull of Velarx finds, and
+  nothing under the `.sig` tag.  It has the shape of what `cosign sign
+  --registry-referrers-mode oci-1-1` writes; a real cosign was not run
+  against it.  A registry that implements the referrers API lists it; one
+  that does not (the distribution registry, for one) gets the index tagged
+  with the digest, `sha256-D`, which the OCI distribution spec has a client
+  keep for it, read, extended and put again.  The index is written unless the
+  registry answers the put with an `OCI-Subject` header naming the subject
+  (that header alone decides, whether the listing of the registry works or
+  not), and what is tagged there and is not an OCI index is never
+  overwritten.  Two pushes that sign the same manifest at once may lose one
+  entry of that index (it is read and put again with no `If-Match`, as the
+  tag schema of the OCI distribution spec has it).  What a push reads to
+  extend the index, and the `.sig` manifest of `cosign-tag`, is read from the
+  destination registry itself, never through a mirror of it (a stale mirror
+  would be merged and put back).  A reader that knows only the `.sig` tag (an
+  older podman) does not see such a signature.
+* `both`: the cosign tag first, then the referrer.
+
+A signature the registry lists as a referrer already (same payload and
+annotations) is not written again.  A registry that refuses a manifest with a
+`subject` (an old one answers 400) fails the push naming the setting; the
+way out is `cosign-tag`.  The key is the one of the containers/image
+proposal (containers/container-libs#1111), so such a file loads; a key that
+does not exist is an error, as before.
 
 ### Signatures stored as OCI referrers
 
@@ -481,6 +533,8 @@ that asks a node for a name learns that it has it.
 | `...: `registry` is not one of [pull] names, and no source has a signed record of the tag` (or `N records of the tag, none signed by a key the policy accepts`, or `the signature policy names no key for it...`) | A tag pulled with no registry among `[pull] names`: the peers have no record signed by a key your policy names for it (are they `serve_names = true`, and did they pull it under a policy that asks for the signature?), or the policy asks for none. |
 | `Source image rejected: a signature was required, but no signature exists` | The image has no signature (or none in the attachment of the registry: a cleaner may have deleted it). |
 | `... no signature exists (registries.d sets no use-sigstore-attachments for ..., so sigstore signatures are not looked for)` | This node's registries.d does not look for the attachments of that registry: `image trust set` writes the file, or add `use-sigstore-attachments: true` by hand. |
+| `signing an image with a sha512 manifest digest needs `sigstore-attachments-write: referrers` in registries.d ...` | The signature would be the cosign tag, which a sha512 digest cannot make: set `sigstore-attachments-write: referrers` for the registry ([above](#where-the-signature-is-written)). |
+| `writing the signature of ... as a referrer (sigstore-attachments-write: ...): ...` | The registry refused the artifact manifest or the tag schema index; an old registry does not take a `subject`: use `cosign-tag`. |
 | `Source image rejected: cryptographic signature verification failed` | There are signatures and none is by a key of the policy (an imposter, a rotated key, or a second `-f` that made the policy need both keys). |
 | `Source image rejected: signature for identity "..." is not accepted` | The signature names another reference: cosign signs the repository (use `signedIdentity` `matchRepository`), or the image was signed under another tag. |
 | `... the signature policy (...) accepts it without a signature, and --security-opt signature=require` (or `[containers] image_signature is "require"`) | The image is not covered by a `sigstoreSigned` or `signedBy` rule; pull it again under a policy that has one, or change the policy. |

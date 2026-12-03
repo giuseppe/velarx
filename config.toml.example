@@ -321,7 +321,9 @@ docker_socket = "/var/run/docker.sock"
 # of ~/.config/velarx/policy.json (rootless only), /etc/velarx/policy.json;
 # without either file the built-in default accepts every image and verifies
 # nothing).  The signatures an image needs are looked for where registries.d
-# says.
+# says (`use-sigstore-attachments`: the cosign tag and the OCI referrers of the
+# image; `sigstore-attachments-write: cosign-tag | referrers | both`, default
+# cosign-tag, where a push that signs writes them).
 # policy_path = "/etc/velarx/policy.json"
 # The registries.d directory of the signature storage, instead of the
 # drop-in directories (~/.config/velarx/registries.d for a rootless engine,
