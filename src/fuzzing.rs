@@ -341,11 +341,22 @@ pub fn registries_conf(data: &[u8]) {
     }
 }
 
-/// policy.json, and the requirements of a few images.
+/// policy.json, and the requirements of a few images; a registries.d file,
+/// and what it says of them.
 pub fn policy(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
     };
+    let mut registries_d = velarx_signature::registries_d::RegistriesD::default();
+    if registries_d.add("fuzz", s).is_ok() {
+        if let Ok(reference) =
+            velarx_signature::reference::DockerRef::parse_normalized("quay.io/team/app:1")
+        {
+            let _ = registries_d.use_sigstore_attachments(&reference);
+            let _ = registries_d.sigstore_attachments_write(&reference);
+            let _ = registries_d.lookaside(&reference, true);
+        }
+    }
     if let Ok(p) = velarx_signature::SignaturePolicy::parse(s) {
         for name in [
             "docker.io/library/alpine:latest",

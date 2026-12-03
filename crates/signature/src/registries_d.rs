@@ -2,8 +2,8 @@
 //! registries.d: where the signatures of the images of a registry
 //! are, as containers/image reads it: the lookaside storage (`lookaside`,
 //! formerly `sigstore`, and their `-staging` variants for writing) and
-//! whether to look for sigstore attachments, for a namespace (`docker:`)
-//! or by default (`default-docker:`).
+//! whether to look for sigstore attachments and where to write them, for a
+//! namespace (`docker:`) or by default (`default-docker:`).
 //!
 //! The YAML files of the drop-in directories are read in the order of
 //! their names; a file of a directory of higher priority hides the file of
@@ -26,6 +26,47 @@ pub struct Namespace {
     pub sigstore: Option<String>,
     pub sigstore_staging: Option<String>,
     pub use_sigstore_attachments: Option<bool>,
+    pub sigstore_attachments_write: Option<WriteMode>,
+}
+
+/// Where a signature goes in the repository of the image it signs
+/// (`sigstore-attachments-write`): the layers of the manifest tagged
+/// `ALGORITHM-HEX.sig` (cosign's tag), an artifact manifest whose subject is
+/// the signed manifest (an OCI referrer), or both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WriteMode {
+    #[default]
+    CosignTag,
+    Referrers,
+    Both,
+}
+
+impl WriteMode {
+    const NAMES: [&'static str; 3] = ["cosign-tag", "referrers", "both"];
+
+    pub fn writes_cosign_tag(self) -> bool {
+        matches!(self, WriteMode::CosignTag | WriteMode::Both)
+    }
+
+    pub fn writes_referrers(self) -> bool {
+        matches!(self, WriteMode::Referrers | WriteMode::Both)
+    }
+}
+
+impl std::str::FromStr for WriteMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "cosign-tag" => Ok(WriteMode::CosignTag),
+            "referrers" => Ok(WriteMode::Referrers),
+            "both" => Ok(WriteMode::Both),
+            other => Err(format!(
+                "invalid sigstore-attachments-write {other:?}: it is one of {}",
+                Self::NAMES.join(", ")
+            )),
+        }
+    }
 }
 
 impl Namespace {
@@ -86,12 +127,13 @@ fn yaml_string(v: &yaml_rust2::Yaml, what: &str) -> Result<Option<String>, Strin
 }
 
 /// The keys of a namespace of containers/image's registries.d (all are read).
-const NAMESPACE_KEYS: [&str; 5] = [
+const NAMESPACE_KEYS: [&str; 6] = [
     "lookaside",
     "lookaside-staging",
     "sigstore",
     "sigstore-staging",
     "use-sigstore-attachments",
+    "sigstore-attachments-write",
 ];
 
 fn namespace(v: &yaml_rust2::Yaml, what: &str) -> Result<Namespace, String> {
@@ -117,6 +159,18 @@ fn namespace(v: &yaml_rust2::Yaml, what: &str) -> Result<Namespace, String> {
                     Yaml::Boolean(b) => Some(*b),
                     Yaml::Null => None,
                     _ => return Err(format!("{what}: use-sigstore-attachments is not a boolean")),
+                }
+            }
+            "sigstore-attachments-write" => {
+                ns.sigstore_attachments_write = match v {
+                    Yaml::String(mode) => Some(mode.parse().map_err(|e| format!("{what}: {e}"))?),
+                    Yaml::Null => None,
+                    _ => {
+                        return Err(format!(
+                            "{what}: sigstore-attachments-write is not a string: it is one of {}",
+                            WriteMode::NAMES.join(", ")
+                        ))
+                    }
                 }
             }
             other => {
@@ -291,6 +345,25 @@ impl RegistriesD {
         Ok(format!("{}/{}", top.trim_end_matches('/'), r.path))
     }
 
+    /// Where the signatures of the images of `r` are written when the
+    /// attachments are (the first namespace that sets it, as for the other
+    /// keys).
+    pub fn sigstore_attachments_write(&self, r: &DockerRef) -> WriteMode {
+        for scope in Self::scopes(r) {
+            if let Some(mode) = self
+                .docker
+                .get(&scope)
+                .and_then(|ns| ns.sigstore_attachments_write)
+            {
+                return mode;
+            }
+        }
+        self.default_docker
+            .as_ref()
+            .and_then(|ns| ns.sigstore_attachments_write)
+            .unwrap_or_default()
+    }
+
     /// Whether to look for sigstore attachments of `r`.
     pub fn use_sigstore_attachments(&self, r: &DockerRef) -> bool {
         for scope in Self::scopes(r) {
@@ -443,6 +516,96 @@ mod tests {
         for (xdg, home) in [(None, None), (p("data"), p("home"))] {
             assert!(lookaside_dir_of(false, xdg, home).is_err());
         }
+    }
+
+    /// The key is read at every level, defaults to the cosign tag, and a
+    /// value that is not one of the three is refused naming them.
+    #[test]
+    fn the_write_mode_of_the_attachments_is_the_most_specific() {
+        let mut c = RegistriesD::default();
+        c.add(
+            "a.yaml",
+            r#"
+default-docker:
+  sigstore-attachments-write: both
+docker:
+  quay.io:
+    use-sigstore-attachments: true
+  quay.io/team:
+    sigstore-attachments-write: referrers
+  quay.io/team/special:
+    sigstore-attachments-write: cosign-tag
+  registry.example:
+    sigstore-attachments-write:
+"#,
+        )
+        .unwrap();
+        let mode = |name: &str| c.sigstore_attachments_write(&r(name));
+        assert_eq!(mode("quay.io/team/app:1"), WriteMode::Referrers);
+        assert_eq!(mode("quay.io/team/special/app:1"), WriteMode::CosignTag);
+        // (no mode for the scope: the default one)
+        assert_eq!(mode("quay.io/other/app:1"), WriteMode::Both);
+        assert_eq!(mode("registry.example/app"), WriteMode::Both);
+        let none = RegistriesD::default();
+        assert_eq!(
+            none.sigstore_attachments_write(&r("quay.io/a")),
+            WriteMode::CosignTag
+        );
+        assert!(
+            WriteMode::CosignTag.writes_cosign_tag() && !WriteMode::CosignTag.writes_referrers()
+        );
+        assert!(
+            !WriteMode::Referrers.writes_cosign_tag() && WriteMode::Referrers.writes_referrers()
+        );
+        assert!(WriteMode::Both.writes_cosign_tag() && WriteMode::Both.writes_referrers());
+    }
+
+    #[test]
+    fn a_bad_write_mode_is_refused_and_names_the_modes() {
+        for bad in ["Referrers", "cosign", "true", "''", "[both]", "1"] {
+            let mut c = RegistriesD::default();
+            let e = c
+                .add(
+                    "a.yaml",
+                    &format!("docker:\n  quay.io:\n    sigstore-attachments-write: {bad}\n"),
+                )
+                .unwrap_err();
+            assert!(
+                e.contains("quay.io: ") && e.contains("cosign-tag, referrers, both"),
+                "{bad}: {e}"
+            );
+        }
+    }
+
+    /// The key a podman host has is accepted; a key that does not exist
+    /// still is an error, and a typo of this one is told.
+    #[test]
+    fn the_write_key_is_known_and_a_typo_of_it_is_not() {
+        let mut c = RegistriesD::default();
+        c.add(
+            "a.yaml",
+            "docker:\n  quay.io:\n    use-sigstore-attachments: true\n    sigstore-attachments-write: referrers\n",
+        )
+        .unwrap();
+        assert!(c.use_sigstore_attachments(&r("quay.io/a")));
+        let e = RegistriesD::default()
+            .add(
+                "a.yaml",
+                "docker:\n  quay.io:\n    sigstore-attachment-write: referrers\n",
+            )
+            .unwrap_err();
+        assert!(
+            e.contains("unknown key `sigstore-attachment-write`")
+                && e.contains("sigstore-attachments-write"),
+            "{e}"
+        );
+        let e = RegistriesD::default()
+            .add(
+                "a.yaml",
+                "docker:\n  quay.io:\n    sigstore-attachments: both\n",
+            )
+            .unwrap_err();
+        assert!(e.contains("unknown key `sigstore-attachments`"), "{e}");
     }
 
     #[test]

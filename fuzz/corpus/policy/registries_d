@@ -1,0 +1,6 @@
+default-docker:
+  lookaside: file:///var/lib/containers/sigstore
+docker:
+  quay.io/team:
+    use-sigstore-attachments: true
+    sigstore-attachments-write: both
