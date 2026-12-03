@@ -1,0 +1,8 @@
+cdiVersion: "0.5.0"
+kind: vendor.com/gpu
+devices:
+- name: gpu0
+  containerEdits:
+    env: ['', "~", "null", ~]
+    deviceNodes:
+    - {path: /dev/a, uid: 1_000, gid: 0b101, major: 1.0, minor: -1, fileMode: 4294967296}

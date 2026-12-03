@@ -175,6 +175,20 @@ the owners their spec gives, and a container with a user namespace of its own
 keeps the owner of the host's node: its devices are bind mounts.  The fsGroup
 and the supplemental groups do not change an owner.
 
+CDI spec files (`[containers] cdi_spec_dirs`) in YAML are read as Go's YAML
+reads them where the field has a type: `fileMode`, `major`, `minor`, `uid`,
+`gid`, `timeout` and `additionalGids` take a whole number written plainly
+(`0640`, `0o640` and `0O640` are octal, `0x1a0` is hexadecimal, `08` is 8, a
+null is 0), and `enableMonitoring` takes `true`, `True`, `TRUE` (a null is
+false) and, quoted or not, in a JSON spec too, `y`, `yes`, `on`, `n`, `no`,
+`off` in their usual capitalisations.  Every other value is text as written,
+an annotation or a variable named `uid` too, and `Null`, `NULL`, `null` and
+`~` are null.  A number in quotes or tagged, a number in a JSON string, a key
+that a mapping has twice, and the forms of Go's YAML that Velarx does not
+read, `1_000`, `0b101`, a float with a whole value (`1.0`, `1e3`) and a tag
+(`!!int 0640`, `!!bool true`), are refused, naming the field
+(`devices[0].containerEdits.deviceNodes[1].fileMode`).
+
 ## exec, attach and port-forward
 
 The RPCs answer with a URL of the streaming server of `velarx-cri`

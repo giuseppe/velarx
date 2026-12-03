@@ -1,0 +1,8 @@
+cdiVersion: "0.8.0"
+kind: vendor.com/gpu
+devices:
+- name: gpu0
+  containerEdits:
+    hooks:
+    - {hookName: poststop, path: /bin/true, args: [chmod, 0755, 0x10, +5, 1.50, True], timeout: 0x10}
+    intelRdt: {closID: gold, enableMonitoring: yes}

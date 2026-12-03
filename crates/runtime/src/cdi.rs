@@ -100,7 +100,7 @@ pub struct ContainerEdits {
     pub mounts: Vec<Mount>,
     #[serde(default)]
     pub intel_rdt: Option<IntelRdt>,
-    #[serde(default, deserialize_with = "lax_vec")]
+    #[serde(default)]
     pub additional_gids: Vec<u32>,
 }
 
@@ -112,17 +112,17 @@ pub struct DeviceNode {
     pub host_path: String,
     #[serde(default, rename = "type")]
     pub typ: String,
-    #[serde(default, deserialize_with = "lax")]
+    #[serde(default)]
     pub major: i64,
-    #[serde(default, deserialize_with = "lax")]
+    #[serde(default)]
     pub minor: i64,
-    #[serde(default, deserialize_with = "lax_option")]
+    #[serde(default)]
     pub file_mode: Option<u32>,
     #[serde(default)]
     pub permissions: String,
-    #[serde(default, deserialize_with = "lax_option")]
+    #[serde(default)]
     pub uid: Option<u32>,
-    #[serde(default, deserialize_with = "lax_option")]
+    #[serde(default)]
     pub gid: Option<u32>,
 }
 
@@ -142,7 +142,7 @@ pub struct Hook {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: Vec<String>,
-    #[serde(default, deserialize_with = "lax_option")]
+    #[serde(default)]
     pub timeout: Option<i64>,
 }
 
@@ -168,136 +168,221 @@ pub struct IntelRdt {
     pub mem_bw_schema: String,
     #[serde(default)]
     pub schemata: Option<Vec<String>>,
-    #[serde(default, rename = "enableMonitoring", deserialize_with = "lax")]
+    #[serde(
+        default,
+        rename = "enableMonitoring",
+        deserialize_with = "bool_or_text"
+    )]
     pub enable_monitoring: bool,
 }
 
-/// A number or a boolean written as a number or as text, which is what a
-/// YAML spec gives (its scalars are all text, as in the CDI library, which
-/// takes `args: [true]` for strings).
-fn lax<'de, D, T>(d: D) -> Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
+/// A boolean, or the text of one as Go's YAML takes it into a bool field
+/// (`yes`, `on`, `y`, `no`, `off`, `n` in their usual capitalisations): what a
+/// JSON spec or a quoted scalar has.
+fn bool_or_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
-    enum Lax<T> {
-        Value(T),
+    enum Boolean {
+        Bool(bool),
         Text(String),
     }
-    match Lax::<T>::deserialize(d)? {
-        Lax::Value(v) => Ok(v),
-        Lax::Text(s) => s.trim().parse().map_err(serde::de::Error::custom),
+    match Boolean::deserialize(d)? {
+        Boolean::Bool(b) => Ok(b),
+        Boolean::Text(t) => match yaml_bool(&t, false) {
+            Value::Bool(b) => Ok(b),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid boolean `{t}`: true or false"
+            ))),
+        },
     }
 }
 
-struct Lax<T>(T);
+/// What a YAML scalar is where it stands in a spec.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Text,
+    Int,
+    Bool,
+}
 
-impl<'de, T> Deserialize<'de> for Lax<T>
-where
-    T: Deserialize<'de> + std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        lax(d).map(Lax)
+/// The fields of a spec that are numbers or booleans, by their place (the
+/// path of the keys, `[]` for the elements of a list below `containerEdits`,
+/// which a device and the spec both have), not by their name: an annotation
+/// or a variable named `uid` is text.  A YAML spec writes them as plain
+/// scalars (`fileMode: 0640`); the Go libraries convert a scalar by the type
+/// of the field they decode into, and a quoted or tagged one is text, which
+/// they refuse there.
+fn slot_at(path: &[&str]) -> Slot {
+    let node = |k: &str| path.ends_with(&["containerEdits", "deviceNodes", "[]", k]);
+    if ["major", "minor", "fileMode", "uid", "gid"]
+        .iter()
+        .any(|k| node(k))
+        || path.ends_with(&["containerEdits", "hooks", "[]", "timeout"])
+        || path.ends_with(&["containerEdits", "additionalGids", "[]"])
+    {
+        Slot::Int
+    } else if path.ends_with(&["containerEdits", "intelRdt", "enableMonitoring"]) {
+        Slot::Bool
+    } else {
+        Slot::Text
     }
 }
 
-fn lax_option<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    Ok(Option::<Lax<T>>::deserialize(d)?.map(|o| o.0))
-}
-
-fn lax_vec<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    Ok(Vec::<Lax<T>>::deserialize(d)?
-        .into_iter()
-        .map(|o| o.0)
-        .collect())
-}
-
-/// A YAML tree as JSON, its scalars text; an alias is refused.
-fn yaml_value(y: &yaml_rust2::Yaml, depth: usize) -> Result<Value, String> {
-    use yaml_rust2::Yaml;
-    if depth > MAX_YAML_DEPTH {
-        return Err("nested too deeply".into());
+/// A plain YAML scalar as written: a text field keeps `0755`, `0x10` or `010`;
+/// only the empty scalar, `~` and `null` are null.
+fn yaml_scalar(text: &str) -> Value {
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" => Value::Null,
+        _ => json!(text),
     }
-    Ok(match y {
-        Yaml::Null => Value::Null,
-        Yaml::Boolean(b) => json!(b.to_string()),
-        Yaml::Integer(i) => json!(i.to_string()),
-        Yaml::Real(r) => json!(r),
-        Yaml::String(s) => json!(s),
-        Yaml::Array(a) => Value::Array(
-            a.iter()
-                .map(|v| yaml_value(v, depth + 1))
-                .collect::<Result<_, _>>()?,
-        ),
-        Yaml::Hash(h) => {
-            let mut m = serde_json::Map::new();
-            for (k, v) in h {
-                let Yaml::String(k) = k else {
-                    return Err("a key that is not a string".into());
-                };
-                m.insert(k.clone(), yaml_value(v, depth + 1)?);
-            }
-            Value::Object(m)
+}
+
+/// A plain YAML scalar of a field that is a whole number, as YAML 1.1 and
+/// the Go libraries have it: a leading zero or `0o` is octal (`fileMode:
+/// 0640`), `0x` hexadecimal; `08` is 8; a null (`~`, `null`, nothing) is 0.
+/// Any other text stays text, which the field refuses, as it does a number
+/// that does not fit it.  The forms of Go's YAML that are not read as it
+/// reads them, and so are refused: `1_000`, `0b101`, a float with a whole
+/// value (`1.0`, `1e3`), and a tag (`!!int 0640`, `!!bool true`).
+fn yaml_number(text: &str) -> Value {
+    if matches!(text, "" | "~" | "null" | "Null" | "NULL") {
+        return json!(0);
+    }
+    let t = text.trim();
+    let (negative, digits) = match t.strip_prefix('-') {
+        Some(d) => (true, d),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let parsed = if let Some(h) = digits.strip_prefix("0x").or(digits.strip_prefix("0X")) {
+        i128::from_str_radix(h, 16)
+    } else if let Some(o) = digits.strip_prefix("0o").or(digits.strip_prefix("0O")) {
+        i128::from_str_radix(o, 8)
+    } else if digits.len() > 1 && digits.starts_with('0') && digits.bytes().all(|b| b < b'8') {
+        i128::from_str_radix(digits, 8)
+    } else {
+        digits.parse()
+    };
+    match parsed {
+        Ok(n) => {
+            let n = if negative { -n } else { n };
+            i64::try_from(n)
+                .map(|n| json!(n))
+                .or_else(|_| u64::try_from(n).map(|n| json!(n)))
+                .unwrap_or_else(|_| json!(text))
         }
-        Yaml::Alias(_) => return Err("aliases are not supported".into()),
-        Yaml::BadValue => return Err("invalid value".into()),
-    })
+        Err(_) => json!(text),
+    }
 }
 
-/// An error if the YAML has an alias (the loader would expand them, and a
-/// few lines of nested ones are gigabytes) or is nested deeper than
-/// [`MAX_YAML_DEPTH`] (the tree the loader builds is dropped recursively).
-fn check_yaml_shape(data: &str) -> Result<(), String> {
+/// A boolean field as Go's YAML reads it: `true`, `True`, `TRUE` (a plain
+/// scalar; `false` likewise), and, quoted or not, the forms of YAML 1.1 that
+/// it takes into a bool field, `y`, `yes` and `on` (`n`, `no` and `off`) in
+/// their usual capitalisations.  Any other text stays text, which the field
+/// refuses.
+fn yaml_bool(text: &str, plain: bool) -> Value {
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" if plain => json!(false),
+        "true" | "True" | "TRUE" if plain => json!(true),
+        "false" | "False" | "FALSE" if plain => json!(false),
+        "y" | "Y" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => json!(true),
+        "n" | "N" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => json!(false),
+        _ => json!(text),
+    }
+}
+
+/// The one YAML document of `data` as JSON, its scalars text (the numbers
+/// and booleans of the fields that have them, see [`slot_at`]).  An alias is
+/// refused (the loader would expand them, and a few lines of nested ones are
+/// gigabytes), and so is a tree nested deeper than [`MAX_YAML_DEPTH`].
+fn yaml_document(data: &str) -> Result<Value, String> {
     use yaml_rust2::parser::{Event, Parser};
+    use yaml_rust2::scanner::TScalarStyle;
+    enum Open {
+        Seq(Vec<Value>),
+        Map(serde_json::Map<String, Value>, Option<String>),
+    }
+    fn add(stack: &mut [Open], docs: &mut Vec<Value>, v: Value) -> Result<(), String> {
+        match stack.last_mut() {
+            None => docs.push(v),
+            Some(Open::Seq(a)) => a.push(v),
+            Some(Open::Map(m, key)) => match key.take() {
+                Some(k) => {
+                    if m.contains_key(&k) {
+                        return Err(format!("mapping key `{k}` already defined"));
+                    }
+                    m.insert(k, v);
+                }
+                None => match v {
+                    Value::String(k) => *key = Some(k),
+                    _ => return Err("a key that is not a string".into()),
+                },
+            },
+        }
+        Ok(())
+    }
+    /// The keys down to the value that comes next, `[]` for a list.
+    fn path(stack: &[Open]) -> Vec<&str> {
+        stack
+            .iter()
+            .filter_map(|o| match o {
+                Open::Seq(_) => Some("[]"),
+                Open::Map(_, key) => key.as_deref(),
+            })
+            .collect()
+    }
     let mut parser = Parser::new_from_str(data);
-    let mut depth = 0usize;
+    let (mut stack, mut docs) = (Vec::new(), Vec::new());
     loop {
         match parser.next_token().map_err(|e| e.to_string())?.0 {
             Event::Alias(_) => return Err("aliases are not supported".into()),
-            Event::SequenceStart(..) | Event::MappingStart(..) => {
-                depth += 1;
-                if depth > MAX_YAML_DEPTH {
-                    return Err("nested too deeply".into());
-                }
+            Event::SequenceStart(..) | Event::MappingStart(..) if stack.len() >= MAX_YAML_DEPTH => {
+                return Err("nested too deeply".into())
             }
-            Event::SequenceEnd | Event::MappingEnd => depth = depth.saturating_sub(1),
-            Event::StreamEnd => return Ok(()),
+            Event::SequenceStart(..) => stack.push(Open::Seq(Vec::new())),
+            Event::MappingStart(..) => stack.push(Open::Map(serde_json::Map::new(), None)),
+            Event::SequenceEnd | Event::MappingEnd => {
+                let v = match stack.pop() {
+                    Some(Open::Seq(a)) => Value::Array(a),
+                    Some(Open::Map(m, _)) => Value::Object(m),
+                    None => return Err("invalid value".into()),
+                };
+                add(&mut stack, &mut docs, v)?;
+            }
+            Event::Scalar(text, style, _, tag) => {
+                let plain = style == TScalarStyle::Plain && tag.is_none();
+                let v = match (slot_at(&path(&stack)), plain) {
+                    (Slot::Int, true) => yaml_number(&text),
+                    (Slot::Bool, _) => yaml_bool(&text, plain),
+                    (_, true) => yaml_scalar(&text),
+                    (_, false) => json!(text),
+                };
+                add(&mut stack, &mut docs, v)?;
+            }
+            Event::StreamEnd => break,
             _ => {}
         }
     }
+    if docs.len() != 1 {
+        return Err(format!("{} YAML documents, one expected", docs.len()));
+    }
+    Ok(docs.remove(0))
 }
 
 /// A spec from the text of a file: JSON or YAML, no field unknown to the
 /// specification.
 pub fn parse_spec(data: &str, yaml: bool) -> Result<Spec, String> {
     let value = if yaml {
-        check_yaml_shape(data)?;
-        let mut docs = yaml_rust2::YamlLoader::load_from_str(data).map_err(|e| e.to_string())?;
-        if docs.len() != 1 {
-            return Err(format!("{} YAML documents, one expected", docs.len()));
-        }
-        yaml_value(&docs.remove(0), 0)?
+        yaml_document(data)?
     } else {
         serde_json::from_str(data).map_err(|e| e.to_string())?
     };
     if value.is_null() {
         return Err("no Spec data".into());
     }
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    serde_path_to_error::deserialize(value).map_err(|e| match e.path().to_string().as_str() {
+        "." => e.inner().to_string(),
+        path => format!("{path}: {}", e.inner()),
+    })
 }
 
 fn version_index(v: &str) -> Option<usize> {
@@ -1135,6 +1220,209 @@ mod tests {
         assert_eq!(
             parse_qualified("a.com/gpu=0:1").unwrap(),
             ("a.com", "gpu", "0:1")
+        );
+    }
+
+    /// A number with a leading zero is octal in a YAML spec, as the Go
+    /// libraries read it: `fileMode: 0640` is 0o640, in a JSON spec it is
+    /// the number 416; the numeric fields read `0x` and `0o` too, a number
+    /// that does not fit its field is an error.
+    #[test]
+    fn the_numeric_fields_of_a_yaml_spec_are_read_as_go_reads_them() {
+        let node = |fields: &str| {
+            let text = format!(
+                "cdiVersion: 0.3.0\nkind: v.com/d\ndevices:\n  - name: a\n    containerEdits:\n      deviceNodes:\n        - {{path: /dev/a, type: b, {fields}}}\n"
+            );
+            parse_spec(&text, true).map(|s| s.devices[0].container_edits.device_nodes[0].clone())
+        };
+        let mode = |m: &str| node(&format!("fileMode: {m}")).unwrap().file_mode;
+        assert_eq!(mode("0640"), Some(0o640));
+        assert_eq!(mode("416"), Some(0o640));
+        assert_eq!(mode("0o640"), Some(0o640));
+        assert_eq!(mode("0x1a0"), Some(0o640));
+        assert_eq!(mode("0"), Some(0));
+        let n = node("major: 007, minor: 010, uid: 08, gid: 0x10").unwrap();
+        assert_eq!((n.major, n.minor, n.uid, n.gid), (7, 8, Some(8), Some(16)));
+        // (a null is 0, `0O17` is octal too)
+        assert_eq!(mode("~"), Some(0));
+        assert_eq!(mode("0O17"), Some(0o17));
+        for bad in [
+            "-1",
+            "4294967296",
+            "0777777777777",
+            "x",
+            "0b101",
+            "1e3",
+            "1.0",
+            "1_000",
+        ] {
+            assert!(node(&format!("uid: {bad}")).is_err(), "{bad}");
+        }
+        // (a quoted or tagged number is text, which Go refuses there)
+        for text in ["\"0640\"", "'0640'", "!!str 0640", "\"416\""] {
+            assert!(node(&format!("fileMode: {text}")).is_err(), "{text}");
+        }
+        // (as is the JSON text of one)
+        let json = r#"{"cdiVersion":"0.3.0","kind":"v.com/d","devices":[{"name":"a","containerEdits":{"deviceNodes":[{"path":"/dev/a","fileMode":"0640"}]}}]}"#;
+        assert!(parse_spec(json, false).is_err());
+    }
+
+    /// A boolean field is `true`, `True` or `TRUE`, and, quoted or not, the
+    /// forms of YAML 1.1 that Go's YAML takes into a bool field.
+    #[test]
+    fn a_boolean_of_a_yaml_spec_is_read_as_go_reads_it() {
+        let monitoring = |v: &str| {
+            parse_spec(
+                &format!("cdiVersion: 0.8.0\nkind: v.com/d\ncontainerEdits:\n  intelRdt: {{closID: a, enableMonitoring: {v}}}\n"),
+                true,
+            )
+            .map(|s| s.container_edits.intel_rdt.unwrap().enable_monitoring)
+        };
+        for yes in [
+            "true", "True", "TRUE", "y", "Y", "yes", "Yes", "YES", "on", "On", "ON", "'yes'",
+            "\"On\"",
+        ] {
+            assert_eq!(monitoring(yes), Ok(true), "{yes}");
+        }
+        for no in [
+            "false", "False", "FALSE", "n", "N", "no", "No", "NO", "off", "Off", "OFF", "'no'",
+        ] {
+            assert_eq!(monitoring(no), Ok(false), "{no}");
+        }
+        for bad in ["yEs", "1", "\"true\"", "'false'", "tRUE", "maybe"] {
+            assert!(monitoring(bad).is_err(), "{bad}");
+        }
+        // (a null is false)
+        for null in ["~", "null", "Null", "NULL"] {
+            assert_eq!(monitoring(null), Ok(false), "{null}");
+        }
+        // (a JSON spec says it as a string too: Go reads JSON as YAML)
+        let json = |v: &str| {
+            parse_spec(
+                &format!(r#"{{"cdiVersion":"0.8.0","kind":"v.com/d","containerEdits":{{"intelRdt":{{"closID":"a","enableMonitoring":{v}}}}}}}"#),
+                false,
+            )
+            .map(|s| s.container_edits.intel_rdt.unwrap().enable_monitoring)
+        };
+        assert_eq!(json("true"), Ok(true));
+        assert_eq!(json("\"yes\""), Ok(true));
+        assert_eq!(json("\"Off\""), Ok(false));
+        assert!(json("\"maybe\"").is_err());
+        assert!(json("\"true\"").is_err());
+    }
+
+    /// A key that a mapping has twice is refused, as Go refuses it; an error
+    /// at the root of the spec has no place before it.
+    #[test]
+    fn a_yaml_spec_with_a_key_twice_is_refused() {
+        let spec = |nodes: &str| {
+            parse_spec(
+                &format!("cdiVersion: 0.3.0\nkind: v.com/d\ndevices:\n  - name: a\n    containerEdits:\n      deviceNodes:\n        - {nodes}\n"),
+                true,
+            )
+        };
+        assert!(spec("{path: /dev/a, fileMode: 0600}").is_ok());
+        let e = spec("{path: /dev/a, fileMode: 0600, fileMode: 0777}").unwrap_err();
+        assert!(
+            e.contains("fileMode") && e.contains("already defined"),
+            "{e}"
+        );
+        let e = parse_spec("kind: v.com/d\n", true).unwrap_err();
+        assert_eq!(e, "missing field `cdiVersion`");
+        assert!(parse_spec("cdiVersion: 0.3.0\nkind: a\nkind: b\n", true).is_err());
+        // (`Null` and `NULL` are null, as `null` and `~`)
+        for null in ["null", "Null", "NULL", "~"] {
+            let spec = parse_spec(
+                &format!("cdiVersion: 0.8.0\nkind: v.com/d\ncontainerEdits:\n  intelRdt: {{closID: a, schemata: {null}}}\n"),
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                spec.container_edits.intel_rdt.unwrap().schemata,
+                None,
+                "{null}"
+            );
+        }
+    }
+
+    /// A number or a boolean is read by the place of the field in the spec,
+    /// not by its name: an annotation or a variable named `uid` is text, and
+    /// the same names in a device node are numbers.  The error names the
+    /// field.
+    #[test]
+    fn the_numeric_fields_are_those_of_the_schema_not_the_names() {
+        let names = "{uid: 1000, gid: 5, major: 0640, minor: 07, fileMode: 0x1a0, timeout: 3, additionalGids: 4, enableMonitoring: true}";
+        let spec = parse_spec(
+            &format!(
+                "cdiVersion: 0.8.0\nkind: v.com/d\nannotations: {names}\ndevices:\n  - name: a\n    annotations: {names}\n    containerEdits:\n      env: [uid=1000, major=0640]\n      deviceNodes:\n        - {{path: /dev/a, uid: 1000, gid: 5, major: 0640, minor: 07, fileMode: 0x1a0}}\n      hooks:\n        - {{hookName: poststop, path: /bin/true, args: [uid, 0640], timeout: 3}}\n      additionalGids: [4, 0x10]\ncontainerEdits:\n  deviceNodes:\n    - {{path: /dev/b, uid: 7}}\n  hooks: [{{hookName: poststop, path: /bin/true, timeout: 0x10}}]\n  additionalGids: [017]\n  intelRdt: {{closID: a, enableMonitoring: on}}\n"
+            ),
+            true,
+        )
+        .unwrap();
+        for annotations in [&spec.annotations, &spec.devices[0].annotations] {
+            assert_eq!(annotations["uid"], "1000");
+            assert_eq!(annotations["major"], "0640");
+            assert_eq!(annotations["fileMode"], "0x1a0");
+            assert_eq!(annotations["enableMonitoring"], "true");
+        }
+        let d = &spec.devices[0].container_edits;
+        assert_eq!(d.env, ["uid=1000", "major=0640"]);
+        let n = &d.device_nodes[0];
+        assert_eq!(
+            (n.uid, n.gid, n.major, n.minor),
+            (Some(1000), Some(5), 0o640, 7)
+        );
+        assert_eq!(n.file_mode, Some(0o640));
+        assert_eq!(d.hooks[0].args, ["uid", "0640"]);
+        assert_eq!(d.hooks[0].timeout, Some(3));
+        assert_eq!(d.additional_gids, [4, 16]);
+        let e = &spec.container_edits;
+        assert_eq!(e.device_nodes[0].uid, Some(7));
+        assert_eq!(e.hooks[0].timeout, Some(16));
+        assert_eq!(e.additional_gids, [15]);
+        assert!(e.intel_rdt.as_ref().unwrap().enable_monitoring);
+        // (a field that is refused is named by its place)
+        let bad = parse_spec(
+            "cdiVersion: 0.3.0\nkind: v.com/d\ndevices:\n  - name: a\n    containerEdits:\n      deviceNodes:\n        - {path: /dev/a}\n        - {path: /dev/b, fileMode: x}\n",
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            bad.starts_with("devices[0].containerEdits.deviceNodes[1].fileMode:"),
+            "{bad}"
+        );
+    }
+
+    /// A quoted scalar is text whatever it says: `"null"`, `"~"` and `''` are
+    /// not null, and a number is not converted.
+    #[test]
+    fn a_quoted_scalar_of_a_yaml_spec_is_text() {
+        let spec = parse_spec(
+            "cdiVersion: 0.3.0\nkind: v.com/d\nannotations: {a: \"null\", b: '~', c: '', d: !!str 0640}\ndevices:\n  - name: x\n    containerEdits: {env: ['', \"~\"]}\n",
+            true,
+        )
+        .unwrap();
+        for (k, v) in [("a", "null"), ("b", "~"), ("c", ""), ("d", "0640")] {
+            assert_eq!(spec.annotations[k], v, "{k}");
+        }
+        assert_eq!(spec.devices[0].container_edits.env, ["", "~"]);
+    }
+
+    /// The text fields of a YAML spec are as they are written: what looks
+    /// like a number is not converted.
+    #[test]
+    fn the_text_fields_of_a_yaml_spec_are_verbatim() {
+        let spec = parse_spec(
+            "cdiVersion: 0.3.0\nkind: v.com/d\nannotations: {v: 0640, w: +5}\ndevices:\n  - name: 010\n    containerEdits:\n      env: [A=1]\n      hooks:\n        - {hookName: createContainer, path: /bin/chmod, args: [chmod, 0755, 0x10, +5, 1.50, True]}\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(spec.annotations["v"], "0640");
+        assert_eq!(spec.annotations["w"], "+5");
+        assert_eq!(spec.devices[0].name, "010");
+        assert_eq!(
+            spec.devices[0].container_edits.hooks[0].args,
+            ["chmod", "0755", "0x10", "+5", "1.50", "True"]
         );
     }
 

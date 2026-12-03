@@ -1,0 +1,10 @@
+cdiVersion: "0.5.0"
+kind: vendor.com/gpu
+annotations: {uid: 1000, major: 0640, enableMonitoring: true, timeout: 5}
+devices:
+- name: "010"
+  annotations: {gid: 5, fileMode: 0x1a0, additionalGids: 4}
+  containerEdits:
+    env: [uid=1000, major=0640]
+    deviceNodes:
+    - {path: /dev/a, uid: 1000}
