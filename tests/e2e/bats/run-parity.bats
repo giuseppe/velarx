@@ -1041,3 +1041,13 @@ deep_kept () {
     umount "$vdir/sub"
     sh_ volume rm -f pinm > /dev/null 2>&1
 }
+
+@test "starting and stopping a container says nothing but its name" {
+    sh_ container create --name quiet-c "$IMAGE" sleep 100 > /dev/null
+    out=$(sh_ container start quiet-c 2>&1)
+    check "start" "quiet-c" "$out"
+    out=$(sh_ container stop -t 0 quiet-c 2>&1)
+    check "stop" "quiet-c" "$out"
+    out=$(sh_ container rm quiet-c 2>&1)
+    check "rm" "quiet-c" "$out"
+}

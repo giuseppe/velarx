@@ -129,7 +129,6 @@ pub fn detach_mounts_below(dir: &Path) -> bool {
             return false;
         }
         before = mounts.len();
-        eprintln!("PASS {:?}", mounts);
         pass(&root, &dir, &mounts);
     }
 }
