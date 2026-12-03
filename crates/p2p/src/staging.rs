@@ -650,7 +650,9 @@ impl StagingFetcher for PeerSource {
                     .await
                     .map_err(failed)?;
             }
-            FileKind::Unknown => return Err(FetcherError::unavailable("nobody has it")),
+            FileKind::Referrers | FileKind::Unknown => {
+                return Err(FetcherError::unavailable("nobody has it"))
+            }
         }
         Ok((self.given(one, reference).await?, None))
     }

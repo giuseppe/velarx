@@ -1187,7 +1187,11 @@ mod service {
         /// `reference` names (a `repository:tag`, or a manifest digest), a
         /// JSON array of records, `{"digest": "sha256:...", "signatures":
         /// ["<base64 of a signature blob>", ...]}`, which the engine judges
-        /// itself.  `reference` absent: what the source of the scope names.
+        /// itself; the signature layers of the referrers of the manifest
+        /// `reference` names (`repository@digest`), `{"signatures":
+        /// [{"mediaType", "digest", "size", "annotations"}, ...]}`, which says
+        /// which signatures the registry has, with none of their payloads.
+        /// `reference` absent: what the source of the scope names.
         /// What the fetcher has none of, and a `kind` it does not know, is
         /// `Failed` of class `unavailable`.
         #[zlink(return_fds)]
@@ -2188,7 +2192,8 @@ pub fn definition() -> String {
          #\n\
          # GETFILE.  `reference` is what `kind` says: for `manifest`, a tag or a\n\
          # digest of the origin; for `profile`, the id of the image; for `signatures`,\n\
-         # a `repository:tag` or a manifest digest.  Absent, it is what the source of\n\
+         # a `repository:tag` or a manifest digest; for `referrers`, a\n\
+         # `repository@digest`.  Absent, it is what the source of\n\
          # the scope names (the manifest of the location of a pull).  A `kind` the\n\
          # fetcher does not know is `unavailable`.\n\
          #\n\
@@ -2653,7 +2658,12 @@ mod tests {
             p.toc == TocSource::None && p.not_lazy == Some(NotLazy::Unreachable)
         }));
         // an item: nobody has it
-        for kind in [FileKind::Manifest, FileKind::Profile, FileKind::Signatures] {
+        for kind in [
+            FileKind::Manifest,
+            FileKind::Profile,
+            FileKind::Signatures,
+            FileKind::Referrers,
+        ] {
             let got = e.get_file(kind, Some("latest".into()), 100).await;
             assert!(matches!(got.0, Err(FetcherError::Failed { .. })));
         }

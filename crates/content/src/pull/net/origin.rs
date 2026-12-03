@@ -403,6 +403,22 @@ impl OriginNet {
         })
     }
 
+    /// What the registry fetcher says of the referrers of the manifest
+    /// `reference` (`NAME@DIGEST`) names: the JSON of the signature layers
+    /// they hold, untrusted.  None when the registry does not answer.
+    pub async fn referrers(&self, reference: &str) -> ImageResult<Option<Vec<u8>>> {
+        let mut slot = self.conn.lock().await;
+        let conn = self.scoped(&mut slot).await?;
+        let got = conn
+            .get_file(FileKind::Referrers, Some(reference), SIGNATURES_MAX_BYTES)
+            .await
+            .map(|(file, _)| file);
+        let Some(file) = self.answered(&mut slot, got)? else {
+            return Ok(None);
+        };
+        sealed_bytes(self.party(), &file, SIGNATURES_MAX_BYTES, reference).map(Some)
+    }
+
     /// The manifest `reference` (a tag or a digest) names and the digest of
     /// its bytes, from the first source that has it (only the registry
     /// resolves a tag); None if the registry does not have it.

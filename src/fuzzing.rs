@@ -510,6 +510,9 @@ pub fn referrers(data: &[u8]) {
         assert!(r::signature_layers(&artifact, r::MAX_LAYERS).count() <= r::MAX_LAYERS);
         let _ = serde_json::to_vec(&artifact);
     }
+    if let Ok(known) = serde_json::from_slice::<r::Known>(data) {
+        assert!(known.bounded().signatures.len() <= r::MAX_LAYERS);
+    }
     if let Ok(merged) = r::merged(Some(data), "sha256:ab", 1) {
         assert!(r::merged(Some(&merged), "sha256:ab", 1).as_ref() == Ok(&merged));
     }

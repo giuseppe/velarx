@@ -1,0 +1,1 @@
+{"signatures":[{"mediaType":"application/vnd.dev.cosign.simplesigning.v1+json","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","size":250,"annotations":{"dev.cosignproject.cosign/signature":"MEUCIQ"}}]}

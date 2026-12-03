@@ -1001,6 +1001,10 @@ impl StagingFetcher for RegistryFetch {
                 })?;
                 Ok((sealed(&bytes)?, None))
             }
+            FileKind::Referrers => {
+                let bytes = crate::signatures::known(&pool, reference, max).await?;
+                Ok((sealed(&bytes)?, None))
+            }
             FileKind::Profile | FileKind::Unknown => Err(FetcherError::unavailable(format!(
                 "{reference}: nobody has it"
             ))),
@@ -1680,29 +1684,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         })
         .await;
-        let fetch = RegistryFetch::new(
-            crate::registry::pool_tests::service_of(velarx_config::PullConfig {
-                registries_d: Some(dir.path().to_path_buf()),
-                ..Default::default()
-            }),
-            Arc::new(OwnedFd::from(File::open("/").unwrap())),
-        );
-        let scope = Scope {
-            verity: false,
-            source: Some("registry.invalid/r/app".into()),
-            tls_verify: None,
-            target: None,
-            access: None,
-            idle: std::time::Duration::from_secs(1),
-            kept: Arc::default(),
-        };
-        scope.kept.lock().unwrap().insert(
-            WORKERS.into(),
-            Arc::new(Workers {
-                pool,
-                host: "registry.invalid".into(),
-            }),
-        );
+        let (fetch, scope) = fetch_over(pool, dir.path());
         let digest = format!("sha256:{}", "ab".repeat(32));
         let reference = format!("registry.invalid/r/app:v1@{digest}");
         let (file, _) = fetch
@@ -1738,6 +1720,111 @@ mod tests {
             .get_file(
                 &scope,
                 FileKind::Signatures,
+                Some("registry.invalid/r/app:v1"),
+                1 << 20,
+            )
+            .await;
+        assert!(matches!(got, Err(FetcherError::InvalidArgument { .. })));
+    }
+
+    /// A registry fetcher of `registries_d` whose scope has `pool` for the
+    /// registry `registry.invalid`.
+    fn fetch_over(pool: Arc<Pool>, registries_d: &std::path::Path) -> (Arc<RegistryFetch>, Scope) {
+        let fetch = RegistryFetch::new(
+            crate::registry::pool_tests::service_of(velarx_config::PullConfig {
+                registries_d: Some(registries_d.to_path_buf()),
+                ..Default::default()
+            }),
+            Arc::new(OwnedFd::from(File::open("/").unwrap())),
+        );
+        let scope = Scope {
+            verity: false,
+            source: Some("registry.invalid/r/app".into()),
+            tls_verify: None,
+            target: None,
+            access: None,
+            idle: std::time::Duration::from_secs(1),
+            kept: Arc::default(),
+        };
+        scope.kept.lock().unwrap().insert(
+            WORKERS.into(),
+            Arc::new(Workers {
+                pool,
+                host: "registry.invalid".into(),
+            }),
+        );
+        (fetch, scope)
+    }
+
+    /// The referrers of a manifest are told as the signature layers they
+    /// hold: no payload is asked for, and a reference with no digest is refused.
+    #[tokio::test]
+    async fn the_referrers_of_a_manifest_are_told_without_their_payloads() {
+        use crate::net::pool::tests::{data_and_reply, pool_answering};
+        use crate::net::proto::Request;
+        use velarx_signature::referrers::{
+            artifact_for, layer_of, Known, Subject, MANIFEST_MEDIA_TYPE,
+        };
+        let digest = format!("sha256:{}", "ab".repeat(32));
+        let signature = velarx_signature::sigstore::Sigstore {
+            mime_type: velarx_signature::sigstore::SIGSTORE_MEDIA_TYPE.into(),
+            payload: b"payload".to_vec(),
+            annotations: [("sig".to_string(), "c2ln".to_string())].into(),
+        };
+        let layer = layer_of(&signature).unwrap();
+        let (artifact, artifact_digest) = artifact_for(
+            &Subject {
+                media_type: MANIFEST_MEDIA_TYPE.into(),
+                digest: digest.clone(),
+                size: 1,
+            },
+            &layer,
+        )
+        .unwrap();
+        let index = serde_json::json!({"schemaVersion": 2, "manifests": [{
+            "mediaType": MANIFEST_MEDIA_TYPE,
+            "digest": artifact_digest,
+            "size": artifact.len(),
+            "artifactType": velarx_signature::referrers::SIGNATURE_ARTIFACT_TYPE,
+        }]})
+        .to_string();
+        let (pool, asked) = pool_answering(move |request| match request {
+            Request::Referrers { .. } => data_and_reply(index.as_bytes(), br#"{"served":true}"#),
+            Request::Manifest { .. } => data_and_reply(&artifact, b"{}"),
+            other => panic!("unexpected {other:?}"),
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let (fetch, scope) = fetch_over(pool, dir.path());
+        let reference = format!("registry.invalid/r/app@{digest}");
+        let (file, _) = fetch
+            .get_file(&scope, FileKind::Referrers, Some(&reference), 1 << 20)
+            .await
+            .unwrap();
+        let known: Known = serde_json::from_slice(
+            &velarx_base::sealed::read_sealed_whole(&file, 1 << 20).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            known,
+            Known {
+                signatures: vec![layer],
+            }
+        );
+        assert!(!asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| matches!(r, Request::Blob { .. })));
+        // (a document larger than the caller takes is not given)
+        let got = fetch
+            .get_file(&scope, FileKind::Referrers, Some(&reference), 10)
+            .await;
+        assert!(matches!(got, Err(FetcherError::Failed { .. })), "{got:?}");
+        let got = fetch
+            .get_file(
+                &scope,
+                FileKind::Referrers,
                 Some("registry.invalid/r/app:v1"),
                 1 << 20,
             )

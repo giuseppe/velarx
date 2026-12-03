@@ -12,7 +12,7 @@ use std::sync::Arc;
 use velarx_content::fetcher::fetch::{FetcherError, SignedRecord};
 use velarx_registry::target::MAX_MANIFEST_SIZE;
 use velarx_signature::reference::DockerRef;
-use velarx_signature::referrers::{self, Artifact, Index, Layer};
+use velarx_signature::referrers::{self, Artifact, Index, Known, Layer};
 use velarx_signature::registries_d::{self, RegistriesD};
 use velarx_signature::sigstore::{Signature, Sigstore};
 use velarx_types::digest::Digest;
@@ -102,11 +102,7 @@ pub(crate) async fn of(
     max: u64,
 ) -> Result<Vec<SignedRecord>, FetcherError> {
     let named = DockerRef::parse_normalized(reference).map_err(bad)?;
-    let digest: Digest = named
-        .digest
-        .as_deref()
-        .and_then(|d| d.parse().ok())
-        .ok_or_else(|| bad("the reference names no digest"))?;
+    let digest = digest_of(reference)?;
     // (the scopes of registries.d are those of the name, with its tag)
     let named = DockerRef {
         digest: None,
@@ -164,17 +160,17 @@ async fn lookaside(
     )))
 }
 
-/// The signatures of `digest` that are OCI referrers: the layers of the
+/// The signature layers of the referrers of `digest`: the layers of the
 /// artifact manifests the registry lists for it (its referrers endpoint, or
 /// the index tagged with the digest), those of the signature type only,
-/// read into `found`.  Best effort: what the registry does not give, or
-/// gives wrong, is left out and said at the debug level, never an error
-/// (fewer signatures can only make a policy refuse more): a layer that is
-/// unreadable, or whose claimed size or real bytes do not fit what is left
-/// of the budget of the referrers (a junk referrer, which podman skips too),
-/// is left out as well.  Returns the layers taken.
-async fn referrers(pool: &Arc<Pool>, digest: &Digest, found: &mut Found) -> Vec<Layer> {
-    let mut taken = Vec::new();
+/// whose weight (`weight_of`: the strings they have, the annotations,
+/// of which the signature itself is one, among them) is `budget` bytes at
+/// most together.  Best effort: what the registry does not give, or gives
+/// wrong, is left out and said at the debug level, never an error (fewer
+/// signatures can only make a policy refuse more).
+async fn referred(pool: &Arc<Pool>, digest: &Digest, budget: u64) -> Known {
+    let mut known = Known::default();
+    let mut held = 0;
     let listing = match pool
         .referrers(
             digest,
@@ -189,11 +185,11 @@ async fn referrers(pool: &Arc<Pool>, digest: &Digest, found: &mut Found) -> Vec<
                 "The referrers of {digest} were not listed: {}",
                 printable(&e.to_string())
             );
-            return taken;
+            return known;
         }
     };
     let Some(index) = listing.index else {
-        return taken;
+        return known;
     };
     let index: Index = match serde_json::from_slice(&index) {
         Ok(index) => index,
@@ -202,7 +198,7 @@ async fn referrers(pool: &Arc<Pool>, digest: &Digest, found: &mut Found) -> Vec<
                 "The referrers of {digest} are not an OCI index: {}",
                 printable(&e.to_string())
             );
-            return taken;
+            return known;
         }
     };
     // (what the bounds leave out is said: a registry that ignores the
@@ -221,9 +217,8 @@ async fn referrers(pool: &Arc<Pool>, digest: &Digest, found: &mut Found) -> Vec<
             referrers::MAX_MANIFESTS
         );
     }
-    let mut tried = 0;
     for referrer in referrers::candidates(&index) {
-        if tried >= referrers::MAX_LAYERS {
+        if known.signatures.len() >= referrers::MAX_LAYERS {
             break;
         }
         let Ok(manifest_digest) = referrer.digest.parse::<Digest>() else {
@@ -244,7 +239,7 @@ async fn referrers(pool: &Arc<Pool>, digest: &Digest, found: &mut Found) -> Vec<
                 continue;
             }
         };
-        let room = referrers::MAX_LAYERS - tried;
+        let room = referrers::MAX_LAYERS - known.signatures.len();
         if referrers::signature_layers(&artifact, usize::MAX).count() > room {
             tracing::debug!(
                 "The referrer {manifest_digest} of {digest} has more signatures than the {} read: the rest is left out",
@@ -252,38 +247,114 @@ async fn referrers(pool: &Arc<Pool>, digest: &Digest, found: &mut Found) -> Vec<
             );
         }
         for layer in referrers::signature_layers(&artifact, room) {
-            tried += 1;
-            let signature = match referrer_layer(pool, layer, found.referrer_budget).await {
-                Ok(Some(signature)) => signature,
-                Ok(None) => {
-                    tracing::debug!(
-                        "The signature {} of a referrer of {digest} is left out: its size {} does not fit the {} bytes left",
-                        printable(&layer.digest),
-                        layer.size,
-                        found.referrer_budget
-                    );
-                    continue;
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        "The signature {} of a referrer of {digest} is left out: {}",
-                        printable(&layer.digest),
-                        printable(&e.to_string())
-                    );
-                    continue;
-                }
-            };
-            match found.add_registry(&signature.to_blob(), true) {
-                Ok(()) => taken.push(layer.clone()),
-                Err(e) => tracing::debug!(
+            // (what is kept of up to 64 manifests of 4 MiB is bounded by
+            // what could be taken: a layer that is not a layer of a digest,
+            // or that weighs more than what is left of the budget, is a
+            // junk one, left out)
+            let weight = weight_of(layer);
+            if layer.digest.parse::<Digest>().is_err() || weight > budget - held {
+                tracing::debug!(
+                    "The signature {} of a referrer of {digest} is left out: it is {weight} bytes, {} left",
+                    printable(&layer.digest.chars().take(128).collect::<String>()),
+                    budget - held
+                );
+                continue;
+            }
+            held += weight;
+            known.signatures.push(layer.clone());
+        }
+    }
+    known
+}
+
+/// What a layer weighs for what is held of the referrers: all the strings of
+/// it that come from the registry (the digest and the media type are not
+/// checked when a manifest is read), and what the JSON that frames them
+/// takes: a fixed part for the layer, and for each annotation the six
+/// bytes of `"k":"v",`.  Written as JSON, a byte takes at most six (a
+/// control character), so a document of layers that weigh a budget takes
+/// six times it at most.
+fn weight_of(layer: &Layer) -> u64 {
+    const FRAMING: usize = 128;
+    const PAIR: usize = 6;
+    let annotations: usize = layer
+        .annotations
+        .iter()
+        .map(|(k, v)| PAIR + k.len() + v.len())
+        .sum();
+    (FRAMING + layer.digest.len() + layer.media_type.len() + annotations) as u64
+}
+
+/// The signatures of `digest` that are OCI referrers, read into `found`;
+/// the layers taken.  Best effort like the listing: a layer that is
+/// unreadable, or whose claimed size or real bytes do not fit what is left
+/// of the budget of the referrers (a junk referrer), is left out (podman skips it), never an
+/// error: the budget is an error for the `.sig` tag only.
+async fn referrers(pool: &Arc<Pool>, digest: &Digest, found: &mut Found) -> Vec<Layer> {
+    let mut taken = Vec::new();
+    for layer in referred(pool, digest, found.referrer_budget)
+        .await
+        .signatures
+    {
+        let signature = match referrer_layer(pool, &layer, found.referrer_budget).await {
+            Ok(Some(signature)) => signature,
+            Ok(None) => {
+                tracing::debug!(
+                    "The signature {} of a referrer of {digest} is left out: its size {} does not fit the {} bytes left",
+                    printable(&layer.digest),
+                    layer.size,
+                    found.referrer_budget
+                );
+                continue;
+            }
+            Err(e) => {
+                tracing::debug!(
                     "The signature {} of a referrer of {digest} is left out: {}",
                     printable(&layer.digest),
                     printable(&e.to_string())
-                ),
+                );
+                continue;
             }
+        };
+        match found.add_registry(&signature.to_blob(), true) {
+            Ok(()) => taken.push(layer),
+            Err(e) => tracing::debug!(
+                "The signature {} of a referrer of {digest} is left out: {}",
+                printable(&layer.digest),
+                printable(&e.to_string())
+            ),
         }
     }
     taken
+}
+
+/// What the registry has of the referrers of the manifest `reference`
+/// (`NAME@DIGEST`) names, as the JSON of a [`Known`]: no payload is read.
+pub(crate) async fn known(
+    pool: &Arc<Pool>,
+    reference: &str,
+    max: u64,
+) -> Result<Vec<u8>, FetcherError> {
+    let digest = digest_of(reference)?;
+    // (the weight counts the strings and their framing, which written as
+    // JSON take six times it at most, and the document its own framing)
+    let budget = (max / 6).saturating_sub(64);
+    let bytes = serde_json::to_vec(&referred(pool, &digest, budget).await).map_err(failed)?;
+    if bytes.len() as u64 > max {
+        return Err(FetcherError::unavailable(format!(
+            "{reference}: the referrers are too large"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn digest_of(reference: &str) -> Result<Digest, FetcherError> {
+    DockerRef::parse_normalized(reference)
+        .map_err(bad)?
+        .digest
+        .as_deref()
+        .and_then(|d| d.parse().ok())
+        .ok_or_else(|| bad("the reference names no digest"))
 }
 
 /// The artifact manifest of the referrer `digest` (read by it, so what
@@ -825,7 +896,8 @@ mod tests {
             registry,
             subject().0,
             blob_of(&tagged).len() as u64,
-            blob_of(&good).len() as u64 + 10,
+            // (the junk and the good layer fit, the fat one does not)
+            800,
         )
         .await
         .unwrap();
@@ -841,9 +913,7 @@ mod tests {
         let d = registry.refer(&[&sig]);
         registry.list(vec![d]);
         registry.tag(&[&sig]);
-        let (blobs, _) = found_for(registry, subject().0, 0, blob_of(&sig).len() as u64)
-            .await
-            .unwrap();
+        let (blobs, _) = found_for(registry, subject().0, 0, 1000).await.unwrap();
         assert_eq!(blobs, [blob_of(&sig)]);
     }
 
@@ -899,6 +969,207 @@ mod tests {
             signatures: found.blobs,
         };
         assert!(SignedRecord::encoded([record], max).is_some());
+    }
+
+    /// What is kept of the referrers is bounded by the budget of the
+    /// referrers: a layer whose annotations alone do not fit it is left out
+    /// as read, and the layers kept hold no more than it together.
+    #[tokio::test]
+    async fn the_layers_kept_of_the_referrers_hold_no_more_than_the_budget() {
+        let big = |n: usize, i: usize| Sigstore {
+            annotations: [("sig".to_string(), format!("{i}{}", "a".repeat(n)))].into(),
+            ..signature(&format!("payload {i}"), "x")
+        };
+        let mut registry = Registry::default();
+        let huge = big(100_000, 0);
+        let smalls: Vec<Sigstore> = (1..=20).map(|i| big(95, i)).collect();
+        let mut refs: Vec<&Sigstore> = vec![&huge];
+        refs.extend(smalls.iter());
+        let d = registry.refer(&refs);
+        registry.list(vec![d]);
+        let (pool, _) = pool_answering(move |r| registry.frames(r)).await;
+        let kept = referred(&pool, &subject().0, 1000).await.signatures;
+        assert!(!kept.is_empty() && kept.len() < 20, "{}", kept.len());
+        assert!(kept.iter().map(weight_of).sum::<u64>() <= 1000);
+        assert!(kept.iter().all(|l| weight_of(l) < 1000));
+    }
+
+    /// The strings of a layer come from the registry, and the digest and the
+    /// media type are not checked when the manifest is read: a layer with no
+    /// annotations and a megabyte of "digest" is not a layer of a digest and
+    /// weighs what it is, so that eight such referrers are not eight
+    /// megabytes held (nor sent on).
+    #[tokio::test]
+    async fn a_layer_with_a_huge_digest_or_media_type_is_not_kept() {
+        let mut registry = Registry::default();
+        let mut descriptors = Vec::new();
+        for i in 0..8 {
+            let mut layer = layer_of(&signature(&format!("p{i}"), "x")).unwrap();
+            layer.annotations.clear();
+            if i % 2 == 0 {
+                layer.digest = format!("sha256:{}", "a".repeat(1 << 20));
+            } else {
+                layer.media_type = SIGSTORE_MEDIA_TYPE.to_string();
+                layer.digest = "x".repeat(1 << 20);
+            }
+            descriptors.push(registry.refer_layer(layer));
+        }
+        // (and one that is not a digest, which weighs little)
+        let mut junk = layer_of(&signature("junk", "x")).unwrap();
+        junk.digest = "not a digest".into();
+        descriptors.push(registry.refer_layer(junk));
+        // (one that is a digest and weighs little is kept)
+        let good = signature("good", "g");
+        descriptors.push(registry.refer(&[&good]));
+        registry.list(descriptors);
+        let (pool, _) = pool_answering(move |r| registry.frames(r)).await;
+        let kept = referred(&pool, &subject().0, 1000).await.signatures;
+        assert_eq!(kept, [layer_of(&good).unwrap()]);
+        assert!(kept.iter().map(weight_of).sum::<u64>() <= 1000);
+    }
+
+    /// The answer of `known` fits `max` when the layers the registry lists
+    /// are full of what takes most room written as JSON (control characters,
+    /// six bytes each, in many annotations, whose keys and empty values
+    /// count by their bytes and their framing): what does not fit the budget
+    /// is left out, and what is kept is sent.
+    #[tokio::test]
+    async fn the_document_of_the_referrers_fits_what_may_be_sent() {
+        let mut registry = Registry::default();
+        let many: Vec<Sigstore> = (0..40u32)
+            .map(|i| Sigstore {
+                annotations: (0..30u32)
+                    .map(|k| {
+                        (
+                            format!("\u{1}{}{i}", char::from_u32(k + 1).unwrap()),
+                            "\u{2}".repeat(7),
+                        )
+                    })
+                    .chain([("sig".to_string(), "\u{1}".repeat(20))])
+                    .collect(),
+                ..signature(&format!("p{i}"), "x")
+            })
+            .collect();
+        let refs: Vec<&Sigstore> = many.iter().collect();
+        let d = registry.refer(&refs);
+        registry.list(vec![d]);
+        let (pool, _) = pool_answering(move |r| registry.frames(r)).await;
+        let max = 8000;
+        let reference = format!("registry.invalid/r@{}", subject().0);
+        let bytes = known(&pool, &reference, max).await.unwrap();
+        assert!(bytes.len() as u64 <= max, "{}", bytes.len());
+        let known: Known = serde_json::from_slice(&bytes).unwrap();
+        assert!(!known.signatures.is_empty());
+    }
+
+    /// One layer with thousands of keys of control characters and empty values
+    /// weighs more than they count by their bytes (each pair takes six bytes of
+    /// JSON besides): the layer is left out, and what is sent fits `max`.
+    #[tokio::test]
+    async fn a_layer_of_many_empty_annotations_does_not_make_the_document_too_large() {
+        let mut registry = Registry::default();
+        let bad = Sigstore {
+            annotations: (0..3000u32)
+                .map(|k| {
+                    let c = |n: u32| char::from_u32(1 + (k >> n & 15)).unwrap();
+                    (format!("{}{}{}", c(0), c(4), c(8)), String::new())
+                })
+                .collect(),
+            ..signature("bad", "x")
+        };
+        assert_eq!(bad.annotations.len(), 3000);
+        let d = registry.refer(&[&bad]);
+        registry.list(vec![d]);
+        let (pool, _) = pool_answering(move |r| registry.frames(r)).await;
+        let reference = format!("registry.invalid/r@{}", subject().0);
+        let bytes = known(&pool, &reference, 64000).await.unwrap();
+        assert!(bytes.len() <= 64000, "{}", bytes.len());
+        let known: Known = serde_json::from_slice(&bytes).unwrap();
+        assert!(known.signatures.is_empty());
+    }
+
+    /// What a test says at the debug level, while the guard lives.
+    fn said_here() -> (
+        Arc<std::sync::Mutex<Vec<u8>>>,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        #[derive(Clone)]
+        struct Said(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Said {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Said {
+            type Writer = Said;
+            fn make_writer(&'a self) -> Said {
+                self.clone()
+            }
+        }
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(Said(lines.clone()))
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .finish(),
+        );
+        (lines, guard)
+    }
+
+    /// What the bounds leave out of a listing is said at the debug level:
+    /// more manifests of signatures than are read, more descriptors than are
+    /// looked at, more layers in a manifest than are taken; a listing that
+    /// is all read says nothing.
+    #[test]
+    fn what_the_bounds_leave_out_of_a_listing_is_said() {
+        // (what is said is a process-wide thing: a child process of its own)
+        velarx_base::testing::in_child(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (lines, _guard) = said_here();
+                    let said = || String::from_utf8_lossy(&lines.lock().unwrap()).into_owned();
+                    let mut registry = Registry::default();
+                    let descriptors: Vec<_> = (0..referrers::MAX_MANIFESTS + 1)
+                        .map(|i| registry.refer(&[&signature(&format!("q{i}"), "x")]))
+                        .collect();
+                    registry.list(descriptors);
+                    let (blobs, _) = found_in(registry).await;
+                    assert_eq!(blobs.len(), referrers::MAX_MANIFESTS);
+                    assert!(said().contains("are read"), "{}", said());
+
+                    lines.lock().unwrap().clear();
+                    let mut registry = Registry::default();
+                    let many: Vec<Sigstore> = (0..referrers::MAX_LAYERS + 1)
+                        .map(|i| signature(&format!("p{i}"), "x"))
+                        .collect();
+                    let refs: Vec<&Sigstore> = many.iter().collect();
+                    let d = registry.refer(&refs);
+                    registry.list(vec![d]);
+                    let (blobs, _) = found_in(registry).await;
+                    assert_eq!(blobs.len(), referrers::MAX_LAYERS);
+                    assert!(said().contains("the rest is left out"), "{}", said());
+
+                    lines.lock().unwrap().clear();
+                    let mut registry = Registry::default();
+                    let d = registry.refer(&[&signature("one", "x")]);
+                    registry.list(vec![d]);
+                    let (blobs, _) = found_in(registry).await;
+                    assert_eq!(blobs.len(), 1);
+                    assert!(
+                        !said().contains("left out") && !said().contains("are read"),
+                        "{}",
+                        said()
+                    );
+                })
+        });
     }
 
     /// No manifest of a referrer is read once the layers are as many as

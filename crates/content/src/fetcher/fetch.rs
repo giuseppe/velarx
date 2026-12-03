@@ -277,6 +277,10 @@ pub enum FileKind {
     Profile,
     /// The signatures of a manifest or a tag
     Signatures,
+    /// The signature layers of the referrers of a manifest
+    /// (`NAME@DIGEST`), as the JSON of the registry's answer: which
+    /// signatures a registry has of it, with none of their payloads
+    Referrers,
     /// (what a kind this side does not know is read as: `unavailable`)
     #[serde(other)]
     Unknown,

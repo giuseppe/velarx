@@ -81,6 +81,29 @@ pub struct Layer {
     pub annotations: BTreeMap<String, String>,
 }
 
+/// What the registry fetcher answers to a request for the referrers of a
+/// manifest: the signature layers the referrers have (not their payloads), at
+/// most [`MAX_LAYERS`].  It comes from another process: [`Known::bounded`] is
+/// what is used.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Known {
+    pub signatures: Vec<Layer>,
+}
+
+impl Known {
+    /// The document with no more than [`MAX_LAYERS`] layers.
+    pub fn bounded(mut self) -> Self {
+        self.signatures.truncate(MAX_LAYERS);
+        self
+    }
+
+    /// Whether the registry lists `layer` already: a signature with the same
+    /// media type, payload, size and annotations.
+    pub fn lists(&self, layer: &Layer) -> bool {
+        self.signatures.contains(layer)
+    }
+}
+
 /// The descriptor of the signed manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -416,6 +439,20 @@ mod tests {
                 ..a.clone()
             }
         );
+    }
+
+    /// A signature is listed already only when every field of its layer is
+    /// the one of a layer of the document.
+    #[test]
+    fn a_signature_is_listed_when_an_equal_layer_is() {
+        let listed = layer_of(&sigstore(b"payload", "one")).unwrap();
+        let known = Known {
+            signatures: vec![layer_of(&sigstore(b"other", "x")).unwrap(), listed],
+        };
+        assert!(known.lists(&layer_of(&sigstore(b"payload", "one")).unwrap()));
+        assert!(!known.lists(&layer_of(&sigstore(b"payload", "two")).unwrap()));
+        assert!(!known.lists(&layer_of(&sigstore(b"payloae", "one")).unwrap()));
+        assert!(!Known::default().lists(&layer_of(&sigstore(b"payload", "one")).unwrap()));
     }
 
     #[test]

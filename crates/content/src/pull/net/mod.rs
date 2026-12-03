@@ -71,6 +71,13 @@ impl Net {
         }
     }
 
+    /// What the registry says of the referrers of the manifest `reference`
+    /// (`NAME@DIGEST`) names: the JSON of a document of the registry
+    /// fetcher, untrusted.  None when it has none.
+    pub async fn referrers(&self, reference: &str) -> ImageResult<Option<Vec<u8>>> {
+        self.origin()?.referrers(reference).await
+    }
+
     /// The manifest `reference` names, None when the registry has none.
     pub async fn manifest_opt(&self, reference: &str) -> ImageResult<Option<(Bytes, Digest)>> {
         self.origin()?.manifest_opt(reference).await

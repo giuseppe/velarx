@@ -75,7 +75,8 @@
 #
 # GETFILE.  `reference` is what `kind` says: for `manifest`, a tag or a
 # digest of the origin; for `profile`, the id of the image; for `signatures`,
-# a `repository:tag` or a manifest digest.  Absent, it is what the source of
+# a `repository:tag` or a manifest digest; for `referrers`, a
+# `repository@digest`.  Absent, it is what the source of
 # the scope names (the manifest of the location of a pull).  A `kind` the
 # fetcher does not know is `unavailable`.
 #
@@ -142,6 +143,10 @@ type FileKind (
 	profile,
 	# The signatures of a manifest or a tag
 	signatures,
+	# The signature layers of the referrers of a manifest
+	# (`NAME@DIGEST`), as the JSON of the registry's answer: which
+	# signatures a registry has of it, with none of their payloads
+	referrers,
 	# (what a kind this side does not know is read as: `unavailable`)
 	unknown
 )
@@ -346,7 +351,11 @@ method Forget(layer: string) -> ()
 # `reference` names (a `repository:tag`, or a manifest digest), a
 # JSON array of records, `{"digest": "sha256:...", "signatures":
 # ["<base64 of a signature blob>", ...]}`, which the engine judges
-# itself.  `reference` absent: what the source of the scope names.
+# itself; the signature layers of the referrers of the manifest
+# `reference` names (`repository@digest`), `{"signatures":
+# [{"mediaType", "digest", "size", "annotations"}, ...]}`, which says
+# which signatures the registry has, with none of their payloads.
+# `reference` absent: what the source of the scope names.
 # What the fetcher has none of, and a `kind` it does not know, is
 # `Failed` of class `unavailable`.
 method GetFile(kind: FileKind, reference: ?string, max: int) -> (file: int, media_type: ?string)
