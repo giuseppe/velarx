@@ -91,7 +91,7 @@ crio_tree () {
     v=$(pin CRIO_VERSION)
     t=$(pinned "https://github.com/cri-o/cri-o/archive/refs/tags/v$v.tar.gz" "$(pin CRIO_SHA256)") || return 1
     mkdir -p "$RUN/crio"
-    tar -xzf "$t" -C "$RUN/crio" --strip-components=1 "cri-o-$v/test" || return 1
+    tar -xzf "$t" -C "$RUN/crio" --strip-components=1 "cri-o-$v/test" "cri-o-$v/go.mod" "cri-o-$v/go.sum" || return 1
     mv "$RUN/crio/test/helpers.bash" "$RUN/crio/test/crio-helpers.bash"
     cp "$TOP/tests/cri/crio-bats/helpers.bash" "$RUN/crio/test/helpers.bash"
 }
@@ -123,8 +123,23 @@ TOML
     mv "$RUN/store" "$RUN/template" && mkdir "$RUN/store" && rm -rf "$RUN/state" && mkdir "$RUN/state"
 }
 
+# the test binary of nri.bats, compiled from the tree.  A test that needs it is skipped when it cannot
+# be built here (no podman, no network), unless CRI_E2E_STRICT=1; a test that does not build is an error
+nri_test () {
+    "$TOP/tests/cri/nri-test.sh" "$CACHE" "$RUN/crio" "$CACHE/crio-nri-test"
+    case $? in
+    0) NRITEST_BINARY=$CACHE/crio-nri-test/nri.test ;;
+    2) [ "${CRI_E2E_STRICT:-}" != 1 ] || { echo "CRI_E2E_STRICT=1: the NRI test of CRI-O cannot be built" >&2; return 1; } ;;
+    *) return 1 ;;
+    esac
+}
+
 step_crio_bats () {
     own_binaries && crio_tree && cni_plugins && crio_template || return 1
+    NRITEST_BINARY=
+    case " $BATS_FILES " in
+    *" nri "* | *" nri.bats "* | "  ") nri_test || return 1 ;;
+    esac
     local files=() f all=() reason skips=$TOP/tests/cri/crio-bats/skip.txt
     if [ -n "$BATS_FILES" ]; then
         for f in $BATS_FILES; do all+=("$RUN/crio/test/${f%.bats}.bats"); done
@@ -146,7 +161,7 @@ step_crio_bats () {
     # the bridge of CRI-O's tests, cni0, is made by the plugin and removed here
     TMPDIR=$RUN/tmp VELARX_TOP=$TOP VELARX_BINDIR=$BINDIR CRIO_TEMPLATE=$RUN/template CRIO_STORE=$RUN/store CRIO_STATE=$RUN/state \
         CRIO_SKIP_LIST=$skips CONTAINER_CNI_PLUGIN_DIR=$RUN/cni \
-        CONTAINER_DEFAULT_RUNTIME=crun \
+        CONTAINER_DEFAULT_RUNTIME=crun NRITEST_BINARY=$NRITEST_BINARY \
         bats --tap ${FOCUS:+--filter "$FOCUS"} --report-formatter junit --output "$LOGDIR/crio-bats" \
         "${files[@]}" > "$LOGDIR/crio-bats.tap" 2>&1
     local rc=$?

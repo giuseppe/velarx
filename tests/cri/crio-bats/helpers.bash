@@ -44,7 +44,26 @@ skip_listed () {
 
 setup_test () {
     skip_listed
+    if [ "$(basename "$BATS_TEST_FILENAME")" = nri.bats ] && [ ! -x "${NRITEST_BINARY:-}" ]; then
+        skip "the NRI test of CRI-O is not built here (tests/cri/nri-test.sh)"
+    fi
     crio_setup_test
+}
+
+# crio_conf_setting KEY: the value of KEY in [crio.runtime] of the files the test wrote to
+# $CRIO_CONFIG_DIR (the later file wins), as JSON; nothing when no file sets it
+crio_conf_setting () {
+    python3 -I - "$CRIO_CONFIG_DIR" "$1" <<'PY'
+import glob, json, sys, tomllib
+value = None
+for f in sorted(glob.glob(sys.argv[1] + "/*.conf")):
+    with open(f, "rb") as fh:
+        runtime = tomllib.load(fh).get("crio", {}).get("runtime", {})
+    if sys.argv[2] in runtime:
+        value = runtime[sys.argv[2]]
+if value is not None:
+    print(json.dumps(value))
+PY
 }
 
 # The store of the test: a copy of the template (reflinks where the file system
@@ -85,6 +104,8 @@ shutdown_timeout_secs = 5
 cgroup_manager = "$CONTAINER_CGROUP_MANAGER"
 [containers]
 infra_image = "registry.k8s.io/pause:3.10.2"
+hooks_dir = ["$HOOKSDIR"]
+$(cdi=$(crio_conf_setting cdi_spec_dirs); [ -z "$cdi" ] || printf 'cdi_spec_dirs = %s\n' "$cdi")
 [network.cni]
 conf_dir = "$CRIO_CNI_CONFIG"
 bin_dirs = ["$CRIO_CNI_PLUGIN"]
@@ -98,6 +119,7 @@ start_crio_no_setup () {
         "$VELARX_BINDIR/velarx" --config "$TESTDIR/velarx.toml" varlink
     "$VELARX_BINDIR/velarx-cri" --socket "$CRIO_SOCKET" --engine-socket "$TESTDIR/engine.sock" \
         --pod-network "cni:$CNI_DEFAULT_NETWORK" --checkpoint-dir "$TESTDIR/checkpoints" \
+        --nri --nri-socket "$NRI_SOCKET" \
         >> "$CRIO_LOG" 2>&1 3>&- &
     CRIO_PID=$!
     e2e_wait_path_of "$CRIO_SOCKET" "$CRIO_PID" 60

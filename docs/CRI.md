@@ -99,6 +99,12 @@ tests CRI-O validates itself with, the pinned releases of
   configures CRI-O itself (its configuration, its log, its commands, conmon,
   pinns), or needs what is not in scope, is skipped with its reason in
   `tests/cri/crio-bats/skip.txt`.
+  `nri.bats` runs CRI-O's NRI test (`test/nri`, compiled once by
+  `tests/cri/nri-test.sh` in the pinned Go image, which needs podman and the
+  network: without them its tests are skipped, with `CRI_E2E_STRICT=1` the
+  run fails, and a test that does not build fails it always); `hooks.bats`
+  and `cdi.bats` get `hooks_dir` and `cdi_spec_dirs` from the files they write
+  for CRI-O.
 * `node-e2e`: the node conformance suite of Kubernetes, `e2e_node.test` of the
   release of the kubelet, as CRI-O's job `ci-node-crio-conformance` runs it
   (focus `[NodeConformance]`, skip `[Flaky]|[Slow]|[Serial]`): the suite's API

@@ -10,13 +10,11 @@ version.bats	*	the crio version command
 policy.bats	*	CRI-O's signature policy per namespace (its configuration)
 ctr_timeout.bats	*	CRI-O's create timeout (its configuration and info)
 image_remove.bats	*	needs CRI-O's copyimg, which writes CRI-O's storage
-cdi.bats	*	CRI-O's cdi_spec_dirs (velarx reads /etc/cdi and /var/run/cdi); the CRI's cdi_devices are covered by critest
 oci_artifacts.bats	*	PullImage of an OCI artifact (image volumes of artifacts, KEP 4639): velarx-cri lacks it, a feature to add, not in this scope
 timeout.bats	*	CRI-O's answer to a request repeated after the kubelet's timeout (the same sandbox or container again)
 default_mounts.bats	*	CRI-O's default mounts file (mounts.conf)
 pod_annotations_capability.bats	*	a second RunPodSandbox of a name in use: CRI-O answers with the sandbox, containerd refuses the name as velarx-cri does (the kubelet never repeats one)
 critest.bats	*	critest itself: run by make cri-tests (tests/cri/critest.sh)
-nri.bats	*	NRI plugins: velarx has no NRI (not in scope)
 status.bats	*	the crio status command
 command.bats	*	the crio command line
 config.bats	*	the configuration of crio
@@ -26,7 +24,6 @@ tls_config.bats	*	the TLS settings of crio
 cert.bats	*	the TLS settings of crio
 profile.bats	*	crio's profiling endpoint
 irqbalance.bats	*	CRI-O's irqbalance handling
-hooks.bats	*	CRI-O's OCI hooks directory
 inject_gomaxprocs.bats	*	a CRI-O annotation (GOMAXPROCS injection)
 cpu_load_balancing.bats	*	CRI-O's high-performance runtime handler annotations
 exec_cpu_affinity.bats	*	CRI-O's high-performance runtime handler configuration
@@ -218,3 +215,12 @@ logs.bats	ReopenContainerLog should succeed when the container is running	CRI-O'
 oci_volumes.bats	OCI image volume mount lifecycle	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope
 oci_volumes.bats	OCI image volume SELinux	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope
 oci_volumes.bats	OCI image volume mount with sub path	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope
+cdi.bats	no CDI errors, create ctr with annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
+cdi.bats	no CDI errors, create ctr with duplicate annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
+cdi.bats	no CDI errors, fail to create ctr with unresolvable annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
+cdi.bats	CDI registry refresh, annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
+cdi.bats	reload CRI-O CDI parameters	CDI devices named by the cdi.k8s.io annotations, and a reload of the configuration of crio (SIGHUP)
+cdi.bats	reload CRI-O CDI parameters, with annotated CDI devices	CDI devices named by the cdi.k8s.io annotations, and a reload of the configuration of crio (SIGHUP)
+cdi.bats	CDI with errors, create ctr with (unaffected) CDI devices	looks for a message of CRI-O's own log ("CDI registry has errors")
+cdi.bats	CDI with errors, create ctr with (unaffected) annotated CDI devices	looks for a message of CRI-O's own log ("CDI registry has errors"), and names the devices by annotations
+nri.bats	run NRI MountInjection test	a directory of the test is bind mounted into the container with no SELinux label: the host's policy (enforcing) denies the container its write; CRI-O's own CI skips the test on its prow jobs (KUBERNETES_PROVIDER=local)
