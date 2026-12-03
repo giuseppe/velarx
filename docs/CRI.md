@@ -529,6 +529,8 @@ Nothing that cannot be given is ignored (but the OOM score of an update, see
   `PROPAGATION_PRIVATE` (the runtime must know `rro`: crun does, with
   `mount_setattr`);
 * `PortForward` to a port that is not a TCP port;
+* an SCTP port published on the host (`host_port` set; an SCTP container
+  port that is only declared is accepted, as the kubelet sends every one);
 * `PullImage` for a `runtime_handler` (there is one image store);
 * a hugepage limit that is not 0 where the engine's cgroups have no
   `hugetlb`, and in a sandbox or an update of a running container, and a

@@ -395,6 +395,22 @@ JSON
     cc rmp "$pod" > /dev/null
 }
 
+@test "a pod that only declares an SCTP container port runs; an SCTP host port is refused" {
+    cat > "$WORKDIR/sctp.json" <<JSON
+{"metadata": {"name": "sctp", "namespace": "default", "uid": "u-sctp", "attempt": 0},
+ "log_directory": "$WORKDIR/logs",
+ "port_mappings": [{"protocol": 2, "container_port": 38412}]}
+JSON
+    pod=$(cc runp "$WORKDIR/sctp.json")
+    check "a declared SCTP port gets a sandbox" 0 $?
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    sed -i 's/"container_port": 38412/"container_port": 38412, "host_port": 38412/' "$WORKDIR/sctp.json"
+    cc runp "$WORKDIR/sctp.json" > /dev/null
+    check "an SCTP host port is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "and says so" "SCTP host ports" "$(cat "$WORKDIR/crictl.err")"
+}
+
 @test "started by a socket unit: the frontend serves the socket systemd passed" {
     command -v systemd-socket-activate > /dev/null || skip "no systemd-socket-activate"
     local act=$WORKDIR/act.sock ap child i

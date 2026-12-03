@@ -269,6 +269,35 @@ async fn sandbox_lifecycle() {
 }
 
 #[tokio::test]
+async fn a_pod_that_declares_an_sctp_port_gets_a_sandbox() {
+    let (mock, cri) = Mock::cri();
+    let mut cfg = sandbox_config();
+    cfg.port_mappings.push(PortMapping {
+        protocol: Protocol::Sctp as i32,
+        container_port: 38412,
+        host_port: 0,
+        host_ip: String::new(),
+    });
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(cfg.clone()),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(mock.st.lock().unwrap().pod_creates[0].ports.len(), 1);
+
+    cfg.port_mappings[2].host_port = 38412;
+    let e = cri
+        .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+            config: Some(cfg),
+            runtime_handler: String::new(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::Unimplemented);
+}
+
+#[tokio::test]
 async fn sandbox_options_and_refusals() {
     let (mock, cri) = Mock::cri();
     let mut cfg = sandbox_config();

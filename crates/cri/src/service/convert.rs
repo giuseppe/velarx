@@ -262,14 +262,16 @@ pub fn pod_create_of(
         p.dns_options = d.options.clone();
     }
     for m in &cfg.port_mappings {
-        let protocol = match cri::Protocol::try_from(m.protocol).unwrap_or(cri::Protocol::Tcp) {
-            cri::Protocol::Tcp => "tcp",
-            cri::Protocol::Udp => "udp",
-            cri::Protocol::Sctp => return Err(unsupported("SCTP port mappings")),
-        };
+        // (the kubelet sends every container port, a host port only when
+        // the pod asks for one)
         if m.host_port <= 0 {
             continue;
         }
+        let protocol = match cri::Protocol::try_from(m.protocol).unwrap_or(cri::Protocol::Tcp) {
+            cri::Protocol::Tcp => "tcp",
+            cri::Protocol::Udp => "udp",
+            cri::Protocol::Sctp => return Err(unsupported("SCTP host ports")),
+        };
         p.ports.push(Port {
             host_ip: m.host_ip.clone(),
             host_port: u16::try_from(m.host_port)
@@ -2356,6 +2358,35 @@ mod tests {
             status("r.io/a@sha256:0", &untagged),
             ("r.io/a@sha256:0".into(), "r.io/a@sha256:0".into())
         );
+    }
+
+    /// The kubelet sends every container port of a pod, with host port 0
+    /// when there is none: only a published port is checked.
+    #[test]
+    fn an_sctp_container_port_is_not_published() {
+        let cfg = |host_port: i32| cri::PodSandboxConfig {
+            port_mappings: vec![
+                cri::PortMapping {
+                    protocol: cri::Protocol::Sctp as i32,
+                    container_port: 38412,
+                    host_port,
+                    ..Default::default()
+                },
+                cri::PortMapping {
+                    protocol: cri::Protocol::Tcp as i32,
+                    container_port: 80,
+                    host_port: 8080,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (pod, _) = pod_create_of(&cfg(0), "").unwrap();
+        assert_eq!(pod.ports.len(), 1);
+        assert_eq!(pod.ports[0].protocol, "tcp");
+        let e = pod_create_of(&cfg(38412), "").unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unimplemented);
+        assert!(e.message().contains("SCTP host ports"), "{}", e.message());
     }
 
     /// A sandbox with no hostname is named after its pod, one on the host's
