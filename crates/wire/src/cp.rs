@@ -422,7 +422,13 @@ impl<W: Write> TreeWriter<'_, W> {
 /// The regular file `from` of the directory `from_dir` as a new file `to` of
 /// `to_dir`: its content, mode and owner (what a hard link to it between two
 /// file systems cannot be).
-fn copy_in_place(from_dir: &OwnedFd, from: &OsStr, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
+fn copy_in_place(
+    from_dir: &OwnedFd,
+    from: &OsStr,
+    to_dir: &OwnedFd,
+    to: &OsStr,
+    mask: u32,
+) -> io::Result<()> {
     // (named, not read: a fifo or a device that a process of a container put in
     // the place of the file is not opened, which would wait for a writer)
     let source = openat(
@@ -431,14 +437,17 @@ fn copy_in_place(from_dir: &OwnedFd, from: &OsStr, to_dir: &OwnedFd, to: &OsStr)
         OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    copy_open(source, to_dir, to)
+    copy_open(source, to_dir, to, mask)
 }
 
 /// [`copy_in_place`] of the file named by `source` (an `O_PATH` descriptor): a
 /// regular file, checked before anything is opened for reading (and opened by
 /// the descriptor, so that what was checked is what is read, without waiting for
-/// a writer), with its content, mode, owner, times and extended attributes.
-fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
+/// a writer), with its content, its mode as far as `mask` keeps it (a layer or an
+/// output that masks the set-user-ID bits has the same for a link as for a
+/// file), owner, times and extended attributes.  What is not made whole is
+/// removed.
+fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr, mask: u32) -> io::Result<()> {
     let st = fstat(&source)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(io::Error::other(
@@ -446,40 +455,51 @@ fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
         ));
     }
     let readable = reopen(&source, &st, OFlags::RDONLY | OFlags::NONBLOCK)?;
+    // (opened non-blocking so that nothing waits for a writer; a regular file
+    // is read with no such flag, which a file system that answers EAGAIN to it
+    // would have the copy fail on)
+    rustix::fs::fcntl_setfl(&readable, OFlags::empty())?;
     let dest = openat(
         to_dir,
         to,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::from_raw_mode(0o600),
     )?;
-    io::copy(
-        &mut std::fs::File::from(readable),
-        &mut std::fs::File::from(dest.try_clone()?),
-    )?;
-    // (the owner first: a change of owner clears the set-user-ID and set-group-ID
-    // bits and the capabilities of a file, and then the rest is put back; the
-    // owner when it may be given, a copy that is the user's is not an error)
-    let _ = fchown(
-        &dest,
-        Some(Uid::from_raw(st.st_uid)),
-        Some(Gid::from_raw(st.st_gid)),
-    );
-    fchmod(&dest, Mode::from_raw_mode(st.st_mode & 0o7777))?;
-    copy_xattrs(&source, &dest);
-    futimens(
-        &dest,
-        &Timestamps {
-            last_access: Timespec {
-                tv_sec: st.st_atime as _,
-                tv_nsec: st.st_atime_nsec as _,
+    let made = (|| -> io::Result<()> {
+        io::copy(
+            &mut std::fs::File::from(readable),
+            &mut std::fs::File::from(dest.try_clone()?),
+        )?;
+        // (the owner first: a change of owner clears the set-user-ID and
+        // set-group-ID bits and the capabilities of a file, and then the rest is
+        // put back; the owner when it may be given, a copy that is the user's is
+        // not an error)
+        let _ = fchown(
+            &dest,
+            Some(Uid::from_raw(st.st_uid)),
+            Some(Gid::from_raw(st.st_gid)),
+        );
+        fchmod(&dest, Mode::from_raw_mode(st.st_mode & mask))?;
+        copy_xattrs(&source, &dest);
+        futimens(
+            &dest,
+            &Timestamps {
+                last_access: Timespec {
+                    tv_sec: st.st_atime as _,
+                    tv_nsec: st.st_atime_nsec as _,
+                },
+                last_modification: Timespec {
+                    tv_sec: st.st_mtime as _,
+                    tv_nsec: st.st_mtime_nsec as _,
+                },
             },
-            last_modification: Timespec {
-                tv_sec: st.st_mtime as _,
-                tv_nsec: st.st_mtime_nsec as _,
-            },
-        },
-    )?;
-    Ok(())
+        )?;
+        Ok(())
+    })();
+    if made.is_err() {
+        let _ = unlinkat(to_dir, to, AtFlags::empty());
+    }
+    made
 }
 
 /// The extended attributes of the file `from` (`user.*` and
@@ -979,7 +999,13 @@ pub fn extract_with<R: Read>(
                     // another file system (a volume under the directory of the
                     // link, say): the file is copied, as a copy of a tree of
                     // two mounts has it
-                    Err(rustix::io::Errno::XDEV) => copy_in_place(&tdir, &tname, &dir, &name)?,
+                    Err(rustix::io::Errno::XDEV) => copy_in_place(
+                        &tdir,
+                        &tname,
+                        &dir,
+                        &name,
+                        if opts.mask_setid { 0o1777 } else { 0o7777 },
+                    )?,
                     Err(e) => return Err(e.into()),
                 }
                 continue;
@@ -1195,7 +1221,12 @@ pub fn extract_with<R: Read>(
                     )?;
                     let (dir, name) = parent_dir(base, &rel, opts.owner, made)?;
                     make_room(&dir, &name, &rel, "a hard link", opts.overwrite_dir_non_dir)?;
-                    copy_open(source, &dir, &name)
+                    copy_open(
+                        source,
+                        &dir,
+                        &name,
+                        if opts.mask_setid { 0o1777 } else { 0o7777 },
+                    )
                 })();
                 if copied.is_err() {
                     skipped.push((rel, tar::EntryType::Link));
@@ -2180,6 +2211,47 @@ mod tests {
                 let mut v = [0u8; 8];
                 let n = rustix::fs::getxattr(base.join("vol/b"), "user.k", &mut v[..]).unwrap();
                 assert_eq!(&v[..n], b"v");
+            }
+        });
+    }
+
+    /// An output that masks the set-user-ID bits (a build's) has none on the
+    /// copy of a hard link either, where a regular entry has none.
+    #[test]
+    fn the_copy_of_a_hard_link_has_the_mode_a_regular_entry_would() {
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::{mount, MountFlags};
+            use std::os::unix::fs::MetadataExt;
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            let d = tempfile::tempdir().unwrap();
+            let base = d.path().join("root");
+            std::fs::create_dir_all(base.join("vol")).unwrap();
+            mount("t", base.join("vol"), "tmpfs", MountFlags::empty(), None).unwrap();
+            std::fs::write(base.join("a"), "x").unwrap();
+            std::fs::set_permissions(
+                base.join("a"),
+                std::os::unix::fs::PermissionsExt::from_mode(0o6755),
+            )
+            .unwrap();
+            let mut b = tar::Builder::new(Vec::new());
+            let mut l = tar::Header::new_gnu();
+            l.set_entry_type(tar::EntryType::Link);
+            l.set_size(0);
+            b.append_link(&mut l, "vol/b", "a").unwrap();
+            let tar = b.into_inner().unwrap();
+            for (mask_setid, want) in [(true, 0o755), (false, 0o6755)] {
+                let _ = std::fs::remove_file(base.join("vol/b"));
+                let fd = dir_fd(&base);
+                let opts = ExtractOptions {
+                    layer: true,
+                    mask_setid,
+                    ..Default::default()
+                };
+                extract(&tar[..], fd.as_fd(), &opts).unwrap();
+                let mode = std::fs::metadata(base.join("vol/b")).unwrap().mode() & 0o7777;
+                assert_eq!(mode, want, "mask_setid {mask_setid}");
             }
         });
     }
