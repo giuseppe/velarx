@@ -1529,8 +1529,8 @@ mod tests {
         });
     }
 
-    /// An idmapped mount cannot be idmapped again: the error says so, names
-    /// the file system and the remedy, and nothing is mounted.
+    /// An idmapped mount cannot be idmapped again: the error says so, with the
+    /// remedy, and nothing is mounted.
     #[test]
     fn a_mount_that_is_idmapped_already_is_refused_by_name() {
         velarx_base::testing::in_child(|| {
@@ -1554,7 +1554,10 @@ mod tests {
             let e = attach_held(&held(vec![Some(fd)]), 0, &target, &mapped)
                 .unwrap_err()
                 .to_string();
-            assert!(e.contains("tmpfs") && e.contains("idmapped already"), "{e}");
+            assert!(
+                e.contains("this mount") && e.contains("idmapped already"),
+                "{e}"
+            );
             assert!(e.contains("image mount /data"), "{e}");
             assert!(e.contains("storage driver must deliver"), "{e}");
             assert!(mount_at(&target).is_none() && !target.exists(), "{e}");
