@@ -1052,6 +1052,30 @@ deep_kept () {
     check "rm" "quiet-c" "$out"
 }
 
+@test "the cleanup of what a killed monitor left says nothing but the name" {
+    skip_unless_root
+    mkdir -p "$WORKDIR/qsub"
+    mount --bind "$WORKDIR/qsub" "$WORKDIR/qsub"
+    mount --make-rshared "$WORKDIR/qsub"
+    sh_ container create --name quiet-k -v "$WORKDIR/qsub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+    sh_ container start quiet-k > /dev/null 2>&1
+    init=$(sh_ container inspect -f '{{.State.Pid}}' quiet-k)
+    monitor=$(ps -o ppid= -p "$init" | tr -d ' ')
+    cid=$(id_of quiet-k)
+    kill -9 "$monitor"
+    sleep 1
+    # (what the monitor mounted is still there: the cleanup has work to do)
+    check "mounts of the container are left" 1 "$(test "$(grep -c "/$cid/" /proc/self/mountinfo)" -gt 0 && echo 1)"
+    # (the engine says that the monitor is gone, once, as a warning: that is
+    # news; nothing else)
+    out=$(sh_ container stop -t 0 quiet-k 2>&1)
+    check "stop: the name is the last line" "quiet-k" "$(echo "$out" | tail -1)"
+    check "stop: nothing but the warning of the monitor and the name" 0 "$(echo "$out" | grep -v ' WARN .*monitor of container .* is gone' | grep -vc '^quiet-k$')"
+    out=$(sh_ container rm quiet-k 2>&1)
+    check "rm" "quiet-k" "$out"
+    umount "$WORKDIR/qsub"
+}
+
 @test "a host mount on the --rootfs directory survives the stop and the cleanup after a killed monitor, whatever the propagation" {
     skip_unless_root
     command -v busybox > /dev/null || skip "no busybox"
