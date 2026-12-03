@@ -1248,3 +1248,73 @@ deep_kept () {
     check "no partial file is left" 1 "$(test ! -e "$WORKDIR/mid.tar" && echo 1)"
     sh_ container rm -f pinm-c > /dev/null 2>&1
 }
+
+@test "a --rootfs is the same file system: another one in its place is refused, the same one on another loop device is not" {
+    skip_unless_root
+    command -v busybox > /dev/null && command -v losetup > /dev/null || skip "no busybox or losetup"
+    for fs in ext4 xfs btrfs; do
+        command -v "mkfs.$fs" > /dev/null || continue
+        img=$WORKDIR/fs-img-$fs
+        m=$WORKDIR/fs-mnt-$fs
+        mkdir -p "$img" "$m"
+        for n in a b; do
+            truncate -s 320M "$img/$n"
+            case $fs in
+                ext4) mkfs.ext4 -q -F "$img/$n" ;;
+                xfs) mkfs.xfs -q -f "$img/$n" ;;
+                btrfs) mkfs.btrfs -q -f "$img/$n" ;;
+            esac
+            mkdir -p "$img/m$n"
+            mount -o loop "$img/$n" "$img/m$n"
+            mkdir -p "$img/m$n/bin"
+            cp "$(command -v busybox)" "$img/m$n/bin/busybox"
+            for x in sh sleep true cat; do ln -s busybox "$img/m$n/bin/$x"; done
+            echo "image $n" > "$img/m$n/which"
+            e2e_label_for_containers "$img/m$n"
+            umount "$img/m$n"
+        done
+        mount -o loop "$img/a" "$m"
+        sh_ container create --name "pinf-$fs" --rootfs "$m" /bin/cat /which > /dev/null
+        out=$(sh_ container start -a "pinf-$fs" 2>&1)
+        check "$fs: the first start" "image a" "$out"
+        # another file system of the same kind (the same inode for its root)
+        umount "$m"
+        mount -o loop "$img/b" "$m"
+        out=$(sh_ container start -a "pinf-$fs" 2>&1)
+        check "$fs: another file system is refused" 1 "$(test $? -ne 0 && echo 1)"
+        check_match "$fs: and says so" "another file system" "$out"
+        sh_ container export -o "$WORKDIR/pinf.tar" "pinf-$fs" > /dev/null 2>&1
+        check "$fs: so is the export" 125 $?
+        # the same image again, on another loop device (another minor)
+        umount "$m"
+        spare=$(losetup -f --show "$img/b")
+        mount -o loop "$img/a" "$m"
+        out=$(sh_ container start -a "pinf-$fs" 2>&1)
+        check "$fs: the same file system on another loop device is accepted" "image a" "$out"
+        losetup -d "$spare"
+        sh_ container rm -f "pinf-$fs" > /dev/null 2>&1
+        umount "$m"
+    done
+    # a tmpfs mounted again is another one (it has a new id at each mount)
+    t=$WORKDIR/fs-tmpfs
+    mkdir -p "$t"
+    mount -t tmpfs t "$t"
+    mkdir -p "$t/bin"
+    cp "$(command -v busybox)" "$t/bin/busybox"
+    for x in sh sleep true cat; do ln -s busybox "$t/bin/$x"; done
+    echo "tmpfs one" > "$t/which"
+    e2e_label_for_containers "$t"
+    sh_ container create --name pinf-tmpfs --rootfs "$t" /bin/cat /which > /dev/null
+    check "tmpfs: the first start" "tmpfs one" "$(sh_ container start -a pinf-tmpfs 2>&1)"
+    umount "$t"
+    mount -t tmpfs t "$t"
+    mkdir -p "$t/bin"
+    cp "$(command -v busybox)" "$t/bin/busybox"
+    for x in sh sleep true cat; do ln -s busybox "$t/bin/$x"; done
+    echo "tmpfs two" > "$t/which"
+    out=$(sh_ container start -a pinf-tmpfs 2>&1)
+    check "tmpfs: another one is refused" 1 "$(test $? -ne 0 && echo 1)"
+    check_match "tmpfs: and says so" "another file system" "$out"
+    sh_ container rm -f pinf-tmpfs > /dev/null 2>&1
+    umount "$t"
+}

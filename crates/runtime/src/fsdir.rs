@@ -239,8 +239,8 @@ struct FsUuid {
     uuid: [u8; 16],
 }
 
-/// `_IOR(0x15, 1, struct fsuuid)`.
-const FS_IOC_GETFSUUID: libc::c_ulong = 0x8011_1501;
+/// `_IOR(0x15, 0, struct fsuuid)`.
+const FS_IOC_GETFSUUID: libc::c_ulong = 0x8011_1500;
 
 impl StableId {
     /// The id of the file system of the directory open as `fd`.
