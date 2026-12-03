@@ -404,7 +404,9 @@ mod imp {
         // mounts reach the host nor the host's the container).  A bind that
         // is a peer of the directory would have the mounts of the host
         // stacked on it, and its unmount would take them from the host; made
-        // private while it is detached there is no moment when it is a peer.
+        // private while it is detached it is never a peer once attached (the
+        // clone is a peer of a shared source for the moment between the two
+        // calls, which nothing sees).
         let tree = match mapped {
             Some(fd) => fd,
             None => rustix::mount::open_tree(
@@ -1100,6 +1102,11 @@ mod imp {
                     // (a mount below the directory comes with the bind)
                     std::fs::create_dir(src.join("mnt")).unwrap();
                     tmpfs(&src.join("mnt"));
+                    // (one that is shared itself: its copy in the bind is its
+                    // peer unless the recursion made it private)
+                    std::fs::create_dir(src.join("sh")).unwrap();
+                    tmpfs(&src.join("sh"));
+                    mount_change(&src.join("sh"), P::SHARED).unwrap();
                     let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
                         "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": rootfs,
                     }))
@@ -1112,6 +1119,16 @@ mod imp {
                     };
                     mount_rootfs_dir(&dir, &cfg).unwrap();
                     assert!(velarx_sys::statmount::is_mount_point(&rootfs.join("mnt")).unwrap());
+                    // a mount of the host made now under the shared one does
+                    // not reach its copy in the bind
+                    std::fs::create_dir(src.join("sh/later")).unwrap();
+                    tmpfs(&src.join("sh/later"));
+                    let table = || std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+                    assert!(table().contains(&format!(" {}/sh/later ", src.display())));
+                    assert!(
+                        !table().contains(&format!(" {}/sh/later ", rootfs.display())),
+                        "a mount below a shared mount reached the bind"
+                    );
                     tmpfs(&src);
                     std::fs::write(src.join("marker"), "host").unwrap();
                     // (the host's mount is not on the bind)

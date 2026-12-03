@@ -356,7 +356,7 @@ the mounts the host has below an `rshared` source, at any depth, and a mount it
 makes on the source itself (it is stacked on the pin), survive the stop, the
 restart and the cleanup.  The bind of a `--rootfs` directory is
 private on the host, whatever `--rootfs-propagation` says (made private while
-it is detached, so it is never a peer): the runtime does not keep the bind of a
+it is detached, so it is never a peer once attached): the runtime does not keep the bind of a
 directory as a peer of the host's, and a peer would only have the mounts of the
 host stacked on it, taken from the host when the container ends.  A restart
 keeps the bind it has.  The look is made again at every start and at every restart of a restart
