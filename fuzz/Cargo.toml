@@ -187,6 +187,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "referrers"
+path = "fuzz_targets/referrers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fetcher"
 path = "fuzz_targets/fetcher.rs"
 test = false

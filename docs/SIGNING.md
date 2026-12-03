@@ -138,6 +138,59 @@ signature is over the digest the push printed.  A pusher needs the
 `use-sigstore-attachments: true` line, and so does every consumer that
 checks signatures from that registry (see [the consumer](#the-consumer-require-the-signature)).
 
+### Signatures stored as OCI referrers
+
+`cosign sign --registry-referrers-mode oci-1-1` stores a signature as an OCI
+1.1 *referrer* of the image, not as the `.sig` tag: an artifact manifest
+(artifact type `application/vnd.dev.cosign.artifact.sig.v1+json`) whose
+`subject` is the signed manifest and whose layer is the signature.  A pull
+finds these signatures wherever `use-sigstore-attachments: true` is set, with
+no other setting.  It asks the registry for the referrers of the manifest
+(`GET /v2/NAME/referrers/DIGEST?artifactType=...`), or, for a registry that
+has no such endpoint (it answers 404, 405 or 501, refuses the credentials
+with 401 or 403, or answers 200 with something that is not an OCI index) or
+lists no referrer, reads the index tagged with the digest, `sha256-HEX`, which
+the OCI distribution spec defines for it (for a sha512 digest the algorithm is
+cut to 32 characters and the hex to 64, as the spec says).  With mirrors, each
+endpoint is asked in turn and the first that lists some referrer wins: a
+pull-through mirror that serves the endpoint but has not copied the referrers
+(an empty listing) does not hide those of the registry.  The index tagged with
+the digest is read when no endpoint listed any, and also when the endpoint
+failed (a proxy's 5xx or 400) or listed more than one frame holds (which is
+not cut, since a cut would drop signatures unseen): Velarx writes that index
+itself where the registry does not say it listed what was put, and every
+signature is verified anyway.  The layers of the signature media type of
+those manifests are the signatures; the `.sig` tag is
+read after them, and a signature that is in both is judged once.  Nothing is
+remembered between pulls: each read of the signatures of a manifest asks the
+endpoint again, so a registry that did not serve it once (an error page, an
+upgrade) is not skipped later.  The `.sig` tag is not asked for a sha512
+manifest: its tag would be longer than the 128 characters of a tag.
+
+Reading the referrers is best effort: a listing that fails, or a manifest or a
+layer that is missing or is not what its digest says, is left out (the reason
+is a line of `--log-level=debug`) and the pull goes on with the other
+signatures; fewer signatures can only make the policy refuse more, never
+accept more. What is read is bounded: 32 pages and 1024 descriptors of a
+listing, 64 manifests and 512 layers (a registry that ignores the artifact
+type asked may list more: what is left out is a line of the debug level, not
+an error), what is held of the layers that are kept (their strings and the
+framing of them), and the size the signatures of an image may have. The
+referrers have a budget of their own (a little less than half of the one the
+signature storage and the `.sig` tag share, so that what fills both is still
+an answer that fits): a referrer whose layer does not fit what is left of it
+is left out (podman skips such a layer too), and the referrers cannot use up
+the budget of the `.sig` tag; only the storage and the tag make the size an
+error. A descriptor of a listing that is not one (no media type, no digest) is
+left out, not the listing. A registry that lets someone attach referrers to an
+image can fill what is held with layers of well formed digests and heavy
+annotations, which are counted before their blobs are read, and so push later
+signatures out: that needs the right to push to the repository, or the control
+of a mirror the pull reads, and the effect is that the pull is refused, never
+that something is accepted. Only the
+signature artifact type is read: an SBOM or an attestation attached to the
+image is never fetched.
+
 ## GPG signatures
 
 `push --sign-by KEY` and `image sign --sign-by KEY IMAGE...` make GPG

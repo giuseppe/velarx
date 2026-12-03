@@ -11,7 +11,7 @@ use std::io::{self, BufReader, Cursor, Read};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 37] = [
+pub const TARGETS: [&str; 38] = [
     "tar",
     "sparse",
     "tarsplit",
@@ -28,6 +28,7 @@ pub const TARGETS: [&str; 37] = [
     "archive",
     "openpgp",
     "sigstore",
+    "referrers",
     "fetcher",
     "fetcher_reply",
     "cdi",
@@ -70,6 +71,7 @@ pub fn run(name: &str, data: &[u8]) -> bool {
         "archive" => archive(data),
         "openpgp" => openpgp(data),
         "sigstore" => sigstore(data),
+        "referrers" => referrers(data),
         "fetcher" => fetcher(data),
         "fetcher_reply" => fetcher_reply(data),
         "cdi" => cdi(data),
@@ -483,6 +485,26 @@ pub fn sigstore(data: &[u8]) {
     }
     let _ = sigstore::parse_payload(data, sigstore::SIMPLE_SIGNING_TYPE);
     let _ = sigstore::verify_rekor_set(&[], data, b"", b"", b"");
+}
+
+/// What a registry says of the referrers of a manifest: the listing of the
+/// endpoint or the index of the tag schema, the manifest of a referrer, and
+/// a digest as the tag of the tag schema is made of it.
+pub fn referrers(data: &[u8]) {
+    use velarx_signature::referrers as r;
+    if let Ok(index) = serde_json::from_slice::<r::Index>(data) {
+        assert!(r::candidates(&index).count() <= r::MAX_MANIFESTS);
+    }
+    if let Ok(artifact) = serde_json::from_slice::<r::Artifact>(data) {
+        assert!(r::signature_layers(&artifact, r::MAX_LAYERS).count() <= r::MAX_LAYERS);
+        let _ = serde_json::to_vec(&artifact);
+    }
+    if let Ok(merged) = r::merged(Some(data), "sha256:ab", 1) {
+        assert!(r::merged(Some(&merged), "sha256:ab", 1).as_ref() == Ok(&merged));
+    }
+    if let Some(tag) = std::str::from_utf8(data).ok().and_then(r::tag_schema_tag) {
+        assert!(tag.len() <= 32 + 1 + 64);
+    }
 }
 
 /// What a content source says over `org.velarx.Fetcher`: the first byte
