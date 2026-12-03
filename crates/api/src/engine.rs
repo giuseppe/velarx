@@ -1837,6 +1837,22 @@ fn framed(reader: tokio::net::unix::pipe::Receiver) -> Body {
             if n == 0 {
                 return None;
             }
+            if n == u32::MAX as usize {
+                // the engine could not go on: the text of the error ends the
+                // body, which the server then aborts (the status was sent)
+                let mut len = [0u8; 4];
+                if r.read_exact(&mut len).await.is_err() {
+                    return Some((Err(cut()), None));
+                }
+                let len = (u32::from_be_bytes(len) as usize).min(velarx_proto::build::MAX_FRAME);
+                let mut text = vec![0u8; len];
+                if r.read_exact(&mut text).await.is_err() {
+                    return Some((Err(cut()), None));
+                }
+                let why =
+                    velarx_proto::engine::printable(&String::from_utf8_lossy(&text)).into_owned();
+                return Some((Err(std::io::Error::other(why)), None));
+            }
             if n > velarx_proto::build::MAX_CONTEXT_FRAME {
                 let e = std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -2005,5 +2021,30 @@ mod tests {
         drop(read);
         let ended = tokio::time::timeout(std::time::Duration::from_secs(30), dropped).await;
         assert!(matches!(ended, Ok(Err(_))), "the pump is still waiting");
+    }
+
+    /// A download that failed ends with its error: the body of the answer
+    /// carries what was sent and then fails with the text, not with a frame of
+    /// 4294967295 bytes.
+    #[tokio::test]
+    async fn a_download_that_failed_ends_the_body_with_the_text() {
+        use futures::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        let (mut tx, rx) = tokio::net::unix::pipe::pipe().unwrap();
+        let hostile = "the rootfs is gone \u{1b}[31m";
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend_from_slice(b"abc");
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        bytes.extend_from_slice(&(hostile.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(hostile.as_bytes());
+        tx.write_all(&bytes).await.unwrap();
+        let mut body = framed(rx).into_data_stream();
+        assert_eq!(body.next().await.unwrap().unwrap().as_ref(), b"abc");
+        let e = body.next().await.unwrap().unwrap_err().to_string();
+        assert!(
+            e.contains("the rootfs is gone") && !e.contains('\u{1b}'),
+            "{e}"
+        );
+        assert!(!e.contains("4294967295"), "{e}");
     }
 }

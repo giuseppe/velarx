@@ -35,7 +35,13 @@
 //!   a pipe of frames, a length (4 bytes, big endian, at most
 //!   [`crate::build::MAX_CONTEXT_FRAME`]) and that many bytes each, ended by
 //!   an empty frame.  A pipe that ends before the empty frame was cut (the
-//!   writer failed or went away): it is never taken for the whole.
+//!   writer failed or went away): it is never taken for the whole.  A
+//!   download that failed after it started ends with an error frame instead:
+//!   the length 0xFFFFFFFF (no frame is as long), then the length of the text of
+//!   the error (4 bytes, big endian, at most [`crate::build::MAX_FRAME`]) and
+//!   the text.  The stream ends there; the text is the engine's and may hold
+//!   names of files that are not the user's: it is shown with its control
+//!   characters escaped ([`printable`]).
 //! * Errors: [`EngineError`], a name for each condition; the frontends map
 //!   them to their own codes.
 //!
@@ -1660,11 +1666,29 @@ impl EngineError {
     }
 }
 
+/// `text` as it is shown to a person: the control characters (C0 but a
+/// newline and a tab, DEL, C1: the escape that starts a sequence of the
+/// terminal among them) are written as escapes.  The text of an error may hold
+/// a name of a file of a container or an image, which is not the user's.
+pub fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    let shown = |c: char| !c.is_control() || c == '\n' || c == '\t';
+    if text.chars().all(shown) {
+        return text.into();
+    }
+    text.chars()
+        .map(|c| match shown(c) {
+            true => c.to_string(),
+            false => c.escape_default().to_string(),
+        })
+        .collect::<String>()
+        .into()
+}
+
 impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable { message, .. } => write!(f, "unavailable: {message}"),
-            other => f.write_str(other.message()),
+            Self::Unavailable { message, .. } => write!(f, "unavailable: {}", printable(message)),
+            other => f.write_str(&printable(other.message())),
         }
     }
 }
@@ -3059,5 +3083,21 @@ mod health_update_tests {
             spec("explode").unwrap_err(),
             "invalid on-failure action \"explode\""
         );
+    }
+}
+
+#[cfg(test)]
+mod printable_tests {
+    use super::printable;
+
+    #[test]
+    fn the_controls_of_a_text_are_escaped_and_the_rest_is_as_it_was() {
+        assert_eq!(
+            printable("a file: etc/passwd\n\ttwo"),
+            "a file: etc/passwd\n\ttwo"
+        );
+        assert_eq!(printable("x\u{1b}[31mred\u{7}"), "x\\u{1b}[31mred\\u{7}");
+        assert_eq!(printable("c1\u{9b}m del\u{7f}"), "c1\\u{9b}m del\\u{7f}");
+        assert_eq!(printable("ünïcode"), "ünïcode");
     }
 }

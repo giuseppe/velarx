@@ -101,6 +101,8 @@ struct Frames {
     pipe: std::fs::File,
     left: usize,
     done: bool,
+    /// The error frame the download ended with.
+    failed: Option<String>,
 }
 
 impl Read for Frames {
@@ -111,6 +113,10 @@ impl Read for Frames {
                 "the engine stopped before the end of the data",
             )
         };
+        // (read again after the error: the error again, not the end)
+        if let Some(why) = &self.failed {
+            return Err(std::io::Error::other(why.clone()));
+        }
         if self.done || buf.is_empty() {
             return Ok(0);
         }
@@ -126,8 +132,11 @@ impl Read for Frames {
                 let mut text = vec![0u8; len];
                 self.pipe.read_exact(&mut text).map_err(|_| cut())?;
                 self.done = true;
+                self.failed = Some(
+                    velarx_proto::engine::printable(&String::from_utf8_lossy(&text)).into_owned(),
+                );
                 return Err(std::io::Error::other(
-                    String::from_utf8_lossy(&text).into_owned(),
+                    self.failed.clone().unwrap_or_default(),
                 ));
             }
             if self.left == 0 {
@@ -801,6 +810,7 @@ fn download(mut pipes: Vec<OwnedFd>) -> ClientResult<Download> {
         pipe: std::fs::File::from(pipe),
         left: 0,
         done: false,
+        failed: None,
     }))
 }
 
@@ -3940,6 +3950,7 @@ mod frame_tests {
             pipe: std::fs::File::from(std::os::fd::OwnedFd::from(r)),
             left: 0,
             done: false,
+            failed: None,
         }
     }
 
@@ -3953,8 +3964,24 @@ mod frame_tests {
         bytes.extend_from_slice(&(text.len() as u32).to_be_bytes());
         bytes.extend_from_slice(text);
         let mut got = Vec::new();
-        let e = frames(&bytes).read_to_end(&mut got).unwrap_err();
+        let mut f = frames(&bytes);
+        let e = f.read_to_end(&mut got).unwrap_err();
         assert_eq!(e.to_string(), "the --rootfs is gone");
+        // (read again, it is the error again and not the end)
+        assert_eq!(
+            f.read(&mut [0u8; 4]).unwrap_err().to_string(),
+            "the --rootfs is gone"
+        );
+        // (a name with a sequence of the terminal in it reaches no terminal)
+        let hostile = "no such file \u{1b}]0;x\u{7} a";
+        let mut bytes = u32::MAX.to_be_bytes().to_vec();
+        bytes.extend_from_slice(&(hostile.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(hostile.as_bytes());
+        let e = frames(&bytes).read_to_end(&mut Vec::new()).unwrap_err();
+        assert!(
+            !e.to_string().contains('\u{1b}') && e.to_string().contains("\\u{1b}"),
+            "{e}"
+        );
         // (a download that ends with the empty frame is whole, one that stops is cut)
         let mut whole = 1u32.to_be_bytes().to_vec();
         whole.push(b'x');

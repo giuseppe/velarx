@@ -1222,3 +1222,25 @@ deep_kept () {
     check "no lock file in the directory of the monitors" 0 "$(find "$XDG_RUNTIME_DIR/velarx/mon" -name '*.lock' 2> /dev/null | wc -l)"
     umount "$WORKDIR/lsub"
 }
+
+@test "an export that fails in the middle says why" {
+    skip_if_root
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/mid-root
+    rm -rf "$r"
+    mkdir -p "$r/bin" "$r/zz"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
+    echo secret > "$r/zz/f"
+    e2e_label_for_containers "$r"
+    sh_ container create --name pinm-c --rootfs "$r" /bin/true > /dev/null
+    # (a tree deeper than the walk goes, after what it wrote)
+    ( cd "$r/zz" && for i in $(seq 1 4200); do mkdir d && cd d || exit 1; done )
+    out=$(sh_ container export -o "$WORKDIR/mid.tar" pinm-c 2>&1)
+    rc=$?
+    check "the export fails" 125 $rc
+    check_match "with the reason" "deep|depth|too many|nested" "$out"
+    check "and not with a cut stream" 0 "$(echo "$out" | grep -c 'stopped before the end')"
+    check "no partial file is left" 1 "$(test ! -e "$WORKDIR/mid.tar" && echo 1)"
+    sh_ container rm -f pinm-c > /dev/null 2>&1
+}
