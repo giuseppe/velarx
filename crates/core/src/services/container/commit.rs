@@ -94,6 +94,17 @@ pub(super) fn override_edits(o: &serde_json::Value) -> Vec<crate::services::Conf
     edits
 }
 
+/// A container made from a directory (`--rootfs`) has no image to put its
+/// changes on, as podman says.
+fn check_committable(config: &ContainerConfig) -> ContainerResult<()> {
+    if config.rootfs.is_some() {
+        return Err(ContainerError::InvalidArgument(
+            "cannot commit a container that uses an exploded rootfs".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl ContainerService {
     /// The changes of the writable layer of a container (none if it was
     /// never set up), read through the storage driver, and how to read them:
@@ -157,6 +168,7 @@ impl ContainerService {
         use crate::services::{CommitOptions, ConfigEdit};
         let container = self.db.get_container(id).await?;
         let config: ContainerConfig = serde_json::from_str(&container.config)?;
+        check_committable(&config)?;
         let digest = match req.digest.as_deref().filter(|d| !d.is_empty()) {
             Some(d) => Some(
                 velarx_types::digest::Algorithm::for_creation(d)
@@ -299,5 +311,25 @@ impl ContainerService {
         .await
         .map_err(|e| ContainerError::Io(std::io::Error::other(e.to_string())))??;
         Ok(list)
+    }
+}
+
+#[cfg(test)]
+mod commit_tests {
+    use super::*;
+
+    #[test]
+    fn a_container_of_a_rootfs_is_not_committed() {
+        let mut config = ContainerConfig::default();
+        assert!(check_committable(&config).is_ok());
+        config.rootfs = Some(velarx_runtime::container::RootfsDir {
+            path: "/r".into(),
+            overlay: false,
+            idmap: None,
+            uid_mappings: Vec::new(),
+            gid_mappings: Vec::new(),
+        });
+        let e = check_committable(&config).unwrap_err().to_string();
+        assert!(e.contains("exploded rootfs"), "{e}");
     }
 }

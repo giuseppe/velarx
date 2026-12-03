@@ -1141,3 +1141,17 @@ deep_kept () {
     check_match "and has them too" "bin/busybox" "$(tar tf "$WORKDIR/pinx2.tar" 2>&1)"
     sh_ container rm -f pinx-c > /dev/null 2>&1
 }
+
+@test "a container made with --rootfs is not committed, as podman's" {
+    command -v busybox > /dev/null || skip "no busybox"
+    r=$WORKDIR/bbroot
+    mkdir -p "$r/bin"
+    cp "$(command -v busybox)" "$r/bin/busybox"
+    for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
+    e2e_label_for_containers "$r"
+    sh_ container create --name pinc-c --rootfs "$r" /bin/true > /dev/null
+    out=$(sh_ container commit pinc-c pinc-img 2>&1)
+    check "commit is refused" 125 $?
+    check_match "in podman's words" "cannot commit a container that uses an exploded rootfs" "$out"
+    sh_ container rm -f pinc-c > /dev/null 2>&1
+}
