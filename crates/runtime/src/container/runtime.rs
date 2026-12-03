@@ -1360,7 +1360,10 @@ impl OciRuntime {
         // (a force delete that finds the container gone, because another
         // delete of the same container (the stop, the follower of an orphan)
         // took its state directory first, has what it asked for)
+        // (whatever crun says of it: it read or removed a file of a state
+        // directory that is not there any more)
         if !output.status.success()
+            && self.keeps(id)
             && !delete_found_it_gone(&String::from_utf8_lossy(&output.stderr))
         {
             return Err(RuntimeError::Runtime(format!(
@@ -2131,7 +2134,17 @@ mod tests {
             1,
             "cannot rm state directory `/r/x`: Permission denied",
         );
+        // (any message, when the state directory of the container is not there)
+        let other = script(
+            "other",
+            1,
+            "open `/r/x/config.json`: No such file or directory",
+        );
+        other.delete("x", true).await.unwrap();
+        // (a failure with the state directory still there is one)
+        std::fs::create_dir(dir.path().join("x")).unwrap();
         assert!(denied.delete("x", true).await.is_err());
+        assert!(other.delete("x", true).await.is_err());
     }
 
     #[test]
