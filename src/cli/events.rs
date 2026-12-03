@@ -133,7 +133,7 @@ fn template(t: &str, v: &Value) -> String {
     match rendered {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("{}", crate::cli::error_line(format!("{}", go_error(t, &e))));
+            eprintln!("{}", crate::cli::error_line(go_error(t, &e).to_string()));
             std::process::exit(125);
         }
     }

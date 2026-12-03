@@ -446,7 +446,7 @@ pub(super) fn run_pod_command(cmd: PodCommands, inv: &Invocation<'_>) -> anyhow:
                 Ok(p) => pod_ids(&client, p),
                 // (podman's status for no pod to remove)
                 Err(e) if targets.latest && e.to_string() == "no such pod" => {
-                    eprintln!("{}", crate::cli::error_line(format!("no such pod")));
+                    eprintln!("{}", crate::cli::error_line("no such pod".to_string()));
                     exit_with(1);
                 }
                 Err(e) => return Err(e),

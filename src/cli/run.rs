@@ -297,7 +297,7 @@ pub fn each_named_printing(
     );
     if let Err(e) = ended {
         for (_, e) in &errors {
-            eprintln!("{}", crate::cli::error_line(format!("{e}")));
+            eprintln!("{}", crate::cli::error_line(e.to_string()));
         }
         return Err(e);
     }
@@ -308,7 +308,7 @@ pub fn each_named_printing(
         return Ok(());
     };
     for (_, e) in &errors {
-        eprintln!("{}", crate::cli::error_line(format!("{e}")));
+        eprintln!("{}", crate::cli::error_line(e.to_string()));
     }
     // podman's: a missing name decides, then a state that did not allow it
     let status = if conflict > 0 && statuses.lookup_first {

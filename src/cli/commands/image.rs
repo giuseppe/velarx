@@ -696,7 +696,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                 }
                 match r.errors.as_slice() {
                     [] => {}
-                    [e] => eprintln!("{}", crate::cli::error_line(format!("{e}"))),
+                    [e] => eprintln!("{}", crate::cli::error_line(e.to_string())),
                     many => eprintln!(
                         "Error: {} errors occurred:\n\t* {}",
                         many.len(),
@@ -740,7 +740,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
             );
             if let Err(e) = ended {
                 for e in &errors {
-                    eprintln!("{}", crate::cli::error_line(format!("{e}")));
+                    eprintln!("{}", crate::cli::error_line(e.to_string()));
                 }
                 return Err(e);
             }
@@ -749,7 +749,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
             match errors.as_slice() {
                 [] => {}
                 [e] => {
-                    eprintln!("{}", crate::cli::error_line(format!("{e}")));
+                    eprintln!("{}", crate::cli::error_line(e.to_string()));
                     exit_with(if refused {
                         125
                     } else if in_use {

@@ -424,7 +424,7 @@ pub fn run(
     print(&rows, args.format.as_deref())?;
     if !errors.is_empty() {
         for e in &errors {
-            eprintln!("{}", crate::cli::error_line(format!("{e}")));
+            eprintln!("{}", crate::cli::error_line(e.to_string()));
         }
         anyhow::bail!("{} error(s) while updating", errors.len());
     }

@@ -744,12 +744,12 @@ fn set_xattrs(
                 if e == rustix::io::Errno::NOTSUP
                     || (e == rustix::io::Errno::PERM && !rustix::process::geteuid().is_root()) =>
             {
-                tracing::warn!("the xattr `{xname}` of `/{}` is not set: {e}", shown(&rel));
+                tracing::warn!("the xattr `{xname}` of `/{}` is not set: {e}", shown(rel));
             }
             Err(e) => {
                 return Err(io::Error::new(
                     io::Error::from(e).kind(),
-                    format!("setting the xattr `{xname}` of `/{}`: {e}", shown(&rel)),
+                    format!("setting the xattr `{xname}` of `/{}`: {e}", shown(rel)),
                 ))
             }
         }
@@ -800,14 +800,14 @@ fn parent_dir(
 ) -> io::Result<(OwnedFd, OsString)> {
     let name = rel
         .file_name()
-        .ok_or_else(|| invalid(format!("invalid path `{}`", shown(&rel))))?
+        .ok_or_else(|| invalid(format!("invalid path `{}`", shown(rel))))?
         .to_owned();
     let mut cur = rustix::io::fcntl_dupfd_cloexec(base, 0)?;
     if let Some(parent) = rel.parent() {
         let mut at = PathBuf::new();
         for c in parent.components() {
             let Component::Normal(c) = c else {
-                return Err(invalid(format!("invalid path `{}`", shown(&rel))));
+                return Err(invalid(format!("invalid path `{}`", shown(rel))));
             };
             at.push(c);
             cur = match open_dir_beneath(&cur, c) {
@@ -828,7 +828,7 @@ fn parent_dir(
 
 /// The path of an entry below the destination, its first component renamed.
 fn entry_path(raw: &Path, rename: &HashMap<String, String>) -> io::Result<PathBuf> {
-    let bad = || invalid(format!("invalid path in the archive: {}", shown(&raw)));
+    let bad = || invalid(format!("invalid path in the archive: {}", shown(raw)));
     let mut rel = PathBuf::new();
     let mut depth = 0;
     for c in raw.components() {
@@ -872,7 +872,7 @@ fn make_room(
             io::ErrorKind::AlreadyExists,
             format!(
                 "error creating \"/{}\": cannot overwrite directory with {kind}: file exists",
-                shown(&rel)
+                shown(rel)
             ),
         )),
         Ok(_) => unlinkat(dir, name, AtFlags::empty()).map_err(io::Error::from),

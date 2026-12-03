@@ -110,7 +110,7 @@ pub(super) fn run_network_command(
                 },
             );
             for e in &errors {
-                eprintln!("{}", crate::cli::error_line(format!("{e}")));
+                eprintln!("{}", crate::cli::error_line(e.to_string()));
             }
             ended?;
             if !errors.is_empty() {

@@ -1424,7 +1424,7 @@ pub fn inspect(
     use std::io::Write;
     let _ = std::io::stdout().flush();
     for message in &missing {
-        eprintln!("{}", crate::cli::error_line(format!("{message}")));
+        eprintln!("{}", crate::cli::error_line(message.to_string()));
     }
     Ok(missing.is_empty())
 }

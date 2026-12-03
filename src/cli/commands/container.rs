@@ -764,7 +764,7 @@ pub(super) fn run_container_command(
                 if timeout.is_some() && code == 124 {
                     eprintln!(
                         "{}",
-                        crate::cli::error_line(format!("the command timed out"))
+                        crate::cli::error_line("the command timed out".to_string())
                     );
                 }
                 exit_with(code);
@@ -795,7 +795,7 @@ pub(super) fn run_container_command(
             if timeout.is_some() && result.exit_code == 124 {
                 eprintln!(
                     "{}",
-                    crate::cli::error_line(format!("the command timed out"))
+                    crate::cli::error_line("the command timed out".to_string())
                 );
             }
             exit_with(result.exit_code);

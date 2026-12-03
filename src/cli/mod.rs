@@ -495,7 +495,7 @@ pub fn parse() -> Cli {
     let args = match podman_layout(std::env::args_os().collect()) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("{}", crate::cli::error_line(format!("{e}")));
+            eprintln!("{}", crate::cli::error_line(e.to_string()));
             std::process::exit(125);
         }
     };
@@ -528,18 +528,18 @@ pub fn parse() -> Cli {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(why) => {
-                            eprintln!("{}", crate::cli::error_line(format!("{why}")));
+                            eprintln!("{}", crate::cli::error_line(why.to_string()));
                             std::process::exit(125);
                         }
                     }
                 }
                 if let Some(words) = layout::go_operand_error(&e, &args) {
-                    eprintln!("{}", crate::cli::error_line(format!("{words}")));
+                    eprintln!("{}", crate::cli::error_line(words.to_string()));
                     std::process::exit(125);
                 }
                 let typed: Vec<_> = std::env::args_os().collect();
                 if let Some(words) = layout::go_flag_error(&e, &args, &typed) {
-                    eprintln!("{}", crate::cli::error_line(format!("{words}")));
+                    eprintln!("{}", crate::cli::error_line(words.to_string()));
                     std::process::exit(125);
                 }
                 let _ = e.print();
@@ -556,7 +556,7 @@ pub fn parse() -> Cli {
     if cli.global.signature_policy.is_some() && !takes_signature_policy(&cli.command) {
         eprintln!(
             "{}",
-            crate::cli::error_line(format!("unknown flag: --signature-policy"))
+            crate::cli::error_line("unknown flag: --signature-policy".to_string())
         );
         std::process::exit(125);
     }
@@ -587,7 +587,7 @@ pub fn parse() -> Cli {
             }
         }
         Some(Err(e)) => {
-            eprintln!("{}", crate::cli::error_line(format!("{e}")));
+            eprintln!("{}", crate::cli::error_line(e.to_string()));
             std::process::exit(125);
         }
         None => {}
@@ -757,7 +757,7 @@ fn engine_setting(global: &GlobalArgs) -> Option<&'static str> {
 fn export_global_options(global: &GlobalArgs) {
     use velarx_config as c;
     let refuse = |what: String| -> ! {
-        eprintln!("{}", crate::cli::error_line(format!("{what}")));
+        eprintln!("{}", crate::cli::error_line(what.to_string()));
         std::process::exit(125);
     };
     if let Some(b) = &global.events_backend {
