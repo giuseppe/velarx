@@ -359,7 +359,12 @@ private on the host, whatever `--rootfs-propagation` says (made private while
 it is detached, so it is never a peer once attached): the runtime does not keep the bind of a
 directory as a peer of the host's, and a peer would only have the mounts of the
 host stacked on it, taken from the host when the container ends.  A restart
-keeps the bind it has.  The look is made again at every start and at every restart of a restart
+keeps the bind it has.  The directory of a `--rootfs` is the one the container was made with: its
+inode is recorded when the container is made (not the device number, which a
+loop or device-mapper minor, btrfs, NFS, overlay and FUSE change with the
+activation or the mount), and every use (export, copy, start) opens it without
+following a link and refuses another one, saying that the container has to be
+made again to use it.  The look is made again at every start and at every restart of a restart
 policy, so a directory replaced while the container runs is what the next run
 sees, as with a bind by path.  The mount at `bundle/pin/N` is a clone of the
 source, so it shares the propagation of the source (`rshared` binds see what is

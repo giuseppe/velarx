@@ -1079,7 +1079,8 @@ deep_kept () {
 @test "a host mount on the --rootfs directory survives the stop and the cleanup after a killed monitor, whatever the propagation" {
     skip_unless_root
     command -v busybox > /dev/null || skip "no busybox"
-    r=$WORKDIR/bbroot
+    r=$WORKDIR/bbroot1
+    rm -rf "$r"
     mkdir -p "$r/bin"
     cp "$(command -v busybox)" "$r/bin/busybox"
     for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
@@ -1126,7 +1127,8 @@ deep_kept () {
 
 @test "the export of a container made with --rootfs is its directory" {
     command -v busybox > /dev/null || skip "no busybox"
-    r=$WORKDIR/bbroot
+    r=$WORKDIR/bbroot2
+    rm -rf "$r"
     mkdir -p "$r/bin"
     cp "$(command -v busybox)" "$r/bin/busybox"
     for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
@@ -1146,7 +1148,8 @@ deep_kept () {
 
 @test "a container made with --rootfs is not committed, as podman's" {
     command -v busybox > /dev/null || skip "no busybox"
-    r=$WORKDIR/bbroot
+    r=$WORKDIR/bbroot3
+    rm -rf "$r"
     mkdir -p "$r/bin"
     cp "$(command -v busybox)" "$r/bin/busybox"
     for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
@@ -1160,7 +1163,8 @@ deep_kept () {
 
 @test "the export of an overlay --rootfs says what it cannot do before it starts, and one whose directory is gone says so" {
     command -v busybox > /dev/null || skip "no busybox"
-    r=$WORKDIR/bbroot
+    r=$WORKDIR/bbroot4
+    rm -rf "$r"
     mkdir -p "$r/bin"
     cp "$(command -v busybox)" "$r/bin/busybox"
     for a in sh sleep true; do ln -s busybox "$r/bin/$a"; done
