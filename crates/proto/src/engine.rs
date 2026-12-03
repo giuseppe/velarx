@@ -1666,19 +1666,31 @@ impl EngineError {
     }
 }
 
-/// `text` as it is shown to a person: the control characters (C0 but a
-/// newline and a tab, DEL, C1: the escape that starts a sequence of the
-/// terminal among them) are written as escapes.  The text of an error may hold
-/// a name of a file of a container or an image, which is not the user's.
+/// `text` as it is shown to a person: the control characters (C0 but a tab,
+/// DEL, C1: the escape that starts a sequence of the terminal among them) and
+/// the characters that change the direction of the text or are not seen (the
+/// marks and embeddings of Unicode, the zero width ones and the byte order
+/// mark) are written as escapes, and so is every newline but the last: a name
+/// of a file with one in it does not make a line of its own that looks like an
+/// answer.  The text of an error may hold a name of a file of a container or an
+/// image, which is not the user's.  Text that has none of these is as it was.
 pub fn printable(text: &str) -> std::borrow::Cow<'_, str> {
-    let shown = |c: char| !c.is_control() || c == '\n' || c == '\t';
-    if text.chars().all(shown) {
+    let hidden = |c: char| {
+        matches!(c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2028}' | '\u{2029}'
+            | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    };
+    let last = text.char_indices().last().map(|(i, _)| i);
+    let shown = |(i, c): (usize, char)| {
+        !hidden(c) && (!c.is_control() || c == '\t' || (c == '\n' && Some(i) == last))
+    };
+    if text.char_indices().all(shown) {
         return text.into();
     }
-    text.chars()
-        .map(|c| match shown(c) {
-            true => c.to_string(),
-            false => c.escape_default().to_string(),
+    text.char_indices()
+        .map(|ic| match shown(ic) {
+            true => ic.1.to_string(),
+            false => ic.1.escape_default().to_string(),
         })
         .collect::<String>()
         .into()
@@ -3093,11 +3105,21 @@ mod printable_tests {
     #[test]
     fn the_controls_of_a_text_are_escaped_and_the_rest_is_as_it_was() {
         assert_eq!(
-            printable("a file: etc/passwd\n\ttwo"),
-            "a file: etc/passwd\n\ttwo"
+            printable("a file: etc/passwd\ttwo\n"),
+            "a file: etc/passwd\ttwo\n"
         );
         assert_eq!(printable("x\u{1b}[31mred\u{7}"), "x\\u{1b}[31mred\\u{7}");
         assert_eq!(printable("c1\u{9b}m del\u{7f}"), "c1\\u{9b}m del\\u{7f}");
-        assert_eq!(printable("ünïcode"), "ünïcode");
+        assert_eq!(printable("ünïcode ✓ 日本"), "ünïcode ✓ 日本");
+        // a newline inside is not a line of its own
+        assert_eq!(printable("name\nError: fake\n"), "name\\nError: fake\n");
+        // the marks that turn the text round, and those that are not seen
+        assert_eq!(
+            printable("a\u{202e}b\u{2066}c\u{200b}d\u{feff}"),
+            "a\\u{202e}b\\u{2066}c\\u{200b}d\\u{feff}"
+        );
+        // (escaped once is as it is escaped)
+        let once = printable("x\u{1b}y").into_owned();
+        assert_eq!(printable(&once), once);
     }
 }

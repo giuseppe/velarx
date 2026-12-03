@@ -568,7 +568,8 @@ fn answered<T>(reply: velarx_proto::zlink::Result<Result<T, EngineError>>) -> Re
 fn engine_error(e: EngineError) -> CallError {
     CallError::Remote {
         error: format!("{INTERFACE}.{}", e.name()),
-        reason: e.message().to_string(),
+        // (what is shown to a person: see `printable`)
+        reason: velarx_proto::engine::printable(e.message()).into_owned(),
     }
 }
 
@@ -3952,6 +3953,25 @@ mod frame_tests {
             done: false,
             failed: None,
         }
+    }
+
+    /// The text of an error of the engine reaches the CLI without a sequence
+    /// of the terminal that a name of a file carried in it.
+    #[test]
+    fn the_reason_of_an_error_of_the_engine_is_printable() {
+        let e = engine_error(EngineError::NoSuchContainer {
+            cause: "no such container".into(),
+            message: "a\u{1b}]0;title\u{7}b\nError: forged\u{202e}".into(),
+        });
+        let CallError::Remote { reason, .. } = e else {
+            panic!("a remote error")
+        };
+        assert!(
+            !reason.contains('\u{1b}') && !reason.contains('\u{202e}'),
+            "{reason}"
+        );
+        assert!(!reason.contains('\n'), "{reason}");
+        assert!(reason.contains("forged"), "{reason}");
     }
 
     #[test]
