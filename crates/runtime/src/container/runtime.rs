@@ -2088,16 +2088,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_force_delete_of_a_container_another_delete_took_is_ok() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let script = |name: &str, status: i32, text: &str| {
             let path = dir.path().join(name);
-            std::fs::write(
-                &path,
-                format!("#!/bin/sh\necho '{text}' >&2\nexit {status}\n"),
-            )
-            .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            velarx_base::testing::write_script(&path, &format!("echo '{text}' >&2\nexit {status}"));
             OciRuntime {
                 runtime_path: path,
                 state_dir: dir.path().to_path_buf(),

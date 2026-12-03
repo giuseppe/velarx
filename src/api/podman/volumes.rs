@@ -867,7 +867,8 @@ mod tests {
             format!("Directory dir/ 750 {uid} {gid} None \"\""),
             format!("Regular dir/file 4755 {uid} {gid} None \"data\""),
             format!("Fifo fifo 640 {uid} {gid} None \"\""),
-            format!("Regular hard 4755 {uid} {gid} None \"data\""),
+            // (a hard link is a link to the first name of the file)
+            format!("Link hard 4755 {uid} {gid} Some(\"dir/file\") \"\""),
             format!("Symlink rel 777 {uid} {gid} Some(\"dir/file\") \"\""),
             format!("Symlink todir 777 {uid} {gid} Some(\"dir\") \"\""),
         ];

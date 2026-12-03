@@ -3100,6 +3100,10 @@ type RequestMount (
 	# container is created: the monitor looks the sub path up in it at
 	# each start, the source is then where it mounts it
 	subpath_root: ?string,
+	# The path inside `subpath_root` that the source (a hostPath inside a
+	# volume) is, and `subpath` is below: the lookup in the volume is of
+	# both
+	subpath_via: ?string,
 	# A secret file of the container: its owner, ids of the container
 	# (`--secret ...,uid=,gid=`), given through the user namespace
 	secret_owner: ?RequestOwner,
@@ -3136,9 +3140,19 @@ type OverlayMountConfig (
 	# The lower layer (the source given), once the container is created;
 	# the source of the mount is then where the monitor mounts the overlay
 	lower: ?string,
+	# The data directory of the volume the lower layer is inside of, and the
+	# path in it, when it is inside one: the monitor looks it up there at
+	# each start; the same for the upper and the work directory
+	lower_in: ?InVolume,
+	upper_in: ?InVolume,
+	work_in: ?InVolume,
 	# The owner of a new upper layer: the root of the container
 	owner: ?RequestOwner
 )
+
+# A place inside the data directory of a volume: the directory and the path
+# in it.  It is looked up there, never by its whole path.
+type InVolume (root: string, path: string)
 
 # An image (or a directory of it) mounted in a container.
 type ImageMountConfig (
