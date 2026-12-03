@@ -24,6 +24,7 @@ pub(crate) mod metrics;
 pub(crate) mod networks;
 pub(crate) mod pods;
 mod record;
+mod rollback;
 pub(crate) mod secrets;
 mod spec;
 mod state;

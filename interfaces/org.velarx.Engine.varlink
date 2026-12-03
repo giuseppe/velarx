@@ -659,7 +659,12 @@ type UpdateSpec (
 	# The rlimits of the next start, which replace the container's; an
 	# empty list is the host's
 	ulimits: ?[]RequestUlimit,
-	health: ?UpdateHealth
+	health: ?UpdateHealth,
+	# Files of the container's own cgroup v2 to write (OCI
+	# `resources.unified`): `memory.high` and the like, of the controllers
+	# cpu, cpuset, memory, io (io.max, io.weight, io.bfq.weight) and
+	# pids, a plain name each
+	unified: [string]string
 )
 
 # A device in an update: named by its path, or by its numbers (a path

@@ -97,6 +97,73 @@ impl ContainerService {
         })
     }
 
+    /// What the files `names` of the cgroup of the container have now, as
+    /// they read (the last newline cut: a file of lines has them, an empty
+    /// one is empty); a file the cgroup has not is left out, and so is
+    /// every file of a container with no cgroup of its own.  A name is a
+    /// plain file name.
+    pub async fn cgroup_values(
+        &self,
+        id: &str,
+        names: &[String],
+    ) -> ContainerResult<std::collections::BTreeMap<String, String>> {
+        let container = self.db.get_container(id).await?;
+        let Some(dir) = Self::own_cgroup_dir(&container)? else {
+            return Ok(Default::default());
+        };
+        let names: Vec<String> = names
+            .iter()
+            .filter(|n| !n.contains('/') && *n != "..")
+            .cloned()
+            .collect();
+        tokio::task::spawn_blocking(move || {
+            names
+                .into_iter()
+                .filter_map(|n| {
+                    let text = std::fs::read_to_string(dir.join(&n)).ok()?;
+                    Some((n, text.strip_suffix('\n').unwrap_or(&text).to_string()))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| ContainerError::Io(std::io::Error::other(e)))
+    }
+
+    /// Write each `(file, value)` to the files of the cgroup of the
+    /// container, in order (an empty value empties the file): the files
+    /// that could not be written with the reason, the others are written
+    /// all the same.  A name is a plain file name.
+    pub async fn cgroup_write(
+        &self,
+        id: &str,
+        writes: &[(String, String)],
+    ) -> ContainerResult<Vec<(String, String)>> {
+        let container = self.db.get_container(id).await?;
+        let Some(dir) = Self::own_cgroup_dir(&container)? else {
+            return Ok(Vec::new());
+        };
+        let writes = writes.to_vec();
+        tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            writes
+                .into_iter()
+                .filter_map(|(file, value)| {
+                    let done = if file.contains('/') || file == ".." {
+                        Err(std::io::Error::other("not a plain file name"))
+                    } else {
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(dir.join(&file))
+                            .and_then(|mut f| f.write_all(format!("{value}\n").as_bytes()))
+                    };
+                    done.err().map(|e| (file, e.to_string()))
+                })
+                .collect()
+        })
+        .await
+        .map_err(|e| ContainerError::Io(std::io::Error::other(e)))
+    }
+
     /// The directory of the cgroup the container was made in (its recorded
     /// `linux.cgroupsPath`), when it has one of its own: not with
     /// `--cgroups=disabled` (its process is in the cgroup of whatever

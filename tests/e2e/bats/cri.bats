@@ -457,10 +457,109 @@ JSON
     check "memory.max after the update" 201326592 "$(cat "$pcg/memory.max")"
     check "cpu.max after the update" "25000 100000" "$(cat "$pcg/cpu.max")"
     check "cpu.weight after the update (none is the default)" 100 "$(cat "$pcg/cpu.weight")"
-    # unified settings cannot be changed in a running container: refused
     cc update --memory 67108864 "$ctr" > /dev/null
     check "an update of the memory limit" 0 $?
     check "memory.max of the container after it" 67108864 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.max)"
+    # the resize of the kubelet on cgroup v2 sends the unified files with the limits; crictl cannot,
+    # so the engine's call that the frontend makes of it is made here
+    # amend UNIFIED [MEMORY [MORE [BLOCK_IO]]]: the update of the kubelet with these files
+    amend () {
+        local bio=${4:-'{"weight_devices": [], "read_bps": [], "write_bps": [], "read_iops": [], "write_iops": []}'}
+        varlinkctl call "unix:$ESOCK" org.velarx.Engine.ContainerAmend \
+            "{\"name\": \"$ctr\", \"spec\": {\"memory\": ${2:-201326592}, \"cpu_quota\": 30000, \"cpu_period\": 100000,
+              \"block_io\": $bio,
+              \"device_rules\": [], \"env\": [], \"unset_env\": [], \"unified\": $1${3:+, $3}}}" > /dev/null 2>&1
+    }
+    amend '{"memory.high": "max", "memory.oom.group": "0"}'
+    check "a resize with the unified files of the kubelet" 0 $?
+    check "memory.max after the resize" 201326592 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.max)"
+    check "cpu.max after the resize" "30000 100000" "$(cc exec -s "$ctr" cat /sys/fs/cgroup/cpu.max)"
+    check "memory.high after the resize" max "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.high)"
+    check "memory.oom.group after the resize" 0 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.oom.group)"
+    check "the status of the container has the new limits" "201326592 30000" "$(cc inspect -o go-template \
+        --template '{{.status.resources.linux.memoryLimitInBytes}} {{.status.resources.linux.cpuQuota}}' "$ctr")"
+    # a file that is not of the cgroup of the container is refused, and nothing changes (the first
+    # is one the kernel would take: the engine's check refuses it)
+    for key in cgroup.max.descendants ../memory.max; do
+        amend "{\"memory.high\": \"1M\", \"$key\": \"1\"}"
+        check "the file $key is refused" 1 $?
+    done
+    check "memory.high after the refused resizes" max "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.high)"
+    check "cgroup.max.descendants after the refused resize" max "$(cc exec -s "$ctr" cat /sys/fs/cgroup/cgroup.max.descendants)"
+    # the runtime refuses a value after it wrote the files before it (it writes them in the order of
+    # their names): the files go back, one the container had set and one it had not
+    amend '{"memory.high": "50331648", "memory.low": "1048576", "pids.max": "bogus"}'
+    check "a resize the kernel refuses" 1 $?
+    check "memory.high after it" max "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.high)"
+    check "memory.low after it" 0 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.low)"
+    # a limit of a later resize replaces the unified file of it that an earlier one set
+    amend '{"memory.max": "150994944"}'
+    check "a unified memory.max" 0 $?
+    check "memory.max of the unified file" 150994944 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.max)"
+    amend '{}' 100663296
+    check "a resize of the memory limit" 0 $?
+    check "memory.max of the limit, not of the earlier unified file" 100663296 \
+        "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.max)"
+    # the stored settings follow: the earlier unified memory.max is not the container's any more
+    check "no unified memory.max is kept" "" "$(varlinkctl call "unix:$ESOCK" org.velarx.Engine.ContainerInspect \
+        "{\"name\": \"$ctr\", \"size\": false}" | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["container"]["resources"]["unified"].get("memory.max", ""))')"
+    # a refused resize gives back the limits it set that the container had none of, and the files it
+    # wrote before the one the kernel refused
+    check "memory.low before" 0 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.low)"
+    amend '{"pids.max": "bogus"}' 100663296 '"memory_reservation": 1048576'
+    check "a resize with a reservation the kernel refuses after" 1 $?
+    check "memory.low after it (it had none)" 0 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/memory.low)"
+    if cc exec -s "$ctr" cat /sys/fs/cgroup/cpuset.cpus > "$WORKDIR/cpus" 2>&1; then
+        amend '{"cpuset.cpus": "0", "pids.max": "bogus"}'
+        check "a resize with a cpuset the kernel refuses after" 1 $?
+        check "cpuset.cpus after it (it was $(cat "$WORKDIR/cpus"))" "$(cat "$WORKDIR/cpus")" "$(cc exec -s "$ctr" cat /sys/fs/cgroup/cpuset.cpus)"
+    fi
+    # the line of a device of io.max: the one it had, none for a device it added
+    blk=$(for d in /sys/block/*; do case "$d" in */loop* | */ram* | */zram* | */dm-*) ;; *) cat "$d/dev"; break ;; esac; done 2> /dev/null)
+    # (the first one before the container has stored a line of its own: the resources of the bundle
+    # would give the line back otherwise)
+    if [ -n "$blk" ]; then
+        amend "{\"io.max\": \"$blk rbps=1048576\", \"pids.max\": \"bogus\"}"
+        check "a resize of the throttle of a device the kernel refuses after" 1 $?
+        check "the line of the device after it (it had none)" 0 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/io.max | grep -c "^$blk")"
+        amend "{\"io.max\": \"$blk rbps=2097152\"}"
+        check "a throttle of a device" 0 $?
+        amend "{\"io.max\": \"$blk rbps=1048576\", \"pids.max\": \"bogus\"}"
+        check "a resize of the throttle of a device the kernel refuses after" 1 $?
+        check "the line of the device after it (it had one)" 1 "$(cc exec -s "$ctr" cat /sys/fs/cgroup/io.max | grep -c "^$blk rbps=2097152")"
+    fi
+    # the throttles of a device: a resize that sets one field of the line of a device keeps the others
+    # (also at the next start), and the throttle it sets replaces the one an earlier resize stored in
+    # unified io.max (the runtime writes unified after it)
+    if command -v losetup > /dev/null && truncate -s 8M "$WORKDIR/lo.img" && lo=$(losetup -f --show "$WORKDIR/lo.img"); then
+        lodev=$(printf '%d:%d' "0x$(stat -c %t "$lo")" "0x$(stat -c %T "$lo")")
+        lonum="\"major\": ${lodev%:*}, \"minor\": ${lodev#*:}"
+        bio () { printf '{"weight_devices": [], "read_bps": [%s], "write_bps": [%s], "read_iops": [], "write_iops": []}' "$1" "$2"; }
+        io_line () { cc exec -s "$ctr" cat /sys/fs/cgroup/io.max | grep "^$lodev " | cut -d' ' -f2-3; }
+        amend "{\"io.max\": \"$lodev rbps=5000000\"}"
+        check "a read throttle of a loop device in unified" 0 $?
+        check "its line" "rbps=5000000 wbps=max" "$(io_line)"
+        amend '{}' 100663296 '' "$(bio '' "{$lonum, \"value\": 2000000}")"
+        check "a write throttle of the same device the plain way" 0 $?
+        check "the read throttle stays in the cgroup" "rbps=5000000 wbps=2000000" "$(io_line)"
+        varlinkctl call "unix:$ESOCK" org.velarx.Engine.ContainerRestart \
+            "{\"name\": \"$ctr\", \"timeout\": 1, \"verify_image\": []}" > /dev/null
+        check "a restart" 0 $?
+        check "the read throttle stays after the restart" "rbps=5000000 wbps=2000000" "$(io_line)"
+        amend '{}' 100663296 '' "$(bio "{$lonum, \"value\": 1000000}" '')"
+        check "a read throttle of the same device the plain way" 0 $?
+        check "its line is the new one" "rbps=1000000 wbps=2000000" "$(io_line)"
+        # two resizes in unified for one device: the fields of both are kept, at the next start too
+        amend "{\"io.max\": \"$lodev wbps=3000000\"}"
+        amend "{\"io.max\": \"$lodev riops=500\"}"
+        check "the line with the fields of both resizes" "rbps=1000000 wbps=3000000" "$(io_line)"
+        varlinkctl call "unix:$ESOCK" org.velarx.Engine.ContainerRestart \
+            "{\"name\": \"$ctr\", \"timeout\": 1, \"verify_image\": []}" > /dev/null
+        check "a second restart" 0 $?
+        check "the line after it has the fields of both" "rbps=1000000 wbps=3000000 riops=500" \
+            "$(cc exec -s "$ctr" cat /sys/fs/cgroup/io.max | grep "^$lodev " | cut -d' ' -f2-4)"
+        losetup -d "$lo"
+    fi
     cc stop "$ctr" > /dev/null
     cc rm "$ctr" > /dev/null
     cc stopp "$pod" > /dev/null

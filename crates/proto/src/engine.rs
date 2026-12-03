@@ -1024,6 +1024,57 @@ pub struct UpdateSpec {
     /// empty list is the host's
     pub ulimits: Option<Vec<crate::request::Ulimit>>,
     pub health: Option<UpdateHealth>,
+    /// Files of the container's own cgroup v2 to write (OCI
+    /// `resources.unified`): `memory.high` and the like, of the controllers
+    /// cpu, cpuset, memory, io (io.max, io.weight, io.bfq.weight) and
+    /// pids, a plain name each
+    pub unified: BTreeMap<String, String>,
+}
+
+/// The controllers whose files an update may write.
+const UNIFIED_CONTROLLERS: [&str; 5] = ["cpu.", "cpuset.", "memory.", "io.", "pids."];
+
+/// The only files of the `io` controller an update writes: those of a line
+/// for each device, which a refused update gives back by device (the other
+/// files of it, `io.prio.class`, `io.latency`, ..., are refused).
+const UNIFIED_IO_FILES: [&str; 3] = ["io.max", "io.weight", "io.bfq.weight"];
+
+impl UpdateSpec {
+    /// The `unified` files are those of the controllers `cpu`, `cpuset`,
+    /// `memory`, `io` (`io.max`, `io.weight` and `io.bfq.weight` only) and
+    /// `pids`, named by a plain file name (letters,
+    /// digits, `.`, `_`, `-`; no `/`, no `..`): the controller prefix is
+    /// what leaves out the files of the cgroup itself (`cgroup.procs`,
+    /// `cgroup.max.descendants`) and the name cannot leave the cgroup of
+    /// the container.  The huge pages (`hugetlb.`) are left out as the
+    /// `hugepage_limits` of a running container are: they are not
+    /// changed.  A value is one line of printable ASCII.  The error names
+    /// the key.
+    pub fn check_unified(&self) -> Result<(), String> {
+        for (key, value) in &self.unified {
+            let plain = key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+            if !plain
+                || key.contains("..")
+                || !UNIFIED_CONTROLLERS
+                    .iter()
+                    .any(|c| key.strip_prefix(c).is_some_and(|rest| !rest.is_empty()))
+                || (key.starts_with("io.") && !UNIFIED_IO_FILES.contains(&key.as_str()))
+            {
+                return Err(format!("{key:?} is not a cgroup v2 file of the container"));
+            }
+            if value.is_empty()
+                || value.len() > 4096
+                || !value.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+            {
+                return Err(format!(
+                    "the value of {key} is not one line of printable characters"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What a commit of the REST API asks.
@@ -3080,6 +3131,83 @@ mod status_tests {
                 413, 403, 401, 501, 507, 502, 503, 500, 500, 500, 500, 500, 400, 500, 500
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod unified_update_tests {
+    use super::*;
+
+    fn spec(pairs: &[(&str, &str)]) -> UpdateSpec {
+        UpdateSpec {
+            unified: pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_files_the_kubelet_writes_are_accepted() {
+        spec(&[
+            ("memory.oom.group", "1"),
+            ("memory.high", "max"),
+            ("memory.swap.max", "1048576"),
+            ("memory.min", "0"),
+            ("cpu.weight", "100"),
+            ("cpu.max", "50000 100000"),
+            ("cpuset.cpus", "0-3,7"),
+            ("io.max", "8:0 rbps=1048576"),
+            ("io.weight", "default 100"),
+            ("io.bfq.weight", "8:0 50"),
+            ("pids.max", "max"),
+        ])
+        .check_unified()
+        .unwrap();
+        spec(&[]).check_unified().unwrap();
+    }
+
+    #[test]
+    fn a_file_outside_the_cgroup_of_the_container_is_refused_by_name() {
+        for key in [
+            "cgroup.procs",
+            "cgroup.subtree_control",
+            "../memory.max",
+            "memory/../../x",
+            "memory.high/x",
+            "/memory.high",
+            "memory..high",
+            "memory.",
+            "memory.high\n",
+            "memory.hi gh",
+            "",
+            "cpu",
+            "rdma.max",
+            "cgroup.max.descendants",
+            "hugetlb.2MB.max",
+            "io.prio.class",
+            "io.latency",
+        ] {
+            let e = spec(&[(key, "1")]).check_unified().unwrap_err();
+            assert!(e.contains(&format!("{key:?}")), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_value_is_one_printable_line() {
+        for value in [
+            "",
+            "1\n",
+            "1\n2",
+            "a\0b",
+            "\u{e9}",
+            "\t1",
+            &"1".repeat(4097),
+        ] {
+            let e = spec(&[("memory.high", value)]).check_unified().unwrap_err();
+            assert!(e.contains("memory.high"), "{e}");
+        }
     }
 }
 

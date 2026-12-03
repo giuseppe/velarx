@@ -460,7 +460,27 @@ pub async fn update_resources(
                 // memory, cpu, pids, blockIO: the fields given replace theirs
                 (Some(cur), Some(new)) => {
                     for (fk, fv) in new {
-                        cur.insert(fk.clone(), fv.clone());
+                        if k == "unified" {
+                            let old = cur.get(fk).and_then(|v| v.as_str()).map(str::to_string);
+                            let merged = super::rollback::merge_line(
+                                fk,
+                                old.as_deref(),
+                                fv.as_str().unwrap_or(""),
+                            );
+                            cur.insert(fk.clone(), serde_json::json!(merged));
+                            continue;
+                        }
+                        // (a list of devices: the runtime writes the lines
+                        // of those given, the others stay)
+                        match (
+                            cur.get_mut(fk).and_then(|c| c.as_array_mut()),
+                            fv.as_array(),
+                        ) {
+                            (Some(old), Some(given)) if k == "blockIO" => merge_devices(old, given),
+                            _ => {
+                                cur.insert(fk.clone(), fv.clone());
+                            }
+                        }
                     }
                 }
                 _ => res[k] = v.clone(),
@@ -472,22 +492,133 @@ pub async fn update_resources(
             list.extend(device_rules.iter().cloned());
         }
     }
+    // (the runtime writes the `unified` files after the limits: one that
+    // stays for a limit this update sets would undo it)
+    if let Some(unified) = res.get_mut("unified").and_then(|u| u.as_object_mut()) {
+        let held: Vec<(String, String)> = std::mem::take(unified)
+            .into_iter()
+            .map(|(file, v)| (file, v.as_str().unwrap_or("").to_string()))
+            .collect();
+        for (file, value) in held {
+            if let Some(value) = kept(patch, &file, &value) {
+                unified.insert(file, serde_json::json!(value));
+            }
+        }
+    }
     let resources = res.clone();
     // the runtime first: what it refuses is not kept for the next start.
     // It writes the files of the cgroup one by one: those it wrote before
-    // the one it refused get back what the bundle had.
+    // the one it refused get back what they had (rollback.rs), after the
+    // resources the bundle had, which give back the device rules.
     if running {
-        if let Err(e) = runtime_update_resources(state, id, &resources).await {
-            if let Err(back) = runtime_update_resources(state, id, &before).await {
+        let names = super::rollback::files_to_read(patch);
+        let now = match state.container_service.cgroup_values(id, &names).await {
+            Ok(now) => now,
+            Err(e) => {
                 tracing::warn!(
-                    "Cannot give container {id} its limits back after a refused update: {}",
-                    back.message
+                    "Cannot read the cgroup files of container {id} to restore them: {e}"
                 );
+                Default::default()
+            }
+        };
+        if let Err(e) = runtime_update_resources(state, id, &resources).await {
+            if let Err(failed) = runtime_update_resources(state, id, &before).await {
+                tracing::warn!(
+                    "Cannot give container {id} its resources back after a refused update: {}",
+                    failed.message
+                );
+            }
+            // (the files go back one by one, by the engine: the runtime does
+            // not write an empty value, and a file it cannot give back is
+            // logged, the others still go back)
+            let steps = super::rollback::steps(patch, &now);
+            match state.container_service.cgroup_write(id, &steps).await {
+                Ok(failed) => {
+                    for (file, why) in failed {
+                        tracing::warn!("Cannot give {file} of container {id} back: {why}");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Cannot give the cgroup files of container {id} back: {e}")
+                }
             }
             return Err(e);
         }
     }
     write_spec(&spec_path, spec).await
+}
+
+/// The devices `old` has, with those of `given` in place of every entry of
+/// the same device (a disk may be named twice, by two paths), and the new
+/// ones after them.
+fn merge_devices(old: &mut Vec<serde_json::Value>, given: &[serde_json::Value]) {
+    let numbers = |d: &serde_json::Value| (d["major"].as_u64(), d["minor"].as_u64());
+    for d in given {
+        old.retain(|o| numbers(o) != numbers(d));
+        old.push(d.clone());
+    }
+}
+
+/// The `unified` entries an update gives, as they are kept: a line of a
+/// device of `io.max` is merged with the one stored for the same device.
+pub(crate) fn merged_unified<'a>(
+    stored: impl Fn(&str) -> Option<String> + 'a,
+    given: &'a std::collections::BTreeMap<String, String>,
+) -> impl Iterator<Item = (String, String)> + 'a {
+    given.iter().map(move |(file, value)| {
+        let merged = super::rollback::merge_line(file, stored(file).as_deref(), value);
+        (file.clone(), merged)
+    })
+}
+
+/// What stays of the `unified` entry `file` of the bundle (or of what is
+/// stored of it) that holds `held` once the update `patch` is made: it is
+/// gone when the update sets the limit the file is of, and, of a line of a
+/// device, what the update sets of that device is gone; the file the update
+/// gives itself is replaced by it as it is.  The runtime writes the
+/// `unified` files after the limits: an entry that stays would undo them.
+pub(crate) fn kept(patch: &serde_json::Value, file: &str, held: &str) -> Option<String> {
+    if patch["unified"].get(file).is_some() {
+        return Some(held.to_string());
+    }
+    if files_of_limits(patch).contains(&file) && replaces(file, held) {
+        return None;
+    }
+    super::rollback::without_named(patch, file, held)
+}
+
+/// Whether a limit the update sets replaces the `unified` entry `file` with
+/// the value `held`: a line of a device (`io.weight`: `8:0 50`) is not the
+/// limit's, which is the default of the file.
+pub(crate) fn replaces(file: &str, held: &str) -> bool {
+    !(file.starts_with("io.") && held.contains(':'))
+}
+
+/// The cgroup v2 files the limits of `patch` (the parts of `linux.resources`
+/// an update changes) write, the default of each: a `unified` entry for one
+/// of them is stale when the update sets the limit.  The limits of devices
+/// (a line of the file each) are not here: they leave the other lines.
+pub(crate) fn files_of_limits(patch: &serde_json::Value) -> Vec<&'static str> {
+    let has = |section: &str, field: &str| patch[section].get(field).is_some();
+    let mut files = Vec::new();
+    for (section, field, file) in [
+        ("memory", "limit", "memory.max"),
+        ("memory", "swap", "memory.swap.max"),
+        ("memory", "reservation", "memory.low"),
+        ("cpu", "quota", "cpu.max"),
+        ("cpu", "period", "cpu.max"),
+        ("cpu", "shares", "cpu.weight"),
+        ("cpu", "cpus", "cpuset.cpus"),
+        ("cpu", "mems", "cpuset.mems"),
+        ("pids", "limit", "pids.max"),
+        ("blockIO", "weight", "io.weight"),
+        ("blockIO", "weight", "io.bfq.weight"),
+    ] {
+        if has(section, field) {
+            files.push(file);
+        }
+    }
+    files
 }
 
 /// The resources of a running container, through its monitor (which gives
@@ -533,6 +664,154 @@ mod update_tests {
             Some(velarx_proto::engine::Condition::InvalidArgument)
         );
         assert!(e.message.starts_with("update: writing file"));
+    }
+
+    /// The `unified` files of the bundle: a limit or a device of the update
+    /// replaces the entry of it, the others stay.
+    #[tokio::test]
+    async fn the_bundle_loses_the_unified_entries_the_update_replaces() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        let bundle = state.container_service.bundle_dir("c1");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("config.json"),
+            serde_json::json!({"linux": {"resources": {
+                "blockIO": {"throttleReadBpsDevice": [
+                    {"major": 8, "minor": 0, "rate": 9},
+                    {"major": 7, "minor": 0, "rate": 5000000},
+                ]},
+                "unified": {
+                    "memory.max": "5", "memory.high": "7",
+                    "io.max": "7:0 rbps=5000000", "io.weight": "8:0 50",
+                },
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let patch = serde_json::json!({
+            "memory": {"limit": 1048576},
+            "blockIO": {
+                "weight": 5,
+                "throttleReadBpsDevice": [{"major": 7, "minor": 0, "rate": 1000000}],
+            },
+        });
+        update_resources(&state, "c1", &patch, &[], false)
+            .await
+            .unwrap();
+        let spec: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            spec["linux"]["resources"]["unified"],
+            serde_json::json!({"memory.high": "7", "io.weight": "8:0 50"})
+        );
+        assert_eq!(spec["linux"]["resources"]["memory"]["limit"], 1048576);
+        // (the device of the update has its new rate, the other stays: the
+        // runtime writes only the device given, so the cgroup keeps the other)
+        assert_eq!(
+            spec["linux"]["resources"]["blockIO"]["throttleReadBpsDevice"],
+            serde_json::json!([
+                {"major": 8, "minor": 0, "rate": 9},
+                {"major": 7, "minor": 0, "rate": 1000000},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_devices_are_replaced_whatever_the_names_they_were_given_by() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        let bundle = state.container_service.bundle_dir("c1");
+        std::fs::create_dir_all(&bundle).unwrap();
+        // (a disk given twice, by two paths: both entries are 8:0)
+        std::fs::write(
+            bundle.join("config.json"),
+            serde_json::json!({"linux": {"resources": {
+                "blockIO": {"throttleReadBpsDevice": [
+                    {"major": 8, "minor": 0, "rate": 1000000},
+                    {"major": 7, "minor": 0, "rate": 3},
+                    {"major": 8, "minor": 0, "rate": 2000000},
+                ]},
+                "unified": {"io.max": "7:0 rbps=5"},
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let patch = serde_json::json!({
+            "blockIO": {"throttleReadBpsDevice": [{"major": 8, "minor": 0, "rate": 5000000}]},
+            "unified": {"io.max": "7:0 wbps=1"},
+        });
+        update_resources(&state, "c1", &patch, &[], false)
+            .await
+            .unwrap();
+        let spec: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(bundle.join("config.json")).unwrap()).unwrap();
+        assert_eq!(
+            spec["linux"]["resources"]["blockIO"]["throttleReadBpsDevice"],
+            serde_json::json!([
+                {"major": 7, "minor": 0, "rate": 3},
+                {"major": 8, "minor": 0, "rate": 5000000},
+            ])
+        );
+        // (the stored line of a device keeps the fields the update does not set)
+        assert_eq!(
+            spec["linux"]["resources"]["unified"]["io.max"],
+            "7:0 rbps=5 wbps=1"
+        );
+    }
+
+    #[test]
+    fn a_limit_of_an_update_stales_the_unified_file_of_it() {
+        let files = |patch| files_of_limits(&patch);
+        assert_eq!(
+            files(serde_json::json!({"memory": {"limit": 1}, "cpu": {"quota": 2}})),
+            ["memory.max", "cpu.max"]
+        );
+        assert_eq!(
+            files(serde_json::json!({"pids": {"limit": 1}, "cpu": {"cpus": "0"}})),
+            ["cpuset.cpus", "pids.max"]
+        );
+        assert!(files(serde_json::json!({"unified": {"memory.max": "1"}})).is_empty());
+        // (a device is a line of a file that has others)
+        assert!(files(serde_json::json!({"blockIO": {"weightDevice": [{"major": 8}]}})).is_empty());
+        assert_eq!(
+            files(serde_json::json!({"blockIO": {"weight": 5}})),
+            ["io.weight", "io.bfq.weight"]
+        );
+        // (the device of an update is replaced, the others stay)
+        let named = serde_json::json!({"blockIO": {"weightDevice": [{"major": 8, "minor": 0, "weight": 5}]}});
+        assert_eq!(kept(&named, "io.weight", "8:0 50"), None);
+        assert_eq!(kept(&named, "io.bfq.weight", "8:0 50"), None);
+        assert_eq!(
+            kept(&named, "io.weight", "8:16 50").as_deref(),
+            Some("8:16 50")
+        );
+        assert_eq!(
+            kept(&named, "io.max", "8:0 rbps=1").as_deref(),
+            Some("8:0 rbps=1")
+        );
+        // (a plain weight is the default's, not a device's)
+        let plain = serde_json::json!({"blockIO": {"weight": 5}});
+        assert_eq!(kept(&plain, "io.weight", "default 100"), None);
+        assert_eq!(
+            kept(&plain, "io.weight", "8:0 50").as_deref(),
+            Some("8:0 50")
+        );
+        // (one field of a line: the others stay)
+        let write = serde_json::json!({"blockIO": {"throttleWriteBpsDevice": [{"major": 7, "minor": 0, "rate": 1}]}});
+        assert_eq!(
+            kept(&write, "io.max", "7:0 rbps=5000000 wbps=3").as_deref(),
+            Some("7:0 rbps=5000000")
+        );
+        // (a file the update gives is replaced by it as it is)
+        let own = serde_json::json!({"memory": {"limit": 1}, "unified": {"memory.max": "1"}});
+        assert_eq!(kept(&own, "memory.max", "5").as_deref(), Some("5"));
+        let limit = serde_json::json!({"memory": {"limit": 1}});
+        assert_eq!(kept(&limit, "memory.max", "5"), None);
+        assert!(replaces("io.weight", "default 100") && replaces("memory.max", "1"));
+        assert!(!replaces("io.weight", "8:0 50") && !replaces("io.max", "8:0 rbps=1"));
     }
 }
 

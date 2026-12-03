@@ -286,9 +286,21 @@ pub(super) fn libpod(body: Option<Value>, restart: Option<RestartPolicy>) -> Api
             ("hugepageLimits", &l.hugepage_limits),
             ("network", &l.network),
             ("rdma", &l.rdma),
-            ("unified", &l.unified),
         ],
     )?;
+    let unified = match &l.unified {
+        Value::Null => Default::default(),
+        Value::Object(files) => files
+            .iter()
+            .map(|(k, v)| match v.as_str() {
+                Some(v) => Ok((k.clone(), v.to_string())),
+                None => Err(ApiError::bad_request(format!(
+                    "unified {k}: the value is not a string"
+                ))),
+            })
+            .collect::<ApiResult<_>>()?,
+        _ => return Err(ApiError::bad_request("unified is not an object")),
+    };
     refuse_field("blockIO.leafWeight", &l.block_io.leaf_weight)?;
     let mut block_io = UpdateBlockIo {
         weight: l.block_io.weight,
@@ -329,6 +341,7 @@ pub(super) fn libpod(body: Option<Value>, restart: Option<RestartPolicy>) -> Api
         cpuset_cpus: l.cpu.cpus,
         cpuset_mems: l.cpu.mems,
         pids_limit: l.pids.limit,
+        unified,
         block_io,
         device_rules: l
             .devices
@@ -612,7 +625,6 @@ mod tests {
             ),
             (true, json!({"network": {"classID": 1}}), "network"),
             (true, json!({"rdma": {"mlx": {"hcaHandles": 1}}}), "rdma"),
-            (true, json!({"unified": {"cpu.weight": "5"}}), "unified"),
             (
                 true,
                 json!({"devices": [{"allow": false, "access": "rwm"}]}),
@@ -671,6 +683,22 @@ mod tests {
             None,
         )
         .unwrap();
+        // the files of the cgroup go to the engine, which checks them
+        let spec = libpod(
+            Some(json!({"unified": {"memory.high": "max", "cpu.weight": "5"}})),
+            None,
+        )
+        .unwrap();
+        assert_eq!(spec.unified["memory.high"], "max");
+        assert_eq!(spec.unified.len(), 2);
+        for (body, name) in [
+            (json!({"unified": {"cpu.weight": 5}}), "unified cpu.weight"),
+            (json!({"unified": "cpu.weight"}), "unified is not"),
+        ] {
+            let e = libpod(Some(body.clone()), None).unwrap_err();
+            assert_eq!(e.status.as_u16(), 400, "{body}");
+            assert!(e.message.contains(name), "{}", e.message);
+        }
         // the nulls a Go client sends for what it does not use
         let spec = libpod(
             Some(

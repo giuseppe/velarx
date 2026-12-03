@@ -1887,6 +1887,8 @@ struct Update {
     cpuset_cpus: Option<String>,
     cpuset_mems: Option<String>,
     pids_limit: Option<i64>,
+    /// OCI `resources.unified`: files of the cgroup, checked
+    unified: std::collections::BTreeMap<String, String>,
     restart: Option<velarx_wire::request::RestartPolicy>,
     /// OCI `blockIO`
     block_io: Option<Value>,
@@ -1922,6 +1924,98 @@ fn device_numbers(d: &UpdateDevice) -> ApiResult<(u64, u64)> {
             .map_err(bad),
         _ => Err(bad("a device has no numbers and no path")),
     }
+}
+
+/// The numbers of the device a throttle or a weight of a request names: the
+/// path as the engine writes it for a device it knows by its numbers
+/// (`/dev/block/MAJOR:MINOR`), or a device node.
+fn numbers_of_path(path: &str) -> Option<(u64, u64)> {
+    match path.strip_prefix("/dev/block/") {
+        Some(n) => super::rollback::parse_device(n),
+        None => velarx_wire::options::throttle(path, 0)
+            .ok()
+            .map(|t| (t.major, t.minor)),
+    }
+}
+
+/// The block IO limits of the request of a container as an update changed
+/// them, which inspect shows: the device an update gives has every entry of
+/// its limit of the same kind replaced (the devices are told by their
+/// numbers: a disk may be named twice) and the other devices stay, as in the
+/// cgroup.  The numbers are those the update was made with (`numbers`, the
+/// OCI `blockIO` of it), not asked of the device again.  Only the typed lists
+/// of the request are kept up: they are what inspect shows, the
+/// `device_read_bps` style strings of the request are what it was made with.
+fn record_block_io(
+    r: &mut velarx_wire::request::ResourceLimits,
+    numbers: Option<&Value>,
+    b: &UpdateBlockIo,
+) {
+    let of = |key: &str, i: usize| -> Option<(u64, u64)> {
+        let d = numbers?.get(key)?.get(i)?;
+        Some((d["major"].as_u64()?, d["minor"].as_u64()?))
+    };
+    for (key, list, given) in [
+        (
+            "throttleReadBpsDevice",
+            &mut r.blkio_device_read_bps,
+            &b.read_bps,
+        ),
+        (
+            "throttleWriteBpsDevice",
+            &mut r.blkio_device_write_bps,
+            &b.write_bps,
+        ),
+        (
+            "throttleReadIOPSDevice",
+            &mut r.blkio_device_read_iops,
+            &b.read_iops,
+        ),
+        (
+            "throttleWriteIOPSDevice",
+            &mut r.blkio_device_write_iops,
+            &b.write_iops,
+        ),
+    ] {
+        for (i, d) in given.iter().enumerate() {
+            let Some(n) = of(key, i) else { continue };
+            list.retain(|t| numbers_of_path(&t.path) != Some(n));
+            list.push(velarx_wire::request::ThrottleDevice {
+                path: record_path(d, n),
+                rate: d.value,
+            });
+        }
+    }
+    for (i, d) in b.weight_devices.iter().enumerate() {
+        let Some(n) = of("weightDevice", i) else {
+            continue;
+        };
+        let numbers_of = |w: &velarx_wire::request::WeightDevice| {
+            w.device
+                .as_ref()
+                .map(|n| (n.major, n.minor))
+                .or_else(|| numbers_of_path(&w.path))
+        };
+        r.blkio_weight_device.retain(|w| numbers_of(w) != Some(n));
+        r.blkio_weight_device
+            .push(velarx_wire::request::WeightDevice {
+                path: record_path(d, n),
+                weight: u16::try_from(d.value).unwrap_or(u16::MAX),
+                device: Some(velarx_wire::request::DeviceNumbers {
+                    major: n.0,
+                    minor: n.1,
+                }),
+            });
+    }
+}
+
+/// How the request names a device an update gave: by its path, else by its
+/// numbers.
+fn record_path(d: &UpdateDevice, (major, minor): (u64, u64)) -> String {
+    d.path
+        .clone()
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| format!("/dev/block/{major}:{minor}"))
 }
 
 /// An OCI `blockIO` of the limits an update sets, none when it sets none.
@@ -2108,6 +2202,7 @@ fn health_update(cur: Option<&Healthcheck>, u: &UpdateHealth) -> ApiResult<Optio
 impl Update {
     /// `spec`, checked.
     fn of(spec: &UpdateSpec) -> ApiResult<Self> {
+        spec.check_unified().map_err(ApiError::bad_request)?;
         let rlimits = spec
             .ulimits
             .as_ref()
@@ -2132,6 +2227,7 @@ impl Update {
             cpuset_cpus: spec.cpuset_cpus.clone(),
             cpuset_mems: spec.cpuset_mems.clone(),
             pids_limit: spec.pids_limit,
+            unified: spec.unified.clone(),
             restart: spec.restart.clone(),
             block_io: block_io_of(&spec.block_io)?,
             device_rules: spec
@@ -2207,6 +2303,23 @@ pub(crate) async fn amend_of(
     }
     if u.pids_limit.is_some() {
         cfg.pids_limit = u.pids_limit;
+    }
+    // (a limit this update sets replaces the `unified` file of it)
+    let patch = u.resources_patch();
+    if let Some(conf) = res.cgroup_conf.take() {
+        res.cgroup_conf = Some(
+            conf.into_iter()
+                .filter_map(|(file, held)| {
+                    lifecycle::kept(&patch, &file, &held).map(|held| (file, held))
+                })
+                .collect(),
+        );
+    }
+    if !u.unified.is_empty() {
+        let conf = res.cgroup_conf.get_or_insert_with(Default::default);
+        let merged: Vec<_> =
+            lifecycle::merged_unified(|f| conf.get(f).cloned(), &u.unified).collect();
+        conf.extend(merged);
     }
     // the health check, the restart policy (which its monitor takes at
     // once) and the rlimits (for the next start)
@@ -2286,6 +2399,22 @@ pub(crate) async fn amend_of(
         if u.cpuset_mems.is_some() {
             r.cpuset_mems = u.cpuset_mems.clone();
         }
+        if let Some(conf) = r.cgroup_conf.take() {
+            r.cgroup_conf = Some(
+                conf.into_iter()
+                    .filter_map(|(file, held)| {
+                        lifecycle::kept(&patch, &file, &held).map(|held| (file, held))
+                    })
+                    .collect(),
+            );
+        }
+        record_block_io(r, u.block_io.as_ref(), &spec.block_io);
+        if !u.unified.is_empty() {
+            let conf = r.cgroup_conf.get_or_insert_with(Default::default);
+            let merged: Vec<_> =
+                lifecycle::merged_unified(|f| conf.get(f).cloned(), &u.unified).collect();
+            conf.extend(merged);
+        }
         if let Some(w) = u
             .block_io
             .as_ref()
@@ -2353,6 +2482,9 @@ impl Update {
         if let Some(v) = self.pids_limit {
             put("pids", "limit", json!(v));
         }
+        for (k, v) in &self.unified {
+            put("unified", k, json!(v));
+        }
         if let Some(Value::Object(b)) = &self.block_io {
             for (k, v) in b {
                 put("blockIO", k, v.clone());
@@ -2406,6 +2538,219 @@ mod tests {
         assert!(e.message.starts_with("container c2: "), "{}", e.message);
         // (nothing was pruned before the error)
         assert_eq!(state.db.list_containers(true).await.unwrap().len(), 2);
+    }
+
+    /// A limit of an update replaces the `unified` file of it in what is
+    /// kept: the configuration of the container and the record of its
+    /// request, a file of a device line or one the update does not set stay.
+    #[tokio::test]
+    async fn a_limit_of_an_update_drops_the_stored_unified_file_it_replaces() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        test_store::image(&state, "img-a").await;
+        let conf: [(&str, &str); 4] = [
+            ("memory.max", "5"),
+            ("memory.high", "7"),
+            ("io.weight", "8:0 50"),
+            ("io.max", "7:0 rbps=5000000"),
+        ];
+        let config = velarx_runtime::container::ContainerConfig {
+            id: "c1".into(),
+            cgroups_path: Some("/velarx/c1".into()),
+            resources: Some(velarx_runtime::container::ResourceConfig {
+                cgroup_conf: Some(conf.map(|(k, v)| (k.into(), v.into())).into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        test_store::container(
+            &state,
+            "c1",
+            "img-a",
+            &serde_json::to_string(&config).unwrap(),
+        )
+        .await;
+        let bundle = state.container_service.bundle_dir("c1");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(
+            bundle.join("config.json"),
+            r#"{"linux": {"resources": {}}}"#,
+        )
+        .unwrap();
+        let mut request = velarx_wire::request::CreateContainerRequest::default();
+        let throttle = |path: &str, rate| velarx_wire::request::ThrottleDevice {
+            path: path.into(),
+            rate,
+        };
+        request.resources = Some(velarx_wire::request::ResourceLimits {
+            cgroup_conf: Some(conf.map(|(k, v)| (k.into(), v.into())).into()),
+            blkio_device_read_bps: vec![
+                throttle("/dev/block/8:0", 9),
+                throttle("/dev/block/07:00", 5_000_000),
+                // (the same disk named twice)
+                throttle("/dev/block/7:00", 6),
+            ],
+            blkio_weight_device: vec![
+                velarx_wire::request::WeightDevice {
+                    path: String::new(),
+                    weight: 70,
+                    device: Some(velarx_wire::request::DeviceNumbers { major: 8, minor: 0 }),
+                },
+                velarx_wire::request::WeightDevice {
+                    path: "/dev/block/7:0".into(),
+                    weight: 80,
+                    device: None,
+                },
+            ],
+            ..Default::default()
+        });
+        super::super::record::save(
+            &state,
+            "c1",
+            &super::super::record::ApiRecord {
+                request,
+                body: Value::Null,
+                docker: false,
+                image_name: String::new(),
+                asked: None,
+            },
+        )
+        .await
+        .unwrap();
+        let spec = UpdateSpec {
+            memory: Some(1 << 20),
+            block_io: UpdateBlockIo {
+                weight: Some(100),
+                // (the line of this device is replaced, that of 8:0 stays)
+                read_bps: vec![UpdateDevice {
+                    major: Some(7),
+                    minor: Some(0),
+                    value: 1_000_000,
+                    ..Default::default()
+                }],
+                weight_devices: vec![UpdateDevice {
+                    major: Some(7),
+                    minor: Some(0),
+                    value: 30,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        amend_of(&state, "c1", &spec).await.unwrap();
+        let kept = |m: Option<std::collections::BTreeMap<String, String>>| {
+            m.unwrap().into_keys().collect::<Vec<_>>()
+        };
+        let rec = state.db.get_container("c1").await.unwrap();
+        let stored: velarx_runtime::container::ContainerConfig =
+            serde_json::from_str(&rec.config).unwrap();
+        let from_config = stored.resources.unwrap().cgroup_conf.unwrap();
+        let mut from_config: Vec<_> = from_config.into_keys().collect();
+        from_config.sort();
+        assert_eq!(from_config, ["io.weight", "memory.high"]);
+        let api = super::super::record::load(&state, "c1").await.unwrap();
+        let limits = api.request.resources.unwrap();
+        // (the device of the update has the new rate, the other stays)
+        let rates: Vec<(String, u64)> = limits
+            .blkio_device_read_bps
+            .iter()
+            .map(|t| (t.path.clone(), t.rate))
+            .collect();
+        assert_eq!(
+            rates,
+            [
+                ("/dev/block/8:0".to_string(), 9),
+                ("/dev/block/7:0".to_string(), 1_000_000)
+            ]
+        );
+        // (a line of a device given twice: the fields of the stored one stay)
+        for line in ["7:0 rbps=2", "07:00 wbps=1"] {
+            let spec = UpdateSpec {
+                unified: [("io.max".to_string(), line.to_string())].into(),
+                ..Default::default()
+            };
+            amend_of(&state, "c1", &spec).await.unwrap();
+        }
+        let rec = state.db.get_container("c1").await.unwrap();
+        let stored: velarx_runtime::container::ContainerConfig =
+            serde_json::from_str(&rec.config).unwrap();
+        assert_eq!(
+            stored.resources.unwrap().cgroup_conf.unwrap()["io.max"],
+            "7:0 rbps=2 wbps=1"
+        );
+        let api = super::super::record::load(&state, "c1").await.unwrap();
+        assert_eq!(
+            api.request
+                .resources
+                .as_ref()
+                .unwrap()
+                .cgroup_conf
+                .as_ref()
+                .unwrap()["io.max"],
+            "7:0 rbps=2 wbps=1"
+        );
+        let weights: Vec<(String, u16)> = limits
+            .blkio_weight_device
+            .iter()
+            .map(|w| (w.path.clone(), w.weight))
+            .collect();
+        assert_eq!(
+            weights,
+            [(String::new(), 70), ("/dev/block/7:0".to_string(), 30)]
+        );
+        assert_eq!(kept(limits.cgroup_conf), ["io.weight", "memory.high"]);
+    }
+
+    /// The device of an update is told by the numbers it was made with: a
+    /// path that is gone since (the node was removed) is not asked again.
+    #[test]
+    fn the_record_does_not_ask_the_devices_again() {
+        let mut r = velarx_wire::request::ResourceLimits::default();
+        let given = UpdateBlockIo {
+            read_bps: vec![UpdateDevice {
+                path: Some("/dev/vanished".into()),
+                value: 7,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let numbers = json!({"throttleReadBpsDevice": [{"major": 7, "minor": 0, "rate": 7}]});
+        record_block_io(&mut r, Some(&numbers), &given);
+        assert_eq!(r.blkio_device_read_bps.len(), 1);
+        assert_eq!(r.blkio_device_read_bps[0].path, "/dev/vanished");
+        assert_eq!(r.blkio_device_read_bps[0].rate, 7);
+    }
+
+    #[test]
+    fn an_update_checks_its_unified_files() {
+        let spec = |file: &str| UpdateSpec {
+            unified: [(file.to_string(), "1".to_string())].into(),
+            ..Default::default()
+        };
+        assert!(Update::of(&spec("memory.high")).is_ok());
+        for file in ["cgroup.max.descendants", "../memory.max", "hugetlb.2MB.max"] {
+            let Err(e) = Update::of(&spec(file)) else {
+                panic!("{file} must be refused");
+            };
+            assert_eq!(e.status.as_u16(), 400, "{file}");
+            assert!(e.message.contains(file), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn a_limit_of_an_update_drops_the_unified_file_it_replaces() {
+        let update = UpdateSpec {
+            memory: Some(1 << 20),
+            cpu_quota: Some(5000),
+            unified: [("cpu.max".to_string(), "max 100000".to_string())].into(),
+            ..Default::default()
+        };
+        // (cpu.max is given by the update itself: it stays)
+        let patch = Update::of(&update).unwrap().resources_patch();
+        assert_eq!(lifecycle::kept(&patch, "memory.max", "5"), None);
+        assert!(lifecycle::kept(&patch, "cpu.max", "max 100000").is_some());
     }
 
     fn health(f: impl FnOnce(&mut UpdateHealth)) -> UpdateHealth {
