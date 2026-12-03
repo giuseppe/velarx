@@ -1387,7 +1387,9 @@ impl OciRuntime {
         // between says that the container does not exist while the directory is
         // still there: the other delete is waited for, a little.
         let said = String::from_utf8_lossy(&output.stderr).to_lowercase();
-        if !output.status.success() && said.contains("does not exist") {
+        // (a delete that is not forced does not meet another one: it is the
+        // user's, and a container that is not there is what it says)
+        if force && !output.status.success() && said.contains("does not exist") {
             for _ in 0..40 {
                 if !self.keeps(id) {
                     break;
