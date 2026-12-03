@@ -1012,3 +1012,32 @@ deep_kept () {
     umount "$vdir/sub"
     sh_ volume rm -f pins > /dev/null 2>&1
 }
+
+@test "a namespace made while a pin exists keeps copies of it: the host is not touched and the removal of the container ends them" {
+    skip_unless_root
+    sh_ volume create pinm > /dev/null
+    vdir=$(sh_ volume inspect -f '{{.Mountpoint}}' pinm)
+    mkdir -p "$vdir/sub"
+    mount --bind "$vdir/sub" "$vdir/sub"
+    mount --make-rshared "$vdir/sub"
+    sh_ container create --name pinm-c -v "$vdir/sub:/d:rshared" "$IMAGE" sleep 100 > /dev/null
+    cid=$(id_of pinm-c)
+    sh_ container start pinm-c > /dev/null 2>&1
+    # a namespace that is made now copies the mounts the container has made
+    unshare -m --propagation slave sleep 300 &
+    holder=$!
+    sleep 1
+    mkdir "$vdir/sub/op"
+    mount -t tmpfs t "$vdir/sub/op"
+    sh_ container stop -t 0 pinm-c > /dev/null 2>&1
+    # (what such a namespace holds until the container is removed is a copy of
+    # the tree of mounts as it was made: the kernel copies the mounts of a
+    # namespace into a new one, and nothing the monitor does reaches them)
+    check "the host's mount stays" 1 "$(mountpoint -q "$vdir/sub/op" && echo 1)"
+    sh_ container rm -f pinm-c > /dev/null 2>&1
+    check "the removal of the container ends the copies" 0 "$(nsenter -t $holder -m grep -c "/$cid/pin" /proc/self/mountinfo)"
+    kill $holder
+    umount "$vdir/sub/op"
+    umount "$vdir/sub"
+    sh_ volume rm -f pinm > /dev/null 2>&1
+}

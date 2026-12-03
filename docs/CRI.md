@@ -340,8 +340,11 @@ directories are the operator's.  Done that way:
   is refused.
 
 The mount points of the pins are in directories of the bundle (`pin`, `subvol`)
-that are private mounts of their own, so nothing of a pin reaches another
-namespace, and the monitor never unmounts or changes the propagation of a
+that are private mounts of their own, so a namespace that exists when the pin is
+mounted (a service, another monitor) gets no copy of it.  A namespace made
+while a pin exists is a copy of the mounts of its parent as they are then, the
+pin and what is below it included, and keeps them after the stop (a copy in a
+namespace cannot change the host's mounts, and the monitor does not reach it); they end when the container is removed.  The monitor never unmounts or changes the propagation of a
 mount point that is a link (a `no-dereference` pin is one, with the text the
 volume gave it).  At the end of a mount of a pin, whether the container stops, restarts or the
 monitor is killed and the engine cleans up what it left, the pin and everything
