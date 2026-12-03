@@ -1249,6 +1249,19 @@ fn random_name() -> String {
     )
 }
 
+/// The name of the anonymous volume of `target` that the create of
+/// `container` makes: the same one each time the container is made again
+/// with its id, as a preview that NRI plugins see and the creation after
+/// their answers do (the mount source is in the spec they are shown).
+fn anonymous_name(container: &str, target: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(container.as_bytes());
+    hash.update([0]);
+    hash.update(target.as_bytes());
+    hex::encode(hash.finalize())
+}
+
 impl VolumeService {
     /// The directory of the volumes the service made.
     pub fn volumes_dir(&self) -> &Path {
@@ -1291,6 +1304,18 @@ impl VolumeService {
     /// The lock file of the volumes.
     pub fn lock_path(&self) -> &Path {
         &self.lock
+    }
+
+    /// The anonymous volume `name` of a create of `container` that an earlier
+    /// create of the same id left (a rollback that could not remove it), when
+    /// nothing is in it and no container uses it: the create goes on with it,
+    /// and removes it again if it fails.  (Creates run one at a time, and the
+    /// name is that of the id, so one that is used is a container's.)
+    async fn left_over(&self, name: Option<&str>) -> Option<Volume> {
+        let v = self.get(name?).await.ok()?;
+        let empty = fs::read_dir(&v.mountpoint).is_ok_and(|mut d| d.next().is_none());
+        let unused = self.users(&v.name).await.is_ok_and(|u| u.is_empty());
+        (v.state.anonymous && empty && unused).then_some(v)
     }
 
     /// Hold the lock shared: a change of a volume is not seen half done.
@@ -1732,13 +1757,19 @@ impl VolumeService {
                 let name = match spec.source.clone() {
                     Some(n) => n,
                     None => {
-                        let v = self
-                            .create_with(CreateVolume {
-                                anonymous: true,
-                                container: container.map(str::to_string),
-                                ..Default::default()
-                            })
-                            .await?;
+                        let name = container.map(|c| anonymous_name(c, &spec.target));
+                        let v = match self.left_over(name.as_deref()).await {
+                            Some(v) => v,
+                            None => {
+                                self.create_with(CreateVolume {
+                                    name,
+                                    anonymous: true,
+                                    container: container.map(str::to_string),
+                                    ..Default::default()
+                                })
+                                .await?
+                            }
+                        };
                         spec.source = Some(v.name.clone());
                         created = true;
                         v.name
@@ -2993,6 +3024,81 @@ mod tests {
         );
         // Removing a volume that is in use is refused without force.
         assert!(svc.users("vol").await.unwrap().is_empty());
+    }
+
+    /// The anonymous volume of a container's target has the name that the
+    /// container and the target give, so that a preview and the create
+    /// after it make the same mount (the source is in the spec NRI plugins
+    /// are shown); another container or target has another name.
+    #[tokio::test]
+    async fn an_anonymous_volume_is_named_for_its_container_and_target() {
+        let (svc, _dir) = service().await;
+        let (cfg, _) = svc
+            .resolve_mount_new(volume("/anon"), Some("c"))
+            .await
+            .unwrap();
+        let name = cfg.volume.unwrap();
+        assert_eq!(name, anonymous_name("c", "/anon"));
+        assert_eq!(name.len(), 64);
+        assert!(name.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(name, anonymous_name("c", "/other"));
+        assert_ne!(name, anonymous_name("d", "/anon"));
+        // (made again, as after a rollback that left it: the same volume)
+        let (again, _) = svc
+            .resolve_mount_new(volume("/anon"), Some("c"))
+            .await
+            .unwrap();
+        assert_eq!(again.volume.as_deref(), Some(name.as_str()));
+        // (not one a container uses: refused)
+        let config = crate::container::ContainerConfig {
+            id: "c".into(),
+            mounts: vec![MountConfig {
+                volume: Some(name.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        svc.db
+            .insert_container(&velarx_db::ContainerRecord {
+                id: "c".into(),
+                config: serde_json::to_string(&config).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let e = svc
+            .resolve_mount_new(volume("/anon"), Some("c"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, VolumeError::AlreadyExists(_)), "{e}");
+        svc.db.delete_container("c").await.unwrap();
+        // (nor a volume of the user's that has the name)
+        svc.remove(&name, true).await.unwrap();
+        svc.create(&name, VolumeDriver::Local, HashMap::new(), HashMap::new())
+            .await
+            .unwrap();
+        let e = svc
+            .resolve_mount_new(volume("/anon"), Some("c"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, VolumeError::AlreadyExists(_)), "{e}");
+        svc.remove(&name, true).await.unwrap();
+        let (again, _) = svc
+            .resolve_mount_new(volume("/anon"), Some("c"))
+            .await
+            .unwrap();
+        assert_eq!(again.volume.as_deref(), Some(name.as_str()));
+        // (nor one with something in it)
+        std::fs::write(svc.volume_path(&name).join(VOLUME_DATA).join("f"), "x").unwrap();
+        let e = svc
+            .resolve_mount_new(volume("/anon"), Some("c"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, VolumeError::AlreadyExists(_)), "{e}");
+        // (without a container, as ever, a name of its own each time)
+        let (a, _) = svc.resolve_mount_new(volume("/anon"), None).await.unwrap();
+        let (b, _) = svc.resolve_mount_new(volume("/anon"), None).await.unwrap();
+        assert_ne!(a.volume, b.volume);
     }
 
     #[test]
