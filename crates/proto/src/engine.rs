@@ -55,6 +55,7 @@
 )]
 
 use crate::health::OnFailure;
+use crate::hides;
 use crate::pod::{PodAction, PodResources, RestartPolicy};
 use crate::retry::Retry;
 use crate::system::{
@@ -1664,20 +1665,6 @@ impl EngineError {
             None => None,
         }
     }
-}
-
-/// Whether `c` hides text or turns it round: the marks and embeddings of
-/// Unicode that change the direction of a text or are not seen (the Arabic
-/// letter mark, the zero width ones, the word joiner and the invisible
-/// operators, the soft hyphen, the Mongolian vowel separator, the interlinear
-/// annotation marks, the tags, the byte order mark).  The joiner of an emoji
-/// sequence and the variation selectors are shown: a name with one is a name.
-fn hides(c: char) -> bool {
-    matches!(c,
-        '\u{00ad}' | '\u{061c}' | '\u{180e}'
-        | '\u{200b}'..='\u{200c}' | '\u{200e}'..='\u{200f}'
-        | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
-        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
 /// `text` as it is printed for a person: the control characters (C0 but a

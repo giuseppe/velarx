@@ -376,10 +376,19 @@ impl ImageError {
 
 /// Text that comes from a registry or an image (error bodies, file names)
 /// ends up in messages shown on a terminal: control characters, which could
-/// carry escape sequences, are made visible.
+/// carry escape sequences, are made visible, and so are the characters that
+/// reorder a text or are not seen (a right-to-left override, a zero width
+/// space: [`velarx_proto::hides`]), which make a name read as
+/// another.
 pub fn printable(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+        .map(|c| {
+            if c.is_control() || velarx_proto::hides(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -553,5 +562,34 @@ mod status_tests {
         assert!(by(FailureClass::Forbidden).is_refusal());
         let e = ImageError::transfer_of("dir", "sha256:x", FailureClass::Invalid, "bad");
         assert_eq!(e.to_string(), "dir: sha256:x: bad");
+    }
+
+    /// A registry's text cannot hide what it says: the control characters
+    /// and the characters that reorder or hide a text are written as the
+    /// replacement character, the others stay.
+    #[test]
+    fn printable_text_has_no_control_nor_bidi_nor_invisible_characters() {
+        assert_eq!(printable("a\u{1b}[31mb\n"), "a\u{fffd}[31mb\u{fffd}");
+        for hidden in [
+            '\u{202e}',
+            '\u{2066}',
+            '\u{200b}',
+            '\u{200f}',
+            '\u{2060}',
+            '\u{feff}',
+            '\u{e0041}',
+            '\u{061c}',
+            '\u{00ad}',
+        ] {
+            assert_eq!(
+                printable(&format!("x{hidden}y")),
+                "x\u{fffd}y",
+                "{hidden:?}"
+            );
+        }
+        assert_eq!(
+            printable("été \u{1f468}\u{200d}\u{1f469}"),
+            "été \u{1f468}\u{200d}\u{1f469}"
+        );
     }
 }
