@@ -423,16 +423,21 @@ impl<W: Write> TreeWriter<'_, W> {
 /// `to_dir`: its content, mode and owner (what a hard link to it between two
 /// file systems cannot be).
 fn copy_in_place(from_dir: &OwnedFd, from: &OsStr, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
+    // (named, not read: a fifo or a device that a process of a container put in
+    // the place of the file is not opened, which would wait for a writer)
     let source = openat(
         from_dir,
         from,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
     copy_open(source, to_dir, to)
 }
 
-/// [`copy_in_place`] of the file open as `source`.
+/// [`copy_in_place`] of the file named by `source` (an `O_PATH` descriptor): a
+/// regular file, checked before anything is opened for reading (and opened by
+/// the descriptor, so that what was checked is what is read, without waiting for
+/// a writer), with its content, mode, owner, times and extended attributes.
 fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
     let st = fstat(&source)?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
@@ -440,6 +445,7 @@ fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
             "a hard link to what is not a regular file",
         ));
     }
+    let readable = reopen(&source, &st, OFlags::RDONLY | OFlags::NONBLOCK)?;
     let dest = openat(
         to_dir,
         to,
@@ -447,17 +453,64 @@ fn copy_open(source: OwnedFd, to_dir: &OwnedFd, to: &OsStr) -> io::Result<()> {
         Mode::from_raw_mode(0o600),
     )?;
     io::copy(
-        &mut std::fs::File::from(source),
+        &mut std::fs::File::from(readable),
         &mut std::fs::File::from(dest.try_clone()?),
     )?;
-    fchmod(&dest, Mode::from_raw_mode(st.st_mode & 0o7777))?;
-    // (the owner when it may be given; a copy that is the user's is not an error)
+    // (the owner first: a change of owner clears the set-user-ID and set-group-ID
+    // bits and the capabilities of a file, and then the rest is put back; the
+    // owner when it may be given, a copy that is the user's is not an error)
     let _ = fchown(
         &dest,
         Some(Uid::from_raw(st.st_uid)),
         Some(Gid::from_raw(st.st_gid)),
     );
+    fchmod(&dest, Mode::from_raw_mode(st.st_mode & 0o7777))?;
+    copy_xattrs(&source, &dest);
+    futimens(
+        &dest,
+        &Timestamps {
+            last_access: Timespec {
+                tv_sec: st.st_atime as _,
+                tv_nsec: st.st_atime_nsec as _,
+            },
+            last_modification: Timespec {
+                tv_sec: st.st_mtime as _,
+                tv_nsec: st.st_mtime_nsec as _,
+            },
+        },
+    )?;
     Ok(())
+}
+
+/// The extended attributes of the file `from` (`user.*` and
+/// `security.capability`: the others are the host's) on the file `to`, as far
+/// as the file system and the privileges of the process allow.
+fn copy_xattrs(from: &OwnedFd, to: &OwnedFd) {
+    let (src, dst) = (
+        velarx_sys::fd::proc_path(from),
+        velarx_sys::fd::proc_path(to),
+    );
+    let Ok(len) = rustix::fs::listxattr(&src, &mut [0u8; 0][..]) else {
+        return;
+    };
+    let mut names = vec![0u8; len];
+    let Ok(len) = rustix::fs::listxattr(&src, &mut names) else {
+        return;
+    };
+    for name in names[..len].split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        if !(name.starts_with(b"user.") || name == b"security.capability") {
+            continue;
+        }
+        let name = OsStr::from_bytes(name);
+        let Ok(size) = rustix::fs::getxattr(&src, name, &mut [0u8; 0][..]) else {
+            continue;
+        };
+        let mut value = vec![0u8; size];
+        if let Ok(size) = rustix::fs::getxattr(&src, name, &mut value) {
+            let _ =
+                rustix::fs::setxattr(&dst, name, &value[..size], rustix::fs::XattrFlags::empty());
+        }
+    }
 }
 
 /// What a copy out of the root of a container leaves out of it, as podman's
@@ -1129,10 +1182,12 @@ pub fn extract_with<R: Read>(
                         })?
                         .into_owned();
                     let target = entry_path(&target, &opts.rename)?;
+                    // (named first: a fifo or a device put in the place of the
+                    // file while the archive is extracted is not opened)
                     let source = rustix::fs::openat2(
                         base,
                         &target,
-                        OFlags::RDONLY | OFlags::CLOEXEC,
+                        OFlags::PATH | OFlags::CLOEXEC,
                         Mode::empty(),
                         ResolveFlags::BENEATH
                             | ResolveFlags::NO_SYMLINKS
@@ -1994,6 +2049,145 @@ mod tests {
                 assert_eq!(std::fs::metadata(base.join("vol/b")).unwrap().nlink(), 1);
                 let links = std::fs::metadata(base.join("c")).unwrap().nlink();
                 assert_eq!(links, if layer { 2 } else { 1 }, "{layer}");
+            }
+        });
+    }
+
+    /// The extraction of the entry of a hard link does not wait for a writer:
+    /// a fifo (or a device) that a process of the container put in the place of
+    /// the file it names is not opened, in a copy and in a layer across two
+    /// file systems.  The test ends in a few seconds, not in never.
+    #[test]
+    fn a_hard_link_to_a_fifo_or_a_device_does_not_hang() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::{mount, MountFlags};
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            for layer in [false, true] {
+                for device in [false, true] {
+                    let d = tempfile::tempdir().unwrap();
+                    let base = d.path().join("root");
+                    std::fs::create_dir_all(base.join("vol")).unwrap();
+                    mount("t", base.join("vol"), "tmpfs", MountFlags::empty(), None).unwrap();
+                    let (kind, rdev) = match device {
+                        false => (FileType::Fifo, 0),
+                        true => (FileType::CharacterDevice, rustix::fs::makedev(1, 3)),
+                    };
+                    // (a device only where this process may make one)
+                    if let Err(e) = rustix::fs::mknodat(
+                        rustix::fs::CWD,
+                        base.join("a"),
+                        kind,
+                        Mode::from_raw_mode(0o644),
+                        rdev,
+                    ) {
+                        assert!(device, "{e}");
+                        continue;
+                    }
+                    let mut b = tar::Builder::new(Vec::new());
+                    for name in ["vol/b", "c"] {
+                        let mut l = tar::Header::new_gnu();
+                        l.set_entry_type(tar::EntryType::Link);
+                        l.set_size(0);
+                        b.append_link(&mut l, name, "a").unwrap();
+                    }
+                    let tar = b.into_inner().unwrap();
+                    let (done, wait) = mpsc::channel();
+                    let at = base.clone();
+                    std::thread::spawn(move || {
+                        let fd = dir_fd(&at);
+                        let opts = ExtractOptions {
+                            layer,
+                            ..Default::default()
+                        };
+                        let r = extract_with(&tar[..], fd.as_fd(), &opts, &|_, _| Ok(()));
+                        let _ = done.send(r.map(|s| s.len()).map_err(|e| e.to_string()));
+                    });
+                    let r = wait
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("the extraction waits for a writer of a fifo");
+                    // (a copy skips both entries; a layer links `c` and cannot copy
+                    // a fifo across file systems)
+                    if !layer {
+                        assert_eq!(r, Ok(2), "{device}");
+                    }
+                    assert!(!base.join("vol/b").exists(), "{layer} {device}");
+                }
+            }
+        });
+    }
+
+    /// The copy of a file that cannot be a link has its mode with the
+    /// set-user-ID bit, its times and its attributes.
+    #[test]
+    fn the_copy_of_a_hard_link_keeps_the_mode_the_times_and_the_attributes() {
+        velarx_base::testing::in_child(|| {
+            use rustix::mount::{mount, MountFlags};
+            use std::os::unix::fs::MetadataExt;
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            let d = tempfile::tempdir().unwrap();
+            let base = d.path().join("root");
+            std::fs::create_dir_all(base.join("vol")).unwrap();
+            mount("t", base.join("vol"), "tmpfs", MountFlags::empty(), None).unwrap();
+            let a = base.join("a");
+            std::fs::write(&a, "data").unwrap();
+            std::fs::set_permissions(&a, std::os::unix::fs::PermissionsExt::from_mode(0o4755))
+                .unwrap();
+            let when = Timespec {
+                tv_sec: 1000,
+                tv_nsec: 0,
+            };
+            futimens(
+                &dir_fd(&a.parent().unwrap().to_path_buf()).as_fd(),
+                &Timestamps {
+                    last_access: when,
+                    last_modification: when,
+                },
+            )
+            .ok();
+            let f = openat(rustix::fs::CWD, &a, OFlags::RDONLY, Mode::empty()).unwrap();
+            futimens(
+                &f,
+                &Timestamps {
+                    last_access: when,
+                    last_modification: when,
+                },
+            )
+            .unwrap();
+            let have_xattr =
+                rustix::fs::setxattr(&a, "user.k", b"v", rustix::fs::XattrFlags::empty()).is_ok();
+            let mut b = tar::Builder::new(Vec::new());
+            let mut l = tar::Header::new_gnu();
+            l.set_entry_type(tar::EntryType::Link);
+            l.set_size(0);
+            b.append_data(&mut tar::Header::new_gnu(), "a", &b""[..])
+                .ok();
+            b.append_link(&mut l, "vol/b", "a").unwrap();
+            let tar = b.into_inner().unwrap();
+            // (the file exists already: the tar names it without writing it)
+            let tar = {
+                let mut b = tar::Builder::new(Vec::new());
+                let mut l = tar::Header::new_gnu();
+                l.set_entry_type(tar::EntryType::Link);
+                l.set_size(0);
+                b.append_link(&mut l, "vol/b", "a").unwrap();
+                let _ = &tar;
+                b.into_inner().unwrap()
+            };
+            let fd = dir_fd(&base);
+            extract(&tar[..], fd.as_fd(), &ExtractOptions::default()).unwrap();
+            let m = std::fs::metadata(base.join("vol/b")).unwrap();
+            assert_eq!(m.mode() & 0o7777, 0o4755, "set-user-ID kept");
+            assert_eq!(m.mtime(), 1000, "mtime kept");
+            if have_xattr {
+                let mut v = [0u8; 8];
+                let n = rustix::fs::getxattr(base.join("vol/b"), "user.k", &mut v[..]).unwrap();
+                assert_eq!(&v[..n], b"v");
             }
         });
     }
