@@ -2074,6 +2074,8 @@ pub(crate) mod tests {
             hints: true,
             min_speed: Default::default(),
             scheme: None,
+            by_digest: None,
+            tag: None,
         }
     }
 

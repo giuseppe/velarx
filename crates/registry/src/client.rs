@@ -393,7 +393,8 @@ impl RegistryClient {
                     allow_private: spec.allow_private,
                     // (what the spec has is what the endpoint is given)
                     command_line: false,
-                    by_digest: None,
+                    by_digest: spec.by_digest,
+                    tag: spec.tag.clone(),
                 },
                 certs: spec.certs.clone(),
                 mount_from: None,
@@ -1775,9 +1776,22 @@ impl RegistryClient {
     ) -> ImageResult<Result<(Bytes, Digest), ImageError>> {
         let mut last = Err(ImageError::Registry("no endpoint".into()));
         for endpoint in t.chain() {
-            // a tag is not what a mirror for digests is asked by
+            // the tag of the image is not what a mirror for digests is asked
+            // by; another tag (the cosign tag of a signature, the tag of the
+            // referrers) is not the image's, the mirror would answer it with
+            // the image, and is not asked
             let asked = match &endpoint.endpoint.by_digest {
-                Some(d) if manifest_reference(reference)?.is_none() => d.to_string(),
+                Some(d) if manifest_reference(reference)?.is_none() => {
+                    if endpoint.endpoint.tag.as_deref() != Some(reference) {
+                        debug!(
+                            "{} serves digests only: not asked for the tag {}",
+                            endpoint.endpoint.host,
+                            printable(reference)
+                        );
+                        continue;
+                    }
+                    d.to_string()
+                }
                 _ => reference.to_string(),
             };
             match self.fetch_manifest_from(endpoint, &asked).await {
@@ -3279,6 +3293,61 @@ mod tests {
         addr.to_string()
     }
 
+    /// A registry that serves `MANIFEST` for every reference and notes the
+    /// references asked.
+    async fn noting_registry() -> (String, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let noted = asked.clone();
+        let app = Router::new().route(
+            "/v2/r/manifests/:reference",
+            get(move |axum::extract::Path(r): axum::extract::Path<String>| {
+                noted.lock().unwrap().push(r);
+                async { MANIFEST }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr.to_string(), asked)
+    }
+
+    /// A mirror for digests only is asked for the tag of the image by the
+    /// digest, and not at all for another tag (the cosign tag of a
+    /// signature): it would answer that tag with the manifest of the image,
+    /// and the registry, which has the signature, would not be asked.
+    #[tokio::test]
+    async fn test_a_mirror_for_digests_is_not_asked_for_a_tag_that_is_not_the_images() {
+        let (registry, registry_asked) = noting_registry().await;
+        let (mirror, mirror_asked) = noting_registry().await;
+        let conf = format!(
+            "[[registry]]\nlocation = \"{registry}\"\ninsecure = true\n\n[[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\npull-from-mirror = \"digest-only\"\n"
+        );
+        let client = RegistryClient::with_config(
+            TransportConfig {
+                registries: super::super::config::RegistriesConfig::parse(&conf).unwrap(),
+                certs_dirs: vec![],
+                tls_verify: true,
+            },
+            AuthConfig::default(),
+        );
+        // (the tag stays with a sha512: the mirror is asked by the digest)
+        let digest = Digest::of(Algorithm::Sha512, MANIFEST);
+        let named = ImageReference::parse(&format!("{registry}/r:latest@{digest}")).unwrap();
+        let t = client.target(&named).unwrap();
+        assert_eq!(t.chain().count(), 2);
+        client.fetch_manifest(&t, "latest").await.unwrap();
+        assert_eq!(*mirror_asked.lock().unwrap(), [digest.to_string()]);
+        assert!(registry_asked.lock().unwrap().is_empty());
+        let sig = format!("sha512-{}.sig", &digest.hex()[..64]);
+        client.fetch_manifest(&t, &sig).await.unwrap();
+        assert_eq!(
+            mirror_asked.lock().unwrap().len(),
+            1,
+            "the mirror is not asked"
+        );
+        assert_eq!(*registry_asked.lock().unwrap(), [sig]);
+    }
+
     /// The body of a refusal ends with a line end, and a long one is cut
     /// in the middle of a character: neither is a character of the text.
     #[test]
@@ -4763,6 +4832,8 @@ mod tests {
             hints: false,
             min_speed: Default::default(),
             scheme: None,
+            by_digest: None,
+            tag: None,
         }
     }
 

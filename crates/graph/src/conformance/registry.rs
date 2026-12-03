@@ -311,6 +311,8 @@ impl Registry {
             hints: false,
             min_speed: Default::default(),
             scheme: None,
+            by_digest: None,
+            tag: None,
         };
         let (fetch_client, _) = RegistryClient::from_specs(&[spec]).unwrap();
         let pull = velarx_config::PullConfig {

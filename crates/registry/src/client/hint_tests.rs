@@ -184,6 +184,8 @@ fn spec(host: &str, hint: Option<Hint>) -> EndpointSpec {
         hints: true,
         min_speed: Default::default(),
         scheme: None,
+        by_digest: None,
+        tag: None,
     }
 }
 

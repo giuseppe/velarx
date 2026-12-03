@@ -103,6 +103,7 @@ impl TransportConfig {
                 allow_private: e.allow_private,
                 command_line: matches!(e.creds, velarx_endpoint_core::Creds::CommandLine),
                 by_digest: digest.filter(|_| e.by_digest).copied(),
+                tag: None,
             })
             .collect())
     }
@@ -123,6 +124,11 @@ pub struct Endpoint {
     /// tag: a mirror for digests only, which does not serve what it
     /// cannot be checked of
     pub by_digest: Option<Digest>,
+    /// The tag of `NAME:TAG@sha512:D` (`locator_tag`): the one tag that
+    /// `by_digest` stands for.  Any other tag (the cosign tag of a
+    /// signature, the tag of the referrers) is not the image's, and a mirror
+    /// for digests only is not asked for it
+    pub tag: Option<String>,
 }
 
 /// Read the file of a certificate or a key of `certs.d`.
@@ -395,6 +401,14 @@ pub struct EndpointSpec {
     /// not probed again (ignored for an endpoint that is not insecure)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scheme: Option<Scheme>,
+    /// A mirror for digests only (`Endpoint::by_digest`): the manifest of
+    /// the image is asked of it by this digest
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_digest: Option<Digest>,
+    /// With `by_digest`, the tag of the image (`Endpoint::tag`): the only
+    /// tag the endpoint is asked for
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
 }
 
 /// The configuration and the credentials of the registries: the endpoints
@@ -526,7 +540,8 @@ impl Resolver {
             mirrors,
         )?;
         let mut targets = Vec::new();
-        for endpoint in endpoints {
+        for mut endpoint in endpoints {
+            endpoint.tag = image_ref.locator_tag.clone();
             let certs = match &self.certs {
                 Some(raw) => raw.clone(),
                 None => load_host_certs(&self.config.certs_dirs, &endpoint.host).map_err(|e| {
@@ -563,6 +578,8 @@ impl Resolver {
                     hints: self.store.is_some(),
                     min_speed: self.speed,
                     scheme: None,
+                    by_digest: e.endpoint.by_digest,
+                    tag: e.endpoint.tag.clone(),
                 })
             })
             .collect()
