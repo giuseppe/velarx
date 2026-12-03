@@ -306,6 +306,117 @@ async fn test_a_signed_push_is_pulled_under_a_sigstore_policy() {
     assert_eq!(attachments(&a.reg, &pushed.digest).unwrap().layers.len(), 2);
 }
 
+/// What a cosign tag signature becomes as a referrer: the manifest of the
+/// artifact is in the registry (not listed).
+fn make_referrer(
+    reg: &Registry,
+    subject: &Digest,
+    layer: &velarx_types::OciDescriptor,
+) -> (String, Vec<u8>) {
+    use velarx_signature::referrers::{artifact_for, Layer, Subject, MANIFEST_MEDIA_TYPE};
+    let size = reg.blobs.lock().unwrap()[&format!("manifest:{subject}")].len();
+    let (bytes, digest) = artifact_for(
+        &Subject {
+            media_type: MANIFEST_MEDIA_TYPE.into(),
+            digest: subject.to_string(),
+            size: size as u64,
+        },
+        &Layer {
+            media_type: layer.media_type.clone(),
+            digest: layer.digest.to_string(),
+            size: layer.size as u64,
+            annotations: layer.annotations.clone().into_iter().collect(),
+        },
+    )
+    .unwrap();
+    reg.blobs
+        .lock()
+        .unwrap()
+        .insert(format!("manifest:{digest}"), bytes.clone());
+    (digest, bytes)
+}
+
+/// An image whose only signature is an OCI referrer is accepted by a
+/// sigstoreSigned policy, whether the registry serves the referrers endpoint
+/// or has only the tag schema index; with no signature, or with
+/// use-sigstore-attachments unset, it is refused.
+#[tokio::test]
+async fn test_a_signature_that_is_only_a_referrer_is_accepted_by_the_policy() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let dirs = Dirs::new();
+    let a = source(&dirs).await;
+    dirs.allow(&a.host, "copy");
+    let pushed = a
+        .service
+        .push_with_client(
+            &a.client(),
+            &format!("{}/test:latest", a.host),
+            &PushOptions {
+                destination: Some(format!("{}/copy:v1", a.host)),
+                sign: Some(signer()),
+                ..PushOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    let layer = attachments(&a.reg, &pushed.digest).unwrap().layers[0].clone();
+    // (the signature moves from the cosign tag to a referrer)
+    let sig_tag = tag_of(&pushed.digest.to_string());
+    let sig_manifest = a.reg.blobs.lock().unwrap().remove(&sig_tag).unwrap();
+    let name = format!("{}/copy:v1", a.host);
+    let e = pulled(&a.host, &dirs, &name).await.unwrap_err().to_string();
+    assert!(e.contains("Source image rejected"), "{e}");
+
+    let (digest, bytes) = make_referrer(&a.reg, &pushed.digest, &layer);
+    let index = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [{
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": digest,
+            "size": bytes.len(),
+            "artifactType": "application/vnd.dev.cosign.artifact.sig.v1+json",
+        }],
+    })
+    .to_string();
+    // the tag schema: the index is tagged with the digest
+    let tag_schema = format!("manifest:sha256-{}", pushed.digest.hex());
+    a.reg
+        .blobs
+        .lock()
+        .unwrap()
+        .insert(tag_schema.clone(), index.into_bytes());
+    pulled(&a.host, &dirs, &name).await.unwrap();
+
+    // the endpoint: the registry lists it
+    a.reg.blobs.lock().unwrap().remove(&tag_schema);
+    let e = pulled(&a.host, &dirs, &name).await.unwrap_err().to_string();
+    assert!(e.contains("Source image rejected"), "{e}");
+    a.reg.referrers_api.store(REFERRERS_SERVED, SeqCst);
+    pulled(&a.host, &dirs, &name).await.unwrap();
+
+    // the listing fails: the referrer is not found and that is no error of
+    // its own, the cosign tag still gives the signature
+    a.reg.referrers_api.store(REFERRERS_BROKEN, SeqCst);
+    let e = pulled(&a.host, &dirs, &name).await.unwrap_err().to_string();
+    assert!(e.contains("Source image rejected"), "{e}");
+    a.reg.blobs.lock().unwrap().insert(sig_tag, sig_manifest);
+    pulled(&a.host, &dirs, &name).await.unwrap();
+
+    // without use-sigstore-attachments nothing is looked for
+    a.reg.referrers_api.store(REFERRERS_SERVED, SeqCst);
+    a.reg
+        .blobs
+        .lock()
+        .unwrap()
+        .remove(&tag_of(&pushed.digest.to_string()));
+    let before = a.reg.logged("GET-REFERRERS");
+    std::fs::write(dirs.dir.path().join("registries.d/e.yaml"), "docker: {}\n").unwrap();
+    let e = pulled(&a.host, &dirs, &name).await.unwrap_err().to_string();
+    assert!(e.contains("Source image rejected"), "{e}");
+    assert_eq!(a.reg.logged("GET-REFERRERS"), before);
+}
+
 #[tokio::test]
 async fn test_a_signed_push_without_a_place_for_the_signature_fails_first() {
     let dirs = Dirs::new();

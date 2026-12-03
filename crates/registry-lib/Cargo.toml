@@ -46,6 +46,8 @@ base64.workspace = true
 [dev-dependencies]
 velarx-storage = { path = "../storage", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util", "net", "rt-multi-thread", "macros"] }
+# what a test says at the debug level
+tracing-subscriber = { workspace = true, features = ["std", "fmt"] }
 
 [lints]
 workspace = true

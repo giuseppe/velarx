@@ -5489,6 +5489,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "velarx-base",
  "velarx-config",
  "velarx-content",

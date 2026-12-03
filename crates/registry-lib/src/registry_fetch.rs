@@ -1634,7 +1634,7 @@ mod tests {
     /// reference with no digest is refused.
     #[tokio::test]
     async fn the_sigstore_attachment_of_a_manifest_is_its_signature() {
-        use crate::net::proto::{read_bytes, read_header, write_data, write_frame, Kind};
+        use crate::net::proto::Kind;
         use base64::Engine;
         let payload = br#"{"critical":{}}"#.to_vec();
         let layer = Digest::of(velarx_types::digest::Algorithm::Sha256, &payload);
@@ -1660,18 +1660,24 @@ mod tests {
         )
         .unwrap();
         let signed = payload.clone();
-        let pool = crate::net::pool::tests::pool_with(move |mut w| async move {
-            // (the manifest tagged `ALGO-HEX.sig`, then its layer)
-            write_data(&mut w, Kind::Data, &[], 0, 0, manifest.as_bytes())
-                .await
-                .unwrap();
-            write_frame(&mut w, Kind::Reply, b"{}", &[]).await.unwrap();
-            let next = read_header(&mut w, 0).await.unwrap();
-            read_bytes(&mut w, next.json_len).await.unwrap();
-            write_data(&mut w, Kind::Data, &[], 0, 0, &signed)
-                .await
-                .unwrap();
-            write_frame(&mut w, Kind::Reply, b"{}", &[]).await.unwrap();
+        // (no referrers endpoint and no tag schema index; then the manifest
+        // tagged `ALGO-HEX.sig`, and its layer)
+        let (pool, _) = crate::net::pool::tests::pool_answering(move |request| match request {
+            crate::net::proto::Request::Referrers { .. } => {
+                vec![(Kind::Reply, br#"{"served":false}"#.to_vec(), Vec::new())]
+            }
+            crate::net::proto::Request::Manifest { reference } if reference.ends_with(".sig") => {
+                crate::net::pool::tests::data_and_reply(manifest.as_bytes(), b"{}")
+            }
+            crate::net::proto::Request::Manifest { .. } => vec![(
+                Kind::Error,
+                br#"{"kind":"missing","status":404,"message":"no"}"#.to_vec(),
+                Vec::new(),
+            )],
+            crate::net::proto::Request::Blob { .. } => {
+                crate::net::pool::tests::data_and_reply(&signed, b"{}")
+            }
+            other => panic!("unexpected {other:?}"),
         })
         .await;
         let fetch = RegistryFetch::new(

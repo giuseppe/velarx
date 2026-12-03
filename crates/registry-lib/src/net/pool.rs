@@ -1972,18 +1972,18 @@ pub(crate) mod tests {
         pool
     }
 
-    fn reply() -> Vec<u8> {
+    pub(crate) fn reply() -> Vec<u8> {
         b"{}".to_vec()
     }
 
     /// The frames a worker sends for a request: its data, then its reply or
     /// error.
-    type Frames = Vec<(Kind, Vec<u8>, Vec<u8>)>;
+    pub(crate) type Frames = Vec<(Kind, Vec<u8>, Vec<u8>)>;
 
     /// A pool with one idle worker, a task of the test, that answers each
     /// request with the frames `answer` makes of it; the requests it got
     /// are kept.
-    async fn pool_answering(
+    pub(crate) async fn pool_answering(
         answer: impl Fn(&Request) -> Frames + Send + 'static,
     ) -> (Arc<Pool>, Arc<Mutex<Vec<Request>>>) {
         let pool = Pool::new(spawner(), Vec::new(), 2);
@@ -2013,9 +2013,9 @@ pub(crate) mod tests {
         (pool, asked)
     }
 
-    const INDEX: &[u8] = br#"{"schemaVersion":2,"manifests":[]}"#;
+    pub(crate) const INDEX: &[u8] = br#"{"schemaVersion":2,"manifests":[]}"#;
 
-    fn data_and_reply(body: &[u8], reply: &[u8]) -> Frames {
+    pub(crate) fn data_and_reply(body: &[u8], reply: &[u8]) -> Frames {
         vec![
             (Kind::Data, Vec::new(), body.to_vec()),
             (Kind::Reply, reply.to_vec(), Vec::new()),

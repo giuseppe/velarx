@@ -440,6 +440,10 @@ pub struct Registry {
     /// A blob (by its digest) that is not served as it is when it is sent
     /// whole.
     pub tamper: Mutex<Option<(String, Tamper)>>,
+    /// What `/referrers/DIGEST` does: [`REFERRERS_NONE`] (a 404, as a
+    /// registry that has only the referrers tag schema), [`REFERRERS_SERVED`]
+    /// or [`REFERRERS_BROKEN`] (a 500)
+    pub referrers_api: std::sync::atomic::AtomicU8,
 }
 
 /// What a server does to the body of a blob it sends whole.
@@ -830,6 +834,65 @@ pub async fn put_manifest(
         .into_response()
 }
 
+pub const REFERRERS_NONE: u8 = 0;
+pub const REFERRERS_SERVED: u8 = 1;
+pub const REFERRERS_BROKEN: u8 = 2;
+
+/// The index of the manifests whose `subject` is `digest`, of the artifact
+/// type asked, when the registry serves the endpoint.
+async fn serve_referrers(
+    State(reg): State<Arc<Registry>>,
+    axum::extract::Path((_name, digest)): axum::extract::Path<(String, String)>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+) -> Response {
+    reg.log
+        .lock()
+        .unwrap()
+        .push(format!("GET-REFERRERS {digest}"));
+    match reg.referrers_api.load(Ordering::SeqCst) {
+        REFERRERS_NONE => return StatusCode::NOT_FOUND.into_response(),
+        REFERRERS_BROKEN => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        _ => {}
+    }
+    let wanted = query
+        .as_deref()
+        .and_then(|q| q.strip_prefix("artifactType="))
+        .map(|t| t.replace("%2F", "/").replace("%2B", "+"));
+    let blobs = reg.blobs.lock().unwrap();
+    let mut seen = HashSet::new();
+    let mut manifests = Vec::new();
+    for (key, body) in blobs.iter() {
+        let Some(own) = key.strip_prefix("manifest:sha256:") else {
+            continue;
+        };
+        let Ok(m) = serde_json::from_slice::<serde_json::Value>(body) else {
+            continue;
+        };
+        if m["subject"]["digest"] != digest.as_str()
+            || wanted
+                .as_ref()
+                .is_some_and(|w| m["artifactType"] != w.as_str())
+            || !seen.insert(own.to_string())
+        {
+            continue;
+        }
+        manifests.push(serde_json::json!({
+            "mediaType": m["mediaType"],
+            "digest": format!("sha256:{own}"),
+            "size": body.len(),
+            "artifactType": m["artifactType"],
+        }));
+    }
+    (
+        [(
+            header::CONTENT_TYPE,
+            "application/vnd.oci.image.index.v1+json",
+        )],
+        serde_json::json!({"schemaVersion": 2, "manifests": manifests}).to_string(),
+    )
+        .into_response()
+}
+
 /// Let go of the `flock` of `file` before it is closed: a program that
 /// another thread of the test binary starts holds a copy of the descriptor
 /// until the program is executed, and the lock with it.
@@ -858,6 +921,7 @@ pub async fn start_registry() -> (String, Arc<Registry>) {
         trickle_ms: AtomicU64::new(0),
         served: AtomicU64::new(0),
         tamper: Mutex::new(None),
+        referrers_api: std::sync::atomic::AtomicU8::new(REFERRERS_NONE),
     });
     let app = Router::new()
         .route("/v2/", get(|| async { StatusCode::OK }))
@@ -901,6 +965,7 @@ pub async fn start_registry() -> (String, Arc<Registry>) {
             )
             .put(put_manifest),
         )
+        .route("/v2/:name/referrers/:digest", get(serve_referrers))
         .route("/v2/:name/blobs/uploads/", post(start_upload))
         .route(
             "/v2/:name/blobs/uploads/:id",
