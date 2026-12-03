@@ -16,6 +16,10 @@ teardown_file () {
 }
 
 teardown () {
+    # (the mounts and loop devices of a test that failed half way)
+    if [ -n "${FS_CLEANUP:-}" ]; then
+        eval "$FS_CLEANUP"
+    fi
     # (the scheduler a test changed for the whole host, back even when it
     # failed)
     if [ -n "${SCHED_RESTORE:-}" ]; then
@@ -1252,6 +1256,8 @@ deep_kept () {
 @test "a --rootfs is the same file system: another one in its place is refused, the same one on another loop device is not" {
     skip_unless_root
     command -v busybox > /dev/null && command -v losetup > /dev/null || skip "no busybox or losetup"
+    FS_LOOPS=
+    FS_CLEANUP='for d in "$WORKDIR"/fs-mnt-* "$WORKDIR"/fs-tmpfs "$WORKDIR"/fs-img-*/m*; do umount "$d" 2> /dev/null; done; for l in $FS_LOOPS; do losetup -d "$l" 2> /dev/null; done'
     for fs in ext4 xfs btrfs; do
         command -v "mkfs.$fs" > /dev/null || continue
         img=$WORKDIR/fs-img-$fs
@@ -1288,6 +1294,7 @@ deep_kept () {
         # the same image again, on another loop device (another minor)
         umount "$m"
         spare=$(losetup -f --show "$img/b")
+        FS_LOOPS="$FS_LOOPS $spare"
         mount -o loop "$img/a" "$m"
         out=$(sh_ container start -a "pinf-$fs" 2>&1)
         check "$fs: the same file system on another loop device is accepted" "image a" "$out"
