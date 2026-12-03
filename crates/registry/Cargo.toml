@@ -62,6 +62,8 @@ tokio = { workspace = true, features = ["test-util", "rt-multi-thread", "macros"
 axum = { workspace = true, features = ["tokio", "http1", "query"] }
 # the certificates of the tests of an HTTPS registry
 openssl.workspace = true
+# what a test says at the debug level
+tracing-subscriber = { workspace = true, features = ["std", "fmt"] }
 
 [lints]
 workspace = true

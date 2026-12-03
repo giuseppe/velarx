@@ -33,7 +33,7 @@ use tracing::{debug, info};
 use velarx_send_core as send_core;
 use velarx_send_core::{Action, Answer, Event, Request, Why};
 use velarx_types::digest::{Algorithm, Digest};
-use velarx_types::{ImageError, ImageReference, ImageResult, OciManifest};
+use velarx_types::{printable, ImageError, ImageReference, ImageResult, OciManifest};
 
 /// What stays as it is in a value of a URL query: the unreserved characters
 /// of RFC 3986.
@@ -1394,6 +1394,186 @@ impl RegistryClient {
         )?))
     }
 
+    /// The referrers of the manifest `digest` of the repository of T, of the
+    /// `artifact_type` asked (a registry may ignore it): the `manifests` of
+    /// every page (the `Link` to the next one, a page of the same listing
+    /// only, at most `REFERRERS_PAGES` pages and `max_descriptors`
+    /// descriptors) as an OCI index, from the first endpoint of T (the
+    /// mirrors, then the registry) that lists some.  None when none does:
+    /// each answered 404, 405, 501, a refusal of the credentials, a first page
+    /// that is not an OCI index, or a listing with no referrer (a mirror that
+    /// has not copied them).  An endpoint that failed, or whose listing does
+    /// not fit a frame, is an error only when no other answered "none".
+    pub async fn referrers(
+        &self,
+        t: &Target,
+        digest: &Digest,
+        artifact_type: &str,
+        max_descriptors: usize,
+    ) -> ImageResult<Option<Bytes>> {
+        let mut unserved = false;
+        let mut failure = None;
+        for endpoint in t.chain() {
+            match self
+                .referrers_from(endpoint, digest, artifact_type, max_descriptors)
+                .await
+            {
+                Ok(Some(index)) => return Ok(Some(index)),
+                Ok(None) => {
+                    debug!(
+                        "{} does not serve the referrers of {digest}",
+                        printable(&endpoint.endpoint.host)
+                    );
+                    unserved = true;
+                }
+                Err(e) => {
+                    debug!(
+                        "{} did not list the referrers of {digest}: {}",
+                        printable(&endpoint.endpoint.host),
+                        printable(&e.to_string())
+                    );
+                    failure.get_or_insert(e);
+                }
+            }
+        }
+        match failure {
+            Some(e) if !unserved => Err(e),
+            _ => Ok(None),
+        }
+    }
+
+    async fn referrers_from(
+        &self,
+        t: &Target,
+        digest: &Digest,
+        artifact_type: &str,
+        max_descriptors: usize,
+    ) -> ImageResult<Option<Bytes>> {
+        let base = self.host(t)?.base_url().await?;
+        let list = format!("/v2/{}/referrers/{digest}", t.endpoint.repository);
+        let mut url = format!(
+            "{base}{list}?artifactType={}",
+            utf8_percent_encode(artifact_type, QUERY_VALUE)
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static(REFERRERS_INDEX));
+        let mut manifests: Vec<serde_json::Value> = Vec::new();
+        let mut left = MAX_MANIFEST_SIZE - REFERRERS_WRAPPER;
+        // (the listing has more than what is read of it)
+        let mut cut = false;
+        for page in 1..=REFERRERS_PAGES {
+            let resp = self
+                .send_url(
+                    t,
+                    SendUrl {
+                        method: Method::GET,
+                        url: &url,
+                        headers: &headers,
+                        body: None,
+                        actions: "pull",
+                        cache_key: None,
+                    },
+                )
+                .await;
+            let resp = match resp {
+                Ok(resp) => resp,
+                Err(e) if page == 1 && e.is_refusal() => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let status = resp.status();
+            let is_index = resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(';')
+                        .next()
+                        .is_some_and(|m| m.trim() == REFERRERS_INDEX)
+                });
+            let unserved = matches!(
+                status,
+                StatusCode::NOT_FOUND
+                    | StatusCode::METHOD_NOT_ALLOWED
+                    | StatusCode::NOT_IMPLEMENTED
+                    | StatusCode::UNAUTHORIZED
+                    | StatusCode::FORBIDDEN
+            );
+            if page == 1 && (unserved || (status.is_success() && !is_index)) {
+                return Ok(None);
+            }
+            if !status.is_success() || !is_index {
+                return Err(answered(
+                    status,
+                    format!("listing the referrers of {digest}: page {page}: {status}"),
+                ));
+            }
+            let next = resp
+                .headers()
+                .get(reqwest::header::LINK)
+                .and_then(|l| l.to_str().ok())
+                .and_then(|l| next_page(l, &list));
+            let body = read_limited_by(resp, left, self.resolver.speed()).await?;
+            left = left.saturating_sub(body.len() as u64);
+            let listed = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(
+                    |mut v| match v.get_mut("manifests").map(serde_json::Value::take) {
+                        Some(serde_json::Value::Array(found)) => Some(found),
+                        _ => None,
+                    },
+                );
+            let Some(mut found) = listed else {
+                // (a first page that is no index: the registry answers that
+                // path with something else)
+                if page == 1 {
+                    return Ok(None);
+                }
+                return Err(ImageError::Registry(format!(
+                    "listing the referrers of {digest}: page {page} is not an index with manifests"
+                )));
+            };
+            manifests.append(&mut found);
+            cut |= manifests.len() > max_descriptors;
+            manifests.truncate(max_descriptors);
+            match next {
+                Some(next) if manifests.len() < max_descriptors && page < REFERRERS_PAGES => {
+                    url = format!("{base}{next}")
+                }
+                Some(_) => {
+                    cut = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+        if cut {
+            debug!(
+                "The listing of the referrers of {digest} is longer than what is read of it ({max_descriptors} descriptors, {REFERRERS_PAGES} pages): the rest is left out"
+            );
+        }
+        // (a pull-through mirror that serves the endpoint has not copied the
+        // referrers of what it did not serve: what is not listed here may be
+        // at the next endpoint, or in the tag schema)
+        if manifests.is_empty() {
+            return Ok(None);
+        }
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": REFERRERS_INDEX,
+            "manifests": manifests,
+        }))?;
+        // (the index is sent on in one frame of at most MAX_MANIFEST_SIZE
+        // bytes; the pages were bounded so that it fits, and a listing that
+        // does not is not cut, which would drop signatures unseen: this
+        // endpoint failed)
+        if index.len() as u64 > MAX_MANIFEST_SIZE {
+            return Err(ImageError::Registry(format!(
+                "listing the referrers of {digest}: the index is larger than {MAX_MANIFEST_SIZE} bytes"
+            )));
+        }
+        Ok(Some(Bytes::from(index)))
+    }
+
     /// What the registry of T answers to a search of NEEDLE: its v1 search
     /// (Docker's index for docker.io), else its catalog; the body (at most
     /// LIMIT bytes) and whether it is the v1 one.
@@ -2211,6 +2391,16 @@ const CATALOG_PAGES: usize = 100;
 
 /// The most pages of the tags of a repository a listing reads.
 const TAG_PAGES: usize = 1000;
+
+/// The most pages of the referrers of a manifest a listing reads.
+const REFERRERS_PAGES: usize = 32;
+
+/// What the index handed on has more than the pages it is made of (its
+/// fields).
+const REFERRERS_WRAPPER: u64 = 1024;
+
+/// What a listing of referrers is: an OCI index.
+const REFERRERS_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
 /// The path of the next page of a catalog from its `Link` header
 /// (`</v2/_catalog?last=x&n=100>; rel="next"`): a path of the catalog of
@@ -3771,6 +3961,431 @@ mod tests {
         let t = client.target(&reference(&host)).unwrap();
         let body = client.list_tags_raw(&t).await.unwrap();
         assert_eq!(parse_tags(&body).unwrap(), ["a", "b", "c", "d", "e"]);
+    }
+
+    const REFERRERS_DIGEST: &str =
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A registry whose referrers endpoint is `page`, which is told the
+    /// query of the request and answers it; the requests it got are counted.
+    async fn referrers_registry<F, R>(page: F) -> (String, Arc<AtomicUsize>)
+    where
+        F: Fn(Option<String>) -> R + Clone + Send + Sync + 'static,
+        R: IntoResponse,
+    {
+        use axum::extract::RawQuery;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let app = Router::new()
+            .route("/v2/", get(|| async { AxStatus::OK }))
+            .route(
+                "/v2/r/referrers/:digest",
+                get(move |RawQuery(q): RawQuery| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let page = page.clone();
+                    async move { page(q).into_response() }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (host, asked)
+    }
+
+    fn index_page(link: Option<&str>, digests: &[&str]) -> axum::response::Response {
+        let manifests: Vec<_> = digests
+            .iter()
+            .map(|d| serde_json::json!({"mediaType": "m", "digest": d, "size": 1}))
+            .collect();
+        let body = serde_json::json!({"schemaVersion": 2, "manifests": manifests}).to_string();
+        let mut resp = (
+            [(
+                header::CONTENT_TYPE,
+                "application/vnd.oci.image.index.v1+json",
+            )],
+            body,
+        )
+            .into_response();
+        if let Some(link) = link {
+            resp.headers_mut().insert(
+                header::LINK,
+                format!("<{link}>; rel=\"next\"").parse().unwrap(),
+            );
+        }
+        resp
+    }
+
+    async fn referrers_of(host: &str, max_descriptors: usize) -> ImageResult<Option<Vec<String>>> {
+        let client = client_for(host, true, true);
+        let t = client.target(&reference(host)).unwrap();
+        let digest: Digest = REFERRERS_DIGEST.parse().unwrap();
+        Ok(client
+            .referrers(&t, &digest, "application/x-sig", max_descriptors)
+            .await?
+            .map(|body| {
+                let index: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    index["mediaType"],
+                    "application/vnd.oci.image.index.v1+json"
+                );
+                index["manifests"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["digest"].as_str().unwrap().to_string())
+                    .collect()
+            }))
+    }
+
+    /// The pages of a listing are merged in order, and the first request
+    /// carries the artifact type, URL encoded.
+    #[tokio::test]
+    async fn test_the_referrers_of_every_page_are_listed() {
+        let (host, asked) = referrers_registry(|q| match q.as_deref() {
+            Some("artifactType=application%2Fx-sig") => index_page(
+                Some(&format!(
+                    "/v2/r/referrers/{REFERRERS_DIGEST}?artifactType=application%2Fx-sig&last=b"
+                )),
+                &["a", "b"],
+            ),
+            Some(q) if q.ends_with("&last=b") => index_page(None, &["c"]),
+            other => panic!("unexpected query {other:?}"),
+        })
+        .await;
+        assert_eq!(
+            referrers_of(&host, 100).await.unwrap().unwrap(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    /// A link to a page of another listing ends the listing: the registry
+    /// is never asked for it.
+    #[tokio::test]
+    async fn test_a_link_to_another_listing_is_not_followed() {
+        let (host, asked) = referrers_registry(|_| {
+            index_page(Some("/v2/other/referrers/sha256:00?last=b"), &["a"])
+        })
+        .await;
+        assert_eq!(referrers_of(&host, 100).await.unwrap().unwrap(), ["a"]);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// An endpoint that is not there, not allowed, not implemented, a
+    /// refusal of the credentials, and an answer that is not an index are
+    /// "not served"; a failure of the registry is an error.
+    #[tokio::test]
+    async fn test_a_registry_without_the_referrers_endpoint_serves_none() {
+        for status in [
+            AxStatus::NOT_FOUND,
+            AxStatus::METHOD_NOT_ALLOWED,
+            AxStatus::NOT_IMPLEMENTED,
+            AxStatus::UNAUTHORIZED,
+            AxStatus::FORBIDDEN,
+        ] {
+            let (host, _) = referrers_registry(move |_| status).await;
+            assert_eq!(referrers_of(&host, 100).await.unwrap(), None, "{status}");
+        }
+        let (host, _) = referrers_registry(|_| "<html>not found</html>").await;
+        assert_eq!(referrers_of(&host, 100).await.unwrap(), None);
+        // (a listing with no referrer is "none here", not an answer)
+        let (host, _) = referrers_registry(|_| index_page(None, &[])).await;
+        assert_eq!(referrers_of(&host, 100).await.unwrap(), None);
+        let (host, _) = referrers_registry(|_| {
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"manifests":[]}"#,
+            )
+        })
+        .await;
+        assert_eq!(referrers_of(&host, 100).await.unwrap(), None);
+        for status in [AxStatus::INTERNAL_SERVER_ERROR, AxStatus::BAD_GATEWAY] {
+            let (host, _) = referrers_registry(move |_| status).await;
+            assert!(referrers_of(&host, 100).await.is_err(), "{status}");
+        }
+    }
+
+    /// A registry that asks for a token before it lists the referrers (the
+    /// challenge of a 401 goes through the token endpoint, `token_status`
+    /// its answer).
+    async fn token_registry(token_status: AxStatus) -> String {
+        let app = Router::new()
+            .route("/v2/", get(|| async { AxStatus::OK }))
+            .route(
+                "/token",
+                get(move || async move {
+                    if token_status == AxStatus::OK {
+                        r#"{"token":"secret","expires_in":300}"#.into_response()
+                    } else {
+                        token_status.into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v2/r/referrers/:digest",
+                get(|h: AxHeaders| async move {
+                    if h.get(header::AUTHORIZATION).map(|v| v.as_bytes()) == Some(b"Bearer secret")
+                    {
+                        return index_page(None, &["a"]);
+                    }
+                    let host = h.get(header::HOST).unwrap().to_str().unwrap().to_string();
+                    (
+                        AxStatus::UNAUTHORIZED,
+                        [(
+                            header::WWW_AUTHENTICATE,
+                            format!("Bearer realm=\"http://{host}/token\",service=\"test\""),
+                        )],
+                    )
+                        .into_response()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        host
+    }
+
+    /// A 401 with a challenge is answered with a token and the listing is
+    /// read; a token endpoint that refuses the credentials is a registry
+    /// that does not serve the listing to us, not an error.
+    #[tokio::test]
+    async fn test_a_listing_behind_a_token_is_read_and_a_refused_token_serves_none() {
+        let host = token_registry(AxStatus::OK).await;
+        assert_eq!(referrers_of(&host, 100).await.unwrap().unwrap(), ["a"]);
+        for status in [AxStatus::UNAUTHORIZED, AxStatus::FORBIDDEN] {
+            let host = token_registry(status).await;
+            assert_eq!(referrers_of(&host, 100).await.unwrap(), None, "{status}");
+        }
+    }
+
+    /// The mirrors are asked first and the registry after them: a mirror
+    /// that lacks the repository, or fails, does not hide the registry that
+    /// serves the listing; none that serves it is "not served", unless
+    /// every endpoint failed.
+    #[tokio::test]
+    async fn test_the_referrers_are_asked_of_every_endpoint_of_the_chain() {
+        let digest: Digest = REFERRERS_DIGEST.parse().unwrap();
+        for (mirror_says, registry_says, expected) in [
+            ("404", Some("a"), Some(Some("a"))),
+            ("500", Some("a"), Some(Some("a"))),
+            ("404", None, Some(None)),
+            ("500", None, Some(None)),
+            ("500", Some("fail"), None),
+            // a mirror that serves the endpoint and has copied no referrer
+            ("empty", Some("a"), Some(Some("a"))),
+            ("empty", None, Some(None)),
+            ("empty", Some("fail"), Some(None)),
+        ] {
+            let (mirror, mirror_asked) = referrers_registry(move |_| match mirror_says {
+                "404" => AxStatus::NOT_FOUND.into_response(),
+                "500" => AxStatus::INTERNAL_SERVER_ERROR.into_response(),
+                _ => index_page(None, &[]),
+            })
+            .await;
+            let (registry, _) = referrers_registry(move |_| match registry_says {
+                Some("a") => index_page(None, &["a"]),
+                Some(_) => AxStatus::INTERNAL_SERVER_ERROR.into_response(),
+                None => AxStatus::NOT_FOUND.into_response(),
+            })
+            .await;
+            let conf = format!(
+                "[[registry]]\nlocation = \"{registry}\"\ninsecure = true\n\n[[registry.mirror]]\nlocation = \"{mirror}\"\ninsecure = true\n"
+            );
+            let client = RegistryClient::with_config(
+                TransportConfig {
+                    registries: super::super::config::RegistriesConfig::parse(&conf).unwrap(),
+                    certs_dirs: vec![],
+                    tls_verify: true,
+                },
+                AuthConfig::default(),
+            );
+            let t = client.target(&reference(&registry)).unwrap();
+            assert_eq!(t.chain().count(), 2);
+            let got = client
+                .referrers(&t, &digest, "application/x-sig", 100)
+                .await;
+            let got = got.map(|found| {
+                found.map(|body| {
+                    let index: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    index["manifests"][0]["digest"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+            });
+            match expected {
+                Some(want) => assert_eq!(got.unwrap().as_deref(), want),
+                None => assert!(got.is_err()),
+            }
+            assert!(mirror_asked.load(Ordering::SeqCst) >= 1);
+        }
+    }
+
+    /// A first page that has the content type of an index and is not one is
+    /// "not served", as a page of another content type is.
+    #[tokio::test]
+    async fn test_a_first_page_that_is_not_an_index_serves_none() {
+        for body in ["<html>no</html>", "{}", r#"{"manifests":{"a":1}}"#, "[]"] {
+            let (host, _) = referrers_registry(move |_| {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/vnd.oci.image.index.v1+json",
+                    )],
+                    body,
+                )
+            })
+            .await;
+            assert_eq!(referrers_of(&host, 100).await.unwrap(), None, "{body}");
+        }
+    }
+
+    /// The index handed on fits the frame of the worker: a listing that is
+    /// larger once written again (a number written `1e3` is written `1000.0`)
+    /// is not cut, which would drop descriptors unseen: it is an error.
+    #[tokio::test]
+    async fn test_a_listing_that_is_larger_once_merged_is_an_error_not_cut() {
+        let (host, _) = referrers_registry(|_| {
+            let entry = r#"{"mediaType":"m","digest":"d","size":1e3}"#;
+            let n =
+                (MAX_MANIFEST_SIZE as usize - REFERRERS_WRAPPER as usize - 20) / (entry.len() + 1);
+            let body = format!(r#"{{"manifests":[{}]}}"#, vec![entry; n].join(","));
+            assert!(body.len() as u64 <= MAX_MANIFEST_SIZE - REFERRERS_WRAPPER);
+            (
+                [(
+                    header::CONTENT_TYPE,
+                    "application/vnd.oci.image.index.v1+json",
+                )],
+                body,
+            )
+        })
+        .await;
+        let e = referrers_of(&host, usize::MAX).await.unwrap_err();
+        assert!(e.to_string().contains("larger than"), "{e}");
+    }
+
+    /// A later page that fails, is not an index or has no manifests is an
+    /// error: the listing is not silently cut.
+    #[tokio::test]
+    async fn test_a_bad_later_page_is_an_error() {
+        let link = format!("/v2/r/referrers/{REFERRERS_DIGEST}?last=a");
+        type Later = fn() -> axum::response::Response;
+        let laters: [Later; 3] = [
+            || AxStatus::INTERNAL_SERVER_ERROR.into_response(),
+            || ([(header::CONTENT_TYPE, "text/html")], "<html>").into_response(),
+            || {
+                (
+                    [(
+                        header::CONTENT_TYPE,
+                        "application/vnd.oci.image.index.v1+json",
+                    )],
+                    "{}",
+                )
+                    .into_response()
+            },
+        ];
+        for later in laters {
+            let link = link.clone();
+            let (host, _) = referrers_registry(move |q| match q.as_deref() {
+                Some(q) if q.contains("last=a") => later(),
+                _ => index_page(Some(&link), &["a"]),
+            })
+            .await;
+            assert!(referrers_of(&host, 100).await.is_err());
+        }
+    }
+
+    /// What a test says at the debug level.
+    #[derive(Clone, Default)]
+    struct Said(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Said {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Said {
+        type Writer = Said;
+        fn make_writer(&'a self) -> Said {
+            self.clone()
+        }
+    }
+
+    impl Said {
+        fn lines(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+
+        /// Said by what runs on this thread while the guard lives.
+        fn here(&self) -> tracing::subscriber::DefaultGuard {
+            tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .with_writer(self.clone())
+                    .with_max_level(tracing::Level::DEBUG)
+                    .with_ansi(false)
+                    .finish(),
+            )
+        }
+    }
+
+    /// A registry that always has a next page is read for 32 pages, and one
+    /// that lists more than the descriptors allowed stops being asked; what
+    /// is left out of a listing is said (a registry that ignores the filter
+    /// may have more referrers than are read), and what is not is not.
+    #[test]
+    fn test_the_listing_is_bounded_in_pages_and_descriptors_and_says_so() {
+        // (what is said is a process-wide thing: a child process of its own)
+        velarx_base::testing::in_child(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let said = Said::default();
+                    let _guard = said.here();
+                    let (host, asked) = referrers_registry(|_| {
+                        index_page(
+                            Some(&format!("/v2/r/referrers/{REFERRERS_DIGEST}?last=x")),
+                            &["a"],
+                        )
+                    })
+                    .await;
+                    let got = referrers_of(&host, 1000).await.unwrap().unwrap();
+                    assert_eq!(got.len(), REFERRERS_PAGES);
+                    assert_eq!(asked.load(Ordering::SeqCst), REFERRERS_PAGES);
+                    assert!(
+                        said.lines().contains("is longer than what is read of it"),
+                        "{}",
+                        said.lines()
+                    );
+
+                    let said = Said::default();
+                    let _guard = said.here();
+                    let (host, asked) = referrers_registry(|_| {
+                        index_page(
+                            Some(&format!("/v2/r/referrers/{REFERRERS_DIGEST}?last=x")),
+                            &["a", "b", "c", "d"],
+                        )
+                    })
+                    .await;
+                    let got = referrers_of(&host, 6).await.unwrap().unwrap();
+                    assert_eq!(got.len(), 6);
+                    assert_eq!(asked.load(Ordering::SeqCst), 2);
+                    assert!(said.lines().contains("is longer than what is read of it"));
+
+                    // a listing that is all read says nothing
+                    let said = Said::default();
+                    let _guard = said.here();
+                    let (host, _) = referrers_registry(|_| index_page(None, &["a", "b"])).await;
+                    assert_eq!(referrers_of(&host, 6).await.unwrap().unwrap().len(), 2);
+                    assert!(!said.lines().contains("is longer than"), "{}", said.lines());
+                })
+        });
     }
 
     #[test]
