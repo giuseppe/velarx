@@ -1191,5 +1191,11 @@ deep_kept () {
     out=$(sh_ container start pinz-g 2>&1)
     check "so is the start" 1 "$(test $? -ne 0 && echo 1)"
     rm -f "$r"
+    # another directory in its place
+    mkdir "$r"
+    out=$(sh_ container export -o "$WORKDIR/pinz5.tar" pinz-g 2>&1)
+    check "another directory in its place is refused" 125 $?
+    check_match "as replaced" "replaced" "$out"
+    rmdir "$r"
     sh_ container rm -f pinz-g > /dev/null 2>&1
 }
