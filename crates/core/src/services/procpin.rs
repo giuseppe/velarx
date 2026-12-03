@@ -22,6 +22,7 @@ pub enum ContainerRoot<'a> {
         &'a Path,
         Option<(u64, u64)>,
         Option<&'a velarx_runtime::fsdir::StableId>,
+        &'a Path,
     ),
 }
 
@@ -30,7 +31,7 @@ impl<'a> ContainerRoot<'a> {
     /// root file system the monitor of `mon_dir` made of its writable layer.
     pub fn of(rootfs: Option<&'a crate::container::RootfsDir>, mon_dir: &'a Path) -> Self {
         match rootfs.filter(|r| !r.overlay) {
-            Some(r) => Self::Bind(&r.path, r.identity, r.stable.as_ref()),
+            Some(r) => Self::Bind(&r.path, r.identity, r.stable.as_ref(), mon_dir),
             None => Self::Writable(mon_dir),
         }
     }
@@ -126,12 +127,23 @@ fn pin_if_container_process(pid: i32, root: ContainerRoot<'_>) -> io::Result<Opt
                 None => false,
             }
         }
-        ContainerRoot::Bind(dir, identity, stable) => root_is_bind_of(
-            Path::new(&format!("/proc/{pid}/root")),
-            dir,
-            identity,
-            stable,
-        )?,
+        ContainerRoot::Bind(dir, identity, stable, mon_dir) => {
+            // The monitor wrote when the init started: another process on its pid
+            // that has the same root (another container of the same directory,
+            // `--rootfs /`) is not it.  A monitor of before wrote none, and a
+            // directory of a monitor that is not there (a reboot) says that no
+            // process of this boot is the container's.
+            match velarx_runtime::monitor::initrec::is_recorded(mon_dir, pid)? {
+                Some(ours) => ours,
+                None if !mon_dir.exists() => false,
+                None => root_is_bind_of(
+                    Path::new(&format!("/proc/{pid}/root")),
+                    dir,
+                    identity,
+                    stable,
+                )?,
+            }
+        }
     };
     if !ours || !pidfd_alive(&pidfd)? {
         return Ok(None);
@@ -191,12 +203,18 @@ mod tests {
         // another process on this pid, and no process at all
         assert!(!container_process_runs(me, root).unwrap());
         assert!(!container_process_runs(i32::MAX, root).unwrap());
-        assert!(!container_process_runs(me, ContainerRoot::Bind(tmp.path(), None, None)).unwrap());
+        assert!(!container_process_runs(
+            me,
+            ContainerRoot::Bind(tmp.path(), None, None, tmp.path())
+        )
+        .unwrap());
         // and the process whose root is the one of the container: this
         // one, for a container whose root is a bind of /
-        assert!(
-            container_process_runs(me, ContainerRoot::Bind(Path::new("/"), None, None)).unwrap()
-        );
+        assert!(container_process_runs(
+            me,
+            ContainerRoot::Bind(Path::new("/"), None, None, tmp.path())
+        )
+        .unwrap());
         // with the identity recorded it is the directory of the container,
         // not what the path names now: another directory in its place does not
         // make the container not run, and the wrong inode is not its root
@@ -204,7 +222,10 @@ mod tests {
         let root = std::fs::metadata("/").unwrap();
         let elsewhere = Path::new("/nonexistent-replaced");
         let id = Some((root.dev() + 1, root.ino()));
-        assert!(container_process_runs(me, ContainerRoot::Bind(elsewhere, id, None)).unwrap());
+        assert!(
+            container_process_runs(me, ContainerRoot::Bind(elsewhere, id, None, tmp.path()))
+                .unwrap()
+        );
         // a file system that is not the one recorded, whose root has the same
         // inode as `/` (the inode of the root of a file system is the same in
         // every one of its kind): not the container's, the host's own process
@@ -224,19 +245,53 @@ mod tests {
         let same_id = Some((root.dev(), root.ino()));
         assert!(container_process_runs(
             me,
-            ContainerRoot::Bind(Path::new("/"), same_id, Some(&here))
+            ContainerRoot::Bind(Path::new("/"), same_id, Some(&here), tmp.path())
         )
         .unwrap());
         if here.uuid.is_some() {
             assert!(!container_process_runs(
                 me,
-                ContainerRoot::Bind(Path::new("/"), same_id, Some(&other))
+                ContainerRoot::Bind(Path::new("/"), same_id, Some(&other), tmp.path())
             )
             .unwrap());
         }
         let wrong = Some((root.dev(), root.ino() + 1));
+        assert!(!container_process_runs(
+            me,
+            ContainerRoot::Bind(Path::new("/"), wrong, None, tmp.path())
+        )
+        .unwrap());
+    }
+
+    /// A process that has the root of a container made from a directory and
+    /// the pid that was recorded for another is not the container's: the start
+    /// time of the init is recorded when it starts.
+    #[test]
+    fn a_process_that_took_the_pid_with_the_same_root_is_not_the_container() {
+        let me = std::process::id() as i32;
+        let mon = tempfile::tempdir().unwrap();
+        let root = ContainerRoot::Bind(Path::new("/"), None, None, mon.path());
+        // nothing recorded, the directory of the monitor there: the root decides
+        assert!(container_process_runs(me, root).unwrap());
+        // recorded for this process: it is the container's
+        velarx_runtime::monitor::initrec::write(mon.path(), me).unwrap();
+        assert!(container_process_runs(me, root).unwrap());
+        // recorded with another start time (the pid was used for another process
+        // and has been given to this one): it is not, though its root is `/`
+        let file = mon.path().join(velarx_runtime::monitor::initrec::FILE);
+        let text = std::fs::read_to_string(&file).unwrap();
+        let f: Vec<_> = text.split_whitespace().collect();
+        std::fs::write(
+            &file,
+            format!("{} {me} {}\n", f[0], f[2].parse::<u64>().unwrap() + 1),
+        )
+        .unwrap();
+        assert!(!container_process_runs(me, root).unwrap());
+        // no directory of the monitor (a reboot): none of this boot is
+        let gone = Path::new("/nonexistent-monitor-directory");
         assert!(
-            !container_process_runs(me, ContainerRoot::Bind(Path::new("/"), wrong, None)).unwrap()
+            !container_process_runs(me, ContainerRoot::Bind(Path::new("/"), None, None, gone))
+                .unwrap()
         );
     }
 
@@ -276,9 +331,11 @@ mod tests {
         let pid = std::process::id() as i32;
         let tmp = tempfile::tempdir().unwrap();
         assert!(pin_container_process(pid, ContainerRoot::Writable(tmp.path())).is_err());
-        assert!(
-            pin_container_process(0, ContainerRoot::Bind(Path::new("/x"), None, None)).is_err()
-        );
+        assert!(pin_container_process(
+            0,
+            ContainerRoot::Bind(Path::new("/x"), None, None, Path::new("/y"))
+        )
+        .is_err());
         let me = rustix::process::pidfd_open(
             rustix::process::Pid::from_raw(pid).unwrap(),
             rustix::process::PidfdFlags::empty(),

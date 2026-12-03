@@ -1758,6 +1758,11 @@ impl Monitor {
         })?;
         CONTAINER_PIDFD.store(pidfd.as_raw_fd(), Ordering::Relaxed);
         self.init = Some(Init { pid, pidfd });
+        // (when it started: a process that has its pid later, with the same root
+        // as a container made from a directory, is not taken for it)
+        if let Err(e) = super::initrec::write(&self.dir_path, pid) {
+            diag(&format!("cannot record the start of the init: {e}"));
+        }
         if let Some(path) = &cfg.pid_file {
             write_pid_file(path, pid)?;
         }

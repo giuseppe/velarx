@@ -7,6 +7,7 @@ pub mod config;
 pub(crate) mod confine;
 mod exec;
 pub(crate) mod image;
+pub mod initrec;
 mod journal;
 pub mod notify;
 mod oom;
