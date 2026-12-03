@@ -382,14 +382,13 @@ mod imp {
                 &tuples(&dir.uid_mappings),
                 &tuples(&dir.gid_mappings),
             )?;
-            let fd = crate::userns::create_idmapped_mount_fd(&dir.path, userns.as_fd()).map_err(
-                |e| {
+            let fd = crate::userns::create_idmapped_mount_fd(held.as_fd(), userns.as_fd())
+                .map_err(|e| {
                     io_err(format!(
                         "failed to create idmapped mount of {}: {e}",
                         dir.path.display()
                     ))
-                },
-            )?;
+                })?;
             mapped = Some(fd);
         }
         if dir.overlay {

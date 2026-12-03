@@ -18,19 +18,25 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-/// A detached clone of the mount of `source` (open_tree with
-/// OPEN_TREE_CLONE), mapped with the ids of the user namespace `userns`.
-pub fn create_idmapped_mount_fd(source: &Path, userns: BorrowedFd<'_>) -> std::io::Result<OwnedFd> {
+/// A detached clone of the mount of the directory open as `source`
+/// (open_tree with OPEN_TREE_CLONE), mapped with the ids of the user namespace
+/// `userns`.  The directory is given as a descriptor: a path would be looked
+/// up again, and what it names may have changed since the caller opened it.
+pub fn create_idmapped_mount_fd(
+    source: BorrowedFd<'_>,
+    userns: BorrowedFd<'_>,
+) -> std::io::Result<OwnedFd> {
     let tree = rustix::mount::open_tree(
-        rustix::fs::CWD,
         source,
+        "",
         rustix::mount::OpenTreeFlags::OPEN_TREE_CLONE
-            | rustix::mount::OpenTreeFlags::OPEN_TREE_CLOEXEC,
+            | rustix::mount::OpenTreeFlags::OPEN_TREE_CLOEXEC
+            | rustix::mount::OpenTreeFlags::AT_EMPTY_PATH,
     )?;
     idmap_mount(tree.as_fd(), userns)?;
     debug!(
-        "Created idmapped mount fd for {:?} (userns_fd={})",
-        source,
+        "Created idmapped mount fd for fd {} (userns_fd={})",
+        source.as_raw_fd(),
         userns.as_raw_fd()
     );
     Ok(tree)
@@ -780,4 +786,45 @@ fn sub_map(path: &Path, name: &str) -> UsernsResult<Vec<IdMapping>> {
     }
     idmap::validate(&out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod idmapped_clone_tests {
+    use super::*;
+
+    /// The clone is of the directory that was opened, whatever the path of it
+    /// names when the namespace of the mapping is made (that takes a child
+    /// process: it is the time for another process to swap the path).
+    #[test]
+    fn the_clone_is_of_the_descriptor_not_of_the_path() {
+        velarx_base::testing::in_child(|| {
+            use std::os::unix::fs::MetadataExt;
+            if !rustix::process::geteuid().is_root() || !velarx_base::testing::private_namespace() {
+                eprintln!("SKIPPED: idmapped mounts need root");
+                return;
+            }
+            let d = tempfile::tempdir().unwrap();
+            let (root, other) = (d.path().join("root"), d.path().join("other"));
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            let held = crate::fsdir::open_same_dir(&root, None).unwrap();
+            let userns = create_userns_for_idmap(&[(0, 0, 1)], &[(0, 0, 1)]).unwrap();
+            // the path is swapped for a link to another directory
+            std::fs::rename(&root, d.path().join("root.old")).unwrap();
+            std::os::unix::fs::symlink(&other, &root).unwrap();
+            let tree = match create_idmapped_mount_fd(held.as_fd(), userns.as_fd()) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("SKIPPED: no idmapped mounts here: {e}");
+                    return;
+                }
+            };
+            let got = rustix::fs::fstat(&tree).unwrap().st_ino as u64;
+            assert_eq!(
+                got,
+                std::fs::metadata(d.path().join("root.old")).unwrap().ino()
+            );
+            assert_ne!(got, std::fs::metadata(&other).unwrap().ino());
+        });
+    }
 }
