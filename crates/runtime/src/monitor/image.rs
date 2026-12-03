@@ -1106,7 +1106,7 @@ mod imp {
                     // peer unless the recursion made it private)
                     std::fs::create_dir(src.join("sh")).unwrap();
                     tmpfs(&src.join("sh"));
-                    mount_change(&src.join("sh"), P::SHARED).unwrap();
+                    mount_change(src.join("sh"), P::SHARED).unwrap();
                     let cfg: ImageConfig = serde_json::from_value(serde_json::json!({
                         "spec": "/b/rootfs.json", "overlay": "/b/overlay", "rootfs": rootfs,
                     }))
