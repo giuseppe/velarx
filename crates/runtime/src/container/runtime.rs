@@ -1372,11 +1372,21 @@ impl OciRuntime {
             Err(e) => return Err(e.into()),
         };
 
-        // (a force delete that finds the container gone, because another
-        // delete of the same container (the stop, the follower of an orphan)
-        // took its state directory first, has what it asked for)
-        // (whatever crun says of it: it read or removed a file of a state
-        // directory that is not there any more)
+        // A force delete that finds the container gone because another delete
+        // of it (the stop, the follower of an orphan) took its state directory
+        // first has what it asked for: the directory is the fact.  crun removes
+        // the status file before the directory, and a delete that comes in
+        // between says that the container does not exist while the directory is
+        // still there: the other delete is waited for, a little.
+        let said = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if !output.status.success() && said.contains("does not exist") {
+            for _ in 0..40 {
+                if !self.keeps(id) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
         if !output.status.success() && self.keeps(id) {
             return Err(RuntimeError::Runtime(format!(
                 "Failed to delete container: {}",
@@ -2121,11 +2131,25 @@ mod tests {
         assert!(denied.delete("x", true).await.is_err());
         assert!(other.delete("x", true).await.is_err());
         // (a message that says it does not exist is not enough with the
-        // state directory there)
+        // state directory there, and it stays there)
         let says = script("says", 1, "container x does not exist");
         assert!(says.delete("x", true).await.is_err());
         std::fs::remove_dir(dir.path().join("x")).unwrap();
         says.delete("x", true).await.unwrap();
+        // the other delete is in the middle of its work: the directory goes a
+        // moment after the message
+        std::fs::create_dir(dir.path().join("x")).unwrap();
+        let state = dir.path().join("x");
+        let slow = script(
+            "slow",
+            1,
+            &format!(
+                "container x does not exist' >&2; (sleep 0.3; rmdir {}) > /dev/null 2>&1 < /dev/null &\n: '",
+                state.display()
+            ),
+        );
+        slow.delete("x", true).await.unwrap();
+        assert!(!state.exists());
     }
 
     #[test]
