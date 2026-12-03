@@ -1519,14 +1519,15 @@ impl Pool {
     }
 
     /// Put the manifest BODY as REFERENCE: the digest of what was put,
-    /// checked to be the one of BODY.
+    /// checked to be the one of BODY, and the subject the registry says it
+    /// indexed it under.
     pub async fn put_manifest(
         self: &Arc<Self>,
         reference: &str,
         media_type: &str,
         body: Bytes,
         alg: Algorithm,
-    ) -> ImageResult<Digest> {
+    ) -> ImageResult<(Digest, Option<Digest>)> {
         let size = body.len() as u64;
         if size > super::proto::MAX_PUT_MANIFEST {
             return Err(ImageError::Manifest(format!(
@@ -1556,7 +1557,7 @@ impl Pool {
                 actual: r.digest.to_string(),
             });
         }
-        Ok(ours)
+        Ok((ours, r.subject))
     }
 
     /// The blob DIGEST of SIZE bytes as the registry has it, given to SINK
@@ -2101,6 +2102,37 @@ pub(crate) mod tests {
         assert!(first.index.is_none());
         let second = pool.referrers(&digest, "t", 10).await.unwrap();
         assert_eq!(&second.index.unwrap()[..], INDEX);
+    }
+
+    /// The subject a registry says it indexed a manifest under comes with
+    /// the reply of the put.
+    #[tokio::test]
+    async fn test_the_subject_of_a_manifest_put_comes_with_its_reply() {
+        let body = b"{\"schemaVersion\":2}".to_vec();
+        let ours = Digest::of(Algorithm::Sha256, &body);
+        let subject = crate::sha256(b"the subject");
+        for said in [Some(subject), None] {
+            let reply = serde_json::json!({"digest": ours, "subject": said}).to_string();
+            let pool = pool_with(move |mut w| async move {
+                // (the manifest the daemon sends, then the reply)
+                let h = read_header(&mut w, 1 << 20).await.unwrap();
+                read_bytes(&mut w, h.payload_len).await.unwrap();
+                write_frame(&mut w, Kind::Reply, reply.as_bytes(), &[])
+                    .await
+                    .unwrap();
+            })
+            .await;
+            let (got, subject) = pool
+                .put_manifest(
+                    "v1",
+                    "application/vnd.oci.image.manifest.v1+json",
+                    Bytes::from(body.clone()),
+                    Algorithm::Sha256,
+                )
+                .await
+                .unwrap();
+            assert_eq!((got, subject), (ours, said));
+        }
     }
 
     /// No tag either: no index.

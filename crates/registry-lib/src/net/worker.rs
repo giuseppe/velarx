@@ -379,13 +379,13 @@ impl State {
         };
         Self::receive(reader, size, size as usize, &mut sink).await?;
         let body = std::mem::take(&mut *body.lock().await).freeze();
-        let digest = self
+        let (digest, subject) = self
             .client
             .push_manifest_bytes(&self.target, reference, media_type, body, alg)
             .await
             .map_err(image_failed)?;
         self.out
-            .reply(&super::proto::ManifestReply { digest })
+            .reply(&super::proto::ManifestReply { digest, subject })
             .await
             .map_err(failed)
     }

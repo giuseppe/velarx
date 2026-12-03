@@ -2188,7 +2188,9 @@ impl RegistryClient {
     }
 
     /// Push the bytes of a manifest as `reference` (a tag or its digest);
-    /// returns the digest of the bytes in `alg`.
+    /// returns the digest of the bytes in `alg`, and the digest the registry
+    /// says is the subject of the manifest (its `OCI-Subject` header: it
+    /// indexes the manifest as a referrer of it).
     pub async fn push_manifest_bytes(
         &self,
         t: &Target,
@@ -2196,7 +2198,7 @@ impl RegistryClient {
         media_type: &str,
         body: Bytes,
         alg: Algorithm,
-    ) -> ImageResult<Digest> {
+    ) -> ImageResult<(Digest, Option<Digest>)> {
         let base = self.host(t)?.base_url().await?;
         let url = Self::api_url(&base, t, &format!("manifests/{reference}"));
         let digest = Digest::of(alg, &body);
@@ -2258,11 +2260,17 @@ impl RegistryClient {
                 });
             }
         }
+        // (a value that is not a digest says nothing)
+        let subject = resp
+            .headers()
+            .get("oci-subject")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<Digest>().ok());
         info!(
             "Successfully pushed manifest to {}:{}",
             t.endpoint.repository, reference
         );
-        Ok(digest)
+        Ok((digest, subject))
     }
 }
 
@@ -4455,6 +4463,51 @@ mod tests {
                     assert!(!said.lines().contains("is longer than"), "{}", said.lines());
                 })
         });
+    }
+
+    /// The `OCI-Subject` header of the answer to a manifest put is the
+    /// subject the registry indexed it under; a header that is not a digest,
+    /// or none, says nothing.
+    #[tokio::test]
+    async fn test_the_subject_a_registry_says_it_indexed_is_told() {
+        let digest = sha256_of(MANIFEST);
+        let subject = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        for (sent, expected) in [
+            (Some(subject), Some(subject)),
+            (Some("../../etc"), None),
+            (None, None),
+        ] {
+            let app = Router::new()
+                .route("/v2/", get(|| async { AxStatus::OK }))
+                .route(
+                    "/v2/r/manifests/:reference",
+                    axum::routing::put(move || async move {
+                        let mut resp = AxStatus::CREATED.into_response();
+                        if let Some(sent) = sent {
+                            resp.headers_mut()
+                                .insert("oci-subject", sent.parse().unwrap());
+                        }
+                        resp
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = client_for(&host, true, true);
+            let t = client.push_target(&reference(&host)).unwrap();
+            let (got, said) = client
+                .push_manifest_bytes(
+                    &t,
+                    "v1",
+                    "application/vnd.oci.image.manifest.v1+json",
+                    Bytes::from_static(MANIFEST),
+                    Algorithm::Sha256,
+                )
+                .await
+                .unwrap();
+            assert_eq!(got, digest);
+            assert_eq!(said.map(|d| d.to_string()).as_deref(), expected);
+        }
     }
 
     #[test]

@@ -429,10 +429,13 @@ pub struct MountReply {
     pub mounted: bool,
 }
 
-/// The reply to a PutManifest request: the digest of what was put.
+/// The reply to a PutManifest request: the digest of what was put, and the
+/// subject the registry says it indexed it under (`OCI-Subject`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestReply {
     pub digest: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<Digest>,
 }
 
 /// The reply to a Referrers request: whether the registry serves the

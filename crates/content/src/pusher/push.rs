@@ -169,6 +169,11 @@ pub struct CommitReply {
     pub digest: String,
     /// One for each name and one for the digest
     pub placed: Vec<Placed>,
+    /// The digest of the subject the destination says it indexed the
+    /// manifest under, as a registry does with the `OCI-Subject` header of
+    /// a manifest that has a subject; absent when it says nothing
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
 }
 
 /// What a call that returns nothing answers.

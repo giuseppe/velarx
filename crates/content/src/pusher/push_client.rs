@@ -310,6 +310,7 @@ mod tests {
                     accepted: true,
                     reason: None,
                 }],
+                subject: None,
             })
         }
 

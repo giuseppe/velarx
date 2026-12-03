@@ -370,6 +370,7 @@ impl Inner {
         Ok(CommitReply {
             digest: call.manifest.digest,
             placed,
+            subject: None,
         })
     }
 

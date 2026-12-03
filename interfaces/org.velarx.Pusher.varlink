@@ -222,7 +222,11 @@ method Commit(manifest: Object, file: int, names: []string) -> (
 	# The digest the destination says the manifest has
 	digest: string,
 	# One for each name and one for the digest
-	placed: []Placed
+	placed: []Placed,
+	# The digest of the subject the destination says it indexed the
+	# manifest under, as a registry does with the `OCI-Subject` header of
+	# a manifest that has a subject; absent when it says nothing
+	subject: ?string
 )
 
 # To every other pusher of the push, after the commit: the

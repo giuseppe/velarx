@@ -244,12 +244,12 @@ impl Pushing for RegistryPush {
             let (pool, body) = (pool.clone(), body.clone());
             let media = call.manifest.media_type.clone();
             async move {
-                let got = pool
+                let (got, subject) = pool
                     .put_manifest(&reference, &media, body.clone(), alg)
                     .await?;
                 // the registry names what it has by the digest of the bytes
                 if got == ours || (got.alg() != alg && got.verify(&body)) {
-                    Ok(())
+                    Ok(subject)
                 } else {
                     Err(ImageError::DigestMismatch {
                         expected: ours.to_string(),
@@ -261,8 +261,9 @@ impl Pushing for RegistryPush {
         for name in &call.names {
             velarx_content::serve_push::checked_tag(name)?;
         }
+        let mut subject = None;
         for name in &names {
-            put(name.clone()).await.map_err(|e| {
+            let said = put(name.clone()).await.map_err(|e| {
                 let unknown = unknown_blobs(&e);
                 if unknown.is_empty() {
                     refused(&scope.destination, &e)
@@ -270,6 +271,7 @@ impl Pushing for RegistryPush {
                     PusherError::ObjectsMissing { digests: unknown }
                 }
             })?;
+            subject = subject.or(said);
         }
         // (a registry names a manifest put by a tag with the sha256 of its
         // bytes, and the name `NAME@sha512:D` is the one velarx shows: the
@@ -288,7 +290,7 @@ impl Pushing for RegistryPush {
             .collect();
         if alg != Algorithm::Sha256 && !call.names.is_empty() {
             match put(digest_name).await {
-                Ok(()) => placed.push(accepted(None)),
+                Ok(_) => placed.push(accepted(None)),
                 Err(e) if refused_by_registry(&e) => placed.push(Placed {
                     name: None,
                     accepted: false,
@@ -303,6 +305,7 @@ impl Pushing for RegistryPush {
         Ok(CommitReply {
             digest: ours.to_string(),
             placed,
+            subject: subject.map(|s| s.to_string()),
         })
     }
 }
