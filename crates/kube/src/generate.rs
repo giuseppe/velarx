@@ -69,7 +69,6 @@ pub struct Container {
     pub read_only_rootfs: bool,
     pub run_as_user: Option<u32>,
     pub run_as_group: Option<u32>,
-    /// The SELinux type and level given by the user
     pub memory_limit: Option<i64>,
     /// CPUs (quota / period)
     pub cpu_limit: Option<f64>,

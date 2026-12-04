@@ -1646,6 +1646,15 @@ fn mock(count: usize) -> (Mock, Arc<Mutex<Seen>>) {
     )
 }
 
+/// The router of a frontend that talks to `mock` on a socket of a directory
+/// that stays as long as the first is kept.
+fn app(mock: Mock) -> (tempfile::TempDir, axum::Router) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("engine.sock");
+    serve(&socket, mock);
+    (dir, router(Engine::new(&socket)))
+}
+
 async fn get(
     app: &axum::Router,
     method: &str,
@@ -1699,10 +1708,7 @@ async fn the_tcp_listeners_ask_for_the_token() {
 async fn ping_goes_to_the_engine_and_answers_as_podman() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
-            serve(&socket, mock(0).0);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(mock(0).0);
             for uri in [
                 "/_ping",
                 "/libpod/_ping",
@@ -1733,11 +1739,8 @@ async fn ping_goes_to_the_engine_and_answers_as_podman() {
 async fn the_query_becomes_the_typed_arguments() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, seen) = mock(2);
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
 
             let (status, _, body) = get(
                 &app,
@@ -1829,11 +1832,8 @@ async fn the_query_becomes_the_typed_arguments() {
 async fn a_large_document_is_a_pipe_and_arrives_whole() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(5000);
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let (status, headers, body) = get(&app, "GET", "/libpod/containers/json").await;
             assert_eq!(status, 200);
             let docs = json(&body);
@@ -2007,12 +2007,9 @@ async fn a_request_without_a_connection_is_answered_503() {
 async fn the_lifecycle_routes_are_typed_calls() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let status = |r: (StatusCode, axum::http::HeaderMap, Vec<u8>)| r.0.as_u16();
 
             assert_eq!(
@@ -2201,12 +2198,9 @@ async fn the_lifecycle_routes_are_typed_calls() {
 async fn the_image_routes_are_typed_calls() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
 
             let (st, _, _) = get(&app, "GET", "/libpod/images/quay.io/a/b:1/exists").await;
             assert_eq!(st, 204);
@@ -2267,12 +2261,9 @@ async fn the_image_routes_are_typed_calls() {
 async fn the_pulls_and_pushes_are_podmans_lines_of_the_records() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let lines = |body: &[u8]| -> Vec<serde_json::Value> {
                 body.split(|b| *b == b'\n')
                     .filter(|l| !l.is_empty())
@@ -2384,12 +2375,9 @@ async fn the_pulls_and_pushes_are_podmans_lines_of_the_records() {
 async fn the_system_routes_are_typed_calls() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
 
             let (st, _, body) = get(&app, "GET", "/version").await;
             let v = json(&body);
@@ -2532,12 +2520,9 @@ async fn the_system_df_of_an_empty_store_is_podman_s_text() {
 async fn the_events_are_the_lines_of_the_records() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let lines = |body: &[u8]| -> Vec<serde_json::Value> {
                 String::from_utf8_lossy(body).lines().map(|l| json(l.as_bytes())).collect()
             };
@@ -2585,12 +2570,9 @@ async fn the_events_are_the_lines_of_the_records() {
 async fn a_top_is_the_typed_call() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
 
             let (st, _, body) = get(&app, "GET", "/v1.41/containers/c1/top").await;
             assert_eq!(st, 200);
@@ -2660,12 +2642,9 @@ async fn a_top_is_the_typed_call() {
 async fn the_stats_are_the_samples_of_container_stats() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let lines = |body: &[u8]| -> Vec<serde_json::Value> {
                 String::from_utf8_lossy(body)
                     .lines()
@@ -2755,12 +2734,9 @@ async fn the_stats_are_the_samples_of_container_stats() {
 async fn a_login_is_podmans_answer() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let login = |body: &'static str| {
                 let app = app.clone();
                 async move {
@@ -2933,12 +2909,9 @@ async fn the_secrets_of_a_call_are_not_logged_at_trace_level() {
 async fn the_network_volume_and_secret_routes_are_typed_calls() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let post = |app: axum::Router, uri: &'static str, body: &'static str| async move {
                 let req = Request::builder()
                     .method("POST")
@@ -3092,12 +3065,9 @@ async fn the_network_volume_and_secret_routes_are_typed_calls() {
 async fn the_pod_routes_are_typed_calls() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
 
             let req = Request::builder()
                 .method("POST")
@@ -3219,10 +3189,7 @@ async fn the_pod_routes_are_typed_calls() {
 async fn the_arguments_of_a_call_are_bounded() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
-            serve(&socket, mock(0).0);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(mock(0).0);
             let create = |label: String| {
                 let app = app.clone();
                 async move {
@@ -3248,10 +3215,7 @@ async fn the_arguments_of_a_call_are_bounded() {
 async fn the_body_fields_without_support_are_refused_by_name() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
-            serve(&socket, mock(0).0);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(mock(0).0);
             for (method, uri, body, name) in [
                 (
                     "POST",
@@ -3748,12 +3712,9 @@ async fn a_manifest_modification_is_decoded_and_reported_by_the_frontend() {
 async fn a_build_prune_is_docker_s_document() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let (st, _, body) = get(
                 &app,
                 "POST",
@@ -3781,11 +3742,8 @@ async fn a_build_prune_is_docker_s_document() {
 async fn the_kube_routes_say_where_they_are() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             for (method, uri) in [
                 ("POST", "/libpod/play/kube"),
                 ("DELETE", "/libpod/play/kube"),
@@ -3817,12 +3775,9 @@ async fn the_kube_routes_say_where_they_are() {
 async fn an_exec_session_is_decoded_and_shaped_by_the_frontend() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let body = r#"{"Cmd":["sh","-c","true"],"Env":["A=b","C="],"WorkingDir":"/tmp","User":"bin","Tty":true,"AttachStdout":true,"DetachKeys":"ctrl-x","privileged":true}"#;
             let req = Request::builder()
                 .method("POST")
@@ -3888,12 +3843,9 @@ async fn an_exec_session_is_decoded_and_shaped_by_the_frontend() {
 async fn an_exec_body_over_the_limit_is_refused_by_the_frontend() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let big = format!(
                 r#"{{"Cmd":["true"],"Env":["X={}"]}}"#,
                 "x".repeat(1usize << 20)
@@ -3931,11 +3883,8 @@ async fn an_exec_body_over_the_limit_is_refused_by_the_frontend() {
 async fn a_build_streams_its_context_and_sends_its_spec_typed() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let body = vec![7u8; 3_000_000];
             let auth = base64_url(r#"{"username":"u","password":"hunter2","serveraddress":"r.example"}"#);
             let req = Request::builder()
@@ -4059,12 +4008,9 @@ fn base64_url(text: &str) -> String {
 async fn removals_stops_and_waits_answer_as_podman() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let dir = tempfile::tempdir().unwrap();
-            let socket = dir.path().join("engine.sock");
             let (m, _) = mock(0);
             let calls = m.calls.clone();
-            serve(&socket, m);
-            let app = router(Engine::new(&socket));
+            let (_dir, app) = app(m);
             let status = |r: (StatusCode, axum::http::HeaderMap, Vec<u8>)| r.0.as_u16();
             let last = || calls.lock().unwrap().last().cloned().unwrap();
 

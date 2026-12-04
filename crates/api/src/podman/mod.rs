@@ -7,9 +7,6 @@
 //! typed arguments of a call of the engine, makes it ([`crate::engine`]),
 //! and encodes what the engine sends back.  Errors are podman's
 //! `{"cause","message","response"}`.
-//!
-//! The routes are moved here from the engine's API server one group at a
-//! time; a route that is not here yet answers 404 with no route.
 
 mod archive;
 mod artifacts;

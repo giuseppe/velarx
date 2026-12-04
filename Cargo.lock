@@ -5670,8 +5670,8 @@ dependencies = [
 name = "velarx-store-conformance"
 version = "0.1.0"
 dependencies = [
- "velarx-base",
  "velarx-graph",
+ "velarx-sys",
 ]
 
 [[package]]

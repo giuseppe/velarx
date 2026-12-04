@@ -358,14 +358,8 @@ fn run_more_of(call: &Call, ns: &NsOptions) -> ApiResult<BuildRun> {
         cpu_period: q_number(call, "cpuperiod")?,
         cpu_quota: q_number(call, "cpuquota")?,
         cpu_shares: q_number(call, "cpushares")?,
-        cpuset_cpus: call
-            .q("cpusetcpus")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
-        cpuset_mems: call
-            .q("cpusetmems")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
+        cpuset_cpus: call.q_set("cpusetcpus"),
+        cpuset_mems: call.q_set("cpusetmems"),
         ..Default::default()
     };
     let limited = resources.memory.is_some()
@@ -379,10 +373,7 @@ fn run_more_of(call: &Call, ns: &NsOptions) -> ApiResult<BuildRun> {
         group_add: list_param(call, "groupadd")?,
         no_hosts: call.q_bool("nohosts", false)?,
         resources: limited.then_some(resources),
-        cgroup_parent: call
-            .q("cgroupparent")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
+        cgroup_parent: call.q_set("cgroupparent"),
         ipc: ns.mode("ipc")?,
         pid: ns.mode("pid")?,
         uts: ns.mode("uts")?,
@@ -415,7 +406,7 @@ fn flags_of(call: &Call) -> ApiResult<BuildFlags> {
         ));
     }
     let flags = BuildFlags {
-        from: call.q("from").filter(|v| !v.is_empty()).map(str::to_string),
+        from: call.q_set("from"),
         retry: Retry {
             // (podman's: 3 tries, 2 s apart)
             count: q_number(call, "retry")?.unwrap_or(3),
@@ -427,10 +418,7 @@ fn flags_of(call: &Call) -> ApiResult<BuildFlags> {
         omit_history: call.q_bool("omithistory", false)?,
         inherit_labels: call.q_bool("inheritlabels", true)?,
         skip_unused_stages: call.q_bool("skipunusedstages", true)?,
-        source_policy: call
-            .q("sourcePolicy")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
+        source_policy: call.q_set("sourcePolicy"),
         save_stages,
         stage_labels,
         jobs: match call.q("jobs").filter(|v| !v.is_empty()) {
@@ -443,10 +431,7 @@ fn flags_of(call: &Call) -> ApiResult<BuildFlags> {
         unset_annotations: json_values(call, "unsetannotation")?,
         inherit_annotations: call.q_bool("inheritannotations", true)?,
         created_annotation: call.q_bool("createdannotation", true)?,
-        os_version: call
-            .q("osversion")
-            .filter(|v| !v.is_empty())
-            .map(str::to_string),
+        os_version: call.q_set("osversion"),
         os_features: json_values(call, "osfeature")?,
         compat_volumes: call.q_bool("compatvolumes", false)?,
         identity_label: match call.q("identitylabel").filter(|v| !v.is_empty()) {
@@ -459,31 +444,13 @@ fn flags_of(call: &Call) -> ApiResult<BuildFlags> {
         layer_labels: pair_values(call, "layerLabel")?,
         sbom: velarx_proto::buildspec::SbomFlags {
             preset: None,
-            scanner_image: call
-                .q("sbom-scanner-image")
-                .filter(|v| !v.is_empty())
-                .map(str::to_string),
+            scanner_image: call.q_set("sbom-scanner-image"),
             scanner_commands: json_values(call, "sbom-scanner-command")?,
-            merge_strategy: call
-                .q("sbom-merge-strategy")
-                .filter(|v| !v.is_empty())
-                .map(str::to_string),
-            output: call
-                .q("sbom-output")
-                .filter(|v| !v.is_empty())
-                .map(str::to_string),
-            purl_output: call
-                .q("sbom-purl-output")
-                .filter(|v| !v.is_empty())
-                .map(str::to_string),
-            image_output: call
-                .q("sbom-image-output")
-                .filter(|v| !v.is_empty())
-                .map(str::to_string),
-            image_purl_output: call
-                .q("sbom-image-purl-output")
-                .filter(|v| !v.is_empty())
-                .map(str::to_string),
+            merge_strategy: call.q_set("sbom-merge-strategy"),
+            output: call.q_set("sbom-output"),
+            purl_output: call.q_set("sbom-purl-output"),
+            image_output: call.q_set("sbom-image-output"),
+            image_purl_output: call.q_set("sbom-image-purl-output"),
         },
         // (the proxy of the engine's environment: `http_proxy` of the spec)
         proxy_env: Vec::new(),
@@ -671,10 +638,7 @@ fn spec_of(
         .filter(|t| !t.is_empty())
         .map(|t| t.to_string())
         .collect();
-    let target = call
-        .q("target")
-        .filter(|t| !t.is_empty())
-        .map(str::to_string);
+    let target = call.q_set("target");
     let no_cache = call.q_bool("nocache", false)?;
     // podman sends it when it is true (--layers=false sends nothing): a
     // libpod request without it keeps no layers; a Docker client does not
@@ -701,10 +665,7 @@ fn spec_of(
         check_platform(p).map_err(ApiError::bad_request)?;
     }
     let platform = (!platforms.is_empty()).then(|| platforms.join(","));
-    let manifest = call
-        .q("manifest")
-        .filter(|m| !m.is_empty())
-        .map(str::to_string);
+    let manifest = call.q_set("manifest");
     // libpod's `squash` is buildah's (podman build --squash-all: one
     // layer, the base's files too; podman's --squash sends layers=0);
     // Docker's squashes the new layers onto the base.

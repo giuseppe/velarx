@@ -217,10 +217,7 @@ async fn checkpoint(call: Call) -> ApiResult {
     }
     let flags = CheckpointFlags {
         leave_running: call.q_bool("leaveRunning", false)?,
-        create_image: call
-            .q("createImage")
-            .filter(|i| !i.is_empty())
-            .map(str::to_string),
+        create_image: call.q_set("createImage"),
         tcp_established: call.q_bool("tcpEstablished", false)?,
         file_locks: call.q_bool("fileLocks", false)?,
         keep: call.q_bool("keep", false)?,
@@ -277,11 +274,11 @@ async fn restore(mut call: Call) -> ApiResult {
         ..Default::default()
     };
     let done = if import {
-        flags.name = call.q("name").filter(|n| !n.is_empty()).map(str::to_string);
+        flags.name = call.q_set("name");
         flags.ignore_rootfs = call.q_bool("ignoreRootFS", false)?;
         flags.ignore_static_ip = call.q_bool("ignoreStaticIP", false)?;
         flags.ignore_static_mac = call.q_bool("ignoreStaticMAC", false)?;
-        flags.pod = call.q("pod").filter(|p| !p.is_empty()).map(str::to_string);
+        flags.pod = call.q_set("pod");
         flags.publish = call
             .q("publishPorts")
             .unwrap_or_default()

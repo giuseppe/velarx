@@ -44,7 +44,7 @@ fn spawned(command: &[String]) -> std::io::Result<(UnixStream, std::process::Chi
         .current_dir("/")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null());
-    velarx_base::spawn::pass_fds(&mut cmd, theirs.as_raw_fd(), Vec::new());
+    velarx_sys::spawn::pass_fds(&mut cmd, theirs.as_raw_fd(), Vec::new());
     let child = cmd
         .spawn()
         .map_err(|e| std::io::Error::new(e.kind(), format!("start {program}: {e}")))?;

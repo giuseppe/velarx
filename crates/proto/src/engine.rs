@@ -162,7 +162,7 @@ pub struct Preview {
 /// It ends when the reader closes its end: the engine stops producing, and
 /// when the engine ends it the reader sees the end of the pipe.  Nothing
 /// times a stream out (a follow may be idle for hours); a document is not a
-/// stream, and is dropped when its reader stalls ([`Documents`]).
+/// stream, and is dropped when its reader stalls ([`Document`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 pub struct Stream {
     /// With `ContainerLogs`: the container has a terminal (the pipe has

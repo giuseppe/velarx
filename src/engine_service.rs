@@ -19,7 +19,7 @@
 //!   engine).  Whoever may connect can do what a client of the API can do.
 //! * Documents: the replies shaped for podman are `object`s in the JSON.
 //!   A small one is in the reply, a large one is the content of a pipe
-//!   ([`document_of_bytes`]).
+//!   (`document_of_bytes`).
 
 use crate::api::podman::error::{ApiError, Kind as ErrorKind};
 use crate::api::podman::stream::{JsonLines, PipeSink};
@@ -7362,6 +7362,12 @@ mod tests {
 
     async fn the_blocking_client_uses_the_engine_here() {
         use crate::client::EngineClient;
+        // (the import below reads its tar through velarx-dir, which
+        // `cargo test -p velarx` alone does not build)
+        velarx_base::testing::built_binary("velarx-dir").expect(
+            "no velarx-dir binary next to the tests: build it first (`cargo build --bins`, \
+             or `make test`)",
+        );
         let dir = tempfile::tempdir().unwrap();
         with_client(dir.path(), |socket| {
             let client = EngineClient::new(&socket).unwrap();
