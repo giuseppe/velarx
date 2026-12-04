@@ -1,34 +1,40 @@
 -- SPDX-License-Identifier: Apache-2.0
--- What this file shows: what `clamp_edns` does to the query of a container before it is forwarded
--- to an upstream server: it walks the additional records of the query, lowers the size that the
--- EDNS record offers to at most `max`, and says what size the client takes.
+-- What this file shows: what `clamp_edns` does to the query of a container before it is forwarded to an
+-- upstream server, as `ClampedFrom` of Spec.lean says: it walks the additional records of the query,
+-- lowers the size that each EDNS record offers to at most `max`, and says what size the client takes.
 --
--- Why it is needed: the query comes from a container, and `clamp_edns` rewrites its bytes in place:
--- the claim is that it never reads or writes outside the query, never touches the header and the
--- question, changes only a 16-bit number that it lowers to at most `max`, and gives a size from 512
--- to `max`.
+-- Why it is needed: the query comes from a container, and `clamp_edns` rewrites its bytes in place: the
+-- claim is that it changes the size fields of the EDNS records that the walk meets (found by their names,
+-- headers and lengths of data, as the wire format says) and no other byte, to exactly the offered size
+-- or the limit, and gives the size of the last one, held at 512 or more.
 --
--- Read before this file: Spec.lean (`ClampEdnsIsBounded`), Words.lean, and `clamp_edns` in lib.rs.
+-- Read before this file: Spec.lean (`ClampedFrom`), ClampQ.lean (what the loop keeps), and
+-- `clamp_edns` in lib.rs.
 --
--- Notation: as in LabelLoop.lean; `(Bytes q.val)[i]?` is the byte `i` of the query, if there is one.
-import DnsCore.Words
+-- Notation: as in LabelLoop.lean; `Bytes q.val` is the query as a list of numbers.
+import DnsCore.ClampQ
 
 open Aeneas Aeneas.Std Result velarx_dns_core
 
 namespace DnsCore
 
-/-- The loop of `clamp_edns` that walks the name of a record goes forward, and stays inside the
-query when it says that it has read the name: the place where it ends is not before the place where
-it began, and, if it did not fail, not past the end of the query. -/
+/-- The loop of `clamp_edns` that walks the name of a record is `NameEnd` (Spec.lean): it goes forward,
+and when it says that it has read the name, the place where it ends is where the name ends, inside the
+query; when it fails, the name does not end. -/
 theorem clamp_name_loop_stays_inside (query : Slice Std.U8) (pos : Std.Usize) :
     clamp_edns_loop0_loop0 query pos true false ⦃ r =>
-      pos.val ≤ r.1.val ∧ (r.2 = true → r.1.val ≤ query.length) ⦄ := by
+      pos.val ≤ r.1.val ∧ (r.2 = true → r.1.val ≤ query.length ∧
+        NameEnd (Bytes query.val) pos.val = some r.1.val) ∧
+      (r.2 = false → NameEnd (Bytes query.val) pos.val = none) ⦄ := by
   unfold clamp_edns_loop0_loop0
   apply loop.spec_decr_nat
     (fun q => if q.2.1 = true ∧ q.2.2 = false then query.length + 1 - q.1.val + 1 else 0)
-    (fun q => pos.val ≤ q.1.val ∧ (q.2.1 = true → q.2.2 = false ∨ q.1.val ≤ query.length))
-  · rintro ⟨p, ok1, named1⟩ ⟨forward, inside⟩
-    simp only at forward inside ⊢
+    (fun q => pos.val ≤ q.1.val ∧ (q.2.1 = true → q.2.2 = false ∨ q.1.val ≤ query.length) ∧
+      (q.2.1 = true → q.2.2 = false → NameEnd (Bytes query.val) pos.val = NameEnd (Bytes query.val) q.1.val) ∧
+      (q.2.1 = true → q.2.2 = true → NameEnd (Bytes query.val) pos.val = some q.1.val) ∧
+      (q.2.1 = false → NameEnd (Bytes query.val) pos.val = none))
+  · rintro ⟨p, ok1, named1⟩ ⟨forward, inside, hA, hB, hC⟩
+    simp only at forward inside hA hB hC ⊢
     unfold clamp_edns_loop0_loop0.body
     split
     · rename_i going
@@ -37,7 +43,7 @@ theorem clamp_name_loop_stays_inside (query : Slice Std.U8) (pos : Std.Usize) :
       · rename_i is_named
         subst is_named
         simp only [WP.spec_ok]
-        exact ⟨forward, fun _ => (inside rfl).resolve_left (by simp)⟩
+        exact ⟨forward, fun _ => ⟨(inside rfl).resolve_left (by simp), hB rfl rfl⟩, fun h => by simp at h⟩
       · rename_i not_named
         simp only [Bool.not_eq_true] at not_named
         subst not_named
@@ -45,7 +51,15 @@ theorem clamp_name_loop_stays_inside (query : Slice Std.U8) (pos : Std.Usize) :
         split
         · rename_i past_the_end
           simp only [WP.spec_ok]
-          exact ⟨⟨forward, fun h => by simp at h⟩, by simp⟩
+          have hout : NameEnd (Bytes query.val) p = none := name_end_out _ _ (by
+            simp only [bytes_length]; scalar_tac)
+          and_intros
+          · exact forward
+          · intro h; simp at h
+          · intro h; simp at h
+          · intro h; simp at h
+          · intro _; rw [hA rfl rfl, hout]
+          · simp
         · rename_i inside_the_query
           step as ⟨ byte, byte_post ⟩
           simp only [lift, bind_ok]
@@ -54,224 +68,109 @@ theorem clamp_name_loop_stays_inside (query : Slice Std.U8) (pos : Std.Usize) :
           have len_small : (core.convert.num.FromUsizeU8.from byte).val < 256 := by
             have := byte.hBounds
             scalar_tac
+          have hbq : (Bytes query.val)[p.val]? = some byte.val := by
+            simp only [Bytes, List.getElem?_map]
+            rw [byte_post]
+            simp [List.getElem?_eq_getElem (by scalar_tac : p.val < query.val.length)]
           generalize core.convert.num.FromUsizeU8.from byte = len at len_val len_small ⊢
+          have hlen_b : (Bytes query.val).length = query.length := by simp [bytes_length]
+          have hand := and_192 len.val len_small
           by_cases is_pointer : len &&& 192#usize = 192#usize
-          · simp only [is_pointer, ite_true, bind_ok]
+          · have hge : 192 ≤ byte.val := by
+              rw [← len_val]; apply hand.mp; simpa using congrArg (·.val) is_pointer
+            simp only [is_pointer, ite_true, bind_ok]
             step as ⟨ room, room_post ⟩
+            have hne := name_end_pointer (Bytes query.val) p.val byte.val hbq hge
             by_cases too_short : 2#usize > room
             · simp only [too_short, ite_true, WP.spec_ok]
-              exact ⟨forward, fun h => by simp at h, by simp⟩
+              and_intros
+              · exact forward
+              · intro h; simp at h
+              · intro h; simp at h
+              · intro h; simp at h
+              · intro _
+                rw [hA rfl rfl, hne]
+                have : ¬ (p.val + 2 ≤ (Bytes query.val).length) := by
+                  rw [hlen_b]; scalar_tac
+                rw [if_neg this]
+              · simp
             · simp only [too_short, ite_false]
               step as ⟨ pos1, pos1_post ⟩
-              refine ⟨by scalar_tac, fun _ => Or.inr (by scalar_tac), by simp⟩
-          · simp only [is_pointer, ite_false]
+              have hle : p.val + 2 ≤ query.length := by scalar_tac
+              and_intros
+              · scalar_tac
+              · intro _; exact Or.inr (by scalar_tac)
+              · intro _ h; simp at h
+              · intro _ _
+                rw [hA rfl rfl, hne, if_pos (by rw [hlen_b]; exact hle), pos1_post]
+              · intro h; simp at h
+              · simp
+          · have hlt : ¬ 192 ≤ byte.val := by
+              intro h; apply is_pointer
+              have := hand.mpr (by rw [len_val]; exact h)
+              exact UScalar.eq_of_val_eq (by simpa using this)
+            simp only [is_pointer, ite_false]
             step as ⟨ step', step_post ⟩
             step as ⟨ room, room_post ⟩
             by_cases too_short : step' > room
             · simp only [too_short, ite_true, WP.spec_ok]
-              exact ⟨forward, fun h => by simp at h, by simp⟩
+              and_intros
+              · exact forward
+              · intro h; simp at h
+              · intro h; simp at h
+              · intro h; simp at h
+              · intro _
+                rw [hA rfl rfl]
+                by_cases hz : byte.val = 0
+                · exfalso; scalar_tac
+                · rw [name_end_label _ _ _ hbq hlt hz, if_neg]
+                  rw [hlen_b]; scalar_tac
+              · simp
             · simp only [too_short, ite_false]
               step as ⟨ pos1, pos1_post ⟩
-              refine ⟨by scalar_tac, fun _ => Or.inr (by scalar_tac), ?_⟩
               by_cases is_end : len = 0#usize
-              · simp [is_end]
-              · simp only [is_end, decide_false, ite_true]
-                have : 1 ≤ step'.val := by scalar_tac
-                scalar_tac
+              · have hz : byte.val = 0 := by rw [← len_val]; simp [is_end]
+                simp only [is_end, decide_true]
+                and_intros
+                · scalar_tac
+                · intro _; exact Or.inr (by scalar_tac)
+                · intro _ h; simp at h
+                · intro _ _
+                  rw [hA rfl rfl, name_end_root _ _ _ hbq hlt hz]
+                  simp [pos1_post, step_post, is_end]
+                · intro h; simp at h
+                · simp
+              · have hz : byte.val ≠ 0 := by
+                  intro h; apply is_end; exact UScalar.eq_of_val_eq (by rw [len_val, h]; rfl)
+                simp only [is_end, decide_false]
+                and_intros
+                · scalar_tac
+                · intro _; exact Or.inr (by scalar_tac)
+                · intro _ _
+                  rw [hA rfl rfl, name_end_label _ _ _ hbq hlt hz, if_pos (by rw [hlen_b]; scalar_tac)]
+                  congr 1; scalar_tac
+                · intro _ h; simp at h
+                · intro h; simp at h
+                · simp; scalar_tac
     · rename_i stopped
       simp only [Bool.not_eq_true] at stopped
       subst stopped
       simp only [WP.spec_ok]
-      exact ⟨forward, fun h => by simp at h⟩
-  · exact ⟨le_refl _, fun _ => Or.inl rfl⟩
-
-/-- The bytes after the number `v` has been written at the place `p`, as `put16` writes it. -/
-def Put (bytes : List Nat) (p v : Nat) : List Nat :=
-  bytes.take p ++ [v / 256, v % 256] ++ bytes.drop (p + 2)
-
-/-- In plain words: writing two bytes in place does not change the length. -/
-theorem put_keeps_the_length (bytes : List Nat) (p v : Nat) (inside : p + 2 ≤ bytes.length) :
-    (Put bytes p v).length = bytes.length := by
-  simp [Put]
-  omega
-
-/-- In plain words: the bytes that are not the two written are the same. -/
-theorem put_keeps_the_others (bytes : List Nat) (p v i : Nat) (inside : p + 2 ≤ bytes.length)
-    (outside : i < p ∨ p + 2 ≤ i) : (Put bytes p v)[i]? = bytes[i]? := by
-  have len_take : (bytes.take p).length = p := by simp; omega
-  simp only [Put, List.append_assoc]
-  rcases outside with before | after
-  · rw [List.getElem?_append_left (by omega), List.getElem?_take_of_lt before]
-  · rw [List.getElem?_append_right (by omega)]
-    simp only [len_take]
-    have : i - p = 2 + (i - p - 2) := by omega
-    rw [this]
-    simp [List.getElem?_drop]
-    congr 1
-    omega
-
-/-- In plain words: the two bytes written are the number: `v` read back at `p` is `v`. -/
-theorem put_writes_the_number (bytes : List Nat) (p v : Nat) (inside : p + 2 ≤ bytes.length)
-    (_small : v < 65536) : Word (Put bytes p v) p = v := by
-  have len_take : (bytes.take p).length = p := by simp; omega
-  have length_is := put_keeps_the_length bytes p v inside
-  have first : (Put bytes p v)[p]? = some (v / 256) := by
-    simp only [Put, List.append_assoc]
-    rw [List.getElem?_append_right (by omega)]
-    simp [len_take]
-  have second : (Put bytes p v)[p + 1]? = some (v % 256) := by
-    simp only [Put, List.append_assoc]
-    rw [List.getElem?_append_right (by omega)]
-    simp [len_take]
-  simp only [Word, length_is, inside, ite_true, List.getD_eq_getElem?_getD, first, second]
-  simp
-  omega
-
-/-- In plain words: a number that does not touch the two bytes written is the same. -/
-theorem put_keeps_the_other_numbers (bytes : List Nat) (p v q : Nat) (inside : p + 2 ≤ bytes.length)
-    (apart : q + 2 ≤ p ∨ p + 2 ≤ q) : Word (Put bytes p v) q = Word bytes q := by
-  have length_is := put_keeps_the_length bytes p v inside
-  simp only [Word, length_is, List.getD_eq_getElem?_getD]
-  rw [put_keeps_the_others bytes p v q inside (by omega),
-    put_keeps_the_others bytes p v (q + 1) inside (by omega)]
-
-/-- What the walk of the additional records keeps true of the query as it is rewritten (`q`),
-against the query as it came (`b`), when it is at the place `pos` and has not (`ok`) or has failed:
-`q` is as long as `b`; the place is not before the end of the question; the bytes before the end of
-the question are the same; while the walk goes on, the bytes from the place are the same; and each
-byte that is not the same is one of the two of a number that is not more than `max` and not more than
-it was, and is the size of an EDNS record lowered to `max` (and, while the walk goes on, that is before
-the place). -/
-def Kept (b : List Nat) (question_end max : Nat) (q : List Nat) (pos : Nat) (ok : Bool) : Prop :=
-  q.length = b.length ∧ question_end ≤ pos ∧
-  (∀ i < question_end, q[i]? = b[i]?) ∧
-  (ok = true → ∀ i, pos ≤ i → q[i]? = b[i]?) ∧
-  (∀ i, q[i]? ≠ b[i]? → ∃ p, p ≤ i ∧ i ≤ p + 1 ∧ (ok = true → p + 2 ≤ pos) ∧
-    Word q p ≤ max ∧ Word q p ≤ Word b p ∧ IsAnEdnsSizeLoweredTo b q max p)
-
-/-- What the walk keeps true of the size the client takes: it is 512, or the size of an EDNS record
-that the walk has passed (before the place `pos`), lowered to `max`, held at 512 or more. -/
-def TakesIs (b : List Nat) (question_end max : Nat) (q : List Nat) (pos : Nat) (ok : Bool)
-    (takes : Nat) : Prop :=
-  takes = 512 ∨ ∃ p, question_end + 2 ≤ p ∧ (ok = true → p + 2 ≤ pos) ∧ p + 2 ≤ q.length ∧
-    IsAnEdnsSizeLoweredTo b q max p ∧ takes = Nat.max 512 (Word q p)
-
-/-- When the walk goes on to a later place the size taken is still the one. -/
-theorem takes_when_the_walk_goes_on (b : List Nat) (question_end max : Nat) (q : List Nat)
-    (pos pos' takes : Nat) (ok : Bool) (taken : TakesIs b question_end max q pos ok takes)
-    (later : pos ≤ pos') : TakesIs b question_end max q pos' ok takes := by
-  rcases taken with first | ⟨p, low, high, inside, lowered, is_takes⟩
-  · exact Or.inl first
-  · exact Or.inr ⟨p, low, fun h => by have := high h; omega, inside, lowered, is_takes⟩
-
-/-- When the walk stops the size taken is still the one, wherever it stopped. -/
-theorem takes_when_the_walk_stops (b : List Nat) (question_end max : Nat) (q : List Nat)
-    (pos pos' takes : Nat) (ok : Bool) (taken : TakesIs b question_end max q pos ok takes) :
-    TakesIs b question_end max q pos' false takes := by
-  rcases taken with first | ⟨p, low, _, inside, lowered, is_takes⟩
-  · exact Or.inl first
-  · exact Or.inr ⟨p, low, fun h => by simp at h, inside, lowered, is_takes⟩
-
-/-- When the walk goes forward (without a write) it keeps what it kept. -/
-theorem kept_when_the_walk_goes_forward (b : List Nat) (question_end max : Nat) (q : List Nat)
-    (pos pos' : Nat) (kept : Kept b question_end max q pos true) (forward : pos ≤ pos') :
-    Kept b question_end max q pos' true := by
-  obtain ⟨length_is, after_the_question, before, same_after, changed⟩ := kept
-  refine ⟨length_is, by omega, before, fun _ i later => same_after rfl i (by omega), ?_⟩
-  intro i differs
-  obtain ⟨p, low, high, stops, lowered, was, lowered_edns⟩ := changed i differs
-  exact ⟨p, low, high, fun ok => by have := stops ok; omega, lowered, was, lowered_edns⟩
-
-/-- When the walk stops it keeps what it kept, wherever it stopped. -/
-theorem kept_when_the_walk_stops (b : List Nat) (question_end max : Nat) (q : List Nat)
-    (pos pos' : Nat) (ok : Bool) (kept : Kept b question_end max q pos ok)
-    (after_the_question : question_end ≤ pos') : Kept b question_end max q pos' false := by
-  obtain ⟨length_is, _, before, _, changed⟩ := kept
-  refine ⟨length_is, after_the_question, before, fun h => by simp at h, ?_⟩
-  intro i differs
-  obtain ⟨p, low, high, _, lowered, was, lowered_edns⟩ := changed i differs
-  exact ⟨p, low, high, fun h => by simp at h, lowered, was, lowered_edns⟩
-
-/-- In plain words: if two messages of the same length have the same two bytes at `k`, the number at
-`k` is the same. -/
-theorem same_bytes_same_number (q b : List Nat) (k : Nat) (same_length : q.length = b.length)
-    (first : q[k]? = b[k]?) (second : q[k + 1]? = b[k + 1]?) : Word q k = Word b k := by
-  simp only [Word, same_length, List.getD_eq_getElem?_getD, first, second]
-
-/-- When the walk writes the lowered size (and goes on), the size taken is that size, held at 512
-or more. -/
-theorem takes_after_the_write (b : List Nat) (question_end max : Nat) (q : List Nat)
-    (pos1 pos2 v takes : Nat) (kept : Kept b question_end max q pos1 true)
-    (room : pos1 + 10 ≤ q.length) (edns : Word b pos1 = 41)
-    (is_min : v = min (Word q (pos1 + 2)) max) (fits : v < 65536) (later : pos1 + 10 ≤ pos2)
-    (is_takes : takes = Nat.max 512 v) :
-    TakesIs b question_end max (Put q (pos1 + 2) v) pos2 true takes := by
-  obtain ⟨length_is, after_the_question, before, same_after, changed⟩ := kept
-  have inside : pos1 + 2 + 2 ≤ q.length := by omega
-  have same : Word q (pos1 + 2) = Word b (pos1 + 2) :=
-    same_bytes_same_number q b _ length_is (same_after rfl _ (by omega)) (same_after rfl _ (by omega))
-  refine Or.inr ⟨pos1 + 2, by omega, fun _ => by omega, ?_, ⟨by omega, by simpa using edns, ?_⟩, ?_⟩
-  · rw [put_keeps_the_length _ _ _ inside]; omega
-  · rw [put_writes_the_number _ _ _ inside (by omega)]; omega
-  · rw [put_writes_the_number _ _ _ inside (by omega)]; exact is_takes
-
-/-- When the walk writes the lowered size (and goes on), it keeps what it kept. -/
-theorem kept_after_the_write (b : List Nat) (question_end max : Nat) (q : List Nat)
-    (pos1 pos2 v : Nat) (kept : Kept b question_end max q pos1 true)
-    (room : pos1 + 10 ≤ q.length) (edns : Word b pos1 = 41)
-    (is_min : v = min (Word q (pos1 + 2)) max)
-    (fits : v < 65536) (later : pos1 + 10 ≤ pos2) :
-    Kept b question_end max (Put q (pos1 + 2) v) pos2 true := by
-  obtain ⟨length_is, after_the_question, before, same_after, changed⟩ := kept
-  have inside : pos1 + 2 + 2 ≤ q.length := by omega
-  have small : v ≤ max := by omega
-  have lowered : v ≤ Word q (pos1 + 2) := by omega
-  refine ⟨?_, by omega, ?_, ?_, ?_⟩
-  · rw [put_keeps_the_length _ _ _ inside, length_is]
-  · intro i small_i
-    rw [put_keeps_the_others _ _ _ _ inside (Or.inl (by omega))]
-    exact before i small_i
-  · intro _ i later_i
-    rw [put_keeps_the_others _ _ _ _ inside (Or.inr (by omega))]
-    exact same_after rfl i (by omega)
-  · intro i differs
-    by_cases written : pos1 + 2 ≤ i ∧ i ≤ pos1 + 3
-    · have same : Word q (pos1 + 2) = Word b (pos1 + 2) :=
-        same_bytes_same_number q b _ length_is (same_after rfl _ (by omega))
-          (same_after rfl _ (by omega))
-      refine ⟨pos1 + 2, written.1, by omega, fun _ => by omega, ?_, ?_, ?_⟩
-      · rw [put_writes_the_number _ _ _ inside (by omega)]
-        exact small
-      · rw [put_writes_the_number _ _ _ inside (by omega)]
-        omega
-      · refine ⟨by omega, by simpa using edns, ?_⟩
-        rw [put_writes_the_number _ _ _ inside (by omega)]
-        omega
-    · have outside : i < pos1 + 2 ∨ pos1 + 2 + 2 ≤ i := by omega
-      rw [put_keeps_the_others _ _ _ _ inside outside] at differs
-      obtain ⟨p, low, high, stops, lowered', was, lowered_edns⟩ := changed i differs
-      have apart : p + 2 ≤ pos1 + 2 := by have := stops rfl; omega
-      refine ⟨p, low, high, fun _ => by have := stops rfl; omega, ?_, ?_, ?_⟩
-      · rw [put_keeps_the_other_numbers _ _ _ _ inside (Or.inl apart)]
-        exact lowered'
-      · rw [put_keeps_the_other_numbers _ _ _ _ inside (Or.inl apart)]
-        exact was
-      · obtain ⟨two, is_opt, size⟩ := lowered_edns
-        exact ⟨two, is_opt, by rw [put_keeps_the_other_numbers _ _ _ _ inside (Or.inl apart)]; exact size⟩
+      exact ⟨forward, fun h => by simp at h, fun _ => hC rfl⟩
+  · exact ⟨le_refl _, fun _ => Or.inl rfl, fun _ _ => rfl, fun _ h => by simp at h, fun h => by simp at h⟩
 
 /-- The end of a turn of the loop over the additional records: the length of the data of the record is
 read, and the walk goes to the next record (when the data is inside the query) or stops (when it is
-not).  The query is the one after the write (or not), and it keeps what the walk keeps. -/
+not).  The query is the one after the write (or not); the turn keeps what the loop keeps. -/
 theorem clamp_turn_ends (query : Slice Std.U8) (question_end : Std.Usize) (max ar : Std.U16)
-    (q1 : Slice Std.U8) (takes1 : Std.U16) (pos1 : Std.Usize) (k : Std.U16) (k_lt : k.val < ar.val)
-    (room : pos1.val + 10 ≤ q1.length) (takes_low : 512 ≤ takes1.val) (takes_high : takes1.val ≤ max.val)
-    (kept_after : ∀ pos2, pos1.val + 10 ≤ pos2 →
-      Kept (Bytes query.val) question_end.val max.val (Bytes q1.val) pos2 true)
-    (kept_stops : Kept (Bytes query.val) question_end.val max.val (Bytes q1.val) pos1.val false)
-    (takes_after : ∀ pos2, pos1.val + 10 ≤ pos2 →
-      TakesIs (Bytes query.val) question_end.val max.val (Bytes q1.val) pos2 true takes1.val)
-    (takes_stops : TakesIs (Bytes query.val) question_end.val max.val (Bytes q1.val) pos1.val false
-      takes1.val) :
+    (q0 q1 : Slice Std.U8) (takes0 takes1 : Std.U16) (pos0 pos1 : Std.Usize) (k : Std.U16)
+    (har : ar.val = Word (Bytes query.val) 10) (k_lt : k.val < ar.val)
+    (old : Qq (Bytes query.val) question_end.val max.val (Bytes q0.val) takes0.val pos0.val k.val true)
+    (record : RecordAt (Bytes query.val) pos0.val = some pos1.val)
+    (same_length : (Bytes q1.val).length = (Bytes query.val).length)
+    (lowered : Lowered (Bytes query.val) question_end.val max.val (Bytes q1.val) takes1.val (k.val + 1))
+    (data_same : Word (Bytes q1.val) (pos1.val + 8) = Word (Bytes query.val) (pos1.val + 8))
+    (room : pos1.val + 10 ≤ q1.length) :
     (do
       let i ← pos1 + 8#usize
       let o1 ← get16 q1 i
@@ -289,89 +188,123 @@ theorem clamp_turn_ends (query : Slice Std.U8) (question_end : Std.Usize) (max a
       match r with
       | ControlFlow.done _ => False
       | ControlFlow.cont x' =>
-        Kept (Bytes query.val) question_end.val max.val (Bytes x'.1.val) x'.2.2.1.val x'.2.2.2.2 ∧
-          TakesIs (Bytes query.val) question_end.val max.val (Bytes x'.1.val) x'.2.2.1.val
-            x'.2.2.2.2 x'.2.1.val ∧
-          512 ≤ x'.2.1.val ∧ x'.2.1.val ≤ max.val ∧ x'.2.2.2.1.val ≤ ar.val ∧
+        Qq (Bytes query.val) question_end.val max.val (Bytes x'.1.val) x'.2.1.val x'.2.2.1.val
+          x'.2.2.2.1.val x'.2.2.2.2 ∧
           (if x'.2.2.2.2 = true then ar.val + 1 - x'.2.2.2.1.val else 0) < ar.val + 1 - k.val ⦄ := by
   have usize_big : 1000 ≤ Std.Usize.max := by scalar_tac
+  have hlen_q1 : q1.length = (Bytes query.val).length := by simpa using same_length
+  have hk : k.val < Word (Bytes query.val) 10 := by omega
   step as ⟨ i, i_post ⟩
   step with get16_reads q1 i as ⟨ o1, read, missing ⟩
-  generalize core.convert.num.FromUsizeU16.from (core.option.Option.unwrap_or o1 0#u16) = data
+  have hsome : ∃ v, o1 = some v ∧ v.val = Word (Bytes q1.val) (pos1.val + 8) := by
+    cases o1 with
+    | none => exact absurd (by scalar_tac) (missing rfl)
+    | some v => exact ⟨v, rfl, by have := (read v rfl).2; rw [i_post] at this; exact this⟩
+  obtain ⟨v, hv, hvv⟩ := hsome
+  subst hv
+  simp only [core.option.Option.unwrap_or_some]
+  have data_val := core.convert.num.FromUsizeU16.from_val_eq v
+  generalize core.convert.num.FromUsizeU16.from v = data at data_val ⊢
+  have data_v : data.val = Word (Bytes query.val) (pos1.val + 8) := by
+    rw [data_val, hvv, data_same]
   step as ⟨ i3, i3_post ⟩
   step as ⟨ i4, i4_post ⟩
   split
   · rename_i too_long
     simp only [WP.spec_ok]
-    exact ⟨kept_stops, takes_stops, takes_low, takes_high, by scalar_tac, by simp; omega⟩
+    refine ⟨?_, by simp; omega⟩
+    refine qq_stop _ _ _ _ _ _ _ _ _ _ old hk ?_ same_length lowered
+    unfold NextRecord
+    rw [record]
+    simp only [Option.bind_some]
+    rw [if_neg]
+    scalar_tac
   · rename_i fits
     step as ⟨ i5, i5_post ⟩
     step as ⟨ pos2, pos2_post ⟩
     step as ⟨ k1, k1_post ⟩
-    exact ⟨kept_after pos2.val (by scalar_tac), takes_after pos2.val (by scalar_tac), takes_low, takes_high, by scalar_tac, by simp; scalar_tac⟩
+    simp only [WP.spec_ok, ite_true]
+    refine ⟨?_, by scalar_tac⟩
+    have hnext : NextRecord (Bytes query.val) pos0.val = some pos2.val := by
+      unfold NextRecord
+      rw [record]
+      simp only [Option.bind_some]
+      rw [if_pos (by scalar_tac)]
+      congr 1
+      scalar_tac
+    have := qq_cont _ _ _ _ _ _ _ _ _ _ old hk hnext same_length lowered
+    simpa [k1_post] using this
 
-/-- When the walk ends, the size taken is as `ClampedFrom` says. -/
-theorem takes_at_the_end (b : List Nat) (question_end max : Nat) (q : List Nat) (pos : Nat)
-    (ok : Bool) (takes : Nat) (taken : TakesIs b question_end max q pos ok takes)
-    (length_is : q.length = b.length) :
-    takes = 512 ∨ ∃ p, question_end + 2 ≤ p ∧ p + 2 ≤ b.length ∧
-      IsAnEdnsSizeLoweredTo b q max p ∧ takes = Nat.max 512 (Word q p) := by
-  rcases taken with first | ⟨p, low, _, inside, lowered, is_takes⟩
-  · exact Or.inl first
-  · exact Or.inr ⟨p, low, by omega, lowered, is_takes⟩
+/-- A record that the walk cannot read (no name, or too short a header) is not an OPT record: the size
+fields stay. -/
+theorem rr_succ_none (b : List Nat) (qe max : Nat) (q : List Nat) (takes k pos : Nat)
+    (hs : RecordStart b qe k = some pos) (hnone : RecordAt b pos = none)
+    (h : Lowered b qe max q takes k) : Lowered b qe max q takes (k + 1) :=
+  rr_succ_other b qe max q takes k pos hs (fun ne hne => by rw [hnone] at hne; cases hne) h
 
-/-- The loop of `clamp_edns` over the additional records leaves the query clamped
-(`ClampedFrom`): it keeps `Kept`, the size taken from 512 to `max`, and ends. -/
+/-- The record is read, and when it is an OPT record the size is lowered and the size taken is set:
+the loop over the additional records keeps what `Qq` says, and ends. -/
 theorem clamp_records_loop_clamps (query : Slice Std.U8) (question_end : Std.Usize)
-    (max ar : Std.U16) (big_enough : 512 ≤ max.val) :
+    (max ar : Std.U16) (big_enough : 512 ≤ max.val) (har : ar.val = Word (Bytes query.val) 10) :
     clamp_edns_loop0 query max MIN_ANSWER ar question_end 0#u16 true ⦃ r =>
-      ClampedFrom (Bytes query.val) (Bytes r.2.val) question_end.val max.val r.1.val ⦄ := by
+      (Bytes r.2.val).length = (Bytes query.val).length ∧
+      Lowered (Bytes query.val) question_end.val max.val (Bytes r.2.val) r.1.val (Word (Bytes query.val) 10) ⦄ := by
   have min_answer : MIN_ANSWER.val = 512 := by simp [global_simps]
   unfold clamp_edns_loop0
-  apply loop.spec_decr_nat (fun q => if q.2.2.2.2 = true then ar.val + 1 - q.2.2.2.1.val else 0)
-    (fun q => Kept (Bytes query.val) question_end.val max.val (Bytes q.1.val) q.2.2.1.val q.2.2.2.2 ∧
-      TakesIs (Bytes query.val) question_end.val max.val (Bytes q.1.val) q.2.2.1.val q.2.2.2.2
-        q.2.1.val ∧
-      512 ≤ q.2.1.val ∧ q.2.1.val ≤ max.val ∧ q.2.2.2.1.val ≤ ar.val)
-  · rintro ⟨q, takes, pos, k, ok⟩ ⟨kept, taken, takes_low, takes_high, k_le⟩
-    simp only at kept taken takes_low takes_high k_le ⊢
+  apply loop.spec_decr_nat (fun (q : Slice Std.U8 × Std.U16 × Std.Usize × Std.U16 × Bool) => if q.2.2.2.2 = true then ar.val + 1 - q.2.2.2.1.val else 0)
+    (fun (q : Slice Std.U8 × Std.U16 × Std.Usize × Std.U16 × Bool) => Qq (Bytes query.val) question_end.val max.val (Bytes q.1.val) q.2.1.val q.2.2.1.val
+      q.2.2.2.1.val q.2.2.2.2)
+    (fun (r : Std.U16 × Slice Std.U8) => (Bytes r.2.val).length = (Bytes query.val).length ∧
+      Lowered (Bytes query.val) question_end.val max.val (Bytes r.2.val) r.1.val (Word (Bytes query.val) 10))
+  · rintro ⟨q, takes, pos, k, ok⟩ hQ
+    simp only at hQ ⊢
     unfold clamp_edns_loop0.body
     split
     · rename_i going
       subst going
+      have hR0 : Lowered (Bytes query.val) question_end.val max.val (Bytes q.val) takes.val k.val := by
+        simpa [Kof] using hQ.2.2.2.2.2
       split
       · rename_i more
-        step with clamp_name_loop_stays_inside q pos as ⟨ pos1, ok2, forward, inside ⟩
+        have hk : k.val < Word (Bytes query.val) 10 := by scalar_tac
+        have hstart := hQ.2.2.2.1 rfl
+        have hlenq := hQ.1
+        have hsame := qq_same_from _ _ _ _ _ _ _ hQ
+        step with clamp_name_loop_stays_inside q pos as ⟨ pos1, ok2, forward, inside, outside ⟩
+        have hcongr : NameEnd (Bytes q.val) pos.val = NameEnd (Bytes query.val) pos.val :=
+          name_end_congr _ _ hlenq _ _ rfl hsame
         by_cases ok2_true : ok2 = true
         · simp only [ok2_true, ite_true]
-          have pos1_le : pos1.val ≤ q.length := inside ok2_true
+          obtain ⟨pos1_le, hname⟩ := inside ok2_true
+          have hname' : NameEnd (Bytes query.val) pos.val = some pos1.val := by
+            rw [← hcongr]; exact hname
           step as ⟨ i1, i1_post ⟩
           by_cases short : i1 < 10#usize
           · simp only [short, ite_true, bind_ok, Bool.false_eq_true, ite_false, WP.spec_ok]
-            exact ⟨kept_when_the_walk_stops _ _ _ _ pos pos1 true kept
-              (by have := kept.2.1; omega),
-              takes_when_the_walk_stops _ _ _ _ _ _ _ _ taken, takes_low, takes_high, k_le,
-              by simp; omega⟩
+            have hrnone : RecordAt (Bytes query.val) pos.val = none := by
+              unfold RecordAt; rw [hname']; simp only [Option.bind_some]
+              rw [if_neg]; simp only [bytes_length] at hlenq ⊢; scalar_tac
+            have hnext : NextRecord (Bytes query.val) pos.val = none := by
+              unfold NextRecord; rw [hrnone]; rfl
+            exact ⟨qq_stop _ _ _ _ _ _ _ _ _ _ hQ hk hnext hlenq
+              (rr_succ_none _ _ _ _ _ _ _ hstart hrnone hR0), by simp; scalar_tac⟩
           · simp only [short, ite_false, ite_true, bind_ok]
+            have hrec : RecordAt (Bytes query.val) pos.val = some pos1.val := by
+              unfold RecordAt; rw [hname']; simp only [Option.bind_some]
+              rw [if_pos]; simp only [bytes_length] at hlenq ⊢; scalar_tac
             have room : pos1.val + 10 ≤ q.length := by scalar_tac
-            have kept1 := kept_when_the_walk_goes_forward _ _ _ _ pos.val pos1.val kept forward
-            have taken1 := takes_when_the_walk_goes_on _ _ _ _ _ _ _ _ taken forward
-            have kept_stops : Kept (Bytes query.val) question_end.val max.val (Bytes q.val) pos1.val
-                false := kept_when_the_walk_stops _ _ _ _ _ _ true kept1
-              (by have := kept1.2.1; omega)
             step with get16_reads q pos1 as ⟨ o, ty_read, ty_missing ⟩
             cases o with
             | none => exact absurd (by omega) (ty_missing rfl)
             | some ty =>
+              obtain ⟨_, ty_val⟩ := ty_read ty rfl
+              have hty : Word (Bytes q.val) pos1.val = Word (Bytes query.val) pos1.val :=
+                same_bytes_same_number _ _ _ hlenq (hsame _ (by omega)) (hsame _ (by omega))
               dsimp only
               split
               · rename_i is_opt
-                have edns : Word (Bytes query.val) pos1.val = 41 := by
-                  obtain ⟨_, ty_val⟩ := ty_read _ rfl
-                  have same := same_bytes_same_number (Bytes q.val) (Bytes query.val) pos1.val
-                    kept1.1 (kept1.2.2.2.1 rfl _ le_rfl) (kept1.2.2.2.1 rfl _ (by omega))
-                  rw [← same, ← ty_val]
-                  rfl
+                have h41 : Word (Bytes query.val) pos1.val = 41 := by
+                  rw [← hty, ← ty_val]; rfl
                 simp only [lift, bind_ok, ite_true]
                 step as ⟨ i2, i2_post ⟩
                 step with get16_reads q i2 as ⟨ o1, read2, missing2 ⟩
@@ -389,21 +322,14 @@ theorem clamp_records_loop_clamps (query : Slice Std.U8) (question_end : Std.Usi
                     intro v; split <;> rfl
                   rw [e2]
                   simp only [bind_ok]
-                  have offered1_le_max : (if offered > max then max else offered).val ≤ max.val := by
-                    split <;> scalar_tac
-                  have offered1_le_offered : (if offered > max then max else offered).val ≤ offered.val := by
-                    split <;> scalar_tac
                   have offered1_is : (if offered > max then max else offered).val =
                       min offered.val max.val := by
                     split <;> scalar_tac
+                  have offered1_lt : (if offered > max then max else offered).val < 65536 := by
+                    have := (if offered > max then max else offered).hBounds
+                    simp only [UScalarTy.numBits] at this
+                    scalar_tac
                   generalize (if offered > max then max else offered) = offered1 at *
-                  have takes2_facts : 512 ≤ (if offered1 < MIN_ANSWER then MIN_ANSWER else offered1).val ∧
-                      (if offered1 < MIN_ANSWER then MIN_ANSWER else offered1).val ≤ max.val := by
-                    by_cases small : offered1 < MIN_ANSWER
-                    · simp only [small, ite_true]
-                      exact ⟨by rw [min_answer], by rw [min_answer]; exact big_enough⟩
-                    · simp only [small, ite_false]
-                      refine ⟨by scalar_tac, offered1_le_max⟩
                   have takes2_is : (if offered1 < MIN_ANSWER then MIN_ANSWER else offered1).val =
                       Nat.max 512 offered1.val := by
                     by_cases small : offered1 < MIN_ANSWER
@@ -411,8 +337,6 @@ theorem clamp_records_loop_clamps (query : Slice Std.U8) (question_end : Std.Usi
                       rw [min_answer]; scalar_tac
                     · simp only [small, ite_false]
                       scalar_tac
-                  have takes2_low := takes2_facts.1
-                  have takes2_high := takes2_facts.2
                   generalize (if offered1 < MIN_ANSWER then MIN_ANSWER else offered1) = takes2 at *
                   have inside : i2.val + 2 ≤ (Bytes q.val).length := by
                     simp only [bytes_length]
@@ -421,109 +345,116 @@ theorem clamp_records_loop_clamps (query : Slice Std.U8) (question_end : Std.Usi
                   have q2_put : Bytes q2.val = Put (Bytes q.val) (pos1.val + 2) offered1.val := by
                     rw [q2_post, i2_post]
                     rfl
-                  have q2_length : q2.length = q.length := by
-                    have := put_keeps_the_length (Bytes q.val) (pos1.val + 2) offered1.val
-                      (by simp only [bytes_length]; scalar_tac)
-                    rw [← q2_put] at this
-                    simpa using this
                   have word_is : Word (Bytes q.val) (pos1.val + 2) = offered.val := by
                     rw [offered_is, i2_post]
-                  have after_the_write : ∀ pos2, pos1.val + 10 ≤ pos2 →
-                      Kept (Bytes query.val) question_end.val max.val (Bytes q2.val) pos2 true := by
-                    intro pos2 later
-                    rw [q2_put]
-                    exact kept_after_the_write _ _ _ _ pos1.val pos2 offered1.val kept1
-                      (by simp only [bytes_length]; scalar_tac) edns
-                      (by rw [word_is]; exact offered1_is) (by scalar_tac) later
-                  have takes_after_the_write' : ∀ pos2, pos1.val + 10 ≤ pos2 →
-                      TakesIs (Bytes query.val) question_end.val max.val (Bytes q2.val) pos2 true
-                        takes2.val := by
-                    intro pos2 later
-                    rw [q2_put]
-                    exact takes_after_the_write _ _ _ _ pos1.val pos2 offered1.val takes2.val kept1
-                      (by simp only [bytes_length]; scalar_tac) edns
-                      (by rw [word_is]; exact offered1_is) (by scalar_tac) later takes2_is
-                  refine WP.spec_mono (clamp_turn_ends query question_end max ar q2 takes2 pos1 k
-                    (by scalar_tac) (by scalar_tac) takes2_low takes2_high after_the_write
-                    (kept_when_the_walk_stops _ _ _ _ _ _ true (after_the_write _ (le_refl _))
-                      (by have := kept1.2.1; omega))
-                    takes_after_the_write'
-                    (takes_when_the_walk_stops _ _ _ _ _ _ _ _ (takes_after_the_write' _ (le_refl _))))
-                    (fun r h => ?_)
+                  have hwb : Word (Bytes q.val) (pos1.val + 2) = Word (Bytes query.val) (pos1.val + 2) :=
+                    same_bytes_same_number _ _ _ hlenq (hsame _ (by omega)) (hsame _ (by omega))
+                  have hR2 : Lowered (Bytes query.val) question_end.val max.val (Bytes q2.val)
+                      takes2.val (k.val + 1) := by
+                    rw [q2_put, takes2_is]
+                    exact rr_succ_write _ _ _ _ _ _ _ _ _ hQ hrec h41
+                      (by rw [offered1_is, ← hwb, word_is]) offered1_lt
+                  have hlen2 : (Bytes q2.val).length = (Bytes query.val).length := by
+                    rw [q2_put, put_keeps_the_length _ _ _ (by simp only [bytes_length]; scalar_tac)]
+                    exact hlenq
+                  have hdata : Word (Bytes q2.val) (pos1.val + 8) = Word (Bytes query.val) (pos1.val + 8) := by
+                    rw [q2_put, put_keeps_the_other_numbers _ _ _ _ (by simp only [bytes_length]; scalar_tac) (Or.inr (by omega))]
+                    exact same_bytes_same_number _ _ _ hlenq (hsame _ (by omega)) (hsame _ (by omega))
+                  refine WP.spec_mono (clamp_turn_ends query question_end max ar q q2 takes takes2 pos pos1 k
+                    har (by scalar_tac) hQ hrec hlen2 hR2 hdata
+                    (by have h2 := hlen2; simp only [bytes_length, Slice.length] at h2 hlenq room ⊢; omega)) (fun r h => ?_)
                   rcases r with cont | done
                   · exact h
                   · exact h.elim
               · rename_i not_opt
+                have hother : ∀ ne, RecordAt (Bytes query.val) pos.val = some ne → Word (Bytes query.val) ne ≠ 41 := by
+                  intro ne hne; rw [hrec] at hne; cases hne
+                  intro h41; apply not_opt
+                  exact UScalar.eq_of_val_eq (by rw [ty_val, hty, h41]; rfl)
                 simp only [lift, bind_ok, Bool.false_eq_true, ite_false]
-                refine WP.spec_mono (clamp_turn_ends query question_end max ar q takes pos1 k
-                  (by scalar_tac) room takes_low takes_high
-                  (fun pos2 later => kept_when_the_walk_goes_forward _ _ _ _ pos1.val pos2 kept1
-                    (by omega))
-                  kept_stops
-                  (fun pos2 later => takes_when_the_walk_goes_on _ _ _ _ _ _ _ _ taken1 (by omega))
-                  (takes_when_the_walk_stops _ _ _ _ _ _ _ _ taken1)) (fun r h => ?_)
+                refine WP.spec_mono (clamp_turn_ends query question_end max ar q q takes takes pos pos1 k
+                  har (by scalar_tac) hQ hrec hlenq (rr_succ_other _ _ _ _ _ _ _ hstart hother hR0)
+                  (same_bytes_same_number _ _ _ hlenq (hsame _ (by omega)) (hsame _ (by omega)))
+                  (by scalar_tac)) (fun r h => ?_)
                 rcases r with cont | done
                 · exact h
                 · exact h.elim
         · simp only [Bool.not_eq_true] at ok2_true
           simp only [ok2_true, Bool.false_eq_true, ite_false, bind_ok, WP.spec_ok]
-          exact ⟨kept_when_the_walk_stops _ _ _ _ pos pos1 true kept
-            (by have := kept.2.1; omega), takes_when_the_walk_stops _ _ _ _ _ _ _ _ taken,
-            takes_low, takes_high, k_le, by simp; omega⟩
+          have hrnone : RecordAt (Bytes query.val) pos.val = none := by
+            unfold RecordAt
+            rw [← hcongr, outside ok2_true]; rfl
+          have hnext : NextRecord (Bytes query.val) pos.val = none := by
+            unfold NextRecord; rw [hrnone]; rfl
+          exact ⟨qq_stop _ _ _ _ _ _ _ _ _ _ hQ hk hnext hlenq
+            (rr_succ_none _ _ _ _ _ _ _ hstart hrnone hR0), by simp; scalar_tac⟩
       · rename_i no_more
         simp only [WP.spec_ok]
-        obtain ⟨length_is, _, before, _, changed⟩ := kept
-        refine ⟨takes_low, takes_high, by simpa using length_is, before, fun i differs => ?_,
-          takes_at_the_end _ _ _ _ _ _ _ taken length_is⟩
-        obtain ⟨p, low, high, _, lowered, was, lowered_edns⟩ := changed i differs
-        exact ⟨p, low, high, lowered, was, lowered_edns⟩
+        exact ⟨hQ.1, rr_final _ _ _ _ _ _ _ _ hQ (Or.inr (by scalar_tac))⟩
     · rename_i stopped
       simp only [Bool.not_eq_true] at stopped
       subst stopped
       simp only [WP.spec_ok]
-      obtain ⟨length_is, _, before, _, changed⟩ := kept
-      refine ⟨takes_low, takes_high, by simpa using length_is, before, fun i differs => ?_,
-        takes_at_the_end _ _ _ _ _ _ _ taken length_is⟩
-      obtain ⟨p, low, high, _, lowered, was, lowered_edns⟩ := changed i differs
-      exact ⟨p, low, high, lowered, was, lowered_edns⟩
-  · refine ⟨⟨by simp, le_refl _, ?_, ?_, ?_⟩, Or.inl (by rw [min_answer]), by rw [min_answer],
-      by rw [min_answer]; exact big_enough, by simp⟩
-    · intro i small; rfl
-    · intro _ i _; rfl
-    · intro i differs; exact absurd rfl differs
-
-/-- A query that is left as it is, with the size 512 taken, is clamped. -/
-theorem a_query_left_as_it_is (query : Slice Std.U8) (question_end : Std.Usize) (max : Std.U16)
-    (big_enough : 512 ≤ max.val) :
-    ClampedFrom (Bytes query.val) (Bytes query.val) question_end.val max.val MIN_ANSWER.val := by
-  have min_answer : MIN_ANSWER.val = 512 := by simp [global_simps]
-  exact ⟨by rw [min_answer], by rw [min_answer]; exact big_enough, rfl, fun _ _ => rfl,
-    fun i differs => absurd rfl differs, Or.inl (by rw [min_answer])⟩
-
+      exact ⟨hQ.1, rr_final _ _ _ _ _ _ _ _ hQ (Or.inl rfl)⟩
+  · simpa [min_answer] using qq_start (Bytes query.val) question_end.val max.val
 /-- **`clamp_edns` lowers the size an EDNS record offers, and nothing else** (Spec.lean). -/
 theorem clamp_edns_lowers_the_size (query : Slice Std.U8) (question_end : Std.Usize)
     (max : Std.U16) (big_enough : 512 ≤ max.val) :
     clamp_edns query question_end max ⦃ r =>
       ClampedFrom (Bytes query.val) (Bytes r.2.val) question_end.val max.val r.1.val ⦄ := by
   unfold clamp_edns
-  have left_alone := a_query_left_as_it_is query question_end max big_enough
+  have min_answer : MIN_ANSWER.val = 512 := by simp [global_simps]
+  have left_alone : ¬ (12 ≤ (Bytes query.val).length ∧ Word (Bytes query.val) 6 = 0 ∧
+      Word (Bytes query.val) 8 = 0) →
+      ClampedFrom (Bytes query.val) (Bytes query.val) question_end.val max.val MIN_ANSWER.val := by
+    intro h
+    rw [min_answer]
+    exact clamped_from_nothing _ _ _ big_enough h
   step with get16_reads query 6#usize as ⟨ o, an_read, an_missing ⟩
   step with get16_reads query 8#usize as ⟨ o1, ns_read, ns_missing ⟩
   step with get16_reads query 10#usize as ⟨ o2, ar_read, ar_missing ⟩
   cases o with
-  | none => simpa using left_alone
+  | none =>
+    simpa using left_alone (fun h => an_missing rfl (by simp only [bytes_length] at h; scalar_tac))
   | some an =>
     cases o1 with
-    | none => simpa using left_alone
+    | none =>
+      simpa using left_alone (fun h => ns_missing rfl (by simp only [bytes_length] at h; scalar_tac))
     | some ns =>
       cases o2 with
-      | none => simpa using left_alone
+      | none =>
+        simpa using left_alone (fun h => ar_missing rfl (by simp only [bytes_length] at h; scalar_tac))
       | some ar =>
+        obtain ⟨_, an_v⟩ := an_read an rfl
+        obtain ⟨_, ns_v⟩ := ns_read ns rfl
+        obtain ⟨_, ar_v⟩ := ar_read ar rfl
         dsimp only
         split
-        · simpa using left_alone
-        · split
-          · simpa using left_alone
-          · exact clamp_records_loop_clamps query question_end max ar big_enough
+        · rename_i bad
+          simp only [WP.spec_ok]
+          apply left_alone
+          rintro ⟨_, h6, _⟩
+          have : an = 0#u16 := UScalar.eq_of_val_eq (by rw [an_v, h6]; rfl)
+          simp [this] at bad
+        · rename_i good1
+          split
+          · rename_i bad
+            simp only [WP.spec_ok]
+            apply left_alone
+            rintro ⟨_, _, h8⟩
+            have : ns = 0#u16 := UScalar.eq_of_val_eq (by rw [ns_v, h8]; rfl)
+            simp [this] at bad
+          · rename_i good2
+            have h6 : Word (Bytes query.val) 6 = 0 := by
+              have : an = 0#u16 := UScalar.eq_of_val_eq (by simpa using good1)
+              rw [← an_v, this]; rfl
+            have h8 : Word (Bytes query.val) 8 = 0 := by
+              have : ns = 0#u16 := UScalar.eq_of_val_eq (by simpa using good2)
+              rw [← ns_v, this]; rfl
+            have hlen : 12 ≤ (Bytes query.val).length := by
+              simp only [bytes_length]; scalar_tac
+            refine WP.spec_mono (clamp_records_loop_clamps query question_end max ar big_enough ar_v)
+              (fun r h => ?_)
+            exact clamped_from_loop _ _ _ _ _ big_enough ⟨hlen, h6, h8⟩ h.1 h.2
 
 end DnsCore

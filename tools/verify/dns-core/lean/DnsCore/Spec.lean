@@ -58,9 +58,10 @@
 --     ZoneKeepsTheNetworkInside        a name under the domain is never forwarded
 --     ZoneForwardsExactlyTheForeign    a name is forwarded exactly when it is not the network's
 --     ZoneAnswersOnlyTheNetwork        every record is an address (or a name) of a host of the zone
---     ClampEdnsLowersTheSize           `clamp_edns`: stays inside the query; changes only the size of an EDNS
---                                      record, to exactly the limit when the client offered more; gives
---                                      that size held at 512 or more
+--     ClampEdnsLowersTheSize           `clamp_edns`: changes exactly the size fields of the EDNS records that
+--                                      the walk of the additional records meets (names, headers, lengths
+--                                      of data), each to the offered size or the limit; gives the size
+--                                      of the last one, held at 512 or more, or 512 when there is none
 --
 --   Trusted: Charon and Aeneas (../../pins) and Lean; nothing else (the crate calls no function of
 --   the standard library that has to be modelled by hand).
@@ -621,28 +622,63 @@ def ZoneAnswersOnlyTheNetwork : Prop :=
             (Bytes reverse.val) ∧ ∃ h ∈ zone.val, Bytes reverse.val ∈ AddressesOf4 h ∧
           IsAPtrOf (NamesOf h) rr) ⦄
 
-/-- The 16-bit number at `p` of `after` is the size that the EDNS record (type 41, the two bytes
-before the class) of `before` offered, lowered to the limit `max` and no lower: it is `max` if the
-client offered more, and what it offered otherwise. -/
-def IsAnEdnsSizeLoweredTo (before after : List Nat) (max p : Nat) : Prop :=
-  2 ≤ p ∧ Word before (p - 2) = 41 ∧ Word after p = min (Word before p) max
+/-- Where the name that starts at `pos` of the message `b` ends (RFC 1035): a byte of 192 or more
+starts a two-byte pointer and ends the name; 0 is the empty label and ends it; any other byte is a
+label of that many bytes, after which the name goes on.  `none` when the name runs past the end of
+the message. -/
+def NameEnd (b : List Nat) (pos : Nat) : Option Nat :=
+  if h : pos < b.length then
+    if 192 ≤ b[pos] then (if pos + 2 ≤ b.length then some (pos + 2) else none)
+    else if b[pos] = 0 then some (pos + 1)
+    else if hc : pos + 1 + b[pos] ≤ b.length then NameEnd b (pos + 1 + b[pos]) else none
+  else none
+termination_by b.length - pos
+decreasing_by omega
+
+/-- Where the type of the record that starts at `pos` is: after its name, when the 10 bytes of the
+type, the class, the time to live and the length of the data are in the message. -/
+def RecordAt (b : List Nat) (pos : Nat) : Option Nat :=
+  (NameEnd b pos).bind fun ne => if ne + 10 ≤ b.length then some ne else none
+
+/-- Where the record after the one at `pos` starts: past its data, when the data is in the message. -/
+def NextRecord (b : List Nat) (pos : Nat) : Option Nat :=
+  (RecordAt b pos).bind fun ne =>
+    if ne + 10 + Word b (ne + 8) ≤ b.length then some (ne + 10 + Word b (ne + 8)) else none
+
+/-- Where the record number `k` of the additional section starts, when the question ends at `qe` and
+the `k` records before it are in the message (each skipped by the length of its data). -/
+def RecordStart (b : List Nat) (qe : Nat) : Nat → Option Nat
+  | 0 => some qe
+  | k + 1 => (RecordStart b qe k).bind (NextRecord b)
+
+/-- The size field (two bytes) of an EDNS record at `p`, in the walk of the additional records of the
+query `b` whose question ends at `qe`: the header has the 12 bytes, no answer and no authority records,
+and the record number `k` below the count of additional records, found by skipping the records before
+it, has the type 41 (OPT) and its size field at `p`. -/
+def OptSizeAt (b : List Nat) (qe p : Nat) : Prop :=
+  12 ≤ b.length ∧ Word b 6 = 0 ∧ Word b 8 = 0 ∧
+  ∃ k pos ne, k < Word b 10 ∧ RecordStart b qe k = some pos ∧ RecordAt b pos = some ne ∧
+    Word b ne = 41 ∧ p = ne + 2
 
 /-- The facts that make `after` the query `before` once its EDNS size has been clamped, for a
 question that ends at `question_end`, a limit `max`, and the size `takes` that the client takes:
 - `takes` is from 512 to `max`;
 - `after` is as long as `before`;
 - the bytes before `question_end` (the header and the question) are the same;
-- every byte that is not the same is one of the two bytes of a 16-bit number that is the size of
-  an EDNS record of the query, lowered to `max` (`IsAnEdnsSizeLoweredTo`);
-- either `takes` is 512, or it is the size of an EDNS record after the question (lowered to `max`),
-  and at least 512: `takes` is the size the client offered, held between 512 and `max`. -/
+- every byte that is not the same is one of the two bytes of the size field of an EDNS record of the
+  walk of the records (`OptSizeAt`: the walk is that of the header, the counts, each name and each
+  length of data), and not one of any other number that looks like one;
+- the size field of each such record is now the size it offered, or `max` when that is more;
+- `takes` is 512 when the walk meets no EDNS record, else it is the size field of the LAST EDNS record
+  of the walk, held at 512 or more. -/
 def ClampedFrom (before after : List Nat) (question_end max takes : Nat) : Prop :=
   512 ≤ takes ∧ takes ≤ max ∧ after.length = before.length ∧
   (∀ i < question_end, after[i]? = before[i]?) ∧
-  (∀ i, after[i]? ≠ before[i]? → ∃ p, p ≤ i ∧ i ≤ p + 1 ∧ Word after p ≤ max ∧
-    Word after p ≤ Word before p ∧ IsAnEdnsSizeLoweredTo before after max p) ∧
-  (takes = 512 ∨ ∃ p, question_end + 2 ≤ p ∧ p + 2 ≤ before.length ∧
-    IsAnEdnsSizeLoweredTo before after max p ∧ takes = Nat.max 512 (Word after p))
+  (∀ i, after[i]? ≠ before[i]? → ∃ p, p ≤ i ∧ i ≤ p + 1 ∧ OptSizeAt before question_end p) ∧
+  (∀ p, OptSizeAt before question_end p → Word after p = min (Word before p) max) ∧
+  (((∀ p, ¬ OptSizeAt before question_end p) ∧ takes = 512) ∨
+    ∃ p, OptSizeAt before question_end p ∧ (∀ p', OptSizeAt before question_end p' → p' ≤ p) ∧
+      takes = Nat.max 512 (Word after p))
 
 /-- **`clamp_edns` lowers the size an EDNS record offers, and nothing else.**  `clamp_edns` returns,
 for every query and every place where its question ends (even one outside the query), and every
@@ -652,14 +688,14 @@ limit, the length of the query, its header and its question are the same, and wh
 number that is lowered to at most the limit (the size that an EDNS record offers).  A query with
 answer or authority records, or with records that cannot be walked to the end, is left as it is.
 
-The number that is lowered is exactly the size of an EDNS record (`IsAnEdnsSizeLoweredTo`: the limit
-if the client offered more, what it offered otherwise), and the size taken is that number held at
-512 or more, or 512.
+The bytes that change are exactly the size fields of the EDNS records that the walk of the
+additional records meets (a record is found from the end of the question by its name, its 10 bytes
+of header and the length of its data, as the wire format says: a size field that merely follows the
+bytes 0 and 41 inside some data is not one), each is the offered size lowered to the limit, and the
+size taken is that of the last of them, held at 512 or more, or 512 when there is none.
 
-Not said: that the record is the last one of the query (when a query has two EDNS records the code
-takes the size of the last; here a record, not which), nor that every EDNS record is lowered (only
-that every change is a lowering of one); and that 512 is taken exactly when there is no EDNS record
-(it is also taken for a size of 512 or less). -/
+Not said: why a query that is not of this shape (the header is shorter than 12 bytes, or it has an
+answer or authority record) is left alone: only that nothing is changed and 512 is taken. -/
 def ClampEdnsLowersTheSize : Prop :=
   ∀ (query : Slice Std.U8) (question_end : Std.Usize) (max : Std.U16), 512 ≤ max.val →
     clamp_edns query question_end max ⦃ r =>
