@@ -886,13 +886,26 @@ theorem the_verdict_of_a_failure : TheVerdictOfAFailure := by
     obtain ⟨in_range', kept_j⟩ := kept_at kept j h
     exact ⟨_, List.getElem_mem in_range', kept_j.1.trans named_p,
       (kept_j.2.1 (by rw [waiting]; simp)).trans waiting⟩
-  -- the cases of the class, as in the statement
+  -- the three implications of the statement
   unfold Verdict at verdict
-  cases cl <;> cases hr : c.cfg.retries <;> simp only [hr] at verdict ⊢
-  all_goals first
-    | exact over_gives_spec _ verdict
-    | (obtain ⟨u, is_after, tried⟩ := verdict; exact ⟨u, is_after, waits_gives_spec _ _ tried⟩)
-    | (obtain ⟨u, w, is_after, at_most, at_least, tried⟩ := verdict;
-       exact ⟨u, w, is_after, at_most, at_least, waits_gives_spec _ _ tried⟩)
+  refine ⟨?_, ?_, ?_⟩
+  · rintro rfl
+    cases hr : c.cfg.retries <;> simp only [hr] at verdict <;> exact over_gives_spec _ verdict
+  · intro not_credentials failed_for_good
+    cases cl <;> cases hr : c.cfg.retries <;> simp only [hr] at verdict <;>
+      first
+        | exact absurd rfl not_credentials
+        | exact over_gives_spec _ verdict
+        | (exfalso; simp [hr] at failed_for_good)
+  · intro hr
+    refine ⟨?_, ?_⟩
+    · rintro rfl
+      simp only [hr] at verdict
+      obtain ⟨u, is_after, tried⟩ := verdict
+      exact ⟨u, is_after, waits_gives_spec _ _ tried⟩
+    · rintro rfl
+      simp only [hr] at verdict
+      obtain ⟨u, w, is_after, at_most, at_least, tried⟩ := verdict
+      exact ⟨u, w, is_after, at_most, at_least, waits_gives_spec _ _ tried⟩
 
 end LazyCore

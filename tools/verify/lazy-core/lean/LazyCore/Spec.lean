@@ -107,8 +107,6 @@
 --     not panic and it ends) and what it returns satisfies `P`.
 --   - `c.pulls.val` is the list of the pulls of the core `c`; `q.id` is the
 --     name of the pull `q`; `t.val` is the number a time `t` (a `u64`) is.
---   - `match cl, c.cfg.retries with | ...` is a case split, the first
---     line that fits being taken.
 import Proved
 import Extracted.Funs
 
@@ -213,14 +211,14 @@ def TheVerdictOfAFailure : Prop :=
     (out : Actions) (c' : Core) (out' : Actions),
     distinct c → phase c p (Phase.Running s) →
     step c now (Event.Done (Work.Pull p) (core.result.Result.Err cl)) out = ok (c', out') →
-    match cl, c.cfg.retries with
-    | Class.Credentials, _ => over c' out out' p State.NeedsCredentials
-    | Class.Fatal, _ => over c' out out' p State.Failed
-    | _, false => over c' out out' p State.Failed
-    | Class.NoSpace, true => ∃ t, after now t 60000 ∧ waits c' out out' p (State.NoSpace t) t
-    | Class.Transient, true => ∃ t wait, after now t wait ∧
+    (cl = Class.Credentials → over c' out out' p State.NeedsCredentials) ∧
+    (cl ≠ Class.Credentials → (cl = Class.Fatal ∨ c.cfg.retries = false) →
+      over c' out out' p State.Failed) ∧
+    (c.cfg.retries = true →
+      (cl = Class.NoSpace → ∃ t, after now t 60000 ∧ waits c' out out' p (State.NoSpace t) t) ∧
+      (cl = Class.Transient → ∃ t wait, after now t wait ∧
         wait ≤ c.cfg.retry_max.val * 1000 ∧ (1 ≤ c.cfg.retry_max.val → 1000 ≤ wait) ∧
-        waits c' out out' p (State.Backoff t) t
+        waits c' out out' p (State.Backoff t) t))
 
 /-- The action says something of the pull `p`: it records a state for it, asks
 for its preparation or the commit of its image, stops what
