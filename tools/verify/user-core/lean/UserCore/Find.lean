@@ -7,6 +7,7 @@
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` is the number a
 --    machine integer is.
 import UserCore.Entries
+import UserCore.SpecEq
 open Aeneas Aeneas.Std Result velarx_user_core
 namespace UserCore
 
@@ -31,7 +32,8 @@ theorem passwd_entry_bounds (d : List Std.U8) (start stop : Nat) (e : Passwd)
   have := inside c0 (by rw [hL]; simp)
   omega
 
-/-- The test by name returns the entry, and says true exactly when the bytes of its name are the name asked for. -/
+/-- The test by name returns the entry, and says true exactly when the bytes of its name are the
+name asked for. -/
 theorem by_name_spec (passwd : Slice Std.U8) (e : Passwd) (who : Option (Slice Std.U8))
     (hab : e.name.1.val ≤ e.name.2.val) (hb : e.name.2.val ≤ passwd.length) :
     (do
@@ -41,7 +43,8 @@ theorem by_name_spec (passwd : Slice Std.U8) (e : Passwd) (who : Option (Slice S
         do
         let by_name ← is_text passwd e.name n
         ok (e, by_name)) ⦃ r => r.1 = e ∧
-          (r.2 = true ↔ ∃ n, who = some n ∧ List.slice e.name.1.val e.name.2.val passwd.val = n.val) ⦄ := by
+          (r.2 = true ↔ ∃ n,
+            who = some n ∧ List.slice e.name.1.val e.name.2.val passwd.val = n.val) ⦄ := by
   cases who with
   | none => exact (WP.spec_ok _).mpr ⟨rfl, by simp⟩
   | some n =>
@@ -103,7 +106,8 @@ theorem passwd_find_loop_first (passwd : Slice Std.U8) (who : Option (Slice Std.
       · have hnone : found1 = none := by cases found1 <;> simp_all [core.option.Option.is_none]
         simp only [isnone, ite_true]
         have lt : pos1.val < passwd.length := by scalar_tac
-        step with line_at_spec passwd pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le, hfin_nl, hnonl ⟩
+        step with line_at_spec passwd pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le,
+          hfin_nl, hnonl ⟩
         step with passwd_line_spec passwd pos1 stop hline.1 hline.2.1 as ⟨ o, o_post, o_none ⟩
         have hps : pos1.val ≤ stop.val := hline.1
         have noovf : fin.val + 1 ≤ Std.Usize.max := by scalar_tac
@@ -227,6 +231,31 @@ theorem passwd_find_exact (passwd : Slice Std.U8) (who : Option (Slice Std.U8))
     | some e' =>
       obtain ⟨s, t, hl, he, m, _⟩ := first e' rfl
       exact absurd ⟨s, t, e', hl, he, m⟩ h
+
+/-- A search that answers the entry answers it for the first entry. -/
+theorem find_of_first (passwd : Slice Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32)
+    (short : passwd.length < Std.Usize.max) (e : Passwd) (h : FirstEntry passwd.val who uid e) :
+    passwd_find passwd who uid = ok (some e) := by
+  obtain ⟨r, hr, hiff, _⟩ := spec_ok_eq (passwd_find_exact passwd who uid short)
+  rw [hr, (hiff e).mpr h]
+
+/-- A search that answered the entry found the first entry. -/
+theorem first_of_find (passwd : Slice Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32)
+    (short : passwd.length < Std.Usize.max) (e : Passwd)
+    (h : passwd_find passwd who uid = ok (some e)) : FirstEntry passwd.val who uid e := by
+  obtain ⟨r, hr, hiff, _⟩ := spec_ok_eq (passwd_find_exact passwd who uid short)
+  rw [hr] at h
+  have : r = some e := by simpa using h
+  exact (hiff e).mp this
+
+/-- A search that answered none found no entry. -/
+theorem noentry_of_find (passwd : Slice Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32)
+    (short : passwd.length < Std.Usize.max) (h : passwd_find passwd who uid = ok none) :
+    NoEntry passwd.val who uid := by
+  obtain ⟨r, hr, _, hnone⟩ := spec_ok_eq (passwd_find_exact passwd who uid short)
+  rw [hr] at h
+  have : r = none := by simpa using h
+  exact hnone.mp this
 
 /-- `passwd_find` returns, and an entry it answers is an entry of a line of the file with the name or the uid asked for. -/
 theorem passwd_find_spec (passwd : Slice Std.U8) (who : Option (Slice Std.U8))

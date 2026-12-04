@@ -37,9 +37,56 @@ def ResolvePost (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)
       (gp = none ∧ strict = false ∧ ∃ e, ∃ start stop, IsLine passwd.val start stop ∧
         IsPasswdEntry passwd.val start stop e ∧ e.uid = res.uid ∧ res.home = some e.home ∧
         e.name.1.val < e.name.2.val ∧
-        ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x))) ∧
+        ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x)) ∧
+    (∀ g, gp = some g → ∀ x, GroupIs group.val g x → res.gid = x) ∧
+    (∀ (k : Nat) (s : alloc.vec.Vec Std.U8), ga.val[k]? = some s →
+      ∀ x, GroupIs group.val s.val x → x ∈ res.gids.val) ∧
+    (gp = none → strict = false → ∀ e, TheEntryOf passwd.val n res.uid e →
+      e.name.1.val < e.name.2.val →
+      ∀ x, ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x →
+        x ∈ res.gids.val)) ∧
   (¬ IsDigits n → ¬ (n = [] ∨ gp = some []) → ∀ nm : Slice Std.U8, nm.val = n →
-    (passwd_find passwd (some nm) none = ok none ↔ r = core.result.Result.Err Refusal.NoUser))
+    (passwd_find passwd (some nm) none = ok none ↔ r = core.result.Result.Err Refusal.NoUser)) ∧
+  (∀ ref, r = core.result.Result.Err ref → (ref = Refusal.NoUser → ¬ IsDigits n) ∧
+    (ref = Refusal.TooManyGroups → ∃ g0, UsersGid passwd group n gp g0 ∧
+      FullList group ga g0 (fun x => gp = none ∧ strict = false ∧ ∃ e, UsersEntry passwd.val n e ∧
+        e.name.1.val < e.name.2.val ∧
+        ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x)) ∧
+    (∀ w, ref = Refusal.BadGroupId w → ∃ g, GroupOf ga gp w g ∧ IsDigits g ∧ NoId ≤ Value g) ∧
+    (∀ w, ref = Refusal.NoGroup w → ∃ g, GroupOf ga gp w g ∧ ¬ IsDigits g ∧
+      NoGroupNamed group.val g))
+
+/-- The refusals for a group are neither `NoUser` nor `TooManyGroups`. -/
+theorem ne_of_group_err (ref : Refusal) (w : Group)
+    (h : ref = Refusal.BadGroupId w ∨ ref = Refusal.NoGroup w) :
+    ref ≠ Refusal.NoUser ∧ ref ≠ Refusal.TooManyGroups := by
+  rcases h with h | h <;> subst h <;> simp
+
+/-- A group of the user string that is refused gives its reasons: the group part is the text. -/
+theorem group_refusal_reason (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8))
+    (gpl : Option (List Std.U8)) (g : List Std.U8) (hgp : gpl = some g) (ref : Refusal)
+    (herr : ref = Refusal.BadGroupId Group.OfUser ∨ ref = Refusal.NoGroup Group.OfUser)
+    (hb : (core.result.Result.Err ref : core.result.Result Std.U32 Refusal) =
+      core.result.Result.Err (Refusal.BadGroupId Group.OfUser) → IsDigits g ∧ NoId ≤ Value g)
+    (hn : (core.result.Result.Err ref : core.result.Result Std.U32 Refusal) =
+      core.result.Result.Err (Refusal.NoGroup Group.OfUser) →
+      ¬ IsDigits g ∧ NoGroupNamed group.val g) :
+    (∀ w, ref = Refusal.BadGroupId w → ∃ g', GroupOf ga gpl w g' ∧ IsDigits g' ∧ NoId ≤ Value g') ∧
+    (∀ w, ref = Refusal.NoGroup w → ∃ g', GroupOf ga gpl w g' ∧ ¬ IsDigits g' ∧
+      NoGroupNamed group.val g') := by
+  refine ⟨fun w h => ?_, fun w h => ?_⟩
+  · rcases herr with h' | h'
+    · rw [h'] at h
+      have hw : Group.OfUser = w := by injection h
+      subst hw
+      exact ⟨g, Or.inl ⟨rfl, hgp⟩, hb (by rw [h'])⟩
+    · rw [h'] at h; cases h
+  · rcases herr with h' | h'
+    · rw [h'] at h; cases h
+    · rw [h'] at h
+      have hw : Group.OfUser = w := by injection h
+      subst hw
+      exact ⟨g, Or.inl ⟨rfl, hgp⟩, hn (by rw [h'])⟩
 
 /-- Once the uid, gid and home are known and the groups added, the answer satisfies `ResolvePost`. -/
 theorem post_of_tail (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)) (strict own : Bool)
@@ -57,25 +104,28 @@ theorem post_of_tail (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec St
     (hgp : ∀ g, gpl = some g → NamesGroup group.val g gid)
     (hsmall : uid.val < NoId ∧ gid.val < NoId)
     (hline : ∀ e, entry = some e → ∃ start stop, IsLine passwd.val start stop ∧
-      IsPasswdEntry passwd.val start stop e) :
+      IsPasswdEntry passwd.val start stop e)
+    (hgpc : ∀ g, gpl = some g → ∀ x, GroupIs group.val g x → gid = x)
+    (hgpg : ∀ g, gpl = some g → GroupIs group.val g gid)
+    (shortp : passwd.length < Std.Usize.max) :
     ResolvePost passwd group ga strict n gpl r := by
   obtain ⟨okp, errp⟩ := P0
   have ne_mal : r ≠ core.result.Result.Err Refusal.Malformed := by
-    intro h; have := errp _ h; simp [GroupRefusal] at this
+    intro h; have := (errp _ h).1; simp [GroupRefusal] at this
   have ne_bad : r ≠ core.result.Result.Err Refusal.BadUserId := by
-    intro h; have := errp _ h; simp [GroupRefusal] at this
+    intro h; have := (errp _ h).1; simp [GroupRefusal] at this
   refine ⟨⟨fun h => absurd h ne_mal, fun h => absurd h notmal⟩,
-    ⟨fun h => absurd h ne_bad, ?_⟩, ?_, ?_, ?_⟩
+    ⟨fun h => absurd h ne_bad, ?_⟩, ?_, ?_, ?_, ?_⟩
   · rintro ⟨_, dig, big⟩
     have := (hdig dig).1.2.2
     have := (hdig dig).1.2.1
     omega
   · intro ref href
-    exact Or.inr (Or.inr (Or.inr (errp ref href)))
+    exact Or.inr (Or.inr (Or.inr (errp ref href).1))
   · intro res hres
-    obtain ⟨hu, hg, hh, hhead, hnd, hlen, hall, hsrc⟩ := okp res hres
+    obtain ⟨hu, hg, hh, hhead, hnd, hlen, hall, hsrc, hca, hcb⟩ := okp res hres
     refine ⟨notmal, by rw [hg]; exact hhead, hnd, hlen, by rw [hu]; exact hsmall.1,
-      by rw [hg]; exact hsmall.2, hall, ?_, ?_, ?_, ?_⟩
+      by rw [hg]; exact hsmall.2, hall, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
     · intro dig
       obtain ⟨parsed, hfind⟩ := hdig dig
       refine ⟨by rw [hu]; exact parsed, ?_, ?_⟩
@@ -104,20 +154,74 @@ theorem post_of_tail (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec St
         obtain ⟨h1, h2, _⟩ := link.1 e he
         exact Or.inr (Or.inr ⟨hown.mp hown', hstrict, e, start, stop, hl1, hl2, by rw [hu]; exact h1.symm,
           by rw [hh]; exact h2, hlt, hl⟩)
+    · intro g hgg x hx
+      rw [hg]; exact hgpc g hgg x hx
+    · intro k s hk x hx
+      exact hca k s hk x hx
+    · intro hgn hstrict e' he' hlt x hl
+      have hent : entry = some e' := by
+        rcases he' with ⟨dig, hfirst⟩ | ⟨nodig, nm', hnm', hfirst⟩
+        · obtain ⟨_, hfind⟩ := hdig dig
+          have := find_of_first passwd none (some res.uid) shortp e' hfirst
+          rw [hu] at this
+          rw [this] at hfind
+          simpa using hfind.symm
+        · obtain ⟨nm, e, hnm, hent, hfind⟩ := hnamed nodig
+          have same : nm' = nm := Slice.ext _ _ (by rw [hnm', hnm])
+          subst same
+          have := find_of_first passwd _ _ shortp e' hfirst
+          rw [this] at hfind
+          have : e' = e := by simpa using hfind
+          rw [hent, this]
+      exact hcb (hown.mpr hgn) hstrict e' hent hlt x hl
   · intro nodig _ nm' hnm'
     obtain ⟨nm, e, hnm, he, found⟩ := hnamed nodig
     have same : nm' = nm := Slice.ext _ _ (by rw [hnm', hnm])
     subst same
     refine ⟨fun h => ?_, fun h => ?_⟩
     · rw [found] at h; simp at h
-    · have := errp _ h; simp [GroupRefusal] at this
-
-/-- Digits whose number is below `NoId` are the written form of an id. -/
-theorem parsed_of_small (s : List Std.U8) (dig : IsDigits s) (small : Value s < NoId) :
-    ∃ k : Std.U32, ParsedId s k := by
-  unfold NoId at small
-  refine ⟨⟨BitVec.ofNat 32 (Value s)⟩, dig, ?_, ?_⟩ <;>
-    simp [Std.UScalar.val, BitVec.toNat_ofNat, NoId] <;> omega
+    · have := (errp _ h).1; simp [GroupRefusal] at this
+  · intro ref href
+    have huser : ∀ e, entry = some e → UsersEntry passwd.val n e := by
+      intro e he
+      by_cases dig : IsDigits n
+      · obtain ⟨parsed, hfind⟩ := hdig dig
+        rw [he] at hfind
+        exact Or.inl ⟨uid, parsed, first_of_find passwd _ _ shortp e hfind⟩
+      · obtain ⟨nm, e', hnm, hent, hfind⟩ := hnamed dig
+        rw [he] at hent
+        have : e = e' := by simpa using hent
+        subst this
+        exact Or.inr ⟨dig, nm, hnm, first_of_find passwd _ _ shortp e hfind⟩
+    have hnoent : entry = none → IsDigits n ∧ ∀ u, ParsedId n u → NoEntry passwd.val none (some u)
+      := by
+      intro h
+      by_cases dig : IsDigits n
+      · obtain ⟨parsed, hfind⟩ := hdig dig
+        rw [h] at hfind
+        exact ⟨dig, fun u pu => by
+          rw [parsed_unique _ _ _ pu parsed]; exact noentry_of_find passwd _ _ shortp hfind⟩
+      · obtain ⟨nm, e', hnm, hent, _⟩ := hnamed dig
+        rw [h] at hent; cases hent
+    refine ⟨fun h => ?_, fun htm => ?_, fun w h => ?_, fun w h => ?_⟩
+    · have := (errp ref href).1; rw [h] at this; simp [GroupRefusal] at this
+    · obtain ⟨L, nd, len, hs⟩ := (errp ref href).2.1 htm
+      refine ⟨gid, ?_, L, nd, len, fun x hx => ?_⟩
+      · by_cases hg : gpl = none
+        · refine Or.inr ⟨hg, ?_⟩
+          rcases hent : entry with _ | e
+          · exact Or.inr ⟨(link.2 hent).2 hg, (hnoent hent).1, (hnoent hent).2⟩
+          · exact Or.inl ⟨e, huser e hent, ((link.1 e hent).2.2 hg).symm⟩
+        · obtain ⟨g, hg'⟩ := Option.ne_none_iff_exists'.mp hg
+          exact Or.inl ⟨g, hg', hgpg g hg'⟩
+      · rcases hs x hx with h | h | ⟨hown', hstrict, e, he, hlt, hl⟩
+        · exact Or.inl h
+        · exact Or.inr (Or.inl h)
+        · exact Or.inr (Or.inr ⟨hown.mp hown', hstrict, e, huser e he, hlt, hl⟩)
+    · obtain ⟨i, s, hw, hs, hd⟩ := (errp ref href).2.2.1 w h
+      exact ⟨s.val, Or.inr ⟨i, s, hw, hs, rfl⟩, hd⟩
+    · obtain ⟨i, s, hw, hs, hd⟩ := (errp ref href).2.2.2 w h
+      exact ⟨s.val, Or.inr ⟨i, s, hw, hs, rfl⟩, hd⟩
 
 /-- A refusal that is neither of the two of the user string, and the user string is no bad id, satisfies `ResolvePost`. -/
 theorem post_err (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)) (strict : Bool)
@@ -126,23 +230,32 @@ theorem post_err (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8
     (hr : ref ≠ Refusal.Malformed ∧ ref ≠ Refusal.BadUserId ∧
       (ref = Refusal.NoUser ∨ GroupRefusal ref))
     (hnu : ¬ IsDigits n → ∀ nm : Slice Std.U8, nm.val = n →
-      (passwd_find passwd (some nm) none = ok none ↔ ref = Refusal.NoUser)) :
+      (passwd_find passwd (some nm) none = ok none ↔ ref = Refusal.NoUser))
+    (hnd : ref = Refusal.NoUser → ¬ IsDigits n) (htm : ref ≠ Refusal.TooManyGroups)
+    (hgb : ∀ w, ref = Refusal.BadGroupId w → ∃ g, GroupOf ga gpl w g ∧ IsDigits g ∧ NoId ≤ Value g)
+    (hgn : ∀ w, ref = Refusal.NoGroup w → ∃ g, GroupOf ga gpl w g ∧ ¬ IsDigits g ∧
+      NoGroupNamed group.val g) :
     ResolvePost passwd group ga strict n gpl (core.result.Result.Err ref) := by
   refine ⟨⟨fun h => (hr.1 (by injection h)).elim, fun h => absurd h notmal⟩,
     ⟨fun h => (hr.2.1 (by injection h)).elim, fun h => absurd ⟨h.2.1, h.2.2⟩ nobad⟩, ?_, by simp,
-    fun nd _ nm hnm => ?_⟩
+    fun nd _ nm hnm => ?_, ?_⟩
   · intro r h; cases h
     rcases hr.2.2 with h | h
     · exact Or.inr (Or.inr (Or.inl h))
     · exact Or.inr (Or.inr (Or.inr h))
   · exact (hnu nd nm hnm).trans ⟨fun h => by rw [h], fun h => by injection h⟩
+  · intro r h
+    cases h
+    exact ⟨hnd, fun h => absurd h htm, hgb, hgn⟩
 
 /-- `Malformed` for an empty user or group part satisfies `ResolvePost`. -/
 theorem post_malformed (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)) (strict : Bool)
     (n : List Std.U8) (gpl : Option (List Std.U8)) (mal : n = [] ∨ gpl = some []) :
     ResolvePost passwd group ga strict n gpl (core.result.Result.Err Refusal.Malformed) := by
   refine ⟨⟨fun _ => mal, fun _ => rfl⟩, ⟨by simp, fun h => absurd mal h.1⟩, ?_, by simp,
-    fun _ h => absurd mal h⟩
+    fun _ h => absurd mal h, fun ref h => by cases h; exact ⟨(fun h => by cases h),
+      (fun h => by cases h), (fun w h => by cases h),
+      (fun w h => by cases h)⟩⟩
   intro r h; cases h; exact Or.inl rfl
 
 /-- `BadUserId` for digits that are no id satisfies `ResolvePost`. -/
@@ -150,8 +263,11 @@ theorem post_bad_user (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec S
     (n : List Std.U8) (gpl : Option (List Std.U8)) (notmal : ¬ (n = [] ∨ gpl = some []))
     (dig : IsDigits n) (big : NoId ≤ Value n) :
     ResolvePost passwd group ga strict n gpl (core.result.Result.Err Refusal.BadUserId) := by
-  refine ⟨⟨by simp, fun h => absurd h notmal⟩, ⟨fun _ => ⟨notmal, dig, big⟩, fun _ => rfl⟩, ?_, by simp,
-    fun nd _ => absurd dig nd⟩
+  refine ⟨⟨by simp, fun h => absurd h notmal⟩, ⟨fun _ => ⟨notmal, dig, big⟩, fun _ => rfl⟩, ?_,
+    by simp,
+    fun nd _ => absurd dig nd, fun ref h => by cases h; exact ⟨(fun h => by cases h),
+      (fun h => by cases h), (fun w h => by cases h),
+      (fun w h => by cases h)⟩⟩
   intro r h; cases h; exact Or.inr (Or.inl rfl)
 
 /-- An entry of a line has ids below `NoId` and a name inside the data. -/
@@ -174,7 +290,8 @@ theorem find_user_named (passwd nm : Slice Std.U8) :
 
 /-- A search by name that found nothing found nothing for every slice of the same bytes. -/
 theorem none_for_same_name (passwd nm nm' : Slice Std.U8) (same : nm'.val = nm.val)
-    (h : passwd_find passwd (some nm) none = ok none) : passwd_find passwd (some nm') none = ok none := by
+    (h : passwd_find passwd (some nm) none = ok none) : passwd_find passwd (some nm') none = ok
+      none := by
   have : nm' = nm := Slice.ext _ _ same
   rw [this]; exact h
 
@@ -206,7 +323,8 @@ macro "cont_none" : tactic => `(tactic| (
       exact (WP.spec_ok _).mpr (post_err _ _ _ _ _ _ Refusal.NoUser notmal
         (fun h => hnodig rfl h.1) ⟨by simp, by simp, Or.inl rfl⟩
         (fun _ nm' hnm' => ⟨fun _ => rfl,
-          fun _ => none_for_same_name _ _ _ (by rw [hnm', hn]) heq⟩))
+          fun _ => none_for_same_name _ _ _ (by rw [hnm', hn]) heq⟩)
+        (fun _ => hnodig rfl) (by simp) (fun w h => by cases h) (fun w h => by cases h))
     · have parsed := (hid id1).mp rfl
       rw [find_user_numeric] at heq
       refine WP.spec_mono (tail_spec passwd group ga strict _ none id1 0#u32 none shortg
@@ -215,7 +333,9 @@ macro "cont_none" : tactic => `(tactic| (
       exact post_of_tail passwd group ga strict _ _ _ r none id1 0#u32 none (by simp [hgp]) P0 notmal
         ⟨fun e he => (by cases he), fun _ => ⟨rfl, fun _ => rfl⟩⟩
         (fun _ => ⟨parsed, heq⟩) (fun h => absurd parsed.1 h)
-        (fun g h => (by rw [hgp] at h; cases h)) ⟨parsed.2.2, by simp [NoId]⟩ (fun e he => (by cases he))
+        (fun g h => (by rw [hgp] at h; cases h)) ⟨parsed.2.2, by simp [NoId]⟩
+          (fun e he => (by cases he)) (fun g h x hx => (by rw [hgp] at h; cases h))
+            (fun g h => (by rw [hgp] at h; cases h)) shortp
   · obtain ⟨start, stop, hl, hp, _⟩ : ∃ start stop, IsLine passwd.val start stop ∧
         IsPasswdEntry passwd.val start stop e ∧ True := by
       rcases id with _ | k
@@ -231,9 +351,12 @@ macro "cont_none" : tactic => `(tactic| (
     · exact post_of_tail passwd group ga strict _ _ _ r (some e) e.uid e.gid (some e.home)
         (by simp [hgp]) P0 notmal
         ⟨fun e' he' => (by cases he'; exact ⟨rfl, rfl, fun _ => rfl⟩), fun h => (by cases h)⟩
-        (fun d => absurd d (hnodig rfl)) (fun _ => ⟨nm, e, hn, rfl, by rw [← find_user_named]; exact heq⟩)
+        (fun d => absurd d (hnodig rfl)) (fun _ => ⟨nm, e, hn, rfl,
+          by rw [← find_user_named]; exact heq⟩)
         (fun g h => (by rw [hgp] at h; cases h)) ⟨hu, hgd⟩
         (fun e' he' => (by cases he'; exact ⟨start, stop, hl, hp⟩))
+          (fun g h x hx => (by rw [hgp] at h; cases h))
+            (fun g h => (by rw [hgp] at h; cases h)) shortp
     · have parsed := (hid k).mp rfl
       have uid_k : e.uid = k := found_by_uid _ _ _ (hfind.1 k rfl e rfl)
       rw [find_user_numeric] at heq
@@ -242,7 +365,9 @@ macro "cont_none" : tactic => `(tactic| (
         ⟨fun e' he' => (by cases he'; exact ⟨rfl, rfl, fun _ => rfl⟩), fun h => (by cases h)⟩
         (fun _ => ⟨by rw [uid_k]; exact parsed, by rw [uid_k]; exact heq⟩)
         (fun h => absurd parsed.1 h) (fun g h => (by rw [hgp] at h; cases h)) ⟨hu, hgd⟩
-        (fun e' he' => (by cases he'; exact ⟨start, stop, hl, hp⟩))))
+        (fun e' he' => (by cases he'; exact ⟨start, stop, hl, hp⟩))
+          (fun g h x hx => (by rw [hgp] at h; cases h))
+            (fun g h => (by rw [hgp] at h; cases h)) shortp))
 
 set_option hygiene false in
 /-- The same with a group part `g`: the gid is that of `g`. -/
@@ -261,10 +386,12 @@ macro "cont_some" : tactic => `(tactic| (
       exact (WP.spec_ok _).mpr (post_err _ _ _ _ _ _ Refusal.NoUser notmal
         (fun h => hnodig rfl h.1) ⟨by simp, by simp, Or.inl rfl⟩
         (fun _ nm' hnm' => ⟨fun _ => rfl,
-          fun _ => none_for_same_name _ _ _ (by rw [hnm', hn]) heq⟩))
+          fun _ => none_for_same_name _ _ _ (by rw [hnm', hn]) heq⟩)
+        (fun _ => hnodig rfl) (by simp) (fun w h => by cases h) (fun w h => by cases h))
     · have parsed := (hid id1).mp rfl
       rw [find_user_numeric] at heq
-      step with group_id_spec group g Group.OfUser shortg as ⟨ r0, hok, herr ⟩
+      step with group_id_spec group g Group.OfUser shortg as ⟨ r0, hok, herr, hcomp, hsnd, hw1,
+        hw2 ⟩
       rcases r0 with val | ref
       · simp only [core.result.Result.Insts.CoreOpsTry.branch, Std.bind_tc_ok, Std.bind_ok]
         obtain ⟨small, names⟩ := hok val rfl
@@ -276,11 +403,17 @@ macro "cont_some" : tactic => `(tactic| (
           (fun _ => ⟨parsed, heq⟩) (fun h => absurd parsed.1 h)
           (fun g' h => (by rw [hgp] at h; cases h; exact names)) ⟨parsed.2.2, small⟩
           (fun e he => (by cases he))
+            (fun g' h x hx => (by rw [hgp] at h; cases h; have := hcomp x hx; injection this))
+            (fun g' h => (by rw [hgp] at h; cases h; exact hsnd val rfl)) shortp
       · simp only [core.result.Result.Insts.CoreOpsTry.branch, Std.bind_tc_ok, Std.bind_ok,
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
           core.convert.FromSame]
         refine (WP.spec_ok _).mpr (post_err _ _ _ _ _ _ ref notmal nobad ?_
-          (fun nd => absurd parsed.1 nd))
+          (fun nd => absurd parsed.1 nd)
+          (fun h => absurd h (ne_of_group_err ref _ (herr ref rfl)).1)
+          (ne_of_group_err ref _ (herr ref rfl)).2
+          (group_refusal_reason group ga _ g.val hgp ref (herr ref rfl) hw1 hw2).1
+          (group_refusal_reason group ga _ g.val hgp ref (herr ref rfl) hw1 hw2).2)
         rcases herr ref rfl with h | h <;> rw [h] <;> simp [GroupRefusal]
   · obtain ⟨start, stop, hl, hp, _⟩ : ∃ start stop, IsLine passwd.val start stop ∧
         IsPasswdEntry passwd.val start stop e ∧ True := by
@@ -290,7 +423,7 @@ macro "cont_some" : tactic => `(tactic| (
       · obtain ⟨start, stop, hl, hp, _⟩ := hfind.1 k rfl e rfl
         exact ⟨start, stop, hl, hp, trivial⟩
     obtain ⟨hu, hgd, hnl, hnu⟩ := entry_facts _ _ _ e hl hp
-    step with group_id_spec group g Group.OfUser shortg as ⟨ r0, hok, herr ⟩
+    step with group_id_spec group g Group.OfUser shortg as ⟨ r0, hok, herr, hcomp, hsnd, hw1, hw2 ⟩
     rcases r0 with val | ref
     · simp only [core.result.Result.Insts.CoreOpsTry.branch, Std.bind_tc_ok, Std.bind_ok]
       obtain ⟨small, names⟩ := hok val rfl
@@ -302,9 +435,12 @@ macro "cont_some" : tactic => `(tactic| (
           (by simp [hgp]) P0 notmal
           ⟨fun e' he' => (by cases he'; exact ⟨rfl, rfl, fun h => (by rw [hgp] at h; cases h)⟩),
             fun h => (by cases h)⟩
-          (fun d => absurd d (hnodig rfl)) (fun _ => ⟨nm, e, hn, rfl, by rw [← find_user_named]; exact heq⟩)
+          (fun d => absurd d (hnodig rfl)) (fun _ => ⟨nm, e, hn, rfl,
+            by rw [← find_user_named]; exact heq⟩)
           (fun g' h => (by rw [hgp] at h; cases h; exact names)) ⟨hu, small⟩
           (fun e' he' => (by cases he'; exact ⟨start, stop, hl, hp⟩))
+            (fun g' h x hx => (by rw [hgp] at h; cases h; have := hcomp x hx; injection this))
+            (fun g' h => (by rw [hgp] at h; cases h; exact hsnd val rfl)) shortp
       · have parsed := (hid k).mp rfl
         have uid_k : e.uid = k := found_by_uid _ _ _ (hfind.1 k rfl e rfl)
         rw [find_user_numeric] at heq
@@ -315,10 +451,16 @@ macro "cont_some" : tactic => `(tactic| (
           (fun _ => ⟨by rw [uid_k]; exact parsed, by rw [uid_k]; exact heq⟩)
           (fun h => absurd parsed.1 h) (fun g' h => (by rw [hgp] at h; cases h; exact names))
           ⟨hu, small⟩ (fun e' he' => (by cases he'; exact ⟨start, stop, hl, hp⟩))
+            (fun g' h x hx => (by rw [hgp] at h; cases h; have := hcomp x hx; injection this))
+            (fun g' h => (by rw [hgp] at h; cases h; exact hsnd val rfl)) shortp
     · simp only [core.result.Result.Insts.CoreOpsTry.branch, Std.bind_tc_ok, Std.bind_ok,
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
         core.convert.FromSame]
-      refine (WP.spec_ok _).mpr (post_err _ _ _ _ _ _ ref notmal nobad ?_ ?_)
+      refine (WP.spec_ok _).mpr (post_err _ _ _ _ _ _ ref notmal nobad ?_ ?_
+        (fun h => absurd h (ne_of_group_err ref _ (herr ref rfl)).1)
+        (ne_of_group_err ref _ (herr ref rfl)).2
+        (group_refusal_reason group ga _ g.val hgp ref (herr ref rfl) hw1 hw2).1
+        (group_refusal_reason group ga _ g.val hgp ref (herr ref rfl) hw1 hw2).2)
       · rcases herr ref rfl with h | h <;> rw [h] <;> simp [GroupRefusal]
       · intro nd nm' hnm'
         refine ⟨fun h => ?_, fun h => ?_⟩

@@ -208,7 +208,8 @@ theorem colons_three (d : List Std.U8) (start stop : Nat) (cut : Std.Array Std.U
     have : rest.length = 0 := by omega
     exact List.eq_nil_of_length_eq_zero this
 
-/-- What `group_line` does after the comment test: it returns, and a line it answers has its name, gid and members between the colons. -/
+/-- What `group_line` does after the comment test: it returns; a line it answers has its name, gid
+and members between the colons, and when it answers none the line has no such colons. -/
 theorem group_tail_spec (data : Slice Std.U8) (start stop : Std.Usize)
     (hs : start.val ≤ stop.val) (hstop : stop.val ≤ data.length) :
     (do
@@ -229,11 +230,18 @@ theorem group_tail_spec (data : Slice Std.U8) (start stop : Std.Usize)
               ok (some ({ «name» := (start, i4), gid := val, members := (i5, members_end) } : GroupLine))
             | core.ops.control_flow.ControlFlow.Break residual =>
               core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual GroupLine residual)
-      ⦃ r => ∀ g : GroupLine, r = some g → GroupColons data.val start.val stop.val g ⦄ := by
+      ⦃ r => (∀ g : GroupLine, r = some g → GroupColons data.val start.val stop.val g) ∧
+        (r = none → ∀ g : GroupLine, ¬ GroupColons data.val start.val stop.val g) ⦄ := by
   step with colons_spec as ⟨ cut, n, hn, hcut ⟩
   split
-  · refine (WP.spec_ok _).mpr ?_
-    intro g hg; cases hg
+  · rename_i few
+    refine (WP.spec_ok _).mpr ⟨(fun g hg => by cases hg), fun _ g hgc => ?_⟩
+    obtain ⟨c0, c1, c2, rest, hL, _⟩ := hgc
+    have len := congrArg List.length hcut
+    have clen : cut.val.length = 6 := by simp
+    simp only [List.length_map, List.length_take, hL, List.length_cons, clen] at len
+    have : n.val < 3 := by scalar_tac
+    omega
   · rename_i enough
     obtain ⟨a0, a1, a2, rest, hL, c0, c1, c2, c3, c4⟩ := colons_three _ _ _ cut n ⟨hn, hcut⟩ enough
     have sorted := colons_sorted data.val start.val stop.val
@@ -253,14 +261,21 @@ theorem group_tail_spec (data : Slice Std.U8) (start stop : Std.Usize)
     rcases o with _ | gid
     · simp only [core.option.Option.Insts.CoreOpsTry_traitTry.branch, bind_ok,
         core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual]
-      refine (WP.spec_ok _).mpr ?_
-      intro g hg; cases hg
+      refine (WP.spec_ok _).mpr ⟨(fun g hg => by cases hg), fun _ g hgc => ?_⟩
+      obtain ⟨d0, d1, d2, rest', hL', _, _, pg, _⟩ := hgc
+      rw [hL] at hL'
+      simp only [List.cons.injEq] at hL'
+      obtain ⟨r0, r1, r2, _⟩ := hL'
+      subst r0 r1 r2
+      have := (o_post g.gid).mpr (by rw [s_post, i2_post]; exact pg)
+      cases this
     · simp only [core.option.Option.Insts.CoreOpsTry_traitTry.branch, bind_ok]
       by_cases big : n > 3#usize
       · have big' : 3 < n.val := by scalar_tac
         obtain ⟨a3, d3, d3'⟩ := c3 big'
         simp only [big, ite_true, idx 3#usize a3 d3, bind_ok]
         step as ⟨ i5, i5_post ⟩
+        refine ⟨?_, (fun h => by cases h)⟩
         intro g hg
         cases hg
         refine ⟨a0.val, a1.val, a2.val, rest, hL, rfl, rfl, ?_, ?_, ?_⟩
@@ -272,6 +287,7 @@ theorem group_tail_spec (data : Slice Std.U8) (start stop : Std.Usize)
         have nil := c4 small
         simp only [big, ite_false, bind_ok]
         step as ⟨ i5, i5_post ⟩
+        refine ⟨?_, (fun h => by cases h)⟩
         intro g hg
         cases hg
         refine ⟨a0.val, a1.val, a2.val, rest, hL, rfl, rfl, ?_, ?_, ?_⟩
@@ -280,32 +296,65 @@ theorem group_tail_spec (data : Slice Std.U8) (start stop : Std.Usize)
         · show i5.val = _; omega
         · simp [nil]
 
-/-- `group_line` returns, and a line it answers is the group line of that text: not a comment, with the colons. -/
+/-- `group_line` returns; a line it answers is the group line of that text: not a comment, with the
+colons; and when it answers none the line is no group line. -/
 theorem group_line_spec (data : Slice Std.U8) (start stop : Std.Usize)
     (hs : start.val ≤ stop.val) (hstop : stop.val ≤ data.length) :
     group_line data start stop ⦃ r =>
-      ∀ g, r = some g → IsGroupEntry data.val start.val stop.val g ⦄ := by
+      (∀ g, r = some g → IsGroupEntry data.val start.val stop.val g) ∧
+      (r = none → ∀ g, ¬ IsGroupEntry data.val start.val stop.val g) ⦄ := by
   unfold group_line
   split
   · rename_i inside
     step as ⟨ i, i_post ⟩
     split
-    · refine (WP.spec_ok _).mpr ?_
-      intro g hg; cases hg
+    · rename_i is_hash
+      refine (WP.spec_ok _).mpr ⟨(fun g hg => by cases hg), fun _ g hg => ?_⟩
+      have below : start.val < stop.val := by scalar_tac
+      have byte : data.val[start.val]? = some i := by rw [i_post]; simp at *
+      have c35 : i.val = 35 := by scalar_tac
+      exact hg.1 ⟨below, (byteAt_iff _ _ _ byte _).mpr c35⟩
     · rename_i not_hash
       have below : start.val < stop.val := by scalar_tac
       have byte : data.val[start.val]? = some i := by rw [i_post]; simp at *
       refine WP.spec_mono (group_tail_spec data start stop hs hstop) ?_
-      intro r h g hg
-      refine ⟨?_, h g hg⟩
+      intro r h
+      refine ⟨fun g hg => ⟨?_, h.1 g hg⟩, fun hn g hg => h.2 hn g hg.2⟩
       rintro ⟨_, is35⟩
       rw [byteAt_iff _ _ _ byte] at is35
       apply not_hash; scalar_tac
   · rename_i outside
     refine WP.spec_mono (group_tail_spec data start stop hs hstop) ?_
-    intro r h g hg
-    refine ⟨?_, h g hg⟩
+    intro r h
+    refine ⟨fun g hg => ⟨?_, h.1 g hg⟩, fun hn g hg => h.2 hn g hg.2⟩
     rintro ⟨below, _⟩
     apply outside; scalar_tac
+
+/-- A line that is a group line has a colon in it, so it is not empty. -/
+theorem group_entry_start_lt (d : List Std.U8) (start stop : Nat) (g : GroupLine)
+    (h : IsGroupEntry d start stop g) : start < stop := by
+  obtain ⟨_, c0, c1, c2, rest, hL, _⟩ := h
+  have := (mem_colons d start stop c0).mp (by rw [hL]; simp)
+  omega
+
+/-- A line has one group line: two of the same line are the same. -/
+theorem group_entry_unique (d : List Std.U8) (start stop : Nat) (g g' : GroupLine)
+    (h : IsGroupEntry d start stop g) (h' : IsGroupEntry d start stop g') : g = g' := by
+  have eq : ∀ a b : Std.Usize, a.val = b.val → a = b := fun a b h => Std.UScalar.eq_of_val_eq h
+  cases g with
+  | mk nm gid mem =>
+  cases g' with
+  | mk nm2 gid2 mem2 =>
+  obtain ⟨_, c0, c1, c2, rest, hL, n1, n2, pg, m1, m2⟩ := h
+  obtain ⟨_, c0', c1', c2', rest', hL', n1', n2', pg', m1', m2'⟩ := h'
+  rw [hL] at hL'
+  simp only [List.cons.injEq] at hL'
+  obtain ⟨r0, r1, r2, r3⟩ := hL'
+  subst r0 r1 r2 r3
+  simp only at *
+  have u := parsed_unique _ _ _ pg pg'
+  simp only [GroupLine.mk.injEq]
+  exact ⟨Prod.ext (eq _ _ (by omega)) (eq _ _ (by omega)), u,
+    Prod.ext (eq _ _ (by omega)) (eq _ _ (by omega))⟩
 
 end UserCore

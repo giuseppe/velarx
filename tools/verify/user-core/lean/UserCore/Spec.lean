@@ -42,6 +42,12 @@
 --                                      there is none
 --     TheGroupsAreIdsOnceAndBounded    gid first, no gid twice, at most 65536, ids below the limit
 --     WhereAGroupComesFrom             each group is the gid, a `group_add`, or a group listing the user
+--     TheGroupsAreComplete             and each such group is there: the gid of the group part,
+-- every
+--                                      `group_add`, every group line that lists the user
+--     TheRefusalsAreOnlyThese          every refusal has its reason: a number is never `NoUser`,
+--                                      `TooManyGroups` only with 65537 different gids of the user,
+--                                      `BadGroupId` and `NoGroup` only for a group that names none
 --     TheRefusalsOfTheUserString       `Malformed` and `BadUserId` exactly when
 --     TheEmptyUserIsZero               the empty user string is `0`
 --
@@ -50,12 +56,20 @@
 --     Models.lean, the three functions of the standard library written by hand: `Option::branch`
 --     and `Option::from_residual` (the `?` on an option) and `Option::eq`; Lean itself.
 --
---   Not claimed:
---     what `home` answers (a three-way choice, tested), what the shell does with the answer (reads
---     of the files below the root, their bounds, the words of the errors, `keep-groups`, the
---     entries added for a user the image has not), the time and the memory used, and that an
---     answer `NoUser`, `NoGroup`, `BadGroupId` or `TooManyGroups` is given in exactly the cases the
---     comments of lib.rs list (only that those are the only other refusals).
+--   Not claimed (the biggest gap first):
+--     - that a group that names no gid is refused: a `group_add` that is digits too big for an id
+--       or a name no group line has could be left out of an answer (`TheRefusalsAreOnlyThese` says
+--       what a `BadGroupId` or `NoGroup` is for, not that it is answered; a bad group part cannot
+--       be answered, it has no gid);
+--     - which of `BadGroupId` and `NoGroup` is answered when a group is bad, and that
+--       `TooManyGroups` is answered, rather than some other refusal, when more than 65536 gids
+--       are asked for (an answer there is shown impossible, not what the refusal is);
+--     - the order of the groups beyond the gid first;
+--     - what `has_gid` answers (it is shown to return) and what `home` answers (a three-way choice,
+--       tested);
+--     - what the shell does with the answer: reads of the files below the root and their bounds,
+--       the words of the errors, `keep-groups`, the entries added for a user the image has not;
+--     - the time and the memory used.
 --
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
 -- and its answer `r` satisfies `P`"; `↑x` is the number of a machine integer; `l[i]?` is the
@@ -162,21 +176,82 @@ def GroupNamed (d : List Std.U8) (word : List Std.U8) (gid : Std.U32) : Prop :=
   ∃ start stop g, IsLine d start stop ∧ IsGroupEntry d start stop g ∧ g.gid = gid ∧
     List.slice g.name.1.val g.name.2.val d = word
 
+/-- `x` is the gid of the FIRST group line of `d` of the name `word`: a group line of that name, and
+no earlier group line has that name. -/
+def FirstGroupNamed (d : List Std.U8) (word : List Std.U8) (x : Std.U32) : Prop :=
+  ∃ start stop g, IsLine d start stop ∧ IsGroupEntry d start stop g ∧ g.gid = x ∧
+    List.slice g.name.1.val g.name.2.val d = word ∧
+    ∀ start' stop' g', IsLine d start' stop' → start' < start → IsGroupEntry d start' stop' g' →
+      List.slice g'.name.1.val g'.name.2.val d ≠ word
+
+/-- No line of the group file `d` is a group line of the name `word`. -/
+def NoGroupNamed (d : List Std.U8) (word : List Std.U8) : Prop :=
+  ¬ ∃ start stop g, IsLine d start stop ∧ IsGroupEntry d start stop g ∧
+    List.slice g.name.1.val g.name.2.val d = word
+
+/-- The group `g` of `--group-add` or of the user string is read as the gid `x`, whatever the file
+has to say about the name: it is written as an id, or it is not all digits and `x` is the gid of the
+first group line of that name. -/
+def GroupIs (d : List Std.U8) (g : List Std.U8) (x : Std.U32) : Prop :=
+  ParsedId g x ∨ (¬ IsDigits g ∧ FirstGroupNamed d g x)
+
 /-- The group `g` of `--group-add` or of the user string names the gid `x`: it is written as an id,
 or (not all digits) it is the name of a group line of the file. -/
 def NamesGroup (group : List Std.U8) (g : List Std.U8) (x : Std.U32) : Prop :=
   ParsedId g x ∨ (¬ IsDigits g ∧ GroupNamed group g x)
 
+/-- `e` is the entry of the passwd file `d` that the user part `n` of a user string with the uid
+`uid`
+stands for: the first entry with that uid when `n` is digits, the first entry of that name else. -/
+def TheEntryOf (d : List Std.U8) (n : List Std.U8) (uid : Std.U32) (e : Passwd) : Prop :=
+  (IsDigits n ∧ FirstEntry d none (some uid) e) ∨
+    (¬ IsDigits n ∧ ∃ nm : Slice Std.U8, nm.val = n ∧ FirstEntry d (some nm) none e)
+
 /-- A refusal that comes from the groups of the request. -/
 def GroupRefusal (r : Refusal) : Prop :=
   r = Refusal.TooManyGroups ∨ (∃ w, r = Refusal.BadGroupId w) ∨ (∃ w, r = Refusal.NoGroup w)
+
+/-- A list of 65537 gids, each different from the others, that are the gid `g0`, or that a group of
+`--group-add` names, or for which `member` holds: more gids than a process may have groups. -/
+def FullList (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)) (g0 : Std.U32)
+    (member : Std.U32 → Prop) : Prop :=
+  ∃ L : List Std.U32, L.Nodup ∧ L.length = 65537 ∧ ∀ x ∈ L, x = g0 ∨
+    (∃ (k : Nat) (s : alloc.vec.Vec Std.U8), ga.val[k]? = some s ∧ NamesGroup group.val s.val x) ∨
+    member x
+
+/-- `g` is the text of the group `w` of the request: the group part of the user string, or the group
+of `group_add` at that place. -/
+def GroupOf (ga : Slice (alloc.vec.Vec Std.U8)) (gp : Option (List Std.U8)) (w : Group)
+    (g : List Std.U8) : Prop :=
+  (w = Group.OfUser ∧ gp = some g) ∨
+    ∃ (i : Std.Usize) (s : alloc.vec.Vec Std.U8), w = Group.Add i ∧ ga.val[i.val]? = some s ∧
+      s.val = g
+
+/-- `e` is the entry of the passwd file `d` that the user part `n` of a user string stands for: the
+first entry of the uid written when `n` is digits, the first entry of that name else. -/
+def UsersEntry (d : List Std.U8) (n : List Std.U8) (e : Passwd) : Prop :=
+  (∃ uid : Std.U32, ParsedId n uid ∧ FirstEntry d none (some uid) e) ∨
+    (¬ IsDigits n ∧ ∃ nm : Slice Std.U8, nm.val = n ∧ FirstEntry d (some nm) none e)
+
+/-- `g0` is the gid of the user with the user part `n` and the group part `gp`: the gid that the
+group
+part is read as when there is one, else the gid of the user's entry, else 0 (a number that no entry
+has). -/
+def UsersGid (passwd group : Slice Std.U8) (n : List Std.U8) (gp : Option (List Std.U8))
+    (g0 : Std.U32) : Prop :=
+  (∃ g, gp = some g ∧ GroupIs group.val g g0) ∨
+    (gp = none ∧ ((∃ e, UsersEntry passwd.val n e ∧ e.gid = g0) ∨
+      (g0 = 0#u32 ∧ IsDigits n ∧ ∀ uid : Std.U32,
+        ParsedId n uid → NoEntry passwd.val none (some uid))))
 
 /-- `x` is the gid of a group line of `d` that lists `who` among its members. -/
 def ListedIn (d : List Std.U8) (who : List Std.U8) (x : Std.U32) : Prop :=
   ∃ start stop g, IsLine d start stop ∧ IsGroupEntry d start stop g ∧ g.gid = x ∧
     Lists d (g.members.1.val, g.members.2.val) who
 
-/-- `parse_id s` is `some n` exactly when `s` is one or more digits whose decimal value is `n` and `n` is below 4294967295: `007` is 7; `-1`, `+1`, ` 1`, `1x`, the empty string and a number that does not fit are no id, never taken modulo 2^32.  NOT said: how long it takes. -/
+/-- `parse_id s` is `some n` exactly when `s` is one or more digits whose decimal value is `n` and
+`n` is below 4294967295: `007` is 7; `-1`, `+1`, ` 1`, `1x`, the empty string and a number that does
+not fit are no id, never taken modulo 2^32.  NOT said: how long it takes. -/
 def AnIdIsTheNumberWritten : Prop :=
   ∀ s : Slice Std.U8, parse_id s ⦃ r => ∀ n : Std.U32, r = some n ↔ ParsedId s.val n ⦄
 
@@ -186,7 +261,9 @@ def AnIdIsTheNumberWritten : Prop :=
 def Short (passwd group : Slice Std.U8) : Prop :=
   passwd.length < Std.Usize.max ∧ group.length < Std.Usize.max
 
-/-- `resolve` returns, whatever the bytes of the files, the user string and the groups added (no panic, no overflow, no endless loop), and so do the helpers `parse_id`, `split_user`, `passwd_find`, `has_uid`, `has_gid` and `home`.  NOT said: what `home` answers, nor the time or memory used. -/
+/-- `resolve` returns, whatever the bytes of the files, the user string and the groups added (no
+panic, no overflow, no endless loop), and so do the helpers `parse_id`, `split_user`, `passwd_find`,
+`has_uid`, `has_gid` and `home`.  NOT said: what `home` answers, nor the time or memory used. -/
 def ResolveAlwaysReturns : Prop :=
   (∀ passwd group user ga strict, Short passwd group →
     resolve passwd group user ga strict ⦃ _ => True ⦄) ∧
@@ -197,7 +274,11 @@ def ResolveAlwaysReturns : Prop :=
   (∀ group gid, group.length < Std.Usize.max → has_gid group gid ⦃ _ => True ⦄) ∧
   (∀ h w, home h w ⦃ _ => True ⦄)
 
-/-- When the user part is digits and `resolve` answers, the uid is the number written (an id, never modulo 2^32); and for a uid that no entry of the passwd file has (no line is an entry with that uid), there is no home and, with no group part, the gid is 0.  NOT said: that the digits are no id (see `TheRefusalsOfTheUserString`), nor what the answer is when an entry has the uid (see `ANumericUserTakesTheFirstEntryOfItsUid`). -/
+/-- When the user part is digits and `resolve` answers, the uid is the number written (an id, never
+modulo 2^32); and for a uid that no entry of the passwd file has (no line is an entry with that
+uid), there is no home and, with no group part, the gid is 0.  NOT said: that the digits are no id
+(see `TheRefusalsOfTheUserString`), nor what the answer is when an entry has the uid (see
+`ANumericUserTakesTheFirstEntryOfItsUid`). -/
 def ANumericUserKeepsItsId : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     IsDigits (UserPart (UserString user.val)) →
@@ -208,7 +289,10 @@ def ANumericUserKeepsItsId : Prop :=
           e.uid = id) →
         res.home = none ∧ (GroupPart (UserString user.val) = none → res.gid = 0#u32) ⦄
 
-/-- When the user part is digits and the passwd file has an entry with that uid, `resolve` takes the FIRST such entry (the first line that is an entry with that uid, as `FirstEntry` says): the home is its home and, with no group part, the gid is its gid (not 0, and not that of a later line).  NOT said: the groups, which are as in `WhereAGroupComesFrom`. -/
+/-- When the user part is digits and the passwd file has an entry with that uid, `resolve` takes the
+FIRST such entry (the first line that is an entry with that uid, as `FirstEntry` says): the home is
+its home and, with no group part, the gid is its gid (not 0, and not that of a later line).  NOT
+said: the groups, which are as in `WhereAGroupComesFrom`. -/
 def ANumericUserTakesTheFirstEntryOfItsUid : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     IsDigits (UserPart (UserString user.val)) →
@@ -216,7 +300,10 @@ def ANumericUserTakesTheFirstEntryOfItsUid : Prop :=
       ∀ e, FirstEntry passwd.val none (some res.uid) e →
         res.home = some e.home ∧ (GroupPart (UserString user.val) = none → res.gid = e.gid) ⦄
 
-/-- `passwd_find` answers the FIRST entry of the passwd file that has the name or the uid asked for: some entry `e` exactly when `e` is an entry of a line with it and no earlier line is an entry with it (`FirstEntry`), and none exactly when no line is an entry with it; and `has_uid` says true exactly when some line is an entry with that uid.  NOT said: how long it takes. -/
+/-- `passwd_find` answers the FIRST entry of the passwd file that has the name or the uid asked for:
+some entry `e` exactly when `e` is an entry of a line with it and no earlier line is an entry with
+it (`FirstEntry`), and none exactly when no line is an entry with it; and `has_uid` says true
+exactly when some line is an entry with that uid.  NOT said: how long it takes. -/
 def PasswdFindIsTheFirstMatch : Prop :=
   (∀ (passwd : Slice Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32),
     passwd.length < Std.Usize.max →
@@ -229,7 +316,10 @@ def PasswdFindIsTheFirstMatch : Prop :=
       ∃ start stop e, IsLine passwd.val start stop ∧ IsPasswdEntry passwd.val start stop e ∧
         e.uid = uid ⦄)
 
-/-- When the user part is not digits and `resolve` answers, its uid, its home and (with no group part) its gid are those of an entry that is a line of the passwd file: seven or more fields, uid and gid written as ids, a name equal to the user part.  NOT said: that it is the FIRST line of that name (see `ANamedUserIsTheFirstEntryOfItsName`). -/
+/-- When the user part is not digits and `resolve` answers, its uid, its home and (with no group
+part) its gid are those of an entry that is a line of the passwd file: seven or more fields, uid and
+gid written as ids, a name equal to the user part.  NOT said: that it is the FIRST line of that name
+(see `ANamedUserIsTheFirstEntryOfItsName`). -/
 def ANamedUserIsAnEntryOfTheFile : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     ¬ IsDigits (UserPart (UserString user.val)) →
@@ -240,7 +330,10 @@ def ANamedUserIsAnEntryOfTheFile : Prop :=
         res.uid = e.uid ∧ res.home = some e.home ∧
         (GroupPart (UserString user.val) = none → res.gid = e.gid) ⦄
 
-/-- For a user part that is not digits and a user string that is not malformed, `resolve` refuses with `NoUser` exactly when no line of the passwd file is an entry with that name; and when it answers, it takes the FIRST line that is an entry with that name (`FirstEntry`): the uid, the home and, with no group part, the gid are its.  NOT said: the groups (see `WhereAGroupComesFrom`). -/
+/-- For a user part that is not digits and a user string that is not malformed, `resolve` refuses
+with `NoUser` exactly when no line of the passwd file is an entry with that name; and when it
+answers, it takes the FIRST line that is an entry with that name (`FirstEntry`): the uid, the home
+and, with no group part, the gid are its.  NOT said: the groups (see `WhereAGroupComesFrom`). -/
 def ANamedUserIsTheFirstEntryOfItsName : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     ¬ IsDigits (UserPart (UserString user.val)) →
@@ -254,14 +347,20 @@ def ANamedUserIsTheFirstEntryOfItsName : Prop :=
         res.uid = e.uid ∧ res.home = some e.home ∧
           (GroupPart (UserString user.val) = none → res.gid = e.gid) ⦄
 
-/-- In an answer the gid comes first in `gids`, no gid is twice, there are at most 65536, and the uid, the gid and every group are below 4294967295.  NOT said: which groups (see `WhereAGroupComesFrom`). -/
+/-- In an answer the gid comes first in `gids`, no gid is twice, there are at most 65536, and the
+uid, the gid and every group are below 4294967295.  NOT said: which groups (see
+`WhereAGroupComesFrom`). -/
 def TheGroupsAreIdsOnceAndBounded : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     resolve passwd group user ga strict ⦃ r => ∀ res, r = core.result.Result.Ok res →
       res.gids.val.head? = some res.gid ∧ res.gids.val.Nodup ∧ res.gids.val.length ≤ 65536 ∧
       res.uid.val < NoId ∧ res.gid.val < NoId ∧ ∀ x ∈ res.gids.val, x.val < NoId ⦄
 
-/-- Each group of an answer is the gid, or the gid a `group_add` names (as an id or as a group name of the file), or, with no group part and no `strict`, the gid of a group line of the group file that lists the name of the entry (not empty) whole between commas.  The gid itself is that of the group part when there is one.  NOT said: that every such group is in the answer (the list may be cut by the limit, which is an error here), nor their order beyond the gid first. -/
+/-- Each group of an answer is the gid, or the gid a `group_add` names (as an id or as a group name
+of the file), or, with no group part and no `strict`, the gid of a group line of the group file that
+lists the name of the entry (not empty) whole between commas.  The gid itself is that of the group
+part when there is one.  NOT said: that every such group is in the answer (see
+`TheGroupsAreComplete`), nor their order beyond the gid first. -/
 def WhereAGroupComesFrom : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     resolve passwd group user ga strict ⦃ r => ∀ res, r = core.result.Result.Ok res →
@@ -274,7 +373,61 @@ def WhereAGroupComesFrom : Prop :=
             e.name.1.val < e.name.2.val ∧
             ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x) ⦄
 
-/-- For the user string as read, `Malformed` is answered exactly for an empty user part or an empty group part, and `BadUserId` exactly when neither is empty and the user part is digits that are no id.  NOT said: the other refusals (`NoUser`, the group ones) beyond what the other claims say. -/
+/-- When `resolve` answers, the groups asked for are in the answer.  With a group part, the gid is
+the one that group is read as (`GroupIs`: the id written, or the gid of the first group line of that
+name); every group of `group_add` is in `gids` as the gid it is read as; and, with no group part and
+no `strict`, every group line of the file that lists the name of the user's entry (the first entry
+with the uid or the name, `TheEntryOf`, with a name that is not empty) has its gid in `gids`.  NOT
+said: when a refusal is the answer instead (see `TheRefusalsAreOnlyThese`), the order of the groups
+beyond the gid first. -/
+def TheGroupsAreComplete : Prop :=
+  ∀ passwd group user ga strict, Short passwd group →
+    resolve passwd group user ga strict ⦃ r => ∀ res, r = core.result.Result.Ok res →
+      (∀ g, GroupPart (UserString user.val) = some g → ∀ x, GroupIs group.val g x → res.gid = x) ∧
+      (∀ (k : Nat) (s : alloc.vec.Vec Std.U8), ga.val[k]? = some s →
+        ∀ x, GroupIs group.val s.val x → x ∈ res.gids.val) ∧
+      (GroupPart (UserString user.val) = none → strict = false →
+        ∀ e, TheEntryOf passwd.val (UserPart (UserString user.val)) res.uid e →
+          e.name.1.val < e.name.2.val →
+          ∀ x, ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x →
+            x ∈ res.gids.val) ⦄
+
+/-- **A refusal is given only for a reason.**  Whenever `resolve` refuses, it is `Malformed` or
+`BadUserId` (see `TheRefusalsOfTheUserString`), or:
+- `NoUser`: the user part is not digits (a number is never an unknown user: `--user 1000` on an
+  image with no uid 1000 is accepted as it is) and no line of the passwd file is an entry of that
+  name;
+- `TooManyGroups`: there are more gids than a process may have groups, 65537 different ones, each
+  the gid of the user (`UsersGid`: that of the group part, else of the user's entry, else 0), or
+  one a group of `group_add` names, or, with no group part and no `strict`, one that a group line
+  lists the user's own entry under;
+- `BadGroupId`: the group part or the `group_add` it is about is digits that are no id;
+- `NoGroup`: it is not digits and no group line of the file has that name.
+NOT said: that a refusal is answered whenever one of these reasons holds (a `group_add` that is no
+id and no name could be left out of an answer). -/
+def TheRefusalsAreOnlyThese : Prop :=
+  ∀ passwd group user ga strict, Short passwd group →
+    resolve passwd group user ga strict ⦃ r => ∀ ref, r = core.result.Result.Err ref →
+      ref = Refusal.Malformed ∨ ref = Refusal.BadUserId ∨
+      (ref = Refusal.NoUser ∧ ¬ IsDigits (UserPart (UserString user.val)) ∧
+        ∀ nm : Slice Std.U8, nm.val = UserPart (UserString user.val) →
+          ¬ ∃ start stop e, IsLine passwd.val start stop ∧ IsPasswdEntry passwd.val start stop e ∧
+            Matches passwd.val (some nm) none e) ∨
+      (ref = Refusal.TooManyGroups ∧ ∃ g0,
+        UsersGid passwd group (UserPart (UserString user.val)) (GroupPart (UserString user.val)) g0
+          ∧
+        FullList group ga g0 (fun x => GroupPart (UserString user.val) = none ∧ strict = false ∧
+          ∃ e, UsersEntry passwd.val (UserPart (UserString user.val)) e ∧
+            e.name.1.val < e.name.2.val ∧
+            ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x)) ∨
+      (∃ w g, ref = Refusal.BadGroupId w ∧
+        GroupOf ga (GroupPart (UserString user.val)) w g ∧ IsDigits g ∧ NoId ≤ Value g) ∨
+      (∃ w g, ref = Refusal.NoGroup w ∧ GroupOf ga (GroupPart (UserString user.val)) w g ∧
+        ¬ IsDigits g ∧ NoGroupNamed group.val g) ⦄
+
+/-- For the user string as read, `Malformed` is answered exactly for an empty user part or an empty
+group part, and `BadUserId` exactly when neither is empty and the user part is digits that are no
+id.  NOT said: the other refusals (`NoUser`, the group ones) beyond what the other claims say. -/
 def TheRefusalsOfTheUserString : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     resolve passwd group user ga strict ⦃ r =>

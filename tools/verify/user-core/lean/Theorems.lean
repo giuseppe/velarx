@@ -23,6 +23,8 @@ example : UserCore.ANamedUserIsTheFirstEntryOfItsName :=
   UserCore.a_named_user_is_the_first_entry_of_its_name
 example : UserCore.TheGroupsAreIdsOnceAndBounded := UserCore.the_groups_are_ids_once_and_bounded
 example : UserCore.WhereAGroupComesFrom := UserCore.where_a_group_comes_from
+example : UserCore.TheGroupsAreComplete := UserCore.the_groups_are_complete
+example : UserCore.TheRefusalsAreOnlyThese := UserCore.the_refusals_are_only_these
 example : UserCore.TheRefusalsOfTheUserString := UserCore.the_refusals_of_the_user_string
 example : UserCore.TheEmptyUserIsZero := UserCore.the_empty_user_is_zero
 
@@ -35,5 +37,7 @@ example : UserCore.TheEmptyUserIsZero := UserCore.the_empty_user_is_zero
 #proved UserCore.a_named_user_is_the_first_entry_of_its_name
 #proved UserCore.the_groups_are_ids_once_and_bounded
 #proved UserCore.where_a_group_comes_from
+#proved UserCore.the_groups_are_complete
+#proved UserCore.the_refusals_are_only_these
 #proved UserCore.the_refusals_of_the_user_string
 #proved UserCore.the_empty_user_is_zero

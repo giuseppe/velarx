@@ -205,4 +205,11 @@ theorem parsed_unique (s : List Std.U8) (a b : Std.U32) (ha : ParsedId s a) (hb 
   have : a.val = b.val := by rw [← ha.2.1, ← hb.2.1]
   exact Std.UScalar.eq_of_val_eq this
 
+/-- Digits whose number is below `NoId` are the written form of an id. -/
+theorem parsed_of_small (s : List Std.U8) (dig : IsDigits s) (small : Value s < NoId) :
+    ∃ k : Std.U32, ParsedId s k := by
+  unfold NoId at small
+  refine ⟨⟨BitVec.ofNat 32 (Value s)⟩, dig, ?_, ?_⟩ <;>
+    simp [Std.UScalar.val, BitVec.toNat_ofNat, NoId] <;> omega
+
 end UserCore

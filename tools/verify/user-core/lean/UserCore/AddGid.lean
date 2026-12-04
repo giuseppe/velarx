@@ -171,13 +171,18 @@ theorem add_gid_rest (gids seen : alloc.vec.Vec Std.U32) (gid : Std.U32) (lo : S
           else do
             let seen1 ← alloc.vec.Vec.insert seen lo gid
             ok (true, gids1, seen1)) ⦃ r => GroupState r.2.1 r.2.2 ∧
-      (r.2.1.val = gids.val ∨ r.2.1.val = gids.val ++ [gid]) ⦄ := by
+      (r.2.1.val = gids.val ∨ r.2.1.val = gids.val ++ [gid]) ∧ (r.1 = true → gid ∈ r.2.1.val) ∧
+      (r.1 = false → r.2.1.val.length = 65536 ∧ gid ∉ r.2.1.val) ⦄ := by
   obtain ⟨nodup, glen, gsmall, sorted, same, samelen⟩ := state
   have hl1 : (alloc.vec.Vec.len gids).val = gids.val.length := alloc.vec.Vec.len_val gids
   have hl2 : (alloc.vec.Vec.len seen).val = seen.val.length := alloc.vec.Vec.len_val seen
   by_cases full : alloc.vec.Vec.len gids >= MAX_GROUPS
   · rw [if_yes full]
-    refine (WP.spec_ok _).mpr ⟨⟨nodup, glen, gsmall, sorted, same, samelen⟩, Or.inl rfl⟩
+    have full' : gids.val.length = 65536 := by
+      have : (alloc.vec.Vec.len gids).val ≥ MAX_GROUPS.val := by scalar_tac
+      rw [max_groups] at this; simp at this; omega
+    refine (WP.spec_ok _).mpr ⟨⟨nodup, glen, gsmall, sorted, same, samelen⟩, Or.inl rfl,
+      (fun h => by cases h), fun _ => ⟨full', fun h => absurd ((same gid).mpr h) absent⟩⟩
   · rw [if_no full]
     have room : gids.val.length < 65536 := by
       have : ¬ (alloc.vec.Vec.len gids).val ≥ MAX_GROUPS.val := by scalar_tac
@@ -193,21 +198,23 @@ theorem add_gid_rest (gids seen : alloc.vec.Vec Std.U32) (gid : Std.U32) (lo : S
       have lo_eq : lo.val = seen.val.length := by scalar_tac
       have seen1_eq : seen1.val = seen.val.insertIdx lo.val gid := by
         rw [seen1_post, lo_eq, List.insertIdx_length_self]
-      refine ⟨?_, Or.inr gids1_post⟩
+      refine ⟨?_, Or.inr gids1_post, (fun _ => by rw [gids1_post]; simp), fun h => by cases h⟩
       unfold GroupState
       rw [gids1_post, seen1_eq]; exact pushed
     · rw [if_no at_end]
       have lo_lt : lo.val < seen.val.length := by scalar_tac
       step as ⟨ seen1, seen1_post ⟩
-      refine ⟨?_, Or.inr gids1_post⟩
+      refine ⟨?_, Or.inr gids1_post, (fun _ => by rw [gids1_post]; simp), fun h => by cases h⟩
       unfold GroupState
       rw [gids1_post, seen1_post]; exact pushed
 
-/-- `add_gid` returns, keeps `GroupState`, and leaves the list as it was or adds the gid at its end. -/
+/-- `add_gid` returns, keeps `GroupState`, leaves the list as it was or adds the gid at its end, and
+when it says true the gid is in the list. -/
 theorem add_gid_spec (gids seen : alloc.vec.Vec Std.U32) (gid : Std.U32)
     (state : GroupState gids seen) (small : gid.val < NoId) :
     add_gid gids seen gid ⦃ r => GroupState r.2.1 r.2.2 ∧
-      (r.2.1.val = gids.val ∨ r.2.1.val = gids.val ++ [gid]) ⦄ := by
+      (r.2.1.val = gids.val ∨ r.2.1.val = gids.val ++ [gid]) ∧ (r.1 = true → gid ∈ r.2.1.val) ∧
+      (r.1 = false → r.2.1.val.length = 65536 ∧ gid ∉ r.2.1.val) ⦄ := by
   have state0 := state
   obtain ⟨nodup, glen, gsmall, sorted, same, samelen⟩ := state
   unfold add_gid
@@ -237,7 +244,10 @@ theorem add_gid_spec (gids seen : alloc.vec.Vec Std.U32) (gid : Std.U32)
     step as ⟨ i1, i1_post ⟩
     by_cases same_gid : i1 = gid
     · rw [if_yes same_gid]
-      exact (WP.spec_ok _).mpr ⟨state0, Or.inl rfl⟩
+      refine (WP.spec_ok _).mpr ⟨state0, Or.inl rfl, (fun _ => ?_), fun h => by cases h⟩
+      have at_lo : seen.val[lo.val]? = some i1 := by rw [i1_post]; simp [inl']
+      rw [same_gid] at at_lo
+      exact (same gid).mp (List.mem_of_getElem? at_lo)
     · rw [if_no same_gid]
       have absent : gid ∉ seen.val := by
         intro hm

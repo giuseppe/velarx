@@ -71,13 +71,6 @@ theorem matches_uid (d : List Std.U8) (k : Std.U32) (e : Passwd) :
     · exact (Option.some.inj h).symm
   · intro h; exact Or.inr (by rw [h])
 
-/-- A search that answers the entry answers it for the first entry. -/
-theorem find_of_first (passwd : Slice Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32)
-    (short : passwd.length < Std.Usize.max) (e : Passwd) (h : FirstEntry passwd.val who uid e) :
-    passwd_find passwd who uid = ok (some e) := by
-  obtain ⟨r, hr, hiff, _⟩ := spec_ok_eq (passwd_find_exact passwd who uid short)
-  rw [hr, (hiff e).mpr h]
-
 /-- Proof of `PasswdFindIsTheFirstMatch`. -/
 theorem passwd_find_is_the_first_match : PasswdFindIsTheFirstMatch := by
   refine ⟨fun passwd who uid short => passwd_find_exact passwd who uid short, ?_⟩
@@ -119,7 +112,8 @@ theorem a_numeric_user_keeps_its_id : ANumericUserKeepsItsId := by
   exact ⟨h1, h2⟩
 
 /-- Proof of `ANumericUserTakesTheFirstEntryOfItsUid`. -/
-theorem a_numeric_user_takes_the_first_entry_of_its_uid : ANumericUserTakesTheFirstEntryOfItsUid := by
+theorem a_numeric_user_takes_the_first_entry_of_its_uid : ANumericUserTakesTheFirstEntryOfItsUid :=
+  by
   intro passwd group user ga strict ⟨a, b⟩ dig
   refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
   intro r post res hres e hfirst
@@ -148,11 +142,12 @@ theorem a_named_user_is_the_first_entry_of_its_name : ANamedUserIsTheFirstEntryO
   intro passwd group user ga strict ⟨a, b⟩ nodig notmal nm hnm
   refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
   intro r post
-  obtain ⟨hnouser, hok⟩ : (¬ IsDigits (UserPart (UserString user.val)) → ¬ (UserPart (UserString user.val) = [] ∨
+  obtain ⟨hnouser, hok⟩ :
+    (¬ IsDigits (UserPart (UserString user.val)) → ¬ (UserPart (UserString user.val) = [] ∨
       GroupPart (UserString user.val) = some []) → ∀ nm : Slice Std.U8,
       nm.val = UserPart (UserString user.val) →
       (passwd_find passwd (some nm) none = ok none ↔ r = core.result.Result.Err Refusal.NoUser)) ∧
-      (∀ res, r = core.result.Result.Ok res → _) := ⟨post.2.2.2.2, post.2.2.2.1⟩
+      (∀ res, r = core.result.Result.Ok res → _) := ⟨post.2.2.2.2.1, post.2.2.2.1⟩
   refine ⟨?_, ?_⟩
   · obtain ⟨r', hr, hiff, hnone⟩ := spec_ok_eq (passwd_find_exact passwd (some nm) none a)
     rw [← hnouser nodig notmal nm hnm, hr]
@@ -187,8 +182,45 @@ theorem where_a_group_comes_from : WhereAGroupComesFrom := by
   intro passwd group user ga strict ⟨a, b⟩
   refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
   intro r post res hres
-  obtain ⟨_, _, _, _, _, _, _, _, _, hgp, hsrc⟩ := post.2.2.2.1 res hres
+  obtain ⟨_, _, _, _, _, _, _, _, _, hgp, hsrc, _, _, _⟩ := post.2.2.2.1 res hres
   exact ⟨hgp, hsrc⟩
+
+/-- Proof of `TheGroupsAreComplete`. -/
+theorem the_groups_are_complete : TheGroupsAreComplete := by
+  intro passwd group user ga strict ⟨a, b⟩
+  refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
+  intro r post res hres
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hgpc, hga, hmem⟩ := post.2.2.2.1 res hres
+  exact ⟨hgpc, hga, hmem⟩
+
+/-- Proof of `TheRefusalsAreOnlyThese`. -/
+theorem the_refusals_are_only_these : TheRefusalsAreOnlyThese := by
+  intro passwd group user ga strict ⟨a, b⟩
+  refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
+  intro r post ref href
+  obtain ⟨hmal, _, herr, _, hnouser, hwhy⟩ := post
+  obtain ⟨hnd, htm, hbad, hno⟩ := hwhy ref href
+  rcases herr ref href with h | h | h | h
+  · exact Or.inl h
+  · exact Or.inr (Or.inl h)
+  · subst h
+    have nodig := hnd rfl
+    have notmal : ¬ (UserPart (UserString user.val) = [] ∨
+        GroupPart (UserString user.val) = some []) := fun m => by
+      have := hmal.mpr m
+      rw [href] at this; cases this
+    refine Or.inr (Or.inr (Or.inl ⟨rfl, nodig, fun nm hnm => ?_⟩))
+    have hfind := (hnouser nodig notmal nm hnm).mpr (by rw [href])
+    obtain ⟨r', hr, _, hnone⟩ := spec_ok_eq (passwd_find_exact passwd (some nm) none a)
+    rw [hr] at hfind
+    have : r' = none := by simpa using hfind
+    exact hnone.mp this
+  · rcases h with h | ⟨w, h⟩ | ⟨w, h⟩
+    · exact Or.inr (Or.inr (Or.inr (Or.inl ⟨h, htm h⟩)))
+    · obtain ⟨g, hg⟩ := hbad w h
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨w, g, h, hg⟩))))
+    · obtain ⟨g, hg⟩ := hno w h
+      exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨w, g, h, hg⟩))))
 
 /-- Proof of `TheRefusalsOfTheUserString`. -/
 theorem the_refusals_of_the_user_string : TheRefusalsOfTheUserString := by
