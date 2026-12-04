@@ -162,6 +162,75 @@ sandbox annotations, the bandwidth annotations
 or that is not a positive quantity, refuses the sandbox; a pod CIDR is
 refused when the pods are on the engine's own networks.
 
+## Images and OCI artifacts
+
+`PullImage` takes a reference whose manifest is an OCI artifact (one
+manifest whose configuration is not an image configuration: the empty one, or
+a type of its own, as `oras` and `podman artifact` make them) into the
+artifact store of the engine (`velarx artifact ls`), where the kubelet does
+not say which it wants.  The manifest is asked of the registry once: the pull
+of an image goes on with it, that of an artifact fetches the blobs.  Every
+other reference is pulled as an image.  A manifest with an image
+configuration is an image whatever its `artifactType` says (CRI-O takes it for
+an artifact).
+
+An artifact is an image for `ImageStatus`, `ListImages` and `RemoveImage`,
+with the hex of its manifest digest as its id.  One manifest kept under
+several names (two tags) is one image: its names are its `repoTags`, and a
+`repository@digest` is in its `repoDigests` for each repository.  It is found
+by any name, by the id, by `sha256:` and the id, by a prefix of the id (3
+digits at least), or by `repository@sha256:...` (with or without a tag; one
+of its names must be of that repository).  An image of the store is looked
+for first, so a prefix of a digest that an image and an artifact both start is
+the image's, as in CRI-O.  `RemoveImage` of a name removes that name; of an id
+or a digest, every name of the manifest that is still of it (a tag that a
+pull moved meanwhile stays) and then its files.  That is the CRI's rule:
+`velarx artifact inspect` and `rm` and the podman API refuse a digest of two
+names, as podman does ("multiple artifacts found with matching digest").  The
+size is that of its files, and it is never pinned.  `PullImage` answers with
+the id.
+
+An image volume (KEP-4639) whose image is an artifact is the directory of its
+files, read-only, as CRI-O lays it out: each file is named by its
+`org.opencontainers.image.title`, else by the `org.cncf.model.filepath` of a
+ModelPack layer (a name may be a path, `models/a.bin`), and a layer with
+neither is not a file of the volume.  `image_sub_path` is a directory of
+those names, cleaned as Go's `filepath.Clean` does (`a/../b` is `b`, empty
+components and `.` go) and compared with the names as CRI-O does: only its
+files are mounted, named from it.  Only a sub path that is literally empty or
+`.` is the whole volume; `./` and `a/..` are `.` once cleaned and name
+nothing, as does a sub path that leaves the volume (`..`, `/a`), and a volume
+with no files is refused.  A name that leaves the volume, a name that is a
+file and a directory (`a` and `a/b`), more than 1024 files, and a volume on a
+file of the image are refused too, when the container is created.  An image of
+the store of the name of the volume is mounted as an image, so an artifact is
+only found when no image has its name (the image mounts of the podman API
+(`--mount type=image`) are not touched: they name images, as podman's do).
+`ContainerStatus` reports one mount of the image for the volume, by the id of
+the artifact.
+
+The files are the blobs of the artifact store, linked into the container's
+bundle, so no layer is made and the volume costs no more than its links; a
+copy is made only where the bundle is on another file system, any other
+failure to link fails the create naming the file and the artifact, and so does
+an artifact removed meanwhile. The container keeps its files when the artifact
+is removed later (the kubelet removes the images no container uses). An
+artifact that is pulled while a name is removed keeps all its blobs: one that
+the removal collected is fetched again. With SELinux the links, which are the
+blobs themselves, get the shared label (`s0`, no categories), which every
+container can read and none can write: never a container's own label, which
+would take the files from the containers that use them too. `selinux_relabel`
+of the mount is not read for that reason.
+
+An index of artifacts, one per platform (as `ghcr.io/cri-o/bundle`), is pulled
+as the artifact of the host's platform: that manifest is what is kept, under
+the name of the index (tested with a registry of the tests, not with
+`ghcr.io`).
+
+Not done: an artifact by digest (`name@sha256:...`, pulled by its tag only),
+CRI-O's `pinned_images` for artifacts and the refusal to remove an artifact
+in use.
+
 ## Devices and their owner
 
 The `devices` of a container (a raw block volume of a `volumeDevices`, the

@@ -10,7 +10,21 @@ version.bats	*	the crio version command
 policy.bats	*	CRI-O's signature policy per namespace (its configuration)
 ctr_timeout.bats	*	CRI-O's create timeout (its configuration and info)
 image_remove.bats	*	needs CRI-O's copyimg, which writes CRI-O's storage
-oci_artifacts.bats	*	PullImage of an OCI artifact (image volumes of artifacts, KEP 4639): velarx-cri lacks it, a feature to add, not in this scope
+oci_artifacts.bats	should be able to mount OCI Artifact	CRI-O mounts an image volume that is not readonly: velarx-cri requires readonly, which the kubelet always sets (tests/e2e/bats/cri.bats mounts artifacts as the kubelet does)
+oci_artifacts.bats	should be able to mount artifact with multiple files on directory	CRI-O mounts an image volume that is not readonly: velarx-cri requires readonly, which the kubelet always sets (tests/e2e/bats/cri.bats mounts artifacts as the kubelet does)
+oci_artifacts.bats	should be able to relabel selinux label	CRI-O mounts an image volume that is not readonly: velarx-cri requires readonly, which the kubelet always sets (tests/e2e/bats/cri.bats mounts artifacts as the kubelet does)
+oci_artifacts.bats	should return error when running executable	CRI-O mounts an image volume that is not readonly: velarx-cri requires readonly, which the kubelet always sets (tests/e2e/bats/cri.bats mounts artifacts as the kubelet does)
+oci_artifacts.bats	should be able to mount OCI Artifact with sub path	CRI-O mounts an image volume that is not readonly: velarx-cri requires readonly, which the kubelet always sets (tests/e2e/bats/cri.bats mounts artifacts as the kubelet does)
+oci_artifacts.bats	should fail to mount OCI Artifact with sub path if not existing	CRI-O mounts an image volume that is not readonly: velarx-cri requires readonly, which the kubelet always sets (tests/e2e/bats/cri.bats mounts artifacts as the kubelet does)
+oci_artifacts.bats	should return error when removing image that is in use	an artifact is mounted from links of its files in the bundle of the container: removing it while a container has it is allowed and the container keeps its files
+oci_artifacts.bats	should return error when the OCP Artifact Mount is disabled	configures CRI-O (its configuration files or CONTAINER_* settings) (oci_artifact_mount_support)
+oci_artifacts.bats	artifact should be pinned when matching pinned_images	configures CRI-O (its configuration files or CONTAINER_* settings) (pinned_images)
+oci_artifacts.bats	artifact should be pinned when matching pinned_images glob pattern	configures CRI-O (its configuration files or CONTAINER_* settings) (pinned_images)
+oci_artifacts.bats	artifact should not be pinned when pinned_images does not match	configures CRI-O (its configuration files or CONTAINER_* settings) (pinned_images)
+oci_artifacts.bats	artifact pinned status should update after config reload	a reload of the configuration of crio (SIGHUP)
+oci_artifacts.bats	artifact pinned status should be removed after config reload	a reload of the configuration of crio (SIGHUP)
+oci_artifacts.bats	should treat bare tag in OCI layout as unknown reference	CRI-O's own artifact store layout (its directory)
+oci_artifacts.bats	should pull multi-architecture image	CRI-O mounts an image volume that is not readonly: velarx-cri requires readonly, which the kubelet always sets (an index of artifacts is pulled as the artifact of the host's platform: tests/integration/pull_tests.rs)
 timeout.bats	*	CRI-O's answer to a request repeated after the kubelet's timeout (the same sandbox or container again)
 default_mounts.bats	*	CRI-O's default mounts file (mounts.conf)
 pod_annotations_capability.bats	*	a second RunPodSandbox of a name in use: CRI-O answers with the sandbox, containerd refuses the name as velarx-cri does (the kubelet never repeats one)
@@ -189,6 +203,9 @@ network.bats	Clean up network if pod sandbox gets killed	the OCI runtime's state
 network.bats	Clean up network if pod netns gets destroyed	checks the log of crio
 network.bats	Network recovery after reboot with destroyed netns	checks the log of crio
 network.bats	CNI teardown called even with missing or invalid netns to prevent IP leaks	checks the log of crio
+oci_volumes.bats	OCI image volume mount lifecycle	quay.io/crio/artifact:v1 is an image whose configuration has no diff ids (the manifest has a layer): refused as invalid; artifacts are covered by oci_artifacts.bats and tests/e2e/bats/cri.bats
+oci_volumes.bats	OCI image volume SELinux	quay.io/crio/artifact:v1 is an image whose configuration has no diff ids (the manifest has a layer): refused as invalid; artifacts are covered by oci_artifacts.bats and tests/e2e/bats/cri.bats
+oci_volumes.bats	OCI image volume mount with sub path	quay.io/crio/artifact:v1 is an image whose configuration has no diff ids (the manifest has a layer): refused as invalid; artifacts are covered by oci_artifacts.bats and tests/e2e/bats/cri.bats
 oci_volumes.bats	OCI image volume mount with invalid sub path	checks the log of crio
 pod.bats	pass pod sysctls to runtime	configures CRI-O (its configuration files or CONTAINER_* settings)
 pod.bats	disable crypto.fips_enabled when FIPS_DISABLE is set	configures CRI-O (its configuration files or CONTAINER_* settings)
@@ -212,9 +229,6 @@ namespaces.bats	pid namespace mode target test	a container of another pod in the
 restore.bats	crio restore upon entering KUBENSMNT	CRI-O's pinns and KUBENSMNT
 imagefsinfo.bats	image fs info with default settings should return matching container_filesystem and image_filesystem	one file system, given for the images and for the writable layers each with the bytes it holds; the kubelet compares the mount points
 logs.bats	ReopenContainerLog should succeed when the container is running	CRI-O's default log directory: the sandbox has no log_directory (the kubelet always gives one)
-oci_volumes.bats	OCI image volume mount lifecycle	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope
-oci_volumes.bats	OCI image volume SELinux	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope
-oci_volumes.bats	OCI image volume mount with sub path	an OCI artifact as the image of a volume (KEP 4639): velarx-cri pulls images, not artifacts; a feature to add, not in this scope
 cdi.bats	no CDI errors, create ctr with annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
 cdi.bats	no CDI errors, create ctr with duplicate annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
 cdi.bats	no CDI errors, fail to create ctr with unresolvable annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
