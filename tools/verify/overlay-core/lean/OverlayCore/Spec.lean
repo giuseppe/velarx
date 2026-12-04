@@ -68,6 +68,9 @@
 --                                         4096 and the minor below 2^20
 --     TheNumbersComeBack                  `major_minor` of what `rdev` answered is the major and the
 --                                         minor given: nothing is cut
+--     TheNumberIsTheKernelsLayout         the number is the kernel's `new_encode_dev`, in plain arithmetic:
+--                                         the low 8 bits of the minor, then the major, then the other 12
+--                                         bits of the minor; and `major_minor` is `new_decode_dev`
 --     EveryNumberIsOneDevice              every 32-bit number is the `rdev` of the device it decodes
 --                                         to: no two devices share a number
 --     OnlyDeviceZeroIsNumberZero          the number of a device is 0 (`WHITEOUT`) only for 0:0
@@ -224,11 +227,28 @@ def DevicesFitExactly : Prop :=
 `major_minor x` returns the major and the minor that were given.  So the major and the minor of a
 device are not cut or mixed by the encoding.
 
-Not said: that `x` is what the kernel's `new_encode_dev` makes (the layout is in the words above,
-and `EveryNumberIsOneDevice` pins it down together with this). -/
+Not said: that `x` is what the kernel's `new_encode_dev` makes (`TheNumberIsTheKernelsLayout`). -/
 def TheNumbersComeBack : Prop :=
   ∀ major minor : Std.U32, rdev major minor ⦃ r =>
     ∀ x, r = some x → major_minor x ⦃ p => p = (major, minor) ⦄ ⦄
+
+/-- **The number is the kernel's layout.**  The kernel makes the number of a device
+(`include/linux/kdev_t.h`, `new_encode_dev`) as
+`(minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12)`, and takes it apart
+(`new_decode_dev`) as `major = (dev & 0xfff00) >> 8` and
+`minor = (dev & 0xff) | ((dev >> 12) & 0xfff00)`.  Written as arithmetic (the three fields do not
+overlap, so `|` is `+`; `minor / 256` is the minor without its low 8 bits): the number `rdev`
+answers is `minor % 256 + 256 * major + 2^20 * (minor / 256)`, and `major_minor` of any number is
+the major `x / 256 % 4096` and the minor `x % 256 + 256 * (x / 2^20)`.  So the layout is the
+kernel's, not only one that decodes back (`TheNumbersComeBack`).
+
+Not said: that the kernel's two functions are as written here (they are quoted from the source of
+the kernel, not checked). -/
+def TheNumberIsTheKernelsLayout : Prop :=
+  (∀ major minor : Std.U32, rdev major minor ⦃ r =>
+    ∀ x, r = some x → x.val = minor.val % 256 + 256 * major.val + 2 ^ 20 * (minor.val / 256) ⦄) ∧
+  (∀ x : Std.U32, major_minor x ⦃ p =>
+    p.1.val = x.val / 256 % 4096 ∧ p.2.val = x.val % 256 + 256 * (x.val / 2 ^ 20) ⦄)
 
 /-- **Every number is one device.**  For every 32-bit number `x`, `major_minor x` returns a major
 and a minor, `rdev` of those fits and answers `x`.  So two devices never have the same number (a

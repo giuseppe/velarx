@@ -39,6 +39,9 @@ example : OverlayCore.DevicesFitExactly :=
 example : OverlayCore.TheNumbersComeBack :=
   OverlayCore.the_numbers_come_back
 #proved OverlayCore.the_numbers_come_back
+example : OverlayCore.TheNumberIsTheKernelsLayout :=
+  OverlayCore.the_number_is_the_kernels_layout
+#proved OverlayCore.the_number_is_the_kernels_layout
 example : OverlayCore.EveryNumberIsOneDevice :=
   OverlayCore.every_number_is_one_device
 #proved OverlayCore.every_number_is_one_device

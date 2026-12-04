@@ -76,6 +76,42 @@ theorem the_numbers_come_back : TheNumbersComeBack := by
     rw [second, encoded]
     exact the_minor_comes_back _ _ (major_is_small major major_fits) (minor_is_small minor minor_fits)
 
+/-- What `major_minor` answers, as arithmetic. -/
+theorem major_minor_is_arithmetic (x : Std.U32) :
+    major_minor x ⦃ p => p.1.val = x.val / 256 % 4096 ∧ p.2.val = x.val % 256 + 256 * (x.val / 2 ^ 20) ⦄ := by
+  refine WP.spec_mono (major_minor_answers x) ?_
+  intro p ⟨first, second⟩
+  have major_is := the_decoded_major_is_a_quotient x.bv
+  have minor_is := the_decoded_minor_is_a_sum x.bv
+  rw [← first] at major_is
+  rw [← second] at minor_is
+  rw [Std.UScalar.bv_toNat] at major_is minor_is
+  rw [Std.UScalar.bv_toNat] at major_is minor_is
+  constructor <;> omega
+
+/-- Proof of `TheNumberIsTheKernelsLayout`: the decoding is the arithmetic above, and what `rdev`
+answers decodes back to the major and the minor, which with the three fields of the number gives it. -/
+theorem the_number_is_the_kernels_layout : TheNumberIsTheKernelsLayout := by
+  refine ⟨fun major minor => ?_, major_minor_is_arithmetic⟩
+  refine WP.spec_mono (rdev_answers major minor) ?_
+  intro r ⟨fits, enc⟩ x is_x
+  have ⟨major_fits, minor_fits⟩ := fits.mp (by rw [is_x]; simp)
+  have encoded := enc x is_x
+  have major_back := the_major_comes_back _ _ (major_is_small major major_fits)
+    (minor_is_small minor minor_fits)
+  have minor_back := the_minor_comes_back _ _ (major_is_small major major_fits)
+    (minor_is_small minor minor_fits)
+  rw [← encoded] at major_back minor_back
+  have major_is := the_decoded_major_is_a_quotient x.bv
+  have minor_is := the_decoded_minor_is_a_sum x.bv
+  rw [major_back] at major_is
+  rw [minor_back] at minor_is
+  rw [Std.UScalar.bv_toNat] at major_is minor_is
+  rw [Std.UScalar.bv_toNat] at major_is minor_is
+  have := x.hBounds
+  simp only [Std.UScalarTy.numBits] at this
+  omega
+
 /-- Proof of `EveryNumberIsOneDevice`: what `major_minor` gives fits, so `rdev` answers, and the
 number it builds is the one decoded, bit for bit. -/
 theorem every_number_is_one_device : EveryNumberIsOneDevice := by

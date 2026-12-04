@@ -152,4 +152,31 @@ theorem the_decoded_numbers_fit (x : BitVec 32) :
   · rw [BitVec.toNat_or, BitVec.toNat_and, BitVec.toNat_and]
     exact Nat.or_lt_two_pow (Nat.and_lt_two_pow _ (by decide)) (Nat.and_lt_two_pow _ (by decide))
 
+/-- The major `major_minor` decodes, as arithmetic: bits 8 to 19 of the number. -/
+theorem the_decoded_major_is_a_quotient (x : BitVec 32) :
+    ((x >>> 8) &&& 4095#32).toNat = x.toNat / 256 % 4096 := by
+  rw [BitVec.toNat_and, BitVec.toNat_ushiftRight]
+  have : (4095#32).toNat = 2 ^ 12 - 1 := by decide
+  rw [this, Nat.and_two_pow_sub_one_eq_mod, Nat.shiftRight_eq_div_pow]
+
+/-- The minor `major_minor` decodes, as arithmetic: the low 8 bits of the number, and its bits 20 to
+31 over them. -/
+theorem the_decoded_minor_is_a_sum (x : BitVec 32) :
+    ((x &&& 255#32) ||| ((x >>> 12) &&& 1048320#32)).toNat = x.toNat % 256 + x.toNat / 2 ^ 20 * 256 := by
+  have apart : (x &&& 255#32) &&& ((x >>> 20) <<< 8) = 0#32 := by
+    apply equal_at_each_place
+    and_intros <;> simp
+  have regrouped : (x &&& 255#32) ||| ((x >>> 12) &&& 1048320#32) =
+      (x &&& 255#32) ||| ((x >>> 20) <<< 8) := by
+    apply equal_at_each_place
+    and_intros <;> simp
+  have same : (x &&& 255#32) ||| ((x >>> 12) &&& 1048320#32) = (x &&& 255#32) + ((x >>> 20) <<< 8) := by
+    rw [regrouped, BitVec.add_eq_or_of_and_eq_zero _ _ apart]
+  rw [same, BitVec.toNat_add, BitVec.toNat_and, BitVec.toNat_shiftLeft, BitVec.toNat_ushiftRight]
+  have low : (255#32).toNat = 2 ^ 8 - 1 := by decide
+  rw [low, Nat.and_two_pow_sub_one_eq_mod, Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
+  have := x.isLt
+  have high : x.toNat / 2 ^ 20 < 4096 := by omega
+  omega
+
 end OverlayCore
