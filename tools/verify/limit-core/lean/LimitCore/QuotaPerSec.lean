@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the proofs about `quota_per_sec` and `oom_score_adj`.
 -- Why it is needed: a quota of a second is made in 128 bits and cut at the top of `u64`; a score keeps its value.
--- Read before this file: Arith2.lean.
+-- Read before this file: NanoCpus.lean.
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
 --    and its answer `r` satisfies `P`"; `step` goes through one line of the Rust function and
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` (or `x.val`) is the number
 --    a machine integer is.
-import LimitCore.Arith2
+import LimitCore.NanoCpus
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
 namespace LimitCore
 

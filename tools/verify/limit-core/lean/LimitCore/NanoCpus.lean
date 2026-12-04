@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the proofs about `nano_cpus_of` and `nano_cpus_max`, and that the quota of a count of CPUs gives the count back, rounded down.
 -- Why it is needed: the product of a quota and 10^9 is made in 128 bits, so no step wraps.
--- Read before this file: Arith.lean.
+-- Read before this file: CpuMax.lean.
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
 --    and its answer `r` satisfies `P`"; `step` goes through one line of the Rust function and
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` (or `x.val`) is the number
 --    a machine integer is.
-import LimitCore.Arith
+import LimitCore.CpuMax
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
 namespace LimitCore
 

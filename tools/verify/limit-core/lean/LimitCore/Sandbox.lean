@@ -1,12 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the proofs about the sums of a pod's sandbox: `with_overhead`, `sandbox_shares`, `sandbox_swap`, `sandbox_quota`, `sandbox_period`.
 -- Why it is needed: a sum of limits must not wrap into a smaller one.
--- Read before this file: Arith3.lean.
+-- Read before this file: QuotaPerSec.lean.
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
 --    and its answer `r` satisfies `P`"; `step` goes through one line of the Rust function and
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` (or `x.val`) is the number
 --    a machine integer is.
-import LimitCore.Arith3
+import LimitCore.QuotaPerSec
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
 namespace LimitCore
 
