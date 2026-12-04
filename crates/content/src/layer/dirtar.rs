@@ -630,7 +630,6 @@ struct Walker<'o> {
 impl Walker<'_> {
     /// The header and the attributes of the root `e` of a table of contents.
     fn root_of(&self, e: &velarx_storage::TocEntry) -> (tar::Header, Attrs) {
-        use base64::Engine;
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(tar::EntryType::Directory);
         h.set_mode(e.mode & 0o7777);
@@ -638,15 +637,7 @@ impl Walker<'_> {
         h.set_gid(e.gid.into());
         h.set_mtime(self.opts.mtime.of(e.mtime().0));
         h.set_size(0);
-        let xattrs = e
-            .xattrs
-            .iter()
-            .filter(|(k, _)| !velarx_fuse::hidden_xattr(k))
-            .filter_map(|(k, v)| {
-                let v = base64::engine::general_purpose::STANDARD.decode(v).ok()?;
-                Some((k.clone().into_bytes(), v))
-            })
-            .collect();
+        let xattrs = image_xattrs(e);
         (
             h,
             Attrs {
@@ -1619,6 +1610,34 @@ mod tests {
         let mut out = Vec::new();
         write(open(dir).as_fd(), opts, &mut out)?;
         Ok(out)
+    }
+
+    /// The xattrs of a root taken from the image go in the tar in the same
+    /// order whatever the order of the map they are kept in.
+    #[test]
+    fn root_xattrs_are_sorted() {
+        use base64::Engine;
+        let tmp = tempfile::tempdir().unwrap();
+        let build = |e: velarx_storage::TocEntry| {
+            let opts = Options {
+                root: Root::Always,
+                below: Some(Arc::new(e)),
+                ..Options::default()
+            };
+            run(tmp.path(), &opts).unwrap()
+        };
+        let first = (0..32)
+            .map(|_| {
+                let mut e = velarx_fuse::dir_entry("");
+                e.mode = 0o755;
+                for i in 0..16 {
+                    let v = base64::engine::general_purpose::STANDARD.encode([i as u8]);
+                    e.xattrs.insert(format!("user.k{i}"), v);
+                }
+                build(e)
+            })
+            .collect::<Vec<_>>();
+        assert!(first.windows(2).all(|w| w[0] == w[1]));
     }
 
     fn set_xattr(path: &std::path::Path, name: &str, value: &[u8]) -> bool {
