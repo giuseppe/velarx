@@ -8,9 +8,9 @@
 use std::collections::BTreeMap;
 
 use crate::model::*;
-use crate::path::clean;
 use crate::policy::{self, Facts, Policy};
 use crate::{apply, Merged};
+use velarx_path::clean;
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
 /// directories of `fuzz/corpus/` name them.

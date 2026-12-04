@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Paths of a container, compared as text: no file system is looked at.
+//! Paths compared as text: no file system is looked at.
 
 /// The path with its `.`, `..` and repeated `/` resolved, as Go's
 /// `filepath.Clean` does: an absolute path never goes above `/`, a relative
@@ -70,6 +70,18 @@ mod tests {
             ("../a", "../a"),
             ("a/b/..", "a"),
             ("/proc/../sys/x", "/sys/x"),
+            (".", "."),
+            ("./", "."),
+            ("a", "a"),
+            ("a/", "a"),
+            ("./a//b/./", "a/b"),
+            ("a/../b", "b"),
+            ("a/b/../../c/d", "c/d"),
+            ("a/..", "."),
+            ("..", ".."),
+            ("a/../../b", "../b"),
+            ("/a", "/a"),
+            ("/../a", "/a"),
         ] {
             assert_eq!(clean(path), want, "{path:?}");
         }

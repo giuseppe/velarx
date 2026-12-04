@@ -291,7 +291,7 @@ pub fn clean_target(target: &str) -> VolumeResult<String> {
             "invalid container path `{target}`, it must be an absolute path"
         )));
     }
-    let clean = velarx_nri_core::path::clean(target);
+    let clean = velarx_path::clean(target);
     if clean == "/" {
         return Err(VolumeError::Parse(
             "a mount cannot replace the root of the container".into(),

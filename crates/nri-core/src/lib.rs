@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What NRI plugins may change in a container, in plain data and plain
-//! functions: no dependency, no I/O.  NRI is the plugin interface of
+//! functions: no I/O, and no dependency but `velarx-path`.  NRI is the plugin interface of
 //! containerd and CRI-O; velarx runs its protocol in the CRI frontend
 //! (`velarx-cri`), and the engine, which builds the container, applies and
 //! polices what the plugins asked for.  This crate is what both share.
@@ -68,7 +68,6 @@ pub mod field;
 pub mod fuzzing;
 pub mod model;
 pub mod owners;
-pub mod path;
 pub mod policy;
 pub mod update;
 

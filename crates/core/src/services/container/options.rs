@@ -748,12 +748,12 @@ fn text_files(
 /// as podman does (`/dev/disk/../sda` is `/dev/sda`).
 fn device_path(host: &str, path: &str) -> Result<String, String> {
     if path.is_empty() {
-        return Ok(velarx_nri_core::path::clean(host));
+        return Ok(velarx_path::clean(host));
     }
     if path.split('/').any(|c| c == "..") {
         return Err(format!("invalid device path `{path}`: no `..`"));
     }
-    Ok(velarx_nri_core::path::clean(path))
+    Ok(velarx_path::clean(path))
 }
 
 /// The devices of a request with the owner the request asks for, when the

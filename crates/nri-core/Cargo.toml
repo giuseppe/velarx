@@ -10,10 +10,10 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# Plain data and functions: no dependency, no I/O.  The frontend that talks
-# the NRI protocol (`velarx-cri`) merges what the plugins answer with
-# `Merged`; the engine checks the merge with `policy::check` and applies it
-# with `apply`.
+# Plain data and functions: no I/O, and no dependency but `velarx-path`.
+# The frontend that talks the NRI protocol (`velarx-cri`) merges what the
+# plugins answer with `Merged`; the engine checks the merge with
+# `policy::check` and applies it with `apply`.
 
 [lib]
 name = "velarx_nri_core"
@@ -22,10 +22,11 @@ doctest = false
 
 [features]
 # `Serialize` and `Deserialize` for the types of the model: what the engine
-# and its frontends send each other.  Without it the crate has no dependency.
+# and its frontends send each other.
 serde = ["dep:serde"]
 
 [dependencies]
+velarx-path = { path = "../path" }
 serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]

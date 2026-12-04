@@ -1054,7 +1054,7 @@ fn ensure_array<'a>(v: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
 /// Write the edits into the OCI runtime spec (its JSON): the environment,
 /// the device nodes (bind mounted with `bind_devices`, when a user
 /// namespace cannot make them) with their cgroup rules, the mounts (one at
-/// the destination of an earlier one replaces it; all sorted by depth, as `velarx_nri_core::path::sort_mounts` does),
+/// the destination of an earlier one replaces it; all sorted by depth, as `velarx_path::sort_mounts` does),
 /// the hooks, the net devices, the Intel RDT class and the additional
 /// groups of the process (never group 0).
 pub fn apply(spec: &mut Value, e: &Edits, bind_devices: bool) {
@@ -1093,7 +1093,7 @@ pub fn apply(spec: &mut Value, e: &Edits, bind_devices: bool) {
             mounts.push(json!({"destination": dest, "type": typ,
                 "source": m.host_path, "options": opts}));
         }
-        velarx_nri_core::path::sort_mounts(mounts, |m| m["destination"].as_str().unwrap_or(""));
+        velarx_path::sort_mounts(mounts, |m| m["destination"].as_str().unwrap_or(""));
     }
     for h in &e.hooks {
         let list = ensure_array(&mut spec["hooks"], &h.hook_name);

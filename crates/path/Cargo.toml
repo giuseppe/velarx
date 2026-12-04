@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-path"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Paths compared as text: Go's filepath.Clean, the depth of a path and the order of mounts"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on strings: no dependency, no I/O.  Every crate that
+# cleans a path lexically (`velarx-nri-core`, `velarx-wire`, `velarx-core`,
+# `velarx-runtime`, `velarx-content`) uses it.
+
+[lib]
+name = "velarx_path"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

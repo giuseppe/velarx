@@ -19,8 +19,8 @@
 use crate::model::{
     Adjustment, Device, DeviceRule, Edit, KeyValue, Mount, Namespace, Rdt, Rlimit, Seccomp, Spec,
 };
-use crate::path::{clean, sort_mounts};
 use std::collections::HashSet;
+use velarx_path::{clean, sort_mounts};
 
 /// Apply `adj` to `spec`.
 pub fn apply(spec: &mut Spec, adj: &Adjustment) {

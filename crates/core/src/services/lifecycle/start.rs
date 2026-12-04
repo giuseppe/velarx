@@ -2597,12 +2597,10 @@ impl ContainerService {
 /// /dev/shm:size=1m`, `-v /dev:/dev`): the runtime made no default one, and
 /// the engine leaves the user's as it is.
 fn user_has_dev_shm(config: &ContainerConfig) -> bool {
-    config.mounts.iter().any(|m| {
-        matches!(
-            velarx_nri_core::path::clean(&m.target).as_str(),
-            "/dev" | "/dev/shm"
-        )
-    })
+    config
+        .mounts
+        .iter()
+        .any(|m| matches!(velarx_path::clean(&m.target).as_str(), "/dev" | "/dev/shm"))
 }
 
 /// The directory of the /dev/shm of a shareable container: a tmpfs of the

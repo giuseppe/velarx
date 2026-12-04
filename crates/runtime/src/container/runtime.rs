@@ -1302,7 +1302,7 @@ impl OciRuntime {
         // of the spec is the order they are made in, a parent before what is
         // under it, as for the adjustment of a plugin and a CDI device.
         if let Some(mounts) = v["mounts"].as_array_mut() {
-            velarx_nri_core::path::sort_mounts(mounts, |m| m["destination"].as_str().unwrap_or(""));
+            velarx_path::sort_mounts(mounts, |m| m["destination"].as_str().unwrap_or(""));
         }
         // no cgroup is made for the container: nothing of the spec names one
         // (a device rule or a limit is applied to a cgroup)
@@ -1604,13 +1604,10 @@ fn oci_failure(name: &str, message: &str) -> (String, bool) {
 /// /dev:/dev`, `--tmpfs /dev`: its /dev/pts and /dev/shm are what the
 /// container sees, not new ones over them).
 fn supersede_default_mounts(defaults: &mut Vec<Mount>, user: &[MountConfig]) {
-    let dests: Vec<String> = user
-        .iter()
-        .map(|m| velarx_nri_core::path::clean(&m.target))
-        .collect();
+    let dests: Vec<String> = user.iter().map(|m| velarx_path::clean(&m.target)).collect();
     let user_dev = dests.iter().any(|d| d == "/dev");
     defaults.retain(|m| {
-        let d = velarx_nri_core::path::clean(&m.destination().to_string_lossy());
+        let d = velarx_path::clean(&m.destination().to_string_lossy());
         !(dests.contains(&d) || (user_dev && d.starts_with("/dev/")))
     });
 }
@@ -3053,7 +3050,7 @@ mod tests {
             spec.mounts()
                 .iter()
                 .flatten()
-                .map(|m| velarx_nri_core::path::clean(&m.destination().to_string_lossy()))
+                .map(|m| velarx_path::clean(&m.destination().to_string_lossy()))
                 .collect()
         }
 
@@ -3131,7 +3128,7 @@ mod tests {
             for (parent, child) in [("/var/log", "/var/log/journal"), ("/run", "/run/lock")] {
                 assert!(at(parent).unwrap() < at(child).unwrap(), "{d:?}");
             }
-            let depths: Vec<usize> = d.iter().map(|x| velarx_nri_core::path::depth(x)).collect();
+            let depths: Vec<usize> = d.iter().map(|x| velarx_path::depth(x)).collect();
             assert!(depths.windows(2).all(|w| w[0] <= w[1]), "{d:?}");
             // (the volume is /run: systemd makes no tmpfs of its own there)
             assert_eq!(d.iter().filter(|x| *x == "/run").count(), 1, "{d:?}");

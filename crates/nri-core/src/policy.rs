@@ -117,7 +117,7 @@ use std::fmt;
 use crate::field::Field;
 use crate::model::{Adjustment, Device, Edit, Mount, Rdt, Resources, Seccomp, SeccompPolicy, Spec};
 use crate::owners::{Merged, Owners, Updates};
-use crate::path::{at_or_under, clean};
+use velarx_path::{at_or_under, clean};
 
 /// What the operator allows (`[nri]` of the configuration).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

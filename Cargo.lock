@@ -4934,6 +4934,7 @@ dependencies = [
  "velarx-netkernel",
  "velarx-nri-core",
  "velarx-nsid",
+ "velarx-path",
  "velarx-plan-core",
  "velarx-proto",
  "velarx-reconcile-core",
@@ -5260,6 +5261,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "velarx-path",
 ]
 
 [[package]]
@@ -5369,6 +5371,10 @@ dependencies = [
  "velarx-p2p",
  "velarx-wire",
 ]
+
+[[package]]
+name = "velarx-path"
+version = "0.1.0"
 
 [[package]]
 name = "velarx-plan-core"
@@ -5561,8 +5567,8 @@ dependencies = [
  "velarx-netdetach",
  "velarx-netkernel",
  "velarx-notify-core",
- "velarx-nri-core",
  "velarx-nsid",
+ "velarx-path",
  "velarx-proto",
  "velarx-storage",
  "velarx-sys",
