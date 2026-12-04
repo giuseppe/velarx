@@ -258,14 +258,67 @@ def TheSandboxLimits : Prop :=
     x.val = SandboxQuotaOf r.val rp.val o.val op.val ∧ (0 < r.val → r.val ≤ x.val) ⦄) ∧
   (∀ rp op : Std.I64, sandbox_period rp op ⦃ x => x.val = if 0 < rp.val then rp.val else op.val ⦄)
 
-/-- When `cpuset_mask` answers `Some used`, `used` is at most 1024 (the bytes of the mask) and the
-bytes of the mask from `used` on are as they were: only the first `used` bytes gain bits.  NOT
-said: which bits (the CPUs of the list), nor which lists are refused. -/
+/-- The byte is a digit `0` to `9`. -/
+def IsDigit (c : Std.U8) : Prop := 48 ≤ c.val ∧ c.val ≤ 57
+
+/-- A non-empty list of digits. -/
+def Digits (d : List Std.U8) : Prop := d ≠ [] ∧ ∀ c ∈ d, IsDigit c
+
+/-- The number that a list of digits writes in decimal (`NumberOf [1, 2, 3]` is 123). -/
+def NumberOf (d : List Std.U8) : Nat := d.foldl (fun n c => n * 10 + (c.val - 48)) 0
+
+/-- The part of a list of CPUs names the CPUs `a` to `b`: it is one number (`a`, and `b` is the same),
+or a number, a dash and a number (`a-b`). -/
+def PartNames (part : List Std.U8) (a b : Nat) : Prop :=
+  (Digits part ∧ a = NumberOf part ∧ b = a) ∨
+  (∃ x y, part = x ++ 45#u8 :: y ∧ Digits x ∧ Digits y ∧ a = NumberOf x ∧ b = NumberOf y)
+
+/-- A part is as it should be: empty (it names no CPU), or it names the CPUs `a` to `b`, with `a`
+not above `b` and `b` below 8192 (the CPUs the mask has room for). -/
+def PartIsFine (part : List Std.U8) : Prop :=
+  part = [] ∨ ∃ a b, PartNames part a b ∧ a ≤ b ∧ b < 8192
+
+/-- The bytes `i` to `j` of the list are one of its parts: what lies between two commas, or between
+an end of the list and a comma, with no comma inside. -/
+def IsPart (list : List Std.U8) (i j : Nat) : Prop :=
+  i ≤ j ∧ j ≤ list.length ∧ (i = 0 ∨ list[i - 1]? = some 44#u8) ∧
+  (j = list.length ∨ list[j]? = some 44#u8) ∧ ∀ k, i ≤ k → k < j → list[k]? ≠ some 44#u8
+
+/-- The bytes `i` to `j` of a list. -/
+def Seg (list : List Std.U8) (i j : Nat) : List Std.U8 := (list.drop i).take (j - i)
+
+/-- Every part of the list of CPUs is as it should be (`PartIsFine`). -/
+def ListIsFine (list : List Std.U8) : Prop :=
+  ∀ i j, IsPart list i j → PartIsFine (Seg list i j)
+
+/-- The CPU `n` is one of those the list names: one of its parts names the CPUs `a` to `b` and
+`n` is from `a` to `b`. -/
+def ListNames (list : List Std.U8) (n : Nat) : Prop :=
+  ∃ i j, IsPart list i j ∧ ∃ a b, PartNames (Seg list i j) a b ∧ a ≤ n ∧ n ≤ b
+
+/-- The bit `n` of a mask (its bytes as a list): bit `n % 8` of the byte `n / 8`. -/
+def BitOf (bytes : List Std.U8) (n : Nat) : Prop :=
+  ∃ c, bytes[n / 8]? = some c ∧ c.val / 2 ^ (n % 8) % 2 = 1
+
+/-- When `cpuset_mask` answers `Some used`, the list of CPUs is a good one (`ListIsFine`: every part
+is empty, `N` or `N-M` with digits and nothing else, `N` not above `M`, `M` below 8192), and for every
+CPU `n` below 8192 its bit in the answer is set exactly when it was set in the mask given or the list
+names it (`ListNames`); `used` is at most 1024, the number of bytes of the mask up to the highest CPU
+named (that CPU `/ 8 + 1`, or 0 when the list names none); and the bytes from `used` on are as they
+were.  So a list that is not good is refused, and the mask of a good one has the right CPUs.
+
+NOT said: that every good list is answered (refusals are only shown to be of bad lists in the
+direction above, not that a good list is never refused), what the mask is when the answer is `None`
+(it may be half written), and which bits of the mask were set before (any: they stay). -/
 def TheCpusetMask : Prop :=
   ∀ (list : Slice Std.U8) (mask : Std.Array Std.U8 1024#usize), Short list.val →
     cpuset_mask list mask ⦃ r =>
-      ∀ used, r.1 = some used → used.val ≤ 1024 ∧
-        ∀ i, used.val ≤ i → i < 1024 → r.2.val[i]? = mask.val[i]? ⦄
+      ∀ used, r.1 = some used → ListIsFine list.val ∧ used.val ≤ 1024 ∧
+        (∀ i, used.val ≤ i → i < 1024 → r.2.val[i]? = mask.val[i]?) ∧
+        (∀ n, n < 8192 → (BitOf r.2.val n ↔ BitOf mask.val n ∨ ListNames list.val n)) ∧
+        ((used.val = 0 ∧ ∀ n, ¬ ListNames list.val n) ∨
+          ∃ top, ListNames list.val top ∧ (∀ n, ListNames list.val n → n ≤ top) ∧
+            used.val = top / 8 + 1) ⦄
 
 /-- When `parse_size` answers a size, it is not negative and below `i64::MAX`: a size that does not
 fit is refused, never saturated and never wrapped.  NOT said: which text makes which size, nor the
