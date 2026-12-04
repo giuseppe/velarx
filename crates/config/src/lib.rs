@@ -19,52 +19,37 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct Config {
     /// This engine adopts the store it finds when it is not the one it
     /// wrote to (its database lost, or the store replaced): what
     /// `system check --repair` asks.  Never in a file.
     #[serde(skip)]
     pub adopt_store: bool,
-    #[serde(default)]
     pub server: ServerConfig,
-    #[serde(default)]
     pub storage: StorageConfig,
     /// The stores of the images: none is one composefs store at
     /// `[storage] root`.
-    #[serde(default)]
     pub store: Vec<StoreConfig>,
-    #[serde(default)]
     pub userns: UserNamespaceConfig,
-    #[serde(default)]
     pub network: NetworkConfig,
-    #[serde(default)]
     pub pull: PullConfig,
-    #[serde(default)]
     pub push: PushConfig,
     /// Processes that are the origin of a scheme of their own, for both
     /// directions
-    #[serde(default)]
     pub transports: Vec<TransportConfig>,
-    #[serde(default)]
     pub sources: SourcesConfig,
-    #[serde(default)]
     pub sinks: SinksConfig,
-    #[serde(default)]
     pub containers: ContainersConfig,
-    #[serde(default)]
     pub build: BuildConfig,
     /// What the NRI plugins of the CRI frontend may change in a container.
-    #[serde(default)]
     pub nri: NriConfig,
     /// The engine service (`org.velarx.Engine`).
-    #[serde(default)]
     pub engine: EngineConfig,
     /// The limits of the varlink services (the engine, the store service,
     /// the fetchers, the services of external programs).
-    #[serde(default)]
     pub services: ServicesConfig,
     /// `velarx-api` reads this section itself; here it is checked.
-    #[serde(default)]
     pub api: ApiConfig,
     /// The OCI runtimes a container can be made with besides the default one:
     /// a name and the path of the runtime, or a list of paths (the first
@@ -72,7 +57,6 @@ pub struct Config {
     /// alone (`oci_runtime` of the API, the runtime handlers of the CRI,
     /// `[server] runtime` and `--runtime` by name).  The options of `[server]
     /// runtime_args` go to every runtime.
-    #[serde(default)]
     pub runtimes: std::collections::BTreeMap<String, RuntimePaths>,
     /// The file this configuration was read from, when there was one.
     #[serde(skip)]
@@ -87,9 +71,9 @@ pub struct Config {
 /// The engine reads `compat_api_enforce_docker_hub` (the routes it serves).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct ApiConfig {
     pub socket: Option<PathBuf>,
-    #[serde(default)]
     pub listen: Vec<String>,
     pub idle_exit: Option<u64>,
     pub start_engine: Option<bool>,
@@ -97,11 +81,9 @@ pub struct ApiConfig {
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
     pub tls_client_ca: Option<PathBuf>,
-    #[serde(default)]
     pub allow_unauthenticated: bool,
     /// The short names of the Docker API are docker.io names, as Docker's
     /// (false: they are resolved as the libpod API resolves them)
-    #[serde(default = "default_true")]
     pub compat_api_enforce_docker_hub: bool,
 }
 
@@ -346,6 +328,40 @@ fn valid_name(name: &str) -> bool {
 
 /// Whether `socket` or `command` (exactly one of them) names a program
 /// by an absolute path; `what` says whose they are.
+/// The name of an entry of `section`: well formed, not one of the built-in
+/// `builtin` (`taken` says why) and not one of `defined` before it.
+fn check_entry(
+    section: &str,
+    name: &str,
+    builtin: &[&str],
+    taken: &str,
+    defined: &[&str],
+) -> Result<(), ConfigError> {
+    let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+    if !valid_name(name) {
+        return invalid(format!(
+            "{section} name `{name}`: use 1 to 32 of a-z, 0-9, - and _"
+        ));
+    }
+    if builtin.contains(&name) {
+        return invalid(format!("{section} name `{name}` is {taken}"));
+    }
+    if defined.contains(&name) {
+        return invalid(format!("{section} `{name}` is defined twice"));
+    }
+    Ok(())
+}
+
+/// The idle timeout of the entry `name` of `section` is not 0.
+fn check_idle(section: &str, name: &str, secs: u64) -> Result<(), ConfigError> {
+    if secs == 0 {
+        return Err(ConfigError::Invalid(format!(
+            "{section} `{name}`: idle_timeout_secs must not be 0"
+        )));
+    }
+    Ok(())
+}
+
 fn check_reach(what: &str, socket: Option<&Path>, command: &[String]) -> Result<(), ConfigError> {
     let invalid = |msg: String| Err(ConfigError::Invalid(format!("{what}: {msg}")));
     match (socket, command.first()) {
@@ -444,12 +460,11 @@ impl TransportConfig {
 /// How images are pushed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct PushConfig {
     /// Layers regenerated and uploaded at the same time
-    #[serde(default = "default_push_parallel_layers")]
     pub parallel_layers: usize,
     /// Size of the pieces of a blob upload (PATCH requests)
-    #[serde(default = "default_push_chunk_mib")]
     pub chunk_mib: u64,
     /// The helper sinks of a push, in the order they are asked: names of
     /// `[[sinks.external]]`.  The destination's own pusher (by its scheme:
@@ -458,38 +473,25 @@ pub struct PushConfig {
     /// never named here.  By default none.  What a sink says it placed is
     /// confirmed by the destination's own before the manifest is put; a sink
     /// that fails is skipped and the next one is asked.
-    #[serde(default)]
     pub sinks: Option<Vec<String>>,
     /// The compression of the layers that are regenerated (`gzip`, `zstd`,
     /// `zstd:chunked`); by default each layer keeps its own, and one stored
     /// uncompressed is compressed as `zstd:chunked`
-    #[serde(default)]
     pub compression: Option<String>,
     /// The level of the layers compressed (gzip 0-9, zstd 1-20); by default
     /// that of the compression
-    #[serde(default)]
     pub compression_level: Option<i32>,
     /// Send the repositories known to have a blob, so a pusher can link it
-    #[serde(default = "default_true")]
     pub mount: bool,
     /// Ask the pushers what the destination has before regenerating a layer
-    #[serde(default = "default_true")]
     pub skip_existing: bool,
-}
-
-fn default_push_parallel_layers() -> usize {
-    3
-}
-
-fn default_push_chunk_mib() -> u64 {
-    16
 }
 
 impl Default for PushConfig {
     fn default() -> Self {
         Self {
-            parallel_layers: default_push_parallel_layers(),
-            chunk_mib: default_push_chunk_mib(),
+            parallel_layers: 3,
+            chunk_mib: 16,
             sinks: None,
             compression: None,
             compression_level: None,
@@ -502,298 +504,167 @@ impl Default for PushConfig {
 /// How images are pulled.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct PullConfig {
     /// Layers fetched at the same time
-    #[serde(default = "default_parallel_layers")]
     pub parallel_layers: usize,
     /// Range requests in flight for one zstd:chunked layer
-    #[serde(default = "default_range_concurrency")]
     pub range_concurrency: usize,
     /// Memory for the chunks being decompressed and written, for a pull; a
     /// quarter more for the small files a fetcher holds until they are
     /// complete
-    #[serde(default = "default_pull_memory_mib")]
     pub memory_budget_mib: u64,
     /// Threads decompressing and hashing chunks, and copying the files a
     /// fetcher unpacked; 0 uses three per CPU
-    #[serde(default)]
     pub workers: usize,
     /// A layer that inflates to more than this is refused
-    #[serde(default = "default_max_layer_gib")]
     pub max_layer_gib: u64,
     /// A layer, or an archive, inflates to at most this many times its
     /// compressed size (plus `inflate_floor_mib`)
-    #[serde(default = "default_max_inflate_ratio")]
     pub max_inflate_ratio: u64,
     /// What a layer or an archive may always inflate to, in MiB, however
     /// small it is
-    #[serde(default = "default_inflate_floor_mib")]
     pub inflate_floor_mib: u64,
     /// A download that has not brought `min_speed_kib` KiB per second on
     /// average over `min_speed_secs` seconds fails (a server that sends a
     /// byte now and then never times out); either 0: no check
-    #[serde(default = "default_min_speed_kib")]
     pub min_speed_kib: u64,
-    #[serde(default = "default_min_speed_secs")]
     pub min_speed_secs: u64,
     /// How long a built-in fetcher (the registry's, the directory's) may be
     /// silent in a call before the call fails; not 0
-    #[serde(default = "default_pull_idle_secs")]
     pub idle_timeout_secs: u64,
     /// Memory the workers of a pull may use before they are slowed down
     /// (cgroup `memory.high`), in MiB; 0: no limit
-    #[serde(default = "default_memory_high_mib")]
     pub memory_high_mib: u64,
     /// Memory above which the workers of a pull are killed (cgroup
     /// `memory.max`), in MiB; 0: no limit
-    #[serde(default = "default_memory_max_mib")]
     pub memory_max_mib: u64,
     /// Tasks the workers of a pull may have (cgroup `pids.max`); 0: no limit
-    #[serde(default = "default_pids_max")]
     pub pids_max: u64,
     /// Fail a pull whose workers cannot be put in a cgroup of their own
     /// instead of starting them with the rlimits of their sandbox only
-    #[serde(default)]
     pub require_cgroup: bool,
     /// An archive given to `load` that inflates to more than this is refused
-    #[serde(default = "default_max_archive_gib")]
     pub max_archive_gib: u64,
     /// The socket of the Docker daemon a pull from `docker-daemon:` reads
     /// the image of; the engine connects to it, the process that reads the
     /// image is handed the connection
-    #[serde(default = "default_docker_socket")]
     pub docker_socket: PathBuf,
     /// Signature policy file; by default ~/.config/velarx/policy.json
     /// (rootless) or /etc/velarx/policy.json; without either, the built-in
     /// policy accepts every image
-    #[serde(default)]
     pub policy_path: Option<PathBuf>,
     /// The registries.d directory of the signature storage, instead
     /// of the drop-in directories (the user's for a rootless engine,
     /// /etc/velarx/registries.d...); it must exist
-    #[serde(default)]
     pub registries_d: Option<PathBuf>,
     /// The confined workers must have a user namespace of their own: a
     /// kernel without them fails the pulls, instead of confining the
     /// workers without one (Landlock, seccomp, no capability, nobody).
-    #[serde(default)]
     pub require_userns: bool,
     /// The worker executable; by default the registry fetcher itself
-    #[serde(default)]
     pub worker_path: Option<PathBuf>,
     /// The registry fetcher, `velarx-registry`; by default the one next to
     /// `velarx`
-    #[serde(default)]
     pub registry_path: Option<PathBuf>,
     /// The fetcher of a directory, `velarx-dir`; by default the one next to
     /// `velarx`
-    #[serde(default)]
     pub dir_path: Option<PathBuf>,
     /// Worker processes of a pull at the same time, each with its
     /// connection to the registry
-    #[serde(default = "default_max_workers")]
     pub max_workers: usize,
     /// Remember, for each registry, how it asks for a token and where its
     /// blobs are served from (`$XDG_CACHE_HOME/velarx`, nothing secret):
     /// the next pull asks the token endpoint at once, and the workers
     /// connect to the CDN before the first range is asked; false: neither
-    #[serde(default = "default_true")]
     pub registry_hints: bool,
     /// Where the content comes from, in order: the names of
     /// `[[sources.external]]` and `registry`, the origin.  The list is used
     /// as written, in that order: one without `registry` never asks the
     /// registry.  Every digest a source sends is verified;
     /// a source that fails is skipped and the next one is asked.
-    #[serde(default = "default_sources")]
     pub sources: Vec<String>,
     /// Where a tag is resolved to the digest of its manifest, in order: the
     /// names of `[[sources.external]]` and `registry`.  A source that is not
     /// the registry is believed for nothing: the tag is the newest signed
     /// record of a key that policy.json accepts for the name.  What follows
     /// `registry` is not asked.
-    #[serde(default = "default_sources")]
     pub names: Vec<String>,
     /// Files of lazily pulled images fetched at the same time by one process
-    #[serde(default = "default_lazy_fetches")]
     pub lazy_fetches: usize,
     /// Groups of files the background completion of a lazy pull fetches at
     /// the same time (a pull a `run` or a `pull` waits for fetches
     /// `lazy_fetches` at a time)
-    #[serde(default = "default_lazy_complete_fetches")]
     pub lazy_complete_fetches: usize,
     /// Lazy pulls the engine service of the store completes in the
     /// background at the same time; the others are queued (a pull a
     /// container is made on, or a command waits for, is not).  0: none is
     /// completed in the background, only when a command asks for it
-    #[serde(default = "default_lazy_completers")]
     pub lazy_completers: usize,
     /// Seconds a completion waits at most between two tries of a fetch that
     /// failed for a reason that may pass (the network, a registry that
     /// answers 5xx or 429); it starts at one and doubles
-    #[serde(default = "default_lazy_retry_max_secs")]
     pub lazy_retry_max_secs: u64,
     /// The most connections the fetcher an engine starts serves
     /// at once (`[services] max_connections` is that of the other
     /// services): each monitor of a container with lazy layers holds one
     /// for its life, and one or two more while it fetches.
-    #[serde(default = "default_fetcher_connections")]
     pub fetcher_connections: usize,
     /// Files of its directory that follow a file a container missed in its
     /// layer, fetched with it in the background (0: only the file that was
     /// asked for)
-    #[serde(default = "default_lazy_window_files")]
     pub lazy_window_files: usize,
     /// KiB of the files of that window at most (0: no window); the window of
     /// a layer starts at 256 KiB and doubles with each miss of the layer
-    #[serde(default = "default_lazy_window_kib")]
     pub lazy_window_kib: u64,
     /// Seconds a container of a lazily pulled image is watched for the files
     /// it looks up first, to fetch them first the next time (0: no profile)
-    #[serde(default = "default_lazy_profile_secs")]
     pub lazy_profile_secs: u64,
     /// Files a startup profile holds at most
-    #[serde(default = "default_lazy_profile_files")]
     pub lazy_profile_files: usize,
     /// A pull of an image this node has no profile for asks the content
     /// sources (the peers) for theirs, and fetches in that order
-    #[serde(default = "default_true")]
     pub lazy_profile_peers: bool,
-}
-
-fn default_lazy_fetches() -> usize {
-    8
-}
-
-fn default_lazy_complete_fetches() -> usize {
-    4
-}
-
-fn default_lazy_completers() -> usize {
-    2
-}
-
-fn default_lazy_retry_max_secs() -> u64 {
-    600
-}
-
-fn default_fetcher_connections() -> usize {
-    1024
-}
-
-fn default_lazy_window_files() -> usize {
-    64
-}
-
-fn default_lazy_window_kib() -> u64 {
-    4096
-}
-
-fn default_lazy_profile_secs() -> u64 {
-    10
-}
-
-fn default_lazy_profile_files() -> usize {
-    4096
-}
-
-fn default_max_workers() -> usize {
-    8
-}
-
-fn default_parallel_layers() -> usize {
-    6
-}
-
-fn default_range_concurrency() -> usize {
-    4
-}
-
-fn default_pull_memory_mib() -> u64 {
-    128
-}
-
-fn default_max_layer_gib() -> u64 {
-    32
-}
-
-fn default_max_inflate_ratio() -> u64 {
-    128
-}
-
-fn default_inflate_floor_mib() -> u64 {
-    64
-}
-
-fn default_memory_high_mib() -> u64 {
-    768
-}
-
-fn default_memory_max_mib() -> u64 {
-    1024
-}
-
-fn default_pids_max() -> u64 {
-    128
-}
-
-fn default_min_speed_kib() -> u64 {
-    1
-}
-
-fn default_min_speed_secs() -> u64 {
-    120
-}
-
-fn default_pull_idle_secs() -> u64 {
-    120
-}
-
-fn default_max_archive_gib() -> u64 {
-    256
-}
-
-fn default_docker_socket() -> PathBuf {
-    PathBuf::from("/var/run/docker.sock")
 }
 
 impl Default for PullConfig {
     fn default() -> Self {
         Self {
-            parallel_layers: default_parallel_layers(),
-            range_concurrency: default_range_concurrency(),
-            memory_budget_mib: default_pull_memory_mib(),
+            parallel_layers: 6,
+            range_concurrency: 4,
+            memory_budget_mib: 128,
             workers: 0,
-            max_layer_gib: default_max_layer_gib(),
-            max_inflate_ratio: default_max_inflate_ratio(),
-            inflate_floor_mib: default_inflate_floor_mib(),
-            min_speed_kib: default_min_speed_kib(),
-            min_speed_secs: default_min_speed_secs(),
-            idle_timeout_secs: default_pull_idle_secs(),
-            memory_high_mib: default_memory_high_mib(),
-            memory_max_mib: default_memory_max_mib(),
-            pids_max: default_pids_max(),
+            max_layer_gib: 32,
+            max_inflate_ratio: 128,
+            inflate_floor_mib: 64,
+            min_speed_kib: 1,
+            min_speed_secs: 120,
+            idle_timeout_secs: 120,
+            memory_high_mib: 768,
+            memory_max_mib: 1024,
+            pids_max: 128,
             require_cgroup: false,
-            max_archive_gib: default_max_archive_gib(),
-            docker_socket: default_docker_socket(),
+            max_archive_gib: 256,
+            docker_socket: PathBuf::from("/var/run/docker.sock"),
             policy_path: None,
             registries_d: None,
             require_userns: false,
             worker_path: None,
             registry_path: None,
             dir_path: None,
-            max_workers: default_max_workers(),
-            registry_hints: default_true(),
+            max_workers: 8,
+            registry_hints: true,
             sources: default_sources(),
             names: default_sources(),
-            lazy_fetches: default_lazy_fetches(),
-            lazy_complete_fetches: default_lazy_complete_fetches(),
-            lazy_completers: default_lazy_completers(),
-            lazy_retry_max_secs: default_lazy_retry_max_secs(),
-            fetcher_connections: default_fetcher_connections(),
-            lazy_window_files: default_lazy_window_files(),
-            lazy_window_kib: default_lazy_window_kib(),
-            lazy_profile_secs: default_lazy_profile_secs(),
-            lazy_profile_files: default_lazy_profile_files(),
+            lazy_fetches: 8,
+            lazy_complete_fetches: 4,
+            lazy_completers: 2,
+            lazy_retry_max_secs: 600,
+            fetcher_connections: 1024,
+            lazy_window_files: 64,
+            lazy_window_kib: 4096,
+            lazy_profile_secs: 10,
+            lazy_profile_files: 4096,
             lazy_profile_peers: true,
         }
     }
@@ -801,55 +672,45 @@ impl Default for PullConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct ServerConfig {
     /// The unix socket of the REST API (`velarx-api` listens on it unless
     /// it is told otherwise); its directory is the runtime directory of
     /// velarx, where the engine's socket and the services' are.
-    #[serde(default = "default_socket")]
     pub socket: PathBuf,
-    #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
-    #[serde(default = "default_root_dir")]
     pub root_dir: PathBuf,
-    #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
     /// Options passed to every call of the OCI runtime, before its command.
     /// By default none, and `--cgroup-manager disabled` in a rootless daemon
     /// that could not get a delegated cgroup (crun would spend a second per
     /// container trying to enable controllers).
-    #[serde(default)]
     pub runtime_args: Vec<String>,
     /// The OCI runtime of the containers, like podman's `--runtime`: a name
     /// (`crun`, `runc`, ...) looked up in PATH and where runtimes are
     /// installed, or an absolute path.  The option of the command line takes
     /// the place of this; the default is crun.
-    #[serde(default)]
     pub runtime: Option<String>,
     /// What makes the cgroups of the containers of the server: `cgroupfs`
     /// (the default: below the server's own cgroup) or `systemd` (a
     /// transient scope per container, `velarx-<id>.scope` in
     /// `machine.slice`, or in `user.slice` of the user's manager rootless,
     /// made by the runtime through systemd).
-    #[serde(default)]
     pub cgroup_manager: CgroupDriver,
     /// Serve the store service (`org.velarx.Store`, the content of the
     /// store by digest, for the services that give it to others, such as a
     /// source of peers) from the daemon, unless another process serves it
     /// already (systemd, or the service that needs it).
-    #[serde(default)]
     pub store_service: bool,
     /// Where the events are kept: `journald`, `file` or `none` (empty: the
     /// journal when it is there, else the file); `--events-backend` takes
     /// its place
-    #[serde(default)]
     pub events_logger: String,
     /// The file of the `file` events backend (empty:
     /// `<root_dir>/events/events.log`)
-    #[serde(default)]
     pub events_logfile_path: String,
     /// The size past which the events file is rotated (`1m`, `4096`...;
     /// empty or 0: 1 MiB)
-    #[serde(default)]
     pub events_logfile_max_size: String,
 }
 
@@ -987,12 +848,6 @@ impl Config {
             .collect()
     }
 
-    /// The name of the default runtime: `--runtime`, else `[server]
-    /// runtime`; none for crun.
-    pub fn default_runtime(&self) -> Option<&str> {
-        self.server.runtime.as_deref()
-    }
-
     /// The runtime asked for by `name` as `--runtime` and `[server] runtime`
     /// say it: one of `[runtimes]`, else a path or a name found in PATH.
     pub fn find_runtime(&self, name: &str) -> Result<PathBuf, String> {
@@ -1012,49 +867,41 @@ pub enum CgroupDriver {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct StorageConfig {
-    #[serde(default = "default_storage_root")]
     pub root: PathBuf,
-    #[serde(default = "default_gc_interval")]
     pub gc_interval_secs: u64,
     /// Enable fs-verity for stored files (requires kernel 5.4+ and supported filesystem)
-    #[serde(default = "default_fsverity")]
     pub fsverity: bool,
     /// Every file of the store must have fs-verity: a file whose
     /// fs-verity cannot be enabled fails its pull, and a file without it is
     /// not served; the store must be on a file system that has it
-    #[serde(default)]
     pub fsverity_require: bool,
     /// The EROFS images of the layers of root containers mounted by the
     /// kernel: "auto" where it can (root, a kernel that mounts them; FUSE
     /// serves them otherwise), or "off"
-    #[serde(default = "default_composefs")]
     pub composefs: String,
     /// `system check` takes a file of the store that nothing accounts for
     /// (a temporary file, an object no row names, the staging directory of a
     /// container that is gone) for a leftover once it has been unchanged for
     /// this many seconds: a pull that is running may be writing it.
-    #[serde(default = "default_check_leftover_age")]
     pub check_leftover_age_secs: u64,
     /// How a pull or a commit makes its files durable: `syncfs` (the
     /// default: the staging file system before the files get their names,
     /// the store before their rows) or `none`, which leaves them to the
     /// kernel.
-    #[serde(default)]
     pub sync: SyncMode,
     /// What a manifest must say of the fs-verity digests of the EROFS
     /// images of its layers (`io.containers.composefs.digest`): "check"
     /// (a list with the digest of the image made here is checked; one
     /// with none is another writer's and ignored) or "require" (every layer
     /// states one of ours)
-    #[serde(default)]
     pub composefs_digests: ComposefsDigests,
     /// Whether a start holds the files of an image to the chain of trust
     /// (the digest it was made from, or a signature, down to the files) where
     /// the file system supports it: "auto" (the default), "off" (refused
     /// where signatures or digests are required) or "require" (a start that
     /// cannot hold the chain is refused, and `--security-opt verity=off` too).
-    #[serde(default)]
     pub verity_chain: VerityChain,
 }
 
@@ -1343,14 +1190,6 @@ impl std::fmt::Display for ComposefsDigests {
     }
 }
 
-fn default_check_leftover_age() -> u64 {
-    86400
-}
-
-fn default_composefs() -> String {
-    "auto".into()
-}
-
 impl PullConfig {
     /// The largest file a process that fetches writes: a layer (`max_layer_gib`).
     pub fn max_file_bytes(&self) -> u64 {
@@ -1364,10 +1203,6 @@ impl StorageConfig {
     pub fn verity_mode(&self) -> velarx_storage::VerityMode {
         velarx_storage::VerityMode::from_config(self.fsverity, self.fsverity_require)
     }
-}
-
-fn default_fsverity() -> bool {
-    true
 }
 
 /// Where the engine keeps its files, the one place every user takes them
@@ -1401,51 +1236,42 @@ impl StorePaths {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct UserNamespaceConfig {
     /// Ranges (`START-END`) that `--userns=auto` and `private` take ids from
     /// when the daemon runs as root.  Empty: the sub ids of `auto_user` in
     /// `/etc/subuid`.  Rootless the ids of the daemon's user namespace are
     /// used.
-    #[serde(default)]
     pub uid_ranges: Vec<String>,
-    #[serde(default)]
     pub gid_ranges: Vec<String>,
     /// Number of ids of `--userns=private`
-    #[serde(default = "default_allocation_size")]
     pub allocation_size: u32,
     /// The user of `/etc/subuid` and `/etc/subgid` that delegates the ids of
     /// `auto` to a daemon running as root (podman's `root-auto-userns-user`)
-    #[serde(default = "default_auto_user")]
     pub auto_user: String,
     /// Smallest size of an automatic user namespace
-    #[serde(default = "default_auto_min_size")]
     pub auto_min_size: u32,
     /// Largest size of an automatic user namespace, 0 for no limit
-    #[serde(default = "default_auto_max_size")]
     pub auto_max_size: u32,
     /// Serve the files of an image whose owner has no id in the user
     /// namespace as owned by the root of the container (podman's
     /// `ignore_chown_errors`); otherwise such an image does not start
-    #[serde(default)]
     pub squash_unmapped_owners: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct NetworkConfig {
-    #[serde(default)]
     pub bridge: BridgeConfig,
     /// Where the subnets of the bridge networks created without one come
     /// from; none: the /24s of 10.90.0.0/16.
-    #[serde(default)]
     pub subnet_pools: Vec<SubnetPool>,
     /// Network drivers that are processes of their own, over
     /// `org.velarx.Network` (`[[network.driver]]`): a network created with
     /// `--driver NAME` is theirs
-    #[serde(default)]
     pub driver: Vec<NetworkDriverConfig>,
     /// CNI networks (`--network cni:NAME`)
-    #[serde(default)]
     pub cni: CniConfig,
 }
 
@@ -1453,47 +1279,28 @@ pub struct NetworkConfig {
 /// are (a daemon running as root executes the plugins).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct CniConfig {
     /// The directory of the network configurations (`.conflist`, `.conf`)
-    #[serde(default = "default_cni_conf_dir")]
     pub conf_dir: PathBuf,
     /// The directories of the plugins, searched in this order
-    #[serde(default = "default_cni_bin_dirs")]
     pub bin_dirs: Vec<PathBuf>,
     /// The directory of the cache of the results (libcni's format, `results/` below;
     /// the daemon releases the attachments of the containers it does not know)
-    #[serde(default = "default_cni_cache_dir")]
     pub cache_dir: PathBuf,
     /// Seconds a plugin may take for a command before it is killed
-    #[serde(default = "default_cni_timeout_secs")]
     pub timeout_secs: u64,
 }
 
 impl Default for CniConfig {
     fn default() -> Self {
         Self {
-            conf_dir: default_cni_conf_dir(),
-            bin_dirs: default_cni_bin_dirs(),
-            cache_dir: default_cni_cache_dir(),
-            timeout_secs: default_cni_timeout_secs(),
+            conf_dir: "/etc/cni/net.d".into(),
+            bin_dirs: vec!["/opt/cni/bin".into(), "/usr/libexec/cni".into()],
+            cache_dir: "/var/lib/velarx/cni".into(),
+            timeout_secs: 60,
         }
     }
-}
-
-fn default_cni_conf_dir() -> PathBuf {
-    "/etc/cni/net.d".into()
-}
-
-fn default_cni_bin_dirs() -> Vec<PathBuf> {
-    vec!["/opt/cni/bin".into(), "/usr/libexec/cni".into()]
-}
-
-fn default_cni_cache_dir() -> PathBuf {
-    "/var/lib/velarx/cni".into()
-}
-
-fn default_cni_timeout_secs() -> u64 {
-    60
 }
 
 /// The drivers of the engine's own, whose names a `[[network.driver]]`
@@ -1523,12 +1330,10 @@ pub struct SubnetPool {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct BridgeConfig {
-    #[serde(default = "default_bridge_name")]
     pub default_bridge: String,
-    #[serde(default = "default_bridge_subnet")]
     pub subnet: String,
-    #[serde(default = "default_bridge_gateway")]
     pub gateway: String,
 }
 
@@ -1536,10 +1341,6 @@ pub use velarx_base::dirs::DefaultDirs;
 
 fn default_sources() -> Vec<String> {
     vec!["registry".to_string()]
-}
-
-fn default_true() -> bool {
-    true
 }
 
 /// The directories of this process for the defaults of a setting, which
@@ -1550,65 +1351,13 @@ fn current_dirs() -> DefaultDirs {
     DefaultDirs::current().unwrap_or_else(|e| e.exit())
 }
 
-fn default_socket() -> PathBuf {
-    current_dirs().run.join("velarx.sock")
-}
-
-fn default_state_dir() -> PathBuf {
-    current_dirs().run
-}
-
-fn default_root_dir() -> PathBuf {
-    current_dirs().data
-}
-
-fn default_shutdown_timeout() -> u64 {
-    30
-}
-
-fn default_storage_root() -> PathBuf {
-    current_dirs().data
-}
-
-fn default_gc_interval() -> u64 {
-    3600
-}
-
-fn default_auto_user() -> String {
-    "containers".to_string()
-}
-
-fn default_auto_min_size() -> u32 {
-    1024
-}
-
-fn default_auto_max_size() -> u32 {
-    65536
-}
-
-fn default_allocation_size() -> u32 {
-    65536
-}
-
-fn default_bridge_name() -> String {
-    "velarx0".to_string()
-}
-
-fn default_bridge_subnet() -> String {
-    "10.90.0.0/24".to_string()
-}
-
-fn default_bridge_gateway() -> String {
-    "10.90.0.1".to_string()
-}
-
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            socket: default_socket(),
-            state_dir: default_state_dir(),
-            root_dir: default_root_dir(),
-            shutdown_timeout_secs: default_shutdown_timeout(),
+            socket: current_dirs().run.join("velarx.sock"),
+            state_dir: current_dirs().run,
+            root_dir: current_dirs().data,
+            shutdown_timeout_secs: 30,
             runtime_args: Vec::new(),
             runtime: None,
             cgroup_manager: CgroupDriver::default(),
@@ -1623,12 +1372,12 @@ impl Default for ServerConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            root: default_storage_root(),
-            gc_interval_secs: default_gc_interval(),
-            fsverity: default_fsverity(),
+            root: current_dirs().data,
+            gc_interval_secs: 3600,
+            fsverity: true,
             fsverity_require: false,
-            composefs: default_composefs(),
-            check_leftover_age_secs: default_check_leftover_age(),
+            composefs: "auto".into(),
+            check_leftover_age_secs: 86400,
             sync: SyncMode::default(),
             composefs_digests: ComposefsDigests::default(),
             verity_chain: VerityChain::default(),
@@ -1641,10 +1390,10 @@ impl Default for UserNamespaceConfig {
         Self {
             uid_ranges: Vec::new(),
             gid_ranges: Vec::new(),
-            allocation_size: default_allocation_size(),
-            auto_user: default_auto_user(),
-            auto_min_size: default_auto_min_size(),
-            auto_max_size: default_auto_max_size(),
+            allocation_size: 65536,
+            auto_user: "containers".to_string(),
+            auto_min_size: 1024,
+            auto_max_size: 65536,
             squash_unmapped_owners: false,
         }
     }
@@ -1653,9 +1402,9 @@ impl Default for UserNamespaceConfig {
 impl Default for BridgeConfig {
     fn default() -> Self {
         Self {
-            default_bridge: default_bridge_name(),
-            subnet: default_bridge_subnet(),
-            gateway: default_bridge_gateway(),
+            default_bridge: "velarx0".to_string(),
+            subnet: "10.90.0.0/24".to_string(),
+            gateway: "10.90.0.1".to_string(),
         }
     }
 }
@@ -1907,19 +1656,13 @@ impl Config {
         let mut seen: Vec<&str> = Vec::new();
         for driver in &self.network.driver {
             let name = driver.name.as_str();
-            if !valid_name(name) {
-                return invalid(format!(
-                    "[[network.driver]] name `{name}`: use 1 to 32 of a-z, 0-9, - and _"
-                ));
-            }
-            if BUILTIN_NETWORK_DRIVERS.contains(&name) {
-                return invalid(format!(
-                    "[[network.driver]] `{name}` is the name of a driver of the engine"
-                ));
-            }
-            if seen.contains(&name) {
-                return invalid(format!("[[network.driver]] `{name}` is defined twice"));
-            }
+            check_entry(
+                "[[network.driver]]",
+                name,
+                &BUILTIN_NETWORK_DRIVERS,
+                "taken by a driver of the engine",
+                &seen,
+            )?;
             if !driver.socket.is_absolute() {
                 return invalid(format!(
                     "[[network.driver]] `{name}`: `{}` is not an absolute path",
@@ -1936,29 +1679,19 @@ impl Config {
         let mut defined: Vec<&str> = Vec::new();
         for sink in &self.sinks.external {
             let name = sink.name.as_str();
-            if !valid_name(name) {
-                return invalid(format!(
-                    "[[sinks.external]] name `{name}`: use 1 to 32 of a-z, 0-9, - and _"
-                ));
-            }
-            if BUILTIN_SINKS.contains(&name) {
-                return invalid(format!(
-                    "[[sinks.external]] name `{name}` is taken by a built-in sink"
-                ));
-            }
-            if defined.contains(&name) {
-                return invalid(format!("[[sinks.external]] `{name}` is defined twice"));
-            }
+            check_entry(
+                "[[sinks.external]]",
+                name,
+                &BUILTIN_SINKS,
+                "taken by a built-in sink",
+                &defined,
+            )?;
             check_reach(
                 &format!("[[sinks.external]] `{name}`"),
                 sink.socket.as_deref(),
                 &sink.command,
             )?;
-            if sink.idle_timeout_secs == 0 {
-                return invalid(format!(
-                    "[[sinks.external]] `{name}`: idle_timeout_secs must not be 0"
-                ));
-            }
+            check_idle("[[sinks.external]]", name, sink.idle_timeout_secs)?;
             defined.push(name);
         }
         let push = &self.push;
@@ -2005,12 +1738,7 @@ impl Config {
         let mut seen: Vec<&str> = Vec::new();
         for transport in &self.transports {
             let scheme = transport.scheme.as_str();
-            let shaped = scheme.len() <= 32
-                && scheme.starts_with(|c: char| c.is_ascii_lowercase())
-                && scheme
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b));
-            if !shaped {
+            if scheme.len() > 32 || !velarx_types::transport::is_scheme(scheme) {
                 return invalid(format!(
                     "[[transports]] scheme `{scheme}`: use a lowercase letter, then at most 31 of a-z, 0-9, +, . and -"
                 ));
@@ -2028,11 +1756,7 @@ impl Config {
                 transport.socket.as_deref(),
                 &transport.command,
             )?;
-            if transport.idle_timeout_secs == 0 {
-                return invalid(format!(
-                    "[[transports]] `{scheme}`: idle_timeout_secs must not be 0"
-                ));
-            }
+            check_idle("[[transports]]", scheme, transport.idle_timeout_secs)?;
             seen.push(scheme);
         }
         Ok(())
@@ -2043,19 +1767,13 @@ impl Config {
         let mut defined: Vec<&str> = Vec::new();
         for source in &self.sources.external {
             let name = source.name.as_str();
-            if !valid_name(name) {
-                return invalid(format!(
-                    "[[sources.external]] name `{name}`: use 1 to 32 of a-z, 0-9, - and _"
-                ));
-            }
-            if BUILTIN_SOURCES.contains(&name) {
-                return invalid(format!(
-                    "[[sources.external]] name `{name}` is taken by a built-in source"
-                ));
-            }
-            if defined.contains(&name) {
-                return invalid(format!("[[sources.external]] `{name}` is defined twice"));
-            }
+            check_entry(
+                "[[sources.external]]",
+                name,
+                &BUILTIN_SOURCES,
+                "taken by a built-in source",
+                &defined,
+            )?;
             let what = format!("[[sources.external]] `{name}`");
             let given = [
                 source.socket.is_some(),
@@ -2077,11 +1795,7 @@ impl Config {
                 Some(_) => {}
                 None => check_reach(&what, source.socket.as_deref(), &source.command)?,
             }
-            if source.idle_timeout_secs == 0 {
-                return invalid(format!(
-                    "[[sources.external]] `{name}`: idle_timeout_secs must not be 0"
-                ));
-            }
+            check_idle("[[sources.external]]", name, source.idle_timeout_secs)?;
             defined.push(name);
         }
         let pull = &self.pull;

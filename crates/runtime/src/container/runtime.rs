@@ -1471,11 +1471,11 @@ fn status_file_is_gone(stderr: &str) -> bool {
 }
 
 /// The OCI runtime the server runs its containers with: the one `--runtime`,
-/// or `[server] runtime` names (`Config::default_runtime`), set once at startup; crun, where it is
+/// or `[server] runtime` names, set once at startup; crun, where it is
 /// installed, when nothing names one.
 pub fn set_runtime_from_config(config: &velarx_config::Config) -> RuntimeResult<()> {
     let _ = RUNTIME_OWN_ARGS.set(config.runtime_args_by_name());
-    if let Some(name) = config.default_runtime() {
+    if let Some(name) = config.server.runtime.as_deref() {
         let path = config.find_runtime(name).map_err(RuntimeError::Runtime)?;
         let _ = RUNTIME.set(path);
         let _ = RUNTIME_NAME.set(name.to_string());

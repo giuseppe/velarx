@@ -18,6 +18,33 @@ use thiserror::Error;
 pub const SUPPORTED: &str =
     "docker://, oci:, oci-archive:, docker-archive:, docker-daemon:, rootfs:, dir: and containers-storage: (or a name without a transport)";
 
+/// The names of the transports of containers/image that velarx implements
+/// or knows it has not.
+const TRANSPORTS: [&str; 8] = [
+    "docker",
+    "oci",
+    "oci-archive",
+    "docker-archive",
+    "docker-daemon",
+    "rootfs",
+    "dir",
+    "containers-storage",
+];
+
+/// Whether `name` has the shape of a URI scheme: a lowercase letter, then
+/// `a-z`, `0-9`, `+`, `.` and `-`.
+pub fn is_scheme(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b))
+}
+
+/// What stands before the first `/`, `?` or `#` of the rest of `SCHEME://REST`.
+fn authority(rest: &str) -> &str {
+    &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())]
+}
+
 /// Where an image is, as its name says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageLocation {
@@ -80,19 +107,28 @@ fn invalid(spec: &str, why: &str) -> TransportError {
     }
 }
 
-/// `path[:tag]` of the layout transports: the tag follows the first colon,
-/// as containers/image splits it.
-fn path_and_tag(spec: &str, rest: &str) -> Result<(String, Option<String>), TransportError> {
-    let (path, tag) = match rest.split_once(':') {
+/// `path[:part]`: the part follows the first colon, as containers/image
+/// splits it (the reference of an archive keeps the colons of its own).
+fn path_and_part<'a>(
+    spec: &str,
+    rest: &'a str,
+) -> Result<(&'a str, Option<&'a str>), TransportError> {
+    let (path, part) = match rest.split_once(':') {
         Some((p, t)) => (p, Some(t)),
         None => (rest, None),
     };
     if path.is_empty() {
         return Err(invalid(spec, "the path is empty"));
     }
-    if path.contains('\0') || tag.is_some_and(|t| t.contains('\0')) {
+    if path.contains('\0') || part.is_some_and(|t| t.contains('\0')) {
         return Err(invalid(spec, "a NUL byte"));
     }
+    Ok((path, part))
+}
+
+/// `path[:tag]` of the layout transports.
+fn path_and_tag(spec: &str, rest: &str) -> Result<(String, Option<String>), TransportError> {
+    let (path, tag) = path_and_part(spec, rest)?;
     // (an empty image part is no image part: "the only image", as skopeo)
     let tag = tag.filter(|t| !t.is_empty());
     Ok((path.to_string(), tag.map(str::to_string)))
@@ -134,29 +170,13 @@ impl ImageLocation {
     pub fn parse(spec: &str) -> Result<Self, TransportError> {
         // `docker://` has the slashes; `name://` of another name is an error
         if let Some((name, rest)) = spec.split_once("://") {
-            let is_name = !name.is_empty()
-                && name.starts_with(|c: char| c.is_ascii_lowercase())
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b));
             if name == "docker" {
                 if rest.is_empty() || rest.contains('\0') {
                     return Err(invalid(spec, "no image name after docker://"));
                 }
                 return Ok(Self::Registry(rest.to_string()));
             }
-            if is_name
-                && !matches!(
-                    name,
-                    "oci"
-                        | "oci-archive"
-                        | "docker-archive"
-                        | "docker-daemon"
-                        | "rootfs"
-                        | "dir"
-                        | "containers-storage"
-                )
-            {
+            if is_scheme(name) && !TRANSPORTS.contains(&name) {
                 return Err(match Self::by_name(name) {
                     Some(e) => e,
                     None => TransportError::Unknown {
@@ -178,18 +198,7 @@ impl ImageLocation {
                 Ok(Self::OciArchive { path, tag })
             }
             "docker-archive" => {
-                // (the selector follows the first `:`, as containers/image
-                // splits it: the reference keeps the colons of its own)
-                let (path, selector) = match rest.split_once(':') {
-                    Some((p, s)) => (p, Some(s)),
-                    None => (rest, None),
-                };
-                if path.is_empty() {
-                    return Err(invalid(spec, "the path is empty"));
-                }
-                if path.contains('\0') || selector.is_some_and(|s| s.contains('\0')) {
-                    return Err(invalid(spec, "a NUL byte"));
-                }
+                let (path, selector) = path_and_part(spec, rest)?;
                 if let Some(s) = selector {
                     check_archive_selector(spec, s)?;
                 }
@@ -259,17 +268,7 @@ impl ImageLocation {
     /// Whether `name` is a transport of containers/image, one velarx has or
     /// knows it has not: a scheme of `[[transports]]` cannot be it.
     pub fn is_transport_name(name: &str) -> bool {
-        matches!(
-            name,
-            "docker"
-                | "oci"
-                | "oci-archive"
-                | "docker-archive"
-                | "docker-daemon"
-                | "rootfs"
-                | "dir"
-                | "containers-storage"
-        ) || Self::by_name(name).is_some()
+        TRANSPORTS.contains(&name) || Self::by_name(name).is_some()
     }
 
     /// `SCHEME://REST` of a scheme that is no transport of velarx: the
@@ -285,14 +284,10 @@ impl ImageLocation {
         let Some((scheme, rest)) = spec.split_once("://") else {
             return Ok(None);
         };
-        let shaped = scheme.starts_with(|c: char| c.is_ascii_lowercase())
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"+.-".contains(&b));
-        if !shaped || rest.is_empty() || Self::is_transport_name(scheme) {
+        if !is_scheme(scheme) || rest.is_empty() || Self::is_transport_name(scheme) {
             return Ok(None);
         }
-        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        let authority = authority(rest);
         let refuse = |why| {
             Err(TransportError::Authority {
                 scheme: scheme.to_string(),
@@ -320,8 +315,10 @@ impl ImageLocation {
     /// is refused by `external`.
     pub fn credential_key(spec: &str) -> Option<String> {
         let (scheme, rest) = Self::external(spec).ok()??;
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        Some(format!("{scheme}://{}", rest[..end].to_ascii_lowercase()))
+        Some(format!(
+            "{scheme}://{}",
+            authority(rest).to_ascii_lowercase()
+        ))
     }
 
     /// What the log may say of a destination: `SCHEME://AUTHORITY` without
@@ -330,7 +327,7 @@ impl ImageLocation {
         let Some((scheme, rest)) = spec.split_once("://") else {
             return String::new();
         };
-        let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+        let authority = authority(rest);
         let host = authority.rsplit('@').next().unwrap_or(authority);
         format!("{scheme}://{host}")
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Volumes: podman's VolumeConfigResponse and Docker's Volume.
 
-use crate::{string_map, time::rfc3339};
+use crate::{string_map, string_map_or_null, time::rfc3339};
 use serde_json::{json, Value};
 use velarx_proto::workload::VolumeRecord;
 
@@ -38,11 +38,7 @@ pub fn docker(v: &VolumeRecord) -> Value {
         "Labels": string_map(&v.labels),
         "Scope": v.scope,
         // a map that Go writes as null when it is empty
-        "Options": if v.options.is_empty() {
-            Value::Null
-        } else {
-            string_map(&v.options)
-        },
+        "Options": string_map_or_null(&v.options),
     })
 }
 

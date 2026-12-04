@@ -49,6 +49,8 @@ pub fn config(c: &ImageConfigRecord) -> Value {
         ("Env", &c.env),
         ("Entrypoint", &c.entrypoint),
         ("Cmd", &c.cmd),
+        ("OnBuild", &c.on_build),
+        ("Shell", &c.shell),
     ] {
         if !v.is_empty() {
             m.insert(k.into(), json!(v));
@@ -59,11 +61,6 @@ pub fn config(c: &ImageConfigRecord) -> Value {
     }
     if c.args_escaped {
         m.insert("ArgsEscaped".into(), json!(true));
-    }
-    for (k, v) in [("OnBuild", &c.on_build), ("Shell", &c.shell)] {
-        if !v.is_empty() {
-            m.insert(k.into(), json!(v));
-        }
     }
     if let Some(h) = &c.healthcheck {
         let mut hc = Map::new();
@@ -298,7 +295,7 @@ pub fn tree(t: &ImageTreeRecord, what_requires: bool) -> String {
         "Image ID: {}\nTags:     [{}]\nSize:     {}\n",
         short(&t.id),
         t.names.join(" "),
-        crate::container::human_size(t.size)
+        crate::units::human_size(t.size)
     );
     let branch = |i: usize, n: usize| if i + 1 == n { "└──" } else { "├──" };
     if what_requires {
@@ -318,7 +315,7 @@ pub fn tree(t: &ImageTreeRecord, what_requires: bool) -> String {
                 "{} ID: {} Size: {}",
                 branch(i, t.layers.len()),
                 short(&l.id),
-                crate::container::human_size(l.size)
+                crate::units::human_size(l.size)
             ));
             if !l.top_of.is_empty() {
                 out.push_str(&format!(" Top Layer of: [{}]", l.top_of.join(" ")));

@@ -19,6 +19,16 @@ pub fn go_size_with(bytes: f64, precision: usize) -> String {
     )
 }
 
+/// A size as go-units shows it: powers of 1000, four significant digits.
+pub fn human_size(bytes: u64) -> String {
+    go_size(bytes as f64)
+}
+
+/// go-units' BytesSize: units of 1024 (`11.62MiB`).
+pub fn bytes_size(bytes: u64) -> String {
+    go_bytes_size(bytes as f64)
+}
+
 /// A size as Go's `units.BytesSize` prints it: binary units, four
 /// significant digits (`11.62MiB`).
 pub fn go_bytes_size(bytes: f64) -> String {
@@ -93,5 +103,7 @@ mod tests {
         assert_eq!(go_bytes_size(12_180_391.0), "11.62MiB");
         assert_eq!(go_bytes_size(1024.0), "1KiB");
         assert_eq!(go_size_with(12_345_678.0, 2), "12MB");
+        assert_eq!(human_size(1500), "1.5kB");
+        assert_eq!(bytes_size(1024), "1KiB");
     }
 }

@@ -2,7 +2,7 @@
 //! Pods: podman's ListPodsReport and InspectPodData.
 
 use crate::container::state_word;
-use crate::{string_map, time::rfc3339};
+use crate::{null_if_empty, string_map, time::rfc3339};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use velarx_proto::pod::{PodDeviceLimit, PodSpec};
@@ -109,15 +109,6 @@ fn devices(nodes: &[DeviceNode]) -> Vec<Value> {
             v
         })
         .collect()
-}
-
-/// A list of podman's that is nil (`null`) when it is empty.
-fn null_if_empty(list: &[String]) -> Value {
-    if list.is_empty() {
-        Value::Null
-    } else {
-        json!(list)
-    }
 }
 
 /// podman's ListPodsReport (`pod ps`, `GET /libpod/pods/json`).

@@ -82,20 +82,13 @@ impl PullLines {
                         p.total_bytes,
                         p.total_bytes,
                     )
-                } else if first {
-                    (
-                        "Starting to pull artifact",
-                        "pulling",
-                        p.current_bytes,
-                        p.total_bytes,
-                    )
                 } else {
-                    (
-                        "Pulling artifact",
-                        "pulling",
-                        p.current_bytes,
-                        p.total_bytes,
-                    )
+                    let stream = if first {
+                        "Starting to pull artifact"
+                    } else {
+                        "Pulling artifact"
+                    };
+                    (stream, "pulling", p.current_bytes, p.total_bytes)
                 };
                 let mut progress = Map::new();
                 progress.insert("status".into(), json!(status));

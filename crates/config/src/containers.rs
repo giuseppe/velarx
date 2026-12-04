@@ -61,68 +61,51 @@ pub fn log_opt_size(v: &str) -> Option<u64> {
     (bytes.is_finite() && bytes < u64::MAX as f64).then_some(bytes as u64)
 }
 
-fn default_image_signature() -> String {
-    "policy".into()
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct ContainersConfig {
     /// The log driver of containers that do not choose one: `k8s-file`,
     /// `journald`, `none` or `passthrough` (empty: `journald` when the host
     /// runs systemd with a journal the user can read, else `k8s-file`, as
     /// podman's)
-    #[serde(default)]
     pub log_driver: String,
     /// Rotate the log of a container when it grows past this (0: never)
-    #[serde(default = "default_zero")]
     pub log_max_size: String,
     /// Log files kept for a container, the current one included
-    #[serde(default = "default_log_max_files")]
     pub log_max_files: u32,
     /// The most all the log files of a container may take (0: no limit)
-    #[serde(default = "default_zero")]
     pub log_global_size_max: String,
     /// Compress the rotated log files (gzip; the newest stays plain)
-    #[serde(default)]
     pub log_compress: bool,
     /// The directories a `--log-opt path` must be in (empty: any); the
     /// monitor opens the file below one without following symbolic links
-    #[serde(default)]
     pub log_path_allowlist: Vec<std::path::PathBuf>,
     /// After a container exits, how long its monitor waits for the rest of
     /// its output, in milliseconds
-    #[serde(default = "default_output_drain_ms")]
     pub output_drain_ms: u64,
     /// How long an attached client may refuse the output of a container
     /// before it is disconnected, in seconds
-    #[serde(default = "default_client_stall_secs")]
     pub client_stall_secs: u64,
     /// When the logs of the containers of a pod are followed, the longest a
     /// line is held back to be put in order with the lines of the other
     /// containers, in milliseconds; a line of another container that arrives
     /// later than that comes out of order (after lines with a later time)
-    #[serde(default = "default_log_follow_window_ms")]
     pub log_follow_window_ms: u64,
     /// The image of the infra containers of pods (pulled when it is
     /// missing); none: a local pause image made from the host's catatonit
-    #[serde(default)]
     pub infra_image: Option<String>,
     /// What the infra container of a configured infra image runs; none:
     /// the image's entrypoint and command
-    #[serde(default)]
     pub infra_command: Option<Vec<String>>,
     /// The network mode of a container that asks for none (`bridge`,
     /// `host`, `none`, `pasta`, `private`, `ns:PATH`...); empty: the
     /// default one (a bridge for root, pasta rootless)
-    #[serde(default)]
     pub netns: String,
     /// No /etc/hosts is made for the containers (`--no-hosts`)
-    #[serde(default)]
     pub no_hosts: bool,
     /// The file the /etc/hosts of the containers starts from (empty: the
     /// host's /etc/hosts; `none`: an empty one)
-    #[serde(default)]
     pub base_hosts_file: String,
     /// The `--cgroups` mode of a container that asks for none (`run`,
     /// `create`, the infra containers of pods): `enabled`,
@@ -131,7 +114,6 @@ pub struct ContainersConfig {
     /// `no-conmon` or `split`; empty: `enabled`, which is `scope` where the
     /// engine can make one.  The
     /// containers of the CRI and the RUN steps of a build do not take it
-    #[serde(default)]
     pub cgroups: String,
     /// What the signature policy must say of the image of a container:
     /// `policy` (judged at create only: the signedBy and sigstoreSigned
@@ -142,40 +124,33 @@ pub struct ContainersConfig {
     /// or `require` (checked at create and at every start: a signedBy or
     /// sigstoreSigned requirement must have accepted a signature for every
     /// name of the image)
-    #[serde(default = "default_image_signature")]
     pub image_signature: String,
     /// The keys that detach from a container or an exec session with a
     /// terminal when the command names none ("": none; unset:
     /// ctrl-p,ctrl-q)
-    #[serde(default)]
     pub detach_keys: Option<String>,
     /// The directories of the OCI hooks (`--hooks-dir` takes their place;
     /// empty: /usr/share/velarx/oci/hooks.d and
     /// /etc/velarx/oci/hooks.d for root, none rootless)
-    #[serde(default)]
     pub hooks_dir: Vec<String>,
     /// The directories of the CDI spec files, the later ones with priority
     /// (empty: /etc/cdi and /var/run/cdi)
-    #[serde(default)]
     pub cdi_spec_dirs: Vec<String>,
     /// Give the device nodes a Kubernetes pod asks for (the CRI's
     /// `devices`) the owner of the container's security context (`run_as_user`,
     /// `run_as_group`), so that a user that is not root can open them
     /// (containerd's and CRI-O's `device_ownership_from_security_context`).
     /// Off: the nodes have the owner of the host's node.
-    #[serde(default)]
     pub device_ownership_from_security_context: bool,
     /// Whether the runtime gives each container a session keyring of its
     /// own (podman's `keyring`); false starts the containers with
     /// `--no-new-keyring`, and they share the session keyring of their
     /// monitor.  A user is capped by the kernel on the keys it owns
     /// (`kernel.keys.maxkeys`, `maxbytes`): about 190 containers rootless
-    #[serde(default = "default_true")]
     pub keyring: bool,
     /// The pids limit of a container that asks for none (podman's
     /// `pids_limit`, 2048); 0 or less: no limit.  Not applied to a
     /// container that has no cgroup of its own (`--cgroups=disabled`)
-    #[serde(default = "default_pids_limit")]
     pub pids_limit: i64,
 }
 
@@ -184,32 +159,8 @@ pub struct ContainersConfig {
 /// puts them next to the engine in its delegated cgroup).
 pub const CGROUPS_MODES: &[&str] = &["enabled", "scope", "disabled", "no-conmon", "split"];
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_pids_limit() -> i64 {
-    2048
-}
-
 fn default_zero() -> String {
     "0".to_string()
-}
-
-fn default_log_max_files() -> u32 {
-    1
-}
-
-fn default_output_drain_ms() -> u64 {
-    1000
-}
-
-fn default_log_follow_window_ms() -> u64 {
-    100
-}
-
-fn default_client_stall_secs() -> u64 {
-    30
 }
 
 /// Whether the host runs systemd and the journal has a directory of a
@@ -249,26 +200,26 @@ impl Default for ContainersConfig {
         Self {
             log_driver: String::new(),
             log_max_size: default_zero(),
-            log_max_files: default_log_max_files(),
+            log_max_files: 1,
             log_global_size_max: default_zero(),
             log_compress: false,
             log_path_allowlist: Vec::new(),
-            output_drain_ms: default_output_drain_ms(),
-            client_stall_secs: default_client_stall_secs(),
-            log_follow_window_ms: default_log_follow_window_ms(),
+            output_drain_ms: 1000,
+            client_stall_secs: 30,
+            log_follow_window_ms: 100,
             infra_image: None,
             infra_command: None,
             netns: String::new(),
             no_hosts: false,
             base_hosts_file: String::new(),
             cgroups: String::new(),
-            image_signature: default_image_signature(),
+            image_signature: "policy".into(),
             detach_keys: None,
             hooks_dir: Vec::new(),
             cdi_spec_dirs: Vec::new(),
             device_ownership_from_security_context: false,
             keyring: true,
-            pids_limit: default_pids_limit(),
+            pids_limit: 2048,
         }
     }
 }

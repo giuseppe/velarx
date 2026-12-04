@@ -2,8 +2,8 @@
 //! The stats of containers: podman's ContainerStats (and its report of
 //! containers), Docker's StatsJSON and podman's PodStatsReport.
 
-use crate::container::human_size;
 use crate::time::rfc3339;
+use crate::units::{bytes_size, human_size};
 use serde_json::{json, Map, Value};
 use velarx_proto::workload::{InterfaceStats, StatsRecord};
 
@@ -194,11 +194,6 @@ pub fn docker(s: &StatsRecord, pre: Option<&StatsRecord>, libpod: bool) -> Value
     })
 }
 
-/// go-units' BytesSize: units of 1024 (`11.62MiB`).
-fn bytes_size(n: u64) -> String {
-    crate::units::go_bytes_size(n as f64)
-}
-
 fn pair(a: u64, b: u64, f: fn(u64) -> String) -> String {
     if a == 0 && b == 0 {
         "-- / --".into()
@@ -341,11 +336,6 @@ mod tests {
 
     #[test]
     fn the_rows_of_a_pod_are_podman_s_text() {
-        assert_eq!(human_size(12_180_391), "12.18MB");
-        assert_eq!(human_size(0), "0B");
-        assert_eq!(human_size(999), "999B");
-        assert_eq!(bytes_size(12_180_391), "11.62MiB");
-        assert_eq!(bytes_size(1024), "1KiB");
         let rows = pod_rows("feedfacecafebeef", &[sample(), StatsRecord::default()]);
         assert_eq!(rows[0]["Pod"], "feedfacecafe");
         assert_eq!(rows[0]["CID"], "0123456789ab");

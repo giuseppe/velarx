@@ -5,9 +5,9 @@ use crate::{string_map, time::rfc3339};
 use serde_json::{json, Value};
 use velarx_proto::workload::SecretRecord;
 
-/// With `SecretData` when the record has the data (`showsecret`, of either
-/// API as podman's).
-fn common(s: &SecretRecord) -> Value {
+/// podman's SecretInfoReport, with `SecretData` when the record has the data
+/// (`showsecret`, of either API as podman's).
+pub fn libpod(s: &SecretRecord) -> Value {
     let mut o = json!({
         "ID": s.id,
         "CreatedAt": rfc3339(s.created_ns),
@@ -24,14 +24,9 @@ fn common(s: &SecretRecord) -> Value {
     o
 }
 
-/// podman's SecretInfoReport.
-pub fn libpod(s: &SecretRecord) -> Value {
-    common(s)
-}
-
 /// Docker's Secret (podman's, with its version).
 pub fn docker(s: &SecretRecord) -> Value {
-    let mut o = common(s);
+    let mut o = libpod(s);
     if let Some(m) = o.as_object_mut() {
         m.insert("Version".into(), json!({"Index": 1}));
     }

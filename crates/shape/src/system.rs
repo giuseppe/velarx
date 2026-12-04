@@ -3,8 +3,8 @@
 //! `info` and Docker's SystemInfo, the disk usage of both, podman's report
 //! of a system prune and of a system check.
 
-use crate::string_map;
 use crate::time::{ansic, rfc3339};
+use crate::{null_if_empty, string_map};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use velarx_proto::system::{
@@ -604,14 +604,14 @@ pub fn check(r: &CheckReport) -> Value {
         "Errors": !r.problems.is_empty(),
         "Layers": lists(layers),
         "ROLayers": null,
-        "RemovedLayers": if removed_layers.is_empty() { Value::Null } else { json!(removed_layers) },
+        "RemovedLayers": null_if_empty(&removed_layers),
         "Images": lists(images),
         "ROImages": null,
         "RemovedImages": lists(removed_images),
         "Containers": null,
         "RemovedContainers": map(removed_containers),
         "Volumes": lists(volumes),
-        "RepairedVolumes": if repaired_volumes.is_empty() { Value::Null } else { json!(repaired_volumes) },
+        "RepairedVolumes": null_if_empty(&repaired_volumes),
     })
 }
 

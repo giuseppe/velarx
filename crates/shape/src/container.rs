@@ -2,7 +2,11 @@
 //! Containers: podman's InspectContainerData and ListContainer, Docker's
 //! ContainerJSON and Summary.
 
-use crate::{string_map, time::rfc3339, units::human_duration};
+use crate::{
+    null_if_empty, string_map, string_map_or_null,
+    time::rfc3339,
+    units::{human_duration, human_size},
+};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use velarx_proto::health::{Health, HealthStatus, LOG_ENTRIES, LOG_OUTPUT_CHARS};
@@ -80,29 +84,24 @@ fn host_port(p: &ContainerPort) -> String {
 
 /// The ports as asked, by `"80/tcp"`; `any_ip` for those of every address.
 fn port_bindings(ports: &[ContainerPort], any_ip: &str) -> Value {
-    let mut out = Map::new();
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for p in ports {
         let ip = if p.host_ip.is_empty() {
             any_ip
         } else {
             &p.host_ip
         };
-        let entry = json!({"HostIp": ip, "HostPort": host_port(p)});
-        if let Some(a) = out
-            .entry(format!("{}/{}", p.container_port, p.protocol))
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-        {
-            a.push(entry)
-        }
+        out.entry(format!("{}/{}", p.container_port, p.protocol))
+            .or_default()
+            .push(json!({"HostIp": ip, "HostPort": host_port(p)}));
     }
-    Value::Object(out)
+    json!(out)
 }
 
 /// The ports bound, as `NetworkSettings.Ports`: one entry per port of a
 /// range.
 fn bound_ports(ports: &[ContainerPort]) -> Value {
-    let mut out = Map::new();
+    let mut out: BTreeMap<String, Vec<Value>> = BTreeMap::new();
     for p in ports {
         let ip = if p.host_ip.is_empty() {
             "0.0.0.0"
@@ -114,16 +113,12 @@ fn bound_ports(ports: &[ContainerPort]) -> Value {
             if c > 65535 || h > 65535 {
                 break;
             }
-            if let Some(a) = out
-                .entry(format!("{c}/{}", p.protocol))
-                .or_insert_with(|| json!([]))
-                .as_array_mut()
-            {
-                a.push(json!({"HostIp": ip, "HostPort": h.to_string()}))
-            }
+            out.entry(format!("{c}/{}", p.protocol))
+                .or_default()
+                .push(json!({"HostIp": ip, "HostPort": h.to_string()}));
         }
     }
-    Value::Object(out)
+    json!(out)
 }
 
 fn state_shape(c: &ContainerRecord) -> Value {
@@ -267,14 +262,7 @@ fn config_shape(c: &ContainerRecord) -> Value {
         .map_or("none", |h| h.on_failure.word());
     o.insert("HealthcheckOnFailureAction".into(), json!(on_failure));
     // the command line that made it (none from the API)
-    o.insert(
-        "CreateCommand".into(),
-        if p.create_command.is_empty() {
-            Value::Null
-        } else {
-            json!(p.create_command)
-        },
-    );
+    o.insert("CreateCommand".into(), null_if_empty(&p.create_command));
     o.insert("Passwd".into(), json!(p.passwd));
     o.insert("sdNotifyMode".into(), json!(p.sdnotify_mode));
     // libpod's: dropped for Docker clients
@@ -438,11 +426,6 @@ fn bind_entry(m: &ContainerMount) -> String {
     format!("{}:{}:{}", m.source, m.destination, opts.join(","))
 }
 
-/// A size as go-units shows it: powers of 1000, four significant digits.
-pub fn human_size(bytes: u64) -> String {
-    crate::units::go_size(bytes as f64)
-}
-
 fn host_config(c: &ContainerRecord) -> Value {
     let h = &c.host;
     let r = &c.resources;
@@ -460,7 +443,7 @@ fn host_config(c: &ContainerRecord) -> Value {
     }
     // the annotations of the create and those podman records of the
     // options (the record has them); null when there are none
-    let annotations = c.annotations.clone();
+    let annotations = &c.annotations;
     // (podman's order: GetSecurityOptions)
     let mut security = Vec::new();
     if h.no_new_privileges {
@@ -513,7 +496,7 @@ fn host_config(c: &ContainerRecord) -> Value {
         "LogConfig",
         json!({
             "Type": h.log_driver,
-            "Config": if h.log_options.is_empty() { Value::Null } else { string_map(&h.log_options) },
+            "Config": string_map_or_null(&h.log_options),
             "Path": h.log_options.get("path").unwrap_or(&c.paths.log),
             "Tag": h.log_options.get("tag").cloned().unwrap_or_default(),
             "Size": human_size(h.log_max_size.max(0) as u64),
@@ -530,14 +513,7 @@ fn host_config(c: &ContainerRecord) -> Value {
     );
     put("AutoRemove", json!(h.auto_remove));
     put("AutoRemoveImage", json!(h.auto_remove_image));
-    put(
-        "Annotations",
-        if annotations.is_empty() {
-            Value::Null
-        } else {
-            string_map(&annotations)
-        },
-    );
+    put("Annotations", string_map_or_null(annotations));
     put("VolumeDriver", json!(""));
     put("VolumesFrom", Value::Null);
     put("CapAdd", json!(h.cap_add));
@@ -601,14 +577,7 @@ fn host_config(c: &ContainerRecord) -> Value {
     put("KernelMemory", json!(0));
     put("MemorySwappiness", json!(0));
     put("HostsFile", json!(h.hosts_file));
-    put(
-        "CgroupConf",
-        if r.unified.is_empty() {
-            Value::Null
-        } else {
-            string_map(&r.unified)
-        },
-    );
+    put("CgroupConf", string_map_or_null(&r.unified));
     let devices: Vec<Value> = h
         .devices
         .iter()
@@ -631,26 +600,15 @@ fn host_config(c: &ContainerRecord) -> Value {
                 .collect()
         }
     };
-    put(
-        "BlkioDeviceReadBps",
-        limits(&h.blkio_device_read_bps, "Rate"),
-    );
-    put(
-        "BlkioDeviceWriteBps",
-        limits(&h.blkio_device_write_bps, "Rate"),
-    );
-    put(
-        "BlkioDeviceReadIOps",
-        limits(&h.blkio_device_read_iops, "Rate"),
-    );
-    put(
-        "BlkioDeviceWriteIOps",
-        limits(&h.blkio_device_write_iops, "Rate"),
-    );
-    put(
-        "BlkioWeightDevice",
-        limits(&h.blkio_weight_device, "Weight"),
-    );
+    for (key, list, field) in [
+        ("BlkioDeviceReadBps", &h.blkio_device_read_bps, "Rate"),
+        ("BlkioDeviceWriteBps", &h.blkio_device_write_bps, "Rate"),
+        ("BlkioDeviceReadIOps", &h.blkio_device_read_iops, "Rate"),
+        ("BlkioDeviceWriteIOps", &h.blkio_device_write_iops, "Rate"),
+        ("BlkioWeightDevice", &h.blkio_weight_device, "Weight"),
+    ] {
+        put(key, limits(list, field));
+    }
     put("Init", json!(c.process.init));
     put("Ulimits", json!(ulimits));
     Value::Object(o)
@@ -953,15 +911,6 @@ pub fn docker_summary(c: &ContainerRecord, now_ns: i64) -> Value {
 mod tests {
     use super::*;
     use velarx_proto::workload::{HostSettings, ProcessConfig};
-
-    #[test]
-    fn sizes_as_go_units() {
-        assert_eq!(human_size(0), "0B");
-        assert_eq!(human_size(3_077_000), "3.077MB");
-        assert_eq!(human_size(10_000_000), "10MB");
-        assert_eq!(human_size(1500), "1.5kB");
-        assert_eq!(human_size(999), "999B");
-    }
 
     #[test]
     fn an_exposed_range_is_a_key_a_port() {

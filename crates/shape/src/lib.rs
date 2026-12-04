@@ -21,7 +21,7 @@ pub mod transfer;
 pub mod units;
 pub mod volume;
 
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
 /// An image id as Docker writes it: the algorithm, `:` and the hex digits
@@ -36,6 +36,24 @@ pub fn without_algorithm(d: &str) -> &str {
     d.strip_prefix("sha256:")
         .or_else(|| d.strip_prefix("sha512:"))
         .unwrap_or(d)
+}
+
+/// A list of strings that Go writes as nil (`null`) when it is empty.
+pub fn null_if_empty(list: &[String]) -> Value {
+    if list.is_empty() {
+        Value::Null
+    } else {
+        json!(list)
+    }
+}
+
+/// A map of strings as a JSON object, `null` when it is empty.
+pub fn string_map_or_null(map: &BTreeMap<String, String>) -> Value {
+    if map.is_empty() {
+        Value::Null
+    } else {
+        string_map(map)
+    }
 }
 
 /// A map of strings as a JSON object.
