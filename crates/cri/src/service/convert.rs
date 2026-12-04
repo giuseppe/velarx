@@ -841,6 +841,8 @@ pub fn container_create_of(
             c.groups_strict =
                 cri::SupplementalGroupsPolicy::try_from(sc.supplemental_groups_policy)
                     == Ok(cri::SupplementalGroupsPolicy::Strict);
+            // (the groups the pod adds come after those of the image, as in CRI-O)
+            c.groups_image_first = true;
             c.group_add = sc
                 .supplemental_groups
                 .iter()
@@ -1973,6 +1975,7 @@ mod tests {
             (c.user.as_str(), c.group_add.clone(), c.groups_strict),
             ("7", vec!["8".to_string()], true)
         );
+        assert!(c.groups_image_first);
         assert!(c.read_only_rootfs && c.security_opt.no_new_privileges && !c.privileged);
         assert_eq!(
             (c.cap_add.clone(), c.cap_drop.clone(), c.cap_ambient.clone()),

@@ -555,6 +555,7 @@ impl Fixture {
             tty: false,
             group_add: Vec::new(),
             groups_strict: false,
+            groups_image_first: false,
             env_has_home: false,
             stdin_open: false,
             console_socket: None,

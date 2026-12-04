@@ -462,6 +462,7 @@ impl ContainerService {
             tty: config.tty,
             group_add: config.group_add.clone(),
             groups_strict: config.groups_strict,
+            groups_image_first: config.groups_image_first,
             env_has_home: config.env.iter().any(|e| e.starts_with("HOME=")),
             stdin_open: config.stdin_open,
             console_socket,

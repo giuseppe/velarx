@@ -960,6 +960,7 @@ impl ContainerService {
             cap_ambient: req.cap_ambient.clone(),
             caps_any_user: req.caps_any_user,
             groups_strict: req.groups_strict,
+            groups_image_first: req.groups_image_first,
             userns_mode,
             userns: userns.mode.clone(),
             userns_path,

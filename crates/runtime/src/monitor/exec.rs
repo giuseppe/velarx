@@ -137,6 +137,7 @@ fn exec_user(
         spec,
         &cfg.group_add,
         cfg.groups_strict,
+        cfg.groups_image_first,
     )
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     Ok((

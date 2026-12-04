@@ -2706,6 +2706,9 @@ type CreateContainerRequest (
 	# those the image's /etc/group gives the user (the CRI's `Strict`
 	# supplemental groups policy)
 	groups_strict: bool,
+	# The groups of the image come before `group_add`, not after (the
+	# order of the CRI's `Merge` supplemental groups policy)
+	groups_image_first: bool,
 	# `--passwd-entry`: the entry added for a user the image lacks
 	passwd_entry: ?string,
 	# `--group-entry`

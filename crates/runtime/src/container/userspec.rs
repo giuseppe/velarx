@@ -342,6 +342,33 @@ fn read_regular(fd: OwnedFd) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// [`resolve_user_groups`], and with `image_first` the groups of the image
+/// come before those of `group_add`, not after (the order of CRI-O and
+/// containerd for the supplemental groups of a pod, which the kubelet's tests
+/// compare).
+pub fn resolve_user_ordered(
+    passwd: &[u8],
+    group: &[u8],
+    user: &str,
+    group_add: &[String],
+    strict: bool,
+    image_first: bool,
+) -> Result<ResolvedUser, UserError> {
+    let mut u = resolve_user_groups(passwd, group, user, group_add, strict)?;
+    if !image_first || strict || group_add.is_empty() {
+        return Ok(u);
+    }
+    let image = resolve_user_groups(passwd, group, user, &[], false)?;
+    let mut gids = image.additional_gids;
+    for g in u.additional_gids.drain(..) {
+        if !gids.contains(&g) {
+            gids.push(g);
+        }
+    }
+    u.additional_gids = gids;
+    Ok(u)
+}
+
 /// Resolve `user` with the files below `root`: what a caller needs from a
 /// root file system and a `--user` string (`--userns=keep-id` passes the
 /// `uid:gid` of the user on the host).
@@ -350,10 +377,11 @@ pub fn resolve_user_in_root(
     user: &str,
     group_add: &[String],
     strict: bool,
+    image_first: bool,
 ) -> Result<ResolvedUser, UserError> {
     let passwd = read_in_root(root, "etc/passwd")?;
     let group = read_in_root(root, "etc/group")?;
-    resolve_user_groups(&passwd, &group, user, group_add, strict)
+    resolve_user_ordered(&passwd, &group, user, group_add, strict, image_first)
 }
 
 #[cfg(test)]
@@ -450,6 +478,25 @@ audio:x:63:\nnum:x:4294967295:alice\n";
         let strict = r("alice", true).additional_gids;
         assert_eq!(strict, [1001, 4242]);
         assert!(merged.len() > strict.len(), "{merged:?}");
+    }
+
+    #[test]
+    fn the_groups_of_the_image_can_come_first() {
+        let add = ["4242".to_string(), "10".to_string()];
+        let r = |first| {
+            resolve_user_ordered(
+                PASSWD.as_bytes(),
+                GROUP.as_bytes(),
+                "alice",
+                &add,
+                false,
+                first,
+            )
+            .unwrap()
+            .additional_gids
+        };
+        assert_eq!(r(false), [1001, 4242, 10]);
+        assert_eq!(r(true), [1001, 10, 4242]);
     }
 
     #[test]
@@ -738,7 +785,7 @@ audio:x:63:\nnum:x:4294967295:alice\n";
         std::fs::create_dir(d.path().join("etc")).unwrap();
         std::fs::write(d.path().join("etc/passwd"), PASSWD).unwrap();
         std::fs::write(d.path().join("etc/group"), GROUP).unwrap();
-        let u = resolve_user_in_root(d.path(), "alice", &[], false).unwrap();
+        let u = resolve_user_in_root(d.path(), "alice", &[], false, false).unwrap();
         assert_eq!(u.uid, 1000);
         // An absolute symlink stays in the root: the host's file is not read.
         std::fs::remove_file(d.path().join("etc/passwd")).unwrap();
@@ -752,7 +799,7 @@ audio:x:63:\nnum:x:4294967295:alice\n";
         std::os::unix::fs::symlink("/etc/nosuch", d.path().join("etc/g3")).unwrap();
         assert!(read_in_root(d.path(), "etc/g3").unwrap().is_empty());
         assert!(matches!(
-            resolve_user_in_root(d.path(), "alice", &[], false),
+            resolve_user_in_root(d.path(), "alice", &[], false, false),
             Err(UserError::NoUser(_))
         ));
         // a loop is an error
@@ -763,7 +810,9 @@ audio:x:63:\nnum:x:4294967295:alice\n";
         ));
         // A missing file is empty: uid 0 still resolves.
         assert_eq!(
-            resolve_user_in_root(d.path(), "0", &[], false).unwrap().uid,
+            resolve_user_in_root(d.path(), "0", &[], false, false)
+                .unwrap()
+                .uid,
             0
         );
         // A symlink inside the root is followed.
@@ -771,7 +820,7 @@ audio:x:63:\nnum:x:4294967295:alice\n";
         std::fs::remove_file(d.path().join("etc/passwd")).unwrap();
         std::os::unix::fs::symlink("/etc/real", d.path().join("etc/passwd")).unwrap();
         assert_eq!(
-            resolve_user_in_root(d.path(), "alice", &[], false)
+            resolve_user_in_root(d.path(), "alice", &[], false, false)
                 .unwrap()
                 .uid,
             1000

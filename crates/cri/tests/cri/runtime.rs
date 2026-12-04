@@ -710,7 +710,7 @@ async fn ambient_capabilities_and_strict_groups() {
     .unwrap();
     let spec = mock.st.lock().unwrap().container_creates[0].clone();
     assert_eq!(spec.cap_ambient, ["NET_BIND_SERVICE"]);
-    assert!(spec.groups_strict);
+    assert!(spec.groups_strict && spec.groups_image_first);
     assert_eq!(spec.group_add, ["5000"]);
     let st = cri
         .status(Request::new(StatusRequest { verbose: false }))

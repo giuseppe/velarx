@@ -285,6 +285,8 @@ pub struct MonitorConfig {
     pub group_add: Vec<String>,
     #[serde(default)]
     pub groups_strict: bool,
+    #[serde(default)]
+    pub groups_image_first: bool,
     /// The environment of the container names a HOME (the image's, `--env`):
     /// else the engine added the home of the container's user, which is not
     /// the home of another user an exec runs as.

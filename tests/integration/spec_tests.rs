@@ -114,9 +114,9 @@ fn the_files_of_the_host_are_not_read() {
     )
     .unwrap();
     // root exists on the host, not in this root file system
-    assert!(resolve_user_in_root(root.path(), "root", &[], false).is_err());
+    assert!(resolve_user_in_root(root.path(), "root", &[], false, false).is_err());
     assert_eq!(
-        resolve_user_in_root(root.path(), "0", &[], false)
+        resolve_user_in_root(root.path(), "0", &[], false, false)
             .unwrap()
             .uid,
         0

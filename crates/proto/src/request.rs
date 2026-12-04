@@ -170,6 +170,10 @@ pub struct CreateContainerRequest {
     /// supplemental groups policy)
     #[serde(default)]
     pub groups_strict: bool,
+    /// The groups of the image come before `group_add`, not after (the
+    /// order of the CRI's `Merge` supplemental groups policy)
+    #[serde(default)]
+    pub groups_image_first: bool,
     /// `--passwd-entry`: the entry added for a user the image lacks
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passwd_entry: Option<String>,
@@ -1144,6 +1148,7 @@ impl Default for CreateContainerRequest {
             group_add: Vec::new(),
             create_command: Vec::new(),
             groups_strict: false,
+            groups_image_first: false,
             passwd_entry: None,
             group_entry: None,
             no_passwd: false,

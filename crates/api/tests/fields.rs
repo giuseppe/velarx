@@ -29,6 +29,7 @@ use std::path::Path;
 const OTHER: &[&str] = &[
     "cap_ambient",
     "groups_strict",
+    "groups_image_first",
     "gpus",
     "pidfile",
     "r_o_paths",

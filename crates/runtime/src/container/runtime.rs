@@ -161,6 +161,9 @@ pub struct ContainerConfig {
     /// image's /etc/group
     #[serde(default)]
     pub groups_strict: bool,
+    /// The groups of the image before `group_add`: see the request
+    #[serde(default)]
+    pub groups_image_first: bool,
     pub userns_mode: UsernsMode,
     /// The user namespace as requested (`auto`, `keep-id`, `container:web`...)
     #[serde(default)]
@@ -903,6 +906,7 @@ impl OciRuntime {
                 &config.user,
                 &config.group_add,
                 config.groups_strict,
+                config.groups_image_first,
             )
             .map_err(|e| RuntimeError::Runtime(e.to_string()))?,
         };
@@ -2769,6 +2773,7 @@ mod tests {
                 cap_ambient: vec![],
                 caps_any_user: false,
                 groups_strict: false,
+                groups_image_first: false,
                 userns_mode: UsernsMode::Host,
                 userns: String::new(),
                 userns_path: None,

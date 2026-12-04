@@ -135,12 +135,13 @@ pub(super) fn resolve_container_user(
     host: Option<&HostUser<'_>>,
 ) -> Result<ContainerUser, crate::container::userspec::UserError> {
     use crate::container::userspec;
-    let user = userspec::resolve_user_groups(
+    let user = userspec::resolve_user_ordered(
         passwd,
         group,
         &config.user,
         &config.group_add,
         config.groups_strict,
+        config.groups_image_first,
     )?;
     let wants_entries =
         !config.user.is_empty() || req.passwd_entry.is_some() || req.group_entry.is_some();
