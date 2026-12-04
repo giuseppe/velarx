@@ -868,6 +868,9 @@ fn seeded_signatures_of_random_areas() {
 fn oracle_der(data: &[u8]) -> Result<(u8, &[u8], &[u8]), DerError> {
     let (&tag, rest) = data.split_first().ok_or(DerError::Truncated)?;
     let (&l, rest) = rest.split_first().ok_or(DerError::Truncated)?;
+    if tag & 0x1f == 0x1f {
+        return Err(DerError::HighTag);
+    }
     let (len, rest) = if l < 0x80 {
         (usize::from(l), rest)
     } else {
@@ -960,7 +963,7 @@ fn der_lengths_of_every_form() {
         (vec![4, 0x83, 0, 0, 2, 7, 8], (4, span(5, 2))),
         (vec![4, 0x84, 0, 0, 0, 2, 7, 8], (4, span(6, 2))),
         (vec![4, 0x81, 0], (4, span(3, 0))),
-        (vec![0x1f, 1, 7], (0x1f, span(2, 1))),
+        (vec![0x1e, 1, 7], (0x1e, span(2, 1))),
     ] {
         assert_eq!(der::element(&data), Ok(want), "{data:02x?}");
     }
@@ -979,6 +982,8 @@ fn der_that_is_refused() {
     for (data, want) in [
         (vec![], DerError::Truncated),
         (vec![4], DerError::Truncated),
+        (vec![0x1f, 1, 7], DerError::HighTag),
+        (vec![0x5f, 0x81, 1, 0], DerError::HighTag),
         (vec![0x30, 0x80, 4, 1, 7, 0, 0], DerError::Indefinite),
         (vec![4, 0x85, 0, 0, 0, 0, 1, 7], DerError::TooLong),
         (vec![4, 0xff, 1], DerError::TooLong),
@@ -1019,6 +1024,10 @@ fn der_sequences_are_read_as_what_fills_them() {
         Err(DerError::Indefinite)
     );
     assert_eq!(der::sequence_items(&[0x31, 0]), Err(DerError::NotSequence));
+    assert_eq!(
+        der::sequence_items(&[0x30, 3, 0x1f, 1, 0]),
+        Err(DerError::HighTag)
+    );
     assert_eq!(
         der::sequence_items(&[0x30, 4, 4, 0]),
         Err(DerError::Truncated)

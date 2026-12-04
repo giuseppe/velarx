@@ -72,7 +72,8 @@
 //!
 //! DER (`der`):
 //!
-//! 11. An element has a one octet tag, and a definite length: short, or long
+//! 11. An element has a one octet tag (the high tag number form is
+//!     refused), and a definite length: short, or long
 //!     with 1 to 4 octets.  The indefinite form (0x80), a long form of more
 //!     than 4 octets, and a length past the end are refused; a long form
 //!     that is not minimal is accepted.  A sequence is read as the elements

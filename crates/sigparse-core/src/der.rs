@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! DER elements and sequences, as far as the extensions of a certificate
-//! need them: a one octet tag, a definite length, nothing else.
+//! need them: a one octet tag (the high tag number form is refused), a
+//! definite length, nothing else.
 
 use crate::Span;
 
@@ -13,6 +14,9 @@ pub enum DerError {
     Indefinite,
     /// A long form of more than 4 octets.
     TooLong,
+    /// A tag whose low five bits are all set: the high tag number form, where
+    /// more octets of tag follow and would be read as the length.
+    HighTag,
     /// An element that is not a sequence (tag 0x30) where one is needed.
     NotSequence,
 }
@@ -22,6 +26,9 @@ pub enum DerError {
 fn element_in(data: &[u8], at: usize, end: usize) -> Result<(u8, Span), DerError> {
     if end - at < 2 {
         return Err(DerError::Truncated);
+    }
+    if data[at] & 0x1f == 0x1f {
+        return Err(DerError::HighTag);
     }
     let first = data[at + 1];
     let mut len = usize::from(first);

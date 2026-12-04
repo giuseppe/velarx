@@ -1378,9 +1378,9 @@ pub(crate) mod tests {
         assert_eq!(der(&[4, 0x82, 0, 2, 7, 8]).unwrap().1, [7, 8]);
         assert_eq!(der(&[4, 0x84, 0, 0, 0, 2, 7, 8]).unwrap().1, [7, 8]);
         assert_eq!(der(&[4, 0x81, 0]).unwrap().1, [] as [u8; 0]);
-        // the tag is one octet, whatever it is
-        assert_eq!(der(&[0x1f, 1, 7]).unwrap(), (0x1f, &[7][..], &[][..]));
-        assert_eq!(der(&[0xff, 1, 7]).unwrap().0, 0xff);
+        // the tag is one octet, whatever its class and its number (below 31)
+        assert_eq!(der(&[0x1e, 1, 7]).unwrap(), (0x1e, &[7][..], &[][..]));
+        assert_eq!(der(&[0xfe, 1, 7]).unwrap().0, 0xfe);
     }
 
     #[test]
@@ -1392,6 +1392,9 @@ pub(crate) mod tests {
             // indefinite
             &[0x30, 0x80, 4, 1, 7, 0, 0],
             &[0x30, 0x80],
+            // the high tag number form, whose next octets are not a length
+            &[0x1f, 1, 7],
+            &[0xff, 1, 7],
             // more octets of length than 4, with leading zeros too
             &[4, 0x85, 0, 0, 0, 0, 1, 7],
             &[4, 0xff, 1],
