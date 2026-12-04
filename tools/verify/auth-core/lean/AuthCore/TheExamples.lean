@@ -13,6 +13,15 @@ open Aeneas Aeneas.Std
 /-- **`WorkedExamples`**. -/
 theorem worked_examples : WorkedExamples := by
   unfold WorkedExamples
+  have lits : Ascii "a" = [97#u8] ∧ Ascii "ab" = [97#u8, 98#u8] ∧
+      Ascii "a/n" = [97#u8, Slash, 110#u8] ∧ Ascii "n/x" = [110#u8, Slash, 120#u8] ∧
+      Ascii "nx" = [110#u8, 120#u8] ∧ Ascii "/v1/" = [Slash, 118#u8, 49#u8, Slash] ∧
+      Ascii "HTTPS" = [72#u8, 84#u8, 84#u8, 80#u8, 83#u8] ∧ Ascii "a/b" = [97#u8, Slash, 98#u8] ∧
+      Ascii "S3" = [83#u8, 51#u8] ∧ Ascii "s3" = [115#u8, 51#u8] ∧
+      Ascii "B/K" = [66#u8, Slash, 75#u8] ∧ Ascii "b/K" = [98#u8, Slash, 75#u8] ∧
+      Ascii "/" = [Slash] := by decide
+  obtain ⟨a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13⟩ := lits
+  simp only [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13]
   have a_plain : HubOf [97#u8] = [97#u8] := by unfold HubOf; simp only [show ¬ ([97#u8] = HubIndex ∨ [97#u8] = HubRegistry) by decide, ↓reduceIte]
   have ab_plain : HubOf [97#u8, 98#u8] = [97#u8, 98#u8] := by unfold HubOf; simp only [show ¬ ([97#u8, 98#u8] = HubIndex ∨ [97#u8, 98#u8] = HubRegistry) by decide, ↓reduceIte]
   refine ⟨by decide, by decide, by decide, ?_, ?_, ?_, ?_, ?_, ?_, ?_, by decide, by decide, by decide,

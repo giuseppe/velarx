@@ -134,19 +134,17 @@ def Question : Std.U8 := 63#u8
 /-- The byte `#`. -/
 def Hash : Std.U8 := 35#u8
 
+/-- The bytes of a piece of text of plain characters, for example `Ascii "docker.io"`. -/
+def Ascii (text : String) : Bytes := text.toList.map fun c => ⟨BitVec.ofNat 8 c.toNat⟩
+
 /-- The bytes of `docker.io`, the one name of the Hub. -/
-def HubName : Bytes :=
-  [100#u8, 111#u8, 99#u8, 107#u8, 101#u8, 114#u8, 46#u8, 105#u8, 111#u8]
+def HubName : Bytes := Ascii "docker.io"
 
 /-- The bytes of `index.docker.io`, a name of the Hub. -/
-def HubIndex : Bytes :=
-  [105#u8, 110#u8, 100#u8, 101#u8, 120#u8, 46#u8, 100#u8, 111#u8, 99#u8, 107#u8, 101#u8, 114#u8,
-    46#u8, 105#u8, 111#u8]
+def HubIndex : Bytes := Ascii "index.docker.io"
 
 /-- The bytes of `registry-1.docker.io`, a name of the Hub. -/
-def HubRegistry : Bytes :=
-  [114#u8, 101#u8, 103#u8, 105#u8, 115#u8, 116#u8, 114#u8, 121#u8, 45#u8, 49#u8, 46#u8, 100#u8,
-    111#u8, 99#u8, 107#u8, 101#u8, 114#u8, 46#u8, 105#u8, 111#u8]
+def HubRegistry : Bytes := Ascii "registry-1.docker.io"
 
 /-- The bytes `://`. -/
 def SchemeEnd : Bytes := [Colon, Slash, Slash]
@@ -359,24 +357,22 @@ keep their `://`. -/
 def WorkedExamples : Prop :=
   -- the Hub, under its one name, in the key and in the host
   Normalized (HubIndex ++ [Slash]) = HubName ∧
-  Normalized (Https ++ SchemeEnd ++ HubIndex ++ [Slash, 118#u8, 49#u8, Slash]) = HubName ∧
+  Normalized (Https ++ SchemeEnd ++ HubIndex ++ Ascii "/v1/") = HubName ∧
   -- a web key in capitals is its host
-  Normalized ([72#u8, 84#u8, 84#u8, 80#u8, 83#u8] ++ SchemeEnd ++ [97#u8, Slash, 98#u8]) =
-    [97#u8] ∧
+  Normalized (Ascii "HTTPS" ++ SchemeEnd ++ Ascii "a/b") = Ascii "a" ∧
   -- a key is for its host, and a path by whole components
-  Matches [97#u8] [97#u8] [] ∧
-  ¬ Matches [97#u8] [97#u8, 98#u8] [] ∧
-  ¬ Matches [97#u8, 98#u8] [97#u8] [] ∧
-  Matches [97#u8, Slash, 110#u8] [97#u8] [110#u8, Slash, 120#u8] ∧
-  ¬ Matches [97#u8, Slash, 110#u8] [97#u8] [110#u8, 120#u8] ∧
-  ¬ Matches [97#u8, Slash, 110#u8] [97#u8] [] ∧
+  Matches (Ascii "a") (Ascii "a") [] ∧
+  ¬ Matches (Ascii "a") (Ascii "ab") [] ∧
+  ¬ Matches (Ascii "ab") (Ascii "a") [] ∧
+  Matches (Ascii "a/n") (Ascii "a") (Ascii "n/x") ∧
+  ¬ Matches (Ascii "a/n") (Ascii "a") (Ascii "nx") ∧
+  ¬ Matches (Ascii "a/n") (Ascii "a") [] ∧
   Matches HubName HubIndex [] ∧
   -- another scheme: lower case up to the authority, the path as written; `s3://` keeps its `://`
-  Normalized [83#u8, 51#u8] = [83#u8, 51#u8] ∧
-  Normalized ([83#u8, 51#u8] ++ SchemeEnd ++ [66#u8, Slash, 75#u8]) =
-    [115#u8, 51#u8] ++ SchemeEnd ++ [98#u8, Slash, 75#u8] ∧
-  Normalized ([115#u8, 51#u8] ++ SchemeEnd) = [115#u8, 51#u8] ++ SchemeEnd ∧
-  Normalized ([115#u8, 51#u8] ++ SchemeEnd ++ [Slash]) = [115#u8, 51#u8] ++ SchemeEnd
+  Normalized (Ascii "S3") = Ascii "S3" ∧
+  Normalized (Ascii "S3" ++ SchemeEnd ++ Ascii "B/K") = Ascii "s3" ++ SchemeEnd ++ Ascii "b/K" ∧
+  Normalized (Ascii "s3" ++ SchemeEnd) = Ascii "s3" ++ SchemeEnd ∧
+  Normalized (Ascii "s3" ++ SchemeEnd ++ Ascii "/") = Ascii "s3" ++ SchemeEnd
 
 end
 

@@ -45,6 +45,7 @@ theorem hub_is_the_name : HUB.val = HubName := by
       exact first (is_b.mpr (by rw [h]; rfl))
     simp only [is_c, literal_bytes]
     simp [not_first, HubRegistry]
+    exact Iff.rfl
 
 /-- **`registry`** is `HubOf` of the host: `docker.io` for the three names of the Hub, the host
 itself for any other. -/

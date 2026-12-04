@@ -326,7 +326,7 @@ theorem plain_twice (key : Bytes) (no_scheme : SchemeSplit key = none) :
       (no_scheme_after_no_colon HubName D (by decide) no_scheme_D)
       (last HubName hub_no_slash (fun _ a x is_l => by
         have := congrArg List.getLast? is_l
-        simp [HubName] at this
+        simp [HubName, Ascii] at this
         rw [← this]
         decide))
       (by
