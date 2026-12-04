@@ -166,6 +166,8 @@ pub(crate) struct PullArgs {
     pub target: Option<PullTarget>,
     /// `source` names an artifact: it goes to the artifact store
     pub artifact: bool,
+    /// `source` goes to the artifact store when its manifest is an artifact
+    pub or_artifact: bool,
     /// A short name is Docker Hub's when `[api] compat_api_enforce_docker_hub` says so
     /// (Docker's clients mean it), not of the search registries
     pub docker_hub: bool,
@@ -225,6 +227,7 @@ pub(crate) async fn pull_images(
         source,
         target,
         artifact,
+        or_artifact,
         docker_hub,
         policy,
         all_tags,
@@ -372,6 +375,34 @@ pub(crate) async fn pull_images(
     };
     let results = match pulled.await {
         Ok(r) => r,
+        // (the manifest the pull fetched is an artifact's: its blobs only)
+        Err(velarx_types::ImageError::Artifact {
+            reference: found,
+            digest,
+            manifest,
+        }) if or_artifact => {
+            let digest = digest
+                .parse()
+                .map_err(|e: velarx_types::digest::DigestError| {
+                    ApiError::internal(e.to_string())
+                })?;
+            let id = super::super::artifacts::store_fetched_of(
+                state,
+                &found,
+                (&manifest, digest),
+                tls_verify,
+                &opts.access,
+            )
+            .await?;
+            return Ok(PullDone {
+                images: vec![velarx_proto::workload::PulledImage {
+                    id,
+                    names: Vec::new(),
+                }],
+                stats: None,
+                present: false,
+            });
+        }
         Err(e) => {
             let msg = e.to_string();
             pull_error(state, &reference, &msg);

@@ -675,6 +675,7 @@ async fn do_pull(call: Call, reference: String, compat: bool) -> ApiResult {
         source: reference.clone(),
         source_fd: None,
         artifact: false,
+        or_artifact: false,
         docker_hub: compat,
         policy,
         all_tags,

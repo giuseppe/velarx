@@ -3830,6 +3830,7 @@ mod service {
                     source: spec.source,
                     target,
                     artifact: spec.artifact,
+                    or_artifact: spec.or_artifact,
                     docker_hub: spec.docker_hub,
                     policy: spec.policy,
                     all_tags: spec.all_tags,

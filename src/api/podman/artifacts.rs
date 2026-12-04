@@ -19,7 +19,9 @@ impl From<ArtifactError> for ApiError {
             ArtifactError::NotFound(_) => ApiError::not_found(e.to_string()),
             ArtifactError::AlreadyExists(_) => ApiError::conflict(e.to_string()),
             ArtifactError::Invalid(_) => ApiError::bad_request(e.to_string()),
-            ArtifactError::Io(_) => ApiError::internal(e.to_string()),
+            ArtifactError::Io(_) | ArtifactError::MissingBlob(_) => {
+                ApiError::internal(e.to_string())
+            }
         }
     }
 }
@@ -311,6 +313,29 @@ pub(crate) async fn pull_of(
     )
     .await
     .map_err(ApiError::from)?;
+    state.podman.events.emit(Event::new(
+        EventKind::Artifact,
+        "pull",
+        &digest.to_string(),
+        name,
+    ));
+    Ok(digest.to_string())
+}
+
+/// Keep an artifact whose manifest a pull fetched: its digest.
+pub(crate) async fn store_fetched_of(
+    state: &AppState,
+    name: &str,
+    manifest: (&[u8], velarx_types::digest::Digest),
+    tls_verify: bool,
+    access: &velarx_registry::auth::RegistryAccess,
+) -> ApiResult<String> {
+    let s = store(state).await?;
+    let digest = state
+        .image_service
+        .store_oci_artifact(s, name, tls_verify, access, manifest)
+        .await
+        .map_err(ApiError::from)?;
     state.podman.events.emit(Event::new(
         EventKind::Artifact,
         "pull",

@@ -2303,3 +2303,217 @@ async fn test_a_whole_blob_that_is_not_the_one_asked_for() {
     assert!(err.to_string().contains("sha256"), "{err}");
     assert_eq!(e.staged_leftovers(), 0);
 }
+
+/// A pull of an image asks the registry for its manifest once, and a pull of
+/// an artifact stops at that manifest, which the artifact store then uses
+/// (it asks again for the blobs only).
+#[tokio::test]
+async fn a_pull_asks_for_the_manifest_once_whether_it_is_an_image_or_an_artifact() {
+    let e = env().await;
+    let layer = build_chunked(&sample());
+    e.publish(&[&layer], &[ZSTD]);
+    e.pull().await.unwrap();
+    assert_eq!(e.reg.logged("GET-MANIFEST"), 1, "an image");
+
+    let e = env().await;
+    let file = b"hello artifact".to_vec();
+    let file_digest = sha(&file);
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "artifactType": "application/x-test",
+        "config": {"mediaType": "application/vnd.oci.empty.v1+json",
+                   "digest": velarx_core::services::artifact::EMPTY_DIGEST, "size": 2, "data": "e30="},
+        "layers": [{"mediaType": "text/plain", "digest": file_digest, "size": file.len(),
+                    "annotations": {"org.opencontainers.image.title": "a.txt"}}],
+    })
+    .to_string();
+    let manifest_digest = sha(manifest.as_bytes());
+    {
+        let mut blobs = e.reg.blobs.lock().unwrap();
+        blobs.insert(file_digest.to_string(), file);
+        blobs.insert("manifest:latest".into(), manifest.clone().into_bytes());
+    }
+    let velarx_types::ImageError::Artifact {
+        reference,
+        digest,
+        manifest: fetched,
+    } = e.pull().await.unwrap_err()
+    else {
+        panic!("the pull of an artifact is not an image");
+    };
+    assert_eq!(digest, manifest_digest.to_string());
+    assert_eq!(fetched, manifest.as_bytes());
+    assert_eq!(
+        e.reg.logged("GET-MANIFEST"),
+        1,
+        "an artifact: the pull's own"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(
+        velarx_core::services::artifact::ArtifactStore::open(dir.path()).unwrap(),
+    );
+    let kept = e
+        .service
+        .store_oci_artifact(
+            store.clone(),
+            &reference,
+            false,
+            &Default::default(),
+            (&fetched, manifest_digest),
+        )
+        .await
+        .unwrap();
+    assert_eq!(kept, manifest_digest);
+    assert_eq!(e.reg.logged("GET-MANIFEST"), 1, "kept without asking again");
+    assert_eq!(store.get(&reference).unwrap().digest, manifest_digest);
+}
+
+/// An index of artifacts, one per platform (as `ghcr.io/cri-o/bundle`), is
+/// pulled as the artifact of the platform of the host.
+#[tokio::test]
+async fn an_index_of_artifacts_is_the_artifact_of_the_platform_of_the_host() {
+    let e = env().await;
+    let host = velarx_registry::target::host_arch();
+    let other = if host == "arm64" { "amd64" } else { "arm64" };
+    let artifact = |data: &str| {
+        serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "artifactType": "application/x-test",
+            "config": {"mediaType": "application/vnd.oci.empty.v1+json",
+                       "digest": velarx_core::services::artifact::EMPTY_DIGEST, "size": 2, "data": "e30="},
+            "layers": [{"mediaType": "text/plain", "digest": sha(data.as_bytes()), "size": data.len(),
+                        "annotations": {"org.opencontainers.image.title": "bin/tool"}}],
+        })
+        .to_string()
+    };
+    let (mine, theirs) = (artifact("for the host"), artifact("for the other"));
+    let (mine_digest, theirs_digest) = (sha(mine.as_bytes()), sha(theirs.as_bytes()));
+    let instance = |digest: &Digest, text: &str, arch: &str| {
+        serde_json::json!({
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "digest": digest, "size": text.len(),
+            "artifactType": "application/x-test",
+            "platform": {"architecture": arch, "os": "linux"},
+        })
+    };
+    let index = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            instance(&theirs_digest, &theirs, other),
+            instance(&mine_digest, &mine, host),
+        ],
+    });
+    {
+        let mut blobs = e.reg.blobs.lock().unwrap();
+        blobs.insert("manifest:latest".into(), index.to_string().into_bytes());
+        blobs.insert(format!("manifest:{mine_digest}"), mine.clone().into_bytes());
+        blobs.insert(format!("manifest:{theirs_digest}"), theirs.into_bytes());
+    }
+    e.reg.manifest_types.lock().unwrap().insert(
+        "latest".into(),
+        "application/vnd.oci.image.index.v1+json".into(),
+    );
+    let velarx_types::ImageError::Artifact {
+        digest, manifest, ..
+    } = e.pull().await.unwrap_err()
+    else {
+        panic!("the pull of an index of artifacts is not an image");
+    };
+    assert_eq!(digest, mine_digest.to_string());
+    assert_eq!(manifest, mine.as_bytes());
+}
+
+/// The removal of a name collects the blobs no manifest names: one that a pull
+/// found in the store and skipped, while it fetched another, is gone before
+/// the manifest is kept.  The manifest is not kept without it: the blob is
+/// fetched again.
+#[tokio::test]
+async fn a_blob_collected_while_an_artifact_is_pulled_is_fetched_again() {
+    use velarx_core::services::artifact::{ArtifactStore, EMPTY_DIGEST};
+    let e = env().await;
+    let (shared, fresh) = (b"shared blob".to_vec(), b"fresh blob".to_vec());
+    let (shared_digest, fresh_digest) = (sha(&shared), sha(&fresh));
+    let manifest = |layers: &[(&Digest, usize, &str)]| {
+        let layers: Vec<_> = layers
+            .iter()
+            .map(|(d, size, title)| {
+                serde_json::json!({"mediaType": "text/plain", "digest": d, "size": size,
+                    "annotations": {"org.opencontainers.image.title": title}})
+            })
+            .collect();
+        serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "artifactType": "application/x-test",
+            "config": {"mediaType": "application/vnd.oci.empty.v1+json",
+                       "digest": EMPTY_DIGEST, "size": 2, "data": "e30="},
+            "layers": layers,
+        })
+        .to_string()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(ArtifactStore::open(dir.path()).unwrap());
+    // the artifact the garbage collection removes, which has the shared blob
+    let w = store.begin_blob().unwrap();
+    std::io::Write::write_all(&mut w.file(), &shared).unwrap();
+    store.finish_blob(w, &shared_digest).unwrap();
+    let old = manifest(&[(&shared_digest, shared.len(), "a")]);
+    store
+        .put_pulled(
+            "localhost/other/model:v1",
+            &sha(old.as_bytes()),
+            old.as_bytes(),
+        )
+        .unwrap();
+    // the artifact that is pulled: the shared blob and a new one
+    let new = manifest(&[
+        (&shared_digest, shared.len(), "a"),
+        (&fresh_digest, fresh.len(), "b"),
+    ]);
+    let new_digest = sha(new.as_bytes());
+    {
+        let mut blobs = e.reg.blobs.lock().unwrap();
+        blobs.insert(shared_digest.to_string(), shared);
+        blobs.insert(fresh_digest.to_string(), fresh);
+        blobs.insert("manifest:latest".into(), new.clone().into_bytes());
+    }
+    // the request of the new blob waits for a second arrival, which is the
+    // removal's
+    e.reg
+        .rendezvous
+        .store(2, std::sync::atomic::Ordering::SeqCst);
+    let reference = format!("{}/test:latest", e.host);
+    let mut arrived = e.reg.arrived.subscribe();
+    let access = Default::default();
+    let (kept, ()) = tokio::join!(
+        e.service.store_oci_artifact(
+            store.clone(),
+            &reference,
+            false,
+            &access,
+            (new.as_bytes(), new_digest),
+        ),
+        async {
+            arrived.wait_for(|n| *n >= 1).await.unwrap();
+            let s = store.clone();
+            tokio::task::spawn_blocking(move || s.remove("localhost/other/model:v1"))
+                .await
+                .unwrap()
+                .unwrap();
+            e.reg.arrived.send_modify(|n| *n += 1);
+        }
+    );
+    assert_eq!(kept.unwrap(), new_digest);
+    for d in [&shared_digest, &fresh_digest] {
+        assert!(store.has_blob(d), "{d} is in the store");
+    }
+    assert_eq!(
+        e.reg.hits.lock().unwrap()[&shared_digest],
+        1,
+        "fetched again"
+    );
+    assert_eq!(store.get(&reference).unwrap().digest, new_digest);
+}

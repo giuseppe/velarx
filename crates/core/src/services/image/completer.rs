@@ -822,6 +822,7 @@ fn class_of(e: &ImageError) -> Class {
         | E::ReadOnly(_)
         | E::DockerFormat(_)
         | E::NotLazy { .. }
+        | E::Artifact { .. }
         | E::TooManyLayers { .. }
         | E::NoOpenFiles { .. } => Class::Fatal,
         E::Io(io) if no_room(io) => Class::NoSpace,

@@ -34,6 +34,10 @@ pub enum ArtifactError {
     AlreadyExists(String),
     #[error("{0}")]
     Invalid(String),
+    /// A blob of a manifest that is not in the store (a garbage collection
+    /// removed it after it was fetched, or never was)
+    #[error("the blob {0} is not in the store")]
+    MissingBlob(Digest),
     #[error("artifact store: {0}")]
     Io(#[from] io::Error),
 }
@@ -552,23 +556,30 @@ impl ArtifactStore {
     }
 
     /// Keep the manifest `bytes` (pulled; it must have `digest`) and the
-    /// blobs it names, which must be in the store, as `name`.
+    /// blobs it names, which must be in the store (its configuration too,
+    /// unless the manifest holds it), as `name`.  The blobs are looked for
+    /// under the lock that the removal of a name, which collects the blobs
+    /// no manifest names, takes: they cannot go between the look and the
+    /// name.
     pub fn put_pulled(&self, name: &str, digest: &Digest, bytes: &[u8]) -> ArtifactResult<Digest> {
         let name = normalize_name(name)?;
         let manifest: Value = serde_json::from_slice(bytes)
             .map_err(|e| ArtifactError::Invalid(format!("the manifest of {name}: {e}")))?;
-        for l in manifest["layers"].as_array().into_iter().flatten() {
+        let config = &manifest["config"];
+        let config = (config.is_object() && config.get("data").is_none()).then_some(config);
+        let _lock = self.lock(true)?;
+        for l in config
+            .into_iter()
+            .chain(manifest["layers"].as_array().into_iter().flatten())
+        {
             let text = l["digest"].as_str().unwrap_or_default();
             let d: Digest = text
                 .parse()
                 .map_err(|e| ArtifactError::Invalid(format!("the manifest of {name}: {e}")))?;
             if !self.blob_path(&d)?.exists() {
-                return Err(ArtifactError::Invalid(format!(
-                    "the blob {d} of {name} is not in the store"
-                )));
+                return Err(ArtifactError::MissingBlob(d));
             }
         }
-        let _lock = self.lock(true)?;
         let got = self.set_entry(&name, bytes, digest.alg())?;
         if got != *digest {
             return Err(ArtifactError::Invalid(format!(

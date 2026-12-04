@@ -783,7 +783,9 @@ impl ImageService {
                     return Ok(done);
                 }
                 // (the image was found: it is not another candidate's)
-                Err(e @ ImageError::NotLazy { .. }) => return Err(e),
+                Err(e @ (ImageError::NotLazy { .. } | ImageError::Artifact { .. })) => {
+                    return Err(e)
+                }
                 Err(e) => {
                     debug!("Cannot pull {candidate}: {e}");
                     tried.push(&candidate, e);

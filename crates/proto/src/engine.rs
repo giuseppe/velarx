@@ -816,6 +816,10 @@ pub struct PullSpec {
     /// An artifact, into the artifact store
     #[serde(default)]
     pub artifact: bool,
+    /// A reference whose manifest is an OCI artifact (not an image) goes
+    /// into the artifact store; the kubelet does not say which it wants
+    #[serde(default)]
+    pub or_artifact: bool,
     /// A short name is Docker Hub's when `[api] compat_api_enforce_docker_hub`
     /// says so (as Docker's clients mean it), not of the search registries
     pub docker_hub: bool,

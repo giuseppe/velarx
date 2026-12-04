@@ -1249,6 +1249,13 @@ impl ImageService {
             .manifest_raw(&fetched_ref, platform.as_ref(), Some(&stored))
             .await?;
         velarx_base::trace::point("pull manifest");
+        if !velarx_types::oci::is_image_config(&manifest.config.media_type) {
+            return Err(ImageError::Artifact {
+                reference: reference.to_string(),
+                digest: manifest_digest.to_string(),
+                manifest: manifest_bytes.to_vec(),
+            });
+        }
         // the policy, before anything else of the image is read
         let signatures = self
             .verify_signatures(

@@ -198,3 +198,30 @@ mod tests {
         assert!(order.windows(2).all(|w| w[0] < w[1]), "{text}");
     }
 }
+
+/// Whether `media_type` is the configuration of an image (OCI, or Docker's
+/// schema 2); any other configuration type, or the empty one, makes a
+/// manifest an OCI artifact.
+pub fn is_image_config(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "application/vnd.oci.image.config.v1+json"
+            | "application/vnd.docker.container.image.v1+json"
+    )
+}
+
+#[cfg(test)]
+mod image_config_tests {
+    use super::is_image_config;
+
+    #[test]
+    fn only_the_configurations_of_images_are_image_configs() {
+        assert!(is_image_config("application/vnd.oci.image.config.v1+json"));
+        assert!(is_image_config(
+            "application/vnd.docker.container.image.v1+json"
+        ));
+        assert!(!is_image_config("application/vnd.oci.empty.v1+json"));
+        assert!(!is_image_config("application/vnd.cncf.helm.config.v1+json"));
+        assert!(!is_image_config(""));
+    }
+}

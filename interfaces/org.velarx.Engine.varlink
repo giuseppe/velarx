@@ -505,6 +505,9 @@ type PullSpec (
 	source_fd: ?int,
 	# An artifact, into the artifact store
 	artifact: bool,
+	# A reference whose manifest is an OCI artifact (not an image) goes
+	# into the artifact store; the kubelet does not say which it wants
+	or_artifact: bool,
 	# A short name is Docker Hub's when `[api] compat_api_enforce_docker_hub`
 	# says so (as Docker's clients mean it), not of the search registries
 	docker_hub: bool,

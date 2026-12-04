@@ -19,6 +19,18 @@ fn store_error(e: ArtifactError) -> ImageError {
     }
 }
 
+/// The reference of a pull of an artifact: a tag, checked.
+fn artifact_reference(reference: &str) -> ImageResult<ImageReference> {
+    let image_ref = ImageReference::parse(reference)?;
+    if image_ref.digest.is_some() {
+        return Err(ImageError::Registry(format!(
+            "{reference}: an artifact is pulled by its tag"
+        )));
+    }
+    image_ref.validate()?;
+    Ok(image_ref)
+}
+
 /// The descriptors of the blobs a manifest needs: its config (unless the
 /// manifest carries it as data) and its layers.
 fn blobs_of(manifest: &Value) -> ImageResult<Vec<(Digest, u64)>> {
@@ -55,20 +67,31 @@ impl ImageService {
         tls_verify: bool,
         access: &velarx_registry::auth::RegistryAccess,
     ) -> ImageResult<Digest> {
-        let image_ref = ImageReference::parse(reference)?;
-        if image_ref.digest.is_some() {
-            return Err(ImageError::Registry(format!(
-                "{reference}: an artifact is pulled by its tag"
-            )));
-        }
-        image_ref.validate()?;
+        let image_ref = artifact_reference(reference)?;
         self.check_policy(&image_ref)?;
-        let name = normalize_name(reference).map_err(store_error)?;
-        image_ref.validate()?;
         let net = self.inspect_net(&image_ref, tls_verify, access)?;
         let tag = image_ref.tag.clone().unwrap_or_else(|| "latest".into());
         let (bytes, digest) = net.manifest_top(&tag).await?;
-        let manifest: Value = serde_json::from_slice(&bytes)?;
+        self.store_oci_artifact(store, reference, tls_verify, access, (&bytes, digest))
+            .await
+    }
+
+    /// [`pull_oci_artifact`](Self::pull_oci_artifact) of a manifest that a
+    /// pull already fetched (`ImageError::Artifact`): only its blobs are
+    /// fetched.
+    pub async fn store_oci_artifact(
+        &self,
+        store: Arc<ArtifactStore>,
+        reference: &str,
+        tls_verify: bool,
+        access: &velarx_registry::auth::RegistryAccess,
+        (bytes, digest): (&[u8], Digest),
+    ) -> ImageResult<Digest> {
+        let image_ref = artifact_reference(reference)?;
+        self.check_policy(&image_ref)?;
+        let name = normalize_name(reference).map_err(store_error)?;
+        let net = self.inspect_net(&image_ref, tls_verify, access)?;
+        let manifest: Value = serde_json::from_slice(bytes)?;
         let media_type = manifest["mediaType"].as_str().unwrap_or_default();
         if manifest.get("manifests").is_some()
             || media_type.contains("index")
@@ -78,29 +101,39 @@ impl ImageService {
                 "{reference} is an index: artifacts are single manifests"
             )));
         }
-        for (blob, size) in blobs_of(&manifest)? {
-            if store.has_blob(&blob) {
-                continue;
-            }
-            let w = {
+        // (a name removed meanwhile collects the blobs no manifest names,
+        // among them one that was found in the store: the commit says so,
+        // and the blob is fetched again, once)
+        for attempt in 0..2 {
+            for (blob, size) in blobs_of(&manifest)? {
+                if store.has_blob(&blob) {
+                    continue;
+                }
+                let w = {
+                    let s = store.clone();
+                    tokio::task::spawn_blocking(move || s.begin_blob())
+                        .await
+                        .map_err(std::io::Error::other)?
+                        .map_err(store_error)?
+                };
+                net.blob(&blob, size, w.file()).await?;
                 let s = store.clone();
-                tokio::task::spawn_blocking(move || s.begin_blob())
+                tokio::task::spawn_blocking(move || s.finish_blob(w, &blob))
                     .await
                     .map_err(std::io::Error::other)?
-                    .map_err(store_error)?
-            };
-            net.blob(&blob, size, w.file()).await?;
+                    .map_err(store_error)?;
+            }
             let s = store.clone();
-            tokio::task::spawn_blocking(move || s.finish_blob(w, &blob))
+            let (name, bytes) = (name.clone(), bytes.to_vec());
+            match tokio::task::spawn_blocking(move || s.put_pulled(&name, &digest, &bytes))
                 .await
                 .map_err(std::io::Error::other)?
-                .map_err(store_error)?;
+            {
+                Err(ArtifactError::MissingBlob(_)) if attempt == 0 => {}
+                done => return done.map_err(store_error),
+            }
         }
-        let s = store.clone();
-        tokio::task::spawn_blocking(move || s.put_pulled(&name, &digest, &bytes))
-            .await
-            .map_err(std::io::Error::other)?
-            .map_err(store_error)
+        unreachable!("the second attempt returns")
     }
 
     /// Push the artifact `name` of `store` to `destination` (else its own

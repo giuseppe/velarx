@@ -32,6 +32,15 @@ pub enum ImageError {
         object: Option<String>,
         failure: Failure,
     },
+    /// The reference names an OCI artifact, not an image (its configuration
+    /// is not an image configuration): the manifest as the registry served
+    /// it, for a caller that takes artifacts too.
+    #[error("{} is an OCI artifact, not an image", printable(.reference))]
+    Artifact {
+        reference: String,
+        digest: String,
+        manifest: Vec<u8>,
+    },
     #[error("manifest error: {}", printable(.0))]
     Manifest(String),
     #[error("layer error: {}", printable(.0))]
