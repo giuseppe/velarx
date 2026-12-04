@@ -18,6 +18,8 @@ example : SigparseCore.DerElementAlwaysReturns :=
   SigparseCore.der_element_always_returns
 example : SigparseCore.DerElementIsAcceptedExactlyWhenItIsWellFormed :=
   SigparseCore.der_element_is_accepted_exactly_when_it_is_well_formed
+example : SigparseCore.AHighTagNumberIsRefused :=
+  SigparseCore.a_high_tag_number_is_refused
 example : SigparseCore.AnAcceptedDerElementIsDefiniteAndInside :=
   SigparseCore.an_accepted_der_element_is_definite_and_inside
 example : SigparseCore.SequenceItemsAlwaysReturns :=
@@ -32,6 +34,12 @@ example : SigparseCore.AcceptedPacketSpansAreInsideTheInput :=
   SigparseCore.accepted_packet_spans_are_inside_the_input
 example : SigparseCore.AcceptedPacketsAreNoMoreThanTheLimit :=
   SigparseCore.accepted_packets_are_no_more_than_the_limit
+example : SigparseCore.OldLengthIsTheRfcLength :=
+  SigparseCore.old_length_is_the_rfc_length
+example : SigparseCore.PieceLengthIsTheRfcLength :=
+  SigparseCore.piece_length_is_the_rfc_length
+example : SigparseCore.AcceptedPacketsAreDecodedByTheirHeaders :=
+  SigparseCore.accepted_packets_are_decoded_by_their_headers
 example : SigparseCore.EmptyDataIsAccepted :=
   SigparseCore.empty_data_is_accepted
 example : SigparseCore.SignatureAlwaysReturns :=
@@ -69,6 +77,7 @@ example : SigparseCore.SimplePacketsAreAccepted :=
 
 #proved SigparseCore.der_element_always_returns
 #proved SigparseCore.der_element_is_accepted_exactly_when_it_is_well_formed
+#proved SigparseCore.a_high_tag_number_is_refused
 #proved SigparseCore.an_accepted_der_element_is_definite_and_inside
 #proved SigparseCore.sequence_items_always_returns
 #proved SigparseCore.accepted_sequence_items_fill_the_sequence
@@ -76,6 +85,9 @@ example : SigparseCore.SimplePacketsAreAccepted :=
 #proved SigparseCore.accepted_packets_cover_the_input
 #proved SigparseCore.accepted_packet_spans_are_inside_the_input
 #proved SigparseCore.accepted_packets_are_no_more_than_the_limit
+#proved SigparseCore.old_length_is_the_rfc_length
+#proved SigparseCore.piece_length_is_the_rfc_length
+#proved SigparseCore.accepted_packets_are_decoded_by_their_headers
 #proved SigparseCore.empty_data_is_accepted
 #proved SigparseCore.signature_always_returns
 #proved SigparseCore.accepted_signature_is_laid_out_like_version_4

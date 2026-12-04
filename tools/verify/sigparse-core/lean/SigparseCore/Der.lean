@@ -22,16 +22,18 @@ theorem low_bits_of_a_byte (x : Nat) (byte : x < 256) (top : 128 ≤ x) : x &&& 
 
 /-- A length of one byte: the content is the `first` bytes after the two header bytes, if they fit
 before `stop`. -/
-theorem der_content_short (bytes : List Std.U8) (start stop : Nat) (first : Std.U8)
+theorem der_content_short (bytes : List Std.U8) (start stop : Nat) (tag first : Std.U8)
+    (is_tag : bytes[start]? = some tag) (plain : tag.val % 32 ≠ 31)
     (is_first : bytes[start + 1]? = some first) (header : start + 2 ≤ stop)
     (short : first.val < 128) :
     DerContent bytes start stop =
       if start + 2 + first.val ≤ stop then some (start + 2, first.val) else none := by
-  simp [DerContent, is_first, short, show ¬ stop < start + 2 by omega]
+  simp [DerContent, is_tag, is_first, plain, short, show ¬ stop < start + 2 by omega]
 
 /-- A length of 1 to 4 bytes after the first: the content is that many bytes after them, if they fit
 before `stop`. -/
-theorem der_content_long (bytes : List Std.U8) (start stop : Nat) (first : Std.U8)
+theorem der_content_long (bytes : List Std.U8) (start stop : Nat) (tag first : Std.U8)
+    (is_tag : bytes[start]? = some tag) (plain : tag.val % 32 ≠ 31)
     (is_first : bytes[start + 1]? = some first) (header : start + 2 ≤ stop)
     (long : 128 ≤ first.val) :
     DerContent bytes start stop =
@@ -39,7 +41,16 @@ theorem der_content_long (bytes : List Std.U8) (start stop : Nat) (first : Std.U
       else if start + 2 + (first.val - 128) + BigEndian bytes (start + 2) (first.val - 128) ≤ stop
         then some (start + 2 + (first.val - 128), BigEndian bytes (start + 2) (first.val - 128))
         else none := by
-  simp [DerContent, is_first, show ¬ first.val < 128 by omega, show ¬ stop < start + 2 by omega]
+  simp [DerContent, is_tag, is_first, plain, show ¬ first.val < 128 by omega,
+    show ¬ stop < start + 2 by omega]
+
+/-- An element whose tag is the high tag number form is not read. -/
+theorem der_content_high_tag (bytes : List Std.U8) (start stop : Nat) (tag : Std.U8)
+    (is_tag : bytes[start]? = some tag) (high : tag.val % 32 = 31) :
+    DerContent bytes start stop = none := by
+  unfold DerContent
+  rw [is_tag]
+  split <;> simp_all
 
 /-- An element that is read has its content after the two bytes of its header and before `stop`. -/
 theorem der_content_is_inside (bytes : List Std.U8) (start stop off len : Nat)
@@ -47,8 +58,8 @@ theorem der_content_is_inside (bytes : List Std.U8) (start stop off len : Nat)
     start + 2 ≤ off ∧ off + len ≤ stop := by
   unfold DerContent at content
   split at content
-  · simp at content
   · split_ifs at content <;> simp at content <;> omega
+  · simp at content
 
 /-- `element_in` reads the element at `at_` as `DerContent` says: it returns, its answer is the tag
 and the content when there is one, and a refusal exactly when there is none. -/
@@ -66,11 +77,29 @@ theorem element_in_reads (data : Slice Std.U8) (at_ end_ : Std.Usize) (ordered :
     simp only [WP.spec_ok, reduceCtorEq, false_implies, implies_true, true_and]
     intro e _
     have : end_.val < at_.val + 2 := by scalar_tac
-    simp only [DerContent, this, ite_true]
-    split <;> rfl
+    unfold DerContent
+    split <;> simp [this]
   · rename_i header
     have header : at_.val + 2 ≤ end_.val := by scalar_tac
     have := data.property
+    step as ⟨ tag0, htag0 ⟩
+    step as ⟨ low5, hlow5 ⟩
+    have is_tag : data.val[at_.val]? = some tag0 := by simp [htag0]
+    have tag_mod : low5.val = tag0.val % 32 := by rw [hlow5, low_five_bits]
+    split
+    · -- the high tag number form
+      rename_i high
+      have high : tag0.val % 32 = 31 := by
+        rw [← tag_mod]
+        exact congrArg UScalar.val high
+      simp only [WP.spec_ok, reduceCtorEq, false_implies, implies_true, true_and]
+      intro e _
+      have second : data.val[at_.val + 1]? = some data.val[at_.val + 1] :=
+        List.getElem?_eq_getElem (by scalar_tac)
+      simp [DerContent, is_tag, second, high]
+    rename_i plain
+    have plain : tag0.val % 32 ≠ 31 := fun h =>
+      plain (UScalar.eq_of_val_eq (by rw [tag_mod, h]; rfl))
     step as ⟨ i1, hi1 ⟩
     step as ⟨ first, hfirst ⟩
     step with widen_a_byte as ⟨ len, hlen ⟩
@@ -79,7 +108,7 @@ theorem element_in_reads (data : Slice Std.U8) (at_ end_ : Std.Usize) (ordered :
     split
     · rename_i long
       have long : 128 ≤ first.val := by scalar_tac
-      rw [der_content_long _ _ _ first is_first header long]
+      rw [der_content_long _ _ _ tag0 first is_tag plain is_first header long]
       step as ⟨ low, hlow ⟩
       step with widen_a_byte as ⟨ n, hn ⟩
       have n_is : n.val = first.val - 128 := by
@@ -133,7 +162,7 @@ theorem element_in_reads (data : Slice Std.U8) (at_ end_ : Std.Usize) (ordered :
             | (simp; omega)
     · rename_i short
       have short : first.val < 128 := by scalar_tac
-      rw [der_content_short _ _ _ first is_first header short]
+      rw [der_content_short _ _ _ tag0 first is_tag plain is_first header short]
       step as ⟨ room_for_content, hroom_for_content ⟩
       split
       · rename_i past
@@ -143,8 +172,8 @@ theorem element_in_reads (data : Slice Std.U8) (at_ end_ : Std.Usize) (ordered :
         split_ifs <;> first | rfl | (exfalso; omega)
       · rename_i inside_content
         have inside_content : len.val ≤ end_.val - start.val := by scalar_tac
-        step as ⟨ tag, htag ⟩
-        simp only [reduceCtorEq, false_implies, implies_true, and_true]
+        have htag := htag0
+        simp only [WP.spec_ok, reduceCtorEq, false_implies, implies_true, and_true]
         intro tag' c same
         cases same
         have in_data : at_.val < data.val.length := by omega

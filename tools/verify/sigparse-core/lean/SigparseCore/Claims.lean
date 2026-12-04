@@ -16,6 +16,7 @@
 import SigparseCore.Der
 import SigparseCore.DerSequence
 import SigparseCore.Packet
+import SigparseCore.PacketHeader
 import SigparseCore.Signature
 import SigparseCore.AreaUnique
 import SigparseCore.Locality
@@ -31,6 +32,19 @@ theorem der_element_always_returns : DerElementAlwaysReturns :=
 theorem der_element_is_accepted_exactly_when_it_is_well_formed :
     DerElementIsAcceptedExactlyWhenItIsWellFormed :=
   fun data => element_reads data
+
+/-- A tag of the high tag number form is refused. -/
+theorem a_high_tag_number_is_refused : AHighTagNumberIsRefused := by
+  intro data tag is_tag high
+  refine WP.spec_mono (element_reads data) ?_
+  intro r both
+  cases r with
+  | Ok found =>
+    obtain ⟨tag', content⟩ := found
+    have := (both.1 tag' content rfl).2
+    rw [der_content_high_tag _ _ _ tag is_tag high] at this
+    exact absurd this (by simp)
+  | Err e => exact ⟨e, rfl⟩
 
 /-- The content of an accepted element is after its header and inside the data. -/
 theorem an_accepted_der_element_is_definite_and_inside :
@@ -71,7 +85,19 @@ theorem accepted_packets_are_no_more_than_the_limit : AcceptedPacketsAreNoMoreTh
   refine WP.spec_mono (packets_reads data) ?_
   intro r read packets found
   rw [max_packets_is]
-  exact (read packets found).2
+  exact (read packets found).2.1
+
+/-- An old format length is the one the RFC says. -/
+theorem old_length_is_the_rfc_length : OldLengthIsTheRfcLength :=
+  fun data at_ first inside => old_length_exact data at_ first inside
+
+/-- A new format length is the one the RFC says. -/
+theorem piece_length_is_the_rfc_length : PieceLengthIsTheRfcLength :=
+  fun data at_ tag inside => piece_length_exact data at_ tag inside
+
+/-- Accepted packets are the ones their headers say. -/
+theorem accepted_packets_are_decoded_by_their_headers : AcceptedPacketsAreDecodedByTheirHeaders :=
+  fun data => WP.spec_mono (packets_reads data) (fun _ read packets found => (read packets found).2.2)
 
 /-- The empty data is accepted, with no packet: the loop of `packets` ends at its first turn. -/
 theorem empty_data_is_accepted : EmptyDataIsAccepted := by

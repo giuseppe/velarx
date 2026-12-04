@@ -12,6 +12,7 @@ import SigparseCore.PiecesFrom
 import SigparseCore.BigEndian
 import SigparseCore.Spans
 import SigparseCore.Subpacket
+import SigparseCore.PacketHeader
 open Aeneas Aeneas.Std Result velarx_sigparse_core
 namespace SigparseCore
 
@@ -192,16 +193,33 @@ theorem new_header_bits (x : Nat) (new_format : 192 ≤ x) (byte : x < 256) :
       y.val &&& 63 = y.val - 192 := by decide +kernel
   exact all ⟨x, byte⟩ new_format
 
+/-- `piece_length` returns, with the offset after the length, and as RFC 4880 says (the two
+theorems before, together). -/
+theorem piece_length_both (data : Slice Std.U8) (at_ : Std.Usize) (tag : Std.U8)
+    (inside : at_.val < data.val.length) :
+    packet.piece_length data at_ tag ⦃ r =>
+      (∀ len begin_ is_partial, r = core.result.Result.Ok (len, begin_, is_partial) →
+        at_.val < begin_.val ∧ begin_.val ≤ data.val.length) ∧
+      (∀ len begin_ is_partial, r = core.result.Result.Ok (len, begin_, is_partial) →
+        PieceLengthAt data.val at_.val tag.val = some (len.val, begin_.val, is_partial)) ∧
+      (∀ e, r = core.result.Result.Err e → PieceLengthAt data.val at_.val tag.val = none) ⦄ :=
+  Std.WP.spec_mono (Std.WP.spec_and (piece_length_reads data at_ tag inside)
+    (piece_length_exact data at_ tag inside)) fun _ h => ⟨h.1, h.2.1, h.2.2⟩
+
 /-- What the loop of `new` knows at each turn, the position `at_` being where the next length
 begins: it is after the header byte at `start` and within the data; when a piece has been read, the
-pieces (`body`, then `more`) are laid out from `start` to `at_`, and they are no more than `room`;
-when none has, `at_` is just after the header and `more` is empty; and the loop is only done when a
-piece has been read. -/
-def PacketRead (data : Slice Std.U8) (start room at_ : Std.Usize) (body : Span)
+pieces (`body`, then `more`) are laid out from `start` to `at_`, they are no more than `room`, and
+they are the chain of the lengths read from `start + 1` (`PieceChain`: each is where `PieceLengthAt`
+puts it, each but the last partial, the last partial if the loop is not done); when none has, `at_`
+is just after the header and `more` is empty; and the loop is only done when a piece has been
+read. -/
+def PacketRead (data : Slice Std.U8) (tag : Std.U8) (start room at_ : Std.Usize) (body : Span)
     (more : alloc.vec.Vec Span) (have_ done : Bool) : Prop :=
   start.val + 1 ≤ at_.val ∧ at_.val ≤ data.val.length ∧
   (have_ = true → PiecesFrom start.val (body :: more.val) at_.val
-    ∧ 1 + more.val.length ≤ room.val) ∧
+    ∧ 1 + more.val.length ≤ room.val ∧
+    PieceChain data.val tag.val (start.val + 1) (PacketParts ⟨tag, body, more⟩).2 at_.val
+      (!done)) ∧
   (have_ = false → at_.val = start.val + 1 ∧ more.val = []) ∧
   (done = true → have_ = true)
 
@@ -212,15 +230,17 @@ is wrong, there are too many pieces, the piece is cut) and the next turn ends th
 theorem new_loop_reads (data : Slice Std.U8) (start room : Std.Usize) (tag : Std.U8)
     (at_ : Std.Usize) (body : Span) (more : alloc.vec.Vec Span) (have_ : Bool)
     (fail1 : Option velarx_sigparse_core.Error) (done1 : Bool) (some_room : 1 ≤ room.val)
-    (read : PacketRead data start room at_ body more have_ done1) :
+    (read : PacketRead data tag start room at_ body more have_ done1) :
     packet.new_loop data room tag at_ body more have_ fail1 done1 ⦃ r =>
       r.2.2.2 = none →
         PiecesFrom start.val (r.2.1 :: r.2.2.1.val) r.1.val ∧ 1 + r.2.2.1.val.length ≤ room.val ∧
-        r.1.val ≤ data.val.length ⦄ := by
+        r.1.val ≤ data.val.length ∧
+        PieceChain data.val tag.val (start.val + 1) (PacketParts ⟨tag, r.2.1, r.2.2.1⟩).2 r.1.val
+          false ⦄ := by
   unfold packet.new_loop
   apply loop.spec_decr_nat
     (fun q => 2 * (data.val.length - q.1.val) + (if q.2.2.2.2.1.isNone then 1 else 0))
-    (fun q => PacketRead data start room q.1 q.2.1 q.2.2.1 q.2.2.2.1 q.2.2.2.2.2)
+    (fun q => PacketRead data tag start room q.1 q.2.1 q.2.2.1 q.2.2.2.1 q.2.2.2.2.2)
   · rintro ⟨at_, body, more, have_, fail1, done1⟩ read
     simp only at read ⊢
     obtain ⟨from_start, in_data, taken, untaken, finished⟩ := read
@@ -236,10 +256,13 @@ theorem new_loop_reads (data : Slice Std.U8) (start room : Std.Usize) (tag : Std
         rename_i finished_now
         have : have_ = true := finished (by simpa using finished_now)
         subst this
-        obtain ⟨laid, few⟩ := taken rfl
+        obtain ⟨laid, few, chain⟩ := taken rfl
+        have done_true : done1 = true := by simpa using finished_now
         simp only [WP.spec_ok]
         intro _
-        exact ⟨laid, few, in_data⟩
+        refine ⟨laid, few, in_data, ?_⟩
+        rw [done_true] at chain
+        simpa using chain
       · rename_i not_finished
         dsimp only [Slice.len]
         split
@@ -248,11 +271,12 @@ theorem new_loop_reads (data : Slice Std.U8) (start room : Std.Usize) (tag : Std
           exact ⟨⟨from_start, in_data, taken, untaken, finished⟩, by simp⟩
         · rename_i inside
           have inside : at_.val < data.val.length := by scalar_tac
-          step with piece_length_reads as ⟨ r, lengths ⟩
+          step with piece_length_both as ⟨ r, lengths, exact_ok, exact_err ⟩
           cases r with
           | Ok found =>
             obtain ⟨len, begin_, is_partial⟩ := found
             obtain ⟨after_at, within⟩ := lengths len begin_ is_partial rfl
+            have found_at := exact_ok len begin_ is_partial rfl
             simp only
             -- the piece after the length is taken, if the room allows
             cases have_ with
@@ -267,17 +291,22 @@ theorem new_loop_reads (data : Slice Std.U8) (start room : Std.Usize) (tag : Std
                 have off_val := congrArg UScalar.val off_is
                 have len_val := congrArg UScalar.val len_is
                 step with span_end_is_the_sum as ⟨ at1, hat1 ⟩
-                refine ⟨⟨by omega, by omega, fun _ => ⟨?_, ?_⟩, by simp, by simp⟩, by omega⟩
+                refine ⟨⟨by omega, by omega, fun _ => ⟨?_, ?_, ?_⟩, by simp, by simp⟩, by omega⟩
                 · rw [more_empty]
                   simp only [PiecesFrom]
                   omega
                 · rw [more_empty]
                   simpa using some_room
+                · have at_start : at_.val = start.val + 1 := at_is
+                  rw [at_start] at found_at
+                  simp only [PacketParts, more_empty, List.map_nil]
+                  exact ⟨len.val, begin_.val, by simpa using found_at, by
+                    simp [off_val, len_val], by omega, by omega⟩
               | Err e =>
                 simp only [WP.spec_ok]
                 exact ⟨⟨from_start, in_data, taken, untaken, finished⟩, by simp⟩
             | true =>
-              obtain ⟨laid, few⟩ := taken rfl
+              obtain ⟨laid, few, chain⟩ := taken rfl
               have count := pieces_from_count _ _ _ laid
               simp only [List.length_cons] at count
               simp only [↓reduceIte]
@@ -302,8 +331,21 @@ theorem new_loop_reads (data : Slice Std.U8) (start room : Std.Usize) (tag : Std
                     refine pieces_from_append (body :: more.val) [piece] _ _ _ laid ?_
                     simp only [PiecesFrom]
                     omega
-                  refine ⟨⟨by omega, by omega, fun _ => ⟨next_piece, ?_⟩, by simp, by simp⟩,
-                    by omega⟩
+                  have not_done : done1 = false := by
+                    cases done1
+                    · rfl
+                    · exact absurd rfl not_finished
+                  rw [not_done] at chain
+                  have next_chain : PieceChain data.val tag.val (start.val + 1)
+                      (PacketParts ⟨tag, body, more1⟩).2 at1.val (!(!is_partial)) := by
+                    have := piece_chain_snoc data.val tag.val _ _ _ len.val begin_.val is_partial
+                      (by simpa using chain) found_at (by omega)
+                    simp only [PacketParts, hmore1, List.map_append, List.map_cons, List.map_nil,
+                      List.cons_append] at this ⊢
+                    rw [Bool.not_not]
+                    simpa [off_val, len_val, hat1] using this
+                  refine ⟨⟨by omega, by omega, fun _ => ⟨next_piece, ?_, next_chain⟩, by simp,
+                    by simp⟩, by omega⟩
                   rw [hmore1]
                   simp only [List.length_append, List.length_singleton]
                   omega
@@ -376,7 +418,10 @@ theorem new_reads (data : Slice Std.U8) (start : Std.Usize) (first : Std.U8) (ro
     packet.new data start first room ⦃ r =>
       ∀ packet next, r = core.result.Result.Ok (packet, next) →
         PiecesFrom start.val (packet.body :: packet.more.val) next.val ∧
-        1 + packet.more.val.length ≤ room.val ∧ next.val ≤ data.val.length ⦄ := by
+        1 + packet.more.val.length ≤ room.val ∧ next.val ≤ data.val.length ∧
+        packet.tag.val = first.val % 64 ∧
+        PieceChain data.val packet.tag.val (start.val + 1) (PacketParts packet).2 next.val
+          false ⦄ := by
   unfold packet.new
   have := data.property
   step as ⟨ tag, htag ⟩
@@ -389,7 +434,10 @@ theorem new_reads (data : Slice Std.U8) (start : Std.Usize) (first : Std.U8) (ro
   | none =>
     simp only [WP.spec_ok, Prod.mk.injEq, core.result.Result.Ok.injEq]
     rintro packet next ⟨rfl, rfl⟩
-    exact finished rfl
+    obtain ⟨laid, few, inside_data, chain⟩ := finished rfl
+    refine ⟨laid, few, inside_data, ?_, chain⟩
+    rw [htag, UScalar.val_and, show (63#u8).val = 2 ^ 6 - 1 from rfl,
+      Nat.and_two_pow_sub_one_eq_mod]
   | some e =>
     simp only [WP.spec_ok, reduceCtorEq, false_implies, implies_true]
 
@@ -420,13 +468,22 @@ theorem max_packets_is : packet.MAX_PACKETS.val = 100000 := by
   unfold packet.MAX_PACKETS
   rfl
 
+/-- The two top bits of the first byte of a header: the top bit is set exactly from 128 on, and from
+there the next bit is clear exactly below 192. -/
+theorem header_bits (x : Nat) (byte : x < 256) :
+    (x &&& 128 ≠ 0 ↔ 128 ≤ x) ∧ (128 ≤ x → (x &&& 64 = 0 ↔ x < 192)) := by
+  have all : ∀ y : Fin 256, (y.val &&& 128 ≠ 0 ↔ 128 ≤ y.val) ∧
+      (128 ≤ y.val → (y.val &&& 64 = 0 ↔ y.val < 192)) := by decide +kernel
+  exact all ⟨x, byte⟩
+
 /-- What the loop of `packets` knows at each turn: the pieces of the packets it holds are laid out
 from the start of the data to `at_`, which is within the data, and `pieces` counts them, no more
-than the most it reads. -/
+than the most it reads; and the packets are those the header bytes say (`PacketsRun`). -/
 def PacketsRead (data : Slice Std.U8) (out : alloc.vec.Vec packet.Packet) (at_ pieces : Std.Usize) :
     Prop :=
   at_.val ≤ data.val.length ∧ PiecesFrom 0 (Pieces out.val) at_.val ∧
-  pieces.val = (Pieces out.val).length ∧ pieces.val ≤ 100000
+  pieces.val = (Pieces out.val).length ∧ pieces.val ≤ 100000 ∧
+  PacketsRun data.val 0 (out.val.map PacketParts) at_.val
 
 /-- The loop of `packets` returns, and when it ends with no refusal, the pieces of the packets it
 holds are laid out over all the data, and they are no more than the most it reads.  One turn reads
@@ -437,14 +494,15 @@ theorem packets_loop_reads (data : Slice Std.U8) (out : alloc.vec.Vec packet.Pac
     (read : PacketsRead data out at_ pieces) :
     packet.packets_loop data out at_ pieces fail1 ⦃ r =>
       r.2 = none → PiecesFrom 0 (Pieces r.1.val) data.val.length ∧
-        (Pieces r.1.val).length ≤ 100000 ⦄ := by
+        (Pieces r.1.val).length ≤ 100000 ∧
+        PacketsRun data.val 0 (r.1.val.map PacketParts) data.val.length ⦄ := by
   unfold packet.packets_loop
   apply loop.spec_decr_nat
     (fun q => 2 * (data.val.length - q.2.1.val) + (if q.2.2.2.isNone then 1 else 0))
     (fun q => PacketsRead data q.1 q.2.1 q.2.2.1)
   · rintro ⟨out, at_, pieces, fail1⟩ read
     simp only at read ⊢
-    obtain ⟨in_data, laid, counted, few⟩ := read
+    obtain ⟨in_data, laid, counted, few, run⟩ := read
     unfold packet.packets_loop.body
     dsimp only
     have := data.property
@@ -459,7 +517,7 @@ theorem packets_loop_reads (data : Slice Std.U8) (out : alloc.vec.Vec packet.Pac
         split
         · rename_i full
           simp only [WP.spec_ok]
-          exact ⟨⟨in_data, laid, counted, few⟩, by simp⟩
+          exact ⟨⟨in_data, laid, counted, few, run⟩, by simp⟩
         · rename_i not_full
           have not_full : pieces.val < 100000 := by
             have : pieces.val < packet.MAX_PACKETS.val := by scalar_tac
@@ -468,33 +526,63 @@ theorem packets_loop_reads (data : Slice Std.U8) (out : alloc.vec.Vec packet.Pac
           step as ⟨ top, htop ⟩
           split
           · simp only [WP.spec_ok]
-            exact ⟨⟨in_data, laid, counted, few⟩, by simp⟩
+            exact ⟨⟨in_data, laid, counted, few, run⟩, by simp⟩
           · rename_i top_bit
             step as ⟨ second, hsecond ⟩
             -- the packet is read by the old or the new format
             refine WP.spec_bind (Pₘ := fun r => ∀ packet next, r = core.result.Result.Ok (packet,
               next) →
                 PiecesFrom at_.val (packet.body :: packet.more.val) next.val ∧
-                1 + packet.more.val.length ≤ 100000 - pieces.val ∧ next.val ≤ data.val.length) ?_ ?_
-            · split
-              · step with old_reads as ⟨ r, read_old ⟩
+                1 + packet.more.val.length ≤ 100000 - pieces.val ∧ next.val ≤ data.val.length ∧
+                PacketAt data.val at_.val (PacketParts packet).1 (PacketParts packet).2 next.val)
+              ?_ ?_
+            · have is_first : data.val[at_.val]? = some first := by simp [hfirst]
+              have bits := header_bits first.val (by scalar_tac)
+              have ge128 : 128 ≤ first.val := by
+                have : top.val ≠ 0 := fun h => top_bit (UScalar.eq_of_val_eq h)
+                rw [htop, UScalar.val_and] at this
+                exact bits.1.mp (by simpa using this)
+              split
+              · rename_i is_old
+                have old_lt : first.val < 192 := by
+                  have : second.val = 0 := congrArg UScalar.val is_old
+                  rw [hsecond, UScalar.val_and] at this
+                  exact (bits.2 ge128).mp (by simpa using this)
+                have both := Std.WP.spec_and (old_reads data at_ first below)
+                  (old_exact data at_ first below)
+                step with both as ⟨ r, read_old, exact_old ⟩
                 rename_i packet next found
                 obtain ⟨laid_packet, more_empty, fits⟩ := read_old packet next found
-                refine ⟨laid_packet, ?_, fits⟩
-                rw [more_empty]
-                simp only [List.length_nil]
-                omega
-              · step as ⟨ room, hroom ⟩
+                obtain ⟨len, begin_, found_len, inside_len, parts, next_is⟩ :=
+                  exact_old packet next found
+                refine ⟨laid_packet, ?_, fits, first, is_first, ge128, fun _ => ?_,
+                  fun h => absurd h (by omega)⟩
+                · rw [more_empty]
+                  simp only [List.length_nil]
+                  omega
+                · rw [parts]
+                  exact ⟨rfl, len, begin_, found_len, inside_len, rfl, next_is⟩
+              · rename_i is_new
+                have new_ge : 192 ≤ first.val := by
+                  have : second.val ≠ 0 := fun h => is_new (UScalar.eq_of_val_eq h)
+                  rw [hsecond, UScalar.val_and] at this
+                  by_contra small
+                  exact this (by simpa using (bits.2 ge128).mpr (by omega))
+                step as ⟨ room, hroom ⟩
                 rw [max_packets_is] at hroom
                 step with new_reads as ⟨ r, read_new ⟩
                 rename_i packet next found
-                obtain ⟨laid_packet, few_pieces, fits⟩ := read_new packet next found
-                exact ⟨laid_packet, by omega, fits⟩
+                obtain ⟨laid_packet, few_pieces, fits, tag_is, chain⟩ :=
+                  read_new packet next found
+                refine ⟨laid_packet, by omega, fits, first, is_first, ge128,
+                  fun h => absurd h (by omega), fun _ => ⟨?_, ?_⟩⟩
+                · exact tag_is
+                · exact chain
             · intro read found
               cases read with
               | Ok taken_packet =>
                 obtain ⟨packet, next⟩ := taken_packet
-                obtain ⟨laid_packet, few_pieces, fits⟩ := found packet next rfl
+                obtain ⟨laid_packet, few_pieces, fits, header⟩ := found packet next rfl
                 obtain ⟨_, inside_packet⟩ := pieces_from_inside _ _ _ laid_packet
                 have after_at := (inside_packet packet.body List.mem_cons_self)
                 simp only
@@ -513,18 +601,21 @@ theorem packets_loop_reads (data : Slice Std.U8) (out : alloc.vec.Vec packet.Pac
                   omega
                 have len_is : packet.more.len.val = packet.more.val.length := by
                   simp [alloc.vec.Vec.len]
-                refine ⟨⟨fits, ?_, by omega, by omega⟩, by omega⟩
+                have run1 : PacketsRun data.val 0 (out1.val.map PacketParts) next.val := by
+                  rw [hout1, List.map_append]
+                  exact packets_run_snoc _ _ _ _ _ _ _ run header
+                refine ⟨⟨fits, ?_, by omega, by omega, run1⟩, by omega⟩
                 rw [all_pieces]
                 exact pieces_from_append _ _ _ _ _ laid laid_packet
               | Err e =>
                 simp only [WP.spec_ok]
-                exact ⟨⟨in_data, laid, counted, few⟩, by simp⟩
+                exact ⟨⟨in_data, laid, counted, few, run⟩, by simp⟩
       · rename_i not_below
         have at_end : at_.val = data.val.length := by scalar_tac
         simp only [WP.spec_ok]
         intro _
-        rw [at_end] at laid
-        exact ⟨laid, by omega⟩
+        rw [at_end] at laid run
+        exact ⟨laid, by omega, run⟩
     · rename_i refused
       simp only [WP.spec_ok]
       intro none_refused
@@ -676,11 +767,12 @@ theorem packets_reads (data : Slice Std.U8) :
     packet.packets data ⦃ r =>
       ∀ packets, r = core.result.Result.Ok packets →
         PiecesFrom 0 (Pieces packets.val) data.val.length ∧
-        (Pieces packets.val).length ≤ 100000 ⦄ := by
+        (Pieces packets.val).length ≤ 100000 ∧
+        PacketsRun data.val 0 (packets.val.map PacketParts) data.val.length ⦄ := by
   unfold packet.packets
   have loop_reads := packets_loop_reads data (alloc.vec.Vec.new packet.Packet) 0#usize 0#usize none
     ⟨by simp, by simp [alloc.vec.Vec.new, Pieces, PiecesFrom], by simp [alloc.vec.Vec.new, Pieces],
-      by simp⟩
+      by simp, by simp [alloc.vec.Vec.new, PacketsRun]⟩
   step with loop_reads as ⟨ out, fail1, finished ⟩
   cases fail1 with
   | none =>

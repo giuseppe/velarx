@@ -13,7 +13,7 @@
 --
 -- The statements are about plain natural numbers (`Nat`: 0, 1, 2, ... with no largest one, so no
 -- overflow can happen in them) and lists of bytes.  The definitions (`DerContent`, `LengthAt`,
--- `AreaMadeOf`, `PiecesFrom`, ...) are small and say what the formats are (RFC 4880, 4.2 and 5.2.3;
+-- `AreaMadeOf`, `PiecesFrom`, `PacketAt`, ...) are small and say what the formats are (RFC 4880, 4.2 and 5.2.3;
 -- X.690 for DER); none is the code written again.
 --
 -- Total correctness: each claim says that the function RETURNS (no panic, no overflow, no index
@@ -29,8 +29,9 @@
 -- `AcceptedSignaturesAreWellFormed`), and the two simplest cases
 -- (`ASignatureWithNoSubpacketsIsAccepted`, `ASignatureWithOneCreationTimeIsAccepted`) also say what
 -- the answer is.  `packets`: it accepts the empty data (`EmptyDataIsAccepted`) and every list of
--- packets in the new format with one-byte lengths (`SimplePacketsAreAccepted`).  See "Not claimed"
--- for what is not shown accepted.
+-- packets in the new format with one-byte lengths (`SimplePacketsAreAccepted`); the two functions
+-- that read the lengths accept and refuse exactly as the RFC says, with the code's partial-length
+-- rule (`OldLengthIsTheRfcLength`, `PieceLengthIsTheRfcLength`).  See "Not claimed" for what is not shown accepted.
 --
 -- Read before this file: the header of src/lib.rs (the 11 rules).
 --
@@ -42,6 +43,7 @@
 --                                        it accepts exactly the elements with a one-byte tag and a
 --                                        definite length (short, or long of 1 to 4 bytes) that
 --                                        lies inside the data
+--     AHighTagNumberIsRefused            a tag with its five low bits set is refused
 --     AnAcceptedDerElementIsDefiniteAndInside
 --                                        the content of an accepted element is after its header
 --                                        and inside the data
@@ -59,6 +61,16 @@
 --                                        every piece lies inside the data
 --     AcceptedPacketsAreNoMoreThanTheLimit
 --                                        at most MAX_PACKETS pieces
+--     OldLengthIsTheRfcLength            `old_length` reads the length of an old format packet as
+--                                        RFC 4880 4.2.1 says, and refuses exactly when it is cut
+--     PieceLengthIsTheRfcLength          `piece_length` reads the length of a piece of a new format
+--                                        packet (one, two, five octets, partial) as RFC 4880 4.2.2
+--                                        says, and refuses exactly when it is cut or partial for
+--                                        a packet that may not be
+--     AcceptedPacketsAreDecodedByTheirHeaders
+--                                        accepted: each packet is what its header byte says: the
+--                                        format, the tag (the bits of the byte) and the pieces
+--                                        (each length read as above)
 --     EmptyDataIsAccepted                the empty data is accepted, with no packet
 --     SimplePacketsAreAccepted           any packets in the new format with one-byte lengths are
 --                                        accepted, with exactly those tags and bodies
@@ -104,19 +116,25 @@
 --   Trusted: Charon and Aeneas (../../pins) and the models of the standard library Aeneas itself
 --   has.  Nothing is written by hand (Models.lean is empty).
 --
---   Not claimed: which signatures are valid (that is the cryptography of `velarx-signature`);
---   that a key may make a signature; what a refusal says (the kind of error is not claimed: only
---   that there is one, and that an accepted answer is as stated); that the issuer key ID is
---   anything but a hint (it only decides which key is tried first; every key is tried); that the
---   unhashed area has no critical subpacket (it may: the bit means nothing there); the armor
---   layer; the signature type and the hash algorithm (they are not checked here); that `packets`
---   accepts the old format, two-octet and five-octet lengths and partial lengths (only the empty
---   data and the new format with one-octet lengths are shown to be accepted, so a reader that
---   refused every other packet would satisfy the claims about `packets`); the bytes of the
---   headers of the packets (their top bit and their format, which decide where a body begins, are
---   the code's: the claims say the bodies are in order and inside, with at least a byte before
---   each); the contents of the subpackets that are not read; that a partial length is refused for
---   a packet that may not have one (the code does; the claims do not repeat it).
+--   Not claimed (the biggest gap first):
+--     - that `packets` accepts every well-formed data: only the empty data and the new format
+--       with one-octet lengths are shown accepted (`SimplePacketsAreAccepted`), so a reader that
+--       refused every packet but the new format with one-octet lengths would satisfy the claims
+--       about `packets`; the claims about the lengths (`OldLengthIsTheRfcLength`,
+--       `PieceLengthIsTheRfcLength`) say each length is read and refused as the RFC says, and
+--       `AcceptedPacketsAreDecodedByTheirHeaders` what an accepted packet is;
+--     - that the partial-length rule is the RFC's: RFC 4880 4.2.2 allows a partial length for the
+--       tags 8, 9, 11 and 18 and wants the first partial piece to be at least 512 octets; the code
+--       (and so the claims) allows it for the tags 8 and 11 only, with no minimum;
+--     - which signatures are valid (that is the cryptography of `velarx-signature`), and that a
+--       key may make a signature;
+--     - what a refusal says (the kind of error is not claimed: only that there is one, and that
+--       an accepted answer is as stated);
+--     - that the issuer key ID is anything but a hint (it only decides which key is tried first;
+--       every key is tried);
+--     - that the unhashed area has no critical subpacket (it may: the bit means nothing there);
+--     - the armor layer; the signature type and the hash algorithm (they are not checked here);
+--     - the contents of the subpackets that are not read, and of the bodies of the packets.
 --
 -- Notation:
 --   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic and
@@ -139,14 +157,14 @@ def BigEndian (bytes : List Std.U8) (start n : Nat) : Nat :=
 /-- Where the content of the DER element that begins at `start` is, as (where it begins, how long it
 is), when the element is read inside the bytes before `stop`: the tag is one byte, then the length,
 then the content.  A length is one byte below 128, or, from 129 to 132 (0x81 to 0x84), the number of
-bytes of a big endian number that follows.  There is none (`none`) when the length is the indefinite
-form (0x80), is written in more than 4 bytes, or reaches past `stop`, or when the tag or the length
-are cut by `stop`. -/
+bytes of a big endian number that follows.  There is none (`none`) when the tag is the high tag
+number form (its five low bits all set, 0x1f: more bytes of tag would follow, which would be read as
+the length), when the length is the indefinite form (0x80), is written in more than 4 bytes, or
+reaches past `stop`, or when the tag or the length are cut by `stop`. -/
 def DerContent (bytes : List Std.U8) (start stop : Nat) : Option (Nat × Nat) :=
-  match bytes[start + 1]? with
-  | none => none
-  | some first =>
-    if stop < start + 2 then none
+  match bytes[start]?, bytes[start + 1]? with
+  | some tag, some first =>
+    if stop < start + 2 ∨ tag.val % 32 = 31 then none
     else if first.val < 128 then
       if start + 2 + first.val ≤ stop then some (start + 2, first.val) else none
     else
@@ -155,6 +173,7 @@ def DerContent (bytes : List Std.U8) (start stop : Nat) : Option (Nat × Nat) :=
       else if start + 2 + octets + BigEndian bytes (start + 2) octets ≤ stop then
         some (start + 2 + octets, BigEndian bytes (start + 2) octets)
       else none
+  | _, _ => none
 
 /-- The elements of a DER sequence that end before `stop`, in order, from `start` to `finish`: a
 list of spans (their contents) of which the first is the content of the element that begins at
@@ -187,6 +206,78 @@ def PiecesFrom : Nat → List Span → Nat → Prop
   | start, [], stop => start = stop
   | start, piece :: rest, stop =>
       start < piece.off.val ∧ PiecesFrom (piece.off.val + piece.len.val) rest stop
+
+/-- The length of the body of an old format packet (RFC 4880, 4.2.1), and where the body begins,
+when the length octets begin at `p` (just after the header byte `first`): the two low bits of
+`first` say how long the length is: 0 is one octet, 1 is two, 2 is four (a big endian number), and 3
+is no length at all, the body is the rest of the data (from `p`).  There is none (`none`) when the
+octets are cut by the end of the data. -/
+def OldLengthAt (bytes : List Std.U8) (p : Nat) (first : Std.U8) : Option (Nat × Nat) :=
+  match first.val % 4 with
+  | 0 => if p + 1 ≤ bytes.length then some (BigEndian bytes p 1, p + 1) else none
+  | 1 => if p + 2 ≤ bytes.length then some (BigEndian bytes p 2, p + 2) else none
+  | 2 => if p + 4 ≤ bytes.length then some (BigEndian bytes p 4, p + 4) else none
+  | _ => some (bytes.length - p, p)
+
+/-- The length of the piece of a new format packet (RFC 4880, 4.2.2) whose length octets begin at
+`p`, where the piece begins, and whether the length is a partial one, for a packet of the tag `tag`:
+a first octet below 192 is the length itself (one octet); from 192 to 223 it and the next octet make
+`(first - 192) * 256 + second + 192` (two octets); 255 begins a length of four octets (a big endian
+number); from 224 to 254 it is a partial length, `2 ^ (first mod 32)`, and then more pieces follow;
+only a compressed packet (tag 8) and a literal packet (tag 11) may have one: that is the rule of
+the code, not the whole of RFC 4880 4.2.2, which also allows tags 9 and 18 and wants the first
+partial piece to be at least 512 octets.  There is none (`none`)
+when the octets are cut by the end of the data, or for a partial length of any other packet. -/
+def PieceLengthAt (bytes : List Std.U8) (p tag : Nat) : Option (Nat × Nat × Bool) :=
+  match bytes[p]? with
+  | none => none
+  | some first =>
+    if first.val < 192 then some (first.val, p + 1, false)
+    else if first.val < 224 then
+      (bytes[p + 1]?).map (fun second => ((first.val - 192) * 256 + second.val + 192, p + 2, false))
+    else if first.val = 255 then
+      if p + 5 ≤ bytes.length then some (BigEndian bytes (p + 1) 4, p + 5, false) else none
+    else if tag = 8 ∨ tag = 11 then some (2 ^ (first.val % 32), p + 1, true)
+    else none
+
+/-- The pieces of the body of a new format packet of the tag `tag`, read one length after the other
+from `p` to `q`: each is where `PieceLengthAt` puts it and lies inside the data, each but the last
+has a partial length (so another follows) and the last has the length `last` says (`false` for a
+packet that is whole, `true` for one that is cut off after the pieces read so far).  Never none. -/
+def PieceChain (bytes : List Std.U8) (tag : Nat) : Nat → List (Nat × Nat) → Nat → Bool → Prop
+  | _, [], _, _ => False
+  | p, [piece], q, last =>
+      ∃ len begin, PieceLengthAt bytes p tag = some (len, begin, last) ∧ piece = (begin, len) ∧
+        begin + len ≤ bytes.length ∧ q = begin + len
+  | p, piece :: more :: rest, q, last =>
+      ∃ len begin, PieceLengthAt bytes p tag = some (len, begin, true) ∧ piece = (begin, len) ∧
+        begin + len ≤ bytes.length ∧ PieceChain bytes tag (begin + len) (more :: rest) q last
+
+/-- The packet that begins at `p`, as its header byte says it (RFC 4880, 4.2): the byte has its top
+bit set; if the next bit is clear it is the old format, with the tag in the four bits after them
+(`first / 4 mod 16`) and a body of one piece, where `OldLengthAt` puts it and inside the data;
+if it is set it is the new format, with the tag in the six low bits (`first mod 64`) and the pieces
+that `PieceChain` reads from the byte after the header.  `pieces` are the pieces of the body (where
+each begins and how long it is) and `next` is where the packet ends. -/
+def PacketAt (bytes : List Std.U8) (p tag : Nat) (pieces : List (Nat × Nat)) (next : Nat) : Prop :=
+  ∃ first, bytes[p]? = some first ∧ 128 ≤ first.val ∧
+    (first.val < 192 →
+      tag = first.val / 4 % 16 ∧
+      ∃ len begin, OldLengthAt bytes (p + 1) first = some (len, begin) ∧
+        begin + len ≤ bytes.length ∧ pieces = [(begin, len)] ∧ next = begin + len) ∧
+    (192 ≤ first.val → tag = first.val % 64 ∧ PieceChain bytes tag (p + 1) pieces next false)
+
+/-- The packets one after the other from `p` to `q`, as `PacketAt` reads each: the tag and the
+pieces of each. -/
+def PacketsRun (bytes : List Std.U8) : Nat → List (Nat × List (Nat × Nat)) → Nat → Prop
+  | p, [], q => p = q
+  | p, (tag, pieces) :: rest, q =>
+      ∃ next, PacketAt bytes p tag pieces next ∧ PacketsRun bytes next rest q
+
+/-- The tag and the pieces of a packet `packets` returns, as numbers. -/
+def PacketParts (packet : packet.Packet) : Nat × List (Nat × Nat) :=
+  (packet.tag.val, (packet.body.off.val, packet.body.len.val) ::
+    packet.more.val.map (fun span => (span.off.val, span.len.val)))
 
 /-- A subpacket of a signature, as the bytes say it: where its length octets begin (`start`), where
 its kind byte is (`body`, just after the length octets), and its length (`len`: the kind byte and
@@ -377,20 +468,35 @@ def DerElementAlwaysReturns : Prop :=
 
 /-- **`element` accepts exactly the well-formed elements.**  It returns, and:
 - when it accepts, the tag is the first byte of the data, and the content is where `DerContent` puts
-  it: the tag is one byte, the length is definite (a byte below 128, or the number of bytes of a big
-  endian number that follows, from 1 to 4), and the content lies inside the data;
-- when it refuses, there is no such element (`DerContent` is `none`: the indefinite form 0x80, a
-  long form of more than 4 bytes, a length past the end, or a header that is cut). So a reader that
+  it: the tag is one byte (not the high tag number form), the length is definite (a byte below 128,
+  or the number of bytes of a big endian number that follows, from 1 to 4), and the content lies
+  inside the data;
+- when it refuses, there is no such element (`DerContent` is `none`: the high tag number form, the
+  indefinite form 0x80, a long form of more than 4 bytes, a length past the end, or a header that
+  is cut). So a reader that
   refuses everything does not satisfy it: every element `DerContent` finds is accepted.  (A long
   form that is not minimal is accepted: `DerContent` takes it.)
 
-Not said: anything of what follows the element (it is not looked at), or of the tag (any byte). -/
+Not said: anything of what follows the element (it is not looked at), or of the tag (any byte but
+the high tag number form: the next claim). -/
 def DerElementIsAcceptedExactlyWhenItIsWellFormed : Prop :=
   ∀ data : Slice Std.U8, der.element data ⦃ r =>
     (∀ tag content, r = core.result.Result.Ok (tag, content) →
       data.val[0]? = some tag ∧
       DerContent data.val 0 data.val.length = some (content.off.val, content.len.val)) ∧
     (∀ why, r = core.result.Result.Err why → DerContent data.val 0 data.val.length = none) ⦄
+
+/-- **A tag of the high tag number form is refused.**  For any data whose first byte has its five
+low bits all set (0x1f, 0x3f, 0x5f, ... 0xff: the form where the tag number goes on in the bytes
+after), `element` refuses, whatever follows: those bytes would be read as the length, and the
+element would be read at the wrong place.  (An item of a sequence is read by the same function, so
+a sequence with such an item is refused too: `AcceptedSequenceItemsFillTheSequence` says every item
+is an element `DerContent` reads.)
+
+Not said: which refusal it is. -/
+def AHighTagNumberIsRefused : Prop :=
+  ∀ (data : Slice Std.U8) (tag : Std.U8), data.val[0]? = some tag → tag.val % 32 = 31 →
+    der.element data ⦃ r => ∃ why, r = core.result.Result.Err why ⦄
 
 /-- **The content of an accepted element is after its header and inside the data.**  `element`
 returns, and when it accepts, the content begins at least two bytes in (after the tag and at least
@@ -417,7 +523,7 @@ that ends inside the content, and the last ends where the content ends.  So the 
 do not overlap (each is after the tag and the length of its element) and leave no byte of the
 content out.
 
-Not said: the tags of the items (they are not looked at: any byte); what follows the sequence in the
+Not said: the tags of the items (they are not looked at: any byte but the high tag number form); what follows the sequence in the
 data (it is not looked at); that the sequence is the one of a certificate (no more is checked). -/
 def AcceptedSequenceItemsFillTheSequence : Prop :=
   ∀ data : Slice Std.U8, der.sequence_items data ⦃ r =>
@@ -465,6 +571,59 @@ def AcceptedPacketsAreNoMoreThanTheLimit : Prop :=
   ∀ data : Slice Std.U8, packet.packets data ⦃ r =>
     ∀ packets, r = core.result.Result.Ok packets →
       (Pieces packets.val).length ≤ packet.MAX_PACKETS.val ⦄
+
+/-- **An old format length is the one RFC 4880 says.**  For any data and any position of the length
+octets within it, `old_length` returns, and: when it accepts, the length and the offset where the
+body begins are those of `OldLengthAt` (the two low bits of the header byte: one octet, two octets,
+four octets, or no length and the body is the rest of the data); when it refuses, `OldLengthAt`
+finds none (the octets are cut by the end of the data).  So a reader with another length for the
+two-octet form, or that took the four-octet one for two, does not satisfy it, and one that refused
+any of the formats does not either.
+
+Not said: the tag, or the body of the packet (the claim `AcceptedPacketsAreDecodedByTheirHeaders`
+says them). -/
+def OldLengthIsTheRfcLength : Prop :=
+  ∀ (data : Slice Std.U8) (at_ : Std.Usize) (first : Std.U8), at_.val ≤ data.val.length →
+    packet.old_length data at_ first ⦃ r =>
+      (∀ len begin_, r = core.result.Result.Ok (len, begin_) →
+        OldLengthAt data.val at_.val first = some (len.val, begin_.val)) ∧
+      (∀ e, r = core.result.Result.Err e → OldLengthAt data.val at_.val first = none) ⦄
+
+/-- **A new format length is the one RFC 4880 says.**  For any data and any position of the length
+octets within it, `piece_length` returns, and: when it accepts, the length, the offset where the
+piece begins and whether it is a partial length are those of `PieceLengthAt` (one octet below 192;
+two octets from 192 to 223, `(first - 192) * 256 + second + 192`; five octets from 255; a partial
+length from 224 to 254, `2 ^ (first mod 32)`, for a compressed or a literal packet only, which is
+the rule of the code: the RFC also allows tags 9 and 18 and wants 512 octets at least in the first
+partial piece, and neither is claimed); when it
+refuses, `PieceLengthAt` finds none (the octets are cut, or a partial length for another packet).
+So the length of the two-octet form being one more or less, or a partial length for any other packet,
+does not satisfy it.
+
+Not said: that the piece lies inside the data (`take` checks it, the claim `AcceptedPacketsAreDecoded
+ByTheirHeaders` says it). -/
+def PieceLengthIsTheRfcLength : Prop :=
+  ∀ (data : Slice Std.U8) (at_ : Std.Usize) (tag : Std.U8), at_.val < data.val.length →
+    packet.piece_length data at_ tag ⦃ r =>
+      (∀ len begin_ is_partial, r = core.result.Result.Ok (len, begin_, is_partial) →
+        PieceLengthAt data.val at_.val tag.val = some (len.val, begin_.val, is_partial)) ∧
+      (∀ e, r = core.result.Result.Err e → PieceLengthAt data.val at_.val tag.val = none) ⦄
+
+/-- **Accepted packets are the ones their headers say.**  `packets` returns, and when it accepts, the
+packets it gives are, one after the other from the start of the data to its end, what `PacketAt` reads
+at each position: the header byte has its top bit set; in the old format (the next bit clear) the tag
+is the four bits after the two top ones and the body is the one piece that `OldLengthAt` puts, inside
+the data; in the new format the tag is the six low bits and the pieces are those of the lengths read
+one after the other from the byte after the header (`PieceChain`: each as `PieceLengthAt` says, inside
+the data, a partial length after each but the last).  So the tag the engine dispatches on (`p.tag`),
+and where each body is, are read from the header as the RFC says, whatever else is in the data.
+
+Not said: that every well-formed data is accepted (only the claims above about the lengths say that
+each length is read; `SimplePacketsAreAccepted` shows a family accepted); what is in the bodies. -/
+def AcceptedPacketsAreDecodedByTheirHeaders : Prop :=
+  ∀ data : Slice Std.U8, packet.packets data ⦃ r =>
+    ∀ packets, r = core.result.Result.Ok packets →
+      PacketsRun data.val 0 (packets.val.map PacketParts) data.val.length ⦄
 
 /-- **Empty data is accepted, with no packet.**  `packets` of the empty byte string returns, and
 accepts, with no packet.  It shows that the claims above are not satisfied by a reader that refuses

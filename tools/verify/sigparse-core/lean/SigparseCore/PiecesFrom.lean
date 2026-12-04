@@ -73,4 +73,19 @@ theorem pieces_of_one_more (packets : List packet.Packet) (packet : packet.Packe
   | cons first rest ih =>
     simp [Pieces, ih]
 
+/-- One more packet at the end of the packets read. -/
+theorem packets_run_snoc (bytes : List Std.U8) (parts : List (Nat × List (Nat × Nat)))
+    (p q tag next : Nat) (pieces : List (Nat × Nat)) (run : PacketsRun bytes p parts q)
+    (more : PacketAt bytes q tag pieces next) :
+    PacketsRun bytes p (parts ++ [(tag, pieces)]) next := by
+  induction parts generalizing p with
+  | nil =>
+    simp only [PacketsRun] at run
+    subst run
+    exact ⟨next, more, rfl⟩
+  | cons part rest ih =>
+    obtain ⟨tag0, pieces0⟩ := part
+    obtain ⟨next0, here, later⟩ := run
+    exact ⟨next0, here, ih _ later⟩
+
 end SigparseCore

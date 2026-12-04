@@ -37,6 +37,10 @@ theorem big_endian_below (bytes : List Std.U8) (start n : Nat) (inside : start +
     have : bytes[start + i].val < 256 := by scalar_tac
     omega
 
+/-- The five low bits of a byte are its rest modulo 32. -/
+theorem low_five_bits (b : Std.U8) : (b &&& 31#u8).val = b.val % 32 := by
+  rw [UScalar.val_and, show (31#u8).val = 2 ^ 5 - 1 from rfl, Nat.and_two_pow_sub_one_eq_mod]
+
 /-- A byte widened to a `usize` (`usize::from`) keeps its value. -/
 theorem widen_a_byte (byte : Std.U8) :
     lift (core.convert.num.FromUsizeU8.from byte) ⦃ r => r.val = byte.val ⦄ := by
