@@ -459,14 +459,9 @@ pub async fn an_image_mount_label_is_what_the_answer_says(f: &Factory) {
         label: Some(LABEL),
         ..x.volume(0)
     };
-    let planned = match x.create(ask()) {
-        Ok(p) => p,
-        // (a host that does not let this user put a label on a file)
-        Err(e) if matches!(e.kind, DriverErrorKind::LabelRefused) => {
-            skip!(case, "this host refuses the label: {}", e.message())
-        }
-        Err(e) => panic!("a volume asked with a label: {e}"),
-    };
+    let planned = x
+        .create(ask())
+        .unwrap_or_else(|e| panic!("a volume asked with a label: {e}"));
     let plain = x.create(x.volume(1)).expect("a volume asked with none");
     assert_eq!(plain.label, LabelDone::None, "no label asked, none done");
     let m = x

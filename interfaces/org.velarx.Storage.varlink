@@ -392,7 +392,7 @@ type Tree (plan: Plan, fd: ?int, idmap: IdmapDone, label: LabelDone, verity: Enf
 type Pair (name: string, value: string)
 
 # The kinds of failure of a store: `DriverErrorKind`.
-type FailureKind (missing, corrupt, unsupported, contradicted, digest_enforced, not_found, busy, label_refused, io, storage, unclaimed, claimed)
+type FailureKind (missing, corrupt, unsupported, contradicted, digest_enforced, not_found, busy, io, storage, unclaimed, claimed)
 
 # The layer of an enforced mount whose image the store does not accept:
 # `Unaccepted`.

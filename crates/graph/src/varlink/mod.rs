@@ -754,7 +754,6 @@ pub enum FailureKind {
     DigestEnforced,
     NotFound,
     Busy,
-    LabelRefused,
     Io,
     Storage,
     Unclaimed,
@@ -800,7 +799,6 @@ impl From<DriverError> for StorageError {
             DriverErrorKind::DigestEnforced => (FailureKind::DigestEnforced, None, None),
             DriverErrorKind::NotFound => (FailureKind::NotFound, None, None),
             DriverErrorKind::Busy => (FailureKind::Busy, None, None),
-            DriverErrorKind::LabelRefused => (FailureKind::LabelRefused, None, None),
             DriverErrorKind::Unclaimed => (FailureKind::Unclaimed, None, None),
             DriverErrorKind::Claimed => (FailureKind::Claimed, None, None),
             DriverErrorKind::Io(io) => (FailureKind::Io, None, io.raw_os_error()),
@@ -837,7 +835,6 @@ impl Failure {
             (FailureKind::DigestEnforced, _) => DriverErrorKind::DigestEnforced,
             (FailureKind::NotFound, _) => DriverErrorKind::NotFound,
             (FailureKind::Busy, _) => DriverErrorKind::Busy,
-            (FailureKind::LabelRefused, _) => DriverErrorKind::LabelRefused,
             (FailureKind::Unclaimed, _) => DriverErrorKind::Unclaimed,
             (FailureKind::Claimed, _) => DriverErrorKind::Claimed,
             (FailureKind::Io, _) => DriverErrorKind::Io(match self.errno {

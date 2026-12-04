@@ -1025,10 +1025,6 @@ pub enum DriverErrorKind {
     /// container's root, a collection while another engine process commits):
     /// it is made again later.
     Busy,
-    /// The host refuses the SELinux label that was asked for the files of an
-    /// image mount (this user may not put it on a file, or the policy
-    /// refuses it): another label, or none, is asked.
-    LabelRefused,
     /// An operation of the file system failed.
     Io(std::io::Error),
     /// The engine's own verdict (a check it handed to the driver), passed
@@ -1102,16 +1098,6 @@ impl DriverError {
         Self::new(driver, DriverErrorKind::Io(e), None, message)
     }
 
-    /// The host refuses the SELinux label asked for the files of a copy.
-    pub fn label_refused(driver: &str, what: impl std::fmt::Display) -> Self {
-        Self::new(
-            driver,
-            DriverErrorKind::LabelRefused,
-            None,
-            what.to_string(),
-        )
-    }
-
     /// The engine's verdict, which came back through the driver.
     pub fn refused(driver: &str, e: ImageError) -> Self {
         let message = e.to_string();
@@ -1149,7 +1135,6 @@ impl From<DriverError> for ImageError {
             | DriverErrorKind::Corrupt { .. }
             | DriverErrorKind::Unsupported
             | DriverErrorKind::Busy
-            | DriverErrorKind::LabelRefused
             | DriverErrorKind::Unclaimed
             | DriverErrorKind::Claimed
             | DriverErrorKind::Storage => ImageError::Storage(e.message),
