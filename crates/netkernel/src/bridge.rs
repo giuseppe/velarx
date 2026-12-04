@@ -278,7 +278,7 @@ fn found(opts: &BridgeOptions) -> NetworkResult<Option<BridgeOptions>> {
 }
 
 /// A container on the one network NET, as the setup and the teardown of
-/// its driver know it.
+/// its driver know it, validated.
 pub(crate) fn container_on(net: &NetDef, a: &driver::Attachment) -> NetworkResult<BridgeContainer> {
     let Some(ip) = a.ip else {
         return Err(NetworkError::InvalidConfig(format!(
@@ -286,7 +286,7 @@ pub(crate) fn container_on(net: &NetDef, a: &driver::Attachment) -> NetworkResul
             net.name
         )));
     };
-    Ok(BridgeContainer {
+    let container = BridgeContainer {
         id: a.container.clone(),
         name: a.name.clone(),
         attachments: vec![Attachment {
@@ -298,7 +298,9 @@ pub(crate) fn container_on(net: &NetDef, a: &driver::Attachment) -> NetworkResul
             ip6: a.ip6,
         }],
         ports: a.ports.clone(),
-    })
+    };
+    container.validate()?;
+    Ok(container)
 }
 
 /// Run F where the bridges of OPTS live, with the networks locked: the
@@ -609,15 +611,10 @@ pub(crate) fn unconfigure_netns(c: &BridgeContainer) -> io::Result<()> {
 
 /// Whether no bridge of ours (of any root) is left in this namespace.
 fn no_bridge_left(nl: &mut Netlink) -> bool {
-    no_bridge_left_but(nl, &[])
-}
-
-/// Whether no bridge of ours is left, but those with the indexes GOING.
-fn no_bridge_left_but(nl: &mut Netlink, going: &[u32]) -> bool {
     nl.links().is_ok_and(|links| {
-        !links.iter().any(|l| {
-            l.kind == "bridge" && l.alias.starts_with(OWNER_PREFIX) && !going.contains(&l.index)
-        })
+        !links
+            .iter()
+            .any(|l| l.kind == "bridge" && l.alias.starts_with(OWNER_PREFIX))
     })
 }
 
@@ -922,7 +919,6 @@ impl NetDriver for Bridge {
     /// needed.  On failure what was done is undone.
     fn attach(&self, netns: &Path, a: &driver::Attachment) -> NetworkResult<()> {
         let c = container_on(&self.net, a)?;
-        c.validate()?;
         // (a release of the rootless namespace waits for the end of it)
         let keep = match &self.opts.rootless {
             Some(r) => Some(rootless_netns::keep(&r.run)?),
@@ -980,7 +976,6 @@ impl NetDriver for Bridge {
         fate: NetnsFate,
     ) -> NetworkResult<Rest> {
         let c = container_on(&self.net, a)?;
-        c.validate()?;
         let pid_file = portfwd::pid_file(&self.opts.state_dir, &a.container);
         let forwarder = (!a.ports.is_empty())
             .then(|| portfwd::find(&pid_file, &a.container))
@@ -1047,7 +1042,6 @@ impl Bridge {
     /// interface of the container stays.
     pub fn reload(&self, a: &driver::Attachment) -> NetworkResult<()> {
         let c = container_on(&self.net, a)?;
-        c.validate()?;
         let Some(opts) = found(&self.opts)? else {
             return Ok(());
         };

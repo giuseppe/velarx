@@ -45,7 +45,6 @@ impl NetDriver for Macvlan {
     /// network, and configure it.  On failure the interface goes.
     fn attach(&self, netns: &Path, a: &Attachment) -> NetworkResult<()> {
         let c = container_on(&self.net, a)?;
-        c.validate()?;
         let (net, path) = (self.net.clone(), netns.to_path_buf());
         let made = where_bridges(&self.opts, move || {
             let ns = open_netns(&path)?;
@@ -84,7 +83,6 @@ impl NetDriver for Macvlan {
         fate: NetnsFate,
     ) -> NetworkResult<Rest> {
         let c = container_on(&self.net, a)?;
-        c.validate()?;
         let (netns, id) = (netns.map(Path::to_path_buf), a.container.clone());
         Ok(Box::new(move || {
             let (NetnsFate::Stays, Some(ns)) = (fate, netns.and_then(|p| File::open(p).ok()))

@@ -319,27 +319,8 @@ fn container_unit<'a>(
     Ok((service, unit))
 }
 
-/// The options of the units, as the query of a client says them (none:
-/// the default).
-#[derive(Default)]
-pub(crate) struct Asked {
-    pub use_name: bool,
-    pub no_header: bool,
-    pub restart_policy: Option<String>,
-    pub restart_sec: Option<u32>,
-    pub start_timeout: Option<u32>,
-    pub stop_timeout: Option<u32>,
-    pub container_prefix: Option<String>,
-    pub pod_prefix: Option<String>,
-    pub separator: Option<String>,
-    pub wants: Vec<String>,
-    pub after: Vec<String>,
-    pub requires: Vec<String>,
-    pub env: Vec<String>,
-}
-
 /// The options of the units of `asked`, checked.
-pub(crate) fn options_of(asked: Asked) -> ApiResult<Options> {
+pub(crate) fn options_of(asked: velarx_proto::engine::SystemdSpec) -> ApiResult<Options> {
     let mut o = Options {
         use_name: asked.use_name,
         no_header: asked.no_header,

@@ -9,8 +9,6 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use tokio::io::AsyncWriteExt;
 use velarx_wire::monitor::logfmt::Follower;
 use velarx_wire::monitor::logsel::{Class, Pos, Snapshot};
 
@@ -18,52 +16,6 @@ pub const LOG_FILE: &str = "container.log";
 
 pub fn log_path(dir: &Path) -> PathBuf {
     dir.join(LOG_FILE)
-}
-
-#[cfg(test)]
-pub struct LogWriter {
-    file: tokio::fs::File,
-}
-
-#[cfg(test)]
-impl std::fmt::Debug for LogWriter {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LogWriter")
-    }
-}
-
-#[cfg(test)]
-impl LogWriter {
-    pub async fn open(dir: &Path) -> io::Result<Self> {
-        tokio::fs::create_dir_all(dir).await?;
-        let file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path(dir))
-            .await?;
-        Ok(Self { file })
-    }
-
-    /// Append `data` of `stream`, read at `ts_ns`.
-    pub async fn append(&mut self, stream: u8, data: &[u8], ts_ns: i64) -> io::Result<()> {
-        let name = if stream == STDERR { "stderr" } else { "stdout" };
-        let ts = time_string(ts_ns);
-        let mut out = Vec::with_capacity(data.len() + 64);
-        let mut rest = data;
-        while !rest.is_empty() {
-            let (line, flag, next) = match rest.iter().position(|&b| b == b'\n') {
-                Some(i) => (&rest[..i], 'F', &rest[i + 1..]),
-                None => (rest, 'P', &rest[rest.len()..]),
-            };
-            out.extend_from_slice(format!("{ts} {name} {flag} ").as_bytes());
-            out.extend_from_slice(line);
-            out.push(b'\n');
-            rest = next;
-        }
-        self.file.write_all(&out).await?;
-        // tokio writes in the background: readers must see the data
-        self.file.flush().await
-    }
 }
 
 /// A line of the log, or a piece of one (see [`LINE_CAP`]).
@@ -793,15 +745,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn partial_lines_are_joined() {
-        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
-        let mut w = LogWriter::open(dir.path()).await.unwrap();
-        w.append(STDOUT, b"ab", 1_000_000_000).await.unwrap();
-        w.append(STDERR, b"err\n", 1_500_000_000).await.unwrap();
-        w.append(STDOUT, b"c\nd", 2_000_000_000).await.unwrap();
-        let log = std::fs::read(log_path(dir.path())).unwrap();
-        let lines = lines_of(&log, &all());
+    #[test]
+    fn partial_lines_are_joined() {
+        let log = rec(1, "stdout", 'P', "ab")
+            + &rec(2, "stderr", 'F', "err")
+            + &rec(3, "stdout", 'F', "c")
+            + &rec(3, "stdout", 'P', "d");
+        let lines = lines_of(log.as_bytes(), &all());
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].data, b"abc");
         assert_eq!(lines[0].stream, STDOUT);

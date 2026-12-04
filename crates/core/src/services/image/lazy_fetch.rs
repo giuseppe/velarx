@@ -24,7 +24,7 @@
 use super::*;
 use futures::future::{BoxFuture, FutureExt, RemoteHandle, Shared};
 use std::collections::HashMap;
-use std::sync::{Mutex as StdMutex, Weak};
+use std::sync::{Mutex as StdMutex, MutexGuard, Weak};
 use velarx_content::fetcher::fetch::{Parts, Urgency};
 use velarx_content::pull::staged_fetch::StagedFetch;
 use velarx_content::pull::start_set;
@@ -32,6 +32,17 @@ use velarx_registry::auth::RegistryAccess;
 
 type Outcome = Result<Walked, Arc<ImageError>>;
 use velarx_content::pull::staged_fetch::Walked;
+/// A mutex whose holder panicked still has its data: what was there is used.
+trait Locked<T> {
+    fn locked(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Locked<T> for StdMutex<T> {
+    fn locked(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// What a list of fetchers was opened for: the repository, its TLS
 /// verification, whether its pull had credentials, and certificates.
 type WalkKey = (String, bool, bool, bool);
@@ -127,12 +138,7 @@ struct SetGuard {
 
 impl SetGuard {
     fn new(funnel: &Arc<LazyFunnel>, key: &LayerKey) -> Self {
-        *funnel
-            .setting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(*key)
-            .or_default() += 1;
+        *funnel.setting.locked().entry(*key).or_default() += 1;
         Self {
             funnel: funnel.clone(),
             key: *key,
@@ -142,11 +148,7 @@ impl SetGuard {
 
 impl Drop for SetGuard {
     fn drop(&mut self) {
-        let mut setting = self
-            .funnel
-            .setting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut setting = self.funnel.setting.locked();
         if let Some(n) = setting.get_mut(&self.key) {
             *n -= 1;
             if *n == 0 {
@@ -179,7 +181,7 @@ impl LazyFunnel {
     /// The number of the layer `key` in the state machine of the
     /// completions.
     pub(super) fn layer_id(&self, key: &LayerKey) -> velarx_lazy_core::LayerId {
-        let mut ids = self.layer_ids.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ids = self.layer_ids.locked();
         let next = ids.len() as velarx_lazy_core::LayerId;
         *ids.entry(*key).or_insert(next)
     }
@@ -268,7 +270,7 @@ impl ImageService {
         if access.creds.is_none() && access.auths.is_empty() && access.certs.is_none() {
             return;
         }
-        *self.funnel.access.lock().unwrap_or_else(|e| e.into_inner()) = access;
+        *self.funnel.access.locked() = access;
         // (the lists opened without them are opened again)
         self.funnel
             .access_epoch
@@ -303,11 +305,7 @@ impl ImageService {
         urgency: Urgency,
     ) -> BoxFuture<'static, ImageResult<Walked>> {
         let (joined, own) = {
-            let mut inflight = self
-                .funnel
-                .inflight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut inflight = self.funnel.inflight.locked();
             let mut joined = Vec::new();
             let mut new: Vec<String> = Vec::new();
             for f in files {
@@ -343,8 +341,7 @@ impl ImageService {
                         .await
                         .map_err(Arc::new);
                     if let Some(funnel) = funnel.upgrade() {
-                        let mut inflight =
-                            funnel.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut inflight = funnel.inflight.locked();
                         for k in told.keys() {
                             // (an entry a more urgent fetch took is that one's)
                             let k = (layer, k.clone());
@@ -426,7 +423,7 @@ impl ImageService {
             }
         }
         let ctxs: Vec<Arc<LayerCtx>> = {
-            let mut kept = self.funnel.layers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = self.funnel.layers.locked();
             layers
                 .iter()
                 .map(|(key, desc, toc, toc_z)| {
@@ -743,11 +740,7 @@ impl ImageService {
     /// reached).
     async fn reach_again(&self, key: &LayerKey, walk: &WalkKey) {
         self.funnel.walkers.lock().await.remove(walk);
-        self.funnel
-            .layers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        self.funnel.layers.locked().remove(key);
     }
 
     /// The compressed tar-split of the lazily staged layer `key` (its table
@@ -787,7 +780,7 @@ impl ImageService {
     /// waits for it (the table of a service that lives on does not grow
     /// with the layers it ever fetched into).
     pub(super) fn prune_lease(&self, key: &LayerKey) {
-        let mut leases = self.funnel.leases.lock().unwrap_or_else(|e| e.into_inner());
+        let mut leases = self.funnel.leases.locked();
         let idle = leases.get(key).is_some_and(|slot| {
             Arc::strong_count(slot) == 1
                 && slot.try_lock().is_ok_and(|held| held.upgrade().is_none())
@@ -822,17 +815,8 @@ impl ImageService {
     /// The staging of the layer `key` went: the fetchers of its list forget
     /// it, and what a fetch of it needs is read again next time.
     pub(crate) async fn forget_lazy(&self, key: &LayerKey) {
-        self.funnel
-            .windows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
-        let ctx = self
-            .funnel
-            .layers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        self.funnel.windows.locked().remove(key);
+        let ctx = self.funnel.layers.locked().remove(key);
         self.prune_lease(key);
         let Some(ctx) = ctx else { return };
         let walker = self
@@ -849,8 +833,7 @@ impl ImageService {
         let wanted = self
             .funnel
             .layers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .values()
             .any(|c| c.walk == ctx.walk);
         if !wanted {
@@ -865,14 +848,7 @@ impl ImageService {
         &self,
         key: &LayerKey,
     ) -> ImageResult<Arc<velarx_content::pull::staged::Lease>> {
-        let slot = self
-            .funnel
-            .leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(*key)
-            .or_default()
-            .clone();
+        let slot = self.funnel.leases.locked().entry(*key).or_default().clone();
         let mut held = slot.lock().await;
         if let Some(lease) = held.upgrade() {
             return Ok(lease);
@@ -886,13 +862,7 @@ impl ImageService {
     /// What a fetch of the staged layer `key` needs, from the staging area
     /// (its record) and the pull that names it (its descriptor).
     async fn lazy_layer_ctx(&self, key: &LayerKey) -> ImageResult<Arc<LayerCtx>> {
-        let cached = self
-            .funnel
-            .layers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned();
+        let cached = self.funnel.layers.locked().get(key).cloned();
         if let Some(ctx) = cached {
             // (a collection of another process, which this one cannot be
             // told of, may have taken the layer away: what the service
@@ -949,11 +919,7 @@ impl ImageService {
         })
         .await?;
         let ctx = Arc::new(ctx);
-        self.funnel
-            .layers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(*key, ctx.clone());
+        self.funnel.layers.locked().insert(*key, ctx.clone());
         Ok(ctx)
     }
 
@@ -1003,12 +969,7 @@ impl ImageService {
             .access_epoch
             .load(std::sync::atomic::Ordering::SeqCst);
         let (repository, tls_verify, creds, _) = walk;
-        let given = self
-            .funnel
-            .access
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let given = self.funnel.access.locked().clone();
         // (what the pull brought and was not stored, the completion has to
         // bring again: a refusal of the access, which the completer of the
         // pull waits for, `needs-credentials`)
@@ -1061,8 +1022,7 @@ impl ImageService {
         let joined = self
             .funnel
             .inflight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .get(&(*layer, file_digest.to_string()))
             .is_some_and(|fl| fl.urgency >= Urgency::Ahead);
         self.stage_lazy(layer, vec![file_digest.to_string()], Urgency::OnDemand)
@@ -1096,21 +1056,12 @@ impl ImageService {
     async fn read_ahead(&self, key: &LayerKey, digest: &str) {
         use velarx_content::pull::window;
         let ahead = window::Window::from_config(&self.pull_config);
-        let setting = self
-            .funnel
-            .setting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(key);
+        let setting = self.funnel.setting.locked().contains_key(key);
         if ahead.is_off() || setting {
             return;
         }
         let misses = {
-            let mut windows = self
-                .funnel
-                .windows
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut windows = self.funnel.windows.locked();
             let misses = windows.entry(*key).or_default();
             *misses += 1;
             *misses - 1
@@ -1187,24 +1138,20 @@ impl ImageService {
         walker: Arc<StagedFetch>,
     ) {
         let walk: WalkKey = ("localhost/a".to_string(), true, false, false);
-        self.funnel
-            .layers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                *key,
-                Arc::new(LayerCtx {
-                    desc,
-                    files: std::sync::OnceLock::new(),
-                    profile: std::sync::OnceLock::new(),
-                    toc_z: zstd::bulk::compress(&serde_json::to_vec(&toc).unwrap(), 1)
-                        .unwrap()
-                        .into(),
-                    toc: Arc::new(toc),
-                    walk: walk.clone(),
-                    manifest: Vec::new(),
-                }),
-            );
+        self.funnel.layers.locked().insert(
+            *key,
+            Arc::new(LayerCtx {
+                desc,
+                files: std::sync::OnceLock::new(),
+                profile: std::sync::OnceLock::new(),
+                toc_z: zstd::bulk::compress(&serde_json::to_vec(&toc).unwrap(), 1)
+                    .unwrap()
+                    .into(),
+                toc: Arc::new(toc),
+                walk: walk.clone(),
+                manifest: Vec::new(),
+            }),
+        );
         self.funnel.walkers.lock().await.insert(walk, (0, walker));
     }
 }

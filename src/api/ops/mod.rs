@@ -62,15 +62,6 @@ impl Error {
         self
     }
 
-    /// A 409: the object is in a state that does not allow this (running,
-    /// paused, in use, has dependents).
-    pub fn invalid_state(message: impl Into<String>) -> Self {
-        Self {
-            state: true,
-            ..Self::new(StatusCode::CONFLICT, message)
-        }
-    }
-
     /// The error with the status `status`, a 409 of the state of the object
     /// when `state`.
     pub fn with_state(mut self, state: bool) -> Self {
@@ -84,10 +75,6 @@ impl Error {
 
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
-    }
-
-    pub fn not_found(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::NOT_FOUND, message)
     }
 
     /// An error of the REST API, as a route of `kind` says it.

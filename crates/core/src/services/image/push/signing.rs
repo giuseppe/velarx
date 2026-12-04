@@ -68,13 +68,6 @@ pub(super) struct Remote<'a> {
     pub(super) access: &'a velarx_registry::auth::RegistryAccess,
 }
 
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 fn creator() -> String {
     format!("velarx {}", env!("CARGO_PKG_VERSION"))
 }
@@ -160,7 +153,12 @@ impl ImageService {
         let text = digest.to_string();
         let signature = signing
             .signer
-            .sign_manifest(&text, &signing.identity, &creator(), now())
+            .sign_manifest(
+                &text,
+                &signing.identity,
+                &creator(),
+                super::signatures::now(),
+            )
             .map_err(|e| ImageError::Registry(format!("signing {digest}: {e}")))?;
         match &signing.sink {
             Sink::Staging(base) => write_staged(base, &text, &signature),

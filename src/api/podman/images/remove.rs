@@ -578,8 +578,7 @@ pub(crate) async fn remove_many_of(
 pub(crate) async fn prune_build_cache_of(state: &Arc<AppState>) -> ApiResult<u64> {
     let svc = state.build_service.clone();
     tokio::task::spawn_blocking(move || svc.prune_cache_mounts())
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .await?
         .map_err(|e| ApiError::internal(e.to_string()))
 }
 

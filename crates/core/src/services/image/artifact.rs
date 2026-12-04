@@ -152,10 +152,6 @@ fn type_by_extension(ext: &str) -> Option<String> {
         .cloned()
 }
 
-fn hex_of(digest: &Digest) -> String {
-    digest.hex()
-}
-
 impl ImageService {
     /// Where the artifacts of the lists are kept.
     fn artifacts_dir(&self) -> PathBuf {
@@ -177,7 +173,7 @@ impl ImageService {
 
     /// The file of a blob or manifest an artifact of the list has.
     pub(super) fn artifact_blob(&self, list_id: &str, digest: &Digest) -> Option<PathBuf> {
-        let path = self.list_artifacts_dir(list_id).ok()?.join(hex_of(digest));
+        let path = self.list_artifacts_dir(list_id).ok()?.join(digest.hex());
         path.is_file().then_some(path)
     }
 
@@ -255,7 +251,7 @@ impl ImageService {
                 }
                 let digest = hasher.finalize();
                 copy.as_file().sync_all()?;
-                match copy.persist_noclobber(d.join(hex_of(&digest))) {
+                match copy.persist_noclobber(d.join(digest.hex())) {
                     Ok(_) => {}
                     // (the same content, given its name by an earlier add)
                     Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -380,7 +376,7 @@ impl ImageService {
 
 /// Write a blob of an artifact under its digest (once).
 fn write_blob(dir: &std::path::Path, digest: &Digest, data: &[u8]) -> ImageResult<()> {
-    let path = dir.join(hex_of(digest));
+    let path = dir.join(digest.hex());
     if path.is_file() {
         return Ok(());
     }

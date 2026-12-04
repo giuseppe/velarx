@@ -104,15 +104,6 @@ fn until_time(v: &str) -> Option<i64> {
     )
 }
 
-/// A boolean filter value as Go's `strconv.ParseBool` reads it.
-fn parse_filter_bool(v: &str) -> Option<bool> {
-    match v {
-        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
-        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
-        _ => None,
-    }
-}
-
 /// Whether the image passes the filters, as libimage's: every value of a
 /// key must pass (those of `reference` are ORed, the negated ones ANDed),
 /// and every key; a key with a trailing `!` is the negated filter.
@@ -131,7 +122,7 @@ pub(super) fn filter_match(
             None => (key.as_str(), false),
         };
         let one = |want: &str| -> bool {
-            let flag = || parse_filter_bool(want).unwrap_or(false);
+            let flag = || velarx_proto::godecode::parse_bool(want).unwrap_or(false);
             match name {
                 "dangling" => flag() == dangling,
                 "intermediate" => flag() == intermediate,
@@ -266,7 +257,7 @@ pub(super) fn check_image_filters(filters: &Filters) -> ApiResult<()> {
                 "dangling" | "intermediate" | "readonly" | "manifest" | "lazy" => {
                     // (libimage's words, with the key and the value as it
                     // says them)
-                    parse_filter_bool(v).is_none().then(|| {
+                    velarx_proto::godecode::parse_bool(v).is_none().then(|| {
                         format!(
                             "non-boolean value {name:?} for {v} filter: strconv.ParseBool: parsing {v:?}: invalid syntax"
                         )

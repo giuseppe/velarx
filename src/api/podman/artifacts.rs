@@ -49,8 +49,7 @@ async fn blocking<T: Send + 'static>(
 ) -> ApiResult<T> {
     let s = store(state).await?;
     tokio::task::spawn_blocking(move || f(&s))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .await?
         .map_err(Into::into)
 }
 
@@ -223,9 +222,7 @@ async fn finish_add(
         media_type,
     };
     let event_name = name.clone();
-    let digest = tokio::task::spawn_blocking(move || s.add(&name, vec![layer], &opts))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))??;
+    let digest = tokio::task::spawn_blocking(move || s.add(&name, vec![layer], &opts)).await??;
     state.podman.events.emit(Event::new(
         EventKind::Artifact,
         "add",

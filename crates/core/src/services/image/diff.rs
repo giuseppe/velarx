@@ -4,7 +4,6 @@
 //! the files a container added from the ones it changed).
 
 use super::*;
-use std::collections::BTreeSet;
 use velarx_content::layer::dirtar::Change;
 use velarx_content::pull::stored::stored_tocs;
 use velarx_storage::TocEntry;
@@ -36,62 +35,6 @@ fn join(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
-}
-
-/// Remove `path` and what is below it.
-fn remove_tree(set: &mut BTreeSet<String>, path: &str) {
-    set.remove(path);
-    remove_below(set, path);
-}
-
-fn remove_below(set: &mut BTreeSet<String>, dir: &str) {
-    let prefix = if dir.is_empty() {
-        String::new()
-    } else {
-        format!("{dir}/")
-    };
-    let below: Vec<String> = set
-        .range(prefix.clone()..)
-        .take_while(|p| p.starts_with(&prefix))
-        .cloned()
-        .collect();
-    for p in below {
-        set.remove(&p);
-    }
-}
-
-/// The paths of the image made of these layers, the lowest first.
-pub fn merged_paths(tocs: &[Toc]) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    for toc in tocs {
-        let names = toc
-            .entries
-            .iter()
-            .filter(|e| e.entry_type != TocEntryType::Chunk)
-            .map(|e| clean(&e.name))
-            .filter(|n| !n.is_empty());
-        // The whiteouts of a layer hide what is below it, not what is in
-        // the layer itself.
-        let mut added = Vec::new();
-        for name in names {
-            match whiteout(name) {
-                Some((dir, None)) => remove_below(&mut set, dir),
-                Some((dir, Some(hidden))) => remove_tree(&mut set, &join(dir, hidden)),
-                None => added.push(name.to_string()),
-            }
-        }
-        for name in added {
-            // The parents of a path are in the image even if the layer does
-            // not list them.
-            let mut parent = name.as_str();
-            while let Some((p, _)) = parent.rsplit_once('/') {
-                set.insert(p.to_string());
-                parent = p;
-            }
-            set.insert(name);
-        }
-    }
-    set
 }
 
 /// The paths of the image made of these layers with their last entry
@@ -182,7 +125,7 @@ pub fn layer_changes(tocs: &[Toc]) -> Vec<(String, Change)> {
     let Some((top, below)) = tocs.split_last() else {
         return Vec::new();
     };
-    let lower = merged_paths(below);
+    let lower = merged_entries(below);
     let mut out: Vec<(String, Change)> = Vec::new();
     for e in top
         .entries
@@ -197,7 +140,7 @@ pub fn layer_changes(tocs: &[Toc]) -> Vec<(String, Change)> {
             // (the kernel's overlay marks a directory made in a container as
             // opaque too: it is changed only if the layers below have it)
             Some((dir, None)) => {
-                if lower.contains(dir) {
+                if lower.contains_key(dir) {
                     out.push((format!("/{dir}"), Change::Modified));
                 }
             }
@@ -205,7 +148,7 @@ pub fn layer_changes(tocs: &[Toc]) -> Vec<(String, Change)> {
                 out.push((format!("/{}", join(dir, hidden)), Change::Deleted))
             }
             None => {
-                let change = if lower.contains(name) {
+                let change = if lower.contains_key(name) {
                     Change::Modified
                 } else {
                     Change::Added
@@ -310,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn test_merged_paths_apply_whiteouts() {
+    fn test_merged_entries_apply_whiteouts() {
         let base = toc(&["etc/", "etc/motd", "etc/a/b", "usr/x", "opt/old/f"]);
         let top = toc(&[
             "etc/.wh.motd",
@@ -318,8 +261,9 @@ mod tests {
             "opt/old/.wh..wh..opq",
             "opt/old/new",
         ]);
-        let set = merged_paths(&[base, top]);
-        let v: Vec<&str> = set.iter().map(String::as_str).collect();
+        let tocs = [base, top];
+        let set = merged_entries(&tocs);
+        let v: Vec<&str> = set.keys().map(String::as_str).collect();
         assert_eq!(v, ["etc", "opt", "opt/old", "opt/old/new", "usr", "usr/x"]);
     }
 

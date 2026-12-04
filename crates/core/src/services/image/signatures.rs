@@ -29,7 +29,7 @@ fn spend(budget: &mut u64, n: u64) -> ImageResult<()> {
     Ok(())
 }
 
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

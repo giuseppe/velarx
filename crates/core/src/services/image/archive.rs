@@ -114,12 +114,6 @@ impl ImageService {
         Ok(file)
     }
 
-    /// The `[pull]` configuration: the confinement of the workers that
-    /// download URLs too.
-    pub fn pull_config(&self) -> &velarx_config::PullConfig {
-        &self.pull_config
-    }
-
     /// What downloads URLs: the registry fetcher process (this one makes
     /// no request).
     pub fn url_fetcher(&self) -> ImageResult<velarx_content::pull::net::origin::OriginUrls> {

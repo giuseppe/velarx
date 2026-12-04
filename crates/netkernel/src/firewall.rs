@@ -776,7 +776,7 @@ impl Firewall {
             }
             let dead_ok: Vec<Elem> = dns_ok
                 .iter()
-                .filter(|e| !live(&cstr_name(&e.key[e.key.len() - 16..])))
+                .filter(|e| !live(&crate::netlink::cstr(&e.key[e.key.len() - 16..])))
                 .cloned()
                 .collect();
             let dead_gw: Vec<Elem> = dns_gw
@@ -867,12 +867,6 @@ fn live_ranges(elems: &[Elem], live: &mut dyn FnMut(&str) -> bool) -> Vec<(Vec<u
         out.push((e.key.clone(), end));
     }
     out
-}
-
-/// The name in an interface name register (padded with zeros).
-fn cstr_name(b: &[u8]) -> String {
-    let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
-    String::from_utf8_lossy(&b[..end]).into_owned()
 }
 
 /// The bridge of the chain `BRIDGE-post`, `BRIDGE-in` or `BRIDGE-out`.

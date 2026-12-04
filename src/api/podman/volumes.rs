@@ -318,8 +318,7 @@ pub(crate) async fn prune_of(
             .map(|p| super::system::dir_usage(p))
             .collect::<Vec<i64>>()
     })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .await?;
     let mut deleted = Vec::new();
     for (v, size) in unused.into_iter().zip(sizes) {
         if dry_run {

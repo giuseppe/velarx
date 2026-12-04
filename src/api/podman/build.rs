@@ -1004,9 +1004,7 @@ pub async fn build_prune_of(
     let (deleted, mut space) = state.image_service.prune_build_cache().await?;
     // (and the directories of RUN --mount=type=cache nothing uses)
     let svc = state.build_service.clone();
-    space += tokio::task::spawn_blocking(move || svc.prune_cache_mounts())
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))??;
+    space += tokio::task::spawn_blocking(move || svc.prune_cache_mounts()).await??;
     for id in &deleted {
         state.podman.events.emit(super::events::Event::new(
             EventKind::Image,

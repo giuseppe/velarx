@@ -28,8 +28,7 @@ const CAP_SETPCAP: u32 = 8;
 pub fn last_cap() -> io::Result<u32> {
     let mut cap = 0u32;
     loop {
-        // SAFETY: prctl with integer arguments only.
-        let rc = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong, 0, 0, 0) };
+        let rc = capbset_read(cap);
         if rc < 0 {
             let e = io::Error::last_os_error();
             return match (e.raw_os_error(), cap) {
@@ -41,16 +40,25 @@ pub fn last_cap() -> io::Result<u32> {
     }
 }
 
+/// The header of `capget` and `capset`: version 3, this process.
+const HEADER: Header = Header {
+    version: CAP_V3,
+    pid: 0,
+};
+
+/// Whether the bounding set has `cap` (1 or 0), or a negative number with
+/// `errno` set.
+fn capbset_read(cap: u32) -> libc::c_int {
+    // SAFETY: prctl with integer arguments only.
+    unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong, 0, 0, 0) }
+}
+
 /// Whether the process may drop capabilities from its bounding set.
 fn may_drop_bounding() -> io::Result<bool> {
-    let header = Header {
-        version: CAP_V3,
-        pid: 0,
-    };
     let mut data = [Data::default(); 2];
     // SAFETY: capget writes two data structures of the layout the kernel
     // documents for version 3, both alive for the call.
-    let rc = unsafe { libc::syscall(libc::SYS_capget, &header, data.as_mut_ptr()) };
+    let rc = unsafe { libc::syscall(libc::SYS_capget, &HEADER, data.as_mut_ptr()) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -65,8 +73,7 @@ pub fn drop_bounding_except(keep: impl Fn(u32) -> bool) -> io::Result<()> {
     let last_cap = last_cap()?;
     let may = may_drop_bounding()?;
     for cap in (0..=last_cap).filter(|&c| !keep(c)) {
-        // SAFETY: prctl with integer arguments only.
-        let held = unsafe { libc::prctl(libc::PR_CAPBSET_READ, cap as libc::c_ulong, 0, 0, 0) };
+        let held = capbset_read(cap);
         if held < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -106,14 +113,10 @@ pub fn clear_ambient() -> io::Result<()> {
 pub fn drop_all() -> io::Result<()> {
     drop_bounding_except(|_| false)?;
     clear_ambient()?;
-    let header = Header {
-        version: CAP_V3,
-        pid: 0,
-    };
     let data = [Data::default(); 2];
     // SAFETY: capset reads a header and two data structures of the layout
     // the kernel documents for version 3, all alive for the call.
-    let rc = unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) };
+    let rc = unsafe { libc::syscall(libc::SYS_capset, &HEADER, data.as_ptr()) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }

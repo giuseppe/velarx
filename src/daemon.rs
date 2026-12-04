@@ -1056,7 +1056,6 @@ impl Role {
     }
 }
 
-/// The services of the API, as the server and the engine use them.
 /// What the services of a process that starts, ends or records containers
 /// stand on: the database, the images and storage, the networks of the
 /// containers, and the container service.
@@ -1081,40 +1080,24 @@ fn event_log(config: &Config) -> velarx_wire::events::log::EventLog {
     )
 }
 
+/// The services of the API, as the server and the engine use them.
 pub(crate) async fn build_services(
     config: Arc<Config>,
     config_path: &Path,
     role: &Role,
 ) -> anyhow::Result<Arc<AppState>> {
     let core = build_core(config, config_path, role).await?;
-    let Core {
-        config,
-        db,
-        image_service,
-        userns_manager,
-        volume_service,
-        container_service,
-        net_engine,
-    } = core;
     // After a reboot, what ran does not: set the records right, once.
-    if let Err(e) = container_service.reconcile_boot().await {
+    if let Err(e) = core.container_service.reconcile_boot().await {
         warn!("Cannot reconcile the containers with this boot: {}", e);
     }
-    net_engine.release_stale_cni().await;
+    core.net_engine.release_stale_cni().await;
     // the layers of the images a monitor removed with its container
     tokio::spawn({
-        let images = image_service.clone();
+        let images = core.image_service.clone();
         async move { images.release_removed().await }
     });
-    let state = build_rest(
-        config,
-        db,
-        image_service,
-        userns_manager,
-        volume_service,
-        container_service,
-        net_engine,
-    )?;
+    let state = build_rest(core)?;
     // The `--rm` containers whose monitor was killed before it removed them
     // (once the events are kept: the removal is one)
     if let Err(e) = state.container_service.finish_removals().await {
@@ -1394,15 +1377,16 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     })
 }
 
-fn build_rest(
-    config: Arc<Config>,
-    db: Database,
-    image_service: Arc<ImageService>,
-    userns_manager: Arc<UserNamespaceManager>,
-    volume_service: Arc<services::VolumeService>,
-    container_service: Arc<ContainerService>,
-    net_engine: Arc<network::engine::ContainerNetworks>,
-) -> anyhow::Result<Arc<AppState>> {
+fn build_rest(core: Core) -> anyhow::Result<Arc<AppState>> {
+    let Core {
+        config,
+        db,
+        image_service,
+        userns_manager,
+        volume_service,
+        container_service,
+        net_engine,
+    } = core;
     let network_service = Arc::new(NetworkService::new(
         db.clone(),
         config.network.clone(),
@@ -1442,14 +1426,14 @@ fn build_rest(
     let state = Arc::new(AppState {
         config: config.clone(),
         db,
-        image_service: image_service.clone(),
+        image_service,
         container_service: container_service.clone(),
-        network_service: network_service.clone(),
+        network_service,
         userns_manager,
         server_service,
-        volume_service: volume_service.clone(),
-        build_service: build_service.clone(),
-        pod_service: pod_service.clone(),
+        volume_service,
+        build_service,
+        pod_service,
         podman: Default::default(),
         build_asks: Default::default(),
     });

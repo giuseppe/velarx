@@ -946,8 +946,7 @@ async fn running_root(state: &Arc<AppState>, rec: &ContainerRecord) -> ApiResult
     tokio::task::spawn_blocking(move || {
         open_process_root(pid, rootfs.as_ref(), &mon_dir).map(drop)
     })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?
+    .await?
     .map_err(|e| ApiError::internal(format!("mounting the container: {e}")))?;
     Ok(Some(PathBuf::from(format!("/proc/{pid}/root"))))
 }

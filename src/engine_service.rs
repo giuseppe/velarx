@@ -4936,21 +4936,7 @@ mod service {
             spec: SystemdSpec,
         ) -> Result<Units, EngineError> {
             self.api(ErrorKind::None, |state| async move {
-                let o = podman::systemd::options_of(podman::systemd::Asked {
-                    use_name: spec.use_name,
-                    no_header: spec.no_header,
-                    restart_policy: spec.restart_policy,
-                    restart_sec: spec.restart_sec,
-                    start_timeout: spec.start_timeout,
-                    stop_timeout: spec.stop_timeout,
-                    container_prefix: spec.container_prefix,
-                    pod_prefix: spec.pod_prefix,
-                    separator: spec.separator,
-                    wants: spec.wants,
-                    after: spec.after,
-                    requires: spec.requires,
-                    env: spec.env,
-                })?;
+                let o = podman::systemd::options_of(spec)?;
                 podman::systemd::generate_of(&state, &name, &o)
                     .await
                     .map(|units| Units {

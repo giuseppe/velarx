@@ -137,8 +137,7 @@ pub(crate) async fn signer_of(
         passphrase: std::mem::take(&mut spec.passphrase).into_bytes(),
     };
     tokio::task::spawn_blocking(move || velarx_signature::sign::Signer::load(&files))
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .await?
         .map(|s| Some(Arc::new(s)))
         .map_err(|e| ApiError::bad_request(format!("the signing key: {e}")))
 }

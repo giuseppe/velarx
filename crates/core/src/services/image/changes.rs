@@ -131,11 +131,7 @@ pub fn apply(config: &mut Value, change: &str) -> Result<(), String> {
             } else {
                 "Volumes"
             };
-            let words = if args.starts_with('[') {
-                parse_command(args, false)?
-            } else {
-                args.split_whitespace().map(str::to_string).collect()
-            };
+            let words = parse_command(args, false)?;
             let set = object(c, key);
             for w in words {
                 let w = if keyword == "EXPOSE" && !w.contains('/') {

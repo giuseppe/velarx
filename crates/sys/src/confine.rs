@@ -60,9 +60,7 @@ struct PathBeneathAttr {
 /// a helper) would keep running unconfined.  Call it first, before any
 /// part of a confinement is applied.
 pub fn require_single_thread() -> Result<(), String> {
-    let threads = std::fs::read_dir("/proc/self/task")
-        .map_err(|e| format!("/proc/self/task: {e}"))?
-        .count();
+    let threads = crate::process::thread_count().map_err(|e| format!("/proc/self/task: {e}"))?;
     match threads {
         1 => Ok(()),
         n => Err(format!(

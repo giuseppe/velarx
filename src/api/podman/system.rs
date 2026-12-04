@@ -813,8 +813,7 @@ pub(crate) async fn disk_usage(state: &AppState, store: bool) -> ApiResult<DiskU
             .map(|p| dir_usage(p))
             .collect::<Vec<i64>>()
     })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    .await?;
     let images = d
         .images
         .iter()
@@ -871,8 +870,7 @@ pub(crate) async fn disk_usage(state: &AppState, store: bool) -> ApiResult<DiskU
         let (objects, composefs) = tokio::task::spawn_blocking(move || {
             driver.usage().map(|usage| (usage.files, usage.artifacts))
         })
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?
+        .await?
         .map_err(|e| ApiError::internal(e.to_string()))?;
         // what a collection would free now, if nothing holds the store
         let freed = collector(state)

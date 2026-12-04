@@ -62,33 +62,35 @@ pub fn open_child(pid: i32) -> io::Result<OwnedFd> {
     }
 }
 
+/// Poll the pidfd until the process exits or `timeout` (none: as long as it
+/// takes) is over; whether it exited.
+fn poll_exit<Fd: AsFd>(pidfd: &Fd, timeout: Option<std::time::Duration>) -> io::Result<bool> {
+    let end = timeout.map(|t| std::time::Instant::now() + t);
+    loop {
+        let left = end.map(|end| end.saturating_duration_since(std::time::Instant::now()));
+        let ts = left.map(|left| rustix::event::Timespec {
+            tv_sec: left.as_secs() as _,
+            tv_nsec: left.subsec_nanos() as _,
+        });
+        let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
+        match rustix::event::poll(&mut fds, ts.as_ref()) {
+            Ok(n) if n > 0 => return Ok(true),
+            Ok(_) if end.is_some() => return Ok(false),
+            Ok(_) | Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(io::Error::from(e)),
+        }
+    }
+}
+
 /// Whether the process of `pidfd` has exited (it may still be a zombie).
 pub fn has_exited<Fd: AsFd>(pidfd: Fd) -> bool {
-    let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
-    let none = rustix::event::Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    matches!(rustix::event::poll(&mut fds, Some(&none)), Ok(n) if n > 0)
+    poll_exit(&pidfd, Some(std::time::Duration::ZERO)).unwrap_or(false)
 }
 
 /// Wait up to `timeout` for the process of `pidfd` to exit: one sleep in
 /// the kernel, woken by the exit.  `true` if it exited.
 pub fn wait_exit<Fd: AsFd>(pidfd: Fd, timeout: std::time::Duration) -> io::Result<bool> {
-    let end = std::time::Instant::now() + timeout;
-    loop {
-        let left = end.saturating_duration_since(std::time::Instant::now());
-        let ts = rustix::event::Timespec {
-            tv_sec: left.as_secs() as _,
-            tv_nsec: left.subsec_nanos() as _,
-        };
-        let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
-        match rustix::event::poll(&mut fds, Some(&ts)) {
-            Ok(n) => return Ok(n > 0),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => return Err(io::Error::from(e)),
-        }
-    }
+    poll_exit(&pidfd, Some(timeout))
 }
 
 /// The pid of the process of `fd` if `fd` is a pidfd of a process that has
@@ -118,14 +120,7 @@ pub fn pid_of<Fd: AsFd>(fd: Fd) -> io::Result<i32> {
 /// Wait for the process of `pidfd` to exit, as long as it takes: one sleep in
 /// the kernel, woken by the exit.
 pub fn wait_ended<Fd: AsFd>(pidfd: Fd) -> io::Result<()> {
-    loop {
-        let mut fds = [PollFd::new(&pidfd, PollFlags::IN)];
-        match rustix::event::poll(&mut fds, None) {
-            Ok(n) if n > 0 => return Ok(()),
-            Ok(_) | Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => return Err(io::Error::from(e)),
-        }
-    }
+    poll_exit(&pidfd, None).map(|_| ())
 }
 
 /// The exit code of the child behind `pidfd` if it has exited (128 plus
