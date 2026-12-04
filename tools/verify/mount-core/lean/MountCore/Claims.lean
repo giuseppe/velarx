@@ -156,8 +156,8 @@ theorem digests_are_enforced_exactly_when_measured : DigestsAreEnforcedExactlyWh
   intro r answer d is_d
   exact (answer.2.1 d is_d).2.2.1
 
-/-- The proof of `OnOpenOnlyBesideStubsOfTheLowest`: the part of `decide_answers` about `OnOpen`. -/
-theorem on_open_only_beside_stubs_of_the_lowest : OnOpenOnlyBesideStubsOfTheLowest := by
+/-- The proof of `ServerEnforcesExactlyWhenMeasuredStubsLowestAndTwoLowers`: the part of `decide_answers` about `OnOpen`. -/
+theorem server_enforces_exactly_when_measured_stubs_lowest_and_two_lowers : ServerEnforcesExactlyWhenMeasuredStubsLowestAndTwoLowers := by
   intro lowers datas measured lowest_stubs
   refine WP.spec_mono (decide_answers lowers datas measured lowest_stubs) ?_
   intro r answer d is_d

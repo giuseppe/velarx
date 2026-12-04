@@ -45,7 +45,8 @@
 --     MappedExactlyWhenEveryLowerIs        the lowers are idmapped exactly when there is a lower and
 --                                          each says its ids are the container's (the datas do not count)
 --     DigestsAreEnforcedExactlyWhenMeasured  something enforces the digests exactly when the driver measured
---     OnOpenOnlyBesideStubsOfTheLowest     the server enforces the layers above the lowest exactly
+--     ServerEnforcesExactlyWhenMeasuredStubsLowestAndTwoLowers
+--                                          the server enforces the layers above the lowest exactly
 --                                          when digests are measured, only the lowest layer's stubs
 --                                          are followed, and there are several lowers
 --     TheOverlayRequiresWhatIsEnforced     the overlay is mounted with `verity=require` exactly when
@@ -177,7 +178,7 @@ digests are measured, only the stubs of the lowest layer are followed into the d
 there are at least two lowers; otherwise it is `Verity.Kernel` (measured) or `Verity.None`.
 
 Not said: that a server is there (the monitor refuses an `OnOpen` mount without one). -/
-def OnOpenOnlyBesideStubsOfTheLowest : Prop :=
+def ServerEnforcesExactlyWhenMeasuredStubsLowestAndTwoLowers : Prop :=
   ∀ (lowers datas : Slice Layer) (measured lowest_stubs : Bool),
     decide lowers datas measured lowest_stubs ⦃ r =>
       ∀ d, r = core.result.Result.Ok d →

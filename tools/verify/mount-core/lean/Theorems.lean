@@ -29,8 +29,8 @@ example : MountCore.MappedExactlyWhenEveryLowerIs :=
   MountCore.mapped_exactly_when_every_lower_is
 example : MountCore.DigestsAreEnforcedExactlyWhenMeasured :=
   MountCore.digests_are_enforced_exactly_when_measured
-example : MountCore.OnOpenOnlyBesideStubsOfTheLowest :=
-  MountCore.on_open_only_beside_stubs_of_the_lowest
+example : MountCore.ServerEnforcesExactlyWhenMeasuredStubsLowestAndTwoLowers :=
+  MountCore.server_enforces_exactly_when_measured_stubs_lowest_and_two_lowers
 example : MountCore.TheOverlayRequiresWhatIsEnforced :=
   MountCore.the_overlay_requires_what_is_enforced
 
@@ -41,5 +41,5 @@ example : MountCore.TheOverlayRequiresWhatIsEnforced :=
 #proved MountCore.the_refusal_names_a_layer_that_leaves
 #proved MountCore.mapped_exactly_when_every_lower_is
 #proved MountCore.digests_are_enforced_exactly_when_measured
-#proved MountCore.on_open_only_beside_stubs_of_the_lowest
+#proved MountCore.server_enforces_exactly_when_measured_stubs_lowest_and_two_lowers
 #proved MountCore.the_overlay_requires_what_is_enforced
