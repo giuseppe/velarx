@@ -791,6 +791,133 @@ impl ArtifactStore {
     }
 }
 
+/// The annotation of a ModelPack layer that names its file.
+const ANNOTATION_FILEPATH: &str = "org.cncf.model.filepath";
+
+/// The most files of an artifact that an image volume holds.
+pub const VOLUME_FILES_MAX: usize = 1024;
+
+/// The name of a file of an artifact in an image volume: its title, else the
+/// file path of a ModelPack layer (a path of the volume, as CRI-O lays it
+/// out); none for a layer with neither, which is not a file of the volume.
+/// A name that leads out of the volume is refused.
+fn volume_name(layer: &Value) -> ArtifactResult<Option<String>> {
+    let annotation = |key: &str| layer["annotations"][key].as_str().filter(|n| !n.is_empty());
+    let Some(name) = annotation(ANNOTATION_TITLE).or_else(|| annotation(ANNOTATION_FILEPATH))
+    else {
+        return Ok(None);
+    };
+    if name.split('/').any(|c| matches!(c, "" | "." | "..")) || name.contains('\0') {
+        return Err(ArtifactError::Invalid(format!(
+            "invalid name: {name:?} is not a path inside the volume"
+        )));
+    }
+    Ok(Some(name.to_string()))
+}
+
+/// A sub path as Go's `filepath.Clean` makes it (`.`, empty components and
+/// `a/..` resolved; `..` kept at the start of a relative path, and a leading
+/// `/` kept; `.` for none): CRI-O compares it with the names of the files, so
+/// one that leaves the volume matches none and "does not exist" is its answer.
+fn clean_sub_path(sub: &str) -> String {
+    let absolute = sub.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for c in sub.split('/') {
+        match c {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|p| *p != "..") => {
+                parts.pop();
+            }
+            ".." if absolute => {}
+            c => parts.push(c),
+        }
+    }
+    match (absolute, parts.is_empty()) {
+        (true, _) => format!("/{}", parts.join("/")),
+        (false, true) => ".".into(),
+        (false, false) => parts.join("/"),
+    }
+}
+
+impl ArtifactStore {
+    /// The files of `artifact` as an image volume holds them, each by the
+    /// path its title (or ModelPack file path) gives, as CRI-O lays them
+    /// out: a layer with neither is not a file of the volume.  A sub path
+    /// is a directory of them: only its files, named from it.
+    pub fn volume_blobs(
+        &self,
+        artifact: &Artifact,
+        sub_path: &str,
+    ) -> ArtifactResult<Vec<BlobPath>> {
+        if artifact.layers().len() > VOLUME_FILES_MAX {
+            return Err(ArtifactError::Invalid(format!(
+                "artifact {:?} has {} files, more than the {VOLUME_FILES_MAX} an image volume holds",
+                artifact.name,
+                artifact.layers().len()
+            )));
+        }
+        // (as CRI-O: only a sub path that is literally empty or `.` is the
+        // whole volume; `./` and `a/..` are cleaned to `.` and name nothing)
+        let sub = clean_sub_path(sub_path);
+        let prefix = if sub_path.is_empty() || sub_path == "." {
+            String::new()
+        } else {
+            format!("{sub}/")
+        };
+        let mut out = Vec::new();
+        let mut names = HashSet::new();
+        for l in artifact.layers() {
+            let Some(name) = volume_name(l)? else {
+                continue;
+            };
+            let Some(name) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let text = l["digest"].as_str().unwrap_or_default();
+            let digest: Digest = text.parse().map_err(|e| {
+                ArtifactError::Invalid(format!("the layer {text:?} of {}: {e}", artifact.name))
+            })?;
+            if !names.insert(name.to_string()) {
+                return Err(ArtifactError::Invalid(format!(
+                    "{name:?} is used in multiple different layers within artifact {}",
+                    artifact.name
+                )));
+            }
+            out.push(BlobPath {
+                path: self.blob_path(&digest)?,
+                name: name.to_string(),
+                digest,
+            });
+        }
+        // (a file and a directory of one name cannot both be mounted)
+        for b in &out {
+            let under = format!("{}/", b.name);
+            if let Some(other) = names.iter().find(|n| n.starts_with(&under)) {
+                return Err(ArtifactError::Invalid(format!(
+                    "artifact {:?}: {:?} is a file and {other:?} is under it",
+                    artifact.name, b.name
+                )));
+            }
+        }
+        if out.is_empty() {
+            return Err(ArtifactError::Invalid(
+                if sub_path.is_empty() || sub_path == "." {
+                    format!(
+                        "artifact {:?} has no file named by a title or a file path",
+                        artifact.name
+                    )
+                } else {
+                    format!(
+                        "sub path {sub_path:?} does not exist in OCI artifact volume {:?}",
+                        artifact.name
+                    )
+                },
+            ));
+        }
+        Ok(out)
+    }
+}
+
 /// `--mount type=artifact,src=NAME,dst=PATH[,title=T|digest=D][,name=N]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArtifactMountSpec {
@@ -944,6 +1071,116 @@ mod tests {
         json!({ANNOTATION_TITLE: title})
     }
 
+    fn volume_names(s: &ArtifactStore, name: &str, sub: &str) -> ArtifactResult<Vec<String>> {
+        let a = s.get(name)?;
+        let mut n: Vec<_> = s
+            .volume_blobs(&a, sub)?
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        n.sort();
+        Ok(n)
+    }
+
+    #[test]
+    fn a_volume_holds_the_files_by_their_titles_and_a_sub_path_selects_a_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ArtifactStore::open(d.path()).unwrap();
+        pulled(
+            &s,
+            &["localhost/t/v"],
+            &[
+                (titled("top.txt"), "top"),
+                (titled("dir/a"), "a"),
+                (titled("dir/deep/b"), "b"),
+                (titled("other/c"), "c"),
+            ],
+        );
+        let names = |sub: &str| volume_names(&s, "localhost/t/v", sub).unwrap();
+        assert_eq!(names(""), ["dir/a", "dir/deep/b", "other/c", "top.txt"]);
+        assert_eq!(names("."), names(""));
+        assert_eq!(names("dir"), ["a", "deep/b"]);
+        assert_eq!(names("./dir//"), ["a", "deep/b"]);
+        assert_eq!(names("dir/deep"), ["b"]);
+        let e = volume_names(&s, "localhost/t/v", "nosuch").unwrap_err();
+        assert!(
+            matches!(&e, ArtifactError::Invalid(m) if m.contains("sub path \"nosuch\" does not exist")),
+            "{e}"
+        );
+        // (a file is not a directory of the volume)
+        assert!(volume_names(&s, "localhost/t/v", "top.txt").is_err());
+        // (cleaned: `dir/../other` is `other`; what leaves the volume has no files)
+        assert_eq!(names("dir/../other"), ["c"]);
+        // (`./` and `a/..` are `.` for Go, which CRI-O takes for a name)
+        for out in ["..", "../dir", "/dir", "/", "./", "dir/.."] {
+            assert!(volume_names(&s, "localhost/t/v", out).is_err(), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_modelpack_layer_is_named_by_its_file_path_and_a_layer_without_a_name_is_left_out() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ArtifactStore::open(d.path()).unwrap();
+        pulled(
+            &s,
+            &["localhost/t/model"],
+            &[
+                (json!({ANNOTATION_FILEPATH: "weights/w.bin"}), "w"),
+                (
+                    json!({ANNOTATION_TITLE: "README", ANNOTATION_FILEPATH: "x"}),
+                    "r",
+                ),
+                (json!({"other": "annotation"}), "nameless"),
+            ],
+        );
+        assert_eq!(
+            volume_names(&s, "localhost/t/model", "").unwrap(),
+            ["README", "weights/w.bin"]
+        );
+        assert_eq!(
+            volume_names(&s, "localhost/t/model", "weights").unwrap(),
+            ["w.bin"]
+        );
+        pulled(&s, &["localhost/t/none"], &[(json!({}), "x")]);
+        let e = volume_names(&s, "localhost/t/none", "").unwrap_err();
+        assert!(e.to_string().contains("no file named"), "{e}");
+    }
+
+    #[test]
+    fn a_file_and_a_directory_of_one_name_are_refused_and_so_are_too_many_files() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ArtifactStore::open(d.path()).unwrap();
+        pulled(
+            &s,
+            &["localhost/t/clash"],
+            &[(titled("a"), "1"), (titled("a/b"), "2")],
+        );
+        let e = volume_names(&s, "localhost/t/clash", "").unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("\"a\" is a file and \"a/b\" is under it"),
+            "{e}"
+        );
+        // (inside a sub path, the clash is outside what is mounted)
+        pulled(
+            &s,
+            &["localhost/t/outside"],
+            &[
+                (titled("a"), "1"),
+                (titled("a/b"), "2"),
+                (titled("d/x"), "3"),
+            ],
+        );
+        assert_eq!(volume_names(&s, "localhost/t/outside", "d").unwrap(), ["x"]);
+        let many: Vec<(Value, String)> = (0..=VOLUME_FILES_MAX)
+            .map(|i| (titled(&format!("f{i}")), i.to_string()))
+            .collect();
+        let many: Vec<(Value, &str)> = many.iter().map(|(a, d)| (a.clone(), d.as_str())).collect();
+        pulled(&s, &["localhost/t/many"], &many);
+        let e = volume_names(&s, "localhost/t/many", "").unwrap_err();
+        assert!(e.to_string().contains("more than the 1024"), "{e}");
+    }
+
     #[test]
     fn a_digest_of_two_names_is_refused_as_podman_does_and_found_as_a_manifest_by_the_cri() {
         let d = tempfile::tempdir().unwrap();
@@ -986,6 +1223,7 @@ mod tests {
         assert_eq!(s.remove("localhost/t/m:v1").unwrap(), digest);
         let left: Vec<_> = s.list().unwrap().into_iter().map(|a| a.name).collect();
         assert_eq!(left, ["localhost/t/m:latest", "localhost/t/other:v1"]);
+        assert!(volume_names(&s, "localhost/t/m:latest", "").is_ok());
         // once alone, the digest finds and removes it
         assert_eq!(
             s.get(&digest.to_string()).unwrap().name,
@@ -1059,6 +1297,58 @@ mod tests {
         assert_eq!(s.get("localhost/t/m:latest").unwrap().digest, new);
         assert_eq!(s.remove_if("localhost/t/m:v1", &old).unwrap(), old);
         assert_eq!(s.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_name_in_a_volume_stays_in_it() {
+        let named = |title: Option<&str>, path: Option<&str>| {
+            let mut a = serde_json::Map::new();
+            if let Some(t) = title {
+                a.insert(ANNOTATION_TITLE.into(), json!(t));
+            }
+            if let Some(p) = path {
+                a.insert(ANNOTATION_FILEPATH.into(), json!(p));
+            }
+            json!({"annotations": a})
+        };
+        // (the title first, then the ModelPack file path, else not a file)
+        assert_eq!(
+            volume_name(&named(Some("a/b.txt"), Some("x"))).unwrap(),
+            Some("a/b.txt".into())
+        );
+        assert_eq!(
+            volume_name(&named(None, Some("model/w.bin"))).unwrap(),
+            Some("model/w.bin".into())
+        );
+        assert_eq!(volume_name(&named(None, None)).unwrap(), None);
+        assert_eq!(volume_name(&json!({})).unwrap(), None);
+        for bad in ["../x", "a/../x", "/x", "a//b", "a/", ".", "a/./b", "a\0b"] {
+            assert!(volume_name(&named(Some(bad), None)).is_err(), "{bad:?}");
+            assert!(volume_name(&named(None, Some(bad))).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_sub_path_is_cleaned_as_go_does() {
+        for (sub, clean) in [
+            ("", "."),
+            (".", "."),
+            ("./", "."),
+            ("a", "a"),
+            ("a/", "a"),
+            ("./a//b/./", "a/b"),
+            ("a/../b", "b"),
+            ("a/b/../../c/d", "c/d"),
+            ("a/..", "."),
+            ("..", ".."),
+            ("../a", "../a"),
+            ("a/../../b", "../b"),
+            ("/a", "/a"),
+            ("/", "/"),
+            ("/../a", "/a"),
+        ] {
+            assert_eq!(clean_sub_path(sub), clean, "{sub:?}");
+        }
     }
 
     /// An artifact of `--digest sha512` has SHA-512 digests everywhere (its

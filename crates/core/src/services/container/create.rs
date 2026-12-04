@@ -405,11 +405,13 @@ impl ContainerService {
         // stored: a rename takes this lock exclusive, after it looks at the
         // containers that use the volume.
         let _volumes = self.volume_service.changing().await?;
+        let artifact_volumes = self.artifact_volumes(&req.image_mounts).await?;
         let gathered = self
             .gather_mounts(
                 &req,
                 &container_id,
                 &image_config.config.volumes,
+                &artifact_volumes,
                 &mut undo.volumes,
             )
             .await?;
@@ -1295,11 +1297,19 @@ impl ContainerService {
         // Volumes: first use, owners, idmapped mounts, image mounts
         self.prepare_mounts(&mut config, &bundle_path, &layers)
             .await?;
-        // `--mount type=artifact`: the files of the artifacts, read-only
-        let artifacts = self.artifact_mounts(&req.mount, &layers, &bundle_path)?;
+        // `--mount type=artifact` and the image mounts of artifacts: the files, read-only
+        let volumes: Vec<_> = req
+            .image_mounts
+            .iter()
+            .zip(&artifact_volumes)
+            .filter_map(|(m, a)| a.as_ref().map(|a| (m, a)))
+            .collect();
+        let artifacts = self
+            .artifact_mounts(&req.mount, &volumes, &layers, &bundle_path)
+            .await?;
         if let (Some(why), false) = (enforce, artifacts.is_empty()) {
             return Err(ContainerError::InvalidArgument(format!(
-                "{why}: --mount type=artifact mounts files of an artifact, which states no fs-verity digest to check"
+                "{why}: an artifact mounted (`--mount type=artifact`, or an image volume that names one) is files, which state no fs-verity digest to check"
             )));
         }
         config.mounts.extend(artifacts);

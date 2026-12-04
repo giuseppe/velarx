@@ -380,8 +380,24 @@ fn user_mounts(mounts: &[MountConfig]) -> impl Iterator<Item = &MountConfig> {
 fn mounts_of(info: &Info, server: &velarx_config::ServerConfig) -> Vec<typed::ContainerMount> {
     let asked = asked_destinations(info);
     let volumes_dir = server.root_dir.join("volumes");
+    let mut volumes = std::collections::HashSet::new();
     user_mounts(&info.cfg.mounts)
-        .map(|m| {
+        .filter_map(|m| {
+            // (the files of an artifact's image volume are one mount of the
+            // image: the artifact by its id)
+            if let Some(v) = &m.artifact_volume {
+                return volumes
+                    .insert(v.target.clone())
+                    .then(|| typed::ContainerMount {
+                        kind: typed::MountKind::Image,
+                        source: v.image.clone(),
+                        destination: v.target.clone(),
+                        sub_path: v.subpath.clone().unwrap_or_default(),
+                        read_only: true,
+                        options: m.options.clone(),
+                        ..Default::default()
+                    });
+            }
             let typ = m.mount_type.as_deref().unwrap_or("bind");
             let rel = std::path::Path::new(&m.source)
                 .strip_prefix(&volumes_dir)
@@ -426,7 +442,7 @@ fn mounts_of(info: &Info, server: &velarx_config::ServerConfig) -> Vec<typed::Co
             if out.named {
                 out.name = m.volume.clone().unwrap_or_default();
             }
-            out
+            Some(out)
         })
         .collect()
 }

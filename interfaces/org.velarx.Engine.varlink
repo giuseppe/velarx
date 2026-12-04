@@ -3100,6 +3100,9 @@ type RequestMount (
 	subpath: ?string,
 	# The source is (a directory of) an image
 	image: ?ImageMountConfig,
+	# The source is a file of an artifact, bound as one of the files of an
+	# image volume
+	artifact_volume: ?ArtifactVolume,
 	# `U`: the source is given to the user of the container
 	chown: bool,
 	# Do not copy the content of the image in a new volume
@@ -3181,6 +3184,15 @@ type ImageMountConfig (
 	# The digest the image was named by (`NAME@sha256:...`): what an
 	# enforced start verifies the image from
 	digest: ?string
+)
+
+# The image volume an artifact's file is one of.
+type ArtifactVolume (
+	# The id of the artifact: the hex of its manifest digest
+	image: string,
+	# Where the volume is in the container
+	target: string,
+	subpath: ?string
 )
 
 # A secret a container uses (`--secret`): a file at `target` (default

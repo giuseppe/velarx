@@ -1277,6 +1277,10 @@ pub struct MountConfig {
     /// The source is (a directory of) an image
     #[serde(default)]
     pub image: Option<ImageMountConfig>,
+    /// The source is a file of an artifact, bound as one of the files of an
+    /// image volume
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_volume: Option<ArtifactVolume>,
     /// `U`: the source is given to the user of the container
     #[serde(default)]
     pub chown: bool,
@@ -1386,6 +1390,17 @@ pub struct BindMountRequest {
 pub struct ImageMountRequest {
     pub image: String,
     /// The absolute path in the container
+    pub target: String,
+    pub subpath: Option<String>,
+}
+
+/// The image volume an artifact's file is one of.
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArtifactVolume {
+    /// The id of the artifact: the hex of its manifest digest
+    pub image: String,
+    /// Where the volume is in the container
     pub target: String,
     pub subpath: Option<String>,
 }

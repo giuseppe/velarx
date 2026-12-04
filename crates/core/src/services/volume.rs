@@ -913,6 +913,7 @@ impl MountSpec {
             subpath_via: None,
             secret_owner: None,
             engine: false,
+            artifact_volume: None,
         })
     }
 

@@ -1107,6 +1107,13 @@ push_artifact () {
     python3 -I "$E2E_DIR/push-artifact.py" "$E2E_REGISTRY" "$@"
 }
 
+# artifact_ctr POD MOUNT [NAME]: a container of IMAGE with the mount MOUNT (JSON
+# of a CRI mount), made as the kubelet makes one; prints its id
+artifact_ctr () {
+    echo "{\"metadata\": {\"name\": \"${3:-art}\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"mounts\": [$2]}" > "$WORKDIR/art.json"
+    cc create "$1" "$WORKDIR/art.json" "$WORKDIR/artpod.json"
+}
+
 @test "an OCI artifact is pulled, listed, inspected by every name it has, and removed by a name or by its id" {
     e2e_need_registry
     printf 'hello artifact' > "$WORKDIR/artifact.txt"
@@ -1149,6 +1156,81 @@ print(sum(1 for i in json.load(sys.stdin)["images"] if any("e2e-cri/art:" in t f
     check "the artifact is gone" "" "$(cc images -q "$ref")$(cc images -q "$twin")$(cc images -q "$id")"
     $SH artifact inspect "$id" > /dev/null 2>&1
     check "and gone from the artifact store" 1 $(( $? != 0 ? 1 : 0 ))
+}
+
+@test "an OCI artifact is an image volume: its files, read-only, a sub path, a file refused" {
+    e2e_need_registry
+    printf 'hello artifact' > "$WORKDIR/artifact.txt"
+    printf 'echo hello artifact\n' > "$WORKDIR/artifact.sh"
+    printf 2 > "$WORKDIR/two"
+    printf 3 > "$WORKDIR/three"
+    printf 4 > "$WORKDIR/four"
+    multi=$E2E_REGISTRY/e2e-cri/art:multi
+    paths=$E2E_REGISTRY/e2e-cri/art:paths
+    # (the same manifest under two tags)
+    for tag in multi multi2; do
+        push_artifact e2e-cri/art $tag application/x-e2e \
+            "$WORKDIR/artifact.txt=artifact.txt" "$WORKDIR/artifact.sh=artifact.sh" > /dev/null
+    done
+    push_artifact e2e-cri/art paths application/x-e2e \
+        "$WORKDIR/two=subpath/2" "$WORKDIR/three=subpath/3" "$WORKDIR/four=other/4" > /dev/null
+    cat > "$WORKDIR/artpod.json" <<JSON
+{"metadata": {"name": "art", "namespace": "default", "uid": "u-art", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    for ref in "$IMAGE" "$multi" "$E2E_REGISTRY/e2e-cri/art:multi2" "$paths"; do
+        cc pull "$ref" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    done
+    pod=$(cc runp "$WORKDIR/artpod.json") || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    # (the kubelet mounts the image reference its pull answered)
+    multi_id=$(cc inspecti "$multi" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["id"])')
+
+    # two containers at once, each with its own label, on the same files (the
+    # second names the manifest by its other tag)
+    mount="\"container_path\": \"/root/artifact\", \"readonly\": true"
+    ctr=$(artifact_ctr "$pod" "{$mount, \"image\": {\"image\": \"$multi_id\", \"user_specified_image\": \"$multi\"}}") ||
+        { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    ctr2=$(artifact_ctr "$pod" "{$mount, \"image\": {\"image\": \"$E2E_REGISTRY/e2e-cri/art:multi2\"}}" art2) ||
+        { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    for c in "$ctr" "$ctr2"; do
+        cc start "$c" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    done
+    for c in "$ctr" "$ctr2"; do
+        check "a file of the artifact" "hello artifact" "$(cc exec -s "$c" cat /root/artifact/artifact.txt)"
+        check "the other file" "hello artifact" "$(cc exec -s "$c" sh /root/artifact/artifact.sh)"
+        rc=0
+        cc exec -s "$c" sh -c 'echo x > /root/artifact/artifact.txt' > /dev/null 2>&1 || rc=1
+        check "the files are read-only" 1 "$rc"
+    done
+    if [ "$(getenforce 2> /dev/null)" = Enforcing ]; then
+        # (the file is the blob of the store, which the two containers share)
+        blob=$(find "$WORKDIR" -path '*/artifacts/blobs/sha256/*' -name "$(sha256sum "$WORKDIR/artifact.txt" | cut -d' ' -f1)" | head -1)
+        check_match "the shared files have the label no container's category is on" "container_file_t:s0 " \
+            "$(ls -Z "$blob")"
+    fi
+    check "the status of the container says the image mounted, by its id" "$multi_id /root/artifact" \
+        "$(cc inspect "$ctr" | python3 -I -c '
+import sys, json
+for m in json.load(sys.stdin)["status"]["mounts"]:
+    print(m.get("image", {}).get("image", ""), m["containerPath"])')"
+    cc stop "$ctr" "$ctr2" > /dev/null; cc rm "$ctr" "$ctr2" > /dev/null
+
+    ctr=$(artifact_ctr "$pod" "{\"container_path\": \"/root/artifact\", \"readonly\": true, \"image_sub_path\": \"subpath\", \"image\": {\"image\": \"$paths\"}}") ||
+        { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    cc start "$ctr" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    check "the sub path holds its files by their names" "23" "$(cc exec -s "$ctr" cat /root/artifact/2 /root/artifact/3)"
+    check "and no other" "2 3" "$(cc exec -s "$ctr" ls /root/artifact | xargs)"
+    cc stop "$ctr" > /dev/null; cc rm "$ctr" > /dev/null
+
+    artifact_ctr "$pod" "{\"container_path\": \"/root/artifact\", \"readonly\": true, \"image_sub_path\": \"nosuch\", \"image\": {\"image\": \"$paths\"}}" > /dev/null 2>&1
+    check "a sub path that is not in the artifact is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "and says so" "sub path .{1,3}nosuch.{1,3} does not exist" "$(cat "$WORKDIR/crictl.err")"
+    artifact_ctr "$pod" "{\"container_path\": \"/etc/os-release\", \"readonly\": true, \"image\": {\"image\": \"$multi\"}}" > /dev/null 2>&1
+    check "an artifact on a file of the image is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    cc rmi "$multi_id" "$paths" > /dev/null
+    check "the artifacts are removed" "" "$(cc images -q "$multi"; cc images -q "$paths")"
 }
 
 @test "the owner of a device: the security context's with the option, the host's without; outside /dev too, root only" {

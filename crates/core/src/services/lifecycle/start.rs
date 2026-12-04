@@ -719,7 +719,7 @@ impl ContainerService {
                 .any(|m| Path::new(&m.source).starts_with(&artifacts))
             {
                 return Err(ContainerError::InvalidArgument(format!(
-                    "container {name}: {why}: --mount type=artifact mounts files of an artifact, which states no fs-verity digest to check"
+                    "container {name}: {why}: an artifact mounted (`--mount type=artifact`, or an image volume that names one) is files, which state no fs-verity digest to check"
                 )));
             }
         }

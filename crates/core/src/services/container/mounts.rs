@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
+use crate::services::artifact::{Artifact, ArtifactError, ArtifactStore};
 
 pub(super) fn bundle_file_mount(
     bundle_path: &Path,
@@ -259,6 +260,59 @@ pub(super) fn pin_mounts(
     Ok(())
 }
 
+/// The blob `source` of the artifact `name` linked as `linked`, or copied
+/// when the bundle is on another file system.
+fn link_blob(source: &Path, linked: &Path, name: &str) -> ContainerResult<()> {
+    match std::fs::hard_link(source, linked) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            velarx_storage::copy_path(source, linked)
+                .map(|_| ())
+                .map_err(|e| link_failed(source, name, &e))
+        }
+        Err(e) => Err(link_failed(source, name, &e)),
+    }
+}
+
+fn link_failed(source: &Path, name: &str, e: &std::io::Error) -> ContainerError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return ContainerError::InvalidArgument(format!(
+            "artifact {name} was removed while the container was being created"
+        ));
+    }
+    ContainerError::InvalidArgument(format!(
+        "cannot link the file {} of artifact {name}: {e}",
+        source.display()
+    ))
+}
+
+/// What the files of a mount `src` get: whether they are the engine's own
+/// (the engine's directories may be relabelled), and their label.  The files
+/// of the bundle and the secrets get the container's own label, except the
+/// links of an artifact's files in `bundle/artifacts`, which are the blobs of
+/// the store themselves: the shared label, or none.
+fn source_label(
+    src: &Path,
+    bundle: &Path,
+    secrets: &Path,
+    relabel: Option<&str>,
+    label: &str,
+) -> (bool, Option<String>) {
+    let artifact = src.starts_with(bundle.join("artifacts"));
+    let private = !artifact && (src.starts_with(bundle) || src.starts_with(secrets));
+    (private || artifact, mount_label(private, relabel, label))
+}
+
+/// The label a mount's files get: the container's own for the files of its
+/// bundle and secrets, else the shared one for `z`, its own for `Z`, none.
+fn mount_label(own: bool, relabel: Option<&str>, label: &str) -> Option<String> {
+    match (relabel, own) {
+        (_, true) | (Some("Z"), _) => Some(label.to_string()),
+        (Some("z"), _) => crate::container::selinux::shared_label(label),
+        _ => None,
+    }
+}
+
 impl ContainerService {
     /// The mounts of a new container: those already worked out, `-v`,
     /// `--mount`, `--tmpfs`, and the volumes of the image that nothing else
@@ -270,6 +324,7 @@ impl ContainerService {
         req: &CreateContainerRequest,
         container_id: &str,
         image_volumes: &HashMap<String, serde_json::Value>,
+        artifact_volumes: &[Option<Artifact>],
         new_volumes: &mut Vec<String>,
     ) -> ContainerResult<Vec<MountConfig>> {
         // (the API resolved these before the lock of the volumes was taken:
@@ -309,7 +364,7 @@ impl ContainerService {
         for m in &req.bind_mounts {
             specs.push(MountSpec::bind(&m.source, &m.target, &m.options)?);
         }
-        for m in &req.image_mounts {
+        for (m, artifact) in req.image_mounts.iter().zip(artifact_volumes) {
             let spec = MountSpec::image(&m.image, &m.target, m.subpath.as_deref())?;
             // (as a `--mount`: one destination, one mount)
             if mount_targets.contains(&spec.target) {
@@ -319,7 +374,10 @@ impl ContainerService {
                 )));
             }
             mount_targets.push(spec.target.clone());
-            specs.push(spec);
+            // (the files of an artifact are bound once the image is known)
+            if artifact.is_none() {
+                specs.push(spec);
+            }
         }
         for t in &req.tmpfs {
             specs.push(MountSpec::parse_tmpfs_arg(t)?);
@@ -1008,70 +1066,159 @@ impl ContainerService {
         Ok(layers)
     }
 
+    /// What each image mount of `mounts` names when it is an artifact: the
+    /// artifacts of the store that no image has the name of (a pull of the
+    /// kubelet, which does not say which it wants, made it).
+    pub(super) async fn artifact_volumes(
+        &self,
+        mounts: &[ImageMountRequest],
+    ) -> ContainerResult<Vec<Option<Artifact>>> {
+        let mut not_images = Vec::new();
+        for m in mounts {
+            if self.image_service.get(&m.image).await.is_err() {
+                not_images.push(m.image.clone());
+            }
+        }
+        let wanted: Vec<String> = mounts.iter().map(|m| m.image.clone()).collect();
+        let dir = self.root_dir.join("artifacts");
+        tokio::task::spawn_blocking(move || {
+            // (the store is made only for a name that is no image)
+            if not_images.is_empty() {
+                return Ok(vec![None; wanted.len()]);
+            }
+            let store = ArtifactStore::open(&dir)
+                .map_err(|e| ContainerError::InvalidArgument(e.to_string()))?;
+            Ok(wanted
+                .iter()
+                .map(|w| {
+                    if not_images.contains(w) {
+                        store.get_manifest(w).ok()
+                    } else {
+                        None
+                    }
+                })
+                .collect())
+        })
+        .await
+        .map_err(|e| ContainerError::InvalidArgument(e.to_string()))?
+    }
+
     /// The mounts of the `--mount type=artifact` of `args`: each file of an
     /// artifact of the store bound read-only (it is the blob of the store,
     /// named by its digest), where podman puts it: on `dst` if it is a file
     /// of the image or is not in it (one file), else in the directory.
-    pub(super) fn artifact_mounts(
+    /// An image volume of an artifact is the directory of its files.
+    pub(super) async fn artifact_mounts(
         &self,
         args: &[String],
+        volumes: &[(&ImageMountRequest, &Artifact)],
         layers: &[LayerRecord],
         bundle: &Path,
     ) -> ContainerResult<Vec<MountConfig>> {
-        use crate::services::artifact::{mount_targets, parse_artifact_mount, ArtifactStore};
-        let invalid = |e: crate::services::artifact::ArtifactError| {
-            ContainerError::InvalidArgument(e.to_string())
-        };
+        use crate::services::artifact::{mount_targets, parse_artifact_mount};
+        let invalid = |e: ArtifactError| ContainerError::InvalidArgument(e.to_string());
         let mut specs = Vec::new();
         for a in args {
             if let Some(spec) = parse_artifact_mount(a).map_err(invalid)? {
                 specs.push(spec);
             }
         }
-        if specs.is_empty() {
+        if specs.is_empty() && volumes.is_empty() {
             return Ok(Vec::new());
         }
-        let store = ArtifactStore::open(&self.root_dir.join("artifacts")).map_err(invalid)?;
         let tree = self.image_view(layers)?;
-        // The blobs are linked in the bundle, which the container can
-        // reach (the store is the user's, it may not be); a copy on
-        // another file system.
-        let dir = bundle.join("artifacts");
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .mode(0o755)
-                .recursive(true)
-                .create(&dir)?;
-        }
-        let mut n = 0;
-        let mut out = Vec::new();
-        for spec in specs {
-            let artifact = store.get(&spec.source).map_err(invalid)?;
-            let blobs = store
-                .blob_paths(&artifact, &spec.filter())
-                .map_err(invalid)?;
-            let dest_is_dir = tree.resolve_following(&spec.dest).and_then(|n| {
-                tree.node(n)
-                    .map(|n| matches!(n.entry.entry_type, velarx_storage::TocEntryType::Dir))
-            });
-            for (source, target) in mount_targets(&spec, &blobs, dest_is_dir).map_err(invalid)? {
-                let linked = dir.join(n.to_string());
-                n += 1;
-                if std::fs::hard_link(&source, &linked).is_err() {
-                    velarx_storage::copy_path(&source, &linked)?;
+        let volumes: Vec<(ImageMountRequest, Artifact)> = volumes
+            .iter()
+            .map(|(m, a)| ((*m).clone(), (*a).clone()))
+            .collect();
+        let (store_dir, dir) = (self.root_dir.join("artifacts"), bundle.join("artifacts"));
+        tokio::task::spawn_blocking(move || {
+            let store = ArtifactStore::open(&store_dir).map_err(invalid)?;
+            // The blobs are linked in the bundle, which the container can
+            // reach (the store is the user's, it may not be); a copy on
+            // another file system.
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o755)
+                    .recursive(true)
+                    .create(&dir)?;
+            }
+            let dest_is_dir = |dest: &str| {
+                tree.resolve_following(dest).and_then(|n| {
+                    tree.node(n)
+                        .map(|n| matches!(n.entry.entry_type, velarx_storage::TocEntryType::Dir))
+                })
+            };
+            // (what each file is of: nothing for a `--mount type=artifact`)
+            let mut placed = Vec::new();
+            for spec in specs {
+                let artifact = store.get(&spec.source).map_err(invalid)?;
+                let blobs = store
+                    .blob_paths(&artifact, &spec.filter())
+                    .map_err(invalid)?;
+                for (source, target) in
+                    mount_targets(&spec, &blobs, dest_is_dir(&spec.dest)).map_err(invalid)?
+                {
+                    placed.push((
+                        source,
+                        target,
+                        None,
+                        Some("z".to_string()),
+                        artifact.name.clone(),
+                    ));
                 }
+            }
+            for (m, artifact) in &volumes {
+                let target = crate::services::clean_target(&m.target)?;
+                if dest_is_dir(&target) == Some(false) {
+                    return Err(ContainerError::InvalidArgument(format!(
+                        "{target}: an artifact is mounted on a directory, not on a file"
+                    )));
+                }
+                let blobs = store
+                    .volume_blobs(artifact, m.subpath.as_deref().unwrap_or_default())
+                    .map_err(invalid)?;
+                let volume = ArtifactVolume {
+                    image: artifact.digest.hex(),
+                    target: target.clone(),
+                    subpath: m.subpath.clone(),
+                };
+                for b in blobs {
+                    placed.push((
+                        b.path,
+                        format!("{}/{}", target.trim_end_matches('/'), b.name),
+                        Some(volume.clone()),
+                        Some("z".to_string()),
+                        artifact.name.clone(),
+                    ));
+                }
+            }
+            let mut out = Vec::new();
+            for (n, (source, target, artifact_volume, relabel, name)) in
+                placed.into_iter().enumerate()
+            {
+                let linked = dir.join(n.to_string());
+                link_blob(&source, &linked, &name)?;
                 out.push(MountConfig {
                     source: linked.to_string_lossy().into_owned(),
                     target,
                     mount_type: Some("bind".to_string()),
                     // read-only: the source is the blob of the store
                     options: vec!["bind".into(), "ro".into()],
+                    artifact_volume,
+                    // (the files are read-only and are the blobs of the
+                    // store, which the other containers read too: the shared
+                    // label, never a container's own, whatever the kubelet
+                    // asks for its other volumes)
+                    relabel,
                     ..Default::default()
                 });
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
+        .await
+        .map_err(|e| ContainerError::InvalidArgument(e.to_string()))?
     }
 
     /// Relabel what the container mounts: the files of its bundle and its
@@ -1102,14 +1249,13 @@ impl ContainerService {
         };
         for m in &config.mounts {
             let src = Path::new(&m.source);
-            let own = src.starts_with(bundle_path) || src.starts_with(&secrets);
-            let target = match (m.relabel.as_deref(), own) {
-                (_, true) => Some(label.clone()),
-                (Some("z"), _) => selinux::shared_label(&label),
-                (Some("Z"), _) => Some(label.clone()),
-                _ => None,
+            // (the links of the files of an artifact are the blobs of the
+            // store themselves: they get the shared label, or none)
+            let (own, label_of_mount) =
+                source_label(src, bundle_path, &secrets, m.relabel.as_deref(), &label);
+            let Some(l) = label_of_mount else {
+                continue;
             };
-            let Some(l) = target else { continue };
             // a named volume is in the directory of the engine
             let forbidden: &[std::path::PathBuf] = if own || m.volume.is_some() {
                 &[]
@@ -1327,5 +1473,84 @@ mod pin_tests {
         let body = &src[from..to];
         assert!(body.contains("host_subpath(m, &roots)?;"));
         assert!(!body.contains("canonicalize"));
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::{link_blob, mount_label, source_label};
+    use std::path::Path;
+
+    const OWN: &str = "system_u:object_r:container_file_t:s0:c100,c200";
+
+    #[test]
+    fn the_label_of_a_mount_depends_on_whose_files_they_are() {
+        // the container's own files, and :Z, get its label
+        assert_eq!(mount_label(true, None, OWN).as_deref(), Some(OWN));
+        assert_eq!(mount_label(true, Some("z"), OWN).as_deref(), Some(OWN));
+        assert_eq!(mount_label(false, Some("Z"), OWN).as_deref(), Some(OWN));
+        // :z the label every container may read
+        assert_eq!(
+            mount_label(false, Some("z"), OWN).as_deref(),
+            Some("system_u:object_r:container_file_t:s0")
+        );
+        // nothing asked: left as they are
+        assert_eq!(mount_label(false, None, OWN), None);
+    }
+
+    #[test]
+    fn the_links_of_an_artifacts_files_are_never_given_the_label_of_a_container() {
+        let (bundle, secrets) = (Path::new("/state/bundles/c1"), Path::new("/state/secrets"));
+        let of = |src: &str, relabel| source_label(Path::new(src), bundle, secrets, relabel, OWN);
+        let shared = Some("system_u:object_r:container_file_t:s0".to_string());
+        // a link of a file of an artifact: the engine's, the shared label
+        assert_eq!(
+            of("/state/bundles/c1/artifacts/0", Some("z")),
+            (true, shared)
+        );
+        // (and none when nothing asks)
+        assert_eq!(of("/state/bundles/c1/artifacts/0", None), (true, None));
+        // the other files of the bundle and the secrets: the container's own
+        assert_eq!(
+            of("/state/bundles/c1/hosts", None),
+            (true, Some(OWN.into()))
+        );
+        assert_eq!(of("/state/secrets/s", None), (true, Some(OWN.into())));
+        // what is not the engine's: as the mount asks
+        assert_eq!(of("/srv/data", Some("Z")), (false, Some(OWN.into())));
+        assert_eq!(of("/srv/data", None), (false, None));
+    }
+
+    #[test]
+    fn a_blob_is_linked_and_a_link_that_fails_names_the_blob_and_the_artifact() {
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+        let blob = dir.path().join("blob");
+        std::fs::write(&blob, "x").unwrap();
+        link_blob(&blob, &dir.path().join("l0"), "localhost/t/a").unwrap();
+        assert_eq!(std::fs::read(dir.path().join("l0")).unwrap(), b"x");
+        // (a link that exists: a failure that is not a copy's to mend)
+        let e = link_blob(&blob, &dir.path().join("l0"), "localhost/t/a").unwrap_err();
+        let text = e.to_string();
+        assert!(
+            text.contains("blob") && text.contains("artifact localhost/t/a"),
+            "{text}"
+        );
+        // (the artifact removed since the container was asked for)
+        let e = link_blob(
+            &dir.path().join("gone"),
+            &dir.path().join("l1"),
+            "localhost/t/a",
+        )
+        .unwrap_err();
+        assert!(
+            e.to_string().contains(
+                "artifact localhost/t/a was removed while the container was being created"
+            ),
+            "{e}"
+        );
+        // (another file system: a copy)
+        let shm = tempfile::tempdir_in("/dev/shm").unwrap();
+        link_blob(&blob, &shm.path().join("l2"), "localhost/t/a").unwrap();
+        assert_eq!(std::fs::read(shm.path().join("l2")).unwrap(), b"x");
     }
 }
