@@ -11,7 +11,13 @@ open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
 namespace LimitCore
 
 /-- Proof of `TheSharesOfWeight`. -/
-theorem shares_of_weight_spec : TheSharesOfWeight := shares_of_weight_post
+theorem shares_of_weight_spec : TheSharesOfWeight := fun weight =>
+  WP.spec_mono (shares_of_weight_post weight) (fun _ h => ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1⟩)
+
+/-- Proof of `TheSharesOfWeightIsTheFirst`: the search keeps every count below its low end short
+of the weight, which needs the weight to grow with the shares. -/
+theorem shares_of_weight_first : TheSharesOfWeightIsTheFirst := fun mono weight _ _ =>
+  WP.spec_mono (shares_of_weight_post weight) (fun _ h n h2 hn => h.2.2.2.2 mono n h2 hn)
 
 /-- Proof of `TheCpuMax`. -/
 theorem cpu_max_spec : TheCpuMax := cpu_max_post

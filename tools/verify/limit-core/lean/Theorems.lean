@@ -15,6 +15,7 @@ import LimitCore.Claims
 example : LimitCore.EveryFunctionReturns := LimitCore.every_function_returns
 example : LimitCore.TheWeightOfShares := LimitCore.weight_of_shares_spec
 example : LimitCore.TheSharesOfWeight := LimitCore.shares_of_weight_spec
+example : LimitCore.TheSharesOfWeightIsTheFirst := LimitCore.shares_of_weight_first
 example : LimitCore.TheSharesAreChecked := LimitCore.shares_ok_spec
 example : LimitCore.TheBlockIoWeight := LimitCore.io_weight_spec
 example : LimitCore.TheLimitOfARequest := LimitCore.limit_of_spec
@@ -30,6 +31,7 @@ example : LimitCore.TheSizeIsBelowTheTop := LimitCore.size_is_below_the_top
 #proved LimitCore.every_function_returns
 #proved LimitCore.weight_of_shares_spec
 #proved LimitCore.shares_of_weight_spec
+#proved LimitCore.shares_of_weight_first
 #proved LimitCore.shares_ok_spec
 #proved LimitCore.io_weight_spec
 #proved LimitCore.limit_of_spec

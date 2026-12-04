@@ -26,7 +26,8 @@
 --   Claimed (each for every argument; the two parsers for every list of bytes that is `Short`):
 --     EveryFunctionReturns        all the functions return
 --     TheWeightOfShares           `weight_of_shares`: 0, 1, 10000 at the ends, never outside 1 to 10000
---     TheSharesOfWeight           `shares_of_weight`: 2 to 262144, and the weight of the answer reaches the weight asked
+--     TheSharesOfWeight           `shares_of_weight`: 2 to 262144, and the weight of the answer reaches the weight asked (up to 10000)
+--     TheSharesOfWeightIsTheFirst `shares_of_weight` is the FIRST count that reaches it, if `WeightGrowsWithShares` (assumed)
 --     TheSharesAreChecked         `shares_ok`: 0 or 2 to 262144
 --     TheBlockIoWeight            `io_weight_of_blkio`: exact formula, 1 to 10000, never smaller for more
 --     TheLimitOfARequest          `limit_of`: not set, no limit, that many bytes, or invalid
@@ -59,6 +60,7 @@
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
 -- and its answer `r` satisfies `P`"; `↑x` (or `x.val`) is the number a machine integer is;
 -- `∀`, `∃`, `∧`, `∨`, `→`, `↔` are "for all", "there is", "and", "or", "if ... then", "exactly when".
+import Proved
 import Extracted.Funs
 open Aeneas Aeneas.Std Result velarx_limit_core
 namespace LimitCore
@@ -149,15 +151,35 @@ def TheWeightOfShares : Prop :=
     (shares.val = 0 → w.val = 0) ∧ (0 < shares.val → 1 ≤ w.val ∧ w.val ≤ 10000) ∧
     (shares.val ≤ 2 → 0 < shares.val → w.val = 1) ∧ (262144 ≤ shares.val → w.val = 10000) ⦄
 
-/-- `shares_of_weight` of 0 is 0, and of any other weight is a count of 2 to 262144 shares that is
-either 262144 or has a weight (`weight_of_shares`) of at least the weight asked.  NOT said: that it
-is the FIRST such count (that needs `weight_of_shares` to grow with the shares, which needs the
-float). -/
+/-- `shares_of_weight` of 0 is 0; of any other weight it is a count of 2 to 262144 shares; for a
+weight of 10000 or less the weight (`weight_of_shares`) of that count is at least the weight asked,
+whatever `float::weight` answers (the search only keeps a count whose weight it saw reach it); for a
+weight above 10000, which no count reaches, it is 262144.  NOT said here: that it is the first such
+count (`TheSharesOfWeightIsTheFirst`, which needs `WeightGrowsWithShares`). -/
 def TheSharesOfWeight : Prop :=
   ∀ weight : Std.U64, shares_of_weight weight ⦃ r =>
     (weight.val = 0 → r.val = 0) ∧
-    (0 < weight.val → 2 ≤ r.val ∧ r.val ≤ 262144 ∧
-      (r.val = 262144 ∨ weight_of_shares r ⦃ w => weight.val ≤ w.val ⦄)) ⦄
+    (0 < weight.val → 2 ≤ r.val ∧ r.val ≤ 262144) ∧
+    (weight.val ≤ 10000 → weight_of_shares r ⦃ w => weight.val ≤ w.val ⦄) ∧
+    (10000 < weight.val → r.val = 262144) ⦄
+
+/-- ASSUMPTION, not proved: `weight_of_shares` never gives a smaller weight for more shares.  It
+rests on the `f64` math of `float::weight` (a quadratic in the logarithm of the shares, then a
+power), of which nothing is modelled (Models.lean); the tests of the crate check it at every count
+of shares from 2 to 262144.  Used only as the hypothesis of `TheSharesOfWeightIsTheFirst`, and
+marked `@[not_a_claim]`: it is not proved. -/
+@[not_a_claim] def WeightGrowsWithShares : Prop :=
+  ∀ a b : Std.U64, a.val ≤ b.val →
+    weight_of_shares a ⦃ x => weight_of_shares b ⦃ y => x.val ≤ y.val ⦄ ⦄
+
+/-- IF `WeightGrowsWithShares`, then `shares_of_weight` of a weight of 1 to 10000 is the FIRST
+count of shares that reaches it: every count of 2 shares or more below the answer has a weight below
+the one asked.  Together with `TheSharesOfWeight` (the answer reaches the weight) the answer is
+exactly the least count whose weight is at least the weight asked. -/
+def TheSharesOfWeightIsTheFirst : Prop :=
+  WeightGrowsWithShares → ∀ weight : Std.U64, 0 < weight.val → weight.val ≤ 10000 →
+    shares_of_weight weight ⦃ r => ∀ n : Std.U64, 2 ≤ n.val → n.val < r.val →
+      weight_of_shares n ⦃ w => w.val < weight.val ⦄ ⦄
 
 /-- `shares_ok` is true exactly for 0 and the counts of 2 to 262144. -/
 def TheSharesAreChecked : Prop :=
