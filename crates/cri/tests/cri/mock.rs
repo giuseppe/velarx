@@ -44,11 +44,19 @@ pub struct State {
     pub pod_inspect_fails: Option<Fail>,
     /// `image_pull` does not add the image it answers with
     pub pull_unlisted: bool,
+    /// What `image_pull` answers when it is set (and adds no image)
+    pub pull_answer: Option<String>,
     /// What `exec_resize` fails with
     pub resize_fails: Option<Fail>,
     pub pods: Vec<PodRecord>,
     pub containers: Vec<ContainerRecord>,
     pub images: Vec<ImageRecord>,
+    pub artifacts: Vec<velarx_proto::workload::ArtifactRecord>,
+    /// `artifact_list` answers nothing (a pull finishes after it)
+    pub artifact_list_misses: bool,
+    /// After the next `artifact_list` this name is of another manifest (a
+    /// pull moves a tag)
+    pub move_after_list: Option<(String, String)>,
     pub pod_creates: Vec<PodCreate>,
     pub container_creates: Vec<CreateContainerRequest>,
     pub updates: Vec<(String, UpdateSpec)>,
@@ -134,6 +142,31 @@ impl Mock {
 
     pub fn calls(&self) -> Vec<String> {
         self.st.lock().unwrap().calls.clone()
+    }
+}
+
+/// As the engine's store resolves a name (podman's rule): a name, else a
+/// digest (all of it or the start of its hex) of one artifact; two names of
+/// one manifest are two artifacts, and the digest is refused.
+fn artifact_named<'a>(
+    all: &'a [velarx_proto::workload::ArtifactRecord],
+    name: &str,
+) -> Result<&'a velarx_proto::workload::ArtifactRecord> {
+    if let Some(a) = all.iter().find(|a| a.name == name) {
+        return Ok(a);
+    }
+    let hex = name.strip_prefix("sha256:").unwrap_or(name);
+    let mut hits = all.iter().filter(|a| {
+        a.digest
+            .strip_prefix("sha256:")
+            .is_some_and(|h| h.starts_with(hex))
+    });
+    match (hits.next(), hits.next()) {
+        (Some(a), None) => Ok(a),
+        (Some(_), Some(_)) => Err(EngineError::Invalid(format!(
+            "multiple artifacts found with matching digest {name}"
+        ))),
+        _ => nf("artifact", name),
     }
 }
 
@@ -579,6 +612,9 @@ impl Engine for Mock {
     ) -> Result<String> {
         let mut s = self.st.lock().unwrap();
         s.pulls.push((reference.into(), access.cloned()));
+        if let Some(answer) = &s.pull_answer {
+            return Ok(answer.clone());
+        }
         if !s.pull_unlisted {
             s.images.push(ImageRecord {
                 id: "sha256img".into(),
@@ -602,6 +638,45 @@ impl Engine for Mock {
             Some(f) => Err(f.error()),
             None => Ok(()),
         }
+    }
+
+    async fn artifact_list(&self) -> Result<Vec<velarx_proto::workload::ArtifactRecord>> {
+        let mut s = self.st.lock().unwrap();
+        if s.artifact_list_misses {
+            return Ok(Vec::new());
+        }
+        let listed = s.artifacts.clone();
+        if let Some((name, digest)) = s.move_after_list.take() {
+            for a in s.artifacts.iter_mut().filter(|a| a.name == name) {
+                a.digest = digest.clone();
+            }
+        }
+        Ok(listed)
+    }
+
+    async fn artifact_inspect(&self, name: &str) -> Result<velarx_proto::workload::ArtifactRecord> {
+        let s = self.st.lock().unwrap();
+        artifact_named(&s.artifacts, name).cloned()
+    }
+
+    async fn artifact_remove(&self, name: &str) -> Result<()> {
+        let mut s = self.st.lock().unwrap();
+        s.calls.push(format!("artifact_remove {name}"));
+        let found = artifact_named(&s.artifacts, name)?.name.clone();
+        s.artifacts.retain(|a| a.name != found);
+        Ok(())
+    }
+
+    async fn artifact_remove_if(&self, name: &str, digest: &str) -> Result<()> {
+        let mut s = self.st.lock().unwrap();
+        s.calls.push(format!("artifact_remove_if {name} {digest}"));
+        let before = s.artifacts.len();
+        s.artifacts
+            .retain(|a| !(a.name == name && a.digest == digest));
+        if s.artifacts.len() == before {
+            return nf("artifact", name);
+        }
+        Ok(())
     }
 
     async fn store_usage(&self) -> Result<StorageUsage> {

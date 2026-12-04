@@ -2270,6 +2270,14 @@ pub trait EngineProxy {
     /// Remove an artifact: its digest.
     async fn artifact_remove(&mut self, name: &str) -> zlink::Result<Result<Id, EngineError>>;
 
+    /// Remove the name of an artifact only if it is still of the manifest
+    /// `digest` (a name moved meanwhile stays): its digest.
+    async fn artifact_remove_if(
+        &mut self,
+        name: &str,
+        digest: &str,
+    ) -> zlink::Result<Result<Id, EngineError>>;
+
     /// The logs of a container: the lines `opts` selects, then those that
     /// follow; the multiplexed frames of the pipe the reply carries.
     #[zlink(return_fds)]

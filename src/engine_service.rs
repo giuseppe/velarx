@@ -2822,6 +2822,21 @@ mod service {
             .await
         }
 
+        /// Remove the name of an artifact only if it is still of the
+        /// manifest `digest` (a name moved meanwhile stays): its digest.
+        async fn artifact_remove_if(
+            &self,
+            name: String,
+            digest: String,
+        ) -> Result<Id, EngineError> {
+            self.api(ErrorKind::Artifact, |state| async move {
+                podman::artifacts::remove_if_of(&state, name, digest)
+                    .await
+                    .map(|id| Id { id })
+            })
+            .await
+        }
+
         /// The logs of a container: the lines `opts` selects (neither
         /// stream: both), then those that follow.
         /// The reply carries the read end of a pipe (descriptor 0): the

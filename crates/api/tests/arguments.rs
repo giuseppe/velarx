@@ -70,6 +70,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "the CRI frontend, not this one, calls it",
     ),
     ("ImagePull", "the CRI frontend, not this one, calls it"),
+    (
+        "ArtifactRemoveIf",
+        "the CRI frontend, not this one, calls it",
+    ),
     // the CRI frontend's verbose status: the runtime spec in a pipe
     (
         "ContainerRuntimeSpec",

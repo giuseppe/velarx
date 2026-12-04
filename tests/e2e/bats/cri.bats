@@ -1102,6 +1102,55 @@ JSON
     check "rmi" 0 $?
 }
 
+# push_artifact REPOSITORY TAG TYPE FILE=TITLE...: an artifact into the registry
+push_artifact () {
+    python3 -I "$E2E_DIR/push-artifact.py" "$E2E_REGISTRY" "$@"
+}
+
+@test "an OCI artifact is pulled, listed, inspected by every name it has, and removed by a name or by its id" {
+    e2e_need_registry
+    printf 'hello artifact' > "$WORKDIR/artifact.txt"
+    ref=$E2E_REGISTRY/e2e-cri/art:single
+    twin=$E2E_REGISTRY/e2e-cri/art:twin
+    # (the same files and type: the same manifest under two tags)
+    for tag in single twin; do
+        push_artifact e2e-cri/art $tag application/x-e2e "$WORKDIR/artifact.txt=artifact.txt" > /dev/null
+    done
+    for r in "$ref" "$twin"; do
+        cc pull "$r" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    done
+    listed=$(cc images -o json | python3 -I -c '
+import sys, json
+print(sum(1 for i in json.load(sys.stdin)["images"] if any("e2e-cri/art:" in t for t in i["repoTags"])))')
+    check "one image for the two tags" 1 "$listed"
+    check "the filter finds it" 1 "$(cc images -q "$ref" | wc -l)"
+    status=$(cc inspecti "$ref")
+    field () { printf '%s' "$status" | python3 -I -c "import sys, json; print(json.load(sys.stdin)[\"status\"]$1)"; }
+    check "the tags" "['$twin', '$ref']" "$(field '["repoTags"]' | python3 -I -c 'import sys, ast; print(sorted(ast.literal_eval(sys.stdin.read()), reverse=True))')"
+    check "one repository digest" 1 "$(field '["repoDigests"]' | python3 -I -c 'import sys, ast; print(len(ast.literal_eval(sys.stdin.read())))')"
+    check "not pinned" False "$(field '["pinned"]')"
+    check_match "the size is that of its files" "^[1-9][0-9]*$" "$(field '["size"]')"
+    id=$(field '["id"]')
+    digested=$(field '["repoDigests"][0]')
+    for other in "$id" "$(printf %.12s "$id")" "sha256:$id" "$digested" "$twin"; do
+        got=$(cc inspecti "$other") || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+        check "inspected by $other" "$id" "$(printf '%s' "$got" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["id"])')"
+    done
+    # (the command line is podman's: a digest of two names is refused)
+    check_match "artifact inspect of a digest of two names is refused" "multiple artifacts found with matching digest" \
+        "$($SH artifact inspect "$id" 2>&1)"
+    # a name removes that name only
+    cc rmi "$twin" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    check "the other tag stays" "['$ref']" "$(cc inspecti "$ref" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["repoTags"])')"
+    check "the removed tag is gone" "" "$(cc images -q "$twin")"
+    # the id removes every name that is left (and the files of the store)
+    cc pull "$twin" > /dev/null
+    cc rmi "$id" > /dev/null || { cat "$WORKDIR/crictl.err" >&2; exit 1; }
+    check "the artifact is gone" "" "$(cc images -q "$ref")$(cc images -q "$twin")$(cc images -q "$id")"
+    $SH artifact inspect "$id" > /dev/null 2>&1
+    check "and gone from the artifact store" 1 $(( $? != 0 ? 1 : 0 ))
+}
+
 @test "the owner of a device: the security context's with the option, the host's without; outside /dev too, root only" {
     # a node only its owner opens, and not root's
     mknod -m 600 "$WORKDIR/blk0600" c 1 3

@@ -256,6 +256,27 @@ pub(crate) async fn remove_one(state: &AppState, name: String) -> ApiResult<Stri
     Ok(digest.to_string())
 }
 
+/// [`remove_one`] of the name `name` only if it is still of the manifest
+/// `digest`.
+pub(crate) async fn remove_if_of(
+    state: &AppState,
+    name: String,
+    digest: String,
+) -> ApiResult<String> {
+    let digest: velarx_types::digest::Digest = digest
+        .parse()
+        .map_err(|e: velarx_types::digest::DigestError| ApiError::bad_request(e.to_string()))?;
+    let event_name = name.clone();
+    let digest = blocking(state, move |s| s.remove_if(&name, &digest)).await?;
+    state.podman.events.emit(Event::new(
+        EventKind::Artifact,
+        "remove",
+        &digest.to_string(),
+        &event_name,
+    ));
+    Ok(digest.to_string())
+}
+
 /// The tar of the blobs of an artifact `filter` selects, named by their
 /// titles (by their digests with `by_digest`).
 pub(crate) async fn extract_of(

@@ -19,6 +19,35 @@ impl<E: Engine> Cri<E> {
         found(self.engine.image_inspect(want).await).map_err(status)
     }
 
+    /// The artifact of the store `want` names (a name, a digest, or a name
+    /// with the digest, as `repoDigests` says it), when it is not an image:
+    /// the lookup is in the store's list; the engine makes a name of a short
+    /// one.
+    async fn find_artifact(&self, want: &str) -> Result<Option<Lookup>, Status> {
+        let all = self.engine.artifact_list().await.map_err(status)?;
+        match artifact_lookup(&all, want) {
+            Lookup::None if !want.contains('@') => {
+                Ok(found(self.engine.artifact_inspect(want).await)
+                    .map_err(status)?
+                    .map(|a| {
+                        // (a pull between the list and the inspect: the
+                        // artifact is not in the list)
+                        let mut names: Vec<_> =
+                            all.into_iter().filter(|n| n.digest == a.digest).collect();
+                        if names.is_empty() {
+                            names.push(a.clone());
+                        }
+                        Lookup::Name(a.name, names)
+                    }))
+            }
+            Lookup::None => Ok(None),
+            Lookup::Ambiguous => Err(Status::invalid_argument(format!(
+                "{want}: the start of the digest of several artifacts"
+            ))),
+            found => Ok(Some(found)),
+        }
+    }
+
     /// The image of the infra containers: the one the CRI makes sandboxes
     /// with, else the engine's (asked once: `RuntimeInspect` is the whole
     /// system record, and the kubelet asks for the status of an image at
@@ -46,15 +75,23 @@ impl<E: Engine> Cri<E> {
             .map(|s| s.image.as_str())
             .filter(|s| !s.is_empty());
         if let Some(w) = want {
-            return Ok(self
-                .find_image(w)
-                .await?
-                .iter()
-                .map(|i| image_of(i, &infra))
-                .collect());
+            if let Some(i) = self.find_image(w).await? {
+                return Ok(vec![image_of(&i, &infra)]);
+            }
+            return Ok(match self.find_artifact(w).await? {
+                Some(Lookup::Name(_, names) | Lookup::Manifest(names)) => {
+                    vec![artifact_image_of(&names)]
+                }
+                _ => Vec::new(),
+            });
         }
         let all = self.engine.image_list().await.map_err(status)?;
-        Ok(all.iter().map(|i| image_of(i, &infra)).collect())
+        let artifacts = self.engine.artifact_list().await.map_err(status)?;
+        Ok(all
+            .iter()
+            .map(|i| image_of(i, &infra))
+            .chain(artifact_images_of(&artifacts))
+            .collect())
     }
 }
 
@@ -89,7 +126,21 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             &spec.image
         };
         let Some(found) = self.find_image(want).await? else {
-            return Ok(Response::new(ImageStatusResponse::default()));
+            let image = match self.find_artifact(want).await? {
+                Some(Lookup::Name(_, names) | Lookup::Manifest(names)) => Some((
+                    artifact_image_of(&names),
+                    serde_json::json!({"id": names.first().map(|a| &a.digest), "artifactType": names.first().map(|a| &a.artifact_type)}),
+                )),
+                _ => None,
+            };
+            let mut info = std::collections::HashMap::new();
+            if let (true, Some((_, document))) = (req.get_ref().verbose, &image) {
+                info.insert("info".to_string(), document.to_string());
+            }
+            return Ok(Response::new(ImageStatusResponse {
+                image: image.map(|(i, _)| i),
+                info,
+            }));
         };
         let infra = self.infra_image().await?;
         let mut info = std::collections::HashMap::new();
@@ -131,7 +182,10 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             .image_pull(&reference, access.as_ref())
             .await
             .map_err(status)?;
-        Ok(Response::new(PullImageResponse { image_ref: id }))
+        // (an artifact is answered by its digest: its id is the hex of it)
+        Ok(Response::new(PullImageResponse {
+            image_ref: artifact_id(&id).to_string(),
+        }))
     }
 
     async fn remove_image(
@@ -147,6 +201,22 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
         if let Some(i) = self.find_image(want).await? {
             // (an image that a call at the same time removed is gone: done)
             found(self.engine.image_remove(&i.id).await).map_err(status)?;
+        } else {
+            // (a name removes that name, a digest every name of the manifest
+            // that is still of it: one that a pull moved to another manifest
+            // since the list stays)
+            match self.find_artifact(want).await? {
+                Some(Lookup::Name(name, _)) => {
+                    found(self.engine.artifact_remove(&name).await).map_err(status)?;
+                }
+                Some(Lookup::Manifest(names)) => {
+                    for a in names {
+                        found(self.engine.artifact_remove_if(&a.name, &a.digest).await)
+                            .map_err(status)?;
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(Response::new(RemoveImageResponse {}))
     }

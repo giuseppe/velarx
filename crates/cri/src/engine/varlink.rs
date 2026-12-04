@@ -781,6 +781,7 @@ impl Engine for Varlink {
     ) -> Result<String> {
         let spec = wire::PullSpec {
             source: reference.to_string(),
+            or_artifact: true,
             tls_verify: true,
             ..Default::default()
         };
@@ -804,6 +805,23 @@ impl Engine for Varlink {
 
     async fn image_remove(&self, id: &str) -> Result<()> {
         call!(self.image_remove(id, true, false, false, false, false)).map(|_| ())
+    }
+
+    async fn artifact_list(&self) -> Result<Vec<records::ArtifactRecord>> {
+        list_call!(self.artifact_list(), |r: records::ArtifactListed| r
+            .artifact)
+    }
+
+    async fn artifact_inspect(&self, name: &str) -> Result<records::ArtifactRecord> {
+        Ok(call!(self.artifact_inspect(name))?.artifact)
+    }
+
+    async fn artifact_remove(&self, name: &str) -> Result<()> {
+        call!(self.artifact_remove(name)).map(|_| ())
+    }
+
+    async fn artifact_remove_if(&self, name: &str, digest: &str) -> Result<()> {
+        call!(self.artifact_remove_if(name, digest)).map(|_| ())
     }
 
     async fn store_usage(&self) -> Result<StorageUsage> {

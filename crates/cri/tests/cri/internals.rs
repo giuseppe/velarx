@@ -129,6 +129,285 @@ async fn the_infra_image_of_the_engine_is_pinned_by_what_the_engine_says() {
     assert!(!pinned("b"));
 }
 
+/// An OCI artifact of the engine is an image of the CRI: the kubelet and
+/// crictl list it, ask for its status by name or digest, and remove it.
+#[tokio::test]
+async fn an_artifact_is_listed_inspected_and_removed_as_an_image() {
+    let (mock, cri) = Mock::cri();
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.images.push(velarx_proto::workload::ImageRecord {
+            id: "img".into(),
+            names: vec!["alpine:1".into()],
+            ..Default::default()
+        });
+        s.artifacts.push(velarx_proto::workload::ArtifactRecord {
+            name: "reg.example/models/gpt:v1".into(),
+            digest: digest.clone(),
+            layers: vec![velarx_proto::workload::ManifestDescriptor {
+                size: 99,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+    }
+    let spec = |image: &str| {
+        Some(ImageSpec {
+            image: image.into(),
+            ..Default::default()
+        })
+    };
+    let all = cri
+        .list_images(Request::new(ListImagesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .images;
+    assert_eq!(all.len(), 2);
+    let canonical = format!("reg.example/models/gpt@{digest}");
+    let id = "ab".repeat(32);
+    for want in [
+        "reg.example/models/gpt:v1",
+        &digest,
+        &id,
+        &id[..12],
+        &canonical,
+    ] {
+        let st = cri
+            .image_status(Request::new(ImageStatusRequest {
+                image: spec(want),
+                verbose: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let image = st.image.unwrap();
+        assert_eq!((image.id.as_str(), image.size), (id.as_str(), 99));
+        assert!(st.info["info"].contains(&digest));
+        let listed = cri
+            .list_images(Request::new(ListImagesRequest {
+                filter: Some(ImageFilter { image: spec(want) }),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .images;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+    }
+    cri.remove_image(Request::new(RemoveImageRequest {
+        image: spec("reg.example/models/gpt:v1"),
+    }))
+    .await
+    .unwrap();
+    assert!(mock.st.lock().unwrap().artifacts.is_empty());
+    assert_eq!(mock.st.lock().unwrap().images.len(), 1);
+    // (removing what is not there is done)
+    cri.remove_image(Request::new(RemoveImageRequest {
+        image: spec("reg.example/models/gpt:v1"),
+    }))
+    .await
+    .unwrap();
+}
+
+/// One manifest kept under two names is one image with both as tags: found by
+/// its id, listed once, removed by a name (the other stays) or by its id
+/// (every name goes).
+#[tokio::test]
+async fn an_artifact_of_two_names_is_one_image() {
+    let (mock, cri) = Mock::cri();
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let id = "ab".repeat(32);
+    let reset = |mock: &Mock| {
+        let mut s = mock.st.lock().unwrap();
+        s.artifacts.clear();
+        for name in ["reg.example/m/gpt:v1", "reg.example/m/gpt:latest"] {
+            s.artifacts.push(velarx_proto::workload::ArtifactRecord {
+                name: name.into(),
+                digest: digest.clone(),
+                ..Default::default()
+            });
+        }
+        s.artifacts.push(velarx_proto::workload::ArtifactRecord {
+            name: "reg.example/m/other:v1".into(),
+            digest: format!("sha256:{}", "cd".repeat(32)),
+            ..Default::default()
+        });
+    };
+    let spec = |image: &str| {
+        Some(ImageSpec {
+            image: image.into(),
+            ..Default::default()
+        })
+    };
+    reset(&mock);
+    let all = cri
+        .list_images(Request::new(ListImagesRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .images;
+    assert_eq!(all.len(), 2, "one image for the two names");
+    assert_eq!(
+        all[0].repo_tags,
+        ["reg.example/m/gpt:v1", "reg.example/m/gpt:latest"]
+    );
+    for want in [id.as_str(), &digest, &id[..12]] {
+        let st = cri
+            .image_status(Request::new(ImageStatusRequest {
+                image: spec(want),
+                verbose: false,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(st.image.unwrap().repo_tags.len(), 2, "{want}");
+    }
+    let remove =
+        |want: &str| cri.remove_image(Request::new(RemoveImageRequest { image: spec(want) }));
+    remove("reg.example/m/gpt:v1").await.unwrap();
+    let names = |mock: &Mock| -> Vec<String> {
+        let s = mock.st.lock().unwrap();
+        s.artifacts.iter().map(|a| a.name.clone()).collect()
+    };
+    assert_eq!(
+        names(&mock),
+        ["reg.example/m/gpt:latest", "reg.example/m/other:v1"]
+    );
+    // (the id: every name of the manifest, one call of the engine each)
+    reset(&mock);
+    mock.st.lock().unwrap().calls.clear();
+    remove(&id).await.unwrap();
+    assert_eq!(names(&mock), ["reg.example/m/other:v1"]);
+    assert_eq!(
+        mock.st.lock().unwrap().calls,
+        [
+            format!("artifact_remove_if reg.example/m/gpt:v1 {digest}"),
+            format!("artifact_remove_if reg.example/m/gpt:latest {digest}")
+        ]
+    );
+    // (the name with the digest of another repository is no image of ours)
+    reset(&mock);
+    let other_repo = format!("reg.example/other@{digest}");
+    let st = cri
+        .image_status(Request::new(ImageStatusRequest {
+            image: spec(&other_repo),
+            verbose: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(st.image.is_none());
+    remove(&other_repo).await.unwrap();
+    assert_eq!(names(&mock).len(), 3, "nothing removed");
+    let st = cri
+        .image_status(Request::new(ImageStatusRequest {
+            image: spec(&format!("reg.example/m/gpt@{digest}")),
+            verbose: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(st.image.is_some());
+}
+
+/// A pull that moves a tag between the list and the removal: the tag, which
+/// is another manifest's now, stays (the garbage collection removed the id of
+/// the old one).
+#[tokio::test]
+async fn a_tag_moved_by_a_pull_is_not_removed_with_the_old_manifest() {
+    let (mock, cri) = Mock::cri();
+    let (old, new) = (
+        format!("sha256:{}", "ab".repeat(32)),
+        format!("sha256:{}", "cd".repeat(32)),
+    );
+    {
+        let mut s = mock.st.lock().unwrap();
+        for name in ["reg.example/m/gpt:v1", "reg.example/m/gpt:latest"] {
+            s.artifacts.push(velarx_proto::workload::ArtifactRecord {
+                name: name.into(),
+                digest: old.clone(),
+                ..Default::default()
+            });
+        }
+        s.move_after_list = Some(("reg.example/m/gpt:latest".into(), new.clone()));
+    }
+    cri.remove_image(Request::new(RemoveImageRequest {
+        image: Some(ImageSpec {
+            image: "ab".repeat(32),
+            ..Default::default()
+        }),
+    }))
+    .await
+    .unwrap();
+    let s = mock.st.lock().unwrap();
+    assert_eq!(s.artifacts.len(), 1);
+    assert_eq!(
+        (s.artifacts[0].name.as_str(), s.artifacts[0].digest.as_str()),
+        ("reg.example/m/gpt:latest", new.as_str())
+    );
+}
+
+/// An artifact that the engine finds and its list does not have yet (a pull
+/// finished between the two calls) is still an image, and not a panic.
+#[tokio::test]
+async fn an_artifact_the_list_misses_is_still_an_image() {
+    let (mock, cri) = Mock::cri();
+    {
+        let mut s = mock.st.lock().unwrap();
+        s.artifacts.push(velarx_proto::workload::ArtifactRecord {
+            name: "reg.example/m/gpt:v1".into(),
+            digest: format!("sha256:{}", "ab".repeat(32)),
+            ..Default::default()
+        });
+        s.artifact_list_misses = true;
+    }
+    let spec = Some(ImageSpec {
+        image: "reg.example/m/gpt:v1".into(),
+        ..Default::default()
+    });
+    let st = cri
+        .image_status(Request::new(ImageStatusRequest {
+            image: spec.clone(),
+            verbose: true,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(st.image.unwrap().repo_tags, ["reg.example/m/gpt:v1"]);
+    let listed = cri
+        .list_images(Request::new(ListImagesRequest {
+            filter: Some(ImageFilter { image: spec }),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .images;
+    assert_eq!(listed.len(), 1);
+}
+
+/// A pull of an artifact is answered with the hex of its digest, the id the
+/// kubelet finds it by in ListImages.
+#[tokio::test]
+async fn a_pull_of_an_artifact_answers_its_id() {
+    let (mock, cri) = Mock::cri();
+    mock.st.lock().unwrap().pull_answer = Some(format!("sha256:{}", "ab".repeat(32)));
+    let r = cri
+        .pull_image(Request::new(PullImageRequest {
+            image: Some(ImageSpec {
+                image: "reg.example/models/gpt:v1".into(),
+                ..Default::default()
+            }),
+            auth: None,
+            sandbox_config: None,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(r.image_ref, "ab".repeat(32));
+}
+
 /// The id the engine answers a pull with is the image of the pull, whether
 /// or not a lookup finds it.
 #[tokio::test]

@@ -313,8 +313,20 @@ impl ArtifactStore {
     }
 
     /// The artifact named `name`, or whose digest (full, or a prefix of
-    /// its hex of 3 characters at least) is `name`.
+    /// its hex of 3 characters at least) is `name`.  A digest of two
+    /// artifacts, even two names of one manifest, is refused, as podman's.
     fn find(&self, all: &[Artifact], name: &str) -> ArtifactResult<Artifact> {
+        self.find_in(all, name, false)
+    }
+
+    /// [`find`](Self::find) where the names of one manifest are that
+    /// manifest: a digest all its matches share is found (the CRI's images
+    /// are manifests, not names).
+    fn find_manifest_in(&self, all: &[Artifact], name: &str) -> ArtifactResult<Artifact> {
+        self.find_in(all, name, true)
+    }
+
+    fn find_in(&self, all: &[Artifact], name: &str, shared: bool) -> ArtifactResult<Artifact> {
         if let Ok(n) = normalize_name(name) {
             if let Some(a) = all.iter().find(|a| a.name == n) {
                 return Ok(a.clone());
@@ -330,14 +342,33 @@ impl ArtifactStore {
             let mut hits = all.iter().filter(|a| {
                 a.digest.hex().starts_with(hex) && alg.is_none_or(|alg| a.digest.alg() == alg)
             });
-            if let (Some(a), None) = (hits.next(), hits.next()) {
-                return Ok(a.clone());
+            if let Some(first) = hits.next() {
+                match hits.next() {
+                    None => return Ok(first.clone()),
+                    Some(second) if shared && second.digest == first.digest => {
+                        if hits.all(|a| a.digest == first.digest) {
+                            return Ok(first.clone());
+                        }
+                    }
+                    Some(_) => {}
+                }
+                return Err(ArtifactError::Invalid(format!(
+                    "multiple artifacts found with matching digest {name}"
+                )));
             }
         }
         // (named as podman names it: registry/repository:tag)
         Err(ArtifactError::NotFound(
             normalize_name(name).unwrap_or_else(|_| name.to_string()),
         ))
+    }
+
+    /// The artifact `name` names, or the manifest a digest names whatever
+    /// the names it is kept under.
+    pub fn get_manifest(&self, name: &str) -> ArtifactResult<Artifact> {
+        let _lock = self.lock(false)?;
+        let all = self.list_unlocked()?;
+        self.find_manifest_in(&all, name)
     }
 
     pub fn get(&self, name: &str) -> ArtifactResult<Artifact> {
@@ -642,6 +673,27 @@ impl ArtifactStore {
         Ok(a.digest)
     }
 
+    /// Remove the name `name` if it is still of the manifest `digest`: one
+    /// that moved to another manifest since the caller looked is not removed
+    /// (the lock is held from the look to the removal).
+    pub fn remove_if(&self, name: &str, digest: &Digest) -> ArtifactResult<Digest> {
+        let _lock = self.lock(true)?;
+        let all = self.list_unlocked()?;
+        let name = normalize_name(name)?;
+        let Some(a) = all.iter().find(|a| a.name == name && a.digest == *digest) else {
+            return Err(ArtifactError::NotFound(name));
+        };
+        let mut index = self.read_index()?;
+        if let Some(list) = index["manifests"].as_array_mut() {
+            list.retain(|m| {
+                m["annotations"][ANNOTATION_REF_NAME].as_str() != Some(a.name.as_str())
+            });
+        }
+        self.write_index(&index)?;
+        self.collect_garbage()?;
+        Ok(*digest)
+    }
+
     /// Remove the blobs that no manifest of the index uses (the lock is
     /// held), and the staged files a writer that died left.
     fn collect_garbage(&self) -> ArtifactResult<()> {
@@ -860,6 +912,153 @@ mod tests {
             title: title.into(),
             media_type: None,
         }
+    }
+
+    /// An artifact as a registry serves it: its files with these
+    /// annotations (the titles of `artifact add` may not be paths, those of a
+    /// registry's artifact may), kept under each of `names`.
+    fn pulled(s: &ArtifactStore, names: &[&str], files: &[(Value, &str)]) -> Digest {
+        let layers: Vec<Value> = files
+            .iter()
+            .map(|(annotations, data)| {
+                let digest = Digest::of(Algorithm::Sha256, data.as_bytes());
+                let w = s.begin_blob().unwrap();
+                (&mut w.file()).write_all(data.as_bytes()).unwrap();
+                s.finish_blob(w, &digest).unwrap();
+                json!({"mediaType": "text/plain", "digest": digest, "size": data.len(),
+                       "annotations": annotations})
+            })
+            .collect();
+        let manifest = json!({"schemaVersion": 2, "mediaType": MANIFEST_MEDIA_TYPE,
+            "config": {"mediaType": EMPTY_MEDIA_TYPE, "digest": EMPTY_DIGEST, "size": 2, "data": "e30="},
+            "layers": layers});
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let digest = Digest::of(Algorithm::Sha256, &bytes);
+        for name in names {
+            s.put_pulled(name, &digest, &bytes).unwrap();
+        }
+        digest
+    }
+
+    fn titled(title: &str) -> Value {
+        json!({ANNOTATION_TITLE: title})
+    }
+
+    #[test]
+    fn a_digest_of_two_names_is_refused_as_podman_does_and_found_as_a_manifest_by_the_cri() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ArtifactStore::open(d.path()).unwrap();
+        let digest = pulled(
+            &s,
+            &["localhost/t/m:v1", "localhost/t/m:latest"],
+            &[(titled("a"), "1")],
+        );
+        pulled(&s, &["localhost/t/other:v1"], &[(titled("b"), "2")]);
+        assert_eq!(s.list().unwrap().len(), 3);
+        // the commands and the API of podman: a digest of two artifacts is
+        // refused, to look up and to remove
+        for by in [digest.to_string(), digest.hex()[..12].to_string()] {
+            let e = s.get(&by).unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains("multiple artifacts found with matching digest"),
+                "{by}: {e}"
+            );
+            assert!(s.remove(&by).is_err(), "{by}");
+        }
+        assert_eq!(s.list().unwrap().len(), 3);
+        assert_eq!(s.get("localhost/t/m:v1").unwrap().digest, digest);
+        // the CRI's images are manifests: the digest is the manifest
+        for by in [
+            digest.to_string(),
+            digest.hex()[..12].to_string(),
+            "localhost/t/m:v1".into(),
+        ] {
+            assert_eq!(s.get_manifest(&by).unwrap().digest, digest, "{by}");
+        }
+        // (two manifests that a prefix starts are still not one)
+        let prefix = &digest.hex()[..1];
+        let other = s.get("localhost/t/other:v1").unwrap();
+        if other.digest.hex().starts_with(prefix) {
+            assert!(s.get_manifest(prefix).is_err());
+        }
+        // a name removes that name, and the blobs stay for the other
+        assert_eq!(s.remove("localhost/t/m:v1").unwrap(), digest);
+        let left: Vec<_> = s.list().unwrap().into_iter().map(|a| a.name).collect();
+        assert_eq!(left, ["localhost/t/m:latest", "localhost/t/other:v1"]);
+        // once alone, the digest finds and removes it
+        assert_eq!(
+            s.get(&digest.to_string()).unwrap().name,
+            "localhost/t/m:latest"
+        );
+        assert_eq!(s.remove(&digest.to_string()).unwrap(), digest);
+    }
+
+    #[test]
+    fn a_manifest_is_kept_only_with_all_its_blobs_the_configuration_too() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ArtifactStore::open(d.path()).unwrap();
+        // (a blob that a name shared with another manifest, which a removal
+        // of that name collected before this one was kept)
+        pulled(&s, &["localhost/t/old:v1"], &[(titled("a"), "shared")]);
+        let shared = Digest::of(Algorithm::Sha256, b"shared");
+        let manifest = |config: Value| {
+            serde_json::to_vec(
+                &json!({"schemaVersion": 2, "mediaType": MANIFEST_MEDIA_TYPE,
+                "config": config,
+                "layers": [{"mediaType": "text/plain", "digest": shared, "size": 6,
+                            "annotations": {ANNOTATION_TITLE: "a"}}]}),
+            )
+            .unwrap()
+        };
+        let inline = json!({"mediaType": EMPTY_MEDIA_TYPE, "digest": EMPTY_DIGEST, "size": 2, "data": "e30="});
+        let bytes = manifest(inline);
+        let digest = Digest::of(Algorithm::Sha256, &bytes);
+        s.remove("localhost/t/old:v1").unwrap();
+        let e = s
+            .put_pulled("localhost/t/new:v2", &digest, &bytes)
+            .unwrap_err();
+        assert!(
+            matches!(e, ArtifactError::MissingBlob(d) if d == shared),
+            "{e}"
+        );
+        assert!(s.list().unwrap().is_empty(), "nothing is kept");
+        // the configuration that is a blob of its own is one the manifest needs
+        let config = json!({"mediaType": "application/x-config", "digest": Digest::of(Algorithm::Sha256, b"{\"a\":1}"), "size": 7});
+        let bytes = manifest(config.clone());
+        pulled(&s, &["localhost/t/other:v1"], &[(titled("a"), "shared")]);
+        let digest = Digest::of(Algorithm::Sha256, &bytes);
+        let e = s
+            .put_pulled("localhost/t/new:v2", &digest, &bytes)
+            .unwrap_err();
+        let wanted = Digest::of(Algorithm::Sha256, b"{\"a\":1}");
+        assert!(
+            matches!(e, ArtifactError::MissingBlob(d) if d == wanted),
+            "{e}"
+        );
+        let w = s.begin_blob().unwrap();
+        (&mut w.file()).write_all(b"{\"a\":1}").unwrap();
+        s.finish_blob(w, &wanted).unwrap();
+        s.put_pulled("localhost/t/new:v2", &digest, &bytes).unwrap();
+    }
+
+    #[test]
+    fn a_name_is_removed_only_while_it_is_of_the_manifest_it_was_looked_up_as() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ArtifactStore::open(d.path()).unwrap();
+        let old = pulled(
+            &s,
+            &["localhost/t/m:v1", "localhost/t/m:latest"],
+            &[(titled("a"), "1")],
+        );
+        // (a pull moves `latest` to another manifest)
+        let new = pulled(&s, &["localhost/t/m:latest"], &[(titled("b"), "2")]);
+        assert_ne!(old, new);
+        let e = s.remove_if("localhost/t/m:latest", &old).unwrap_err();
+        assert!(matches!(e, ArtifactError::NotFound(_)), "{e}");
+        assert_eq!(s.get("localhost/t/m:latest").unwrap().digest, new);
+        assert_eq!(s.remove_if("localhost/t/m:v1", &old).unwrap(), old);
+        assert_eq!(s.list().unwrap().len(), 1);
     }
 
     /// An artifact of `--digest sha512` has SHA-512 digests everywhere (its

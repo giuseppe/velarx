@@ -13,8 +13,8 @@ use velarx_proto::request::{
     ImageMountRequest, LogConfig, ResourceLimits,
 };
 use velarx_proto::workload::{
-    ContainerRecord, HugepageLimit, ImageRecord, MetricDescriptor, MetricSample, MountKind,
-    PodMetrics, PodRecord, Resources, RunState, StatsRecord,
+    ArtifactRecord, ContainerRecord, HugepageLimit, ImageRecord, MetricDescriptor, MetricSample,
+    MountKind, PodMetrics, PodRecord, Resources, RunState, StatsRecord,
 };
 use velarx_registry::auth::RegistryAccess;
 type Result<T> = std::result::Result<T, Status>;
@@ -1469,9 +1469,230 @@ pub fn image_of(i: &ImageRecord, infra_image: &str) -> cri::Image {
     }
 }
 
+/// The id of an artifact as an image of the CRI: the hex of its manifest
+/// digest, as the id of an image is the hex of its configuration's.
+pub fn artifact_id(digest: &str) -> &str {
+    digest.split_once(':').map_or(digest, |(_, hex)| hex)
+}
+
+/// The artifacts of the store that are one manifest, under each of its names,
+/// as the one image of the CRI they are: its id the hex of its manifest
+/// digest, its names its tags, `repository@digest` for each repository its
+/// names are of, and the size of its files.
+pub fn artifact_image_of(names: &[ArtifactRecord]) -> cri::Image {
+    let Some(a) = names.first() else {
+        return cri::Image::default();
+    };
+    let size = a.config.iter().chain(&a.layers).map(|d| d.size).sum();
+    let mut repo_digests: Vec<String> = Vec::new();
+    for n in names {
+        let d = format!("{}@{}", repository_of(&n.name), n.digest);
+        if !repo_digests.contains(&d) {
+            repo_digests.push(d);
+        }
+    }
+    cri::Image {
+        id: artifact_id(&a.digest).to_string(),
+        repo_tags: names.iter().map(|n| n.name.clone()).collect(),
+        repo_digests,
+        size,
+        spec: Some(cri::ImageSpec {
+            image: artifact_id(&a.digest).to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// What an image `want` names among the artifacts of the store.
+#[derive(Debug, PartialEq)]
+pub enum Lookup {
+    /// A name of the store: that name, and every name of its manifest
+    Name(String, Vec<ArtifactRecord>),
+    /// A digest (all of it or the start of its hex, with or without the
+    /// algorithm, with a repository or without): every name of the manifest
+    Manifest(Vec<ArtifactRecord>),
+    None,
+    /// The start of the digest of several manifests
+    Ambiguous,
+}
+
+/// Look up `want` (a name, a digest, or `repository@digest`, as `repoDigests`
+/// says it) among `all` the artifacts of the store.  The names of one
+/// manifest are that manifest; with a repository, one of its names must be
+/// of it.
+pub fn artifact_lookup(all: &[ArtifactRecord], want: &str) -> Lookup {
+    // (`repository:tag@digest` is of the repository, as Docker's tools write it)
+    let (repository, key) = match want.rsplit_once('@') {
+        Some((r, d)) => (Some(repository_of(r)), d),
+        None => (None, want),
+    };
+    let names_of = |digest: &str| -> Vec<ArtifactRecord> {
+        all.iter().filter(|a| a.digest == digest).cloned().collect()
+    };
+    let of_repository = |names: &[ArtifactRecord]| {
+        repository.is_none_or(|r| names.iter().any(|n| repository_of(&n.name) == r))
+    };
+    if repository.is_none() {
+        if let Some(a) = all.iter().find(|a| a.name == key) {
+            return Lookup::Name(a.name.clone(), names_of(&a.digest));
+        }
+    }
+    let (alg, hex) = match key.split_once(':') {
+        Some((alg, hex)) if alg == "sha256" || alg == "sha512" => (Some(alg), hex),
+        _ => (None, key),
+    };
+    if hex.len() >= 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut digests: Vec<&str> = all
+            .iter()
+            .filter(|a| {
+                a.digest.split_once(':').is_some_and(|(a_alg, a_hex)| {
+                    a_hex.starts_with(hex) && alg.is_none_or(|alg| alg == a_alg)
+                })
+            })
+            .map(|a| a.digest.as_str())
+            .collect();
+        digests.sort_unstable();
+        digests.dedup();
+        match digests[..] {
+            [] => {}
+            [digest] => {
+                let names = names_of(digest);
+                return if of_repository(&names) {
+                    Lookup::Manifest(names)
+                } else {
+                    Lookup::None
+                };
+            }
+            _ => return Lookup::Ambiguous,
+        }
+    }
+    Lookup::None
+}
+
+/// `registry/repository` of a name `registry/repository:tag`.
+fn repository_of(name: &str) -> &str {
+    match name.rsplit_once(':') {
+        Some((repository, tag)) if !tag.contains('/') => repository,
+        _ => name,
+    }
+}
+
+/// The images of the CRI that `artifacts` are: those of one digest are one.
+pub fn artifact_images_of(artifacts: &[ArtifactRecord]) -> Vec<cri::Image> {
+    let mut groups: Vec<Vec<ArtifactRecord>> = Vec::new();
+    for a in artifacts {
+        match groups.iter_mut().find(|g| g[0].digest == a.digest) {
+            Some(g) => g.push(a.clone()),
+            None => groups.push(vec![a.clone()]),
+        }
+    }
+    groups.iter().map(|g| artifact_image_of(g)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_artifact_is_an_image_of_its_digest_and_name() {
+        let layer = |size| velarx_proto::workload::ManifestDescriptor {
+            size,
+            ..Default::default()
+        };
+        let a = ArtifactRecord {
+            name: "localhost:5000/models/gpt:v1".into(),
+            digest: "sha256:ab".into(),
+            config: Some(layer(2)),
+            layers: vec![layer(10), layer(5)],
+            ..Default::default()
+        };
+        let i = artifact_image_of(std::slice::from_ref(&a));
+        assert_eq!(i.id, "ab");
+        assert_eq!(i.repo_tags, ["localhost:5000/models/gpt:v1"]);
+        assert_eq!(i.repo_digests, ["localhost:5000/models/gpt@sha256:ab"]);
+        assert_eq!(i.size, 17);
+        assert!(!i.pinned && i.uid.is_none() && i.username.is_empty());
+        assert_eq!(i.spec.unwrap().image, "ab");
+        assert_eq!(artifact_id("sha512:cd"), "cd");
+        assert_eq!(artifact_id("ef"), "ef");
+    }
+
+    #[test]
+    fn an_image_is_looked_up_among_the_artifacts_by_name_digest_or_both() {
+        let named = |name: &str, digest: &str| ArtifactRecord {
+            name: name.into(),
+            digest: digest.into(),
+            ..Default::default()
+        };
+        let all = [
+            named("reg/m:v1", "sha256:abcd"),
+            named("reg/m:latest", "sha256:abcd"),
+            named("reg/o:v1", "sha256:abef"),
+        ];
+        let names = |l: Lookup| match l {
+            Lookup::Name(_, n) | Lookup::Manifest(n) => n.len(),
+            _ => 0,
+        };
+        assert!(matches!(artifact_lookup(&all, "reg/m:v1"), Lookup::Name(n, _) if n == "reg/m:v1"));
+        assert_eq!(names(artifact_lookup(&all, "reg/m:v1")), 2);
+        for digest in [
+            "abcd",
+            "sha256:abcd",
+            "abc",
+            "reg/m@sha256:abcd",
+            "reg/m@abcd",
+            "reg/m:v1@sha256:abcd",
+            "reg/m:other@sha256:abcd",
+        ] {
+            assert!(
+                matches!(artifact_lookup(&all, digest), Lookup::Manifest(ref n) if n.len() == 2),
+                "{digest}"
+            );
+        }
+        // (a repository of none of the names is not it, nor a name that is not one)
+        assert_eq!(artifact_lookup(&all, "reg/o@sha256:abcd"), Lookup::None);
+        assert_eq!(artifact_lookup(&all, "reg/o:v1@sha256:abcd"), Lookup::None);
+        assert_eq!(artifact_image_of(&[]), cri::Image::default());
+        assert_eq!(artifact_lookup(&all, "reg/m:v1@sha256:abef"), Lookup::None);
+        assert_eq!(artifact_lookup(&all, "reg/zz:v1"), Lookup::None);
+        assert_eq!(artifact_lookup(&all, "sha512:abcd"), Lookup::None);
+        // (the start of two digests)
+        assert_eq!(artifact_lookup(&all, "ab"), Lookup::None, "too short");
+        assert_eq!(
+            artifact_lookup(&all, "abc"),
+            Lookup::Manifest(vec![all[0].clone(), all[1].clone()])
+        );
+        let both = [named("a:v1", "sha256:abcd"), named("b:v1", "sha256:abce")];
+        assert_eq!(artifact_lookup(&both, "abc"), Lookup::Ambiguous);
+    }
+
+    #[test]
+    fn the_names_of_one_manifest_are_one_image() {
+        let named = |name: &str, digest: &str| ArtifactRecord {
+            name: name.into(),
+            digest: digest.into(),
+            ..Default::default()
+        };
+        let all = [
+            named("reg/m:v1", "sha256:ab"),
+            named("reg/other:v1", "sha256:cd"),
+            named("reg/m:latest", "sha256:ab"),
+            named("mirror/m:v1", "sha256:ab"),
+        ];
+        let images = artifact_images_of(&all);
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].id, "ab");
+        assert_eq!(
+            images[0].repo_tags,
+            ["reg/m:v1", "reg/m:latest", "mirror/m:v1"]
+        );
+        assert_eq!(
+            images[0].repo_digests,
+            ["reg/m@sha256:ab", "mirror/m@sha256:ab"]
+        );
+        assert_eq!(images[1].id, "cd");
+    }
 
     fn container(f: impl FnOnce(&mut cri::ContainerConfig)) -> Result<CreateContainerRequest> {
         container_on(true, f)

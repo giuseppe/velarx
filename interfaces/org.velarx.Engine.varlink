@@ -3469,6 +3469,10 @@ method ArtifactInspect(name: string) -> (artifact: ArtifactRecord)
 # Remove an artifact: its digest.
 method ArtifactRemove(name: string) -> (id: string)
 
+# Remove the name of an artifact only if it is still of the
+# manifest `digest` (a name moved meanwhile stays): its digest.
+method ArtifactRemoveIf(name: string, digest: string) -> (id: string)
+
 # The logs of a container: the lines `opts` selects (neither
 # stream: both), then those that follow.
 # The reply carries the read end of a pipe (descriptor 0): the

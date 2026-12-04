@@ -17,7 +17,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use velarx_proto::engine::{CniStatus, RuntimeInfo, StorageUsage, UpdateSpec};
 use velarx_proto::request::CreateContainerRequest;
 use velarx_proto::workload::{
-    ContainerRecord, ImageRecord, MetricDescriptor, PodMetrics, PodRecord, Resources, StatsRecord,
+    ArtifactRecord, ContainerRecord, ImageRecord, MetricDescriptor, PodMetrics, PodRecord,
+    Resources, StatsRecord,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -310,6 +311,19 @@ pub trait Engine: Send + Sync + 'static {
         access: Option<&velarx_registry::auth::RegistryAccess>,
     ) -> impl Future<Output = Result<String>> + Send;
     fn image_remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// The OCI artifacts of the store (what a pull of a reference whose
+    /// manifest is an artifact keeps; `image_*` see only images).  An
+    /// artifact is named by its name or its digest.
+    fn artifact_list(&self) -> impl Future<Output = Result<Vec<ArtifactRecord>>> + Send;
+    fn artifact_inspect(&self, name: &str) -> impl Future<Output = Result<ArtifactRecord>> + Send;
+    fn artifact_remove(&self, name: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Remove the name only if it is still of the manifest `digest`.
+    fn artifact_remove_if(
+        &self,
+        name: &str,
+        digest: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
     fn store_usage(&self) -> impl Future<Output = Result<StorageUsage>> + Send;
 
     /// Whether the plugins of the CNI network NETWORK (`cni:NAME`) say it is
