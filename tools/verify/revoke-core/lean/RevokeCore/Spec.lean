@@ -104,17 +104,12 @@
 --     so a part of an issuer the node does not know is not adopted because the shell gives the
 --     core only parts of its own authorities, and verifies a signature only against them.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic and
---     does not loop for ever) and its answer `r` satisfies `P r`.  `f x = ok r` reads: it returns
---     `r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `s : Slice Part` is a Rust slice; `s.val` is the list inside it.  `l[i]?` is `some` of the
 --     element at the place `i` of `l`, or `none`; `l.take i` is its first `i` elements and
 --     `l.drop i` is `l` without them; `l ++ l'` is `l` and then `l'`; `x :: l` is `l` with `x`
 --     before; `l.max?` is the highest number of the list `l` (`none` for the empty list).
 --   - `l.Perm l'` reads: `l'` has the elements of `l` in another order.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `∈` is "is in".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_revoke_core

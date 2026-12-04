@@ -96,13 +96,9 @@
 --   - the infra container of a sandbox: the shell gives it the default profile when it names
 --     none, without `cri.from_cri`.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `r.privileged` is the field `privileged` of the request `r`; `d.masked` of the decision `d`.
 --     `r.privileged = false` reads "the request is not privileged".
---   - `∀ x, P` is "for every x, P"; `∧` is "and", `∨` is "or", `→` is "if ... then", `↔` is
---     "exactly when", `¬` is "not", `≠` is "is not equal to".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result

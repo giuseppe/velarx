@@ -1,0 +1,101 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# Lean proofs of Velarx
+
+Each directory here is one crate (or one model) with its proofs.  The Rust of
+a crate is translated to Lean (Charon, then Aeneas) and the claims are proved
+of that translation.  What a crate claims is in its `lean/*/Spec.lean`, in
+words and in statements; a claim is worth what its statement says, so each
+has a "Not claimed" paragraph.  Read `Spec.lean` and trust nothing else.
+
+A directory with `MODEL_ONLY=1` in `options` is a model written by hand: its
+claims are about the model, and nothing checks that the Rust agrees with it.
+
+## Reading a Spec.lean
+
+The comment of each `Spec.lean` lists the notation of that file; the symbols
+every file shares are here.
+
+- `f x ⦃ r => P r ⦄`: the Rust function `f`, given `x`, returns (it does
+  not panic and does not loop for ever) and its answer `r` satisfies `P r`.
+  `f x = ok r` says the same with the answer `r` named, and
+  `f x ⦃ a => g a ⦃ r => P r ⦄ ⦄` that `g` of the answer of `f` returns too.
+- `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P";
+  `∧` is "and", `∨` is "or", `→` is "if ... then", `↔` is "exactly when",
+  `¬` is "not", `≠` is "is not equal to", `x ∈ l` is "x is an element of the
+  list l", `[]` is the empty list.
+- `a ≤ b`, `a < b` as usual; `a ^ b` is a to the power b; `n / m` and `n % m`
+  are the whole quotient and the remainder; `q.1`, `q.2` are the two parts of
+  a pair.
+- `x.val` is the number a machine integer holds; `v.val` the list inside a
+  slice or a `Vec`; `l[i]?` the element `i` of a list if there is one;
+  `some x` and `none` are Rust's `Some(x)` and `None`.
+- `a ++ b` is the list `a` followed by `b`; `x :: l` is the list `l` with `x`
+  before it.
+
+## Run
+
+    tools/verify/run CRATE            # one crate, in a container (RUNTIME, VERIFY_CACHE)
+    make test-lean                    # every crate (VERIFY_CRATES="a b" for some)
+    tools/verify/stale                # the crates changed since their last passing run
+    make test-lean-stale              # run those only (meant for a nightly job)
+
+The first run builds the image and downloads Mathlib (about 7 GB of cache
+per crate); a model needs no Mathlib.  A passing run of a crate on a clean
+tree records its key in `passed`: one hash of the committed trees of
+the crate, of its Lean and of the files every crate shares
+(`key` lists them).  `stale` lists the crates whose key is another, that
+have uncommitted changes or that are not committed yet.  A pass that cannot
+be recorded (no git, a dirty tree, a change during the run) says so;
+`VERIFY_RECORD=1` makes that an error.  Crate-to-crate dependencies are not
+tracked (there is none today; `key` is the one place to add them).
+`tools/tests-for-diff` names the crates whose Lean to run for a change.
+
+## What each directory proves
+
+"Trusted" is what the claims rest on and a statement does not show: for a
+crate, Charon, Aeneas (versions in `pins`) and the models of the standard
+library Aeneas has, plus the hand-written `Models.lean` where noted.  The
+last column is the first item of the "Not claimed" paragraph; the rest is in
+the `Spec.lean` of the crate.
+
+| Directory | What it proves | Trusted besides | Not claimed (first item) |
+| --- | --- | --- | --- |
+| `activation-model` | the serve loop of a service (`serve_loop_refusing` of crates/content): no connection is served when the loop leaves, and a `Keep` is lost only in one window | the model itself (no Rust) | that the exit path serves what was queued |
+| `addr-core` | which network addresses are local (this machine, private networks, cloud metadata services), for IPv4 and IPv6 and their embedded forms | - | that the table of prefixes is the right one |
+| `answer-core` | how the engine accepts the mount a storage driver answers, and the descriptors it passes the monitor: the fs-verity digests are accepted exactly when the rules say | - | that the mount is what the driver says |
+| `auth-core` | which credential of an auth file a request to a registry carries: the Hub under its one name, keys matched by host and whole path components, `normalize` idempotent | - | that the keys of a file are the right ones and how they are read |
+| `bpf-core` | the seccomp program of the confined threads: for every table it answers exactly what the table says | - | what `velarx-sys` does around the program |
+| `caps-core` | the five capability sets of a container process from a request and what the engine can give | - | the conversion of capability names to bits |
+| `chunk-core` | the judgement of the chunks of one file of a zstd:chunked layer: what is accepted tiles the file exactly | - | the shell that reads the table and builds the file |
+| `commit-core` | the decision that gives a staged file a name in the object store | - | that the shell observes truthfully (the measure is of the inode it links) |
+| `confine-core` | which confinement a container gets from its request (`--privileged`, `--security-opt`, `unmask=`) | - | the default lists of paths themselves |
+| `dns-core` | the DNS messages of the container name servers: a query any container sends is read without panic, replies are well formed | - | anything of the shell and the servers that use it |
+| `endpoint-core` | which registries a reference is fetched from (`select`, mirrors, blocked registries) | - | the reading of registries.conf |
+| `group-core` | the turns of a group fetch of the peer-to-peer provider: at most the peers, one search at a time, hedges, and when a group ends | - | that a group ends |
+| `idmap-core` | the id mappings of a user namespace: the checks, the sets of ids and the `--userns=auto` layouts | - | anything of the shell (syntax of the options, the files) |
+| `inline-model` | the inline threshold: which files a layer holds in its EROFS image and how the store answers by digest | the model itself (no Rust) | that the content of a digest is the file of that digest |
+| `landlock-core` | the rights of a Landlock ruleset by kernel ABI: the floor is required, later rights are best effort | `Assumed: Refused`, the rule by which the `landlock` crate refuses a process; the table of rights, compared with <linux/landlock.h> by a reviewer | the system calls and what the kernel does with a ruleset |
+| `lazy-core` | `step`, the state machine of the lazy pull: every event, every verdict of a failure, the invariants | hand-written `Models.lean` (nine std functions); `WellTold`, the shell's promise about `Prepared` (not checked); `Stored` and `Done` are what the caller answered | memory exhaustion |
+| `limit-core` | the arithmetic of resource limits: what a number of a request becomes in a cgroup v2 file, or is refused | hand-written `Models.lean` (`float::weight`, `?` on an option) | the weight `float::weight` gives between the ends |
+| `mcs-core` | the SELinux MCS levels of the containers: what `parse` accepts, the canonical label of a pair, the fresh level is separate | - | that the random numbers are uniform |
+| `mount-core` | the decisions that stack the layers of a storage driver into an overlay: no layer leaves its mount, the id mapping and the verity enforcement are exactly as the rules say | - | that the driver's directory is the right one |
+| `net-addr-core` | the address arithmetic of the bridge networks: which addresses a subnet holds, when two overlap, the free address and the first free subnet of a pool | - | that a caller gives the right numbers |
+| `nft-subnet-model` | the nft match of a subnet: it matches exactly the addresses of the first `len` bits | the model itself (no Rust) | that the host bits of `net` are zero |
+| `notify-core` | the rule by which the monitor lets container messages reach the service manager (`sd_notify`) | - | that the datagram is UTF-8 |
+| `nri-model` | the rules of the NRI merge and policy of crates/nri-core: conflicts, ownership of keys, the policy keeps its invariants | the model itself (no Rust) | that the shell converts the protobuf and the OCI spec to the model faithfully |
+| `overlay-core` | what an entry of an image may bring to the overlay file system: which extended attributes and whiteouts are refused | - | what the callers do with a refused entry |
+| `overlay-route-core` | the routes and packet checks of the p2p container overlay: a subnet goes to its only claimant, a container sends only from its own address | - | which peers lose or get a route in a change |
+| `plan-core` | the planning of a lazy pull: which files are fetched, in which groups, which layers wait for which group | - | that the groups come in a good order |
+| `platform-core` | which image of an index runs for the platform asked for: the entry chosen is the best acceptable one, and none exactly when nothing matches | - | the reading of the index (JSON) |
+| `policy-core` | the decision of the signature policy of an image | - | what `velarx-signature` does around the decision |
+| `reconcile-core` | the rules by which a store that several engines use decides what it may remove, and whether it went back | hand-written `Models.lean` (`Vec::default`, spoken of by no claim) | that the shells keep what the functions are given |
+| `recv-core` | what a node accepts of an untrusted peer: the answer to a request, the items taken and the filters (whole and delta) | - | that the chunk taken is the one asked (the shell checks the digest) |
+| `ref-core` | the grammar of an image reference `[host/]path[:tag][@digest]`: `parse`, `normalize` and their round trip | - | the canonical spelling of an IPv6 address |
+| `request-core` | the head of a chunk request over QUIC: when it is done, needs more bytes or is bad | - | that the shell reads exactly those bytes |
+| `revoke-core` | which revocation lists a p2p node adopts: exactly the verified parts newer than every number held | - | the verification of a signature |
+| `send-core` | the send loop of the registry client: redirects are followed only as allowed, no downgrade, the authorization goes only to the host it was asked for | - | that the shell reports the facts truthfully |
+| `sigparse-core` | the reading of the bytes of an OpenPGP signature from a registry or a file nobody vouched for: packets and subpackets | - | which signatures are valid (that is the cryptography of `velarx-signature`) |
+| `tarsplit-header` | the arithmetic of a tar header: number fields, padding, PAX records, the CRC-64 | hand-written `Models.lean` (five std functions) | `checksum_ok` |
+| `ttrpc-core` | the two heads of ttrpc over the multiplexed socket of NRI are what the bytes say and are read back | - | that the payload is there |
+| `user-core` | the user a container runs as: the `--user` of a run, the `User` of an image against passwd and group | hand-written `Models.lean` (`Option::branch`, `from_residual`, `eq`) | that the entry found for a name is the first of that name |
+| `ws-core` | how the CRI streaming server reads the head of a WebSocket frame (`head`) and that `unmask` is the xor | - | that the payload bytes are there |

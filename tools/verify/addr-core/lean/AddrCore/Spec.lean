@@ -126,12 +126,8 @@
 --     inside; what the shell does with a class (the allow rules of the operator, the bootstrap peers,
 --     the addresses of the interfaces of the node) is the shell's.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `a : Std.Array Std.U8 4#usize` is an array of 4 bytes; `a.val` is the list inside it.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `x ∈ l` is "x is in the
---     list l"; `∧` is "and", `∨` is "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not".
 --   - `q.1`, `q.2` are the first and the second of a pair `q`; `a ^ b` is a to the power b; `n / m`
 --     and `n % m` are the whole quotient and the remainder.
 import Extracted.Funs

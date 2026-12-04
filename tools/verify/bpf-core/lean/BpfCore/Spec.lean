@@ -81,12 +81,7 @@
 --   What the program answers
 --     ProgramAnswersWhatTheTableSays   THE SECURITY CLAIM: `run` of the program is `Expected`
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns and its result `r`
---     satisfies `P r`.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨`
---     is "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `≠` is "is not",
---     `∈` is "is an element of"; `[]` is the empty list.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `v.val` is the list inside a vector or a slice, `xs[i]?` is the element `i` of the list
 --     `xs` if there is one, `x.val` is the number a `u32`, `u64` or `i64` holds; `l.length` is
 --     the length; `l.find? p` is the first element of `l` for which `p` holds, if there is one;

@@ -46,13 +46,9 @@
 --   the protocol defines, or that the client masks (the reading is as lax as the RFC lets a server
 --   be); how the frame is used.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `l.val` is the list of bytes of a slice; `x :: l` the list `l` with `x` before it; `l.take n`
 --     and `l.drop n` its first `n` bytes and what is after them; `b.val` the number a byte is.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_ws_core

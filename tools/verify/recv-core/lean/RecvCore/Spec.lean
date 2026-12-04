@@ -103,15 +103,11 @@
 --     never comes leaves its digest unanswered, which the shell sees as a short answer;
 --   - that the sum of the answers of several requests is bounded: a reading is one request.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `x.val` is the number inside a `u8`, `u64` or `usize`, as a plain whole number (no wrapping);
 --     `r.payload` is the field `payload` of the reading `r`; `a.1`, `a.2` are the first and the second
 --     of a pair `a`.
 --   - `Option` answers: `some x` is a value, `none` is "no value".
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `≠` is "is not equal to".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_recv_core

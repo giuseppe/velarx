@@ -61,12 +61,8 @@
 --   addresses and the used ones are a few hundreds at most); that the host's routes are all read
 --   (netlink's, in the shell).
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.  `x.val` is the number inside a machine integer.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `x ∈ l` is "x is in the
---     list l".  `2 ^ k` is two to the power k, `a / b` the whole part of a divided by b, `a - b`
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
+--   - `2 ^ k` is two to the power k, `a / b` the whole part of a divided by b, `a - b`
 --     stops at 0.  `match r with | none => A | some c => B` says A when the function answers
 --     nothing (`None`), B about `c` when it answers `Some c`.
 import Extracted.Funs

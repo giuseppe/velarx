@@ -71,7 +71,7 @@
 --   refusal is given when several apply (any of them names a false statement: the first the code
 --   finds).
 --
--- Notation:
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `check file chunks caps before ⦃ answer => P answer ⦄` reads: the Rust function `check`,
 --     given those, returns (it does not panic, it does not loop for ever) and its answer
 --     satisfies `P answer`.  `answer = core.result.Result.Ok t` is "accepted, with totals `t`";
@@ -80,8 +80,6 @@
 --     element `j` of a list (counted from 0); `l[j]?` is the element `j` if there is one.
 --   - `x.val` is the natural number a machine integer is.  `file.size`, `c.file_off`, ... are
 --     the fields of the Rust structs (lib.rs).
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and",
---     `→` is "if ... then", `¬` is "not", `∈` is "is an element of"; `a < b`, `a ≤ b` as usual.
 --   - `l.filter keep` is the elements of `l` that `keep` says yes to, `l.map f` the list of the
 --     `f` of each, `l.sum` the sum of a list of numbers.
 import Extracted.Funs

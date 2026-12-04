@@ -56,13 +56,9 @@
 --   bits above the last capability of the kernel (41 to 63): the sets are masks of 64 bits
 --   and these are treated as any other; how the OCI types are built from the sets.
 --
--- Notation:
---   - `sets r ⦃ answer => P answer ⦄` reads: the Rust function `sets`, given `r`, returns (it
---     does not panic) and its answer satisfies `P answer`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - A set of capabilities is a `u64` `s`; `Has s i` says bit `i` of `s` is 1, that is,
 --     capability `i` is in the set.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and",
---     `∨` is "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not".
 --   - `r.add`, `s.permitted` are the field `add` of the request `r` and the field `permitted`
 --     of the sets `s`.  `Ok s` and `Err e` are the two answers: sets, or a refusal.
 import Extracted.Funs

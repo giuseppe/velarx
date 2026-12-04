@@ -99,17 +99,13 @@
 --     them, as the rule says; `Normalized` folds only the scheme, and the authority of a key of
 --     another scheme).
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic and does
---     not loop for ever) and its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `s : Slice Std.U8` is a Rust slice of bytes; `s.val` is the list inside it; `v.val` the same
 --     for a vector (`Vec`).  `l[i]?` is `some` of the element at the place `i` of `l`, or `none`.
 --   - `l ++ l'` is `l` and then `l'`; `x :: l` is `l` with `x` before; `l <+: l'` is "l is the
 --     beginning of l'"; `l.takeWhile p` and `l.dropWhile p` are what is before and what is from the
 --     first element that does not satisfy `p`; `l.drop n` is `l` without its first `n`; `l.map f` is
 --     `f` of each element; `l.reverse` is `l` backwards.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `∈` is "is in".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_auth_core

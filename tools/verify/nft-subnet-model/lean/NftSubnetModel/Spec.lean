@@ -29,9 +29,8 @@
 -- rule; that a `len` reaches `in_subnet` only in range (`subnet_of` refuses a
 -- prefix longer than the address; for IPv4 `parse_with` lets 0..=30 through).
 --
--- Notation: `∀ x, P` is "for every x"; `∃` "there is"; `∧` "and"; `→` "if ...
--- then"; `↔` "exactly when"; `xs.length` the number
--- of elements; `l[i]!` the element i of l.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
+--   - `xs.length` is the number of elements; `l[i]!` is the element i of l.
 import NftSubnetModel.Model
 
 namespace NftSubnetModel

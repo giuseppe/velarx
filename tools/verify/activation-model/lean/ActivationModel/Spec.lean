@@ -42,10 +42,9 @@
 -- socket; that the real tokio is the `Notify` of the model; wall-clock time (a step
 -- `tick` is any amount of time).
 --
--- Notation: `∀ x, P` is "for every x, P"; `∃` "there is"; `∧` "and"; `∨` "or"; `→` "if
--- ... then"; `¬` "not"; `Reach cfg s` is "a run of the loop of the service `cfg` can be
--- in the state `s`"; `s.kept` is the field `kept` of `s`; `s.stage = .exited` is "the
--- loop broke".
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
+--   - `Reach cfg s` is "a run of the loop of the service `cfg` can be in the state `s`";
+--     `s.kept` is the field `kept` of `s`; `s.stage = .exited` is "the loop broke".
 import ActivationModel.Model
 
 namespace ActivationModel

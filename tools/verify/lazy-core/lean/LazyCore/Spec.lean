@@ -94,15 +94,13 @@
 --   (the functions, `step` among them, as Aeneas wrote them) and Types.lean (the types);
 --   `run` prints the directory when it ends.  Nothing generated is in the tree.
 --
--- Notation:
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `step c now event out = ok (c', out')` reads: the Rust `step`, told
 --     `event` at the time `now`, with the core `c` and the actions `out`,
 --     returns, and leaves the core `c'` and the actions `out'`.  The first
 --     eleven claims say nothing of a step that does not return (a panic, a loop
 --     that does not end); the claims that follow the first state say that it returns.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such
---     that P"; `∃ q ∈ l, P` is "there is an element q of l such that P";
---     `¬ P` is "not P"; `∧` is "and", `∨` is "or", `→` is "if ... then".
+--   - `∃ q ∈ l, P` is "there is an element q of l such that P".
 --   - `∃ c' out', step c now ev out = ok (c', out') ∧ P` reads: the Rust `step` RETURNS (it does
 --     not panic and it ends) and what it returns satisfies `P`.
 --   - `c.pulls.val` is the list of the pulls of the core `c`; `q.id` is the

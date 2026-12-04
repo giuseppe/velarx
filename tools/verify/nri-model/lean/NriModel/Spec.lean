@@ -75,10 +75,9 @@
 --     changes it, on purpose) and the order of the mounts (they are sorted by depth, equal depths
 --     in their order, after the edits).
 --
--- Notation: `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and",
--- `∨` is "or", `→` is "if ... then", `¬` is "not", `≠` is "is not equal to"; `x ∈ l` is "x is an
--- element of l"; `t k = some s` is "the table has the slot s for the key k"; `merge p a t` is
--- "the merge of the answer a of the plugin p into the owners t", which is `none` for a conflict.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
+--   - `t k = some s` is "the table has the slot s for the key k"; `merge p a t` is "the merge of
+--     the answer a of the plugin p into the owners t", which is `none` for a conflict.
 import NriModel.Merge
 import NriModel.Policy
 

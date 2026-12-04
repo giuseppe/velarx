@@ -105,16 +105,12 @@
 --     head): the shell always calls `parse` with the four header bytes already read, so it does
 --     not arise there.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic and
---     does not loop for ever) and its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `s : Slice Std.U8` is a Rust slice of bytes; `s.val` is the list inside it, `s.length` its
 --     length.  `l[i]?` is `some` of the element at the place `i` of `l`, or `none`.
 --   - `l ++ l'` is `l` and then `l'`; `x :: l` is `l` with `x` before; `l <+: l'` is "l is the
 --     beginning of l'"; `l.take n` and `l.drop n` are the first `n` elements and the rest;
 --     `l.map f` applies `f` to each element; `l.sum` adds the numbers of a list.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `∈` is "is in".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_request_core

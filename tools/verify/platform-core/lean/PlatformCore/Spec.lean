@@ -86,16 +86,12 @@
 --     and may overflow; `rank`, its only caller, asks for `k` below 5;
 --   - `os.version`, `os.features`, and the preference for a compression of the layers.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `entries : Slice Entry` is a Rust slice; `entries.val` is the list inside it.  `l[j]?` is
 --     `some` of the element at the place `j` of `l`, or `none`; `x :: l` is `l` with `x` before;
 --     `l ++ m` is `l` and then `m`; `l.drop n` is `l` without its first `n` elements.
 --   - `Option` answers: `some k` is a place, `none` is "nothing".  `r.map f` applies `f` to what
 --     is inside a `some`.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `∈` is "is in".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_platform_core

@@ -48,12 +48,11 @@
 --   kinds and flags mean; that the id of a call is not used twice; what is done with a frame of a
 --   connection nobody opened.
 --
--- Notation: `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic)
--- and its answer `r` satisfies `P r`; `f x ⦃ a => g a ⦃ r => P r ⦄ ⦄` that `g` of the answer of
--- `f` returns too.  `l.val` is the list of bytes of a slice; `a :: l` the list `l` with `a` before
--- it, so `buf.val = a :: b :: l` is "`buf` is the bytes `a`, `b` and then `l`"; `x.val` the number
--- a byte or a `u32` is; `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P";
--- `∧` is "and", `→` is "if ... then", `<` and `≤` are as in arithmetic.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
+--   - `f x ⦃ a => g a ⦃ r => P r ⦄ ⦄` is that `g` of the answer of `f` returns too.
+--   - `l.val` is the list of bytes of a slice; `x.val` the number a byte or a `u32` is.
+--   - `a :: l` is the list `l` with `a` before it, so `buf.val = a :: b :: l` is "`buf` is the
+--     bytes `a`, `b` and then `l`".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_ttrpc_core

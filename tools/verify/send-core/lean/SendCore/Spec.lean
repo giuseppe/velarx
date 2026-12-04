@@ -158,14 +158,13 @@
 --   - that the token service, or the realm it is at, is honest or reachable;
 --   - the list of endpoints the registry is asked, and which of the requests is made when.
 --
--- Notation:
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `step s e = ok (n, a)` reads: the Rust function `step`, given the state `s` and the event
 --     `e`, returns (it does not panic) the state `n` and the action `a`.
 --   - `Run b tr s a`: see above.  `tr = pre ++ x :: post` is "`x` is one of the turns of the run,
 --     `pre` those before it and `post` those after it".
---   - `∀ x ∈ tr, P` is "for every turn `x` of `tr`, P"; `∃` is "there is"; `∧` "and"; `∨` "or";
---     `→` "if ... then"; `¬` "not"; `l.countP p` is the number of the elements of `l` that `p`
---     accepts; `(MAX_RETRIES).val` is the number the constant stands for.
+--   - `∀ x ∈ tr, P` is "for every turn `x` of `tr`, P"; `l.countP p` is the number of the elements
+--     of `l` that `p` accepts; `(MAX_RETRIES).val` is the number the constant stands for.
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_send_core

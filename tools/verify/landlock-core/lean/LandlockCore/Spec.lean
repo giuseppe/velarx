@@ -59,13 +59,9 @@
 --   own compatibility logic; which rights each process is given (a list of the shell); that
 --   the kernel's ABI is read correctly.
 --
--- Notation:
---   - `f x ⦃ answer => P answer ⦄` reads: the Rust function `f`, given `x`, returns (it does not
---     panic) and its answer satisfies `P answer`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - A set of rights is a `u64` `s`; `Has s i` says bit `i` of `s` is 1, that is, right `i` is in
 --     the set.  `Within a b` says `a` is a part of `b`.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and",
---     `∨` is "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not".
 --   - `some m` and `none` are the two answers of `rule`: a rule with the rights `m`, or no rule.
 import Extracted.Funs
 

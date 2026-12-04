@@ -95,14 +95,10 @@
 --     `sN-sM-...` and does not look at the numbers); `strict` is the one that allows two;
 --   - the speed of the functions.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `level : Slice Std.U8` is a Rust slice of bytes; `level.val` is the list inside it.  `l ++ m`
 --     is `l` and then `m`; `[]` is the empty list; `x ∈ l` says `x` is in the list `l`.
 --   - `some x` is an answer, `none` is "nothing".
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not".
 --   - `(S : Nat → Prop)` is a set of numbers: `S c` says `c` is in it.
 --   - `a.val` is the number inside a `u8`, `u16`, `u32` or `usize`; `1#u16` is the 16-bit number 1.
 import Extracted.Funs

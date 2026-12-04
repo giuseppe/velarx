@@ -155,15 +155,13 @@
 --     contents are not re-examined here (that is `velarx check`'s job), and with fs-verity
 --     required this case is an error unless the kernel measures the store's object.
 --
--- Notation:
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `verdict f seen ⦃ v => P v ⦄` reads: the Rust function `verdict`, given `f` and `seen`,
 --     returns (it does not panic) and its answer `v` satisfies `P v`.  `v = .Name n` is "the
 --     answer is `Name n`": link the file under `n.verity`; `.Keep n` is "the store has it";
 --     `.Wrong why` is "refused" and `.Fail why` "the commit fails".
 --   - `d.verity` is the flag of a digest `d` that says it is an fs-verity digest (not the hash of
 --     a content); `d.alg` and `d.len` its algorithm and length.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and",
---     `∨` is "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `≠` is "is not".
 --   - `seen.kernel = some m` is "the kernel measured the file, as `m`"; `none` is "it did not".
 import Extracted.Funs
 

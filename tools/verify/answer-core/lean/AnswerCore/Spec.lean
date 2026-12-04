@@ -67,14 +67,9 @@
 --   (the engine and the monitor write them from the refusal); that a descriptor is open (the
 --   monitor's `Held` says when it is not).
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `l.val` is the list of a slice or of a `Vec`; `l[i]?` is "the element at the place i, if
 --     there is one"; `.val` of a number is the natural number it holds.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `x ∈ l` is "x is in the
---     list l".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_answer_core

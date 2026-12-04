@@ -114,14 +114,12 @@
 --   - that `auto_map` takes the lowest free ids, or fewer entries than another choice of free
 --     ids would give.
 --
--- Notation:
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `validate maps ⦃ r => P r ⦄` reads: the Rust function `validate`, given `maps`, returns (it
 --     does not panic, it does not loop for ever) and its answer `r` satisfies `P r`.
 --     `core.result.Result.Ok ()` is "accepted"; `core.result.Result.Err why` is "refused".
 --   - `maps : Slice Map` is the Rust slice; `maps.val` is the list inside it; `e.container_id.val`
 --     is the natural number of a field of an entry `e`.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨`
---     "or", `→` "if ... then", `¬` "not", `↔` "exactly when", `∈` "is an element of".
 --   - `l.Pairwise R` is "`R a b` holds for each element `a` and each element `b` after it".
 --   - `∀ m, answer = core.result.Result.Ok m → P m` is "if the answer is a mapping `m`, then
 --     `P m`" (the other answer, `Err`, says why there is none).

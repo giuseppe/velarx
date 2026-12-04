@@ -78,10 +78,10 @@
 --     that the loop settles a request still under way when the core says to finish (it says so as
 --     soon as the last item is passed on, with the request that sent it perhaps not ended).
 --
--- Notation: `f x = ok r` is "the Rust `f` returns on `x`, with no panic and no endless loop, and
--- its answer is `r`"; `↑x` is the number a machine integer is; `s.pre ev` is the state after the
--- event and before the answer; `∀`, `∃`, `∧`, `∨`, `→` are "for all", "there is", "and", "or", "if
--- ... then".
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
+--   - `f x = ok r` is "the Rust `f` returns on `x`, with no panic and no endless loop, and its
+--     answer is `r`"; `↑x` is the number a machine integer is; `s.pre ev` is the state after the
+--     event and before the answer.
 import Extracted.Funs
 open Aeneas Aeneas.Std Result velarx_group_core
 namespace GroupCore

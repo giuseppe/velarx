@@ -50,13 +50,10 @@
 --     asks the claim of a peer only when its peer id gives the subnet (`add_route` of the shell);
 --   - what happens to a packet after the check: the kernel's routing on the veth, the MACs.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic and
---     does not loop for ever) and its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `s : Slice Claim` is a Rust slice; `s.val` is the list inside it.  `l.filter p` keeps the
 --     elements of `l` that satisfy `p`; `l ++ l'` is `l` and then `l'`; `l.Nodup` reads: no element
 --     of `l` twice.
---   - `∀ x, P` is "for every x, P"; `∧` is "and"; `→` is "if ... then"; `↔` is "exactly when".
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_overlay_route_core

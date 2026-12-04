@@ -48,13 +48,8 @@
 --   monitor sees the bytes and not the process that sent them); the size of a message (the monitor
 --   reads at most 8192 bytes).
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
---     its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `l.val` is the list of bytes of a slice or of a `Vec`; `Text "abc"` the bytes of the word.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not", `x ∈ l` is "x is in the list
---     l", `a ++ b` is the list `a` followed by `b`, `x :: l` the list `l` with `x` before it.
 import Extracted.Funs
 
 open Aeneas Aeneas.Std Result velarx_notify_core

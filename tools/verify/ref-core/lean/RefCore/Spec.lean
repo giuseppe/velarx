@@ -102,16 +102,12 @@
 --   `Spans` or a `Name` the caller makes itself (the fields are public): the claims are about what
 --   `parse` and `normalize` give; which error a refusal names, and its offset.
 --
--- Notation:
---   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic and
---     does not loop for ever) and its answer `r` satisfies `P r`.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `s : Slice Std.U8` is a Rust slice of bytes; `s.val` is the list inside it; `s.length` its
 --     length; `Bytes s.val` the bytes as numbers.
 --   - `l ++ l'` is `l` and then `l'`; `x ∈ l` is "x is in l"; `l.take n`/`l.drop n` are the first n
 --     elements and the others; `Piece text a b` is the bytes of `text` from the place `a` up to the
 --     place `b`.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and", `∨` is
---     "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not".
 --   - `some x` and `none` are Rust's `Some(x)` and `None`.
 import Extracted.Funs
 

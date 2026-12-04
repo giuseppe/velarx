@@ -43,11 +43,11 @@
 -- directory entries, the superblock); the kernel and FUSE reading the image; the
 -- database (a table of a store is a list); gc; the p2p protocol.
 --
--- Notation: `∀ x, P` is "for every x, P"; `∃` "there is"; `∧` "and"; `∨` "or"; `→` "if
--- ... then"; `↔` "exactly when"; `¬` "not"; `∈` "is an element of"; `xs.map f` applies `f`
--- to each element; `a ≤ b` is "at most"; `e.offset` is the field `offset` of `e`.
--- `layout content n es` is the layout of the entries `es` with the threshold `n`, and
--- `extents l` its list of extents.
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
+--   - `xs.map f` applies `f` to each element; `a ≤ b` is "at most"; `e.offset` is the field
+--     `offset` of `e`.
+--   - `layout content n es` is the layout of the entries `es` with the threshold `n`, and
+--     `extents l` its list of extents.
 import InlineModel.Model
 
 namespace InlineModel

@@ -83,12 +83,7 @@
 --   Not claimed: P4, P5 and the shell (above); that the groups come in a good
 --   order for the fetch; that two runs plan the same (the code iterates no hash table).
 --
--- Notation:
---   - `plan x ⦃ r => P r ⦄` reads: the Rust function `plan`, given `x`, returns (it
---     does not panic, it does not loop for ever) and the result `r` satisfies `P r`.
---   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and",
---     `∨` is "or", `→` is "if ... then", `↔` is "exactly when", `¬` is "not",
---     `∈` is "is an element of".
+-- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `v.val` is the list inside a vector or a slice; `v.length` its length;
 --     `v.val[l]? = some x` is "the element `l` of the list is `x`"; `l.count c` is the number
 --     of times `c` is in the list `l`; `l.Pairwise (· < ·)` is "each element is below
