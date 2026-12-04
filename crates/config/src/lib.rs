@@ -1896,25 +1896,19 @@ mod tests {
     fn paths_that_are_set_need_no_runtime_directory() {
         // the defaults of the paths ask for the runtime directory of a
         // rootless user; a file that names them all does not
-        let saved: Vec<_> = ["XDG_RUNTIME_DIR", "TMPDIR"]
-            .into_iter()
-            .map(|k| (k, std::env::var_os(k)))
-            .collect();
-        std::env::remove_var("XDG_RUNTIME_DIR");
-        std::env::set_var("TMPDIR", "/nonexistent/velarx");
-        let config: Result<Config, _> = toml::from_str(
-            "[server]\nsocket = \"/s/sock\"\nstate_dir = \"/s\"\nroot_dir = \"/r\"\n\
-             [storage]\nroot = \"/r\"\n",
-        );
-        for (k, v) in saved {
-            match v {
-                Some(v) => std::env::set_var(k, v),
-                None => std::env::remove_var(k),
-            }
-        }
-        let config = config.unwrap();
-        assert_eq!(config.server.socket, Path::new("/s/sock"));
-        assert_eq!(config.storage.root, Path::new("/r"));
+        velarx_base::testing::in_child(|| {
+            // child-only
+            std::env::remove_var("XDG_RUNTIME_DIR");
+            // child-only
+            std::env::set_var("TMPDIR", "/nonexistent/velarx");
+            let config: Config = toml::from_str(
+                "[server]\nsocket = \"/s/sock\"\nstate_dir = \"/s\"\nroot_dir = \"/r\"\n\
+                 [storage]\nroot = \"/r\"\n",
+            )
+            .unwrap();
+            assert_eq!(config.server.socket, Path::new("/s/sock"));
+            assert_eq!(config.storage.root, Path::new("/r"));
+        });
     }
 
     fn dirs(rootful: bool, env: &[(&str, &str)]) -> DefaultDirs {
