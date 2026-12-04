@@ -15,13 +15,12 @@
 //!   no compatibility code.
 //! * Names: `NounVerb` (`ContainerInspect`, `ImageList`).  A method whose
 //!   name starts with `Podman` answers the documents of podman's or
-//!   Docker's API for velarx-api and is not the engine's own surface (it
-//!   leaves when velarx-api shapes those documents itself).
+//!   Docker's API for velarx-api and is not the engine's own surface.
 //! * Types: whatever a frontend decides on is typed.  The documents of the
 //!   REST API (a container's inspect, a list of images) are the
 //!   engine's own shaping and cross as `object` (`serde_json::Value`): the
 //!   frontend passes them to its client.  Small documents are in the reply;
-//!   a large one is a pipe the engine fills ([`Documents`]), because
+//!   a large one is a pipe the engine fills (a [`Document`]), because
 //!   varlink messages are built in memory on both sides.
 //! * Descriptors: bulk data never goes through the JSON.  Whatever is
 //!   file-like crosses as a descriptor in the message (SCM_RIGHTS), named in
@@ -135,21 +134,8 @@ pub struct Filter {
     pub values: Vec<String>,
 }
 
-/// A JSON array of documents the engine shaped for a podman client: in
-/// `inline` when it is small, else in the pipe the reply carries (its
-/// descriptor is `fd`, `length` bytes of JSON, ended by the end of the pipe).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
-pub struct Documents {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inline: Option<Vec<serde_json::Value>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fd: Option<u32>,
-    #[serde(default)]
-    pub length: u64,
-}
-
 /// One document the engine shaped for a podman client: in `inline` when it
-/// is small, else in the pipe the reply carries (as [`Documents`]).
+/// is small, else in the pipe the reply carries (its descriptor is `fd`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
 pub struct Document {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1219,12 +1205,6 @@ pub struct SystemdSpec {
     pub env: Vec<String>,
 }
 
-/// The text a call answers (YAML, a unit).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
-pub struct Text {
-    pub text: String,
-}
-
 /// The units of `SystemdGenerate`, by the name of their service.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
 pub struct Units {
@@ -1499,8 +1479,6 @@ impl Condition {
     }
 }
 
-pub use crate::RESTARTING;
-
 /// The cause of the `Unavailable` that refuses a hold: the engine is about to
 /// exit.  The descriptor of the hold stays open in the engine until it does.
 pub const STOPPING: &str = "stopping";
@@ -1673,11 +1651,6 @@ impl EngineError {
             Condition::Contradicted => Self::Contradicted { cause, message },
             Condition::Failed => Self::Failed { cause, message },
         }
-    }
-
-    /// The condition named `name` (as [`EngineError::name`] has it).
-    pub fn from_name(name: &str, cause: String, message: String) -> Option<Self> {
-        Condition::from_name(name).map(|c| Self::of(c, cause, message))
     }
 
     /// The condition an HTTP status (podman's API, the inverse of
@@ -2971,10 +2944,6 @@ pub trait EngineProxy {
     /// `digest` (`sha256` or `sha512`) is the algorithm of the digest of the
     /// list (none: the engine's `[build] digest`).
     /// The credentials are one descriptor, the sealed memory file `access` names.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one parameter for each field of the varlink call"
-    )]
     async fn manifest_create(
         &mut self,
         name: &str,
@@ -3002,10 +2971,6 @@ pub trait EngineProxy {
 
     /// Add images to a list: its id.  The credentials as
     /// `ManifestCreate`'s.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one parameter for each field of the varlink call"
-    )]
     async fn manifest_add_images(
         &mut self,
         name: &str,
@@ -3110,10 +3075,6 @@ mod status_tests {
             assert_eq!(e.condition(), c);
             assert_eq!(e.parts(), ("c", "m"));
             assert_eq!(C::from_name(c.name()), Some(c));
-            assert_eq!(
-                E::from_name(c.name(), "c".into(), "m".into()),
-                Some(e.clone())
-            );
             let state = c == C::InvalidState;
             // (a status chooses among the conditions that share it)
             if !matches!(

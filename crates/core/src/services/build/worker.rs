@@ -474,28 +474,23 @@ fn keep_capabilities() -> Result<(), String> {
 
 fn landlock(dest: BorrowedFd<'_>, source: Option<BorrowedFd<'_>>) -> Result<(), String> {
     let abi = ABI::V6;
-    let mut ruleset = Ruleset::default()
-        .set_compatibility(CompatLevel::BestEffort)
-        .handle_access(AccessFs::from_all(abi))
-        .map_err(|e| format!("landlock: {e}"))?
-        .set_compatibility(CompatLevel::BestEffort)
-        .scope(Scope::AbstractUnixSocket | Scope::Signal)
-        .map_err(|e| format!("landlock: {e}"))?
-        .create()
-        .map_err(|e| format!("landlock: {e}"))?
-        .add_rule(PathBeneath::new(dest, AccessFs::from_all(abi)))
-        .map_err(|e| format!("landlock: {e}"))?;
-    if let Some(source) = source {
-        ruleset = ruleset
-            .add_rule(PathBeneath::new(source, AccessFs::from_read(abi)))
-            .map_err(|e| format!("landlock: {e}"))?;
-    }
-    // (the status is not looked at: Landlock is not required, see the
-    // module; the pivoted root is)
-    ruleset
-        .restrict_self()
-        .map_err(|e| format!("landlock: {e}"))?;
-    Ok(())
+    let restrict = || -> Result<(), landlock::RulesetError> {
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::BestEffort)
+            .handle_access(AccessFs::from_all(abi))?
+            .set_compatibility(CompatLevel::BestEffort)
+            .scope(Scope::AbstractUnixSocket | Scope::Signal)?
+            .create()?
+            .add_rule(PathBeneath::new(dest, AccessFs::from_all(abi)))?;
+        if let Some(source) = source {
+            ruleset = ruleset.add_rule(PathBeneath::new(source, AccessFs::from_read(abi)))?;
+        }
+        // (the status is not looked at: Landlock is not required, see the
+        // module; the pivoted root is)
+        ruleset.restrict_self()?;
+        Ok(())
+    };
+    restrict().map_err(|e| format!("landlock: {e}"))
 }
 
 /// The calls a copy makes; every other one fails with EPERM.

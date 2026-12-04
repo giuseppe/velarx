@@ -217,10 +217,6 @@ impl Healthcheck {
         (self.timeout_ns != 0).then(|| Duration::from_nanos(self.timeout_ns))
     }
 
-    pub fn start_period(&self) -> Duration {
-        Duration::from_nanos(self.start_period_ns)
-    }
-
     /// Failures before the container is unhealthy (at least one).
     pub fn failures_allowed(&self) -> u32 {
         self.retries.max(1)

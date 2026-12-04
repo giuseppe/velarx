@@ -1001,12 +1001,7 @@ impl StageState {
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.clone())
-            .or_else(|| {
-                self.args
-                    .iter()
-                    .find(|(k, _)| k == name)
-                    .and_then(|(_, v)| v.clone())
-            })
+            .or_else(|| lookup(&self.args)(name))
     }
 
     fn edit(&mut self, e: ConfigEdit) {
@@ -1316,14 +1311,14 @@ impl BuildService {
         if opts.all_platforms {
             platforms = self.platforms_of_bases(ctx, opts).await?;
             let shown: Vec<String> = platforms.iter().map(ToString::to_string).collect();
-            if let Some(tx) = &out {
-                let _ = tx
-                    .send(BuildProgress::StepOutput {
-                        step: 0,
-                        output: format!("Building for {}\n", shown.join(", ")),
-                    })
-                    .await;
-            }
+            tell(
+                &out,
+                BuildProgress::StepOutput {
+                    step: 0,
+                    output: format!("Building for {}\n", shown.join(", ")),
+                },
+            )
+            .await;
         }
         let manifest = opts.manifest.as_deref().filter(|m| !m.is_empty());
         if let Some(m) = manifest {
@@ -1345,24 +1340,24 @@ impl BuildService {
                 platform: Some(platform.to_string()),
                 ..opts.clone()
             };
-            if let Some(tx) = &out {
-                let _ = tx
-                    .send(BuildProgress::Platform {
-                        platform: platform.to_string(),
-                    })
-                    .await;
-            }
+            tell(
+                &out,
+                BuildProgress::Platform {
+                    platform: platform.to_string(),
+                },
+            )
+            .await;
             let id = self
                 .build_one(ctx, &one, out.clone(), false, cancel.clone())
                 .await?;
-            if let Some(tx) = &out {
-                let _ = tx
-                    .send(BuildProgress::StepOutput {
-                        step: 0,
-                        output: format!("{id}\n"),
-                    })
-                    .await;
-            }
+            tell(
+                &out,
+                BuildProgress::StepOutput {
+                    step: 0,
+                    output: format!("{id}\n"),
+                },
+            )
+            .await;
             built.push((id, Some(platform)));
         }
         if platforms.is_empty() {
@@ -1374,13 +1369,13 @@ impl BuildService {
         }
         let Some(name) = manifest else {
             let id = built.swap_remove(0).0;
-            if let Some(tx) = &out {
-                let _ = tx
-                    .send(BuildProgress::Completed {
-                        image_id: id.clone(),
-                    })
-                    .await;
-            }
+            tell(
+                &out,
+                BuildProgress::Completed {
+                    image_id: id.clone(),
+                },
+            )
+            .await;
             return Ok(id);
         };
         let svc = &self.image_service;
@@ -1411,19 +1406,21 @@ impl BuildService {
             svc.manifest_add(&list, &[format!("containers-storage:{id}")], &add)
                 .await?;
         }
-        if let Some(tx) = &out {
-            let _ = tx
-                .send(BuildProgress::StepOutput {
-                    step: 0,
-                    output: format!("--> added to the manifest list {name}\n"),
-                })
-                .await;
-            let _ = tx
-                .send(BuildProgress::Completed {
-                    image_id: list.clone(),
-                })
-                .await;
-        }
+        tell(
+            &out,
+            BuildProgress::StepOutput {
+                step: 0,
+                output: format!("--> added to the manifest list {name}\n"),
+            },
+        )
+        .await;
+        tell(
+            &out,
+            BuildProgress::Completed {
+                image_id: list.clone(),
+            },
+        )
+        .await;
         Ok(list)
     }
 
@@ -1613,11 +1610,15 @@ impl BuildService {
     }
 }
 
+async fn tell(out: &Option<mpsc::Sender<BuildProgress>>, p: BuildProgress) {
+    if let Some(tx) = out {
+        let _ = tx.send(p).await;
+    }
+}
+
 impl<'a> Build<'a> {
     async fn send(&self, p: BuildProgress) {
-        if let Some(tx) = &self.out {
-            let _ = tx.send(p).await;
-        }
+        tell(&self.out, p).await;
     }
 
     /// Where the blobs of a step send their progress: to the build's
@@ -1978,13 +1979,7 @@ impl<'a> Build<'a> {
 
     /// The image of the stage `name` (or index) built before `before`.
     fn stage_image(&self, name: &str, before: usize) -> Option<String> {
-        self.stage_index(name, before)
-            .and_then(|i| self.stage_images[i].clone())
-    }
-
-    /// The stage `name` (or index) before `before`.
-    fn stage_index(&self, name: &str, before: usize) -> Option<usize> {
-        stage_before(&self.file.stages, name, before)
+        stage_before(&self.file.stages, name, before).and_then(|i| self.stage_images[i].clone())
     }
 
     /// `--source-policy-file`: the image `reference` that the build is
@@ -2043,6 +2038,12 @@ impl<'a> Build<'a> {
             .map(velarx_registry::target::Platform::parse)
             .transpose()
             .map_err(BuildError::Parse)?;
+        let options = |access| PullOptions {
+            tls_verify: self.opts.tls_verify,
+            platform: platform.map(str::to_string),
+            access,
+            sources: None,
+        };
         let mut access = None;
         if self.opts.pull != PullPolicy::Always {
             match self.svc.image_service.get(reference).await {
@@ -2053,16 +2054,10 @@ impl<'a> Build<'a> {
                         return Ok(image.id);
                     }
                     let a = self.access_of(reference).await?;
-                    let options = PullOptions {
-                        tls_verify: self.opts.tls_verify,
-                        platform: platform.map(str::to_string),
-                        access: a.clone(),
-                        sources: None,
-                    };
                     let remote = self
                         .svc
                         .image_service
-                        .remote_digest(reference, &options)
+                        .remote_digest(reference, &options(a.clone()))
                         .await;
                     // (not reachable: the image of the store)
                     if !remote.is_ok_and(|d| d != image.manifest_digest) {
@@ -2093,12 +2088,7 @@ impl<'a> Build<'a> {
             Some(a) => a,
             None => self.access_of(reference).await?,
         };
-        let opts = PullOptions {
-            tls_verify: self.opts.tls_verify,
-            platform: platform.map(str::to_string),
-            access,
-            sources: None,
-        };
+        let opts = options(access);
         // `--retry` (podman sends 3 by default)
         let pulled = self
             .cancel
@@ -2220,7 +2210,7 @@ impl<'a> Build<'a> {
         if let Some(id) = &st.image {
             let rec = self.svc.image_service.get(id).await?;
             let cfg: Value = serde_json::from_str(&rec.config)?;
-            st.base = match self.stage_index(&base, index) {
+            st.base = match stage_before(&self.file.stages, &base, index) {
                 // (FROM a stage: its base, as buildah's)
                 Some(i) => self.stage_bases[i].clone(),
                 None => BaseOf {
@@ -2986,7 +2976,7 @@ impl<'a> Build<'a> {
         st: &mut StageState,
         created_by: &str,
         changes: Option<Changes>,
-        walk: dirtar::Options,
+        mut walk: dirtar::Options,
         key: Option<&str>,
     ) -> BuildResult<()> {
         let parent = st
@@ -2994,7 +2984,6 @@ impl<'a> Build<'a> {
             .clone()
             .unwrap_or_else(|| velarx_db::BUILD_SCRATCH.to_string());
         let (progress, forwarded) = self.blobs();
-        let mut walk = walk;
         walk.mtime = self.mtime();
         let (mut edits, after, added) = self.layer_label_edits(st).await?;
         st.layer_added = added;
@@ -3702,8 +3691,6 @@ impl<'a> Build<'a> {
                         .await
                         .map_err(|e| self.failed(i, e))?;
                     let job = CopyJob {
-                        source: Source::Context,
-                        parents: Vec::new(),
                         items: vec![Item {
                             src: g.subdir.clone(),
                             dst: dst.clone(),
@@ -3712,11 +3699,8 @@ impl<'a> Build<'a> {
                         }],
                         chown,
                         chmod,
-                        ignore: Vec::new(),
-                        add: false,
                         limits: self.svc.limits,
-                        digest: false,
-                        unchanged_since: None,
+                        ..CopyJob::new(Source::Context)
                     };
                     jobs.push((job, JobSource::Dir(dir)));
                 }
@@ -3742,16 +3726,11 @@ impl<'a> Build<'a> {
                         });
                     }
                     let job = CopyJob {
-                        source: Source::Context,
-                        parents: Vec::new(),
                         items,
                         chown,
                         chmod,
-                        ignore: Vec::new(),
-                        add: false,
                         limits: self.svc.limits,
-                        digest: false,
-                        unchanged_since: None,
+                        ..CopyJob::new(Source::Context)
                     };
                     jobs.push((job, JobSource::Dir(dir)));
                 }
@@ -3773,23 +3752,16 @@ impl<'a> Build<'a> {
                 }
                 if let Some(dir) = &heredoc_dir {
                     let job = CopyJob {
-                        source: Source::Context,
-                        parents: Vec::new(),
                         items: std::mem::take(&mut heredoc_items),
                         chown,
                         chmod,
-                        ignore: Vec::new(),
-                        add: false,
                         limits: self.svc.limits,
-                        digest: false,
-                        unchanged_since: None,
+                        ..CopyJob::new(Source::Context)
                     };
                     jobs.push((job, JobSource::Dir(dir.clone())));
                 }
                 if !items.is_empty() {
                     let job = CopyJob {
-                        source: Source::Context,
-                        parents: Vec::new(),
                         items,
                         chown,
                         chmod,
@@ -3801,8 +3773,7 @@ impl<'a> Build<'a> {
                             .collect(),
                         add,
                         limits: self.svc.limits,
-                        digest: false,
-                        unchanged_since: None,
+                        ..CopyJob::new(Source::Context)
                     };
                     jobs.push((job, JobSource::Fd(self.ctx.fd()?)));
                 }
@@ -3824,16 +3795,13 @@ impl<'a> Build<'a> {
                             });
                         }
                         let job = CopyJob {
-                            source: Source::Context,
-                            parents: Vec::new(),
                             items,
                             chown,
                             chmod,
                             ignore: excludes.clone(),
                             add,
                             limits: self.svc.limits,
-                            digest: false,
-                            unchanged_since: None,
+                            ..CopyJob::new(Source::Context)
                         };
                         jobs.push((job, JobSource::Dir(dir.clone())));
                         None
@@ -4158,16 +4126,12 @@ impl<'a> Build<'a> {
             .map_err(|_| step_error(i, "the sources could not be read"))?
             .map_err(|e| step_error(i, e))?;
         let job = CopyJob {
-            source: Source::Tar,
             items,
             chown,
             chmod,
-            parents: Vec::new(),
             ignore: excludes.to_vec(),
-            add: false,
             limits: self.svc.limits,
-            digest: false,
-            unchanged_since: None,
+            ..CopyJob::new(Source::Tar)
         };
         Ok((
             job,
@@ -4639,10 +4603,6 @@ fn resolve_in_tree(tree: &MergedTree, path: &str) -> Result<(String, Option<usiz
     Ok((resolved, node))
 }
 
-/// Where a COPY writes `dst` in the image: its parents resolved (a link on
-/// the way is followed, not replaced), and whether it is a directory.  The
-/// last component is followed only to a directory: a link to a file is
-/// replaced, as a file is.
 /// Whether `path` is in the image and no directory.
 fn is_file_in_tree(tree: &MergedTree, path: &str) -> bool {
     resolve_in_tree(tree, path)
@@ -4652,6 +4612,10 @@ fn is_file_in_tree(tree: &MergedTree, path: &str) -> bool {
         .is_some_and(|n| n.entry.entry_type != TocEntryType::Dir)
 }
 
+/// Where a COPY writes `dst` in the image: its parents resolved (a link on
+/// the way is followed, not replaced), and whether it is a directory.  The
+/// last component is followed only to a directory: a link to a file is
+/// replaced, as a file is.
 fn resolve_dest(tree: &MergedTree, dst: &str) -> Result<(String, bool), String> {
     let is_dir = |n: Option<usize>| {
         n.and_then(|n| tree.node(n))
@@ -4916,12 +4880,20 @@ mod tests {
 
     #[test]
     fn test_the_file_name_of_a_url() {
-        let name = |u: &str| url_file_name(u);
-        assert_eq!(name("http://h/a/b.tar.gz?x=1").unwrap(), "b.tar.gz");
-        assert_eq!(name("http://h/a/b.tar.gz#frag/x").unwrap(), "b.tar.gz");
-        assert_eq!(name("https://h/a%20b").unwrap(), "a b");
-        assert_eq!(name("http://h/a/../../etc/passwd").unwrap(), "passwd");
-        assert_eq!(name("http://h:80/x?a=/b/c").unwrap(), "x");
+        assert_eq!(
+            url_file_name("http://h/a/b.tar.gz?x=1").unwrap(),
+            "b.tar.gz"
+        );
+        assert_eq!(
+            url_file_name("http://h/a/b.tar.gz#frag/x").unwrap(),
+            "b.tar.gz"
+        );
+        assert_eq!(url_file_name("https://h/a%20b").unwrap(), "a b");
+        assert_eq!(
+            url_file_name("http://h/a/../../etc/passwd").unwrap(),
+            "passwd"
+        );
+        assert_eq!(url_file_name("http://h:80/x?a=/b/c").unwrap(), "x");
         for bad in [
             "http://h/",
             "http://h",
@@ -4943,7 +4915,7 @@ mod tests {
             "ftp://h/x",
             "file:///etc/passwd",
         ] {
-            assert!(name(bad).is_err(), "{bad}");
+            assert!(url_file_name(bad).is_err(), "{bad}");
         }
     }
 

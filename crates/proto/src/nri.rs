@@ -517,7 +517,7 @@ fn changed<T: PartialEq>(
     }
 }
 
-fn some_json<T: Serialize>(v: &Option<T>) -> Option<Value> {
+fn opt<T: Serialize>(v: &Option<T>) -> Option<Value> {
     v.as_ref().and_then(|v| serde_json::to_value(v).ok())
 }
 
@@ -561,10 +561,6 @@ fn entries_changed<T: PartialEq>(
         })
         .collect();
     put(oci, path, (!list.is_empty()).then_some(Value::Array(list)));
-}
-
-fn opt<T: Serialize>(v: &Option<T>) -> Option<Value> {
-    some_json(v)
 }
 
 fn text_json(s: &str) -> Option<Value> {

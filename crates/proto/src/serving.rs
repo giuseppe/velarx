@@ -129,7 +129,7 @@ impl Activity {
     }
 
     /// How long nothing was served: `None` while a connection is open.
-    pub fn idle_for(&self) -> Option<Duration> {
+    fn idle_for(&self) -> Option<Duration> {
         self.idle_since().map(|t| t.elapsed())
     }
 }

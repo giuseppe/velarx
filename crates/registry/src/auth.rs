@@ -517,6 +517,13 @@ pub fn auth_files_stamp(files: &[PathBuf]) -> AuthFilesStamp {
 }
 
 impl AuthConfig {
+    fn check(&self) -> Result<(), String> {
+        match &self.error {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
     /// The auth files of the user (see the module documentation).  A file
     /// that cannot be read or parsed makes every lookup fail.
     pub fn load() -> Result<Self, velarx_base::ids::IdsError> {
@@ -620,9 +627,7 @@ impl AuthConfig {
         if let Some(c) = best_match(&self.explicit, registry, repository) {
             return Ok(Some(c.clone()));
         }
-        if let Some(e) = &self.error {
-            return Err(e.clone());
-        }
+        self.check()?;
         for file in &self.files {
             if let Some(answer) = file
                 .lookup(registry, repository, self.runner.as_deref(), &self.answers)
@@ -633,9 +638,7 @@ impl AuthConfig {
         }
         Ok(None)
     }
-}
 
-impl AuthConfig {
     /// Whether a lookup may run a credential helper.
     #[cfg(feature = "net")]
     pub(crate) fn runs_helpers(&self) -> bool {
@@ -669,9 +672,7 @@ impl AuthConfig {
     /// run): what a client sends to the daemon for `--authfile` when it
     /// does not know where the request goes.
     pub fn export(&self) -> Result<std::collections::BTreeMap<String, Credentials>, String> {
-        if let Some(e) = &self.error {
-            return Err(e.clone());
-        }
+        self.check()?;
         let mut out = std::collections::BTreeMap::new();
         for f in self.files.iter().rev() {
             // of the keys that are one, the one written as it is kept goes
@@ -684,9 +685,7 @@ impl AuthConfig {
         }
         Ok(out)
     }
-}
 
-impl AuthConfig {
     /// The credentials the files have under exactly `key` (no prefix, no
     /// short name; the key of a destination of an external scheme,
     /// `SCHEME://AUTHORITY`): the one entry, if there is one.  What a client
@@ -696,9 +695,7 @@ impl AuthConfig {
         &self,
         key: &str,
     ) -> Result<std::collections::BTreeMap<String, Credentials>, String> {
-        if let Some(e) = &self.error {
-            return Err(e.clone());
-        }
+        self.check()?;
         let key = normalize_auth_key(key);
         let mut out = std::collections::BTreeMap::new();
         if let Some(c) = self.lookup(&key, "")? {
@@ -717,9 +714,7 @@ impl AuthConfig {
     ) -> Result<std::collections::BTreeMap<String, Credentials>, String> {
         // (a file that cannot be read is an error even when no scope
         // asks for it, as with `export`)
-        if let Some(e) = &self.error {
-            return Err(e.clone());
-        }
+        self.check()?;
         let mut out = std::collections::BTreeMap::new();
         for scope in scopes {
             let (registry, repository) = scope.split_once('/').unwrap_or((scope, ""));
@@ -1097,7 +1092,6 @@ fn run_credential_helper_in(
         return Err(format!("`{program}` timed out"));
     }
     let status = child.wait();
-    let read = read.map(|_| ());
     read.map_err(|e| format!("cannot read the answer of `{program}`: {e}"))?;
     let status = status.map_err(|e| format!("`{program}`: {e}"))?;
     if out.len() as u64 > limits.max_output {

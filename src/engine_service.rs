@@ -19,7 +19,7 @@
 //!   engine).  Whoever may connect can do what a client of the API can do.
 //! * Documents: the replies shaped for podman are `object`s in the JSON.
 //!   A small one is in the reply, a large one is the content of a pipe
-//!   ([`documents`]).
+//!   ([`document_of_bytes`]).
 
 use crate::api::podman::error::{ApiError, Kind as ErrorKind};
 use crate::api::podman::stream::{JsonLines, PipeSink};
@@ -43,8 +43,8 @@ use velarx_proto::descriptors::Descriptors;
 use velarx_proto::engine::{
     Ack, ArtifactAddSpec, AttachOptions, ChangeKind, Changed, Changes, CheckpointFlags,
     CheckpointShared, Checkpointed, CniStatus, CommitSpec, Compression, Condition,
-    ContainerCreated, ContainersPruned, DiffType, Document, Documents, EngineError, FileChange,
-    Filter, Id, ImportSpec, InfoReply, InstanceSpec, LayerCompression, LogOptions, LoginReply,
+    ContainerCreated, ContainersPruned, DiffType, Document, EngineError, FileChange, Filter, Id,
+    ImportSpec, InfoReply, InstanceSpec, LayerCompression, LogOptions, LoginReply,
     ManifestArtifactSpec, ManifestFormat, Mounted, MountedList, Names, NetworkRemoved,
     NotLazyLayer, PathStat, PlatformSpec, PodLogOptions, PodRan, PodRemoved, Preview, Processes,
     PullPolicy, PullSpec, PushSpec, Removed, RemovedContainer, Restarted, RestoreFlags, Restored,
@@ -114,6 +114,7 @@ impl std::ops::Deref for Holds {
 }
 
 /// What the clones of [`Holds`] share.
+#[derive(Default)]
 pub struct HoldsInner {
     /// How many hold the engine, and whether it stopped taking holds
     state: tokio::sync::watch::Sender<(usize, bool)>,
@@ -149,17 +150,6 @@ fn keep_late(
     }
     late.push(stream);
     true
-}
-
-impl Default for HoldsInner {
-    fn default() -> Self {
-        Self {
-            state: tokio::sync::watch::channel((0, false)).0,
-            activity: std::sync::OnceLock::new(),
-            kept: std::sync::Mutex::default(),
-            next: std::sync::atomic::AtomicU64::new(0),
-        }
-    }
 }
 
 /// The variable that names the descriptors of the holds a restarted engine
@@ -460,7 +450,7 @@ impl Mutating {
             0 => Ok(mutation),
             n => Err(EngineError::unavailable(
                 if n == Refusing::Restart as u8 {
-                    velarx_proto::engine::RESTARTING
+                    velarx_proto::RESTARTING
                 } else {
                     "the engine is stopping: ask again"
                 }
@@ -788,9 +778,7 @@ impl Engine {
             done
         }
     }
-}
 
-impl Engine {
     /// Run an operation of the API on the engine's runtime: its answer, or
     /// the error a podman client sees.
     fn api<T, Fut>(
@@ -814,9 +802,7 @@ impl Engine {
         let answer = self.run_fut(work);
         async move { answer.await?.map_err(|e| api_error(e, kind)) }
     }
-}
 
-impl Engine {
     /// [`Engine::api`] for a call that reads or waits: its work stops when
     /// the call is dropped (the client closed the connection).
     fn api_cancelled<T, Fut>(
@@ -838,9 +824,7 @@ impl Engine {
                 .map_err(|e| api_error(e, kind))
         }
     }
-}
 
-impl Engine {
     /// Open a stream: a pipe whose write end `produce` gets, on the runtime
     /// of the engine; the reply carries the read end.  The engine counts as
     /// busy while the stream lasts.  It ends when `produce` returns or the
@@ -865,9 +849,7 @@ impl Engine {
         self.runtime.spawn(produce(sink));
         Ok((Stream { tty }, vec![read]))
     }
-}
 
-impl Engine {
     /// The reply of a download: the frames of what `opened` gives, written
     /// to a pipe the reply carries (the engine counts as busy meanwhile).
     fn download(
@@ -941,7 +923,7 @@ impl Engine {
         fds: Vec<OwnedFd>,
         what: &str,
     ) -> Result<crate::api::ops::ByteStream, EngineError> {
-        let bad = |reason: String| EngineError::invalid(reason);
+        let bad = EngineError::invalid;
         let Ok([fd]) = <[OwnedFd; 1]>::try_from(fds) else {
             return Err(bad(format!(
                 "{what} is one descriptor, the read end of a pipe"
@@ -952,9 +934,7 @@ impl Engine {
             .map_err(|e| bad(format!("{what}: {e}")))?;
         Ok(podman::build::PipeSource(Some(pipe)).into_stream(what.to_string()))
     }
-}
 
-impl Engine {
     /// The replies of an exec start: those of its session, one (the last)
     /// for a command that runs on its own; `input`: the client can send
     /// input.
@@ -1056,18 +1036,17 @@ fn list_replies<R: Send + 'static, T: Send + 'static>(
     wrap: fn(Option<R>) -> T,
 ) -> Replies<T> {
     use futures::stream;
-    let one = |reply| -> Replies<T> { Box::pin(stream::once(std::future::ready(reply))) };
-    if !more {
-        return one(Err(EngineError::InvalidArgument {
-            cause: "expected more".into(),
-            message: format!("{method} answers one record a reply: call it with more"),
-        }));
+    if let Err(e) = needs_more(
+        more,
+        format!("{method} answers one record a reply: call it with more"),
+    ) {
+        return refused(e);
     }
     match listed {
-        Err(e) => one(Err(e)),
-        Ok(list) if list.is_empty() => one(Ok(
-            zlink::Reply::new(Some(wrap(None))).set_continues(Some(false))
-        )),
+        Err(e) => refused(e),
+        Ok(list) if list.is_empty() => Box::pin(stream::once(std::future::ready(Ok(
+            zlink::Reply::new(Some(wrap(None))).set_continues(Some(false)),
+        )))),
         Ok(list) => {
             let last = list.len() - 1;
             Box::pin(stream::iter(list.into_iter().enumerate().map(
@@ -1077,6 +1056,23 @@ fn list_replies<R: Send + 'static, T: Send + 'static>(
             )))
         }
     }
+}
+
+/// The replies of a call that failed: the error, once.
+fn refused<T: Send + 'static>(e: EngineError) -> Replies<T> {
+    Box::pin(futures::stream::once(std::future::ready(Err(e))))
+}
+
+/// A call that answers a record a reply is refused unless it is made with
+/// `more`.
+fn needs_more(more: bool, message: impl Into<String>) -> Result<(), EngineError> {
+    if more {
+        return Ok(());
+    }
+    Err(EngineError::InvalidArgument {
+        cause: "expected more".into(),
+        message: message.into(),
+    })
 }
 
 /// The events of a request as the records of the interface, to the
@@ -1183,10 +1179,6 @@ fn is_directory(fd: &OwnedFd) -> std::io::Result<bool> {
     Ok(rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory)
 }
 
-fn invalid_fds(e: String) -> EngineError {
-    EngineError::invalid(e)
-}
-
 /// The bytes of the secret a call names by the position `at` among its
 /// descriptors, a sealed memory file of at most `max` bytes: a pipe, or a
 /// file that can still change, is refused.  The error says nothing of what
@@ -1197,7 +1189,7 @@ fn take_sealed(
     max: usize,
     what: &str,
 ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, EngineError> {
-    let Some(file) = fds.take_opt(what, at).map_err(invalid_fds)? else {
+    let Some(file) = fds.take_opt(what, at).map_err(EngineError::invalid)? else {
         return Ok(None);
     };
     let bytes = velarx_base::sealed::read_sealed_whole(&std::fs::File::from(file), max as u64)
@@ -1240,7 +1232,7 @@ fn registry_access_of(
 ) -> Result<velarx_registry::auth::RegistryAccess, EngineError> {
     let mut fds = Descriptors::new(fds);
     let access = registry_access_in(&mut fds, access)?;
-    fds.finish().map_err(invalid_fds)?;
+    fds.finish().map_err(EngineError::invalid)?;
     Ok(access)
 }
 
@@ -1254,8 +1246,8 @@ async fn document_of(
     what: &str,
 ) -> Result<Vec<u8>, EngineError> {
     let mut fds = Descriptors::new(fds);
-    let fd = fds.take(what, at).map_err(invalid_fds)?;
-    fds.finish().map_err(invalid_fds)?;
+    let fd = fds.take(what, at).map_err(EngineError::invalid)?;
+    fds.finish().map_err(EngineError::invalid)?;
     read_pipe(fd, max, what).await
 }
 
@@ -1272,7 +1264,7 @@ async fn read_pipe_within(
     within: std::time::Duration,
 ) -> Result<Vec<u8>, EngineError> {
     use tokio::io::AsyncReadExt;
-    let bad = |reason: String| EngineError::invalid(reason);
+    let bad = EngineError::invalid;
     let mut reader = tokio::net::unix::pipe::Receiver::from_owned_fd(fd)
         .map_err(|e| bad(format!("{what}: {e}")))?;
     let mut bytes = Vec::new();
@@ -1293,7 +1285,9 @@ async fn read_pipe_within(
 /// one), as the API server read a request body.
 async fn json_document(fds: Vec<OwnedFd>, at: Option<u32>) -> Result<Option<Value>, EngineError> {
     let Some(at) = at else {
-        Descriptors::new(fds).finish().map_err(invalid_fds)?;
+        Descriptors::new(fds)
+            .finish()
+            .map_err(EngineError::invalid)?;
         return Ok(None);
     };
     let bytes = document_of(
@@ -1568,8 +1562,11 @@ fn key_value_words(map: BTreeMap<String, String>) -> Vec<String> {
 fn secret_data(fds: Vec<OwnedFd>, at: u32) -> Result<zeroize::Zeroizing<Vec<u8>>, EngineError> {
     use velarx_wire::wire::SECRET_MAX_SIZE;
     let mut fds = Descriptors::new(fds);
-    let file = std::fs::File::from(fds.take("the secret data", at).map_err(invalid_fds)?);
-    fds.finish().map_err(invalid_fds)?;
+    let file = std::fs::File::from(
+        fds.take("the secret data", at)
+            .map_err(EngineError::invalid)?,
+    );
+    fds.finish().map_err(EngineError::invalid)?;
     let size = file.metadata().map_or(0, |m| m.len());
     if size > SECRET_MAX_SIZE as u64 {
         return Err(api_error(
@@ -1688,71 +1685,6 @@ fn secret_reply(mut secret: SecretRecord) -> Result<(SecretInspected, Vec<OwnedF
     ))
 }
 
-/// The reply that carries `values`: inline when small, else the content of
-/// a pipe (the read end goes with the reply, the engine fills the other end
-/// from the runtime and closes it, so the reader sees the end of the
-/// document).
-pub fn documents(values: Vec<Value>) -> Result<(Documents, Vec<OwnedFd>), EngineError> {
-    let failed =
-        |e: &dyn std::fmt::Display| EngineError::failed(format!("cannot encode the document: {e}"));
-    let bytes = serde_json::to_vec(&values).map_err(|e| failed(&e))?;
-    if bytes.len() <= INLINE_MAX {
-        return Ok((
-            Documents {
-                inline: Some(values),
-                fd: None,
-                length: bytes.len() as u64,
-            },
-            Vec::new(),
-        ));
-    }
-    let (read, write) =
-        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(|e| failed(&e))?;
-    // (the whole document in the pipe when the system lets it: the writer
-    // does not wait for the reader)
-    let _ = rustix::pipe::fcntl_setpipe_size(&write, 1 << 20);
-    let length = bytes.len() as u64;
-    fill_pipe(write, bytes).map_err(|e| failed(&e))?;
-    Ok((
-        Documents {
-            inline: None,
-            fd: Some(0),
-            length,
-        },
-        vec![read],
-    ))
-}
-
-/// The reply that carries `value`: inline when small, else the content of a
-/// pipe, as [`documents`].
-pub fn document(value: Value) -> Result<(Document, Vec<OwnedFd>), EngineError> {
-    let failed =
-        |e: &dyn std::fmt::Display| EngineError::failed(format!("cannot encode the document: {e}"));
-    let bytes = serde_json::to_vec(&value).map_err(|e| failed(&e))?;
-    if bytes.len() <= INLINE_MAX {
-        return Ok((
-            Document {
-                inline: Some(value),
-                fd: None,
-            },
-            Vec::new(),
-        ));
-    }
-    let (read, write) =
-        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(|e| failed(&e))?;
-    let _ = rustix::pipe::fcntl_setpipe_size(&write, 1 << 20);
-    fill_pipe(write, bytes).map_err(|e| failed(&e))?;
-    Ok((
-        Document {
-            inline: None,
-            fd: Some(0),
-        },
-        vec![read],
-    ))
-}
-
-/// The reply that carries the JSON `bytes`: inline when small, else the
-/// content of a pipe, as [`document`].
 /// What a failed create (or preview) of a container is to the interface.
 fn container_failure(e: crate::api::ops::Error) -> ApiError {
     match (e.no_such, e.condition, e.cause) {
@@ -1765,6 +1697,10 @@ fn container_failure(e: crate::api::ops::Error) -> ApiError {
     }
 }
 
+/// The reply that carries the JSON `bytes`: inline when small, else the
+/// content of a pipe (the read end goes with the reply, the engine fills
+/// the other end and closes it, so the reader sees the end of the
+/// document).
 fn document_of_bytes(bytes: Vec<u8>) -> Result<(Document, Vec<OwnedFd>), EngineError> {
     let failed =
         |e: &dyn std::fmt::Display| EngineError::failed(format!("cannot encode the document: {e}"));
@@ -2121,9 +2057,7 @@ mod service {
             interval_ns: i64,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<Waited>, EngineError>> + Unpin
         {
-            let failed = |e| -> Replies<Waited> {
-                Box::pin(futures::stream::once(std::future::ready(Err(e))))
-            };
+            let failed = refused::<Waited>;
             if conditions.len() > WaitCondition::ALL.len() {
                 return failed(EngineError::invalid(format!(
                     "at most {} conditions in a wait",
@@ -2245,20 +2179,19 @@ mod service {
             filters: Vec<Filter>,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<ImagePruneListed>, EngineError>> + Unpin
         {
-            let pruned = match filters_of(filters) {
-                Ok(filters) => {
-                    let filters: Vec<String> = filters
-                        .0
-                        .iter()
-                        .flat_map(|(k, vs)| vs.iter().map(move |v| format!("{k}={v}")))
-                        .collect();
-                    self.api(ErrorKind::Image, |state| async move {
-                        podman::images::prune_of(&state, all, &filters).await
-                    })
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            let pruned = async {
+                let filters = filters_of(filters)?;
+                let filters: Vec<String> = filters
+                    .0
+                    .iter()
+                    .flat_map(|(k, vs)| vs.iter().map(move |v| format!("{k}={v}")))
+                    .collect();
+                self.api(ErrorKind::Image, |state| async move {
+                    podman::images::prune_of(&state, all, &filters).await
+                })
+                .await
+            }
+            .await;
             list_replies(more, "ImagePrune", pruned, |image| ImagePruneListed {
                 image,
             })
@@ -2307,15 +2240,14 @@ mod service {
             filters: Vec<Filter>,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<NetworkListed>, EngineError>> + Unpin
         {
-            let listed = match filters_of(filters) {
-                Ok(filters) => {
-                    self.api(ErrorKind::Network, |state| async move {
-                        podman::networks::list_of(&state, &filters).await
-                    })
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            let listed = async {
+                let filters = filters_of(filters)?;
+                self.api(ErrorKind::Network, |state| async move {
+                    podman::networks::list_of(&state, &filters).await
+                })
+                .await
+            }
+            .await;
             list_replies(more, "NetworkList", listed, |network| NetworkListed {
                 network,
             })
@@ -2445,15 +2377,14 @@ mod service {
             filters: Vec<Filter>,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<VolumeListed>, EngineError>> + Unpin
         {
-            let listed = match filters_of(filters) {
-                Ok(filters) => {
-                    self.api(ErrorKind::Volume, |state| async move {
-                        podman::volumes::list_of(&state, &filters).await
-                    })
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            let listed = async {
+                let filters = filters_of(filters)?;
+                self.api(ErrorKind::Volume, |state| async move {
+                    podman::volumes::list_of(&state, &filters).await
+                })
+                .await
+            }
+            .await;
             list_replies(more, "VolumeList", listed, |volume| VolumeListed { volume })
         }
 
@@ -2589,15 +2520,14 @@ mod service {
             filters: Vec<Filter>,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<SecretListed>, EngineError>> + Unpin
         {
-            let listed = match filters_of(filters) {
-                Ok(filters) => {
-                    self.api(ErrorKind::Secret, |state| async move {
-                        podman::secrets::list_of(&state, &filters).await
-                    })
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            let listed = async {
+                let filters = filters_of(filters)?;
+                self.api(ErrorKind::Secret, |state| async move {
+                    podman::secrets::list_of(&state, &filters).await
+                })
+                .await
+            }
+            .await;
             list_replies(more, "SecretList", listed, |secret| SecretListed { secret })
         }
 
@@ -2885,14 +2815,10 @@ mod service {
         ) -> impl futures::Stream<Item = Result<zlink::Reply<PodLogListed>, EngineError>> + Unpin
         {
             use futures::StreamExt;
-            let failed = |e| -> Replies<PodLogListed> {
-                Box::pin(futures::stream::once(std::future::ready(Err(e))))
-            };
-            if !more {
-                return failed(EngineError::InvalidArgument {
-                    cause: "expected more".into(),
-                    message: "PodLogs answers one line a reply: call it with more".into(),
-                });
+            let failed = refused::<PodLogListed>;
+            if let Err(e) = needs_more(more, "PodLogs answers one line a reply: call it with more")
+            {
+                return failed(e);
             }
             if opts.containers.len() > MAX_PAIRS {
                 return failed(EngineError::invalid(format!(
@@ -2983,14 +2909,10 @@ mod service {
         ) -> impl futures::Stream<Item = Result<zlink::Reply<EventListed>, EngineError>> + Unpin
         {
             use futures::StreamExt;
-            let failed = |e| -> Replies<EventListed> {
-                Box::pin(futures::stream::once(std::future::ready(Err(e))))
-            };
-            if !more {
-                return failed(EngineError::InvalidArgument {
-                    cause: "expected more".into(),
-                    message: "Events answers one event a reply: call it with more".into(),
-                });
+            let failed = refused::<EventListed>;
+            if let Err(e) = needs_more(more, "Events answers one event a reply: call it with more")
+            {
+                return failed(e);
             }
             if self.in_process && self.state.config.server.effective_events_logger() == "none" {
                 return failed(EngineError::InvalidArgument {
@@ -3202,10 +3124,10 @@ mod service {
                 async {
                     let refused = |m: &str| EngineError::invalid(m.into());
                     let mut named = Descriptors::new(pipes);
-                    let spec = named.take("the spec", spec).map_err(invalid_fds)?;
+                    let spec = named.take("the spec", spec).map_err(EngineError::invalid)?;
                     let context = named
                         .take_opt("the context", context)
-                        .map_err(invalid_fds)?;
+                        .map_err(EngineError::invalid)?;
                     let access = registry_access_in(&mut named, access)?;
                     let spec = build_spec(spec).await?;
                     let mut pipes = named.rest().into_iter();
@@ -3312,7 +3234,7 @@ mod service {
             let mut fds = Descriptors::new(fds);
             let bytes = take_sealed(&mut fds, Some(answer), MAX_BUILD_ANSWER, "the answer")?
                 .unwrap_or_default();
-            fds.finish().map_err(invalid_fds)?;
+            fds.finish().map_err(EngineError::invalid)?;
             // (not serde's words: they quote what they could not read)
             let answer = serde_json::from_slice(&bytes).map_err(|_| {
                 EngineError::invalid("the answer is not the credentials by registry".into())
@@ -3699,22 +3621,21 @@ mod service {
             limit: i64,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<ContainerListed>, EngineError>> + Unpin
         {
-            let listed = match filters_of(filters) {
-                Ok(filters) => {
-                    self.api(ErrorKind::Container, |state| async move {
-                        let q = ContainerListQuery {
-                            all,
-                            size,
-                            namespace,
-                            limit,
-                            filters,
-                        };
-                        podman::container_list(&state, q).await
-                    })
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            let listed = async {
+                let filters = filters_of(filters)?;
+                self.api(ErrorKind::Container, |state| async move {
+                    let q = ContainerListQuery {
+                        all,
+                        size,
+                        namespace,
+                        limit,
+                        filters,
+                    };
+                    podman::container_list(&state, q).await
+                })
+                .await
+            }
+            .await;
             list_replies(more, "ContainerList", listed, |container| ContainerListed {
                 container,
             })
@@ -3738,15 +3659,14 @@ mod service {
             filters: Vec<Filter>,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<PodListed>, EngineError>> + Unpin
         {
-            let listed = match filters_of(filters) {
-                Ok(filters) => {
-                    self.api(ErrorKind::Pod, |state| async move {
-                        podman::pods::list_of(&state, &filters).await
-                    })
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            let listed = async {
+                let filters = filters_of(filters)?;
+                self.api(ErrorKind::Pod, |state| async move {
+                    podman::pods::list_of(&state, &filters).await
+                })
+                .await
+            }
+            .await;
             list_replies(more, "PodList", listed, |pod| PodListed { pod })
         }
 
@@ -3771,15 +3691,14 @@ mod service {
             manifest_lists: bool,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<ImageListed>, EngineError>> + Unpin
         {
-            let listed = match filters_of(filters) {
-                Ok(filters) => {
-                    self.api(ErrorKind::Image, |state| async move {
-                        podman::images::list_of(&state, &filters, all, manifest_lists).await
-                    })
-                    .await
-                }
-                Err(e) => Err(e),
-            };
+            let listed = async {
+                let filters = filters_of(filters)?;
+                self.api(ErrorKind::Image, |state| async move {
+                    podman::images::list_of(&state, &filters, all, manifest_lists).await
+                })
+                .await
+            }
+            .await;
             list_replies(more, "ImageList", listed, |image| ImageListed { image })
         }
 
@@ -3823,19 +3742,17 @@ mod service {
                 let target = match spec.source_fd {
                     None => None,
                     Some(at) => {
-                        let fd = fds.take("the source", at).map_err(invalid_fds)?;
+                        let fd = fds.take("the source", at).map_err(EngineError::invalid)?;
                         Some(self.pull_target(fd)?)
                     }
                 };
-                fds.finish().map_err(invalid_fds)?;
+                fds.finish().map_err(EngineError::invalid)?;
                 Ok::<_, EngineError>((access, target))
             })();
             let (access, target) = match opened {
                 Ok(a) => a,
                 Err(e) => {
-                    let failed: Replies<Pulled> =
-                        Box::pin(futures::stream::once(async move { Err(e) }));
-                    return failed;
+                    return refused::<Pulled>(e);
                 }
             };
             let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -3913,14 +3830,12 @@ mod service {
             interval_ms: Option<u64>,
         ) -> impl futures::Stream<Item = Result<zlink::Reply<StatsListed>, EngineError>> + Unpin
         {
-            let failed = |e| -> Replies<StatsListed> {
-                Box::pin(futures::stream::once(std::future::ready(Err(e))))
-            };
-            if !more {
-                return failed(EngineError::InvalidArgument {
-                    cause: "expected more".into(),
-                    message: "ContainerStats answers a container a reply: call it with more".into(),
-                });
+            let failed = refused::<StatsListed>;
+            if let Err(e) = needs_more(
+                more,
+                "ContainerStats answers a container a reply: call it with more",
+            ) {
+                return failed(e);
             }
             if let Err(e) = bounded(&names) {
                 return failed(e);
@@ -4172,8 +4087,10 @@ mod service {
             #[zlink(fds)] fds: Vec<OwnedFd>,
         ) -> Result<Checkpointed, EngineError> {
             let mut fds = Descriptors::new(fds);
-            let archive = fds.take_opt("the archive", archive).map_err(invalid_fds)?;
-            fds.finish().map_err(invalid_fds)?;
+            let archive = fds
+                .take_opt("the archive", archive)
+                .map_err(EngineError::invalid)?;
+            fds.finish().map_err(EngineError::invalid)?;
             let opts = checkpoint_options(flags);
             let Some(archive) = archive else {
                 return self
@@ -4245,11 +4162,13 @@ mod service {
             #[zlink(fds)] fds: Vec<OwnedFd>,
         ) -> Result<Restored, EngineError> {
             let mut fds = Descriptors::new(fds);
-            let archive = fds.take_opt("the archive", archive).map_err(invalid_fds)?;
+            let archive = fds
+                .take_opt("the archive", archive)
+                .map_err(EngineError::invalid)?;
             let previous = fds
                 .take_opt("the archive of the pre-checkpoint", flags.previous)
-                .map_err(invalid_fds)?;
-            fds.finish().map_err(invalid_fds)?;
+                .map_err(EngineError::invalid)?;
+            fds.finish().map_err(EngineError::invalid)?;
             let reference = reference.filter(|r| !r.is_empty());
             let name = name.filter(|n| !n.is_empty());
             match (name, archive, reference, stage) {
@@ -4700,9 +4619,7 @@ mod service {
             let override_config = match json_document(config, changes).await {
                 Ok(c) => c,
                 Err(e) => {
-                    let failed: Replies<Committed> =
-                        Box::pin(futures::stream::once(async move { Err(e) }));
-                    return failed;
+                    return refused::<Committed>(e);
                 }
             };
             let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -4765,7 +4682,7 @@ mod service {
             let mut fds = Descriptors::new(fds);
             let source = match (file, path) {
                 (Some(at), None) => {
-                    let fd = fds.take("the file", at).map_err(invalid_fds)?;
+                    let fd = fds.take("the file", at).map_err(EngineError::invalid)?;
                     let kind = rustix::fs::FileType::from_raw_mode(
                         rustix::fs::fstat(&fd)
                             .map_err(|e| EngineError::invalid(format!("the file: {e}")))?
@@ -4796,7 +4713,7 @@ mod service {
                     ))
                 }
             };
-            fds.finish().map_err(invalid_fds)?;
+            fds.finish().map_err(EngineError::invalid)?;
             self.api(ErrorKind::Artifact, |state| async move {
                 let req = artifact_add_request(spec);
                 podman::artifacts::add_of(&state, &req, source)
@@ -5058,9 +4975,7 @@ mod service {
         ) -> impl futures::Stream<Item = Result<zlink::Reply<Pushed>, EngineError>> + Unpin
         {
             use futures::StreamExt;
-            let failed = |e: EngineError| -> Replies<Pushed> {
-                Box::pin(futures::stream::once(async move { Err(e) }))
-            };
+            let failed = refused::<Pushed>;
             let mut named = Descriptors::new(fds);
             let access = match registry_access_in(&mut named, access) {
                 Ok(a) => a,
@@ -5068,14 +4983,14 @@ mod service {
             };
             let destination = match named.take_opt("the destination", spec.destination_fd) {
                 Ok(d) => d,
-                Err(e) => return failed(invalid_fds(e)),
+                Err(e) => return failed(EngineError::invalid(e)),
             };
             let sign = match signing_key_in(&mut named, spec.signing) {
                 Ok(k) => k,
                 Err(e) => return failed(e),
             };
             if let Err(e) = named.finish() {
-                return failed(invalid_fds(e));
+                return failed(EngineError::invalid(e));
             }
             let (tx, rx) = tokio::sync::mpsc::channel(64);
             let prepared = self
@@ -5223,16 +5138,11 @@ pub fn definition() -> String {
     )
 }
 
-/// Whether any user the socket lets in may connect (the engine of root).
-fn any_uid(_: u32) -> bool {
-    true
-}
-
 /// The users that may use the engine's socket: its own and root, and for
 /// the engine of root whoever the mode of the socket lets in.
 pub fn trusted() -> Result<fn(u32) -> bool, velarx_base::ids::IdsError> {
     Ok(if velarx_base::ids::rootful()? {
-        any_uid
+        |_| true
     } else {
         velarx_base::ipc::trusted_uid
     })
@@ -5646,15 +5556,7 @@ mod tests {
         local
             .run_until(async {
                 let socket = dir.path().join("engine.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                tokio::task::spawn_local(activation::serve_varlink(
-                    listener,
-                    None,
-                    |_| true,
-                    activation::Limits::default(),
-                    "engine test",
-                    engine,
-                ));
+                serve(&socket, engine);
                 let mut conn = connect_checked(&socket).await.unwrap();
                 let removed = conn
                     .container_remove("leased", true, false, false, false, None)
@@ -5805,7 +5707,7 @@ mod tests {
                 drop(waiting);
                 let refused = engine.run_fut(async { 1 }).await.unwrap_err();
                 assert!(
-                    format!("{refused:?}").contains(velarx_proto::engine::RESTARTING),
+                    format!("{refused:?}").contains(velarx_proto::RESTARTING),
                     "{refused:?}"
                 );
                 assert_eq!(calls.drain(std::time::Duration::from_secs(5)).await, 0);
@@ -5882,15 +5784,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let socket = dir.path().join("engine.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                tokio::task::spawn_local(activation::serve_varlink(
-                    listener,
-                    None,
-                    |_| true,
-                    activation::Limits::default(),
-                    "engine test",
-                    engine,
-                ));
+                serve(&socket, engine);
                 holds.none().await;
                 let Err(connect::ConnectError::Stopping { gone }) = connect::hold(&socket).await
                 else {
@@ -6218,22 +6112,18 @@ mod tests {
     #[tokio::test]
     async fn a_document_is_inline_when_small_and_a_pipe_when_large() {
         let small: Vec<Value> = (0..3).map(|i| serde_json::json!({"Id": i})).collect();
-        let (docs, fds) = documents(small.clone()).unwrap();
-        assert_eq!(docs.inline.as_ref(), Some(&small));
-        assert!(fds.is_empty() && docs.fd.is_none());
-        assert_eq!(
-            docs.length,
-            serde_json::to_vec(&small).unwrap().len() as u64
-        );
+        let (doc, fds) = document_of_bytes(serde_json::to_vec(&small).unwrap()).unwrap();
+        assert_eq!(doc.inline, Some(Value::Array(small)));
+        assert!(fds.is_empty() && doc.fd.is_none());
 
         let large: Vec<Value> = (0..4000)
             .map(|i| serde_json::json!({"Id": format!("{i:064}"), "Names": ["x"]}))
             .collect();
         let want = serde_json::to_vec(&large).unwrap();
         assert!(want.len() > INLINE_MAX);
-        let (docs, fds) = documents(large).unwrap();
-        assert!(docs.inline.is_none());
-        assert_eq!((docs.fd, docs.length), (Some(0), want.len() as u64));
+        let (doc, fds) = document_of_bytes(want.clone()).unwrap();
+        assert!(doc.inline.is_none());
+        assert_eq!(doc.fd, Some(0));
         let read = fds.into_iter().next().unwrap();
         let got = tokio::task::spawn_blocking(move || {
             let mut out = Vec::new();
@@ -6476,15 +6366,7 @@ mod tests {
         local
             .run_until(async {
                 let socket = dir.path().join("engine.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                tokio::task::spawn_local(activation::serve_varlink(
-                    listener,
-                    None,
-                    |_| true,
-                    activation::Limits::default(),
-                    "engine test",
-                    engine,
-                ));
+                serve(&socket, engine);
                 let answers = tokio::task::spawn_blocking(move || {
                     use std::io::{BufRead, Write};
                     let calls = [
@@ -6565,15 +6447,7 @@ mod tests {
             local
                 .run_until(async {
                     let socket = dir.path().join("engine.sock");
-                    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                    tokio::task::spawn_local(activation::serve_varlink(
-                        listener,
-                        None,
-                        |_| true,
-                        activation::Limits::default(),
-                        "engine test",
-                        engine,
-                    ));
+                    serve(&socket, engine);
                     let connections =
                         || std::fs::read_to_string(&started).map_or(0, |text| text.lines().count());
                     let mut conn = connect_checked(&socket).await.expect("the version matches");
@@ -6612,15 +6486,7 @@ mod tests {
         local
             .run_until(async {
                 let socket = dir.path().join("engine.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                tokio::task::spawn_local(activation::serve_varlink(
-                    listener,
-                    None,
-                    |_| true,
-                    activation::Limits::default(),
-                    "engine test",
-                    engine,
-                ));
+                serve(&socket, engine);
                 let mut conn = connect_checked(&socket).await.expect("the version matches");
                 let info = conn.get_info().await.unwrap().unwrap();
                 assert_eq!((info.interface, info.name.as_str()), (PROTO, "velarx"));
@@ -7097,15 +6963,7 @@ mod tests {
         local
             .run_until(async {
                 let socket = dir.path().join("engine.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                tokio::task::spawn_local(activation::serve_varlink(
-                    listener,
-                    None,
-                    |_| true,
-                    activation::Limits::default(),
-                    "engine test",
-                    engine,
-                ));
+                serve(&socket, engine);
                 let mut conn = connect_checked(&socket).await.unwrap();
                 conn.send_call(&call(vec![W::NextExit]), vec![])
                     .await
@@ -7393,15 +7251,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let socket = dir.path().join("engine.sock");
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                tokio::task::spawn_local(activation::serve_varlink(
-                    listener,
-                    None,
-                    |_| true,
-                    activation::Limits::default(),
-                    "engine test",
-                    engine,
-                ));
+                serve(&socket, engine);
                 assert_eq!(holds.count(), 0);
                 let first = connect::hold(&socket).await.unwrap();
                 let second = connect::hold(&socket).await.unwrap();
@@ -7465,6 +7315,19 @@ mod tests {
             .expect("a hold ends with its frontend");
         assert_eq!(after.count(), 0);
     }
+
+    fn serve(socket: &Path, engine: Engine) {
+        let listener = tokio::net::UnixListener::bind(socket).unwrap();
+        tokio::task::spawn_local(activation::serve_varlink(
+            listener,
+            None,
+            |_| true,
+            activation::Limits::default(),
+            "engine test",
+            engine,
+        ));
+    }
+
     /// The engine serving a socket for the blocking client of the command
     /// line: `run` gets the path of the socket and runs in a thread of its
     /// own (the service is not `Send`).
@@ -7477,15 +7340,7 @@ mod tests {
         let socket = dir.join("engine.sock");
         local
             .run_until(async move {
-                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-                tokio::task::spawn_local(activation::serve_varlink(
-                    listener,
-                    None,
-                    |_| true,
-                    activation::Limits::default(),
-                    "engine test",
-                    engine,
-                ));
+                serve(&socket, engine);
                 tokio::task::spawn_blocking(move || run(socket))
                     .await
                     .unwrap()

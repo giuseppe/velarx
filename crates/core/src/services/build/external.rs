@@ -129,12 +129,8 @@ impl Programs {
         self.0.iter().enumerate().find(|(_, t)| t.format == format)
     }
 
-    fn paths(&self) -> Vec<&Path> {
-        self.0.iter().filter_map(|t| t.path.as_deref()).collect()
-    }
-
     pub fn any(&self) -> bool {
-        !self.paths().is_empty()
+        self.0.iter().any(|t| t.path.is_some())
     }
 }
 

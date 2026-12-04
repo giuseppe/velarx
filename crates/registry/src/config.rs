@@ -390,13 +390,6 @@ impl RegistriesConfig {
         Ok(true)
     }
 
-    fn empty() -> Self {
-        Self {
-            short_name_mode: ShortNameMode::Permissive,
-            ..Self::default()
-        }
-    }
-
     /// Parse the content of a registries.conf file.
     pub fn parse(content: &str) -> Result<Self, String> {
         Self::parse_all(&[content])
@@ -404,7 +397,7 @@ impl RegistriesConfig {
 
     /// Parse a registries.conf and its drop-ins, in order.
     pub fn parse_all(contents: &[&str]) -> Result<Self, String> {
-        let mut config = Self::empty();
+        let mut config = Self::default();
         for c in contents {
             config.apply("registries.conf", c)?;
         }
@@ -528,7 +521,7 @@ impl RegistriesConfig {
     /// The configuration with no file: the short name aliases of
     /// `shortnames.conf`, no unqualified search registry, as podman's.
     fn default_config() -> Self {
-        let mut config = Self::empty();
+        let mut config = Self::default();
         config
             .apply("the built-in short names", SHORT_NAMES)
             .expect("the built-in short names parse");

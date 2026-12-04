@@ -443,11 +443,6 @@ impl Resolver {
         &self.config
     }
 
-    /// The certificates it uses instead of `certs.d`, if any.
-    pub fn certs(&self) -> Option<&RawCerts> {
-        self.certs.as_ref()
-    }
-
     pub fn auth(&self) -> &Arc<AuthConfig> {
         &self.auth
     }
@@ -721,7 +716,9 @@ where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = ImageResult<(Bytes, Digest)>>,
 {
-    resolve_manifest_with(image_ref, platform, None, fetch).await
+    let (manifest, digest, body, _) =
+        resolve_manifest_chain(image_ref, platform, None, fetch).await?;
+    Ok((manifest, digest, body))
 }
 
 /// The bytes of the manifest with a digest that the caller has already (a
@@ -736,23 +733,8 @@ pub type KnownManifests<'a> =
 /// the request for it is saved.  The first manifest, the one `image_ref`
 /// names, always comes from `fetch`: it is what tells that the registry
 /// still has, and lets the user have, this image.
-pub async fn resolve_manifest_with<F, Fut>(
-    image_ref: &ImageReference,
-    platform: Option<&Platform>,
-    known: Option<KnownManifests<'_>>,
-    fetch: F,
-) -> ImageResult<(OciManifest, Digest, Bytes)>
-where
-    F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = ImageResult<(Bytes, Digest)>>,
-{
-    let (manifest, digest, body, _) =
-        resolve_manifest_chain(image_ref, platform, known, fetch).await?;
-    Ok((manifest, digest, body))
-}
-
-/// [`resolve_manifest_with`], and the indexes it went through to the
-/// instance, `(digest, bytes)`, the one `image_ref` names first.
+/// Besides the manifest, the indexes it went through to the instance,
+/// `(digest, bytes)`, the one `image_ref` names first.
 pub async fn resolve_manifest_chain<F, Fut>(
     image_ref: &ImageReference,
     platform: Option<&Platform>,

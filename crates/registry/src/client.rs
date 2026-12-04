@@ -181,6 +181,19 @@ struct SendUrl<'a> {
     cache_key: Option<&'a str>,
 }
 
+impl<'a> SendUrl<'a> {
+    fn new(method: Method, url: &'a str, headers: &'a HeaderMap, actions: &'a str) -> Self {
+        Self {
+            method,
+            url,
+            headers,
+            body: None,
+            actions,
+            cache_key: None,
+        }
+    }
+}
+
 impl RegistryClient {
     /// A client configured like the system: `registries.conf`, `certs.d`,
     /// `auth.json`.
@@ -1340,14 +1353,7 @@ impl RegistryClient {
             let resp = self
                 .send_url(
                     t,
-                    SendUrl {
-                        method: Method::GET,
-                        url: &url,
-                        headers: &HeaderMap::new(),
-                        body: None,
-                        actions: "pull",
-                        cache_key: None,
-                    },
+                    SendUrl::new(Method::GET, &url, &HeaderMap::new(), "pull"),
                 )
                 .await?;
             if !resp.status().is_success() {
@@ -1464,17 +1470,7 @@ impl RegistryClient {
         let mut cut = false;
         for page in 1..=REFERRERS_PAGES {
             let resp = self
-                .send_url(
-                    t,
-                    SendUrl {
-                        method: Method::GET,
-                        url: &url,
-                        headers: &headers,
-                        body: None,
-                        actions: "pull",
-                        cache_key: None,
-                    },
-                )
+                .send_url(t, SendUrl::new(Method::GET, &url, &headers, "pull"))
                 .await;
             let resp = match resp {
                 Ok(resp) => resp,
@@ -1616,14 +1612,7 @@ impl RegistryClient {
             let resp = self
                 .send_url(
                     t,
-                    SendUrl {
-                        method: Method::GET,
-                        url: &url,
-                        headers: &HeaderMap::new(),
-                        body: None,
-                        actions: "pull",
-                        cache_key: None,
-                    },
+                    SendUrl::new(Method::GET, &url, &HeaderMap::new(), "pull"),
                 )
                 .await?;
             if !resp.status().is_success() {
@@ -1719,12 +1708,8 @@ impl RegistryClient {
         self.send_url(
             t,
             SendUrl {
-                method: Method::GET,
-                url: &url,
-                headers: &headers,
-                body: None,
-                actions: "pull",
                 cache_key: Some(&key),
+                ..SendUrl::new(Method::GET, &url, &headers, "pull")
             },
         )
         .await
@@ -1820,17 +1805,7 @@ impl RegistryClient {
         let mut headers = HeaderMap::new();
         headers.insert(ACCEPT, HeaderValue::from_static(MANIFEST_ACCEPT));
         let resp = self
-            .send_url(
-                t,
-                SendUrl {
-                    method: Method::GET,
-                    url: &url,
-                    headers: &headers,
-                    body: None,
-                    actions: "pull",
-                    cache_key: None,
-                },
-            )
+            .send_url(t, SendUrl::new(Method::GET, &url, &headers, "pull"))
             .await?;
         if !resp.status().is_success() {
             let status = resp.status();
@@ -1866,14 +1841,7 @@ impl RegistryClient {
         let resp = self
             .send_url(
                 t,
-                SendUrl {
-                    method: Method::HEAD,
-                    url: &url,
-                    headers: &HeaderMap::new(),
-                    body: None,
-                    actions: "pull,push",
-                    cache_key: None,
-                },
+                SendUrl::new(Method::HEAD, &url, &HeaderMap::new(), "pull,push"),
             )
             .await?;
         match resp.status() {
@@ -1904,12 +1872,8 @@ impl RegistryClient {
             .send_url(
                 t,
                 SendUrl {
-                    method: Method::POST,
-                    url: &url,
-                    headers: &HeaderMap::new(),
                     body: Some(Bytes::new()),
-                    actions: "pull,push",
-                    cache_key: None,
+                    ..SendUrl::new(Method::POST, &url, &HeaderMap::new(), "pull,push")
                 },
             )
             .await?;
@@ -2015,12 +1979,8 @@ impl RegistryClient {
             .send_url(
                 t,
                 SendUrl {
-                    method: Method::PATCH,
-                    url: session.as_str(),
-                    headers: &headers,
                     body: Some(data),
-                    actions: "pull,push",
-                    cache_key: None,
+                    ..SendUrl::new(Method::PATCH, session.as_str(), &headers, "pull,push")
                 },
             )
             .await
@@ -2063,14 +2023,12 @@ impl RegistryClient {
         let resp = self
             .send_url(
                 t,
-                SendUrl {
-                    method: Method::GET,
-                    url: session.as_str(),
-                    headers: &HeaderMap::new(),
-                    body: None,
-                    actions: "pull,push",
-                    cache_key: None,
-                },
+                SendUrl::new(
+                    Method::GET,
+                    session.as_str(),
+                    &HeaderMap::new(),
+                    "pull,push",
+                ),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -2150,14 +2108,7 @@ impl RegistryClient {
         let resp = match self
             .send_url(
                 t,
-                SendUrl {
-                    method: Method::PUT,
-                    url: url.as_str(),
-                    headers: &headers,
-                    body: None,
-                    actions: "pull,push",
-                    cache_key: None,
-                },
+                SendUrl::new(Method::PUT, url.as_str(), &headers, "pull,push"),
             )
             .await
         {
@@ -2212,12 +2163,8 @@ impl RegistryClient {
             .send_url(
                 t,
                 SendUrl {
-                    method: Method::PUT,
-                    url: &url,
-                    headers: &headers,
                     body: Some(body.clone()),
-                    actions: "pull,push",
-                    cache_key: None,
+                    ..SendUrl::new(Method::PUT, &url, &headers, "pull,push")
                 },
             )
             .await?;
@@ -2283,7 +2230,6 @@ pub enum UploadStart {
     Session(reqwest::Url),
 }
 
-/// The `Location` of an upload response, which may be relative.
 /// How many times a piece of an upload is sent again.
 const UPLOAD_RETRIES: u32 = 3;
 
@@ -2832,7 +2778,7 @@ mod tests {
         let has = |_: &Digest| -> futures::future::BoxFuture<'_, Option<Bytes>> {
             Box::pin(async { Some(Bytes::from(manifest.clone())) })
         };
-        let (_, digest, body) = resolve_manifest_with(&r, None, Some(&has), &fetch)
+        let (_, digest, body, _) = resolve_manifest_chain(&r, None, Some(&has), &fetch)
             .await
             .unwrap();
         assert_eq!((digest, &body[..]), (named, &manifest[..]));
@@ -2851,7 +2797,7 @@ mod tests {
                 let wrong = wrong.clone().map(Bytes::from);
                 Box::pin(async move { wrong })
             };
-            let (_, digest, body) = resolve_manifest_with(&r, None, Some(&has), &fetch)
+            let (_, digest, body, _) = resolve_manifest_chain(&r, None, Some(&has), &fetch)
                 .await
                 .unwrap();
             assert_eq!((digest, &body[..]), (named, &manifest[..]));
@@ -2867,7 +2813,7 @@ mod tests {
         let has = |_: &Digest| -> futures::future::BoxFuture<'_, Option<Bytes>> {
             Box::pin(async { Some(Bytes::from(manifest.clone())) })
         };
-        resolve_manifest_with(&by_digest, None, Some(&has), &fetch)
+        resolve_manifest_chain(&by_digest, None, Some(&has), &fetch)
             .await
             .unwrap();
         assert_eq!(*asked.lock().unwrap(), [named.to_string()]);

@@ -44,14 +44,11 @@ const REDIRECT_CACHE_SIZE: usize = 64;
 pub struct HostCerts {
     pub ca: Vec<Certificate>,
     pub identity: Option<Identity>,
-    /// The files the above come from, for a process that cannot read
-    /// `certs.d`: the CA bundles, the client certificate and its key.
-    pub raw: RawCerts,
 }
 
 impl HostCerts {
     /// The certificates in PEM files.
-    pub fn from_raw(raw: RawCerts) -> ImageResult<Self> {
+    pub fn from_raw(raw: &RawCerts) -> ImageResult<Self> {
         let mut certs = HostCerts::default();
         for pem in &raw.ca {
             certs.ca.extend(
@@ -66,7 +63,6 @@ impl HostCerts {
                 })?,
             );
         }
-        certs.raw = raw;
         Ok(certs)
     }
 }
@@ -235,11 +231,6 @@ impl HostTransport {
         self.pinned.names.lock().unwrap().len()
     }
 
-    /// What `certs.d` holds for the host.
-    pub fn raw_certs(&self) -> &RawCerts {
-        &self.certs.raw
-    }
-
     /// The scheme to use.  A secure registry is reached over HTTPS only; an
     /// insecure one is probed once, HTTPS first, and falls back to HTTP when
     /// the HTTPS connection cannot be established.
@@ -343,7 +334,7 @@ impl Transport {
         if let Some(h) = hosts.get(&key) {
             return Ok(h.clone());
         }
-        let certs = HostCerts::from_raw(certs.clone()).map_err(|e| {
+        let certs = HostCerts::from_raw(certs).map_err(|e| {
             warn!("Cannot use the certificates of {}: {}", host, e);
             e
         })?;
@@ -381,7 +372,7 @@ mod tests {
         let raw = crate::target::load_certs_dir(tmp.path(), "r:5000")
             .unwrap()
             .unwrap();
-        assert!(HostCerts::from_raw(raw).is_err());
+        assert!(HostCerts::from_raw(&raw).is_err());
     }
 
     #[test]

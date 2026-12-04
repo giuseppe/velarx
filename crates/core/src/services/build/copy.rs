@@ -265,7 +265,6 @@ fn same_node(fd: &OwnedFd, st: &Stat) -> io::Result<()> {
     Ok(())
 }
 
-/// A directory opened with `O_PATH`, opened again to be listed.
 /// The xattrs a copy keeps: the user's and the file capabilities (not the
 /// store's, SELinux labels, ACLs or the trusted ones).
 fn copied_xattr(name: &[u8]) -> bool {
@@ -339,6 +338,7 @@ fn set_xattr(to: BorrowedFd<'_>, name: &[u8], value: &[u8]) -> io::Result<()> {
     }
 }
 
+/// A directory opened with `O_PATH`, opened again to be listed.
 fn open_listing(src: &OwnedFd, st: &Stat) -> io::Result<OwnedFd> {
     let fd = openat(
         src,

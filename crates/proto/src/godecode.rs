@@ -73,7 +73,7 @@ pub fn go_error(input: &[u8], e: &serde_json::Error) -> String {
 
 /// A `Value` that gives the members of its objects to the fields of a
 /// struct like Go does, and so do its elements.
-pub struct GoValue(pub Value);
+struct GoValue(pub Value);
 
 /// Rename the members of `map` to the field of `fields` they match without
 /// case, unless they match one exactly.

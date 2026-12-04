@@ -4,10 +4,10 @@
 //! generated from the engine's service and kept current by its test, which
 //! also checks the client side against it).  Only a change of the
 //! interface changes it, and a client in another language computes it from
-//! the file it was made from (interfaces/org.velarx.Engine.varlink).  An engine and a frontend
+//! that file.  An engine and a frontend
 //! of different ones refuse each other at connect.
 
-const SOURCES: [&str; 1] = ["../../interfaces/org.velarx.Engine.varlink"];
+const SOURCE: &str = "../../interfaces/org.velarx.Engine.varlink";
 
 /// The interfaces that the services answer `GetInterfaceDescription` for
 /// from their file (`src/interfaces.rs`), and whether the text is kept
@@ -24,16 +24,14 @@ const SERVED: [(&str, bool); 5] = [
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    // FNV-1a, 64 bits, over the files in this order: not for security, only
+    // FNV-1a, 64 bits, over the file: not for security, only
     // to tell one interface from another
     let mut hash: u64 = 0xcbf29ce484222325;
-    for path in SOURCES {
-        println!("cargo:rerun-if-changed={path}");
-        let source = std::fs::read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
-        for byte in source {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
+    println!("cargo:rerun-if-changed={SOURCE}");
+    let source = std::fs::read(SOURCE).unwrap_or_else(|e| panic!("{SOURCE}: {e}"));
+    for byte in source {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
     }
     println!("cargo:rustc-env=VELARX_INTERFACE_DIGEST={hash:016x}");
     embed_descriptions();

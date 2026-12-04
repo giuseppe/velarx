@@ -86,18 +86,6 @@ impl Members {
         }
     }
 
-    /// The record of the member `key`; missing: none.
-    pub(crate) fn record<T>(
-        &mut self,
-        key: &str,
-        record: fn(Members) -> Result<T, String>,
-    ) -> Result<Option<T>, String> {
-        match self.0.remove(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => Members::of(v).and_then(record).map(Some),
-        }
-    }
-
     /// The record of the member `key`; missing: the default.
     pub(crate) fn nested<T: Default>(
         &mut self,
@@ -108,15 +96,6 @@ impl Members {
             None => Ok(T::default()),
             Some(v) => Members::of(v).and_then(record),
         }
-    }
-
-    /// The records of the list `key`, each decoded by `record`.
-    pub(crate) fn records<T>(
-        &mut self,
-        key: &str,
-        record: fn(Members) -> Result<T, String>,
-    ) -> Result<Vec<T>, String> {
-        self.list(key, |v| Members::of(v).and_then(record))
     }
 
     fn list<T>(
@@ -217,13 +196,16 @@ impl<T: Record> Member for Option<T> {
     const REQUIRED: bool = false;
 
     fn take(m: &mut Members, key: &str) -> Result<Self, String> {
-        m.record(key, T::from_members)
+        match m.0.remove(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => Members::of(v).and_then(T::from_members).map(Some),
+        }
     }
 }
 
 impl<T: Record> Member for Vec<T> {
     fn take(m: &mut Members, key: &str) -> Result<Self, String> {
-        m.records(key, T::from_members)
+        m.list(key, |v| Members::of(v).and_then(T::from_members))
     }
 }
 
