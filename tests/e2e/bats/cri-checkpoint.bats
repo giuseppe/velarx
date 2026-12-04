@@ -23,6 +23,11 @@ need_state () {
     fi
 }
 
+# plain_tar FILE: "ustar" when the file is a tar (the magic at 257), not zstd or gzip
+plain_tar () {
+    dd if="$1" bs=1 skip=257 count=5 2> /dev/null
+}
+
 # json FILE EXPR: a value of a JSON file (python expression of `d`)
 json () { python3 -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"; }
 
@@ -141,6 +146,13 @@ JSON
     check "checkpointp" 0 $?
     check "the archives and the manifest" "0.tar 1.tar pod.json" "$(ls "$CKDIR/pod1" | tr '\n' ' ' | sed 's/ $//')"
     check "the files are the owner's alone" "600" "$(stat -c %a "$CKDIR/pod1/0.tar")"
+    # (a tar as it is, the kubelet's checkpoint spec reads it so: tar itself reads
+    # zstd too, so the bytes are looked at)
+    check "an archive is a plain tar" "ustar" "$(plain_tar "$CKDIR/pod1/0.tar")"
+    cc checkpoint --export="$CKDIR/c1.tar" "$c1" > /dev/null
+    check "CheckpointContainer" 0 $?
+    check "its archive is a plain tar" "ustar" "$(plain_tar "$CKDIR/c1.tar")"
+    check "and has the checkpoint" "config.dump" "$(tar -tf "$CKDIR/c1.tar" | grep -x config.dump)"
     check "the manifest names the pod" "web" "$(json "$CKDIR/pod1/pod.json" 'd["sandbox"]["name"]')"
     check "its annotations" "hi" "$(json "$CKDIR/pod1/pod.json" 'd["sandbox"]["annotations"]["note"]')"
     check "its labels" "web" "$(json "$CKDIR/pod1/pod.json" 'd["labels"]["app"]')"

@@ -20,7 +20,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use velarx_proto::connect::{connect_checked_via, Dial};
-use velarx_proto::engine::{CheckpointFlags, EngineProxy};
+use velarx_proto::engine::{CheckpointFlags, Compression, EngineProxy};
 use velarx_sys::fs::{open_beneath, Beneath, BeneathError};
 
 /// Where the kubelet puts the archives of its checkpoints.
@@ -35,6 +35,17 @@ const RESUME_GRACE: Duration = Duration::from_secs(60);
 
 /// The longest an attempt to resume a container takes.
 const RESUME_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// What the engine is asked for a checkpoint: the container goes on, and
+/// the archive is a tar as it is, as the kubelet and the tools that read
+/// checkpoints expect (the engine's default is zstd).
+fn dump_flags() -> CheckpointFlags {
+    CheckpointFlags {
+        leave_running: true,
+        compress: Some(Compression::None),
+        ..Default::default()
+    }
+}
 
 pub struct Checkpoints {
     /// How the engine (`org.velarx.Engine`) is reached: the process's own
@@ -180,10 +191,7 @@ impl Checkpoints {
         // (the engine writes in a descriptor of the same file)
         let given = rustix::io::fcntl_dupfd_cloexec(&file, 3).map_err(|e| self.made(e))?;
         let mut conn = self.connect().await?;
-        let flags = CheckpointFlags {
-            leave_running: true,
-            ..Default::default()
-        };
+        let flags = dump_flags();
         check_args("container_checkpoint", &(container, &flags))?;
         conn.container_checkpoint(container, flags, Some(0), vec![given])
             .await
@@ -462,6 +470,13 @@ mod tests {
 
     fn in_dir(dir: &Path) -> Checkpoints {
         Checkpoints::open(Dial::Path(dir.join("engine.sock")), dir, false).unwrap()
+    }
+
+    #[test]
+    fn the_archive_is_asked_for_uncompressed() {
+        let f = dump_flags();
+        assert!(f.leave_running);
+        assert_eq!(f.compress, Some(Compression::None));
     }
 
     /// A directory that was asked for is an error when it cannot be had,
