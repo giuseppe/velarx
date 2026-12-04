@@ -14,8 +14,13 @@ import UserCore.Claims
 
 example : UserCore.ResolveAlwaysReturns := UserCore.resolve_always_returns
 example : UserCore.AnIdIsTheNumberWritten := UserCore.parse_id_spec
+example : UserCore.PasswdFindIsTheFirstMatch := UserCore.passwd_find_is_the_first_match
 example : UserCore.ANumericUserKeepsItsId := UserCore.a_numeric_user_keeps_its_id
+example : UserCore.ANumericUserTakesTheFirstEntryOfItsUid :=
+  UserCore.a_numeric_user_takes_the_first_entry_of_its_uid
 example : UserCore.ANamedUserIsAnEntryOfTheFile := UserCore.a_named_user_is_an_entry_of_the_file
+example : UserCore.ANamedUserIsTheFirstEntryOfItsName :=
+  UserCore.a_named_user_is_the_first_entry_of_its_name
 example : UserCore.TheGroupsAreIdsOnceAndBounded := UserCore.the_groups_are_ids_once_and_bounded
 example : UserCore.WhereAGroupComesFrom := UserCore.where_a_group_comes_from
 example : UserCore.TheRefusalsOfTheUserString := UserCore.the_refusals_of_the_user_string
@@ -23,8 +28,11 @@ example : UserCore.TheEmptyUserIsZero := UserCore.the_empty_user_is_zero
 
 #proved UserCore.resolve_always_returns
 #proved UserCore.parse_id_spec
+#proved UserCore.passwd_find_is_the_first_match
 #proved UserCore.a_numeric_user_keeps_its_id
+#proved UserCore.a_numeric_user_takes_the_first_entry_of_its_uid
 #proved UserCore.a_named_user_is_an_entry_of_the_file
+#proved UserCore.a_named_user_is_the_first_entry_of_its_name
 #proved UserCore.the_groups_are_ids_once_and_bounded
 #proved UserCore.where_a_group_comes_from
 #proved UserCore.the_refusals_of_the_user_string

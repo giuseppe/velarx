@@ -50,16 +50,24 @@ theorem colons_six (d : List Std.U8) (start stop : Nat) (cut : Std.Array Std.Usi
   rw [← h]
   rfl
 
-/-- `passwd_line` returns, and an entry it answers is the entry of that line. -/
+/-- `passwd_line` returns; an entry it answers is the entry of that line, and when it answers none
+the line is no entry. -/
 theorem passwd_line_spec (data : Slice Std.U8) (start stop : Std.Usize)
     (hs : start.val ≤ stop.val) (hstop : stop.val ≤ data.length) :
     passwd_line data start stop ⦃ r =>
-      ∀ e, r = some e → IsPasswdEntry data.val start.val stop.val e ⦄ := by
+      (∀ e, r = some e → IsPasswdEntry data.val start.val stop.val e) ∧
+      (r = none → ∀ e, ¬ IsPasswdEntry data.val start.val stop.val e) ⦄ := by
   unfold passwd_line
   step with colons_spec as ⟨ cut, n, hn, hcut ⟩
   split
-  · refine (WP.spec_ok _).mpr ?_
-    intro e he; cases he
+  · rename_i few
+    refine (WP.spec_ok _).mpr ⟨(fun e he => by cases he), fun _ e he => ?_⟩
+    obtain ⟨c0, c1, c2, c3, c4, c5, rest, hL, _⟩ := he
+    have len := congrArg List.length hcut
+    have clen : cut.val.length = 6 := by simp
+    simp only [List.length_map, List.length_take, hL, List.length_cons, clen] at len
+    have : n.val < 6 := by scalar_tac
+    omega
   · rename_i six
     obtain ⟨a0, a1, a2, a3, a4, a5, rest, hc, hL⟩ :=
       colons_six data.val start.val stop.val cut n ⟨hn, hcut⟩ six
@@ -84,6 +92,16 @@ theorem passwd_line_spec (data : Slice Std.U8) (start stop : Std.Usize)
     have below := inside a5.val (by simp)
     have below3 := inside a3.val (by simp)
     have below2 := inside a2.val (by simp)
+    have colons_of : ∀ e, IsPasswdEntry data.val start.val stop.val e →
+        ParsedId (List.slice (a1.val + 1) a2.val data.val) e.uid ∧
+        ParsedId (List.slice (a2.val + 1) a3.val data.val) e.gid := by
+      intro e he
+      obtain ⟨c0, c1, c2, c3, c4, c5, rest', hL', _, _, pu, pg, _⟩ := he
+      rw [hL] at hL'
+      simp only [List.cons.injEq] at hL'
+      obtain ⟨r0, r1, r2, r3, r4, r5, _⟩ := hL'
+      subst r0 r1 r2 r3 r4 r5
+      exact ⟨pu, pg⟩
     step as ⟨ i1, i1_post ⟩
     step as ⟨ s, s_post, s_len ⟩
     step with (parse_id_spec s) as ⟨ uid, uid_post ⟩
@@ -91,13 +109,16 @@ theorem passwd_line_spec (data : Slice Std.U8) (start stop : Std.Usize)
     step as ⟨ s1, s1_post, s1_len ⟩
     step with (parse_id_spec s1) as ⟨ gid, gid_post ⟩
     rcases uid with _ | uid1
-    · refine (WP.spec_ok _).mpr ?_
-      intro e he; cases he
+    · refine (WP.spec_ok _).mpr ⟨(fun e he => by cases he), fun _ e he => ?_⟩
+      have := (uid_post e.uid).mpr (by rw [s_post, i1_post]; exact (colons_of e he).1)
+      cases this
     rcases gid with _ | gid1
-    · refine (WP.spec_ok _).mpr ?_
-      intro e he; cases he
+    · refine (WP.spec_ok _).mpr ⟨(fun e he => by cases he), fun _ e he => ?_⟩
+      have := (gid_post e.gid).mpr (by rw [s1_post, i3_post]; exact (colons_of e he).2)
+      cases this
     step as ⟨ i6, i6_post ⟩
     step as ⟨ i8, i8_post ⟩
+    refine ⟨?_, (fun h => by cases h)⟩
     intro e he
     cases he
     refine ⟨a0.val, a1.val, a2.val, a3.val, a4.val, a5.val, rest, hL, rfl, rfl, ?_, ?_, ?_, rfl, ?_, rfl⟩
@@ -107,6 +128,35 @@ theorem passwd_line_spec (data : Slice Std.U8) (start stop : Std.Usize)
       rw [s1_post, i3_post] at h; exact h
     · show i6.val = _; omega
     · show i8.val = _; omega
+
+/-- A line has one entry: two entries of the same line are the same. -/
+theorem entry_unique (d : List Std.U8) (start stop : Nat) (e e' : Passwd)
+    (h : IsPasswdEntry d start stop e) (h' : IsPasswdEntry d start stop e') : e = e' := by
+  have eq : ∀ a b : Std.Usize, a.val = b.val → a = b := fun a b h => Std.UScalar.eq_of_val_eq h
+  cases e with
+  | mk nm uid gid gecos home =>
+  cases e' with
+  | mk nm2 uid2 gid2 gecos2 home2 =>
+  obtain ⟨c0, c1, c2, c3, c4, c5, rest, hL, n1, n2, pu, pg, g1, g2, h1, h2⟩ := h
+  obtain ⟨c0', c1', c2', c3', c4', c5', rest', hL', n1', n2', pu', pg', g1', g2', h1', h2'⟩ := h'
+  rw [hL] at hL'
+  simp only [List.cons.injEq] at hL'
+  obtain ⟨r0, r1, r2, r3, r4, r5, _⟩ := hL'
+  subst r0 r1 r2 r3 r4 r5
+  simp only at *
+  have u := parsed_unique _ _ _ pu pu'
+  have g := parsed_unique _ _ _ pg pg'
+  simp only [Passwd.mk.injEq]
+  refine ⟨Prod.ext (eq _ _ (by omega)) (eq _ _ (by omega)), u, g,
+    Prod.ext (eq _ _ (by omega)) (eq _ _ (by omega)),
+    Prod.ext (eq _ _ (by omega)) (eq _ _ (by omega))⟩
+
+/-- A line that is an entry has a colon in it, so it is not empty. -/
+theorem entry_start_lt (d : List Std.U8) (start stop : Nat) (e : Passwd)
+    (h : IsPasswdEntry d start stop e) : start < stop := by
+  obtain ⟨c0, c1, c2, c3, c4, c5, rest, hL, _⟩ := h
+  have := (mem_colons d start stop c0).mp (by rw [hL]; simp)
+  omega
 
 /-- What `colons` answers when it found at least three colons. -/
 theorem colons_three (d : List Std.U8) (start stop : Nat) (cut : Std.Array Std.Usize 6#usize)

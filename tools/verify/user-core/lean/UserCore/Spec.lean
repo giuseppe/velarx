@@ -32,8 +32,14 @@
 --   Claimed (each for every passwd, group, user string, list of added groups and `strict`):
 --     ResolveAlwaysReturns             `resolve` and its helpers return on any bytes
 --     AnIdIsTheNumberWritten           `parse_id`: exactly the digits, below 4294967295
---     ANumericUserKeepsItsId           a numeric user keeps the uid written
+--     PasswdFindIsTheFirstMatch        `passwd_find` answers the first entry with the name or uid,
+--                                      none exactly when there is none; `has_uid` likewise
+--     ANumericUserKeepsItsId           a numeric user keeps the uid written, and with no entry of
+--                                      that uid the gid is 0 and there is no home
+--     ANumericUserTakesTheFirstEntryOfItsUid   with an entry of that uid, its home and gid
 --     ANamedUserIsAnEntryOfTheFile     a named user is an entry of a line of the passwd file
+--     ANamedUserIsTheFirstEntryOfItsName   the first entry of that name; `NoUser` exactly when
+--                                      there is none
 --     TheGroupsAreIdsOnceAndBounded    gid first, no gid twice, at most 65536, ids below the limit
 --     WhereAGroupComesFrom             each group is the gid, a `group_add`, or a group listing the user
 --     TheRefusalsOfTheUserString       `Malformed` and `BadUserId` exactly when
@@ -45,9 +51,6 @@
 --     and `Option::from_residual` (the `?` on an option) and `Option::eq`; Lean itself.
 --
 --   Not claimed:
---     that the entry found for a name is the FIRST of that name (the tests of the crate check it),
---     that `passwd_find` and `has_uid` find an entry whenever the file has one (so the "no entry
---     of that uid" of `ANumericUserKeepsItsId` is said as `has_uid` answering false),
 --     what `home` answers (a three-way choice, tested), what the shell does with the answer (reads
 --     of the files below the root, their bounds, the words of the errors, `keep-groups`, the
 --     entries added for a user the image has not), the time and the memory used, and that an
@@ -91,10 +94,12 @@ instance (d : List Std.U8) (i c : Nat) : Decidable (ByteAt d i c) := by unfold B
 def NoByte (d : List Std.U8) (c a b : Nat) : Prop := ∀ i, a ≤ i → i < b → ¬ ByteAt d i c
 
 /-- `start` to `stop` is a line of `d`: it starts the file or follows a newline, has no newline in
-it and ends at the end of the file, at a newline, or at a carriage return before a newline. -/
+it and ends at the end of the file, at a newline, or at a carriage return before a newline; a
+carriage return before a newline is no part of the line, so a line has one `stop`. -/
 def IsLine (d : List Std.U8) (start stop : Nat) : Prop :=
   start ≤ stop ∧ stop ≤ d.length ∧ (start = 0 ∨ ByteAt d (start - 1) 10) ∧ NoByte d 10 start stop ∧
-    (stop = d.length ∨ ByteAt d stop 10 ∨ (ByteAt d stop 13 ∧ ByteAt d (stop + 1) 10))
+    (stop = d.length ∨ (ByteAt d stop 10 ∧ ¬ (start < stop ∧ ByteAt d (stop - 1) 13)) ∨
+      (ByteAt d stop 13 ∧ ByteAt d (stop + 1) 10))
 
 /-- The places of the colons from `start` to before `stop`. -/
 def Colons (d : List Std.U8) (start stop : Nat) : List Nat :=
@@ -121,11 +126,27 @@ def GroupColons (d : List Std.U8) (start stop : Nat) (g : GroupLine) : Prop :=
 def IsGroupEntry (d : List Std.U8) (start stop : Nat) (g : GroupLine) : Prop :=
   ¬ (start < stop ∧ ByteAt d start 35) ∧ GroupColons d start stop g
 
+/-- The entry `e` of the passwd file `d` has the name or the uid asked for. -/
+def Matches (d : List Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32)
+    (e : Passwd) : Prop :=
+  (∃ n, who = some n ∧ List.slice e.name.1.val e.name.2.val d = n.val) ∨ uid = some e.uid
+
 /-- `e` is an entry of the passwd file `d` that has the name or the uid asked for. -/
 def FoundEntry (d : List Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32)
     (e : Passwd) : Prop :=
-  ∃ start stop, IsLine d start stop ∧ IsPasswdEntry d start stop e ∧
-    ((∃ n, who = some n ∧ List.slice e.name.1.val e.name.2.val d = n.val) ∨ uid = some e.uid)
+  ∃ start stop, IsLine d start stop ∧ IsPasswdEntry d start stop e ∧ Matches d who uid e
+
+/-- `e` is the FIRST entry of the passwd file `d` that has the name or the uid asked for: an entry
+of a line of `d` with it, and no entry of an earlier line has it. -/
+def FirstEntry (d : List Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32)
+    (e : Passwd) : Prop :=
+  ∃ start stop, IsLine d start stop ∧ IsPasswdEntry d start stop e ∧ Matches d who uid e ∧
+    ∀ start' stop' e', IsLine d start' stop' → start' < start → IsPasswdEntry d start' stop' e' →
+      ¬ Matches d who uid e'
+
+/-- No line of the passwd file `d` is an entry with the name or the uid asked for. -/
+def NoEntry (d : List Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32) : Prop :=
+  ¬ ∃ start stop e, IsLine d start stop ∧ IsPasswdEntry d start stop e ∧ Matches d who uid e
 
 /-- `a` to `b` is one of the comma separated fields of the members `m0` to `m1` of `d`. -/
 def FieldOf (d : List Std.U8) (m0 m1 a b : Nat) : Prop :=
@@ -176,16 +197,39 @@ def ResolveAlwaysReturns : Prop :=
   (∀ group gid, group.length < Std.Usize.max → has_gid group gid ⦃ _ => True ⦄) ∧
   (∀ h w, home h w ⦃ _ => True ⦄)
 
-/-- When the user part is digits and `resolve` answers, the uid is the number written (an id, never modulo 2^32); and for a uid that the passwd file has no entry of, with no group part, the gid is 0 and there is no home.  NOT said: that the digits are no id (see `TheRefusalsOfTheUserString`). -/
+/-- When the user part is digits and `resolve` answers, the uid is the number written (an id, never modulo 2^32); and for a uid that no entry of the passwd file has (no line is an entry with that uid), there is no home and, with no group part, the gid is 0.  NOT said: that the digits are no id (see `TheRefusalsOfTheUserString`), nor what the answer is when an entry has the uid (see `ANumericUserTakesTheFirstEntryOfItsUid`). -/
 def ANumericUserKeepsItsId : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     IsDigits (UserPart (UserString user.val)) →
     resolve passwd group user ga strict ⦃ r => ∀ res, r = core.result.Result.Ok res →
       ParsedId (UserPart (UserString user.val)) res.uid ∧
-      ∀ id : Std.U32, ParsedId (UserPart (UserString user.val)) id → has_uid passwd id = ok false →
-        GroupPart (UserString user.val) = none → res.gid = 0#u32 ∧ res.home = none ⦄
+      ∀ id : Std.U32, ParsedId (UserPart (UserString user.val)) id →
+        (¬ ∃ start stop e, IsLine passwd.val start stop ∧ IsPasswdEntry passwd.val start stop e ∧
+          e.uid = id) →
+        res.home = none ∧ (GroupPart (UserString user.val) = none → res.gid = 0#u32) ⦄
 
-/-- When the user part is not digits and `resolve` answers, its uid, its home and (with no group part) its gid are those of an entry that is a line of the passwd file: seven or more fields, uid and gid written as ids, a name equal to the user part.  NOT said: that it is the FIRST line of that name (the first-line rule is tested in the crate, not proved), nor that no earlier line was skipped for a good reason. -/
+/-- When the user part is digits and the passwd file has an entry with that uid, `resolve` takes the FIRST such entry (the first line that is an entry with that uid, as `FirstEntry` says): the home is its home and, with no group part, the gid is its gid (not 0, and not that of a later line).  NOT said: the groups, which are as in `WhereAGroupComesFrom`. -/
+def ANumericUserTakesTheFirstEntryOfItsUid : Prop :=
+  ∀ passwd group user ga strict, Short passwd group →
+    IsDigits (UserPart (UserString user.val)) →
+    resolve passwd group user ga strict ⦃ r => ∀ res, r = core.result.Result.Ok res →
+      ∀ e, FirstEntry passwd.val none (some res.uid) e →
+        res.home = some e.home ∧ (GroupPart (UserString user.val) = none → res.gid = e.gid) ⦄
+
+/-- `passwd_find` answers the FIRST entry of the passwd file that has the name or the uid asked for: some entry `e` exactly when `e` is an entry of a line with it and no earlier line is an entry with it (`FirstEntry`), and none exactly when no line is an entry with it; and `has_uid` says true exactly when some line is an entry with that uid.  NOT said: how long it takes. -/
+def PasswdFindIsTheFirstMatch : Prop :=
+  (∀ (passwd : Slice Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32),
+    passwd.length < Std.Usize.max →
+    passwd_find passwd who uid ⦃ r =>
+      (∀ e, r = some e ↔ FirstEntry passwd.val who uid e) ∧
+      (r = none ↔ ¬ ∃ start stop e, IsLine passwd.val start stop ∧
+        IsPasswdEntry passwd.val start stop e ∧ Matches passwd.val who uid e) ⦄) ∧
+  (∀ (passwd : Slice Std.U8) (uid : Std.U32), passwd.length < Std.Usize.max →
+    has_uid passwd uid ⦃ b => b = true ↔
+      ∃ start stop e, IsLine passwd.val start stop ∧ IsPasswdEntry passwd.val start stop e ∧
+        e.uid = uid ⦄)
+
+/-- When the user part is not digits and `resolve` answers, its uid, its home and (with no group part) its gid are those of an entry that is a line of the passwd file: seven or more fields, uid and gid written as ids, a name equal to the user part.  NOT said: that it is the FIRST line of that name (see `ANamedUserIsTheFirstEntryOfItsName`). -/
 def ANamedUserIsAnEntryOfTheFile : Prop :=
   ∀ passwd group user ga strict, Short passwd group →
     ¬ IsDigits (UserPart (UserString user.val)) →
@@ -195,6 +239,20 @@ def ANamedUserIsAnEntryOfTheFile : Prop :=
         List.slice e.name.1.val e.name.2.val passwd.val = UserPart (UserString user.val) ∧
         res.uid = e.uid ∧ res.home = some e.home ∧
         (GroupPart (UserString user.val) = none → res.gid = e.gid) ⦄
+
+/-- For a user part that is not digits and a user string that is not malformed, `resolve` refuses with `NoUser` exactly when no line of the passwd file is an entry with that name; and when it answers, it takes the FIRST line that is an entry with that name (`FirstEntry`): the uid, the home and, with no group part, the gid are its.  NOT said: the groups (see `WhereAGroupComesFrom`). -/
+def ANamedUserIsTheFirstEntryOfItsName : Prop :=
+  ∀ passwd group user ga strict, Short passwd group →
+    ¬ IsDigits (UserPart (UserString user.val)) →
+    ¬ (UserPart (UserString user.val) = [] ∨ GroupPart (UserString user.val) = some []) →
+    ∀ nm : Slice Std.U8, nm.val = UserPart (UserString user.val) →
+    resolve passwd group user ga strict ⦃ r =>
+      (r = core.result.Result.Err Refusal.NoUser ↔
+        ¬ ∃ start stop e, IsLine passwd.val start stop ∧ IsPasswdEntry passwd.val start stop e ∧
+          Matches passwd.val (some nm) none e) ∧
+      ∀ res, r = core.result.Result.Ok res → ∀ e, FirstEntry passwd.val (some nm) none e →
+        res.uid = e.uid ∧ res.home = some e.home ∧
+          (GroupPart (UserString user.val) = none → res.gid = e.gid) ⦄
 
 /-- In an answer the gid comes first in `gids`, no gid is twice, there are at most 65536, and the uid, the gid and every group are below 4294967295.  NOT said: which groups (see `WhereAGroupComesFrom`). -/
 def TheGroupsAreIdsOnceAndBounded : Prop :=

@@ -50,7 +50,7 @@ theorem group_gid_loop_spec (group nm : Slice Std.U8) (pos : Std.Usize) (found :
     step*
     rename_i below isnone
     have lt : pos1.val < group.length := by scalar_tac
-    step with line_at_spec group pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le, hfin_nl ⟩
+    step with line_at_spec group pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le, hfin_nl, hnonl ⟩
     step with group_line_spec group pos1 stop hline.1 hline.2.1 as ⟨ o, o_post ⟩
     have hps : pos1.val ≤ stop.val := hline.1
     have noovf : fin.val + 1 ≤ Std.Usize.max := by scalar_tac
@@ -107,7 +107,7 @@ theorem has_gid_loop_spec (group : Slice Std.U8) (gid : Std.U32) (pos : Std.Usiz
     step*
     rename_i below _
     have lt : pos1.val < group.length := by scalar_tac
-    step with line_at_spec group pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le, hfin_nl ⟩
+    step with line_at_spec group pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le, hfin_nl, hnonl ⟩
     step with group_line_spec group pos1 stop hline.1 hline.2.1 as ⟨ o, o_post ⟩
     have hps : pos1.val ≤ stop.val := hline.1
     have noovf : fin.val + 1 ≤ Std.Usize.max := by scalar_tac

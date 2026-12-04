@@ -62,56 +62,124 @@ theorem resolve_always_returns : ResolveAlwaysReturns := by
     · step as ⟨ b, _ ⟩
       split <;> simp
 
-/-- When `has_uid` says no, the search by uid found nothing. -/
-theorem has_uid_false (passwd : Slice Std.U8) (uid : Std.U32) (short : passwd.length < Std.Usize.max)
-    (h : has_uid passwd uid = ok false) : passwd_find passwd none (some uid) = ok none := by
-  obtain ⟨o, ho, _⟩ := spec_ok_eq (passwd_find_spec passwd none (some uid) short)
-  unfold has_uid at h
-  rw [ho] at h
-  have : o.isSome = false := by simpa [core.option.Option.is_some] using h
-  rw [ho]
-  cases o with
-  | none => rfl
-  | some _ => simp at this
+/-- An entry matches by uid exactly when it has that uid. -/
+theorem matches_uid (d : List Std.U8) (k : Std.U32) (e : Passwd) :
+    Matches d none (some k) e ↔ e.uid = k := by
+  constructor
+  · rintro (⟨n, hn, _⟩ | h)
+    · cases hn
+    · exact (Option.some.inj h).symm
+  · intro h; exact Or.inr (by rw [h])
 
-/-- Two ids that are the written form of the same digits are the same id. -/
-theorem parsed_unique (s : List Std.U8) (a b : Std.U32) (ha : ParsedId s a) (hb : ParsedId s b) :
-    a = b := by
-  have : a.val = b.val := by rw [← ha.2.1, ← hb.2.1]
-  exact Std.UScalar.eq_of_val_eq this
+/-- A search that answers the entry answers it for the first entry. -/
+theorem find_of_first (passwd : Slice Std.U8) (who : Option (Slice Std.U8)) (uid : Option Std.U32)
+    (short : passwd.length < Std.Usize.max) (e : Passwd) (h : FirstEntry passwd.val who uid e) :
+    passwd_find passwd who uid = ok (some e) := by
+  obtain ⟨r, hr, hiff, _⟩ := spec_ok_eq (passwd_find_exact passwd who uid short)
+  rw [hr, (hiff e).mpr h]
+
+/-- Proof of `PasswdFindIsTheFirstMatch`. -/
+theorem passwd_find_is_the_first_match : PasswdFindIsTheFirstMatch := by
+  refine ⟨fun passwd who uid short => passwd_find_exact passwd who uid short, ?_⟩
+  intro passwd uid short
+  unfold has_uid
+  refine WP.spec_bind (passwd_find_exact passwd none (some uid) short) ?_
+  rintro r ⟨hiff, hnone⟩
+  refine (WP.spec_ok _).mpr ?_
+  cases r with
+  | none =>
+    have no := hnone.mp rfl
+    refine ⟨fun h => by simp [core.option.Option.is_some] at h, ?_⟩
+    rintro ⟨s, t, e, hl, he, hu⟩
+    exact absurd ⟨s, t, e, hl, he, (matches_uid _ _ _).mpr hu⟩ no
+  | some e =>
+    obtain ⟨s, t, hl, he, m, _⟩ := (hiff e).mp rfl
+    exact ⟨fun _ => ⟨s, t, e, hl, he, (matches_uid _ _ _).mp m⟩, fun _ => by
+      simp [core.option.Option.is_some]⟩
 
 /-- Proof of `ANumericUserKeepsItsId`. -/
 theorem a_numeric_user_keeps_its_id : ANumericUserKeepsItsId := by
   intro passwd group user ga strict ⟨a, b⟩ dig
   refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
   intro r post res hres
-  obtain ⟨notmal, _, _, _, _, _, _, hdig, _⟩ := post.2.2.2 res hres
+  obtain ⟨notmal, _, _, _, _, _, _, hdig, _⟩ := post.2.2.2.1 res hres
   obtain ⟨parsed, _, hnone⟩ := hdig dig
   refine ⟨parsed, ?_⟩
-  intro id pid hu hgp
+  intro id pid noentry
   have same : id = res.uid := parsed_unique _ _ _ pid parsed
-  rw [same] at hu
-  obtain ⟨h1, h2⟩ := hnone (has_uid_false passwd res.uid a hu)
-  exact ⟨h2 hgp, h1⟩
+  rw [same] at noentry
+  obtain ⟨r', hr, hiff, hnone'⟩ := spec_ok_eq (passwd_find_exact passwd none (some res.uid) a)
+  have hfind : passwd_find passwd none (some res.uid) = ok none := by
+    cases r' with
+    | none => exact hr
+    | some e =>
+      obtain ⟨s, t, hl, he, m, _⟩ := (hiff e).mp rfl
+      exact absurd ⟨s, t, e, hl, he, (matches_uid _ _ _).mp m⟩ noentry
+  obtain ⟨h1, h2⟩ := hnone hfind
+  exact ⟨h1, h2⟩
+
+/-- Proof of `ANumericUserTakesTheFirstEntryOfItsUid`. -/
+theorem a_numeric_user_takes_the_first_entry_of_its_uid : ANumericUserTakesTheFirstEntryOfItsUid := by
+  intro passwd group user ga strict ⟨a, b⟩ dig
+  refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
+  intro r post res hres e hfirst
+  obtain ⟨notmal, _, _, _, _, _, _, hdig, _⟩ := post.2.2.2.1 res hres
+  obtain ⟨parsed, hsome, _⟩ := hdig dig
+  exact hsome e (find_of_first passwd none _ a e hfirst)
 
 /-- Proof of `ANamedUserIsAnEntryOfTheFile`. -/
 theorem a_named_user_is_an_entry_of_the_file : ANamedUserIsAnEntryOfTheFile := by
   intro passwd group user ga strict ⟨a, b⟩ nodig
   refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
   intro r post res hres
-  obtain ⟨_, _, _, _, _, _, _, _, hnamed, _⟩ := post.2.2.2 res hres
-  obtain ⟨nm, e, hnm, ⟨start, stop, hl, hp, hwho⟩, hu, hh, hg⟩ := hnamed nodig
+  obtain ⟨_, _, _, _, _, _, _, _, hnamed, _⟩ := post.2.2.2.1 res hres
+  obtain ⟨nm, e, hnm, hfound, hu, hh, hg⟩ := hnamed nodig
+  obtain ⟨r', hr, hfirst, _⟩ := spec_ok_eq (passwd_find_first_spec passwd (some nm) none a)
+  rw [hr] at hfound
+  have hr' : r' = some e := by simpa using hfound
+  obtain ⟨start, stop, hl, hp, hwho, _⟩ := hfirst e hr'
   refine ⟨e, start, stop, hl, hp, ?_, hu, hh, hg⟩
   rcases hwho with ⟨n, hn, hs⟩ | hid
   · cases hn; rw [hs, hnm]
   · cases hid
+
+/-- Proof of `ANamedUserIsTheFirstEntryOfItsName`. -/
+theorem a_named_user_is_the_first_entry_of_its_name : ANamedUserIsTheFirstEntryOfItsName := by
+  intro passwd group user ga strict ⟨a, b⟩ nodig notmal nm hnm
+  refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
+  intro r post
+  obtain ⟨hnouser, hok⟩ : (¬ IsDigits (UserPart (UserString user.val)) → ¬ (UserPart (UserString user.val) = [] ∨
+      GroupPart (UserString user.val) = some []) → ∀ nm : Slice Std.U8,
+      nm.val = UserPart (UserString user.val) →
+      (passwd_find passwd (some nm) none = ok none ↔ r = core.result.Result.Err Refusal.NoUser)) ∧
+      (∀ res, r = core.result.Result.Ok res → _) := ⟨post.2.2.2.2, post.2.2.2.1⟩
+  refine ⟨?_, ?_⟩
+  · obtain ⟨r', hr, hiff, hnone⟩ := spec_ok_eq (passwd_find_exact passwd (some nm) none a)
+    rw [← hnouser nodig notmal nm hnm, hr]
+    constructor
+    · intro h; exact hnone.mp (by simpa using h)
+    · intro h
+      cases r' with
+      | none => rfl
+      | some e =>
+        obtain ⟨s, t, hl, he, m, _⟩ := (hiff e).mp rfl
+        exact absurd ⟨s, t, e, hl, he, m⟩ h
+  · intro res hres e hfirst
+    obtain ⟨_, _, _, _, _, _, _, _, hnamed, _⟩ := hok res hres
+    obtain ⟨nm', e', hnm', hfound, hu, hh, hg⟩ := hnamed nodig
+    have same : nm' = nm := Slice.ext _ _ (by rw [hnm', hnm])
+    subst same
+    rw [find_of_first passwd _ _ a e hfirst] at hfound
+    have : e = e' := by simpa using hfound
+    subst this
+    exact ⟨hu, hh, hg⟩
 
 /-- Proof of `TheGroupsAreIdsOnceAndBounded`. -/
 theorem the_groups_are_ids_once_and_bounded : TheGroupsAreIdsOnceAndBounded := by
   intro passwd group user ga strict ⟨a, b⟩
   refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
   intro r post res hres
-  obtain ⟨_, hhead, hnd, hlen, hu, hg, hall, _⟩ := post.2.2.2 res hres
+  obtain ⟨_, hhead, hnd, hlen, hu, hg, hall, _⟩ := post.2.2.2.1 res hres
   exact ⟨hhead, hnd, hlen, hu, hg, hall⟩
 
 /-- Proof of `WhereAGroupComesFrom`. -/
@@ -119,7 +187,7 @@ theorem where_a_group_comes_from : WhereAGroupComesFrom := by
   intro passwd group user ga strict ⟨a, b⟩
   refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
   intro r post res hres
-  obtain ⟨_, _, _, _, _, _, _, _, _, hgp, hsrc⟩ := post.2.2.2 res hres
+  obtain ⟨_, _, _, _, _, _, _, _, _, hgp, hsrc⟩ := post.2.2.2.1 res hres
   exact ⟨hgp, hsrc⟩
 
 /-- Proof of `TheRefusalsOfTheUserString`. -/

@@ -36,7 +36,7 @@ theorem member_groups_loop_spec (group who : Slice Std.U8) (gids0 : alloc.vec.Ve
     step*
     have below := ‹pos1 < group.len›
     have lt : pos1.val < group.length := by scalar_tac
-    step with line_at_spec group pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le, hfin_nl ⟩
+    step with line_at_spec group pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le, hfin_nl, hnonl ⟩
     step with group_line_spec group pos1 stop hline.1 hline.2.1 as ⟨ o, o_post ⟩
     have hps : pos1.val ≤ stop.val := hline.1
     have noovf : fin.val + 1 ≤ Std.Usize.max := by scalar_tac

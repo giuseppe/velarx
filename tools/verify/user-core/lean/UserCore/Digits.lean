@@ -199,4 +199,10 @@ theorem parse_id_spec : AnIdIsTheNumberWritten := by
     intro d
     exact absurd (b_post.mpr d) is
 
+/-- Two ids that are the written form of the same digits are the same id. -/
+theorem parsed_unique (s : List Std.U8) (a b : Std.U32) (ha : ParsedId s a) (hb : ParsedId s b) :
+    a = b := by
+  have : a.val = b.val := by rw [← ha.2.1, ← hb.2.1]
+  exact Std.UScalar.eq_of_val_eq this
+
 end UserCore
