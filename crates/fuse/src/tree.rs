@@ -47,7 +47,7 @@ pub struct FileRef {
     /// The index of the layer that has it, for the fetch of what the store
     /// lacks.
     pub layer: usize,
-    /// The image holds the content itself (`Tree::held`): nothing to
+    /// The image holds the content itself (`Tree::read_held`): nothing to
     /// fetch.
     pub inline: bool,
 }

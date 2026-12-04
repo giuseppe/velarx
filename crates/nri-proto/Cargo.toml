@@ -9,7 +9,6 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-build = "build.rs"
 
 # The messages of `pkg/api/api.proto` of containerd/nri as plain prost
 # structs, no service code (the calls are `velarx-ttrpc`'s).  It needs

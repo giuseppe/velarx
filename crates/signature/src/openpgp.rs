@@ -697,12 +697,7 @@ fn parse_keys(data: &[u8], keys: &mut Vec<Key>) -> Result<(), Error> {
             let mut binding: Option<Signature> = None;
             for raw in sigs {
                 if let Some(sig) = verified(&primary, raw, &[0x18], &data) {
-                    if binding
-                        .as_ref()
-                        .is_none_or(|b| sig.sub.created >= b.sub.created)
-                    {
-                        binding = Some(sig);
-                    }
+                    keep_newest(&mut binding, sig);
                 }
             }
             let Some(binding) = binding.filter(|_| has_self_sig) else {

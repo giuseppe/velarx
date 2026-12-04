@@ -860,12 +860,9 @@ impl Pool {
         let Ok(url) = reqwest::Url::parse(url) else {
             return;
         };
-        let (Some(host), true) = (url.host_str(), matches!(url.scheme(), "https" | "http")) else {
+        let (true, Some(cdn)) = (matches!(url.scheme(), "https" | "http"), authority_of(&url))
+        else {
             return;
-        };
-        let cdn = match url.port() {
-            Some(port) => format!("{host}:{port}"),
-            None => host.to_string(),
         };
         if cdn == registry.host {
             return;

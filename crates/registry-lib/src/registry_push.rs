@@ -67,9 +67,8 @@ fn digest_of(object: &Object) -> Result<Digest, PusherError> {
         })
 }
 
-/// What the registry answered, as the failure of the call: the one place
-/// where the class of an error of the registry client is decided.
-fn refused(_destination: &str, e: &ImageError) -> PusherError {
+/// What the registry answered, as the failure of the call.
+fn refused(e: &ImageError) -> PusherError {
     PusherError::Failed {
         failure: crate::registry_fetch::registry_failure(e),
     }
@@ -144,7 +143,7 @@ impl Pushing for RegistryPush {
         };
         for (index, object) in objects.iter().enumerate() {
             let digest = digest_of(object)?;
-            let fail = |e: ImageError| refused(&scope.destination, &e);
+            let fail = |e: ImageError| refused(&e);
             let have = if pool.blob_exists(&digest).await.map_err(fail)? {
                 Have::Present
             } else {
@@ -266,7 +265,7 @@ impl Pushing for RegistryPush {
             let said = put(name.clone()).await.map_err(|e| {
                 let unknown = unknown_blobs(&e);
                 if unknown.is_empty() {
-                    refused(&scope.destination, &e)
+                    refused(&e)
                 } else {
                     PusherError::ObjectsMissing { digests: unknown }
                 }
@@ -296,7 +295,7 @@ impl Pushing for RegistryPush {
                     accepted: false,
                     reason: Some(refusal_text(&e)),
                 }),
-                Err(e) => return Err(refused(&scope.destination, &e)),
+                Err(e) => return Err(refused(&e)),
             }
         } else {
             // (a name put by a tag, or by the digest itself, has the digest)

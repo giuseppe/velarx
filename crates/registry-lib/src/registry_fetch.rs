@@ -59,11 +59,11 @@ pub struct RegistryFetch {
     scratch: Arc<OwnedFd>,
 }
 
-fn failed(e: impl std::fmt::Display) -> FetcherError {
+pub(crate) fn failed(e: impl std::fmt::Display) -> FetcherError {
     FetcherError::failed(e.to_string())
 }
 
-fn bad(reason: impl Into<String>) -> FetcherError {
+pub(crate) fn bad(reason: impl Into<String>) -> FetcherError {
     FetcherError::InvalidArgument {
         reason: reason.into(),
     }
@@ -277,9 +277,7 @@ impl RegistryFetch {
         let repository = scope
             .source
             .as_deref()
-            .ok_or_else(|| FetcherError::InvalidArgument {
-                reason: "this scope names no repository".into(),
-            })?;
+            .ok_or_else(|| bad("this scope names no repository"))?;
         let mut kept = scope.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(w) = kept
             .get(WORKERS)
@@ -1089,8 +1087,11 @@ impl StagingFetcher for RegistryFetch {
             let (toc_z, ts_z) = self
                 .metadata(scope, (&pool, &host), layer, (&info, parts))
                 .await
-                .map_err(|e| FetcherError::InvalidArgument {
-                    reason: format!("layer {}: its table of contents: {e}", layer.digest),
+                .map_err(|e| {
+                    bad(format!(
+                        "layer {}: its table of contents: {e}",
+                        layer.digest
+                    ))
                 })?;
             // (the engine checks what it keeps against the descriptor, and
             // gives the error of a table it cannot use)
@@ -1155,12 +1156,11 @@ impl StagingFetcher for RegistryFetch {
                 files[w].positions.push(i as u32);
                 continue;
             }
-            let &at = indexed
-                .at
-                .get(key)
-                .ok_or_else(|| FetcherError::InvalidArgument {
-                    reason: format!("{key} is not a file of the layer's table of contents"),
-                })?;
+            let &at = indexed.at.get(key).ok_or_else(|| {
+                bad(format!(
+                    "{key} is not a file of the layer's table of contents"
+                ))
+            })?;
             let (_, name) = name_of(&indexed.toc.entries[at]).expect("indexed by its name");
             if staged(&layer.staging, key) {
                 present.push(i as u32);

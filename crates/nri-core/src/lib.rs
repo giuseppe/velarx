@@ -51,11 +51,6 @@
 //! is read from the update.  The policy (what the engine refuses of a
 //! plugin) is in the header of `policy`.
 //!
-//! NRI is on by default in `velarx-cri`: its socket is bound when the
-//! frontend starts, a missing directory of plugins is no error, and a
-//! socket that cannot be bound is a warning unless `--nri` was given.  That
-//! is the frontend's, not this crate's.
-//!
 //! The crate is not translated to Lean: `tools/verify/nri-model` is a
 //! model of its rules written by hand, and what it proves is proved of the
 //! model, not of this code.  The tests here restate the same rules

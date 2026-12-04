@@ -6,10 +6,8 @@
 
 use std::sync::Arc;
 
-use prost::Message;
 use velarx_ttrpc_core as framing;
 
-use crate::message::{Request, Response};
 use crate::{serve, Answer, BoxFuture, Call, Client, Handler, Mux};
 
 /// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
@@ -81,49 +79,4 @@ pub fn trunk(data: &[u8]) {
         let _ = raw.shutdown().await;
         mux.ended().await;
     });
-}
-
-/// A trunk that carries the call of a client: what the fuzz seeds are made
-/// of.
-pub fn seed_trunk(method: &str, payload: &[u8]) -> Vec<u8> {
-    let request = Request {
-        service: "s".into(),
-        method: method.into(),
-        payload: payload.to_vec(),
-        timeout_nano: 0,
-        metadata: vec![],
-    }
-    .encode_to_vec();
-    let head = framing::encode_head(&framing::Header {
-        len: request.len() as u32,
-        stream: 1,
-        kind: framing::KIND_REQUEST,
-        flags: 0,
-    });
-    let mut out = Vec::new();
-    out.extend(framing::encode_mux_head(1, head.len()).expect("small"));
-    out.extend(head);
-    out.extend(framing::encode_mux_head(1, request.len()).expect("small"));
-    out.extend(request);
-    out
-}
-
-/// A trunk that carries the answer to the first call of the client.
-pub fn seed_answer(payload: &[u8]) -> Vec<u8> {
-    let response = Response {
-        status: None,
-        payload: payload.to_vec(),
-    }
-    .encode_to_vec();
-    let head = framing::encode_head(&framing::Header {
-        len: response.len() as u32,
-        stream: 1,
-        kind: framing::KIND_RESPONSE,
-        flags: 0,
-    });
-    let mut out = Vec::new();
-    out.extend(framing::encode_mux_head(2, head.len() + response.len()).expect("small"));
-    out.extend(head);
-    out.extend(response);
-    out
 }

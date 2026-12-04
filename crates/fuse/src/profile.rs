@@ -21,6 +21,7 @@
 //! only for a run that looked up [`MIN_SAMPLE`] files or more, so that two
 //! kinds of runs of one image do not keep replacing each other's.
 
+use crate::Locked;
 use std::collections::HashSet;
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -280,7 +281,7 @@ impl Recording {
                 saver.save();
             });
         match spawned {
-            Ok(thread) => *this.saver.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread),
+            Ok(thread) => *this.saver.locked() = Some(thread),
             Err(_) => this.saved.store(true, Ordering::SeqCst),
         }
         this
@@ -291,8 +292,8 @@ impl Recording {
     /// for it (a process that confined the thread that calls this cannot
     /// write it itself, and may exit right after).
     pub fn finish(&self) {
-        self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let saver = self.saver.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.stop.locked().take();
+        let saver = self.saver.locked().take();
         if let Some(thread) = saver {
             let _ = thread.join();
         }
@@ -304,7 +305,7 @@ impl Recording {
         if self.saved.load(Ordering::Relaxed) {
             return;
         }
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.seen.locked();
         if seen.order.len() >= self.max || !is_digest(digest) || seen.set.contains(digest) {
             return;
         }
@@ -318,8 +319,8 @@ impl Recording {
         if self.saved.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.stop.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let noted = std::mem::take(&mut self.seen.lock().unwrap_or_else(|e| e.into_inner()).order);
+        self.stop.locked().take();
+        let noted = std::mem::take(&mut self.seen.locked().order);
         if noted.is_empty() {
             return;
         }

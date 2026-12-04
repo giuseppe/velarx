@@ -196,7 +196,7 @@ fn check_docker_scope(scope: &str) -> Result<(), String> {
             "invalid scope {scope:?}: the name of Docker Hub is docker.io, not index.docker.io"
         ));
     }
-    if scope != "default" && !host.contains(['.', ':']) && host != "localhost" {
+    if !host.contains(['.', ':']) && host != "localhost" {
         return Err(format!(
             "invalid scope {scope:?}: it has no registry host; write docker.io/NAME, or docker.io/library/NAME for an official image of Docker Hub"
         ));

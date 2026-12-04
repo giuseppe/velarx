@@ -312,17 +312,18 @@ impl RegistriesD {
         out
     }
 
+    /// The value `get` reads from the first namespace of the scopes of `r`
+    /// that sets it, else from the default namespace.
+    fn setting<T>(&self, r: &DockerRef, get: impl Fn(&Namespace) -> Option<T>) -> Option<T> {
+        Self::scopes(r)
+            .iter()
+            .find_map(|scope| self.docker.get(scope).and_then(&get))
+            .or_else(|| self.default_docker.as_ref().and_then(&get))
+    }
+
     /// The lookaside storage of `r` configured, if any.
     pub fn lookaside(&self, r: &DockerRef, write: bool) -> Option<String> {
-        for scope in Self::scopes(r) {
-            if let Some(top) = self.docker.get(&scope).and_then(|ns| ns.top_level(write)) {
-                return Some(top.to_string());
-            }
-        }
-        self.default_docker
-            .as_ref()
-            .and_then(|ns| ns.top_level(write))
-            .map(String::from)
+        self.setting(r, |ns| ns.top_level(write).map(String::from))
     }
 
     /// The URL of the lookaside storage of the repository of `r`: the one
@@ -349,35 +350,13 @@ impl RegistriesD {
     /// attachments are (the first namespace that sets it, as for the other
     /// keys).
     pub fn sigstore_attachments_write(&self, r: &DockerRef) -> WriteMode {
-        for scope in Self::scopes(r) {
-            if let Some(mode) = self
-                .docker
-                .get(&scope)
-                .and_then(|ns| ns.sigstore_attachments_write)
-            {
-                return mode;
-            }
-        }
-        self.default_docker
-            .as_ref()
-            .and_then(|ns| ns.sigstore_attachments_write)
+        self.setting(r, |ns| ns.sigstore_attachments_write)
             .unwrap_or_default()
     }
 
     /// Whether to look for sigstore attachments of `r`.
     pub fn use_sigstore_attachments(&self, r: &DockerRef) -> bool {
-        for scope in Self::scopes(r) {
-            if let Some(b) = self
-                .docker
-                .get(&scope)
-                .and_then(|ns| ns.use_sigstore_attachments)
-            {
-                return b;
-            }
-        }
-        self.default_docker
-            .as_ref()
-            .and_then(|ns| ns.use_sigstore_attachments)
+        self.setting(r, |ns| ns.use_sigstore_attachments)
             .unwrap_or(false)
     }
 }

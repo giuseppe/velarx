@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The fs-verity check of the files of an image when they are opened
-//!.  The store measured each file's fs-verity digest when its
+//! The fs-verity check of the files of an image when they are opened.
+//! The store measured each file's fs-verity digest when its
 //! content had just been checked against its digest, and recorded it; the
 //! daemon gives the monitor those of the files of its images.  A file of
 //! the store is served only when it has that fs-verity digest: the kernel
@@ -29,6 +29,7 @@
 //! after the check (THREAT-MODEL, the staging of a store without
 //! fs-verity).
 
+use crate::Locked;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::sync::Mutex;
@@ -117,13 +118,7 @@ impl Verity {
     /// Say in the debug log that the file `digest` of the store broke the
     /// chain (expected, found): once for each file.
     pub fn broken(&self, digest: &str, expected: &str, found: &str) {
-        if self.enforced
-            && self
-                .told
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(digest.to_string())
-        {
+        if self.enforced && self.told.locked().insert(digest.to_string()) {
             debug!(
                 "verity chain: BROKEN fuse object {} expected {expected} found {found}",
                 velarx_storage::Object::new(digest, false)

@@ -37,22 +37,8 @@ impl StorageLock {
         Self::path(staging.parent().unwrap_or(staging))
     }
 
-    fn open(path: &Path) -> io::Result<File> {
-        if let Some(dir) = path.parent() {
-            velarx_base::ipc::create_private_dirs(dir)?;
-        }
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-    }
-
     fn take(path: &Path, op: FlockOperation) -> io::Result<Option<Self>> {
-        let file = Self::open(path)?;
+        let file = locks::open_unlocked(path)?;
         match flock_retrying(&file, op) {
             Ok(()) => Ok(Some(Self {
                 _file: Held::new(file),
@@ -217,7 +203,7 @@ pub mod users {
             std::collections::hash_map::Entry::Occupied(_) if !again => return Ok(()),
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let file = StorageLock::open(e.key())?;
+                let file = locks::open_unlocked(e.key())?;
                 e.insert(file)
             }
         };
@@ -349,7 +335,7 @@ mod tests {
         // a program that uses the store: its lock taken between its fork and
         // its exec, on the one descriptor of the file it has, which the exec
         // keeps (closing one would let the lock go)
-        let kept = StorageLock::open(&users::path(d.path())).unwrap();
+        let kept = locks::open_unlocked(&users::path(d.path())).unwrap();
         let (ready_r, ready_w) = rustix::pipe::pipe().unwrap();
         let mut cmd = std::process::Command::new("sleep");
         cmd.arg("100");

@@ -2,31 +2,7 @@
 use super::*;
 use velarx_db::RecordState;
 
-/// The bytes of the files below `path`, links not followed (a link is a
-/// link: the copy of an image in the bundle may hold one to a directory of
-/// the host, or to itself).
-fn dir_size(path: &Path) -> u64 {
-    velarx_base::tree::usage(
-        path,
-        &velarx_base::tree::Measure {
-            lenient: true,
-            ..Default::default()
-        },
-    )
-    .map_or(0, |u| u.file_bytes.saturating_add(u.other_bytes))
-}
-
 impl ContainerService {
-    /// Calculate the size of a container's bundle directory
-    pub(super) fn calculate_container_size(&self, container_id: &str) -> u64 {
-        let bundle_path = self.bundle_dir(container_id);
-        if !bundle_path.exists() {
-            return 0;
-        }
-
-        dir_size(&bundle_path)
-    }
-
     /// Get container resource statistics
     pub async fn get_stats(&self, id: &str) -> ContainerResult<ContainerStats> {
         let container = self.db.get_container(id).await?;
@@ -238,19 +214,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_size_of_a_bundle_counts_its_files_and_links_and_follows_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let t = dir.path();
-        std::fs::create_dir_all(t.join("a/b")).unwrap();
-        std::fs::write(t.join("a/f"), "12345").unwrap();
-        std::fs::write(t.join("a/b/g"), "123").unwrap();
-        // (a link to a directory of the host, and to itself: a link of 4 bytes)
-        std::os::unix::fs::symlink("/usr", t.join("a/host")).unwrap();
-        assert_eq!(dir_size(t), 8 + 4);
-        assert_eq!(dir_size(&t.join("nothing")), 0);
-    }
-
-    #[test]
     fn network_counters_fail_loudly() {
         let dir = tempfile::tempdir().unwrap();
         // an ended process has none; a file that cannot be read is an error
@@ -263,25 +226,5 @@ mod tests {
         )
         .unwrap();
         assert!(read_net_dev(&dev).unwrap().contains_key("eth0"));
-    }
-
-    /// A link is a link: one to a directory of the host, or to its own
-    /// directory (the copy of an image in a bundle may hold either), adds
-    /// the size of the link and nothing of where it leads, and is not a loop.
-    #[test]
-    fn the_size_of_a_bundle_follows_no_link() {
-        let t = tempfile::tempdir().unwrap();
-        let (outside, bundle) = (t.path().join("outside"), t.path().join("bundle"));
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("big"), vec![0u8; 100_000]).unwrap();
-        std::fs::create_dir_all(bundle.join("d")).unwrap();
-        std::fs::write(bundle.join("d/f"), vec![0u8; 10]).unwrap();
-        std::os::unix::fs::symlink(&outside, bundle.join("d/out")).unwrap();
-        std::os::unix::fs::symlink(".", bundle.join("d/loop")).unwrap();
-        let size = dir_size(&bundle);
-        assert!(
-            (10..1000).contains(&size),
-            "10 bytes and two short links: {size}"
-        );
     }
 }

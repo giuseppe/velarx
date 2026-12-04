@@ -191,28 +191,15 @@ impl RegistryService {
         spawner: Arc<Spawner>,
         names: Arc<dyn Resolver>,
     ) -> Result<Arc<Self>, velarx_base::ids::IdsError> {
-        let service = Self::with_helpers((pull, push), Some(helpers), spawner)?;
-        let _ = service.names.set(names);
-        Ok(service)
-    }
-
-    /// The service of a process that runs the credential helpers itself
-    /// (`helpers` none: the process that pulls, which is not confined), or
-    /// through the runner it started before it confined itself.
-    pub fn with_helpers(
-        (pull, push): (PullConfig, PushConfig),
-        helpers: Option<Arc<HelperRunner>>,
-        spawner: Arc<Spawner>,
-    ) -> Result<Arc<Self>, velarx_base::ids::IdsError> {
         let mut client = RegistryClient::new()?;
-        if let Some(helpers) = helpers {
-            client.set_helper_runner(helpers);
-        }
+        client.set_helper_runner(helpers);
         client.set_min_speed(velarx_content::pull::min_speed(&pull));
         client.set_hints(velarx_registry::hints::HintStore::for_pull(
             pull.registry_hints,
         )?);
-        Self::with_client((pull, push), client, spawner)
+        let service = Self::with_client((pull, push), client, spawner)?;
+        let _ = service.names.set(names);
+        Ok(service)
     }
 
     /// The service with the registry client `client` (its registries, its

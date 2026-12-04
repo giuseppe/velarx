@@ -2,7 +2,7 @@
 //! The requests to the registries: the confined workers that make them
 //! (`pool`, `worker`, their protocol `proto` and their cgroup `cgroup`), the
 //! names they ask for (`resolve`, answered by the `runner`), the bodies of
-//! URLs (`url`), a login (`login`) and the requests of a push (`push`).
+//! URLs (`url`), a login (`login`) and the ranges of a blob (`ranges`).
 
 pub mod cgroup;
 pub mod login;

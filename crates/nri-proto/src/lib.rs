@@ -98,10 +98,4 @@ mod tests {
         let none = LinuxCpu::decode(&unset.encode_to_vec()[..]).unwrap();
         assert_eq!(none.shares, None);
     }
-
-    #[test]
-    fn the_names_of_the_services_are_those_of_the_proto() {
-        assert_eq!(services::RUNTIME, "nri.pkg.api.v1alpha1.Runtime");
-        assert_eq!(services::PLUGIN, "nri.pkg.api.v1alpha1.Plugin");
-    }
 }

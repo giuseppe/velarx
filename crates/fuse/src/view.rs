@@ -12,6 +12,7 @@
 //! attributes of the highest.
 
 use super::erofs_tree::Layer;
+use crate::Locked;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use velarx_storage::{TocEntry, TocEntryType};
@@ -98,7 +99,7 @@ impl ImageView {
     }
 
     fn parts(&self, id: usize) -> Option<(String, Vec<(usize, u64)>)> {
-        let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let nodes = self.nodes.locked();
         nodes.all.get(id).map(|m| (m.path.clone(), m.parts.clone()))
     }
 }
@@ -197,7 +198,7 @@ impl ImageTree for ImageView {
         }
         let key = (dir, name.to_string());
         {
-            let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+            let nodes = self.nodes.locked();
             if let Some(found) = nodes.by_name.get(&key) {
                 return *found;
             }
@@ -233,7 +234,7 @@ impl ImageTree for ImageView {
                 break;
             }
         }
-        let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut nodes = self.nodes.locked();
         let found = (!parts.is_empty()).then(|| {
             nodes.all.push(Merged {
                 path: if path.is_empty() {

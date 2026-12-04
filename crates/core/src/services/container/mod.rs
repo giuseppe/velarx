@@ -639,37 +639,6 @@ impl ContainerService {
         containers
     }
 
-    /// Prune (remove) all stopped containers
-    /// Returns the list of pruned container IDs and space reclaimed
-    pub async fn prune(self: &Arc<Self>) -> ContainerResult<(Vec<String>, u64)> {
-        let containers = self.db.list_containers(true).await?;
-        let mut pruned = Vec::new();
-        let mut space_reclaimed = 0u64;
-
-        for container in containers {
-            if container.state.has_ended() {
-                let size = self.calculate_container_size(&container.id);
-
-                match self.delete(&container.id, false).await {
-                    Ok(()) => {
-                        pruned.push(container.id.clone());
-                        space_reclaimed += size;
-                    }
-                    Err(e) => {
-                        warn!("Failed to prune container {}: {}", container.id, e);
-                    }
-                }
-            }
-        }
-
-        info!(
-            "Pruned {} stopped containers, reclaimed {} bytes",
-            pruned.len(),
-            space_reclaimed
-        );
-        Ok((pruned, space_reclaimed))
-    }
-
     pub async fn inspect(self: &Arc<Self>, id: &str) -> ContainerResult<ContainerRecord> {
         Ok(self.inspect_observed(id).await?.0)
     }

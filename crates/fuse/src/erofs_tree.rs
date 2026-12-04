@@ -52,14 +52,6 @@ const RECORD_TAIL: usize = 8 + 4;
 /// The bytes of an image or of an index: mapped, or read.
 pub type Bytes = Box<dyn AsRef<[u8]> + Send + Sync>;
 
-/// The image or index at `path`, mapped: opened as the monitor opens the
-/// images it mounts (`composefs::open_layer_image`, a name that is no
-/// symlink).
-pub fn map_file(path: &Path) -> io::Result<Bytes> {
-    let file = crate::composefs::open_layer_image(path)?;
-    Ok(Box::new(velarx_sys::mmap::map_file(&file)?))
-}
-
 /// The files of a layer, by digest, with their size.  Sorted and fixed in
 /// size, so that it is searched where it is mapped.  The digests are those of
 /// one algorithm, the one of the layer: its records are 44 bytes long for
@@ -94,10 +86,6 @@ pub fn write_index(alg: Algorithm, files: impl IntoIterator<Item = (Digest, u64,
 }
 
 impl Index {
-    pub fn open(path: &Path) -> io::Result<Self> {
-        Self::from_bytes(map_file(path)?)
-    }
-
     /// The index in the open file `file`, mapped.
     pub fn open_file(file: &std::fs::File) -> io::Result<Self> {
         Self::from_bytes(Box::new(velarx_sys::mmap::map_file(file)?))

@@ -42,13 +42,6 @@ impl MergedView {
     }
 }
 
-impl MergedView {
-    /// The merged tree, to write it as a directory.
-    pub fn tree(&self) -> &MergedTree {
-        &self.tree
-    }
-}
-
 impl ImageTree for MergedView {
     fn lookup(&self, dir: usize, name: &str) -> Option<usize> {
         if name.is_empty() || name == "." || name == ".." || name.contains('/') {

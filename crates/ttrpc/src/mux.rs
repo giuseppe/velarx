@@ -314,14 +314,20 @@ async fn read_trunk<R: AsyncRead + Unpin>(mut read: R, shared: Arc<Shared>) {
     shared.end(end);
 }
 
+/// What a failed read of the trunk is: the end of it, or an error.
+fn read_error(e: &std::io::Error) -> MuxError {
+    match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => MuxError::Closed,
+        _ => io_error(e),
+    }
+}
+
 /// Read frames until the trunk fails; always an error.
 async fn read_frames<R: AsyncRead + Unpin>(read: &mut R, shared: &Shared) -> MuxError {
     loop {
         let mut head = [0u8; framing::MUX_HEADER_LEN];
-        match read.read_exact(&mut head).await {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return MuxError::Closed,
-            Err(e) => return io_error(&e),
+        if let Err(e) = read.read_exact(&mut head).await {
+            return read_error(&e);
         }
         let (conn, len) = match framing::mux_head(&head) {
             framing::Mux::Ready { conn, len } => (conn, len),
@@ -333,10 +339,7 @@ async fn read_frames<R: AsyncRead + Unpin>(read: &mut R, shared: &Shared) -> Mux
         };
         let mut payload = vec![0u8; len];
         if let Err(e) = read.read_exact(&mut payload).await {
-            return match e.kind() {
-                std::io::ErrorKind::UnexpectedEof => MuxError::Closed,
-                _ => io_error(&e),
-            };
+            return read_error(&e);
         }
         let queue = shared
             .conns

@@ -17,6 +17,7 @@
 //! keeps are bounded as an image's entries are ([`MAX_NODES`]).
 
 use crate::view::{ImageTree, ViewNode};
+use crate::Locked;
 use rustix::fs::FileType;
 use std::collections::HashMap;
 use std::fs::File;
@@ -97,7 +98,7 @@ impl MountedImage {
     }
 
     fn path(&self, id: usize) -> Option<Arc<str>> {
-        let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let nodes = self.nodes.locked();
         nodes.paths.get(id).cloned()
     }
 
@@ -165,7 +166,7 @@ impl ImageTree for MountedImage {
             return None;
         }
         let path = {
-            let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+            let nodes = self.nodes.locked();
             let parent = nodes.paths.get(dir)?;
             if parent.is_empty() {
                 name.to_string()
@@ -173,22 +174,11 @@ impl ImageTree for MountedImage {
                 format!("{parent}/{name}")
             }
         };
-        if let Some(id) = self
-            .nodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_path
-            .get(path.as_str())
-        {
+        if let Some(id) = self.nodes.locked().by_path.get(path.as_str()) {
             return Some(*id);
         }
         match open_in(self.root.as_fd(), &path, Beneath::Path) {
-            Ok(_) => self
-                .nodes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .intern(path)
-                .ok(),
+            Ok(_) => self.nodes.locked().intern(path).ok(),
             Err(_) => None,
         }
     }
@@ -202,7 +192,7 @@ impl ImageTree for MountedImage {
             .collect();
         names.sort();
         let parent = self.path(dir).unwrap_or_else(|| "".into());
-        let mut nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut nodes = self.nodes.locked();
         names
             .into_iter()
             .map(|n| {
@@ -273,7 +263,7 @@ impl ImageTree for MountedImage {
     /// device is refused without a wait.
     fn open_content(&self, node: &ViewNode) -> Option<io::Result<File>> {
         let path = {
-            let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+            let nodes = self.nodes.locked();
             let id = nodes.by_path.get(node.entry.name.as_str())?;
             nodes.paths.get(*id)?.clone()
         };

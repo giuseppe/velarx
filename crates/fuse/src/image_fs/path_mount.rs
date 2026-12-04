@@ -4,6 +4,7 @@
 //! the detached mounts of the image server need.
 
 use super::*;
+use crate::Locked;
 
 pub(super) struct Mounted {
     path: PathBuf,
@@ -88,7 +89,7 @@ impl ImageMounts {
             Some(t) => format!("{key}-{t:?}"),
             None => key,
         };
-        let mut mounts = self.mounts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mounts = self.mounts.locked();
         if let Some(m) = mounts.get(&key) {
             return Ok(m.path.clone());
         }
@@ -99,15 +100,11 @@ impl ImageMounts {
 
     /// Unmount everything.
     pub(super) fn unmount_all(&self) {
-        let recording = self
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let recording = self.recording.locked().take();
         if let Some(recording) = recording {
             recording.save();
         }
-        let mut mounts = self.mounts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mounts = self.mounts.locked();
         for (_, m) in mounts.drain() {
             // a plain unmount fails while something still holds the file
             // system: detach it

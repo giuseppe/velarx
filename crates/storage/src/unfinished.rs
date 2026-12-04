@@ -33,19 +33,23 @@ impl TempLock {
 }
 
 /// Open `path` for reading and take the exclusive lock without waiting;
-/// `None` when someone holds it.
+/// `None` when someone holds it or the file is gone.
 fn try_lock(path: &Path) -> io::Result<Option<File>> {
     try_lock_at(rustix::fs::CWD, path)
 }
 
 /// [`try_lock`] of the name `name` in the directory `dir`.
 fn try_lock_at(dir: BorrowedFd<'_>, name: &Path) -> io::Result<Option<File>> {
-    let fd = rustix::fs::openat(
+    let fd = match rustix::fs::openat(
         dir,
         name,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    )?;
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     match velarx_sys::flock::flock_exclusive(
         File::from(fd),
         FlockOperation::NonBlockingLockExclusive,
@@ -82,7 +86,6 @@ pub fn create_locked(
             // taken by the collection that found it, or gone: it was not
             // locked yet
             Ok(None) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
@@ -119,7 +122,6 @@ pub fn create_locked_at(
                 return Ok((made, name, TempLock { file }))
             }
             Ok(Some(_)) | Ok(None) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
@@ -135,21 +137,14 @@ fn still_named(locked: &File, made: &File) -> io::Result<bool> {
 /// Whether the temporary file `path` has no writer: its lock is free (a
 /// file that is gone has none to take, and is not reported).
 pub fn is_abandoned(path: &Path) -> io::Result<bool> {
-    match try_lock(path) {
-        Ok(found) => Ok(found.is_some()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
+    Ok(try_lock(path)?.is_some())
 }
 
 /// Remove the temporary file `path` if no writer holds its lock: the bytes
 /// freed, `None` when a writer holds it (or it is gone).
 pub fn remove_abandoned(path: &Path) -> io::Result<Option<u64>> {
-    let file = match try_lock(path) {
-        Ok(Some(file)) => file,
-        Ok(None) => return Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+    let Some(file) = try_lock(path)? else {
+        return Ok(None);
     };
     // (removed while the lock is held: a writer that opened it after this
     // sees it taken)

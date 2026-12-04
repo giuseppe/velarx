@@ -138,12 +138,6 @@ impl ContainerService {
     }
 
     /// Stop a container: its stop signal, then SIGKILL after `timeout`
-    /// seconds.
-    pub async fn stop(self: &Arc<Self>, id: &str, timeout: u32) -> ContainerResult<()> {
-        self.stop_with(id, Some(timeout)).await
-    }
-
-    /// Stop a container: its stop signal, then SIGKILL after `timeout`
     /// seconds, by default its stop timeout.  Returns once it exited.
     pub async fn stop_with(
         self: &Arc<Self>,
@@ -495,20 +489,9 @@ impl ContainerService {
         }
     }
 
-    pub async fn restart(self: &Arc<Self>, id: &str, timeout: u32) -> ContainerResult<()> {
-        self.restart_with(id, Some(timeout)).await
-    }
-
-    pub async fn restart_with(
-        self: &Arc<Self>,
-        id: &str,
-        timeout: Option<u32>,
-    ) -> ContainerResult<()> {
-        self.restart_checking(id, timeout, &StartCheck::Engine)
-            .await
-    }
-
-    /// [`Self::restart_with`] for the start `check` says.
+    /// Restart a container: stop it (its stop signal, then SIGKILL after
+    /// `timeout` seconds, by default its stop timeout) and start it, the
+    /// start checked as `check` says.
     pub async fn restart_checking(
         self: &Arc<Self>,
         id: &str,

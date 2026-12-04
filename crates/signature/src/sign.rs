@@ -131,7 +131,7 @@ pub fn payload(kind: &str, digest: &str, reference: &str, creator: &str, now: i6
 struct Envelope {
     kdf: Kdf,
     cipher: Cipher,
-    #[serde(with = "b64")]
+    #[serde(with = "crate::sigstore::b64")]
     ciphertext: Vec<u8>,
 }
 
@@ -139,7 +139,7 @@ struct Envelope {
 struct Kdf {
     name: String,
     params: ScryptParams,
-    #[serde(with = "b64")]
+    #[serde(with = "crate::sigstore::b64")]
     salt: Vec<u8>,
 }
 
@@ -154,24 +154,8 @@ struct ScryptParams {
 #[derive(serde::Deserialize, serde::Serialize)]
 struct Cipher {
     name: String,
-    #[serde(with = "b64")]
+    #[serde(with = "crate::sigstore::b64")]
     nonce: Vec<u8>,
-}
-
-mod b64 {
-    use base64::Engine;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(v))
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        let s = String::deserialize(d)?;
-        base64::engine::general_purpose::STANDARD
-            .decode(s.as_bytes())
-            .map_err(serde::de::Error::custom)
-    }
 }
 
 /// The DER of the PKCS#8 key sealed in `pem`.

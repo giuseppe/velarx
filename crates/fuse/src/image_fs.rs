@@ -9,6 +9,7 @@
 use super::idtranslate::IdTranslate;
 use super::tree::{unix_parts, Attr, Tree};
 use super::{FuseError, FuseResult, LazyFileFetcher};
+use crate::Locked;
 use fuser::{
     consts, FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyData, ReplyDirectory,
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyXattr, Request,
@@ -267,7 +268,7 @@ impl Shared {
     /// Start the I/O threads if they are not: from the thread of the
     /// session, which is confined, so that they have its confinement.
     fn start_io(&self) {
-        let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut io = self.io.locked();
         if io.is_none() {
             let count = std::thread::available_parallelism()
                 .map_or(4, |n| n.get())
@@ -289,7 +290,7 @@ impl Shared {
 
     /// Run `job` on an I/O thread, here when there is none.
     fn on_io_thread(&self, job: Job) {
-        let job = match self.io.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let job = match self.io.locked().as_ref() {
             Some(tx) => match tx.send(job) {
                 Ok(()) => return,
                 Err(mpsc::SendError(job)) => job,
@@ -418,7 +419,7 @@ impl Shared {
         // unconfined fetch thread: they are made here, on a confined one)
         self.start_io();
         {
-            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waiting = self.waiting.locked();
             if let Some(list) = waiting.get_mut(digest) {
                 list.push(waiter);
                 return;
@@ -427,29 +428,15 @@ impl Shared {
         }
         // (queued before the job exists, which finds it there)
         self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .push((digest.to_string(), layer.to_string()));
         let this = self.clone();
         let job: Job = Box::new(move || this.fetch_queued());
-        let sent = self
-            .jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|tx| tx.send(job));
+        let sent = self.jobs.locked().as_ref().map(|tx| tx.send(job));
         if !matches!(sent, Some(Ok(()))) {
             // No thread to run it: nobody may wait for ever.
-            self.queue
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(d, _)| d != digest);
-            let list = self
-                .waiting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(digest)
-                .unwrap_or_default();
+            self.queue.locked().retain(|(d, _)| d != digest);
+            let list = self.waiting.locked().remove(digest).unwrap_or_default();
             for w in list {
                 w(Err(libc::EIO));
             }
@@ -466,7 +453,7 @@ impl Shared {
             return;
         };
         let (layer, digests) = {
-            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let mut queue = self.queue.locked();
             let Some((_, layer)) = queue.first().cloned() else {
                 return;
             };
@@ -486,12 +473,7 @@ impl Shared {
                 error!("Lazy fetch of {} failed: {}", digest, e);
                 libc::EIO
             });
-            let list = self
-                .waiting
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&digest)
-                .unwrap_or_default();
+            let list = self.waiting.locked().remove(&digest).unwrap_or_default();
             // (what they do with the file, measure it, read it and answer,
             // is the confined I/O threads' work, not this thread's)
             for w in list {
@@ -503,11 +485,7 @@ impl Shared {
 
     /// The handle `fh`.
     fn handle(&self, fh: u64) -> Option<Arc<Handle>> {
-        self.handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&fh)
-            .cloned()
+        self.handles.locked().get(&fh).cloned()
     }
 
     fn add_handle(
@@ -520,20 +498,17 @@ impl Shared {
         backing: Option<Arc<fuser::BackingId>>,
     ) -> u64 {
         let fh = self.next_fh.fetch_add(1, Ordering::Relaxed);
-        self.handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                fh,
-                Arc::new(Handle {
-                    digest: digest.to_string(),
-                    size,
-                    layer: layer.to_string(),
-                    local: Mutex::new(file.map(Arc::new)),
-                    ino,
-                    backing,
-                }),
-            );
+        self.handles.locked().insert(
+            fh,
+            Arc::new(Handle {
+                digest: digest.to_string(),
+                size,
+                layer: layer.to_string(),
+                local: Mutex::new(file.map(Arc::new)),
+                ino,
+                backing,
+            }),
+        );
         fh
     }
 }
@@ -581,7 +556,7 @@ impl Shared {
             return reply.opened(fh, consts::FOPEN_KEEP_CACHE);
         };
         if self.passthrough.load(Ordering::Relaxed) {
-            let mut inodes = self.inodes.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inodes = self.inodes.locked();
             let io = inodes.entry(ino).or_default();
             if io.served == 0 {
                 let backing = match io.backing.upgrade() {
@@ -619,27 +594,17 @@ impl Shared {
         size: u64,
         file: Option<File>,
     ) -> u64 {
-        self.inodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(ino)
-            .or_default()
-            .served += 1;
+        self.inodes.locked().entry(ino).or_default().served += 1;
         self.add_handle(ino, digest, layer, size, file, None)
     }
 
     /// Forget the handle `fh` (the backing file of the inode goes with its
     /// last passthrough handle).
     fn release(&self, fh: u64) {
-        let Some(h) = self
-            .handles
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&fh)
-        else {
+        let Some(h) = self.handles.locked().remove(&fh) else {
             return;
         };
-        let mut inodes = self.inodes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inodes = self.inodes.locked();
         if let Some(io) = inodes.get_mut(&h.ino) {
             if h.backing.is_none() {
                 io.served = io.served.saturating_sub(1);
@@ -654,11 +619,7 @@ impl Shared {
     /// Read `size` bytes at `offset` of the file of `handle`, waiting for
     /// its fetch if it is not there yet.
     fn read(self: &Arc<Self>, handle: &Arc<Handle>, offset: u64, size: u32, reply: ReplyData) {
-        let have = handle
-            .local
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let have = handle.local.locked().clone();
         if let Some(file) = have {
             return read_into(&file, offset, size, handle.size, reply);
         }
@@ -669,7 +630,7 @@ impl Shared {
         };
         if let Some(file) = local {
             let file = Arc::new(file);
-            *handle.local.lock().unwrap_or_else(|e| e.into_inner()) = Some(file.clone());
+            *handle.local.locked() = Some(file.clone());
             return read_into(&file, offset, size, handle.size, reply);
         }
         let h = handle.clone();
@@ -683,7 +644,7 @@ impl Shared {
                     .and_then(|file| waiter.fetched(&h.digest, &file, h.size).map(|()| file))
                 {
                     Ok(file) => {
-                        *h.local.lock().unwrap_or_else(|e| e.into_inner()) = Some(file.clone());
+                        *h.local.locked() = Some(file.clone());
                         read_into(&file, offset, size, h.size, reply);
                     }
                     Err(e) => reply.error(e),
@@ -788,7 +749,7 @@ impl Filesystem for ImageFs {
                 Ok(target) => reply.data(&target),
                 Err(e) => {
                     warn!("readlink of {ino}: {e}");
-                    reply.error(e.raw_os_error().unwrap_or(libc::EIO));
+                    reply.error(errno_of(&e));
                 }
             },
             Some(_) => reply.error(libc::EINVAL),
@@ -850,7 +811,7 @@ impl Filesystem for ImageFs {
             };
             return match self.tree.read_held(ino, offset, size as usize) {
                 Some(Ok(data)) => reply.data(&data),
-                Some(Err(e)) => reply.error(e.raw_os_error().unwrap_or(libc::EIO)),
+                Some(Err(e)) => reply.error(errno_of(&e)),
                 None => reply.error(libc::ENOENT),
             };
         }
@@ -912,7 +873,7 @@ impl Filesystem for ImageFs {
             Ok(()) => reply.ok(),
             Err(e) => {
                 warn!("readdir of {ino}: {e}");
-                reply.error(e.raw_os_error().unwrap_or(libc::EIO));
+                reply.error(errno_of(&e));
             }
         }
     }
@@ -1016,29 +977,29 @@ impl ImageMounts {
     /// The sessions mounted from now on confine their threads with
     /// `confine` before they serve.
     pub fn set_confinement(&self, confine: Confine) {
-        *self.confine.lock().unwrap_or_else(|e| e.into_inner()) = Some(confine);
+        *self.confine.locked() = Some(confine);
     }
 
     /// The trees mapped from now on (`mount_tree_detached`) note the files looked up
     /// in `recording`.
     pub fn set_recording(&self, recording: Arc<super::profile::Recording>) {
-        *self.recording.lock().unwrap_or_else(|e| e.into_inner()) = Some(recording);
+        *self.recording.locked() = Some(recording);
     }
 
     /// The trees mapped from now on (`mount_tree_detached`) wait at the lookup of a
     /// file until it is in the store or in `files`.
     pub fn set_staging(&self, files: Arc<FileStore>) {
-        *self.staging.lock().unwrap_or_else(|e| e.into_inner()) = Some(files);
+        *self.staging.locked() = Some(files);
     }
 
     pub fn set_lazy_fetcher(&self, fetcher: Arc<dyn LazyFileFetcher>) {
-        *self.fetcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetcher);
+        *self.fetcher.locked() = Some(fetcher);
     }
 
     /// The fs-verity digests the files of the mounts made from now on must
     /// have.
     pub fn set_verity(&self, verity: Arc<super::verity::Verity>) {
-        *self.verity.lock().unwrap_or_else(|e| e.into_inner()) = verity;
+        *self.verity.locked() = verity;
     }
 
     /// The thread that serves `session` of `fs`, once it has confined itself
@@ -1051,11 +1012,7 @@ impl ImageMounts {
         shown: &str,
     ) -> FuseResult<std::thread::JoinHandle<fuser::Session<ImageFs>>> {
         let read = read_dirs(&shared.store, shared.staging.get().map(|f| &**f));
-        let confine = self
-            .confine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let confine = self.confine.locked().clone();
         let mut session = session;
         match std::os::fd::AsFd::as_fd(&session).try_clone_to_owned() {
             Ok(dev) => {
@@ -1121,10 +1078,7 @@ impl ImageMounts {
         };
         let session = fuser::Session::from_fd(fs, dev, acl);
         let thread = self.run_session(session, shared, "the image")?;
-        self.detached
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(thread);
+        self.detached.locked().push(thread);
         Ok(mount)
     }
 
@@ -1132,19 +1086,11 @@ impl ImageMounts {
     /// itself (`set_confinement`; none set: nothing is done): for a process
     /// whose other threads do no more than wait once its mounts are made.
     pub fn confine_caller(&self) -> std::io::Result<()> {
-        let confine = self
-            .confine
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let confine = self.confine.locked().clone();
         let Some(confine) = confine else {
             return Ok(());
         };
-        let staging = self
-            .staging
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let staging = self.staging.locked().clone();
         confine(&read_dirs(&self.store, staging.as_deref()))
     }
 
@@ -1152,15 +1098,11 @@ impl ImageMounts {
     /// startup profile, if one is noted, is saved by the thread that was made
     /// for it (the caller may be confined and unable to write it).
     pub fn wait_detached(&self) {
-        let threads = std::mem::take(&mut *self.detached.lock().unwrap_or_else(|e| e.into_inner()));
+        let threads = std::mem::take(&mut *self.detached.locked());
         for t in threads {
             drop(t.join());
         }
-        let recording = self
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let recording = self.recording.locked().take();
         if let Some(recording) = recording {
             recording.finish();
         }
@@ -1181,30 +1123,14 @@ impl ImageMounts {
             tree,
             layers,
             self.store.clone(),
-            self.fetcher
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            self.fetcher.locked().clone(),
             translate.cloned(),
-            self.verity
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            self.verity.locked().clone(),
         );
-        if let Some(files) = self
-            .staging
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
+        if let Some(files) = self.staging.locked().clone() {
             let _ = fs.shared.staging.set(files);
         }
-        if let Some(recording) = self
-            .recording
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-        {
+        if let Some(recording) = self.recording.locked().clone() {
             let _ = fs.shared.recording.set(recording);
         }
         Ok(fs)

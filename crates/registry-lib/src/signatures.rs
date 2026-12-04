@@ -24,15 +24,7 @@ const MAX_ATTACHMENTS: usize = 128;
 /// The longest tag a registry takes.
 const MAX_TAG: usize = 128;
 
-fn failed(e: impl std::fmt::Display) -> FetcherError {
-    FetcherError::failed(e.to_string())
-}
-
-fn bad(reason: impl Into<String>) -> FetcherError {
-    FetcherError::InvalidArgument {
-        reason: reason.into(),
-    }
-}
+use crate::registry_fetch::{bad, failed};
 
 /// The signatures found so far, as the base64 of their blobs, and what is
 /// left of the bytes they may take: the lookaside storage and the cosign tag
@@ -61,10 +53,6 @@ impl Found {
             referrer_budget: max / 4 - max / 64,
             registry_from: 0,
         }
-    }
-
-    fn add(&mut self, blob: &[u8]) -> Result<(), FetcherError> {
-        self.take(blob, false)
     }
 
     /// `blob` is a signature of a referrer, whose own budget it takes, or
@@ -152,7 +140,7 @@ async fn lookaside(
         if got.is_none() {
             return Ok(());
         }
-        found.add(&blob)?;
+        found.take(&blob, false)?;
     }
     Err(failed(format!(
         "the signature storage has more than {} signatures of {digest}",

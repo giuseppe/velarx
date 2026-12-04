@@ -121,7 +121,13 @@ impl Signature {
     }
 }
 
-mod b64 {
+fn annotation<'a>(sig: &'a Sigstore, name: &str) -> Result<&'a String, Error> {
+    sig.annotations
+        .get(name)
+        .ok_or_else(|| Error(format!("missing {name} annotation")))
+}
+
+pub(crate) mod b64 {
     use base64::Engine;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -375,10 +381,7 @@ impl TrustRoot {
     /// `now`: seconds since the epoch, for a PKI certificate.
     pub fn verify(&self, sig: &Sigstore, now: i64) -> Result<Payload, Error> {
         self.check()?;
-        let b64sig = sig
-            .annotations
-            .get(SIGNATURE_ANNOTATION)
-            .ok_or_else(|| Error(format!("missing {SIGNATURE_ANNOTATION} annotation")))?;
+        let b64sig = annotation(sig, SIGNATURE_ANNOTATION)?;
         let raw_sig = base64::engine::general_purpose::STANDARD
             .decode(b64sig.as_bytes())
             .map_err(|_| Error("the signature is not base64".into()))?;
@@ -386,10 +389,7 @@ impl TrustRoot {
             if self.rekor_keys.is_empty() {
                 self.public_keys.clone()
             } else {
-                let set = sig
-                    .annotations
-                    .get(SET_ANNOTATION)
-                    .ok_or_else(|| Error(format!("missing {SET_ANNOTATION} annotation")))?;
+                let set = annotation(sig, SET_ANNOTATION)?;
                 let mut why = Vec::new();
                 let mut found = None;
                 for k in &self.public_keys {
@@ -419,14 +419,8 @@ impl TrustRoot {
                 }
             }
         } else if let Some(f) = &self.fulcio {
-            let set = sig
-                .annotations
-                .get(SET_ANNOTATION)
-                .ok_or_else(|| Error(format!("missing {SET_ANNOTATION} annotation")))?;
-            let cert_pem = sig
-                .annotations
-                .get(CERTIFICATE_ANNOTATION)
-                .ok_or_else(|| Error(format!("missing {CERTIFICATE_ANNOTATION} annotation")))?;
+            let set = annotation(sig, SET_ANNOTATION)?;
+            let cert_pem = annotation(sig, CERTIFICATE_ANNOTATION)?;
             let (_, cert_der) = pem_one(cert_pem.as_bytes())?;
             let time = verify_rekor_set(
                 &self.rekor_keys,
@@ -438,10 +432,7 @@ impl TrustRoot {
             let chain = sig.annotations.get(CHAIN_ANNOTATION);
             vec![f.verify_certificate(time, cert_pem.as_bytes(), chain.map(|c| c.as_bytes()))?]
         } else if let Some(p) = &self.pki {
-            let cert_pem = sig
-                .annotations
-                .get(CERTIFICATE_ANNOTATION)
-                .ok_or_else(|| Error(format!("missing {CERTIFICATE_ANNOTATION} annotation")))?;
+            let cert_pem = annotation(sig, CERTIFICATE_ANNOTATION)?;
             let chain = sig.annotations.get(CHAIN_ANNOTATION);
             vec![p.verify_certificate(now, cert_pem.as_bytes(), chain.map(|c| c.as_bytes()))?]
         } else {
