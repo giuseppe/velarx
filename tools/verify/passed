@@ -1,2 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-# crate, then the git tree of crates/CRATE at its last passing run (written by run)
+# crate, then its key (tools/verify/key) at its last passing run (written by run)
+lazy-core cf845df47e6bf4587efb0b53ba3ebd3758df9d2f
+mount-core 613c39a502800255b8ca6908ec2b01b570015e29
