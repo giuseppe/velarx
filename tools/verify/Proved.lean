@@ -26,7 +26,7 @@
 -- line, "all N claims of M are proved", is the one ./run checks.
 --
 -- `@[not_a_claim]` marks a `Prop` of Spec.lean that the claims take as a
--- hypothesis (the 64-bit machine of bpf-core and lazy-core) and that is
+-- hypothesis (the 64-bit machine of bpf-core and lazy-core, the growing weight of limit-core) and that is
 -- not itself claimed.  A `Prop` of Spec.lean with neither a proof nor the
 -- mark fails the run: a claim cannot be skipped by the way it is written
 -- (`abbrev`, `private`, a namespace, an attribute).

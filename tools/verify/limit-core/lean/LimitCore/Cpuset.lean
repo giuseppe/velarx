@@ -9,7 +9,6 @@
 --    a machine integer is.
 import LimitCore.Segments
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
-set_option linter.unusedSimpArgs false
 namespace LimitCore
 
 
@@ -243,7 +242,7 @@ theorem set_bits3_spec (b a : Std.Usize) (mask : Std.Array Std.U8 1024#usize)
           by_cases hx2 : x % 8 = i.val
           · have : x = n0.val := by omega
             subst this
-            simp only [hx2, or_true, true_iff, hx2]
+            simp only [or_true, true_iff, hx2]
             right; constructor <;> scalar_tac
           · have : x ≠ n0.val := fun h => hx2 (by rw [h, i_post])
             simp only [hx2, or_false]
@@ -266,7 +265,7 @@ theorem set_bits3_spec (b a : Std.Usize) (mask : Std.Array Std.U8 1024#usize)
       refine ⟨fun n hn => ?_, h4⟩
       rw [h3 n hn]
       have : n0.val = b.val + 1 := by scalar_tac
-      constructor <;> rintro (h | ⟨x, y⟩) <;> first | exact Or.inl h | (right; constructor <;> omega) | (exact Or.inr ⟨by omega, by omega⟩)
+      constructor <;> rintro (h | ⟨x, y⟩) <;> first | exact Or.inl h | (right; constructor <;> omega)
   · refine ⟨le_refl _, by scalar_tac, fun n hn => ?_, fun _ _ => rfl⟩
     simp only
     constructor
@@ -317,7 +316,7 @@ theorem set_bits4_spec (b a : Std.Usize) (mask : Std.Array Std.U8 1024#usize)
           by_cases hx2 : x % 8 = i.val
           · have : x = n0.val := by omega
             subst this
-            simp only [hx2, or_true, true_iff, hx2]
+            simp only [or_true, true_iff, hx2]
             right; constructor <;> scalar_tac
           · have : x ≠ n0.val := fun h => hx2 (by rw [h, i_post])
             simp only [hx2, or_false]
@@ -340,7 +339,7 @@ theorem set_bits4_spec (b a : Std.Usize) (mask : Std.Array Std.U8 1024#usize)
       refine ⟨fun n hn => ?_, h4⟩
       rw [h3 n hn]
       have : n0.val = b.val + 1 := by scalar_tac
-      constructor <;> rintro (h | ⟨x, y⟩) <;> first | exact Or.inl h | (right; constructor <;> omega) | (exact Or.inr ⟨by omega, by omega⟩)
+      constructor <;> rintro (h | ⟨x, y⟩) <;> first | exact Or.inl h | (right; constructor <;> omega)
   · refine ⟨le_refl _, by scalar_tac, fun n hn => ?_, fun _ _ => rfl⟩
     simp only
     constructor
@@ -391,7 +390,7 @@ theorem set_bits5_spec (b a : Std.Usize) (mask : Std.Array Std.U8 1024#usize)
           by_cases hx2 : x % 8 = i.val
           · have : x = n0.val := by omega
             subst this
-            simp only [hx2, or_true, true_iff, hx2]
+            simp only [or_true, true_iff, hx2]
             right; constructor <;> scalar_tac
           · have : x ≠ n0.val := fun h => hx2 (by rw [h, i_post])
             simp only [hx2, or_false]
@@ -414,7 +413,7 @@ theorem set_bits5_spec (b a : Std.Usize) (mask : Std.Array Std.U8 1024#usize)
       refine ⟨fun n hn => ?_, h4⟩
       rw [h3 n hn]
       have : n0.val = b.val + 1 := by scalar_tac
-      constructor <;> rintro (h | ⟨x, y⟩) <;> first | exact Or.inl h | (right; constructor <;> omega) | (exact Or.inr ⟨by omega, by omega⟩)
+      constructor <;> rintro (h | ⟨x, y⟩) <;> first | exact Or.inl h | (right; constructor <;> omega)
   · refine ⟨le_refl _, by scalar_tac, fun n hn => ?_, fun _ _ => rfl⟩
     simp only
     constructor
@@ -771,16 +770,16 @@ theorem body_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usiz
               have hi4 : i4.val = e.val := by simp at ne; scalar_tac
               by_cases d0 : d = 0#usize
               · simp only [d0, ↓reduceIte]; reject_part
-              · simp only [d0, Bool.false_eq_true, ↓reduceIte]
+              · simp only [d0, ↓reduceIte]
                 by_cases db0 : db = 0#usize
                 · simp only [db0, ↓reduceIte]; reject_part
-                · simp only [db0, Bool.false_eq_true, ↓reduceIte]
+                · simp only [db0, ↓reduceIte]
                   by_cases ab : a > b
                   · simp only [ab, ↓reduceIte]; reject_part
-                  · simp only [ab, Bool.false_eq_true, ↓reduceIte]
+                  · simp only [ab, ↓reduceIte]
                     by_cases bm : b ≥ MAX_CPUS
                     · simp only [bm, ↓reduceIte]; reject_part
-                    · simp only [bm, Bool.false_eq_true, ↓reduceIte]
+                    · simp only [bm, ↓reduceIte]
                       have hbm : b.val < 8192 := by simp [MAX_CPUS] at bm; scalar_tac
                       have hab : a.val ≤ b.val := by scalar_tac
                       have hp1 : pos.val < i1.val := by
@@ -798,24 +797,24 @@ theorem body_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usiz
                       step with set_bits3_spec b a mask (by scalar_tac) hbm as ⟨mask1, m1, m2⟩
                       exact accept_tail list mask0 mask mask1 used pos e a b hlen hi hlt (by scalar_tac)
                         hpart hnames hab hbm m1 m2
-          · simp only [dash, Bool.false_eq_true, ↓reduceIte]
+          · simp only [dash, ↓reduceIte]
             by_cases ne : (i1 != e) = true
             · simp only [ne, ↓reduceIte]; reject_part
             · exfalso; simp at ne; scalar_tac
-        · simp only [lt1, Bool.false_eq_true, ↓reduceIte]
+        · simp only [lt1, ↓reduceIte]
           by_cases ne : (i1 != e) = true
           · simp only [ne, ↓reduceIte]; reject_part
           · simp only [ne, Bool.false_eq_true, ↓reduceIte]
             have hi1e : i1.val = e.val := by simp at ne; scalar_tac
             by_cases d0 : d = 0#usize
             · simp only [d0, ↓reduceIte]; reject_part
-            · simp only [d0, Bool.false_eq_true, ↓reduceIte]
+            · simp only [d0, ↓reduceIte]
               by_cases aa : a > a
               · simp only [aa, ↓reduceIte]; reject_part
-              · simp only [aa, Bool.false_eq_true, ↓reduceIte]
+              · simp only [aa, ↓reduceIte]
                 by_cases am : a ≥ MAX_CPUS
                 · simp only [am, ↓reduceIte]; reject_part
-                · simp only [am, Bool.false_eq_true, ↓reduceIte]
+                · simp only [am, ↓reduceIte]
                   have ham : a.val < 8192 := by simp [MAX_CPUS] at am; scalar_tac
                   have hp1 : pos.val < i1.val := by
                     rcases hdpos with h | h
@@ -828,7 +827,7 @@ theorem body_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usiz
                   step with set_bits5_spec a a mask (by scalar_tac) ham as ⟨mask1, m1, m2⟩
                   exact accept_tail list mask0 mask mask1 used pos e a a hlen hi hlt (by scalar_tac)
                     hpart hnames (le_refl _) ham m1 m2
-      · simp only [gt, Bool.false_eq_true, ↓reduceIte]
+      · simp only [gt, ↓reduceIte]
         have heq : e.val = pos.val := by scalar_tac
         step as ⟨at1, hat1⟩
         simp only [BodyPost, ite_true]
@@ -836,7 +835,7 @@ theorem body_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usiz
         have hempty : Seg list.val pos.val e.val = [] := by rw [heq]; exact seg_nil _ _
         rw [hat1]
         exact inv_after_empty_part list.val mask0.val mask.val used.val pos.val e.val hi hpart hempty
-    · simp only [lt, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, BodyPost]
+    · simp only [lt, ↓reduceIte, WP.spec_ok, BodyPost]
       intro _
       refine ⟨by scalar_tac, ?_⟩
       exact hi

@@ -26,8 +26,8 @@
 --   Claimed (each for every argument; the two parsers for every list of bytes that is `Short`):
 --     EveryFunctionReturns        all the functions return
 --     TheWeightOfShares           `weight_of_shares`: 0, 1, 10000 at the ends, never outside 1 to 10000
---     TheSharesOfWeight           `shares_of_weight`: 2 to 262144, and the weight of the answer reaches the weight asked (up to 10000)
---     TheSharesOfWeightIsTheFirst `shares_of_weight` is the FIRST count that reaches it, if `WeightGrowsWithShares` (assumed)
+--     TheSharesOfWeight           `shares_of_weight`: 2 to 262144, its weight reaches the weight asked (a constant 262144 passes this alone)
+--     TheSharesOfWeightIsTheFirst `shares_of_weight` is the FIRST count that reaches it, if `WeightGrowsWithShares` (assumed): rules out the constant
 --     TheSharesAreChecked         `shares_ok`: 0 or 2 to 262144
 --     TheBlockIoWeight            `io_weight_of_blkio`: exact formula, 1 to 10000, never smaller for more
 --     TheLimitOfARequest          `limit_of`: not set, no limit, that many bytes, or invalid
@@ -37,7 +37,7 @@
 --     TheQuotaOfASecond           `quota_per_sec`: exact, saturated at the top, never for what `cpu_max` takes
 --     TheOomScore                 `oom_score_adj`: -1000 to 1000 kept as written, any other number refused
 --     TheSandboxLimits            `with_overhead` and the `sandbox_*`: exact sums, saturated, never smaller
---     TheCpusetMask               `cpuset_mask`: a good list, exactly the bits of the CPUs it names, the length of the top one
+--     TheCpusetMask               `cpuset_mask`: IF it answers, the list is good and the mask has exactly the CPUs named (a `cpuset_mask` that always answers `None` passes)
 --     TheSizeIsBelowTheTop        `parse_size`: an answer is not negative and below `i64::MAX`
 --     TheSizeOfWholeNumbers       `parse_size` of `[-]digits unit`: exact value, `-5g` refused, too large refused
 --
@@ -54,13 +54,14 @@
 --                             Only `TheSharesOfWeightIsTheFirst` uses it.
 --
 --   Not claimed (the biggest gap first):
---   - `parse_size` of anything but `[-]digits unit` (`TheSizeOfWholeNumbers`): fractions, exponents,
---     a space before the unit, a `+` sign, more than 18 digits, and which error and where a text that
---     is refused gets (only that an answer is below `i64::MAX`, `TheSizeIsBelowTheTop`); that it
---     reads these as go-units does is checked by the tests against a model of the code the crate
---     replaced;
---   - that `cpuset_mask` answers `Some` for every good list (only that what it answers `Some` for is
---     good, with the right bits), and the mask it leaves when it answers `None`;
+--   - that `cpuset_mask` ever answers: `TheCpusetMask` is about what it answers `Some` for, so a
+--     `cpuset_mask` that always answered `None` passes every claim; that every good list gets `Some`,
+--     and the mask it leaves when it answers `None`, are tested in the crate, not proved;
+--   - `parse_size` of anything but `[-]digits unit` with at most 19 digits (`TheSizeOfWholeNumbers`):
+--     fractions, exponents, a space before the unit, a `+` sign, and that a unit outside the table
+--     (`5kix`, `5bb`) is refused and which error a refused text gets (only that an answer is below
+--     `i64::MAX`, `TheSizeIsBelowTheTop`); that it reads these as go-units does is checked by the tests
+--     against a model of the code the crate replaced;
 --   - the weight `float::weight` gives for a count of shares between the ends, and that
 --     `shares_of_weight` is the first count that reaches a weight (only under `WeightGrowsWithShares`);
 --   - the time and the memory used.
@@ -162,8 +163,9 @@ def TheWeightOfShares : Prop :=
 /-- `shares_of_weight` of 0 is 0; of any other weight it is a count of 2 to 262144 shares; for a
 weight of 10000 or less the weight (`weight_of_shares`) of that count is at least the weight asked,
 whatever `float::weight` answers (the search only keeps a count whose weight it saw reach it); for a
-weight above 10000, which no count reaches, it is 262144.  NOT said here: that it is the first such
-count (`TheSharesOfWeightIsTheFirst`, which needs `WeightGrowsWithShares`). -/
+weight above 10000, which no count reaches, it is 262144.  NOTE: a constant answer of 262144 satisfies
+this claim by itself; what rules it out is `TheSharesOfWeightIsTheFirst` (the first count that reaches
+the weight), which needs `WeightGrowsWithShares`. -/
 def TheSharesOfWeight : Prop :=
   ∀ weight : Std.U64, shares_of_weight weight ⦃ r =>
     (weight.val = 0 → r.val = 0) ∧
@@ -353,7 +355,7 @@ def UnitShiftIs (u : List Std.U8) (shift : Nat) : Prop :=
   (∃ c d e, u = [c, d, e] ∧ LetterShift (Lower c) shift ∧ Lower d = 105 ∧ Lower e = 98)
 
 /-- **A size that is a whole number and a unit is exact.**  For a text that is, in this order, an
-optional minus sign, 1 to 18 digits (`d`) and a unit of the table (`UnitShiftIs`: nothing or `b`, or
+optional minus sign, 1 to 19 digits (`d`) and a unit of the table (`UnitShiftIs`: nothing or `b`, or
 `k`, `m`, `g`, `t`, `p` alone or followed by `b` or `ib`, in either case), `parse_size` is, with `v`
 the number the digits write times 2 raised to the unit's power:
 - with a minus sign and a number that is not 0 (`-5g`): refused as `Invalid`, never read as 5 GiB;
@@ -361,12 +363,12 @@ the number the digits write times 2 raised to the unit's power:
   not (never saturated, never wrapped).
 
 NOT said: fractions (`1.5g`), exponents (`1e3`), a space before the unit, a `+` sign, numbers of
-more than 18 digits, the refusals of texts that are not of this shape (which error, and where), and
+more than 19 digits, the refusals of texts that are not of this shape (which error, and where), and
 that a text that is not of this shape is read as go-units reads it: the tests of the crate check
 these against a model of the code the crate replaced. -/
 def TheSizeOfWholeNumbers : Prop :=
-  ∀ (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (shift : Nat), Short s.val →
-    s.val = (if neg then [45#u8] else []) ++ d ++ u → Digits d → d.length ≤ 18 →
+  ∀ (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (shift : Nat),
+    s.val = (if neg then [45#u8] else []) ++ d ++ u → Digits d → d.length ≤ 19 →
     UnitShiftIs u shift →
     parse_size s ⦃ r =>
       (neg = true → NumberOf d ≠ 0 → r = core.result.Result.Err SizeError.Invalid) ∧

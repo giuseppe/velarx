@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the proofs of the claims of Spec.lean, from the results of the other files.
 -- Why it is needed: Theorems.lean ties each claim to its proof here.
--- Read before this file: Size.lean.
+-- Read before this file: SizeExact.lean.
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
 --    and its answer `r` satisfies `P`"; `step` goes through one line of the Rust function and
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` (or `x.val`) is the number
@@ -45,7 +45,7 @@ theorem size_is_below_the_top : TheSizeIsBelowTheTop := parse_size_post
 
 /-- Proof of `TheSizeOfWholeNumbers`. -/
 theorem size_of_whole_numbers : TheSizeOfWholeNumbers :=
-  fun s neg d u shift short hs hd h18 hu => parse_size_whole s neg d u shift short hs hd h18 hu
+  fun s neg d u shift hs hd h19 hu => parse_size_whole s neg d u shift hs hd h19 hu
 
 /-- Each function returns: the claim about its answer says so. -/
 theorem every_function_returns : EveryFunctionReturns := by

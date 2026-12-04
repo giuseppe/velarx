@@ -8,15 +8,11 @@
 --    a machine integer is.
 import LimitCore.Size
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
-set_option linter.unusedSimpArgs false
-set_option linter.unusedTactic false
-set_option linter.unreachableTactic false
 namespace LimitCore
 
 @[step] theorem lower_is (b : Std.U8) : lower b ⦃ r => r.val = Lower b ⦄ := by
   unfold lower Lower
   step*
-  all_goals first | scalar_tac | (simp only [WP.spec_ok]; scalar_tac)
 
 theorem unit_shift_one (u : Slice Std.U8) (c0 : Std.U8) (hu : u.val = [c0]) :
     unit_shift u ⦃ r => ∀ shift, (Lower c0 = 98 ∧ shift = 0 ∨ LetterShift (Lower c0) shift) →
@@ -65,9 +61,6 @@ theorem unit_shift_nil (u : Slice Std.U8) (hu : u.val = []) :
   have hlen : u.length = 0 := by simp [Slice.length, hu]
   unfold unit_shift
   step*
-  all_goals first
-    | (refine ⟨_, rfl, ?_⟩; scalar_tac)
-    | (exfalso; scalar_tac)
 
 /-- `unit_shift` of a unit of the table is its power of two. -/
 theorem unit_shift_is (u : Slice Std.U8) (shift : Nat) (h : UnitShiftIs u.val shift) :
@@ -164,7 +157,7 @@ theorem sep_loop_exact (s : Slice Std.U8) (sep i : Std.Usize)
   · exact h
 
 theorem decimal_loop_digits (s : Slice Std.U8) (i0 : Std.Usize)
-    (h : i0.val ≤ s.length ∧ s.length - i0.val ≤ 18 ∧
+    (h : i0.val ≤ s.length ∧ s.length - i0.val ≤ 19 ∧
       ∀ k, i0.val ≤ k → k < s.length → ∃ c, s.val[k]? = some c ∧ IsDigit c) :
     decimal_loop s i0 0#u64 0#i64 0#usize false ⦃ r =>
       r.1.val = s.length ∧ r.2.1.val = NumberOf (Seg s.val i0.val s.length) ∧
@@ -198,8 +191,8 @@ theorem decimal_loop_digits (s : Slice Std.U8) (i0 : Std.Usize)
       subst hb'
       have hc46 : ¬ c = 46#u8 := by
         intro e; have := hd.1; rw [e] at this; simp at this
-      have hm17 : m1.val < 10 ^ 17 := by
-        have : i1.val - i0.val ≤ 17 := by scalar_tac
+      have hm17 : m1.val < 10 ^ 18 := by
+        have : i1.val - i0.val ≤ 18 := by scalar_tac
         exact lt_of_lt_of_le h4 (Nat.pow_le_pow_right (by norm_num) this)
       have hlt : m1 < 1000000000000000000#u64 := by scalar_tac
       simp only [↓reduceIte, hc46, Bool.false_eq_true, hlt]
@@ -239,7 +232,7 @@ theorem digits_of_append (pre d : List Std.U8) (hd : Digits d) :
 theorem seg_after_prefix (pre d : List Std.U8) : Seg (pre ++ d) pre.length (pre ++ d).length = d := by
   simp [Seg]
 
-theorem decimal_whole (s : Slice Std.U8) (neg : Bool) (d : List Std.U8) (hd : Digits d) (h18 : d.length ≤ 18)
+theorem decimal_whole (s : Slice Std.U8) (neg : Bool) (d : List Std.U8) (hd : Digits d) (h19 : d.length ≤ 19)
     (hs : s.val = (if neg then [45#u8] else []) ++ d) :
     decimal s ⦃ r => ∃ m exp, r = some (neg, m, exp) ∧ m.val = NumberOf d ∧ exp.val = 0 ⦄ := by
   have hdl : 0 < d.length := List.length_pos_iff.mpr hd.1
@@ -259,7 +252,7 @@ theorem decimal_whole (s : Slice Std.U8) (neg : Bool) (d : List Std.U8) (hd : Di
       rw [hc0] at this; exact (Option.some.inj this).symm
     have h43 : ¬ i2 = 43#u8 := by rw [hi2']; intro e; have := hdc0.1; rw [e] at this; simp at this
     have h45 : ¬ i2 = 45#u8 := by rw [hi2']; intro e; have := hdc0.1; rw [e] at this; simp at this
-    simp only [h43, h45, Bool.false_eq_true, ↓reduceIte]
+    simp only [h43, h45, ↓reduceIte]
     step with decimal_loop_digits s 0#usize (by
         refine ⟨by scalar_tac, by scalar_tac, fun k hk1 hk2 => hdig k hk1 hk2⟩) as ⟨i4, m, ex, dg, f1, f2, f3, f4⟩
     have hseg : Seg s.val 0 s.length = d := by
@@ -332,8 +325,8 @@ theorem unit_shift_le (u : List Std.U8) (shift : Nat) (h : UnitShiftIs u shift) 
     first | omega | (simp only [LetterShift] at hl; omega)
 
 theorem parse_size_whole (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (shift : Nat)
-    (short : Short s.val) (hs : s.val = (if neg then [45#u8] else []) ++ d ++ u)
-    (hd : Digits d) (h18 : d.length ≤ 18) (hu : UnitShiftIs u shift) :
+    (hs : s.val = (if neg then [45#u8] else []) ++ d ++ u)
+    (hd : Digits d) (h19 : d.length ≤ 19) (hu : UnitShiftIs u shift) :
     parse_size s ⦃ r =>
       (neg = true → NumberOf d ≠ 0 → r = core.result.Result.Err SizeError.Invalid) ∧
       ((neg = false ∨ NumberOf d = 0) →
@@ -378,7 +371,7 @@ theorem parse_size_whole (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (sh
       obtain ⟨c2, hc2, hn2⟩ := hs2 hlen' (pre.length + d.length - 1) (by omega)
       rw [hcL] at hc2; cases hc2; exact absurd hEL hn2
   have hsl : ¬ sep1 = s.len := by scalar_tac
-  simp only [hsl, Bool.false_eq_true, ↓reduceIte]
+  simp only [hsl, ↓reduceIte]
   step as ⟨i2, hi2⟩
   have hL1 : pre.length + d.length - 1 < s.length := by omega
   have hdL := hsd (pre.length + d.length - 1) (by omega) (by omega)
@@ -388,17 +381,16 @@ theorem parse_size_whole (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (sh
     rw [hL, hcL] at this; exact (Option.some.inj this).symm
   have h32 : ¬ i2 = 32#u8 := by
     rw [hi2']; intro e; have := hdcL.1; rw [e] at this; simp at this
-  simp only [h32, Bool.false_eq_true, ↓reduceIte]
+  simp only [h32, ↓reduceIte]
   step as ⟨i3, hi3⟩
   step as ⟨s1, hs1v⟩
   have hi3v : i3.val = pre.length + d.length := by scalar_tac
   have hs1' : s1.val = pre ++ d := by
     rw [hs1v]; simp only [List.slice, hs, hi3v, List.drop_zero, Nat.sub_zero]
     exact List.take_left' (by simp)
-  step with decimal_whole s1 neg d hd h18 (by rw [hs1']) as ⟨o, m, ex, ho, hm, hex⟩
+  step with decimal_whole s1 neg d hd h19 (by rw [hs1']) as ⟨o, m, ex, ho, hm, hex⟩
   subst ho
   dsimp only
-  try (simp only [] ; done)
   by_cases hz : neg = true ∧ ¬ m = 0#u64
   · obtain ⟨hneg, hm0⟩ := hz
     subst hneg
@@ -448,7 +440,7 @@ theorem parse_size_whole (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (sh
     have hex0 : ex = 0#i64 := IScalar.eq_of_val_eq (by rw [hex]; rfl)
     subst hex0
     have hnl : ¬ (0#i64 < 0#i64) := by scalar_tac
-    simp only [hnl, ↓reduceIte, ← bind_tc_eq, bind_tc_ok]
+    simp only [hnl, ↓reduceIte, bind_tc_ok]
     step with scale_zero 0#i64 v as ⟨v1, hv1⟩
     subst hv1
     step as ⟨i4, hi4⟩
