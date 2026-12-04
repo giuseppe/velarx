@@ -116,11 +116,11 @@ TOML
 
 start_crio_no_setup () {
     E2E_SPAWN_LOG=$CRIO_LOG e2e_spawn_ready ENGINE_PID \
-        "$VELARX_BINDIR/velarx" --config "$TESTDIR/velarx.toml" varlink
+        "$VELARX_BINDIR/velarx" --config "$TESTDIR/velarx.toml" varlink 9>&-
     "$VELARX_BINDIR/velarx-cri" --socket "$CRIO_SOCKET" --engine-socket "$TESTDIR/engine.sock" \
         --pod-network "cni:$CNI_DEFAULT_NETWORK" --checkpoint-dir "$TESTDIR/checkpoints" \
         --nri --nri-socket "$NRI_SOCKET" \
-        >> "$CRIO_LOG" 2>&1 3>&- &
+        >> "$CRIO_LOG" 2>&1 3>&- 9>&- &
     CRIO_PID=$!
     e2e_wait_path_of "$CRIO_SOCKET" "$CRIO_PID" 60
     wait_until_reachable

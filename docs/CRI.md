@@ -112,6 +112,19 @@ tests CRI-O validates itself with, the pinned releases of
   `/`, `PodAndContainerStatsFromCRI=true`, a `test-handler` runtime handler as
   CRI-O's job has), a CNI bridge.  The specs skipped, and why:
   `tests/cri/node-e2e-skip.txt`.
+* `node-e2e-features`, `node-e2e-serial` and `node-e2e-userns`: the specs of
+  the suite outside conformance that a runtime serves, on the same kubelet, as
+  CRI-O's jobs `ci-node-crio-features` and `ci-node-crio-userns-serial` run
+  them: in-place pod resize, image volumes, supplemental groups, proc mount,
+  env files, checkpoints (`features`; the `[Feature:...]` of the focus is in
+  `tests/cri/e2e.sh`), the serial specs of the OOM scores and the swap specs of
+  NodeConformance (`serial`; swap runs with `NoSwap`: the specs that restart the
+  kubelet through systemd, for pod conditions, huge pages and `LimitedSwap`, are
+  skipped), and the user namespace specs with a `kubelet` user that has a
+  subuid range (`userns`).  Each group has its skip file (`tests/cri/node-e2e-features-skip.txt`
+  and so on), with the reason of every spec it skips.  `make cri-e2e
+  CRI_E2E_ARGS="--only node-e2e-features"` runs one.  Only one node step runs
+  on a host at a time (a lock in `/run`).
 
 The images of the tests are pulled from their registries (the host needs the
 network); each step runs in a private mount namespace and removes what it made.

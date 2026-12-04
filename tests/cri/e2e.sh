@@ -18,10 +18,22 @@
 #              containerd and CRI-O only); the API server and etcd are the suite's
 #              own.  The specs that cannot pass on this host, and why:
 #              tests/cri/node-e2e-skip.txt
+#   node-e2e-features  the same on the same kubelet, with the focus of the kubelet
+#              paths a runtime is asked for outside conformance, as CRI-O's job
+#              ci-node-crio-features runs them (in-place pod resize, image
+#              volumes, env files, supplemental groups, proc mount, runtime
+#              handlers, ...): tests/cri/node-e2e-features-skip.txt
+#   node-e2e-serial  the serial specs of the OOM scores and the swap specs of
+#              NodeConformance (NoSwap, the node's own).  The specs that restart the
+#              kubelet (pod conditions, huge pages, LimitedSwap) are skipped:
+#              tests/cri/node-e2e-serial-skip.txt
+#   node-e2e-userns  the user namespace specs of the suite (CRI-O's job
+#              ci-node-crio-userns-serial), the kubelet with a subuid range of its
+#              own: tests/cri/node-e2e-userns-skip.txt
 #
 #   tests/cri/e2e.sh [--only STEP] [--bats "FILE..."] [--focus REGEXP] [--bindir DIR]
 #
-#   --only STEP     run one step (crio-bats or node-e2e)
+#   --only STEP     run one step (crio-bats, node-e2e, node-e2e-features, ...)
 #   --bats FILES    crio-bats: only these files of CRI-O's test directory ("pod ctr")
 #   --focus REGEXP  crio-bats: the tests whose name matches (bats --filter);
 #                   node-e2e: replaces the focus (a ginkgo regexp)
@@ -47,7 +59,7 @@ TOP=$(cd "$(dirname "$0")/../.." && pwd)
 CACHE=${VELARX_TEST_CACHE:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/velarx-tests}
 LOGDIR=${CRI_E2E_LOGS:-$CACHE/cri-e2e-logs}
 BINDIR=${VELARX_BINDIR:-${CARGO_TARGET_DIR:-$TOP/target}/debug}
-STEPS="crio-bats node-e2e"
+STEPS="crio-bats node-e2e node-e2e-features node-e2e-serial node-e2e-userns"
 
 pin () { sed -n "s/^$1=//p" "$TOP/tests/cri/versions"; }
 die () { echo "e2e.sh: $*" >&2; exit 2; }
@@ -203,9 +215,9 @@ node_binaries () {
     install -m 0755 "$k" "$RUN/k8s/kubelet"
 }
 
-# node_skip: the --skip regexp of the suite's default and of tests/cri/node-e2e-skip.txt
+# node_skip: the --skip regexp of the tags the group leaves out and of its skip file
 node_skip () {
-    { echo '\[Flaky\]|\[Slow\]|\[Serial\]'; grep -v -e '^#' -e '^$' "$TOP/tests/cri/node-e2e-skip.txt" | cut -f 1; } | paste -sd '|'
+    { echo "$NODE_SKIP_TAGS"; grep -v -e '^#' -e '^[[:space:]]*$' "$TOP/tests/cri/$NODE_STEP-skip.txt" | cut -f 1; } | paste -sd '|'
 }
 
 node_cleanup () {
@@ -248,8 +260,16 @@ node_cleanup () {
     for p in ${NODE_MADE:-}; do rmdir "$p"; done
 }
 
-step_node_e2e () {
+node_run () {
+    # (the bridge, the cgroup and the subnet of the node steps are the host's: one at a time,
+    # whatever the cache of the run)
+    # (fd 8 and the lock of the cache, 9, are closed in what the step starts: a process left
+    # behind does not keep them)
+    exec 8> /run/velarx-cri-e2e-node.lock
+    if ! flock -n 8; then echo "another node-e2e step runs on this host" >&2; return 1; fi
     own_binaries && node_binaries && cni_plugins || return 1
+    # (a row of a skip file that matches no spec is a row that rotted)
+    "$TOP/tests/cri/check-skip-rows.sh" "$RUN/k8s/e2e_node.test" || return 1
     # shellcheck disable=SC1091
     . "$TOP/tests/e2e/bats/wait.bash"
     # (checked before the cleanup is armed: it removes that cgroup)
@@ -272,7 +292,7 @@ step_node_e2e () {
     # the suite starts the kubelet with systemd-run when it finds it, outside this
     # namespace: hidden, the kubelet is its child
     mount --bind /dev/null "$(command -v systemd-run)" || return 1
-    mkdir -p "$RUN/run" "$RUN/data" "$RUN/cni/net.d" "$RUN/cni-cache" "$RUN/work" "$LOGDIR/node-e2e"
+    mkdir -p "$RUN/run" "$RUN/data" "$RUN/cni/net.d" "$RUN/cni-cache" "$RUN/work" "$LOGDIR/$NODE_STEP"
     cat > "$RUN/cni/net.d/10-node.conflist" <<JSON
 {"cniVersion": "1.0.0", "name": "velarx-node", "plugins": [
   {"type": "bridge", "bridge": "$NODE_BRIDGE", "isGateway": true, "ipMasq": true, "hairpinMode": true,
@@ -298,11 +318,13 @@ cache_dir = "$RUN/cni-cache"
 [runtimes]
 test-handler = "$(command -v crun)"
 TOML
-    E2E_SPAWN_LOG=$LOGDIR/node-e2e/engine.log e2e_spawn_ready ENGINE_PID \
-        setsid "$BINDIR/velarx" --config "$RUN/velarx.toml" varlink || { echo "the engine did not start" >&2; return 1; }
+    E2E_SPAWN_LOG=$LOGDIR/$NODE_STEP/engine.log e2e_spawn_ready ENGINE_PID \
+        setsid "$BINDIR/velarx" --config "$RUN/velarx.toml" varlink 8>&- 9>&- || { echo "the engine did not start" >&2; return 1; }
+    # (what the unit of the engine does, OOMScoreAdjust=-999: a spec checks it)
+    echo -999 > "/proc/$ENGINE_PID/oom_score_adj" || return 1
     setsid "$BINDIR/velarx-cri" --socket "$RUN/cri.sock" --engine-socket "$RUN/engine.sock" \
         --pod-network cni:velarx-node --sandbox-image registry.k8s.io/pause:3.10.2 \
-        --checkpoint-dir /var/lib/kubelet/checkpoints > "$LOGDIR/node-e2e/cri.log" 2>&1 &
+        --checkpoint-dir /var/lib/kubelet/checkpoints > "$LOGDIR/$NODE_STEP/cri.log" 2>&1 8>&- 9>&- &
     CRI_PID=$!
     e2e_wait_path_of "$RUN/cri.sock" "$CRI_PID" 60 || { echo "velarx-cri did not start" >&2; return 1; }
     cat > "$RUN/work/kubeletconfig.yaml" <<YAML
@@ -319,22 +341,35 @@ evictionMinimumReclaim: {nodefs.available: 5%, nodefs.inodesFree: 5%}
 serializeImagePulls: false
 failSwapOn: false
 YAML
-    local focus=${FOCUS:-'\[NodeConformance\]'}
+    if [ -n "${NODE_SUBID:-}" ]; then
+        # (the kubelet gives the pods ranges of the ids of its user, kubelet, found in
+        # the passwd file, and of /etc/subuid and /etc/subgid: a multiple of 65536)
+        local f
+        # (copies of the files of the host, in this namespace: the entries of a kubelet user the
+        # host has are replaced, and the range is above the ones of the users of the host)
+        for f in passwd group subuid subgid; do grep -v '^kubelet:' "/etc/$f" > "$RUN/work/$f"; done
+        echo "kubelet:x:9999:9999::/:/sbin/nologin" >> "$RUN/work/passwd"
+        echo "kubelet:x:9999:" >> "$RUN/work/group"
+        for f in subuid subgid; do echo "kubelet:1073741824:7208960" >> "$RUN/work/$f"; done
+        for f in passwd group subuid subgid; do mount --bind "$RUN/work/$f" "/etc/$f" || return 1; done
+        ! command -v getsubids > /dev/null || getsubids kubelet > "$LOGDIR/$NODE_STEP/getsubids.txt" 2>&1
+    fi
+    local focus=${FOCUS:-$NODE_FOCUS}
     # (in the background: an interrupt reaches node_cleanup, which stops it)
     cd "$RUN/work" || return 1
     "$RUN/k8s/ginkgo" --procs="${NODE_E2E_PROCS:-8}" --timeout=4h --focus="$focus" --skip="$(node_skip)" \
-        --junit-report="$LOGDIR/node-e2e/junit.xml" --no-color "$RUN/k8s/e2e_node.test" -- \
+        --junit-report="$LOGDIR/$NODE_STEP/junit.xml" --no-color "$RUN/k8s/e2e_node.test" -- \
         --container-runtime-endpoint="unix://$RUN/cri.sock" --container-runtime-process-name="$BINDIR/velarx" \
-        --container-runtime-pid-file= --node-name="$(hostname)" --report-dir="$LOGDIR/node-e2e" \
+        --container-runtime-pid-file= --node-name="$(hostname)" --report-dir="$LOGDIR/$NODE_STEP" \
         --feature-gates=PodAndContainerStatsFromCRI=true \
         --kubelet-config-file="$RUN/work/kubeletconfig.yaml" \
         --kubelet-flags="--runtime-cgroups= --kubelet-cgroups= --system-cgroups=" \
-        > "$LOGDIR/node-e2e/ginkgo.log" 2>&1 &
+        > "$LOGDIR/$NODE_STEP/ginkgo.log" 2>&1 8>&- 9>&- &
     NODE_E2E_PID=$!
     wait "$NODE_E2E_PID"
     local rc=$?
     NODE_E2E_PID=
-    python3 -I - "$LOGDIR/node-e2e/junit.xml" "$TOP/tests/cri/node-e2e-skip.txt" >> "$LOGDIR/results.tsv" <<'PY'
+    python3 -I - "$LOGDIR/$NODE_STEP/junit.xml" "$TOP/tests/cri/$NODE_STEP-skip.txt" "$focus" "$NODE_SKIP_TAGS" "$NODE_STEP" >> "$LOGDIR/results.tsv" <<'PY'
 import re, sys, xml.etree.ElementTree as ET
 skips = [l.rstrip('\n').split('\t') for l in open(sys.argv[2]) if l.strip() and not l.startswith('#')]
 for tc in ET.parse(sys.argv[1]).getroot().iter('testcase'):
@@ -344,7 +379,7 @@ for tc in ET.parse(sys.argv[1]).getroot().iter('testcase'):
             continue
     sk = tc.find('skipped')
     if sk is not None:
-        if not re.search(r'NodeConformance', name) or re.search(r'\[(Flaky|Slow|Serial)\]', name):
+        if not re.search(sys.argv[3], name) or re.search(sys.argv[4], name):
             continue
         reason = next((r for p, r in skips if re.search(p, name)), (sk.get('message') or '').strip())
         status = 'skip'
@@ -352,9 +387,34 @@ for tc in ET.parse(sys.argv[1]).getroot().iter('testcase'):
         status, reason = 'FAIL', ''
     else:
         status, reason = 'pass', ''
-    print(f"node-e2e\te2e_node\t{name}\t{status}\t{reason}")
+    print(f"{sys.argv[5]}\te2e_node\t{name}\t{status}\t{reason}")
 PY
     return "$rc"
+}
+
+# The groups: the focus, the tags left out (not listed in the results), and the
+# skip file of the group, tests/cri/STEP-skip.txt (a regexp and the reason of each
+# spec of the focus that is not run).
+step_node_e2e () {
+    NODE_STEP=node-e2e NODE_FOCUS='\[NodeConformance\]' NODE_SKIP_TAGS='\[Flaky\]|\[Slow\]|\[Serial\]' node_run
+}
+
+# The features of the kubelet that are not conformance and that a runtime serves
+# (not the managers of the CPU, memory and topology, nor the device plugins and the
+# eviction of the node, which the runtime does not take part in).
+step_node_e2e_features () {
+    NODE_STEP=node-e2e-features NODE_SKIP_TAGS='\[Flaky\]|\[Serial\]|\[Disruptive\]' \
+        NODE_FOCUS='Pod InPlace Resize|\[Feature:(InPlacePodVerticalScaling|ImageVolume|SupplementalGroupsPolicy|ProcMountType|RuntimeHandler|EnvFiles|CheckpointContainer|HostAccess|ImageID|ResourceMetrics|SCTPConnectivity|ContainerStopSignals)\]' node_run
+}
+
+# The serial specs of the features that need the kubelet as the group above has it.
+step_node_e2e_serial () {
+    NODE_STEP=node-e2e-serial NODE_SKIP_TAGS='\[Flaky\]|\[Disruptive\]' \
+        NODE_FOCUS='\[Feature:(OOMScoreAdj|PodReadyToStartContainersCondition|HugePages|NodeSwap)\]' node_run
+}
+
+step_node_e2e_userns () {
+    NODE_STEP=node-e2e-userns NODE_SKIP_TAGS='\[Flaky\]' NODE_FOCUS='\[Feature:UserNamespacesSupport\]' NODE_SUBID=1 node_run
 }
 
 # ---- main

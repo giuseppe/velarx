@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# The specs of tests/cri/e2e.sh step node-e2e-serial skipped against velarx-cri:
+# REGEXP<TAB>REASON, the regexp a ginkgo --skip of the spec names.
+Pod conditions managed by Kubelet including PodReadyToStartContainers condition	the spec restarts the kubelet with another configuration through systemd (it looks for the unit kubelet): here the suite's kubelet is a child of the run
+HugePages	the specs reserve huge pages on the host and restart the kubelet through systemd (it looks for the unit kubelet): here the suite's kubelet is a child of the run, and the host has no huge pages reserved
+Feature:NodeSwap\] Basic functionality	the spec sets LimitedSwap by restarting the kubelet through systemd (it looks for the unit kubelet): here the suite's kubelet is a child of the run, as in the other groups; the shim of systemd-run and systemctl that would let it restart is not written
+with swap stress LimitedSwap	the spec sets LimitedSwap by restarting the kubelet through systemd (it looks for the unit kubelet): here the suite's kubelet is a child of the run, as in the other groups; the shim of systemd-run and systemctl that would let it restart is not written

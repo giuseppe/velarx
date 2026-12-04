@@ -502,9 +502,9 @@ cri-tests: ## all CRI tests, idempotent: make cri-tests [CRI_ARGS="--only crites
 # The end to end tests CRI-O validates itself with, against velarx-cri, as root
 # (tests/cri/e2e.sh --help): CRI-O's integration bats through a runtime-neutral
 # shim and the node conformance suite of Kubernetes on a kubelet; the skipped
-# tests and why are in tests/cri/crio-bats/skip.txt and tests/cri/node-e2e-skip.txt.
+# tests and why are in tests/cri/crio-bats/skip.txt and tests/cri/node-e2e*-skip.txt.
 # Needs the debug build of every binary (make build-debug) and the network.
-cri-e2e: ## CRI-O's integration tests and Kubernetes node conformance on velarx-cri: make cri-e2e [CRI_E2E_ARGS="--only crio-bats --bats pod"]
+cri-e2e: ## CRI-O's integration tests and Kubernetes node conformance, features, serial and userns specs on velarx-cri: make cri-e2e [CRI_E2E_ARGS="--only crio-bats --bats pod"]
 	$(SUDO) env PATH="$$PATH" tests/cri/e2e.sh --bindir $(abspath $(VELARX_BINDIR)) $(CRI_E2E_ARGS)
 
 critest-root: ## critest as root, in a mount namespace of its own (SUDO=... to change how)

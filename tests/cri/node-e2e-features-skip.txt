@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# The specs of tests/cri/e2e.sh step node-e2e-features skipped against velarx-cri:
+# REGEXP<TAB>REASON, the regexp a ginkgo --skip of the spec names.
+\[Feature:ContainerStopSignals\]	the feature gate ContainerStopSignals is alpha and off: the spec needs the kubelet started with it (the job with the alpha gates is a separate step to write)
+FeatureGate:InPlacePodVerticalScalingMemoryBackedVolumes\]	the feature gate InPlacePodVerticalScalingMemoryBackedVolumes is alpha and off: the specs need the kubelet started with it (the resize of a tmpfs volume is the kubelet's)
+\[Feature:ProcMountType\] \[Feature:UserNamespacesSupport\]	in node-e2e-userns (the specs need a pod with its own user namespace)
+ResourceMetricsAPI .*should report resource usage through the resource metrics api	the spec expects the swap usage of the node to be 0; the host uses swap (the zram device), whatever the runtime
