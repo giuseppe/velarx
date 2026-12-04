@@ -55,8 +55,6 @@
 --                             Only `TheSharesOfWeightIsTheFirst` uses it.
 --
 --   Not claimed (the biggest gap first):
---   - the mask `cpuset_mask` leaves when it answers `None` (it may be half written; the shell
---     drops it), which the tests of the crate check;
 --   - `parse_size` of anything but `[-]digits unit` with at most 19 digits (`TheSizeOfWholeNumbers`):
 --     fractions, exponents, a space before the unit, a `+` sign, and that a unit outside the table
 --     (`5kix`, `5bb`) is refused and which error a refused text gets (only that an answer is below
@@ -64,6 +62,8 @@
 --     against a model of the code the crate replaced;
 --   - the weight `float::weight` gives for a count of shares between the ends, and that
 --     `shares_of_weight` is the first count that reaches a weight (only under `WeightGrowsWithShares`);
+--   - the mask `cpuset_mask` leaves when it answers `None` (it may be half written; the shell
+--     drops it), which the tests of the crate check;
 --   - the time and the memory used.
 --
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,

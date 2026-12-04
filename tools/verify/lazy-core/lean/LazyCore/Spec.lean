@@ -22,10 +22,10 @@
 -- Index.  What each claim is about (the Rust function of crates/lazy-core), what is trusted,
 -- what is only tested and what is not claimed, in one place.
 --
---   Claimed.  Fourteen claims are about a `step` (or the `advance` it ends with) that RETURNS ("if it returns, then ..."); two
---   are about `Core::new`; then come the first state (`ANewCoreIsShort`) and four claims that it
---   returns, which are what makes the others hold without the "if" (on the cores the machine
---   reaches):
+--   Claimed.  Fourteen claims are about a `step` (or `advance`, `add`, `leave`, which it calls)
+--   that RETURNS ("if it returns, then ..."); two are about `Core::new`; then come the first
+--   state (`ANewCoreIsShort`) and four claims that it returns, which are what makes the others
+--   hold without the "if" (on the cores the machine reaches):
 --     AStepOnlyAddsActions                   step: what `out` had stays, more is added after it
 --     ACancelIsNeverLost                     cancel, advance: a cancel ends or stops the pull
 --     TheVerdictOfAFailure                   failed, try_failed, advance: what a failure does
@@ -37,7 +37,7 @@
 --     AnImageIsCommittedAfterItsLayers       advance: CommitImage only when the layers are stored
 --     ALayerIsCommittedAfterItsGroups        advance: CommitLayer only when its groups are done
 --     AGroupIsHeldForTheNewLayersThatNeedIt  prepared: a group is kept for a new layer or forgotten
---     OneCommitForEachWorkingPull            advance: no more layers in commit than working pulls
+--     OneCommitForEachWorkingPull            advance: adds at most (working pulls - layers Committing) commits
 --     TheFetchWindowIsKept                   advance: no pull gets more groups in flight than its window
 --     TheCompleterPlacesAreNotOverGiven      add, leave: no more pulls hold a place than `completers`
 --     ANewCoreIsWellFormed                   Core::new
@@ -68,7 +68,9 @@
 --   Tested: the walk of crates/lazy-core/src/walk.rs checks every rule at every step of a small
 --   world.  Rules no claim here states (a pull that yields to
 --   a container, a group fetched twice, a layer committed twice, a late answer, the progress of
---   a wait) are only tested.
+--   a wait) are only tested, and so are the window of fetches and the places of the completers
+--   over a whole step: they are claimed of `advance`, and of `add` and `leave`, only (`let_go`
+--   hands the groups in flight of a pull to another, over its window).
 --
 --   Not claimed at all: memory exhaustion (an allocation that fails aborts the process); the
 --   counters `next_pull` and `next_group` of the shell (`u32` in the completer, crates/core/src/
