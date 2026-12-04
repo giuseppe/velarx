@@ -58,8 +58,9 @@
 --     ZoneKeepsTheNetworkInside        a name under the domain is never forwarded
 --     ZoneForwardsExactlyTheForeign    a name is forwarded exactly when it is not the network's
 --     ZoneAnswersOnlyTheNetwork        every record is an address (or a name) of a host of the zone
---     ClampEdnsLowersTheSize           `clamp_edns`: stays inside the query, changes only a size that
---                                      it lowers, gives a size from 512 to the limit
+--     ClampEdnsLowersTheSize           `clamp_edns`: stays inside the query; changes only the size of an EDNS
+--                                      record, to exactly the limit when the client offered more; gives
+--                                      that size held at 512 or more
 --
 --   Trusted: Charon and Aeneas (../../pins) and Lean; nothing else (the crate calls no function of
 --   the standard library that has to be modelled by hand).
@@ -620,18 +621,28 @@ def ZoneAnswersOnlyTheNetwork : Prop :=
             (Bytes reverse.val) ∧ ∃ h ∈ zone.val, Bytes reverse.val ∈ AddressesOf4 h ∧
           IsAPtrOf (NamesOf h) rr) ⦄
 
+/-- The 16-bit number at `p` of `after` is the size that the EDNS record (type 41, the two bytes
+before the class) of `before` offered, lowered to the limit `max` and no lower: it is `max` if the
+client offered more, and what it offered otherwise. -/
+def IsAnEdnsSizeLoweredTo (before after : List Nat) (max p : Nat) : Prop :=
+  2 ≤ p ∧ Word before (p - 2) = 41 ∧ Word after p = min (Word before p) max
+
 /-- The facts that make `after` the query `before` once its EDNS size has been clamped, for a
 question that ends at `question_end`, a limit `max`, and the size `takes` that the client takes:
 - `takes` is from 512 to `max`;
 - `after` is as long as `before`;
 - the bytes before `question_end` (the header and the question) are the same;
-- every byte that is not the same is one of the two bytes of a 16-bit number that is now not more
-  than `max`, and not more than it was: the size of the buffer, lowered. -/
+- every byte that is not the same is one of the two bytes of a 16-bit number that is the size of
+  an EDNS record of the query, lowered to `max` (`IsAnEdnsSizeLoweredTo`);
+- either `takes` is 512, or it is the size of an EDNS record after the question (lowered to `max`),
+  and at least 512: `takes` is the size the client offered, held between 512 and `max`. -/
 def ClampedFrom (before after : List Nat) (question_end max takes : Nat) : Prop :=
   512 ≤ takes ∧ takes ≤ max ∧ after.length = before.length ∧
   (∀ i < question_end, after[i]? = before[i]?) ∧
   (∀ i, after[i]? ≠ before[i]? → ∃ p, p ≤ i ∧ i ≤ p + 1 ∧ Word after p ≤ max ∧
-    Word after p ≤ Word before p)
+    Word after p ≤ Word before p ∧ IsAnEdnsSizeLoweredTo before after max p) ∧
+  (takes = 512 ∨ ∃ p, question_end + 2 ≤ p ∧ p + 2 ≤ before.length ∧
+    IsAnEdnsSizeLoweredTo before after max p ∧ takes = Nat.max 512 (Word after p))
 
 /-- **`clamp_edns` lowers the size an EDNS record offers, and nothing else.**  `clamp_edns` returns,
 for every query and every place where its question ends (even one outside the query), and every
@@ -641,9 +652,14 @@ limit, the length of the query, its header and its question are the same, and wh
 number that is lowered to at most the limit (the size that an EDNS record offers).  A query with
 answer or authority records, or with records that cannot be walked to the end, is left as it is.
 
-Not said: that the number that is lowered is the one of an EDNS record (the walk of the records is
-the code's: its tests), nor that the size taken is the one the client offered (it is when it is
-between 512 and the limit). -/
+The number that is lowered is exactly the size of an EDNS record (`IsAnEdnsSizeLoweredTo`: the limit
+if the client offered more, what it offered otherwise), and the size taken is that number held at
+512 or more, or 512.
+
+Not said: that the record is the last one of the query (when a query has two EDNS records the code
+takes the size of the last; here a record, not which), nor that every EDNS record is lowered (only
+that every change is a lowering of one); and that 512 is taken exactly when there is no EDNS record
+(it is also taken for a size of 512 or less). -/
 def ClampEdnsLowersTheSize : Prop :=
   ∀ (query : Slice Std.U8) (question_end : Std.Usize) (max : Std.U16), 512 ≤ max.val →
     clamp_edns query question_end max ⦃ r =>
