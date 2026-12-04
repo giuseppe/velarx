@@ -33,42 +33,47 @@
 --                 ARemovalOfWhatNobodyOwnsIsFree, AReplacementTakesOver
 --   The policy    PolicyKeepsInvariants
 --
--- Not claimed: the order of the entries of the environment and of the hooks (the order of the
--- plugins changes it, on purpose); the fields the merge does not own (hooks accumulate); that the
--- values the plugins set are sensible (resources, environment, arguments); the check of the things
--- that are not paths or sets of keys (the type and source of a mount, the numbers of a device and
--- that it is not negative, the range of the OOM score, the text of a refusal); the text of a path
--- (its cleaning, a NUL byte the runtime would end it at, a `.` or `..` component the Rust policy
--- refuses: a path of the model is a list of names);
--- where a symbolic link of an image, of a `--rootfs` directory or of a volume leads a mount: the
--- engine checks clean text only, like podman (the paths of the model are lists of names), and the
--- links are the runtime's (crun resolves each destination below the root of the container with
--- `openat2(RESOLVE_IN_ROOT)`, makes the mounts in the order of the specification, mounts on a
--- descriptor and applies the masked and read-only paths after the last mount, which needs a kernel
--- of 5.6 or later); what stays, as with podman, is that a link in an image or a volume can lead a
--- later mount onto the container's own view of /proc or /sys (read-only there only when the
--- container has readonlyPaths), or onto the path of a mount of an image, of a volume or of the
--- engine (an image link /opt/drv to /models/lib, with /models a mount of an image, and a bind of a
--- plugin at /opt/drv), never out of its root; that the
--- sources of binds (the engine looks up those inside a volume in it when the container starts,
--- which this model does not say; the others are the host's), the numbers of devices and the hooks are the plugin's (the rules are not a
--- sandbox); that the flags of a scheduler and of a memory policy are at most 16;
--- that a mount the
--- container has is removed only when no mount or device is under it (the model has no such
--- dependency of one mount on another); that the name of an
--- RDT group is a plain name, not a file of resctrl and not an existing group when schemata are
--- written (and that a new group, with schemata or without, is named for its container, that the
--- name the engine writes is a name of resctrl, that the group is removed with the container, or
--- that the names of resctrl could be read), that the supplementary groups are not added to, and that an adjustment has at
--- most 4096 mounts and devices (the model has no such fields, no mount types and no sizes); that
--- the CDI devices a plugin names are
--- made before the check and that what they add is judged too (the model has no CDI); which hooks of
--- hooks.d are chosen, and that a plugin does not change what a hook that runs reads, the
--- environment, the arguments, the annotations, the mounts and the devices (that is the engine's,
--- after the plugins); that the shell converts
--- the protobuf of a plugin and the OCI spec of the engine to the model and
--- back faithfully; that `Facts` says what is true of the container; the order of the mounts (they
--- are sorted by depth, equal depths in their order, after the edits).
+-- Not claimed, the biggest gaps first:
+--   - that the shell converts the protobuf of a plugin and the OCI spec of the engine to the model
+--     and back faithfully, and that `Facts` says what is true of the container;
+--   - where a symbolic link of an image, of a `--rootfs` directory or of a volume leads a mount:
+--     the engine checks clean text only, like podman (the paths of the model are lists of names),
+--     and the links are the runtime's (crun resolves each destination below the root of the
+--     container with `openat2(RESOLVE_IN_ROOT)`, makes the mounts in the order of the
+--     specification, mounts on a descriptor and applies the masked and read-only paths after the
+--     last mount, which needs a kernel of 5.6 or later); what stays, as with podman, is that a
+--     link in an image or a volume can lead a later mount onto the container's own view of /proc
+--     or /sys (read-only there only when the container has readonlyPaths), or onto the path of a
+--     mount of an image, of a volume or of the engine (an image link /opt/drv to /models/lib,
+--     with /models a mount of an image, and a bind of a plugin at /opt/drv), never out of its
+--     root;
+--   - the text of a path (its cleaning, a NUL byte the runtime would end it at, a `.` or `..`
+--     component the Rust policy refuses: a path of the model is a list of names);
+--   - the sources of binds, the numbers of devices and the hooks, which are the plugin's (the
+--     rules are not a sandbox); the engine looks up the sources inside a volume in it when the
+--     container starts, which this model does not say; the others are the host's;
+--   - the CDI devices a plugin names: that they are made before the check and that what they add
+--     is judged too (the model has no CDI);
+--   - which hooks of hooks.d are chosen, and that a plugin does not change what a hook that runs
+--     reads (the environment, the arguments, the annotations, the mounts and the devices): that is
+--     the engine's, after the plugins;
+--   - that a mount the container has is removed only when no mount or device is under it (the
+--     model has no such dependency of one mount on another);
+--   - the name of an RDT group: that it is a plain name, not a file of resctrl and not an existing
+--     group when schemata are written; that a new group, with schemata or without, is named for
+--     its container; that the name the engine writes is a name of resctrl; that the group is
+--     removed with the container; that the names of resctrl could be read;
+--   - that the supplementary groups are not added to, and that an adjustment has at most 4096
+--     mounts and devices (the model has no such fields, no mount types and no sizes);
+--   - that the flags of a scheduler and of a memory policy are at most 16;
+--   - the check of the things that are not paths or sets of keys: the type and source of a mount,
+--     the numbers of a device and that it is not negative, the range of the OOM score, the text of
+--     a refusal;
+--   - that the values the plugins set are sensible (resources, environment, arguments);
+--   - the fields the merge does not own (hooks accumulate);
+--   - the order of the entries of the environment and of the hooks (the order of the plugins
+--     changes it, on purpose) and the order of the mounts (they are sorted by depth, equal depths
+--     in their order, after the edits).
 --
 -- Notation: `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that P"; `∧` is "and",
 -- `∨` is "or", `→` is "if ... then", `¬` is "not", `≠` is "is not equal to"; `x ∈ l` is "x is an
