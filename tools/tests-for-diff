@@ -11,6 +11,9 @@
 #   changed helper or name a changed script of tests/e2e, and the files of
 #   the area of a crate or a directory (AREAS below); the root ones again as
 #   root.
+# * the Lean proofs of a crate of tools/verify whose crate or proofs changed
+#   (every crate when a file they share changed):
+#   named, not run (hours; `make test-lean VERIFY_CRATES=...`).
 # A change to code everything runs (the engine, the runtime, the command
 # line, the shared helpers of the bats files) prints "make test" instead of
 # a list of bats files.  The list is a floor: add what the change is known
@@ -78,13 +81,22 @@ package_of () {
 mapfile -t files < <(git diff --name-only "$base" -- && git ls-files --others --exclude-standard)
 [ ${#files[@]} -gt 0 ] || { echo "no change since $base"; exit 0; }
 
-declare -A pkgs=() names=()
+declare -A pkgs=() names=() leans=()
 all=
 for f in "${files[@]}"; do
     case $f in *.rs | *Cargo.toml) p=$(package_of "$f"); [ -z "$p" ] || pkgs[$p]=1 ;; esac
     for e in $EVERYTHING; do
         case $f in "$e"*) all=yes ;; esac
     done
+    case $f in
+    tools/verify/Ok.lean | tools/verify/Proved.lean | tools/verify/ProvedTest.lean | tools/verify/ProvedTest/* | \
+    tools/verify/pins | tools/verify/Containerfile | tools/verify/externals.awk | tools/verify/run)
+        # the files every crate shares
+        for d in tools/verify/*/lean; do c=${d#tools/verify/}; leans[${c%/lean}]=1; done ;;
+    crates/*/* | tools/verify/*/*)
+        c=${f#*/}; c=${c#verify/}; c=${c%%/*}
+        [ ! -d "tools/verify/$c/lean" ] || leans[$c]=1 ;;
+    esac
     case $f in
     "$bats"/*.bats) names[${f#"$bats"/}]=1 ;;
     "$bats"/*.bash)
@@ -111,3 +123,5 @@ elif [ ${#names[@]} -gt 0 ]; then
     root=$(grep -xF -f <(tools/run-bats list root) <<< "$list" || true)
     [ -z "$root" ] || echo "make e2e-root T=\"$(paste -sd' ' <<< "$root")\""
 fi
+[ ${#leans[@]} -eq 0 ] ||
+    echo "Lean proofs to check (on demand, hours): make test-lean VERIFY_CRATES=\"$(printf '%s\n' "${!leans[@]}" | sort | paste -sd' ')\""

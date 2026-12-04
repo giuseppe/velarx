@@ -1,0 +1,37 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# Which crates changed since their last passing Lean run: what the proofs
+# were checked against (the Rust of the crate, its Lean, the files every
+# crate shares: see ./key) is not what is here.  `run` records the key of a
+# passing run in ./passed; a crate is stale when it has no line there, or
+# another key, or uncommitted changes, or is not committed yet.  The models
+# (no crate) are not listed.
+#
+#   tools/verify/stale          # one line per stale crate: name, then why
+#   tools/verify/stale -l       # the names only (for a loop that runs them)
+#
+# Exits 0 when nothing is stale, 1 when a crate is, 2 on an error.  Meant
+# for a nightly job: for c in $(tools/verify/stale -l); do tools/verify/run $c; done
+# (make test-lean-stale does that).
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+top=$(cd "$here/../.." && pwd)
+cd "$top"
+status=0
+for d in "$here"/*/lean; do
+    crate=$(basename "$(dirname "$d")")
+    [ -d crates/$crate ] || continue
+    rc=0
+    key=$("$here/key" --clean "$crate" 2>&1) || rc=$?
+    case $rc in
+    0)  [ "$(awk -v c="$crate" '$1 == c { print $2 }' "$here/passed")" != "$key" ] || continue
+        why="changed since the passing run, or none recorded" ;;
+    1)  why="not committed yet" ;;
+    3)  why="uncommitted changes" ;;
+    *)  echo "stale: $key" >&2; exit 2 ;;
+    esac
+    status=1
+    if [ "${1:-}" = -l ]; then echo "$crate"; else echo "$crate: $why"; fi
+done
+exit $status

@@ -161,7 +161,7 @@ USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-a
 .PHONY: all help reuse licenses-binary issue-refs features-check patches-check deps-check docs-check docs-commands rustdoc-check build build-debug build-default build-engine build-kube build-quadlet build-client build-p2p \
 	build-api build-cri build-pkg man \
 	fmt fmt-check clippy check install install-files uninstall list \
-	test test-diff test-unit test-full test-full-cargo test-lean test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
+	test test-diff test-unit test-full test-full-cargo test-lean test-lean-stale test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
 	test-fuzz-corpus e2e e2e-bin e2e-rootless e2e-root e2e-p2p p2p-rig e2e-list fuzz fuzz-list fuzz-all \
 	coverage \
 	check-dco audit licenses ci bench-startup perf-compare test-perf-compare dist clean setup-env unsetup-env
@@ -411,6 +411,9 @@ test-full-cargo: # the cargo tests of test-full: every package, the waiting test
 
 test-lean: ## the Lean proofs of the crates of tools/verify (VERIFY_CRATES), in a container (tools/verify/run: RUNTIME, VERIFY_CACHE)
 	for c in $(VERIFY_CRATES); do tools/verify/run $$c || exit 1; done
+
+test-lean-stale: ## the Lean proofs of the crates changed since their last passing run (tools/verify/stale), for a nightly job
+	list=$$(tools/verify/stale -l) || [ $$? -eq 1 ] || exit 2; for c in $$list; do tools/verify/run $$c || exit 1; done
 
 test-leaks: ## fail when the library tests of a package leave a .tmp* directory in TMPDIR (PKG="velarx-core ..." for some; slow: every package, about 5 min)
 	CARGO="$(CARGO)" CARGOFLAGS="$(CARGOFLAGS)" tools/check-test-leaks $(PKG)

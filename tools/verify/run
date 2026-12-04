@@ -29,6 +29,12 @@
 # need it are written in, is shared.  The versions of the tools are in
 # pins.
 #
+# A passing run of a crate on a clean tree records its key (./key: the git
+# trees of the crate, of its Lean and of the shared files) in ./passed;
+# ./stale lists the crates that changed since.  VERIFY_RECORD=1 makes a pass
+# that cannot be recorded an error.  The last line of a model says so: no
+# Rust is checked.
+#
 # The source is mounted read-only.  What is generated (the Lean of the
 # crate, the axioms, the versions lake locks) is in
 # $VERIFY_CACHE/CRATE/work, not in the tree; the run ends by printing where
@@ -89,6 +95,16 @@ if ! $runtime image exists "$image"; then
 fi
 cache=$cache/$crate
 mkdir -p "$cache"/{work,xdg,cargo,target}
+
+# (what a pass rests on, before the container starts)
+before= why=
+if [ -z "$MODEL_ONLY" ]; then
+    before=$("$here/key" --clean "$crate" 2>&1) || { why=$before; before=; }
+    if [ -z "$before" ] && [ -n "${VERIFY_RECORD:-}" ]; then
+        echo "verify: VERIFY_RECORD is set and the pass cannot be recorded: $why" >&2
+        exit 1
+    fi
+fi
 
 status=0
 $runtime container run --rm --userns=keep-id --security-opt label=disable \
@@ -160,4 +176,24 @@ if [ $status = 0 ]; then
 fi
 # where to read what Lean sees of the crate (Funs.lean has `step`)
 [ -n "$MODEL_ONLY" ] || echo "verify: the Lean of $crate is in $cache/work/Extracted" >&2
+# the pass of a crate is recorded when nothing it rests on (./key) changed
+# since before the container started: not recorded is said, and is an error
+# when VERIFY_RECORD is set
+if [ -z "$MODEL_ONLY" ] && [ $status = 0 ]; then
+    after=$("$here/key" --clean "$crate" 2> /dev/null) || after=
+    if [ -n "$before" ] && [ "$before" = "$after" ]; then
+        {
+            flock 9
+            tmp=$(mktemp)
+            { head -n 2 "$here/passed"
+              { grep -v -e '^#' -e "^$crate " "$here/passed" || true; echo "$crate $after"; } | sort
+            } > "$tmp"
+            cp "$tmp" "$here/passed"
+            rm -f "$tmp"
+        } 9< "$here/passed"
+    else
+        echo "verify: the pass of $crate is not recorded: ${why:-it changed during the run}" >&2
+        [ -z "${VERIFY_RECORD:-}" ] || status=1
+    fi
+fi
 exit $status
