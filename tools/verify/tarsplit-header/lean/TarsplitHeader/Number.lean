@@ -6,7 +6,8 @@
 --
 -- The argument follows the Rust, `number` then `octal`, then its loops:
 --   1. `number` reads the first byte, if there is one; with the marker
---      bit it calls `base256` (only shown not to panic: `base256_total`),
+--      bit it calls `base256` (here only shown not to panic, `base256_total`; Base256.lean
+--      proves `NumberReadsBase256`),
 --      without it, or for an empty field, `cstr` then `octal` of what it
 --      returns (`octal_of_cstr_spec`).
 --   2. `octal` skips the spaces in front (`octal_loop0_spec`), drops those at
@@ -159,12 +160,14 @@ theorem octal_loop0_spec (field : Slice Std.U8) :
     simp only [octal_loop0.body, decide_eq_true_eq]
 
 /-- The loop of `octal` that drops the spaces at the end of the number goes
-back over spaces only, and no further than `start`. -/
+back over spaces only, and no further than `start`; it stops at `start` or just
+after a byte that is not a space. -/
 @[step]
 theorem octal_loop1_spec (field : Slice Std.U8) (start stop : Std.Usize)
     (inside : stop.val ≤ field.length) (le : start.val ≤ stop.val) :
     octal_loop1 field start stop ⦃ r => start.val ≤ r.val ∧ r.val ≤ stop.val ∧
-      ∀ j, r.val ≤ j → j < stop.val → field.val[j]? = some 32#u8 ⦄ := by
+      (∀ j, r.val ≤ j → j < stop.val → field.val[j]? = some 32#u8) ∧
+      (r.val = start.val ∨ field.val[r.val - 1]? ≠ some 32#u8) ⦄ := by
   unfold octal_loop1
   -- from `e` to `stop`, the bytes are spaces; `e` goes down to `start` at most
   apply loop.spec_decr_nat (fun e => e.val)
@@ -186,11 +189,16 @@ theorem octal_loop1_spec (field : Slice Std.U8) (start stop : Std.Usize)
         · rw [List.getElem?_eq_getElem (by scalar_tac)]
           exact congrArg some (hb.symm.trans space)
         · exact hspaces j (by omega) hjs
-      · -- not a space: stop
+      · -- not a space: stop, just after it
+        rename_i other
         simp only [Std.WP.spec_ok]
-        exact ⟨hs, he, hspaces⟩
+        refine ⟨hs, he, hspaces, Or.inr ?_⟩
+        have : prev.val = e.val - 1 := by scalar_tac
+        rw [← this, List.getElem?_eq_getElem (by scalar_tac)]
+        intro same
+        exact other (hb.trans (Option.some.inj same))
     · simp only [Std.WP.spec_ok]
-      exact ⟨hs, he, hspaces⟩
+      exact ⟨hs, he, hspaces, Or.inl (by scalar_tac)⟩
   · exact ⟨le, le_refl _, fun j hj hjs => by omega⟩
 
 /-- `octal`: a field of spaces is 0; a field of octal digits is their value,

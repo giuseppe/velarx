@@ -16,6 +16,9 @@
 --
 -- Read before this file: nothing.  The names are those Aeneas gives.
 --
+-- Three of them (`Range::contains`, `i64::try_from(u64)` and `Result::is_ok_and`) are what the
+-- proof of `checksum_ok` needs.
+--
 -- Notation: `Result T` is what a Rust function returns (`ok x`, or a
 -- panic: `fail`); `do ... let x ← m ...` is "run `m`, call its result
 -- `x`, go on"; `x.val` is the number a machine integer is; `Option` is
@@ -77,3 +80,27 @@ def core.slice.Slice.as_chunks {T : Type _} (N : Std.Usize) (s : Slice T) :
         rw [Nat.add_mul] at this
         omega)) (by simp; scalar_tac),
       Slice.from (s.val.drop (n * N.val)) (by simp; scalar_tac))
+
+/-- `Range::contains`: "Returns `true` if `item` is contained in the range."  That is
+    `start <= item && item < end`. -/
+def core.ops.range.Range.contains
+    {Idx : Type _} {U : Type _} (_ : core.cmp.PartialOrd Idx Idx)
+    (startLe : core.cmp.PartialOrd Idx U) (endCmp : core.cmp.PartialOrd U Idx)
+    (r : core.ops.range.Range Idx) (item : U) : Result Bool := do
+  let lo ← startLe.le r.start item
+  if lo then endCmp.lt item r.«end» else ok false
+
+/-- `<i64 as TryFrom<u64>>::try_from`: "Tries to create the target number type from a source
+    number type.  This returns an error if the source value is outside of the range of the
+    target type." -/
+def I64.Insts.CoreConvertTryFromU64TryFromIntError.try_from (x : Std.U64) :
+    Result (core.result.Result Std.I64 core.num.error.TryFromIntError) :=
+  if x.val ≤ Std.I64.max then ok (.Ok ⟨BitVec.ofNat _ x.val⟩) else ok (.Err ())
+
+/-- `Result::is_ok_and`: "Returns `true` if the result is `Ok` and the value inside of it matches
+    a predicate." -/
+def core.result.Result.is_ok_and {T E F : Type _} (f : core.ops.function.FnOnce F T Bool)
+    (r : core.result.Result T E) (p : F) : Result Bool :=
+  match r with
+  | .Ok v => f.call_once p v
+  | .Err _ => ok false

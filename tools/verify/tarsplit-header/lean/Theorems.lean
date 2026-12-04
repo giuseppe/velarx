@@ -3,7 +3,8 @@
 -- The statements are in TarsplitHeader/Spec.lean, the proofs in
 -- TarsplitHeader/Cstr.lean, TarsplitHeader/Number.lean,
 -- TarsplitHeader/Padding.lean, TarsplitHeader/Crc64.lean, TarsplitHeader/Pax.lean,
--- TarsplitHeader/Emit.lean and TarsplitHeader/Order.lean.
+-- TarsplitHeader/Emit.lean, TarsplitHeader/Order.lean, TarsplitHeader/Reject.lean,
+-- TarsplitHeader/Base256.lean and TarsplitHeader/Checksum.lean.
 -- ../../run ends on this file: it fails unless every line `#proved T` below
 -- prints "proved: T".
 --
@@ -22,6 +23,9 @@ import TarsplitHeader.Crc64
 import TarsplitHeader.Pax
 import TarsplitHeader.Emit
 import TarsplitHeader.Order
+import TarsplitHeader.Reject
+import TarsplitHeader.Base256
+import TarsplitHeader.Checksum
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean
 -- checks the type of each line below, so Theorems.lean and Spec.lean suffice.
@@ -46,6 +50,14 @@ example : TarsplitHeader.RecordLenCountsItself := TarsplitHeader.record_len_coun
 example : TarsplitHeader.PathOrderIsByComponents := TarsplitHeader.path_order_is_by_components
 example : TarsplitHeader.ComponentOrderIsStrictTotal :=
   TarsplitHeader.component_order_is_strict_total
+example : TarsplitHeader.DecimalRefusesWhatIsNotDigits :=
+  TarsplitHeader.decimal_refuses_what_is_not_digits
+example : TarsplitHeader.NumberRefusesWhatIsNotOctal :=
+  TarsplitHeader.number_refuses_what_is_not_octal
+example : TarsplitHeader.NumberReadsSpacePaddedOctal :=
+  TarsplitHeader.number_reads_space_padded_octal
+example : TarsplitHeader.NumberReadsBase256 := TarsplitHeader.number_reads_base256
+example : TarsplitHeader.ChecksumIsTheSumOfTheBytes := TarsplitHeader.checksum_ok_is_the_sum
 
 #proved TarsplitHeader.cstr_is_the_prefix
 #proved TarsplitHeader.number_of_blanks_is_zero
@@ -64,3 +76,8 @@ example : TarsplitHeader.ComponentOrderIsStrictTotal :=
 #proved TarsplitHeader.record_len_counts_itself
 #proved TarsplitHeader.path_order_is_by_components
 #proved TarsplitHeader.component_order_is_strict_total
+#proved TarsplitHeader.decimal_refuses_what_is_not_digits
+#proved TarsplitHeader.number_refuses_what_is_not_octal
+#proved TarsplitHeader.number_reads_space_padded_octal
+#proved TarsplitHeader.number_reads_base256
+#proved TarsplitHeader.checksum_ok_is_the_sum

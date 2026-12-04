@@ -6,7 +6,7 @@
 -- order of the paths), in words and in statements, with no proof.  This file
 -- and ../Models.lean are what a reviewer reads; Lean checks the rest (the
 -- proofs are in Cstr.lean, Number.lean, Padding.lean, Crc64.lean, Pax.lean,
--- Emit.lean and Order.lean).
+-- Emit.lean, Order.lean, Reject.lean, Base256.lean and Checksum.lean).
 --
 -- Why it is needed: a proof is worth what its statement says.  Each
 -- statement here is a `def ... : Prop`: a claim, which `Theorems.lean`
@@ -17,10 +17,6 @@
 -- first claim of each function is that it NEVER panics and never overflows,
 -- whatever bytes it is given: the Rust arithmetic Aeneas translates stops
 -- (panics) on an overflow, so "it returns" is also "nothing overflowed".
---
--- Not proved here: `checksum_ok`.  It adds up the 512 bytes of a header
--- (at most 512 * 255 or -512 * 128, far from an overflow) and reads its
--- field with `number`; a proof needs three more models of the library.
 --
 -- Read before this file: lib.rs, crc64.rs and emit.rs of
 -- crates/tarsplit-header, then ../Models.lean.
@@ -33,9 +29,14 @@
 --     NumberOfBlanksIsZero              number
 --     NumberOfOctalDigitsIsTheirValue   number
 --     NumberNeverFails                  number
+--     NumberRefusesWhatIsNotOctal       number
+--     NumberReadsSpacePaddedOctal       number
+--     NumberReadsBase256                number
+--     ChecksumIsTheSumOfTheBytes        checksum_ok, number
 --     PaddingFillsTheBlock              padding
 --     Crc64NeverFails                   crc64::update
 --     DecimalNeverFails                 decimal
+--     DecimalRefusesWhatIsNotDigits     decimal
 --     PaxTimeNeverFails                 pax_time
 --     PaxRecordStaysInside              pax_record
 --     PutOctalFitsOrIsRefused           emit::put_octal
@@ -51,14 +52,18 @@
 --     - Charon and Aeneas: that the Lean is what the Rust does (../../pins);
 --     - the models of the standard library Aeneas itself has (the integer operations and their
 --       overflow rule, `Vec` and slice indexing): nothing prints them;
---     - the five models of ../Models.lean: `RangeInclusive::contains`,
---       `checked_next_multiple_of`, the two halves of `?` on an `Option`, and `as_chunks`;
+--     - the eight models of ../Models.lean: `RangeInclusive::contains`, `Range::contains`,
+--       `checked_next_multiple_of`, the two halves of `?` on an `Option`, `as_chunks`,
+--       `i64::try_from(u64)` and `Result::is_ok_and`;
 --     - no function of std is left without a model: `run` prints none.
 --
---   Not claimed: `checksum_ok` (above); that `pax_time` and `pax_record` read the number or the
---   record that the bytes spell (`decimal` is claimed only on digits), and that `crc64::update` is the CRC-64 of the ISO
---   polynomial (the unit tests check these); anything of a header as a whole; of `emit.rs`, the
---   checksum `seal` and the PAX time `put_time` (the unit tests check them).
+--   Not claimed:
+--     - that `pax_time` and `pax_record` read the number or the record that the bytes spell
+--       (the claims about `decimal` are on its digits and on what is not one);
+--     - that `crc64::update` is the CRC-64 of the ISO polynomial (the unit tests check it);
+--     - anything of a header as a whole (the other fields, the type, the name);
+--     - of `emit.rs`, the checksum `seal` and the PAX time `put_time` (the unit tests check
+--       them).
 --
 --   To check that a claim is not trivial: (a) it is about every input, so there is no
 --   hypothesis to reach (but the room of a vector, below); (b) put in a bug the claim excludes, by hand in
@@ -96,6 +101,36 @@ def octalValue (ds : List Std.U8) : Nat :=
 significant first: `"17"` is `10 * 1 + 7`. -/
 def decimalValue (ds : List Std.U8) : Nat :=
   ds.foldl (fun v d => 10 * v + (d.val - 48)) 0
+
+/-- The number the bytes `rest` spell in base 256 after the number `v` (the first byte of a base-256
+field is its first digits): `v` times 256 and the next byte, for each byte. -/
+def base256Fold (v : Nat) (rest : List Std.U8) : Nat :=
+  rest.foldl (fun v b => 256 * v + b.val) v
+
+/-- The number a base-256 field spells: the six low bits of its first byte (the other two are the
+marker and the sign), then the bytes after it, most significant first. -/
+def base256Value (first : Std.U8) (rest : List Std.U8) : Nat :=
+  base256Fold (first.val % 64) rest
+
+/-- The byte `i` of a header as the checksum counts it, as a number: the eight bytes of the
+checksum field itself (148 to 155) count as spaces (32), every other byte as it is. -/
+def checksumByte (block : List Std.U8) (i : Nat) : Nat :=
+  if 148 ≤ i ∧ i < 156 then 32 else (block[i]?.map (·.val)).getD 0
+
+/-- The sum of the bytes of a header as the checksum counts them, each as an unsigned number
+(0 to 255). -/
+def unsignedSum (block : List Std.U8) : Nat :=
+  ((List.range block.length).map (checksumByte block)).sum
+
+/-- The byte `i` of a header as old tars counted it, as a signed number (a byte of 128 or more is
+256 less: `0xff` is -1). -/
+def signedByte (block : List Std.U8) (i : Nat) : Int :=
+  if checksumByte block i < 128 then (checksumByte block i : Int)
+  else (checksumByte block i : Int) - 256
+
+/-- The sum of the bytes of a header as old tars counted them, each as a signed number. -/
+def signedSum (block : List Std.U8) : Int :=
+  ((List.range block.length).map (signedByte block)).sum
 
 /-- The number of decimal digits of `n`: 0 and 7 have one, 10 has two. -/
 def numDigits (n : Nat) : Nat := Nat.log 10 n + 1
@@ -152,9 +187,9 @@ to `'7'`) followed by a NUL, whatever follows the NUL, is read by `number` as
 the number the digits spell if it fits in 64 bits, and refused as an overflow
 if it does not.  Never as a wrong number: no bit is lost.
 
-Not said: digits that fill the field with no NUL after them, digits with
-spaces around them, or base 256 (the claim below says only that these do
-not panic). -/
+Not said: digits that fill the field with no NUL after them (the claim
+`NumberReadsSpacePaddedOctal` says them), a byte that is no digit
+(`NumberRefusesWhatIsNotOctal`), or base 256 (`NumberReadsBase256`). -/
 def NumberOfOctalDigitsIsTheirValue : Prop :=
   ∀ (field : Slice Std.U8) (ds rest : List Std.U8),
     field.val = ds ++ 0#u8 :: rest → (∀ d ∈ ds, 48 ≤ d.val ∧ d.val ≤ 55) →
@@ -168,10 +203,80 @@ and with any bytes in it (an octal field with anything in it, or a base-256
 field of any length), `number` returns a value or an error (`NumError`), and
 nothing overflows: not the value, not the shifts.
 
-Not said: which of the two, or which error (the claims above say it for
-some fields). -/
+Not said: which of the two, or which error (the claims around it say it for
+the fields they name). -/
 def NumberNeverFails : Prop :=
   ∀ field : Slice Std.U8, number field ⦃ _ => True ⦄
+
+/-- **A number field with a byte that is no octal digit is refused.**  A field that has no marker
+bit (its first byte is below 128) and has, before its first NUL, a byte that is neither a space nor
+an octal digit (a letter, `8`, a `-`, a `.`), is refused by `number` with `Invalid`: whatever is
+around it (a space in the middle of the digits is refused too: it is a byte that is no digit, and
+only the spaces at the ends are dropped).  So a reader that took such a byte for a digit would not
+satisfy it.
+
+Not said: the fields that have the marker bit (the base-256 claim below), nor which refusal a field
+of octal digits only gets (the claim `NumberOfOctalDigitsIsTheirValue`). -/
+def NumberRefusesWhatIsNotOctal : Prop :=
+  ∀ (field : Slice Std.U8) (pre post : List Std.U8) (b : Std.U8),
+    field.val = pre ++ b :: post → (∀ x ∈ pre, x ≠ 0#u8) → b ≠ 0#u8 → b ≠ 32#u8 →
+    ¬(48 ≤ b.val ∧ b.val ≤ 55) → (∀ f ∈ field.val.head?, f.val < 128) →
+    number field ⦃ r => r = core.result.Result.Err NumError.Invalid ⦄
+
+/-- **Spaces around octal digits are dropped.**  A field that is spaces, octal digits, spaces,
+and then either nothing or a NUL and anything after it, is read by `number` as the number the
+digits spell (0 if there are none), or refused as an overflow if it does not fit in 64 bits.  It
+holds for the fields of the old tars, that end the digits with a space and a NUL.
+
+Not said: that the digits and the spaces are the whole field with no NUL in it (a field that
+holds a NUL before the end is read up to it, and what follows is not looked at, which is the
+claim: `tail`). -/
+def NumberReadsSpacePaddedOctal : Prop :=
+  ∀ (field : Slice Std.U8) (sp ds sp' tail : List Std.U8),
+    field.val = sp ++ ds ++ sp' ++ tail → (∀ x ∈ sp, x = 32#u8) →
+    (∀ d ∈ ds, 48 ≤ d.val ∧ d.val ≤ 55) → (∀ x ∈ sp', x = 32#u8) →
+    (tail = [] ∨ ∃ rest, tail = 0#u8 :: rest) →
+    number field ⦃ r =>
+      if octalValue ds < 2 ^ 64 then
+        ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = octalValue ds
+      else r = core.result.Result.Err NumError.Overflow ⦄
+
+/-- **A base-256 field is its value, a negative one or an overflow is refused.**  A field whose
+first byte has the marker bit (128 or more) is read by `number` as base 256: when the sign bit
+(64) of the first byte is set, it is refused with `Negative`; otherwise it is the number the six
+low bits of the first byte and the bytes after it spell (`base256Value`) if that is below 2^64,
+and the refusal `Overflow` if it is not.  Never as a wrong number: no bit is lost.
+
+Not said: that the value is the one the tar format says for a number above what the field has
+bits for (the field is any length), nor that a value that fits an octal field is not written in
+base 256 (it is read the same). -/
+def NumberReadsBase256 : Prop :=
+  ∀ (field : Slice Std.U8) (first : Std.U8) (rest : List Std.U8),
+    field.val = first :: rest → 128 ≤ first.val →
+    number field ⦃ r =>
+      if 64 ≤ first.val % 128 then r = core.result.Result.Err NumError.Negative
+      else if base256Value first rest < 2 ^ 64 then
+        ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = base256Value first rest
+      else r = core.result.Result.Err NumError.Overflow ⦄
+
+/-- **`checksum_ok` compares the stored checksum with the sum of the bytes.**  For a header (512
+bytes) whose checksum field (bytes 148 to 155) `number` reads as `n`: if `n` is a number `stored`,
+`checksum_ok` accepts exactly when `stored` is the sum of the bytes with the checksum field taken
+as spaces (`unsignedSum`), or the same sum with each byte signed (`signedSum`), and returns the
+refusal of `number` if `n` is one.  Nothing overflows (the sums are at most 512 * 255 and 512 * 128
+away from 0), and the stored number, above what an `i64` holds, is never equal to the signed sum.
+
+Not said: that `number` reads the field as the checksum a tar writes (the claims about `number`
+say what it reads); anything of the other fields of the header. -/
+def ChecksumIsTheSumOfTheBytes : Prop :=
+  ∀ (block : Array Std.U8 512#usize) (field : Slice Std.U8)
+    (n : core.result.Result Std.U64 NumError),
+    field.val = (block.val.drop 148).take 8 → number field = ok n →
+    checksum_ok block ⦃ r => r = match n with
+      | core.result.Result.Ok stored =>
+          core.result.Result.Ok
+            (decide (stored.val = unsignedSum block.val ∨ (stored.val : Int) = signedSum block.val))
+      | core.result.Result.Err e => core.result.Result.Err e ⦄
 
 /-- **`padding` fills the last block.**  For any size of content, `padding`
 returns `k` with `k` less than a block (512) and `size + k` a whole number of
@@ -200,10 +305,21 @@ def Crc64NeverFails : Prop :=
 `decimal` returns a number or an error (`NumError`), and nothing overflows,
 not the value and not the check that the next digit still fits.
 
-Not said: which number or which error (the unit tests check them: the digits
-spell the number, a sign or a space is refused). -/
+Not said: which number or which error (`DecimalOfDigitsIsTheirValue` and
+`DecimalRefusesWhatIsNotDigits` say it). -/
 def DecimalNeverFails : Prop :=
   ∀ digits : Slice Std.U8, decimal digits ⦃ _ => True ⦄
+
+/-- **`decimal` refuses what is not digits.**  Given no byte at all, or a byte that is no digit
+(a sign, a space, a letter, a NUL), `decimal` returns the refusal `Invalid`, whatever else is in the
+bytes (a number above 2^64 included: `Invalid` is chosen before `Overflow`).  So a reader that
+dropped the test of the digits would not satisfy it.
+
+Not said: which refusal a number above 2^64 gets when all of its bytes are digits (the claim
+`DecimalOfDigitsIsTheirValue` says it). -/
+def DecimalRefusesWhatIsNotDigits : Prop :=
+  ∀ s : Slice Std.U8, (s.val = [] ∨ ∃ b ∈ s.val, ¬(48 ≤ b.val ∧ b.val ≤ 57)) →
+    decimal s ⦃ r => r = core.result.Result.Err NumError.Invalid ⦄
 
 /-- **A PAX time never panics and has less than a second of nanoseconds.**
 For any bytes, `pax_time` returns a time or an error, and nothing overflows:
