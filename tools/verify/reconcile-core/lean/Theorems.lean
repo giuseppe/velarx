@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the list of what is proved of crates/reconcile-core.  The statements are in
 -- ReconcileCore/Spec.lean, the proofs in ReconcileCore/Removable.lean, ReconcileCore/Tenants.lean,
--- ReconcileCore/Verdict.lean and ReconcileCore/Missing.lean (which use the files before them in
+-- ReconcileCore/Retained.lean, ReconcileCore/Sets.lean, ReconcileCore/Verdict.lean and
+-- ReconcileCore/Missing.lean (which use the files before them in
 -- ReconcileCore/).
 -- ../../run ends on this file: it fails unless every line `#proved T` below prints "proved: T".
 --
@@ -14,6 +15,8 @@
 import Proved
 import ReconcileCore.Removable
 import ReconcileCore.Tenants
+import ReconcileCore.Retained
+import ReconcileCore.Sets
 import ReconcileCore.Verdict
 import ReconcileCore.Missing
 
@@ -25,6 +28,12 @@ example : ReconcileCore.ADeclarationTouchesOnlyItsTenant :=
   ReconcileCore.a_declaration_touches_only_its_tenant
 example : ReconcileCore.APutIsKeptUntilItsTenantDeclares :=
   ReconcileCore.a_put_is_kept_until_its_tenant_declares
+example : ReconcileCore.RetainedByAnyIsExact :=
+  ReconcileCore.retained_by_any_is_exact
+example : ReconcileCore.ForgetLetsGoOfExactlyWhatIsAsked :=
+  ReconcileCore.forget_lets_go_of_exactly_what_is_asked
+example : ReconcileCore.SetsStaySets :=
+  ReconcileCore.sets_stay_sets
 example : ReconcileCore.NoFalseAlarm :=
   ReconcileCore.no_false_alarm
 example : ReconcileCore.BehindIsExact :=
@@ -35,6 +44,9 @@ example : ReconcileCore.MissingIsExact :=
 #proved ReconcileCore.nothing_retained_is_removed
 #proved ReconcileCore.a_declaration_touches_only_its_tenant
 #proved ReconcileCore.a_put_is_kept_until_its_tenant_declares
+#proved ReconcileCore.retained_by_any_is_exact
+#proved ReconcileCore.forget_lets_go_of_exactly_what_is_asked
+#proved ReconcileCore.sets_stay_sets
 #proved ReconcileCore.no_false_alarm
 #proved ReconcileCore.behind_is_exact
 #proved ReconcileCore.missing_is_exact

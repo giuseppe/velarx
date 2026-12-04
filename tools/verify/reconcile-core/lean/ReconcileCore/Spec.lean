@@ -35,8 +35,18 @@
 --   Claimed (each for every input it names):
 --     NothingRetainedIsRemoved            `removable` answers exactly the keys held that no tenant
 --                                         retains (the sets are sets)
+--     RetainedByAnyIsExact                `retained_by_any` (what a collection, a sweep and the
+--                                         removal of a tenant hand the driver) answers exactly the
+--                                         keys some tenant retains, the first tenant's included
 --     ADeclarationTouchesOnlyItsTenant    a declaration changes its tenant (its set, an empty
---                                         journal) and `replace` leaves every other tenant as it is
+--                                         journal), and `replace` puts it at its place and leaves
+--                                         every other tenant as it is
+--     ForgetLetsGoOfExactlyWhatIsAsked    `forget` takes the files asked for from `live` and
+--                                         `journal` and nothing else
+--     SetsStaySets                        what the functions build from sets (`union`,
+--                                         `declare_*`, `put`, `forget`, `replace`, `retained*`)
+--                                         is sets, so the "sets" the other claims ask for are
+--                                         the shell's to meet once, where it reads and sorts
 --     APutIsKeptUntilItsTenantDeclares    a put adds its keys to the journal and nothing else;
 --                                         a declaration ends the journal: the tenant then retains
 --                                         exactly what it declared and its other set
@@ -51,11 +61,21 @@
 --   (the integer operations, `Vec` and slices) and Models.lean (`Vec::default`, which no claim
 --   speaks of).
 --
---   Not claimed: that the shells keep what the functions are given (the journal on disk, the locks,
---   the transaction of the engine's database, the state of the store after a crash); that a store
---   obeys the rule (a store is trusted to store); that `union` answers a set when its inputs are
---   (the claims need it only as "the keys of both", which is what is proved); that the keys of a
---   tenant are sets (the shell makes them so when it reads them).
+--   Not claimed:
+--     - that the lists the shell hands the functions are sets where they enter: `read_keys` and
+--       `journal` (crates/graph/src/varlink/serve/tenants.rs) and `keys_of`
+--       (crates/graph/src/varlink/serve/retention.rs) sort and remove repeats with the byte order
+--       of `Vec<u8>`, which is that of `compare` (a test of the crate checks it); that is Rust
+--       that is not translated, and the one place the sets the claims ask for come from
+--       (`SetsStaySets` shows nothing else breaks them);
+--     - that `union` and `difference` answer a set when an input is not one (they need not: the
+--       claims ask sets of their inputs);
+--     - that the shells keep what the functions are given (the journal on disk, the locks, the
+--       transaction of the engine's database, the state of the store after a crash);
+--     - that a store obeys the rule (a store is trusted to store), and what the driver does with
+--       what `retained_by_any` answers;
+--     - that all the keys of all the tenants fit in the places of memory together: the claims
+--       about `retained_by_any` and `put` say so as a condition.
 --
 -- Notation:
 --   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic) and
@@ -97,6 +117,9 @@ def Retains (t : Tenant) (k : List Std.U8) : Prop :=
 /-- The three lists of the tenant are sets. -/
 def Sets (t : Tenant) : Prop := IsSet t.keep.val ∧ IsSet t.live.val ∧ IsSet t.journal.val
 
+/-- How many keys the three lists of the tenant have together. -/
+def Size (t : Tenant) : Nat := t.keep.val.length + t.live.val.length + t.journal.val.length
+
 /-- **`removable` answers exactly the keys of `held` that no tenant retains**, and always
 returns: a key it answers is held and retained by none, and a key that is held and retained by
 none is answered.  `held` and the three lists of each tenant are sets.  Not claimed: that the
@@ -111,7 +134,8 @@ def NothingRetainedIsRemoved : Prop :=
 /-- **A declaration is about its tenant.**  `declare_keep` gives the tenant the keys it kept, its
 `live` as it was and an empty journal (a collection runs when no put of its engine is in flight);
 `declare_live` is the same for what its sweep named; and `replace`, which puts the changed tenant
-back in the list of the tenants, leaves every other tenant as it was and the list as long.  Not
+back in the list of the tenants, puts it at its place, leaves every other tenant as it was and the
+list as long.  Not
 claimed: what the store does with the lists (it persists them). -/
 def ADeclarationTouchesOnlyItsTenant : Prop :=
   (∀ (t : Tenant) (keep : alloc.vec.Vec (alloc.vec.Vec Std.U8)),
@@ -121,7 +145,8 @@ def ADeclarationTouchesOnlyItsTenant : Prop :=
   (∀ (tenants : Slice Tenant) («at» : Std.Usize) (t : Tenant),
     replace tenants «at» t ⦃ r =>
       r.val.length = tenants.length ∧
-      ∀ u, u < tenants.length → u ≠ «at».val → r.val[u]? = tenants.val[u]? ⦄)
+      (∀ u, u < tenants.length → u ≠ «at».val → r.val[u]? = tenants.val[u]?) ∧
+      (∀ u, u < tenants.length → u = «at».val → r.val[u]? = some t) ⦄)
 
 /-- **A put is kept until its tenant declares.**  `put` adds the keys to the journal of the tenant
 and changes nothing else: the tenant retains them (`Retains`).  A declaration ends the journal,
@@ -139,6 +164,61 @@ def APutIsKeptUntilItsTenantDeclares : Prop :=
     declare_keep t keep ⦃ r => ∀ k, Retains r k ↔ Has keep.val k ∨ Has t.live.val k ⦄) ∧
   (∀ (t : Tenant) (live : alloc.vec.Vec (alloc.vec.Vec Std.U8)),
     declare_live t live ⦃ r => ∀ k, Retains r k ↔ Has t.keep.val k ∨ Has live.val k ⦄)
+
+/-- **`retained_by_any` answers exactly the keys that some tenant retains**: the keys the store
+hands its driver as the ones to keep (a collection and a sweep keep what it answers and the driver
+removes the rest, and the removal of a tenant that is gone does too).  A key that some tenant
+retains in its `keep`, its `live` or its `journal` is in the answer, whichever tenant it is (the
+first and the last included), and a key in the answer is retained by some tenant.  The same for
+`retained`, the keys of one tenant.  The lists need not be sets, and the answers are of the size of
+the lists: all the keys of all the tenants together fit in the places of memory.  Not claimed: that
+the answer is in order (see `SetsStaySets`), what the driver does with it. -/
+def RetainedByAnyIsExact : Prop :=
+  (∀ t : Tenant, Size t ≤ Usize.max →
+    retained t ⦃ r => ∀ k, Has r.val k ↔ Retains t k ⦄) ∧
+  (∀ tenants : Slice Tenant, (tenants.val.map Size).sum ≤ Usize.max →
+    retained_by_any tenants ⦃ r => ∀ k, Has r.val k ↔ ∃ t ∈ tenants.val, Retains t k ⦄)
+
+/-- **`forget` lets go of exactly the files asked for.**  When a tenant forgets the files `keys`,
+the files of its `live` and of its `journal` that are not among `keys` stay, those that are among
+them go, nothing else is added, and its `keep` is as it was (a file is no part of a collection).
+So the tenant retains no file of `keys` any more, and every other key it retained it retains still.
+`keys` and the two lists are sets.  Not claimed: that the file is then removed (that is
+`removable`, for what no other tenant retains), nor what the store does with the files. -/
+def ForgetLetsGoOfExactlyWhatIsAsked : Prop :=
+  ∀ (t : Tenant) (keys : Slice (alloc.vec.Vec Std.U8)),
+    IsSet t.live.val → IsSet t.journal.val → IsSet keys.val →
+    forget t keys ⦃ r => r.keep = t.keep ∧
+      (∀ k, Has r.live.val k ↔ Has t.live.val k ∧ ¬ Has keys.val k) ∧
+      (∀ k, Has r.journal.val k ↔ Has t.journal.val k ∧ ¬ Has keys.val k) ⦄
+
+/-- **What the functions build from sets is sets**, which is what the claims about `removable` and
+`forget` ask of the lists: `union`, `declare_keep`, `declare_live`, `put`, `forget`, `replace`,
+`retained` and `retained_by_any` answer sets (tenants whose three lists are sets) when they are
+given sets.  So the one thing the shell has to meet is that what it reads from its state, and the
+keys it puts, are sets when they enter (a sort and a removal of the repeated keys, in the byte
+order that `compare` has: `read_keys` and `journal` of tenants.rs and `keys_of` of retention.rs do
+so, and the tests of the crates check it).  Not claimed: that the shell does (it is Rust that is
+not translated), and that `union` and `difference` of two lists that are not sets answer a set
+(they need not). -/
+def SetsStaySets : Prop :=
+  (∀ (t : Tenant) (keep : alloc.vec.Vec (alloc.vec.Vec Std.U8)),
+    Sets t → IsSet keep.val → declare_keep t keep ⦃ r => Sets r ⦄) ∧
+  (∀ (t : Tenant) (live : alloc.vec.Vec (alloc.vec.Vec Std.U8)),
+    Sets t → IsSet live.val → declare_live t live ⦃ r => Sets r ⦄) ∧
+  (∀ (t : Tenant) (keys : Slice (alloc.vec.Vec Std.U8)),
+    t.journal.val.length + keys.length ≤ Usize.max → Sets t → IsSet keys.val →
+    put t keys ⦃ r => Sets r ⦄) ∧
+  (∀ (t : Tenant) (keys : Slice (alloc.vec.Vec Std.U8)),
+    Sets t → IsSet keys.val → forget t keys ⦃ r => Sets r ⦄) ∧
+  (∀ (tenants : Slice Tenant) («at» : Std.Usize) (t : Tenant),
+    (∀ u ∈ tenants.val, Sets u) → Sets t →
+    replace tenants «at» t ⦃ r => ∀ u ∈ r.val, Sets u ⦄) ∧
+  (∀ a b : Slice (alloc.vec.Vec Std.U8), a.length + b.length ≤ Usize.max → IsSet a.val →
+    IsSet b.val → union a b ⦃ r => IsSet r.val ⦄) ∧
+  (∀ t : Tenant, Size t ≤ Usize.max → Sets t → retained t ⦃ r => IsSet r.val ⦄) ∧
+  (∀ tenants : Slice Tenant, (tenants.val.map Size).sum ≤ Usize.max →
+    (∀ u ∈ tenants.val, Sets u) → retained_by_any tenants ⦃ r => IsSet r.val ⦄)
 
 /-- **A store that never went back is never found behind, and what an engine records never goes
 down.**  If the generation the store says is at least the one recorded, `verdict` is not

@@ -29,6 +29,40 @@ fn bytes_compare_as_the_first_difference_and_a_prefix_is_less() {
     assert!(!is_set(&[b"a".to_vec(), b"a".to_vec()]));
 }
 
+/// The shell makes its lists sets with `sort` and `dedup`, so `compare` has to be the order of
+/// `Vec<u8>`.
+#[test]
+fn compare_is_the_order_the_shell_sorts_by() {
+    let mut level: Vec<Key> = vec![Vec::new()];
+    let mut all = level.clone();
+    for _ in 0..3 {
+        level = level
+            .iter()
+            .flat_map(|k| [0u8, 1, 255].map(|b| [k.as_slice(), &[b]].concat()))
+            .collect();
+        all.extend(level.clone());
+    }
+    for a in &all {
+        for b in &all {
+            let want = match a.cmp(b) {
+                std::cmp::Ordering::Less => Order::Less,
+                std::cmp::Ordering::Equal => Order::Equal,
+                std::cmp::Ordering::Greater => Order::Greater,
+            };
+            assert_eq!(compare(a, b), want);
+        }
+    }
+    let mut twice: Vec<Key> = all.iter().rev().chain(all.iter()).cloned().collect();
+    twice.sort_unstable();
+    twice.dedup();
+    assert!(is_set(&twice));
+    assert_eq!(twice, {
+        let mut once = all;
+        once.sort_unstable();
+        once
+    });
+}
+
 #[test]
 fn a_key_one_tenant_retains_is_not_removable() {
     let tenants = [tenant(&["k1"], &["f1"], &[]), tenant(&[], &["f2"], &["f3"])];
