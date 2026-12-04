@@ -10,7 +10,7 @@ use super::limits::valid_dns_name;
 use libp2p::PeerId;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
-use tokio::sync::{mpsc, watch, RwLock};
+use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
 
 /// TUN overlay peer information (received via gossip); the packets travel
@@ -260,20 +260,12 @@ pub struct OverlayGossip {
     subnet: std::sync::Mutex<Option<ipnet::Ipv4Net>>,
     /// Local DNS records (container name -> record)
     local_dns_records: RwLock<HashMap<String, DnsRecord>>,
-    /// How many times what is known of the peers changed
-    changed: watch::Sender<u64>,
 }
 
 impl OverlayGossip {
     /// Handle a gossip message of a peer: its subnet or its names (the
     /// other kinds are the content's).
     pub async fn handle_gossip_message(&self, from: PeerId, msg: GossipMessage) {
-        if !matches!(
-            msg,
-            GossipMessage::TunOverlayAnnounce { .. } | GossipMessage::DnsRecordAnnounce { .. }
-        ) {
-            return;
-        }
         match msg {
             GossipMessage::TunOverlayAnnounce { node_subnet } => {
                 debug!(
@@ -314,13 +306,6 @@ impl OverlayGossip {
             }
             _ => {}
         }
-        self.changed.send_modify(|n| *n += 1);
-    }
-
-    /// What is known of the peers as it changes: the receiver is told after
-    /// each message of a peer was handled and after a peer was gone.
-    pub fn changes(&self) -> watch::Receiver<u64> {
-        self.changed.subscribe()
     }
 
     /// Remove a specific peer (called on disconnect): its subnet, its route
@@ -336,7 +321,6 @@ impl OverlayGossip {
         if let Some(events) = self.overlay_events.get() {
             events.send(*peer, OverlayEvent::Gone(*peer));
         }
-        self.changed.send_modify(|n| *n += 1);
     }
 
     /// Whether the router has a route to the subnet of the peer: when it

@@ -33,6 +33,7 @@
 //! started again gets a new descriptor from the engine or none, which is an
 //! error that says so.
 
+use crate::Locked;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -73,16 +74,13 @@ impl Held {
     }
 
     fn keep_lease(&self, lease: OwnedFd) {
-        self.leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(lease);
+        self.leases.locked().push(lease);
     }
 
     /// What the monitor found at the places the engine said it passed (a
     /// place that is not open is `None`).
     pub(super) fn keep(&self, fds: Vec<Option<OwnedFd>>) {
-        *self.slots.lock().unwrap_or_else(|e| e.into_inner()) = fds
+        *self.slots.locked() = fds
             .into_iter()
             .map(|f| f.map_or(Slot::Closed, Slot::Open))
             .collect();
@@ -90,7 +88,7 @@ impl Held {
 
     /// The descriptor at `index`, once.
     fn take(&self, index: u32, what: &str) -> io::Result<OwnedFd> {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slots = self.slots.locked();
         let passed = slots.len();
         let Some(slot) = slots.get_mut(index as usize) else {
             return Err(io_err(format!(

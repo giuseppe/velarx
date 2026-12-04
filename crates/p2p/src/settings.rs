@@ -12,17 +12,15 @@ use velarx_config::Config;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct Settings {
     /// Control socket; the sockets of the fetcher and of the overlay network
     /// are next to it
-    #[serde(default)]
     pub socket: Option<PathBuf>,
     /// Where the node listens (multiaddr); loopback by default, so that
     /// starting the service opens nothing to the network until the file
     /// names an address
-    #[serde(default = "default_listen_addresses")]
     pub listen_addresses: Vec<String>,
-    #[serde(default)]
     pub bootstrap_peers: Vec<String>,
     /// Where the node may dial (the addresses of the DHT, of the peers it
     /// is told of and of mDNS, not the bootstrap peers named above).  Refused
@@ -30,30 +28,22 @@ pub struct Settings {
     /// reserved addresses and the addresses of the interfaces of the node
     /// itself; `dial_allow` (networks, `10.0.0.0/8`) lets addresses through
     /// those refusals
-    #[serde(default)]
     pub dial_allow: Vec<ipnet::IpNet>,
     /// The connections the node keeps: with fewer the bootstrap peers are
     /// dialed again, after 1 s, then twice as long each time up to
     /// `bootstrap_retry_max_secs` (0: they are dialed once, at the start)
-    #[serde(default = "default_min_peers")]
     pub min_peers: usize,
     /// The longest wait between two attempts to reach the bootstrap peers
-    #[serde(default = "default_bootstrap_retry_max_secs")]
     pub bootstrap_retry_max_secs: u64,
     /// Connections accepted from the peers, and made to them
-    #[serde(default = "default_max_incoming")]
     pub max_incoming: u32,
-    #[serde(default = "default_max_outgoing")]
     pub max_outgoing: u32,
     /// Seconds a connection that nothing uses is kept (a day by default: a
     /// connection is what makes a peer a member of the node's tables)
-    #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     /// Find nodes of the same swarm on the local network with mDNS
-    #[serde(default)]
     pub mdns: bool,
     /// The private network (swarm) key file
-    #[serde(default)]
     pub private_key_path: Option<PathBuf>,
     /// The certificate authority of the swarm (`velarx-p2p ca init`): the
     /// PEM file with the certificate of one or more authorities, and the
@@ -62,87 +52,65 @@ pub struct Settings {
     /// libp2p connection is made, and `private_key_path` becomes optional
     /// (an outer layer of the TCP transport only); both files are read again
     /// when they change.  Their directories are readable by the service
-    #[serde(default)]
     pub ca_path: Option<PathBuf>,
-    #[serde(default)]
     pub certificate_path: Option<PathBuf>,
     /// The revocation lists the authority signed (`ca revoke`), read again
     /// when the file changes and passed along on new connections
-    #[serde(default)]
     pub revocation_path: Option<PathBuf>,
     /// No peer is admitted when the revocation file was not read (validly)
     /// for this long (0: not checked)
-    #[serde(default)]
     pub revocation_max_age_secs: u64,
     /// Only the peers with these names (of their certificates) or peer ids
     /// are admitted (the node itself need not be one); both empty: every
     /// certificate of the authority
-    #[serde(default)]
     pub allow_names: Vec<String>,
-    #[serde(default)]
     pub allow_peers: Vec<String>,
     /// Seconds between two readings of the authority's files and two
     /// judgements of the peers admitted (a revoked or expired peer is cut
     /// off at the next; 1 to 3600)
-    #[serde(default = "default_ca_sweep_secs")]
     pub ca_sweep_secs: u64,
     /// The file of the identity of the node (its peer id), made at the first
     /// start; by default `p2p/identity.key` in the root directory of the
     /// engine
-    #[serde(default)]
     pub identity_path: Option<PathBuf>,
     /// The UDP port of the QUIC endpoint, which carries all the data (0: any,
     /// for tests); by default the port of the first TCP listen address
-    #[serde(default)]
     pub quic_port: Option<u16>,
     /// The QUIC streams a request for chunks to one peer is spread over
     /// (1 to 8)
-    #[serde(default = "default_quic_streams")]
     pub quic_streams: usize,
     /// Ask a second peer for chunks when the first is slow to answer
-    #[serde(default = "default_true")]
     pub hedge: bool,
     /// Milliseconds to wait for a peer before the second is asked; 0: three
     /// times the time that peer usually takes (50 ms to 2 s)
-    #[serde(default)]
     pub hedge_ms: u64,
     /// The peers a big group of chunks is spread over (0 or 1: one at a time)
-    #[serde(default = "default_stripe_peers")]
     pub stripe_peers: usize,
     /// Tell the peers the images this node has (they can list them) and
     /// publish its layers in the DHT; off, a peer can only test a layer in
     /// the filter or ask for one digest
-    #[serde(default)]
     pub announce_images: bool,
     /// Answer the peers that ask for the signatures kept with a name and
     /// tag (so that they can resolve the tag of an image this node pulled);
     /// off, only those of a manifest digest are given
-    #[serde(default)]
     pub serve_names: bool,
     /// Tell the peers a filter of the layers this node holds (a member can
     /// test a layer it knows in it, not list them); off, the peers ask the
     /// node one digest at a time
-    #[serde(default = "default_true")]
     pub advertise_layers: bool,
     /// The rate at which the filter says "maybe" to a layer the node does
     /// not hold (0.0001 to 0.1)
-    #[serde(default = "default_filter_fpr")]
     pub filter_fpr: f64,
     /// The largest filter the node sends, in KiB (1 to 4096)
-    #[serde(default = "default_filter_max_kib")]
     pub filter_max_kib: usize,
     /// The least time between two updates of the filter sent to the peers,
     /// in seconds: the layers that complete meanwhile go in one (1 to 3600)
-    #[serde(default = "default_filter_interval_secs")]
     pub filter_interval_secs: u64,
     /// The connected peers asked at once whether they have a chunk when no
     /// peer is known to (0: none)
-    #[serde(default = "default_query_peers")]
     pub query_peers: usize,
     /// What the node serves to the peers, at most
-    #[serde(default)]
     pub serving: crate::Serving,
-    #[serde(default)]
     pub overlay: Overlay,
 }
 
@@ -150,128 +118,48 @@ pub struct Settings {
 /// `[[network.driver]]` whose socket is `p2p-network.sock`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct Overlay {
     /// Where the overlay node listens (multiaddr); it is a member of the
     /// swarm of its own (`velarx-p2p overlay`): the same swarm key or
     /// authority, its own identity, port and DHT
-    #[serde(default = "default_overlay_listen_addresses")]
     pub listen_addresses: Vec<String>,
     /// The overlay ports of other nodes
-    #[serde(default)]
     pub bootstrap_peers: Vec<String>,
     /// The file of the identity of the overlay node; by default
     /// `p2p/overlay-identity.key` in the root directory of the engine
-    #[serde(default)]
     pub identity_path: Option<PathBuf>,
     /// With an authority (`ca_path`), the certificate of the overlay node
     /// (`ca request --identity` of its identity file, then `ca sign`)
-    #[serde(default)]
     pub certificate_path: Option<PathBuf>,
     /// The range each node takes a /24 of (a /8 to a /16)
-    #[serde(default = "default_cidr")]
     pub cidr: String,
     /// The number of the /24 of the node among the 16 its peer id gives
-    #[serde(default)]
     pub subnet_attempt: u8,
     /// The name servers the containers' names that are not containers go
     /// to (an address, with a port or without: 53); none: those of the
     /// host's `/etc/resolv.conf`
-    #[serde(default)]
     pub dns_upstreams: Vec<String>,
     /// The routing table where the node's address (the containers' name
     /// server) is local; change it when the host uses 53053
-    #[serde(default = "default_dns_table")]
     pub dns_table: u32,
     /// The priority of the rules that send the DNS of the containers to
     /// that table (1 to 32765); change it when the host uses 5353
-    #[serde(default = "default_dns_rule_priority")]
     pub dns_rule_priority: u32,
-}
-
-fn default_dns_table() -> u32 {
-    crate::overlay_helper::DnsRouting::DEFAULT.table
-}
-
-fn default_dns_rule_priority() -> u32 {
-    crate::overlay_helper::DnsRouting::DEFAULT.rule_priority
-}
-
-fn default_listen_addresses() -> Vec<String> {
-    vec!["/ip4/127.0.0.1/tcp/4001".to_string()]
-}
-
-fn default_overlay_listen_addresses() -> Vec<String> {
-    vec!["/ip4/127.0.0.1/tcp/4002".to_string()]
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_quic_streams() -> usize {
-    4
-}
-
-fn default_stripe_peers() -> usize {
-    3
-}
-
-fn default_query_peers() -> usize {
-    8
-}
-
-fn default_filter_fpr() -> f64 {
-    crate::filter::Config::default().fpr
-}
-
-fn default_filter_max_kib() -> usize {
-    crate::filter::Config::default().max_bytes >> 10
-}
-
-fn default_filter_interval_secs() -> u64 {
-    crate::filter::Config::default().interval.as_secs()
-}
-
-fn default_ca_sweep_secs() -> u64 {
-    10
-}
-
-fn default_min_peers() -> usize {
-    4
-}
-
-fn default_bootstrap_retry_max_secs() -> u64 {
-    60
-}
-
-fn default_max_incoming() -> u32 {
-    100
-}
-
-fn default_max_outgoing() -> u32 {
-    50
-}
-
-fn default_idle_timeout_secs() -> u64 {
-    24 * 3600
-}
-
-fn default_cidr() -> String {
-    "10.192.0.0/10".to_string()
 }
 
 impl Default for Overlay {
     fn default() -> Self {
         Self {
-            listen_addresses: default_overlay_listen_addresses(),
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/4002".to_string()],
             bootstrap_peers: Vec::new(),
             identity_path: None,
             certificate_path: None,
-            cidr: default_cidr(),
+            cidr: "10.192.0.0/10".to_string(),
             subnet_attempt: 0,
             dns_upstreams: Vec::new(),
-            dns_table: default_dns_table(),
-            dns_rule_priority: default_dns_rule_priority(),
+            dns_table: crate::overlay_helper::DnsRouting::DEFAULT.table,
+            dns_rule_priority: crate::overlay_helper::DnsRouting::DEFAULT.rule_priority,
         }
     }
 }
@@ -280,14 +168,14 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             socket: None,
-            listen_addresses: default_listen_addresses(),
+            listen_addresses: vec!["/ip4/127.0.0.1/tcp/4001".to_string()],
             bootstrap_peers: Vec::new(),
             dial_allow: Vec::new(),
-            min_peers: default_min_peers(),
-            bootstrap_retry_max_secs: default_bootstrap_retry_max_secs(),
-            max_incoming: default_max_incoming(),
-            max_outgoing: default_max_outgoing(),
-            idle_timeout_secs: default_idle_timeout_secs(),
+            min_peers: 4,
+            bootstrap_retry_max_secs: 60,
+            max_incoming: 100,
+            max_outgoing: 50,
+            idle_timeout_secs: 24 * 3600,
             mdns: false,
             private_key_path: None,
             ca_path: None,
@@ -296,20 +184,20 @@ impl Default for Settings {
             revocation_max_age_secs: 0,
             allow_names: Vec::new(),
             allow_peers: Vec::new(),
-            ca_sweep_secs: default_ca_sweep_secs(),
+            ca_sweep_secs: 10,
             identity_path: None,
             quic_port: None,
-            quic_streams: default_quic_streams(),
+            quic_streams: 4,
             hedge: true,
             hedge_ms: 0,
-            stripe_peers: default_stripe_peers(),
+            stripe_peers: 3,
             announce_images: false,
             serve_names: false,
             advertise_layers: true,
-            filter_fpr: default_filter_fpr(),
-            filter_max_kib: default_filter_max_kib(),
-            filter_interval_secs: default_filter_interval_secs(),
-            query_peers: default_query_peers(),
+            filter_fpr: crate::filter::Config::default().fpr,
+            filter_max_kib: crate::filter::Config::default().max_bytes >> 10,
+            filter_interval_secs: crate::filter::Config::default().interval.as_secs(),
+            query_peers: 8,
             serving: crate::Serving::default(),
             overlay: Overlay::default(),
         }

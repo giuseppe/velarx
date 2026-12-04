@@ -1011,45 +1011,6 @@ fn read_gzip(file: &File, sink: RawSink) -> io::Result<()> {
     Ok(())
 }
 
-/// Prints records the way `logs` shows them: the content, a newline at the
-/// end of a line, a timestamp at the start of each line when asked.
-pub struct Printer<'a> {
-    pub timestamps: bool,
-    line_start: [bool; 2],
-    out: &'a mut dyn Write,
-    err: &'a mut dyn Write,
-}
-
-impl<'a> Printer<'a> {
-    pub fn new(timestamps: bool, out: &'a mut dyn Write, err: &'a mut dyn Write) -> Self {
-        Self {
-            timestamps,
-            line_start: [true; 2],
-            out,
-            err,
-        }
-    }
-
-    pub fn print(&mut self, rec: &Record) -> io::Result<()> {
-        let w: &mut dyn Write = match rec.stream {
-            Stream::Stdout => self.out,
-            Stream::Stderr => self.err,
-        };
-        let start = &mut self.line_start[rec.stream.index()];
-        if self.timestamps && *start {
-            w.write_all(format_local_rfc3339_ns(rec.ts_ns).as_bytes())?;
-            w.write_all(b" ")?;
-        }
-        w.write_all(&rec.content)?;
-        if !rec.partial {
-            w.write_all(b"\n")?;
-        }
-        w.flush()?;
-        *start = !rec.partial;
-        Ok(())
-    }
-}
-
 /// Joins the partial records of a stream into lines.
 #[derive(Default)]
 pub struct LineAssembler {
@@ -1528,29 +1489,22 @@ mod tests {
     }
 
     #[test]
-    fn printer_and_assembler() {
+    fn the_assembler_joins_partial_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ctr.log");
         let mut w = LogWriter::open(&path, Limits::default()).unwrap();
         w.write(Stream::Stdout, b"a").unwrap();
         w.write(Stream::Stdout, b"b\nc\n").unwrap();
         w.write(Stream::Stderr, b"e\n").unwrap();
-        let mut out = Vec::new();
-        let mut err = Vec::new();
         let mut asm = LineAssembler::default();
         let mut lines = Vec::new();
-        {
-            let mut p = Printer::new(false, &mut out, &mut err);
-            read_logs(&path, &ReadOptions::default(), None, &mut |r| {
-                if let Some((_, s, c)) = asm.push(r) {
-                    lines.push((s, c));
-                }
-                p.print(r)
-            })
-            .unwrap();
-        }
-        assert_eq!(out, b"ab\nc\n");
-        assert_eq!(err, b"e\n");
+        read_logs(&path, &ReadOptions::default(), None, &mut |r| {
+            if let Some((_, s, c)) = asm.push(r) {
+                lines.push((s, c));
+            }
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(
             lines,
             vec![
@@ -1559,15 +1513,6 @@ mod tests {
                 (Stream::Stderr, b"e".to_vec())
             ]
         );
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let mut p = Printer::new(true, &mut out, &mut err);
-        read_logs(&path, &ReadOptions::default(), None, &mut |r| p.print(r)).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert_eq!(text.lines().count(), 2);
-        assert!(text
-            .lines()
-            .all(|l| l.len() > 35 && matches!(l.as_bytes()[29], b'+' | b'-')));
     }
 
     #[test]

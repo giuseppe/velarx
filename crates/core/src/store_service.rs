@@ -302,6 +302,13 @@ pub enum StoreError {
     NotFound { reason: String },
 }
 
+/// The store cannot answer now: `e` is why.
+fn unavailable(e: impl std::fmt::Display) -> StoreError {
+    StoreError::Unavailable {
+        reason: e.to_string(),
+    }
+}
+
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -622,9 +629,6 @@ impl StoreService {
     /// The images, as the store has them now (what any
     /// process committed is in them).
     pub async fn images_now(&self) -> Result<Vec<ImageInfo>, StoreError> {
-        let unavailable = |e: io::Error| StoreError::Unavailable {
-            reason: e.to_string(),
-        };
         self.refresh().await.map_err(unavailable)?;
         let shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
         Ok(shared.images.clone())
@@ -756,9 +760,6 @@ impl StoreService {
         if digests.is_empty() {
             return Ok(Vec::new());
         }
-        let unavailable = |e: &dyn std::fmt::Display| StoreError::Unavailable {
-            reason: e.to_string(),
-        };
         let texts = self
             .inner
             .db
@@ -820,9 +821,6 @@ impl StoreService {
         let id = id.as_str();
         let (driver, id) = (self.inner.driver.clone(), id.to_string());
         let max = max.min(velarx_content::fetcher::fetch::PROFILE_MAX_BYTES);
-        let unavailable = |e: &dyn std::fmt::Display| StoreError::Unavailable {
-            reason: e.to_string(),
-        };
         tokio::task::spawn_blocking(move || {
             Ok(read_profile(&*driver, &id)?
                 .filter(|(_, length)| *length <= max)
@@ -842,9 +840,6 @@ impl StoreService {
         reference: &str,
         max: u64,
     ) -> Result<Option<(OwnedFd, u64)>, StoreError> {
-        let unavailable = |e: &dyn std::fmt::Display| StoreError::Unavailable {
-            reason: e.to_string(),
-        };
         let pulls = self
             .inner
             .db
@@ -920,9 +915,6 @@ impl StoreService {
         key: &velarx_db::LayerKey,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>, StoreError> {
         let db = &self.inner.db;
-        let unavailable = |e: velarx_types::DbError| StoreError::Unavailable {
-            reason: e.to_string(),
-        };
         let toc_z = match db.get_layer_toc_z(key).await {
             Ok(Some(toc_z)) => toc_z,
             Ok(None) => return Ok(None),
@@ -955,9 +947,7 @@ impl StoreService {
             Some((fd, index.len() as u64))
         })
         .await
-        .map_err(|e| StoreError::Unavailable {
-            reason: e.to_string(),
-        })
+        .map_err(unavailable)
     }
 
     /// The changes of what may be announced, a snapshot first.

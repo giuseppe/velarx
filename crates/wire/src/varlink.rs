@@ -312,28 +312,6 @@ impl Conn {
         Ok((reply.parameters, self.take_fds()))
     }
 
-    /// Send a call whose parameters are JSON already (`None`: none).
-    pub fn call_raw(
-        &mut self,
-        method: &str,
-        parameters: Option<&[u8]>,
-        more: bool,
-        fds: &[BorrowedFd<'_>],
-    ) -> io::Result<()> {
-        let mut bytes = Vec::with_capacity(parameters.map_or(0, <[u8]>::len) + method.len() + 48);
-        bytes.extend_from_slice(b"{\"method\":");
-        serde_json::to_writer(&mut bytes, method).map_err(io::Error::other)?;
-        if let Some(parameters) = parameters {
-            bytes.extend_from_slice(b",\"parameters\":");
-            bytes.extend_from_slice(parameters);
-        }
-        if more {
-            bytes.extend_from_slice(b",\"more\":true");
-        }
-        bytes.extend_from_slice(b"}\0");
-        self.send_all(&bytes, fds)
-    }
-
     /// Send `bytes` (a message, ended by its NUL: [`encode_reply`],
     /// [`encode_error`]) with `fds`, in the one `sendmsg` that carries the
     /// descriptors: for a server that answers on a connection it reads
@@ -666,29 +644,6 @@ mod tests {
         assert_eq!(conn.message().unwrap(), b"{\"parameters\":{\"a\":1}}");
         let next: Reply<serde_json::Value> = conn.reply().unwrap();
         assert_eq!(next.parameters["a"], 2);
-    }
-
-    /// A call whose parameters are JSON already, with `more`.
-    #[test]
-    fn a_raw_call_is_one_message() {
-        let (mut conn, other) = pair();
-        conn.call_raw("org.velarx.X.Do", Some(b"{\"a\":1}"), true, &[])
-            .unwrap();
-        conn.call_raw("org.velarx.X.Bare", None, false, &[])
-            .unwrap();
-        drop(conn);
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut &other, &mut bytes).unwrap();
-        let messages: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
-        assert_eq!(messages.len(), 3, "{bytes:?}");
-        let head = parse_call(messages[0]).unwrap();
-        assert!(head.more);
-        assert_eq!(head.method, "org.velarx.X.Do");
-        let p: serde_json::Value = call_parameters(messages[0]).unwrap();
-        assert_eq!(p["a"], 1);
-        let head = parse_call(messages[1]).unwrap();
-        assert!(!head.more);
-        assert_eq!(messages[1], b"{\"method\":\"org.velarx.X.Bare\"}");
     }
 
     /// Two messages in one write are two replies; a call carries its

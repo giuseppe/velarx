@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use crate::Locked;
 use oci_spec::runtime::{
     LinuxBuilder, LinuxCpuBuilder, LinuxIdMappingBuilder, LinuxMemoryBuilder,
     LinuxNamespaceBuilder, LinuxNamespaceType, LinuxPidsBuilder, LinuxResourcesBuilder, Mount,
@@ -702,7 +703,7 @@ fn runtime_output(
         meta.mtime_nsec(),
     );
     let known = || {
-        let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let known = KNOWN.locked();
         known
             .iter()
             .find(|(k, _)| *k == key)
@@ -714,7 +715,7 @@ fn runtime_output(
     // (not under the lock: a slow runtime holds up no other)
     let out = runtime_stdout(path, args)?;
     let text: std::sync::Arc<str> = valid(&out).unwrap_or_default().into();
-    let mut all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = KNOWN.locked();
     if !all.iter().any(|(k, _)| *k == key) {
         all.push((key, text.clone()));
     }

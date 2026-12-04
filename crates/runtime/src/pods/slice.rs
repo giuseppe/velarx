@@ -10,6 +10,7 @@
 //! private socket; the engine writes no cgroup of the manager's slices by
 //! hand.
 
+use crate::Locked;
 use std::io;
 use std::path::PathBuf;
 use velarx_limit_core::{
@@ -231,23 +232,19 @@ pub struct Slices(std::sync::Mutex<std::collections::HashMap<String, (String, Po
 impl Slices {
     pub fn remember(&self, name: &str, pod: &str, limits: &PodResources) {
         self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .insert(name.to_string(), (pod.to_string(), limits.clone()));
     }
 
     pub fn forget(&self, name: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(name);
+        self.0.locked().remove(name);
     }
 
     /// The slice, its pod and its limits for the systemd cgroup path of a
     /// container (`slice:prefix:name`), when it is the slice of a pod.
     fn of_path(&self, cgroups_path: &str) -> Option<(String, String, PodResources)> {
         let slice = cgroups_path.split(':').next()?;
-        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let map = self.0.locked();
         let (pod, limits) = map.get(slice)?;
         Some((slice.to_string(), pod.clone(), limits.clone()))
     }

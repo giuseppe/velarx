@@ -3,21 +3,16 @@ use super::*;
 
 pub(super) fn run_info(inv: &Invocation<'_>, format: Option<&str>) -> anyhow::Result<()> {
     let system = get_client(inv)?.system_inspect()?;
-    if let Some(format) = format {
-        // podman's information, as its templates know it
-        let socket = get_socket_path(inv.global)?;
-        let info = velarx_shape::system::libpod_info(
-            &system,
-            Some((&socket.to_string_lossy(), socket.exists())),
-        );
-        return cli::report::info(&info, format);
-    }
-    // (podman's document as its YAML)
     let socket = get_socket_path(inv.global)?;
     let info = velarx_shape::system::libpod_info(
         &system,
         Some((&socket.to_string_lossy(), socket.exists())),
     );
+    if let Some(format) = format {
+        // podman's information, as its templates know it
+        return cli::report::info(&info, format);
+    }
+    // (podman's document as its YAML)
     print!("{}", cli::report::go_yaml(&info));
     // (as podman warns: the systemd cgroup manager of the configuration
     // cannot be used without the user's manager; lingering off, the

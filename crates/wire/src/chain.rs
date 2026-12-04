@@ -11,7 +11,18 @@
 //! Nothing is formatted when the log is not at debug level.
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+
+/// A mutex whose holder panicked still has its data: what was there is used.
+trait Locked<T> {
+    fn locked(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> Locked<T> for Mutex<T> {
+    fn locked(&self) -> MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 const RUNNING: u8 = 0;
 const BROKEN: u8 = 1;
@@ -86,14 +97,14 @@ impl Chain {
     /// check that may fail without being the one the log is about.
     pub fn held_back(self) -> Self {
         if self.on {
-            *self.held.lock().unwrap_or_else(|e| e.into_inner()) = Some(Vec::new());
+            *self.held.locked() = Some(Vec::new());
         }
         self
     }
 
     /// Say the lines kept, and every later line as it comes.
     pub fn speak(&self) {
-        let kept = self.held.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let kept = self.held.locked().take();
         for line in kept.into_iter().flatten() {
             self.say(format_args!("{line}"));
         }
@@ -111,8 +122,8 @@ impl Chain {
     ) -> Self {
         let chain = Self::new(scope, total);
         chain.done.store(done, Ordering::Relaxed);
-        *chain.trail.lock().unwrap_or_else(|e| e.into_inner()) = trail.to_vec();
-        *chain.layers.lock().unwrap_or_else(|e| e.into_inner()) = layers.to_vec();
+        *chain.trail.locked() = trail.to_vec();
+        *chain.layers.locked() = layers.to_vec();
         chain
     }
 
@@ -120,7 +131,7 @@ impl Chain {
     /// every kind of line.
     #[inline(never)]
     fn say(&self, line: std::fmt::Arguments<'_>) {
-        if let Some(kept) = self.held.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(kept) = self.held.locked().as_mut() {
             kept.push(line.to_string());
             return;
         }
@@ -142,17 +153,14 @@ impl Chain {
 
     /// The digests from the root so far, in order.
     pub fn trail(&self) -> Vec<String> {
-        self.trail.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.trail.locked().clone()
     }
 
     /// Add `digest` to the digests from the root, for the line that closes
     /// the chain.
     pub fn add(&self, digest: impl FnOnce() -> String) {
         if self.on {
-            self.trail
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(digest());
+            self.trail.locked().push(digest());
         }
     }
 
@@ -161,19 +169,13 @@ impl Chain {
     pub fn measured(&self, n: usize, blob: impl FnOnce() -> (String, String)) {
         if self.on {
             let (blob, erofs) = blob();
-            self.layers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((n, blob, erofs));
+            self.layers.locked().push((n, blob, erofs));
         }
     }
 
     /// The layers measured so far, in the order they were.
     pub fn layers(&self) -> Vec<Measured> {
-        self.layers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.layers.locked().clone()
     }
 
     /// The EROFS image of layer `n` (from 1) is not one of the digests
@@ -252,11 +254,7 @@ impl Chain {
     /// The fs-verity digests measured, the top layer first (as an overlay
     /// lists its layers).
     pub fn erofs(&self) -> Vec<String> {
-        let mut layers = self
-            .layers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut layers = self.layers.locked().clone();
         layers.sort_by_key(|l| std::cmp::Reverse(l.0));
         layers.into_iter().map(|l| l.2).collect()
     }
@@ -305,11 +303,7 @@ impl Chain {
                 .compare_exchange(RUNNING, COMPLETE, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            let mut layers = self
-                .layers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let mut layers = self.layers.locked().clone();
             layers.sort_by_key(|l| l.0);
             let trail = self.trail();
             let parts: Vec<String> = (!trail.is_empty())

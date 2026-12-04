@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::container::IdMapping;
+use crate::Locked;
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
@@ -284,10 +285,7 @@ impl std::fmt::Debug for Held {
 impl Drop for Reservation {
     fn drop(&mut self) {
         // (a poisoned map is still the map: the ids must go back)
-        self.held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
+        self.held.locked().remove(&self.key);
     }
 }
 
@@ -414,7 +412,7 @@ impl UserNamespaceManager {
             )]));
         }
         // (a poisoned map is still the map: its ids are held)
-        let held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let held = self.held.locked();
         for h in held.values() {
             uid_set = uid_set.union(&h.uid);
             gid_set = gid_set.union(&h.gid);

@@ -45,7 +45,7 @@ use net::Net;
 use session::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use velarx_config::PullConfig;
 use velarx_db::{ChunkLocation, Database, FileRecord, LayerCommit, LayerRecord};
 use velarx_storage::Toc;
@@ -114,37 +114,6 @@ impl Limits {
     }
 }
 
-/// How fast a pull goes: the limits, and the threads and memory it shares.
-#[derive(Clone)]
-pub struct Pace {
-    pub limits: Arc<Limits>,
-    /// Threads decompressing and hashing.
-    pub workers: Arc<Semaphore>,
-    /// Memory in KiB for the chunks in flight.
-    memory: Arc<Semaphore>,
-}
-
-impl Pace {
-    pub fn new(limits: Limits) -> Self {
-        Self {
-            workers: Arc::new(Semaphore::new(limits.workers)),
-            memory: Arc::new(Semaphore::new((limits.memory_bytes / 1024) as usize)),
-            limits: Arc::new(limits),
-        }
-    }
-
-    /// Wait for `bytes` of the memory budget (at most the whole of it).
-    pub async fn reserve(
-        &self,
-        bytes: u64,
-    ) -> Result<OwnedSemaphorePermit, tokio::sync::AcquireError> {
-        let kib = bytes
-            .div_ceil(1024)
-            .clamp(1, self.limits.memory_bytes / 1024);
-        self.memory.clone().acquire_many_owned(kib as u32).await
-    }
-}
-
 /// What a layer cost.
 #[derive(Debug, Clone, Default)]
 pub struct LayerReport {
@@ -170,8 +139,6 @@ pub struct PullCtx {
     pub limits: Arc<Limits>,
     /// Threads decompressing and hashing.
     pub workers: Arc<Semaphore>,
-    /// Memory in KiB for the chunks in flight.
-    memory: Arc<Semaphore>,
     /// The layer whose chunks are fetched, as the sources are told it (they
     /// find who has the chunks by it); none: the layer of its blob
     pub layer: Option<LayerKey>,
@@ -266,14 +233,12 @@ pub type Have = Arc<dyn Fn(&str, u64) -> std::io::Result<bool> + Send + Sync>;
 impl PullCtx {
     pub fn new(net: Net, sink: Arc<Session>, db: Database, limits: Limits) -> Self {
         let workers = Arc::new(Semaphore::new(limits.workers));
-        let memory = Arc::new(Semaphore::new((limits.memory_bytes / 1024) as usize));
         Self {
             net,
             sink,
             db,
             limits: Arc::new(limits),
             workers,
-            memory,
             layer: None,
             have: None,
             staged: None,
@@ -314,15 +279,6 @@ impl PullCtx {
     pub fn with_layer(mut self, key: LayerKey) -> Self {
         self.layer = Some(key);
         self
-    }
-
-    /// The pace of this pull.
-    pub fn pace(&self) -> Pace {
-        Pace {
-            limits: self.limits.clone(),
-            workers: self.workers.clone(),
-            memory: self.memory.clone(),
-        }
     }
 }
 

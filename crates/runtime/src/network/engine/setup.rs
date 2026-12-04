@@ -3,6 +3,7 @@
 //! release: the attachments, each by its driver.
 
 use super::*;
+use crate::Locked;
 
 /// Whether the CNI attachment of the container ID may be in use: its
 /// container runs, or its namespace is pinned in PINS (it is being made or
@@ -31,10 +32,7 @@ impl ContainerNetworks {
         let netns = PathBuf::from(velarx_nsid::path_in(monitor as u32, fd));
         let all = self.attachments(id, &spec).await?;
         let started = tokio::task::spawn_blocking(move || attach_all(&netns, &all));
-        self.early_pasta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), started);
+        self.early_pasta.locked().insert(id.to_string(), started);
         Ok(())
     }
 
@@ -79,11 +77,7 @@ impl ContainerNetworks {
         };
         // The pasta that `start_pasta` started in the namespace the
         // container was created in.
-        let early = self
-            .early_pasta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        let early = self.early_pasta.locked().remove(id);
         if let Some(started) = early {
             started
                 .await
@@ -97,11 +91,7 @@ impl ContainerNetworks {
         }
         // A namespace `prepare` or `prepare_own` set up before the
         // runtime created the container in it.
-        let was_prepared = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        let was_prepared = self.prepared.locked().remove(id);
         if was_prepared {
             if let Some(pid) = pid {
                 self.add_holder(id, pid, "container");
@@ -259,18 +249,11 @@ impl ContainerNetworks {
         Self::check_id(id)?;
         // A pasta started for a container that was not created: it is
         // waited for, to be stopped like the others.
-        let early = self
-            .early_pasta
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        let early = self.early_pasta.locked().remove(id);
         if let Some(started) = early {
             let _ = started.await;
         }
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        self.prepared.locked().remove(id);
         let bridges = self
             .spec(id)
             .await

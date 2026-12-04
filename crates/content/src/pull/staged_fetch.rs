@@ -1845,11 +1845,6 @@ impl LayerStaging {
         self.path().join("files")
     }
 
-    /// Take the name of the staged file of `key` away.
-    pub fn forget_name(&self, key: &str) {
-        reject_staged(&self.dir, key);
-    }
-
     /// The staging directory of the layer.
     pub fn dir(&self) -> &File {
         &self.dir

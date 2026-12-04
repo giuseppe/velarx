@@ -490,13 +490,18 @@ pub(crate) fn error_line(text: impl std::fmt::Display) -> String {
     )
 }
 
+/// Say why the command line is refused and end with podman's status.
+fn refuse(what: impl std::fmt::Display) -> ! {
+    eprintln!("{}", error_line(what));
+    std::process::exit(125);
+}
+
 pub fn parse() -> Cli {
     print_version_if_asked(&std::env::args_os().collect::<Vec<_>>());
     let args = match podman_layout(std::env::args_os().collect()) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("{}", crate::cli::error_line(e.to_string()));
-            std::process::exit(125);
+            refuse(e.to_string());
         }
     };
     // podman's status for a command line it does not take is 125 (clap's
@@ -528,19 +533,16 @@ pub fn parse() -> Cli {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(why) => {
-                            eprintln!("{}", crate::cli::error_line(why.to_string()));
-                            std::process::exit(125);
+                            refuse(why.to_string());
                         }
                     }
                 }
                 if let Some(words) = layout::go_operand_error(&e, &args) {
-                    eprintln!("{}", crate::cli::error_line(words.to_string()));
-                    std::process::exit(125);
+                    refuse(words.to_string());
                 }
                 let typed: Vec<_> = std::env::args_os().collect();
                 if let Some(words) = layout::go_flag_error(&e, &args, &typed) {
-                    eprintln!("{}", crate::cli::error_line(words.to_string()));
-                    std::process::exit(125);
+                    refuse(words.to_string());
                 }
                 let _ = e.print();
                 std::process::exit(if e.use_stderr() { 125 } else { 0 });
@@ -554,11 +556,7 @@ pub fn parse() -> Cli {
         cli.global.hooks_dir.append(&mut extra.hooks_dir);
     }
     if cli.global.signature_policy.is_some() && !takes_signature_policy(&cli.command) {
-        eprintln!(
-            "{}",
-            crate::cli::error_line("unknown flag: --signature-policy".to_string())
-        );
-        std::process::exit(125);
+        refuse("unknown flag: --signature-policy".to_string());
     }
     // (before they are exported: the settings of the files)
     let own_engine = engine_setting(&cli.global);
@@ -579,27 +577,18 @@ pub fn parse() -> Cli {
     match out {
         Some(Ok(f)) => {
             if let Err(e) = rustix::stdio::dup2_stdout(&f) {
-                eprintln!(
-                    "{}",
-                    crate::cli::error_line(format!("redirecting the output: {e}"))
-                );
-                std::process::exit(125);
+                refuse(format!("redirecting the output: {e}"));
             }
         }
         Some(Err(e)) => {
-            eprintln!("{}", crate::cli::error_line(e.to_string()));
-            std::process::exit(125);
+            refuse(e.to_string());
         }
         None => {}
     }
     // podman --remote (or --url) has no flags of the engine
     if cli.global.remote || cli.global.url.is_some() {
         if let Some(flag) = engine_only_flag(&cli.global) {
-            eprintln!(
-                "{}",
-                crate::cli::error_line(format!("unknown flag: {flag}"))
-            );
-            std::process::exit(125);
+            refuse(format!("unknown flag: {flag}"));
         }
     }
     if !cli.global.module.is_empty() {
@@ -615,8 +604,7 @@ pub fn parse() -> Cli {
             match socket_of_host(&url) {
                 Ok(p) => cli.global.socket = Some(p),
                 Err(e) => {
-                    eprintln!("{}", crate::cli::error_line(format!("--url: {e}")));
-                    std::process::exit(125);
+                    refuse(format!("--url: {e}"));
                 }
             }
         }
@@ -640,8 +628,7 @@ pub fn parse() -> Cli {
             match socket_of_host(&v.to_string_lossy()) {
                 Ok(p) => cli.global.socket = Some(p),
                 Err(e) => {
-                    eprintln!("{}", crate::cli::error_line(format!("VELARX_HOST: {e}")));
-                    std::process::exit(125);
+                    refuse(format!("VELARX_HOST: {e}"));
                 }
             }
         }
@@ -662,8 +649,7 @@ pub fn parse() -> Cli {
         match velarx_config::Config::load_or_default(&cli.global.config) {
             Ok(config) => cli.global.socket = Some(config.engine_socket()),
             Err(e) => {
-                eprintln!("{}", crate::cli::error_line(format!("{e}")));
-                std::process::exit(125);
+                refuse(format!("{e}"));
             }
         }
     }
@@ -756,10 +742,6 @@ fn engine_setting(global: &GlobalArgs) -> Option<&'static str> {
 /// where the configuration reads them.
 fn export_global_options(global: &GlobalArgs) {
     use velarx_config as c;
-    let refuse = |what: String| -> ! {
-        eprintln!("{}", crate::cli::error_line(what.to_string()));
-        std::process::exit(125);
-    };
     if let Some(b) = &global.events_backend {
         if !matches!(b.as_str(), "journald" | "file" | "none") {
             refuse(format!(
@@ -784,9 +766,7 @@ fn export_global_options(global: &GlobalArgs) {
     if let Some(m) = &global.cgroup_manager {
         if !matches!(m.as_str(), "systemd" | "cgroupfs") {
             refuse(
-                "configuring runtime: cgroup manager must be one of cgroupfs and systemd: invalid argument"
-                    .into(),
-            );
+                "configuring runtime: cgroup manager must be one of cgroupfs and systemd: invalid argument");
         }
         std::env::set_var(c::ENV_CGROUP_MANAGER, m);
     }

@@ -112,7 +112,7 @@ fn connect_socket(dir: &Path) -> io::Result<UnixStream> {
 /// end and its pid be taken by another process before it is used; see
 /// [`monitor_pidfd`].
 pub fn monitor_pid(dir: &Path) -> io::Result<i32> {
-    let cred = rustix::net::sockopt::socket_peercred(&monitor_stream(dir)?)?;
+    let cred = rustix::net::sockopt::socket_peercred(&connect_socket(dir)?)?;
     Ok(cred.pid.as_raw_nonzero().get())
 }
 
@@ -120,12 +120,7 @@ pub fn monitor_pid(dir: &Path) -> io::Result<i32> {
 /// version: that monitor even once it has ended (a monitor of another
 /// version holds no lock that would tell it, see `live_monitor`).
 pub fn monitor_pidfd(dir: &Path) -> io::Result<OwnedFd> {
-    velarx_sys::pidfd::of_peer(monitor_stream(dir)?)
-}
-
-/// A connection to the socket of the monitor of `dir`, whatever its version.
-fn monitor_stream(dir: &Path) -> io::Result<UnixStream> {
-    connect_socket(dir)
+    velarx_sys::pidfd::of_peer(connect_socket(dir)?)
 }
 
 /// A connection to the monitor in `dir` that said who it is: its interface is

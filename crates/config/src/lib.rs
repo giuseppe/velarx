@@ -326,8 +326,6 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-/// Whether `socket` or `command` (exactly one of them) names a program
-/// by an absolute path; `what` says whose they are.
 /// The name of an entry of `section`: well formed, not one of the built-in
 /// `builtin` (`taken` says why) and not one of `defined` before it.
 fn check_entry(
@@ -362,6 +360,8 @@ fn check_idle(section: &str, name: &str, secs: u64) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// Whether `socket` or `command` (exactly one of them) names a program
+/// by an absolute path; `what` says whose they are.
 fn check_reach(what: &str, socket: Option<&Path>, command: &[String]) -> Result<(), ConfigError> {
     let invalid = |msg: String| Err(ConfigError::Invalid(format!("{what}: {msg}")));
     match (socket, command.first()) {

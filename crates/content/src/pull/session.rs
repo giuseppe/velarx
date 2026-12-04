@@ -208,15 +208,6 @@ impl Session {
         self.staged.lock().unwrap().contains_key(digest)
     }
 
-    /// Whether the content of `digest` is read from the store's own file:
-    /// neither this session nor the one it is next to staged it (what a
-    /// pull staged may be a file of its job).
-    pub fn in_store_only(&self, digest: &str) -> bool {
-        !self.has_staged(digest)
-            && !self.parent.get().is_some_and(|p| p.has_staged(digest))
-            && self.held.open(digest).is_some()
-    }
-
     /// Move what this session staged and `keep` names into `other`
     /// the rest goes with this one.
     /// Returns the digests moved.

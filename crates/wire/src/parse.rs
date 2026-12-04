@@ -156,10 +156,7 @@ fn raw_words(s: &str, escape: char) -> Vec<&str> {
 impl Instr {
     /// The value of the flag `--name=value`, the last one if repeated.
     pub fn flag(&self, name: &str) -> Option<&str> {
-        self.flags
-            .iter()
-            .rev()
-            .find_map(|f| f.strip_prefix("--")?.strip_prefix(name)?.strip_prefix('='))
+        self.flag_values(name).last().copied()
     }
 
     /// The values of the flag `--name=value` given any number of times.

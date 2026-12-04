@@ -256,33 +256,6 @@ impl IdMaps {
     }
 }
 
-/// The content of a regular file, cut or padded with zeros to the size
-/// written in its header (the file may change while it is read).
-pub struct Exact<R> {
-    pub inner: R,
-    pub left: u64,
-}
-
-impl<R: Read> Read for Exact<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let want = buf
-            .len()
-            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
-        if want == 0 {
-            return Ok(0);
-        }
-        let n = match self.inner.read(&mut buf[..want])? {
-            0 => {
-                buf[..want].fill(0);
-                want
-            }
-            n => n,
-        };
-        self.left -= n as u64;
-        Ok(n)
-    }
-}
-
 /// Writes the tar of a tree; `ids` translates the owners to the ids of a
 /// container.
 pub struct TreeWriter<'a, W: Write> {

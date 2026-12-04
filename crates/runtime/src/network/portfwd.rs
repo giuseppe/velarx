@@ -13,6 +13,7 @@
 //! rootful dual-stack container publishes, on `::1` (IPv6 has no
 //! `route_localnet`: the firewall cannot send the loopback to a bridge).
 
+use crate::Locked;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -222,14 +223,14 @@ struct Active {
 
 impl Active {
     fn end(&self) {
-        *self.count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        *self.count.locked() -= 1;
         self.ended.notify_all();
     }
 
     /// Until a connection ends, or [`ACCEPT_WAIT`] at most: what frees the
     /// descriptors may be another process.
     fn wait_for_an_end(&self) {
-        let count = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let count = self.count.locked();
         let _ = self.ended.wait_timeout(count, ACCEPT_WAIT);
     }
 }
@@ -265,7 +266,7 @@ fn serve_tcp(l: TcpListener, to: SocketAddr, active: Arc<Active>) {
             },
         };
         {
-            let mut n = active.count.lock().unwrap_or_else(|e| e.into_inner());
+            let mut n = active.count.locked();
             if *n >= MAX_CONNECTIONS {
                 continue;
             }
@@ -327,7 +328,7 @@ fn serve_udp_idle(s: UdpSocket, to: SocketAddr, idle: Duration) {
             }
         };
         let upstream = {
-            let mut map = peers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = peers.locked();
             let now = Instant::now();
             map.retain(|_, (_, last)| now.duration_since(*last) < idle);
             if let Some((u, last)) = map.get_mut(&from) {
@@ -356,7 +357,7 @@ fn serve_udp_idle(s: UdpSocket, to: SocketAddr, idle: Duration) {
                             }
                             // The flow lives while either side sends; a
                             // new flow of the same client is not ours.
-                            let mut map = peers.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut map = peers.locked();
                             let Some((mine, last)) = map.get_mut(&from) else {
                                 return;
                             };

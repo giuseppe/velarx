@@ -115,16 +115,9 @@ const MAX_REFERENCE: usize = 512;
 /// What a peer answers when it could not read its store: the peer and the
 /// connection work, the chunk is neither absent nor here.  The asker asks
 /// another peer, does not take it for a miss, and keeps using QUIC.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the peer could not read its store")]
 pub struct StoreFailed;
-
-impl std::fmt::Display for StoreFailed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the peer could not read its store")
-    }
-}
-
-impl std::error::Error for StoreFailed {}
 
 fn store_failure() -> io::Error {
     io::Error::other(StoreFailed)
@@ -138,16 +131,9 @@ pub fn store_failed(e: &io::Error) -> bool {
 
 /// The answer of a peer that had no room for any of the chunks asked: it
 /// may have them, and QUIC worked.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("the peer has no room to answer")]
 pub struct NoRoom;
-
-impl std::fmt::Display for NoRoom {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the peer has no room to answer")
-    }
-}
-
-impl std::error::Error for NoRoom {}
 
 /// Whether `e` is the answer of a peer that had no room for the chunks (and
 /// not a failure of QUIC, nor an answer that it lacks them).
@@ -159,16 +145,9 @@ pub fn no_room(e: &io::Error) -> bool {
 /// blocked, no endpoint there, a wrong proof), or the node may not dial it.
 /// The peer is not asked for data until a new attempt, and the reason says
 /// what an operator can look at.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
 pub struct NoPath(pub String);
-
-impl std::fmt::Display for NoPath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for NoPath {}
 
 /// Why there is no QUIC path, when `e` says there is none (and not a failure
 /// of a request over one).

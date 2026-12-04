@@ -3,6 +3,7 @@
 //! set up, joined (`container:`, `ns:`), recorded with their holders.
 
 use super::*;
+use crate::Locked;
 
 /// What a container joins, from the database: its own file, or the namespace
 /// of another container (a descriptor).
@@ -172,11 +173,7 @@ impl ContainerNetworks {
 
     /// The namespace this process holds for the container ID.
     pub fn held(&self, id: &str) -> Option<Netns> {
-        self.held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .cloned()
+        self.held.locked().get(id).cloned()
     }
 
     /// Hold the namespace NS of the container ID, and record who it is
@@ -192,10 +189,7 @@ impl ContainerNetworks {
             }
             Err(e) => warn!("cannot tell which network namespace {id} has: {e}"),
         }
-        self.held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), ns.clone());
+        self.held.locked().insert(id.to_string(), ns.clone());
         if let Some(monitor) = self.monitor_of(id) {
             self.add_holder(id, monitor, "monitor");
         }
@@ -215,10 +209,7 @@ impl ContainerNetworks {
         monitor: i32,
         pasta: Option<i32>,
     ) -> NetworkResult<()> {
-        self.monitors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string(), monitor);
+        self.monitors.locked().insert(id.to_string(), monitor);
         if self.held(id).is_some() {
             self.add_holder(id, monitor, "monitor");
         }
@@ -229,11 +220,7 @@ impl ContainerNetworks {
     }
 
     fn monitor_of(&self, id: &str) -> Option<i32> {
-        self.monitors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(id)
-            .copied()
+        self.monitors.locked().get(id).copied()
     }
 
     /// The network of the container ID is set up already: `setup` has
@@ -241,34 +228,19 @@ impl ContainerNetworks {
     /// Whether the network of the container ID was set up before its
     /// creation (`prepare_own`) and waits for `setup`.
     pub fn is_prepared(&self, id: &str) -> bool {
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(id)
+        self.prepared.locked().contains(id)
     }
 
     pub(in crate::network) fn mark_prepared(&self, id: &str) {
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.to_string());
+        self.prepared.locked().insert(id.to_string());
     }
 
     /// This process holds no namespace for the container ID any more (its
     /// monitor does, or nobody needs it), and none is prepared.
     pub fn release_held(&self, id: &str) {
-        self.prepared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-        self.held
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
-        self.monitors
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        self.prepared.locked().remove(id);
+        self.held.locked().remove(id);
+        self.monitors.locked().remove(id);
     }
 
     /// The process `pid` is in the namespace of the container ID, and keeps
