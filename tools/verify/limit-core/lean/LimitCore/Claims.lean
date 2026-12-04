@@ -6,7 +6,7 @@
 --    and its answer `r` satisfies `P`"; `step` goes through one line of the Rust function and
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` (or `x.val`) is the number
 --    a machine integer is.
-import LimitCore.Size
+import LimitCore.SizeExact
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
 namespace LimitCore
 
@@ -42,6 +42,10 @@ theorem cpuset_mask_spec : TheCpusetMask := cpuset_mask_post
 
 /-- Proof of `TheSizeIsBelowTheTop`. -/
 theorem size_is_below_the_top : TheSizeIsBelowTheTop := parse_size_post
+
+/-- Proof of `TheSizeOfWholeNumbers`. -/
+theorem size_of_whole_numbers : TheSizeOfWholeNumbers :=
+  fun s neg d u shift short hs hd h18 hu => parse_size_whole s neg d u shift short hs hd h18 hu
 
 /-- Each function returns: the claim about its answer says so. -/
 theorem every_function_returns : EveryFunctionReturns := by

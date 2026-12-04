@@ -37,8 +37,9 @@
 --     TheQuotaOfASecond           `quota_per_sec`: exact, saturated at the top, never for what `cpu_max` takes
 --     TheOomScore                 `oom_score_adj`: -1000 to 1000 kept as written, any other number refused
 --     TheSandboxLimits            `with_overhead` and the `sandbox_*`: exact sums, saturated, never smaller
---     TheCpusetMask               `cpuset_mask`: the mask only gains bits below the length it answers
+--     TheCpusetMask               `cpuset_mask`: a good list, exactly the bits of the CPUs it names, the length of the top one
 --     TheSizeIsBelowTheTop        `parse_size`: an answer is not negative and below `i64::MAX`
+--     TheSizeOfWholeNumbers       `parse_size` of `[-]digits unit`: exact value, `-5g` refused, too large refused
 --
 --   Trusted (not checked here):
 --     Charon and Aeneas (the versions in ../../pins) and the models Aeneas has of the library;
@@ -46,16 +47,23 @@
 --     number (see it), and the two halves of `?` on an option, `Option::branch` and
 --     `Option::from_residual`; Lean itself.
 --
---   Not claimed:
---     the weight `float::weight` gives for a count of shares between the ends, that it never gives a
---     smaller weight for more shares, and that `shares_of_weight` is its inverse (the answer reaches
---     the weight asked, but is not shown to be the FIRST that does): they depend on `f64` math of
---     which nothing is modelled, and the tests of the crate check them at every count of shares;
---     that `cpuset_mask` answers `Some` exactly for the list of CPUs the grammar of rule 10 names, and
---     which bits it sets (only that it stays in the bytes it answers); that `parse_size` reads the
---     size as go-units does, its refusals and their places (only the bounds of an answer), these
---     are checked by the tests against a model of the code the crate replaced; and the time and
---     the memory used.
+--   Assumed (not proved, marked `@[not_a_claim]`):
+--     WeightGrowsWithShares   `weight_of_shares` never gives a smaller weight for more shares; it
+--                             rests on the `f64` math of `float::weight`, of which nothing is
+--                             modelled, and the tests of the crate check it at every count of shares.
+--                             Only `TheSharesOfWeightIsTheFirst` uses it.
+--
+--   Not claimed (the biggest gap first):
+--   - `parse_size` of anything but `[-]digits unit` (`TheSizeOfWholeNumbers`): fractions, exponents,
+--     a space before the unit, a `+` sign, more than 18 digits, and which error and where a text that
+--     is refused gets (only that an answer is below `i64::MAX`, `TheSizeIsBelowTheTop`); that it
+--     reads these as go-units does is checked by the tests against a model of the code the crate
+--     replaced;
+--   - that `cpuset_mask` answers `Some` for every good list (only that what it answers `Some` for is
+--     good, with the right bits), and the mask it leaves when it answers `None`;
+--   - the weight `float::weight` gives for a count of shares between the ends, and that
+--     `shares_of_weight` is the first count that reaches a weight (only under `WeightGrowsWithShares`);
+--   - the time and the memory used.
 --
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
 -- and its answer `r` satisfies `P`"; `↑x` (or `x.val`) is the number a machine integer is;
@@ -326,5 +334,45 @@ refusals. -/
 def TheSizeIsBelowTheTop : Prop :=
   ∀ s : Slice Std.U8, Short s.val → parse_size s ⦃ r =>
     ∀ n, r = core.result.Result.Ok n → 0 ≤ n.val ∧ n.val < MaxI64 ⦄
+
+/-- A byte as a lower case letter: `A` to `Z` become `a` to `z`, any other byte is itself. -/
+def Lower (c : Std.U8) : Nat := if 65 ≤ c.val ∧ c.val ≤ 90 then c.val + 32 else c.val
+
+/-- The letter of a unit (lower case) and the power of two it stands for. -/
+def LetterShift (letter shift : Nat) : Prop :=
+  letter = 107 ∧ shift = 10 ∨ letter = 109 ∧ shift = 20 ∨ letter = 103 ∧ shift = 30 ∨
+  letter = 116 ∧ shift = 40 ∨ letter = 112 ∧ shift = 50
+
+/-- The unit `u` (bytes after the number) means the power of two `shift`: nothing or `b` is 0, and
+`k`, `m`, `g`, `t`, `p` alone or followed by `b` or `ib` are 10, 20, 30, 40, 50, whatever the case. -/
+def UnitShiftIs (u : List Std.U8) (shift : Nat) : Prop :=
+  (u = [] ∧ shift = 0) ∨
+  (∃ c, u = [c] ∧ Lower c = 98 ∧ shift = 0) ∨
+  (∃ c, u = [c] ∧ LetterShift (Lower c) shift) ∨
+  (∃ c d, u = [c, d] ∧ LetterShift (Lower c) shift ∧ Lower d = 98) ∨
+  (∃ c d e, u = [c, d, e] ∧ LetterShift (Lower c) shift ∧ Lower d = 105 ∧ Lower e = 98)
+
+/-- **A size that is a whole number and a unit is exact.**  For a text that is, in this order, an
+optional minus sign, 1 to 18 digits (`d`) and a unit of the table (`UnitShiftIs`: nothing or `b`, or
+`k`, `m`, `g`, `t`, `p` alone or followed by `b` or `ib`, in either case), `parse_size` is, with `v`
+the number the digits write times 2 raised to the unit's power:
+- with a minus sign and a number that is not 0 (`-5g`): refused as `Invalid`, never read as 5 GiB;
+- otherwise (no sign, or `-0`): `v` when it is below `i64::MAX`, exactly, and `Invalid` when it is
+  not (never saturated, never wrapped).
+
+NOT said: fractions (`1.5g`), exponents (`1e3`), a space before the unit, a `+` sign, numbers of
+more than 18 digits, the refusals of texts that are not of this shape (which error, and where), and
+that a text that is not of this shape is read as go-units reads it: the tests of the crate check
+these against a model of the code the crate replaced. -/
+def TheSizeOfWholeNumbers : Prop :=
+  ∀ (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (shift : Nat), Short s.val →
+    s.val = (if neg then [45#u8] else []) ++ d ++ u → Digits d → d.length ≤ 18 →
+    UnitShiftIs u shift →
+    parse_size s ⦃ r =>
+      (neg = true → NumberOf d ≠ 0 → r = core.result.Result.Err SizeError.Invalid) ∧
+      ((neg = false ∨ NumberOf d = 0) →
+        (NumberOf d * 2 ^ shift < 2 ^ 63 - 1 →
+          ∃ n, r = core.result.Result.Ok n ∧ n.val = ((NumberOf d * 2 ^ shift : Nat) : Int)) ∧
+        (2 ^ 63 - 1 ≤ NumberOf d * 2 ^ shift → r = core.result.Result.Err SizeError.Invalid)) ⦄
 
 end LimitCore
