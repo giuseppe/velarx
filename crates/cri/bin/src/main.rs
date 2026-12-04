@@ -225,11 +225,6 @@ fn main() -> anyhow::Result<()> {
     // Before the threads of the runtime: Landlock and seccomp apply to the
     // threads made afterwards.
     let mut reach = Reach {
-        bind_tcp: Vec::new(),
-        create: Vec::new(),
-        remove: Vec::new(),
-        list: Vec::new(),
-        read: Vec::new(),
         serves: true,
         ..Reach::default()
     };

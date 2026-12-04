@@ -21,7 +21,7 @@ pub fn fill(bytes: &mut [u8]) {
 
 /// 16 random bytes of the kernel's pool, laid out as a version 4 UUID (the
 /// version and the variant bits set: 122 random bits).
-fn uuid_v4() -> [u8; 16] {
+pub fn bytes16() -> [u8; 16] {
     let mut bytes = [0u8; 16];
     fill(&mut bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
@@ -39,12 +39,12 @@ fn hex(bytes: &[u8]) -> String {
 
 /// A new random name: 32 lowercase hex digits.
 pub fn token() -> String {
-    hex(&uuid_v4())
+    hex(&bytes16())
 }
 
 /// A new random UUID in its usual text (`8-4-4-4-12` hex digits).
 pub fn uuid() -> String {
-    let b = uuid_v4();
+    let b = bytes16();
     format!(
         "{}-{}-{}-{}-{}",
         hex(&b[0..4]),
@@ -53,11 +53,6 @@ pub fn uuid() -> String {
         hex(&b[8..10]),
         hex(&b[10..16])
     )
-}
-
-/// 16 random bytes that name one thing and no other.
-pub fn bytes16() -> [u8; 16] {
-    uuid_v4()
 }
 
 #[cfg(test)]

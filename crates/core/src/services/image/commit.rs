@@ -192,10 +192,10 @@ impl Changes {
         walk: &dirtar::Options,
     ) -> std::io::Result<crate::storage_driver::ChangesDir> {
         match self {
-            Self::Dir(d) => Ok(crate::storage_driver::ChangesDir::of(
-                d.clone(),
-                walk.clone(),
-            )),
+            Self::Dir(d) => Ok(crate::storage_driver::ChangesDir {
+                path: d.clone(),
+                walk: walk.clone(),
+            }),
             Self::Writable(w) => w.directory(walk),
         }
     }

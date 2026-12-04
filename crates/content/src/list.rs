@@ -263,7 +263,7 @@ fn spawn_private(mut cmd: std::process::Command, extra: Vec<OwnedFd>) -> io::Res
     cmd.current_dir("/")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null());
-    velarx_base::spawn::pass_fds(
+    velarx_sys::spawn::pass_fds(
         &mut cmd,
         theirs.as_raw_fd(),
         extra.iter().map(|f| f.as_raw_fd()).collect(),

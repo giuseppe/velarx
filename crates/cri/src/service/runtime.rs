@@ -12,6 +12,17 @@ use tonic::{Request, Response, Status};
 use velarx_proto::engine::UpdateSpec;
 use velarx_proto::workload::RunState;
 
+/// The hold on the NRI plugins that keeps one from joining halfway through
+/// a call, when there are plugins.
+async fn hold(
+    nri: &Option<std::sync::Arc<crate::nri::Nri>>,
+) -> Option<crate::nri::adaptation::Held> {
+    match nri {
+        Some(n) => Some(n.adaptation.hold().await),
+        None => None,
+    }
+}
+
 /// The containers a `StopPodSandbox` finds running are killed, as
 /// containerd does (it stops them with no grace period): the kubelet stops
 /// each container with its own grace period first, and a caller with a
@@ -511,11 +522,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         if spec.net != crate::engine::NsMode::Host {
             spec.network = self.pod_network.clone();
             if spec.network.starts_with("cni:") {
-                spec.cni_annotations = cfg
-                    .annotations
-                    .iter()
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect();
+                spec.cni_annotations = cfg.annotations.clone().into_iter().collect();
                 spec.cni_ip_ranges = self.pod_cidr();
             }
         }
@@ -544,10 +551,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let engine = self.engine.clone();
         let nri = self.nri.clone();
         let id = tokio::spawn(async move {
-            let _held = match &nri {
-                Some(n) => Some(n.adaptation.hold().await),
-                None => None,
-            };
+            let _held = hold(&nri).await;
             let id = engine.pod_create(&spec).await.map_err(status)?;
             let _pending = nri.as_ref().map(|n| n.begin(&id));
             if let Err(e) = engine.pod_start(&id).await {
@@ -576,10 +580,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         req: Request<StopPodSandboxRequest>,
     ) -> Result<Response<StopPodSandboxResponse>, Status> {
         let id = &req.get_ref().pod_sandbox_id;
-        let _held = match &self.nri {
-            Some(n) => Some(n.adaptation.hold().await),
-            None => None,
-        };
+        let _held = hold(&self.nri).await;
         match self.engine.pod_stop(id, STOP_POD_TIMEOUT).await {
             Ok(()) => {
                 if let Some(n) = &self.nri {
@@ -597,10 +598,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         req: Request<RemovePodSandboxRequest>,
     ) -> Result<Response<RemovePodSandboxResponse>, Status> {
         let id = &req.get_ref().pod_sandbox_id;
-        let _held = match &self.nri {
-            Some(n) => Some(n.adaptation.hold().await),
-            None => None,
-        };
+        let _held = hold(&self.nri).await;
         let pod = match &self.nri {
             Some(n) => n.view_pod(self.engine.as_ref(), id).await,
             None => None,
@@ -747,10 +745,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 "container {id} has run: a container of the CRI is started once"
             )));
         }
-        let _held = match &self.nri {
-            Some(n) => Some(n.adaptation.hold().await),
-            None => None,
-        };
+        let _held = hold(&self.nri).await;
         if let Some(n) = &self.nri {
             n.container_starting(self.engine.as_ref(), id).await;
         }
@@ -766,10 +761,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         req: Request<StopContainerRequest>,
     ) -> Result<Response<StopContainerResponse>, Status> {
         let r = req.get_ref();
-        let _held = match &self.nri {
-            Some(n) => Some(n.adaptation.hold().await),
-            None => None,
-        };
+        let _held = hold(&self.nri).await;
         match self
             .engine
             .container_stop(
@@ -795,10 +787,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         req: Request<RemoveContainerRequest>,
     ) -> Result<Response<RemoveContainerResponse>, Status> {
         let id = &req.get_ref().container_id;
-        let _held = match &self.nri {
-            Some(n) => Some(n.adaptation.hold().await),
-            None => None,
-        };
+        let _held = hold(&self.nri).await;
         let seen = match &self.nri {
             Some(n) => n.view_container(self.engine.as_ref(), id).await,
             None => None,
@@ -920,10 +909,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             unified: resources.unified.into_iter().collect(),
             ..Default::default()
         };
-        let _held = match &self.nri {
-            Some(n) => Some(n.adaptation.hold().await),
-            None => None,
-        };
+        let _held = hold(&self.nri).await;
         // the plugins may fail the update, and ask for more
         let asked = match &self.nri {
             Some(n) => n
@@ -1343,9 +1329,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let (_, labels): (meta::SandboxMeta, _) = meta::decode(&pod.spec.labels)?;
         let manifest = meta::PodCheckpoint {
             version: meta::POD_CHECKPOINT_VERSION,
-            checkpointed_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos() as i64),
+            checkpointed_at: now_ns(),
             sandbox: sm,
             labels,
             hostname: pod.spec.hostname.clone().unwrap_or_default(),
@@ -1622,10 +1606,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             Some(o) => overhead_resources_of(o)?,
             None => Default::default(),
         };
-        let _held = match &self.nri {
-            Some(n) => Some(n.adaptation.hold().await),
-            None => None,
-        };
+        let _held = hold(&self.nri).await;
         // the plugins may fail the update: the limits are not changed then
         let seen = match &self.nri {
             Some(n) => n

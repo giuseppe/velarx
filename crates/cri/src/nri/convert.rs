@@ -513,11 +513,7 @@ pub fn resources_to(r: &Resources) -> p::LinuxResources {
             .clone()
             .map(|value| p::OptionalString { value }),
         rdt_class: r.rdt_class.clone().map(|value| p::OptionalString { value }),
-        unified: r
-            .unified
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        unified: r.unified.clone().into_iter().collect(),
         devices: r
             .devices
             .iter()
@@ -662,7 +658,7 @@ pub fn owners_to(container: &str, o: &Owners) -> p::OwningPlugins {
                         (
                             *f,
                             p::CompoundFieldOwners {
-                                owners: m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                                owners: m.clone().into_iter().collect(),
                             },
                         )
                     })

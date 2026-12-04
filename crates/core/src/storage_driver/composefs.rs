@@ -1451,8 +1451,7 @@ impl ComposefsDriver {
             .chain(lazy_fds.profile_dir.iter().map(|f| f.as_fd()))
             .collect();
         let log = req.container.bundle().join(imageserver::LOG_FILE);
-        let served = imageserver::start(&server.program, &request, &lowest_first, &rest, &log)
-            .map_err(|e| e.to_string())?;
+        let served = imageserver::start(&server.program, &request, &lowest_first, &rest, &log)?;
         drop((lazy_fds, images));
         let mount = Arc::new(served.mount);
         let lower = |sub: String| Lower {

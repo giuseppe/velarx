@@ -60,7 +60,7 @@ fn a_socket_store_answers() {
     let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     let mut cmd = std::process::Command::new(program());
     cmd.arg(dir.path());
-    velarx_base::spawn::pass_fds(&mut cmd, listener.as_raw_fd(), Vec::new());
+    velarx_sys::spawn::pass_fds(&mut cmd, listener.as_raw_fd(), Vec::new());
     let mut child = cmd.spawn().unwrap();
     drop(listener);
     let store = storage_driver::remote(&Reach::Socket(socket.clone()), "mine")
@@ -86,7 +86,7 @@ fn spawned(root: &std::path::Path) -> (std::os::unix::net::UnixStream, std::proc
     let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut cmd = std::process::Command::new(program());
     cmd.arg(root);
-    velarx_base::spawn::pass_fds(&mut cmd, theirs.as_raw_fd(), Vec::new());
+    velarx_sys::spawn::pass_fds(&mut cmd, theirs.as_raw_fd(), Vec::new());
     (ours, cmd.spawn().unwrap())
 }
 

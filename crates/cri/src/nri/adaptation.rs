@@ -197,18 +197,6 @@ impl Plugin {
         format!("{}-{}", self.idx, self.name)
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn index(&self) -> &str {
-        &self.idx
-    }
-
-    pub fn policy(&self) -> Policy {
-        self.policy
-    }
-
     /// Whether the plugin subscribed to `event`.
     pub fn subscribed(&self, event: p::Event) -> bool {
         match event.mask_bit() {
@@ -289,10 +277,6 @@ impl Adaptation {
         }
     }
 
-    pub fn config(&self) -> &Config {
-        &self.inner.cfg
-    }
-
     /// The plugins that are registered, in the order they are called.
     pub fn plugins(&self) -> Vec<Arc<Plugin>> {
         self.inner.plugins.lock().expect("the plugins").clone()
@@ -329,8 +313,6 @@ impl Adaptation {
             .find(|r| !plugins.iter().any(|p| p.id() == **r))
             .cloned()
     }
-
-    // ---- registration
 
     /// Serve the plugin on `stream`, until it ends: register, configure and
     /// synchronize it, and put it in the table of the plugins.  `named` is
@@ -512,8 +494,6 @@ impl Adaptation {
         plugin.mux.close();
     }
 
-    // ---- synchronization
-
     /// Send the state to the plugin, in as many messages as it takes, and
     /// give back what it asked to change in its answer.  A message that is
     /// over the limit (that we cannot send, or that the plugin refuses) is
@@ -596,8 +576,6 @@ impl Adaptation {
             .map(convert::update_to)
             .collect()
     }
-
-    // ---- the calls
 
     /// Call `method` on `plugin` with the protobuf `payload`: the bytes of
     /// its answer, or why the call fails or goes on without it.

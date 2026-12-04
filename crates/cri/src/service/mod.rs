@@ -11,7 +11,7 @@ use crate::stream::Sessions;
 use std::sync::{Arc, Mutex};
 use tonic::Status;
 
-pub use convert::{run_state, signal_name, ts_secs_to_ns};
+pub use convert::run_state;
 
 /// The version of the CRI API this implements.
 pub const CRI_API_VERSION: &str = "v1";

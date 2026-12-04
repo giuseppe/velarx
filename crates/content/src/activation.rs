@@ -964,7 +964,7 @@ pub fn start(
         .stdout(std::process::Stdio::null())
         .stderr(stderr);
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    velarx_base::spawn::pass_as_fd3(&mut cmd, listener.as_raw_fd());
+    velarx_sys::spawn::pass_as_fd3(&mut cmd, listener.as_raw_fd());
     let spawned = cmd.spawn();
     drop(listener);
     let child = match spawned {

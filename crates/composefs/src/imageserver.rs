@@ -197,18 +197,6 @@ pub struct Served {
     pub reply: Reply,
 }
 
-/// How a server failed to serve.
-#[derive(Debug)]
-pub struct ServerError(pub String);
-
-impl std::fmt::Display for ServerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ServerError {}
-
 fn io_err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -863,7 +851,7 @@ pub fn start(
     images: &[BorrowedFd<'_>],
     rest: &[BorrowedFd<'_>],
     log: &Path,
-) -> Result<Served, ServerError> {
+) -> Result<Served, String> {
     start_within(program, request, images, rest, log, ANSWER_WITHIN)
 }
 
@@ -874,12 +862,10 @@ fn start_within(
     rest: &[BorrowedFd<'_>],
     log: &Path,
     within: std::time::Duration,
-) -> Result<Served, ServerError> {
-    let fail = |what: &str, e: io::Error| ServerError(format!("the image server: {what}: {e}"));
+) -> Result<Served, String> {
+    let fail = |what: &str, e: io::Error| format!("the image server: {what}: {e}");
     if images.len() != request.layers.len() || images.len() + rest.len() != request.descriptors() {
-        return Err(ServerError(
-            "the image server: the request does not match its descriptors".into(),
-        ));
+        return Err("the image server: the request does not match its descriptors".into());
     }
     let (mine, theirs) = rustix::net::socketpair(
         rustix::net::AddressFamily::UNIX,
@@ -917,9 +903,7 @@ fn start_within(
         Ok(got) => got,
         // (a server that ended resets the connection as it closes)
         Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
-            return Err(ServerError(
-                "the image server ended without an answer".into(),
-            ))
+            return Err("the image server ended without an answer".into())
         }
         Err(e)
             if matches!(
@@ -927,22 +911,20 @@ fn start_within(
                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
             ) =>
         {
-            return Err(ServerError(format!(
+            return Err(format!(
                 "the image server did not answer within {} s",
                 within.as_secs_f32()
-            )))
+            ))
         }
         Err(e) => return Err(fail("reading the answer", e)),
     };
     if got.bytes == 0 {
-        return Err(ServerError(
-            "the image server ended without an answer".into(),
-        ));
+        return Err("the image server ended without an answer".into());
     }
     let reply: Reply =
         serde_json::from_slice(&buf[..got.bytes]).map_err(|e| fail("the answer", io_err(e)))?;
     if let Some(why) = reply.error {
-        return Err(ServerError(format!("the image server: {why}")));
+        return Err(format!("the image server: {why}"));
     }
     let mut fds = got.fds.into_iter();
     match (fds.next(), fds.next(), fds.next()) {
@@ -951,9 +933,7 @@ fn start_within(
             server,
             reply,
         }),
-        _ => Err(ServerError(
-            "the image server did not answer with a mount and its pidfd".into(),
-        )),
+        _ => Err("the image server did not answer with a mount and its pidfd".into()),
     }
 }
 

@@ -277,11 +277,6 @@ pub async fn prepare(engine: &Engine, docs: &[Value], args: PlayArgs) -> Result<
 }
 
 impl Prepared {
-    /// The pods of the play, by name.
-    pub fn pod_names(&self) -> Vec<String> {
-        self.plan.pods.iter().map(|p| p.name.clone()).collect()
-    }
-
     /// The images of the containers of the play.
     pub fn images(&self) -> BTreeSet<String> {
         self.plan
@@ -650,11 +645,6 @@ pub async fn down(engine: &Engine, docs: &[Value], force: bool) -> Result<DownRe
         }
     }
     Ok(report)
-}
-
-/// The images the containers of `docs` name.
-pub fn images(docs: &[Value]) -> Vec<String> {
-    play::container_images(docs)
 }
 
 #[cfg(test)]

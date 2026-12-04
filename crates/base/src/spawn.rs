@@ -157,19 +157,6 @@ pub fn binary() -> PathBuf {
     sibling("velarx-monitor")
 }
 
-/// Make `fd` the descriptor 3 of the process `cmd` starts and close every
-/// descriptor above it.  `fd` must stay open until the command is spawned.
-pub fn pass_as_fd3(cmd: &mut Command, fd: i32) {
-    velarx_sys::spawn::pass_as_fd3(cmd, fd);
-}
-
-/// [`pass_as_fd3`], and `others` as 4, 5, ...: the descriptors above are
-/// closed on exec.  `fd` and `others` must stay open until the command is
-/// spawned.
-pub fn pass_fds(cmd: &mut Command, fd: i32, others: Vec<i32>) {
-    velarx_sys::spawn::pass_fds(cmd, fd, others);
-}
-
 /// The most descriptors that `SpawnOptions::preserve_fds` passes on.
 pub const MAX_PRESERVED_FDS: usize = 64;
 

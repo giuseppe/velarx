@@ -140,7 +140,7 @@ impl SharedRegistry {
                 Ok(())
             });
             let extra = self.extra.iter().map(|f| f.as_raw_fd()).collect();
-            velarx_base::spawn::pass_fds(&mut cmd, listener.as_raw_fd(), extra);
+            velarx_sys::spawn::pass_fds(&mut cmd, listener.as_raw_fd(), extra);
             let mut child = cmd.spawn()?;
             *lock(&self.started) = Some(child.id());
             // (reaped when it leaves, while this process lives; after, by

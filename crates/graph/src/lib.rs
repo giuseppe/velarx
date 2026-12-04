@@ -245,23 +245,6 @@ pub enum ProblemKind {
 }
 
 impl ProblemKind {
-    /// Every kind.
-    pub const ALL: [ProblemKind; 13] = [
-        ProblemKind::ArtifactMissing,
-        ProblemKind::ArtifactUnreadable,
-        ProblemKind::ArtifactWritable,
-        ProblemKind::ArtifactIdMismatch,
-        ProblemKind::ArtifactDiffers,
-        ProblemKind::ArtifactSealMismatch,
-        ProblemKind::AnnotationMissing,
-        ProblemKind::AnnotationMismatch,
-        ProblemKind::IdentityMissing,
-        ProblemKind::TocMissing,
-        ProblemKind::TocDiffers,
-        ProblemKind::ObjectMissing,
-        ProblemKind::ObjectDiffers,
-    ];
-
     /// The name of the kind: what `system check` reports.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -735,7 +718,6 @@ impl From<RootfsPlan> for Rootfs {
 /// find, measure and remove.  It names the container and its bundle; where
 /// the layer is, and what it is made of, is the driver's to say
 /// ([`ContainerRoots::writable_paths`]): the engine never builds those paths.
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Writable {
     id: String,
@@ -936,13 +918,6 @@ impl WritableDiff {
 pub struct ChangesDir {
     pub path: PathBuf,
     pub walk: dirtar::Options,
-}
-
-impl ChangesDir {
-    /// A directory of changes that is not the driver's (a build step's).
-    pub fn of(path: PathBuf, walk: dirtar::Options) -> Self {
-        Self { path, walk }
-    }
 }
 
 /// What mends an artifact that is missing or wrong, a volume that is gone or a

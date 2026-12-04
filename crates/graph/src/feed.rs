@@ -304,8 +304,6 @@ pub struct ContentFeed {
 /// it and the session its files wait in.
 struct Spooled {
     ingested: pull::stream::Ingested,
-    /// The blob was hashed to its digest as the engine read it
-    blob_checked: bool,
     /// The key and size of each file with content, once each
     keys: Vec<(String, u64)>,
     /// The session the layer was made in: a pull takes the staged files from
@@ -324,7 +322,6 @@ impl Spooled {
             .collect();
         Self {
             ingested,
-            blob_checked: true,
             keys,
             made,
         }
@@ -432,7 +429,7 @@ impl ContentFeed {
         // layer from it)
         let ingested = held.ingested.clone();
         let mut done = pull::whole_done(&layer.descriptor, ingested);
-        done.blob_checked = held.blob_checked;
+        done.blob_checked = true;
         done.report = pull::LayerReport {
             fetched_bytes: bytes,
             fetched_files: files,

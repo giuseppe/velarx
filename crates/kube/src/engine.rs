@@ -118,10 +118,6 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(socket: PathBuf) -> Self {
-        Self::dialed(connect::Dial::Path(socket))
-    }
-
     /// The engine reached by `dial`.
     pub fn dialed(dial: connect::Dial) -> Self {
         Self { dial }
@@ -241,7 +237,7 @@ impl Engine {
             tls_verify,
             ..Default::default()
         };
-        let (access, fds) = access_memfd(access)?;
+        let (access, fds) = access.sealed()?;
         let mut conn = self.conn().await?;
         let replies = conn.image_pull_progress(spec, access, fds).await?;
         let mut replies = std::pin::pin!(replies);
@@ -278,7 +274,7 @@ impl Engine {
         let body = serde_json::to_vec(&spec).map_err(|e| Error::new(e.to_string()))?;
         // (the spec is descriptor 0, the context 1, the credentials 2)
         let mut pipes = vec![filled_pipe(body)?, dir.try_clone_to_owned()?];
-        let (access, credentials) = access_memfd(access)?;
+        let (access, credentials) = access.sealed()?;
         let access = access.map(|_| 2);
         pipes.extend(credentials);
         let mut conn = self.conn().await?;
@@ -378,11 +374,6 @@ impl Engine {
     pub async fn volume_remove(&self, name: &str) -> Result<()> {
         call!(self, volume_remove(name, true, None)).map(|_| ())
     }
-}
-
-/// The credentials of a call: [`RegistryAccess::sealed`].
-fn access_memfd(access: &RegistryAccess) -> Result<(Option<u32>, Vec<OwnedFd>)> {
-    Ok(access.sealed()?)
 }
 
 /// An upload (a tar archive) as the frames the engine reads: each a length

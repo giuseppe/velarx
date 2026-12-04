@@ -190,7 +190,7 @@ impl Remote {
             .current_dir("/")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null());
-        velarx_base::spawn::pass_fds(
+        velarx_sys::spawn::pass_fds(
             &mut cmd,
             std::os::fd::AsRawFd::as_raw_fd(&theirs),
             Vec::new(),

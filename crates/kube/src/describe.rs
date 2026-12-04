@@ -161,8 +161,6 @@ fn container(c: &ContainerRecord, image: &ImageConfigRecord, podman_only: bool) 
         read_only_rootfs: c.host.read_only_rootfs,
         run_as_user,
         run_as_group,
-        selinux_type: None,
-        selinux_level: None,
         memory_limit: Some(c.resources.memory_limit).filter(|m| *m > 0),
         cpu_limit,
         probe,
@@ -252,13 +250,7 @@ async fn engine_pod(engine: &Engine, pod: &PodRecord, podman_only: bool) -> Resu
             protocol: p.protocol.to_ascii_uppercase(),
         }));
     }
-    let mut labels: Vec<(String, String)> = pod
-        .spec
-        .labels
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    labels.sort();
+    let labels: Vec<(String, String)> = pod.spec.labels.clone().into_iter().collect();
     Ok(gen::Pod {
         name: pod.name.clone(),
         containers,
@@ -294,12 +286,7 @@ pub async fn generate(engine: &Engine, names: &[String], opts: &GenerateOptions)
         } else if let Some(c) = engine.container(name).await? {
             containers.push(c);
         } else if let Some(v) = engine.volume(name).await? {
-            let mut labels: Vec<(String, String)> = v
-                .labels
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            labels.sort();
+            let labels: Vec<(String, String)> = v.labels.clone().into_iter().collect();
             docs.push(gen::volume_document(
                 &v.name,
                 &labels,

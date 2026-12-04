@@ -157,9 +157,6 @@ pub fn documents(text: &str) -> Result<Vec<(String, String)>, String> {
         cur.push('\n');
     }
     flush(&mut cur, &mut docs);
-    if docs.is_empty() {
-        return Err("yaml file provided is empty, cannot apply to a cluster".into());
-    }
     let mut out: Vec<(String, String)> = Vec::new();
     for d in docs {
         let parsed = super::yaml::parse_documents(&d)

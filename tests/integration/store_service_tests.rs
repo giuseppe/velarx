@@ -851,7 +851,7 @@ async fn test_the_service_takes_a_socket_from_systemd() {
         .arg(&config_path)
         .arg("--idle-exit")
         .arg("30");
-    velarx_base::spawn::pass_as_fd3(&mut cmd, listener.as_raw_fd());
+    velarx_sys::spawn::pass_as_fd3(&mut cmd, listener.as_raw_fd());
     let mut child = cmd.spawn().unwrap();
     drop(listener);
     let mut conn = store_service::connect(&socket).await.unwrap();
@@ -1137,7 +1137,7 @@ async fn test_the_service_exits_when_it_loses_its_watch() {
     let exe = velarx_binary(keep.path());
     let listener = velarx_base::ipc::bind_private(&socket).unwrap();
     let mut cmd = store_service::start_command(&exe, &config_path, None);
-    velarx_base::spawn::pass_as_fd3(&mut cmd, listener.as_raw_fd());
+    velarx_sys::spawn::pass_as_fd3(&mut cmd, listener.as_raw_fd());
     let mut child = cmd.spawn().unwrap();
     drop(listener);
     let mut conn = store_service::connect(&socket).await.unwrap();

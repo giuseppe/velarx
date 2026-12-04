@@ -157,13 +157,7 @@ pub fn host_uid_with(source: MapSource) -> Result<u32, IdsError> {
 /// given.  A user the map does not hold is not mapped to the host (the id
 /// stays what it is, as the kernel shows it).
 fn host_uid_from(euid: u32, uid_map: &str) -> u32 {
-    crate::idmap::parse_proc_map(uid_map)
-        .into_iter()
-        .find_map(|r| {
-            let off = euid.checked_sub(r.container_id)?;
-            (off < r.size).then(|| r.host_id.checked_add(off)).flatten()
-        })
-        .unwrap_or(euid)
+    crate::idmap::to_parent(&crate::idmap::parse_proc_map(uid_map), euid).unwrap_or(euid)
 }
 
 #[cfg(test)]

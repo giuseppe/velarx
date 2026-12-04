@@ -33,7 +33,7 @@ pub fn parse(s: &[u8]) -> Result<velarx_ref_core::Spans, String> {
     if host_spelling_ok(&s[..spans.host_end]) {
         Ok(spans)
     } else {
-        Err(format!("not a host: {}", spelling()))
+        Err(format!("not a host: {}", SPELLING))
     }
 }
 
@@ -54,7 +54,7 @@ pub fn prefix_ok(s: &[u8]) -> bool {
 pub fn why_not_a_host(s: &[u8]) -> String {
     match velarx_ref_core::host_error(s) {
         Err(e) => describe(&e, s),
-        Ok(()) => spelling().to_string(),
+        Ok(()) => SPELLING.to_string(),
     }
 }
 
@@ -63,13 +63,11 @@ pub fn why_not_a_host(s: &[u8]) -> String {
 pub fn why_not_a_prefix(s: &[u8]) -> String {
     match velarx_ref_core::prefix_error(s) {
         Err(e) => describe(&e, s),
-        Ok(()) => spelling().to_string(),
+        Ok(()) => SPELLING.to_string(),
     }
 }
 
-fn spelling() -> &'static str {
-    "an IPv6 address is written as it is printed"
-}
+const SPELLING: &str = "an IPv6 address is written as it is printed";
 
 /// What is wrong with `s`, in words, for the message of an error.
 fn describe(e: &velarx_ref_core::Error, s: &[u8]) -> String {

@@ -70,8 +70,6 @@ pub struct Container {
     pub run_as_user: Option<u32>,
     pub run_as_group: Option<u32>,
     /// The SELinux type and level given by the user
-    pub selinux_type: Option<String>,
-    pub selinux_level: Option<String>,
     pub memory_limit: Option<i64>,
     /// CPUs (quota / period)
     pub cpu_limit: Option<f64>,
@@ -273,16 +271,6 @@ fn container_doc(
     }
     if let Some(g) = c.run_as_group {
         sc.insert("runAsGroup".into(), json!(g));
-    }
-    if c.selinux_type.is_some() || c.selinux_level.is_some() {
-        let mut se = Map::new();
-        if let Some(l) = &c.selinux_level {
-            se.insert("level".into(), json!(l));
-        }
-        if let Some(t) = &c.selinux_type {
-            se.insert("type".into(), json!(t));
-        }
-        sc.insert("seLinuxOptions".into(), Value::Object(se));
     }
     if !sc.is_empty() {
         o.insert("securityContext".into(), Value::Object(sc));

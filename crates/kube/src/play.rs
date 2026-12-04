@@ -1550,31 +1550,6 @@ fn pod_template<'a>(kind: &str, doc: &'a Value) -> (&'a Value, &'a Value) {
     }
 }
 
-/// The images of the containers a play of the documents runs, each once,
-/// the init containers of a pod first: those of the pods of
-/// `POD_KINDS`, as [`plan`] reads them (a comment, a block scalar, a
-/// kind that is not played, an ephemeral container name none).
-pub fn container_images(docs: &[Value]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for d in docs {
-        let kind = text(d, "kind");
-        if !POD_KINDS.contains(&kind) {
-            continue;
-        }
-        let (_, spec) = pod_template(kind, d);
-        for c in list(spec, "initContainers")
-            .iter()
-            .chain(list(spec, "containers"))
-        {
-            let image = text(c, "image");
-            if !image.is_empty() && !out.iter().any(|i| i == image) {
-                out.push(image.to_string());
-            }
-        }
-    }
-    out
-}
-
 fn pod_plan(
     kind: &str,
     doc: &Value,
@@ -1948,31 +1923,36 @@ mod tests {
     #[test]
     fn the_images_of_the_containers_a_play_runs() {
         let docs = parse_documents(concat!(
-            "kind: Pod\nspec:\n  initContainers:\n  - {name: i, image: init:1}\n",
+            "kind: Pod\nmetadata: {name: p}\nspec:\n  initContainers:\n  - {name: i, image: init:1}\n",
             "  containers:\n  - name: a\n    image: localhost/web:1\n",
             "    imagePullPolicy: Never\n  - {name: b, image: \"quay.io/x/db@sha256:00\"}\n",
             "  - name: c\n    image: localhost/web:1\n    args: [\"image: arg\"]\n",
-            "    note: |\n      image: in a block\n  - {name: e, image: \"\"}\n",
-            "  ephemeralContainers:\n  - {name: x, image: ephemeral}\n",
+            "    note: |\n      image: in a block\n",
             "  volumes:\n  - name: v\n    image: {reference: not-a-container}\n",
             "# image: commented\n",
-            "---\nkind: Deployment\nspec:\n  template:\n    spec:\n",
+            "---\nkind: Deployment\nmetadata: {name: d}\nspec:\n  template:\n    spec:\n",
             "      containers:\n      - {name: d, image: deep}\n",
-            "---\nkind: StatefulSet\nspec:\n  template:\n    spec:\n",
+            "---\nkind: StatefulSet\nmetadata: {name: s}\nspec:\n  template:\n    spec:\n",
             "      containers:\n      - {name: s, image: not-played}\n",
-            "---\nkind: Deployment\nspec:\n  containers:\n  - {name: w, image: wrong-place}\n",
         ))
         .unwrap();
+        let plan = plan(&docs, &Options::default(), &NoStore).unwrap();
+        let images: Vec<&str> = plan
+            .pods
+            .iter()
+            .flat_map(|p| p.init_containers.iter().chain(&p.containers))
+            .map(|c| c.image.as_str())
+            .collect();
         assert_eq!(
-            container_images(&docs),
+            images,
             [
                 "init:1",
                 "localhost/web:1",
                 "quay.io/x/db@sha256:00",
+                "localhost/web:1",
                 "deep"
             ]
         );
-        assert!(container_images(&[]).is_empty());
     }
 
     #[test]

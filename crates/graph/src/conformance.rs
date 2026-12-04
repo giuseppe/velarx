@@ -40,7 +40,7 @@
 //!
 //! - the identity of a layer is the engine's: it makes it from the table of
 //!   contents, for every driver, and refuses a driver that records another.
-//!   `LayerArtifact::erofs` is the digest of the EROFS image of the layer,
+//!   `LayerArtifact::image_digest` is the digest of the EROFS image of the layer,
 //!   made of its table of contents whether or not the driver keeps one, and
 //!   `owners` the owners of its files, which push, a sealed manifest and the
 //!   check of a start read (`the_identity_of_a_layer_is_a_property_of_the_layer`);

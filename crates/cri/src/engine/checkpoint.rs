@@ -115,10 +115,6 @@ impl Checkpoints {
         self
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.path
-    }
-
     /// What the confined process needs of the directory: make, write and
     /// link the archives, remove the ones it linked when a later link fails,
     /// and read the checkpoints it restores.

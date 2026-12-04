@@ -337,10 +337,7 @@ pub fn install(kind: Kind, paths: &[PathBuf], replace: bool, reload: bool) -> Re
         done.push((target, before));
         Ok(())
     });
-    let accepted = match copied {
-        Ok(()) => kind.translate().map(|(_, ok)| ok),
-        Err(e) => Err(e),
-    };
+    let accepted = copied.and_then(|()| kind.translate().map(|(_, ok)| ok));
     if !matches!(accepted, Ok(true)) {
         for (target, before) in done {
             match before {

@@ -22,10 +22,6 @@ use crate::meta;
 use std::collections::BTreeMap;
 use tonic::Status;
 
-pub fn ts_secs_to_ns(s: i64) -> i64 {
-    s.saturating_mul(1_000_000_000)
-}
-
 pub fn now_ns() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -159,11 +155,7 @@ pub fn resources_of(r: &cri::LinuxContainerResources) -> Result<Resources> {
         cpuset_cpus: r.cpuset_cpus.clone(),
         cpuset_mems: r.cpuset_mems.clone(),
         oom_score_adj: r.oom_score_adj,
-        unified: r
-            .unified
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        unified: r.unified.clone().into_iter().collect(),
         hugepage_limits: r
             .hugepage_limits
             .iter()
@@ -226,19 +218,11 @@ pub fn pod_create_of(
         uid: md.uid.clone(),
         namespace: md.namespace.clone(),
         attempt: md.attempt,
-        annotations: cfg
-            .annotations
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        annotations: cfg.annotations.clone().into_iter().collect(),
         log_directory: cfg.log_directory.clone(),
         runtime_handler: handler.to_string(),
     };
-    let user: BTreeMap<_, _> = cfg
-        .labels
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let user: BTreeMap<_, _> = cfg.labels.clone().into_iter().collect();
     let mut p = PodCreate {
         name: meta::engine_name(&[&md.name, &md.namespace, &md.uid, &md.attempt.to_string()]),
         hostname: cfg.hostname.clone(),
@@ -283,11 +267,7 @@ pub fn pod_create_of(
     }
     if let Some(l) = &cfg.linux {
         p.cgroup_parent = l.cgroup_parent.clone();
-        p.sysctls = l
-            .sysctls
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        p.sysctls = l.sysctls.clone().into_iter().collect();
         if let Some(r) = &l.resources {
             resources = sandbox_resources_of(r, "a pod")?;
         }
@@ -635,11 +615,7 @@ pub fn container_create_of(
     let cm = meta::ContainerMeta {
         name: md.name.clone(),
         attempt: md.attempt,
-        annotations: cfg
-            .annotations
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        annotations: cfg.annotations.clone().into_iter().collect(),
         log_path: log_path.clone(),
         image: if image.user_specified_image.is_empty() {
             image_name.clone()
@@ -654,11 +630,7 @@ pub fn container_create_of(
         user: user_of(cfg)?,
         stdin_once: cfg.stdin && cfg.stdin_once,
     };
-    let user_labels: BTreeMap<_, _> = cfg
-        .labels
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let user_labels: BTreeMap<_, _> = cfg.labels.clone().into_iter().collect();
     // (the engine's creation record, as the command line fills it: the
     // mounts and devices in its words, `-v` and `--mount`)
     let env: BTreeMap<_, _> = cfg
@@ -689,11 +661,7 @@ pub fn container_create_of(
         image_working_dir: true,
         env: env.iter().map(|(k, v)| format!("{k}={v}")).collect(),
         labels: meta::encode("container", &cm, &user_labels)?,
-        annotations: cm
-            .annotations
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect(),
+        annotations: cm.annotations.clone().into_iter().collect(),
         tty: cfg.tty,
         stdin_open: cfg.stdin,
         stop_signal: signal_name(cfg.stop_signal).to_string(),
@@ -1718,7 +1686,6 @@ mod tests {
         container_create_of("pod", &cfg, "/log", "p", &sm, hugetlb).map(|(c, _)| c)
     }
 
-    /// The engine's default pids limit is not a CRI container's.
     /// An id that is not a uid or a gid is refused, not given to the engine
     /// as text it looks up as a name.
     #[test]
@@ -1747,6 +1714,7 @@ mod tests {
         assert!(with(|sc| sc.run_as_user = int(1000)).is_ok());
     }
 
+    /// The engine's default pids limit is not a CRI container's.
     #[test]
     fn a_cri_container_has_no_default_pids_limit() {
         assert_eq!(container(|_| {}).unwrap().pids_limit, Some(-1));
