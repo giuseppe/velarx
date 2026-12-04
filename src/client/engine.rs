@@ -606,6 +606,24 @@ where
     each_reply(stream, each)
 }
 
+/// Every reply of a call with `more`, what `pick` takes of each.
+fn ask_all<S, L, T>(
+    call: impl std::future::Future<Output = velarx_proto::zlink::Result<S>>,
+    mut pick: impl FnMut(L) -> Option<T>,
+) -> Result<Vec<T>, CallError>
+where
+    S: velarx_proto::zlink::futures_util::Stream<
+        Item = velarx_proto::zlink::Result<Result<L, EngineError>>,
+    >,
+{
+    let mut all = Vec::new();
+    ask_each(call, |listed| {
+        all.extend(pick(listed));
+        true
+    })?;
+    Ok(all)
+}
+
 /// The replies of a stream of a call with `more`.
 fn each_reply<S, T>(stream: S, mut each: impl FnMut(T) -> bool) -> Result<(), CallError>
 where
@@ -1400,14 +1418,11 @@ impl EngineClient {
 
     /// The artifacts of the store.
     fn artifacts(&self) -> ClientResult<Vec<ArtifactRecord>> {
-        let mut all = Vec::new();
         self.typed_once("ArtifactList", |conn| {
-            ask_each(conn.artifact_list(), |listed: ArtifactListed| {
-                all.extend(listed.artifact);
-                true
+            ask_all(conn.artifact_list(), |listed: ArtifactListed| {
+                listed.artifact
             })
-        })?;
-        Ok(all)
+        })
     }
 
     /// A container, `size` with its sizes.
@@ -1439,11 +1454,7 @@ impl EngineClient {
             ask(conn.registry_digest(reference, tls_verify, platform, access, fds))
         })?;
         let remote = digested.digest;
-        let local = match self.inspect_image(reference) {
-            Ok(image) => Some(image.digest),
-            Err(e) if e.is_not_found() => None,
-            Err(e) => return Err(e),
-        };
+        let local = found(self.inspect_image(reference))?.map(|image| image.digest);
         Ok(RemoteDigest { remote, local })
     }
 
@@ -1470,17 +1481,12 @@ impl EngineClient {
     /// select, the oldest first; the intermediate ones of the builds with
     /// `all`.
     pub fn list_images(&self, all: bool, filters: &[String]) -> ClientResult<Vec<ImageRecord>> {
-        let mut images = Vec::new();
         self.typed_once("ImageList", |conn| {
-            ask_each(
+            ask_all(
                 conn.image_list(filters_of(filters), all, true),
-                |listed: ImageListed| {
-                    images.extend(listed.image);
-                    true
-                },
+                |listed: ImageListed| listed.image,
             )
-        })?;
-        Ok(images)
+        })
     }
 
     pub fn inspect_image(&self, id: &str) -> ClientResult<ImageRecord> {
@@ -1778,17 +1784,12 @@ impl EngineClient {
     /// Remove the unused images (all, else the dangling ones) `filters`
     /// (`KEY=VALUE`) select: what was removed.
     pub fn prune_images(&self, all: bool, filters: &[String]) -> ClientResult<Vec<PrunedImage>> {
-        let mut pruned = Vec::new();
         self.typed_once("ImagePrune", |conn| {
-            ask_each(
+            ask_all(
                 conn.image_prune(all, filters_of(filters)),
-                |listed: ImagePruneListed| {
-                    pruned.extend(listed.image);
-                    true
-                },
+                |listed: ImagePruneListed| listed.image,
             )
-        })?;
-        Ok(pruned)
+        })
     }
 
     /// Remove the directories of RUN --mount=type=cache no build uses: the
@@ -1931,17 +1932,12 @@ impl EngineClient {
         size: bool,
         namespace: bool,
     ) -> ClientResult<Vec<ContainerRecord>> {
-        let mut containers = Vec::new();
         self.typed_once("ContainerList", |conn| {
-            ask_each(
+            ask_all(
                 conn.container_list(filters_of(filters), all, size, namespace, -1),
-                |listed: ContainerListed| {
-                    containers.extend(listed.container);
-                    true
-                },
+                |listed: ContainerListed| listed.container,
             )
-        })?;
-        Ok(containers)
+        })
     }
 
     pub fn inspect_container(&self, id: &str) -> ClientResult<ContainerRecord> {
@@ -2293,14 +2289,10 @@ impl EngineClient {
         let got = self.typed("ContainerArchiveGet", |conn| {
             ask_fds(conn.container_archive_get(id, path, false))
         });
-        match got {
-            Ok((stat, _)) => Ok(Some(ArchiveStat {
-                link_target: stat.link_target,
-                is_dir: stat.is_dir,
-            })),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(found(got)?.map(|(stat, _)| ArchiveStat {
+            link_target: stat.link_target,
+            is_dir: stat.is_dir,
+        }))
     }
 
     /// The tar of `path` in the container `id`.
@@ -2524,17 +2516,12 @@ impl EngineClient {
 
     /// The networks `filters` (podman's, `KEY=VALUE`) select.
     pub fn list_networks(&self, filters: &[String]) -> ClientResult<Vec<NetworkRecord>> {
-        let mut networks = Vec::new();
         self.typed_once("NetworkList", |conn| {
-            ask_each(
+            ask_all(
                 conn.network_list(filters_of(filters)),
-                |listed: NetworkListed| {
-                    networks.extend(listed.network);
-                    true
-                },
+                |listed: NetworkListed| listed.network,
             )
-        })?;
-        Ok(networks)
+        })
     }
 
     pub fn inspect_network(&self, name: &str) -> ClientResult<NetworkRecord> {
@@ -2685,17 +2672,12 @@ impl EngineClient {
         since_ns: Option<i64>,
         until_ns: Option<i64>,
     ) -> ClientResult<Vec<velarx_proto::workload::Event>> {
-        let mut events = Vec::new();
         self.typed_once("EventList", |conn| {
-            ask_each(
+            ask_all(
                 conn.event_list(filters_of(filters), since_ns, until_ns, false),
-                |listed: EventListed| {
-                    events.extend(listed.event);
-                    true
-                },
+                |listed: EventListed| listed.event,
             )
-        })?;
-        Ok(events)
+        })
     }
 
     // Volume operations
@@ -2738,17 +2720,12 @@ impl EngineClient {
 
     /// The volumes `filters` (podman's, `KEY=VALUE`) select.
     pub fn list_volumes(&self, filters: &[String]) -> ClientResult<Vec<VolumeRecord>> {
-        let mut volumes = Vec::new();
         self.typed_once("VolumeList", |conn| {
-            ask_each(
+            ask_all(
                 conn.volume_list(filters_of(filters)),
-                |listed: VolumeListed| {
-                    volumes.extend(listed.volume);
-                    true
-                },
+                |listed: VolumeListed| listed.volume,
             )
-        })?;
-        Ok(volumes)
+        })
     }
 
     pub fn inspect_volume(&self, name: &str) -> ClientResult<VolumeRecord> {
@@ -2789,14 +2766,11 @@ impl EngineClient {
 
     /// The pods `filters` (podman's, `KEY=VALUE`) select.
     pub fn list_pods(&self, filters: &[String]) -> ClientResult<Vec<PodRecord>> {
-        let mut pods = Vec::new();
         self.typed_once("PodList", |conn| {
-            ask_each(conn.pod_list(filters_of(filters)), |listed: PodListed| {
-                pods.extend(listed.pod);
-                true
+            ask_all(conn.pod_list(filters_of(filters)), |listed: PodListed| {
+                listed.pod
             })
-        })?;
-        Ok(pods)
+        })
     }
 
     /// A pod, with what its infra container says of its network.
@@ -2901,14 +2875,11 @@ impl EngineClient {
 
     /// The steps of the history of an image, the newest first.
     pub fn image_history(&self, image: &str) -> ClientResult<Vec<ImageHistoryEntry>> {
-        let mut entries = Vec::new();
         self.typed_once("ImageHistory", |conn| {
-            ask_each(conn.image_history(image), |listed: ImageHistoryListed| {
-                entries.extend(listed.entry);
-                true
+            ask_all(conn.image_history(image), |listed: ImageHistoryListed| {
+                listed.entry
             })
-        })?;
-        Ok(entries)
+        })
     }
 
     /// `image tree`: podman's text of the layers of an image, or with
@@ -3047,7 +3018,7 @@ impl EngineClient {
     }
 
     pub fn exists(&self, kind: Kind, name: &str) -> ClientResult<bool> {
-        let found = match kind {
+        let asked = match kind {
             Kind::Container => self
                 .typed("ContainerExists", |conn| ask(conn.container_exists(name)))
                 .map(|_| ()),
@@ -3064,11 +3035,7 @@ impl EngineClient {
                 .typed("PodExists", |conn| ask(conn.pod_exists(name)))
                 .map(|_| ()),
         };
-        match found {
-            Ok(()) => Ok(true),
-            Err(e) if e.is_not_found() => Ok(false),
-            Err(e) => Err(e),
-        }
+        Ok(found(asked)?.is_some())
     }
 
     /// Replace the limits of the cgroup of a pod: its id.
@@ -3103,17 +3070,12 @@ impl EngineClient {
 
     /// The secrets `filters` (podman's, `KEY=VALUE`) select.
     pub fn secret_list(&self, filters: &[String]) -> ClientResult<Vec<SecretRecord>> {
-        let mut secrets = Vec::new();
         self.typed_once("SecretList", |conn| {
-            ask_each(
+            ask_all(
                 conn.secret_list(filters_of(filters)),
-                |listed: SecretListed| {
-                    secrets.extend(listed.secret);
-                    true
-                },
+                |listed: SecretListed| listed.secret,
             )
-        })?;
-        Ok(secrets)
+        })
     }
 
     /// A secret; with `show_data`, with its data.
@@ -3145,11 +3107,8 @@ impl EngineClient {
     }
 
     pub fn secret_exists(&self, name: &str) -> ClientResult<bool> {
-        match self.typed("SecretExists", |conn| ask(conn.secret_exists(name))) {
-            Ok(_) => Ok(true),
-            Err(e) if e.is_not_found() => Ok(false),
-            Err(e) => Err(e),
-        }
+        let asked = self.typed("SecretExists", |conn| ask(conn.secret_exists(name)));
+        Ok(found(asked)?.is_some())
     }
 
     /// Add a file to an artifact: its digest.
@@ -3405,11 +3364,8 @@ impl EngineClient {
     }
 
     pub fn manifest_exists(&self, list: &str) -> ClientResult<bool> {
-        match self.typed("ManifestExists", |conn| ask(conn.manifest_exists(list))) {
-            Ok(_) => Ok(true),
-            Err(e) if e.is_not_found() => Ok(false),
-            Err(e) => Err(e),
-        }
+        let asked = self.typed("ManifestExists", |conn| ask(conn.manifest_exists(list)));
+        Ok(found(asked)?.is_some())
     }
 }
 

@@ -11,18 +11,11 @@ use super::*;
 
 /// Every string of 0 to `most` letters of `of`.
 fn strings(of: &str, most: usize) -> Vec<String> {
-    let mut all = vec![String::new()];
-    let mut from = 0;
-    for _ in 0..most {
-        let to = all.len();
-        for at in from..to {
-            for letter in of.chars() {
-                all.push(format!("{}{letter}", all[at]));
-            }
-        }
-        from = to;
-    }
-    all
+    let letters: Vec<char> = of.chars().collect();
+    sequences(&letters, most)
+        .into_iter()
+        .map(String::from_iter)
+        .collect()
 }
 
 /// Every sequence of 0 to `most` items of `of`.

@@ -22,7 +22,6 @@ const D256: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca4959
 /// Every string of up to `most` bytes of `alphabet`: how many, how many
 /// accepted.
 fn every(alphabet: &[u8], most: usize, tail: &[u8]) -> (u64, u64) {
-    let (mut cases, mut accepted) = (0, 0);
     let mut s = Vec::new();
     fn walk(alphabet: &[u8], most: usize, tail: &[u8], s: &mut Vec<u8>, n: &mut (u64, u64)) {
         let mut whole = s.clone();
@@ -39,9 +38,7 @@ fn every(alphabet: &[u8], most: usize, tail: &[u8]) -> (u64, u64) {
     }
     let mut n = (0, 0);
     walk(alphabet, most, tail, &mut s, &mut n);
-    cases += n.0;
-    accepted += n.1;
-    (cases, accepted)
+    n
 }
 
 #[test]

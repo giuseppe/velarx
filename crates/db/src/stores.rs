@@ -15,8 +15,7 @@ use rusqlite::OpenFlags;
 use tokio_rusqlite::Connection;
 
 use super::{
-    layer_files, Database, ImageRecord, ImageTag, InlinedFile, LayerRecord, LayerState,
-    SCHEMA_VERSION,
+    layer_files, other, Database, ImageRecord, ImageTag, InlinedFile, LayerRecord, SCHEMA_VERSION,
 };
 use velarx_storage::Object;
 use velarx_types::digest::Digest;
@@ -45,10 +44,6 @@ fn bare(e: &DbError) -> String {
         DbError::NotFound(m) => m.clone(),
         e => e.to_string(),
     }
-}
-
-fn other(msg: String) -> DbError {
-    DbError::Sqlite(tokio_rusqlite::Error::Other(msg.into()))
 }
 
 /// What the database at `path` has outside its main file: a `-wal` or a
@@ -226,19 +221,6 @@ impl Database {
              it from [[store]], and run the command again",
             root.display()
         ))
-    }
-
-    /// The layer, of this store only (not of the read-only stores).
-    pub async fn get_own_layer(&self, key: &LayerKey) -> DbResult<LayerRecord> {
-        self.get_layer_here(key).await
-    }
-
-    /// What the layers `keys` of this store say of themselves (those that
-    /// have a row; not the read-only stores' layers), in few queries and
-    /// without reading their tables of contents: what a driver answers "which
-    /// of these layers are complete" from.
-    pub async fn get_own_layer_states(&self, keys: &[LayerKey]) -> DbResult<Vec<LayerState>> {
-        self.get_layer_states_here(keys).await
     }
 
     /// The roots of the additional stores whose databases are under this
@@ -497,14 +479,14 @@ impl Database {
 
     /// The store that has the layer: this one first.
     async fn layer_owner(&self, digest: &LayerKey) -> DbResult<&Database> {
-        let first = self.get_layer_here(digest).await;
+        let first = self.get_own_layer(digest).await;
         match first {
             Ok(_) => return Ok(self),
             Err(DbError::NotFound(_)) => {}
             Err(e) => return Err(e),
         }
         for db in self.more.iter() {
-            if db.get_layer_here(digest).await.is_ok() {
+            if db.get_own_layer(digest).await.is_ok() {
                 return Ok(db);
             }
         }
@@ -522,7 +504,7 @@ impl Database {
     }
 
     pub async fn get_layer(&self, digest: &LayerKey) -> DbResult<LayerRecord> {
-        self.layer_owner(digest).await?.get_layer_here(digest).await
+        self.layer_owner(digest).await?.get_own_layer(digest).await
     }
 
     /// The compressed table of contents of the layer, checked against its

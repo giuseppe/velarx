@@ -114,10 +114,7 @@ fn every_file_of_the_dense_world() {
         most: 3,
         files: files_of(&[0, 1, 2, 3], &[0, 1], &[0, 1, 2, 3]),
         caps: caps_of(&[(1, 1, 1), (2, 3, 3), (u64::MAX, u64::MAX, u64::MAX)]),
-        before: vec![Totals {
-            zeros: 0,
-            planned: 0,
-        }],
+        before: vec![Totals::ZERO],
     };
     let (cases, accepted) = world.walk();
     // 72 chunks make 1 + 72 + 72^2 + 72^3 lists, of 64 files, for 3 caps
@@ -135,10 +132,7 @@ fn every_file_of_the_extremes() {
         files: files_of(&v, &v, &v),
         caps: caps_of(&[(1, 1, 1), (max, max, max), (max, 1, max), (max, max, 1)]),
         before: vec![
-            Totals {
-                zeros: 0,
-                planned: 0,
-            },
+            Totals::ZERO,
             Totals {
                 zeros: max,
                 planned: max,
@@ -180,10 +174,7 @@ fn every_compressed_range_each_side_of_the_bound() {
                     zeros: max,
                     planned: max,
                 };
-                let before = Totals {
-                    zeros: 0,
-                    planned: 0,
-                };
+                let before = Totals::ZERO;
                 let answer = check(&file, &one, &caps, &before);
                 verify(&file, &one, &caps, &before, answer);
                 cases += 1;

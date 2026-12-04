@@ -25,14 +25,16 @@ use rusqlite::OptionalExtension as _;
 use std::path::Path;
 use std::sync::Arc;
 use tokio_rusqlite::Connection;
-use tracing::info;
 use velarx_types::digest::Digest;
 use velarx_types::{DbError, DbResult};
 
+/// A failure of the database that only has a message.
+fn other(msg: String) -> DbError {
+    DbError::Sqlite(tokio_rusqlite::Error::Other(msg.into()))
+}
+
 fn io_error(path: &Path, e: std::io::Error) -> DbError {
-    DbError::Sqlite(tokio_rusqlite::Error::Other(
-        format!("{}: {e}", path.display()).into(),
-    ))
+    other(format!("{}: {e}", path.display()))
 }
 
 use velarx_storage::Object;
@@ -95,8 +97,6 @@ static OPEN: std::sync::Mutex<Vec<std::sync::Weak<Conn>>> = std::sync::Mutex::ne
 /// child that forks from it and ends has no connection thread to ask.
 static CLOSER: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 
-/// A connection to the store is opened: the trace point says whether it is
-/// the first of the process.
 /// The rows of `sql` for each of `keys`: its `{marks}` is the list of
 /// their placeholders, one query for every 500 (far below the limit of the
 /// variables of a statement), each row through `map`.
@@ -118,6 +118,8 @@ pub(crate) fn query_in<T>(
     Ok(out)
 }
 
+/// A connection to the store is opened: the trace point says whether it is
+/// the first of the process.
 fn trace_open() {
     let cold = KEPT.load(std::sync::atomic::Ordering::Relaxed) <= 0;
     velarx_base::trace::point(if cold { "db open cold" } else { "db open" });
@@ -410,6 +412,16 @@ impl Database {
         Ok(())
     }
 
+    /// Run `function` on the connection ([`Conn::call`]), its error as a
+    /// [`DbError`].
+    pub async fn call<F, R>(&self, function: F) -> DbResult<R>
+    where
+        F: FnOnce(&mut rusqlite::Connection) -> tokio_rusqlite::Result<R> + Send + 'static,
+        R: Send + 'static,
+    {
+        Ok(self.conn.call(function).await?)
+    }
+
     /// Get a reference to the underlying connection (for raw queries)
     pub fn conn(&self) -> &Conn {
         &self.conn
@@ -623,19 +635,17 @@ impl Database {
     }
 
     async fn list_images_here(&self) -> DbResult<Vec<ImageRecord>> {
-        self.conn
-            .call(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT id, manifest_digest, config_digest, manifest, config, created_at
+        self.call(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, manifest_digest, config_digest, manifest, config, created_at
                      FROM images WHERE id != '-rootfs-' ORDER BY created_at DESC",
-                )?;
-                let images = stmt
-                    .query_map([], ImageRecord::from_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(images)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+            )?;
+            let images = stmt
+                .query_map([], ImageRecord::from_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(images)
+        })
+        .await
     }
 
     pub async fn delete_image(&self, id: &str) -> DbResult<()> {
@@ -649,22 +659,14 @@ impl Database {
     /// Remove the name `repository:tag` (whatever image has it).
     pub async fn delete_image_tag(&self, repository: &str, tag: &str) -> DbResult<()> {
         let (repository, tag) = (repository.to_string(), tag.to_string());
-        self.conn
-            .call(move |c| delete_image_tag(c, &repository, &tag))
+        self.call(move |c| delete_image_tag(c, &repository, &tag))
             .await
-            .map_err(DbError::Sqlite)
     }
 
     pub async fn insert_image_tag(&self, tag: &ImageTag) -> DbResult<()> {
         // a name of this store names an image of this store
         self.import_image(&tag.image_id).await?;
         let tag = tag.clone();
-        tracing::info!(
-            "DB: Inserting tag {}:{} for image {}",
-            tag.repository,
-            tag.tag,
-            tag.image_id
-        );
         self.conn
             .call(move |conn| {
                 // The name is the image's already and the last one it was
@@ -699,7 +701,6 @@ impl Database {
                 Ok(())
             })
             .await?;
-        tracing::info!("DB: Tag inserted successfully");
         Ok(())
     }
 
@@ -728,11 +729,7 @@ impl Database {
     async fn get_tags_for_image_here(&self, image_id: &str) -> DbResult<Vec<ImageTag>> {
         let image_id = image_id.to_string();
         let image_id_for_log = image_id.clone();
-        let result = self
-            .conn
-            .call(move |conn| image_tags(conn, &image_id))
-            .await
-            .map_err(DbError::Sqlite);
+        let result = self.call(move |conn| image_tags(conn, &image_id)).await;
 
         if let Ok(ref tags) = result {
             tracing::debug!(
@@ -748,49 +745,42 @@ impl Database {
     /// NamesHistory); a name `repository@digest` has the tag `@digest`.
     pub async fn get_name_history(&self, image_id: &str) -> DbResult<Vec<ImageTag>> {
         let image_id = image_id.to_string();
-        self.conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT repository, tag, image_id FROM image_name_history
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT repository, tag, image_id FROM image_name_history
                      WHERE image_id = ?1 ORDER BY rowid DESC",
-                )?;
-                let tags = stmt
-                    .query_map([&image_id], |row| {
-                        Ok(ImageTag {
-                            repository: row.get(0)?,
-                            tag: row.get(1)?,
-                            image_id: row.get(2)?,
-                        })
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(tags)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+            )?;
+            let tags = stmt
+                .query_map([&image_id], |row| {
+                    Ok(ImageTag {
+                        repository: row.get(0)?,
+                        tag: row.get(1)?,
+                        image_id: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(tags)
+        })
+        .await
     }
 
     /// The setting `key` of the store, recorded the first time: what it
     /// already was, or `value` now kept.
     pub async fn store_setting(&self, key: &str, value: &str) -> DbResult<String> {
         let (key, value) = (key.to_string(), value.to_string());
-        self.conn
-            .call(move |conn| store_setting(conn, &key, &value))
+        self.call(move |conn| store_setting(conn, &key, &value))
             .await
-            .map_err(DbError::Sqlite)
     }
 
     /// Whether an image was removed whose layers were not released yet (a
     /// monitor removes the image of `--rmi` and cannot collect the layers).
     pub async fn gc_pending(&self) -> DbResult<bool> {
-        self.conn.call(gc_pending).await.map_err(DbError::Sqlite)
+        self.call(gc_pending).await
     }
 
     /// Set or clear [`Self::gc_pending`].
     pub async fn set_gc_pending(&self, pending: bool) -> DbResult<()> {
-        self.conn
-            .call(move |conn| set_gc_pending(conn, pending))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| set_gc_pending(conn, pending)).await
     }
 
     /// Keep the bytes of the index `digest` (a pull of an image by the
@@ -798,55 +788,50 @@ impl Database {
     /// hashes them again.  Bytes of one digest are always the same.
     pub async fn set_index(&self, digest: &Digest, bytes: &str) -> DbResult<()> {
         let (key, bytes) = (format!("index:{digest}"), bytes.to_string());
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT OR IGNORE INTO store_settings (key, value) VALUES (?1, ?2)",
-                    rusqlite::params![key, bytes],
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO store_settings (key, value) VALUES (?1, ?2)",
+                rusqlite::params![key, bytes],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Forget the kept indexes that list no image of the store nor one of
     /// `staged` (the manifest digests of the pulls in progress), neither
     /// themselves nor through a kept index they list.  The number forgotten.
     pub async fn forget_unlisted_indexes(&self, staged: Vec<Digest>) -> DbResult<usize> {
-        self.conn
-            .call(move |conn| {
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let mut indexes: Vec<(String, String)> = tx
-                    .prepare("SELECT key, value FROM store_settings WHERE key LIKE 'index:%'")?
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<Result<_, _>>()?;
-                let mut listed: Vec<String> = tx
-                    .prepare("SELECT manifest_digest FROM images")?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<Result<_, _>>()?;
-                listed.extend(staged.iter().map(Digest::to_string));
-                // (an index that lists a listed digest is kept, and its own
-                // digest is then listed: as deep as indexes go)
-                while !listed.is_empty() {
-                    let (kept, rest) = indexes
-                        .into_iter()
-                        .partition(|(_, v)| listed.iter().any(|d| v.contains(d.as_str())));
-                    indexes = rest;
-                    listed = kept
-                        .into_iter()
-                        .map(|(k, _): (String, String)| k["index:".len()..].to_string())
-                        .collect();
-                }
-                for (key, _) in &indexes {
-                    tx.execute("DELETE FROM store_settings WHERE key = ?1", [key])?;
-                }
-                tx.commit()?;
-                Ok(indexes.len())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut indexes: Vec<(String, String)> = tx
+                .prepare("SELECT key, value FROM store_settings WHERE key LIKE 'index:%'")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let mut listed: Vec<String> = tx
+                .prepare("SELECT manifest_digest FROM images")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            listed.extend(staged.iter().map(Digest::to_string));
+            // (an index that lists a listed digest is kept, and its own
+            // digest is then listed: as deep as indexes go)
+            while !listed.is_empty() {
+                let (kept, rest) = indexes
+                    .into_iter()
+                    .partition(|(_, v)| listed.iter().any(|d| v.contains(d.as_str())));
+                indexes = rest;
+                listed = kept
+                    .into_iter()
+                    .map(|(k, _): (String, String)| k["index:".len()..].to_string())
+                    .collect();
+            }
+            for (key, _) in &indexes {
+                tx.execute("DELETE FROM store_settings WHERE key = ?1", [key])?;
+            }
+            tx.commit()?;
+            Ok(indexes.len())
+        })
+        .await
     }
 
     /// The bytes kept for the index `digest`, as stored (not checked).
@@ -857,15 +842,13 @@ impl Database {
     /// The setting `key` of the store, if it was recorded.
     pub async fn setting(&self, key: &str) -> DbResult<Option<String>> {
         let key = key.to_string();
-        self.conn
-            .call(move |conn| {
-                let mut stmt =
-                    conn.prepare_cached("SELECT value FROM store_settings WHERE key = ?1")?;
-                let mut rows = stmt.query([&key])?;
-                Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let mut stmt =
+                conn.prepare_cached("SELECT value FROM store_settings WHERE key = ?1")?;
+            let mut rows = stmt.query([&key])?;
+            Ok(rows.next()?.map(|r| r.get(0)).transpose()?)
+        })
+        .await
     }
 
     pub async fn insert_layer(&self, layer: &LayerRecord) -> DbResult<()> {
@@ -918,7 +901,8 @@ impl Database {
         Ok(())
     }
 
-    async fn get_layer_here(&self, key: &LayerKey) -> DbResult<LayerRecord> {
+    /// The layer, of this store only (not of the read-only stores).
+    pub async fn get_own_layer(&self, key: &LayerKey) -> DbResult<LayerRecord> {
         let key = *key;
         self.conn
             .call(move |conn| {
@@ -1046,32 +1030,16 @@ impl Database {
         key: &LayerKey,
     ) -> DbResult<Option<(Option<Digest>, Option<String>)>> {
         let key = *key;
-        self.conn
-            .call(move |conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT toc_digest, tarsplit_digest FROM layers WHERE id = ?1",
-                        [&key],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .optional()?)
-            })
-            .await
-            .map_err(DbError::Sqlite)
-    }
-
-    /// The digests of the files the row of the layer `key` names, of its
-    /// table of contents and of its tar-split (none for a layer without one,
-    /// or that is not complete); none for a layer with no row.  A storage
-    /// service opens the files by them.
-    pub async fn layer_file_digests(
-        &self,
-        key: &LayerKey,
-    ) -> DbResult<Option<(Option<Digest>, Option<Digest>)>> {
-        Ok(self
-            .layer_files_here(key)
-            .await?
-            .map(|(toc, tarsplit)| (toc, tarsplit.and_then(|t| t.parse().ok()))))
+        self.call(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT toc_digest, tarsplit_digest FROM layers WHERE id = ?1",
+                    [&key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })
+        .await
     }
 
     /// The file `name` of the layer `key` once its digest is checked: the
@@ -1106,9 +1074,7 @@ impl Database {
             let e = first.unwrap_or_else(|| {
                 std::io::Error::new(std::io::ErrorKind::NotFound, "the store has no files")
             });
-            Err(DbError::Sqlite(tokio_rusqlite::Error::Other(
-                format!("layer {key}: {name}: {e}").into(),
-            )))
+            Err(other(format!("layer {key}: {name}: {e}")))
         })
         .await
         .map_err(|e| DbError::Sqlite(tokio_rusqlite::Error::Other(Box::new(e))))?
@@ -1137,9 +1103,7 @@ impl Database {
             Some(text) if text.is_empty() => Ok(Some(Vec::new())),
             Some(text) => {
                 let digest = text.parse().map_err(|e| {
-                    DbError::Sqlite(tokio_rusqlite::Error::Other(
-                        format!("layer {key}: its tar-split digest {text:?}: {e}").into(),
-                    ))
+                    other(format!("layer {key}: its tar-split digest {text:?}: {e}"))
                 })?;
                 self.read_layer_file(key, layer_files::TARSPLIT, digest)
                     .await
@@ -1151,30 +1115,29 @@ impl Database {
     /// What the layers `keys` of this store (not the read-only ones) say of
     /// themselves, one query for every 500 keys: only the layers that have a
     /// row are returned.  Neither the table of contents nor the tar-split is
-    /// read, only whether each is there.
-    async fn get_layer_states_here(&self, keys: &[LayerKey]) -> DbResult<Vec<LayerState>> {
+    /// read, only whether each is there: what a driver answers "which of these
+    /// layers are complete" from.
+    pub async fn get_own_layer_states(&self, keys: &[LayerKey]) -> DbResult<Vec<LayerState>> {
         let keys: Vec<String> = keys.iter().map(LayerKey::to_string).collect();
-        self.conn
-            .call(move |conn| {
-                Ok(query_in(
-                    conn,
-                    "SELECT l.id, l.diff_id, l.diff_id_other, \
+        self.call(move |conn| {
+            Ok(query_in(
+                conn,
+                "SELECT l.id, l.diff_id, l.diff_id_other, \
                      l.tarsplit_digest IS NOT NULL, l.toc_digest IS NOT NULL \
                      FROM layers l WHERE l.id IN ({marks})",
-                    &keys,
-                    |row| {
-                        Ok(LayerState {
-                            key: row.get(0)?,
-                            diff_id: row.get(1)?,
-                            other_diff_id: row.get(2)?,
-                            has_tarsplit: row.get(3)?,
-                            has_toc: row.get(4)?,
-                        })
-                    },
-                )?)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+                &keys,
+                |row| {
+                    Ok(LayerState {
+                        key: row.get(0)?,
+                        diff_id: row.get(1)?,
+                        other_diff_id: row.get(2)?,
+                        has_tarsplit: row.get(3)?,
+                        has_toc: row.get(4)?,
+                    })
+                },
+            )?)
+        })
+        .await
     }
 
     pub async fn insert_image_layer(
@@ -1183,42 +1146,35 @@ impl Database {
         layer: &LayerKey,
         index: i32,
     ) -> DbResult<()> {
-        info!("DB: insert_image_layer image={image_id} layer={layer} index={index}");
         let image_id = image_id.to_string();
         let layer_digest = layer.to_string();
-        let result = self
-            .conn
-            .call(move |conn| {
-                let rows = conn.execute(
-                    "INSERT OR IGNORE INTO image_layers (image_id, layer_id, layer_index)
-                     VALUES (?1, ?2, ?3)",
-                    rusqlite::params![image_id, layer_digest, index],
-                )?;
-                Ok(rows)
-            })
-            .await?;
-        info!("DB: insert_image_layer result: {} rows affected", result);
-        Ok(())
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO image_layers (image_id, layer_id, layer_index)
+                 VALUES (?1, ?2, ?3)",
+                rusqlite::params![image_id, layer_digest, index],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     async fn get_image_layers_here(&self, image_id: &str) -> DbResult<Vec<LayerRecord>> {
         let image_id = image_id.to_string();
-        self.conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {} FROM layers l
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {} FROM layers l
                      JOIN image_layers il ON l.id = il.layer_id
                      WHERE il.image_id = ?1
                      ORDER BY il.layer_index",
-                    LayerRecord::COLUMNS
-                ))?;
-                let layers = stmt
-                    .query_map([&image_id], LayerRecord::from_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(layers)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+                LayerRecord::COLUMNS
+            ))?;
+            let layers = stmt
+                .query_map([&image_id], LayerRecord::from_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(layers)
+        })
+        .await
     }
 
     /// The blob of the descriptor each complete layer of this store (one with
@@ -1226,91 +1182,80 @@ impl Database {
     /// pulled through its table of contents is not the digest of its blob,
     /// which is what a puller names the layer by.
     pub async fn layer_blobs(&self) -> DbResult<std::collections::HashMap<LayerKey, String>> {
-        self.conn
-            .call(move |conn| {
-                let mut stmt =
-                    conn.prepare("SELECT id, blob FROM layers WHERE tarsplit_digest IS NOT NULL")?;
-                let rows = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<_, _>>()?;
-                Ok(rows)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let mut stmt =
+                conn.prepare("SELECT id, blob FROM layers WHERE tarsplit_digest IS NOT NULL")?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            Ok(rows)
+        })
+        .await
     }
 
     /// The keys of every layer of this store, whatever its state.
     pub async fn layer_digests(&self) -> DbResult<Vec<LayerKey>> {
-        self.conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare("SELECT id FROM layers")?;
-                let digests = stmt
-                    .query_map([], |row| row.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(digests)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let mut stmt = conn.prepare("SELECT id FROM layers")?;
+            let digests = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(digests)
+        })
+        .await
     }
 
     /// List all layers
     pub async fn list_layers(&self) -> DbResult<Vec<LayerRecord>> {
-        self.conn
-            .call(move |conn| {
-                let mut stmt =
-                    conn.prepare(&format!("SELECT {} FROM layers l", LayerRecord::COLUMNS))?;
-                let layers = stmt
-                    .query_map([], LayerRecord::from_row)?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(layers)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let mut stmt =
+                conn.prepare(&format!("SELECT {} FROM layers l", LayerRecord::COLUMNS))?;
+            let layers = stmt
+                .query_map([], LayerRecord::from_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(layers)
+        })
+        .await
     }
 
     /// Get all file refs for a layer
     pub async fn get_layer_file_refs(&self, layer: &LayerKey) -> DbResult<Vec<FileRef>> {
         let layer_digest = layer.to_string();
-        self.conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT layer_id, file_digest, ref_count FROM file_refs WHERE layer_id = ?1",
-                )?;
-                let refs = stmt
-                    .query_map([&layer_digest], |row| {
-                        Ok(FileRef {
-                            layer: row.get(0)?,
-                            file_digest: row.get(1)?,
-                            ref_count: row.get(2)?,
-                        })
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(refs)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT layer_id, file_digest, ref_count FROM file_refs WHERE layer_id = ?1",
+            )?;
+            let refs = stmt
+                .query_map([&layer_digest], |row| {
+                    Ok(FileRef {
+                        layer: row.get(0)?,
+                        file_digest: row.get(1)?,
+                        ref_count: row.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(refs)
+        })
+        .await
     }
 
     /// List all files
     pub async fn list_files(&self) -> DbResult<Vec<FileRecord>> {
-        self.conn
-            .call(move |conn| {
-                let mut stmt =
-                    conn.prepare("SELECT digest, size, created_at, checked FROM files")?;
-                let files = stmt
-                    .query_map([], |row| {
-                        Ok(FileRecord {
-                            digest: row.get(0)?,
-                            size: row.get(1)?,
-                            created_at: row.get(2)?,
-                            checked: row.get(3)?,
-                        })
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(files)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let mut stmt = conn.prepare("SELECT digest, size, created_at, checked FROM files")?;
+            let files = stmt
+                .query_map([], |row| {
+                    Ok(FileRecord {
+                        digest: row.get(0)?,
+                        size: row.get(1)?,
+                        created_at: row.get(2)?,
+                        checked: row.get(3)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(files)
+        })
+        .await
     }
 
     pub async fn insert_container(&self, container: &ContainerRecord) -> DbResult<()> {
@@ -1408,17 +1353,13 @@ impl Database {
     }
 
     pub async fn list_containers(&self, all: bool) -> DbResult<Vec<ContainerRecord>> {
-        self.conn
-            .call(move |conn| list_containers(conn, all))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| list_containers(conn, all)).await
     }
 
     /// The containers whose record says their processes are there (running
     /// or paused), as [`Self::list_containers`] orders them.
     pub async fn list_alive_containers(&self) -> DbResult<Vec<ContainerRecord>> {
-        self.conn
-            .call(|conn| {
+        self.call(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id, name, image_id, config, state, pid, created_at, started_at, finished_at, exit_code
                      FROM containers WHERE state IN ('running', 'paused') ORDER BY created_at DESC",
@@ -1429,32 +1370,27 @@ impl Database {
                 Ok(containers)
             })
             .await
-            .map_err(DbError::Sqlite)
     }
 
     /// Check if any containers reference the given image ID
     pub async fn image_has_containers(&self, image_id: &str) -> DbResult<bool> {
         let image_id = image_id.to_string();
-        self.conn
-            .call(move |conn| {
-                let count: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM containers WHERE image_id = ?1",
-                    [&image_id],
-                    |row| row.get(0),
-                )?;
-                Ok(count > 0)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM containers WHERE image_id = ?1",
+                [&image_id],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        })
+        .await
     }
 
     /// Get container IDs that reference the given image ID
     pub async fn containers_using_image(&self, image_id: &str) -> DbResult<Vec<String>> {
         let image_id = image_id.to_string();
-        self.conn
-            .call(move |conn| containers_using_image(conn, &image_id))
+        self.call(move |conn| containers_using_image(conn, &image_id))
             .await
-            .map_err(DbError::Sqlite)
     }
 
     /// How many containers use each image (as [`Self::containers_using_image`]
@@ -1463,21 +1399,19 @@ impl Database {
     pub async fn container_counts_by_image(
         &self,
     ) -> DbResult<std::collections::HashMap<String, usize>> {
-        self.conn
-            .call(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT image, count(*) FROM (
+        self.call(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT image, count(*) FROM (
                          SELECT image_id AS image, id FROM containers
                          UNION
                          SELECT json_extract(m.value, '$.image.image'), c.id
                          FROM containers c, json_each(c.config, '$.mounts') m)
                      WHERE image IS NOT NULL GROUP BY image",
-                )?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, usize>(1)?)))?;
-                Ok(rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, usize>(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?)
+        })
+        .await
     }
 
     pub async fn update_container_state(
@@ -1560,48 +1494,37 @@ impl Database {
         announce: Announce,
     ) -> DbResult<bool> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| {
-                record_container_exit_announcing(
-                    conn,
-                    &id,
-                    &finished_at,
-                    exit_code,
-                    started_at.as_deref(),
-                    removal,
-                    announce,
-                )
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            record_container_exit_announcing(
+                conn,
+                &id,
+                &finished_at,
+                exit_code,
+                started_at.as_deref(),
+                removal,
+                announce,
+            )
+        })
+        .await
     }
 
     /// The containers that went with their exit (`--rm`) whose removal was
     /// not done: its process ended before it did (a killed monitor).  One
     /// read of a partial index, empty when nothing was interrupted.
     pub async fn removals_pending(&self) -> DbResult<Vec<String>> {
-        self.conn
-            .call(removals_pending)
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(removals_pending).await
     }
 
     /// Whether the removal of the container `id` is due ([`Self::removals_pending`]).
     pub async fn removal_pending(&self, id: &str) -> DbResult<bool> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| removal_pending(conn, &id))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| removal_pending(conn, &id)).await
     }
 
     /// [`clear_removal`] of the container `id`.
     pub async fn clear_removal(&self, id: &str) -> DbResult<()> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| clear_removal(conn, &id))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| clear_removal(conn, &id)).await
     }
 
     pub async fn delete_container(&self, id: &str) -> DbResult<()> {
@@ -1616,18 +1539,15 @@ impl Database {
 
     /// The SELinux levels the containers have (`selinux_level`).
     pub async fn container_selinux_levels(&self) -> DbResult<Vec<String>> {
-        self.conn
-            .call(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT selinux_level FROM containers WHERE selinux_level IS NOT NULL",
-                )?;
-                let levels = stmt
-                    .query_map([], |row| row.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(levels)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT selinux_level FROM containers WHERE selinux_level IS NOT NULL")?;
+            let levels = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(levels)
+        })
+        .await
     }
 
     /// The ids of the other containers whose config refers to the container
@@ -1635,10 +1555,8 @@ impl Database {
     /// prefix of its id of 12 characters or more.
     pub async fn container_dependents(&self, id: &str, name: &str) -> DbResult<Vec<String>> {
         let (id, name) = (id.to_string(), name.to_string());
-        self.conn
-            .call(move |conn| container_dependents(conn, &id, &name))
+        self.call(move |conn| container_dependents(conn, &id, &name))
             .await
-            .map_err(DbError::Sqlite)
     }
 
     pub async fn rename_container(&self, id: &str, new_name: &str) -> DbResult<()> {
@@ -1764,10 +1682,7 @@ impl Database {
     }
 
     pub async fn list_networks(&self) -> DbResult<Vec<NetworkRecord>> {
-        self.conn
-            .call(|conn| Ok(list_networks_in(conn)?))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(|conn| Ok(list_networks_in(conn)?)).await
     }
 
     pub async fn insert_userns_allocation(&self, alloc: &UsernsAllocation) -> DbResult<()> {
@@ -1795,8 +1710,7 @@ impl Database {
     }
 
     pub async fn list_userns_allocations(&self) -> DbResult<Vec<UsernsAllocation>> {
-        self.conn
-            .call(|conn| {
+        self.call(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id, label, uid_start, uid_count, gid_start, gid_count, container_id, created_at
                      FROM userns_allocations ORDER BY created_at DESC",
@@ -1818,7 +1732,6 @@ impl Database {
                 Ok(allocations)
             })
             .await
-            .map_err(DbError::Sqlite)
     }
 
     pub async fn delete_userns_allocation(&self, id: &str) -> DbResult<()> {
@@ -1837,31 +1750,25 @@ impl Database {
     }
 
     pub async fn get_allocated_uid_ranges(&self) -> DbResult<Vec<(u32, u32)>> {
-        self.conn
-            .call(|conn| {
-                let mut stmt =
-                    conn.prepare("SELECT uid_start, uid_count FROM userns_allocations")?;
-                let ranges = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(ranges)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(|conn| {
+            let mut stmt = conn.prepare("SELECT uid_start, uid_count FROM userns_allocations")?;
+            let ranges = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ranges)
+        })
+        .await
     }
 
     pub async fn get_allocated_gid_ranges(&self) -> DbResult<Vec<(u32, u32)>> {
-        self.conn
-            .call(|conn| {
-                let mut stmt =
-                    conn.prepare("SELECT gid_start, gid_count FROM userns_allocations")?;
-                let ranges = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(ranges)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(|conn| {
+            let mut stmt = conn.prepare("SELECT gid_start, gid_count FROM userns_allocations")?;
+            let ranges = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(ranges)
+        })
+        .await
     }
 
     /// Where the chunk can be found (the file digest and offset): in a file
@@ -1886,8 +1793,7 @@ impl Database {
             return Ok(std::collections::HashMap::new());
         }
         let chunk_digests = chunk_digests.to_vec();
-        self.conn
-            .call(move |conn| {
+        self.call(move |conn| {
                 let mut result = std::collections::HashMap::new();
                 // SQLite has a limit on query parameters, so batch in groups
                 const BATCH_SIZE: usize = 500;
@@ -1915,7 +1821,6 @@ impl Database {
                 Ok(result)
             })
             .await
-            .map_err(DbError::Sqlite)
     }
 
     /// The bytes of the manifest or of the configuration of an image that
@@ -2249,55 +2154,46 @@ impl Database {
     /// references and chunks, the image, its layers and its tags.  Nothing of
     /// the pull is visible before it commits.
     pub async fn commit_pull(&self, pull: PullCommit) -> DbResult<()> {
-        self.conn
-            .call(move |conn| {
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                for layer in &pull.layers {
-                    commit_layer(&tx, layer)?;
-                }
-                write_image(&tx, &pull)?;
-                if let Some(seen) = &pull.seen {
-                    record_store_seen(&tx, seen)?;
-                }
-                tx.commit()?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for layer in &pull.layers {
+                commit_layer(&tx, layer)?;
+            }
+            write_image(&tx, &pull)?;
+            if let Some(seen) = &pull.seen {
+                record_store_seen(&tx, seen)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// The store in another process this engine wrote to, and the last
     /// generation it recorded: none for a store of this process.
     pub async fn store_seen(&self) -> DbResult<Option<StoreSeen>> {
-        self.conn
-            .call(|conn| Ok(read_store_seen(conn)?))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(|conn| Ok(read_store_seen(conn)?)).await
     }
 
     /// Record the store in another process that was found, with the
     /// generation it has, as an engine does when it adopts a store or
     /// reconciles one that went back.
     pub async fn set_store_seen(&self, seen: StoreSeen) -> DbResult<()> {
-        self.conn
-            .call(move |conn| {
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO store_settings (key, value) VALUES (?1, ?2), (?3, ?4)",
-                    rusqlite::params![
-                        STORE_REMOTE,
-                        seen.store,
-                        STORE_GENERATION,
-                        seen.generation.to_string()
-                    ],
-                )?;
-                tx.commit()?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO store_settings (key, value) VALUES (?1, ?2), (?3, ?4)",
+                rusqlite::params![
+                    STORE_REMOTE,
+                    seen.store,
+                    STORE_GENERATION,
+                    seen.generation.to_string()
+                ],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// Record the name `repository@digest` of the image `image_id` (another
@@ -2311,31 +2207,29 @@ impl Database {
         self.import_image(image_id).await?;
         let (repository, digest, image_id) =
             (repository.to_string(), *digest, image_id.to_string());
-        self.conn
-            .call(move |c| {
-                // (already the image's, and the last name it was given: see
-                // `insert_image_tag`)
-                let unchanged: bool = c.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM image_digest_names
+        self.call(move |c| {
+            // (already the image's, and the last name it was given: see
+            // `insert_image_tag`)
+            let unchanged: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM image_digest_names
                                     WHERE repository = ?1 AND digest = ?2 AND image_id = ?3)
                         AND COALESCE((SELECT repository = ?1 AND tag = '@' || ?2
                                       FROM image_name_history WHERE image_id = ?3
                                       ORDER BY rowid DESC LIMIT 1), 0)",
-                    rusqlite::params![repository, digest, image_id],
-                    |r| r.get(0),
-                )?;
-                if unchanged {
-                    return Ok(());
-                }
-                c.execute(
-                    "INSERT OR REPLACE INTO image_digest_names (repository, digest, image_id)
+                rusqlite::params![repository, digest, image_id],
+                |r| r.get(0),
+            )?;
+            if unchanged {
+                return Ok(());
+            }
+            c.execute(
+                "INSERT OR REPLACE INTO image_digest_names (repository, digest, image_id)
                      VALUES (?1, ?2, ?3)",
-                    rusqlite::params![repository, digest, image_id],
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+                rusqlite::params![repository, digest, image_id],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// The names `repository@digest` of the image, as (repository, digest),
@@ -2345,10 +2239,8 @@ impl Database {
         image_id: &str,
     ) -> DbResult<Vec<(String, Digest)>> {
         let image_id = image_id.to_string();
-        self.conn
-            .call(move |c| get_digest_names_for_image(c, &image_id))
+        self.call(move |c| get_digest_names_for_image(c, &image_id))
             .await
-            .map_err(DbError::Sqlite)
     }
 
     /// The image that has the name `repository@digest`.
@@ -2385,10 +2277,8 @@ impl Database {
         digest: &Digest,
     ) -> DbResult<()> {
         let (repository, digest) = (repository.to_string(), *digest);
-        self.conn
-            .call(move |c| delete_image_digest_name(c, &repository, &digest))
+        self.call(move |c| delete_image_digest_name(c, &repository, &digest))
             .await
-            .map_err(DbError::Sqlite)
     }
 
     /// Whether the image has a name: a tag, or a `repository@digest`.
@@ -2405,24 +2295,21 @@ impl Database {
         if digests.is_empty() {
             return Ok(());
         }
-        self.conn
-            .call(move |conn| {
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                {
-                    let mut chunks =
-                        tx.prepare_cached("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
-                    let mut files = tx.prepare_cached("DELETE FROM files WHERE digest = ?1")?;
-                    for d in &digests {
-                        chunks.execute([d])?;
-                        files.execute([d])?;
-                    }
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut chunks =
+                    tx.prepare_cached("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
+                let mut files = tx.prepare_cached("DELETE FROM files WHERE digest = ?1")?;
+                for d in &digests {
+                    chunks.execute([d])?;
+                    files.execute([d])?;
                 }
-                tx.commit()?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// Record files of the store (their layers are recorded after).
@@ -2430,8 +2317,7 @@ impl Database {
         if files.is_empty() {
             return Ok(());
         }
-        self.conn
-            .call(move |conn| {
+        self.call(move |conn| {
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 for file in &files {
                     tx.execute(
@@ -2444,7 +2330,6 @@ impl Database {
                 Ok(())
             })
             .await
-            .map_err(DbError::Sqlite)
     }
 }
 
@@ -2511,10 +2396,6 @@ fn write_image(tx: &rusqlite::Transaction, pull: &PullCommit) -> rusqlite::Resul
     Ok(())
 }
 
-/// Record a layer pulled or completed: the row, its files, their
-/// references and its chunks.  A layer that is ready is never made lazy
-/// again, and its diff id, once proven, is never replaced (a lazy layer has
-/// none: what claims one is the configuration of an image).
 fn add_blob_source(tx: &rusqlite::Transaction, source: &BlobSource) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT OR IGNORE INTO blob_sources (digest, registry, repository) VALUES (?1, ?2, ?3)",
@@ -2523,6 +2404,10 @@ fn add_blob_source(tx: &rusqlite::Transaction, source: &BlobSource) -> rusqlite:
     Ok(())
 }
 
+/// Record a layer pulled or completed: the row, its files, their
+/// references and its chunks.  A layer that is ready is never made lazy
+/// again, and its diff id, once proven, is never replaced (a lazy layer has
+/// none: what claims one is the configuration of an image).
 fn commit_layer(tx: &rusqlite::Transaction, layer: &LayerCommit) -> rusqlite::Result<()> {
     use rusqlite::OptionalExtension;
     let key = layer.record.key;

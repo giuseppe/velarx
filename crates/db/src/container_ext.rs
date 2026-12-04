@@ -3,7 +3,7 @@
 //! that the record does not hold: out of memory kills, restarts, health.
 
 use super::{volatile, Database};
-use velarx_types::{DbError, DbResult, LayerKey};
+use velarx_types::{DbResult, LayerKey};
 
 pub const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS container_layers (
@@ -45,53 +45,46 @@ impl Database {
     /// becomes of the images.
     pub async fn set_container_layers(&self, id: &str, layers: Vec<LayerKey>) -> DbResult<()> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| {
-                let volatile = volatile::container(conn, &id);
-                volatile::run(conn, volatile, |conn| {
-                    let tx = conn.transaction()?;
+        self.call(move |conn| {
+            let volatile = volatile::container(conn, &id);
+            volatile::run(conn, volatile, |conn| {
+                let tx = conn.transaction()?;
+                tx.execute(
+                    "DELETE FROM container_layers WHERE container_id = ?1",
+                    [&id],
+                )?;
+                for l in &layers {
                     tx.execute(
-                        "DELETE FROM container_layers WHERE container_id = ?1",
-                        [&id],
-                    )?;
-                    for l in &layers {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO container_layers (container_id, layer_id)
+                        "INSERT OR IGNORE INTO container_layers (container_id, layer_id)
                              VALUES (?1, ?2)",
-                            [&id, &l.to_string()],
-                        )?;
-                    }
-                    tx.commit()?;
-                    Ok(())
-                })
+                        [&id, &l.to_string()],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(())
             })
-            .await
-            .map_err(DbError::Sqlite)
+        })
+        .await
     }
 
     pub async fn container_layers(&self, id: &str) -> DbResult<Vec<LayerKey>> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT layer_id FROM container_layers WHERE container_id = ?1
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT layer_id FROM container_layers WHERE container_id = ?1
                      ORDER BY layer_id",
-                )?;
-                let v = stmt
-                    .query_map([&id], |row| row.get(0))?
-                    .collect::<Result<Vec<LayerKey>, _>>()?;
-                Ok(v)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+            )?;
+            let v = stmt
+                .query_map([&id], |row| row.get(0))?
+                .collect::<Result<Vec<LayerKey>, _>>()?;
+            Ok(v)
+        })
+        .await
     }
 
     pub async fn get_container_ext(&self, id: &str) -> DbResult<ContainerExt> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| get_container_ext(conn, &id))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| get_container_ext(conn, &id)).await
     }
 
     /// What [`Self::get_container_ext`] gives for each of `ids`, in one query
@@ -102,10 +95,7 @@ impl Database {
         ids: &[String],
     ) -> DbResult<std::collections::HashMap<String, ContainerExt>> {
         let ids = ids.to_vec();
-        self.conn
-            .call(move |conn| get_container_exts(conn, &ids))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| get_container_exts(conn, &ids)).await
     }
 
     /// The lease of the pause of a container: when (milliseconds since the
@@ -115,54 +105,47 @@ impl Database {
     /// of the other fields never undo it.
     pub async fn pause_lease(&self, id: &str) -> DbResult<Option<i64>> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT pause_lease_until FROM container_ext WHERE container_id = ?1",
-                )?;
-                let mut rows = stmt.query([&id])?;
-                Ok(match rows.next()? {
-                    Some(row) => row.get(0)?,
-                    None => None,
-                })
+        self.call(move |conn| {
+            let mut stmt = conn
+                .prepare("SELECT pause_lease_until FROM container_ext WHERE container_id = ?1")?;
+            let mut rows = stmt.query([&id])?;
+            Ok(match rows.next()? {
+                Some(row) => row.get(0)?,
+                None => None,
             })
-            .await
-            .map_err(DbError::Sqlite)
+        })
+        .await
     }
 
     /// Record (or with `None` remove) the lease of the pause of `id`.
     pub async fn set_pause_lease(&self, id: &str, until: Option<i64>) -> DbResult<()> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO container_ext (container_id, pause_lease_until)
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT INTO container_ext (container_id, pause_lease_until)
                      SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM containers WHERE id = ?1)
                      ON CONFLICT(container_id) DO UPDATE SET
                          pause_lease_until = excluded.pause_lease_until",
-                    rusqlite::params![id, until],
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+                rusqlite::params![id, until],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// The containers that have a lease, and when it ends.
     pub async fn pause_leases(&self) -> DbResult<Vec<(String, i64)>> {
-        self.conn
-            .call(|conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT container_id, pause_lease_until FROM container_ext
+        self.call(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT container_id, pause_lease_until FROM container_ext
                      WHERE pause_lease_until IS NOT NULL",
-                )?;
-                let v = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(v)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+            )?;
+            let v = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(v)
+        })
+        .await
     }
 
     /// Change the extra state of a container: read, changed by `f` and
@@ -175,10 +158,8 @@ impl Database {
         f: impl FnOnce(&mut ContainerExt) + Send + 'static,
     ) -> DbResult<()> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| update_container_ext(conn, &id, f))
-            .await
-            .map_err(DbError::Sqlite)?;
+        self.call(move |conn| update_container_ext(conn, &id, f))
+            .await?;
         Ok(())
     }
 }

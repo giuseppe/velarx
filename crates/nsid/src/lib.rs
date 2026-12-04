@@ -65,12 +65,7 @@ impl Kind {
 }
 
 /// A file handle of `name_to_handle_at` of a namespace file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Handle {
-    pub handle_type: i32,
-    pub mount_id: i32,
-    pub bytes: Vec<u8>,
-}
+pub use velarx_sys::fs::FileHandle as Handle;
 
 /// Which namespace: the device and inode of its file, and its file handle
 /// when the kernel gives one.
@@ -136,24 +131,15 @@ pub fn start_time(pid: i32) -> Option<u64> {
     start_field(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
-/// The handle of the namespace file `fd`; `None` on a kernel older than
-/// 6.18, which has no handles of namespaces: they are told by their inode
-/// only.
-pub fn handle_of(fd: BorrowedFd<'_>) -> Option<Handle> {
-    velarx_sys::fs::handle_of(fd).map(|h| Handle {
-        handle_type: h.handle_type,
-        mount_id: h.mount_id,
-        bytes: h.bytes,
-    })
-}
-
 /// Which namespace the file `fd` is.
 pub fn id_of(fd: BorrowedFd<'_>) -> io::Result<NamespaceId> {
     let st = rustix::fs::fstat(fd)?;
     Ok(NamespaceId {
         dev: st.st_dev as u64,
         ino: st.st_ino as u64,
-        handle: handle_of(fd),
+        // none on a kernel older than 6.18, which has no handles of
+        // namespaces: they are told by their inode only
+        handle: velarx_sys::fs::handle_of(fd),
     })
 }
 
@@ -189,14 +175,7 @@ pub fn open(id: &NamespaceId) -> io::Result<OwnedFd> {
         .handle
         .as_ref()
         .ok_or_else(|| io::Error::from_raw_os_error(rustix::io::Errno::NOENT.raw_os_error()))?;
-    let fd = velarx_sys::fs::open_handle(
-        velarx_sys::fs::NSFS_ROOT,
-        &velarx_sys::fs::FileHandle {
-            handle_type: h.handle_type,
-            mount_id: h.mount_id,
-            bytes: h.bytes.clone(),
-        },
-    )?;
+    let fd = velarx_sys::fs::open_handle(velarx_sys::fs::NSFS_ROOT, h)?;
     if id_of(fd.as_fd())?.is_same(id) {
         Ok(fd)
     } else {

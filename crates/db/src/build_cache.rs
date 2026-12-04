@@ -7,7 +7,7 @@
 //! intermediate images of the builds.
 
 use super::Database;
-use velarx_types::{DbError, DbResult};
+use velarx_types::DbResult;
 
 pub(super) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS build_cache (
@@ -26,49 +26,43 @@ impl Database {
     /// The image a step of key `key` made on `parent`.
     pub async fn build_cache_get(&self, parent: &str, key: &str) -> DbResult<Option<String>> {
         let (parent, key) = (parent.to_string(), key.to_string());
-        self.conn
-            .call(move |conn| {
-                match conn.query_row(
-                    "SELECT image_id FROM build_cache WHERE parent = ?1 AND key = ?2
+        self.call(move |conn| {
+            match conn.query_row(
+                "SELECT image_id FROM build_cache WHERE parent = ?1 AND key = ?2
                      ORDER BY rowid DESC LIMIT 1",
-                    rusqlite::params![parent, key],
-                    |r| r.get(0),
-                ) {
-                    Ok(id) => Ok(Some(id)),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                    Err(e) => Err(e.into()),
-                }
-            })
-            .await
-            .map_err(DbError::Sqlite)
+                rusqlite::params![parent, key],
+                |r| r.get(0),
+            ) {
+                Ok(id) => Ok(Some(id)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+        .await
     }
 
     /// Record the image a step made.
     pub async fn build_cache_put(&self, parent: &str, key: &str, image_id: &str) -> DbResult<()> {
         let (parent, key, image_id) = (parent.to_string(), key.to_string(), image_id.to_string());
-        self.conn
-            .call(move |conn| {
-                conn.execute(
-                    "INSERT OR REPLACE INTO build_cache (image_id, parent, key) VALUES (?3, ?1, ?2)",
-                    rusqlite::params![parent, key, image_id],
-                )?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO build_cache (image_id, parent, key) VALUES (?3, ?1, ?2)",
+                rusqlite::params![parent, key, image_id],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// The image each image a build made was built on ([`SCRATCH`] for the
     /// ones built from scratch).
     pub async fn build_lineage(&self) -> DbResult<std::collections::HashMap<String, String>> {
-        self.conn
-            .call(|conn| {
-                let mut stmt = conn.prepare("SELECT image_id, parent FROM build_cache")?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-                Ok(rows.collect::<Result<_, _>>()?)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(|conn| {
+            let mut stmt = conn.prepare("SELECT image_id, parent FROM build_cache")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
     }
 }
 

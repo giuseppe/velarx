@@ -5,7 +5,7 @@
 //! transaction when it is complete, the image in the transaction of its last
 //! layer, or alone when every layer was there.
 
-use super::{commit_layer, write_image, Database, DbError, DbResult};
+use super::{commit_layer, write_image, Database, DbResult};
 use crate::{BlobSource, ImageTag, LayerCommit, LayerKey, PullCommit};
 use velarx_types::digest::Digest;
 
@@ -28,57 +28,49 @@ impl Database {
         layers: Vec<LayerCommit>,
         sources: Vec<BlobSource>,
     ) -> DbResult<()> {
-        self.conn
-            .call(move |conn| {
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                for layer in &layers {
-                    commit_layer(&tx, layer)?;
-                }
-                for source in &sources {
-                    super::add_blob_source(&tx, source)?;
-                }
-                tx.commit()?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            for layer in &layers {
+                commit_layer(&tx, layer)?;
+            }
+            for source in &sources {
+                super::add_blob_source(&tx, source)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// The image of a lazy pull, once every layer of it is in the store:
     /// the image, its layers, its names (those that a newer image of the
     /// store does not have) and the signatures of its pulls.
     pub async fn commit_staged_image(&self, commit: StagedImageCommit) -> DbResult<()> {
-        self.conn
-            .call(move |conn| {
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let StagedImageCommit {
-                    mut pull,
-                    started_at,
-                } = commit;
-                pull.tags.retain(|t| !tag_is_newer(&tx, t, &started_at));
-                pull.digest_names
-                    .retain(|(r, d)| !digest_name_is_newer(&tx, r, d, &pull.image.id, &started_at));
-                write_image(&tx, &pull)?;
-                tx.commit()?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let StagedImageCommit {
+                mut pull,
+                started_at,
+            } = commit;
+            pull.tags.retain(|t| !tag_is_newer(&tx, t, &started_at));
+            pull.digest_names
+                .retain(|(r, d)| !digest_name_is_newer(&tx, r, d, &pull.image.id, &started_at));
+            write_image(&tx, &pull)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// Whether the store has the layer (complete: the store has no other).
     pub async fn has_layer(&self, key: &LayerKey) -> DbResult<bool> {
         let key = *key;
-        self.conn
-            .call(move |conn| {
-                Ok(conn
-                    .prepare_cached("SELECT 1 FROM layers WHERE id = ?1")?
-                    .exists([&key])?)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            Ok(conn
+                .prepare_cached("SELECT 1 FROM layers WHERE id = ?1")?
+                .exists([&key])?)
+        })
+        .await
     }
 }
 

@@ -34,8 +34,7 @@
 //!
 //! What needs `execve` is done by the spawner (`velarx_sys::spawner`), a
 //! process forked before the front confines itself, as the connector is in
-//! the other binaries.  The spawner is confined like the front used to be
-//! when it started the workers itself: it reads what a worker reads,
+//! the other binaries.  The spawner reads what a worker reads,
 //! executes the worker, writes `/dev/null` and what `/proc` has (a worker
 //! writes the maps of its own user namespace there), and its filter allows
 //! what the workers do while they start (they become `nobody`, unshare
@@ -144,21 +143,12 @@ pub fn dir_reach(dir: &Path) -> Reach {
     }
 }
 
-/// What the directory fetcher as the origin of a path needs: the runtime's
-/// files; the origin it was handed (set by the caller as `origin` when it
-/// is a directory: an archive is read from the file it was handed) and the
-/// staging it was handed (set by the caller).
-pub fn dir_origin_reach() -> Reach {
-    Reach {
-        read: runtime_files(),
-        ..Reach::default()
-    }
-}
-
-/// What the directory as a pusher needs: the runtime's files; what it
-/// writes is the destination it was handed (set by the caller as `staging`,
-/// and none for an archive: it writes to the file it was handed).
-pub fn dir_push_reach() -> Reach {
+/// What the directory fetcher and the directory pusher need: the runtime's
+/// files.  The caller adds what they were handed: the origin of a fetch
+/// (`origin`, when it is a directory: an archive is read from the file it
+/// was handed), the staging, and the destination of a push (`staging`, and
+/// none for an archive: it writes to the file it was handed).
+pub fn dir_runtime_reach() -> Reach {
     Reach {
         read: runtime_files(),
         ..Reach::default()
@@ -311,6 +301,7 @@ fn drop_capabilities(role: Role) -> Result<(), String> {
 fn allowed(pid: u32, role: Role) -> Result<Allow, String> {
     use velarx_sys::allow::{is, lacks, one_of};
     let nobody = |arg: u8| is(arg, NOBODY);
+    let all_nobody = || velarx_sys::allow::all_are(&[(0, NOBODY), (1, NOBODY), (2, NOBODY)]);
     // A process is started with `clone` in the namespaces of its parent:
     // the namespaces are the worker's to make, by itself.
     let new_flags = u64::from(velarx_sys::confine::CLONE_NEW_FLAGS);
@@ -366,22 +357,8 @@ fn allowed(pid: u32, role: Role) -> Result<Allow, String> {
         // other user or group is to be had
         .when(libc::SYS_setuid, vec![nobody(0)])
         .when(libc::SYS_setgid, vec![nobody(0)])
-        .when(
-            libc::SYS_setresuid,
-            vec![velarx_sys::allow::all_are(&[
-                (0, NOBODY),
-                (1, NOBODY),
-                (2, NOBODY),
-            ])],
-        )
-        .when(
-            libc::SYS_setresgid,
-            vec![velarx_sys::allow::all_are(&[
-                (0, NOBODY),
-                (1, NOBODY),
-                (2, NOBODY),
-            ])],
-        )
+        .when(libc::SYS_setresuid, vec![all_nobody()])
+        .when(libc::SYS_setresgid, vec![all_nobody()])
         .when(libc::SYS_setgroups, vec![velarx_sys::allow::is_wide(0, 0)]);
     #[cfg(target_arch = "x86_64")]
     let allow = allow.calls(&[libc::SYS_arch_prctl, libc::SYS_fork, libc::SYS_vfork]);

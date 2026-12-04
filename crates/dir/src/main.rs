@@ -171,7 +171,7 @@ fn push_reach(
     mode: velarx_content::dir_push::Mode,
     dest: &std::os::fd::OwnedFd,
 ) -> anyhow::Result<velarx_sandbox::fetch::Reach> {
-    let mut reach = velarx_sandbox::fetch::dir_push_reach();
+    let mut reach = velarx_sandbox::fetch::dir_runtime_reach();
     if mode.is_directory() {
         reach.staging = Some(Arc::new(rustix::io::dup(dest)?));
     }
@@ -273,7 +273,7 @@ fn origin_reach(
     target: &std::os::fd::OwnedFd,
     staging: &Arc<std::os::fd::OwnedFd>,
 ) -> anyhow::Result<velarx_sandbox::fetch::Reach> {
-    let mut reach = velarx_sandbox::fetch::dir_origin_reach();
+    let mut reach = velarx_sandbox::fetch::dir_runtime_reach();
     reach.staging = Some(staging.clone());
     // (`archive:` and `rootfs:` are either kind: a directory is read beneath,
     // a file is read from the descriptor)

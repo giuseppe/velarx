@@ -44,17 +44,9 @@ pub fn is_global_root() -> Result<bool, velarx_base::ids::IdsError> {
     Ok(rustix::process::geteuid().is_root() && !velarx_base::ids::in_user_namespace()?)
 }
 
-fn os_error(what: &str, path: &str, e: impl std::fmt::Display) -> String {
-    format!("{what} {path}: {e}")
-}
-
-fn c_path(path: &str) -> Result<std::ffi::CString, String> {
-    std::ffi::CString::new(path).map_err(|e| format!("{path}: {e}"))
-}
-
 /// Whether the mount that holds `path` is read-only.
 fn read_only(path: &str) -> Result<bool, String> {
-    let st = rustix::fs::statvfs(path).map_err(|e| os_error("statvfs", path, e))?;
+    let st = rustix::fs::statvfs(path).map_err(|e| format!("statvfs {path}: {e}"))?;
     Ok(st.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY))
 }
 
@@ -65,11 +57,12 @@ fn read_only(path: &str) -> Result<bool, String> {
 /// the host mounts below it later (`binfmt_misc` behind its automount) is
 /// not propagated in, writable.
 fn make_read_only(path: &str) -> Result<(), String> {
-    let c = c_path(path)?;
-    rustix::mount::mount_bind_recursive(path, path).map_err(|e| os_error("bind mount", path, e))?;
+    let c = std::ffi::CString::new(path).map_err(|e| format!("{path}: {e}"))?;
+    rustix::mount::mount_bind_recursive(path, path)
+        .map_err(|e| format!("bind mount {path}: {e}"))?;
     // (Linux 5.12; Landlock, which the callers require, is 5.13)
     velarx_sys::mount::set_tree_read_only_private(&c)
-        .map_err(|e| os_error("make read-only", path, e))?;
+        .map_err(|e| format!("make read-only {path}: {e}"))?;
     if !read_only(path)? {
         return Err(format!("{path} is still writable"));
     }

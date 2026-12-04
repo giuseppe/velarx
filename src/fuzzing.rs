@@ -9,99 +9,68 @@
 
 use std::io::{self, BufReader, Cursor, Read};
 
-/// The names of the targets, as `fuzz/fuzz_targets/NAME.rs` and the
-/// directories of `fuzz/corpus/` name them.
-pub const TARGETS: [&str; 38] = [
-    "tar",
-    "sparse",
-    "tarsplit",
-    "multipart",
-    "toc",
-    "table",
-    "manifest",
-    "challenge",
-    "registries_conf",
-    "policy",
-    "containerfile",
-    "request_line",
-    "dns",
-    "archive",
-    "openpgp",
-    "sigstore",
-    "referrers",
-    "fetcher",
-    "fetcher_reply",
-    "cdi",
-    "hooks",
-    "api_body",
-    "monitor_call",
-    "digest",
-    "canonical_tar",
-    "erofs_layer",
-    "erofs_index",
-    "storage",
-    "network",
-    "image_fetch",
-    "store",
-    "answer",
-    "pull_index",
-    "notify",
-    "ranges",
-    "net_text",
-    "cni",
-    "tenants",
-];
+/// The targets: their names, as `fuzz/fuzz_targets/NAME.rs` and the
+/// directories of `fuzz/corpus/` name them, and [`run`].
+macro_rules! targets {
+    ($($name:ident),* $(,)?) => {
+        pub const TARGETS: [&str; [$(stringify!($name)),*].len()] = [$(stringify!($name)),*];
 
-/// Run the target `name` on `data`; false for a name that is no target.
-pub fn run(name: &str, data: &[u8]) -> bool {
-    match name {
-        "tar" => tar(data),
-        "sparse" => sparse(data),
-        "tarsplit" => tarsplit(data),
-        "multipart" => multipart(data),
-        "toc" => toc(data),
-        "table" => table(data),
-        "manifest" => manifest(data),
-        "challenge" => challenge(data),
-        "registries_conf" => registries_conf(data),
-        "policy" => policy(data),
-        "containerfile" => containerfile(data),
-        "request_line" => request_line(data),
-        "dns" => dns(data),
-        "archive" => archive(data),
-        "openpgp" => openpgp(data),
-        "sigstore" => sigstore(data),
-        "referrers" => referrers(data),
-        "fetcher" => fetcher(data),
-        "fetcher_reply" => fetcher_reply(data),
-        "cdi" => cdi(data),
-        "hooks" => hooks(data),
-        "api_body" => api_body(data),
-        "monitor_call" => monitor_call(data),
-        "digest" => digest(data),
-        "canonical_tar" => canonical_tar(data),
-        "erofs_layer" => erofs_layer(data),
-        "erofs_index" => erofs_index(data),
-        "storage" => storage(data),
-        "network" => network(data),
-        "image_fetch" => image_fetch(data),
-        "store" => store(data),
-        "answer" => answer(data),
-        "pull_index" => pull_index(data),
-        "notify" => notify(data),
-        "ranges" => ranges(data),
-        "net_text" => net_text(data),
-        "cni" => cni(data),
-        "tenants" => tenants(data),
-        _ => return false,
-    }
-    true
+        /// Run the target `name` on `data`; false for a name that is no target.
+        pub fn run(name: &str, data: &[u8]) -> bool {
+            match name {
+                $(stringify!($name) => $name(data),)*
+                _ => return false,
+            }
+            true
+        }
+    };
 }
+
+targets!(
+    tar,
+    sparse,
+    tarsplit,
+    multipart,
+    toc,
+    table,
+    manifest,
+    challenge,
+    registries_conf,
+    policy,
+    containerfile,
+    request_line,
+    dns,
+    archive,
+    openpgp,
+    sigstore,
+    referrers,
+    fetcher,
+    fetcher_reply,
+    cdi,
+    hooks,
+    api_body,
+    monitor_call,
+    digest,
+    canonical_tar,
+    erofs_layer,
+    erofs_index,
+    storage,
+    network,
+    image_fetch,
+    store,
+    answer,
+    pull_index,
+    notify,
+    ranges,
+    net_text,
+    cni,
+    tenants,
+);
 
 /// The text of a digest, as a registry, a manifest, a user or a peer gives it:
 /// what parses is the digest it prints back, and the forms the annotations and
 /// the TOCs write are read from the same text.
-pub fn digest(data: &[u8]) {
+fn digest(data: &[u8]) {
     use velarx_types::digest::{parse_composefs_annotation, parse_toc_fsverity, Digest};
     let Ok(text) = std::str::from_utf8(data) else {
         return;
@@ -121,7 +90,7 @@ pub fn digest(data: &[u8]) {
 }
 
 /// A layer: its entries and their contents, as a pull reads them.
-pub fn tar(data: &[u8]) {
+fn tar(data: &[u8]) {
     let mut r = velarx_content::pull::tar::TarReader::new(Cursor::new(data));
     let mut buf = [0u8; 4096];
     for _ in 0..10_000 {
@@ -143,7 +112,7 @@ pub fn tar(data: &[u8]) {
 /// A tar whose bytes are checked against the canonical rules, and the table
 /// of contents the same bytes make: a table that the rules accept has a tar
 /// that the check accepts and the length `stream_size` says.
-pub fn canonical_tar(data: &[u8]) {
+fn canonical_tar(data: &[u8]) {
     use velarx_storage::canonical::{stream_size, validate_entries, validate_tar, write};
     use velarx_storage::{TocEntry, TocEntryType as Kind};
     let _ = validate_tar(data);
@@ -191,7 +160,7 @@ pub fn canonical_tar(data: &[u8]) {
 
 /// A tar a user hands over (a build context, `cp`, a volume), its sparse
 /// entries made into files: the name, the size, the map and the data.
-pub fn sparse(data: &[u8]) {
+fn sparse(data: &[u8]) {
     use std::io::Seek;
     let Ok(mut out) = tempfile::tempfile() else {
         return;
@@ -216,7 +185,7 @@ pub fn sparse(data: &[u8]) {
 
 /// The tar-split of a zstd:chunked layer (JSON lines), read and replayed
 /// with zeros for the files.
-pub fn tarsplit(data: &[u8]) {
+fn tarsplit(data: &[u8]) {
     use velarx_content::pull::tarsplit::{Contents, Entries, Replay};
 
     struct Zeros;
@@ -238,7 +207,7 @@ pub fn tarsplit(data: &[u8]) {
 
 /// A multipart/byteranges answer: the first byte is the number of ranges
 /// asked, the rest the body, fed in pieces.
-pub fn multipart(data: &[u8]) {
+fn multipart(data: &[u8]) {
     let Some((&n, body)) = data.split_first() else {
         return;
     };
@@ -260,7 +229,7 @@ pub fn multipart(data: &[u8]) {
 
 /// The table of contents of a zstd:chunked layer, as its checks see it:
 /// the input is the compressed TOC (its digest is the one announced).
-pub fn toc(data: &[u8]) {
+fn toc(data: &[u8]) {
     let info = velarx_content::pull::chunked::Info {
         toc: (0, data.len() as u64, 0),
         checksum: velarx_types::digest::Digest::of(velarx_types::digest::Algorithm::Sha256, data),
@@ -281,7 +250,7 @@ pub fn toc(data: &[u8]) {
 /// The binary table of a zstd:chunked layer.  A table that is accepted is
 /// the one encoding of the table of contents it decodes to: written again,
 /// it is the same bytes (its optional features aside).
-pub fn table(data: &[u8]) {
+fn table(data: &[u8]) {
     use velarx_storage::table;
     let Ok(toc) = table::decode(data, u64::MAX) else {
         return;
@@ -306,7 +275,7 @@ pub fn table(data: &[u8]) {
 }
 
 /// A manifest or an index, and the choice of a platform.
-pub fn manifest(data: &[u8]) {
+fn manifest(data: &[u8]) {
     let _ = serde_json::from_slice::<velarx_types::OciManifest>(data);
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(data) {
         if let Some(m) = v["manifests"].as_array() {
@@ -323,14 +292,14 @@ pub fn manifest(data: &[u8]) {
 }
 
 /// The WWW-Authenticate header of a registry.
-pub fn challenge(data: &[u8]) {
+fn challenge(data: &[u8]) {
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = velarx_registry::target::Challenge::parse(s);
     }
 }
 
 /// registries.conf, and the lookups made with it.
-pub fn registries_conf(data: &[u8]) {
+fn registries_conf(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
     };
@@ -343,7 +312,7 @@ pub fn registries_conf(data: &[u8]) {
 
 /// policy.json, and the requirements of a few images; a registries.d file,
 /// and what it says of them.
-pub fn policy(data: &[u8]) {
+fn policy(data: &[u8]) {
     let Ok(s) = std::str::from_utf8(data) else {
         return;
     };
@@ -370,21 +339,21 @@ pub fn policy(data: &[u8]) {
 }
 
 /// A Containerfile.
-pub fn containerfile(data: &[u8]) {
+fn containerfile(data: &[u8]) {
     if let Ok(s) = std::str::from_utf8(data) {
         let _ = velarx_wire::parse::Containerfile::parse(s);
     }
 }
 
 /// The first line of an HTTP request, as the API fixes it for hyper.
-pub fn request_line(data: &[u8]) {
+fn request_line(data: &[u8]) {
     let _ = velarx_proto::request_line::fix_request_line(data);
 }
 
 /// A DNS query to the server of the bridge networks.  The name of the
 /// network is never forwarded, and each record of a reply is an address of
 /// the zone (or the name of a host of it).
-pub fn dns(data: &[u8]) {
+fn dns(data: &[u8]) {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use velarx_netkernel::dns::{self, Answer, Record};
     let zone = [
@@ -441,7 +410,7 @@ pub fn dns(data: &[u8]) {
 }
 
 /// An image archive (docker save, oci-archive), opened as `load` opens it.
-pub fn archive(data: &[u8]) {
+fn archive(data: &[u8]) {
     use std::io::{Seek, Write};
     let Ok(mut f) = tempfile::tempfile() else {
         return;
@@ -470,7 +439,7 @@ pub fn archive(data: &[u8]) {
 
 /// An OpenPGP signature (simple signing) and keyring: the first byte
 /// splits the input between them.
-pub fn openpgp(data: &[u8]) {
+fn openpgp(data: &[u8]) {
     use velarx_signature::openpgp;
     let Some((&n, rest)) = data.split_first() else {
         return;
@@ -483,7 +452,7 @@ pub fn openpgp(data: &[u8]) {
 }
 
 /// A signature of lookaside storage, its payload, and a Rekor SET.
-pub fn sigstore(data: &[u8]) {
+fn sigstore(data: &[u8]) {
     use velarx_signature::sigstore;
     if let Ok(sig) = sigstore::Signature::from_blob(data) {
         let _ = sig.to_blob();
@@ -501,7 +470,7 @@ pub fn sigstore(data: &[u8]) {
 /// What a registry says of the referrers of a manifest: the listing of the
 /// endpoint or the index of the tag schema, the manifest of a referrer, and
 /// a digest as the tag of the tag schema is made of it.
-pub fn referrers(data: &[u8]) {
+fn referrers(data: &[u8]) {
     use velarx_signature::referrers as r;
     if let Ok(index) = serde_json::from_slice::<r::Index>(data) {
         assert!(r::candidates(&index).count() <= r::MAX_MANIFESTS);
@@ -524,7 +493,7 @@ pub fn referrers(data: &[u8]) {
 /// What a content source says over `org.velarx.Fetcher`: the first byte
 /// picks the type of the JSON that follows; a text is checked as the
 /// digest or the manifest reference of a request.
-pub fn fetcher(data: &[u8]) {
+fn fetcher(data: &[u8]) {
     use velarx_content::fetcher::proto as p;
     let Some((&n, rest)) = data.split_first() else {
         return;
@@ -581,7 +550,7 @@ pub fn fetcher(data: &[u8]) {
 
 /// A message of a fetcher as the engine's client reads it: split at its
 /// NULs, each parsed as a reply of `Fetch`, `GetFile`, `Probe` or `GetInfo`.
-pub fn fetcher_reply(data: &[u8]) {
+fn fetcher_reply(data: &[u8]) {
     use velarx_content::fetcher::fetch;
     for message in data.split(|&b| b == 0).take(64) {
         let _ = velarx_wire::varlink::parse_reply::<fetch::FetchReply>(message);
@@ -594,7 +563,7 @@ pub fn fetcher_reply(data: &[u8]) {
 /// What a client sends to a monitor, as the monitor reads it: messages
 /// split at their NULs, each parsed as a call of org.velarx.Monitor; and
 /// each message as a reply of a monitor, as its clients read them.
-pub fn monitor_call(data: &[u8]) {
+fn monitor_call(data: &[u8]) {
     use velarx_wire::monitor::iface;
     use velarx_wire::varlink::parse_reply;
     for message in data.split(|&b| b == 0).take(64) {
@@ -629,7 +598,7 @@ fn parameters<T: serde::de::DeserializeOwned>(message: &[u8]) -> Option<T> {
 /// byte of each the number of descriptors the message came with.  Each is
 /// read as the parameters of the calls, and as the answer of every method;
 /// what an answer names (descriptors, layers of a mount) is resolved.
-pub fn storage(data: &[u8]) {
+fn storage(data: &[u8]) {
     use serde::de::DeserializeOwned;
     use velarx_core::storage_driver::varlink::{
         answer, Ack, Artifacts, Container, Count, Enablings, Files, Flag, Flags, Found, Info, Keys,
@@ -705,7 +674,7 @@ pub fn storage(data: &[u8]) {
 /// What a client of `org.velarx.Network` sends to a driver, as the driver
 /// reads it, and what the driver answers, as the engine reads it: messages
 /// split at their NULs.
-pub fn network(data: &[u8]) {
+fn network(data: &[u8]) {
     use velarx_netkernel::driver::Words;
     use velarx_netkernel::remote::*;
     use velarx_wire::varlink::{parse_call, parse_reply};
@@ -750,7 +719,7 @@ fn prepared_is_checked(p: &velarx_netkernel::remote::Prepared) {
 /// What the engine's image server answers to a fetcher, as the fetcher
 /// reads it, and what a fetcher may ask it: messages split at their NULs,
 /// the first byte of each the number of descriptors of the reply.
-pub fn image_fetch(data: &[u8]) {
+fn image_fetch(data: &[u8]) {
     use velarx_content::imagefetch::{files, Ack, FetchReply, ProfileReply};
     use velarx_wire::varlink::parse_reply;
     for message in data.split(|&b| b == 0).take(64) {
@@ -779,7 +748,7 @@ pub fn image_fetch(data: &[u8]) {
 /// What the store service of `org.velarx.Store` answers, as its clients read
 /// it: messages split at their NULs, each read as the answer of every call of
 /// the typed client.
-pub fn store(data: &[u8]) {
+fn store(data: &[u8]) {
     use futures::StreamExt;
     use std::io::Write;
     use velarx_core::store_service::{StoreProxy, Want};
@@ -828,7 +797,7 @@ pub fn store(data: &[u8]) {
 
 /// A CDI spec (JSON or YAML: the first byte picks), validated, found in a
 /// spec directory and written into a runtime spec.
-pub fn cdi(data: &[u8]) {
+fn cdi(data: &[u8]) {
     use velarx_runtime::cdi;
     let Some((&n, rest)) = data.split_first() else {
         return;
@@ -861,7 +830,7 @@ pub fn cdi(data: &[u8]) {
 }
 
 /// An OCI hook file, and the container it is matched with.
-pub fn hooks(data: &[u8]) {
+fn hooks(data: &[u8]) {
     use velarx_core::services::hooks;
     if let Ok(h) = hooks::parse(data) {
         let annotations = std::collections::HashMap::from([("a".to_string(), "b".to_string())]);
@@ -876,7 +845,7 @@ pub fn hooks(data: &[u8]) {
 
 /// The bodies of the API frontends' requests to the engine: build
 /// parameters, pod specs, and the JSON as Go's decoder reads it.
-pub fn api_body(data: &[u8]) {
+fn api_body(data: &[u8]) {
     let Some((&n, rest)) = data.split_first() else {
         return;
     };
@@ -937,7 +906,7 @@ fn walk_tree(tree: &velarx_fuse::erofs_tree::Layers) {
 /// namespace has of a layer above the lowest): served as a tree, with the
 /// stubs of every layer or of the lowest only, and read as the view of the
 /// image, both walked from the root.
-pub fn erofs_layer(data: &[u8]) {
+fn erofs_layer(data: &[u8]) {
     use velarx_fuse::erofs_tree::{Layer, Layers, Stubs};
     use velarx_fuse::view::{ImageTree, ImageView, VIEW_ROOT};
     let layers = || -> Option<Vec<Layer>> {
@@ -978,7 +947,7 @@ pub fn erofs_layer(data: &[u8]) {
 /// The index of the stubs of a layer's files, as the data-only layer of an
 /// image reads it: served as the directories of `data/`, each file looked
 /// up by its name.
-pub fn erofs_index(data: &[u8]) {
+fn erofs_index(data: &[u8]) {
     use velarx_fuse::erofs_tree::{Index, Layers, Stubs};
     let Ok(index) = Index::from_bytes(Box::new(data.to_vec())) else {
         return;
@@ -997,7 +966,7 @@ pub fn erofs_index(data: &[u8]) {
 /// rest is flags, counts and digests.  Whatever the input nothing panics, the
 /// places the engine gives never overlap and the monitor finds what follows
 /// a mount where its range says.
-pub fn answer(data: &[u8]) {
+fn answer(data: &[u8]) {
     use velarx_answer_core::{
         check_idmap, check_verity, first_clash, followers, places, width, AskedIds, Idmap, Range,
         Shape, Verity,
@@ -1102,7 +1071,7 @@ pub fn answer(data: &[u8]) {
 /// it: the first byte is the cap of the TOC JSON (a power of two), the rest
 /// the index.  What `split` accepts is two parts of the index that make it
 /// again, and every reader of the index is run on it.
-pub fn pull_index(data: &[u8]) {
+fn pull_index(data: &[u8]) {
     use velarx_content::pull::index;
     let Some((&cap, data)) = data.split_first() else {
         return;
@@ -1122,7 +1091,7 @@ pub fn pull_index(data: &[u8]) {
 /// The messages a container sends to its `NOTIFY_SOCKET`: what is forwarded
 /// to the service manager is lines of the message, allowed ones only, in
 /// order, and the same lines are forwarded again as they are.
-pub fn notify(data: &[u8]) {
+fn notify(data: &[u8]) {
     use velarx_runtime::monitor::notify::filter;
     let Some(out) = filter(data) else {
         return;
@@ -1158,7 +1127,7 @@ pub fn notify(data: &[u8]) {
 /// content type of the answer, the members of a range cut out of a stream
 /// that is fed in pieces (the same bytes as when it is fed whole), and the
 /// merge of ranges under a policy.  The first byte says what the rest is.
-pub fn ranges(data: &[u8]) {
+fn ranges(data: &[u8]) {
     use velarx_content::pull::{merge, ranges as r};
     let Some((&kind, rest)) = data.split_first() else {
         return;
@@ -1268,7 +1237,7 @@ pub fn ranges(data: &[u8]) {
 /// value (a port mapping, a route, a subnet and a MAC address cross as their
 /// text, and a stored plan is read back from it), and what a subnet holds
 /// is what its first and last addresses say.
-pub fn net_text(data: &[u8]) {
+fn net_text(data: &[u8]) {
     use velarx_runtime::network::engine::{ifnames, parse_modes, NetOptions, NetRequest};
     use velarx_wire::addr::{
         format_mac, parse_ip_range, parse_mac, split_subnets, valid_ifname, Mac, PortSpec, Route,
@@ -1399,7 +1368,7 @@ pub fn net_text(data: &[u8]) {
 /// address and gateways of its family; a cache file is read for the
 /// attachment it says is its own and for no other; a bandwidth is refused
 /// unless it is positive.
-pub fn cni(data: &[u8]) {
+fn cni(data: &[u8]) {
     use serde_json::{json, Value};
     use velarx_netkernel::cni::{
         cached_result, check_requests, parse, result_addresses, result_ips, result_mac, Attachment,
@@ -1491,7 +1460,7 @@ pub fn cni(data: &[u8]) {
 /// and `_`, at most 64); and the lines of the input as two sets of keys, on
 /// which the union, the difference, the retention of a tenant and the
 /// verdict on a store found again are those of plain sets of keys.
-pub fn tenants(data: &[u8]) {
+fn tenants(data: &[u8]) {
     use std::collections::BTreeSet;
     use velarx_core::storage_driver::varlink::{answer, is_tenant_name, Claim, Synced};
     use velarx_reconcile_core as core;

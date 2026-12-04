@@ -170,6 +170,16 @@ impl ClientError {
 
 pub type ClientResult<T> = Result<T, ClientError>;
 
+/// What a call found: `None` when the daemon says the resource does not
+/// exist.
+pub fn found<T>(result: ClientResult<T>) -> ClientResult<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.is_not_found() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The error of the first `--filter` without a `=` (podman's words): it
 /// would select nothing or all, so a prune refuses it, with the engine or
 /// without.

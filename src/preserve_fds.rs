@@ -8,46 +8,48 @@
 use crate::cli::run::Failed;
 use std::os::fd::OwnedFd;
 
-/// What the container gets: slot `i` is the descriptor 3+i, `None` for a
-/// hole.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Plan {
-    pub slots: Vec<Option<i32>>,
+fn failed(status: i32, message: impl Into<String>) -> Failed {
+    Failed {
+        status,
+        message: message.into(),
+    }
 }
 
-/// The descriptors that `fds` (the count) and `list` stand for.
-pub fn plan(fds: u32, list: &[u32]) -> Result<Plan, Failed> {
+/// What the container gets for `fds` (the count) and `list`: slot `i` is
+/// the descriptor 3+i, `None` for a hole.
+fn plan(fds: u32, list: &[u32]) -> Result<Vec<Option<i32>>, Failed> {
     let mut total = fds as usize;
     for &fd in list {
         total = total.max((fd as usize).saturating_sub(2));
     }
     if total > velarx_base::spawn::MAX_PRESERVED_FDS {
-        return Err(Failed {
-            status: 125,
-            message: format!(
+        return Err(failed(
+            125,
+            format!(
                 "at most {} descriptors can be passed on",
                 velarx_base::spawn::MAX_PRESERVED_FDS
             ),
-        });
+        ));
     }
-    let slots = (0..total)
+    Ok((0..total)
         .map(|i| {
             let fd = 3 + i as u32;
             (list.is_empty() || list.contains(&fd)).then_some(fd as i32)
         })
-        .collect();
-    Ok(Plan { slots })
+        .collect())
 }
 
 /// The checks that podman makes before it does anything, in its order.
 /// `open` tells whether this process has the descriptor.
-pub fn validate(fds: u32, list: &[u32], open: impl Fn(u32) -> bool) -> Result<(), Failed> {
-    let unavailable = |fd: u32, option: &str| Failed {
-        status: 125,
-        message: format!(
-            "file descriptor {fd} is not available - the {option} option requires that \
+fn validate(fds: u32, list: &[u32], open: impl Fn(u32) -> bool) -> Result<(), Failed> {
+    let unavailable = |fd: u32, option: &str| {
+        failed(
+            125,
+            format!(
+                "file descriptor {fd} is not available - the {option} option requires that \
              file descriptors must be passed"
-        ),
+            ),
+        )
     };
     for &fd in list {
         if !open(fd) {
@@ -60,19 +62,19 @@ pub fn validate(fds: u32, list: &[u32], open: impl Fn(u32) -> bool) -> Result<()
         }
     }
     if fds != 0 && !list.is_empty() {
-        return Err(Failed {
-            status: 125,
-            message: "cannot specify both --preserve-fds and --preserve-fd".into(),
-        });
+        return Err(failed(
+            125,
+            "cannot specify both --preserve-fds and --preserve-fd",
+        ));
     }
     if let Some(fd) = list.iter().find(|&&fd| fd < 3) {
-        return Err(Failed {
-            status: 126,
-            message: format!(
+        return Err(failed(
+            126,
+            format!(
                 "cannot preserve FD {fd}, consider using the passthrough log-driver to pass \
                  STDIO streams into the container: invalid argument"
             ),
-        });
+        ));
     }
     Ok(())
 }
@@ -103,19 +105,15 @@ pub fn take(startup: &velarx_sys::fd::Startup, fds: u32, list: &[u32]) -> Result
         fds: Vec::new(),
         holes: Vec::new(),
     };
-    for (i, slot) in plan.slots.iter().enumerate() {
+    for (i, slot) in plan.iter().enumerate() {
         let fd = match slot {
-            Some(fd) => startup.adopt(*fd).ok_or_else(|| Failed {
-                status: 125,
-                message: format!("descriptor {fd} is not open"),
-            })?,
+            Some(fd) => startup
+                .adopt(*fd)
+                .ok_or_else(|| failed(125, format!("descriptor {fd} is not open")))?,
             None => {
                 taken.holes.push(i as u32);
                 std::fs::File::open("/dev/null")
-                    .map_err(|e| Failed {
-                        status: 125,
-                        message: format!("cannot open /dev/null: {e}"),
-                    })?
+                    .map_err(|e| failed(125, format!("cannot open /dev/null: {e}")))?
                     .into()
             }
         };
@@ -130,7 +128,7 @@ mod tests {
     use super::*;
 
     fn slots(fds: u32, list: &[u32]) -> Vec<Option<i32>> {
-        plan(fds, list).unwrap().slots
+        plan(fds, list).unwrap()
     }
 
     #[test]

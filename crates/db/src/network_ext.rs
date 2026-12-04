@@ -421,10 +421,8 @@ impl Database {
 
     pub async fn net_attachments_of_container(&self, id: &str) -> DbResult<Vec<AttachmentRow>> {
         let id = id.to_string();
-        self.conn
-            .call(move |conn| net_attachments_of_container(conn, &id))
+        self.call(move |conn| net_attachments_of_container(conn, &id))
             .await
-            .map_err(DbError::Sqlite)
     }
 
     /// The attachments of each of `containers` (those that have some), in
@@ -434,26 +432,24 @@ impl Database {
         containers: &[String],
     ) -> DbResult<std::collections::HashMap<String, Vec<AttachmentRow>>> {
         let containers = containers.to_vec();
-        self.conn
-            .call(move |conn| {
-                let rows = crate::query_in(
-                    conn,
-                    &format!(
-                        "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments \
+        self.call(move |conn| {
+            let rows = crate::query_in(
+                conn,
+                &format!(
+                    "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments \
                          WHERE container_id IN ({{marks}}) ORDER BY container_id, idx"
-                    ),
-                    &containers,
-                    row_to_attachment,
-                )?;
-                let mut out: std::collections::HashMap<String, Vec<AttachmentRow>> =
-                    std::collections::HashMap::new();
-                for row in rows {
-                    out.entry(row.container_id.clone()).or_default().push(row);
-                }
-                Ok(out)
-            })
-            .await
-            .map_err(DbError::Sqlite)
+                ),
+                &containers,
+                row_to_attachment,
+            )?;
+            let mut out: std::collections::HashMap<String, Vec<AttachmentRow>> =
+                std::collections::HashMap::new();
+            for row in rows {
+                out.entry(row.container_id.clone()).or_default().push(row);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     pub async fn net_attachments_of_network(
@@ -461,8 +457,7 @@ impl Database {
         network_id: &str,
     ) -> DbResult<Vec<AttachmentRow>> {
         let id = network_id.to_string();
-        self.conn
-            .call(move |conn| {
+        self.call(move |conn| {
                 let mut stmt = conn.prepare(&format!(
                     "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments WHERE network_id = ?1 ORDER BY container_id"
                 ))?;
@@ -472,70 +467,60 @@ impl Database {
                 Ok(rows)
             })
             .await
-            .map_err(DbError::Sqlite)
     }
 
     /// Remove the attachment; false if there was none.
     pub async fn net_detach(&self, container_id: &str, network_id: &str) -> DbResult<bool> {
         let (c, n) = (container_id.to_string(), network_id.to_string());
-        self.conn
-            .call(move |conn| {
-                let volatile = volatile::container(conn, &c);
-                volatile::run(conn, volatile, |conn| {
-                    Ok(conn.execute(
-                        "DELETE FROM network_attachments WHERE container_id = ?1 AND network_id = ?2",
-                        [c, n],
-                    )? > 0)
-                })
+        self.call(move |conn| {
+            let volatile = volatile::container(conn, &c);
+            volatile::run(conn, volatile, |conn| {
+                Ok(conn.execute(
+                    "DELETE FROM network_attachments WHERE container_id = ?1 AND network_id = ?2",
+                    [c, n],
+                )? > 0)
             })
-            .await
-            .map_err(DbError::Sqlite)
+        })
+        .await
     }
 
     /// Remove every attachment of the network and its pooled addresses.
     pub async fn net_forget_network(&self, network_id: &str) -> DbResult<()> {
         let n = network_id.to_string();
-        self.conn
-            .call(move |conn| {
-                let tx = conn.transaction()?;
-                tx.execute(
-                    "DELETE FROM network_attachments WHERE network_id = ?1",
-                    [&n],
-                )?;
-                tx.execute("DELETE FROM netns_pool WHERE network_id = ?1", [&n])?;
-                tx.execute("DELETE FROM network_ipam WHERE network_id = ?1", [&n])?;
-                tx.commit()?;
-                Ok(())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM network_attachments WHERE network_id = ?1",
+                [&n],
+            )?;
+            tx.execute("DELETE FROM netns_pool WHERE network_id = ?1", [&n])?;
+            tx.execute("DELETE FROM network_ipam WHERE network_id = ?1", [&n])?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
     }
 
     /// The network settings of a container (JSON), kept with it.
     pub async fn net_set_container_spec(&self, container_id: &str, spec: &str) -> DbResult<()> {
         let (c, s) = (container_id.to_string(), spec.to_string());
-        self.conn
-            .call(move |conn| {
-                let volatile = volatile::container(conn, &c);
-                volatile::run(conn, volatile, |conn| {
-                    conn.execute(
-                        "INSERT INTO network_containers (container_id, spec) VALUES (?1, ?2)
+        self.call(move |conn| {
+            let volatile = volatile::container(conn, &c);
+            volatile::run(conn, volatile, |conn| {
+                conn.execute(
+                    "INSERT INTO network_containers (container_id, spec) VALUES (?1, ?2)
                          ON CONFLICT(container_id) DO UPDATE SET spec = excluded.spec",
-                        [c, s],
-                    )?;
-                    Ok(())
-                })
+                    [c, s],
+                )?;
+                Ok(())
             })
-            .await
-            .map_err(DbError::Sqlite)
+        })
+        .await
     }
 
     pub async fn net_container_spec(&self, container_id: &str) -> DbResult<Option<String>> {
         let c = container_id.to_string();
-        self.conn
-            .call(move |conn| net_container_spec(conn, &c))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| net_container_spec(conn, &c)).await
     }
 
     /// The network setup of each of `containers` that has one, in one query
@@ -545,19 +530,17 @@ impl Database {
         containers: &[String],
     ) -> DbResult<std::collections::HashMap<String, String>> {
         let containers = containers.to_vec();
-        self.conn
-            .call(move |conn| {
-                let rows = crate::query_in(
-                    conn,
-                    "SELECT container_id, spec FROM network_containers \
+        self.call(move |conn| {
+            let rows = crate::query_in(
+                conn,
+                "SELECT container_id, spec FROM network_containers \
                      WHERE container_id IN ({marks})",
-                    &containers,
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )?;
-                Ok(rows.into_iter().collect())
-            })
-            .await
-            .map_err(DbError::Sqlite)
+                &containers,
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            Ok(rows.into_iter().collect())
+        })
+        .await
     }
 
     /// Move the addresses of the container to the pooled namespace SLOT.
@@ -611,19 +594,14 @@ impl Database {
 
     pub async fn netns_pool_remove(&self, slot: &str) -> DbResult<()> {
         let slot = slot.to_string();
-        self.conn
-            .call(move |conn| netns_pool_remove(conn, &slot))
-            .await
-            .map_err(DbError::Sqlite)
+        self.call(move |conn| netns_pool_remove(conn, &slot)).await
     }
 
     /// The pooled namespaces, of the network NETWORK_ID or all.
     pub async fn netns_pool_slots(&self, network_id: Option<&str>) -> DbResult<Vec<String>> {
         let n = network_id.map(String::from);
-        self.conn
-            .call(move |conn| netns_pool_slots(conn, n.as_deref()))
+        self.call(move |conn| netns_pool_slots(conn, n.as_deref()))
             .await
-            .map_err(DbError::Sqlite)
     }
 }
 

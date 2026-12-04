@@ -300,11 +300,8 @@ impl Drop for Connection {
 /// same schema.  Its commits are volatile (see the module) and it does not
 /// write the log back while it is open.
 pub fn open(path: &Path) -> DbResult<Connection> {
-    velarx_base::ipc::make_private_file(path).map_err(|e| {
-        DbError::Sqlite(tokio_rusqlite::Error::Other(Box::new(
-            std::io::Error::other(format!("{}: {e}", path.display())),
-        )))
-    })?;
+    velarx_base::ipc::make_private_file(path)
+        .map_err(|e| super::other(format!("{}: {e}", path.display())))?;
     let mut conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
