@@ -151,7 +151,7 @@ $runtime container run --rm --userns=keep-id --security-opt label=disable \
 if [ $status = 0 ]; then
     last=$(tail -n 1 "$cache/work/allclaims.out")
     if [[ $last =~ ^all\ [0-9]+\ claims\ of\ ${spec/./\\.}\ are\ proved$ ]]; then
-        echo "$last"
+        echo "$last${MODEL_ONLY:+ (a MODEL written by hand: no Rust is checked)}"
     else
         cat "$cache/work/allclaims.out" >&2
         echo "verify: the claims of $spec are not all proved" >&2

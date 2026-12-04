@@ -6,10 +6,12 @@
 -- content of the file with digest d".  It is the model the code of the design
 -- has to agree with; Spec.lean states what is proved of it.
 --
--- Why it is needed: there is no code to translate yet (and the layout rules
--- are the ones of `layer_image`, which Charon cannot see through its
--- allocation of a whole image).  So the proofs are about this model, and the
--- model is kept small and close to the names of the design.
+-- Why it is needed: the code exists (`holds_inline`, crates/types/src/layer.rs, which decides
+-- whether a file is held, and the writer, crates/fuse/src/layer_erofs.rs), but it is not
+-- translated: the layout rules are the ones of `layer_image`, which Charon cannot see through
+-- its allocation of a whole image.  So the proofs are about this model, which is NOT linked to
+-- the Rust: `HoldsInline` below is written to say what `holds_inline` says, and nothing checks
+-- that it does.  The model is kept small and close to the names of the design.
 --
 -- Read before this file: the design of the inline threshold and
 -- `layer_image` in crates/fuse/src/layer_erofs.rs.
