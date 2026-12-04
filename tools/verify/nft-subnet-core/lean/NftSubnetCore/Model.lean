@@ -1,22 +1,23 @@
 -- SPDX-License-Identifier: Apache-2.0
--- What this file shows: how nftables evaluates the three expressions that
--- `in_subnet` (crates/netkernel/src/firewall.rs) builds for
--- `ip daddr NET/LEN` (`ip saddr`, `ip6 ...`; `!=` when `ne`), and `in_subnet`
--- itself, line by line, as small Lean functions.
+-- What this file shows: how nftables evaluates the expressions that the shell of crates/netkernel
+-- (firewall.rs, `in_subnet`) builds from the answer of `subnet` (crates/nft-subnet-core) for
+-- `ip daddr NET/LEN` (`ip saddr`, `ip6 ...`; `!=` when `ne`), and `inSubnet`, the rule those
+-- expressions are meant to be, written as small Lean functions.  This is a model written by hand
+-- (no Rust): that nft does what `run` says is assumed, and that `subnet` answers what `inSubnet`
+-- says is proved (Loops.lean).
 --
--- Why it is needed: a wrong mask byte or a wrong length drops or accepts the
--- packets of another subnet with no error.  The claims in Spec.lean are about
--- these functions; the model is not the code, so this file follows the Rust
--- closely (and says where it does not).
+-- Why it is needed: a wrong mask byte or a wrong length drops or accepts the packets of another
+-- subnet with no error.  The claims in Spec.lean are about the Rust `subnet`; they are stated with
+-- the evaluation of nft below.
 --
--- Read before this file: `in_subnet`, `network_load`, `cmp` and `Fam` in
--- crates/netkernel/src/firewall.rs.
+-- Read before this file: `subnet` in crates/nft-subnet-core/src/lib.rs and `in_subnet`,
+-- `network_load` and `cmp` in crates/netkernel/src/firewall.rs.
 --
 -- Notation: `BitVec 8` is a byte; `a &&& b` is bit-wise "and"; `x <<< s`
 -- shifts the bits of x s places to the left (a shift of 8 or more gives 0, as
 -- `(0xffu16 << s) as u8` does); `x :: xs` is a list with first element x;
 -- `xs.take n` is the first n elements; `match` chooses by the shape of a value.
-namespace NftSubnetModel
+namespace NftSubnetCore
 
 /-- A byte. -/
 abbrev Byte := BitVec 8
@@ -86,4 +87,14 @@ def inSubnet (w : Nat) (net : Bytes) (len : Nat) (ne : Bool) : List Expr :=
     [.load w, .bitwise (prefixMask len net.length),
       .cmp ne (List.zipWith (· &&& ·) net (prefixMask len net.length))]
 
-end NftSubnetModel
+
+/-- Bit `k` of an address, counting from the most significant bit of its
+first byte. -/
+def bit (l : Bytes) (k : Nat) : Bool :=
+  (l.getD (k / 8) 0).getLsbD (7 - k % 8)
+
+/-- The first `len` bits of `a` and of `b` are the same. -/
+def SamePrefix (len : Nat) (a b : Bytes) : Prop :=
+  ∀ k, k < len → bit a k = bit b k
+
+end NftSubnetCore

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-inline-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The inline threshold: which files of a layer its EROFS image holds itself"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# One pure function, no dependency, no I/O.
+
+[lib]
+name = "velarx_inline_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

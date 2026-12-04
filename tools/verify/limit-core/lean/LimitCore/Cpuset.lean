@@ -2,12 +2,14 @@
 -- What this file shows: the proofs about `cpuset_mask`: the loops that read the parts of the list, their digits and set the bits do what `TheCpusetMask` of Spec.lean says (the parts are good, the bits are those of the CPUs named, `used` is the top CPU's byte plus one, the other bytes are as they were), and every number and index stays in its type.
 -- Why it is needed: the list of CPUs is a text of a client, and a mask is written at a place it computes.
 -- How: what the loop over the parts keeps true at each place is `Inv` (below); each turn is shown to keep it (`body_post`), a part that is refused makes the answer `None` and so needs nothing, and a part that is read names the CPUs the digits write (`part_names_dash`, `part_names_plain`) and sets exactly their bits (`set_bits3_spec`).
--- Read before this file: Segments.lean.
+-- A good list is always answered: each refusal of a part (a number that is cut, a missing digit, a wrong order, a number too large) is shown, by Fine.lean, to be one a fine part does not have (`body_post` carries it, `cpuset_mask_answers` uses it).
+-- Read before this file: Segments.lean and Fine.lean.
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
 --    and its answer `r` satisfies `P`"; `step` goes through one line of the Rust function and
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` (or `x.val`) is the number
 --    a machine integer is.
 import LimitCore.Segments
+import LimitCore.Fine
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
 namespace LimitCore
 
@@ -678,12 +680,14 @@ def BodyPost (list : Slice Std.U8) (mask0 : Std.Array Std.U8 1024#usize) (pos : 
     (r : ControlFlow (Std.Array Std.U8 1024#usize × Std.Usize × Std.Usize × Bool)
       (Std.Array Std.U8 1024#usize × Std.Usize × Bool)) : Prop :=
   match r with
-  | ControlFlow.done y => y.2.2 = true → list.length ≤ pos.val ∧
-      Inv list.val mask0.val y.1.val y.2.1.val pos.val
+  | ControlFlow.done y =>
+      (y.2.2 = true → list.length ≤ pos.val ∧ Inv list.val mask0.val y.1.val y.2.1.val pos.val) ∧
+      (ListIsFine list.val → ok1 = true → y.2.2 = true)
   | ControlFlow.cont x' =>
-      (x'.2.2.2 = true → Inv list.val mask0.val x'.1.val x'.2.1.val x'.2.2.1.val) ∧
-      (if x'.2.2.2 = true then list.length + 1 - x'.2.2.1.val else 0) <
-        (if ok1 = true then list.length + 1 - pos.val else 0)
+      ((x'.2.2.2 = true → Inv list.val mask0.val x'.1.val x'.2.1.val x'.2.2.1.val) ∧
+        (if x'.2.2.2 = true then list.length + 1 - x'.2.2.1.val else 0) <
+          (if ok1 = true then list.length + 1 - pos.val else 0)) ∧
+      (ListIsFine list.val → ok1 = true → x'.2.2.2 = true)
 
 /-- The end of a turn that read a good part that names the CPUs `a` to `b`: the bits are set (the
 mask `mask1` is the one `cpuset_mask_loop0_loop3` gave), the length is updated, the place moves on. -/
@@ -718,20 +722,27 @@ theorem accept_tail (list : Slice Std.U8) (mask0 mask mask1 : Std.Array Std.U8 1
   simp only [bind_ok]
   step as ⟨at1, hat1⟩
   · simp only [BodyPost, ite_true]
-    refine ⟨fun _ => ?_, by scalar_tac⟩
+    refine ⟨⟨fun _ => ?_, by scalar_tac⟩, fun _ _ => trivial⟩
     rw [hat1]
     exact inv_after_named_part list.val mask0.val mask.val mask1.val used.val used1.val pos.val e.val
       a.val b.val hinv hpart hnames hab hb hbits hrest hu2
 
-local macro "reject_part" : tactic => `(tactic| (
+local macro "reject_part " bad:term : tactic => `(tactic| (
   step as ⟨ at1, hat1 ⟩
   all_goals first
     | scalar_tac
+    | exact fun hf _ => absurd hf $bad
     | (simp only [BodyPost, Bool.false_eq_true, ↓reduceIte, false_implies, true_and, ite_true]
-       scalar_tac)))
+       refine ⟨by scalar_tac, fun hf _ => absurd hf $bad⟩)))
+
+/-- A part that the arithmetic of the places alone refuses (it cannot happen). -/
+local macro "reject_arith" : tactic => `(tactic| (
+  step as ⟨ at1, hat1 ⟩
+  all_goals scalar_tac))
 
 attribute [local step] find_comma_spec digits_loop1_spec digits_loop2_spec
 
+set_option maxHeartbeats 1000000 in
 theorem body_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usize)
     (used pos : Std.Usize) (ok1 : Bool) (hlen : list.length < Std.Usize.max)
     (hinv : ok1 = true → Inv list.val mask0.val mask.val used.val pos.val) :
@@ -764,21 +775,41 @@ theorem body_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usiz
           · simp only [dash, ↓reduceIte]
             step as ⟨i3, hi3⟩
             step with digits_loop2_spec list e i3 (by scalar_tac) as ⟨i4, b, db, q1, q2, q3, q4, q5, q6, q7⟩
+            have hi3v : i3.val = i1.val + 1 := by scalar_tac
+            have hD := fun hf : ListIsFine list.val =>
+              fine_dash list.val pos.val i1.val e.val hpart.2.1 r1 (by scalar_tac)
+                (by rw [hi2q, show i2 = 45#u8 from dash]) (fun k hk1 hk2 => r4 k hk1 hk2) (hf _ _ hpart)
+            have q5' : b.val = NumberOf (Seg list.val (i1.val + 1) i4.val) := by rw [← hi3v]; exact q5
             by_cases ne : (i4 != e) = true
-            · simp only [ne, ↓reduceIte]; reject_part
+            · simp only [ne, ↓reduceIte]
+              have ne' : i4.val < e.val := by simp at ne; scalar_tac
+              reject_part (fun hf => second_number_runs_to_the_end list.val (i1.val + 1) i4.val e.val b.val
+                hpart.2.1 (by scalar_tac) ne' (hD hf).2.1 (hD hf).2.2.2 q5' q7)
             · simp only [ne, Bool.false_eq_true, ↓reduceIte]
               have hi4 : i4.val = e.val := by simp at ne; scalar_tac
+              have q5'' : b.val = NumberOf (Seg list.val (i1.val + 1) e.val) := by rw [← hi4]; exact q5'
               by_cases d0 : d = 0#usize
-              · simp only [d0, ↓reduceIte]; reject_part
+              · simp only [d0, ↓reduceIte]
+                reject_part (fun hf => (hD hf).1.1 (by
+                  have : i1.val = pos.val := by scalar_tac
+                  rw [this]; exact seg_nil _ _))
               · simp only [d0, ↓reduceIte]
                 by_cases db0 : db = 0#usize
-                · simp only [db0, ↓reduceIte]; reject_part
+                · simp only [db0, ↓reduceIte]
+                  reject_part (fun hf => (hD hf).2.1.1 (by
+                    have : i1.val + 1 = e.val := by scalar_tac
+                    rw [this]; exact seg_nil _ _))
                 · simp only [db0, ↓reduceIte]
                   by_cases ab : a > b
-                  · simp only [ab, ↓reduceIte]; reject_part
+                  · simp only [ab, ↓reduceIte]
+                    reject_part (fun hf => by have := (hD hf).2.2.1; scalar_tac)
                   · simp only [ab, ↓reduceIte]
                     by_cases bm : b ≥ MAX_CPUS
-                    · simp only [bm, ↓reduceIte]; reject_part
+                    · simp only [bm, ↓reduceIte]
+                      reject_part (fun hf => by
+                        have := (hD hf).2.2.2
+                        simp [MAX_CPUS] at bm
+                        scalar_tac)
                     · simp only [bm, ↓reduceIte]
                       have hbm : b.val < 8192 := by simp [MAX_CPUS] at bm; scalar_tac
                       have hab : a.val ≤ b.val := by scalar_tac
@@ -799,21 +830,38 @@ theorem body_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usiz
                         hpart hnames hab hbm m1 m2
           · simp only [dash, ↓reduceIte]
             by_cases ne : (i1 != e) = true
-            · simp only [ne, ↓reduceIte]; reject_part
+            · simp only [ne, ↓reduceIte]
+              reject_part (fun hf : ListIsFine list.val => by
+                have hN := fine_nondash list.val pos.val i1.val e.val i2 hpart.2.1 r1 (by scalar_tac)
+                  hi2q dash r4 (hf _ _ hpart)
+                rcases r7 with h | h | ⟨c, hc, hnd⟩
+                · scalar_tac
+                · have := hN.2; scalar_tac
+                · rw [hi2q] at hc; cases hc; exact hnd hN.1)
             · exfalso; simp at ne; scalar_tac
         · simp only [lt1, ↓reduceIte]
           by_cases ne : (i1 != e) = true
-          · simp only [ne, ↓reduceIte]; reject_part
+          · simp only [ne, ↓reduceIte]
+            simp at ne
+            reject_arith
           · simp only [ne, Bool.false_eq_true, ↓reduceIte]
             have hi1e : i1.val = e.val := by simp at ne; scalar_tac
             by_cases d0 : d = 0#usize
-            · simp only [d0, ↓reduceIte]; reject_part
+            · simp only [d0, ↓reduceIte]
+              reject_arith
             · simp only [d0, ↓reduceIte]
               by_cases aa : a > a
-              · simp only [aa, ↓reduceIte]; reject_part
+              · simp only [aa, ↓reduceIte]
+                reject_arith
               · simp only [aa, ↓reduceIte]
                 by_cases am : a ≥ MAX_CPUS
-                · simp only [am, ↓reduceIte]; reject_part
+                · simp only [am, ↓reduceIte]
+                  reject_part (fun hf : ListIsFine list.val => by
+                    have hbelow := plain_fine_below list.val pos.val e.val hpart.2.1 (by scalar_tac)
+                      (fun k h1 h2 => r4 k h1 (by scalar_tac)) (hf _ _ hpart)
+                    have ha : a.val = NumberOf (Seg list.val pos.val e.val) := by rw [← hi1e]; exact r5
+                    simp [MAX_CPUS] at am
+                    scalar_tac)
                 · simp only [am, ↓reduceIte]
                   have ham : a.val < 8192 := by simp [MAX_CPUS] at am; scalar_tac
                   have hp1 : pos.val < i1.val := by
@@ -831,41 +879,42 @@ theorem body_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usiz
         have heq : e.val = pos.val := by scalar_tac
         step as ⟨at1, hat1⟩
         simp only [BodyPost, ite_true]
-        refine ⟨fun _ => ?_, by scalar_tac⟩
+        refine ⟨⟨fun _ => ?_, by scalar_tac⟩, fun _ _ => trivial⟩
         have hempty : Seg list.val pos.val e.val = [] := by rw [heq]; exact seg_nil _ _
         rw [hat1]
         exact inv_after_empty_part list.val mask0.val mask.val used.val pos.val e.val hi hpart hempty
     · simp only [lt, ↓reduceIte, WP.spec_ok, BodyPost]
-      intro _
-      refine ⟨by scalar_tac, ?_⟩
-      exact hi
+      exact ⟨fun _ => ⟨by scalar_tac, hi⟩, fun _ _ => trivial⟩
   · unfold cpuset_mask_loop0.body
     simp only [yes, Bool.false_eq_true, ↓reduceIte, WP.spec_ok, BodyPost]
-    intro h
-    exact h.elim
+    exact ⟨fun h => h.elim, fun _ h => h.elim⟩
 
 theorem parts_loop_post (list : Slice Std.U8) (mask0 mask : Std.Array Std.U8 1024#usize)
     (used pos : Std.Usize) (ok1 : Bool) (hlen : list.length < Std.Usize.max)
-    (hinv : ok1 = true → Inv list.val mask0.val mask.val used.val pos.val) :
+    (hinv : ok1 = true → Inv list.val mask0.val mask.val used.val pos.val)
+    (hok : ListIsFine list.val → ok1 = true) :
     cpuset_mask_loop0 list mask used pos ok1 ⦃ r =>
-      r.2.2 = true → ∃ p, list.length ≤ p ∧ Inv list.val mask0.val r.1.val r.2.1.val p ⦄ := by
+      (r.2.2 = true → ∃ p, list.length ≤ p ∧ Inv list.val mask0.val r.1.val r.2.1.val p) ∧
+      (ListIsFine list.val → r.2.2 = true) ⦄ := by
   unfold cpuset_mask_loop0
   apply loop.spec_decr_nat
     (fun (q : Std.Array Std.U8 1024#usize × Std.Usize × Std.Usize × Bool) =>
       if q.2.2.2 = true then list.length + 1 - q.2.2.1.val else 0)
     (fun (q : Std.Array Std.U8 1024#usize × Std.Usize × Std.Usize × Bool) =>
-      q.2.2.2 = true → Inv list.val mask0.val q.1.val q.2.1.val q.2.2.1.val)
+      (q.2.2.2 = true → Inv list.val mask0.val q.1.val q.2.1.val q.2.2.1.val) ∧
+      (ListIsFine list.val → q.2.2.2 = true))
     (fun (r : Std.Array Std.U8 1024#usize × Std.Usize × Bool) =>
-      r.2.2 = true → ∃ p, list.length ≤ p ∧ Inv list.val mask0.val r.1.val r.2.1.val p)
-  · rintro ⟨m1, u1, a1, o1⟩ h
-    simp only at h ⊢
+      (r.2.2 = true → ∃ p, list.length ≤ p ∧ Inv list.val mask0.val r.1.val r.2.1.val p) ∧
+      (ListIsFine list.val → r.2.2 = true))
+  · rintro ⟨m1, u1, a1, o1⟩ ⟨h, hf⟩
+    simp only at h hf ⊢
     refine WP.spec_mono (body_post list mask0 m1 u1 a1 o1 hlen h) (fun r hr => ?_)
     rcases r with c | d
-    · exact hr
-    · intro ok
-      obtain ⟨hl, hI⟩ := hr ok
+    · exact ⟨⟨hr.1.1, fun hfine => hr.2 hfine (hf hfine)⟩, hr.1.2⟩
+    · refine ⟨fun ok => ?_, fun hfine => hr.2 hfine (hf hfine)⟩
+      obtain ⟨hl, hI⟩ := hr.1 ok
       exact ⟨a1.val, hl, hI⟩
-  · exact hinv
+  · exact ⟨hinv, hok⟩
 
 /-- The pieces of the list that end where the list does are empty, once the loop has gone past its
 end: they name nothing, and are as they should be. -/
@@ -910,7 +959,7 @@ theorem cpuset_mask_post (list : Slice Std.U8) (mask : Std.Array Std.U8 1024#usi
   unfold cpuset_mask
   have hlen : list.length < Std.Usize.max := short.2
   step with parts_loop_post list mask mask 0#usize 0#usize true hlen
-    (fun _ => inv_start list.val mask.val) as ⟨m1, used, ok1, hr⟩
+    (fun _ => inv_start list.val mask.val) (fun _ => rfl) as ⟨m1, used, ok1, hr, _⟩
   split
   · rename_i yes
     simp only [WP.spec_ok]
@@ -928,5 +977,17 @@ theorem cpuset_mask_post (list : Slice Std.U8) (mask : Std.Array Std.U8 1024#usi
   · simp only [WP.spec_ok]
     intro u hu
     cases hu
+
+/-- Proof of `TheCpusetIsAnswered`. -/
+theorem cpuset_mask_answers (list : Slice Std.U8) (mask : Std.Array Std.U8 1024#usize)
+    (short : Short list.val) (fine : ListIsFine list.val) :
+    cpuset_mask list mask ⦃ r => ∃ used, r.1 = some used ⦄ := by
+  unfold cpuset_mask
+  have hlen : list.length < Std.Usize.max := short.2
+  step with parts_loop_post list mask mask 0#usize 0#usize true hlen
+    (fun _ => inv_start list.val mask.val) (fun _ => rfl) as ⟨m1, used, ok1, _, hr⟩
+  have yes := hr fine
+  simp only [yes, ↓reduceIte, WP.spec_ok]
+  exact ⟨used, rfl⟩
 
 end LimitCore

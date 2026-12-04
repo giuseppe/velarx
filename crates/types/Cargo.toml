@@ -37,6 +37,7 @@ sqlite = ["dep:rusqlite", "dep:tokio-rusqlite"]
 velarx-base = { path = "../base" }
 velarx-proto = { path = "../proto", default-features = false }
 velarx-ref-core = { path = "../ref-core" }
+velarx-inline-core = { path = "../inline-core" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

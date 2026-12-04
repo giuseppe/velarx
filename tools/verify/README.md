@@ -73,6 +73,7 @@ the `Spec.lean` of the crate.
 | `endpoint-core` | which registries a reference is fetched from (`select`, mirrors, blocked registries) | - | the reading of registries.conf |
 | `group-core` | the turns of a group fetch of the peer-to-peer provider: at most the peers, one search at a time, hedges, and when a group ends | - | that a group ends |
 | `idmap-core` | the id mappings of a user namespace: the checks, the sets of ids and the `--userns=auto` layouts | - | anything of the shell (syntax of the options, the files) |
+| `inline-core` | the inline threshold: `holds_inline` holds exactly the files with content, all for -1, those of at most the threshold above 0 | - | that the callers ask it for every file they place |
 | `inline-model` | the inline threshold: which files a layer holds in its EROFS image and how the store answers by digest | the model itself (no Rust) | that the content of a digest is the file of that digest |
 | `landlock-core` | the rights of a Landlock ruleset by kernel ABI: the floor is required, later rights are best effort | `Assumed: Refused`, the rule by which the `landlock` crate refuses a process; the table of rights, compared with <linux/landlock.h> by a reviewer | the system calls and what the kernel does with a ruleset |
 | `lazy-core` | `step`, the state machine of the lazy pull: every event, every verdict of a failure, the invariants | hand-written `Models.lean` (nine std functions); `WellTold`, the shell's promise about `Prepared` (not checked); `Stored` and `Done` are what the caller answered | memory exhaustion |
@@ -80,7 +81,7 @@ the `Spec.lean` of the crate.
 | `mcs-core` | the SELinux MCS levels of the containers: what `parse` accepts, the canonical label of a pair, the fresh level is separate | - | that the random numbers are uniform |
 | `mount-core` | the decisions that stack the layers of a storage driver into an overlay: no layer leaves its mount, the id mapping and the verity enforcement are exactly as the rules say | - | that the driver's directory is the right one |
 | `net-addr-core` | the address arithmetic of the bridge networks: which addresses a subnet holds, when two overlap, the free address and the first free subnet of a pool | - | that a caller gives the right numbers |
-| `nft-subnet-model` | the nft match of a subnet: it matches exactly the addresses of the first `len` bits | the model itself (no Rust) | that the host bits of `net` are zero |
+| `nft-subnet-core` | what nftables compares for `ip daddr NET/LEN`: the first `len` bits of the address, whole bytes or masked, for every net and every length | the model of how nft evaluates the three expressions (`run`, `sized`), by hand; `exprsOf`, the shell's three lines | that the host bits of `net` are zero |
 | `notify-core` | the rule by which the monitor lets container messages reach the service manager (`sd_notify`) | - | that the datagram is UTF-8 |
 | `nri-model` | the rules of the NRI merge and policy of crates/nri-core: conflicts, ownership of keys, the policy keeps its invariants | the model itself (no Rust) | that the shell converts the protobuf and the OCI spec to the model faithfully |
 | `overlay-core` | what an entry of an image may bring to the overlay file system: which extended attributes and whiteouts are refused | - | what the callers do with a refused entry |

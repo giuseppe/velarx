@@ -26,6 +26,7 @@ example : LimitCore.TheQuotaOfASecond := LimitCore.quota_per_sec_spec
 example : LimitCore.TheOomScore := LimitCore.oom_score_spec
 example : LimitCore.TheSandboxLimits := LimitCore.sandbox_limits_spec
 example : LimitCore.TheCpusetMask := LimitCore.cpuset_mask_spec
+example : LimitCore.TheCpusetAnswers := LimitCore.cpuset_answers
 example : LimitCore.TheSizeIsBelowTheTop := LimitCore.size_is_below_the_top
 example : LimitCore.TheSizeOfWholeNumbers := LimitCore.size_of_whole_numbers
 
@@ -43,5 +44,6 @@ example : LimitCore.TheSizeOfWholeNumbers := LimitCore.size_of_whole_numbers
 #proved LimitCore.oom_score_spec
 #proved LimitCore.sandbox_limits_spec
 #proved LimitCore.cpuset_mask_spec
+#proved LimitCore.cpuset_answers
 #proved LimitCore.size_is_below_the_top
 #proved LimitCore.size_of_whole_numbers

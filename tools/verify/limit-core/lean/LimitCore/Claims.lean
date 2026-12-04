@@ -40,6 +40,10 @@ theorem sandbox_limits_spec : TheSandboxLimits :=
 /-- Proof of `TheCpusetMask`. -/
 theorem cpuset_mask_spec : TheCpusetMask := cpuset_mask_post
 
+/-- Proof of `TheCpusetAnswers`. -/
+theorem cpuset_answers : TheCpusetAnswers := fun list mask short fine =>
+  cpuset_mask_answers list mask short fine
+
 /-- Proof of `TheSizeIsBelowTheTop`. -/
 theorem size_is_below_the_top : TheSizeIsBelowTheTop := parse_size_post
 

@@ -6,12 +6,13 @@
 -- content of the file with digest d".  It is the model the code of the design
 -- has to agree with; Spec.lean states what is proved of it.
 --
--- Why it is needed: the code exists (`holds_inline`, crates/types/src/layer.rs, which decides
--- whether a file is held, and the writer, crates/fuse/src/layer_erofs.rs), but it is not
--- translated: the layout rules are the ones of `layer_image`, which Charon cannot see through
--- its allocation of a whole image.  So the proofs are about this model, which is NOT linked to
--- the Rust: `HoldsInline` below is written to say what `holds_inline` says, and nothing checks
--- that it does.  The model is kept small and close to the names of the design.
+-- Why it is needed: the rule that decides whether a file is held, `holds_inline`
+-- (crates/inline-core), is translated and proved (tools/verify/inline-core,
+-- `TheInlineThreshold`); `HoldsInline` below is that statement, copied by hand.  The layout rules
+-- are the ones of `layer_image` (crates/fuse/src/layer_erofs.rs), which Charon cannot see through
+-- its allocation of a whole image: the proofs here are about this model, which is NOT linked to
+-- that Rust, and nothing checks that the writer agrees with it.  The model is kept small and
+-- close to the names of the design.
 --
 -- Read before this file: the design of the inline threshold and
 -- `layer_image` in crates/fuse/src/layer_erofs.rs.
@@ -41,7 +42,7 @@ def roundUp (v m : Nat) : Nat := (v + m - 1) / m * m
 
 /-! ## Which files a layer holds -/
 
-/-- The threshold rule, in one place (`velarx_types::holds_inline`): a file of
+/-- The threshold rule, in one place (`velarx_inline_core::holds_inline`): a file of
 `size` bytes is held by the layer image when it has content and, for a threshold
 `n`, either `n = -1` (every file) or `size ≤ n` (`n = 0` holds nothing). -/
 def HoldsInline (n : Int) (size : Nat) : Prop :=

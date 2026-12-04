@@ -38,6 +38,7 @@
 --     TheOomScore                 `oom_score_adj`: -1000 to 1000 kept as written, any other number refused
 --     TheSandboxLimits            `with_overhead` and the `sandbox_*`: exact sums, saturated, never smaller
 --     TheCpusetMask               `cpuset_mask`: IF it answers, the list is good and the mask has exactly the CPUs named (a `cpuset_mask` that always answers `None` passes)
+--     TheCpusetAnswers            `cpuset_mask`: a good list is always answered, so with the claim above it answers exactly the good lists
 --     TheSizeIsBelowTheTop        `parse_size`: an answer is not negative and below `i64::MAX`
 --     TheSizeOfWholeNumbers       `parse_size` of `[-]digits unit`: exact value, `-5g` refused, too large refused
 --
@@ -54,9 +55,8 @@
 --                             Only `TheSharesOfWeightIsTheFirst` uses it.
 --
 --   Not claimed (the biggest gap first):
---   - that `cpuset_mask` ever answers: `TheCpusetMask` is about what it answers `Some` for, so a
---     `cpuset_mask` that always answered `None` passes every claim; that every good list gets `Some`,
---     and the mask it leaves when it answers `None`, are tested in the crate, not proved;
+--   - the mask `cpuset_mask` leaves when it answers `None` (it may be half written; the shell
+--     drops it), which the tests of the crate check;
 --   - `parse_size` of anything but `[-]digits unit` with at most 19 digits (`TheSizeOfWholeNumbers`):
 --     fractions, exponents, a space before the unit, a `+` sign, and that a unit outside the table
 --     (`5kix`, `5bb`) is refused and which error a refused text gets (only that an answer is below
@@ -317,9 +317,8 @@ names it (`ListNames`); `used` is at most 1024, the number of bytes of the mask 
 named (that CPU `/ 8 + 1`, or 0 when the list names none); and the bytes from `used` on are as they
 were.  So a list that is not good is refused, and the mask of a good one has the right CPUs.
 
-NOT said: that every good list is answered (refusals are only shown to be of bad lists in the
-direction above, not that a good list is never refused), what the mask is when the answer is `None`
-(it may be half written), and which bits of the mask were set before (any: they stay). -/
+NOT said: that a good list is answered (that is `TheCpusetAnswers`), what the mask is when the answer
+is `None` (it may be half written), and which bits of the mask were set before (any: they stay). -/
 def TheCpusetMask : Prop :=
   ∀ (list : Slice Std.U8) (mask : Std.Array Std.U8 1024#usize), Short list.val →
     cpuset_mask list mask ⦃ r =>
@@ -329,6 +328,16 @@ def TheCpusetMask : Prop :=
         ((used.val = 0 ∧ ∀ n, ¬ ListNames list.val n) ∨
           ∃ top, ListNames list.val top ∧ (∀ n, ListNames list.val n → n ≤ top) ∧
             used.val = top / 8 + 1) ⦄
+
+/-- **A good list is always answered.**  When every part of the list of CPUs is as it should be
+(`ListIsFine`: empty, `N` or `N-M` with digits and nothing else, `N` not above `M`, `M` below 8192),
+`cpuset_mask` returns and answers `Some`, never `None`, whatever the mask it is given.  With
+`TheCpusetMask`, `cpuset_mask` answers exactly the good lists.
+
+NOT said: what the mask is when the list is not good (it may be half written). -/
+def TheCpusetAnswers : Prop :=
+  ∀ (list : Slice Std.U8) (mask : Std.Array Std.U8 1024#usize), Short list.val →
+    ListIsFine list.val → cpuset_mask list mask ⦃ r => ∃ used, r.1 = some used ⦄
 
 /-- When `parse_size` answers a size, it is not negative and below `i64::MAX`: a size that does not
 fit is refused, never saturated and never wrapped.  NOT said: which text makes which size, nor the

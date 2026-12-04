@@ -17,6 +17,7 @@ use crate::nftnl::{
 };
 use std::collections::BTreeMap;
 use std::io;
+use velarx_nft_subnet_core::{subnet, Subnet};
 use velarx_wire::addr::Proto;
 
 /// Which table is ours.
@@ -142,25 +143,14 @@ fn cmp(data: Vec<u8>, ne: bool) -> Expr<'static> {
 /// byte is no match of nothing).
 fn in_subnet(f: Fam, dst: bool, net: &[u8], len: u8, ne: bool) -> Vec<Expr<'static>> {
     let offset = f.offset(dst);
-    let len = usize::from(len).min(net.len() * 8);
-    if len != 0 && len.is_multiple_of(8) {
-        let n = len / 8;
-        return vec![
-            network_load(offset, n as u32, REG_1),
-            cmp(net[..n].to_vec(), ne),
-        ];
+    match subnet(net, usize::from(len)) {
+        Subnet::Bytes { n, data } => vec![network_load(offset, n as u32, REG_1), cmp(data, ne)],
+        Subnet::Masked { mask, data } => vec![
+            network_load(offset, f.len(), REG_1),
+            Expr::Bitwise { reg: REG_1, mask },
+            cmp(data, ne),
+        ],
     }
-    let mut mask = vec![0u8; net.len()];
-    for (i, m) in mask.iter_mut().enumerate() {
-        let bits = len.saturating_sub(i * 8).min(8);
-        *m = (0xffu16 << (8 - bits)) as u8;
-    }
-    let masked = net.iter().zip(&mask).map(|(a, m)| a & m).collect();
-    vec![
-        network_load(offset, f.len(), REG_1),
-        Expr::Bitwise { reg: REG_1, mask },
-        cmp(masked, ne),
-    ]
 }
 
 /// `ct status dnat` (`!` when NOT, which is `== 0`).
