@@ -171,4 +171,37 @@ theorem host_len_is (full : Slice Std.U8) :
       exact (takeWhile_length_is _ _ n.val (by omega) kept
         (Or.inl (by simpa [Slice.length] using this))).symm
   · simp
+/-- A scope is the beginning of a name up to its end or a `/` exactly when the name is the scope and
+then nothing, or a `/` and what follows. -/
+theorem covers_name_is_whole_components (scope full : List Std.U8) :
+    CoversName scope full ↔
+      ∃ rest, full = scope ++ rest ∧ (rest = [] ∨ rest.head? = some slash) := by
+  constructor
+  · rintro ⟨⟨rest, is_full⟩, ends⟩
+    refine ⟨rest, is_full.symm, ?_⟩
+    rcases ends with whole | cut
+    · left
+      subst is_full
+      simpa using whole
+    · right
+      rw [← is_full, List.getElem?_append_right (le_refl _), Nat.sub_self] at cut
+      cases rest with
+      | nil => simp at cut
+      | cons c more => simpa using cut
+  · rintro ⟨rest, is_full, ends⟩
+    refine ⟨⟨rest, is_full.symm⟩, ?_⟩
+    rcases ends with empty | cut
+    · left; simp [is_full, empty]
+    · right
+      rw [is_full]
+      cases rest with
+      | nil => simp at cut
+      | cons c more => simpa using cut
+
+/-- `covers` tells whether the name is the scope and then a whole component. -/
+theorem covers_tells_whole_components : CoversTellsWholeComponents := by
+  intro scope full
+  refine WP.spec_mono (covers_is_covers_name scope full) (fun r h => ?_)
+  rw [h, covers_name_is_whole_components]
+
 end PolicyCore

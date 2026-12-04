@@ -54,6 +54,10 @@
 --     SameRefIsAnEquivalence              "the same reference" is an equivalence
 --     IdentityMatchesIsTheRule            `identity_matches` says what each `signedIdentity` says
 --     ExactAcceptsExactlyTheSameReference the rule `Exact`: the same reference, and no other
+--     TheRulesKeepTheRepository           no rule accepts a signature for another name than its words say
+--     TheRulesNarrow                      `Exact` is inside `RepoDigestOrExact`, inside `Repository`
+--   The scope of `remapIdentity` (`covers`)
+--     CoversTellsWholeComponents          a scope covers a name when it is the beginning, up to the end or a `/`
 --   Before any signature is read (`precheck`)
 --     PrecheckNeverFails                  it returns, on every input
 --     PrecheckAcceptsWhenNothingNeedsASignature
@@ -201,31 +205,34 @@ def SameRef (a b : Ref) : Prop :=
   a.name.val = b.name.val ∧ a.tag.map (·.val) = b.tag.map (·.val) ∧
     a.digest.map (·.val) = b.digest.map (·.val)
 
-/-- What `repo_digest_or_exact` accepts.  Asked by tag: the same reference.  Asked by digest
-only: the same name, and the signed reference has a tag or a digest.  Asked by neither:
-nothing. -/
+/-- What `matchRepoDigestOrExact` accepts, in the words of containers/image: a signature for the
+very reference that was asked (the same name, tag and digest), or, when the image was asked by a
+digest and no tag, a signature for the same repository; and in both cases the signed reference
+names a tag or a digest (a signature for a bare repository name is never taken).  Not the code's
+shape (which tests the tag first): the same reference, or a digest asked alone for the same name. -/
 def RepoDigestOrExactAccepts (intended signed : Ref) : Prop :=
   HasTagOrDigest signed ∧
-    (if intended.tag.isSome = true then SameRef intended signed
-     else intended.digest.isSome = true ∧ intended.name.val = signed.name.val)
+    (SameRef intended signed ∨
+     (intended.tag.isSome = false ∧ intended.digest.isSome = true ∧
+      intended.name.val = signed.name.val))
 
 /-- Which signed references a signature requirement with this rule accepts, for the image asked
-by `intended`: the `signedIdentity` of the requirement, in words.
-- `Exact`: the same reference as the one asked, and one of them has a tag or a digest;
+by `intended`: the `signedIdentity` of containers/image, in words, not the shape of the code.
+- `Exact` (`matchExact`): the very reference that was asked, and it names a tag or a digest;
 - `RepoDigestOrExact`: `RepoDigestOrExactAccepts`;
-- `Repository`: the same name as the one asked, whatever the tag and the digest;
-- `ExactReference r`: the same reference as `r` (which has a tag or a digest), whatever the one
-  asked;
+- `Repository` (`matchRepository`): the same name as the one asked, whatever the tag and the digest;
+- `ExactReference r`: the very reference `r`, which names a tag or a digest, whatever the one asked;
 - `ExactRepository name`: this name, whatever the tag, the digest and the one asked;
 - `Remapped r`: as `RepoDigestOrExact`, for `r` in place of the one asked;
-- `Nothing`: none. -/
+- `Nothing`: none.
+The claims after `IdentityMatchesIsTheRule` say what follows from these words without the code:
+which rules keep the repository (`TheRulesKeepTheRepository`) and how the three rules of the
+repository nest (`TheRulesNarrow`). -/
 def RuleAccepts : Rule → (intended signed : Ref) → Prop
-  | Rule.Exact, intended, signed =>
-      HasTagOrDigest intended ∧ HasTagOrDigest signed ∧ SameRef intended signed
+  | Rule.Exact, intended, signed => HasTagOrDigest signed ∧ SameRef intended signed
   | Rule.RepoDigestOrExact, intended, signed => RepoDigestOrExactAccepts intended signed
   | Rule.Repository, intended, signed => intended.name.val = signed.name.val
-  | Rule.ExactReference r, _, signed =>
-      HasTagOrDigest r ∧ HasTagOrDigest signed ∧ SameRef r signed
+  | Rule.ExactReference r, _, signed => HasTagOrDigest signed ∧ SameRef r signed
   | Rule.ExactRepository repository, _, signed => repository.val = signed.name.val
   | Rule.Remapped r, _, signed => RepoDigestOrExactAccepts r signed
   | Rule.Nothing, _, _ => False
@@ -263,7 +270,60 @@ This is `IdentityMatchesIsTheRule` for the rule `Exact`, with the vocabulary ope
 def ExactAcceptsExactlyTheSameReference : Prop :=
   ∀ intended signed : Ref,
     identity_matches Rule.Exact intended signed ⦃ r =>
-      r = true ↔ HasTagOrDigest intended ∧ HasTagOrDigest signed ∧ SameRef intended signed ⦄
+      r = true ↔ HasTagOrDigest signed ∧ SameRef intended signed ⦄
+
+/-- **The rules that start from the name keep the repository.**  `identity_matches` returns, and
+when it says `true` for `Exact`, `RepoDigestOrExact` or `Repository`, the signed reference has the
+very name of the image asked; for `Remapped r` and `ExactReference r` the name of `r`; for
+`ExactRepository` that repository; and `Nothing` never says `true`.  No rule is satisfied by a
+signature for another repository than the one its words name.
+
+Not said: that the name is the right one to ask for (the shell's `remapIdentity` replaces a
+prefix, `covers` below). -/
+def TheRulesKeepTheRepository : Prop :=
+  ∀ intended signed : Ref,
+    (identity_matches Rule.Exact intended signed ⦃ r =>
+      r = true → signed.name.val = intended.name.val ⦄) ∧
+    (identity_matches Rule.RepoDigestOrExact intended signed ⦃ r =>
+      r = true → signed.name.val = intended.name.val ⦄) ∧
+    (identity_matches Rule.Repository intended signed ⦃ r =>
+      r = true → signed.name.val = intended.name.val ⦄) ∧
+    (∀ other : Ref,
+      (identity_matches (Rule.Remapped other) intended signed ⦃ r =>
+        r = true → signed.name.val = other.name.val ⦄) ∧
+      (identity_matches (Rule.ExactReference other) intended signed ⦃ r =>
+        r = true → signed.name.val = other.name.val ⦄)) ∧
+    (∀ repository : alloc.vec.Vec Std.U8,
+      identity_matches (Rule.ExactRepository repository) intended signed ⦃ r =>
+        r = true → signed.name.val = repository.val ⦄) ∧
+    (identity_matches Rule.Nothing intended signed ⦃ r => r = false ⦄)
+
+/-- **The three rules of the repository nest.**  For any image asked and any signed reference,
+`identity_matches` returns for `Exact`, `RepoDigestOrExact` and `Repository`, and what `Exact`
+accepts `RepoDigestOrExact` accepts, and what that accepts `Repository` accepts: each is looser than
+the one before.  A signature that satisfies the strict rule satisfies the loose ones, never the
+other way round.
+
+Not said: that a looser rule accepts more (that the inclusions are strict). -/
+def TheRulesNarrow : Prop :=
+  ∀ intended signed : Ref,
+    identity_matches Rule.Exact intended signed ⦃ a =>
+      identity_matches Rule.RepoDigestOrExact intended signed ⦃ b =>
+        identity_matches Rule.Repository intended signed ⦃ c =>
+          (a = true → b = true) ∧ (b = true → c = true) ⦄ ⦄ ⦄
+
+/-- **`covers` says a scope is a whole-component beginning of a name.**  `covers` returns, and
+answers `true` exactly when the name is the scope followed by nothing, or by a `/` and what comes
+after: `x/a` covers `x/a` and `x/a/b`, not `x/ab`, and `localhost` does not cover
+`localhost:5000/a` (a host with its port is not its host alone).  The shell's `remapIdentity`
+(crates/signature/src/reference.rs) uses it directly: a prefix replaces the beginning of the name
+only when it covers it, so that a prefix `x/a` is not applied to `x/ab`.
+
+Not said: that the replaced name is a reference (the shell parses it); the scope `""` covers only
+a name that is empty or begins with `/`, which `select` guards against with `scope ≠ []`. -/
+def CoversTellsWholeComponents : Prop :=
+  ∀ scope full : Slice Std.U8, covers scope full ⦃ r =>
+    r = true ↔ ∃ rest, full.val = scope.val ++ rest ∧ (rest = [] ∨ rest.head? = some slash) ⦄
 
 /-! ## What the requirements ask -/
 

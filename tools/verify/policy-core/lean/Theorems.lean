@@ -29,6 +29,12 @@ example : PolicyCore.IdentityMatchesIsTheRule :=
   PolicyCore.identity_matches_is_the_rule
 example : PolicyCore.ExactAcceptsExactlyTheSameReference :=
   PolicyCore.exact_accepts_exactly_the_same_reference
+example : PolicyCore.TheRulesKeepTheRepository :=
+  PolicyCore.the_rules_keep_the_repository
+example : PolicyCore.TheRulesNarrow :=
+  PolicyCore.the_rules_narrow
+example : PolicyCore.CoversTellsWholeComponents :=
+  PolicyCore.covers_tells_whole_components
 example : PolicyCore.PrecheckNeverFails :=
   PolicyCore.precheck_never_fails
 example : PolicyCore.PrecheckAcceptsWhenNothingNeedsASignature :=
@@ -68,6 +74,9 @@ example : PolicyCore.PrecheckRefusalIsKeptByDecide :=
 #proved PolicyCore.same_ref_is_an_equivalence
 #proved PolicyCore.identity_matches_is_the_rule
 #proved PolicyCore.exact_accepts_exactly_the_same_reference
+#proved PolicyCore.the_rules_keep_the_repository
+#proved PolicyCore.the_rules_narrow
+#proved PolicyCore.covers_tells_whole_components
 #proved PolicyCore.precheck_never_fails
 #proved PolicyCore.precheck_accepts_when_nothing_needs_a_signature
 #proved PolicyCore.precheck_leaves_the_decision_to_the_signatures

@@ -45,6 +45,43 @@ theorem identity_matches_is_the_rule : IdentityMatchesIsTheRule :=
 theorem exact_accepts_exactly_the_same_reference : ExactAcceptsExactlyTheSameReference :=
   fun intended signed => identity_matches_is Rule.Exact intended signed
 
+/-- No rule is satisfied by a signature for another repository than its words name. -/
+theorem the_rules_keep_the_repository : TheRulesKeepTheRepository := by
+  intro intended signed
+  refine ⟨?_, ?_, ?_, fun other => ⟨?_, ?_⟩, fun repository => ?_, ?_⟩
+  · refine WP.spec_mono (identity_matches_is Rule.Exact intended signed) (fun r h yes => ?_)
+    exact ((h.mp yes).2.1).symm
+  · refine WP.spec_mono (identity_matches_is Rule.RepoDigestOrExact intended signed) (fun r h yes => ?_)
+    rcases (h.mp yes).2 with same | ⟨_, _, same_name⟩
+    · exact same.1.symm
+    · exact same_name.symm
+  · refine WP.spec_mono (identity_matches_is Rule.Repository intended signed) (fun r h yes => ?_)
+    exact (h.mp yes).symm
+  · refine WP.spec_mono (identity_matches_is (Rule.Remapped other) intended signed) (fun r h yes => ?_)
+    rcases (h.mp yes).2 with same | ⟨_, _, same_name⟩
+    · exact same.1.symm
+    · exact same_name.symm
+  · refine WP.spec_mono (identity_matches_is (Rule.ExactReference other) intended signed) (fun r h yes => ?_)
+    exact ((h.mp yes).2.1).symm
+  · refine WP.spec_mono (identity_matches_is (Rule.ExactRepository repository) intended signed) (fun r h yes => ?_)
+    exact (h.mp yes).symm
+  · refine WP.spec_mono (identity_matches_is Rule.Nothing intended signed) (fun r h => ?_)
+    cases r with
+    | true => exact (h.mp rfl).elim
+    | false => rfl
+
+/-- `Exact` is inside `RepoDigestOrExact`, which is inside `Repository`. -/
+theorem the_rules_narrow : TheRulesNarrow := by
+  intro intended signed
+  refine WP.spec_mono (identity_matches_is Rule.Exact intended signed) (fun a ha => ?_)
+  refine WP.spec_mono (identity_matches_is Rule.RepoDigestOrExact intended signed) (fun b hb => ?_)
+  refine WP.spec_mono (identity_matches_is Rule.Repository intended signed) (fun c hc => ?_)
+  refine ⟨fun yes => hb.mpr ?_, fun yes => hc.mpr ?_⟩
+  · exact ⟨(ha.mp yes).1, Or.inl (ha.mp yes).2⟩
+  · rcases (hb.mp yes).2 with same | ⟨_, _, same_name⟩
+    · exact same.1
+    · exact same_name
+
 /-- `precheck` returns on every input: it follows from what it answers. -/
 theorem precheck_never_fails : PrecheckNeverFails :=
   fun mode items => WP.spec_mono (precheck_is mode items) (fun _ _ => trivial)
