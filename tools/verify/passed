@@ -1,4 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # crate, then its key (tools/verify/key) at its last passing run (written by run)
-lazy-core cf845df47e6bf4587efb0b53ba3ebd3758df9d2f
-mount-core 613c39a502800255b8ca6908ec2b01b570015e29
+auth-core 36f037a32475513c42a71ebc02d8e99c680ab096
+dns-core 946b356717a2c8d76fb8ec9cf074131623ce577c
+lazy-core 11e99fb1bb5523592da3db6b3c85a8711914c84d
+limit-core 3130048520951eccea3337a14029cc2e335f2fcf
+mount-core 59b827543e3692f3c0396aa5fa1c51748b21a2ce
+overlay-core 98b6507d58c790f8c92267e561673b514a4a48a7
+policy-core 751fdcf72bdd7395713c79cb394897fe7fb062d6
+reconcile-core df6439b39c994df8129b93b87def3ea2ec0a5fbc
+sigparse-core 1a4292bc045332b1c63a86ceeaa76a5c0f4ede4e
+tarsplit-header d9e490114e70f74f84409b17ef8fae103c917c75
+user-core 2552a07544ca347a100bf6ed797333e36b466f20
