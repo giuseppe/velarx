@@ -672,45 +672,55 @@ impl Default for PullConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[serde(default)]
 pub struct ServerConfig {
     /// The unix socket of the REST API (`velarx-api` listens on it unless
     /// it is told otherwise); its directory is the runtime directory of
     /// velarx, where the engine's socket and the services' are.
+    #[serde(default = "default_socket")]
     pub socket: PathBuf,
+    #[serde(default = "default_state_dir")]
     pub state_dir: PathBuf,
+    #[serde(default = "default_root_dir")]
     pub root_dir: PathBuf,
+    #[serde(default = "default_shutdown_timeout")]
     pub shutdown_timeout_secs: u64,
     /// Options passed to every call of the OCI runtime, before its command.
     /// By default none, and `--cgroup-manager disabled` in a rootless daemon
     /// that could not get a delegated cgroup (crun would spend a second per
     /// container trying to enable controllers).
+    #[serde(default)]
     pub runtime_args: Vec<String>,
     /// The OCI runtime of the containers, like podman's `--runtime`: a name
     /// (`crun`, `runc`, ...) looked up in PATH and where runtimes are
     /// installed, or an absolute path.  The option of the command line takes
     /// the place of this; the default is crun.
+    #[serde(default)]
     pub runtime: Option<String>,
     /// What makes the cgroups of the containers of the server: `cgroupfs`
     /// (the default: below the server's own cgroup) or `systemd` (a
     /// transient scope per container, `velarx-<id>.scope` in
     /// `machine.slice`, or in `user.slice` of the user's manager rootless,
     /// made by the runtime through systemd).
+    #[serde(default)]
     pub cgroup_manager: CgroupDriver,
     /// Serve the store service (`org.velarx.Store`, the content of the
     /// store by digest, for the services that give it to others, such as a
     /// source of peers) from the daemon, unless another process serves it
     /// already (systemd, or the service that needs it).
+    #[serde(default)]
     pub store_service: bool,
     /// Where the events are kept: `journald`, `file` or `none` (empty: the
     /// journal when it is there, else the file); `--events-backend` takes
     /// its place
+    #[serde(default)]
     pub events_logger: String,
     /// The file of the `file` events backend (empty:
     /// `<root_dir>/events/events.log`)
+    #[serde(default)]
     pub events_logfile_path: String,
     /// The size past which the events file is rotated (`1m`, `4096`...;
     /// empty or 0: 1 MiB)
+    #[serde(default)]
     pub events_logfile_max_size: String,
 }
 
@@ -867,41 +877,49 @@ pub enum CgroupDriver {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[serde(default)]
 pub struct StorageConfig {
+    #[serde(default = "default_storage_root")]
     pub root: PathBuf,
+    #[serde(default = "default_gc_interval")]
     pub gc_interval_secs: u64,
     /// Enable fs-verity for stored files (requires kernel 5.4+ and supported filesystem)
+    #[serde(default = "default_fsverity")]
     pub fsverity: bool,
     /// Every file of the store must have fs-verity: a file whose
     /// fs-verity cannot be enabled fails its pull, and a file without it is
     /// not served; the store must be on a file system that has it
+    #[serde(default)]
     pub fsverity_require: bool,
     /// The EROFS images of the layers of root containers mounted by the
     /// kernel: "auto" where it can (root, a kernel that mounts them; FUSE
     /// serves them otherwise), or "off"
+    #[serde(default = "default_composefs")]
     pub composefs: String,
     /// `system check` takes a file of the store that nothing accounts for
     /// (a temporary file, an object no row names, the staging directory of a
     /// container that is gone) for a leftover once it has been unchanged for
     /// this many seconds: a pull that is running may be writing it.
+    #[serde(default = "default_check_leftover_age")]
     pub check_leftover_age_secs: u64,
     /// How a pull or a commit makes its files durable: `syncfs` (the
     /// default: the staging file system before the files get their names,
     /// the store before their rows) or `none`, which leaves them to the
     /// kernel.
+    #[serde(default)]
     pub sync: SyncMode,
     /// What a manifest must say of the fs-verity digests of the EROFS
     /// images of its layers (`io.containers.composefs.digest`): "check"
     /// (a list with the digest of the image made here is checked; one
     /// with none is another writer's and ignored) or "require" (every layer
     /// states one of ours)
+    #[serde(default)]
     pub composefs_digests: ComposefsDigests,
     /// Whether a start holds the files of an image to the chain of trust
     /// (the digest it was made from, or a signature, down to the files) where
     /// the file system supports it: "auto" (the default), "off" (refused
     /// where signatures or digests are required) or "require" (a start that
     /// cannot hold the chain is refused, and `--security-opt verity=off` too).
+    #[serde(default)]
     pub verity_chain: VerityChain,
 }
 
@@ -1351,13 +1369,49 @@ fn current_dirs() -> DefaultDirs {
     DefaultDirs::current().unwrap_or_else(|e| e.exit())
 }
 
+fn default_socket() -> PathBuf {
+    current_dirs().run.join("velarx.sock")
+}
+
+fn default_state_dir() -> PathBuf {
+    current_dirs().run
+}
+
+fn default_root_dir() -> PathBuf {
+    current_dirs().data
+}
+
+fn default_storage_root() -> PathBuf {
+    current_dirs().data
+}
+
+fn default_shutdown_timeout() -> u64 {
+    30
+}
+
+fn default_gc_interval() -> u64 {
+    3600
+}
+
+fn default_fsverity() -> bool {
+    true
+}
+
+fn default_composefs() -> String {
+    "auto".into()
+}
+
+fn default_check_leftover_age() -> u64 {
+    86400
+}
+
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            socket: current_dirs().run.join("velarx.sock"),
-            state_dir: current_dirs().run,
-            root_dir: current_dirs().data,
-            shutdown_timeout_secs: 30,
+            socket: default_socket(),
+            state_dir: default_state_dir(),
+            root_dir: default_root_dir(),
+            shutdown_timeout_secs: default_shutdown_timeout(),
             runtime_args: Vec::new(),
             runtime: None,
             cgroup_manager: CgroupDriver::default(),
@@ -1372,12 +1426,12 @@ impl Default for ServerConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            root: current_dirs().data,
-            gc_interval_secs: 3600,
-            fsverity: true,
+            root: default_storage_root(),
+            gc_interval_secs: default_gc_interval(),
+            fsverity: default_fsverity(),
             fsverity_require: false,
-            composefs: "auto".into(),
-            check_leftover_age_secs: 86400,
+            composefs: default_composefs(),
+            check_leftover_age_secs: default_check_leftover_age(),
             sync: SyncMode::default(),
             composefs_digests: ComposefsDigests::default(),
             verity_chain: VerityChain::default(),
@@ -1836,6 +1890,31 @@ mod tests {
         // (a regular file is no directory: the lookup fails, root or not)
         let e = Config::load_or_default(file.join("velarx.toml")).unwrap_err();
         assert!(matches!(e, ConfigError::ReadError(_)), "{e}");
+    }
+
+    #[test]
+    fn paths_that_are_set_need_no_runtime_directory() {
+        // the defaults of the paths ask for the runtime directory of a
+        // rootless user; a file that names them all does not
+        let saved: Vec<_> = ["XDG_RUNTIME_DIR", "TMPDIR"]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect();
+        std::env::remove_var("XDG_RUNTIME_DIR");
+        std::env::set_var("TMPDIR", "/nonexistent/velarx");
+        let config: Result<Config, _> = toml::from_str(
+            "[server]\nsocket = \"/s/sock\"\nstate_dir = \"/s\"\nroot_dir = \"/r\"\n\
+             [storage]\nroot = \"/r\"\n",
+        );
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let config = config.unwrap();
+        assert_eq!(config.server.socket, Path::new("/s/sock"));
+        assert_eq!(config.storage.root, Path::new("/r"));
     }
 
     fn dirs(rootful: bool, env: &[(&str, &str)]) -> DefaultDirs {
