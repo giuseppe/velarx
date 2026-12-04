@@ -3,7 +3,7 @@
 -- in words and in statements, all of them, with no proof.  This file and
 -- ../Models.lean are what a reviewer reads; Lean checks the rest (the
 -- proofs are in Step.lean, Cancel.lean, Verdict.lean, Names.lean, Stopping.lean,
--- Sharers.lean, Tables.lean, Image.lean, Commits.lean and Held.lean; that `step` returns:
+-- Sharers.lean, Tables.lean, Image.lean, Commits.lean, Limits.lean and Held.lean; that `step` returns:
 -- Returns.lean, on ReturnsStep.lean and the files `Returns*.lean` it rests on).
 --
 -- Why it is needed: a proof is worth what its statement says.  Each
@@ -22,7 +22,7 @@
 -- Index.  What each claim is about (the Rust function of crates/lazy-core), what is trusted,
 -- what is only tested and what is not claimed, in one place.
 --
---   Claimed.  Eleven claims are about a `step` that RETURNS ("if it returns, then ..."); two
+--   Claimed.  Fourteen claims are about a `step` (or the `advance` it ends with) that RETURNS ("if it returns, then ..."); two
 --   are about `Core::new`; then come the first state (`ANewCoreIsShort`) and four claims that it
 --   returns, which are what makes the others hold without the "if" (on the cores the machine
 --   reaches):
@@ -37,6 +37,9 @@
 --     AnImageIsCommittedAfterItsLayers       advance: CommitImage only when the layers are stored
 --     ALayerIsCommittedAfterItsGroups        advance: CommitLayer only when its groups are done
 --     AGroupIsHeldForTheNewLayersThatNeedIt  prepared: a group is kept for a new layer or forgotten
+--     OneCommitForEachWorkingPull            advance: no more layers in commit than working pulls
+--     TheFetchWindowIsKept                   advance: no pull gets more groups in flight than its window
+--     TheCompleterPlacesAreNotOverGiven      add, leave: no more pulls hold a place than `completers`
 --     ANewCoreIsWellFormed                   Core::new
 --     ANewCoreHasNoPull                      Core::new
 --     ANewCoreIsShort                        Core::new: the first state has short tables
@@ -63,7 +66,7 @@
 --     - `Stored` and `Done` are what the caller answered, not what the store has.
 --
 --   Tested: the walk of crates/lazy-core/src/walk.rs checks every rule at every step of a small
---   world.  Rules no claim here states (the window of fetches, the places, a pull that yields to
+--   world.  Rules no claim here states (a pull that yields to
 --   a container, a group fetched twice, a layer committed twice, a late answer, the progress of
 --   a wait) are only tested.
 --
@@ -98,7 +101,7 @@
 --   - `step c now event out = ok (c', out')` reads: the Rust `step`, told
 --     `event` at the time `now`, with the core `c` and the actions `out`,
 --     returns, and leaves the core `c'` and the actions `out'`.  The first
---     eleven claims say nothing of a step that does not return (a panic, a loop
+--     fourteen claims say nothing of a step that does not return (a panic, a loop
 --     that does not end); the claims that follow the first state say that it returns.
 --   - `∃ q ∈ l, P` is "there is an element q of l such that P".
 --   - `∃ c' out', step c now ev out = ok (c', out') ∧ P` reads: the Rust `step` RETURNS (it does
@@ -600,5 +603,79 @@ def TheOtherClaimsHoldWithoutTheIf : Prop :=
     OnA64BitMachine → Reachable c → Roomy c ev → out.val.length ≤ 2 ^ 62 →
     (∀ (c' : Core) (out' : Actions), step c now ev out = ok (c', out') → P c' out') →
     ∃ (c' : Core) (out' : Actions), step c now ev out = ok (c', out') ∧ P c' out'
+
+open Classical in
+/-- How many elements of the list `l` satisfy `P`. -/
+noncomputable def count {α : Type} (P : α → Prop) (l : List α) : Nat :=
+  (l.filter (fun a => decide (P a))).length
+
+/-- The action asks for the commit of a layer. -/
+def IsCommitLayer (a : Action) : Prop := ∃ l, a = Action.CommitLayer l
+
+/-- The number of groups a pull may have in flight (`Sent`) at once: `boosted_fetches` when a command
+waits for it, else `fetches`. -/
+def window (cfg : Cfg) (p : Pull) : Nat :=
+  if p.boosted = true then cfg.boosted_fetches.val else cfg.fetches.val
+
+/-- **One layer in commit for each working pull.**  When `advance` (the Rust function `step` ends
+with, which asks for what can go on) returns, it asks for the commit of at most as many layers as
+there are working pulls (`Running Working`) beyond the layers that are already `Committing`: the
+number of `CommitLayer` it adds to the actions is at most the number of working pulls of the core it
+was given, minus the number of its layers that are `Committing` (0 when there are more of those).
+So commits do not pile up for one pull.
+
+Not said:
+- that the layers committing before are of a working pull (a pull may stop and leave its layer
+  `Committing`: the count only bounds what `advance` adds);
+- anything of `step` as a whole: other functions of the step push no `CommitLayer`
+  (`ALayerIsCommittedAfterItsGroups`), but the core `advance` is given is not the core `step` was;
+- that a commit is ever asked (no liveness). -/
+def OneCommitForEachWorkingPull : Prop :=
+  ∀ (c : Core) (now : Tick) (out : Actions) (c' : Core) (out' : Actions),
+    advance c now out = ok (c', out') →
+    count IsCommitLayer (out'.val.drop out.val.length) ≤
+      count (fun p => p.phase = Phase.Running Step.Working) c.pulls.val -
+        count (fun l => l.state = LayerState.Committing) c.layers.val
+
+/-- **The window of fetches is kept.**  When `advance` returns, for every pull `q` of the core it
+leaves (the names of the pulls are distinct), the number of groups in flight for `q` (`Sent q`) is at
+most what it was before, or the window of `q` (`window`: `fetches`, `boosted_fetches` when a command
+waits for it), whichever is more.  So `advance` sends groups to a pull only up to its window, however
+many are `Todo`.
+
+Not said:
+- that the groups are sent at all, or that the pull that has the room is the one that wants them
+  (no liveness);
+- that the groups in flight are fetched in the store (`Sent` is what the core records);
+- anything of the other functions of `step`: the groups `let_go` hands from a pull to another are
+  not counted against the window (tested, not claimed). -/
+def TheFetchWindowIsKept : Prop :=
+  ∀ (c : Core) (now : Tick) (out : Actions) (c' : Core) (out' : Actions) (q : Pull),
+    distinct c → advance c now out = ok (c', out') → q ∈ c'.pulls.val →
+    count (fun g => g.state = GroupState.Sent q.id) c'.groups.val ≤
+      max (count (fun g => g.state = GroupState.Sent q.id) c.groups.val) (window c'.cfg q)
+
+/-- **The places of the completers are not given over.**  A pull that holds one of the `completers`
+places of background completions has its `slot` on.  When the places held do not pass `completers`,
+`add` (a pull is added) and `leave` (a pull ends and its place goes to the first that waits) leave
+them so: the number of pulls of the core they leave that hold a place is again at most `completers`.
+`add` gives a place only when fewer are held; `leave` gives away the one it frees, and others only
+while fewer are held.
+
+Not said:
+- that the places held do not pass `completers` for the other functions of `step`: they do not
+  touch `slot` (`try_failed`, `cancel`, `succeeded` and `failed` end a pull through `leave`), but
+  that is tested, not proved, so the claim is for the two functions, not for `step`;
+- that a place is given to a pull that waits (no liveness);
+- that the first state holds none (`Core::new` has no pull, so it holds none). -/
+def TheCompleterPlacesAreNotOverGiven : Prop :=
+  (∀ (c : Core) (pull : PullId) (containers : Bool) (out : Actions) (c' : Core) (out' : Actions),
+    add c pull containers out = ok (c', out') →
+    count (fun p => p.slot = true) c.pulls.val ≤ c.cfg.completers.val →
+    count (fun p => p.slot = true) c'.pulls.val ≤ c.cfg.completers.val) ∧
+  (∀ (c : Core) (at_ : Std.Usize) (out : Actions) (c' : Core) (out' : Actions),
+    leave c at_ out = ok (c', out') →
+    count (fun p => p.slot = true) c.pulls.val ≤ c.cfg.completers.val →
+    count (fun p => p.slot = true) c'.pulls.val ≤ c.cfg.completers.val)
 
 end LazyCore
