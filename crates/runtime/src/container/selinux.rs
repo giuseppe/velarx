@@ -456,26 +456,7 @@ const NEVER_RELABELED: [&str; 24] = [
 /// string, with no link resolved (the path podman checks: the one the user
 /// gave, cleaned).
 fn clean_path(path: &Path) -> String {
-    use std::path::Component;
-    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::Normal(n) => parts.push(n),
-            Component::ParentDir => {
-                parts.pop();
-            }
-            _ => {}
-        }
-    }
-    let mut out = String::new();
-    for p in parts {
-        out.push('/');
-        out.push_str(&p.to_string_lossy());
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    out
+    velarx_path::clean_rooted(&path.to_string_lossy())
 }
 
 /// A path that is never relabeled: podman's (`NEVER_RELABELED`, `$HOME` and

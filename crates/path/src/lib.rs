@@ -28,6 +28,12 @@ pub fn clean(path: &str) -> String {
     }
 }
 
+/// `path` made absolute below `/` and then cleaned: `..` never leaves the
+/// root.
+pub fn clean_rooted(path: &str) -> String {
+    clean(&format!("/{path}"))
+}
+
 /// The number of components of the clean `path`: `/` has none.
 pub fn depth(path: &str) -> usize {
     clean(path).split('/').filter(|c| !c.is_empty()).count()
@@ -84,6 +90,19 @@ mod tests {
             ("/../a", "/a"),
         ] {
             assert_eq!(clean(path), want, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_rooted_clean_never_leaves_the_root() {
+        for (path, want) in [
+            ("", "/"),
+            ("a/../..", "/"),
+            ("../x", "/x"),
+            ("/a//b/./c/", "/a/b/c"),
+            ("a/b", "/a/b"),
+        ] {
+            assert_eq!(clean_rooted(path), want, "{path:?}");
         }
     }
 

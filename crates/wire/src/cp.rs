@@ -52,17 +52,7 @@ fn invalid(msg: String) -> io::Error {
 /// `path` cleaned lexically as an absolute path: no empty or `.`
 /// components, `..` resolved (never above `/`).
 pub fn clean_path(path: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for c in path.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            c => out.push(c),
-        }
-    }
-    format!("/{}", out.join("/"))
+    velarx_path::clean_rooted(path)
 }
 
 /// The directory and the last component of a clean absolute path; `/` is

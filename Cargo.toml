@@ -167,6 +167,7 @@ velarx-proto = { path = "crates/proto", default-features = false, features = ["p
 velarx-base = { path = "crates/base" }
 velarx-types = { path = "crates/types", default-features = false }
 velarx-wire = { path = "crates/wire" }
+velarx-path = { path = "crates/path" }
 # what the command line prints of the engine's records where podman's does
 velarx-shape = { path = "crates/shape" }
 # gzip and zstd content read the same way everywhere (the build context on stdin)

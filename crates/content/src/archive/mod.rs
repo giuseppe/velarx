@@ -195,17 +195,7 @@ impl<R: Read> Read for Counting<R> {
 /// Normalize `path`: no empty or `.` components, `..` removes the previous
 /// one and never goes above the root.
 fn normalize(path: &str) -> String {
-    let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            p => parts.push(p),
-        }
-    }
-    parts.join("/")
+    velarx_path::clean_rooted(path)[1..].to_string()
 }
 
 /// Where a link of the archive leads: hard links are relative to the root,

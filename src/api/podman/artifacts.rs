@@ -91,16 +91,7 @@ pub(crate) fn local_file(path: &str) -> ApiResult<std::path::PathBuf> {
             "path {path:?} is not absolute"
         )));
     }
-    let mut clean = std::path::PathBuf::from("/");
-    for c in p.components() {
-        match c {
-            std::path::Component::Normal(n) => clean.push(n),
-            std::path::Component::ParentDir => {
-                clean.pop();
-            }
-            _ => {}
-        }
-    }
+    let clean = std::path::PathBuf::from(velarx_path::clean(path));
     match std::fs::metadata(&clean) {
         Ok(m) if m.is_file() => Ok(clean),
         Ok(_) => Err(ApiError::bad_request(format!(
@@ -409,5 +400,21 @@ impl std::io::Read for ChannelReader {
         buf[..n].copy_from_slice(&self.cur[..n]);
         let _ = self.cur.split_to(n);
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod local_file_tests {
+    use super::local_file;
+
+    #[test]
+    fn a_path_is_cleaned_before_it_is_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let dotted = format!("{}//sub/../f", dir.path().display());
+        assert_eq!(local_file(&dotted).unwrap(), file);
+        assert!(local_file("/../../nonexistent-velarx-file").is_err());
+        assert!(local_file("relative/f").is_err());
     }
 }

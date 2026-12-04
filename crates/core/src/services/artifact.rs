@@ -815,30 +815,6 @@ fn volume_name(layer: &Value) -> ArtifactResult<Option<String>> {
     Ok(Some(name.to_string()))
 }
 
-/// A sub path as Go's `filepath.Clean` makes it (`.`, empty components and
-/// `a/..` resolved; `..` kept at the start of a relative path, and a leading
-/// `/` kept; `.` for none): CRI-O compares it with the names of the files, so
-/// one that leaves the volume matches none and "does not exist" is its answer.
-fn clean_sub_path(sub: &str) -> String {
-    let absolute = sub.starts_with('/');
-    let mut parts: Vec<&str> = Vec::new();
-    for c in sub.split('/') {
-        match c {
-            "" | "." => {}
-            ".." if parts.last().is_some_and(|p| *p != "..") => {
-                parts.pop();
-            }
-            ".." if absolute => {}
-            c => parts.push(c),
-        }
-    }
-    match (absolute, parts.is_empty()) {
-        (true, _) => format!("/{}", parts.join("/")),
-        (false, true) => ".".into(),
-        (false, false) => parts.join("/"),
-    }
-}
-
 impl ArtifactStore {
     /// The files of `artifact` as an image volume holds them, each by the
     /// path its title (or ModelPack file path) gives, as CRI-O lays them
@@ -858,7 +834,7 @@ impl ArtifactStore {
         }
         // (as CRI-O: only a sub path that is literally empty or `.` is the
         // whole volume; `./` and `a/..` are cleaned to `.` and name nothing)
-        let sub = clean_sub_path(sub_path);
+        let sub = velarx_path::clean(sub_path);
         let prefix = if sub_path.is_empty() || sub_path == "." {
             String::new()
         } else {
@@ -1325,29 +1301,6 @@ mod tests {
         for bad in ["../x", "a/../x", "/x", "a//b", "a/", ".", "a/./b", "a\0b"] {
             assert!(volume_name(&named(Some(bad), None)).is_err(), "{bad:?}");
             assert!(volume_name(&named(None, Some(bad))).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn a_sub_path_is_cleaned_as_go_does() {
-        for (sub, clean) in [
-            ("", "."),
-            (".", "."),
-            ("./", "."),
-            ("a", "a"),
-            ("a/", "a"),
-            ("./a//b/./", "a/b"),
-            ("a/../b", "b"),
-            ("a/b/../../c/d", "c/d"),
-            ("a/..", "."),
-            ("..", ".."),
-            ("../a", "../a"),
-            ("a/../../b", "../b"),
-            ("/a", "/a"),
-            ("/", "/"),
-            ("/../a", "/a"),
-        ] {
-            assert_eq!(clean_sub_path(sub), clean, "{sub:?}");
         }
     }
 
