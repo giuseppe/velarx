@@ -27,6 +27,11 @@
 #              NodeConformance (NoSwap, the node's own).  The specs that restart the
 #              kubelet (pod conditions, huge pages, LimitedSwap) are skipped:
 #              tests/cri/node-e2e-serial-skip.txt
+#   node-e2e-alpha  the specs of the feature gates that are off by default (CRI-O's job
+#              ci-node-crio-alpha-features): the kubelet is started with the gates of the
+#              focus (ContainerStopSignals, the pod level resources and their resize,
+#              the volume modes of memory backed volumes, KubeletPSI, CRIListStreaming,
+#              ...): tests/cri/node-e2e-alpha-skip.txt
 #   node-e2e-userns  the user namespace specs of the suite (CRI-O's job
 #              ci-node-crio-userns-serial), the kubelet with a subuid range of its
 #              own: tests/cri/node-e2e-userns-skip.txt
@@ -59,7 +64,7 @@ TOP=$(cd "$(dirname "$0")/../.." && pwd)
 CACHE=${VELARX_TEST_CACHE:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/velarx-tests}
 LOGDIR=${CRI_E2E_LOGS:-$CACHE/cri-e2e-logs}
 BINDIR=${VELARX_BINDIR:-${CARGO_TARGET_DIR:-$TOP/target}/debug}
-STEPS="crio-bats node-e2e node-e2e-features node-e2e-serial node-e2e-userns"
+STEPS="crio-bats node-e2e node-e2e-features node-e2e-serial node-e2e-alpha node-e2e-userns"
 
 pin () { sed -n "s/^$1=//p" "$TOP/tests/cri/versions"; }
 die () { echo "e2e.sh: $*" >&2; exit 2; }
@@ -230,6 +235,8 @@ node_cleanup () {
         e2e_wait_exit "$NODE_E2E_PID" 60 2> /dev/null || kill -KILL "$NODE_E2E_PID" 2> /dev/null
         wait "$NODE_E2E_PID" 2> /dev/null
     fi
+    # (what the units of the shim printed: the kubelet's log)
+    cp "$RUN"/shim/units/*.log "$NODE_LOGS/" 2> /dev/null
     # (the kubelet the suite started, if it is left)
     for p in $(pgrep -f "^$RUN/k8s/kubelet "); do kill -TERM "$p"; done
     if [ -n "${CRI_PID:-}" ] && [ -S "$RUN/cri.sock" ]; then
@@ -274,6 +281,7 @@ node_run () {
     . "$TOP/tests/e2e/bats/wait.bash"
     # (checked before the cleanup is armed: it removes that cgroup)
     [ ! -e "/sys/fs/cgroup/$NODE_CGROUP" ] || { echo "/sys/fs/cgroup/$NODE_CGROUP is there: another kubelet runs" >&2; return 1; }
+    NODE_LOGS=$LOGDIR/$NODE_STEP
     trap node_cleanup EXIT
     local t
     for t in vm.overcommit_memory vm.panic_on_oom kernel.panic kernel.panic_on_oops kernel.keys.root_maxkeys kernel.keys.root_maxbytes; do
@@ -365,6 +373,7 @@ YAML
         --container-runtime-endpoint="unix://$RUN/cri.sock" --container-runtime-process-name="$BINDIR/velarx" \
         --container-runtime-pid-file= --node-name="$(hostname)" --report-dir="$LOGDIR/$NODE_STEP" \
         --feature-gates=PodAndContainerStatsFromCRI=true${NODE_GATES:+,$NODE_GATES} \
+        ${NODE_GATES:+--service-feature-gates=$NODE_GATES} ${NODE_ARGS:-} \
         --kubelet-config-file="$RUN/work/kubeletconfig.yaml" \
         --kubelet-flags="--runtime-cgroups= --kubelet-cgroups= --system-cgroups=" \
         > "$LOGDIR/$NODE_STEP/ginkgo.log" 2>&1 8>&- 9>&- &
@@ -407,13 +416,27 @@ step_node_e2e () {
 # eviction of the node, which the runtime does not take part in).
 step_node_e2e_features () {
     NODE_STEP=node-e2e-features NODE_SKIP_TAGS='\[Flaky\]|\[Serial\]|\[Disruptive\]' \
-        NODE_FOCUS='Pod InPlace Resize|\[Feature:(InPlacePodVerticalScaling|ImageVolume|SupplementalGroupsPolicy|ProcMountType|RuntimeHandler|EnvFiles|CheckpointContainer|HostAccess|ImageID|ResourceMetrics|SCTPConnectivity|ContainerStopSignals)\]' node_run
+        NODE_FOCUS='Pod InPlace Resize|\[Feature:(InPlacePodVerticalScaling|ImageVolume|SupplementalGroupsPolicy|ProcMountType|RuntimeHandler|EnvFiles|CheckpointContainer|HostAccess|ImageID|ResourceMetrics|SCTPConnectivity)\]' node_run
 }
 
 # The serial specs of the features that need the kubelet as the group above has it.
 step_node_e2e_serial () {
     NODE_STEP=node-e2e-serial NODE_SKIP_TAGS='\[Flaky\]|\[Disruptive\]' \
         NODE_FOCUS='\[Feature:(OOMScoreAdj|PodReadyToStartContainersCondition|HugePages|NodeSwap)\]' node_run
+}
+
+# The gates a spec names (FeatureGate:NAME) that are off by default and that the runtime
+# takes part in: the specs run with them on, in the kubelet and in the suite's API server
+# (--service-feature-gates: without it the API server drops the fields of the gates).  The managers of the CPU, memory and topology,
+# and DRA are the kubelet's own; the suite's CRI proxy (failure injection in front of the runtime) is on.
+step_node_e2e_alpha () {
+    local gates=EmptyDirVolumeMode,InPlacePodVerticalScalingMemoryBackedVolumes,InPlacePodLevelResourcesVerticalScaling,PodLevelResources,PodLevelResourcesFixDefaulting,InPlacePodVerticalScalingInitContainers,ContainerStopSignals,CRIListStreaming,KubeletPSI,ImageVolumeWithDigest
+    local on
+    # shellcheck disable=SC2086
+    on=$(printf '%s=true,' ${gates//,/ })
+    NODE_STEP=node-e2e-alpha NODE_GATES=${on%,} NODE_ARGS=--cri-proxy-enabled \
+        NODE_SKIP_TAGS='\[Flaky\]|\[Disruptive\]|\[Feature:(CPUManager|MemoryManager|PodLevelResourceManagers|DynamicResourceAllocation|PodResourcesAPI)\]' \
+        NODE_FOCUS="FeatureGate:(${gates//,/|})\\]|\\[Feature:CriProxy\\]" node_run
 }
 
 step_node_e2e_userns () {

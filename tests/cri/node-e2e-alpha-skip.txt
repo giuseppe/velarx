@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# The specs of tests/cri/e2e.sh step node-e2e-alpha skipped against velarx-cri:
+# REGEXP<TAB>REASON, the regexp a ginkgo --skip of the spec names.

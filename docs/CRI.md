@@ -122,10 +122,16 @@ tests CRI-O validates itself with, the pinned releases of
   them: in-place pod resize, image volumes, supplemental groups, proc mount,
   env files, checkpoints (`features`; the `[Feature:...]` of the focus is in
   `tests/cri/e2e.sh`), the serial specs of the OOM scores and the swap specs of
-  NodeConformance (`serial`; swap runs with `NoSwap`: the specs that restart the
-  kubelet through systemd, for pod conditions, huge pages and `LimitedSwap`, are
-  skipped), and the user namespace specs with a `kubelet` user that has a
-  subuid range (`userns`).  Each group has its skip file (`tests/cri/node-e2e-features-skip.txt`
+  NodeConformance (`serial`; swap runs with `NoSwap` and with `LimitedSwap`; the huge page specs, which reserve
+  huge pages on the host, are skipped), and the user namespace specs with a `kubelet` user that has a
+  subuid range (`userns`).  `node-e2e-alpha` is CRI-O's `-alpha-features` job: the specs
+  of the feature gates that are off by default (the pod level resources and their
+  resize, `ContainerStopSignals`, `KubeletPSI`, `CRIListStreaming`, `EmptyDirVolumeMode`,
+  the resize of memory backed volumes) with the kubelet started with those gates.  The specs
+  that restart the kubelet (a configuration the suite changes, `LimitedSwap`, pod conditions)
+  work because the suite finds `systemd-run` and `systemctl` of a shim that keeps the
+  kubelet as a unit of its own (`tests/cri/systemd-shim`: no systemd runs in the namespace
+  of a step).  Each group has its skip file (`tests/cri/node-e2e-features-skip.txt`
   and so on), with the reason of every spec it skips.  `make cri-e2e
   CRI_E2E_ARGS="--only node-e2e-features"` runs one.  Only one node step runs
   on a host at a time (a lock in `/run`).
