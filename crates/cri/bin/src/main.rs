@@ -63,6 +63,23 @@ struct Args {
     /// server: only a client whose certificate one of them signed is served
     #[arg(long, requires = "stream_tls_cert")]
     stream_tls_ca: Option<PathBuf>,
+    /// The address to serve `GET /metrics` on (the calls of the CRI by RPC
+    /// and code, and how long they took, in the text format of Prometheus);
+    /// without it there are no metrics and no listener
+    #[arg(long, value_name = "ADDRESS")]
+    metrics_address: Option<String>,
+    /// A group of the metrics `ListPodSandboxMetrics` gives, as CRI-O's
+    /// `included_pod_metrics` (`cpu`, `memory`, `network`, `disk`, `diskIO`,
+    /// `process`, `oom`, `hugetlb`, `pressure`, `spec`; repeat for more);
+    /// without any, all of them
+    #[arg(long = "included-pod-metrics", value_name = "GROUP")]
+    included_pod_metrics: Vec<String>,
+    /// Send a trace of every call to the OTLP collector at this address (an
+    /// IP address and a port, plain HTTP, `POST /v1/traces` with JSON), as a
+    /// child of the span the kubelet's `traceparent` names; without it no
+    /// trace is made and nothing connects
+    #[arg(long, value_name = "IP:PORT")]
+    tracing_endpoint: Option<std::net::SocketAddr>,
     /// Seconds after which a port-forward session with no connection open is
     /// closed (0: never)
     #[arg(long, default_value_t = 1800)]
@@ -239,6 +256,15 @@ fn main() -> anyhow::Result<()> {
     let tcp = std::net::TcpListener::bind(&args.stream_address)?;
     tcp.set_nonblocking(true)?;
     let stream_addr = tcp.local_addr()?.to_string();
+    let metrics = match &args.metrics_address {
+        Some(address) => {
+            let l = std::net::TcpListener::bind(address)
+                .map_err(|e| anyhow::anyhow!("--metrics-address {address}: {e}"))?;
+            l.set_nonblocking(true)?;
+            Some(l)
+        }
+        None => None,
+    };
     let stream_tls = match (&args.stream_tls_cert, &args.stream_tls_key) {
         (Some(cert), Some(key)) => Some(
             velarx_cri::tls::acceptor(cert, key, args.stream_tls_ca.as_deref())
@@ -259,6 +285,9 @@ fn main() -> anyhow::Result<()> {
     };
     if let Some(c) = engine.checkpoints() {
         c.grant(&mut reach);
+    }
+    if let Some(address) = args.tracing_endpoint {
+        reach.connect_tcp.push(address.port());
     }
     // (the configuration of the plugins, when there is a directory of it)
     if !args.no_nri && args.nri_plugin_config_dir.is_dir() {
@@ -289,6 +318,8 @@ fn main() -> anyhow::Result<()> {
     let pod_network = args.pod_network;
     let sandbox_image = args.sandbox_image;
     let pinned_images = args.pinned_images;
+    let included_pod_metrics = args.included_pod_metrics;
+    let tracing_endpoint = args.tracing_endpoint;
     let engine_gone = engine.engine_gone();
     let idle_timeout = std::time::Duration::from_secs(args.stream_idle_timeout);
     tokio::runtime::Builder::new_multi_thread()
@@ -305,10 +336,27 @@ fn main() -> anyhow::Result<()> {
                 })
                 .serve(tokio::net::TcpListener::from_std(tcp)?, stream_tls.clone()),
             );
+            let metrics = match metrics {
+                Some(l) => {
+                    let m = Arc::new(velarx_cri::metrics::Metrics::default());
+                    tokio::spawn(velarx_cri::metrics::serve(
+                        tokio::net::TcpListener::from_std(l)?,
+                        m.clone(),
+                    ));
+                    Some(m)
+                }
+                None => None,
+            };
+            let tracer = tracing_endpoint.map(|a| Arc::new(velarx_cri::tracing::Tracer::start(a)));
+            let observe = velarx_cri::server::Observe {
+                metrics,
+                tracer,
+            };
             let mut cri = Cri::new(engine.clone(), sessions, stream_addr)
                 .with_pod_network(&pod_network)
                 .with_sandbox_image(&sandbox_image)
-                .with_pinned_images(pinned_images);
+                .with_pinned_images(pinned_images)
+                .with_included_pod_metrics(included_pod_metrics);
             if stream_tls.is_some() {
                 cri = cri.with_stream_tls();
             }
@@ -341,7 +389,7 @@ fn main() -> anyhow::Result<()> {
                 velarx_cri::peer::trusted_incoming(tokio::net::UnixListener::from_std(uds)?);
             let routes = tonic::service::Routes::new(cri.runtime_server())
                 .add_service(cri.image_server());
-            let served = velarx_cri::server::serve(routes, incoming, async {
+            let served = velarx_cri::server::serve(routes, observe, incoming, async {
                 let mut term =
                     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                         .inspect_err(|e| tracing::warn!("cannot handle SIGTERM: {e}"))

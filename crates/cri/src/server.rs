@@ -12,11 +12,22 @@ use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use std::convert::Infallible;
 use std::future::Future;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tonic::body::BoxBody;
 use tonic::codegen::Service;
 use tonic::service::Routes;
 use tonic::Status;
+
+use crate::metrics::{operation_of, Metrics};
+use crate::tracing::Tracer;
+
+/// What looks at the calls: the counts and the spans, either or none.
+#[derive(Clone, Default)]
+pub struct Observe {
+    pub metrics: Option<Arc<Metrics>>,
+    pub tracer: Option<Arc<Tracer>>,
+}
 
 /// The time a call may take, from its `grpc-timeout` header: one to eight
 /// digits and a unit (`H`, `M`, `S`, `m`, `u`, `n`), as the gRPC protocol
@@ -43,8 +54,35 @@ pub fn deadline(headers: &hyper::HeaderMap) -> Result<Option<Duration>, Status> 
     }))
 }
 
+/// The gRPC code of an answer: the header of a call that failed before its
+/// body (a unary call has no other way to fail), else the call went well.
+fn code_of(answer: &Response<BoxBody>) -> tonic::Code {
+    answer
+        .headers()
+        .get("grpc-status")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i32>().ok())
+        .map_or(tonic::Code::Ok, tonic::Code::from_i32)
+}
+
+/// One call: `routes` answer it, or its deadline does; `observe` counts and traces it.
+async fn call(routes: Routes, observe: Observe, req: Request<Incoming>) -> Response<BoxBody> {
+    let started = Instant::now();
+    let path = req.uri().path().to_string();
+    let span = observe.tracer.as_ref().and_then(|t| t.begin(req.headers()));
+    let answer = answer(routes, req).await;
+    let code = code_of(&answer);
+    if let Some(m) = &observe.metrics {
+        m.record(operation_of(&path), code, started.elapsed().as_secs_f64());
+    }
+    if let (Some(t), Some(span)) = (&observe.tracer, span) {
+        t.end(span, &path, code);
+    }
+    answer
+}
+
 /// One call: `routes` answer it, or its deadline does.
-async fn call(mut routes: Routes, req: Request<Incoming>) -> Response<BoxBody> {
+async fn answer(mut routes: Routes, req: Request<Incoming>) -> Response<BoxBody> {
     let limit = match deadline(req.headers()) {
         Ok(d) => d,
         Err(status) => return status.into_http(),
@@ -65,8 +103,12 @@ async fn call(mut routes: Routes, req: Request<Incoming>) -> Response<BoxBody> {
 /// Serve `routes` on the connections of `incoming` until `shutdown`; then no
 /// connection is accepted, the open ones end once their calls are answered,
 /// and this returns when they all have.
-pub async fn serve<S, IO>(routes: Routes, incoming: S, shutdown: impl Future<Output = ()>)
-where
+pub async fn serve<S, IO>(
+    routes: Routes,
+    observe: Observe,
+    incoming: S,
+    shutdown: impl Future<Output = ()>,
+) where
     S: Stream<Item = std::io::Result<IO>>,
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -98,11 +140,12 @@ where
             },
         };
         let routes = routes.clone();
+        let observe = observe.clone();
         let mut stopped = stopped.clone();
         tokio::spawn(async move {
             let svc = hyper::service::service_fn(move |req| {
-                let routes = routes.clone();
-                async move { Ok::<_, Infallible>(call(routes, req).await) }
+                let (routes, observe) = (routes.clone(), observe.clone());
+                async move { Ok::<_, Infallible>(call(routes, observe, req).await) }
             });
             let conn = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
                 .serve_connection(TokioIo::new(io), svc);

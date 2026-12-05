@@ -75,11 +75,13 @@ TOML
         printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$r"
     done > "$XDG_CONFIG_HOME/velarx/registries.conf"
     export VELARX_REGISTRIES_CONF=${VELARX_REGISTRIES_CONF:-$XDG_CONFIG_HOME/velarx/registries.conf}
+    METRICS_PORT=$(free_port)
+    export METRICS_PORT
     # the engine of the test (root does not read $XDG_CONFIG_HOME: told); the
     # frontend talks to its socket and starts nothing
     e2e_start_daemon
     "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
-        --pinned-image "*/${IMAGE##*/}" > "$WORKDIR/cri.log" 2>&1 3>&- &
+        --pinned-image "*/${IMAGE##*/}" --metrics-address "127.0.0.1:$METRICS_PORT" > "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
     export CRI_PID
@@ -114,6 +116,13 @@ teardown_file () {
 
 @test "the version of the runtime" {
     check_match "version" "RuntimeName: +velarx" "$(cc version)"
+}
+
+@test "the metrics count the calls by RPC and code" {
+    cc version > /dev/null
+    check_match "a call of the CRI" 'velarx_cri_calls_total{operation="Version",code="Ok"} [1-9]' \
+        "$(curl -s "http://127.0.0.1:$METRICS_PORT/metrics")"
+    check "another path is a 404" 404 "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$METRICS_PORT/other")"
 }
 
 @test "the frontend is confined" {

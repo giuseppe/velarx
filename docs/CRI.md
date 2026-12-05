@@ -65,6 +65,26 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   image whose name, digest or id matches the pattern (`*`, `?`, `[a-z]`; a
   name is matched whole, so `registry.k8s.io/*` or `*pause*`) is reported as
   pinned and the kubelet's image garbage collection leaves it.
+* `--metrics-address ADDRESS` serves `GET /metrics` (Prometheus text format) there:
+  `velarx_cri_calls_total{operation,code}` counts the calls of the CRI by RPC
+  and gRPC code, and `velarx_cri_call_duration_seconds` is the histogram of the
+  time to the start of the answer.  Without it nothing listens.  CRI-O's other
+  metrics (image pulls by size, OOMs, the engine's own) are not there.
+* `--included-pod-metrics GROUP` (repeat for more) limits the metrics of
+  `ListPodSandboxMetrics` and `ListMetricDescriptors` to the groups CRI-O's
+  `included_pod_metrics` names (`cpu`, `memory`, `network`, `disk`, `diskIO`,
+  `process`, `oom`, `hugetlb`, `pressure`, `spec`; the group is the word after
+  `container_` of cAdvisor's name); without it all are given.
+* `--tracing-endpoint IP:PORT` sends a trace of every call to an OTLP collector
+  (plain HTTP, `POST /v1/traces`, JSON): one span per call, a child of the span
+  of the `traceparent` header the kubelet sends (KubeletTracing); a call the
+  caller says is not sampled leaves none.  Spans go in batches (128, or every
+  5 seconds); a collector that cannot be reached loses the batch, the CRI is not
+  slowed.  There is no OpenTelemetry library: the JSON is written by hand and
+  posted over a plain TCP connection, so the binary grows by about one source
+  file and no dependency; a collector by name or over TLS is not supported (the
+  address is an IP, the filter of the process lets it connect to that port
+  only).
 * `/var/lib/kubelet/checkpoints` has to exist for checkpoints.
 * The pod network is the engine's default (a bridge network) unless
   `--pod-network cni:` is given (below).

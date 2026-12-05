@@ -1319,6 +1319,30 @@ pub fn swap_usage_of(usage: u64, limit: u64, ts: i64) -> cri::SwapUsage {
     }
 }
 
+/// Whether the metric `name` (`container_GROUP_...`, cAdvisor's) is in a
+/// group of `--included-pod-metrics`: none given means all.  The groups are
+/// CRI-O's: `disk` is `fs`, `diskIO` is `blkio`, `process` is `processes`;
+/// the others are the word after `container_` (`cpu`, `memory`, `network`,
+/// `oom`, `hugetlb`, `pressure`, `spec`, ...).
+pub fn metric_included(name: &str, groups: &[String]) -> bool {
+    if groups.is_empty() {
+        return true;
+    }
+    let group = name
+        .strip_prefix("container_")
+        .and_then(|n| n.split('_').next())
+        .unwrap_or(name);
+    groups.iter().any(|g| {
+        group
+            == match g.as_str() {
+                "disk" => "fs",
+                "diskIO" => "blkio",
+                "process" => "processes",
+                other => other,
+            }
+    })
+}
+
 pub fn metric_descriptor_of(d: &MetricDescriptor) -> cri::MetricDescriptor {
     cri::MetricDescriptor {
         name: d.name.clone(),
@@ -2290,6 +2314,25 @@ mod tests {
         for miss in ["registry.k8s.io/pause", "docker.io/*", ""] {
             assert!(!image_of(&image, &with(miss)).pinned, "{miss}");
         }
+    }
+
+    #[test]
+    fn the_metrics_of_the_included_groups_are_given() {
+        let groups = |g: &[&str]| g.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(metric_included("container_cpu_usage_seconds_total", &[]));
+        let some = groups(&["cpu", "disk", "process"]);
+        assert!(metric_included("container_cpu_usage_seconds_total", &some));
+        assert!(metric_included("container_fs_usage_bytes", &some));
+        assert!(metric_included("container_processes", &some));
+        assert!(!metric_included("container_memory_usage_bytes", &some));
+        assert!(!metric_included(
+            "container_blkio_device_usage_total",
+            &some
+        ));
+        assert!(metric_included(
+            "container_blkio_device_usage_total",
+            &groups(&["diskIO"])
+        ));
     }
 
     #[test]

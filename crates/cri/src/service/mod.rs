@@ -34,6 +34,9 @@ pub struct Cri<E: Engine> {
     /// The patterns of the images the kubelet's garbage collection leaves
     /// (`--pinned-image`)
     pub(crate) pinned_images: Vec<String>,
+    /// The groups of pod metrics `ListPodSandboxMetrics` and
+    /// `ListMetricDescriptors` give (`--included-pod-metrics`); none: all
+    pub(crate) included_pod_metrics: Vec<String>,
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
@@ -55,6 +58,7 @@ impl<E: Engine> Cri<E> {
             pod_network: String::new(),
             sandbox_image: String::new(),
             pinned_images: Vec::new(),
+            included_pod_metrics: Vec::new(),
             pod_cidr: Mutex::default(),
             controllers: tokio::sync::OnceCell::new(),
             engine_infra_image: tokio::sync::OnceCell::new(),
@@ -89,6 +93,14 @@ impl<E: Engine> Cri<E> {
     /// when it is missing).
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
+        self
+    }
+
+    /// Only the metrics of the GROUPS (CRI-O's `included_pod_metrics`: `cpu`,
+    /// `memory`, `network`, `disk`, `diskIO`, `process`, `oom`, `hugetlb`,
+    /// `pressure`, `spec`, ...) are given as pod metrics.
+    pub fn with_included_pod_metrics(mut self, groups: Vec<String>) -> Self {
+        self.included_pod_metrics = groups;
         self
     }
 

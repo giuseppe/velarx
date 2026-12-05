@@ -78,9 +78,14 @@ async fn deadlines_are_grpc_answers() {
     let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
     let routes = tonic::service::Routes::new(cri.runtime_server()).add_service(cri.image_server());
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(velarx_cri::server::serve(routes, incoming, async {
-        let _ = stopped.await;
-    }));
+    let server = tokio::spawn(velarx_cri::server::serve(
+        routes,
+        Default::default(),
+        incoming,
+        async {
+            let _ = stopped.await;
+        },
+    ));
 
     let a = call(
         &sock,
@@ -127,4 +132,122 @@ async fn deadlines_are_grpc_answers() {
         .await
         .expect("the server ends")
         .unwrap();
+}
+
+#[tokio::test]
+async fn the_calls_are_counted_by_rpc_and_code() {
+    let (mock, cri) = Mock::cri();
+    mock.st.lock().unwrap().start_gate = Some(Arc::new(tokio::sync::Notify::new()));
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("cri.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    let routes = tonic::service::Routes::new(cri.runtime_server()).add_service(cri.image_server());
+    let metrics = Arc::new(velarx_cri::metrics::Metrics::default());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(velarx_cri::server::serve(
+        routes,
+        velarx_cri::server::Observe {
+            metrics: Some(metrics.clone()),
+            tracer: None,
+        },
+        incoming,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    call(
+        &sock,
+        "runtime.v1.RuntimeService/Version",
+        VersionRequest::default(),
+        None,
+    )
+    .await;
+    // (a call that is not answered in its deadline)
+    let run = RunPodSandboxRequest {
+        config: Some(sandbox_config()),
+        runtime_handler: String::new(),
+    };
+    call(
+        &sock,
+        "runtime.v1.RuntimeService/RunPodSandbox",
+        run,
+        Some("50m"),
+    )
+    .await;
+    let text = metrics.render();
+    for line in [
+        r#"velarx_cri_calls_total{operation="Version",code="Ok"} 1"#,
+        r#"velarx_cri_calls_total{operation="RunPodSandbox",code="DeadlineExceeded"} 1"#,
+        r#"velarx_cri_call_duration_seconds_count{operation="Version"} 1"#,
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
+    let _ = stop.send(());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_call_is_a_span_sent_to_the_collector() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let collector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tracer = velarx_cri::tracing::Tracer::start_every(
+        collector.local_addr().unwrap(),
+        Duration::from_millis(20),
+    );
+    let (_mock, cri) = Mock::cri();
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("cri.sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+    let routes = tonic::service::Routes::new(cri.runtime_server()).add_service(cri.image_server());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(velarx_cri::server::serve(
+        routes,
+        velarx_cri::server::Observe {
+            metrics: None,
+            tracer: Some(Arc::new(tracer)),
+        },
+        incoming,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    call(
+        &sock,
+        "runtime.v1.RuntimeService/Version",
+        VersionRequest::default(),
+        None,
+    )
+    .await;
+    let (mut conn, _) = collector.accept().await.unwrap();
+    let mut request = Vec::new();
+    // (the request ends with its body: Content-Length is read from the head)
+    let mut buf = [0u8; 4096];
+    let body = loop {
+        let n = conn.read(&mut buf).await.unwrap();
+        request.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&request).to_string();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let len: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            if body.len() >= len {
+                assert!(head.starts_with("POST /v1/traces HTTP/1.1"), "{head}");
+                break body.to_string();
+            }
+        }
+    };
+    conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+        .await
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let span = &doc["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["name"], "runtime.v1.RuntimeService/Version");
+    assert_eq!(span["status"]["code"], 1);
+    let _ = stop.send(());
+    server.await.unwrap();
 }

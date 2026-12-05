@@ -293,7 +293,17 @@ impl<E: Engine> Cri<E> {
             .map_err(status)?
             .iter()
             .filter(|p| ours.contains(&p.id))
-            .map(|p| pod_metrics_of(p, &descriptors))
+            .map(|p| {
+                let mut m = pod_metrics_of(p, &descriptors);
+                let keep = |m: &mut Vec<Metric>| {
+                    m.retain(|x| metric_included(&x.name, &self.included_pod_metrics));
+                };
+                keep(&mut m.metrics);
+                m.container_metrics
+                    .iter_mut()
+                    .for_each(|c| keep(&mut c.metrics));
+                m
+            })
             .collect())
     }
 
@@ -1544,7 +1554,11 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
     ) -> Result<Response<ListMetricDescriptorsResponse>, Status> {
         let descriptors = self.engine.metric_descriptors().await.map_err(status)?;
         Ok(Response::new(ListMetricDescriptorsResponse {
-            descriptors: descriptors.iter().map(metric_descriptor_of).collect(),
+            descriptors: descriptors
+                .iter()
+                .filter(|d| metric_included(&d.name, &self.included_pod_metrics))
+                .map(metric_descriptor_of)
+                .collect(),
         }))
     }
 
