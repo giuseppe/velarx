@@ -172,6 +172,15 @@ fn stamp(sec: i64, nsec: i64) -> Timestamps {
     }
 }
 
+/// Give the file `fd` to `uid` and `gid`.
+fn set_owner(fd: impl AsFd, uid: u32, gid: u32) -> io::Result<()> {
+    Ok(fchown(
+        fd,
+        Some(Uid::from_raw_unchecked(uid)),
+        Some(Gid::from_raw_unchecked(gid)),
+    )?)
+}
+
 /// The components of a clean path (`/a/b` or `a/b`).
 fn parts(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|c| !c.is_empty() && *c != ".")
@@ -392,21 +401,13 @@ impl Dest<'_> {
             let (next, created) = self.open_dir(cur.as_fd(), OsStr::new(c), 0o755)?;
             if created {
                 if let Some(p) = self.job.parents.iter().find(|p| p.path == so_far) {
-                    fchown(
-                        &next,
-                        Some(Uid::from_raw_unchecked(p.uid)),
-                        Some(Gid::from_raw_unchecked(p.gid)),
-                    )?;
+                    set_owner(&next, p.uid, p.gid)?;
                     fchmod(&next, Mode::from_raw_mode(p.mode & 0o7777))?;
                     self.created.push((so_far.clone(), p.mtime));
                 } else if let Some((uid, gid)) = self.job.chown {
                     // (a directory the image lacks gets the owner of
                     // `--chown`, not its mode, as buildah's)
-                    fchown(
-                        &next,
-                        Some(Uid::from_raw_unchecked(uid)),
-                        Some(Gid::from_raw_unchecked(gid)),
-                    )?;
+                    set_owner(&next, uid, gid)?;
                 }
             }
             cur = next;
@@ -417,11 +418,7 @@ impl Dest<'_> {
     /// The owner, mode and times of a node created by a copy.
     fn finish(&self, fd: BorrowedFd<'_>, st: &Stat, owner: Option<(u32, u32)>) -> io::Result<()> {
         if let Some((uid, gid)) = self.job.chown.or(owner) {
-            fchown(
-                fd,
-                Some(Uid::from_raw_unchecked(uid)),
-                Some(Gid::from_raw_unchecked(gid)),
-            )?;
+            set_owner(fd, uid, gid)?;
         }
         // After the owner: a chown drops the set-id bits.
         let mode = self.job.chmod.unwrap_or(st.st_mode & 0o7777);

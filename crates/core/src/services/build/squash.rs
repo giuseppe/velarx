@@ -214,14 +214,7 @@ impl Visit for Merge<'_> {
 
 /// Merge the upper directory `src` into `dst`.
 pub fn merge(src: &Path, dst: &Path, walk: &dirtar::Options) -> io::Result<()> {
-    let open = |p: &Path| -> io::Result<OwnedFd> {
-        Ok(openat(
-            rustix::fs::CWD,
-            p,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?)
-    };
+    let open = |p: &Path| open_dir(rustix::fs::CWD, p.as_os_str());
     let (s, d) = (open(src)?, open(dst)?);
     let st = fstat(&s)?;
     Walk {
