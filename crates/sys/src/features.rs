@@ -115,6 +115,7 @@ pub fn check(what: &str, path: &Path, needs: &[Feature]) -> io::Result<()> {
             ),
         )
     };
+    let refused = |f: Feature, e: Errno| if f.lacks(e) { missing(f, e) } else { failed(e) };
     let dir = rustix::fs::open(
         at,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -146,10 +147,7 @@ pub fn check(what: &str, path: &Path, needs: &[Feature]) -> io::Result<()> {
             if file.is_some() {
                 let _ = rustix::fs::unlinkat(&dir, OsStr::from_bytes(&name), AtFlags::empty());
             }
-            return Err(match Feature::ExclusiveCreate.lacks(e) {
-                true => missing(Feature::ExclusiveCreate, e),
-                false => failed(e),
-            });
+            return Err(refused(Feature::ExclusiveCreate, e));
         }
         (Ok(()), None) => unreachable!("a file made"),
     };
@@ -196,10 +194,7 @@ pub fn check(what: &str, path: &Path, needs: &[Feature]) -> io::Result<()> {
             },
         };
         if let Err(e) = r {
-            return Err(match feature.lacks(e) {
-                true => missing(feature, e),
-                false => failed(e),
-            });
+            return Err(refused(feature, e));
         }
     }
     drop(probe);

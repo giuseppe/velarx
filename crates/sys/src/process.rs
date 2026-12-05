@@ -131,10 +131,7 @@ pub fn fork_async_signal_safe(child: impl FnOnce(&InChild) -> i32) -> io::Result
 /// thread and may do anything, and its result is the code the process ends
 /// with (no destructor runs).  The pid of the child.
 pub fn fork_beside_idle_threads(child: impl FnOnce(&InChild) -> i32) -> io::Result<i32> {
-    match fork_now()? {
-        Fork::Child(token) => exit_now(child(&token)),
-        Fork::Parent(pid) => Ok(pid),
-    }
+    fork_async_signal_safe(child)
 }
 
 /// End this process at once (`_exit`): no destructor runs, nothing is
@@ -226,31 +223,11 @@ pub fn kill(pid: i32, signum: i32) -> io::Result<()> {
 /// sandboxes, whose forks are refused by the filter or whose children only
 /// make system calls: `body` must not rely on locks or the allocator of a
 /// process with other threads.
-pub fn fork_status(body: impl FnOnce() -> i32) -> std::io::Result<i32> {
-    // SAFETY: the child runs `body` and `_exit`s; it never returns into the
-    // caller, and the calls of the self-tests it makes are system calls.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(std::io::Error::last_os_error());
+pub fn fork_status(body: impl FnOnce() -> i32) -> io::Result<i32> {
+    match fork_now()? {
+        Fork::Child(_) => exit_now(body()),
+        Fork::Parent(pid) => wait_exit_code(pid),
     }
-    if pid == 0 {
-        let code = body();
-        // SAFETY: _exit ends the child at once, running nothing of the parent.
-        unsafe { libc::_exit(code) };
-    }
-    let mut status = 0;
-    // SAFETY: waitpid on the child made above, into a local integer.
-    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted {
-            return Err(e);
-        }
-    }
-    Ok(if libc::WIFEXITED(status) {
-        libc::WEXITSTATUS(status)
-    } else {
-        128 + libc::WTERMSIG(status)
-    })
 }
 
 /// `execve(path)` with no arguments and no environment, for a sandbox that
@@ -269,6 +246,16 @@ pub fn try_exec(path: &CStr) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forked_status_is_the_exit_code_or_128_and_the_signal() {
+        assert_eq!(fork_status(|| 7).unwrap(), 7);
+        let by_signal = fork_status(|| {
+            kill(std::process::id() as i32, libc::SIGKILL).ok();
+            0
+        });
+        assert_eq!(by_signal.unwrap(), 128 + libc::SIGKILL);
+    }
 
     #[test]
     fn a_process_with_a_second_thread_does_not_fork_one() {

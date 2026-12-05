@@ -53,12 +53,15 @@ fn timestamp() -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let Some(tm) = velarx_sys::ffi::local_time() else {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let Some(tm) = velarx_sys::time::local_time(now) else {
         return "Jan  1 00:00:00".to_string();
     };
     format!(
         "{} {:2} {:02}:{:02}:{:02}",
-        MONTHS[tm.month.clamp(0, 11) as usize],
+        MONTHS[(tm.month - 1).clamp(0, 11) as usize],
         tm.day,
         tm.hour,
         tm.minute,
@@ -177,6 +180,14 @@ impl SyslogWriter {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixDatagram;
+
+    #[test]
+    fn the_timestamp_is_the_syslog_one() {
+        let t = timestamp();
+        let b = t.as_bytes();
+        assert_eq!(b.len(), 15, "{t}");
+        assert!(b[0].is_ascii_uppercase() && b[3] == b' ' && b[9] == b':' && b[12] == b':');
+    }
 
     fn recv(sock: &UnixDatagram) -> String {
         let mut buf = vec![0u8; 2 * MAX_LINE];

@@ -14,37 +14,39 @@ pub fn ignore(signum: i32) {
     }
 }
 
-/// Block the signals `signals` in this thread (and the threads it starts).
-pub fn block(signals: &[i32]) -> io::Result<()> {
+/// The set of the signals `signals`.
+fn sigset(signals: &[i32]) -> libc::sigset_t {
     // SAFETY: an all-zero sigset_t is valid storage for sigemptyset to
-    // initialise, and sigaddset/pthread_sigmask only read it.
+    // initialise, and sigaddset only writes to it.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         for &s in signals {
             libc::sigaddset(&mut set, s);
         }
-        if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        set
+    }
+}
+
+/// Change the mask of this thread by `signals`: `how` is `SIG_BLOCK` or
+/// `SIG_UNBLOCK`.
+fn change_mask(how: i32, signals: &[i32]) -> io::Result<()> {
+    let set = sigset(signals);
+    // SAFETY: pthread_sigmask only reads `set`.
+    if unsafe { libc::pthread_sigmask(how, &set, std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
+/// Block the signals `signals` in this thread (and the threads it starts).
+pub fn block(signals: &[i32]) -> io::Result<()> {
+    change_mask(libc::SIG_BLOCK, signals)
+}
+
 /// Unblock the signals `signals` in this thread.
 pub fn unblock(signals: &[i32]) -> io::Result<()> {
-    // SAFETY: as in `block`.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for &s in signals {
-            libc::sigaddset(&mut set, s);
-        }
-        if libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
+    change_mask(libc::SIG_UNBLOCK, signals)
 }
 
 /// Put the default disposition back for the signal `signum` (`SIG_DFL`).
@@ -139,17 +141,12 @@ impl SignalGuard {
     /// Block `signals` for the process.  With no signals there is no
     /// descriptor.
     pub fn new(signals: &[i32]) -> io::Result<Self> {
+        let set = sigset(signals);
         // SAFETY: sigset_t is plain data, initialised by sigemptyset below.
-        let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
-        // SAFETY: as above.
         let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
         // SAFETY: `set` and `old` are valid sigset_t for these calls; the
         // new descriptor is owned by nothing else.
         unsafe {
-            libc::sigemptyset(&mut set);
-            for &s in signals {
-                libc::sigaddset(&mut set, s);
-            }
             libc::sigemptyset(&mut old);
             if libc::sigprocmask(libc::SIG_BLOCK, &set, &mut old) != 0 {
                 return Err(io::Error::last_os_error());
