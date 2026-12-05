@@ -466,12 +466,18 @@ impl SecretStore {
             .await;
         if let Err(e) = inserted {
             let _ = self.driver_delete(&driver, &id).await;
-            // a concurrent create of the same name (a replace that lost to
-            // another one has the error of the database)
-            return match self.lookup_exact(name).await {
-                Ok(Some(_)) if old.is_none() => Err(SecretError::AlreadyExists(name.to_string())),
-                _ => Err(db_err(e)),
-            };
+            // the loser of a race for the name (the index of the names
+            // decided it)
+            let lost = matches!(
+                &e,
+                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(f, _))
+                    if f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            );
+            return Err(if lost {
+                SecretError::AlreadyExists(name.to_string())
+            } else {
+                db_err(e)
+            });
         }
         if let Some(o) = old {
             let delete = async {
@@ -837,6 +843,47 @@ mod tests {
             ..Default::default()
         };
         assert!(s.create("sec", both, b"x").await.is_err());
+    }
+
+    /// Two replaces of one name that both read the old secret: the one that
+    /// commits second is told the name is taken, not the error of the index.
+    #[tokio::test]
+    async fn the_loser_of_two_replaces_is_told_the_name_is_taken() {
+        let (s, d) = store().await;
+        s.create("sec", CreateSecretOptions::default(), b"old")
+            .await
+            .unwrap();
+        let dir = d.path().join("shell");
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.display();
+        // (the store takes its time: both have read the old secret by then)
+        let opts = HashMap::from([
+            ("list".to_string(), format!("ls {p}")),
+            ("lookup".to_string(), format!("cat {p}/$SECRET_ID")),
+            (
+                "store".to_string(),
+                format!("sleep 0.5; cat > {p}/$SECRET_ID"),
+            ),
+            ("delete".to_string(), format!("rm {p}/$SECRET_ID")),
+        ]);
+        let replace = || CreateSecretOptions {
+            driver: Some("shell".into()),
+            driver_opts: opts.clone(),
+            replace: true,
+            ..Default::default()
+        };
+        let (a, b) = tokio::join!(
+            s.create("sec", replace(), b"one"),
+            s.create("sec", replace(), b"two")
+        );
+        let (won, lost) = if a.is_ok() { (a, b) } else { (b, a) };
+        won.unwrap();
+        assert!(
+            matches!(&lost, Err(SecretError::AlreadyExists(n)) if n == "sec"),
+            "{lost:?}"
+        );
+        assert_eq!(s.list().await.unwrap().len(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
     #[tokio::test]
