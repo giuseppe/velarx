@@ -1396,16 +1396,6 @@ impl ImageService {
         progress_tx: mpsc::Sender<TransferProgress>,
         start: std::time::Instant,
     ) -> ImageResult<PullResult> {
-        self.install_with(net, incoming, progress_tx, start).await
-    }
-
-    async fn install_with(
-        &self,
-        net: Net,
-        incoming: Incoming,
-        progress_tx: mpsc::Sender<TransferProgress>,
-        start: std::time::Instant,
-    ) -> ImageResult<PullResult> {
         let Incoming {
             mut manifest,
             mut manifest_bytes,

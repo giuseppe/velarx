@@ -11,7 +11,7 @@ use velarx_db::ManifestListRecord;
 use velarx_registry::target::{select_platform, Platform};
 use velarx_types::transport::ImageLocation;
 
-pub const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 /// The largest number of instances of a list.
 const MAX_INSTANCES: usize = 1000;

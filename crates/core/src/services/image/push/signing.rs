@@ -161,7 +161,13 @@ impl ImageService {
             )
             .map_err(|e| ImageError::Registry(format!("signing {digest}: {e}")))?;
         match &signing.sink {
-            Sink::Staging(base) => write_staged(base, &text, &signature),
+            // (the first `signature-N` of the digest that is not in the
+            // storage `base`, a `file:` URL of the repository)
+            Sink::Staging(base) => {
+                let blob =
+                    velarx_signature::sigstore::Signature::Sigstore(signature.clone()).to_blob();
+                registries_d::write_lookaside(base, &text, &blob).map_err(ImageError::Registry)
+            }
             Sink::Attachments(mode) => {
                 if mode.writes_cosign_tag() {
                     self.attach(remote, digest, signature.clone()).await?;
@@ -423,13 +429,6 @@ impl ImageService {
         .await?;
         Ok(())
     }
-}
-
-/// Write `signature` as the first `signature-N` of `digest` that is not
-/// in the storage `base` (a `file:` URL of the repository).
-fn write_staged(base: &str, digest: &str, signature: &Sigstore) -> ImageResult<()> {
-    let blob = velarx_signature::sigstore::Signature::Sigstore(signature.clone()).to_blob();
-    registries_d::write_lookaside(base, digest, &blob).map_err(ImageError::Registry)
 }
 
 #[cfg(test)]

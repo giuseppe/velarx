@@ -631,7 +631,40 @@ impl ImageService {
         (urgency, told): (Urgency, &(dyn Fn(&str) + Send + Sync)),
     ) -> ImageResult<Walked> {
         let lease = self.layer_lease(key).await?;
-        let staged = self.stage_leased(key, files, (urgency, told)).await;
+        let staged = async {
+            let left = self.lacking(key, files).await?;
+            if left.is_empty() {
+                return Ok(Walked::default());
+            }
+            // (the layer is read after the filter: its staging goes when its
+            // last file is in the store)
+            let ctx = self.lazy_layer_ctx(key).await?;
+            let mut stale = false;
+            let staged = match self.lazy_walker((&ctx.walk, &ctx.manifest)).await {
+                Ok(walker) => {
+                    let staged = walker
+                        .stage_files(
+                            &key.file_stem(),
+                            &ctx.desc,
+                            (&ctx.toc, &ctx.toc_z),
+                            left,
+                            (urgency, told),
+                        )
+                        .await;
+                    stale = walker.stale();
+                    staged
+                }
+                Err(e) => Err(e),
+            };
+            if stale {
+                self.funnel.walkers.lock().await.remove(&ctx.walk);
+            }
+            if staged.is_err() {
+                self.reach_again(key, &ctx.walk).await;
+            }
+            staged
+        }
+        .await;
         drop(lease);
         self.prune_lease(key);
         staged
@@ -693,46 +726,6 @@ impl ImageService {
             }
         };
         staged.map(|_| lease)
-    }
-
-    /// [`Self::stage_batch`], with the lease of the layer held.
-    async fn stage_leased(
-        &self,
-        key: &LayerKey,
-        files: Vec<String>,
-        (urgency, told): (Urgency, &(dyn Fn(&str) + Send + Sync)),
-    ) -> ImageResult<Walked> {
-        let left = self.lacking(key, files).await?;
-        if left.is_empty() {
-            return Ok(Walked::default());
-        }
-        // (the layer is read after the filter: its staging goes when its
-        // last file is in the store)
-        let ctx = self.lazy_layer_ctx(key).await?;
-        let mut stale = false;
-        let staged = match self.lazy_walker((&ctx.walk, &ctx.manifest)).await {
-            Ok(walker) => {
-                let staged = walker
-                    .stage_files(
-                        &key.file_stem(),
-                        &ctx.desc,
-                        (&ctx.toc, &ctx.toc_z),
-                        left,
-                        (urgency, told),
-                    )
-                    .await;
-                stale = walker.stale();
-                staged
-            }
-            Err(e) => Err(e),
-        };
-        if stale {
-            self.funnel.walkers.lock().await.remove(&ctx.walk);
-        }
-        if staged.is_err() {
-            self.reach_again(key, &ctx.walk).await;
-        }
-        staged
     }
 
     /// A fetch of `key` failed: the next one reads the layer and opens the

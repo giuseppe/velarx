@@ -147,11 +147,6 @@ pub enum SignatureJudging {
     Require(&'static str),
 }
 
-/// The short id of `image` as it is shown (the digest of its config).
-fn shown_id(image: &velarx_db::ImageRecord) -> String {
-    image.config_digest.short()
-}
-
 impl ImageService {
     pub(super) fn registries_config(&self) -> ImageResult<RegistriesD> {
         RegistriesD::load_configured(self.pull_config.registries_d.as_deref())
@@ -425,7 +420,7 @@ impl ImageService {
             return Err(ImageError::Registry(format!(
                 "image {} has no name the signature policy can be applied to (it has no tag and was never pulled), and {because}",
                 // (the id as the image is shown, the digest of its config)
-                shown_id(image)
+                image.config_digest.short()
             )));
         }
         let mode = match judging {

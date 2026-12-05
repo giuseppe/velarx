@@ -81,14 +81,6 @@ pub struct TransportPush {
     pub destination: String,
 }
 
-impl PushOptions {
-    /// The image has no name of a registry at the destination: the pusher
-    /// of a path or of a transport names it by what it was given.
-    fn off_registry(&self) -> bool {
-        self.path.is_some() || self.transport.is_some()
-    }
-}
-
 /// A destination that is a path: what the client opened, and how it is
 /// written ([`velarx_content::dir_push`]).
 #[derive(Debug, Clone)]
@@ -291,11 +283,6 @@ impl ImageService {
         Ok(links)
     }
 
-    /// The pusher of the scheme `scheme` of `[[transports]]`.
-    fn transport_of(&self, scheme: &str) -> ImageResult<&velarx_config::TransportConfig> {
-        velarx_content::origin::transport_of(&self.transports, scheme)
-    }
-
     /// The walker of a push to `origin`: the helper sinks `names` (none:
     /// `[push] sinks`), each in its own scope in the engine's order, then the
     /// destination's own pusher, which gets the credentials the destination
@@ -377,7 +364,8 @@ impl ImageService {
                 // reaches a pusher)
                 velarx_types::transport::ImageLocation::external(&transport.destination)
                     .map_err(|e| ImageError::Invalid(e.to_string()))?;
-                let def = self.transport_of(&transport.scheme)?;
+                let def =
+                    velarx_content::origin::transport_of(&self.transports, &transport.scheme)?;
                 let end = velarx_content::list::connect_reach(&def.reach())
                     .await
                     .map_err(|e| {
@@ -864,7 +852,7 @@ impl ImageService {
             // (the name the destination text gives it, if it does)
             velarx_types::transport::ImageLocation::external_name(&transport.destination)
                 .unwrap_or_default()
-        } else if options.off_registry() {
+        } else if options.path.is_some() {
             // (a path names its image by what it was given: below)
             String::new()
         } else {

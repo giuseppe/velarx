@@ -36,7 +36,7 @@ pub struct Verified {
 }
 
 /// The digests an index names, to look for the indexes among them.
-pub fn index_entries(index: &str) -> Vec<Digest> {
+fn index_entries(index: &str) -> Vec<Digest> {
     serde_json::from_str::<serde_json::Value>(index)
         .ok()
         .and_then(|v| {
