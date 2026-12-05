@@ -225,12 +225,18 @@ pub async fn open_layer(
 ) -> DriverResult<StoredLayer> {
     StoredLayer::load_as(db, key, alg)
         .await
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                DriverError::missing(driver, Some(key), e, Remedy::PullAgain)
-            }
-            _ => DriverError::io(driver, e),
-        })
+        .map_err(|e| layer_error(driver, key, e))
+}
+
+/// A layer that is not there is `Missing` with the remedy of pulling
+/// again; any other failure is an I/O error.
+fn layer_error(driver: &str, key: &LayerKey, e: std::io::Error) -> DriverError {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            DriverError::missing(driver, Some(key), e, Remedy::PullAgain)
+        }
+        _ => DriverError::io(driver, e),
+    }
 }
 
 /// [`open_layer`] for the layer of an image, whose configuration gives the
@@ -245,12 +251,7 @@ pub async fn open_layer_expecting(
 ) -> DriverResult<StoredLayer> {
     StoredLayer::load_expecting(db, key, Some(expected.alg()), Some(expected))
         .await
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                DriverError::missing(driver, Some(key), e, Remedy::PullAgain)
-            }
-            _ => DriverError::io(driver, e),
-        })
+        .map_err(|e| layer_error(driver, key, e))
 }
 
 /// The tables of contents of `layers` as the engine's records have them: what
@@ -355,21 +356,12 @@ fn open_error(driver: &str, e: std::io::Error) -> DriverError {
 }
 
 fn not_found(driver: &str, key: &str) -> DriverError {
-    if Object::new(key, false).is_none() {
-        DriverError::missing(
-            driver,
-            None,
-            format!("`{}` is no key of an object", printable(key)),
-            Remedy::PullAgain,
-        )
+    let why = if Object::new(key, false).is_none() {
+        format!("`{}` is no key of an object", printable(key))
     } else {
-        DriverError::missing(
-            driver,
-            None,
-            format!("the object {key} is not in the store"),
-            Remedy::PullAgain,
-        )
-    }
+        format!("the object {key} is not in the store")
+    };
+    DriverError::missing(driver, None, why, Remedy::PullAgain)
 }
 
 /// The content of a file as a store holds it.

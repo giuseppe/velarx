@@ -178,12 +178,7 @@ impl Served {
         &self,
         f: impl FnOnce(&dyn StorageDriver) -> crate::DriverResult<T> + Send + 'static,
     ) -> Result<T, StorageError> {
-        self.claimed()?;
-        let driver = self.shared.driver.clone();
-        tokio::task::spawn_blocking(move || f(&*driver))
-            .await
-            .map_err(|e| failed(format!("the call stopped: {e}")))?
-            .map_err(StorageError::from)
+        self.retaining(move |shared, _| f(&*shared.driver)).await
     }
 
     /// `f` of the store (the driver, and what it keeps of its tenants) for the
@@ -196,7 +191,7 @@ impl Served {
         let shared = self.shared.clone();
         tokio::task::spawn_blocking(move || f(&shared, &tenant))
             .await
-            .map_err(|e| failed(format!("the call stopped: {e}")))?
+            .map_err(stopped)?
             .map_err(StorageError::from)
     }
 
@@ -212,9 +207,14 @@ impl Served {
         self.claimed()?;
         tokio::spawn(f(self.shared.driver.clone()))
             .await
-            .map_err(|e| failed(format!("the call stopped: {e}")))?
+            .map_err(stopped)?
             .map_err(StorageError::from)
     }
+}
+
+/// A call that stopped before it answered (it panicked or was cancelled).
+fn stopped(e: tokio::task::JoinError) -> StorageError {
+    failed(format!("the call stopped: {e}"))
 }
 
 /// A failure of the service itself (no error of the driver).
@@ -307,7 +307,7 @@ mod service {
             let named = tenant.clone();
             let generation = tokio::task::spawn_blocking(move || shared.tenants.claim(&named, uid))
                 .await
-                .map_err(|e| failed(format!("the call stopped: {e}")))?
+                .map_err(stopped)?
                 .map_err(|r| match r {
                     Refusal::Claimed(why) => refusal(FailureKind::Claimed, why),
                     Refusal::BadName(why) => bad(why),
@@ -348,7 +348,7 @@ mod service {
             let shared = self.shared.clone();
             let tenants = tokio::task::spawn_blocking(move || shared.tenants.status())
                 .await
-                .map_err(|e| failed(format!("the call stopped: {e}")))?
+                .map_err(stopped)?
                 .map_err(|e| failed(format!("the state of the store: {e}")))?;
             pairs.extend(tenants);
             Ok(Pairs::of(pairs))
@@ -549,7 +549,7 @@ mod service {
                 shared.leftovers(&tenant, recorded, grace, repair).await
             })
             .await
-            .map_err(|e| failed(format!("the call stopped: {e}")))??;
+            .map_err(stopped)??;
             Ok(found.into())
         }
 

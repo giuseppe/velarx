@@ -55,6 +55,15 @@ pub enum Failed {
     Answer(DriverError),
 }
 
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failed::Conn(m) => f.write_str(m),
+            Failed::Answer(e) => std::fmt::Display::fmt(e, f),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Head {
     #[serde(default)]
@@ -123,12 +132,8 @@ struct No {}
 /// Ask the store on `c` who it is: a store that speaks another version of
 /// the interface is refused, with both versions said.
 fn info(c: &mut Conn) -> std::io::Result<Info> {
-    let (info, _): (Info, _) = exchange(c, "the store", "GetInfo", &No {}, &[]).map_err(|e| {
-        std::io::Error::other(match e {
-            Failed::Conn(m) => m,
-            Failed::Answer(e) => e.to_string(),
-        })
-    })?;
+    let (info, _): (Info, _) = exchange(c, "the store", "GetInfo", &No {}, &[])
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
     if info.proto != PROTO {
         return Err(std::io::Error::other(format!(
             "the store {} speaks {INTERFACE} version {}, and this velarx speaks version {PROTO}",
@@ -277,12 +282,8 @@ impl Remote {
             Dial::Connect(control) => {
                 let mut control = control.lock().unwrap_or_else(|e| e.into_inner());
                 let (_, mut fds): (Opened, _) =
-                    exchange(&mut control, self.name(), "Connect", &No {}, &[]).map_err(
-                        |e| match e {
-                            Failed::Conn(m) => m,
-                            Failed::Answer(e) => e.to_string(),
-                        },
-                    )?;
+                    exchange(&mut control, self.name(), "Connect", &No {}, &[])
+                        .map_err(|e| e.to_string())?;
                 let fd = fds.pop().ok_or("Connect: no connection in the answer")?;
                 Ok(conn(UnixStream::from(fd)))
             }

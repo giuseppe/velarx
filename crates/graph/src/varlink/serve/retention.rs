@@ -69,11 +69,6 @@ fn files_of(keys: &[Key]) -> HashSet<String> {
         .collect()
 }
 
-/// The file keys of the names `names`.
-fn file_keys<'a>(names: impl Iterator<Item = &'a str>) -> Result<Vec<Key>, String> {
-    keys_of(FILE, names)
-}
-
 /// The objects of the directory `dir`, laid out as the objects of a store
 /// (`xx/yyyy...`): the keys a put names.
 fn put_files(dir: BorrowedFd<'_>) -> std::io::Result<Vec<Key>> {
@@ -99,6 +94,16 @@ impl Shared {
 
     fn state(&self, e: std::io::Error) -> DriverError {
         DriverError::storage(self.driver.name(), format!("the state of the store: {e}"))
+    }
+
+    /// The lock of what adds files, held until the guard is dropped.
+    fn lock_adding(&self) -> DriverResult<std::fs::File> {
+        self.tenants.shared().map_err(|e| self.state(e))
+    }
+
+    /// The lock of a claim and of what removes files.
+    fn lock_removing(&self) -> DriverResult<std::fs::File> {
+        self.tenants.exclusive().map_err(|e| self.state(e))
     }
 
     fn bad(&self, why: String) -> DriverError {
@@ -132,7 +137,7 @@ impl Shared {
         dir: BorrowedFd<'_>,
         layers: &[NewLayer],
     ) -> DriverResult<()> {
-        let _adding = self.tenants.shared().map_err(|e| self.state(e))?;
+        let _adding = self.lock_adding()?;
         let mut keys = put_files(dir).map_err(|e| self.io(e))?;
         for l in layers {
             keys.push(key(LAYER, &l.key.to_string()).map_err(|e| self.bad(e))?);
@@ -156,14 +161,14 @@ impl Shared {
 
     /// `f`, as what adds files to the store: no removal runs meanwhile.
     pub(super) fn adding<T>(&self, f: impl FnOnce() -> DriverResult<T>) -> DriverResult<T> {
-        let _adding = self.tenants.shared().map_err(|e| self.state(e))?;
+        let _adding = self.lock_adding()?;
         f()
     }
 
     /// The collection of `tenant`: what it keeps is `keep`, and the
     /// driver removes what no tenant keeps.
     pub(super) fn collect(&self, tenant: &str, keep: &Keep) -> DriverResult<Collected> {
-        let _removing = self.tenants.exclusive().map_err(|e| self.state(e))?;
+        let _removing = self.lock_removing()?;
         let (at, tenants) = self.tenants_with(tenant)?;
         let declared = core::declare_keep(&tenants[at], keep_keys(keep).map_err(|e| self.bad(e))?);
         let tenants = core::replace(&tenants, at, declared.clone());
@@ -185,9 +190,9 @@ impl Shared {
         live: &[String],
         dry_run: bool,
     ) -> DriverResult<Swept> {
-        let _removing = self.tenants.exclusive().map_err(|e| self.state(e))?;
+        let _removing = self.lock_removing()?;
         let (at, tenants) = self.tenants_with(tenant)?;
-        let live = file_keys(live.iter().map(String::as_str)).map_err(|e| self.bad(e))?;
+        let live = keys_of(FILE, live.iter().map(String::as_str)).map_err(|e| self.bad(e))?;
         let declared = core::declare_live(&tenants[at], live);
         let tenants = core::replace(&tenants, at, declared.clone());
         let swept = self
@@ -204,9 +209,9 @@ impl Shared {
     /// `tenant` forgot the files `keys`: they are removed when no tenant
     /// names them.
     pub(super) fn remove_files(&self, tenant: &str, keys: &[String]) -> DriverResult<Collected> {
-        let _removing = self.tenants.exclusive().map_err(|e| self.state(e))?;
+        let _removing = self.lock_removing()?;
         let (at, tenants) = self.tenants_with(tenant)?;
-        let asked = file_keys(keys.iter().map(String::as_str)).map_err(|e| self.bad(e))?;
+        let asked = keys_of(FILE, keys.iter().map(String::as_str)).map_err(|e| self.bad(e))?;
         let declared = core::forget(&tenants[at], &asked);
         let tenants = core::replace(&tenants, at, declared.clone());
         let removable = files_of(&core::removable(&asked, &tenants));
@@ -232,7 +237,7 @@ impl Shared {
         repair: bool,
     ) -> DriverResult<Leftovers> {
         let _removing = if repair {
-            Some(self.tenants.exclusive().map_err(|e| self.state(e))?)
+            Some(self.lock_removing()?)
         } else {
             None
         };
@@ -251,7 +256,7 @@ impl Shared {
     /// `tenant` is gone: the store forgets it and removes what no other
     /// tenant keeps, everything with the last.
     pub(super) fn destroy(&self, tenant: &str) -> DriverResult<()> {
-        let _removing = self.tenants.exclusive().map_err(|e| self.state(e))?;
+        let _removing = self.lock_removing()?;
         let left = self
             .tenants
             .forget_locked(tenant)
@@ -305,6 +310,6 @@ mod tests {
             ..Keep::default()
         };
         assert!(keep_keys(&keep).is_err());
-        assert!(file_keys(["x\0"].into_iter()).is_err());
+        assert!(keys_of(FILE, ["x\0"].into_iter()).is_err());
     }
 }
