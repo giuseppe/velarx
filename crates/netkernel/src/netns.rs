@@ -136,8 +136,10 @@ impl Records {
     pub fn record(&self, id: &str, ns: &NamespaceId) -> io::Result<()> {
         let scope = store::container_scope(id);
         self.with(|c, boot| {
-            store::clear_holders(c, boot, &scope)?;
-            store::store(c, boot, &scope, Kind::Net, ns)
+            store::in_transaction(c, |c| {
+                store::clear_holders(c, boot, &scope)?;
+                store::store(c, boot, &scope, Kind::Net, ns)
+            })
         })
     }
 
@@ -268,6 +270,27 @@ mod tests {
         records.forget("a").unwrap();
         assert!(!records.exists("a"));
         assert!(records.exists("b"));
+    }
+
+    /// A record that fails halfway (the write of the namespace, after the
+    /// holders were cleared) leaves the old record whole.
+    #[test]
+    fn a_failed_record_leaves_the_old_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db.sqlite");
+        let records = Records::new(&db);
+        let me = std::process::id() as i32;
+        records.record("a", &mine()).unwrap();
+        records.add_holder("a", me, "monitor").unwrap();
+        let c = velarx_nsid::store::open(&db).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fails BEFORE INSERT ON namespaces BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .unwrap();
+        assert!(records.record("a", &mine()).is_err());
+        let a = records.load("a").unwrap();
+        assert!(a.namespace(Kind::Net).unwrap().is_same(&mine()));
+        assert_eq!(a.holders.len(), 1);
     }
 
     /// The namespace of a container is opened again through a process in it,

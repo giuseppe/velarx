@@ -127,6 +127,19 @@ pub fn load(conn: &Connection, boot_id: &str, scope: &str) -> rusqlite::Result<S
     })
 }
 
+/// Run `f` in one write transaction: a reader never sees the namespace of
+/// a scope without the holders `f` is about to record (it would take a
+/// namespace that is alive for a dead one).
+pub fn in_transaction<T>(
+    conn: &Connection,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let r = f(&tx)?;
+    tx.commit()?;
+    Ok(r)
+}
+
 /// Record the namespace of `kind` of `scope` of `boot_id`, and forget the
 /// rows of the other boots.
 pub fn store(
@@ -333,6 +346,21 @@ mod tests {
         assert_eq!(left, vec![holder(1), holder(3), recycled]);
         clear_holders(&conn, "b", "s").unwrap();
         assert!(load(&conn, "b", "s").unwrap().holders.is_empty());
+    }
+
+    /// A record that fails halfway leaves the old one: the holders are not
+    /// cleared with the namespace unchanged.
+    #[test]
+    fn a_failed_record_changes_nothing() {
+        let conn = db();
+        add_holder(&conn, "b", "s", &holder(1)).unwrap();
+        let r: rusqlite::Result<()> = in_transaction(&conn, |c| {
+            clear_holders(c, "b", "s")?;
+            c.execute("SELECT * FROM no_such_table", [])?;
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert_eq!(load(&conn, "b", "s").unwrap().holders, vec![holder(1)]);
     }
 
     /// A scope has its own namespaces and holders: dropping one leaves the

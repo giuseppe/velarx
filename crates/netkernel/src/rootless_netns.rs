@@ -97,17 +97,19 @@ pub fn read_record(db: &Path) -> io::Result<Option<Record>> {
 
 pub fn write_record(db: &Path, id: &NamespaceId, holder: &Holder) -> io::Result<()> {
     with_store(db, |c, boot| {
-        // (the monitors that hold the namespace stay: a holder that joins
-        // the namespace after a killed one is the same namespace's)
-        let stored = store::load(c, boot, store::ROOTLESS_NETNS)?;
-        let old: Vec<Holder> = stored
-            .holders
-            .into_iter()
-            .filter(|h| h.role != MONITOR_ROLE)
-            .collect();
-        store::remove_holders(c, boot, store::ROOTLESS_NETNS, &old)?;
-        store::store(c, boot, store::ROOTLESS_NETNS, Kind::Net, id)?;
-        store::add_holder(c, boot, store::ROOTLESS_NETNS, holder)
+        store::in_transaction(c, |c| {
+            // (the monitors that hold the namespace stay: a holder that joins
+            // the namespace after a killed one is the same namespace's)
+            let stored = store::load(c, boot, store::ROOTLESS_NETNS)?;
+            let old: Vec<Holder> = stored
+                .holders
+                .into_iter()
+                .filter(|h| h.role != MONITOR_ROLE)
+                .collect();
+            store::remove_holders(c, boot, store::ROOTLESS_NETNS, &old)?;
+            store::store(c, boot, store::ROOTLESS_NETNS, Kind::Net, id)?;
+            store::add_holder(c, boot, store::ROOTLESS_NETNS, holder)
+        })
     })
 }
 
@@ -809,6 +811,31 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// A record that fails halfway (the write of the namespace, after the
+    /// old holder was removed) leaves the old record whole.
+    #[test]
+    fn a_failed_write_record_leaves_the_old_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = &networks(&dir);
+        let id = mine();
+        write(run, 42, 7, &id);
+        with_store(&db(run), |c, _| {
+            c.execute_batch(
+                "CREATE TRIGGER fails BEFORE INSERT ON namespaces BEGIN SELECT RAISE(ABORT, 'no'); END",
+            )
+        })
+        .unwrap();
+        let holder = Holder {
+            pid: 43,
+            start: 8,
+            role: ROLE.into(),
+        };
+        assert!(write_record(&db(run), &id, &holder).is_err());
+        let rec = read_record(&db(run)).unwrap().unwrap();
+        assert!(rec.id.is_same(&id));
+        assert_eq!(rec.holder.unwrap().pid, 42);
     }
 
     #[test]
