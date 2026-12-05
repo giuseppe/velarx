@@ -800,8 +800,7 @@ pub fn find_runtime(name: &str) -> Result<PathBuf, String> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RuntimePaths {
-    One(PathBuf),
-    Many(Vec<PathBuf>),
+    Paths(RuntimePath),
     Table(RuntimeTable),
 }
 
@@ -836,8 +835,7 @@ impl RuntimePath {
 impl RuntimePaths {
     pub fn paths(&self) -> &[PathBuf] {
         match self {
-            RuntimePaths::One(p) => std::slice::from_ref(p),
-            RuntimePaths::Many(v) => v,
+            RuntimePaths::Paths(p) => p.paths(),
             RuntimePaths::Table(t) => t.path.paths(),
         }
     }
