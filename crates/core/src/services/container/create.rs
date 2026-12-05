@@ -42,10 +42,14 @@ impl CreateUndo {
             })
             .await;
         }
-        // The volumes made for a container that was not created.
+        // The volumes made for a container that was not created, unless a
+        // container uses them: the volumes lock was let go, and another
+        // create may have found one since (the volume of a name, or the
+        // anonymous one of an id another create of that id claimed).
         for v in self.volumes {
-            if let Err(e) = svc.volume_service.remove(&v, true).await {
-                warn!("Could not remove the volume {v} of a failed create: {e}");
+            match svc.volume_service.remove(&v, false).await {
+                Ok(()) | Err(VolumeError::InUse(_)) => {}
+                Err(e) => warn!("Could not remove the volume {v} of a failed create: {e}"),
             }
         }
     }

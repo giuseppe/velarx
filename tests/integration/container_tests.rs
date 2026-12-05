@@ -844,6 +844,55 @@ async fn test_a_create_that_loses_the_id_leaves_the_files_of_the_winner() {
     );
 }
 
+/// A create that loses the id to another create of that id, which made the
+/// anonymous volume of the id and records its row while the loser undoes
+/// itself, does not take the volume from the winner: the volume the loser
+/// found and took for its own is used by a container by then.
+#[tokio::test]
+async fn test_a_create_that_loses_the_id_leaves_the_volume_of_the_winner() {
+    use velarx_core::services::{ContainerError, MountSpec};
+    use velarx_db::RecordState;
+    use velarx_runtime::container::ContainerConfig;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    // The winner: its bundle and its anonymous volume are made, its row
+    // is not stored yet, and it holds the volumes lock until it is.
+    std::fs::create_dir_all(with.containers.bundle_dir(NRI_ID)).unwrap();
+    let (mount, _) = with
+        .volumes
+        .resolve_mount_new(MountSpec::parse_volume_arg("/data").unwrap(), Some(NRI_ID))
+        .await
+        .unwrap();
+    let volume = mount.volume.clone().unwrap();
+    let lock = with.volumes.lock_path().to_path_buf();
+    let winner = velarx_storage::StorageLock::shared(&lock).await.unwrap();
+
+    let losing = {
+        let containers = with.containers.clone();
+        let req = velarx_wire::request::CreateContainerRequest {
+            volumes: vec!["/data".into()],
+            ..create_with_id(&rootfs, NRI_ID)
+        };
+        tokio::spawn(async move { containers.create(req).await })
+    };
+    // (the loser undoes itself: it waits for the volumes lock)
+    super::common::wait_for_lock_waiter(&lock).await;
+    let mut record = with.record(NRI_ID, RecordState::Created);
+    let mut config: ContainerConfig = serde_json::from_str(&record.config).unwrap();
+    config.mounts.push(mount);
+    record.config = serde_json::to_string(&config).unwrap();
+    e.db.insert_container(&record).await.unwrap();
+    drop(winner);
+
+    let err = losing.await.unwrap().unwrap_err();
+    assert!(matches!(err, ContainerError::AlreadyExists(_)), "{err}");
+    with.volumes.get(&volume).await.unwrap();
+}
+
 /// A container whose starter failed and removed it while the service
 /// waited for the lock of its start is nothing left to look after.
 #[tokio::test]
