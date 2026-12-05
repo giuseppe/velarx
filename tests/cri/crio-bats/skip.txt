@@ -229,12 +229,8 @@ namespaces.bats	pid namespace mode target test	a container of another pod in the
 restore.bats	crio restore upon entering KUBENSMNT	CRI-O's pinns and KUBENSMNT
 imagefsinfo.bats	image fs info with default settings should return matching container_filesystem and image_filesystem	one file system, given for the images and for the writable layers each with the bytes it holds; the kubelet compares the mount points
 logs.bats	ReopenContainerLog should succeed when the container is running	CRI-O's default log directory: the sandbox has no log_directory (the kubelet always gives one)
-cdi.bats	no CDI errors, create ctr with annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
-cdi.bats	no CDI errors, create ctr with duplicate annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
-cdi.bats	no CDI errors, fail to create ctr with unresolvable annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
-cdi.bats	CDI registry refresh, annotated CDI devices	CDI devices named by the cdi.k8s.io annotations (the CDI library's convention): velarx-cri reads only the cdi_devices field of the CRI
-cdi.bats	reload CRI-O CDI parameters	CDI devices named by the cdi.k8s.io annotations, and a reload of the configuration of crio (SIGHUP)
-cdi.bats	reload CRI-O CDI parameters, with annotated CDI devices	CDI devices named by the cdi.k8s.io annotations, and a reload of the configuration of crio (SIGHUP)
+cdi.bats	reload CRI-O CDI parameters	a reload of the configuration of crio (SIGHUP)
+cdi.bats	reload CRI-O CDI parameters, with annotated CDI devices	a reload of the configuration of crio (SIGHUP)
 cdi.bats	CDI with errors, create ctr with (unaffected) CDI devices	looks for a message of CRI-O's own log ("CDI registry has errors")
-cdi.bats	CDI with errors, create ctr with (unaffected) annotated CDI devices	looks for a message of CRI-O's own log ("CDI registry has errors"), and names the devices by annotations
+cdi.bats	CDI with errors, create ctr with (unaffected) annotated CDI devices	looks for a message of CRI-O's own log ("CDI registry has errors")
 nri.bats	run NRI MountInjection test	a directory of the test is bind mounted into the container with no SELinux label: the host's policy (enforcing) denies the container its write; CRI-O's own CI skips the test on its prow jobs (KUBERNETES_PROVIDER=local)

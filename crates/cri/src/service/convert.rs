@@ -73,6 +73,31 @@ fn unsupported(what: &str) -> Status {
     Status::unimplemented(format!("velarx: {what} is not supported by the engine"))
 }
 
+/// The annotations of a container that name CDI devices, the older way of
+/// a device plugin (the CDI library's `ParseAnnotations`): the value is a
+/// comma separated list of names.
+const CDI_ANNOTATION_PREFIX: &str = "cdi.k8s.io/";
+
+/// The CDI devices of a container: those of `cdi_devices`, then those of
+/// the `cdi.k8s.io/` annotations (by key), each once.  A name that is not a
+/// qualified one is refused by the engine when it resolves the device.
+fn cdi_names(cfg: &cri::ContainerConfig) -> Vec<String> {
+    let annotated: BTreeMap<_, _> = cfg
+        .annotations
+        .iter()
+        .filter(|(k, _)| k.starts_with(CDI_ANNOTATION_PREFIX))
+        .collect();
+    let mut names: Vec<String> = cfg.cdi_devices.iter().map(|d| d.name.clone()).collect();
+    for name in annotated.values().flat_map(|v| v.split(',')) {
+        if names.iter().any(|n| n == name) {
+            tracing::warn!("Skipping duplicate annotated CDI device {name}");
+        } else {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
 /// The hugepage limits of a container: the kubelet sends one for every
 /// size of the node, 0 for those the container does not ask for.  Where the
 /// cgroups of the engine have no `hugetlb` controller the zero limits are left
@@ -665,10 +690,9 @@ pub fn container_create_of(
         // (another user than root keeps only the ambient capabilities past
         // its exec, as with containerd and CRI-O)
         caps_any_user: true,
-        devices: cfg
-            .cdi_devices
+        devices: cdi_names(cfg)
             .iter()
-            .map(|d| DeviceMapping::cdi(&d.name))
+            .map(|d| DeviceMapping::cdi(d))
             .collect(),
         ..Default::default()
     };
@@ -2562,6 +2586,39 @@ mod tests {
         assert_eq!(
             status("r.io/a@sha256:0", &untagged),
             ("r.io/a@sha256:0".into(), "r.io/a@sha256:0".into())
+        );
+    }
+
+    /// The CDI devices a plugin names by the `cdi.k8s.io/` annotations join
+    /// those of `cdi_devices`, each once; other annotations name none.  An
+    /// empty name stays in the list: the engine refuses it.
+    #[test]
+    fn annotated_cdi_devices_join_the_listed_ones() {
+        let names = |extra: &[(&str, &str)]| {
+            container(|c| {
+                c.cdi_devices.push(cri::CdiDevice {
+                    name: "vendor.com/gpu=0".into(),
+                });
+                c.annotations
+                    .extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            })
+            .unwrap()
+            .devices
+            .into_iter()
+            .map(|d| d.path_on_host)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&[
+                ("cdi.k8s.io/a", "vendor.com/gpu=0,vendor.com/gpu=1"),
+                ("cdi.k8s.io/b", "other.com/dev=x"),
+                ("example.com/cdi", "no.com/ne=y"),
+            ]),
+            ["vendor.com/gpu=0", "vendor.com/gpu=1", "other.com/dev=x"]
+        );
+        assert_eq!(
+            names(&[("cdi.k8s.io/a", "x.com/y=z,")]),
+            ["vendor.com/gpu=0", "x.com/y=z", ""]
         );
     }
 

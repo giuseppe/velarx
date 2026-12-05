@@ -263,6 +263,12 @@ the owners their spec gives, and a container with a user namespace of its own
 keeps the owner of the host's node: its devices are bind mounts.  The fsGroup
 and the supplemental groups do not change an owner.
 
+The CDI devices of a container are those of `cdi_devices` and those named by
+its annotations with the prefix `cdi.k8s.io/` (the older way of a device plugin,
+as in CRI-O and containerd): the value is a comma separated list of qualified
+names (`vendor.com/class=name`), a device named twice is given once, and a name
+the engine cannot resolve refuses the container.
+
 CDI spec files (`[containers] cdi_spec_dirs`) in YAML are read as Go's YAML
 reads them where the field has a type: `fileMode`, `major`, `minor`, `uid`,
 `gid`, `timeout` and `additionalGids` take a whole number written plainly
