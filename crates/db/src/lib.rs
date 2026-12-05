@@ -1259,7 +1259,25 @@ impl Database {
     }
 
     pub async fn insert_container(&self, container: &ContainerRecord) -> DbResult<()> {
-        self.insert_container_in(container, None).await
+        self.insert_container_in(container, None, None).await
+    }
+
+    /// Insert a container that is being created, with the layers it keeps
+    /// (`container_layers`) in the same transaction: a row is never there
+    /// without them.  When `image_row`, the image must still be a row of the
+    /// store (one that is being removed with `--force` is not seen by
+    /// the create that has resolved it): [`DbError::NotFound`] when it is
+    /// gone, nothing recorded.  `distinct` is as in
+    /// [`Database::insert_container_distinct`].
+    pub async fn insert_new_container(
+        &self,
+        container: &ContainerRecord,
+        layers: Vec<LayerKey>,
+        image_row: bool,
+        distinct: Option<fn(&str, &str) -> bool>,
+    ) -> DbResult<()> {
+        self.insert_container_in(container, Some((layers, image_row)), distinct)
+            .await
     }
 
     /// Insert the container, but only if its SELinux level (`selinux_level`)
@@ -1275,17 +1293,19 @@ impl Database {
         container: &ContainerRecord,
         taken: fn(&str, &str) -> bool,
     ) -> DbResult<()> {
-        self.insert_container_in(container, Some(taken)).await
+        self.insert_container_in(container, None, Some(taken)).await
     }
 
     async fn insert_container_in(
         &self,
         container: &ContainerRecord,
+        new: Option<(Vec<LayerKey>, bool)>,
         distinct: Option<fn(&str, &str) -> bool>,
     ) -> DbResult<()> {
         // the image of a container is an image of this store
         self.import_image(&container.image_id).await?;
         let container = container.clone();
+        let image_id = container.image_id.clone();
         let (selinux_level, targets) = config_refs(&container.config);
         let removed = config_removes(&container.config);
         self.conn
@@ -1303,6 +1323,14 @@ impl Database {
                         return Err(tokio_rusqlite::Error::Other(Box::new(LevelTaken(
                             level.clone(),
                         ))));
+                    }
+                }
+                if let Some((_, true)) = &new {
+                    if !tx
+                        .prepare_cached("SELECT 1 FROM images WHERE id = ?1")?
+                        .exists([&container.image_id])?
+                    {
+                        return Err(no_row());
                     }
                 }
                 tx.execute(
@@ -1328,12 +1356,15 @@ impl Database {
                         rusqlite::params![container.id, target],
                     )?;
                 }
+                if let Some((layers, _)) = &new {
+                    container_ext::write_container_layers(&tx, &container.id, layers)?;
+                }
                 tx.commit()?;
                 Ok(())
                 })
             })
             .await
-            .map_err(|e| refusal(e, String::new))?;
+            .map_err(|e| refusal(e, || format!("image {image_id}")))?;
         Ok(())
     }
 

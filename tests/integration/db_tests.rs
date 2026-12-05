@@ -1029,3 +1029,32 @@ async fn a_name_or_an_id_that_is_taken_is_refused_as_such() {
     }
     assert_eq!(db.list_containers(true).await.unwrap().len(), 1);
 }
+
+/// A container is recorded with its layers in one step, and not at all when
+/// its image was removed since the create resolved it.
+#[tokio::test]
+async fn a_new_container_has_its_layers_and_needs_its_image() {
+    use velarx_types::DbError;
+    let db = Database::open_in_memory().await.unwrap();
+    let image = create_test_image(&db).await;
+    let layers = vec![LayerKey::Whole(digest_of(1)), LayerKey::Toc(digest_of(2))];
+    db.insert_new_container(&named_record("a", "a", &image), layers.clone(), true, None)
+        .await
+        .unwrap();
+    assert_eq!(db.container_layers("a").await.unwrap().len(), 2);
+
+    db.delete_image(&image).await.unwrap_err(); // used by "a"
+    db.delete_container("a").await.unwrap();
+    db.delete_image(&image).await.unwrap();
+    let err = db
+        .insert_new_container(&named_record("b", "b", &image), layers.clone(), true, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DbError::NotFound(_)), "{err}");
+    assert!(db.get_container("b").await.is_err(), "the row is there");
+    assert!(db.container_layers("b").await.unwrap().is_empty());
+    // (an image that is being pulled is not a row)
+    db.insert_new_container(&named_record("c", "c", &image), layers, false, None)
+        .await
+        .unwrap();
+}

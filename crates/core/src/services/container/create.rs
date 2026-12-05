@@ -74,6 +74,13 @@ where
     Err(ContainerError::LevelsTaken(LEVEL_ATTEMPTS))
 }
 
+/// The refusal of a name that a container has.
+fn name_in_use(name: &str, by: &str) -> String {
+    format!(
+        "creating container storage: the container name \"{name}\" is already in use by {by}. You have to remove that container to be able to reuse that name: that name is already in use"
+    )
+}
+
 impl ContainerService {
     /// The request made ready to create a container from: its name checked,
     /// the cgroups mode it has.
@@ -255,10 +262,7 @@ impl ContainerService {
         if let Some(name) = &req.name {
             if let Ok(old) = self.db.get_container(name).await {
                 if !req.replace {
-                    return Err(ContainerError::AlreadyExists(format!(
-                        "creating container storage: the container name \"{name}\" is already in use by {}. You have to remove that container to be able to reuse that name: that name is already in use",
-                        old.id
-                    )));
+                    return Err(ContainerError::AlreadyExists(name_in_use(name, &old.id)));
                 }
                 info!("Replacing the container {name}");
                 self.delete(name, true).await?;
@@ -1130,7 +1134,20 @@ impl ContainerService {
         }
 
         let bundle_path = self.bundle_dir(&container_id);
-        fs::create_dir_all(&bundle_path)?;
+        // (the bundle is the claim on the id: the create that finds it
+        // made has lost, and what it removes when it fails is its own)
+        if let Some(parent) = bundle_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        match fs::create_dir(&bundle_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(ContainerError::AlreadyExists(format!(
+                    "container already exists: {container_id}"
+                )))
+            }
+            Err(e) => return Err(e.into()),
+        }
         {
             use std::os::unix::fs::PermissionsExt;
             // (their requests, images of checkpoints, secrets' sources: the
@@ -1504,14 +1521,46 @@ impl ContainerService {
             ..Default::default()
         };
 
-        // a level chosen here is judged by the insert: a create that chose
-        // it at the same time may have been recorded first
-        if fresh_level {
-            self.db
-                .insert_container_distinct(&record, crate::container::selinux::level_taken)
-                .await?;
-        } else {
-            self.db.insert_container(&record).await?;
+        // The layers stay while the container does, whatever becomes of
+        // the images.
+        let mut used: Vec<velarx_db::LayerKey> = layers.iter().map(|l| l.key).collect();
+        for m in config.mounts.iter().filter_map(|m| m.image.as_ref()) {
+            if let Ok(img) = self.image_service.get(&m.image).await {
+                used.extend(self.image_layers(&img).await?.into_iter().map(|l| l.key));
+            }
+        }
+        // The row, its layers and the check that the image is still there
+        // are one step (an image removed with force since it was resolved
+        // is not seen by anything else); a level chosen here is judged by
+        // it too: a create that chose it at the same time may have been
+        // recorded first.  (an image that is being pulled is not a row)
+        let distinct: Option<fn(&str, &str) -> bool> =
+            fresh_level.then_some(crate::container::selinux::level_taken);
+        let in_store = !image.is_lazy && image.id != velarx_db::ROOTFS_IMAGE_ID;
+        match self
+            .db
+            .insert_new_container(&record, used, in_store, distinct)
+            .await
+        {
+            Ok(()) => {}
+            Err(velarx_types::DbError::NotFound(_)) => {
+                return Err(ContainerError::ImageNotFound(req.image.clone()))
+            }
+            // (the loser of a race for the name: what it made is its own)
+            Err(velarx_types::DbError::AlreadyExists(why)) if why.contains("containers.name") => {
+                let name = req.name.as_deref().unwrap_or_default();
+                let by = self.db.get_container(name).await.map(|c| c.id);
+                return Err(ContainerError::AlreadyExists(name_in_use(
+                    name,
+                    by.as_deref().unwrap_or("another container"),
+                )));
+            }
+            Err(velarx_types::DbError::AlreadyExists(_)) => {
+                return Err(ContainerError::AlreadyExists(format!(
+                    "container already exists: {container_id}"
+                )));
+            }
+            Err(e) => return Err(e.into()),
         }
         // what `restore --import` makes it again from: the secrets by
         // name, not their values
@@ -1523,21 +1572,16 @@ impl ContainerService {
         ) {
             warn!("Cannot keep the request of {}: {}", container_id, e);
         }
-        // The layers stay while the container does, whatever becomes of
-        // the images.
-        let mut used: Vec<velarx_db::LayerKey> = layers.iter().map(|l| l.key).collect();
-        for m in config.mounts.iter().filter_map(|m| m.image.as_ref()) {
-            if let Ok(img) = self.image_service.get(&m.image).await {
-                used.extend(self.image_layers(&img).await?.into_iter().map(|l| l.key));
-            }
-        }
-        self.db.set_container_layers(&container_id, used).await?;
-
         match self.network.commit(&container_id, &net_plan).await {
             Ok(ips) if !ips.is_empty() && !req.no_hosts => {
                 // The address is known once the record exists.
                 match self.hosts_content(&config, &req, &net_plan.etc, &ips) {
-                    Ok(content) => self.rewrite_hosts(&bundle_path, &content)?,
+                    Ok(content) => {
+                        if let Err(e) = self.rewrite_hosts(&bundle_path, &content) {
+                            let _ = self.delete(&container_id, true).await;
+                            return Err(e);
+                        }
+                    }
                     Err(e) => {
                         let _ = self.delete(&container_id, true).await;
                         return Err(e);

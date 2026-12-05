@@ -24,6 +24,24 @@ CREATE TABLE IF NOT EXISTS container_ext (
 );
 ";
 
+/// The layers a container keeps, as `layers` says (in the transaction of
+/// the caller).
+pub(crate) fn write_container_layers(
+    tx: &rusqlite::Connection,
+    id: &str,
+    layers: &[LayerKey],
+) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM container_layers WHERE container_id = ?1", [id])?;
+    for l in layers {
+        tx.execute(
+            "INSERT OR IGNORE INTO container_layers (container_id, layer_id)
+                 VALUES (?1, ?2)",
+            [id, &l.to_string()],
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ContainerExt {
     /// The kernel killed a process of the container for lack of memory
@@ -49,17 +67,7 @@ impl Database {
             let volatile = volatile::container(conn, &id);
             volatile::run(conn, volatile, |conn| {
                 let tx = conn.transaction()?;
-                tx.execute(
-                    "DELETE FROM container_layers WHERE container_id = ?1",
-                    [&id],
-                )?;
-                for l in &layers {
-                    tx.execute(
-                        "INSERT OR IGNORE INTO container_layers (container_id, layer_id)
-                             VALUES (?1, ?2)",
-                        [&id, &l.to_string()],
-                    )?;
-                }
+                write_container_layers(&tx, &id, &layers)?;
                 tx.commit()?;
                 Ok(())
             })
