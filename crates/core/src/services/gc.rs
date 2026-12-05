@@ -146,6 +146,21 @@ pub struct GcService {
     storage: Arc<dyn StorageDriver>,
 }
 
+/// Run `f`, whose commits forget rows of files that are unlinked next, with
+/// `synchronous = FULL`: the commit syncs the log.  With `NORMAL` it does
+/// not, and a power loss could bring the rows back with the files gone (a
+/// passive checkpoint does not sync the log while a reader holds an older
+/// snapshot).
+fn durably<T>(
+    conn: &mut rusqlite::Connection,
+    f: impl FnOnce(&mut rusqlite::Connection) -> tokio_rusqlite::Result<T>,
+) -> tokio_rusqlite::Result<T> {
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    let r = f(conn);
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    r
+}
+
 impl GcService {
     pub fn new(db: Database, paths: &StorePaths, driver: Arc<dyn StorageDriver>) -> Self {
         Self::of_store(driver, db, &paths.store, &paths.staging())
@@ -246,24 +261,26 @@ impl GcService {
             .db
             .conn()
             .call(move |conn| {
-                // a write transaction from the start: a read one that
-                // writes after another process did fails (SQLITE_BUSY)
-                let tx =
-                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                let mut files = HashSet::new();
-                for d in &digests {
-                    let mut stmt =
-                        tx.prepare("SELECT file_digest FROM file_refs WHERE layer_id = ?1")?;
-                    for f in stmt.query_map([d], |row| row.get::<_, String>(0))? {
-                        files.insert(f?);
+                durably(conn, |conn| {
+                    // a write transaction from the start: a read one that
+                    // writes after another process did fails (SQLITE_BUSY)
+                    let tx =
+                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                    let mut files = HashSet::new();
+                    for d in &digests {
+                        let mut stmt =
+                            tx.prepare("SELECT file_digest FROM file_refs WHERE layer_id = ?1")?;
+                        for f in stmt.query_map([d], |row| row.get::<_, String>(0))? {
+                            files.insert(f?);
+                        }
+                        drop(stmt);
+                        for sql in FORGET_LAYER {
+                            tx.execute(sql, [d])?;
+                        }
                     }
-                    drop(stmt);
-                    for sql in FORGET_LAYER {
-                        tx.execute(sql, [d])?;
-                    }
-                }
-                tx.commit()?;
-                Ok(files.into_iter().collect())
+                    tx.commit()?;
+                    Ok(files.into_iter().collect())
+                })
             })
             .await?;
         for (digest, size) in &layers {
@@ -308,27 +325,29 @@ impl GcService {
                 .db
                 .conn()
                 .call(move |conn| {
-                    let tx =
-                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    let mut removed = Vec::new();
-                    {
-                        let mut used = tx.prepare(
-                            "SELECT EXISTS (SELECT 1 FROM file_refs WHERE file_digest = ?1)",
-                        )?;
-                        let mut chunks =
-                            tx.prepare("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
-                        let mut files = tx.prepare("DELETE FROM files WHERE digest = ?1")?;
-                        for d in &digests {
-                            if used.query_row([d], |row| row.get::<_, i64>(0))? != 0 {
-                                continue;
+                    durably(conn, |conn| {
+                        let tx = conn
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        let mut removed = Vec::new();
+                        {
+                            let mut used = tx.prepare(
+                                "SELECT EXISTS (SELECT 1 FROM file_refs WHERE file_digest = ?1)",
+                            )?;
+                            let mut chunks =
+                                tx.prepare("DELETE FROM chunk_locations WHERE file_digest = ?1")?;
+                            let mut files = tx.prepare("DELETE FROM files WHERE digest = ?1")?;
+                            for d in &digests {
+                                if used.query_row([d], |row| row.get::<_, i64>(0))? != 0 {
+                                    continue;
+                                }
+                                chunks.execute([d])?;
+                                files.execute([d])?;
+                                removed.push(d.clone());
                             }
-                            chunks.execute([d])?;
-                            files.execute([d])?;
-                            removed.push(d.clone());
                         }
-                    }
-                    tx.commit()?;
-                    Ok(removed)
+                        tx.commit()?;
+                        Ok(removed)
+                    })
                 })
                 .await?;
             forgotten.extend(removed);
