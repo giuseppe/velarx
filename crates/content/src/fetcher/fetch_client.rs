@@ -762,7 +762,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_socket_served_by_another_user_is_refused_and_named() {
-        let dir = tempfile::tempdir().unwrap();
+        // (not under TMPDIR: a private one, as tools/check-test-leaks gives,
+        // cannot be searched by the other user)
+        let dir = tempfile::tempdir_in("/var/tmp").unwrap();
         std::fs::set_permissions(
             dir.path(),
             std::os::unix::fs::PermissionsExt::from_mode(0o777),

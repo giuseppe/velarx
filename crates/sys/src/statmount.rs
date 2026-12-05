@@ -409,6 +409,9 @@ mod tests {
     /// Run `body` in a child with a mount namespace of its own: false
     /// (nothing to test) where this user may not have one.
     fn in_namespace(body: fn(&Path) -> Result<(), String>) {
+        // (made here: the child leaves with mounts in the directory, which
+        // it could not remove, and its exit would not run the drop)
+        let dir = tempfile::tempdir().unwrap();
         let code = crate::process::fork_status(|| {
             if crate::namespace::unshare_user_mapped_to_root(rustix::thread::UnshareFlags::NEWNS)
                 .is_err()
@@ -420,7 +423,6 @@ mod tests {
                 MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
             )
             .unwrap();
-            let dir = tempfile::tempdir().unwrap();
             match body(dir.path()) {
                 Ok(()) => 0,
                 Err(e) => {
