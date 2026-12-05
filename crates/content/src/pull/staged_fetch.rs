@@ -1889,9 +1889,12 @@ pub fn sweep(root: &Path) -> io::Result<usize> {
         // is not there yet is the one of a puller that is about to make it)
         let lease =
             super::staged::Staging::new(root).lease_stem_if(&stem.to_string_lossy(), false)?;
-        let free = lease.is_some();
         let name = stem.to_string_lossy();
-        if !free || lazily_staged(root, &name) || pinned.contains(name.as_ref()) {
+        if !velarx_lock_core::lease::sweep_may_remove(
+            lease.is_some(),
+            lazily_staged(root, &name),
+            pinned.contains(name.as_ref()),
+        ) {
             // (what a fetcher that died left in a staging that stays)
             velarx_sys::unnamed::sweep(&root.join(LAYERS).join(&stem).join("incoming"))?;
             continue;

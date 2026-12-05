@@ -646,11 +646,11 @@ impl Staging {
             }
             let lease = Lease::new(lease);
             let held = rustix::fs::fstat(&lease).map_err(io::Error::from)?;
-            match rustix::fs::stat(dir.join("lease")) {
-                Ok(now) if (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino) => {
-                    return Ok(Some(lease))
-                }
-                _ => continue,
+            let same = rustix::fs::stat(dir.join("lease"))
+                .is_ok_and(|now| (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino));
+            match velarx_lock_core::lease::check(same) {
+                velarx_lock_core::lease::Check::Held => return Ok(Some(lease)),
+                velarx_lock_core::lease::Check::Retry => continue,
             }
         }
     }

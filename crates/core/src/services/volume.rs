@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 use velarx_db::Database;
+use velarx_lock_core::volume::{verdict, volumes_mode, Role, Verdict};
+use velarx_lock_core::Mode;
 
 #[derive(Error, Debug)]
 pub enum VolumeError {
@@ -1325,7 +1327,15 @@ impl VolumeService {
     /// uses the volume and the move of its directory away, not for the
     /// deletion of its data, which no create waits for)
     pub(crate) async fn changing(&self) -> VolumeResult<velarx_storage::StorageLock> {
-        Ok(velarx_storage::StorageLock::shared(&self.lock).await?)
+        self.volumes_lock(Role::Make).await
+    }
+
+    /// The lock of the volumes, in the mode `volumes_mode` gives the operation.
+    async fn volumes_lock(&self, role: Role) -> VolumeResult<velarx_storage::StorageLock> {
+        Ok(match volumes_mode(role) {
+            Mode::Shared => velarx_storage::StorageLock::shared(&self.lock).await?,
+            Mode::Exclusive => velarx_storage::StorageLock::exclusive(&self.lock).await?,
+        })
     }
 
     /// Create a new named volume
@@ -1476,7 +1486,7 @@ impl VolumeService {
             // (no create is between the volume and the row of its
             // container, and none finds the name again before the row is
             // gone: whoever creates it next makes a new one)
-            let _lock = velarx_storage::StorageLock::exclusive(&self.lock).await?;
+            let _lock = self.volumes_lock(Role::Take).await?;
             self.take_away(name, force).await?
         };
         // Its data is deleted off the async threads, with no lock held.
@@ -1497,11 +1507,10 @@ impl VolumeService {
     async fn take_away(&self, name: &str, force: bool) -> VolumeResult<Vec<PathBuf>> {
         let volume = self.get(name).await?;
 
-        if !force {
-            let in_use = self.is_volume_in_use(name).await?;
-            if in_use {
-                return Err(VolumeError::InUse(name.to_string()));
-            }
+        // (`rm -f` does not look at the users: the user asked)
+        let users = !force && self.is_volume_in_use(name).await?;
+        if !matches!(verdict(true, users), Verdict::Go) {
+            return Err(VolumeError::InUse(name.to_string()));
         }
 
         // The data of a volume that is a mount is not ours to delete.

@@ -4874,6 +4874,7 @@ dependencies = [
  "velarx-config",
  "velarx-db",
  "velarx-fuse",
+ "velarx-lock-core",
  "velarx-overlay-core",
  "velarx-path",
  "velarx-proto",
@@ -4931,6 +4932,7 @@ dependencies = [
  "velarx-graph",
  "velarx-lazy-core",
  "velarx-limit-core",
+ "velarx-lock-core",
  "velarx-mount-core",
  "velarx-netdetach",
  "velarx-netkernel",
@@ -5185,6 +5187,10 @@ version = "0.1.0"
 
 [[package]]
 name = "velarx-limit-core"
+version = "0.1.0"
+
+[[package]]
+name = "velarx-lock-core"
 version = "0.1.0"
 
 [[package]]
@@ -5573,6 +5579,7 @@ dependencies = [
  "velarx-db",
  "velarx-fuse",
  "velarx-limit-core",
+ "velarx-lock-core",
  "velarx-mcs-core",
  "velarx-net-addr-core",
  "velarx-netdetach",

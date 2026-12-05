@@ -50,6 +50,7 @@ velarx-storage = { path = "../storage" }
 velarx-content = { path = "../content" }
 velarx-graph = { path = "../graph" }
 velarx-reconcile-core = { path = "../reconcile-core" }
+velarx-lock-core = { path = "../lock-core" }
 velarx-signature = { path = "../signature" }
 velarx-fuse = { path = "../fuse" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "signal", "fs", "io-util", "io-std"] }

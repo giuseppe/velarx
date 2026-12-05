@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use velarx_db::RecordState;
+use velarx_lock_core::start::{adopt_verdict, Adopt, Row};
 
 impl ContainerService {
     /// What happens to the containers.
@@ -94,12 +95,17 @@ impl ContainerService {
                         // read again once it is done.
                         // (a starter that failed may have removed it)
                         let _lock = self.start_lock(&container.id).await?;
-                        let now = match self.db.get_container(&container.id).await {
-                            Ok(now) => now,
-                            Err(velarx_types::DbError::NotFound(_)) => return Ok(()),
+                        let row = match self.db.get_container(&container.id).await {
+                            Ok(now) if now.state == RecordState::Created => Row::Created,
+                            Ok(_) => Row::Other,
+                            Err(velarx_types::DbError::NotFound(_)) => Row::Absent,
                             Err(e) => return Err(e.into()),
                         };
-                        if now.state == RecordState::Created {
+                        let verdict = adopt_verdict(row);
+                        if matches!(verdict, Adopt::Gone) {
+                            return Ok(());
+                        }
+                        if matches!(verdict, Adopt::End) {
                             // Its starter went away before it started the
                             // container.  (a monitor that cannot be told
                             // stays as it is, its container too: the error

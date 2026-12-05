@@ -13,6 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use velarx_db::sync::Access;
 use velarx_db::ContainerRecord;
+use velarx_lock_core::volume::{verdict, volumes_mode, Role, Verdict};
+use velarx_lock_core::Mode;
 use velarx_types::{DbError, DbResult};
 use velarx_wire::events::{container_event, image_events};
 use velarx_wire::monitor::iface::{ImageChange, ImageName};
@@ -60,7 +62,11 @@ fn anonymous_volumes(
             Err(DbError::NotFound(_)) => continue,
             Err(e) => return Err(e),
         };
-        if !found.anonymous() || used_by_others(a, &plan.id, name, &found.mountpoint)? {
+        if !found.anonymous() {
+            continue;
+        }
+        let used = used_by_others(a, &plan.id, name, &found.mountpoint)?;
+        if !matches!(verdict(true, used), Verdict::Go) {
             continue;
         }
         let dir = plan.removal.volumes_dir.join(name);
@@ -119,7 +125,12 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
     mounts::detach_mounts_below(&r.mon_dir);
     let volumes = match serde_json::from_str::<ContainerConfig>(&container.config) {
         Ok(config) if with_volumes && config.mounts.iter().any(|m| m.volume.is_some()) => {
-            let _volumes = velarx_storage::StorageLock::exclusive_blocking(&r.volumes_lock)?;
+            let _volumes = match volumes_mode(Role::Take) {
+                Mode::Shared => velarx_storage::StorageLock::shared_blocking(&r.volumes_lock)?,
+                Mode::Exclusive => {
+                    velarx_storage::StorageLock::exclusive_blocking(&r.volumes_lock)?
+                }
+            };
             take_away(a, plan, &config)?
         }
         _ => Vec::new(),

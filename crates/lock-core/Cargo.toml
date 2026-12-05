@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-lock-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The order of the steps of the protocols that hold file locks (volumes, start, id claim, staging lease): what each step asks and what it needs of the world"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain enums and functions, no dependency, no I/O.  The shells that lock,
+# rename, insert and delete are velarx-core (services/volume.rs,
+# services/lifecycle/adopt.rs, services/container/create.rs) and
+# velarx-runtime (settle/remove.rs), velarx-content (pull/staged.rs).
+
+[lib]
+name = "velarx_lock_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
