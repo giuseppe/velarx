@@ -4877,6 +4877,7 @@ dependencies = [
  "velarx-overlay-core",
  "velarx-path",
  "velarx-proto",
+ "velarx-range-core",
  "velarx-registry",
  "velarx-storage",
  "velarx-sys",
@@ -5455,6 +5456,10 @@ dependencies = [
  "serde_json",
  "velarx-quadlet",
 ]
+
+[[package]]
+name = "velarx-range-core"
+version = "0.1.0"
 
 [[package]]
 name = "velarx-reconcile-core"

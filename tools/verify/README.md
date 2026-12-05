@@ -90,6 +90,7 @@ the `Spec.lean` of the crate.
 | `plan-core` | the planning of a lazy pull: which files are fetched, in which groups, which layers wait for which group | - | that the groups come in a good order |
 | `platform-core` | which image of an index runs for the platform asked for: the entry chosen is the best acceptable one, and none exactly when nothing matches | - | the reading of the index (JSON) |
 | `policy-core` | the decision of the signature policy of an image | - | what `velarx-signature` does around the decision |
+| `range-core` | the checks of the answer to a multi-range request: `Content-Range` is exactly `bytes A-B/T`, the boundary, the `Range` header, the steps of the multipart parser (a part is accepted only if it is the range asked, in order) | - | the shell that holds the buffers, and that the bytes of a part are those of the blob |
 | `reconcile-core` | the rules by which a store that several engines use decides what it may remove, and whether it went back | hand-written `Models.lean` (`Vec::default`, spoken of by no claim) | that the shells keep what the functions are given |
 | `recv-core` | what a node accepts of an untrusted peer: the answer to a request, the items taken and the filters (whole and delta) | - | that the chunk taken is the one asked (the shell checks the digest) |
 | `ref-core` | the grammar of an image reference `[host/]path[:tag][@digest]`: `parse`, `normalize` and their round trip | - | the canonical spelling of an IPv6 address |

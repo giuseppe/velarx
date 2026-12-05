@@ -12,17 +12,10 @@
 use bytes::Bytes;
 use std::ops::Range;
 use velarx_proto::transfer::FailureClass;
+use velarx_range_core::{self as core, Block, Part, Preamble, Tail};
 use velarx_types::ImageError;
 
-/// Longest header block of a part.
-const MAX_PART_HEADERS: usize = 8 * 1024;
-
-/// Bytes of preamble tolerated before the first boundary.
-const MAX_PREAMBLE: usize = 4 * 1024;
-
-/// `Range` header limits: ranges per request and the size of the value.
-pub const MAX_RANGES_PER_REQUEST: usize = 64;
-pub const MAX_RANGE_HEADER: usize = 4096;
+pub use core::{MAX_RANGES_PER_REQUEST, MAX_RANGE_HEADER};
 
 #[derive(Debug)]
 pub enum RangesError {
@@ -139,17 +132,17 @@ impl Assembler {
         let mut skipped = 0u64;
         while !data.is_empty() && a.next < members.len() {
             if a.skip > 0 {
-                let n = a.skip.min(data.len() as u64);
-                let _ = data.split_to(n as usize);
-                a.skip -= n;
-                skipped += n;
+                let n = core::take_len(a.skip, data.len());
+                let _ = data.split_to(n);
+                a.skip -= n as u64;
+                skipped += n as u64;
                 continue;
             }
             let want = members[a.next].1;
             if a.acc.is_empty() && data.len() >= want {
                 ready.push((a.next, data.split_to(want)));
             } else {
-                let take = (want - a.acc.len()).min(data.len());
+                let take = core::take_len((want - a.acc.len()) as u64, data.len());
                 a.acc.extend_from_slice(&data.split_to(take));
                 if a.acc.len() < want {
                     continue;
@@ -165,39 +158,26 @@ impl Assembler {
     }
 }
 
-/// The `Range` header value for ranges of `[start, end)`.
+/// The `Range` header value for ranges of `[start, end)`; a range with no
+/// byte is left out.
 pub fn range_header(ranges: &[Range<u64>]) -> String {
-    let list: Vec<String> = ranges
-        .iter()
-        .map(|r| format!("{}-{}", r.start, r.end - 1))
-        .collect();
-    format!("bytes={}", list.join(","))
+    let mut out = Vec::new();
+    core::start_range_header(&mut out);
+    for r in ranges {
+        core::add_range(&mut out, r.start, r.end);
+    }
+    // only ASCII digits and punctuation were written
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `bytes a-b/total` or `bytes a-b/*` as a half open range.
 pub fn parse_content_range(value: &str) -> Option<Range<u64>> {
-    let rest = value.trim().strip_prefix("bytes")?.trim_start();
-    let rest = rest.strip_prefix(' ').unwrap_or(rest);
-    let (span, _total) = rest.split_once('/')?;
-    let (a, b) = span.split_once('-')?;
-    let start: u64 = a.trim().parse().ok()?;
-    let end: u64 = b.trim().parse().ok()?;
-    (end >= start && end < u64::MAX).then(|| start..end + 1)
+    core::content_range(value.as_bytes()).map(|(start, end)| start..end)
 }
 
 pub fn boundary_of(content_type: &str) -> Option<String> {
-    let lower = content_type.to_ascii_lowercase();
-    if !lower.trim_start().starts_with("multipart/byteranges") {
-        return None;
-    }
-    let idx = lower.find("boundary=")?;
-    let rest = &content_type[idx + "boundary=".len()..];
-    let value = if let Some(q) = rest.strip_prefix('"') {
-        q.split('"').next()?
-    } else {
-        rest.split(';').next()?.trim()
-    };
-    (!value.is_empty() && value.len() <= 200).then(|| value.to_string())
+    let (start, end) = core::boundary_of(content_type.as_bytes())?;
+    content_type.get(start..end).map(str::to_string)
 }
 
 /// A piece of the answer: the range it belongs to, the offset of its first
@@ -246,37 +226,29 @@ impl<'a> Multipart<'a> {
         matches!(self.state, State::Done) && self.current == self.expected.len()
     }
 
-    fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-        hay.windows(needle.len()).position(|w| w == needle)
-    }
-
-    fn parse_headers(&mut self, block: &[u8]) -> Result<(), RangesError> {
-        let text = std::str::from_utf8(block).map_err(|_| bad("part headers are not UTF-8"))?;
-        let mut range = None;
-        for line in text.split("\r\n") {
-            if let Some((name, value)) = line.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("content-range") {
-                    range = parse_content_range(value);
-                }
+    /// The headers of a part: it must be the range asked at this place of
+    /// the request.
+    fn open_part(&mut self, block: &[u8]) -> Result<(), RangesError> {
+        let want = self.expected.get(self.current).map(|r| (r.start, r.end));
+        match core::open_part(block, want) {
+            Part::NoRange => Err(bad("a part has no valid Content-Range")),
+            Part::Extra => Err(bad("the server sent more parts than the ranges requested")),
+            Part::Wrong(start, end) => {
+                let want = &self.expected[self.current];
+                Err(bad(format!(
+                    "the server sent bytes {}-{} where {}-{} were requested",
+                    start,
+                    end.saturating_sub(1),
+                    want.start,
+                    want.end.saturating_sub(1)
+                )))
+            }
+            Part::Accepted(len) => {
+                self.next_offset = self.expected[self.current].start;
+                self.state = State::Body(len);
+                Ok(())
             }
         }
-        let range = range.ok_or_else(|| bad("a part has no valid Content-Range"))?;
-        let want = self
-            .expected
-            .get(self.current)
-            .ok_or_else(|| bad("the server sent more parts than the ranges requested"))?;
-        if range != *want {
-            return Err(bad(format!(
-                "the server sent bytes {}-{} where {}-{} were requested",
-                range.start,
-                range.end - 1,
-                want.start,
-                want.end - 1
-            )));
-        }
-        self.next_offset = range.start;
-        self.state = State::Body(range.end - range.start);
-        Ok(())
     }
 
     /// Feed bytes of the body; the pieces of data they carry are appended to
@@ -285,73 +257,61 @@ impl<'a> Multipart<'a> {
         while !input.is_empty() {
             match self.state {
                 State::Body(left) => {
-                    let n = left.min(input.len() as u64) as usize;
-                    let data = input.split_to(n);
+                    let step = core::body_step(self.next_offset, left, input.len());
+                    let data = input.split_to(step.take);
                     out.push(Piece {
                         range: self.current,
                         offset: self.next_offset,
                         data,
                     });
-                    self.next_offset += n as u64;
-                    if left == n as u64 {
+                    self.next_offset = step.offset;
+                    if step.left == 0 {
                         self.current += 1;
                         self.scratch.clear();
                         self.state = State::Delimiter;
                     } else {
-                        self.state = State::Body(left - n as u64);
+                        self.state = State::Body(step.left);
                     }
                 }
                 State::Preamble => {
                     self.scratch.extend_from_slice(&input);
                     input = Bytes::new();
                     // The first boundary starts the body or follows a CRLF.
-                    let probe = &self.delimiter[2..];
-                    let found = self
-                        .scratch
-                        .windows(probe.len())
-                        .enumerate()
-                        .find(|(i, w)| {
-                            *w == probe
-                                && (*i == 0 || (*i >= 2 && self.scratch[*i - 2..*i] == *b"\r\n"))
-                        })
-                        .map(|(i, _)| i + probe.len());
-                    if let Some(end) = found {
-                        let rest = self.scratch.split_off(end);
-                        self.scratch.clear();
-                        self.state = State::Headers;
-                        input = Bytes::from(rest);
-                    } else if self.scratch.len() > MAX_PREAMBLE + probe.len() {
-                        return Err(bad("no multipart boundary found"));
+                    match core::preamble_step(&self.scratch, &self.delimiter[2..]) {
+                        Preamble::Found(end) => {
+                            let rest = self.scratch.split_off(end);
+                            self.scratch.clear();
+                            self.state = State::Headers;
+                            input = Bytes::from(rest);
+                        }
+                        Preamble::Need => {}
+                        Preamble::TooLong => return Err(bad("no multipart boundary found")),
                     }
                 }
                 State::Headers => {
                     self.scratch.extend_from_slice(&input);
                     input = Bytes::new();
-                    if let Some(i) = Self::find(&self.scratch, b"\r\n\r\n") {
-                        let rest = self.scratch.split_off(i + 4);
-                        let block = std::mem::take(&mut self.scratch);
-                        // The CRLF after the boundary opens the header block.
-                        let block = block.strip_prefix(b"\r\n").unwrap_or(&block).to_vec();
-                        self.parse_headers(&block)?;
-                        input = Bytes::from(rest);
-                    } else if self.scratch.len() > MAX_PART_HEADERS {
-                        return Err(bad("the headers of a part are too large"));
+                    match core::block_step(&self.scratch) {
+                        Block::Found(end) => {
+                            let rest = self.scratch.split_off(end + 4);
+                            let block = std::mem::take(&mut self.scratch);
+                            self.open_part(&block[..end])?;
+                            input = Bytes::from(rest);
+                        }
+                        Block::Need => {}
+                        Block::TooLong => return Err(bad("the headers of a part are too large")),
                     }
                 }
                 State::Delimiter => {
                     // `\r\n--boundary` followed by `--` or `\r\n`.
-                    let need = self.delimiter.len() + 2;
-                    let take = (need - self.scratch.len()).min(input.len());
+                    let take =
+                        core::delimiter_take(self.scratch.len(), self.delimiter.len(), input.len());
                     self.scratch.extend_from_slice(&input.split_to(take));
-                    if self.scratch.len() == need {
-                        if !self.scratch.starts_with(&self.delimiter) {
-                            return Err(bad("multipart delimiter expected"));
-                        }
-                        let tail = &self.scratch[self.delimiter.len()..];
-                        match tail {
-                            b"--" => self.state = State::Done,
-                            b"\r\n" => self.state = State::Headers,
-                            _ => return Err(bad("invalid multipart delimiter")),
+                    if self.scratch.len() == self.delimiter.len() + 2 {
+                        match core::delimiter_tail(&self.scratch, &self.delimiter) {
+                            Tail::Done => self.state = State::Done,
+                            Tail::Next => self.state = State::Headers,
+                            Tail::Bad => return Err(bad("invalid multipart delimiter")),
                         }
                         self.scratch.clear();
                     }

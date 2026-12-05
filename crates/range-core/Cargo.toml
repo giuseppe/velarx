@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-range-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The checks of the answer to a multi-range HTTP request: Content-Range, the multipart boundary, the Range header, the steps of the multipart/byteranges parser"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes and numbers: no dependency, no I/O.  The shell
+# that holds the buffers and builds the errors is `velarx-content`
+# (pull/ranges).
+
+[lib]
+name = "velarx_range_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
