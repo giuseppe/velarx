@@ -82,6 +82,53 @@ fn unsupported(what: &str) -> Status {
 /// adjust them either.
 const RESERVED_ANNOTATIONS: [&str; 3] = ["run.oci.", "io.velarx.", "org.criu."];
 
+/// The annotations of CRI-O and containerd that ask for something the engine
+/// cannot give: a class of the resctrl (RDT) or of the block IO controller
+/// from the node's configuration files, and the seccomp notifier.  A pod that
+/// sets one is refused, not run without what it asked for.
+const UNSUPPORTED_ANNOTATIONS: [(&str, &str); 3] = [
+    (
+        "io.kubernetes.cri.rdt-class",
+        "RDT classes of the node's configuration (a class comes from an NRI plugin or a CDI device)",
+    ),
+    (
+        "io.kubernetes.cri.blockio-class",
+        "block IO classes of the node's configuration",
+    ),
+    (
+        "seccomp-notifier-action.crio.io",
+        "the seccomp notifier (a listener for the system calls of the container)",
+    ),
+];
+
+/// Refuse `annotations` (those of a pod or of a container) that ask for what
+/// [`UNSUPPORTED_ANNOTATIONS`] lists.
+fn refuse_unsupported_annotations<'a>(
+    annotations: impl IntoIterator<Item = &'a String>,
+) -> Result<()> {
+    for key in annotations {
+        if let Some((_, what)) = UNSUPPORTED_ANNOTATIONS.iter().find(|(k, _)| k == key) {
+            return Err(unsupported(&format!("the annotation {key}: {what}")));
+        }
+    }
+    Ok(())
+}
+
+/// The annotations of a pod that `--allowed-annotation` lets into the
+/// annotations of its containers (the OCI runtime and its handlers read
+/// them: `module.wasm.image/variant`, gVisor's, ...): the keys that match a
+/// pattern (`fnmatch`), but never one of the reserved prefixes.
+pub fn allowed_pod_annotations(
+    pod: &BTreeMap<String, String>,
+    patterns: &[String],
+) -> BTreeMap<String, String> {
+    pod.iter()
+        .filter(|(k, _)| patterns.iter().any(|p| fnmatch(p, k)))
+        .filter(|(k, _)| !RESERVED_ANNOTATIONS.iter().any(|r| k.starts_with(r)))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 /// The annotations of a container that name CDI devices, the older way of
 /// a device plugin (the CDI library's `ParseAnnotations`): the value is a
 /// comma separated list of names.
@@ -245,6 +292,7 @@ pub fn pod_create_of(
     if cfg.windows.is_some() {
         return Err(unsupported("the windows config of a pod"));
     }
+    refuse_unsupported_annotations(cfg.annotations.keys())?;
     let none = cri::PodSandboxMetadata::default();
     let md = cfg.metadata.as_ref().unwrap_or(&none);
     let sm = meta::SandboxMeta {
@@ -606,6 +654,7 @@ pub fn container_create_of(
     if cfg.windows.is_some() {
         return Err(unsupported("the windows config of a container"));
     }
+    refuse_unsupported_annotations(cfg.annotations.keys())?;
     if let Some(k) = cfg
         .annotations
         .keys()
@@ -2336,6 +2385,26 @@ mod tests {
     }
 
     #[test]
+    fn the_allowed_pod_annotations_are_the_matching_unreserved_ones() {
+        let pod: BTreeMap<String, String> = [
+            ("module.wasm.image/variant", "compat"),
+            ("run.oci.keep_original_groups", "1"),
+            ("io.velarx.x", "y"),
+            ("other/a", "b"),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+        let allowed = |p: &[&str]| {
+            allowed_pod_annotations(&pod, &p.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+                .into_keys()
+                .collect::<Vec<_>>()
+        };
+        assert!(allowed(&[]).is_empty());
+        assert_eq!(allowed(&["module.wasm.*"]), ["module.wasm.image/variant"]);
+        assert_eq!(allowed(&["*"]), ["module.wasm.image/variant", "other/a"]);
+    }
+
+    #[test]
     fn the_image_of_the_infra_containers_is_pinned() {
         let image = |name: &str| ImageRecord {
             names: vec![name.into()],
@@ -2705,6 +2774,26 @@ mod tests {
 
     /// A request cannot set the annotations the engine and the OCI runtime
     /// read their own settings from.
+    #[test]
+    fn annotations_that_ask_for_what_the_engine_cannot_give_are_refused() {
+        for key in [
+            "io.kubernetes.cri.rdt-class",
+            "io.kubernetes.cri.blockio-class",
+            "seccomp-notifier-action.crio.io",
+        ] {
+            let e = container(|c| {
+                c.annotations.insert(key.into(), "stop".into());
+            })
+            .unwrap_err();
+            assert_eq!(e.code(), tonic::Code::Unimplemented, "{key}");
+            assert!(e.message().contains(key), "{}", e.message());
+            let mut pod = cri::PodSandboxConfig::default();
+            pod.annotations.insert(key.into(), "x".into());
+            let e = pod_create_of(&pod, "").map(|_| ()).unwrap_err();
+            assert_eq!(e.code(), tonic::Code::Unimplemented, "{key}");
+        }
+    }
+
     #[test]
     fn reserved_annotations_are_refused() {
         for key in [

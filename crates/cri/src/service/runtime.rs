@@ -718,6 +718,9 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let hugetlb = huge && self.has_controller("hugetlb").await?;
         let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
         keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
+        for (k, v) in allowed_pod_annotations(&sm.annotations, &self.allowed_annotations) {
+            spec.annotations.entry(k).or_insert(v);
+        }
         let id = match &self.nri {
             None => self.engine.container_create(&spec).await.map_err(status)?,
             Some(nri) => {

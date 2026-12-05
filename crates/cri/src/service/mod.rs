@@ -37,6 +37,9 @@ pub struct Cri<E: Engine> {
     /// The groups of pod metrics `ListPodSandboxMetrics` and
     /// `ListMetricDescriptors` give (`--included-pod-metrics`); none: all
     pub(crate) included_pod_metrics: Vec<String>,
+    /// The patterns of the keys of the pod annotations that reach the
+    /// annotations of its containers (`--allowed-annotation`)
+    pub(crate) allowed_annotations: Vec<String>,
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
@@ -59,6 +62,7 @@ impl<E: Engine> Cri<E> {
             sandbox_image: String::new(),
             pinned_images: Vec::new(),
             included_pod_metrics: Vec::new(),
+            allowed_annotations: Vec::new(),
             pod_cidr: Mutex::default(),
             controllers: tokio::sync::OnceCell::new(),
             engine_infra_image: tokio::sync::OnceCell::new(),
@@ -93,6 +97,13 @@ impl<E: Engine> Cri<E> {
     /// when it is missing).
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
+        self
+    }
+
+    /// The annotations of a pod whose key matches one of PATTERNS are given
+    /// to its containers (CRI-O's `allowed_annotations`, for the whole node).
+    pub fn with_allowed_annotations(mut self, patterns: Vec<String>) -> Self {
+        self.allowed_annotations = patterns;
         self
     }
 

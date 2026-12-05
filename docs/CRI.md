@@ -70,6 +70,16 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   and gRPC code, and `velarx_cri_call_duration_seconds` is the histogram of the
   time to the start of the answer.  Without it nothing listens.  CRI-O's other
   metrics (image pulls by size, OOMs, the engine's own) are not there.
+* `--allowed-annotation PATTERN` (repeat for more) is CRI-O's
+  `allowed_annotations` for the whole node: the annotations of a pod whose key
+  matches (`*`, `?`, `[a-z]`) are added to the annotations of its containers
+  (those the kubelet gave a container win), where the OCI runtime reads them
+  (crun's wasm and krun annotations, for example); `run.oci.`, `io.velarx.` and
+  `org.criu.` never.  It is not per runtime handler, and the infra container
+  of a pod gets none: the pod record of the engine has no annotations to give
+  it, which a handler that reads its settings from the sandbox's annotations
+  (Kata, gVisor) needs; that part, and a table form of `[runtimes]` for
+  per handler settings, is not done.
 * `--included-pod-metrics GROUP` (repeat for more) limits the metrics of
   `ListPodSandboxMetrics` and `ListMetricDescriptors` to the groups CRI-O's
   `included_pod_metrics` names (`cpu`, `memory`, `network`, `disk`, `diskIO`,
@@ -334,6 +344,51 @@ real ones), and a command that counts the lines of `mount | grep /proc` finds
 that one too.  This is kept on purpose; the spec of the node e2e suite that
 counts those lines (`ProcMount will unmask proc mounts if requested`) is
 skipped for it in `tests/cri/node-e2e-userns-skip.txt`.
+
+## What CRI-O has that velarx does not
+
+Each of these is a decision, not an oversight; they are in the table of the
+tracker's gap analysis.
+
+* Per runtime handler settings (`privileged_without_host_devices`,
+  `default_annotations`, a seccomp profile per handler, a pod-annotation
+  allowlist per handler, `runtime_type`): `[runtimes]` is a name and a path,
+  and the engine does not know a handler's settings.  The node-wide
+  `--allowed-annotation` is the part that needs no change of the engine.
+* Signature policy per Kubernetes namespace (`signature_policy_dir`): the
+  engine has one `policy.json` (`[pull] policy_path`), which its pull path and
+  the registry process read; the namespace of the pod is not in what a pull
+  carries.
+* Restoring a container from a checkpoint archive given as the image of
+  `CreateContainer`: `RestorePod` restores a pod from the checkpoint made by
+  `CheckpointPod`; a single container restored from a CRIU archive needs the
+  configuration of the container that the archive holds to be merged with the
+  request's, which has no rule yet.
+* A split image file system (`ImageFsInfo` with its own container file
+  system): the engine has one store, and the kubelet gets one file system for
+  both, which is what it needs for eviction unless the node has two disks for
+  them.
+* The seccomp notifier (`seccomp-notifier-action.crio.io`) and the RDT and
+  block IO classes of the node's configuration files
+  (`io.kubernetes.cri.rdt-class`, `io.kubernetes.cri.blockio-class`): a pod or
+  a container that sets one of these annotations is refused with
+  `Unimplemented`, naming the annotation, instead of running without what it
+  asked for.  The engine has no field for a class of resctrl or of the block IO
+  controller in a container request (RDT groups come through CDI devices or an
+  NRI plugin, the `blockio_class` of an NRI adjustment is refused), and no
+  listener of seccomp notifications to hand to a process of the node.
+* The three refusals of the default validator of NRI for seccomp adjustments
+  (RuntimeDefault, Unconfined, custom): they restrict a plugin that is
+  allowed to adjust seccomp.  Velarx allows no seccomp adjustment unless
+  `[nri] allow_seccomp = true`, and then never an unconfined one for a
+  container that is not privileged; the three would be more ways to relax
+  that, so they are not added.
+* `hostnetwork_disable_selinux`, `cni_status_grace_period`,
+  `absent_mount_sources_to_reject` and `pause_image_auth_file` are not
+  implemented, and nothing was analysed beyond that: none of them is read by
+  a kubelet, and each ties to behaviour of CRI-O's own (its SELinux labels for
+  host network pods, its CNI status check, the creation of bind sources, the
+  credentials of its pause image).
 
 ## exec, attach and port-forward
 

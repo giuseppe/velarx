@@ -68,6 +68,13 @@ struct Args {
     /// without it there are no metrics and no listener
     #[arg(long, value_name = "ADDRESS")]
     metrics_address: Option<String>,
+    /// A pattern (`*`, `?`, `[a-z]`) of the keys of the pod annotations that
+    /// are given to the containers of the pod, which the OCI runtime reads
+    /// (CRI-O's `allowed_annotations`, here for every runtime handler; repeat
+    /// for more).  Never `run.oci.`, `io.velarx.` or `org.criu.`; the infra
+    /// container gets none
+    #[arg(long = "allowed-annotation", value_name = "PATTERN")]
+    allowed_annotations: Vec<String>,
     /// A group of the metrics `ListPodSandboxMetrics` gives, as CRI-O's
     /// `included_pod_metrics` (`cpu`, `memory`, `network`, `disk`, `diskIO`,
     /// `process`, `oom`, `hugetlb`, `pressure`, `spec`; repeat for more);
@@ -318,6 +325,7 @@ fn main() -> anyhow::Result<()> {
     let pod_network = args.pod_network;
     let sandbox_image = args.sandbox_image;
     let pinned_images = args.pinned_images;
+    let allowed_annotations = args.allowed_annotations;
     let included_pod_metrics = args.included_pod_metrics;
     let tracing_endpoint = args.tracing_endpoint;
     let engine_gone = engine.engine_gone();
@@ -356,7 +364,8 @@ fn main() -> anyhow::Result<()> {
                 .with_pod_network(&pod_network)
                 .with_sandbox_image(&sandbox_image)
                 .with_pinned_images(pinned_images)
-                .with_included_pod_metrics(included_pod_metrics);
+                .with_included_pod_metrics(included_pod_metrics)
+                .with_allowed_annotations(allowed_annotations);
             if stream_tls.is_some() {
                 cri = cri.with_stream_tls();
             }
