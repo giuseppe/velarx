@@ -444,6 +444,24 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<Option<T>>
     }
 }
 
+/// The result of removing a staging directory, whose removal a puller that
+/// leases the layer again goes through: what is gone is gone, and a
+/// directory that is not empty any more has a new lease file in it (the
+/// lease taken before the removal is let go, the new one is the puller's).
+pub(super) fn removed_or_leased(r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
 impl Staging {
     /// The area under `staging_dir` (`<root>/staging`); nothing is made.
     pub fn new(staging_dir: &Path) -> Self {
@@ -488,10 +506,7 @@ impl Staging {
                 .collect()
         };
         // (what is gone meanwhile is gone)
-        let removed = |r: io::Result<()>| match r {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        };
+        let removed = removed_or_leased;
         for id in names(PULLS) {
             if id.starts_with('.') {
                 removed(velarx_base::tree::remove_dir_all(
@@ -587,11 +602,23 @@ impl Staging {
 
     /// The lease of the layer whose staging is named `stem`; with `wait`
     /// false, `None` when another holds it.
-    fn lease_stem_if(&self, stem: &str, wait: bool) -> io::Result<Option<Lease>> {
+    pub(super) fn lease_stem_if(&self, stem: &str, wait: bool) -> io::Result<Option<Lease>> {
         use rustix::fs::FlockOperation::{LockExclusive, NonBlockingLockExclusive};
         let dir = self.layers_dir().join(stem);
         loop {
-            velarx_base::ipc::create_private_dirs(&dir)?;
+            // (a sweep may take the directory away between the `mkdir` of
+            // `DirBuilder::recursive` and its check that it is one: that
+            // is `AlreadyExists` of a directory that is gone; something
+            // there that is no directory is an error, not a retry)
+            match velarx_base::ipc::create_private_dirs(&dir) {
+                Err(e)
+                    if e.kind() == io::ErrorKind::AlreadyExists
+                        && !dir.symlink_metadata().is_ok_and(|m| !m.is_dir()) =>
+                {
+                    continue
+                }
+                r => r?,
+            }
             let lease = match std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -605,7 +632,7 @@ impl Staging {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            match rustix::fs::flock(
+            match velarx_sys::flock::flock_retrying(
                 &lease,
                 if wait {
                     LockExclusive
@@ -614,8 +641,8 @@ impl Staging {
                 },
             ) {
                 Ok(()) => {}
-                Err(rustix::io::Errno::WOULDBLOCK) if !wait => return Ok(None),
-                Err(e) => return Err(e.into()),
+                Err(e) if !wait && e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) => return Err(e),
             }
             let lease = Lease::new(lease);
             let held = rustix::fs::fstat(&lease).map_err(io::Error::from)?;
@@ -739,10 +766,7 @@ impl Staging {
 
     fn remove_layer_dirs(&self, key: &LayerKey) -> io::Result<()> {
         for dir in [self.layer_dir(key), self.layer_staging(key)] {
-            match velarx_base::tree::remove_dir_all(dir) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
+            removed_or_leased(velarx_base::tree::remove_dir_all(dir))?;
         }
         Ok(())
     }
@@ -1525,6 +1549,18 @@ mod tests {
         assert!(area.pulls()[0].completer_alive);
         drop(held);
         assert!(!area.lease_held(&p.id));
+    }
+
+    /// A file where the staging of a layer goes is an error of its lease,
+    /// not a lease retried forever (every command that starts sweeps).
+    #[test]
+    fn a_file_in_place_of_a_staging_fails_its_lease() {
+        let tmp = tempfile::tempdir().unwrap();
+        let area = Staging::new(tmp.path());
+        std::fs::create_dir_all(area.layers_dir()).unwrap();
+        std::fs::write(area.layers_dir().join("x"), b"").unwrap();
+        let e = area.lease_stem_if("x", false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
     }
 
     /// Asking whether a completer runs for a pull that is gone (committed or

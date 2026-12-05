@@ -20,7 +20,7 @@ use crate::fetcher::fetch::{
 };
 use crate::fetcher::fetch_client::{files_at, CallError, FetchConn, Scoping};
 use crate::stager::staged_rel;
-use rustix::fs::{FlockOperation, Mode, OFlags, ResolveFlags};
+use rustix::fs::{Mode, OFlags, ResolveFlags};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io;
@@ -1885,17 +1885,11 @@ pub fn sweep(root: &Path) -> io::Result<usize> {
         .flat_map(|d| d.flatten().map(|e| e.file_name()))
         .collect();
     for stem in stems {
-        let lease = std::fs::File::open(root.join(META).join(&stem).join("lease"));
-        let (free, _lease) = match lease {
-            Ok(f) => match velarx_sys::flock::flock_exclusive(
-                f,
-                FlockOperation::NonBlockingLockExclusive,
-            ) {
-                Ok(held) => (true, Some(held)),
-                Err(_) => (false, None),
-            },
-            Err(e) => (e.kind() == io::ErrorKind::NotFound, None),
-        };
+        // (the lease is taken as every remover takes it: a lease file that
+        // is not there yet is the one of a puller that is about to make it)
+        let lease =
+            super::staged::Staging::new(root).lease_stem_if(&stem.to_string_lossy(), false)?;
+        let free = lease.is_some();
         let name = stem.to_string_lossy();
         if !free || lazily_staged(root, &name) || pinned.contains(name.as_ref()) {
             // (what a fetcher that died left in a staging that stays)
@@ -1903,10 +1897,9 @@ pub fn sweep(root: &Path) -> io::Result<usize> {
             continue;
         }
         for dir in [LAYERS, META] {
-            match velarx_base::tree::remove_dir_all(root.join(dir).join(&stem)) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
+            super::staged::removed_or_leased(velarx_base::tree::remove_dir_all(
+                root.join(dir).join(&stem),
+            ))?;
         }
         removed += 1;
     }
@@ -2062,6 +2055,7 @@ mod tests {
     use crate::fetcher::fetch::{FetchEvent as Event, FetcherError, NotLazy, MAX_FDS};
     use crate::serve_fetch::{Described, LocalFetcher, Out, Scope, StagingFetcher};
     use async_trait::async_trait;
+    use rustix::fs::FlockOperation;
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -3802,6 +3796,49 @@ mod tests {
             .await
             .unwrap();
         (intake, staging, desc)
+    }
+
+    /// Pullers that lease one layer while the sweep of the staging runs: none
+    /// fails, and the lease is never held by two (the sweep took a lease
+    /// that was not made yet for a free one, and removed the directory of the
+    /// puller that made it right then).
+    #[test]
+    fn a_sweep_does_not_take_a_staging_from_a_puller_that_leases_it() {
+        let root = tempfile::tempdir().unwrap();
+        let area = crate::pull::staged::Staging::new(root.path());
+        let key = velarx_types::LayerKey::Whole(layer_and_toc().0.digest);
+        let holders = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let sweeper = {
+            let (root, stop) = (root.path().to_path_buf(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    // (the layer is a directory of `layers/` too)
+                    let _ = std::fs::create_dir_all(root.join("layers"));
+                    sweep(&root).unwrap();
+                }
+            })
+        };
+        let pullers: Vec<_> = (0..3)
+            .map(|_| {
+                let (area, holders) = (area.clone(), holders.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..10000 {
+                        let lease = area.lease_layer(&key).unwrap();
+                        assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0);
+                        // (the staging it works in is there)
+                        assert!(area.layer_dir(&key).is_dir());
+                        holders.fetch_sub(1, Ordering::SeqCst);
+                        drop(lease);
+                    }
+                })
+            })
+            .collect();
+        for p in pullers {
+            p.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        sweeper.join().unwrap();
     }
 
     /// A pull that is cancelled lets go of its lease while a thread of its
