@@ -39,6 +39,7 @@ pub enum VolumeError {
 
 pub type VolumeResult<T> = Result<T, VolumeError>;
 
+pub(crate) use velarx_db::volumes::DEAD;
 /// The directory of the data of a volume in its own directory.
 pub const VOLUME_DATA: &str = "_data";
 
@@ -1320,9 +1321,9 @@ impl VolumeService {
     }
 
     /// Hold the lock shared: a change of a volume is not seen half done.
-    /// (`remove` and `prune` hold it shared too, so a create may still name
-    /// a volume that is being removed: the user asked for the removal, and
-    /// an exclusive hold would stall every create while a tree is deleted)
+    /// (`remove` and `prune` hold it exclusive for the check that nothing
+    /// uses the volume and the move of its directory away, not for the
+    /// deletion of its data, which no create waits for)
     pub(crate) async fn changing(&self) -> VolumeResult<velarx_storage::StorageLock> {
         Ok(velarx_storage::StorageLock::shared(&self.lock).await?)
     }
@@ -1471,7 +1472,29 @@ impl VolumeService {
 
     /// Remove a volume
     pub async fn remove(&self, name: &str, force: bool) -> VolumeResult<()> {
-        let _lock = self.changing().await?;
+        let doomed = {
+            // (no create is between the volume and the row of its
+            // container, and none finds the name again before the row is
+            // gone: whoever creates it next makes a new one)
+            let _lock = velarx_storage::StorageLock::exclusive(&self.lock).await?;
+            self.take_away(name, force).await?
+        };
+        // Its data is deleted off the async threads, with no lock held.
+        crate::off_thread(move || {
+            for d in doomed.iter().filter(|d| d.exists()) {
+                velarx_base::tree::remove_dir_all_confined(d)?;
+            }
+            Ok(())
+        })
+        .await?;
+        info!("Removed volume: {}", name);
+        Ok(())
+    }
+
+    /// Take the volume away from its name (the lock is held exclusive): its
+    /// row is deleted and its directory is moved to a name no volume has.
+    /// Returns what is left to delete.
+    async fn take_away(&self, name: &str, force: bool) -> VolumeResult<Vec<PathBuf>> {
         let volume = self.get(name).await?;
 
         if !force {
@@ -1499,28 +1522,25 @@ impl VolumeService {
             }
         }
 
-        // Remove the volume directory (the one of `_data` too), its data
-        // off the async threads
-        let dirs: Vec<_> = std::iter::once(volume.mountpoint.clone())
-            .chain(self.own_dir(&volume))
-            .collect();
-        crate::off_thread(move || {
-            for d in dirs.iter().filter(|d| d.exists()) {
-                velarx_base::tree::remove_dir_all_confined(d)?;
-            }
-            Ok(())
-        })
-        .await?;
-
-        let name_clone = name.to_string();
-        self.db
+        // The directory of the volume (the one of `_data` too) goes first:
+        // a crash leaves a `.dead-` directory the check removes, never a
+        // row of a volume whose data is half deleted.
+        let own = self.own_dir(&volume);
+        let (name_clone, dir, parent) = (name.to_string(), own.clone(), self.volumes_dir.clone());
+        let dead = self
+            .db
             .conn()
-            .call(move |conn| velarx_db::volumes::delete(conn, &name_clone))
+            .call(move |conn| {
+                velarx_db::volumes::take_away(conn, &name_clone, dir.as_deref(), &parent)
+            })
             .await
             .map_err(|e| VolumeError::Database(e.to_string()))?;
-
-        info!("Removed volume: {}", name);
-        Ok(())
+        // (a volume whose data is elsewhere has no directory to move: its
+        // data is deleted where it is)
+        Ok(match own {
+            Some(_) => dead.into_iter().collect(),
+            None => vec![volume.mountpoint],
+        })
     }
 
     /// Rename a volume that no container uses (podman's RenameVolume); its
@@ -1610,13 +1630,13 @@ impl VolumeService {
         let volumes = self.list().await?;
         let mut pruned = Vec::new();
 
+        // (`remove` asks again, with the lock, whether the volume is used:
+        // a create that made it meanwhile has its container's row by then)
         for vol in volumes {
-            if !self.is_volume_in_use(&vol.name).await? {
-                if let Err(e) = self.remove(&vol.name, false).await {
-                    warn!("Failed to prune volume {}: {}", vol.name, e);
-                } else {
-                    pruned.push(vol.name);
-                }
+            match self.remove(&vol.name, false).await {
+                Ok(()) => pruned.push(vol.name),
+                Err(VolumeError::InUse(_) | VolumeError::NotFound(_)) => {}
+                Err(e) => warn!("Failed to prune volume {}: {}", vol.name, e),
             }
         }
 
@@ -2789,6 +2809,69 @@ mod tests {
         let first = svc.changing().await.unwrap();
         svc.set_state("b", &VolumeState::default()).await.unwrap();
         drop(first);
+    }
+
+    /// A create holds the lock shared from the volume it makes to the row of
+    /// its container: a prune does not look at the users, and remove the
+    /// volume, in that time (the container found its mount source gone).
+    #[tokio::test]
+    async fn a_prune_waits_for_a_create_in_flight() {
+        let (svc, _dir) = service().await;
+        let svc = std::sync::Arc::new(svc);
+        svc.create("a", VolumeDriver::Local, HashMap::new(), HashMap::new())
+            .await
+            .unwrap();
+        let creating = svc.changing().await.unwrap();
+        let prune = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.prune().await }
+        });
+        let lock = svc.lock_path().to_path_buf();
+        let waits = tokio::task::spawn_blocking(move || {
+            velarx_base::testing::wait_lock_waiter(&lock, std::time::Duration::from_secs(20))
+        });
+        assert!(waits.await.unwrap(), "prune does not take the lock");
+        assert!(!prune.is_finished());
+        assert!(svc.get("a").await.is_ok());
+        drop(creating);
+        assert_eq!(prune.await.unwrap().unwrap(), ["a"]);
+    }
+
+    /// Creates and removals of one name leave a directory with a row, or
+    /// neither: a removal took the row of the volume a create made while it
+    /// deleted the data of the one before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn creates_and_removals_of_one_name_leave_no_volume_without_a_row() {
+        let (svc, _dir) = service().await;
+        let svc = std::sync::Arc::new(svc);
+        let mut tasks = Vec::new();
+        for n in 0..5 {
+            let svc = svc.clone();
+            tasks.push(tokio::spawn(async move {
+                for _ in 0..40 {
+                    if n < 3 {
+                        let _ = svc
+                            .create("same", VolumeDriver::Local, HashMap::new(), HashMap::new())
+                            .await;
+                    } else {
+                        let _ = svc.remove("same", true).await;
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let dirs: Vec<String> = entries(&svc);
+        let row = svc.get("same").await.is_ok();
+        assert_eq!(
+            dirs,
+            if row {
+                vec!["same"]
+            } else {
+                Vec::<&str>::new()
+            }
+        );
     }
 
     /// A rename waits for every holder of the lock, shared as well, and a

@@ -17,15 +17,6 @@ use velarx_types::{DbError, DbResult};
 use velarx_wire::events::{container_event, image_events};
 use velarx_wire::monitor::iface::{ImageChange, ImageName};
 
-/// An anonymous volume of the container that goes with it.
-#[derive(Debug, Clone)]
-pub struct Volume {
-    pub name: String,
-    pub mountpoint: PathBuf,
-    /// The directory the volume service made for it (holding `_data`)
-    pub own_dir: Option<PathBuf>,
-}
-
 /// What [`prepare`] found.
 pub enum Prepare {
     /// The row is gone already
@@ -40,28 +31,27 @@ pub enum Prepare {
 /// What [`prepare`] decided.
 pub struct Prepared {
     container: ContainerRecord,
-    volumes: Vec<Volume>,
+    volumes: Vec<PathBuf>,
     /// The lock of the store, shared until the removal is done: a
     /// collection of the store waits for the removal of a container's root
     _storage: velarx_storage::StorageLock,
-    /// The lock of the volumes, shared, when volumes go with the container
-    _volumes: Option<velarx_storage::StorageLock>,
 }
 
 impl Prepared {
-    /// The anonymous volumes that go with the container.
-    pub fn volumes(&self) -> &[Volume] {
+    /// The data of the anonymous volumes that went with the container, to
+    /// delete: their rows are gone.
+    pub fn volumes(&self) -> &[PathBuf] {
         &self.volumes
     }
 }
 
 /// The volumes `config` mounts that no other container uses and that were
-/// made for it.
+/// made for it, with the directory of their own the volume service made.
 fn anonymous_volumes(
     a: &impl Access,
     plan: &SettlePlan,
     config: &ContainerConfig,
-) -> DbResult<Vec<Volume>> {
+) -> DbResult<Vec<(String, String, Option<PathBuf>)>> {
     let mut out = Vec::new();
     for name in config.mounts.iter().filter_map(|m| m.volume.as_deref()) {
         let owned = name.to_string();
@@ -74,11 +64,8 @@ fn anonymous_volumes(
             continue;
         }
         let dir = plan.removal.volumes_dir.join(name);
-        out.push(Volume {
-            name: name.to_string(),
-            own_dir: (Path::new(&found.mountpoint) == dir.join("_data")).then_some(dir),
-            mountpoint: PathBuf::from(found.mountpoint),
-        });
+        let own = (Path::new(&found.mountpoint) == dir.join("_data")).then_some(dir);
+        out.push((name.to_string(), found.mountpoint, own));
     }
     Ok(out)
 }
@@ -102,9 +89,13 @@ fn used_by_others(a: &impl Access, me: &str, name: &str, mountpoint: &str) -> Db
 /// What a confined thread may not do: decide which volumes go and unmount
 /// what the container left mounted (the bundle, the root file system, a
 /// volume with options).  The caller holds the lock of the container's
-/// start; the lock of the store is taken here, shared, then the one of the
-/// volumes when some go, and both are held by [`Prepared`] until
-/// [`finish`].
+/// start; the lock of the store is taken here, shared, and held by
+/// [`Prepared`] until [`finish`].  The volumes that go are taken away under
+/// the lock of the volumes, exclusive, as `volume rm` does: the check that
+/// no other container uses them, the move of their directories to a
+/// `.dead-` name and the delete of their rows are one hold, so a create
+/// that names one finds it with its data or not at all.  [`finish`] deletes
+/// the data.
 pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> SettleResult<Prepare> {
     let Some(container) = row(a, &plan.id)? else {
         return Ok(Prepare::Gone);
@@ -119,33 +110,50 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
         a.call(move |c| velarx_db::clear_removal(c, &id))?;
         return Ok(Prepare::Kept);
     }
-    let volumes = match serde_json::from_str::<ContainerConfig>(&container.config) {
-        Ok(config) if with_volumes => anonymous_volumes(a, plan, &config)?,
-        _ => Vec::new(),
-    };
     let storage = velarx_storage::StorageLock::shared_blocking(&plan.storage_lock)?;
     let r = &plan.removal;
-    let volumes_lock = if volumes.is_empty() {
-        None
-    } else {
-        Some(velarx_storage::StorageLock::shared_blocking(
-            &r.volumes_lock,
-        )?)
-    };
     if let Some(public) = r.public_rootfs.as_deref().filter(|p| p.exists()) {
         mounts::detach_mounts_below(public);
     }
     mounts::detach_mounts_below(&r.bundle);
     mounts::detach_mounts_below(&r.mon_dir);
-    for v in &volumes {
-        mounts::detach_mounts_below(&v.mountpoint);
-    }
+    let volumes = match serde_json::from_str::<ContainerConfig>(&container.config) {
+        Ok(config) if with_volumes && config.mounts.iter().any(|m| m.volume.is_some()) => {
+            let _volumes = velarx_storage::StorageLock::exclusive_blocking(&r.volumes_lock)?;
+            take_away(a, plan, &config)?
+        }
+        _ => Vec::new(),
+    };
     Ok(Prepare::Go(Box::new(Prepared {
         container,
         volumes,
         _storage: storage,
-        _volumes: volumes_lock,
     })))
+}
+
+/// The anonymous volumes of `config` that go (the lock of the volumes is
+/// held exclusive): unmounted, their directories moved away and their rows
+/// deleted.  Returns what is left to delete.
+fn take_away(
+    a: &impl Access,
+    plan: &SettlePlan,
+    config: &ContainerConfig,
+) -> DbResult<Vec<PathBuf>> {
+    let mut left = Vec::new();
+    for (name, mountpoint, own) in anonymous_volumes(a, plan, config)? {
+        mounts::detach_mounts_below(Path::new(&mountpoint));
+        let parent = plan.removal.volumes_dir.clone();
+        let dir = own.clone();
+        let dead =
+            a.call(move |c| velarx_db::volumes::take_away(c, &name, dir.as_deref(), &parent))?;
+        // (a volume whose data is elsewhere has no directory to move: its
+        // data is deleted where it is)
+        left.push(match (own, dead) {
+            (Some(_), dead) => dead,
+            (None, _) => Some(PathBuf::from(mountpoint)),
+        });
+    }
+    Ok(left.into_iter().flatten().collect())
 }
 
 /// Remove the directory `path` and what is below it; no error when it is not
@@ -169,7 +177,7 @@ fn remove_file(path: &Path) -> io::Result<()> {
 /// directory, its secrets, the files its configuration named, its lock
 /// files.  All of it is tried; the first error is given back.  Also what
 /// removes the files of a container no row names.
-pub fn files(r: &super::RemovalPlan, volumes: &[Volume]) -> io::Result<()> {
+pub fn files(r: &super::RemovalPlan, volumes: &[PathBuf]) -> io::Result<()> {
     let mut first = None;
     let mut note = |res: io::Result<()>| {
         if let Err(e) = res {
@@ -178,10 +186,7 @@ pub fn files(r: &super::RemovalPlan, volumes: &[Volume]) -> io::Result<()> {
     };
     note(remove_tree(&r.bundle));
     for v in volumes {
-        note(remove_tree(&v.mountpoint));
-        if let Some(dir) = &v.own_dir {
-            note(remove_tree(dir));
-        }
+        note(remove_tree(v));
     }
     if let Some(public) = r.public_rootfs.as_deref() {
         let _ = std::fs::remove_dir(public);
@@ -224,7 +229,6 @@ pub fn finish(
         container,
         volumes,
         _storage,
-        _volumes,
     } = prepared;
     if let Err(e) = files(&plan.removal, &volumes) {
         tracing::warn!("Cannot remove the files of container {}: {e}", plan.id);
@@ -239,12 +243,6 @@ pub fn finish(
             failure: Some(format!("the files of the container: {e}")),
             image: None,
         };
-    }
-    for v in &volumes {
-        let name = v.name.clone();
-        if let Err(e) = a.call(move |c| velarx_db::volumes::delete(c, &name)) {
-            tracing::debug!("The anonymous volume {} stays: {e}", v.name);
-        }
     }
     let (image, _) = event_details(&container);
     let mut event = container_event(
@@ -591,44 +589,119 @@ mod tests {
         );
     }
 
-    /// The volumes that go with the container are removed under the lock of
-    /// the volumes, shared: a check of them waits for the removal.
-    #[test]
-    fn the_volumes_lock_is_held_while_anonymous_volumes_go() {
-        let f = fixture(false);
+    /// The anonymous volume of the container, as the row and the directory
+    /// the volume service made.
+    fn anonymous_volume(f: &Fixture) {
         let config = ContainerConfig {
             id: "c1".into(),
             mounts: vec![crate::container::MountConfig {
-                source: "/v/anon/_data".into(),
+                source: f
+                    .plan
+                    .removal
+                    .volumes_dir
+                    .join("anon/_data")
+                    .display()
+                    .to_string(),
                 target: "/d".into(),
                 volume: Some("anon".into()),
                 ..Default::default()
             }],
             ..Default::default()
         };
+        let data = f.plan.removal.volumes_dir.join("anon/_data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("file"), b"x").unwrap();
+        let mountpoint = data.display().to_string();
         f.store
             .call(move |c| {
                 c.execute(
                     "UPDATE containers SET config = ?1",
                     [serde_json::to_string(&config).unwrap()],
                 )?;
-                c.execute_batch(
+                c.execute(
                     r#"INSERT INTO volumes (name, driver, mountpoint, labels, options, created_at, scope, state)
-                         VALUES ('anon', '"local"', '/v/anon/_data', '{}', '{}', 't', 'local', '{"anonymous":true}');"#,
+                         VALUES ('anon', '"local"', ?1, '{}', '{}', 't', 'local', '{"anonymous":true}')"#,
+                    [mountpoint],
                 )?;
                 Ok(())
             })
             .unwrap();
+    }
+
+    fn dead_dirs(f: &Fixture) -> Vec<PathBuf> {
+        std::fs::read_dir(&f.plan.removal.volumes_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(velarx_db::volumes::DEAD)
+            })
+            .collect()
+    }
+
+    /// The volumes that go with the container are taken away under the lock
+    /// of the volumes, exclusive, and the lock is free before their data is
+    /// deleted: a create does not wait for a tree to go.
+    #[test]
+    fn the_volumes_lock_is_held_while_anonymous_volumes_are_taken_away() {
+        let f = fixture(false);
+        anonymous_volume(&f);
         let lock = &f.plan.removal.volumes_lock;
         let prepared = go(&f);
         assert_eq!(prepared.volumes().len(), 1);
         assert!(velarx_storage::StorageLock::try_exclusive(lock)
             .unwrap()
-            .is_none());
-        assert!(finish(&f.store, &f.plan, prepared, None).removed);
-        assert!(velarx_storage::StorageLock::try_exclusive(lock)
-            .unwrap()
             .is_some());
+        // (the name and the row are gone, the data waits to be deleted)
         assert_eq!(rows(&f, "SELECT count(*) FROM volumes"), 0);
+        assert!(!f.plan.removal.volumes_dir.join("anon").exists());
+        assert_eq!(dead_dirs(&f).len(), 1);
+        assert!(finish(&f.store, &f.plan, prepared, None).removed);
+        assert!(dead_dirs(&f).is_empty());
+    }
+
+    /// A create that names the volume (`--volumes-from`) holds the lock
+    /// shared from the volume to the row of its container: the check of the
+    /// users waits for it and finds the container, and the volume stays
+    /// with its data.
+    #[test]
+    fn a_create_using_the_volume_while_the_container_settles_keeps_it() {
+        let f = fixture(false);
+        anonymous_volume(&f);
+        let lock = f.plan.removal.volumes_lock.clone();
+        let creating = velarx_storage::StorageLock::shared_blocking(&lock).unwrap();
+        let prepared = std::thread::scope(|s| {
+            let preparing = s.spawn(|| {
+                let store = Store::open(&f.plan.db).unwrap();
+                match prepare(&store, &f.plan, true).unwrap() {
+                    Prepare::Go(p) => *p,
+                    _ => panic!("the container goes"),
+                }
+            });
+            assert!(
+                velarx_base::testing::wait_lock_waiter(&lock, std::time::Duration::from_secs(20)),
+                "prepare does not wait for the creates in flight"
+            );
+            assert!(!preparing.is_finished());
+            // (the row of the container that names the volume)
+            f.store
+                .call(|c| {
+                    c.execute(
+                        "INSERT INTO containers (id, image_id, config, created_at) VALUES ('c2','img','{\"mounts\":[{\"source\":\"x\",\"target\":\"/d\",\"volume\":\"anon\"}]}','now')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            drop(creating);
+            preparing.join().unwrap()
+        });
+        assert!(prepared.volumes().is_empty());
+        assert_eq!(rows(&f, "SELECT count(*) FROM volumes"), 1);
+        assert!(f.plan.removal.volumes_dir.join("anon/_data/file").exists());
+        assert!(finish(&f.store, &f.plan, prepared, None).removed);
+        assert!(f.plan.removal.volumes_dir.join("anon/_data/file").exists());
     }
 }

@@ -72,6 +72,48 @@ pub fn delete(conn: &mut rusqlite::Connection, name: &str) -> Result<(), tokio_r
     Ok(())
 }
 
+/// The prefix of the name a removed volume's directory has until its data
+/// is deleted.
+pub const DEAD: &str = ".dead-";
+
+/// Take the volume `name` away from its name: its directory `dir` is moved
+/// to a `.dead-` name in `parent`, then its row is deleted, and the
+/// directory is moved back when the row cannot be deleted.  The caller holds
+/// the lock of the volumes exclusive, and deletes the data of the returned
+/// directory after releasing it.  A crash leaves a `.dead-` directory, never
+/// a row of a volume whose data is half deleted.  `None` when there was no
+/// directory to move.
+pub fn take_away(
+    conn: &mut rusqlite::Connection,
+    name: &str,
+    dir: Option<&std::path::Path>,
+    parent: &std::path::Path,
+) -> Result<Option<std::path::PathBuf>, tokio_rusqlite::Error> {
+    let dead = match dir {
+        Some(dir) => {
+            let dead = parent.join(format!(
+                "{DEAD}{}{}",
+                velarx_base::random::token(),
+                velarx_base::random::token()
+            ));
+            match std::fs::rename(dir, &dead) {
+                Ok(()) => Some(dead),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(tokio_rusqlite::Error::Other(Box::new(e))),
+            }
+        }
+        None => None,
+    };
+    if let Err(e) = delete(conn, name) {
+        if let (Some(dead), Some(dir)) = (&dead, dir) {
+            // (the volume stays: its directory must be where its row says)
+            let _ = std::fs::rename(dead, dir);
+        }
+        return Err(e);
+    }
+    Ok(dead)
+}
+
 /// Write the row of a volume, replacing the one of its name.
 pub fn upsert(conn: &rusqlite::Connection, row: &VolumeRow) -> Result<(), tokio_rusqlite::Error> {
     conn.execute(

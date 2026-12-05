@@ -13,7 +13,7 @@
 
 use super::volume::{
     valid_volume_name, Volume, VolumeDriver, VolumeError, VolumeMeta, VolumeResult, VolumeService,
-    VolumeState, VOLUME_DATA, VOLUME_META,
+    VolumeState, DEAD, VOLUME_DATA, VOLUME_META,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -38,6 +38,8 @@ enum Fix {
     /// Remove the shell of a directory that holds no data (its
     /// `volume.json`, an empty `_data`, itself) and the row of the name.
     Shell(PathBuf, Option<String>),
+    /// Remove the directory of a volume that was removed (a `.dead-` one) and its data.
+    Tree(PathBuf),
 }
 
 /// A problem of the volumes.
@@ -202,6 +204,14 @@ fn scan(volumes: &Path, rows: &HashMap<String, Volume>, me: u32) -> io::Result<V
             |why: String| VolumeFinding::new("bad_volume_directory", &name, why, &dir, Fix::None);
         if !meta.is_dir() {
             found.push(bad(format!("{name} is not a directory")));
+        } else if name.starts_with(DEAD) {
+            found.push(VolumeFinding::new(
+                "unfinished_volume_removal",
+                &name,
+                "the data of a volume that was removed",
+                &dir,
+                Fix::Tree(dir.clone()),
+            ));
         } else if name.starts_with(".new-") {
             found.push(VolumeFinding::new(
                 "stale_volume_temp",
@@ -321,6 +331,10 @@ impl VolumeService {
                 self.store_volume(volume).await?;
             }
             Fix::DropRow(name) => self.drop_row(name).await?,
+            Fix::Tree(dir) => {
+                let dir = dir.clone();
+                crate::off_thread(move || velarx_base::tree::remove_dir_all_confined(&dir)).await?;
+            }
             Fix::Shell(dir, row) => {
                 remove_shell(dir)?;
                 if let Some(name) = row {
@@ -567,6 +581,18 @@ mod tests {
         assert!(!c.findings[0].repaired);
         assert_eq!(fs::read(dir.join("precious")).unwrap(), b"x");
         assert!(svc.get("a").await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_data_of_a_removal_that_did_not_finish_goes() {
+        let (svc, _dir) = service().await;
+        let dead = svc.volume_path(".dead-a");
+        fs::create_dir_all(dead.join(VOLUME_DATA)).unwrap();
+        fs::write(dead.join(VOLUME_DATA).join("file"), b"data").unwrap();
+        let c = svc.check(false).await.unwrap();
+        assert_eq!(kinds(&c), [("unfinished_volume_removal", ".dead-a")]);
+        svc.check(true).await.unwrap();
+        assert!(!dead.exists());
     }
 
     #[tokio::test]

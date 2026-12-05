@@ -706,7 +706,7 @@ fn exit_job(
 }
 
 /// What the thread that removes a container reaches, from the plan.
-fn removing_of(plan: &SettlePlan, volumes: &[settle::remove::Volume]) -> confine::Removing {
+fn removing_of(plan: &SettlePlan, volumes: &[PathBuf]) -> confine::Removing {
     let r = &plan.removal;
     let mut trees = vec![
         r.bundle.clone(),
@@ -715,10 +715,7 @@ fn removing_of(plan: &SettlePlan, volumes: &[settle::remove::Volume]) -> confine
         r.secrets_dir.clone(),
     ];
     trees.extend(r.public_rootfs.clone());
-    for v in volumes {
-        trees.push(v.mountpoint.clone());
-        trees.extend(v.own_dir.clone());
-    }
+    trees.extend(volumes.iter().cloned());
     let mut file_dirs: Vec<PathBuf> = r
         .named_files
         .iter()

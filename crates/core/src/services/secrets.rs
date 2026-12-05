@@ -466,7 +466,8 @@ impl SecretStore {
             .await;
         if let Err(e) = inserted {
             let _ = self.driver_delete(&driver, &id).await;
-            // a concurrent create of the same name
+            // a concurrent create of the same name (a replace that lost to
+            // another one has the error of the database)
             return match self.lookup_exact(name).await {
                 Ok(Some(_)) if old.is_none() => Err(SecretError::AlreadyExists(name.to_string())),
                 _ => Err(db_err(e)),
