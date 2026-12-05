@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 disallowed-methods = [
     { path = "rusqlite::Connection::transaction", reason = "deferred transaction: use velarx_db::write_tx (BEGIN IMMEDIATE)" },
     { path = "rusqlite::Connection::unchecked_transaction", reason = "deferred transaction: use velarx_db::write_tx (BEGIN IMMEDIATE)" },
