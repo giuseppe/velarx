@@ -1162,11 +1162,12 @@ pub fn run_container(
         }
     });
 
-    let shm_size = if let Some(ref s) = args.shm_size {
-        Some(parse_memory_size(s)? as u64)
-    } else {
-        None
-    };
+    let shm_size = args
+        .shm_size
+        .as_deref()
+        .map(parse_memory_size)
+        .transpose()?
+        .map(|n| n as u64);
 
     let (pidfile, conmon_pidfile) = args.spec.pidfiles.absolute()?;
     // the volumes of --volumes-from first: a mount of the command at the
@@ -1213,10 +1214,13 @@ pub fn run_container(
             let _ = daemon_client.remove_pod(name, true, None);
         }
     };
-    let shm_size_systemd = match args.spec.shm_size_systemd {
-        Some(ref s) => Some(parse_memory_size(s)? as u64),
-        None => None,
-    };
+    let shm_size_systemd = args
+        .spec
+        .shm_size_systemd
+        .as_deref()
+        .map(parse_memory_size)
+        .transpose()?
+        .map(|n| n as u64);
 
     let req = client::CreateContainerRequest {
         create_command: std::env::args().collect(),

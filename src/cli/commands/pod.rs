@@ -494,11 +494,7 @@ pub(super) fn run_pod_command(cmd: PodCommands, inv: &Invocation<'_>) -> anyhow:
             if result.titles.is_empty() {
                 return Ok(());
             }
-            let mut text = format!("{}\n", result.titles.join("\t"));
-            for proc in &result.processes {
-                text.push_str(&format!("{}\n", proc.join("\t")));
-            }
-            print!("{}", cli::template::align_text(&text));
+            print_top(&result);
         }
         PodCommands::Prune { force } => {
             if !force && !confirm_prune("WARNING! This will remove all stopped/exited pods..")? {

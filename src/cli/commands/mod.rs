@@ -746,6 +746,16 @@ fn check_login(
     Ok(())
 }
 
+/// The table of `container top` and `pod top`: the titles, then a row for
+/// each process, aligned.
+fn print_top(result: &client::TopResult) {
+    let mut text = format!("{}\n", result.titles.join("\t"));
+    for proc in &result.processes {
+        text.push_str(&format!("{}\n", proc.join("\t")));
+    }
+    print!("{}", cli::template::align_text(&text));
+}
+
 #[cfg(test)]
 mod tests {
 

@@ -963,11 +963,7 @@ pub(super) fn run_container_command(
                 (one_container(&client, false, container)?, ps_args)
             };
             let result = client.container_top(&container, &ps_args)?;
-            let mut text = format!("{}\n", result.titles.join("\t"));
-            for proc in &result.processes {
-                text.push_str(&format!("{}\n", proc.join("\t")));
-            }
-            print!("{}", cli::template::align_text(&text));
+            print_top(&result);
         }
         ContainerCommands::Diff {
             format,

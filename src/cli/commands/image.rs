@@ -928,8 +928,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                     opened.finish()?;
                 }
                 if let Some(path) = digestfile {
-                    std::fs::write(&path, &result.digest)
-                        .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
+                    write_file(&path, &result.digest)?;
                 }
                 if let Some((key, target)) = gpg {
                     target.sign(key, signing.sign_passphrase_file.as_deref(), &result.digest)?;
@@ -1195,8 +1194,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
             let id = result?;
             if let Some(path) = iidfile {
                 let digest = client.inspect_image(&id)?.digest;
-                std::fs::write(&path, digest)
-                    .map_err(|e| anyhow::anyhow!("write {}: {e}", path.display()))?;
+                write_file(&path, &digest)?;
             }
             if !quiet {
                 eprintln!("Writing manifest to image destination");
@@ -1410,15 +1408,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                 ),
             }
             let memory_of = |s: &Option<String>| -> anyhow::Result<Option<i64>> {
-                s.as_deref()
-                    .map(|m| {
-                        if m == "-1" {
-                            Ok(-1)
-                        } else {
-                            cli::run::parse_memory_size(m)
-                        }
-                    })
-                    .transpose()
+                s.as_deref().map(cli::run::parse_memory_size).transpose()
             };
             let resources = velarx_wire::request::ResourceLimits {
                 memory: memory_of(&memory)?,
