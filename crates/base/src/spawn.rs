@@ -390,6 +390,9 @@ pub const DAEMON_CGROUP: &str = "engine";
 mod tests {
     use super::*;
 
+    /// A monitor that records how it was started.
+    const PROBE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/probe-monitor");
+
     #[test]
     fn the_scope_is_named_in_the_environment_of_the_monitor() {
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -426,9 +429,7 @@ mod tests {
         let own = crate::cgroup::of_process(None).unwrap();
         let own = own.as_str();
         let tmp = tempfile::tempdir().unwrap();
-        let cg = Path::new("/sys/fs/cgroup")
-            .join(own.trim_start_matches('/'))
-            .join(format!("velarx-test-{}", std::process::id()));
+        let cg = crate::cgroup::dir(own).join(format!("velarx-test-{}", std::process::id()));
         if std::fs::create_dir(&cg).is_err() {
             return;
         }
@@ -438,10 +439,7 @@ mod tests {
             let cmd = command(bin, tmp.path(), a.as_fd(), &opts).unwrap();
             spawn_in_cgroup(&cmd, a.as_fd(), &opts, &cg)
         };
-        let pid = spawn(Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/probe-monitor"
-        )));
+        let pid = spawn(Path::new(PROBE));
         let missing = spawn(&tmp.path().join("no-such-monitor"));
         if let Ok(pid) = pid {
             reap(pid);
@@ -482,10 +480,7 @@ mod tests {
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let status = command(
-            Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/probe-monitor"
-            )),
+            Path::new(PROBE),
             tmp.path(),
             a.as_fd(),
             &SpawnOptions::default(),
@@ -529,10 +524,7 @@ mod tests {
             rootfs_fds: vec![file("four")],
             ..SpawnOptions::default()
         };
-        let probe = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/probe-monitor"
-        ));
+        let probe = Path::new(PROBE);
         let status = command(probe, tmp.path(), a.as_fd(), &opts)
             .unwrap()
             .status()

@@ -359,7 +359,7 @@ impl Walk {
 pub const WALK_STACK: usize = 64 << 20;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn open(p: &std::path::Path) -> OwnedFd {
@@ -543,6 +543,16 @@ mod tests {
         assert!(deep.unwrap_err().to_string().contains("too deep"));
     }
 
+    /// A chain of `depth` directories `d` below `fd`, made by descriptors;
+    /// the last one.
+    pub(crate) fn chain(mut fd: OwnedFd, depth: usize) -> OwnedFd {
+        for _ in 0..depth {
+            rustix::fs::mkdirat(&fd, "d", Mode::from_raw_mode(0o700)).unwrap();
+            fd = open_dir_at(fd.as_fd(), OsStr::new("d")).unwrap();
+        }
+        fd
+    }
+
     /// A deep tree: a few descriptors whatever the depth, and the limit.
     #[test]
     fn test_a_deep_tree_holds_a_few_descriptors_and_the_depth_is_limited() {
@@ -579,12 +589,7 @@ mod tests {
             }
         }
         let _deep = Deep(tmp.path().join("d"));
-        let mut fd = open(tmp.path());
-        for _ in 0..DEPTH {
-            rustix::fs::mkdirat(&fd, "d", Mode::from_raw_mode(0o700)).unwrap();
-            fd = open_dir_at(fd.as_fd(), OsStr::new("d")).unwrap();
-        }
-        drop(fd);
+        drop(chain(open(tmp.path()), DEPTH));
         let before = open_fds();
         let mut p = Paths::default();
         let walk = |max_depth| Walk {

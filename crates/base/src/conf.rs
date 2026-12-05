@@ -59,42 +59,6 @@ pub fn rootless() -> Result<bool, crate::ids::IdsError> {
     Ok(!crate::ids::rootful()?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_files_are_capped_and_regular() {
-        let d = tempfile::tempdir().unwrap();
-        let f = d.path().join("f");
-        std::fs::write(&f, "12345").unwrap();
-        assert_eq!(read_config_file(&f, 5).unwrap(), "12345");
-        assert!(read_config_file(&f, 4).is_err());
-        let fifo = d.path().join("fifo");
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &fifo,
-            rustix::fs::FileType::Fifo,
-            rustix::fs::Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
-        assert!(read_config_file(&fifo, 10).is_err());
-        assert!(read_config_file(d.path(), 10).is_err());
-    }
-
-    #[test]
-    fn a_fifo_is_refused_not_waited_for() {
-        let d = tempfile::tempdir().unwrap();
-        let fifo = d.path().join("fifo");
-        crate::testing::make_fifo(&fifo);
-        let r = crate::testing::returns_within(std::time::Duration::from_secs(10), move || {
-            read_bounded(&fifo, 10)
-        });
-        assert!(r.is_err());
-    }
-}
-
 /// True the first time `what` is given in this process: a warning about a
 /// file setting is printed once, however many times the file is read.
 pub fn first_time(what: &str) -> bool {
@@ -141,8 +105,32 @@ fn edit_distance(a: &str, b: &str) -> usize {
 }
 
 #[cfg(test)]
-mod closest_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn config_files_are_capped_and_regular() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("f");
+        std::fs::write(&f, "12345").unwrap();
+        assert_eq!(read_config_file(&f, 5).unwrap(), "12345");
+        assert!(read_config_file(&f, 4).is_err());
+        let fifo = d.path().join("fifo");
+        crate::testing::make_fifo(&fifo);
+        assert!(read_config_file(&fifo, 10).is_err());
+        assert!(read_config_file(d.path(), 10).is_err());
+    }
+
+    #[test]
+    fn a_fifo_is_refused_not_waited_for() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("fifo");
+        crate::testing::make_fifo(&fifo);
+        let r = crate::testing::returns_within(std::time::Duration::from_secs(10), move || {
+            read_bounded(&fifo, 10)
+        });
+        assert!(r.is_err());
+    }
 
     #[test]
     fn a_typo_within_two_edits_is_suggested() {

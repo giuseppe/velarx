@@ -8,11 +8,16 @@ use std::io;
 pub fn harden() -> io::Result<()> {
     rustix::thread::set_no_new_privs(true)?;
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
+    set_limit(rustix::process::Resource::Core, 0)
+}
+
+/// Both limits of `resource` set to `n`.
+fn set_limit(resource: rustix::process::Resource, n: u64) -> io::Result<()> {
     rustix::process::setrlimit(
-        rustix::process::Resource::Core,
+        resource,
         rustix::process::Rlimit {
-            current: Some(0),
-            maximum: Some(0),
+            current: Some(n),
+            maximum: Some(n),
         },
     )?;
     Ok(())
@@ -24,14 +29,7 @@ pub fn harden() -> io::Result<()> {
 /// call they write to is the only one they have.
 pub fn limit_file_size(bytes: u64) -> io::Result<()> {
     velarx_sys::signal::ignore(libc::SIGXFSZ);
-    rustix::process::setrlimit(
-        rustix::process::Resource::Fsize,
-        rustix::process::Rlimit {
-            current: Some(bytes),
-            maximum: Some(bytes),
-        },
-    )?;
-    Ok(())
+    set_limit(rustix::process::Resource::Fsize, bytes)
 }
 
 /// The soft limit of open files the process had before anything raised it:
@@ -117,12 +115,13 @@ pub fn ensure_open_files(needed: u64) -> Result<(), NoOpenFiles> {
     use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
     let _one_at_a_time = RAISING.lock().unwrap_or_else(|e| e.into_inner());
     let limit = getrlimit(Resource::Nofile);
+    let refused = NoOpenFiles {
+        needed,
+        soft: limit.current,
+        hard: limit.maximum,
+    };
     if limit.maximum.is_some_and(|hard| hard < needed) {
-        return Err(NoOpenFiles {
-            needed,
-            soft: limit.current,
-            hard: limit.maximum,
-        });
+        return Err(refused);
     }
     if let Some(soft) = limit.current.filter(|soft| *soft < needed) {
         let _ = ORIGINAL_OPEN_FILES.set(soft);
@@ -133,11 +132,7 @@ pub fn ensure_open_files(needed: u64) -> Result<(), NoOpenFiles> {
                 maximum: limit.maximum,
             },
         )
-        .map_err(|_| NoOpenFiles {
-            needed,
-            soft: limit.current,
-            hard: limit.maximum,
-        })?;
+        .map_err(|_| refused)?;
     }
     Ok(())
 }
@@ -233,6 +228,13 @@ mod tests {
         .unwrap();
     }
 
+    /// A shell that prints its soft and hard limit of open files.
+    fn limits_command() -> std::process::Command {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "echo $(ulimit -Sn) $(ulimit -Hn)"]);
+        cmd
+    }
+
     fn limit_of(cmd: &mut std::process::Command) -> String {
         let out = cmd.output().unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_string()
@@ -317,19 +319,16 @@ mod tests {
         crate::testing::in_child(|| {
             limit_to(256, 4096);
             raise_open_files().unwrap();
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "echo $(ulimit -Sn) $(ulimit -Hn)"]);
+            let mut cmd = limits_command();
             assert_eq!(limit_of(&mut cmd), "4096 4096");
             restore_open_files(&mut cmd, original_open_files());
             assert_eq!(limit_of(&mut cmd), "256 4096");
             // (a limit above the hard one is the hard one)
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "echo $(ulimit -Sn) $(ulimit -Hn)"]);
+            let mut cmd = limits_command();
             restore_open_files(&mut cmd, Some(1 << 20));
             assert_eq!(limit_of(&mut cmd), "4096 4096");
             // (none: what the process has)
-            let mut cmd = std::process::Command::new("sh");
-            cmd.args(["-c", "echo $(ulimit -Sn) $(ulimit -Hn)"]);
+            let mut cmd = limits_command();
             restore_open_files(&mut cmd, None);
             assert_eq!(limit_of(&mut cmd), "4096 4096");
         });

@@ -106,6 +106,24 @@ pub enum Make {
 /// is already at the end must be of the kind asked for.  The path from `root`
 /// of what is there when it is done (no link in it) is the answer.
 pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<Vec<String>> {
+    Ok(make_below(root, rel, make)?.1)
+}
+
+/// `phys` as a path below the root: `.` for the root itself.
+fn at(phys: &[String]) -> String {
+    if phys.is_empty() {
+        ".".to_string()
+    } else {
+        phys.join("/")
+    }
+}
+
+/// [`make_in_root`], with the descriptor of `root` it opened.
+fn make_below(
+    root: &Path,
+    rel: &str,
+    make: Make,
+) -> io::Result<(std::os::fd::OwnedFd, Vec<String>)> {
     use rustix::fs::{mkdirat, openat, openat2, FileType, Mode, OFlags, ResolveFlags, CWD};
     use rustix::io::Errno;
     let dir = openat(
@@ -115,20 +133,8 @@ pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<Vec<String
         Mode::empty(),
     )?;
     let beneath = ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS;
-    let real_of = |fd: &std::os::fd::OwnedFd| {
-        std::fs::read_link(format!(
-            "/proc/self/fd/{}",
-            std::os::fd::AsRawFd::as_raw_fd(fd)
-        ))
-    };
+    let real_of = |fd: &std::os::fd::OwnedFd| std::fs::read_link(velarx_sys::fd::proc_path(fd));
     let root_real = real_of(&dir)?;
-    let at = |phys: &[String]| {
-        if phys.is_empty() {
-            ".".to_string()
-        } else {
-            phys.join("/")
-        }
-    };
     let parts: Vec<&str> = rel
         .split('/')
         .filter(|c| !c.is_empty() && *c != ".")
@@ -216,29 +222,17 @@ pub fn make_in_root(root: &Path, rel: &str, make: Make) -> io::Result<Vec<String
             }
         }
     }
-    Ok(phys)
+    Ok((dir, phys))
 }
 
 /// [`make_in_root`] of a directory, opened: a descriptor that names it
 /// (`O_PATH`), looked up inside `root` as well.
 pub fn make_dir_in_root(root: &Path, rel: &str) -> io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{openat, openat2, Mode, OFlags, ResolveFlags, CWD};
-    let phys = make_in_root(root, rel, Make::Dir)?;
-    let dir = openat(
-        CWD,
-        root,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?;
-    let joined = phys.join("/");
-    let rel = if joined.is_empty() {
-        "."
-    } else {
-        joined.as_str()
-    };
+    use rustix::fs::{openat2, Mode, OFlags, ResolveFlags};
+    let (dir, phys) = make_below(root, rel, Make::Dir)?;
     Ok(openat2(
         &dir,
-        rel,
+        at(&phys),
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
         ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
@@ -284,19 +278,15 @@ mod tests {
         (d, root)
     }
 
-    fn found(r: io::Result<Option<(PathBuf, String)>>) -> Option<(PathBuf, String)> {
-        r.unwrap()
-    }
-
     #[test]
     fn a_place_under_a_data_directory_is_inside_it() {
         let (_d, r) = volumes();
         let data = r.join("volumes/v/_data");
         let at = |p: &str| Some((data.clone(), p.to_string()));
-        assert_eq!(found(locate(&[], &data.join("a/b"))), at("a/b"));
-        assert_eq!(found(locate(&[], &data.join("a/./b/"))), at("a/b"));
+        assert_eq!(locate(&[], &data.join("a/b")).unwrap(), at("a/b"));
+        assert_eq!(locate(&[], &data.join("a/./b/")).unwrap(), at("a/b"));
         // (`..` that stays inside is kept: a link may be in the way)
-        assert_eq!(found(locate(&[], &data.join("a/../b"))), at("a/../b"));
+        assert_eq!(locate(&[], &data.join("a/../b")).unwrap(), at("a/../b"));
     }
 
     #[test]
@@ -309,9 +299,9 @@ mod tests {
             r.join("volumes/v/other/a"),
             r.join("a/b"),
         ] {
-            assert_eq!(found(locate(&[], &p)), None, "{}", p.display());
+            assert_eq!(locate(&[], &p).unwrap(), None, "{}", p.display());
         }
-        assert_eq!(found(locate(&[], Path::new("a/b"))), None);
+        assert_eq!(locate(&[], Path::new("a/b")).unwrap(), None);
     }
 
     #[test]
@@ -328,9 +318,9 @@ mod tests {
     fn a_dot_dot_before_the_data_directory_is_resolved() {
         let (_d, r) = volumes();
         let data = r.join("volumes/v/_data");
-        let got = found(locate(&[], &r.join("volumes/v/../v/_data/x")));
+        let got = locate(&[], &r.join("volumes/v/../v/_data/x")).unwrap();
         assert_eq!(got, Some((data.clone(), "x".into())));
-        let got = found(locate(&[], &r.join("a/../volumes/v/_data/x")));
+        let got = locate(&[], &r.join("a/../volumes/v/_data/x")).unwrap();
         assert_eq!(got, Some((data, "x".into())));
     }
 
@@ -342,15 +332,15 @@ mod tests {
         symlink("alias/a", r.join("alias2")).unwrap();
         symlink("volumes", r.join("vols")).unwrap();
         assert_eq!(
-            found(locate(&[], &r.join("alias/a/b"))),
+            locate(&[], &r.join("alias/a/b")).unwrap(),
             Some((data.clone(), "a/b".into()))
         );
         assert_eq!(
-            found(locate(&[], &r.join("alias2/b"))),
+            locate(&[], &r.join("alias2/b")).unwrap(),
             Some((data.clone(), "a/b".into()))
         );
         assert_eq!(
-            found(locate(&[], &r.join("vols/v/_data/x"))),
+            locate(&[], &r.join("vols/v/_data/x")).unwrap(),
             Some((data, "x".into()))
         );
     }
@@ -363,11 +353,11 @@ mod tests {
         symlink(r.join("volumes/w/_data"), data.join("swapped")).unwrap();
         symlink("/etc", data.join("etc")).unwrap();
         assert_eq!(
-            found(locate(&[], &data.join("swapped/x"))),
+            locate(&[], &data.join("swapped/x")).unwrap(),
             Some((data.clone(), "swapped/x".into()))
         );
         assert_eq!(
-            found(locate(&[], &data.join("etc"))),
+            locate(&[], &data.join("etc")).unwrap(),
             Some((data, "etc".into()))
         );
     }
@@ -377,9 +367,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let moved = std::fs::canonicalize(d.path()).unwrap().join("elsewhere");
         std::fs::create_dir_all(moved.join("a")).unwrap();
-        assert_eq!(found(locate(&[], &moved.join("a"))), None);
+        assert_eq!(locate(&[], &moved.join("a")).unwrap(), None);
         assert_eq!(
-            found(locate(std::slice::from_ref(&moved), &moved.join("a"))),
+            locate(std::slice::from_ref(&moved), &moved.join("a")).unwrap(),
             Some((moved.clone(), "a".into()))
         );
     }
@@ -427,12 +417,9 @@ mod tests {
         // the directory, opened
         let fd = make_dir_in_root(&data, "n/m/z/../y/x/..").unwrap();
         assert!(data.join("n/m/y").is_dir());
-        assert!(std::fs::metadata(velarx_sys_proc(&fd)).unwrap().is_dir());
-    }
-
-    fn velarx_sys_proc(fd: &std::os::fd::OwnedFd) -> PathBuf {
-        use std::os::fd::AsRawFd;
-        PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        assert!(std::fs::metadata(velarx_sys::fd::proc_path(&fd))
+            .unwrap()
+            .is_dir());
     }
 
     #[test]

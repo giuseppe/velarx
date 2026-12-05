@@ -12,9 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
-fn me() -> u32 {
-    rustix::process::geteuid().as_raw()
-}
+use velarx_sys::process::effective_uid as me;
 
 pub use velarx_proto::trusted_uid;
 
@@ -99,10 +97,7 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             // (the directories above it that are missing are private too)
             if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)?;
+                create_private_dirs(parent)?;
             }
             match std::fs::DirBuilder::new().mode(0o700).create(dir) {
                 Ok(()) => {}
@@ -144,20 +139,27 @@ fn check_private_dir(dir: &Path, meta: &std::fs::Metadata) -> io::Result<()> {
 /// Listen on `path`: in a private directory, with mode 0600.  A socket left
 /// by an earlier run is replaced; anything else at that path is an error.
 pub fn bind_private(path: &Path) -> io::Result<UnixListener> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "socket path without a directory",
-            )
-        })?;
-    ensure_private_dir(parent)?;
-    remove_stale(path)?;
+    prepare_socket_path(path)?;
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
+}
+
+/// Make the directory of the socket `path` private and remove a stale
+/// socket there; return the directory and the name of the socket.
+fn prepare_socket_path(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
+    let (Some(parent), Some(name)) = (
+        path.parent().filter(|p| !p.as_os_str().is_empty()),
+        path.file_name(),
+    ) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "socket path without a directory",
+        ));
+    };
+    ensure_private_dir(parent)?;
+    remove_stale(path)?;
+    Ok((parent, name))
 }
 
 /// Have the sockets `paths` removed when this process is gone, by a
@@ -230,17 +232,7 @@ pub fn remove_when_gone(
 /// socket address, as the socket is bound relative to a descriptor of its
 /// directory (`/proc/self/fd/N/NAME`).
 pub fn bind_private_long(path: &Path) -> io::Result<UnixListener> {
-    let (Some(parent), Some(name)) = (
-        path.parent().filter(|p| !p.as_os_str().is_empty()),
-        path.file_name(),
-    ) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "socket path without a directory",
-        ));
-    };
-    ensure_private_dir(parent)?;
-    remove_stale(path)?;
+    let (parent, name) = prepare_socket_path(path)?;
     let dir = rustix::fs::open(
         parent,
         rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,

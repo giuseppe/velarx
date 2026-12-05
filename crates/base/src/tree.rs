@@ -112,8 +112,9 @@ impl Visit for Measuring<'_> {
     }
 }
 
-/// What the tree of the directory `root` holds.
-pub fn usage_fd(root: OwnedFd, m: &Measure) -> io::Result<Usage> {
+/// What the tree at `path` holds.
+pub fn usage(path: &Path, m: &Measure) -> io::Result<Usage> {
+    let root = open_root(path)?;
     let dev = fstat(&root)?.st_dev;
     let mut v = Measuring {
         m,
@@ -128,11 +129,6 @@ pub fn usage_fd(root: OwnedFd, m: &Measure) -> io::Result<Usage> {
     }
     .run(root, (), &mut v)?;
     Ok(v.out)
-}
-
-/// What the tree at `path` holds.
-pub fn usage(path: &Path, m: &Measure) -> io::Result<Usage> {
-    usage_fd(open_root(path)?, m)
 }
 
 // removal
@@ -210,13 +206,7 @@ fn make_accessible(dir: BorrowedFd<'_>, name: &OsStr, st: &Stat) -> io::Result<(
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    let now = fstat(&fd)?;
-    if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) {
-        return Err(io::Error::other(format!(
-            "the directory `{}` was replaced while it was removed",
-            name.to_string_lossy()
-        )));
-    }
+    the_same_directory(&fd, name, st)?;
     let path = velarx_sys::fd::proc_str(&fd);
     match chmodat(
         CWD,
@@ -309,15 +299,21 @@ pub fn remove_at(dir: BorrowedFd<'_>, name: &OsStr, opts: &Remove) -> io::Result
         make_accessible(dir, name, &st)?;
     }
     let sub = open_dir_at(dir, name)?;
-    let now = fstat(&sub)?;
+    the_same_directory(&sub, name, &st)?;
+    empty(sub, opts)?;
+    unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(io::Error::from)
+}
+
+/// `dir`, opened as `name`, is the directory `st` was taken of.
+fn the_same_directory(dir: &impl AsFd, name: &OsStr, st: &Stat) -> io::Result<()> {
+    let now = fstat(dir)?;
     if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) {
         return Err(io::Error::other(format!(
             "the directory `{}` was replaced while it was removed",
             name.to_string_lossy()
         )));
     }
-    empty(sub, opts)?;
-    unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(io::Error::from)
+    Ok(())
 }
 
 /// Remove the tree at `path` (a link at its end is removed, not followed; a
@@ -385,11 +381,7 @@ mod tests {
 
     /// A chain of `depth` directories `d` below `root`, made by descriptors.
     fn deep(root: &Path, depth: usize) {
-        let mut fd = open_root(root).unwrap();
-        for _ in 0..depth {
-            rustix::fs::mkdirat(&fd, "d", Mode::from_raw_mode(0o700)).unwrap();
-            fd = open_dir_at(fd.as_fd(), OsStr::new("d")).unwrap();
-        }
+        let fd = crate::walk::tests::chain(open_root(root).unwrap(), depth);
         drop(std::fs::File::from(
             openat(
                 &fd,
@@ -578,7 +570,7 @@ mod tests {
         std::fs::write(t.join("file"), "").unwrap();
         assert_eq!(
             remove_dir_all(t.join("file")).unwrap_err().raw_os_error(),
-            Some(libc_enotdir())
+            Some(rustix::io::Errno::NOTDIR.raw_os_error())
         );
         assert_eq!(
             remove_dir_all(t.join("nothing")).unwrap_err().kind(),
@@ -589,10 +581,6 @@ mod tests {
         std::fs::create_dir_all(t.join("c/d")).unwrap();
         remove_dir_all_confined(t.join("c")).unwrap();
         assert!(!t.join("c").exists());
-    }
-
-    fn libc_enotdir() -> i32 {
-        rustix::io::Errno::NOTDIR.raw_os_error()
     }
 
     #[test]
