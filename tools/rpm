@@ -1,0 +1,100 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Build the source RPM or the RPMs of the checked out commit.
+#
+#   tools/rpm srpm|rpm
+#
+# Everything happens in a scratch directory (RPM_WORKDIR, default
+# /var/tmp/velarx-rpm; a previous run is removed): the source tarball of
+# `make dist` (git archive of HEAD, so the tree must be clean), the vendored
+# crates.io crates of Cargo.lock (cargo vendor, the second source of
+# contrib/velarx.spec) and an rpmbuild tree.  The files are printed at the
+# end: the SRPM is in RPM_WORKDIR/rpmbuild/SRPMS, the RPMs in
+# RPM_WORKDIR/rpmbuild/RPMS.
+#
+# srpm  makes the source RPM only.
+# rpm   makes it and rebuilds it with rpmbuild (the BuildRequires must be
+#       installed) or, with RPM_BUILDER=mock, in a mock chroot (MOCK_ROOT
+#       names its configuration, e.g. fedora-rawhide-x86_64).
+#
+# RPM_WORKDIR is emptied only when it holds the marker file of an earlier run.
+# RPM_ARGS    more arguments of rpmbuild or mock, e.g. "--with cri --with p2p"
+# CARGO       the cargo command (default cargo); vendoring needs the registry
+#             index or a cache of it (CARGOFLAGS=--offline uses the cache)
+#
+# The compiler runs as in every build of the repository (.cargo/config.toml):
+# through the kache cache when it is installed.
+set -eu
+
+mode=${1:-}
+case $mode in
+srpm | rpm) ;;
+*)
+    echo "usage: tools/rpm srpm|rpm" >&2
+    exit 2
+    ;;
+esac
+
+invoked=$PWD
+top=$(cd "$(dirname "$0")/.." && pwd)
+cd "$top"
+work=${RPM_WORKDIR:-/var/tmp/velarx-rpm}
+case $work in /*) ;; *) work=$invoked/$work ;; esac
+# the binaries of the package are built in its own build directory
+unset CARGO_TARGET_DIR
+CARGO=${CARGO:-cargo}
+spec=contrib/velarx.spec
+
+version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+specversion=$(sed -n 's/^Version:[[:space:]]*//p' "$spec")
+[ "$version" = "$specversion" ] || {
+    echo "tools/rpm: Cargo.toml says $version, $spec says $specversion" >&2
+    exit 1
+}
+name=velarx-$version
+epoch=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
+
+# A previous run is removed, but only a directory that this script made
+# (it holds the marker): never a directory that happens to be named.
+marker=$work/.velarx-rpm-workdir
+case $work in "" | / | "$HOME" | "$HOME"/) echo "tools/rpm: refusing RPM_WORKDIR=$work" >&2; exit 1 ;; esac
+if [ -e "$work" ] && [ -n "$(ls -A "$work")" ] && [ ! -e "$marker" ]; then
+    echo "tools/rpm: $work exists and is not a directory of tools/rpm (no $marker)" >&2
+    exit 1
+fi
+rm -rf "$work"
+mkdir -p "$work"
+touch "$marker"
+mkdir -p "$work/rpmbuild/SOURCES" "$work/rpmbuild/SPECS" "$work/tmp"
+trap 'rm -rf "$work/tmp"' EXIT
+
+# Source0: the tarball of HEAD
+DIST_CHECK=0 DIST_LICENSES=0 CARGO="$CARGO" tools/dist "$work/dist" > /dev/null
+cp "$work/dist/$name.tar.gz" "$work/rpmbuild/SOURCES/"
+
+case " ${CARGOFLAGS:-} " in
+*" --locked "*) flags=${CARGOFLAGS:-} ;;
+*) flags="${CARGOFLAGS:-} --locked" ;;
+esac
+
+# Source1: the crates of crates.io (the patched ones of vendor/ are in Source0)
+tar -xzf "$work/dist/$name.tar.gz" -C "$work/tmp"
+(cd "$work/tmp/$name" && $CARGO vendor $flags --versioned-dirs cargo-vendor > /dev/null 2> "$work/vendor.log") || {
+    cat "$work/vendor.log" >&2
+    exit 1
+}
+(cd "$work/tmp/$name" && tar --sort=name --mtime="@$epoch" --owner=0 --group=0 --numeric-owner \
+    -cf - cargo-vendor | xz -T$(nproc | awk '{print ($1 > 8) ? 8 : $1}') > "$work/rpmbuild/SOURCES/$name-vendor.tar.xz")
+
+cp "$spec" "$work/rpmbuild/SPECS/"
+rpmbuild -bs --define "_topdir $work/rpmbuild" ${RPM_ARGS:-} "$work/rpmbuild/SPECS/velarx.spec" > /dev/null
+srpm=$(ls "$work"/rpmbuild/SRPMS/velarx-*.src.rpm)
+
+if [ "$mode" = rpm ]; then
+    if [ "${RPM_BUILDER:-rpmbuild}" = mock ]; then
+        mock ${MOCK_ROOT:+-r "$MOCK_ROOT"} --resultdir "$work/rpmbuild/RPMS" ${RPM_ARGS:-} --rebuild "$srpm"
+    else
+        rpmbuild --rebuild --define "_topdir $work/rpmbuild" ${RPM_ARGS:-} "$srpm"
+    fi
+fi
+find "$work/rpmbuild/SRPMS" "$work/rpmbuild/RPMS" -name '*.rpm' 2> /dev/null

@@ -37,6 +37,7 @@
 #. CRI_E2E_ARGS cri-e2e: the options of tests/cri/e2e.sh (--only STEP, --bats "FILE...", --focus REGEXP; --help)
 #. FUZZ         fuzz: the target (see make fuzz-list); FUZZ_TIME the seconds (default 60)
 #. DISTDIR      dist: where the tarball and SHA256SUMS go (default dist); DIST_CHECK=0 skips the build from the tarball
+#. RPM_WORKDIR srpm, rpm: the scratch directory (default /var/tmp/velarx-rpm); RPM_ARGS (e.g. "--with cri"), RPM_BUILDER=mock, MOCK_ROOT
 #. BASE         check-dco: the revision the commits are counted from (BASE=origin/main)
 #. PREFIX BINDIR LIBDIR SYSTEMDDIR TMPFILESDIR DOCDIR LICENSEDIR DESTDIR   install locations
 #. LICENSESOUT  licenses-binary: where THIRD-PARTY-LICENSES.<binary> go (default THIRD-PARTY-LICENSES/)
@@ -164,7 +165,7 @@ USER_UNITS = $(filter-out $(if $(P2P),,velarx-p2p.service) $(if $(API),,velarx-a
 	test test-diff test-unit test-full test-full-cargo test-lean test-lean-stale test-leaks test-slow test-lint test-pkg test-p2p test-api test-cri cri-tests cri-e2e critest-root cri-kubelet test-workspace test-all \
 	test-fuzz-corpus e2e e2e-bin e2e-rootless e2e-root e2e-p2p p2p-rig e2e-list fuzz fuzz-list fuzz-all \
 	coverage \
-	check-dco audit licenses ci bench-startup perf-compare test-perf-compare dist clean setup-env unsetup-env
+	check-dco audit licenses ci bench-startup perf-compare test-perf-compare dist srpm rpm clean setup-env unsetup-env
 
 all: build ## build every binary (PROFILE=release by default)
 
@@ -638,6 +639,12 @@ licenses-binary: ## THIRD-PARTY-LICENSES.<binary> in LICENSESOUT for each of BIN
 
 dist: ## source tarball and SHA256SUMS of HEAD in DISTDIR (dist/); builds velarx-monitor from it and checks --version (DIST_CHECK=0 skips); DISTDIR/licenses gets THIRD-PARTY-LICENSES.<binary> (DIST_LICENSES=0 skips)
 	CARGO="$(CARGO)" tools/dist "$(DISTDIR)"
+
+srpm: ## source RPM of HEAD (contrib/velarx.spec, tarball + vendored crates) in RPM_WORKDIR (tools/rpm)
+	CARGO="$(CARGO)" CARGOFLAGS="$(CARGOFLAGS)" tools/rpm srpm
+
+rpm: ## RPMs of HEAD: srpm, then rpmbuild --rebuild (RPM_BUILDER=mock for a mock chroot)
+	CARGO="$(CARGO)" CARGOFLAGS="$(CARGOFLAGS)" tools/rpm rpm
 
 # ---- clean ----
 

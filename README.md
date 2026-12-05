@@ -238,6 +238,7 @@ do.
 * [docs/USERNS.md](docs/USERNS.md): user namespaces and id mappings.
 * [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md): what is protected and from whom.
 * [docs/CRI.md](docs/CRI.md): the CRI server.
+* [docs/PACKAGING.md](docs/PACKAGING.md): building and installing the RPMs.
 
 ## License
 

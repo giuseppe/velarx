@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# rpmlint -r contrib/velarx.rpmlintrc RPMS/*/*.rpm SRPMS/*.src.rpm
+#
+# Names of tools and of the project that are no words of the dictionary.
+addFilter(r"spelling-error \('(crun|dir|tmpfiles|frontend|varlink|Kubernetes|kube|systemd)'")
+# The sources are the files of tools/rpm: the download location of the
+# release is not decided yet.
+addFilter("invalid-url Source[01]")
+# velarx-registry and velarx-kube make their HTTPS connections with reqwest
+# and native-tls, whose SslConnector::builder sets a list of ciphers
+# (SSL_CTX_set_cipher_list) instead of leaving the system's crypto policy to
+# decide.  The other binaries do not link it.
+addFilter("crypto-policy-non-compliance-openssl /usr/bin/velarx-registry")
+addFilter("crypto-policy-non-compliance-openssl /usr/bin/velarx-kube")
+# The runtime directory of the engine is private to root (0700), as in
+# tmpfiles.d/velarx.conf and in the unit's RuntimeDirectoryMode.
+addFilter("non-standard-dir-perm /run/velarx")
