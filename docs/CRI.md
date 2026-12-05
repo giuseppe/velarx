@@ -294,6 +294,12 @@ read, `1_000`, `0b101`, a float with a whole value (`1.0`, `1e3`) and a tag
 (`!!int 0640`, `!!bool true`), are refused, naming the field
 (`devices[0].containerEdits.deviceNodes[1].fileMode`).
 
+A pod with a user namespace of its own (`userns_options`, the kubelet's
+`hostUsers: false`) may be on the host's network too, and `crictl info` says
+so (`user_namespaces_host_network`): the kernel refuses a sysfs mount in a
+user namespace that does not own the network namespace, so `/sys` of such a
+pod is a bind of the host's.
+
 ## exec, attach and port-forward
 
 The RPCs answer with a URL of the streaming server of `velarx-cri`

@@ -1247,7 +1247,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 .collect(),
             features: Some(RuntimeFeatures {
                 supplemental_groups_policy: true,
-                user_namespaces_host_network: false,
+                user_namespaces_host_network: true,
                 mount_options: true,
             }),
         }))

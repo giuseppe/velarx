@@ -918,6 +918,33 @@ JSON
     cc rmp "$pod" > /dev/null
 }
 
+@test "a pod on the host network with a user namespace of its own, root only" {
+    cc pull "$IMAGE" > /dev/null
+    cat > "$WORKDIR/unpod.json" <<JSON
+{"metadata": {"name": "usernet", "namespace": "default", "uid": "u12n", "attempt": 0},
+ "log_directory": "$WORKDIR/logs",
+ "linux": {"security_context": {"namespace_options": {"network": 2, "userns_options": {"mode": 0,
+   "uids": [{"container_id": 0, "host_id": 310000, "length": 65536}],
+   "gids": [{"container_id": 0, "host_id": 310000, "length": 65536}]}}}}}
+JSON
+    cat > "$WORKDIR/unctr.json" <<JSON
+{"metadata": {"name": "usernet"}, "image": {"image": "$IMAGE"}, "log_path": "usernet.log",
+ "command": ["sleep", "300"]}
+JSON
+    check "the runtime reports the support" true \
+        "$(cc info | python3 -I -c 'import json, sys; print(str(json.load(sys.stdin)["features"]["user_namespaces_host_network"]).lower())')"
+    pod=$(cc runp "$WORKDIR/unpod.json")
+    check "a pod on the host network with a user namespace of its own" 0 $?
+    c=$(cc create "$pod" "$WORKDIR/unctr.json" "$WORKDIR/unpod.json")
+    cc start "$c" > /dev/null
+    check "start" 0 $?
+    check "the host's network namespace, root mapped to the pod's range" \
+        "$(readlink /proc/self/ns/net) 310000" \
+        "$(cc exec -s "$c" sh -c 'readlink /proc/self/ns/net; awk "{print \$2}" /proc/self/uid_map' | xargs)"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
 @test "the PID namespace of a container: another container's (TARGET), the host's (NODE); its stop signal" {
     cc pull "$IMAGE" > /dev/null
     cat > "$WORKDIR/ppid.json" <<JSON
