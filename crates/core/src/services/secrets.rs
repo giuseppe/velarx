@@ -432,7 +432,7 @@ impl SecretStore {
             .db
             .conn()
             .call(move |conn| {
-                let tx = conn.transaction()?;
+                let tx = velarx_db::write_tx(conn)?;
                 if let Some(old) = &old_id {
                     // the name goes to the new secret, and the containers
                     // that used the old one now use it ('/' is in no name)

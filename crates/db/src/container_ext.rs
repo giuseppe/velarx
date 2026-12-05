@@ -66,7 +66,7 @@ impl Database {
         self.call(move |conn| {
             let volatile = volatile::container(conn, &id);
             volatile::run(conn, volatile, |conn| {
-                let tx = conn.transaction()?;
+                let tx = crate::write_tx(conn)?;
                 write_container_layers(&tx, &id, &layers)?;
                 tx.commit()?;
                 Ok(())

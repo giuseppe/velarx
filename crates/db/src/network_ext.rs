@@ -488,7 +488,7 @@ impl Database {
     pub async fn net_forget_network(&self, network_id: &str) -> DbResult<()> {
         let n = network_id.to_string();
         self.call(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = crate::write_tx(conn)?;
             tx.execute(
                 "DELETE FROM network_attachments WHERE network_id = ?1",
                 [&n],

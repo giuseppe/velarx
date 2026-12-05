@@ -141,7 +141,7 @@ pub fn rename(
     from: &str,
     row: &VolumeRow,
 ) -> Result<(), tokio_rusqlite::Error> {
-    let tx = conn.transaction()?;
+    let tx = crate::write_tx(conn)?;
     tx.execute("DELETE FROM volumes WHERE name = ?1", [from])?;
     upsert(&tx, row)?;
     Ok(tx.commit()?)

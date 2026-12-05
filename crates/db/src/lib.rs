@@ -699,7 +699,7 @@ impl Database {
                 if unchanged {
                     return Ok(());
                 }
-                let tx = conn.transaction()?;
+                let tx = crate::write_tx(conn)?;
                 // A name is an image's or a manifest list's.
                 tx.execute(
                     "DELETE FROM manifest_list_names WHERE repository = ?1 AND tag = ?2",
@@ -2881,7 +2881,7 @@ fn delete_container_in(
     conn: &mut rusqlite::Connection,
     owned: &str,
 ) -> Result<(), tokio_rusqlite::Error> {
-    let tx = conn.transaction()?;
+    let tx = crate::write_tx(conn)?;
     delete_container_rows(&tx, owned)?;
     tx.commit()?;
     Ok(())
@@ -3667,7 +3667,7 @@ mod tests {
         writer
             .conn()
             .call(|conn| {
-                let tx = conn.transaction()?;
+                let tx = crate::write_tx(conn)?;
                 tx.execute("DELETE FROM images WHERE id = 'a'", [])?;
                 tx.commit()?;
                 Ok(())

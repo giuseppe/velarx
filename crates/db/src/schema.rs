@@ -8,6 +8,15 @@ use rusqlite::{Connection, TransactionBehavior};
 /// is opened, it fails at the first statement that needs the new shape.
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// Begin a transaction that takes the write lock at once.  Clippy forbids
+/// the deferred `Connection::transaction` and `unchecked_transaction` (the
+/// other transactions name their kind, IMMEDIATE): a deferred one that
+/// reads first and then writes fails with BUSY when another writer got in
+/// between.
+pub fn write_tx(conn: &mut Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    conn.transaction_with_behavior(TransactionBehavior::Immediate)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
     #[error(

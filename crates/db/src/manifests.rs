@@ -61,7 +61,7 @@ impl Database {
     pub async fn create_manifest_list(&self, list: &ManifestListRecord) -> DbResult<()> {
         let list = list.clone();
         self.call(move |conn| {
-                let tx = conn.transaction()?;
+                let tx = crate::write_tx(conn)?;
                 tx.execute(
                     "INSERT INTO manifest_lists (id, manifest, created_at) VALUES (?1, ?2, ?3)",
                     rusqlite::params![list.id, list.manifest, list.created_at],
@@ -123,7 +123,7 @@ impl Database {
     pub async fn name_manifest_list(&self, id: &str, repository: &str, tag: &str) -> DbResult<()> {
         let (id, repository, tag) = (id.to_string(), repository.to_string(), tag.to_string());
         self.call(move |conn| {
-                let tx = conn.transaction()?;
+                let tx = crate::write_tx(conn)?;
                 tx.execute(
                     "DELETE FROM image_tags WHERE repository = ?1 AND tag = ?2",
                     rusqlite::params![repository, tag],

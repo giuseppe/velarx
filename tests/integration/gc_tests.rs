@@ -585,7 +585,7 @@ async fn unreferenced_files_are_removed_in_batches() {
     const FILES: usize = 5000;
     e.db.conn()
         .call(|c| {
-            let tx = c.transaction()?;
+            let tx = velarx_db::write_tx(c)?;
             for i in 0..FILES {
                 tx.execute(
                     "INSERT INTO files (digest, size, created_at) VALUES (?1, 10, '2026-01-01T00:00:00Z')",
