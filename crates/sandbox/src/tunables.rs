@@ -61,7 +61,12 @@ fn make_read_only(path: &str) -> Result<(), String> {
     rustix::mount::mount_bind_recursive(path, path)
         .map_err(|e| format!("bind mount {path}: {e}"))?;
     // (Linux 5.12; Landlock, which the callers require, is 5.13)
-    velarx_sys::mount::set_tree_read_only_private(&c)
+    let attr = velarx_sys::mount::MountAttr {
+        attr_set: libc::MOUNT_ATTR_RDONLY,
+        propagation: libc::MS_PRIVATE,
+        ..Default::default()
+    };
+    velarx_sys::mount::setattr_path_recursive(&c, &attr)
         .map_err(|e| format!("make read-only {path}: {e}"))?;
     if !read_only(path)? {
         return Err(format!("{path} is still writable"));

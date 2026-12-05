@@ -25,17 +25,13 @@ use seccompiler::{
     SeccompRule, TargetArch,
 };
 use std::collections::BTreeMap;
+use velarx_bpf_core as bpf;
 
 /// The first system call number the filters answer `ENOSYS` to: the table
 /// of the kernels known when this was written ends below it, so a call
 /// beyond is one that a newer kernel added (or an old one lacks), and the
 /// answer a library expects of a kernel that does not have it.
 pub const TABLE_END: u32 = 471;
-
-const BPF_LD_W_ABS: u16 = 0x20;
-const BPF_JEQ_K: u16 = 0x15;
-const BPF_JGE_K: u16 = 0x35;
-const BPF_RET_K: u16 = 0x06;
 
 /// An allow-list: the calls, each with the rules that make it allowed (none:
 /// always; several: one of them).
@@ -389,17 +385,17 @@ pub fn threads_only() -> Result<SeccompRule, String> {
 /// rest; the other architectures are refused by the allow-list.
 fn unknown_calls() -> BpfProgram {
     let op = |code, jt, jf, k| seccompiler::sock_filter { code, jt, jf, k };
-    let errno = |e: i32| op(BPF_RET_K, 0, 0, libc::SECCOMP_RET_ERRNO | e as u32);
+    let errno = |e: i32| op(bpf::RET_K, 0, 0, libc::SECCOMP_RET_ERRNO | e as u32);
     vec![
-        op(BPF_LD_W_ABS, 0, 0, 4),
-        op(BPF_JEQ_K, 1, 0, ARCH),
-        op(BPF_RET_K, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
-        op(BPF_LD_W_ABS, 0, 0, 0),
-        op(BPF_JGE_K, 0, 1, TABLE_END),
+        op(bpf::LD_W_ABS, 0, 0, 4),
+        op(bpf::JEQ_K, 1, 0, ARCH),
+        op(bpf::RET_K, 0, 0, libc::SECCOMP_RET_KILL_PROCESS),
+        op(bpf::LD_W_ABS, 0, 0, 0),
+        op(bpf::JGE_K, 0, 1, TABLE_END),
         errno(libc::ENOSYS),
-        op(BPF_JEQ_K, 0, 1, libc::SYS_clone3 as u32),
+        op(bpf::JEQ_K, 0, 1, libc::SYS_clone3 as u32),
         errno(libc::ENOSYS),
-        op(BPF_RET_K, 0, 0, 0x7fff_0000),
+        op(bpf::RET_K, 0, 0, bpf::RET_ALLOW),
     ]
 }
 
@@ -418,7 +414,7 @@ pub mod testing {
 
     pub const EPERM: u32 = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
     pub const ENOSYS: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
-    pub const ALLOW: u32 = 0x7fff_0000;
+    pub const ALLOW: u32 = bpf::RET_ALLOW;
 
     /// What the kernel answers to a call and its arguments, when the
     /// programs of `allow` are installed.

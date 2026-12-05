@@ -32,7 +32,6 @@ pub mod process;
 #[cfg(feature = "landlock")]
 pub mod ruleset;
 pub mod scm;
-pub mod selftest;
 pub mod signal;
 pub mod spawn;
 pub mod spawner;

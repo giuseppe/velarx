@@ -17,8 +17,8 @@ pub struct MountAttr {
     pub userns_fd: u64,
 }
 
-const SYS_MOUNT_SETATTR: libc::c_long = 442;
-const AT_EMPTY_PATH: libc::c_uint = 0x1000;
+const AT_EMPTY_PATH: libc::c_uint = libc::AT_EMPTY_PATH as libc::c_uint;
+const AT_RECURSIVE: libc::c_uint = libc::AT_RECURSIVE as libc::c_uint;
 
 fn setattr(
     dirfd: i32,
@@ -31,7 +31,7 @@ fn setattr(
     // from a `CStr`.
     let r = unsafe {
         libc::syscall(
-            SYS_MOUNT_SETATTR,
+            libc::SYS_mount_setattr,
             dirfd,
             path,
             flags,
@@ -53,7 +53,6 @@ pub fn setattr_fd(mount: BorrowedFd<'_>, attr: &MountAttr) -> io::Result<()> {
 /// `mount_setattr` on the (detached) mount `mount` and every mount below it
 /// (`AT_RECURSIVE`).
 pub fn setattr_fd_recursive(mount: BorrowedFd<'_>, attr: &MountAttr) -> io::Result<()> {
-    const AT_RECURSIVE: libc::c_uint = 0x8000;
     setattr(
         mount.as_raw_fd(),
         c"".as_ptr(),
@@ -71,21 +70,7 @@ pub fn setattr_path(path: &std::ffi::CStr, attr: &MountAttr) -> io::Result<()> {
 /// `mount_setattr` on the mount at `path` and every mount below it
 /// (`AT_RECURSIVE`).
 pub fn setattr_path_recursive(path: &std::ffi::CStr, attr: &MountAttr) -> io::Result<()> {
-    const AT_RECURSIVE: libc::c_uint = 0x8000;
     setattr(libc::AT_FDCWD, path.as_ptr(), AT_RECURSIVE, attr)
-}
-
-/// Make the mount tree at `path` read-only and private, with all the mounts
-/// below it (`mount_setattr` with `AT_RECURSIVE`).
-pub fn set_tree_read_only_private(path: &std::ffi::CStr) -> io::Result<()> {
-    const AT_RECURSIVE: libc::c_uint = 0x8000;
-    let attr = MountAttr {
-        attr_set: libc::MOUNT_ATTR_RDONLY,
-        attr_clr: 0,
-        propagation: libc::MS_PRIVATE,
-        userns_fd: 0,
-    };
-    setattr(libc::AT_FDCWD, path.as_ptr(), AT_RECURSIVE, &attr)
 }
 
 #[cfg(test)]

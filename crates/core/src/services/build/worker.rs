@@ -715,7 +715,7 @@ fn confine(
 fn probes(dest: BorrowedFd<'_>) -> Vec<(&'static str, bool)> {
     use rustix::fs::{chmodat, mknodat, openat, AtFlags, FileType, Mode, OFlags, CWD};
     use rustix::io::Errno;
-    use velarx_sys::selftest;
+    use velarx_sys::probe;
     let denied = |e: Result<(), Errno>| e == Err(Errno::PERM);
     // (the file calls with a descriptor: the filter has no `open` or `chmod`)
     let open = |p: &str, flags: OFlags, mode: Mode| openat(CWD, p, flags, mode);
@@ -780,8 +780,14 @@ fn probes(dest: BorrowedFd<'_>) -> Vec<(&'static str, bool)> {
         "a UNIX socket",
         denied(socket(rustix::net::AddressFamily::UNIX)),
     ));
-    out.push(("io_uring", selftest::io_uring_setup_errno() == libc::EPERM));
-    out.push(("execve", selftest::execve_true_errno() == libc::EPERM));
+    out.push((
+        "io_uring",
+        probe::io_uring_setup().err() == Some(libc::EPERM),
+    ));
+    out.push((
+        "execve",
+        velarx_sys::process::try_exec(c"/bin/true") == libc::EPERM,
+    ));
     // the xz archive of an ADD goes through the spawner, if xz is installed
     if super::external::Programs::system().any() {
         out.push((
@@ -792,29 +798,29 @@ fn probes(dest: BorrowedFd<'_>) -> Vec<(&'static str, bool)> {
             }),
         ));
     }
-    out.push(("fork", selftest::fork_is_refused()));
+    out.push(("fork", velarx_sys::process::fork_status(|| 0).is_err()));
     out.push((
         "unshare",
         velarx_sys::ns::unshare(rustix::thread::UnshareFlags::NEWNS).is_err(),
     ));
-    out.push(("setuid", selftest::setuid_errno(0) != 0));
+    out.push(("setuid", probe::setuid(0).is_err()));
     let signal_refused = |pid: i32| {
         velarx_sys::process::kill(pid, 0).is_err_and(|e| e.raw_os_error() == Some(libc::EPERM))
     };
     out.push(("signal every process", signal_refused(-1)));
-    let fcntl = |cmd, arg| selftest::fcntl_errno(dest.as_raw_fd(), cmd, arg);
-    out.push(("F_SETOWN", fcntl(libc::F_SETOWN, 1) == libc::EPERM));
+    let fcntl = |cmd, arg| probe::fcntl(dest.as_raw_fd(), cmd, arg);
+    out.push(("F_SETOWN", fcntl(libc::F_SETOWN, 1) == Err(libc::EPERM)));
     out.push((
         "F_SETSIG",
-        fcntl(10 /* F_SETSIG */, libc::SIGKILL) == libc::EPERM,
+        fcntl(10 /* F_SETSIG */, libc::SIGKILL) == Err(libc::EPERM),
     ));
     out.push((
         "O_ASYNC",
-        fcntl(libc::F_SETFL, libc::O_ASYNC | libc::O_NONBLOCK) == libc::EPERM,
+        fcntl(libc::F_SETFL, libc::O_ASYNC | libc::O_NONBLOCK) == Err(libc::EPERM),
     ));
     out.push((
         "F_SETFL without O_ASYNC",
-        fcntl(libc::F_SETFL, libc::O_NONBLOCK) == 0,
+        fcntl(libc::F_SETFL, libc::O_NONBLOCK).is_ok(),
     ));
     // (the filter refuses getppid: the C library answers what the kernel did)
     let ppid = std::os::unix::process::parent_id() as i32;
@@ -822,7 +828,7 @@ fn probes(dest: BorrowedFd<'_>) -> Vec<(&'static str, bool)> {
     out.push(("signal init", signal_refused(1)));
     out.push((
         "tgkill init",
-        selftest::tgkill_errno(1, 1, 0) == libc::EPERM,
+        probe::tgkill_nothing(1, 1) == Err(libc::EPERM),
     ));
     out.push((
         "signal itself",

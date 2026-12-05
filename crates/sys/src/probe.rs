@@ -31,6 +31,24 @@ pub fn tgkill_nothing(tgid: i32, tid: i32) -> Result<(), i32> {
     syscall_ints(libc::SYS_tgkill, [tgid as usize, tid as usize, 0, 0, 0, 0]).map(drop)
 }
 
+/// `setuid(uid)` as a system call of its own (not the C library's, which
+/// tells the other threads): `Ok` when it was allowed, else the errno.
+pub fn setuid(uid: u32) -> Result<(), i32> {
+    syscall_ints(libc::SYS_setuid, [uid as usize, 0, 0, 0, 0, 0]).map(drop)
+}
+
+/// `fcntl(fd, cmd, arg)` for a command whose argument is an integer: `Ok`
+/// when it worked, else the errno.
+pub fn fcntl(fd: i32, cmd: i32, arg: i32) -> Result<(), i32> {
+    // SAFETY: fcntl takes integers (the commands used are those whose
+    // argument is one).
+    if unsafe { libc::fcntl(fd, cmd, arg) } < 0 {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    } else {
+        Ok(())
+    }
+}
+
 /// `bpf` with command 0 and no attributes: `Ok` when the kernel looked at
 /// it (it fails then, with `EFAULT`, `EINVAL`...: anything but `EPERM` is
 /// the call let through), else the errno.
@@ -143,6 +161,26 @@ pub fn every_thread_has(name: &str, value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unprivileged_setuid_to_root_is_refused() {
+        // (as root it would succeed, and change nothing)
+        if rustix::process::getuid().as_raw() != 0 {
+            assert!(setuid(0).is_err());
+        }
+    }
+
+    #[test]
+    fn fcntl_of_a_closed_descriptor_is_an_error() {
+        assert!(fcntl(i32::MAX, libc::F_SETFL, 0).is_err());
+    }
+
+    #[test]
+    fn a_tgkill_of_nothing_is_an_error() {
+        assert!(tgkill_nothing(i32::MAX, i32::MAX).is_err());
+    }
+
     /// Each thread is seen, the one made for it too; a thread confined
     /// alone is not the process.
     #[test]

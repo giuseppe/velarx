@@ -427,7 +427,6 @@ fn serve(requests: &OwnedFd, programs: &[Program]) -> i32 {
     }
 }
 
-/// The arguments and the variables of a request.
 /// What a request asks: the program, its arguments and its variables.
 type Asked = (usize, Vec<String>, Vec<(String, String)>);
 

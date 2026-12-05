@@ -17,36 +17,37 @@ pub fn unshare(flags: UnshareFlags) -> io::Result<()> {
     unsafe { rustix::thread::unshare_unsafe(flags) }.map_err(io::Error::from)
 }
 
+/// The ioctl `request` of `fd`, which takes no argument and returns a new
+/// descriptor.
+fn new_fd_by_ioctl(
+    fd: std::os::fd::BorrowedFd<'_>,
+    request: libc::c_ulong,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // SAFETY: the request takes no argument and returns a new descriptor
+    // (or -1).
+    let new = unsafe { libc::ioctl(fd.as_raw_fd(), request as _) };
+    if new < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `new` is a new descriptor that nothing else owns.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(new) })
+}
+
 /// A descriptor of the user namespace that owns the namespace `ns`
 /// (`NS_GET_USERNS`).
 pub fn owner_user_namespace(ns: std::os::fd::BorrowedFd<'_>) -> io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd};
     const NS_GET_USERNS: libc::c_ulong = 0xb701;
-    // SAFETY: NS_GET_USERNS takes no argument and returns a new descriptor
-    // (or -1).
-    let fd = unsafe { libc::ioctl(ns.as_raw_fd(), NS_GET_USERNS as _) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a new descriptor that nothing else owns.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    new_fd_by_ioctl(ns, NS_GET_USERNS)
 }
 
 /// The network namespace of the process of `pidfd`
 /// (`PIDFD_GET_NET_NAMESPACE`, Linux 6.11): the process cannot be another
 /// one that got its number.  `ENOTTY` or `EINVAL` from an older kernel.
 pub fn pidfd_net_namespace(pidfd: std::os::fd::BorrowedFd<'_>) -> io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::{AsRawFd, FromRawFd};
     // _IO(PIDFS_IOCTL_MAGIC 0xFF, 4)
     const PIDFD_GET_NET_NAMESPACE: libc::c_ulong = 0xff04;
-    // SAFETY: the request takes no argument and returns a new descriptor
-    // (or -1).
-    let fd = unsafe { libc::ioctl(pidfd.as_raw_fd(), PIDFD_GET_NET_NAMESPACE as _) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: `fd` is a new descriptor that nothing else owns.
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+    new_fd_by_ioctl(pidfd, PIDFD_GET_NET_NAMESPACE)
 }
 
 /// Start a child in a new user namespace that does nothing and dies with
