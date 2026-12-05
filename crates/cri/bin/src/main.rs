@@ -42,6 +42,11 @@ struct Args {
     /// is missing. Empty: the engine's `infra_image`.
     #[arg(long, default_value = "")]
     sandbox_image: String,
+    /// A pattern (`*`, `?`, `[a-z]`) of the names and ids of the images the
+    /// kubelet's garbage collection leaves, as CRI-O's `pinned_images`
+    /// (repeat for more); the sandbox image is always pinned
+    #[arg(long = "pinned-image", value_name = "PATTERN")]
+    pinned_images: Vec<String>,
     /// The address of the streaming server (exec, attach, port-forward) the
     /// kubelet connects to
     #[arg(long, default_value = "127.0.0.1:0")]
@@ -252,6 +257,7 @@ fn main() -> anyhow::Result<()> {
     });
     let pod_network = args.pod_network;
     let sandbox_image = args.sandbox_image;
+    let pinned_images = args.pinned_images;
     let engine_gone = engine.engine_gone();
     let idle_timeout = std::time::Duration::from_secs(args.stream_idle_timeout);
     tokio::runtime::Builder::new_multi_thread()
@@ -270,7 +276,8 @@ fn main() -> anyhow::Result<()> {
             );
             let mut cri = Cri::new(engine.clone(), sessions, stream_addr)
                 .with_pod_network(&pod_network)
-                .with_sandbox_image(&sandbox_image);
+                .with_sandbox_image(&sandbox_image)
+                .with_pinned_images(pinned_images);
             if let Some(config) = nri {
                 let adaptation = velarx_cri::nri::Adaptation::new(
                     config,

@@ -29,6 +29,9 @@ pub struct Cri<E: Engine> {
     /// The image of the infra container of every sandbox (containerd's
     /// `sandbox_image`); empty: the engine's `infra_image`
     pub(crate) sandbox_image: String,
+    /// The patterns of the images the kubelet's garbage collection leaves
+    /// (`--pinned-image`)
+    pub(crate) pinned_images: Vec<String>,
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
@@ -48,6 +51,7 @@ impl<E: Engine> Cri<E> {
             stream_addr,
             pod_network: String::new(),
             sandbox_image: String::new(),
+            pinned_images: Vec::new(),
             pod_cidr: Mutex::default(),
             controllers: tokio::sync::OnceCell::new(),
             engine_infra_image: tokio::sync::OnceCell::new(),
@@ -82,6 +86,13 @@ impl<E: Engine> Cri<E> {
     /// when it is missing).
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
+        self
+    }
+
+    /// The images whose name or id matches one of PATTERNS are pinned: the
+    /// kubelet's garbage collection leaves them.
+    pub fn with_pinned_images(mut self, patterns: Vec<String>) -> Self {
+        self.pinned_images = patterns;
         self
     }
 

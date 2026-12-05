@@ -68,15 +68,23 @@ impl<E: Engine> Cri<E> {
             .cloned()
     }
 
+    /// The images the garbage collection of the kubelet leaves.
+    async fn pinned(&self) -> Result<Pinned, Status> {
+        Ok(Pinned {
+            infra: self.infra_image().await?,
+            patterns: self.pinned_images.clone(),
+        })
+    }
+
     async fn list_images_of(&self, filter: Option<&ImageFilter>) -> Result<Vec<Image>, Status> {
-        let infra = self.infra_image().await?;
+        let pinned = self.pinned().await?;
         let want = filter
             .and_then(|f| f.image.as_ref())
             .map(|s| s.image.as_str())
             .filter(|s| !s.is_empty());
         if let Some(w) = want {
             if let Some(i) = self.find_image(w).await? {
-                return Ok(vec![image_of(&i, &infra)]);
+                return Ok(vec![image_of(&i, &pinned)]);
             }
             return Ok(match self.find_artifact(w).await? {
                 Some(Lookup::Name(_, names) | Lookup::Manifest(names)) => {
@@ -89,7 +97,7 @@ impl<E: Engine> Cri<E> {
         let artifacts = self.engine.artifact_list().await.map_err(status)?;
         Ok(all
             .iter()
-            .map(|i| image_of(i, &infra))
+            .map(|i| image_of(i, &pinned))
             .chain(artifact_images_of(&artifacts))
             .collect())
     }
@@ -142,7 +150,7 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
                 info,
             }));
         };
-        let infra = self.infra_image().await?;
+        let pinned = self.pinned().await?;
         let mut info = std::collections::HashMap::new();
         if req.get_ref().verbose {
             info.insert(
@@ -152,7 +160,7 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             );
         }
         Ok(Response::new(ImageStatusResponse {
-            image: Some(image_of(&found, &infra)),
+            image: Some(image_of(&found, &pinned)),
             info,
         }))
     }

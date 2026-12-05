@@ -51,6 +51,8 @@ velarx-proto = { path = "../proto" }
 velarx-sys = { path = "../sys" }
 # the credentials of a pull are a `RegistryAccess`
 velarx-registry = { path = "../registry", default-features = false }
+# the patterns of the pinned images
+velarx-wire = { path = "../wire" }
 zeroize.workspace = true
 # the default directories of the engine
 velarx-base = { path = "../base" }

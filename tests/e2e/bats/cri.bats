@@ -79,7 +79,7 @@ TOML
     # frontend talks to its socket and starts nothing
     e2e_start_daemon
     "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
-        > "$WORKDIR/cri.log" 2>&1 3>&- &
+        --pinned-image "*/${IMAGE##*/}" > "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
     export CRI_PID
@@ -139,6 +139,7 @@ teardown_file () {
     check "pull" 0 $?
     name=${IMAGE##*/}
     check_match "images" "${name%%:*}" "$(cc images)"
+    check_match "the image of --pinned-image is pinned" '"pinned":true' "$(cc images -o json | tr -d ' \n')"
 }
 
 @test "run a sandbox" {

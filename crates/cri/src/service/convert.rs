@@ -21,6 +21,7 @@ type Result<T> = std::result::Result<T, Status>;
 use crate::meta;
 use std::collections::BTreeMap;
 use tonic::Status;
+use velarx_wire::parse::fnmatch;
 
 pub fn now_ns() -> i64 {
     std::time::SystemTime::now()
@@ -1421,9 +1422,30 @@ pub fn auth_of(a: &cri::AuthConfig) -> Result<Option<RegistryAccess>> {
         .map_err(tonic::Status::invalid_argument)
 }
 
-/// The CRI image of `i`; `infra_image` is the infra image of the sandboxes
-/// (`--sandbox-image`, empty: the engine's).
-pub fn image_of(i: &ImageRecord, infra_image: &str) -> cri::Image {
+/// The images the kubelet's garbage collection leaves: the infra image of
+/// the sandboxes (`--sandbox-image`, empty: the engine's), as containerd and
+/// CRI-O pin their pause image, and the images whose name or id matches a
+/// pattern of `--pinned-image` (`*`, `?` and `[a-z]` match, as `fnmatch`).
+#[derive(Default)]
+pub struct Pinned {
+    pub infra: String,
+    pub patterns: Vec<String>,
+}
+
+impl Pinned {
+    fn holds(&self, i: &ImageRecord) -> bool {
+        let named = |n: &str| {
+            (!self.infra.is_empty() && n == self.infra)
+                || self.patterns.iter().any(|p| fnmatch(p, n))
+        };
+        i.names.iter().any(|n| named(n))
+            || i.digests.iter().any(|d| named(d))
+            || self.patterns.iter().any(|p| fnmatch(p, &i.id))
+    }
+}
+
+/// The CRI image of `i`.
+pub fn image_of(i: &ImageRecord, pinned: &Pinned) -> cri::Image {
     let (uid, username) = match i.config.user.split(':').next().unwrap_or("") {
         "" => (None, String::new()),
         u => match u.parse::<i64>() {
@@ -1442,10 +1464,7 @@ pub fn image_of(i: &ImageRecord, infra_image: &str) -> cri::Image {
             image: i.id.clone(),
             ..Default::default()
         }),
-        // the image of the infra containers (the sandbox image, else the
-        // engine's): the garbage collection of the kubelet leaves it, as
-        // containerd's and CRI-O's pause image
-        pinned: !infra_image.is_empty() && i.names.iter().any(|n| n == infra_image),
+        pinned: pinned.holds(i),
     }
 }
 
@@ -2221,6 +2240,41 @@ mod tests {
         assert_eq!(c.image_mounts[0].subpath.as_deref(), Some("a,b"));
     }
 
+    fn infra(name: &str) -> Pinned {
+        Pinned {
+            infra: name.into(),
+            ..Default::default()
+        }
+    }
+
+    /// An image whose name, digest or id matches a pattern of
+    /// `--pinned-image` is pinned too.
+    #[test]
+    fn the_images_of_the_patterns_are_pinned() {
+        let image = ImageRecord {
+            id: "sha256:abc".into(),
+            names: vec!["registry.k8s.io/pause:3.10".into()],
+            digests: vec!["registry.k8s.io/pause@sha256:1".into()],
+            ..Default::default()
+        };
+        let with = |p: &str| Pinned {
+            patterns: vec![p.into()],
+            ..Default::default()
+        };
+        for hit in [
+            "registry.k8s.io/pause:3.10",
+            "registry.k8s.io/*",
+            "*pause*",
+            "*@sha256:1",
+            "sha256:abc*",
+        ] {
+            assert!(image_of(&image, &with(hit)).pinned, "{hit}");
+        }
+        for miss in ["registry.k8s.io/pause", "docker.io/*", ""] {
+            assert!(!image_of(&image, &with(miss)).pinned, "{miss}");
+        }
+    }
+
     #[test]
     fn the_image_of_the_infra_containers_is_pinned() {
         let image = |name: &str| ImageRecord {
@@ -2229,14 +2283,14 @@ mod tests {
         };
         // (the name of the engine's own pause image is not a rule of the CRI)
         let own = "localhost/velarx-pause:0.1.0";
-        assert!(image_of(&image(own), own).pinned);
-        assert!(!image_of(&image(own), "").pinned);
-        assert!(!image_of(&image("docker.io/library/alpine:latest"), own).pinned);
+        assert!(image_of(&image(own), &infra(own)).pinned);
+        assert!(!image_of(&image(own), &Pinned::default()).pinned);
+        assert!(!image_of(&image("docker.io/library/alpine:latest"), &infra(own)).pinned);
         // the sandbox image of a node (containerd pins its own)
         let pause = "registry.k8s.io/pause:3.10";
-        assert!(image_of(&image(pause), pause).pinned);
-        assert!(!image_of(&image(pause), "").pinned);
-        assert!(!image_of(&image("docker.io/library/alpine:latest"), pause).pinned);
+        assert!(image_of(&image(pause), &infra(pause)).pinned);
+        assert!(!image_of(&image(pause), &Pinned::default()).pinned);
+        assert!(!image_of(&image("docker.io/library/alpine:latest"), &infra(pause)).pinned);
     }
 
     #[test]

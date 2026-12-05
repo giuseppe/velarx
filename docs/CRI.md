@@ -61,6 +61,10 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   of every sandbox, pulled when missing, kept by the kubelet's image
   garbage collection (give the name fully qualified).  Without it the infra
   container is the engine's `infra_image`.
+* `--pinned-image PATTERN` (repeat for more) is CRI-O's `pinned_images`: an
+  image whose name, digest or id matches the pattern (`*`, `?`, `[a-z]`; a
+  name is matched whole, so `registry.k8s.io/*` or `*pause*`) is reported as
+  pinned and the kubelet's image garbage collection leaves it.
 * `/var/lib/kubelet/checkpoints` has to exist for checkpoints.
 * The pod network is the engine's default (a bridge network) unless
   `--pod-network cni:` is given (below).
