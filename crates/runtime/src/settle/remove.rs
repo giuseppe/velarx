@@ -36,7 +36,36 @@ pub struct Prepared {
     volumes: Vec<PathBuf>,
     /// The lock of the store, shared until the removal is done: a
     /// collection of the store waits for the removal of a container's root
-    storage: velarx_storage::StorageLock,
+    storage: StoreHeld,
+}
+
+/// The lock of the volumes, held by a removal; its release is noted as
+/// `StoreHeld`'s is.
+struct VolumesHeld {
+    _held: velarx_storage::StorageLock,
+}
+
+impl Drop for VolumesHeld {
+    fn drop(&mut self) {
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Unlock(
+            velarx_lock_core::volume::Lock::Volumes
+        )));
+    }
+}
+
+/// The lock of the store, held by a removal; its release is noted for the
+/// replay of the steps through `velarx_lock_core` (a test with the feature
+/// `trace`).
+struct StoreHeld {
+    _held: velarx_storage::StorageLock,
+}
+
+impl Drop for StoreHeld {
+    fn drop(&mut self) {
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Unlock(
+            velarx_lock_core::volume::Lock::Storage
+        )));
+    }
 }
 
 impl Prepared {
@@ -66,6 +95,10 @@ fn anonymous_volumes(
             continue;
         }
         let used = used_by_others(a, &plan.id, name, &found.mountpoint)?;
+        velarx_lock_core::traced!(saw_volume(|s| {
+            s.row = Some(true);
+            s.users = Some(used);
+        }));
         if !matches!(verdict(true, used), Verdict::Go) {
             continue;
         }
@@ -116,7 +149,13 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
         a.call(move |c| velarx_db::clear_removal(c, &id))?;
         return Ok(Prepare::Kept);
     }
-    let storage = velarx_storage::StorageLock::shared_blocking(&plan.storage_lock)?;
+    let storage = StoreHeld {
+        _held: velarx_storage::StorageLock::shared_blocking(&plan.storage_lock)?,
+    };
+    velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Lock(
+        velarx_lock_core::volume::Lock::Storage,
+        velarx_lock_core::Mode::Shared
+    )));
     let r = &plan.removal;
     if let Some(public) = r.public_rootfs.as_deref().filter(|p| p.exists()) {
         mounts::detach_mounts_below(public);
@@ -125,12 +164,18 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
     mounts::detach_mounts_below(&r.mon_dir);
     let volumes = match serde_json::from_str::<ContainerConfig>(&container.config) {
         Ok(config) if with_volumes && config.mounts.iter().any(|m| m.volume.is_some()) => {
-            let _volumes = match volumes_mode(Role::Take) {
+            let mode = volumes_mode(Role::Take);
+            let held = match mode {
                 Mode::Shared => velarx_storage::StorageLock::shared_blocking(&r.volumes_lock)?,
                 Mode::Exclusive => {
                     velarx_storage::StorageLock::exclusive_blocking(&r.volumes_lock)?
                 }
             };
+            velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Lock(
+                velarx_lock_core::volume::Lock::Volumes,
+                mode
+            )));
+            let _volumes = VolumesHeld { _held: held };
             take_away(a, plan, &config)?
         }
         _ => Vec::new(),
@@ -157,6 +202,11 @@ fn take_away(
         let dir = own.clone();
         let dead =
             a.call(move |c| velarx_db::volumes::take_away(c, &name, dir.as_deref(), &parent))?;
+        // (the two writes of `take_away` of the database are in this order)
+        if dead.is_some() {
+            velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::MoveAway));
+        }
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::DeleteRow));
         // (a volume whose data is elsewhere has no directory to move: its
         // data is deleted where it is)
         left.push(match (own, dead) {
@@ -198,6 +248,7 @@ pub fn files(r: &super::RemovalPlan, volumes: &[PathBuf]) -> io::Result<()> {
     note(remove_tree(&r.bundle));
     for v in volumes {
         note(remove_tree(v));
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::DeleteTree));
     }
     if let Some(public) = r.public_rootfs.as_deref() {
         let _ = std::fs::remove_dir(public);
@@ -263,7 +314,13 @@ pub fn finish(
     let _storage = if plan.image.is_some() {
         drop(storage);
         match velarx_storage::StorageLock::exclusive_blocking(&plan.storage_lock) {
-            Ok(held) => held,
+            Ok(held) => {
+                velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Lock(
+                    velarx_lock_core::volume::Lock::Storage,
+                    velarx_lock_core::Mode::Exclusive
+                )));
+                StoreHeld { _held: held }
+            }
             Err(e) => {
                 return Removal {
                     removed: false,
@@ -716,6 +773,58 @@ mod tests {
         assert_eq!(dead_dirs(&f).len(), 1);
         assert!(finish(&f.store, &f.plan, prepared, None).removed);
         assert!(dead_dirs(&f).is_empty());
+    }
+
+    /// The steps of the removal of a container with an anonymous volume are,
+    /// in the order they are taken, a run of the program of a settle of
+    /// `velarx-lock-core` (the one the Lean proofs are about): the record of
+    /// the steps is replayed through `step`.  The `--rmi` removal, which lets
+    /// the shared store go and takes it exclusive, is not that program.
+    #[test]
+    fn the_steps_of_a_settle_are_those_of_the_program() {
+        use velarx_lock_core::trace::{replay, start_record, take_record, Volume};
+        use velarx_lock_core::volume::Pc;
+        let f = fixture(false);
+        anonymous_volume(&f);
+        start_record();
+        let prepared = go(&f);
+        assert!(finish(&f.store, &f.plan, prepared, None).removed);
+        let record = take_record();
+        assert_eq!(
+            replay::<Volume>(Pc::SettleStart, &record).unwrap().pc,
+            Pc::Done,
+            "{record:?}"
+        );
+    }
+
+    /// `--rmi` is not the program of a settle: the shared hold of the store is
+    /// let go and the store is taken exclusive.  The steps say so.
+    #[test]
+    fn the_rmi_of_a_settle_lets_the_store_go_and_takes_it_exclusive() {
+        use velarx_lock_core::trace::{start_record, take_record, Entry, Line};
+        use velarx_lock_core::volume::{Lock::Storage, Op};
+        let f = fixture(true);
+        start_record();
+        let prepared = go(&f);
+        assert!(finish(&f.store, &f.plan, prepared, None).removed);
+        let store: Vec<Op> = take_record()
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Volume(Line::Did(op @ (Op::Lock(Storage, _) | Op::Unlock(Storage)))) => {
+                    Some(op)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            store,
+            [
+                Op::Lock(Storage, Mode::Shared),
+                Op::Unlock(Storage),
+                Op::Lock(Storage, Mode::Exclusive),
+                Op::Unlock(Storage)
+            ]
+        );
     }
 
     /// A create that names the volume (`--volumes-from`) holds the lock

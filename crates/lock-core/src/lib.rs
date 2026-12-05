@@ -15,8 +15,10 @@
 //!   [`lease::sweep_may_remove`] and [`lease::check`] ([`claim::insert_verdict`]
 //!   is the rule of the unique indexes: the database decides, no shell calls it);
 //! - the order of the steps of each protocol (`step`): what the code
-//!   of the shells does in the order they do it.  That the shells do it is
-//!   NOT checked; tools/verify/lock-core lists what a shell must keep.
+//!   of the shells does in the order they do it.  That they do is tested,
+//!   not proved: under the feature `trace` the shells record their steps
+//!   ([`traced!`]) and a test replays them through `step` (the `trace`
+//!   module); tools/verify/lock-core says what that covers.
 //!
 //! Written to be translated (tools/verify): plain enums, structs and
 //! `match`, no loop, no closure.
@@ -26,8 +28,29 @@ pub mod lease;
 pub mod start;
 pub mod volume;
 
+#[cfg(feature = "trace")]
+pub mod trace;
+
+/// A shell notes a step it takes or a thing it sees for the test that
+/// replays the trace through `step` (the module `trace`): `traced!(did_volume(Op::MakeDir))`.
+/// It expands to nothing unless the feature `trace` is on, and what it names
+/// is not looked at then, so a name used only in it is unused.
+#[cfg(feature = "trace")]
+#[macro_export]
+macro_rules! traced {
+    ($f:ident($($arg:tt)*)) => {
+        $crate::trace::$f($($arg)*)
+    };
+}
+
+#[cfg(not(feature = "trace"))]
+#[macro_export]
+macro_rules! traced {
+    ($($tokens:tt)*) => {};
+}
+
 /// How a lock is asked for.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Mode {
     Shared,
@@ -35,7 +58,7 @@ pub enum Mode {
 }
 
 /// How an actor holds a lock.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Hold {
     No,

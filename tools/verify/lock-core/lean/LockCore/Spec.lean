@@ -12,7 +12,36 @@
 --
 -- Read before this file: crates/lock-core/src/lib.rs, and the module of each protocol.
 --
--- The shells (what the real code is) are NOT checked against the programs.  What each must keep:
+-- The shells (what the real code is) are NOT proved to run the programs.  Some are TESTED: with the
+-- feature `trace` of lock-core the shell notes each step it takes and what it looked at to decide
+-- (`traced!`), and a test replays the notes through the `step` proved here (crates/lock-core/src/
+-- trace.rs).  The test fails when, in the notes of one actor, a step is out of order, a step is
+-- one the program does not take, a step comes after the end, a step goes against a verdict, or the
+-- program decides on something the shell did not note it looked at.  That is all it says: the
+-- limits are listed below.  The release of a lock is noted by the drop of the guard that holds it
+-- (`VolumesLock`, `StoreHeld`, `VolumesHeld`, `LayerHeld`), so it stands where the lock really goes;
+-- the other steps are noted next to the call that makes them.  The tests, by program:
+--   - volume `VolumeStart`: `VolumeService::create` (services/volume.rs), made and refused;
+--     `RemoveStart`: `remove` (removed, refused for a user, refused as absent; `rm -f` looks at no
+--     user, so the replay of it is refused as a decision on what was not looked at);
+--     `SettleStart`: `prepare` and `finish` of settle/remove.rs, one anonymous volume, no `--rmi`
+--     (a test pins what `--rmi` notes: the shared hold let go, the exclusive one taken);
+--   - lease `PullerStart`: `lease_stem_if` and the drop of the lease; `SweeperStart`: `sweep`, for a
+--     layer leased by another, one a pull pins, and one nobody holds (content, staged_fetch.rs);
+--   - claim `Start`: `create` with a free id (ends `Committed`) and with a bundle that is there
+--     (ends `Refused`, nothing of the bundle touched); tests/integration/container_tests.rs.
+-- What a test does not see: the other actors (the notes are of one thread, one actor at a time: not
+-- how the steps of several interleave); the world (what the shell notes it looked at is believed,
+-- and `create_with` notes "no row" without looking: a row goes with its directory, and the move
+-- into place that succeeded shows there was none); a step the shell takes and does not note, unless
+-- the program wants it before one that is noted; the order of the two writes inside `take_away` of
+-- the database (they are noted after the call, on the thread of the shell; the database thread's
+-- notes are not seen); a note that is not tied to its step by anything but its place in the source
+-- (a step moved away from its note is not seen); the paths that are not one of the lines above
+-- (errors, the preview, a create that tries again after its level was taken: its notes start the
+-- program again).
+--
+-- What each shell must keep, tested or not:
 --
 --   volume (services/volume.rs `create_with`, `remove`, `prune`, container/create.rs,
 --   settle/remove.rs `prepare`):
@@ -74,9 +103,14 @@
 --                               TheSweepNeverRemovesALeasedStaging, OnlyOnePullerLeases
 --
 -- Not claimed (the biggest gap first):
---   - that the shells run the programs: the list above is what each must keep, and a reviewer
---     checks it by reading (the functions the shells call are in the first group, so a change
---     of them changes the real code and the proof together);
+--   - that the shells run the programs: the list above is what each must keep.  The tests above
+--     replay the steps of the shells listed there; NOT replayed, so by reading only: the start
+--     lock (the starter `start`, and `adopt`: it is reached with a live monitor only), the
+--     volume steps of a container create (the second shared hold of `create_with`, the late
+--     refusal in `mount`), the refusal of the row of a create by the unique indexes and the
+--     removal of its bundle (it takes two creates at once), the `--rmi` of a settle, a collection
+--     (no shell takes `collection_mode`), `volume rm -f`, `prune` as its own program, and the
+--     removers of a staging other than the sweep;
 --   - the world is ONE volume name, ONE container, ONE staging and ONE set of creates: what two
 --     names share (the store lock, the volumes directory) is the locks only; that actors on
 --     other names do not disturb these is not claimed;

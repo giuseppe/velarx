@@ -17,7 +17,7 @@
 //! stopped container is not modelled).
 
 /// What the row of the container says.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Row {
     /// There is none (the starter that failed removed the container)
@@ -28,7 +28,7 @@ pub enum Row {
 }
 
 /// What the service does with a container it reads under the start lock.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Adopt {
     /// Gone: its starter failed and removed it, nothing is left to look after
@@ -48,7 +48,7 @@ pub fn adopt_verdict(row: Row) -> Adopt {
     }
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Pc {
     StarterStart,
@@ -67,6 +67,7 @@ pub enum Pc {
     Done,
 }
 
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub struct Obs {
     pub row: Row,
@@ -74,7 +75,7 @@ pub struct Obs {
     pub fails: bool,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Op {
     Nop,
@@ -90,7 +91,7 @@ pub enum Op {
     EndMonitor,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub struct Step {
     pub op: Op,

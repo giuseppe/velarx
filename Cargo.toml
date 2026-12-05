@@ -224,6 +224,8 @@ indicatif = "0.18"
 # the EROFS images of the root file systems, written by this process
 
 [dev-dependencies]
+# (the steps of the locking shells, replayed through the programs of lock-core)
+velarx-lock-core = { path = "crates/lock-core", features = ["trace"] }
 # (a test of the REST API: the error of a server with an untrusted certificate)
 openssl.workspace = true
 # (the tests make registry requests of their own)

@@ -56,7 +56,7 @@ fn walk_key(repository: String, reach: &velarx_db::LayerReach) -> WalkKey {
 /// was opened with.
 type OpenedWalker = Option<(u64, Arc<StagedFetch>)>;
 /// The lease of a layer this process holds while it fetches into it.
-type LeaseSlot = Arc<tokio::sync::Mutex<Weak<velarx_content::pull::staged::Lease>>>;
+type LeaseSlot = Arc<tokio::sync::Mutex<Weak<velarx_content::pull::staged::LayerHeld>>>;
 /// A file in a fetch in flight, which the requests of the file join.
 struct InFlight {
     /// The number of the fetch (which entries of the table are still its
@@ -669,7 +669,7 @@ impl ImageService {
         (key, layer): (&LayerKey, &OciDescriptor),
         (toc, toc_z): (&Toc, &[u8]),
         threshold: i64,
-    ) -> ImageResult<Arc<velarx_content::pull::staged::Lease>> {
+    ) -> ImageResult<Arc<velarx_content::pull::staged::LayerHeld>> {
         let held = toc
             .entries
             .iter()
@@ -847,7 +847,7 @@ impl ImageService {
     async fn layer_lease(
         &self,
         key: &LayerKey,
-    ) -> ImageResult<Arc<velarx_content::pull::staged::Lease>> {
+    ) -> ImageResult<Arc<velarx_content::pull::staged::LayerHeld>> {
         let slot = self.funnel.leases.locked().entry(*key).or_default().clone();
         let mut held = slot.lock().await;
         if let Some(lease) = held.upgrade() {

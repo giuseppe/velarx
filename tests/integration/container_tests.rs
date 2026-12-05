@@ -603,6 +603,43 @@ async fn test_a_create_holds_its_volumes_and_a_rename_is_refused() {
     assert!(matches!(err, VolumeError::InUse(_)), "{err:?}");
 }
 
+/// What a create does with the id and the name it is asked for follows the
+/// program of the claim of `velarx-lock-core` (the one the Lean proofs are
+/// about): the record of its steps is replayed through `step`.  (The refusal
+/// of the row by the unique indexes, with the removal of the bundle, needs
+/// two creates at the same time: not made here.)
+#[tokio::test]
+async fn test_the_steps_of_a_create_are_those_of_the_claim_program() {
+    use velarx_lock_core::claim::Pc;
+    use velarx_lock_core::trace::{replay, start_record, take_record, Claim};
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    const ID1: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+    const ID2: &str = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    let named = |id: &str, name: &str| velarx_wire::request::CreateContainerRequest {
+        name: Some(name.into()),
+        ..create_with_id(&rootfs, id)
+    };
+    let end = |record: Vec<_>| replay::<Claim>(Pc::Start, &record).unwrap().pc;
+
+    start_record();
+    with.containers.create(named(ID1, "one")).await.unwrap();
+    assert_eq!(end(take_record()), Pc::Committed);
+
+    // (the bundle of the id is there, made by a create at the same time: this
+    // one is refused and removes nothing of it)
+    std::fs::create_dir_all(with.containers.bundle_dir(ID2)).unwrap();
+    std::fs::write(with.containers.bundle_dir(ID2).join("theirs"), "x").unwrap();
+    start_record();
+    with.containers.create(named(ID2, "two")).await.unwrap_err();
+    assert_eq!(end(take_record()), Pc::Refused);
+    assert!(with.containers.bundle_dir(ID2).join("theirs").exists());
+}
+
 /// A request resolves its volumes before the create locks them, as the
 /// podman API does: a volume renamed in between is not found, and no
 /// container names it (an overlay volume as well, which is mounted from

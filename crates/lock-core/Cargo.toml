@@ -20,5 +20,11 @@ name = "velarx_lock_core"
 path = "src/lib.rs"
 doctest = false
 
+# `trace`: the shells record the steps they take and a test replays them
+# through `step` (src/trace.rs); off in a normal build, and in the
+# translation to Lean.
+[features]
+trace = []
+
 [lints]
 workspace = true

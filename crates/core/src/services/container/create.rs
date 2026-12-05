@@ -25,22 +25,29 @@ impl CreateUndo {
         if let Some(writable) = self.writable {
             // What a create that failed halfway mounted and made.
             let (driver, b) = (svc.storage().clone(), writable.bundle().to_path_buf());
-            let _ = crate::off_thread(move || {
+            let removed = crate::off_thread(move || {
                 if !velarx_runtime::settle::mounts::detach_mounts_below(&b) {
                     warn!("{} stays mounted: the bundle is kept", b.display());
+                    Ok(false)
                 } else {
                     if let Err(e) = driver.writable_remove(&writable) {
                         warn!("Cannot remove the writable layer of {}: {e}", writable.id());
                     }
                     match velarx_base::tree::remove_dir_all_confined(&b) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => warn!("Cannot remove {}: {e}", b.display()),
+                        Ok(()) => Ok(true),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                        Err(e) => {
+                            warn!("Cannot remove {}: {e}", b.display());
+                            Ok(false)
+                        }
                     }
                 }
-                Ok(())
             })
             .await;
+            // (a bundle that stays mounted, or that cannot be removed, is not removed)
+            if removed.is_ok_and(|removed| removed) {
+                velarx_lock_core::traced!(did_claim(velarx_lock_core::claim::Op::RemoveBundle));
+            }
         }
         // The volumes made for a container that was not created, unless a
         // container uses them: the volumes lock was let go, and another
@@ -70,6 +77,7 @@ where
     Fut: std::future::Future<Output = ContainerResult<T>>,
 {
     for _ in 0..LEVEL_ATTEMPTS {
+        velarx_lock_core::traced!(again_claim());
         match attempt().await {
             Err(ContainerError::Database(velarx_types::DbError::LevelTaken(_))) => {}
             result => return result,
@@ -1153,11 +1161,15 @@ impl ContainerService {
             fs::create_dir_all(parent)?;
         }
         match fs::create_dir(&bundle_path) {
-            Ok(()) => {}
+            Ok(()) => {
+                velarx_lock_core::traced!(saw_claim(|s| s.bundle_free = Some(true)));
+                velarx_lock_core::traced!(did_claim(velarx_lock_core::claim::Op::ClaimBundle));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                velarx_lock_core::traced!(saw_claim(|s| s.bundle_free = Some(false)));
                 return Err(ContainerError::AlreadyExists(format!(
                     "container already exists: {container_id}"
-                )))
+                )));
             }
             Err(e) => return Err(e.into()),
         }
@@ -1499,6 +1511,7 @@ impl ContainerService {
         self.pin_spec_mounts(&mut config, &mut spec_value, &bundle_path)
             .await?;
         crate::container::spec_file::write(&spec_path, &spec_value)?;
+        velarx_lock_core::traced!(did_claim(velarx_lock_core::claim::Op::MakeFiles));
         velarx_base::trace::point("create spec");
 
         // Save container record first so it can be inspected/deleted even if start fails
@@ -1570,7 +1583,13 @@ impl ContainerService {
             .insert_new_container(&record, used, ids, distinct)
             .await
         {
-            Ok(()) => {}
+            Ok(()) => {
+                velarx_lock_core::traced!(saw_claim(|s| {
+                    s.name_free = Some(true);
+                    s.id_free = Some(true);
+                }));
+                velarx_lock_core::traced!(did_claim(velarx_lock_core::claim::Op::InsertRow));
+            }
             Err(velarx_types::DbError::NotFound(what)) => {
                 let gone = rows
                     .iter()
@@ -1580,6 +1599,10 @@ impl ContainerService {
             }
             // (the loser of a race for the name: what it made is its own)
             Err(velarx_types::DbError::AlreadyExists(why)) if why.contains("containers.name") => {
+                velarx_lock_core::traced!(saw_claim(|s| {
+                    s.name_free = Some(false);
+                    s.id_free = Some(true);
+                }));
                 let name = req.name.as_deref().unwrap_or_default();
                 let by = self.db.get_container(name).await.map(|c| c.id);
                 return Err(ContainerError::AlreadyExists(name_in_use(
@@ -1588,6 +1611,10 @@ impl ContainerService {
                 )));
             }
             Err(velarx_types::DbError::AlreadyExists(_)) => {
+                velarx_lock_core::traced!(saw_claim(|s| {
+                    s.name_free = Some(true);
+                    s.id_free = Some(false);
+                }));
                 return Err(ContainerError::AlreadyExists(format!(
                     "container already exists: {container_id}"
                 )));

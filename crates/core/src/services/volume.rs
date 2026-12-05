@@ -1237,6 +1237,20 @@ fn move_into_place(from: &Path, to: &Path, name: &str) -> VolumeResult<()> {
     })
 }
 
+/// The lock of the volumes, held: its release is noted for the replay of the
+/// steps through `velarx_lock_core` (a test with the feature `trace`).
+pub(crate) struct VolumesLock {
+    _held: velarx_storage::StorageLock,
+}
+
+impl Drop for VolumesLock {
+    fn drop(&mut self) {
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Unlock(
+            velarx_lock_core::volume::Lock::Volumes
+        )));
+    }
+}
+
 /// Remove the directory of a volume nothing was put into: `volume.json`,
 /// the empty `_data`, itself.  Never a tree.
 fn discard(dir: &Path) {
@@ -1326,16 +1340,22 @@ impl VolumeService {
     /// (`remove` and `prune` hold it exclusive for the check that nothing
     /// uses the volume and the move of its directory away, not for the
     /// deletion of its data, which no create waits for)
-    pub(crate) async fn changing(&self) -> VolumeResult<velarx_storage::StorageLock> {
+    pub(crate) async fn changing(&self) -> VolumeResult<VolumesLock> {
         self.volumes_lock(Role::Make).await
     }
 
     /// The lock of the volumes, in the mode `volumes_mode` gives the operation.
-    async fn volumes_lock(&self, role: Role) -> VolumeResult<velarx_storage::StorageLock> {
-        Ok(match volumes_mode(role) {
+    async fn volumes_lock(&self, role: Role) -> VolumeResult<VolumesLock> {
+        let mode = volumes_mode(role);
+        let lock = match mode {
             Mode::Shared => velarx_storage::StorageLock::shared(&self.lock).await?,
             Mode::Exclusive => velarx_storage::StorageLock::exclusive(&self.lock).await?,
-        })
+        };
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Lock(
+            velarx_lock_core::volume::Lock::Volumes,
+            mode
+        )));
+        Ok(VolumesLock { _held: lock })
     }
 
     /// Create a new named volume
@@ -1441,12 +1461,26 @@ impl VolumeService {
         let placed = build().and_then(|()| move_into_place(&building, &dir, &name));
         if let Err(e) = placed {
             discard(&building);
+            // (the move fails where a directory is: that is what was seen)
+            if matches!(e, VolumeError::AlreadyExists(_)) {
+                velarx_lock_core::traced!(saw_volume(|s| s.dir = Some(true)));
+            }
             return Err(e);
         }
+        // The move succeeds where no directory is: that is what was seen.  The
+        // row is not looked at: the volumes lock is held, and a row goes with
+        // its directory (the take-away holds the lock exclusive for both), so
+        // there is none (the check removes a stray one).
+        velarx_lock_core::traced!(saw_volume(|s| {
+            s.dir = Some(false);
+            s.row = Some(false);
+        }));
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::MakeDir));
         if let Err(e) = self.store_volume(&volume).await {
             discard(&dir);
             return Err(e);
         }
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::StoreRow));
 
         info!("Created volume: {}", name);
         Ok(volume)
@@ -1497,6 +1531,7 @@ impl VolumeService {
             Ok(())
         })
         .await?;
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::DeleteTree));
         info!("Removed volume: {}", name);
         Ok(())
     }
@@ -1505,10 +1540,23 @@ impl VolumeService {
     /// row is deleted and its directory is moved to a name no volume has.
     /// Returns what is left to delete.
     async fn take_away(&self, name: &str, force: bool) -> VolumeResult<Vec<PathBuf>> {
-        let volume = self.get(name).await?;
+        let volume = match self.get(name).await {
+            Err(VolumeError::NotFound(gone)) => {
+                velarx_lock_core::traced!(saw_volume(|s| s.row = Some(false)));
+                return Err(VolumeError::NotFound(gone));
+            }
+            found => found?,
+        };
+        velarx_lock_core::traced!(saw_volume(|s| s.row = Some(true)));
 
         // (`rm -f` does not look at the users: the user asked)
         let users = !force && self.is_volume_in_use(name).await?;
+        if !force {
+            velarx_lock_core::traced!(saw_volume(|s| {
+                s.row = Some(true);
+                s.users = Some(users);
+            }));
+        }
         if !matches!(verdict(true, users), Verdict::Go) {
             return Err(VolumeError::InUse(name.to_string()));
         }
@@ -1544,6 +1592,12 @@ impl VolumeService {
             })
             .await
             .map_err(|e| VolumeError::Database(e.to_string()))?;
+        // (the two writes of `take_away` of the database are in this order,
+        // and the move is undone when the delete fails)
+        if dead.is_some() {
+            velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::MoveAway));
+        }
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::DeleteRow));
         // (a volume whose data is elsewhere has no directory to move: its
         // data is deleted where it is)
         Ok(match own {
@@ -2818,6 +2872,125 @@ mod tests {
         let first = svc.changing().await.unwrap();
         svc.set_state("b", &VolumeState::default()).await.unwrap();
         drop(first);
+    }
+
+    /// The steps `create`, `remove` and `prune` take, in the order they take
+    /// them, are a run of the programs of `velarx-lock-core` that the Lean
+    /// proofs are about: the record of the steps is replayed through `step`.
+    #[tokio::test]
+    async fn the_steps_of_a_volume_are_those_of_the_programs() {
+        use velarx_lock_core::trace::{replay, start_record, take_record, Mismatch, Volume};
+        use velarx_lock_core::volume::{Lock, Op, Pc};
+        let (svc, _dir) = service().await;
+        let none = HashMap::new;
+
+        start_record();
+        svc.create("a", VolumeDriver::Local, none(), none())
+            .await
+            .unwrap();
+        let made = take_record();
+        assert_eq!(
+            replay::<Volume>(Pc::VolumeStart, &made).unwrap().pc,
+            Pc::Done
+        );
+
+        start_record();
+        svc.remove("a", false).await.unwrap();
+        let removed = take_record();
+        assert_eq!(
+            replay::<Volume>(Pc::RemoveStart, &removed).unwrap().pc,
+            Pc::Done
+        );
+
+        // (a volume a container uses is refused, with the lock let go)
+        svc.create("b", VolumeDriver::Local, none(), none())
+            .await
+            .unwrap();
+        let config = crate::container::ContainerConfig {
+            id: "c".into(),
+            mounts: vec![MountConfig {
+                volume: Some("b".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        svc.db
+            .insert_container(&velarx_db::ContainerRecord {
+                id: "c".into(),
+                config: serde_json::to_string(&config).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        start_record();
+        assert!(matches!(
+            svc.remove("b", false).await,
+            Err(VolumeError::InUse(_))
+        ));
+        let refused = take_record();
+        assert_eq!(
+            replay::<Volume>(Pc::RemoveStart, &refused).unwrap().pc,
+            Pc::Done
+        );
+
+        // (a name that is taken, one that is not there: refused, the lock let go)
+        start_record();
+        assert!(matches!(
+            svc.create("b", VolumeDriver::Local, none(), none()).await,
+            Err(VolumeError::AlreadyExists(_))
+        ));
+        assert_eq!(
+            replay::<Volume>(Pc::VolumeStart, &take_record())
+                .unwrap()
+                .pc,
+            Pc::Done
+        );
+        start_record();
+        assert!(matches!(
+            svc.remove("nothing", false).await,
+            Err(VolumeError::NotFound(_))
+        ));
+        assert_eq!(
+            replay::<Volume>(Pc::RemoveStart, &take_record())
+                .unwrap()
+                .pc,
+            Pc::Done
+        );
+
+        // (`rm -f` looks at no user: it is not the program, and the replay says so)
+        svc.create("f", VolumeDriver::Local, none(), none())
+            .await
+            .unwrap();
+        start_record();
+        svc.remove("f", true).await.unwrap();
+        assert!(matches!(
+            replay::<Volume>(Pc::RemoveStart, &take_record()),
+            Err(Mismatch::Unseen { .. })
+        ));
+
+        // (the replay finds a shell out of order: the same steps with the
+        // delete of the row after the unlock)
+        let mut late = removed.clone();
+        let row = late
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    velarx_lock_core::trace::Entry::Volume(velarx_lock_core::trace::Line::Did(
+                        Op::DeleteRow
+                    ))
+                )
+            })
+            .unwrap();
+        late.swap(row, row + 1);
+        assert!(matches!(
+            replay::<Volume>(Pc::RemoveStart, &late),
+            Err(Mismatch::Order {
+                expected: Op::DeleteRow,
+                did: Op::Unlock(Lock::Volumes),
+                ..
+            })
+        ));
     }
 
     /// A create holds the lock shared from the volume it makes to the row of

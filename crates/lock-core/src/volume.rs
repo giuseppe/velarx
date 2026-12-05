@@ -25,7 +25,7 @@
 use crate::{Hold, Mode};
 
 /// The two locks, in the order they are taken.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Lock {
     Storage,
@@ -59,7 +59,7 @@ pub fn collection_mode() -> Mode {
 /// What is to be done with a volume that is asked to go (the lock is held
 /// exclusive): it has no row (it is gone already), a container uses it, or
 /// it goes.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Verdict {
     Absent,
@@ -80,7 +80,7 @@ pub fn verdict(row: bool, users: bool) -> Verdict {
 /// What a create finds of a name it wants: a volume (a row), nothing, or a
 /// directory no row names (another create is between its directory and its
 /// row, or a crash left it: the one that finds it does not take it).
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Ensure {
     Use,
@@ -100,7 +100,7 @@ pub fn ensure(row: bool, dir: bool) -> Ensure {
 
 /// Where an actor is.  `bool` of the `Remove` ones: the actor is a settle
 /// (it holds the store as well).
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Pc {
     CreateStart,
@@ -130,6 +130,7 @@ pub enum Pc {
 }
 
 /// What an actor sees of the world when it is about to take its step.
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub struct Obs {
     pub row: bool,
@@ -138,7 +139,7 @@ pub struct Obs {
 }
 
 /// What a step does to the locks and the world.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Op {
     /// Nothing but the choice of the next step.
@@ -159,7 +160,7 @@ pub enum Op {
     DeleteTree,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub struct Step {
     pub op: Op,

@@ -85,6 +85,8 @@ rayon.workspace = true
 chacha20poly1305.workspace = true
 
 [dev-dependencies]
+# (the steps of the locking shells, replayed through the programs of lock-core)
+velarx-lock-core = { path = "../lock-core", features = ["trace"] }
 velarx-bpf-core = { path = "../bpf-core", features = ["check"] }
 velarx-graph = { path = "../graph", features = ["conformance"] }
 velarx-wire = { path = "../wire", features = ["test-support"] }

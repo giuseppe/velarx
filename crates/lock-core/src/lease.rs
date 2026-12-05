@@ -18,7 +18,7 @@
 //! and the lock of each inode.  An actor holds an open file (`fd`).
 
 /// What an actor does when it holds the lock and looks at the path.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Check {
     /// The path names the file it holds: the lease is its own
@@ -42,7 +42,7 @@ pub fn sweep_may_remove(leased: bool, lazily_staged: bool, pinned: bool) -> bool
     leased && !lazily_staged && !pinned
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Pc {
     PullerStart,
@@ -65,6 +65,7 @@ pub enum Pc {
     Done,
 }
 
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub struct Obs {
     /// The directory is there
@@ -79,7 +80,7 @@ pub struct Obs {
     pub pinned: bool,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Op {
     Nop,
@@ -100,7 +101,7 @@ pub enum Op {
     RemoveStaging,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub struct Step {
     pub op: Op,

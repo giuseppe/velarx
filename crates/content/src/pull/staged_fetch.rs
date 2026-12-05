@@ -1890,16 +1890,23 @@ pub fn sweep(root: &Path) -> io::Result<usize> {
         let lease =
             super::staged::Staging::new(root).lease_stem_if(&stem.to_string_lossy(), false)?;
         let name = stem.to_string_lossy();
-        if !velarx_lock_core::lease::sweep_may_remove(
+        let (leased, lazily, pins) = (
             lease.is_some(),
             lazily_staged(root, &name),
             pinned.contains(name.as_ref()),
-        ) {
+        );
+        velarx_lock_core::traced!(saw_lease(|s| {
+            s.same_inode = Some(leased);
+            s.lazily_staged = Some(lazily);
+            s.pinned = Some(pins);
+        }));
+        if !velarx_lock_core::lease::sweep_may_remove(leased, lazily, pins) {
             // (what a fetcher that died left in a staging that stays)
             velarx_sys::unnamed::sweep(&root.join(LAYERS).join(&stem).join("incoming"))?;
             continue;
         }
         super::staged::Staging::new(root).remove_stem(&name)?;
+        velarx_lock_core::traced!(did_lease(velarx_lock_core::lease::Op::RemoveStaging));
         removed += 1;
     }
     Ok(removed)
@@ -2085,6 +2092,52 @@ mod tests {
         drop(hold);
         assert_eq!(sweep(tmp.path()).unwrap(), 1);
         assert!(!tmp.path().join(LAYERS).join(key.file_stem()).exists());
+    }
+
+    /// The steps of the sweep and of a puller's lease, in the order they are
+    /// taken, are a run of the programs of `velarx-lock-core` (the ones the
+    /// Lean proofs are about): the record is replayed through `step`.
+    #[test]
+    fn the_steps_of_the_lease_and_the_sweep_are_those_of_the_programs() {
+        use velarx_lock_core::lease::Pc;
+        use velarx_lock_core::trace::{replay, start_record, take_record, Lease};
+        let tmp = tempfile::tempdir().unwrap();
+        let key =
+            velarx_types::LayerKey::Toc(format!("sha256:{}", "a".repeat(64)).parse().unwrap());
+        let layers = tmp.path().join(LAYERS).join(key.file_stem());
+        let replayed = |start, record: Vec<_>| replay::<Lease>(start, &record).unwrap().pc;
+        let staging = super::super::staged::Staging::new(tmp.path());
+
+        // a puller leases the layer and stages it
+        start_record();
+        let lease = staging.lease_layer(&key).unwrap();
+        assert_eq!(replayed(Pc::PullerStart, take_record()), Pc::PullerLeased);
+
+        // the sweep finds it leased: it does not wait, and removes nothing
+        std::fs::create_dir_all(layers.join("files")).unwrap();
+        start_record();
+        assert_eq!(sweep(tmp.path()).unwrap(), 0);
+        assert_eq!(replayed(Pc::SweeperStart, take_record()), Pc::Done);
+        assert!(layers.exists());
+        // (the puller lets go of the lease when it is done with the staging)
+        start_record();
+        drop(lease);
+        assert_eq!(replayed(Pc::PullerRelease, take_record()), Pc::Done);
+
+        // a pull pins it: the sweep lets go of the lease and leaves it
+        let hold = super::super::holds::Hold::create(tmp.path(), "pull-1").unwrap();
+        hold.pin(super::super::holds::LAYER, [key]).unwrap();
+        start_record();
+        assert_eq!(sweep(tmp.path()).unwrap(), 0);
+        assert_eq!(replayed(Pc::SweeperStart, take_record()), Pc::Done);
+        drop(hold);
+
+        // nothing leases or pins it: the sweep takes the lease, removes the
+        // staging and lets go
+        start_record();
+        assert_eq!(sweep(tmp.path()).unwrap(), 1);
+        assert_eq!(replayed(Pc::SweeperStart, take_record()), Pc::Done);
+        assert!(!layers.exists());
     }
 
     /// A call whose future is dropped before its replies came (a pull that

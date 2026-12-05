@@ -66,6 +66,7 @@ sha2.workspace = true
 tokio-stream.workspace = true
 
 [dev-dependencies]
+velarx-lock-core = { path = "../lock-core", features = ["trace"] }
 rand.workspace = true
 velarx-storage = { path = "../storage", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util", "net", "rt-multi-thread", "macros"] }

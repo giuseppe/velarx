@@ -4675,6 +4675,7 @@ dependencies = [
  "velarx-db",
  "velarx-fuse",
  "velarx-graph",
+ "velarx-lock-core",
  "velarx-netdetach",
  "velarx-netkernel",
  "velarx-nri-core",

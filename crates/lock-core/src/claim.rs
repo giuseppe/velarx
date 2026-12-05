@@ -13,7 +13,7 @@
 //! (its own bundle), never the bundle of another.
 
 /// What the insert of the row finds.
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Insert {
     Inserted,
@@ -33,7 +33,7 @@ pub fn insert_verdict(name_free: bool, id_free: bool) -> Insert {
     }
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Pc {
     Start,
@@ -51,6 +51,7 @@ pub enum Pc {
     Failed,
 }
 
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub struct Obs {
     /// No bundle of this id is there
@@ -59,7 +60,7 @@ pub struct Obs {
     pub id_free: bool,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Op {
     Nop,
@@ -73,7 +74,7 @@ pub enum Op {
     RemoveBundle,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq))]
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub struct Step {
     pub op: Op,

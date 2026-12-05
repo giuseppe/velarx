@@ -49,6 +49,20 @@ use velarx_types::digest::Digest;
 /// copy of its descriptor.
 pub type Lease = velarx_sys::flock::Held;
 
+/// The lease of the staging of a layer (`meta/<stem>/lease`): a [`Lease`]
+/// whose release is noted for the replay of the steps through
+/// `velarx_lock_core` (a test with the feature `trace`).
+#[derive(Debug)]
+pub struct LayerHeld {
+    _held: Lease,
+}
+
+impl Drop for LayerHeld {
+    fn drop(&mut self) {
+        velarx_lock_core::traced!(did_lease(velarx_lock_core::lease::Op::Unlock));
+    }
+}
+
 /// The lease of the layer `key` of an eager pull, held by the pull and by
 /// every staging of the layer that is open (`StagedFetch::open_layer_as`):
 /// it is let go with the last of them, so a staging that a thread outlives
@@ -59,12 +73,12 @@ pub type Lease = velarx_sys::flock::Held;
 pub struct LayerLease {
     area: Staging,
     key: LayerKey,
-    _held: Lease,
+    _held: LayerHeld,
 }
 
 impl LayerLease {
     /// `held` is the lease of the layer `key` of `area` ([`Staging::lease_layer`]).
-    pub fn new(area: Staging, key: LayerKey, held: Lease) -> Self {
+    pub fn new(area: Staging, key: LayerKey, held: LayerHeld) -> Self {
         Self {
             area,
             key,
@@ -370,7 +384,7 @@ pub struct Barrier {
     /// Written aside, renamed to the path in step 2
     points: Vec<(tempfile::NamedTempFile, PathBuf)>,
     /// Held until the points are named
-    leases: Vec<Lease>,
+    leases: Vec<LayerHeld>,
 }
 
 impl Barrier {
@@ -392,7 +406,7 @@ impl Barrier {
     }
 
     /// Hold `lease` until the commit.
-    fn hold(&mut self, lease: Lease) {
+    fn hold(&mut self, lease: LayerHeld) {
         self.leases.push(lease);
     }
 
@@ -581,7 +595,7 @@ impl Staging {
     /// until the file is dropped: one process fetches into the staging of
     /// a layer at once; whoever else wants it waits for the kernel to give
     /// it the lock (no polling) and then finds what the holder staged.
-    pub fn lease_layer(&self, key: &LayerKey) -> io::Result<Lease> {
+    pub fn lease_layer(&self, key: &LayerKey) -> io::Result<LayerHeld> {
         self.lease_stem(&key.file_stem())
     }
 
@@ -590,7 +604,7 @@ impl Staging {
     /// got on a file that is not the one of the path any more is let go and
     /// the one of the path is taken (once per holder that removed it, never
     /// a loop of tries).
-    pub fn lease_stem(&self, stem: &str) -> io::Result<Lease> {
+    pub fn lease_stem(&self, stem: &str) -> io::Result<LayerHeld> {
         Ok(self
             .lease_stem_if(stem, true)?
             .expect("a blocking lease is taken"))
@@ -598,7 +612,7 @@ impl Staging {
 
     /// The lease of the layer whose staging is named `stem`; with `wait`
     /// false, `None` when another holds it.
-    pub(super) fn lease_stem_if(&self, stem: &str, wait: bool) -> io::Result<Option<Lease>> {
+    pub(super) fn lease_stem_if(&self, stem: &str, wait: bool) -> io::Result<Option<LayerHeld>> {
         use rustix::fs::FlockOperation::{LockExclusive, NonBlockingLockExclusive};
         let dir = self.layers_dir().join(stem);
         loop {
@@ -611,10 +625,13 @@ impl Staging {
                     if e.kind() == io::ErrorKind::AlreadyExists
                         && !dir.symlink_metadata().is_ok_and(|m| !m.is_dir()) =>
                 {
-                    continue
+                    velarx_lock_core::traced!(did_lease(velarx_lock_core::lease::Op::MakeDir));
+                    velarx_lock_core::traced!(saw_lease(|s| s.dir = Some(false)));
+                    continue;
                 }
                 r => r?,
             }
+            velarx_lock_core::traced!(did_lease(velarx_lock_core::lease::Op::MakeDir));
             let lease = match std::fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -622,28 +639,49 @@ impl Staging {
                 .mode(0o600)
                 .open(dir.join("lease"))
             {
-                Ok(lease) => lease,
+                Ok(lease) => {
+                    velarx_lock_core::traced!(saw_lease(|s| s.dir = Some(true)));
+                    velarx_lock_core::traced!(did_lease(velarx_lock_core::lease::Op::OpenLease));
+                    // (let go, with its lock, when it is dropped: the sweep
+                    // that does not get the lock, a retry, the end of a use)
+                    LayerHeld {
+                        _held: Lease::new(lease),
+                    }
+                }
                 // (a sweep took the directory away between the two: make it
                 // again; the re-check of the inode below bounds the loop)
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    velarx_lock_core::traced!(saw_lease(|s| s.dir = Some(false)));
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             match velarx_sys::flock::flock_retrying(
-                &lease,
+                &lease._held,
                 if wait {
                     LockExclusive
                 } else {
                     NonBlockingLockExclusive
                 },
             ) {
-                Ok(()) => {}
-                Err(e) if !wait && e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Ok(()) => {
+                    velarx_lock_core::traced!(saw_lease(|s| s.lock_free = Some(true)));
+                    velarx_lock_core::traced!(did_lease(if wait {
+                        velarx_lock_core::lease::Op::Lock
+                    } else {
+                        velarx_lock_core::lease::Op::TryLock
+                    }));
+                }
+                Err(e) if !wait && e.kind() == io::ErrorKind::WouldBlock => {
+                    velarx_lock_core::traced!(saw_lease(|s| s.lock_free = Some(false)));
+                    return Ok(None);
+                }
                 Err(e) => return Err(e),
             }
-            let lease = Lease::new(lease);
-            let held = rustix::fs::fstat(&lease).map_err(io::Error::from)?;
+            let held = rustix::fs::fstat(&lease._held).map_err(io::Error::from)?;
             let same = rustix::fs::stat(dir.join("lease"))
                 .is_ok_and(|now| (now.st_dev, now.st_ino) == (held.st_dev, held.st_ino));
+            velarx_lock_core::traced!(saw_lease(|s| s.same_inode = Some(same)));
             match velarx_lock_core::lease::check(same) {
                 velarx_lock_core::lease::Check::Held => return Ok(Some(lease)),
                 velarx_lock_core::lease::Check::Retry => continue,
