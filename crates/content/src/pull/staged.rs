@@ -524,11 +524,7 @@ impl Staging {
                 kept.insert(stem);
                 continue;
             };
-            for dir in [META, LAYERS] {
-                removed(velarx_base::tree::remove_dir_all(
-                    self.base.join(dir).join(&stem),
-                ))?;
-            }
+            self.remove_stem(&stem)?;
         }
         // (an image is `layer-<stem>.<format>`; the stand-in for the objects
         // is a directory that is none)
@@ -765,10 +761,23 @@ impl Staging {
     }
 
     fn remove_layer_dirs(&self, key: &LayerKey) -> io::Result<()> {
-        for dir in [self.layer_dir(key), self.layer_staging(key)] {
-            removed_or_leased(velarx_base::tree::remove_dir_all(dir))?;
+        self.remove_stem(&key.file_stem())
+    }
+
+    /// Remove the staging of the layer `stem`, whose lease the caller holds:
+    /// what the engine knows of it first, the lease file last.  (once the
+    /// lease file is gone a puller makes another and leases the layer: what
+    /// is removed after that would be its)
+    pub(super) fn remove_stem(&self, stem: &str) -> io::Result<()> {
+        let meta = self.layers_dir().join(stem);
+        match std::fs::remove_file(meta.join("layer.json")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
-        Ok(())
+        removed_or_leased(velarx_base::tree::remove_dir_all(
+            self.base.join(LAYERS).join(stem),
+        ))?;
+        removed_or_leased(velarx_base::tree::remove_dir_all(meta))
     }
 
     /// The keys of the staged layers.
@@ -1356,6 +1365,39 @@ mod tests {
         assert!(area.layer(&key).unwrap().is_none());
         barrier.commit().unwrap();
         assert!(area.layer(&key).unwrap().is_some());
+    }
+
+    /// The removal of a staged layer lets go of its lease file last: one
+    /// that stops on the staged files has taken the layer from the engine
+    /// and leaves the lease file, so a puller that comes meanwhile waits for
+    /// the remover instead of staging into what it removes.
+    #[test]
+    fn a_removal_takes_the_lease_file_last() {
+        use std::os::unix::fs::PermissionsExt;
+        // (root removes what it cannot write)
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let area = Staging::new(tmp.path());
+        let (meta, key) = layer(1);
+        area.publish_layer(&NewLayer {
+            meta,
+            tarsplit: b"ts",
+            toc_z: b"tz",
+        })
+        .unwrap();
+        let stuck = area.layer_staging(&key).join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("f"), b"").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(area.remove_layer(&key).is_err());
+        assert!(area.layer(&key).unwrap().is_none());
+        assert!(area.layer_dir(&key).join("lease").exists());
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        area.remove_layer(&key).unwrap();
+        assert!(!area.layer_dir(&key).exists());
+        assert!(!area.layer_staging(&key).exists());
     }
 
     /// What the area holds of an earlier boot goes at the start of the

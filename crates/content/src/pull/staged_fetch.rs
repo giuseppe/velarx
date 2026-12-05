@@ -1899,11 +1899,7 @@ pub fn sweep(root: &Path) -> io::Result<usize> {
             velarx_sys::unnamed::sweep(&root.join(LAYERS).join(&stem).join("incoming"))?;
             continue;
         }
-        for dir in [LAYERS, META] {
-            super::staged::removed_or_leased(velarx_base::tree::remove_dir_all(
-                root.join(dir).join(&stem),
-            ))?;
-        }
+        super::staged::Staging::new(root).remove_stem(&name)?;
         removed += 1;
     }
     Ok(removed)
