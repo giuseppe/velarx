@@ -38,6 +38,7 @@ impl NetDriver for Macvlan {
             ports: false,
             shareable: false,
             live: true,
+            ipam: false,
         })
     }
 

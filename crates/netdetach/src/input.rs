@@ -27,9 +27,10 @@ pub fn network_by_id(a: &impl Access, cfg: &BridgeConfig, id: &str) -> NetworkRe
         .ok_or_else(|| NetworkError::InvalidConfig(format!("`{}` is not a bridge network", r.name)))
 }
 
-/// The stored networks of the container `id` (whose setup is SPEC) as its
-/// attachments, in order: all of them, or ONLY one (connect/disconnect:
-/// without the published ports).  The published ports are on the first.
+/// The stored networks of the container `id` (whose setup is SPEC) that the
+/// engine attaches, as its attachments, in order: all of them, or ONLY one
+/// (connect/disconnect: without the published ports).  The published ports
+/// are on the first.
 pub fn networks_of(
     a: &impl Access,
     cfg: &BridgeConfig,
@@ -40,7 +41,9 @@ pub fn networks_of(
     let mut on = Vec::new();
     let owned = id.to_string();
     for row in a.call(move |c| velarx_db::network_ext::net_attachments_of_container(c, &owned))? {
-        if only.is_some_and(|o| o != row.network_id) {
+        // (a network of a driver that is a process of its own is
+        // attached by it: `remote_attachments`)
+        if row.remote.is_some() || only.is_some_and(|o| o != row.network_id) {
             continue;
         }
         // (a network removed meanwhile: its removal takes down its bridge
@@ -139,11 +142,11 @@ pub fn remote_attachments(
             let at = Attachment {
                 container: id.to_string(),
                 name: spec.name.clone(),
-                ifname: String::new(),
-                ip: None,
-                ip6: None,
-                mac: None,
-                aliases: Vec::new(),
+                ifname: r.options.ifname.clone().unwrap_or_default(),
+                ip: r.options.ip,
+                ip6: r.options.ip6,
+                mac: r.options.mac,
+                aliases: r.options.aliases.clone(),
                 ports: if first {
                     spec.port_specs()?
                 } else {

@@ -2,8 +2,12 @@
 //! `network connect`, `network disconnect` and the firewall reload of a
 //! running container.
 
-use super::plan::{check_static_ip, check_static_ip6, free_ifname};
+use super::plan::{
+    check_remote_ip, check_static_ip, check_static_ip6, free_ifname, remote_attach_error,
+    remote_choice, remote_subnet,
+};
 use super::*;
+use velarx_db::NetworkRecord;
 
 /// What `network connect` asks: the container, and the addresses it wants
 /// on the network (parsed once, where the words are:
@@ -72,8 +76,8 @@ impl ContainerNetworks {
             aliases,
         } = *request;
         Self::check_id(id)?;
-        if let Some(r) = self.remote_network(name).await? {
-            self.connect_remote(id, container_name, r).await?;
+        if let Some((r, row)) = self.remote_network(name).await? {
+            self.connect_remote(id, request, r, &row).await?;
             return Ok(Ipv4Addr::UNSPECIFIED);
         }
         let n = self.lookup(name).await?;
@@ -118,6 +122,8 @@ impl ContainerNetworks {
         let taken: Vec<String> = rows
             .iter()
             .map(|r| spec.ifname(&r.network_id, r.idx))
+            // (the names the drivers on a socket gave: the engine chose them)
+            .chain(spec.remote.iter().filter_map(|r| r.options.ifname.clone()))
             .collect();
         let mut ifname = format!("eth{idx}");
         if taken.contains(&ifname) {
@@ -197,13 +203,15 @@ impl ContainerNetworks {
         container_name: &str,
     ) -> NetworkResult<()> {
         Self::check_id(id)?;
-        if let Some(r) = self.remote_network(name).await? {
-            return self.disconnect_remote(id, container_name, r).await;
+        if let Some((r, row)) = self.remote_network(name).await? {
+            return self.disconnect_remote(id, container_name, r, &row).await;
         }
         let n = self.lookup(name).await?;
         let spec = self.spec(id).await?.unwrap_or_default();
         let live = self.live_netns(id).await;
-        let rows = self.db.net_attachments_of_container(id).await?;
+        // (the networks of drivers on a socket are the drivers' own)
+        let mut rows = self.db.net_attachments_of_container(id).await?;
+        rows.retain(|r| r.remote.is_none());
         let attached = rows.iter().any(|r| r.network_id == n.id);
         if !attached {
             return Err(NetworkError::Missing(format!(
@@ -293,7 +301,7 @@ impl ContainerNetworks {
     }
 
     /// Store SPEC as the setup of the container ID.
-    async fn store_spec(&self, id: &str, spec: &NetSpec) -> NetworkResult<()> {
+    pub(super) async fn store_spec(&self, id: &str, spec: &NetSpec) -> NetworkResult<()> {
         let s =
             serde_json::to_string(spec).map_err(|e| NetworkError::InvalidConfig(e.to_string()))?;
         Ok(self.db.net_set_container_spec(id, &s).await?)
@@ -303,12 +311,13 @@ impl ContainerNetworks {
     /// attaches and detaches the containers that were created (the word
     /// `live`): `network connect` and `disconnect` are refused else.
     async fn need_live(&self, r: &RemoteNet) -> NetworkResult<()> {
-        if self.remote_words(r).await?.live {
+        if self.remote_words_of(r).await?.live {
             return Ok(());
         }
         Err(NetworkError::InvalidConfig(format!(
-            "the driver `{}` of the network `{}` attaches a container when it is created: \
-             it cannot connect or disconnect one that exists",
+            "the driver `{}` of the network `{}` prepares the interface of a container when \
+             the container is created: name the network in `--network` at `create` or `run` \
+             (`network connect` and `network disconnect` need a driver with the word `live`)",
             r.driver, r.network
         )))
     }
@@ -319,13 +328,26 @@ impl ContainerNetworks {
     async fn connect_remote(
         &self,
         id: &str,
-        container_name: &str,
-        r: RemoteNet,
+        request: &ConnectRequest<'_>,
+        mut r: RemoteNet,
+        row: &NetworkRecord,
     ) -> NetworkResult<()> {
         self.need_live(&r).await?;
+        let container_name = request.container_name;
+        r.options = RemoteOptions {
+            aliases: std::iter::once(container_name)
+                .chain(request.aliases.iter().map(String::as_str))
+                .filter(|a| !a.is_empty())
+                .map(String::from)
+                .collect(),
+            ip: request.ip,
+            ip6: request.ip6,
+            mac: request.mac.map(addr::Mac),
+            ifname: None,
+        };
         let mut spec = self.spec(id).await?.unwrap_or_default();
         let live = self.live_netns(id).await;
-        if spec.remote.contains(&r) {
+        if spec.remote.iter().any(|o| o.is(&r)) {
             return match live {
                 None => Ok(()),
                 Some(_) => Err(NetworkError::AlreadyConnected),
@@ -335,21 +357,110 @@ impl ContainerNetworks {
         if spec.name.is_empty() {
             spec.name = container_name.to_string();
         }
+        // (the engine gives the address when the network has a subnet)
+        let given = remote_subnet(row)?;
+        if let Some(given) = given {
+            if let Some(ip) = r.options.ip {
+                check_remote_ip(row, given, ip)?;
+            }
+            if r.options.ip6.is_some() {
+                return Err(NetworkError::InvalidConfig(format!(
+                    "the network `{}` has no IPv6 subnet",
+                    row.name
+                )));
+            }
+            let idx = self
+                .db
+                .net_attachments_of_container(id)
+                .await?
+                .iter()
+                .map(|a| a.idx + 1)
+                .max()
+                .unwrap_or(0);
+            let (ip, _) = self
+                .db
+                .net_attach_by(
+                    id,
+                    &row.id,
+                    idx,
+                    &r.options.aliases,
+                    remote_choice(given, r.options.ip),
+                    Some(&r.driver),
+                )
+                .await
+                .map_err(|e| remote_attach_error(&row.name, e))?;
+            r.options.ip = Some(ip);
+        }
+        let own_row = given.is_some().then_some(row.id.as_str());
+        // (a container that runs: the engine names the interface, as it
+        // knows the names of the others; the driver uses it or fails)
+        if let Some(ns) = &live {
+            match self.live_ifname(id, &spec, ns).await {
+                Ok(name) => r.options.ifname = Some(name),
+                Err(e) => {
+                    self.undo_remote(id, own_row, &stored).await?;
+                    return Err(e);
+                }
+            }
+        }
         spec.remote.push(r);
-        self.store_spec(id, &spec).await?;
+        if let Err(e) = self.store_spec(id, &spec).await {
+            self.undo_remote(id, own_row, &stored).await?;
+            return Err(e);
+        }
         let Some(ns) = live else {
             return Ok(());
         };
-        let Some((driver, at)) = self.remote(id, &spec)?.pop() else {
-            return Ok(());
-        };
-        let attached = tokio::task::spawn_blocking(move || driver.attach(&ns.path(), &at))
-            .await
-            .map_err(|e| NetworkError::Netlink(e.to_string()))?;
+        let attached = self.attach_last_remote(id, &spec, ns).await;
         if attached.is_err() {
-            self.store_spec(id, &stored).await?;
+            self.undo_remote(id, own_row, &stored).await?;
         }
         attached
+    }
+
+    /// Attach the container ID, which runs in NS, to the last of the
+    /// networks of drivers on a socket of its setup SPEC.
+    async fn attach_last_remote(&self, id: &str, spec: &NetSpec, ns: Netns) -> NetworkResult<()> {
+        let Some((driver, at)) = self.remote(id, spec)?.pop() else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || driver.attach(&ns.path(), &at))
+            .await
+            .map_err(|e| NetworkError::Netlink(e.to_string()))?
+    }
+
+    /// The first `ethN` the container ID, which runs in NS, has not: not
+    /// the interfaces it has, not the names its setup SPEC gave.
+    async fn live_ifname(&self, id: &str, spec: &NetSpec, ns: &Netns) -> NetworkResult<String> {
+        let rows = self.db.net_attachments_of_container(id).await?;
+        let held = ns.duplicate().map_err(NetworkError::Io)?;
+        let there = tokio::task::spawn_blocking(move || {
+            bridge::in_netns(std::os::fd::AsFd::as_fd(&held), || {
+                Ok(velarx_netkernel::netlink::Netlink::open()?
+                    .links()?
+                    .into_iter()
+                    .map(|l| l.name)
+                    .collect::<Vec<_>>())
+            })
+        })
+        .await
+        .map_err(|e| NetworkError::Netlink(e.to_string()))?
+        .map_err(NetworkError::Io)?;
+        Ok(free_remote_ifname(spec, &rows, &there))
+    }
+
+    /// Put back the setup STORED of the container ID, and give back its
+    /// address on the network ROW (when the engine gave one).
+    async fn undo_remote(
+        &self,
+        id: &str,
+        row: Option<&str>,
+        stored: &NetSpec,
+    ) -> NetworkResult<()> {
+        if let Some(row) = row {
+            self.db.net_detach(id, row).await?;
+        }
+        self.store_spec(id, stored).await
     }
 
     /// `disconnect` from R, a network of a driver that is a process of its
@@ -359,11 +470,12 @@ impl ContainerNetworks {
         id: &str,
         container_name: &str,
         r: RemoteNet,
+        row: &NetworkRecord,
     ) -> NetworkResult<()> {
         self.need_live(&r).await?;
         let mut spec = self.spec(id).await?.unwrap_or_default();
         let mut all = self.remote(id, &spec)?;
-        let Some(at) = spec.remote.iter().position(|o| *o == r) else {
+        let Some(at) = spec.remote.iter().position(|o| o.is(&r)) else {
             return Err(NetworkError::Missing(format!(
                 "the container `{container_name}` is not connected to `{}`",
                 r.network
@@ -378,6 +490,26 @@ impl ContainerNetworks {
             .map_err(|e| NetworkError::Netlink(e.to_string()))??;
         }
         spec.remote.remove(at);
-        self.store_spec(id, &spec).await
+        self.store_spec(id, &spec).await?;
+        // (the address the engine gave goes back to the network)
+        self.db.net_detach(id, &row.id).await?;
+        Ok(())
     }
+}
+
+/// The first `ethN` that is none of the names of the engine's networks ROWS
+/// of a container (its setup SPEC has those it asked for), of the drivers'
+/// that the engine named, and THERE (the interfaces the namespace has).
+pub(super) fn free_remote_ifname(
+    spec: &NetSpec,
+    rows: &[velarx_db::network_ext::AttachmentRow],
+    there: &[String],
+) -> String {
+    let taken: Vec<String> = rows
+        .iter()
+        .map(|r| spec.ifname(&r.network_id, r.idx))
+        .chain(spec.remote.iter().filter_map(|r| r.options.ifname.clone()))
+        .chain(there.iter().cloned())
+        .collect();
+    free_ifname(taken.iter().map(String::as_str))
 }

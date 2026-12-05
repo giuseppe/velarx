@@ -39,7 +39,7 @@ use plan::choice;
 pub use plan::{
     ifnames, parse_modes, pasta_address, EtcInfo, NetOptions, NetRequest, Planned, CNI_POD_KEYS,
 };
-pub use query::{outbound_address, Interface, SpecRead};
+pub use query::{outbound_address, CniReady, Interface, SpecRead};
 
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -51,7 +51,7 @@ use velarx_db::sync::BlockingDb;
 use velarx_db::{Database, Ip6Choice, IpChoice};
 use velarx_netdetach::def::NetworkDef;
 use velarx_netdetach::input::CNI_IFNAME;
-use velarx_netdetach::spec::{parse_spec, NetSpec, RemoteNet};
+use velarx_netdetach::spec::{parse_spec, NetSpec, RemoteNet, RemoteOptions};
 use velarx_netdetach::teardown::{check_id, Detach};
 use velarx_netkernel::bridge::{self, Bridge, BridgeOptions, NetnsFate};
 use velarx_netkernel::cni::CniOptions;

@@ -97,6 +97,11 @@ impl Detach {
         }
         let mut s = String::new();
         for r in &rows {
+            // A network of a driver that is a process of its own is
+            // attached by it, for this container alone.
+            if r.remote.is_some() {
+                return Ok(None);
+            }
             // The records of DNS networks belong to a container.
             if network_by_id(a, &self.cfg, &r.network_id)?.dns {
                 return Ok(None);
@@ -331,5 +336,42 @@ mod tests {
             .call(|c| velarx_db::network_ext::netns_pool_slots(c, None))
             .unwrap();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A network of a driver on a socket is attached by it: the stored
+    /// networks of the container the engine attaches leave it out, and
+    /// the container is not given to the pool.
+    #[test]
+    fn a_network_of_a_driver_on_a_socket_is_not_the_engines() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = crate::teardown::tests::detach(dir.path());
+        let db = dir.path().join("db.sqlite");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let opened = velarx_db::Database::open(&db).await.unwrap();
+                opened
+                    .conn()
+                    .call(|c| {
+                        c.execute_batch(
+                            "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at) VALUES ('i','m','c','{}','{}','now');
+                             INSERT INTO containers (id, image_id, config, created_at) VALUES ('c1','i','{}','now');
+                             INSERT INTO network_attachments (container_id, network_id, idx, ip, remote) VALUES ('c1','n',0,'10.0.0.2','fake');",
+                        )?;
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                opened.close().await.unwrap();
+            });
+        let store = velarx_db::sync::Store::open(&db).unwrap();
+        let spec = crate::spec::NetSpec::default();
+        let cfg = velarx_config::BridgeConfig::default();
+        assert!(crate::input::networks_of(&store, &cfg, "c1", &spec, None)
+            .unwrap()
+            .is_empty());
+        assert_eq!(d.pool_key(&store, "c1").unwrap(), None);
     }
 }

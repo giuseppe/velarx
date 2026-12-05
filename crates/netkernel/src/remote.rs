@@ -363,6 +363,7 @@ pub mod testing {
                         ("ports", w.ports),
                         ("shareable", w.shareable),
                         ("live", w.live),
+                        ("ipam", w.ipam),
                     ];
                     encode_reply(
                         &Info {
@@ -473,7 +474,9 @@ mod tests {
                  connection.  `capabilities`: the words of the driver (`ports`: it\n\
                  publishes the ports of an attachment; `shareable`: an attachment can\n\
                  stay in a pooled namespace; `live`: a container that runs can be\n\
-                 attached and detached); a client ignores those it does not know.",
+                 attached and detached; `ipam`: it attaches with the address, the MAC\n\
+                 address and the interface name the attachment carries); a client\n\
+                 ignores those it does not know.",
             ),
             method::<PrepareCall, Prepared>(
                 "Prepare",

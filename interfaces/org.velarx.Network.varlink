@@ -63,7 +63,9 @@ type Device (
 # connection.  `capabilities`: the words of the driver (`ports`: it
 # publishes the ports of an attachment; `shareable`: an attachment can
 # stay in a pooled namespace; `live`: a container that runs can be
-# attached and detached); a client ignores those it does not know.
+# attached and detached; `ipam`: it attaches with the address, the MAC
+# address and the interface name the attachment carries); a client
+# ignores those it does not know.
 method GetInfo() -> (
 	name: string,
 	# The version of the package

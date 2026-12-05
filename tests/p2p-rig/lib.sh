@@ -312,6 +312,7 @@ socket = "$o/p2p.sock"
 [sources.external.settings.overlay]
 listen_addresses = ["/ip4/$(ip_of "$i")/tcp/4002"]
 bootstrap_peers = [$boot]
+dns_upstreams = ["10.77.0.1"]
 EOT
     nsenter --net=/run/netns/"$(ns_of "$i")" env -i PATH="$BIN:/usr/bin:/usr/sbin" RUST_LOG="${P2P_LOG:-info}" \
         setsid "$BIN/velarx-p2p" --config "$o/engine.toml" overlay \
@@ -324,19 +325,39 @@ EOT
 }
 
 # overlay_container I: a container (the namespace NSP-cI) on the overlay of
-# node I, made through the calls of the network provider as the engine makes
-# them; its address is in ovl/nI/cip
+# node I, made through the calls of the network driver as the engine makes
+# them (Prepare, the runtime moves the interface, Attach); its address is in
+# ovl/nI/cip
 overlay_container () {
-    local i=$1 id host name ip call
+    local i=$1 id host name ip call att
     id=$(printf '%02x' "$i")abcdef0123abcdef01
+    att="{\"container\":\"$id\",\"name\":\"c$i\",\"ifname\":\"\",\"aliases\":[],\"ports\":[],\"default_route\":true}"
     call () { python3 -I "$HERE/network-call.py" "$W/ovl/n$i/p2p-network.sock" "$@"; }
     ip netns add "${NSP}-c$i"
     ip -n "${NSP}-c$i" link set lo up
-    read -r host name < <(call org.velarx.Network.Prepare "{\"id\":\"$id\"}" |
+    read -r host name < <(call org.velarx.Network.Prepare "{\"network\":\"overlay\",\"attachment\":$att}" |
         python3 -I -c 'import json,sys;d=json.load(sys.stdin)["parameters"]["devices"][0];print(d["host"],d["container"])')
     ip=$(ip -n "$(ns_of "$i")" -o -4 addr show dev "$host" | awk '{print $4}')
     ip -n "$(ns_of "$i")" link set "$host" netns "${NSP}-c$i" name "$name"
     ip -n "${NSP}-c$i" addr add "$ip" dev "$name"
-    call org.velarx.Network.Start "{\"id\":\"$id\",\"name\":\"c$i\",\"default_route\":true}" "/run/netns/${NSP}-c$i" > /dev/null
+    call org.velarx.Network.Attach "{\"network\":\"overlay\",\"attachment\":$att}" "/run/netns/${NSP}-c$i" > /dev/null
     echo "${ip%/*}" > "$W/ovl/n$i/cip"
+}
+
+# overlay_live_container I: the same for a container that exists already:
+# Attach alone, with no Prepare, the driver moves the interface itself
+# (`eth1`: the namespace has an `eth0` of its own); its address is in
+# ovl/nI/lip
+overlay_live_container () {
+    local i=$1 id ip call att
+    id=$(printf '%02x' "$i")bbcdef0123abcdef01
+    att="{\"container\":\"$id\",\"name\":\"l$i\",\"ifname\":\"\",\"aliases\":[],\"ports\":[],\"default_route\":false}"
+    call () { python3 -I "$HERE/network-call.py" "$W/ovl/n$i/p2p-network.sock" "$@"; }
+    ip netns add "${NSP}-l$i"
+    ip -n "${NSP}-l$i" link set lo up
+    ip -n "${NSP}-l$i" link add eth0 type dummy
+    ip -n "${NSP}-l$i" link set eth0 up
+    call org.velarx.Network.Attach "{\"network\":\"overlay\",\"attachment\":$att}" "/run/netns/${NSP}-l$i" > /dev/null || return 1
+    ip=$(ip -n "${NSP}-l$i" -o -4 addr show dev eth1 | awk '{print $4}')
+    echo "${ip%/*}" > "$W/ovl/n$i/lip"
 }

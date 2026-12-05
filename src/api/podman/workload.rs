@@ -94,10 +94,10 @@ pub(crate) async fn cni_status(state: &AppState, network: &str) -> ApiResult<Cni
     let name = network.strip_prefix("cni:").ok_or_else(|| {
         ApiError::bad_request(format!("{network} is not a CNI network (`cni:NAME`)"))
     })?;
-    let v = state.network_service.engine().cni_status(name).await?;
+    let v = state.network_service.cni_status(name).await?;
     Ok(CniStatus {
-        ready: v["ready"].as_bool().unwrap_or(false),
-        message: v["message"].as_str().unwrap_or("").to_string(),
+        ready: v.ready,
+        message: v.message,
     })
 }
 

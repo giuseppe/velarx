@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::connect::free_remote_ifname;
 use super::plan::*;
 use super::query::*;
 use super::setup::*;
 use super::*;
+use velarx_db::network_ext::AttachmentRow;
 use velarx_db::NetworkRecord;
 
 #[test]
@@ -496,11 +498,14 @@ fn records() {
 }
 
 /// A driver that records what it is asked.
-struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>, bool);
 
 impl NetDriver for Recorder {
     fn words(&self) -> NetworkResult<Words> {
-        Ok(Words::default())
+        Ok(Words {
+            live: self.1,
+            ..Words::default()
+        })
     }
 
     fn attach(&self, _netns: &std::path::Path, a: &Attachment) -> NetworkResult<()> {
@@ -509,6 +514,12 @@ impl NetDriver for Recorder {
             "attach {} {} {}",
             a.container, a.name, a.default_route
         ));
+        if let Some(ip) = a.ip {
+            seen.push(format!("address {ip}"));
+        }
+        if !a.ifname.is_empty() {
+            seen.push(format!("ifname {}", a.ifname));
+        }
         Ok(())
     }
 
@@ -532,6 +543,18 @@ impl NetDriver for Recorder {
 async fn engine_with_a_driver(
     dir: &std::path::Path,
     prepared: velarx_netkernel::remote::Prepared,
+) -> (
+    ContainerNetworks,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    engine_with_a_driver_of(dir, prepared, false).await
+}
+
+/// [`engine_with_a_driver`] whose driver has the word `live` when LIVE.
+async fn engine_with_a_driver_of(
+    dir: &std::path::Path,
+    prepared: velarx_netkernel::remote::Prepared,
+    live: bool,
 ) -> (
     ContainerNetworks,
     std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -564,7 +587,7 @@ async fn engine_with_a_driver(
     let seen = std::sync::Arc::default();
     velarx_netkernel::remote::testing::serve_preparing(
         &socket,
-        Box::new(Recorder(std::sync::Arc::clone(&seen))),
+        Box::new(Recorder(std::sync::Arc::clone(&seen), live)),
         prepared,
     )
     .unwrap();
@@ -605,7 +628,11 @@ async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
         planned.spec.remote,
         [RemoteNet {
             network: "fnet".into(),
-            driver: "fake".into()
+            driver: "fake".into(),
+            options: RemoteOptions {
+                aliases: vec!["web".into()],
+                ..Default::default()
+            },
         }]
     );
     let prepared = nets
@@ -626,11 +653,229 @@ async fn a_network_of_a_driver_on_a_socket_is_the_drivers() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("attaches a container when it is created"),
+        err.contains("prepares the interface of a container when the container is created"),
         "{err}"
     );
     nets.release_remote("c1", &planned.spec).await;
     assert_eq!(*seen.lock().unwrap(), ["attach c1 web true", "detach c1"]);
+}
+
+/// A container on several networks of drivers that are processes of their
+/// own: each attachment has the names of the container and the requests
+/// made for that network alone, the first is the way out of the container
+/// and the only one that publishes the ports (and a driver without the
+/// word `ports` is refused them).
+#[tokio::test]
+async fn every_attachment_of_a_driver_on_a_socket_has_its_names_and_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, _seen) = engine_with_a_driver(dir.path(), Default::default()).await;
+    nets.db
+        .insert_network(&NetworkRecord {
+            id: "f2".repeat(32),
+            name: "fnet2".into(),
+            driver: "fake".into(),
+            subnet: None,
+            gateway: None,
+            options: None,
+            created_at: "now".into(),
+            subnet6: None,
+            gateway6: None,
+        })
+        .await
+        .unwrap();
+    let planned = nets
+        .plan(&NetRequest {
+            name: "web".into(),
+            aliases: vec!["www".into()],
+            networks: vec![
+                "fnet:ip=10.9.0.5,alias=db,interface_name=net9,mac=02:00:00:00:00:01".into(),
+                "fnet2".into(),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let all = nets.remote("c1", &planned.spec).unwrap();
+    let [(_, first), (_, second)] = &all[..] else {
+        panic!("{all:?}")
+    };
+    assert_eq!(first.aliases, ["web", "www", "db"]);
+    assert_eq!(first.ip, Some("10.9.0.5".parse().unwrap()));
+    assert_eq!(first.ifname, "net9");
+    assert_eq!(first.mac.unwrap().to_string(), "02:00:00:00:00:01");
+    assert!(first.default_route);
+    assert_eq!(second.aliases, ["web", "www"]);
+    assert!(second.ip.is_none() && second.ifname.is_empty() && second.mac.is_none());
+    assert!(!second.default_route);
+    let err = nets
+        .plan(&NetRequest {
+            name: "web".into(),
+            networks: vec!["fnet".into(), "fnet2".into()],
+            ports: vec![addr::PortSpec::single("", None, 80, "tcp").unwrap()],
+            ..Default::default()
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("ports cannot be published on the network `fnet`"),
+        "{err}"
+    );
+}
+
+/// A network of a driver on a socket that has a subnet has its addresses
+/// from the engine, as a bridge network: each container gets another, the
+/// one it asks for is refused when it is taken or outside the subnet, the
+/// attachment carries it, the interface lists it, and `connect` and
+/// `disconnect` of a driver with the word `live` give it and take it back.
+#[tokio::test]
+async fn a_network_of_a_driver_with_a_subnet_has_addresses_of_the_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, _seen) = engine_with_a_driver_of(dir.path(), Default::default(), true).await;
+    nets.db
+        .insert_network(&NetworkRecord {
+            id: "f3".repeat(32),
+            name: "snet".into(),
+            driver: "fake".into(),
+            subnet: Some("10.77.0.0/29".into()),
+            gateway: Some("10.77.0.1".into()),
+            options: None,
+            created_at: "now".into(),
+            subnet6: None,
+            gateway6: None,
+        })
+        .await
+        .unwrap();
+    nets.db
+        .conn()
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO containers (id, image_id, config, created_at) VALUES ('c2','i','{}','now'), ('c3','i','{}','now');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let plan = |name: &str, network: &str| {
+        let req = NetRequest {
+            name: name.into(),
+            networks: vec![network.into()],
+            ..Default::default()
+        };
+        let nets = &nets;
+        async move { nets.plan(&req).await }
+    };
+    let first = plan("web", "snet").await.unwrap();
+    let ips = nets.commit("c1", &first).await.unwrap();
+    assert_eq!(ips, ["10.77.0.2".parse::<IpAddr>().unwrap()]);
+    let stored = nets.spec("c1").await.unwrap().unwrap();
+    assert_eq!(
+        stored.remote[0].options.ip,
+        Some("10.77.0.2".parse().unwrap())
+    );
+    assert_eq!(stored.remote[0].options.aliases, ["web"]);
+    let at = nets.remote("c1", &stored).unwrap().pop().unwrap().1;
+    assert_eq!(at.ip, Some("10.77.0.2".parse().unwrap()));
+    let rows = nets.db.net_attachments_of_container("c1").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].remote.as_deref(), Some("fake"));
+    let ifaces = nets.interfaces("c1").await.unwrap();
+    assert_eq!(
+        (ifaces[0].network.as_str(), ifaces[0].ip, ifaces[0].prefix),
+        ("snet", Some("10.77.0.2".parse().unwrap()), 29)
+    );
+    assert_eq!(ifaces[0].gateway, "10.77.0.1".parse::<Ipv4Addr>().unwrap());
+    assert_eq!(nets.members(&"f3".repeat(32)).await.unwrap().len(), 1);
+
+    // another container: the next address; asking for a taken one, the
+    // gateway or one outside the subnet is refused
+    let second = plan("db", "snet").await.unwrap();
+    assert_eq!(
+        nets.commit("c2", &second).await.unwrap(),
+        ["10.77.0.3".parse::<IpAddr>().unwrap()]
+    );
+    let taken = plan("x", "snet:ip=10.77.0.2").await.unwrap();
+    let e = nets.commit("c3", &taken).await.unwrap_err().to_string();
+    assert!(e.contains("already used"), "{e}");
+    for ip in ["10.77.0.1", "10.99.0.2"] {
+        let e = plan("x", &format!("snet:ip={ip}")).await.unwrap_err();
+        assert!(
+            e.to_string().contains("static ip") || e.to_string().contains("not usable"),
+            "{e}"
+        );
+    }
+    let e = plan("x", "snet:ip6=fd00::2").await.unwrap_err();
+    assert!(e.to_string().contains("no IPv6 subnet"), "{e}");
+    let wanted = plan("x", "snet:ip=10.77.0.6").await.unwrap();
+    assert_eq!(
+        nets.commit("c3", &wanted).await.unwrap(),
+        ["10.77.0.6".parse::<IpAddr>().unwrap()]
+    );
+    nets.db.net_detach("c3", &"f3".repeat(32)).await.unwrap();
+
+    // connect and disconnect of a driver with the word live
+    let spec = NetSpec {
+        name: "late".into(),
+        ..NetSpec::default()
+    };
+    nets.store_spec("c3", &spec).await.unwrap();
+    let aliases = ["l".to_string()];
+    let request = ConnectRequest::parse(("c3", "late"), None, None, None, &aliases).unwrap();
+    nets.connect("snet", &request).await.unwrap();
+    let rows = nets.db.net_attachments_of_container("c3").await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].aliases, ["late", "l"]);
+    assert_eq!(rows[0].ip, Some("10.77.0.4".parse().unwrap()));
+    let stored = nets.spec("c3").await.unwrap().unwrap();
+    assert_eq!(stored.remote[0].options.ip, rows[0].ip);
+    nets.disconnect("c3", "snet", false, "late").await.unwrap();
+    assert!(nets
+        .db
+        .net_attachments_of_container("c3")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(nets.spec("c3").await.unwrap().unwrap().remote.is_empty());
+}
+
+/// The interface the engine names for a network of a driver on a socket
+/// that a container joins while it runs: the first `ethN` that is none of
+/// the names of its own networks, those it gave to the drivers' and those
+/// the namespace has.
+#[test]
+fn a_live_attachment_is_named_by_the_engine_with_a_free_name() {
+    let mut spec = NetSpec::default();
+    let rows = |idx: &[u32]| -> Vec<AttachmentRow> {
+        idx.iter()
+            .map(|i| AttachmentRow {
+                container_id: "c".into(),
+                network_id: format!("n{i}"),
+                idx: *i,
+                ip: None,
+                aliases: Vec::new(),
+                ip6: None,
+                remote: None,
+            })
+            .collect()
+    };
+    assert_eq!(free_remote_ifname(&spec, &rows(&[]), &[]), "eth0");
+    assert_eq!(free_remote_ifname(&spec, &rows(&[0, 1]), &[]), "eth2");
+    // (a name the namespace has that the engine did not give)
+    assert_eq!(
+        free_remote_ifname(&spec, &rows(&[0]), &["eth1".to_string(), "lo".to_string()]),
+        "eth2"
+    );
+    spec.ifnames.insert("n0".into(), "uplink".into());
+    assert_eq!(free_remote_ifname(&spec, &rows(&[0]), &[]), "eth0");
+    spec.remote.push(RemoteNet {
+        network: "r".into(),
+        driver: "fake".into(),
+        options: RemoteOptions {
+            ifname: Some("eth0".into()),
+            ..Default::default()
+        },
+    });
+    assert_eq!(free_remote_ifname(&spec, &rows(&[0]), &[]), "eth1");
 }
 
 /// What a driver that is a process of its own answers to `Prepare` goes
@@ -751,7 +996,7 @@ async fn a_failed_prepare_detaches_the_drivers_before_it() {
     let seen = std::sync::Arc::default();
     velarx_netkernel::remote::testing::serve(
         &live,
-        Box::new(Recorder(std::sync::Arc::clone(&seen))),
+        Box::new(Recorder(std::sync::Arc::clone(&seen), false)),
     )
     .unwrap();
     // (a driver process that is gone: it takes the connection and drops it)

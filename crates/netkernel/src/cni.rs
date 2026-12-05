@@ -174,6 +174,7 @@ impl NetDriver for Cni {
             ports: true,
             shareable: false,
             live: false,
+            ipam: false,
         })
     }
 

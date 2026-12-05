@@ -3,6 +3,7 @@
 //! removal of a network and the change of its DNS servers.
 
 use super::*;
+use velarx_db::NetworkRecord;
 
 /// An overlap of a subnet is a refusal of it; any other error is the
 /// failure of the check.
@@ -140,6 +141,37 @@ impl ContainerNetworks {
             .map_err(|e| NetworkError::Netlink(format!("remove the network {name}: {e}")));
         self.db.net_forget_network(id).await?;
         removed
+    }
+
+    /// The network N, one a driver on a socket attaches and whose addresses
+    /// the engine gave, was removed by force: the containers on it are
+    /// detached from it (the driver is told for those that run), its row is
+    /// gone from their setup, and its attachments with it.
+    pub async fn remote_network_removed(&self, n: &NetworkRecord) -> NetworkResult<()> {
+        for member in self.db.net_attachments_of_network(&n.id).await? {
+            let id = member.container_id;
+            let Some(mut spec) = self.spec(&id).await? else {
+                continue;
+            };
+            let Some(at) = spec.remote.iter().position(|r| r.network == n.name) else {
+                continue;
+            };
+            if let Some(ns) = self.live_netns(&id).await {
+                let (driver, attachment) = self.remote(&id, &spec)?.swap_remove(at);
+                let detached = tokio::task::spawn_blocking(move || {
+                    detach(&driver, Some(&ns.path()), &attachment, NetnsFate::Stays)
+                })
+                .await
+                .map_err(|e| NetworkError::Netlink(e.to_string()))?;
+                if let Err(e) = detached {
+                    warn!("detach {id} from the removed network {}: {e}", n.name);
+                }
+            }
+            spec.remote.remove(at);
+            self.store_spec(&id, &spec).await?;
+        }
+        self.db.net_forget_network(&n.id).await?;
+        Ok(())
     }
 
     /// The DNS servers of N changed: the running containers use them.

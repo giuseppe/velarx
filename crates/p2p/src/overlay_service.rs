@@ -196,6 +196,19 @@ fn net_failed(e: std::io::Error) -> NetError {
     }
 }
 
+/// The overlay gives the address and the MAC address of a container itself:
+/// a request for another is its refusal (it has not the word `ipam`).
+fn refuse_addresses(a: &Attachment) -> Result<(), NetError> {
+    if a.ip.is_some() || a.ip6.is_some() || a.mac.is_some() {
+        return Err(NetError::InvalidArgument {
+            reason: "the overlay gives the address and the MAC address of a container: \
+                     it takes none"
+                .into(),
+        });
+    }
+    Ok(())
+}
+
 mod network {
     use super::*;
 
@@ -214,12 +227,15 @@ mod network {
         types = [Attachment, NetnsFate, Device]
     )]
     impl Network {
-        /// Who serves this interface and what it can do: no words.
+        /// Who serves this interface and what it can do: `live`, a container
+        /// that exists is attached (the helper moves the veth into it) and
+        /// detached.
         async fn get_info(&self) -> Info {
             Info {
                 name: "overlay".into(),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 proto: velarx_netkernel::remote::PROTO,
+                capabilities: vec!["live".into()],
                 ..Info::default()
             }
         }
@@ -233,6 +249,14 @@ mod network {
             attachment: Attachment,
         ) -> Result<Prepared, NetError> {
             let _ = network;
+            refuse_addresses(&attachment)?;
+            if !attachment.ifname.is_empty() {
+                return Err(NetError::InvalidArgument {
+                    reason: "the overlay names the interface of a container made on it `eth0`; \
+                             only one that exists is given another name"
+                        .into(),
+                });
+            }
             let (_, net) = self
                 .0
                 .prepare_container(&attachment.container)
@@ -262,8 +286,19 @@ mod network {
                 });
             };
             let id = &attachment.container;
+            refuse_addresses(&attachment)?;
+            // (Its resolv.conf is as it was made when the container is
+            // attached while it runs: the name server of the overlay is not
+            // in it.)
+            let ifname = Some(attachment.ifname.clone()).filter(|n| !n.is_empty());
             self.0
-                .container_started(id, netns, attachment.default_route)
+                .attach_container(
+                    id,
+                    &attachment.name,
+                    netns,
+                    attachment.default_route,
+                    ifname,
+                )
                 .await
                 .map_err(net_failed)?;
             if let Some(c) = self.0.get_container(id).await {
@@ -272,14 +307,6 @@ mod network {
                     c.overlay_ip, c.veth_host
                 );
             }
-            let failed = |e: crate::P2PError| NetError::Failed {
-                reason: e.to_string(),
-            };
-            self.0.announce().await.map_err(failed)?;
-            self.0
-                .register_dns(id, &attachment.name)
-                .await
-                .map_err(failed)?;
             Ok(Empty {})
         }
 
@@ -318,6 +345,34 @@ mod tests {
             .flat_map(str::chars)
             .filter(|c| !c.is_whitespace())
             .collect()
+    }
+
+    /// A request for an address or a MAC address is refused, as the overlay
+    /// gives its own and says no word for it.
+    #[test]
+    fn the_overlay_takes_no_address_of_the_engine() {
+        let at = |f: fn(&mut Attachment)| {
+            let mut a = Attachment {
+                container: "c".into(),
+                name: "c".into(),
+                ifname: String::new(),
+                ip: None,
+                ip6: None,
+                mac: None,
+                aliases: Vec::new(),
+                ports: Vec::new(),
+                default_route: false,
+            };
+            f(&mut a);
+            a
+        };
+        assert!(refuse_addresses(&at(|_| {})).is_ok());
+        assert!(refuse_addresses(&at(|a| a.ip = Some("10.77.0.2".parse().unwrap()))).is_err());
+        assert!(refuse_addresses(&at(|a| a.ip6 = Some("fd00::2".parse().unwrap()))).is_err());
+        assert!(refuse_addresses(&at(
+            |a| a.mac = Some(velarx_wire::addr::Mac([2, 0, 0, 0, 0, 1]))
+        ))
+        .is_err());
     }
 
     /// The calls the overlay serves are those of the definition the types

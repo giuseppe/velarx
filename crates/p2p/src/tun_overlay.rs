@@ -630,6 +630,7 @@ impl TunOverlayManager {
         container_id: &str,
         netns: OwnedFd,
         add_default_route: bool,
+        ifname: Option<String>,
     ) -> std::io::Result<()> {
         info!(
             "Container {} started, finalizing network (default_route={})",
@@ -645,6 +646,7 @@ impl TunOverlayManager {
         let request = Request::Started {
             id: container_id.to_string(),
             default_route: add_default_route,
+            ifname,
         };
         let mac = match ask_with(&self.helper, request, Some(netns)).await? {
             (Reply::Started { mac }, _) => mac,
@@ -669,6 +671,66 @@ impl TunOverlayManager {
             container_id
         );
         Ok(())
+    }
+
+    /// Attach the container CONTAINER_ID, named NAME, to the overlay, in the
+    /// network namespace NETNS.  It was prepared when it was created (its
+    /// veth is in the namespace as `eth0`), or it exists already and is
+    /// prepared now (the helper moves the veth in, as IFNAME or the first
+    /// free `ethN`).  A leftover of the id (a detach that never came) whose
+    /// veth is not where it should be is replaced, as `prepare_container`
+    /// does.  When a step fails what was done goes: the veth, the address,
+    /// the reader and the DNS record.
+    pub async fn attach_container(
+        &self,
+        container_id: &str,
+        name: &str,
+        netns: OwnedFd,
+        default_route: bool,
+        ifname: Option<String>,
+    ) -> std::io::Result<()> {
+        let again = netns.try_clone()?;
+        let leftover = self.get_container(container_id).await.is_some();
+        if !leftover {
+            self.prepare_container(container_id).await?;
+        }
+        let mut started = self
+            .container_started(container_id, netns, default_route, ifname.clone())
+            .await;
+        if leftover {
+            if let Err(e) = &started {
+                // (the helper's refusals all cross as one kind: whatever
+                // went wrong, a veth that is not where it was prepared is
+                // made again; a failure that is not that fails again)
+                warn!("The overlay of container {container_id} was left over: {e}; replaced");
+                self.cleanup_container(container_id).await?;
+                self.prepare_container(container_id).await?;
+                started = self
+                    .container_started(container_id, again, default_route, ifname)
+                    .await;
+            }
+        }
+        let done = match started {
+            Ok(()) => self.announce_container(container_id, name).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            if let Err(u) = self.unregister_dns(container_id).await {
+                debug!("Failed to unregister DNS for container {container_id}: {u}");
+            }
+            if let Err(c) = self.cleanup_container(container_id).await {
+                warn!("Cleaning up the overlay of container {container_id}: {c}");
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Tell the other nodes the name of the container.
+    async fn announce_container(&self, container_id: &str, name: &str) -> std::io::Result<()> {
+        let failed = |e: crate::P2PError| std::io::Error::other(e.to_string());
+        self.announce().await.map_err(failed)?;
+        self.register_dns(container_id, name).await.map_err(failed)
     }
 
     /// Cleanup overlay networking for a container

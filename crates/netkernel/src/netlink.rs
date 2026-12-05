@@ -576,6 +576,24 @@ impl Netlink {
         self.checked(m, false, "set the alias of the link")
     }
 
+    /// Move the link INDEX into the network namespace NETNS (its
+    /// addresses and its up state do not follow it).
+    pub fn link_to_netns(&mut self, index: u32, netns: BorrowedFd<'_>) -> io::Result<()> {
+        let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK, &ifinfomsg(index as i32, 0, 0));
+        m.attr_u32(
+            IFLA_NET_NS_FD,
+            std::os::fd::AsRawFd::as_raw_fd(&netns) as u32,
+        );
+        self.checked(m, false, "move the link to the network namespace")
+    }
+
+    /// Rename the link INDEX, which is down.
+    pub fn link_rename(&mut self, index: u32, name: &str) -> io::Result<()> {
+        let mut m = Msg::new(RTM_NEWLINK, NLM_F_ACK, &ifinfomsg(index as i32, 0, 0));
+        m.attr_str(IFLA_IFNAME, name);
+        self.checked(m, false, &format!("rename the link to `{name}`"))
+    }
+
     pub fn link_up(&mut self, index: u32) -> io::Result<()> {
         let m = Msg::new(
             RTM_NEWLINK,

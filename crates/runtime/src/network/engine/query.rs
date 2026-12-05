@@ -2,7 +2,9 @@
 //! What the engine tells of the networks of containers: their setups, their
 //! interfaces, the CNI status.
 
+use super::plan::remote_subnet;
 use super::*;
+use velarx_db::network_ext::AttachmentRow;
 
 /// The setup of a container as [`ContainerNetworks::specs`] reads it: the
 /// message of the error when the database has one that cannot be read.
@@ -27,6 +29,13 @@ pub struct Interface {
     /// and no DNS server on it either (inspect shows no gateway, as
     /// podman).
     pub no_gateway: bool,
+}
+
+/// Whether the plugins of a CNI network find it ready, and if not why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CniReady {
+    pub ready: bool,
+    pub message: String,
 }
 
 /// The address the host uses to reach the outside (the source address of
@@ -146,6 +155,12 @@ impl ContainerNetworks {
             };
             let mut out = Vec::new();
             for row in rows.remove(id).unwrap_or_default() {
+                if row.remote.is_some() {
+                    if let Some(i) = self.remote_interface(&row, spec).await {
+                        out.push(i);
+                    }
+                    continue;
+                }
                 if !networks.contains_key(&row.network_id) {
                     let n = self.network_by_id(&row.network_id).await.ok();
                     networks.insert(row.network_id.clone(), n);
@@ -185,6 +200,29 @@ impl ContainerNetworks {
             all.insert(id.clone(), out);
         }
         Ok(all)
+    }
+
+    /// The interface of a container on a network of a driver on a socket
+    /// whose addresses the engine gives: what it was given.  The driver
+    /// names the interface unless the container asked for a name.
+    async fn remote_interface(&self, row: &AttachmentRow, spec: &NetSpec) -> Option<Interface> {
+        let net = self.db.get_network(&row.network_id).await.ok()?;
+        let (subnet, gateway) = remote_subnet(&net).ok().flatten()?;
+        let asked = spec.remote.iter().find(|r| r.network == net.name)?;
+        Some(Interface {
+            network: net.name,
+            network_id: net.id,
+            ifname: asked.options.ifname.clone().unwrap_or_default(),
+            ip: row.ip,
+            prefix: subnet.prefix,
+            gateway,
+            mac: asked.options.mac.map(|m| m.to_string()).unwrap_or_default(),
+            aliases: row.aliases.clone(),
+            ip6: None,
+            prefix6: 0,
+            gateway6: None,
+            no_gateway: false,
+        })
     }
 
     /// The interface pasta gave the container: the address and the gateway
@@ -257,11 +295,11 @@ impl ContainerNetworks {
     }
 
     /// The CNI network NAME (`cni:NAME`, `cni:` for the first configuration)
-    /// as the plugins say it is: the configuration, and whether the STATUS
+    /// as the plugins say it is: whether the STATUS
     /// verb of its plugins finds it ready (a configuration of an older
     /// version of CNI is ready when it exists).  A network with no
     /// configuration is not found.
-    pub async fn cni_status(&self, name: &str) -> NetworkResult<serde_json::Value> {
+    pub async fn cni_status(&self, name: &str) -> NetworkResult<CniReady> {
         if self.rootless {
             return Err(NetworkError::InvalidConfig(
                 "CNI networks need a daemon running as root".into(),
@@ -269,21 +307,21 @@ impl ContainerNetworks {
         }
         let (cfg, name) = (self.drivers.cni.clone(), name.to_string());
         tokio::task::spawn_blocking(move || {
-            let net = match velarx_netkernel::cni::load(&cfg, Some(name.as_str()).filter(|n| !n.is_empty())) {
+            let net = match velarx_netkernel::cni::load(
+                &cfg,
+                Some(name.as_str()).filter(|n| !n.is_empty()),
+            ) {
                 Ok(net) => net,
-                Err(velarx_netkernel::cni::CniError::NoConfig(m)) => return Err(NetworkError::NotFound(m)),
+                Err(velarx_netkernel::cni::CniError::NoConfig(m)) => {
+                    return Err(NetworkError::NotFound(m))
+                }
                 Err(e) => return Err(NetworkError::InvalidConfig(e.to_string())),
             };
             let status = velarx_netkernel::cni::status(&cfg, &net);
-            Ok(serde_json::json!({
-                "name": net.name,
-                "driver": "cni",
-                "cniVersion": net.cni_version,
-                "file": net.file,
-                "plugins": net.plugins.iter().filter_map(|p| p["type"].as_str()).collect::<Vec<_>>(),
-                "ready": status.is_ok(),
-                "message": status.err().map(|e| e.to_string()).unwrap_or_default(),
-            }))
+            Ok(CniReady {
+                ready: status.is_ok(),
+                message: status.err().map(|e| e.to_string()).unwrap_or_default(),
+            })
         })
         .await
         .map_err(|e| NetworkError::Netlink(e.to_string()))?

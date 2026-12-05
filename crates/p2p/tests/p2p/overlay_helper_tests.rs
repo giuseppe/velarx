@@ -200,6 +200,7 @@ fn the_helper_makes_the_overlay_of_a_container() {
     let me = Request::Started {
         id: ID.into(),
         default_route: true,
+        ifname: None,
     };
     let e = refused_in(me.clone(), std::process::id());
     assert!(e.contains("host's"), "{e}");
@@ -219,6 +220,7 @@ fn the_helper_makes_the_overlay_of_a_container() {
     let wrong = Request::Started {
         id: ID.into(),
         default_route: true,
+        ifname: None,
     };
     assert!(refused_in(wrong, other.id()).contains("is not the veth"));
     let _ = other.kill();
@@ -228,6 +230,7 @@ fn the_helper_makes_the_overlay_of_a_container() {
     let started = Request::Started {
         id: ID.into(),
         default_route: true,
+        ifname: None,
     };
     // the answer carries the address of the container's eth0
     let Reply::Started { mac } = client
@@ -316,6 +319,99 @@ fn the_helper_makes_the_overlay_of_a_container() {
     let _ = child.wait();
     assert_eq!(dns_rules("10.213.90.1"), 0, "{}", sh("ip rule"));
     assert!(sh("ip route show table all").find("10.213.90.1").is_none());
+}
+
+/// A container that exists already (`network connect`): its veth is made
+/// by `Prepare` and still on the host when `Started` comes, so the helper
+/// moves it into the namespace, names it as asked (the first free `ethN`
+/// without a name: `eth0` is the container's own), gives it its address and
+/// routes it.  A name the namespace has is refused.
+#[test]
+fn the_helper_attaches_a_container_that_exists() {
+    let Some(_namespace) = usable() else {
+        return;
+    };
+    let _ = Command::new("ip")
+        .args(["link", "set", "lo", "up"])
+        .status();
+    let (client, mut child) = helper();
+    let init = Request::Init {
+        node_subnet: "10.213.96.0/24".into(),
+        dns_table: DnsRouting::DEFAULT.table,
+        dns_rule_priority: DnsRouting::DEFAULT.rule_priority,
+    };
+    assert_eq!(client.call(&init).unwrap().0, Reply::Ok);
+    let prepare = |id: &str, ip: &str| {
+        client
+            .call(&Request::Prepare {
+                id: id.into(),
+                ip: ip.parse().unwrap(),
+            })
+            .unwrap()
+            .0
+    };
+    let mut c = container();
+    let pid = c.id();
+    // (the container has an `eth0` of its own)
+    sh(&format!(
+        "nsenter --net=/proc/{pid}/ns/net sh -c 'ip link add eth0 type dummy; ip link set eth0 up'"
+    ));
+    let started = |id: &str, ifname: Option<&str>| {
+        client.call_with(
+            &Request::Started {
+                id: id.into(),
+                default_route: false,
+                ifname: ifname.map(String::from),
+            },
+            Some(netns(pid).as_fd()),
+        )
+    };
+    assert!(matches!(prepare(ID, "10.213.96.2"), Reply::Prepared { .. }));
+    // (a name the container has: refused, the veth stays where it went)
+    let e = started(ID, Some("eth0")).unwrap_err().to_string();
+    assert!(e.contains("rename the link"), "{e}");
+    sh(&format!(
+        "nsenter --net=/proc/{pid}/ns/net ip link del veth0123abcdc"
+    ));
+
+    assert!(matches!(prepare(ID, "10.213.96.2"), Reply::Prepared { .. }));
+    let Reply::Started { mac } = started(ID, None).unwrap().0 else {
+        panic!("Started answers the address of the interface");
+    };
+    let inside = |cmd: &str| sh(&format!("nsenter --net=/proc/{pid}/ns/net {cmd}"));
+    let link = inside("ip -o link show eth1");
+    let mac_text = mac.map(|b| format!("{b:02x}")).join(":");
+    assert!(link.contains(&format!("link/ether {mac_text} ")), "{link}");
+    assert!(link.contains("UP"), "{link}");
+    assert!(inside("ip -o addr show eth1").contains("10.213.96.2/32"));
+    assert!(
+        inside("ip route").contains("10.213.0.0/16 via 10.213.96.1 dev eth1 onlink"),
+        "{}",
+        inside("ip route")
+    );
+    assert!(!sh("ip -o link").contains("veth0123abcdc"));
+
+    // a second one, named
+    let second = "0124abcdef0123abcdef";
+    assert!(matches!(
+        prepare(second, "10.213.96.3"),
+        Reply::Prepared { .. }
+    ));
+    assert!(started(second, Some("overlay1")).is_ok());
+    assert!(inside("ip -o addr show overlay1").contains("10.213.96.3/32"));
+
+    for id in [ID, second] {
+        assert_eq!(
+            client.call(&Request::Cleanup { id: id.into() }).unwrap().0,
+            Reply::Ok
+        );
+    }
+    assert!(!inside("ip -o link").contains("eth1"));
+    assert!(!inside("ip -o link").contains("overlay1"));
+    let _ = c.kill();
+    let _ = c.wait();
+    drop(client);
+    let _ = child.wait();
 }
 
 /// The rules that route the DNS of the node's address NODE_IP to the host.
@@ -509,7 +605,7 @@ fn the_service_relays_on_the_helpers_sockets() {
             "ip link set {} netns {pid} name {}",
             dev.host_if_name, dev.container_if_name
         ));
-        m.container_started(ID, netns(pid).into(), true)
+        m.container_started(ID, netns(pid).into(), true, None)
             .await
             .unwrap();
         let ns = format!("--net=/proc/{pid}/ns/net");
@@ -529,6 +625,94 @@ fn the_service_relays_on_the_helpers_sockets() {
         .collect::<Vec<_>>()
         .join(":");
     assert!(neigh.0.contains(&format!("lladdr {mac}")), "{}", neigh.0);
+    let _ = c.kill();
+    let _ = c.wait();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The service attaches a container that exists: a leftover entry of its
+/// id (a detach that never came, its veth gone) is replaced and does not
+/// block the attach, and an attach that fails (a descriptor that is no
+/// namespace) leaves nothing: no entry, no veth.
+#[test]
+fn the_service_attaches_over_a_leftover_and_undoes_a_failure() {
+    let Some(_namespace) = usable() else {
+        return;
+    };
+    let _ = Command::new("ip")
+        .args(["link", "set", "lo", "up"])
+        .status();
+    let (client, mut child) = helper();
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("swarm.key");
+    velarx_p2p::control::generate_swarm_key(&key).unwrap();
+    std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut c = container();
+    let pid = c.id();
+    sh(&format!(
+        "nsenter --net=/proc/{pid}/ns/net sh -c 'ip link add eth0 type dummy; ip link set eth0 up'"
+    ));
+    rt.block_on(async {
+        let node = std::sync::Arc::new(
+            velarx_p2p::P2PNode::with_config(velarx_p2p::P2PConfig {
+                role: velarx_p2p::Role::Overlay,
+                dial: velarx_p2p::dial_filter::Rules::on_one_host(),
+                listen_addrs: vec!["/ip4/127.0.0.1/tcp/0".into()],
+                enable_mdns: false,
+                private_key_path: Some(key),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        );
+        let subnet: ipnet::Ipv4Net = "10.213.97.0/24".parse().unwrap();
+        let init = Request::Init {
+            node_subnet: subnet.to_string(),
+            dns_table: DnsRouting::DEFAULT.table,
+            dns_rule_priority: DnsRouting::DEFAULT.rule_priority,
+        };
+        assert_eq!(client.call(&init).unwrap().0, Reply::Ok);
+        let mut m = velarx_p2p::tun_overlay::TunOverlayManager::new(
+            node.peer_id(),
+            "10.213.0.0/16".parse().unwrap(),
+            subnet,
+            node,
+            std::sync::Arc::new(client),
+            Vec::new(),
+        );
+        m.start().await.unwrap();
+
+        // a leftover: prepared, its veth gone
+        let (o, _) = m.prepare_container(ID).await.unwrap();
+        sh(&format!("ip link del {}", o.veth_host));
+        m.attach_container(ID, "web", netns(pid).into(), false, None)
+            .await
+            .unwrap();
+        let link = sh(&format!(
+            "nsenter --net=/proc/{pid}/ns/net ip -o addr show eth1"
+        ));
+        assert!(link.contains("10.213.97."), "{link}");
+        m.cleanup_container(ID).await.unwrap();
+
+        // a failure after the entry was made: nothing is left
+        let not_a_netns = std::fs::File::open("/dev/null").unwrap();
+        let e = m
+            .attach_container(ID, "web", not_a_netns.into(), false, None)
+            .await
+            .unwrap_err();
+        assert!(!e.to_string().is_empty());
+        assert!(m.get_container(ID).await.is_none());
+        assert!(
+            !sh("ip -o link").contains("veth0123abcd"),
+            "{}",
+            sh("ip -o link")
+        );
+    });
     let _ = c.kill();
     let _ = c.wait();
     let _ = child.kill();
@@ -604,7 +788,7 @@ fn the_containers_of_a_node_reach_each_other() {
                  nsenter --net=/proc/{pid}/ns/net ip addr add {}/32 dev {}",
                 dev.host_if_name, dev.container_if_name, o.overlay_ip, dev.container_if_name
             ));
-            m.container_started(id, netns(pid).into(), true)
+            m.container_started(id, netns(pid).into(), true, None)
                 .await
                 .unwrap();
             ips.push(o.overlay_ip);
@@ -896,7 +1080,7 @@ fn the_containers_of_two_nodes_exchange_tcp_and_udp() {
                  nsenter --net=/proc/{pid}/ns/net ip addr add {}/32 dev {}",
                 dev.host_if_name, dev.container_if_name, o.overlay_ip, dev.container_if_name
             ));
-            m.container_started(id, netns(pid).into(), true)
+            m.container_started(id, netns(pid).into(), true, None)
                 .await
                 .unwrap();
             ips.push(o.overlay_ip);
@@ -1068,7 +1252,7 @@ fn a_container_resolves_over_udp_and_tcp() {
              nsenter --net=/proc/{pid}/ns/net ip addr add {}/32 dev {}",
             dev.host_if_name, dev.container_if_name, o.overlay_ip, dev.container_if_name
         ));
-        m.container_started(id, netns(pid).into(), true)
+        m.container_started(id, netns(pid).into(), true, None)
             .await
             .unwrap();
         let server = m.node_ip();

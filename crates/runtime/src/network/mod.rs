@@ -7,8 +7,8 @@ pub mod portfwd;
 pub mod rootless_netns;
 pub mod spec_netns;
 
-pub use engine::ConnectRequest;
 use engine::ContainerNetworks;
+pub use engine::{CniReady, ConnectRequest, Interface, SpecRead};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
@@ -90,14 +90,13 @@ fn valid_network_name(name: &str) -> bool {
 /// The gateway of a new network on `subnet` (`gateway` or its first host),
 /// which no network of `defs` overlaps.
 fn free_subnet_gateway(
-    defs: &[NetworkDef],
+    taken: &[(String, Subnet)],
     subnet: &Subnet,
     gateway: Option<&str>,
 ) -> NetworkResult<Ipv4Addr> {
-    if let Some(o) = defs.iter().find(|d| d.subnet.overlaps(subnet)) {
+    if let Some((name, _)) = taken.iter().find(|(_, s)| s.overlaps(subnet)) {
         return Err(NetworkError::AlreadyExists(format!(
-            "the subnet `{subnet}` overlaps with the network `{}`",
-            o.name
+            "the subnet `{subnet}` overlaps with the network `{name}`"
         )));
     }
     match gateway.filter(|g| !g.is_empty()) {
@@ -121,6 +120,24 @@ fn network_defs(rows: &[NetworkRecord], builtin: NetworkDef) -> NetworkResult<Ve
     Ok(defs)
 }
 
+/// The IPv4 subnets (network name, subnet) of the networks among ROWS that a
+/// driver on a socket attaches and the engine gives the addresses of.
+fn remote_subnets(rows: &[NetworkRecord]) -> Vec<(String, Subnet)> {
+    rows.iter()
+        .filter(|r| NetworkDriver::from_name(&r.driver).is_none())
+        .filter_map(|r| Some((r.name.clone(), Subnet::parse(r.subnet.as_deref()?)?)))
+        .collect()
+}
+
+/// The subnets of DEFS and of the networks of drivers on a socket among
+/// ROWS: what a new subnet may not overlap.
+fn subnets_in_use(defs: &[NetworkDef], rows: &[NetworkRecord]) -> Vec<(String, Subnet)> {
+    defs.iter()
+        .map(|d| (d.name.clone(), d.subnet))
+        .chain(remote_subnets(rows))
+        .collect()
+}
+
 /// Why the network `new` cannot be inserted among `rows`, the networks
 /// there are (and the default one): its subnet overlaps another, or its
 /// interface is another's.  Checked where the record is inserted.
@@ -129,9 +146,34 @@ fn no_network_in_the_way(
     rows: &[NetworkRecord],
     builtin: NetworkDef,
 ) -> Result<(), String> {
+    let remote = remote_subnets(rows);
     let Some(def) = NetworkDef::from_record(new).map_err(|e| e.to_string())? else {
-        return Ok(());
+        // (a network of a driver on a socket that has a subnet)
+        let Some((_, subnet)) = remote_subnets(std::slice::from_ref(new)).pop() else {
+            return Ok(());
+        };
+        let mut others: Vec<(String, Subnet)> = remote;
+        for r in rows {
+            others.extend(
+                NetworkDef::from_record(r)
+                    .map_err(|e| e.to_string())?
+                    .map(|d| (d.name, d.subnet)),
+            );
+        }
+        others.push((builtin.name, builtin.subnet));
+        return match others.iter().find(|(_, s)| s.overlaps(&subnet)) {
+            Some((name, _)) => Err(format!(
+                "the subnet `{subnet}` overlaps with the network `{name}`"
+            )),
+            None => Ok(()),
+        };
     };
+    if let Some((name, _)) = remote.iter().find(|(_, s)| s.overlaps(&def.subnet)) {
+        return Err(format!(
+            "the subnet `{}` overlaps with the network `{name}`",
+            def.subnet
+        ));
+    }
     let mut others = Vec::new();
     for r in rows {
         others.extend(NetworkDef::from_record(r).map_err(|e| e.to_string())?);
@@ -358,8 +400,50 @@ impl NetworkService {
         Self { db, config, engine }
     }
 
-    pub fn engine(&self) -> &Arc<ContainerNetworks> {
-        &self.engine
+    /// The containers on the network: (container id, address).
+    pub async fn members(
+        &self,
+        network_id: &str,
+    ) -> NetworkResult<Vec<(String, Option<Ipv4Addr>)>> {
+        self.engine.members(network_id).await
+    }
+
+    /// The interfaces of a container, for inspect.
+    pub async fn interfaces(&self, container: &str) -> NetworkResult<Vec<Interface>> {
+        self.engine.interfaces(container).await
+    }
+
+    /// The setups of the containers `ids`, as the database has them.
+    pub async fn specs(&self, ids: &[String]) -> NetworkResult<HashMap<String, SpecRead>> {
+        self.engine.specs(ids).await
+    }
+
+    /// The interfaces of the containers `ids` (`alive`: the running
+    /// ones), from their setups `specs`.
+    pub async fn interfaces_of(
+        &self,
+        ids: &[String],
+        specs: &HashMap<String, SpecRead>,
+        alive: &std::collections::HashSet<String>,
+    ) -> NetworkResult<HashMap<String, Vec<Interface>>> {
+        self.engine.interfaces_of(ids, specs, alive).await
+    }
+
+    /// Empty the pool of network namespaces (those of the network
+    /// `network_id`, all of them for none).
+    pub async fn pool_drain(&self, network_id: Option<&str>) -> NetworkResult<()> {
+        self.engine.pool_drain(network_id).await
+    }
+
+    /// What the plugins say of the CNI network `name`.
+    pub async fn cni_status(&self, name: &str) -> NetworkResult<CniReady> {
+        self.engine.cni_status(name).await
+    }
+
+    /// Give up the holder of the rootless bridge namespace when no
+    /// container uses it.
+    pub async fn release_rootless_netns_if_unused(&self) {
+        self.engine.release_rootless_netns_if_unused().await
     }
 
     pub async fn create(&self, req: CreateNetworkRequest) -> NetworkResult<String> {
@@ -445,7 +529,10 @@ impl NetworkService {
                     None => {
                         // The first /24 that neither a network nor the
                         // host uses.
-                        let mut used: Vec<Subnet> = defs.iter().map(|d| d.subnet).collect();
+                        let mut used: Vec<Subnet> = subnets_in_use(&defs, existing)
+                            .into_iter()
+                            .map(|(_, s)| s)
+                            .collect();
                         loop {
                             let s = free_subnet(&used, &self.config.subnet_pools)
                                 .ok_or_else(|| bad("cannot find a free subnet"))?;
@@ -457,7 +544,11 @@ impl NetworkService {
                         }
                     }
                 };
-                let gateway = free_subnet_gateway(&defs, &subnet, req.gateway.as_deref())?;
+                let gateway = free_subnet_gateway(
+                    &subnets_in_use(&defs, existing),
+                    &subnet,
+                    req.gateway.as_deref(),
+                )?;
                 check_bridge_options(&mut req.options, &subnet)?;
                 store_routes(&mut req);
                 let bridge = req
@@ -492,7 +583,11 @@ impl NetworkService {
                     })?;
                 let subnet =
                     Subnet::parse(s).ok_or_else(|| bad(format!("invalid IPv4 subnet `{s}`")))?;
-                let gateway = free_subnet_gateway(&defs, &subnet, req.gateway.as_deref())?;
+                let gateway = free_subnet_gateway(
+                    &subnets_in_use(&defs, existing),
+                    &subnet,
+                    req.gateway.as_deref(),
+                )?;
                 check_macvlan_options(&mut req.options, &subnet)?;
                 store_routes(&mut req);
                 let parent = match req.options.get("parent") {
@@ -525,7 +620,8 @@ impl NetworkService {
                 }
                 check_other_options(&req.options)?
             }
-            // A driver that is a process of its own: it gives the addresses.
+            // A driver that is a process of its own: it gives the addresses,
+            // or the engine does from the subnet of the network.
             None => {
                 if !self.config.driver.iter().any(|d| d.name == req.driver) {
                     return Err(bad(format!(
@@ -534,14 +630,37 @@ impl NetworkService {
                         req.driver
                     )));
                 }
-                if req.subnet.as_deref().is_some_and(|s| !s.is_empty())
-                    || req.gateway.as_deref().is_some_and(|g| !g.is_empty())
-                {
-                    return Err(bad(format!(
-                        "the network driver `{}` gives the addresses: a network of it has no \
-                         subnet",
-                        req.driver
-                    )));
+                match req.subnet.as_deref().filter(|s| !s.is_empty()) {
+                    Some(s) => {
+                        if !self.engine.remote_words(&req.driver, &req.name).await?.ipam {
+                            return Err(bad(format!(
+                                "the network driver `{}` gives its own addresses (it has not the \
+                                 word `ipam`): a network of it has no subnet",
+                                req.driver
+                            )));
+                        }
+                        let subnet = Subnet::parse(s)
+                            .ok_or_else(|| bad(format!("invalid IPv4 subnet `{s}`")))?;
+                        let gateway = match req.gateway.as_deref().filter(|g| !g.is_empty()) {
+                            Some(g) => g
+                                .parse::<Ipv4Addr>()
+                                .ok()
+                                .filter(|g| subnet.is_host(*g))
+                                .ok_or_else(|| {
+                                    bad(format!("invalid gateway `{g}` for the subnet `{subnet}`"))
+                                })?,
+                            None => subnet.first_host(),
+                        };
+                        req.subnet = Some(subnet.to_string());
+                        req.gateway = Some(gateway.to_string());
+                    }
+                    None if req.gateway.as_deref().is_some_and(|g| !g.is_empty()) => {
+                        return Err(bad("a gateway needs a subnet"));
+                    }
+                    None => {
+                        req.subnet = None;
+                        req.gateway = None;
+                    }
                 }
                 if !req.routes.is_empty() {
                     return Err(bad("the network option `route` needs the bridge driver"));
@@ -665,6 +784,10 @@ impl NetworkService {
         }
         match def {
             Ok(Some(def)) => self.engine.network_removed(&def).await?,
+            // (a network of a driver on a socket: those on it let it go)
+            Ok(None) if NetworkDriver::from_name(&network.driver).is_none() => {
+                self.engine.remote_network_removed(&network).await?
+            }
             Ok(None) => {}
             Err(e) => {
                 warn!("Deleting the network {} by its bridge: {e}", network.name);
@@ -1018,6 +1141,18 @@ mod driver_tests {
         NetworkService,
         Arc<engine::ContainerNetworks>,
     ) {
+        service_with(Default::default()).await
+    }
+
+    /// [`service`] whose engine reaches the drivers on the sockets REMOTE.
+    async fn service_with(
+        remote: std::collections::BTreeMap<String, std::path::PathBuf>,
+    ) -> (
+        tempfile::TempDir,
+        Database,
+        NetworkService,
+        Arc<engine::ContainerNetworks>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_in_memory().await.unwrap();
         let config = NetworkConfig::default();
@@ -1031,7 +1166,7 @@ mod driver_tests {
                     table: "t".into(),
                     helper_exe: "velarx".into(),
                     cni: config.cni.clone(),
-                    remote: Default::default(),
+                    remote,
                 },
             )
             .unwrap(),
@@ -1040,16 +1175,73 @@ mod driver_tests {
         (dir, db, svc, engine)
     }
 
-    /// A network of a driver that is a process of its own names it; it has
-    /// no subnet (the driver gives the addresses), and a driver no
-    /// `[[network.driver]]` defines is refused.
+    /// Any address of 10.213.52.0/24.
+    fn engine_choice() -> velarx_db::network_ext::IpChoice {
+        velarx_db::network_ext::IpChoice {
+            registered: true,
+            requested: None,
+            first: "10.213.52.2".parse().unwrap(),
+            last: "10.213.52.9".parse().unwrap(),
+            excluded: Vec::new(),
+            v6: None,
+        }
+    }
+
+    /// A driver that has the words WORDS and attaches nothing.
+    struct Fixed(velarx_netkernel::driver::Words);
+
+    impl velarx_netkernel::driver::NetDriver for Fixed {
+        fn words(&self) -> NetworkResult<velarx_netkernel::driver::Words> {
+            Ok(self.0)
+        }
+
+        fn attach(
+            &self,
+            _netns: &std::path::Path,
+            _a: &velarx_netkernel::driver::Attachment,
+        ) -> NetworkResult<()> {
+            Ok(())
+        }
+
+        fn begin_detach(
+            &self,
+            _netns: Option<&std::path::Path>,
+            _a: &velarx_netkernel::driver::Attachment,
+            _fate: velarx_netkernel::bridge::NetnsFate,
+        ) -> NetworkResult<velarx_netkernel::driver::Rest> {
+            Ok(Box::new(|| Ok(())))
+        }
+    }
+
+    /// A network of a driver that is a process of its own names it.  It has
+    /// no subnet (the driver gives the addresses), or a subnet when the
+    /// driver says the word `ipam` (the engine gives them: a driver without
+    /// it is refused a subnet); a driver no `[[network.driver]]` defines is
+    /// refused.
     #[tokio::test]
     async fn a_network_of_a_driver_of_the_configuration_names_it() {
-        let (_dir, db, mut svc, _engine) = service().await;
-        svc.config.driver = vec![velarx_config::NetworkDriverConfig {
-            name: "fake".into(),
-            socket: "/run/fake.sock".into(),
-        }];
+        let dir = tempfile::tempdir().unwrap();
+        let mut sockets = std::collections::BTreeMap::new();
+        for (name, ipam) in [("fake", true), ("plain", false)] {
+            let socket = dir.path().join(format!("{name}.sock"));
+            velarx_netkernel::remote::testing::serve(
+                &socket,
+                Box::new(Fixed(velarx_netkernel::driver::Words {
+                    ipam,
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+            sockets.insert(name.to_string(), socket);
+        }
+        let (_dir, db, mut svc, engine) = service_with(sockets.clone()).await;
+        svc.config.driver = sockets
+            .iter()
+            .map(|(name, socket)| velarx_config::NetworkDriverConfig {
+                name: name.clone(),
+                socket: socket.clone(),
+            })
+            .collect();
         let req = |driver: &str, subnet: Option<&str>| CreateNetworkRequest {
             name: "f1".into(),
             driver: driver.into(),
@@ -1062,14 +1254,70 @@ mod driver_tests {
         };
         let e = svc.create(req("other", None)).await.unwrap_err();
         assert!(e.to_string().contains("no [[network.driver]]"), "{e}");
-        let e = svc
-            .create(req("fake", Some("10.213.52.0/24")))
-            .await
-            .unwrap_err();
-        assert!(e.to_string().contains("gives the addresses"), "{e}");
         let id = svc.create(req("fake", None)).await.unwrap();
         let r = db.get_network(&id).await.unwrap();
         assert_eq!((r.driver.as_str(), r.subnet), ("fake", None));
+        // with a subnet the engine gives the addresses (the gateway is its
+        // first address unless one is asked); a gateway alone or outside
+        // is refused
+        svc.delete(&id, false).await.unwrap();
+        let id = svc
+            .create(req("fake", Some("10.213.52.0/24")))
+            .await
+            .unwrap();
+        let r = db.get_network(&id).await.unwrap();
+        assert_eq!(
+            (r.subnet.as_deref(), r.gateway.as_deref()),
+            (Some("10.213.52.0/24"), Some("10.213.52.1"))
+        );
+        svc.delete(&id, false).await.unwrap();
+        // a container on it keeps the network: `rm` refuses, `rm -f` removes
+        // it and the container leaves it
+        let id = svc
+            .create(req("fake", Some("10.213.52.0/24")))
+            .await
+            .unwrap();
+        db.conn()
+            .call(|c| {
+                c.execute_batch(
+                    "INSERT INTO images (id, manifest_digest, config_digest, manifest, config, created_at) VALUES ('i','m','c','{}','{}','now');
+                     INSERT INTO containers (id, image_id, config, created_at) VALUES ('c1','i','{}','now');",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let spec = serde_json::json!({"remote": [{"network": "f1", "driver": "fake"}]});
+        db.net_set_container_spec("c1", &spec.to_string())
+            .await
+            .unwrap();
+        db.net_attach_by("c1", &id, 0, &[], engine_choice(), Some("fake"))
+            .await
+            .unwrap();
+        let e = svc.delete(&id, false).await.unwrap_err();
+        assert!(matches!(e, NetworkError::Busy(_)), "{e}");
+        svc.delete(&id, true).await.unwrap();
+        assert!(db
+            .net_attachments_of_container("c1")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(engine.spec("c1").await.unwrap().unwrap().remote.is_empty());
+        let mut asks = req("fake", None);
+        asks.gateway = Some("10.213.52.1".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(e.to_string().contains("needs a subnet"), "{e}");
+        let mut asks = req("fake", Some("10.213.52.0/24"));
+        asks.gateway = Some("10.0.0.1".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(e.to_string().contains("invalid gateway"), "{e}");
+        // a driver without the word `ipam` gives its own addresses
+        let e = svc
+            .create(req("plain", Some("10.213.52.0/24")))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("word `ipam`"), "{e}");
+        svc.create(req("plain", None)).await.unwrap();
     }
 
     fn row(name: &str, subnet: &str, options: Option<&str>) -> NetworkRecord {
@@ -1084,6 +1332,56 @@ mod driver_tests {
             subnet6: None,
             gateway6: None,
         }
+    }
+
+    /// The subnet of a network of a driver on a socket is in the way of a
+    /// bridge network and of another such network, and theirs of it: the
+    /// refusal at the insert, and the subnets a new bridge network does not
+    /// pick.
+    #[test]
+    fn the_subnet_of_a_remote_network_is_in_the_way_both_ways() {
+        let remote = |name: &str, subnet: &str| NetworkRecord {
+            driver: "fake".into(),
+            ..row(name, subnet, None)
+        };
+        let builtin = NetworkDef::builtin(&velarx_config::BridgeConfig::default()).unwrap();
+        let ovl = remote("r", "10.213.52.0/24");
+        let e = no_network_in_the_way(
+            &row("b", "10.213.52.0/25", None),
+            std::slice::from_ref(&ovl),
+            builtin.clone(),
+        )
+        .unwrap_err();
+        assert!(e.contains("overlaps with the network `r`"), "{e}");
+        let e = no_network_in_the_way(
+            &remote("s", "10.213.52.128/25"),
+            std::slice::from_ref(&ovl),
+            builtin.clone(),
+        )
+        .unwrap_err();
+        assert!(e.contains("overlaps with the network `r`"), "{e}");
+        let e = no_network_in_the_way(&ovl, &[row("b", "10.213.0.0/16", None)], builtin.clone())
+            .unwrap_err();
+        assert!(e.contains("overlaps with the network `b`"), "{e}");
+        assert!(no_network_in_the_way(
+            &remote("s", "10.213.53.0/24"),
+            std::slice::from_ref(&ovl),
+            builtin
+        )
+        .is_ok());
+        // (one without a subnet is in nobody's way)
+        let none = NetworkRecord {
+            subnet: None,
+            ..remote("n", "10.0.0.0/8")
+        };
+        assert!(remote_subnets(&[none]).is_empty());
+        let used = subnets_in_use(&[], &[ovl.clone(), row("b", "10.9.0.0/24", None)]);
+        assert_eq!(
+            used.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            ["r"]
+        );
+        let (_, taken) = used.into_iter().next().unwrap();
+        assert!(free_subnet_gateway(&[("r".into(), taken)], &taken, None).is_err());
     }
 
     /// A container whose network setup cannot be read has no network

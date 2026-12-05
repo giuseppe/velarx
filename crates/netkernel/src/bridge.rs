@@ -911,6 +911,7 @@ impl NetDriver for Bridge {
             ports: true,
             shareable: true,
             live: true,
+            ipam: false,
         })
     }
 

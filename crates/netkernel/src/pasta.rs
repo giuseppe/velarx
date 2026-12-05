@@ -793,6 +793,7 @@ impl NetDriver for Pasta {
             ports: true,
             shareable: false,
             live: false,
+            ipam: false,
         })
     }
 

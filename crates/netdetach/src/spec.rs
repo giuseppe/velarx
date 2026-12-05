@@ -54,6 +54,37 @@ pub struct RemoteNet {
     /// The name of the network
     pub network: String,
     pub driver: String,
+    /// What the container asked of its attachment (`--network
+    /// NAME:ip=...,mac=...,alias=...,interface_name=...`): the driver
+    /// gives the addresses, so these are requests it answers or refuses.
+    #[serde(default)]
+    pub options: RemoteOptions,
+}
+
+/// The requests of a container for its attachment to a network of a
+/// driver that is a process of its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteOptions {
+    /// The names of the container on the network: its own, those it was
+    /// given for every network and those of this one
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub ip: Option<std::net::Ipv4Addr>,
+    #[serde(default)]
+    pub ip6: Option<std::net::Ipv6Addr>,
+    #[serde(default)]
+    pub mac: Option<velarx_wire::addr::Mac>,
+    #[serde(default)]
+    pub ifname: Option<String>,
+}
+
+impl RemoteNet {
+    /// Whether both are the network of one driver, whatever was asked of
+    /// the attachment.
+    pub fn is(&self, other: &Self) -> bool {
+        self.network == other.network && self.driver == other.driver
+    }
 }
 
 /// The setup of a container as the database has it.

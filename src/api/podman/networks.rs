@@ -281,7 +281,7 @@ async fn find(state: &AppState, key: &str) -> ApiResult<Net> {
 
 /// The containers on the network, with their interfaces on it.
 async fn members(state: &AppState, net: &Net) -> ApiResult<Vec<NetworkMember>> {
-    let attached = state.network_service.engine().members(&net.id).await?;
+    let attached = state.network_service.members(&net.id).await?;
     let mut out = Vec::new();
     for (id, _) in attached {
         if let Ok(c) = state.db.get_container(&id).await {
@@ -293,9 +293,13 @@ async fn members(state: &AppState, net: &Net) -> ApiResult<Vec<NetworkMember>> {
             });
         }
     }
-    // The other drivers keep no attachment: the containers that name it.
+    // The other drivers keep no attachment (but a network of a driver on a
+    // socket that has a subnet): the containers that name it.
     if net.driver != NetworkDriver::Bridge.as_str() {
         for c in state.db.list_containers(true).await? {
+            if out.iter().any(|m| m.id == c.id) {
+                continue;
+            }
             let Ok(cfg) = serde_json::from_str::<ContainerConfig>(&c.config) else {
                 continue;
             };
@@ -313,7 +317,7 @@ async fn members(state: &AppState, net: &Net) -> ApiResult<Vec<NetworkMember>> {
         }
     }
     for m in &mut out {
-        let ifaces = state.network_service.engine().interfaces(&m.id).await?;
+        let ifaces = state.network_service.interfaces(&m.id).await?;
         if let Some(i) = ifaces.iter().find(|i| i.network_id == net.id) {
             m.mac_address = i.mac.clone();
             m.interface = i.ifname.clone();
@@ -606,7 +610,7 @@ pub(crate) async fn prune_of(state: &Arc<AppState>, filters: &Filters) -> ApiRes
     check_filters(filters, true)?;
     filters.check_prune_until()?;
     // the pooled namespaces are unused too
-    state.network_service.engine().pool_drain(None).await?;
+    state.network_service.pool_drain(None).await?;
     let mut deleted = Vec::new();
     for n in all_networks(state).await? {
         if n.builtin || !members(state, &n).await?.is_empty() {

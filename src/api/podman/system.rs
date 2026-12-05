@@ -997,7 +997,6 @@ async fn prune_unused(
     // without its cleanup)
     state
         .network_service
-        .engine()
         .release_rootless_netns_if_unused()
         .await;
 
@@ -1146,7 +1145,6 @@ pub(crate) async fn check_of(state: &AppState, spec: &CheckSpec) -> ApiResult<Ch
         // (a holder of the rootless bridge namespace that nothing uses)
         state
             .network_service
-            .engine()
             .release_rootless_netns_if_unused()
             .await;
     }

@@ -213,7 +213,7 @@ impl ContainerNetworks {
     /// pooled namespace.
     async fn assign_missing_ips(&self, id: &str) -> NetworkResult<()> {
         for row in self.db.net_attachments_of_container(id).await? {
-            if row.ip.is_none() {
+            if row.ip.is_none() && row.remote.is_none() {
                 let n = self.network_by_id(&row.network_id).await?;
                 self.db
                     .net_reassign(id, &n.id, choice(&n, None, None))

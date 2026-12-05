@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS network_attachments (
     ip TEXT,
     aliases TEXT NOT NULL DEFAULT '[]',
     ip6 TEXT,
+    remote TEXT,
     PRIMARY KEY (container_id, network_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_network_attachments_ip ON network_attachments(network_id, ip);
@@ -76,6 +77,10 @@ pub struct AttachmentRow {
     pub aliases: Vec<String>,
     /// On a dual-stack network.
     pub ip6: Option<Ipv6Addr>,
+    /// The name of the driver (`[[network.driver]]`) that attaches the
+    /// container, none for the networks the engine attaches (bridge,
+    /// macvlan).
+    pub remote: Option<String>,
 }
 
 /// The addresses an allocation may pick: FIRST..=LAST but EXCLUDED, or
@@ -140,10 +145,11 @@ fn row_to_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentRow>
         ip: address(row, 3, "ip")?,
         aliases: serde_json::from_str(&aliases).map_err(|e| corrupt(4, "aliases", &aliases, e))?,
         ip6: address(row, 5, "ip6")?,
+        remote: row.get(6)?,
     })
 }
 
-const ATTACHMENT_COLUMNS: &str = "container_id, network_id, idx, ip, aliases, ip6";
+const ATTACHMENT_COLUMNS: &str = "container_id, network_id, idx, ip, aliases, ip6, remote";
 
 /// Whether the host port `?2` of the protocol `?1` is held on the address of
 /// a new mapping (`?3`: every address) or on every address.
@@ -291,7 +297,24 @@ impl Database {
         aliases: &[String],
         choice: IpChoice,
     ) -> DbResult<(Ipv4Addr, Option<Ipv6Addr>)> {
+        self.net_attach_by(container_id, network_id, idx, aliases, choice, None)
+            .await
+    }
+
+    /// [`Self::net_attach`] to a network of the driver `remote`
+    /// (`[[network.driver]]`), which attaches the container itself: the
+    /// engine only gives the address.
+    pub async fn net_attach_by(
+        &self,
+        container_id: &str,
+        network_id: &str,
+        idx: u32,
+        aliases: &[String],
+        choice: IpChoice,
+        remote: Option<&str>,
+    ) -> DbResult<(Ipv4Addr, Option<Ipv6Addr>)> {
         let (container_id, network_id) = (container_id.to_string(), network_id.to_string());
+        let remote = remote.map(String::from);
         let aliases = serde_json::to_string(aliases)
             .map_err(|e| DbError::Sqlite(tokio_rusqlite::Error::Other(Box::new(e))))?;
         self.conn
@@ -332,15 +355,16 @@ impl Database {
                     })?),
                 };
                 let n = tx.execute(
-                    "INSERT INTO network_attachments (container_id, network_id, idx, ip, aliases, ip6)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT DO NOTHING",
+                    "INSERT INTO network_attachments (container_id, network_id, idx, ip, aliases, ip6, remote)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
                     rusqlite::params![
                         container_id,
                         network_id,
                         idx,
                         ip.to_string(),
                         aliases,
-                        ip6.map(|i| i.to_string())
+                        ip6.map(|i| i.to_string()),
+                        remote
                     ],
                 )?;
                 if n == 0 {
@@ -778,6 +802,32 @@ mod tests {
             !plan.iter().any(|p| p.starts_with("SCAN host_ports")),
             "{plan:?}"
         );
+    }
+
+    /// An attachment to a network of a driver on a socket records which
+    /// driver attaches it; those of the engine's networks have none.
+    #[tokio::test]
+    async fn an_attachment_records_the_driver_that_attaches_it() {
+        let db = db_with(&["a", "b"]).await;
+        let (ip, _) = db
+            .net_attach_by(
+                "a",
+                "n",
+                0,
+                &["x".into()],
+                range("10.0.0.2", "10.0.0.9", &[]),
+                Some("fake"),
+            )
+            .await
+            .unwrap();
+        db.net_attach("b", "n", 0, &[], range("10.0.0.2", "10.0.0.9", &[]))
+            .await
+            .unwrap();
+        let rows = db.net_attachments_of_network("n").await.unwrap();
+        assert_eq!(ip, "10.0.0.2".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(rows[0].remote.as_deref(), Some("fake"));
+        assert_eq!(rows[1].remote, None);
+        assert_eq!(rows[0].ip, Some(ip));
     }
 
     #[tokio::test]

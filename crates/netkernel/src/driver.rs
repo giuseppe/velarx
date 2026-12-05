@@ -67,6 +67,11 @@ pub struct Words {
     /// `live`: it attaches a container that runs (`network connect`) and
     /// detaches one (`network disconnect`).
     pub live: bool,
+    /// `ipam`: it attaches the container with the address, the MAC address
+    /// and the interface name the attachment carries (the engine gives the
+    /// addresses of a network of it that has a subnet); without it a request
+    /// for one is its error, and `network create --subnet` is refused.
+    pub ipam: bool,
 }
 
 impl Words {
@@ -78,6 +83,7 @@ impl Words {
             ports: has("ports"),
             shareable: has("shareable"),
             live: has("live"),
+            ipam: has("ipam"),
         }
     }
 }

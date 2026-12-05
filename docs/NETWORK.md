@@ -60,6 +60,7 @@ by its driver and opaque to the engine.
 | `ports` | the published ports go to the attachment, which publishes them | a `-p` on that network is refused, naming it |
 | `shareable` | an attachment can stay in a pooled namespace for the next container (`io.velarx.shareableNetworkNamespace`) | such a container is refused on that network |
 | `live` | a container that was created is attached and detached (`network connect`, `network disconnect`) | refused, naming the network |
+| `ipam` | it attaches with the address, the MAC address and the interface name the attachment carries, and a network of it may have a subnet (the engine gives the addresses) | `network create --subnet` is refused, and a request for an address or a MAC address is its error |
 
 A refusal answers an explicit request only.
 
@@ -87,9 +88,43 @@ socket = "/run/velarx/services/p2p-network.sock"
 The name is none of the engine's drivers (bridge, macvlan, host, none, pasta,
 cni).  The driver runs as the user of the engine or as root (the engine
 checks the peer of the socket).  A network of it is made with
-`velarx network create --driver overlay NET` (no subnet: the driver gives
-the addresses), and a container joins it by its name, `--network NET`,
-alone or with other networks.
+`velarx network create --driver overlay NET`, and a container joins it by its
+name, `--network NET`, alone or with other networks.
+
+Who gives the addresses is decided by the network: one made without a
+subnet is addressed by the driver (the attachment has no address, the driver
+answers with its own); one made with `--subnet S` (and `--gateway`, the first
+address of S by default) is addressed by the engine, from its pool, as a
+bridge network is, and only a driver with the word `ipam` is given such a
+network (`network create` asks it, and refuses the subnet else).  The engine
+gives the next address of the subnet after the last one given, never the
+gateway, or the one a container asks for (`--network NET:ip=...`) when it is
+free and inside the subnet.  The address goes in the attachment (`ip`), is
+kept in the setup of the container for the release by the monitor, and in the
+database (`network_attachments`, whose `remote` column names the driver: the
+engine reads those rows as the driver's; the bridge setup and the pool leave
+them out, and so does the bridge `network disconnect` where it counts the
+networks left).  `network rm` of a network in use is refused as for a bridge
+network, and `network rm -f` detaches the containers on it (the driver is told
+for those that run) and removes their rows.  The subnet is IPv4 alone; it may
+not overlap another network's, a bridge network's or another such network's,
+and a bridge network made without a subnet does not pick it.
+
+The columns are those of a database made by this version: a database made
+before has no `remote` column and gets none (there is no migration).
+
+For a container that runs, the engine names the interface (the first `ethN`
+that none of its networks, the drivers' attachments or the namespace has),
+passes it as the `ifname` of the attachment, and keeps it in the setup: the
+driver uses that name or fails, and inspect shows it.  For one that is created
+on the network the driver names it, unless the container asked for a name.
+
+Every attachment carries what the container asked for it: its names (its
+own, the aliases it has on every network and those of that network), and
+the `ip`, `mac` and `interface_name` of `--network NET:...`, which the driver
+answers or refuses with an error of its own (the overlay gives its own
+address and MAC address and refuses a request for others; it names the
+interface of a container that exists as asked, and of one made on it `eth0`).
 
 The interface is the trait, made from its types (`crates/netkernel/src/remote.rs`):
 
@@ -115,7 +150,17 @@ command of its own makes and releases them as the service does.  The first
 network of such a driver is the way out of a container on no network of
 the engine's, and gets its published ports.
 
-The p2p overlay (`velarx-p2p overlay`) is such a driver.
+The p2p overlay (`velarx-p2p overlay`) is such a driver, and has the word
+`live`.  A container that was created on the network has its veth made in
+`Prepare`, before the container exists, and the runtime moves the
+container's end in.  For one that exists (`network connect` of a running
+container), `Attach` makes the veth then, and the helper (the process that
+holds the privileges of the overlay) moves it into the namespace of the
+container, by its descriptor: it names it as the attachment asks, else the
+first `ethN` the container does not have, gives it its address and routes it.
+`Detach` (`network disconnect`) deletes the veth, the container's end with
+it.  A container connected so keeps the `resolv.conf` it was made with: the
+name server of the overlay is not in it.
 
 ## Conformance
 

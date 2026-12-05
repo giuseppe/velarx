@@ -155,7 +155,7 @@ impl Shared {
                 configs.insert(rec.id.clone(), cfg);
             }
         }
-        let engine = state.network_service.engine();
+        let engine = &state.network_service;
         let mut with_owners = ids.clone();
         with_owners.extend(owners);
         let specs = engine.specs(&with_owners).await?;

@@ -79,10 +79,16 @@ pub enum Request {
         id: String,
         ip: Ipv4Addr,
     },
-    /// With the descriptor of the container's network namespace
+    /// With the descriptor of the container's network namespace.  The
+    /// runtime moved the container's end of the veth as `eth0`, or it is
+    /// still on the host (a container that exists already): the helper then
+    /// moves it, and gives it `ifname`, else the first `ethN` the container
+    /// has not.
     Started {
         id: String,
         default_route: bool,
+        #[serde(default)]
+        ifname: Option<String>,
     },
     /// A socket for the DNS of the container: UDP, or TCP and listening
     Dns {
@@ -187,6 +193,7 @@ pub(crate) fn recv<T: for<'a> Deserialize<'a>>(
 struct Made {
     veth_host: String,
     veth_container: String,
+    ip: Ipv4Addr,
 }
 
 /// The helper's side: answer the requests on SOCK until it closes.
@@ -440,6 +447,7 @@ fn handle(
                 Made {
                     veth_host: veth_host.clone(),
                     veth_container: veth_container.clone(),
+                    ip: *ip,
                 },
             );
             Ok(Reply::Prepared {
@@ -455,12 +463,16 @@ fn handle(
             *packet = Some(dns_socket(&m.veth_host, overlay.node_ip, *tcp)?);
             Ok(Reply::Ok)
         }
-        Request::Started { id, default_route } => {
+        Request::Started {
+            id,
+            default_route,
+            ifname,
+        } => {
             let m = made
                 .get(id)
                 .ok_or_else(|| invalid("no veth for this container".into()))?;
             let netns = fd.ok_or_else(|| invalid("the network namespace is not passed".into()))?;
-            let mac = started(m, netns.as_fd(), *default_route, overlay)?;
+            let mac = started(m, netns.as_fd(), *default_route, ifname.as_deref(), overlay)?;
             Ok(Reply::Started { mac })
         }
         Request::Cleanup { id } => {
@@ -511,58 +523,102 @@ fn del_veth(nl: &mut Netlink, name: &str) -> io::Result<()> {
     }
 }
 
-/// The routes in the network namespace NETNS, once the runtime moved the
-/// veth of M there as `eth0`: only when that `eth0` is that veth (joining
-/// it fails for a descriptor that is not a network namespace).  The
-/// address of that `eth0`.
+/// The container's end of the veth of M in the network namespace NETNS as
+/// `eth0` (the runtime moved it there when it made the container), or, for
+/// a container that exists already (`network connect`), moved there now:
+/// named IFNAME, else the first `ethN` the namespace has not, with its
+/// address.  Then the routes, in the namespace.  Only a link that is that
+/// veth is touched (joining fails for a descriptor that is not a network
+/// namespace).  The address of the interface.
 fn started(
     m: &Made,
     netns: BorrowedFd<'_>,
     default_route: bool,
+    ifname: Option<&str>,
     overlay: Overlay,
 ) -> io::Result<[u8; 6]> {
-    let host = Netlink::open()?
+    let mut host_nl = Netlink::open()?;
+    let host = host_nl
         .link(&m.veth_host)?
         .filter(|l| l.kind == "veth")
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the veth is gone"))?;
+    // The container's end is still on the host when the container exists
+    // already: it follows the veth's own name.
+    let on_host = host_nl
+        .link(&m.veth_container)?
+        .filter(|l| l.kind == "veth" && l.index == host.link && l.link == host.index);
+    let host = match &on_host {
+        Some(l) => {
+            host_nl.link_to_netns(l.index, netns)?;
+            // (it may have another index over there: the host's end names it)
+            host_nl
+                .link(&m.veth_host)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the veth is gone"))?
+        }
+        None => host,
+    };
     use std::os::unix::fs::MetadataExt;
     // (stat is no access Landlock controls)
     let own = std::fs::metadata("/proc/self/ns/net")?;
     let own = (own.dev(), own.ino());
     // The two ends name each other: the indexes are those of the host's
-    // namespace for the host side, of the container's for eth0, and two
+    // namespace for the host side, of the container's for the peer, and two
     // links of the host's namespace never share one.
     let (peer_index, host_index, node_ip) = (host.link, host.index, overlay.node_ip);
-    let veth_container = m.veth_container.clone();
+    let moved = on_host.is_some();
+    let (veth_container, ip) = (m.veth_container.clone(), m.ip);
+    let ifname = ifname.map(String::from);
     velarx_netkernel::bridge::in_netns(netns, move || {
         let here = std::fs::metadata("/proc/thread-self/ns/net")?;
         if (here.dev(), here.ino()) == own {
             return Err(invalid("the namespace of the process is the host's".into()));
         }
         let mut nl = Netlink::open()?;
-        let eth0 = nl
-            .link("eth0")?
+        let found = if moved {
+            veth_container.as_str()
+        } else {
+            "eth0"
+        };
+        let mut eth = nl
+            .link(found)?
             .filter(|l| l.kind == "veth" && l.index == peer_index && l.link == host_index)
             .ok_or_else(|| {
                 invalid(format!(
-                    "eth0 of the namespace is not the veth {veth_container}"
+                    "{found} of the namespace is not the veth {veth_container}"
                 ))
             })?;
         if let Some(lo) = nl.link("lo")? {
             nl.link_up(lo.index)?;
         }
-        nl.link_up(eth0.index)?;
+        let mut name = found.to_string();
+        if moved {
+            // (a link that moved is down and has lost its address)
+            name = match ifname {
+                Some(n) => n,
+                None => {
+                    let taken: Vec<String> = nl.links()?.into_iter().map(|l| l.name).collect();
+                    (0..)
+                        .map(|n| format!("eth{n}"))
+                        .find(|n| !taken.contains(n))
+                        .expect("a name is free")
+                }
+            };
+            nl.link_rename(eth.index, &name)?;
+            nl.addr_add(eth.index, ip, 32)?;
+            eth.name.clone_from(&name);
+        }
+        nl.link_up(eth.index)?;
         let (dst, prefix) = if default_route {
             (Ipv4Addr::UNSPECIFIED, 0)
         } else {
             (overlay.overlay.network(), overlay.overlay.prefix_len())
         };
-        nl.route_add(dst, prefix, Some(node_ip), eth0.index)?;
-        for f in ["eth0", "all"] {
+        nl.route_add(dst, prefix, Some(node_ip), eth.index)?;
+        for f in [name.as_str(), "all"] {
             std::fs::write(format!("/proc/sys/net/ipv4/conf/{f}/rp_filter"), "0")?;
         }
-        eth0.mac
-            .ok_or_else(|| io::Error::other("eth0 of the namespace has no address"))
+        eth.mac
+            .ok_or_else(|| io::Error::other("the interface of the namespace has no address"))
     })
 }
 
@@ -878,6 +934,7 @@ mod tests {
         let req = Request::Started {
             id: "0123abcd".into(),
             default_route: true,
+            ifname: None,
         };
         send(a.as_fd(), &req, None).unwrap();
         let (got, fd) = recv::<Request>(b.as_fd()).unwrap().unwrap();

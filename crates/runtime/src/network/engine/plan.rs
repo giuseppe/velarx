@@ -3,6 +3,7 @@
 //! addresses and host ports picked (`plan`), and recorded (`commit`).
 
 use super::*;
+use velarx_db::NetworkRecord;
 use velarx_net_addr_core::{span_v4, span_v6};
 
 /// A static IPv4 address asked for on N: podman's words for one outside
@@ -405,6 +406,83 @@ pub(in crate::network) fn choice(
     }
 }
 
+/// The subnet and the gateway of a network of a driver that is a process of
+/// its own, when the engine gives the addresses (the network has a subnet);
+/// None: the driver does.
+pub(super) fn remote_subnet(row: &NetworkRecord) -> NetworkResult<Option<(Subnet, Ipv4Addr)>> {
+    let Some(s) = row.subnet.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let unreadable = || {
+        NetworkError::InvalidConfig(format!(
+            "invalid subnet or gateway of the network `{}`",
+            row.name
+        ))
+    };
+    let subnet = Subnet::parse(s).ok_or_else(unreadable)?;
+    let gateway = match row.gateway.as_deref().filter(|g| !g.is_empty()) {
+        Some(g) => g.parse().map_err(|_| unreadable())?,
+        None => subnet.first_host(),
+    };
+    Ok(Some((subnet, gateway)))
+}
+
+/// A static address asked for on a network whose subnet and gateway are
+/// SUBNET: as [`check_static_ip`].
+pub(super) fn check_remote_ip(
+    row: &NetworkRecord,
+    (subnet, gateway): (Subnet, Ipv4Addr),
+    ip: Ipv4Addr,
+) -> NetworkResult<()> {
+    if !subnet.contains(ip) {
+        return Err(NetworkError::InvalidConfig(format!(
+            "requested static ip {ip} not in any subnet on network {}",
+            row.name
+        )));
+    }
+    if !subnet.is_host(ip) || ip == gateway {
+        return Err(NetworkError::InvalidConfig(format!(
+            "the address `{ip}` is not usable in the network `{}`",
+            row.name
+        )));
+    }
+    Ok(())
+}
+
+/// The addresses the IPAM may give on a network of a driver that is a
+/// process of its own: the whole subnet but the gateway.
+pub(super) fn remote_choice(
+    (subnet, gateway): (Subnet, Ipv4Addr),
+    requested: Option<Ipv4Addr>,
+) -> IpChoice {
+    let (first, last) = span_v4(
+        subnet.network().into(),
+        subnet.prefix,
+        0u32.into(),
+        u32::MAX.into(),
+    );
+    IpChoice {
+        registered: true,
+        requested,
+        first: Ipv4Addr::from(first as u32),
+        last: Ipv4Addr::from(last as u32),
+        excluded: vec![gateway],
+        v6: None,
+    }
+}
+
+/// The refusal of an IPAM of a network of a driver on a socket.
+pub(super) fn remote_attach_error(network: &str, e: velarx_types::DbError) -> NetworkError {
+    match e {
+        velarx_types::DbError::AlreadyExists(m) => {
+            NetworkError::InvalidConfig(format!("network `{network}`: {m}"))
+        }
+        // (removed since the container resolved it)
+        velarx_types::DbError::NotFound(_) => NetworkError::NotFound(network.to_string()),
+        e => e.into(),
+    }
+}
+
 impl ContainerNetworks {
     /// The network NAME (or id, or id prefix); the default network for
     /// "", "default", "bridge", "podman" and its own name.
@@ -442,7 +520,10 @@ impl ContainerNetworks {
 
     /// The network NAME when it is one of a driver that is a process of its
     /// own (no driver of the engine's: `[[network.driver]]`).
-    pub(super) async fn remote_network(&self, name: &str) -> NetworkResult<Option<RemoteNet>> {
+    pub(super) async fn remote_network(
+        &self,
+        name: &str,
+    ) -> NetworkResult<Option<(RemoteNet, NetworkRecord)>> {
         let builtin = NetworkDef::builtin(&self.cfg)?;
         if is_default_name(name) || name == builtin.name || name == builtin.id {
             return Ok(None);
@@ -452,18 +533,27 @@ impl ContainerNetworks {
             Err(NetworkError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        Ok(NetworkDriver::from_name(&r.driver)
-            .is_none()
-            .then_some(RemoteNet {
-                network: r.name,
-                driver: r.driver,
-            }))
+        Ok(NetworkDriver::from_name(&r.driver).is_none().then(|| {
+            (
+                RemoteNet {
+                    network: r.name.clone(),
+                    driver: r.driver.clone(),
+                    options: RemoteOptions::default(),
+                },
+                r,
+            )
+        }))
     }
 
     /// The words of the driver of the network that is one of a driver that
     /// is a process of its own.
-    pub(super) async fn remote_words(&self, r: &RemoteNet) -> NetworkResult<Words> {
-        let driver = self.drivers.remote(&r.driver, &r.network)?;
+    pub(super) async fn remote_words_of(&self, r: &RemoteNet) -> NetworkResult<Words> {
+        self.remote_words(&r.driver, &r.network).await
+    }
+
+    /// The words of the driver DRIVER, which attaches the network NETWORK.
+    pub async fn remote_words(&self, driver: &str, network: &str) -> NetworkResult<Words> {
+        let driver = self.drivers.remote(driver, network)?;
         tokio::task::spawn_blocking(move || driver.words())
             .await
             .map_err(|e| NetworkError::Netlink(e.to_string()))?
@@ -621,16 +711,33 @@ impl ContainerNetworks {
         let mut remote = Vec::new();
         if mode == Some(NetworkDriver::Bridge) {
             for (name, o) in bridges {
-                if let Some(r) = self.remote_network(&name).await? {
-                    if o != NetOptions::default() {
-                        return bad(&format!(
-                            "the network `{}` of the driver `{}` takes no options",
-                            r.network, r.driver
-                        ));
+                if let Some((mut r, row)) = self.remote_network(&name).await? {
+                    if remote.iter().any(|o: &RemoteNet| o.is(&r)) {
+                        // (the options of one network are given once)
+                        if o != NetOptions::default() {
+                            return Err(NetworkError::InvalidConfig(format!(
+                                "the network `{}` is given more than once",
+                                r.network
+                            )));
+                        }
+                        continue;
                     }
-                    if !remote.contains(&r) {
-                        remote.push(r);
+                    if let Some(given) = remote_subnet(&row)? {
+                        if let Some(ip) = o.ip {
+                            check_remote_ip(&row, given, ip)?;
+                        }
+                        if o.ip6.is_some() {
+                            return bad(&format!("the network `{}` has no IPv6 subnet", row.name));
+                        }
                     }
+                    r.options = RemoteOptions {
+                        aliases: o.aliases,
+                        ip: o.ip,
+                        ip6: o.ip6,
+                        mac: o.mac.map(addr::Mac),
+                        ifname: o.ifname,
+                    };
+                    remote.push(r);
                     continue;
                 }
                 let n = self.lookup(&name).await?;
@@ -665,7 +772,7 @@ impl ContainerNetworks {
                 }
             }
             for r in remote.iter().filter(|_| shareable) {
-                if !self.remote_words(r).await?.shareable {
+                if !self.remote_words_of(r).await?.shareable {
                     return bad(&format!(
                         "a shareable network namespace cannot be on the network `{}`",
                         r.network
@@ -676,7 +783,7 @@ impl ContainerNetworks {
             if !ports.is_empty() {
                 let first = match (nets.first(), remote.first()) {
                     (Some(n), _) => Some((&n.name, self.drivers.network(n.net_def()).words()?)),
-                    (None, Some(r)) => Some((&r.network, self.remote_words(r).await?)),
+                    (None, Some(r)) => Some((&r.network, self.remote_words_of(r).await?)),
                     (None, None) => None,
                 };
                 if let Some((name, _)) = first.filter(|(_, w)| !w.ports) {
@@ -834,7 +941,16 @@ impl ContainerNetworks {
                         Vec::new()
                     },
                 },
-                remote,
+                remote: remote
+                    .into_iter()
+                    .map(|mut r| {
+                        // (the names of the container on every network,
+                        // then those of this one)
+                        let own = std::mem::take(&mut r.options.aliases);
+                        r.options.aliases = aliases.iter().cloned().chain(own).collect();
+                        r
+                    })
+                    .collect(),
             },
             nets,
             options,
@@ -906,10 +1022,41 @@ impl ContainerNetworks {
             self.reserve_host_ports(id, &mut planned, &p.auto_ports)
                 .await?;
         }
+        // (the networks of drivers on a socket whose addresses are the
+        // engine's: the setup records what it gave)
+        let mut remote_ips = Vec::new();
+        for (i, r) in planned.remote.iter_mut().enumerate() {
+            let row = self.row(&r.network).await?;
+            let Some(given) = remote_subnet(&row)? else {
+                continue;
+            };
+            let (ip, _) = self
+                .db
+                .net_attach_by(
+                    id,
+                    &row.id,
+                    (p.nets.len() + i) as u32,
+                    &r.options.aliases,
+                    remote_choice(given, r.options.ip),
+                    Some(&r.driver),
+                )
+                .await
+                .map_err(|e| remote_attach_error(&row.name, e))?;
+            r.options.ip = Some(ip);
+            remote_ips.push((i, ip));
+        }
         let spec = serde_json::to_string(&planned)
             .map_err(|e| NetworkError::InvalidConfig(e.to_string()))?;
         self.db.net_set_container_spec(id, &spec).await?;
         let mut first = Vec::new();
+        if p.nets.is_empty() {
+            first.extend(
+                remote_ips
+                    .iter()
+                    .find(|(i, _)| *i == 0)
+                    .map(|(_, ip)| IpAddr::V4(*ip)),
+            );
+        }
         for (idx, (n, o)) in p.nets.iter().zip(&p.options).enumerate() {
             let mut aliases = p.aliases.clone();
             aliases.extend(o.aliases.iter().cloned());
