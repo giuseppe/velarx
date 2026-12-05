@@ -399,7 +399,7 @@ enum Created {
     Failed,
 }
 
-fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
+pub(super) fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
     rustix::fs::fcntl_setfl(fd, OFlags::NONBLOCK).map_err(io::Error::from)
 }
 
@@ -1197,7 +1197,7 @@ fn restore_lsm_args(config: &Path) -> io::Result<Vec<String>> {
     Ok(args)
 }
 
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(io::Error::from)
 }
 

@@ -94,18 +94,9 @@ pub fn keep_groups(group_add: &[String]) -> Result<bool, UserError> {
 }
 
 /// Resolve `user` (`""` means root) with the contents of the container's
-/// passwd and group files.  `group_add` entries are names or ids.
-pub fn resolve_user(
-    passwd: &[u8],
-    group: &[u8],
-    user: &str,
-    group_add: &[String],
-) -> Result<ResolvedUser, UserError> {
-    resolve_user_groups(passwd, group, user, group_add, false)
-}
-
-/// [`resolve_user`]; with `strict` the groups the image gives the user
-/// are left out: the additional groups are its group and `group_add`.
+/// passwd and group files.  `group_add` entries are names or ids; with
+/// `strict` the groups the image gives the user are left out: the
+/// additional groups are its group and `group_add`.
 pub fn resolve_user_groups(
     passwd: &[u8],
     group: &[u8],
@@ -396,7 +387,7 @@ mod tests {
         user: &str,
         add: &[String],
     ) -> Result<ResolvedUser, UserError> {
-        super::resolve_user(passwd.as_bytes(), group.as_bytes(), user, add)
+        super::resolve_user_groups(passwd.as_bytes(), group.as_bytes(), user, add, false)
     }
 
     fn resolve_user_groups(
@@ -663,7 +654,7 @@ audio:x:63:\nnum:x:4294967295:alice\n";
     fn the_bytes_of_the_files_are_kept() {
         let passwd = b"a:x:1:1:caf\xe9 \xff:/:/bin/sh\n".as_slice();
         let group = b"g\xe9:x:1:a\n".as_slice();
-        let u = super::resolve_user(passwd, group, "4242", &[]).unwrap();
+        let u = super::resolve_user_groups(passwd, group, "4242", &[], false).unwrap();
         let (p, g) =
             super::added_entries(passwd, group, &u, "/", &EntryOptions::default()).unwrap();
         let (p, g) = (p.unwrap(), g.unwrap());

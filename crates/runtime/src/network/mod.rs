@@ -626,24 +626,6 @@ impl NetworkService {
         Ok(Some((subnet, gateway)))
     }
 
-    /// The record of a network by name, id or unique id prefix.
-    async fn record(&self, key: &str) -> NetworkResult<NetworkRecord> {
-        match self.db.get_network(key).await {
-            Ok(r) => Ok(r),
-            Err(velarx_types::DbError::NotFound(_)) => {
-                let all = self.db.list_networks().await?;
-                let mut m = all
-                    .into_iter()
-                    .filter(|n| !key.is_empty() && n.id.starts_with(key));
-                match (m.next(), m.next()) {
-                    (Some(r), None) => Ok(r),
-                    _ => Err(NetworkError::NotFound(key.to_string())),
-                }
-            }
-            Err(e) => Err(e.into()),
-        }
-    }
-
     /// Remove a network: refused while containers use it unless FORCE (the
     /// caller removes the containers first); the bridge, the rules, the DNS
     /// records and the pooled namespaces go with it.
@@ -652,7 +634,7 @@ impl NetworkService {
     /// bridge is found by the owner mark the bridge carries (its id), and
     /// what is torn down is read from the bridge itself.
     pub async fn delete(&self, id: &str, force: bool) -> NetworkResult<()> {
-        let network = self.record(id).await?;
+        let network = self.engine.row(id).await?;
         // (read before the row goes: the bridge and its rules are named by
         // the record)
         let def = match NetworkDef::from_record(&network) {
@@ -701,7 +683,7 @@ impl NetworkService {
         id: &str,
         options: &HashMap<String, String>,
     ) -> NetworkResult<()> {
-        let network = self.record(id).await?;
+        let network = self.engine.row(id).await?;
         let json = serde_json::to_string(options).unwrap_or_default();
         let nid = network.id.clone();
         self.db
@@ -716,7 +698,7 @@ impl NetworkService {
             .await
             .map_err(|e| NetworkError::Database(velarx_types::DbError::Sqlite(e)))?;
         // The running containers use the new DNS servers.
-        let updated = self.record(&network.id).await?;
+        let updated = self.engine.row(&network.id).await?;
         if let Some(def) = NetworkDef::from_record(&updated)? {
             self.engine.network_dns_updated(&def).await?;
         }
@@ -726,7 +708,7 @@ impl NetworkService {
     /// `network update --dns-add/--dns-drop`: removing a server the network
     /// does not have is an error.
     pub async fn update_dns(&self, id: &str, add: &[String], drop: &[String]) -> NetworkResult<()> {
-        let network = self.record(id).await?;
+        let network = self.engine.row(id).await?;
         // (options that cannot be read are an error: they would be written
         // back as the DNS servers alone)
         let mut options: HashMap<String, String> = match network.options.as_deref() {
@@ -774,7 +756,7 @@ impl NetworkService {
         network_id: &str,
         request: &ConnectRequest<'_>,
     ) -> NetworkResult<Ipv4Addr> {
-        let network = match self.record(network_id).await {
+        let network = match self.engine.row(network_id).await {
             Ok(r) => r,
             Err(NetworkError::NotFound(_)) => {
                 // The default network.
@@ -808,7 +790,7 @@ impl NetworkService {
         container_name: &str,
         force: bool,
     ) -> NetworkResult<()> {
-        match self.record(network_id).await {
+        match self.engine.row(network_id).await {
             Ok(r) => {
                 if let Some(d) =
                     NetworkDriver::from_name(&r.driver).filter(|d| !attached_by_engine(*d))

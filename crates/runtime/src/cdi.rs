@@ -858,11 +858,6 @@ impl Catalog {
         self.devices.keys().cloned().collect()
     }
 
-    /// The directories scanned.
-    pub fn dirs(&self) -> &[PathBuf] {
-        &self.dirs
-    }
-
     /// The errors, one line each.
     pub fn error_lines(&self) -> Vec<String> {
         self.errors
@@ -885,10 +880,6 @@ pub struct Edits {
 }
 
 impl Edits {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-
     fn append(&mut self, e: &ContainerEdits) -> Result<(), String> {
         self.env.extend(e.env.iter().cloned());
         for n in &e.device_nodes {
@@ -1890,7 +1881,6 @@ containerEdits:
         let before = s.clone();
         apply(&mut s, &Edits::default(), false);
         assert_eq!(s, before);
-        assert!(Edits::default().is_empty());
     }
 
     #[test]

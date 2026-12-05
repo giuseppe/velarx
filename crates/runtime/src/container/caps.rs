@@ -118,27 +118,11 @@ fn is_all(name: &str) -> bool {
 }
 
 /// The capabilities of a container process; `root_user` is uid 0 in the
-/// container.  Unknown names are an error.
-pub fn build_capabilities(
-    privileged: bool,
-    cap_add: &[String],
-    cap_drop: &[String],
-    root_user: bool,
-) -> Result<LinuxCapabilities, String> {
-    build_with(
-        bounding_mask(),
-        privileged,
-        cap_add,
-        cap_drop,
-        &[],
-        root_user,
-    )
-}
-
-/// [`build_capabilities`] with `ambient` capabilities: added to the bounding
-/// set and in every set of the process, the ambient one included, for root
-/// too (the CRI's `add_ambient_capabilities`).  One that `cap_drop` names is
-/// dropped from all of them, as the CRI says of a dropped capability.
+/// container.  Unknown names are an error.  `ambient` capabilities are
+/// added to the bounding set and to every set of the process, the ambient
+/// one included, for root too (the CRI's `add_ambient_capabilities`).  One
+/// that `cap_drop` names is dropped from all of them, as the CRI says of a
+/// dropped capability.
 pub fn build_capabilities_with_ambient(
     privileged: bool,
     cap_add: &[String],
@@ -190,7 +174,7 @@ fn listed(mask: u64) -> String {
     names.join(", ")
 }
 
-/// `build_capabilities` with `bounding` the bounding set of the engine, as a mask.
+/// The capabilities of a process with `bounding` the bounding set of the engine, as a mask.
 fn build_with(
     bounding: u64,
     privileged: bool,

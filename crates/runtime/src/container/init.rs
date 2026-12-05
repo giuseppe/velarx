@@ -81,39 +81,16 @@ impl InitSystem {
     }
 }
 
-/// Configuration for init process
-#[derive(Clone, Debug)]
+/// The init process of a container: which one, and where it is
+#[derive(Clone, Debug, Default)]
 pub struct InitConfig {
     /// Init system to use
     pub system: InitSystem,
     /// Custom init binary path (if system is Custom)
     pub custom_path: Option<PathBuf>,
-    /// Additional arguments for init
-    pub args: Vec<String>,
-    /// Enable signal forwarding
-    pub forward_signals: bool,
-    /// Verbose logging from init
-    pub verbose: bool,
-}
-
-impl Default for InitConfig {
-    fn default() -> Self {
-        Self {
-            system: InitSystem::default(),
-            custom_path: None,
-            args: Vec::new(),
-            forward_signals: true,
-            verbose: false,
-        }
-    }
 }
 
 impl InitConfig {
-    /// Check if init is enabled
-    pub fn is_enabled(&self) -> bool {
-        self.system != InitSystem::None
-    }
-
     /// Get the init binary path
     pub fn init_path(&self) -> Option<PathBuf> {
         match &self.system {
@@ -122,46 +99,21 @@ impl InitConfig {
             _ => self.system.path(),
         }
     }
-}
-
-/// Init process manager
-pub struct InitManager {
-    config: InitConfig,
-}
-
-impl InitManager {
-    pub fn new(config: InitConfig) -> Self {
-        Self { config }
-    }
 
     /// Build command line arguments for init
     pub fn build_args(&self, container_cmd: &[String]) -> Vec<String> {
         let mut args = Vec::new();
 
-        match self.config.system {
-            InitSystem::Tini => {
-                if self.config.verbose {
-                    args.push("-v".to_string());
-                }
-                if self.config.forward_signals {
-                    args.push("-g".to_string()); // Forward signals to process group
-                }
-                args.push("--".to_string());
-            }
-            InitSystem::DumbInit => {
-                if self.config.verbose {
-                    args.push("-v".to_string());
-                }
-                args.push("--".to_string());
-            }
+        match self.system {
+            // forward signals to the process group
+            InitSystem::Tini => args.extend(["-g".to_string(), "--".to_string()]),
+            InitSystem::DumbInit => args.push("--".to_string()),
             InitSystem::Catatonit => {
                 // as podman runs it: `-P` would be its pause mode, which ignores the
                 // command
                 args.push("--".to_string());
             }
-            InitSystem::Custom => {
-                args.extend(self.config.args.clone());
-            }
+            InitSystem::Custom => {}
             InitSystem::None => {
                 return container_cmd.to_vec();
             }
@@ -178,21 +130,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_init_config_default() {
-        let config = InitConfig::default();
-        assert!(config.forward_signals);
-    }
-
-    #[test]
     fn test_build_args_tini() {
         let config = InitConfig {
             system: InitSystem::Tini,
             ..Default::default()
         };
-        let manager = InitManager::new(config);
 
         let args =
-            manager.build_args(&["sh".to_string(), "-c".to_string(), "echo hello".to_string()]);
+            config.build_args(&["sh".to_string(), "-c".to_string(), "echo hello".to_string()]);
 
         // (tini as the init of the container reaps what is left by itself:
         // `-s` is for a tini that is not process 1)
@@ -205,10 +150,9 @@ mod tests {
             system: InitSystem::None,
             ..Default::default()
         };
-        let manager = InitManager::new(config);
 
         let cmd = vec!["sh".to_string(), "-c".to_string(), "echo hello".to_string()];
-        let args = manager.build_args(&cmd);
+        let args = config.build_args(&cmd);
 
         assert_eq!(args, cmd);
     }

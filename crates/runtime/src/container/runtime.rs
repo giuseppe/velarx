@@ -599,8 +599,6 @@ pub enum UsernsMode {
     Path(String),
 }
 
-impl UsernsMode {}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum ContainerState {
     Created,
@@ -1614,79 +1612,53 @@ fn supersede_default_mounts(defaults: &mut Vec<Mount>, user: &[MountConfig]) {
 }
 
 fn default_mounts() -> Vec<Mount> {
+    let mount = |destination: &str, typ: &str, source: &str, options: &[&str]| {
+        MountBuilder::default()
+            .destination(destination)
+            .typ(typ.to_string())
+            .source(source.to_string())
+            .options(options.iter().map(|o| o.to_string()).collect::<Vec<_>>())
+            .build()
+            .unwrap()
+    };
     vec![
-        MountBuilder::default()
-            .destination("/proc")
-            .typ("proc".to_string())
-            .source("proc".to_string())
-            .options(vec![
-                "nosuid".to_string(),
-                "noexec".to_string(),
-                "nodev".to_string(),
-            ])
-            .build()
-            .unwrap(),
-        MountBuilder::default()
-            .destination("/dev")
-            .typ("tmpfs".to_string())
-            .source("tmpfs".to_string())
-            .options(vec![
-                "nosuid".to_string(),
-                "strictatime".to_string(),
-                "mode=755".to_string(),
-                "size=65536k".to_string(),
-            ])
-            .build()
-            .unwrap(),
-        MountBuilder::default()
-            .destination("/dev/pts")
-            .typ("devpts".to_string())
-            .source("devpts".to_string())
-            .options(vec![
-                "nosuid".to_string(),
-                "noexec".to_string(),
-                "newinstance".to_string(),
-                "ptmxmode=0666".to_string(),
-                "mode=0620".to_string(),
-            ])
-            .build()
-            .unwrap(),
-        MountBuilder::default()
-            .destination("/dev/shm")
-            .typ("tmpfs".to_string())
-            .source("shm".to_string())
-            .options(vec![
-                "nosuid".to_string(),
-                "noexec".to_string(),
-                "nodev".to_string(),
-                "mode=1777".to_string(),
-                "size=65536k".to_string(),
-            ])
-            .build()
-            .unwrap(),
-        MountBuilder::default()
-            .destination("/dev/mqueue")
-            .typ("mqueue".to_string())
-            .source("mqueue".to_string())
-            .options(vec![
-                "nosuid".to_string(),
-                "noexec".to_string(),
-                "nodev".to_string(),
-            ])
-            .build()
-            .unwrap(),
-        MountBuilder::default()
-            .destination("/sys")
-            .typ("sysfs".to_string())
-            .source("sysfs".to_string())
-            .options(vec![
-                "nosuid".to_string(),
-                "noexec".to_string(),
-                "nodev".to_string(),
-                "ro".to_string(),
-            ])
-            .build()
-            .unwrap(),
+        mount("/proc", "proc", "proc", &["nosuid", "noexec", "nodev"]),
+        mount(
+            "/dev",
+            "tmpfs",
+            "tmpfs",
+            &["nosuid", "strictatime", "mode=755", "size=65536k"],
+        ),
+        mount(
+            "/dev/pts",
+            "devpts",
+            "devpts",
+            &[
+                "nosuid",
+                "noexec",
+                "newinstance",
+                "ptmxmode=0666",
+                "mode=0620",
+            ],
+        ),
+        mount(
+            "/dev/shm",
+            "tmpfs",
+            "shm",
+            &["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"],
+        ),
+        mount(
+            "/dev/mqueue",
+            "mqueue",
+            "mqueue",
+            &["nosuid", "noexec", "nodev"],
+        ),
+        mount(
+            "/sys",
+            "sysfs",
+            "sysfs",
+            &["nosuid", "noexec", "nodev", "ro"],
+        ),
     ]
 }
 
@@ -2428,304 +2400,6 @@ mod tests {
         );
     }
 
-    mod resource_config_tests {
-        use super::*;
-
-        #[test]
-        fn test_resource_config_default() {
-            let config = ResourceConfig::default();
-
-            assert!(config.memory.is_none(), "memory should default to None");
-            assert!(
-                config.memory_swap.is_none(),
-                "memory_swap should default to None"
-            );
-            assert!(
-                config.memory_reservation.is_none(),
-                "memory_reservation should default to None"
-            );
-            assert!(
-                config.cpu_shares.is_none(),
-                "cpu_shares should default to None"
-            );
-            assert!(
-                config.cpu_quota.is_none(),
-                "cpu_quota should default to None"
-            );
-            assert!(
-                config.cpu_period.is_none(),
-                "cpu_period should default to None"
-            );
-            assert!(
-                config.cpuset_cpus.is_none(),
-                "cpuset_cpus should default to None"
-            );
-            assert!(
-                config.cpuset_mems.is_none(),
-                "cpuset_mems should default to None"
-            );
-        }
-
-        #[test]
-        fn test_resource_config_with_memory() {
-            let config = ResourceConfig {
-                memory: Some(536870912),             // 512MB
-                memory_swap: Some(1073741824),       // 1GB
-                memory_reservation: Some(268435456), // 256MB
-                ..Default::default()
-            };
-
-            assert_eq!(config.memory, Some(536870912));
-            assert_eq!(config.memory_swap, Some(1073741824));
-            assert_eq!(config.memory_reservation, Some(268435456));
-            assert!(config.cpu_shares.is_none());
-        }
-
-        #[test]
-        fn test_resource_config_with_cpu() {
-            let config = ResourceConfig {
-                cpu_shares: Some(1024),
-                cpu_quota: Some(150000), // 1.5 CPUs with 100000 period
-                cpu_period: Some(100000),
-                cpuset_cpus: Some("0,1".to_string()),
-                cpuset_mems: Some("0".to_string()),
-                ..Default::default()
-            };
-
-            assert_eq!(config.cpu_shares, Some(1024));
-            assert_eq!(config.cpu_quota, Some(150000));
-            assert_eq!(config.cpu_period, Some(100000));
-            assert_eq!(config.cpuset_cpus, Some("0,1".to_string()));
-            assert_eq!(config.cpuset_mems, Some("0".to_string()));
-            assert!(config.memory.is_none());
-        }
-
-        #[test]
-        fn test_resource_config_clone() {
-            let config = ResourceConfig {
-                memory: Some(536870912),
-                cpu_shares: Some(512),
-                ..Default::default()
-            };
-
-            let cloned = config.clone();
-            assert_eq!(config.memory, cloned.memory);
-            assert_eq!(config.cpu_shares, cloned.cpu_shares);
-        }
-
-        #[test]
-        fn test_resource_config_serialization() {
-            let config = ResourceConfig {
-                memory: Some(536870912),
-                memory_swap: Some(-1), // unlimited
-                cpu_shares: Some(1024),
-                cpu_quota: Some(200000),
-                cpu_period: Some(100000),
-                cpuset_cpus: Some("0-3".to_string()),
-                cpuset_mems: Some("0,1".to_string()),
-                memory_reservation: Some(268435456),
-                shm_size: Some(67108864),
-                cgroup_conf: None,
-            };
-
-            let json = serde_json::to_string(&config).expect("Failed to serialize ResourceConfig");
-            let deserialized: ResourceConfig =
-                serde_json::from_str(&json).expect("Failed to deserialize ResourceConfig");
-
-            assert_eq!(config.memory, deserialized.memory);
-            assert_eq!(config.memory_swap, deserialized.memory_swap);
-            assert_eq!(config.memory_reservation, deserialized.memory_reservation);
-            assert_eq!(config.cpu_shares, deserialized.cpu_shares);
-            assert_eq!(config.cpu_quota, deserialized.cpu_quota);
-            assert_eq!(config.cpu_period, deserialized.cpu_period);
-            assert_eq!(config.cpuset_cpus, deserialized.cpuset_cpus);
-            assert_eq!(config.cpuset_mems, deserialized.cpuset_mems);
-        }
-    }
-
-    mod cpu_quota_calculation_tests {
-        // quota = cpus * period
-
-        const DEFAULT_CPU_PERIOD: u64 = 100000;
-
-        fn calculate_cpu_quota(cpus: f64, period: u64) -> i64 {
-            (cpus * period as f64) as i64
-        }
-
-        #[test]
-        fn test_cpu_quota_one_and_half_cpus() {
-            let quota = calculate_cpu_quota(1.5, DEFAULT_CPU_PERIOD);
-            assert_eq!(quota, 150000, "--cpus=1.5 should give quota 150000");
-        }
-
-        #[test]
-        fn test_cpu_quota_two_cpus() {
-            let quota = calculate_cpu_quota(2.0, DEFAULT_CPU_PERIOD);
-            assert_eq!(quota, 200000, "--cpus=2 should give quota 200000");
-        }
-
-        #[test]
-        fn test_cpu_quota_half_cpu() {
-            let quota = calculate_cpu_quota(0.5, DEFAULT_CPU_PERIOD);
-            assert_eq!(quota, 50000, "--cpus=0.5 should give quota 50000");
-        }
-
-        #[test]
-        fn test_cpu_quota_quarter_cpu() {
-            let quota = calculate_cpu_quota(0.25, DEFAULT_CPU_PERIOD);
-            assert_eq!(quota, 25000, "--cpus=0.25 should give quota 25000");
-        }
-
-        #[test]
-        fn test_cpu_quota_four_cpus() {
-            let quota = calculate_cpu_quota(4.0, DEFAULT_CPU_PERIOD);
-            assert_eq!(quota, 400000, "--cpus=4 should give quota 400000");
-        }
-
-        #[test]
-        fn test_cpu_quota_custom_period() {
-            let custom_period = 10000u64;
-            let quota = calculate_cpu_quota(2.0, custom_period);
-            assert_eq!(
-                quota, 20000,
-                "--cpus=2 with period=10000 should give quota 20000"
-            );
-        }
-    }
-
-    mod memory_size_parsing_tests {
-        // suffixes k, m, g, in either case
-
-        fn parse_memory_size(s: &str) -> Option<i64> {
-            let s = s.trim().to_lowercase();
-            let (num_str, multiplier) = if s.ends_with("g") || s.ends_with("gb") {
-                (
-                    s.trim_end_matches("gb").trim_end_matches("g"),
-                    1024i64 * 1024 * 1024,
-                )
-            } else if s.ends_with("m") || s.ends_with("mb") {
-                (
-                    s.trim_end_matches("mb").trim_end_matches("m"),
-                    1024i64 * 1024,
-                )
-            } else if s.ends_with("k") || s.ends_with("kb") {
-                (s.trim_end_matches("kb").trim_end_matches("k"), 1024i64)
-            } else if s.ends_with("b") {
-                (s.trim_end_matches("b"), 1i64)
-            } else {
-                (s.as_str(), 1i64)
-            };
-            let num: i64 = num_str.parse().ok()?;
-            Some(num * multiplier)
-        }
-
-        #[test]
-        fn test_parse_memory_512m() {
-            let result = parse_memory_size("512m");
-            assert_eq!(result, Some(536870912), "512m should equal 536870912 bytes");
-        }
-
-        #[test]
-        fn test_parse_memory_1g() {
-            let result = parse_memory_size("1g");
-            assert_eq!(result, Some(1073741824), "1g should equal 1073741824 bytes");
-        }
-
-        #[test]
-        fn test_parse_memory_1024k() {
-            let result = parse_memory_size("1024k");
-            assert_eq!(
-                result,
-                Some(1048576),
-                "1024k should equal 1048576 bytes (1MB)"
-            );
-        }
-
-        #[test]
-        fn test_parse_memory_case_insensitive_uppercase_m() {
-            let result = parse_memory_size("512M");
-            assert_eq!(
-                result,
-                Some(536870912),
-                "512M (uppercase) should equal 536870912 bytes"
-            );
-        }
-
-        #[test]
-        fn test_parse_memory_case_insensitive_uppercase_g() {
-            let result = parse_memory_size("1G");
-            assert_eq!(
-                result,
-                Some(1073741824),
-                "1G (uppercase) should equal 1073741824 bytes"
-            );
-        }
-
-        #[test]
-        fn test_parse_memory_case_insensitive_uppercase_k() {
-            let result = parse_memory_size("1024K");
-            assert_eq!(
-                result,
-                Some(1048576),
-                "1024K (uppercase) should equal 1048576 bytes"
-            );
-        }
-
-        #[test]
-        fn test_parse_memory_with_gb_suffix() {
-            let result = parse_memory_size("2gb");
-            assert_eq!(
-                result,
-                Some(2 * 1024 * 1024 * 1024),
-                "2gb should equal 2147483648 bytes"
-            );
-        }
-
-        #[test]
-        fn test_parse_memory_with_mb_suffix() {
-            let result = parse_memory_size("256mb");
-            assert_eq!(
-                result,
-                Some(256 * 1024 * 1024),
-                "256mb should equal 268435456 bytes"
-            );
-        }
-
-        #[test]
-        fn test_parse_memory_with_kb_suffix() {
-            let result = parse_memory_size("512kb");
-            assert_eq!(result, Some(512 * 1024), "512kb should equal 524288 bytes");
-        }
-
-        #[test]
-        fn test_parse_memory_bytes_only() {
-            let result = parse_memory_size("1048576");
-            assert_eq!(result, Some(1048576), "1048576 should equal 1048576 bytes");
-        }
-
-        #[test]
-        fn test_parse_memory_with_b_suffix() {
-            let result = parse_memory_size("1024b");
-            assert_eq!(result, Some(1024), "1024b should equal 1024 bytes");
-        }
-
-        #[test]
-        fn test_parse_memory_with_whitespace() {
-            let result = parse_memory_size("  512m  ");
-            assert_eq!(
-                result,
-                Some(536870912),
-                "512m with whitespace should parse correctly"
-            );
-        }
-
-        #[test]
-        fn test_parse_memory_invalid_returns_none() {
-            let result = parse_memory_size("invalid");
-            assert_eq!(result, None, "invalid input should return None");
-        }
-    }
-
     mod oci_spec_resource_tests {
         use super::*;
         use std::path::PathBuf;
@@ -2747,68 +2421,11 @@ mod tests {
                 name: Some("test".to_string()),
                 image: "alpine".to_string(),
                 command: vec!["/bin/sh".to_string()],
-                entrypoint: vec![],
                 working_dir: "/".to_string(),
-                env: vec![],
-                labels: HashMap::new(),
                 hostname: "test".to_string(),
-                runtime: None,
-                runtime_name: None,
                 user: "0".to_string(),
-                group_add: vec![],
-                process_user: None,
-                spec_user: None,
-                umask: None,
-                options: Default::default(),
-                selinux: None,
-                requires: vec![],
-                mounts: vec![],
-                pinned_sources: vec![],
-                read_only_rootfs: false,
-                privileged: false,
-                cap_add: vec![],
-                cap_drop: vec![],
-                cap_ambient: vec![],
-                caps_any_user: false,
-                groups_strict: false,
-                groups_image_first: false,
-                userns_mode: UsernsMode::Host,
-                userns: String::new(),
-                userns_path: None,
-                uid_mappings: vec![],
-                gid_mappings: vec![],
-                tty: false,
-                stdin_open: false,
-                security_opt: SecurityConfig::default(),
-                resources: None,
-                pids_limit: None,
-                oom_score_adj: None,
-                sysctls: HashMap::new(),
                 network_mode: NetworkMode::Bridge(None),
-                networks: vec![],
-                network_namespace_path: None,
-                stop_signal: String::new(),
-                log_driver: String::new(),
-                log_opts: HashMap::new(),
-                timeout: None,
-                stop_timeout: None,
-                healthcheck: None,
-                restart_policy: None,
-                start_error: None,
-                user_error: None,
-                sdnotify: String::new(),
-                cgroups: CgroupsMode::Unset,
-                cgroup_mode: None,
-                no_monitor: false,
-                cgroups_path: None,
-                auto_remove: false,
-                auto_remove_image: false,
-                volatile: false,
-                pid_file: None,
-                conmon_pid_file: None,
-                cid_file: None,
-                rootfs: None,
-                pinned: None,
+                ..Default::default()
             }
         }
 

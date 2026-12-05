@@ -496,13 +496,12 @@ impl ContainerService {
         }
 
         if req.init {
-            use crate::container::{InitConfig, InitManager, InitSystem};
+            use crate::container::{InitConfig, InitSystem};
 
             let init_config = if let Some(ref path) = req.init_path {
                 InitConfig {
                     system: InitSystem::Custom,
                     custom_path: Some(std::path::PathBuf::from(path)),
-                    ..Default::default()
                 }
             } else {
                 InitConfig::default()
@@ -538,8 +537,7 @@ impl ContainerService {
             });
             entrypoint = vec![INIT_TARGET.to_string()];
 
-            let init_manager = InitManager::new(init_config);
-            command = init_manager.build_args(&full_cmd);
+            command = init_config.build_args(&full_cmd);
 
             info!("Using init process: {:?} {:?}", entrypoint, command);
         }

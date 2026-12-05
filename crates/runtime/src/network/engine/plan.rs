@@ -420,7 +420,10 @@ impl ContainerNetworks {
     }
 
     /// The row of the network NAME (or id, or id prefix).
-    async fn row(&self, name: &str) -> NetworkResult<velarx_db::NetworkRecord> {
+    pub(in crate::network) async fn row(
+        &self,
+        name: &str,
+    ) -> NetworkResult<velarx_db::NetworkRecord> {
         match self.db.get_network(name).await {
             Ok(r) => Ok(r),
             Err(velarx_types::DbError::NotFound(_)) => {
@@ -784,11 +787,7 @@ impl ContainerNetworks {
                     ..EtcInfo::default()
                 }
             }
-            // `container:`, `ns:`, `cni:`: the host's resolvers.
-            None | Some(NetworkDriver::Cni) => EtcInfo {
-                keep_host_servers: true,
-                ..EtcInfo::default()
-            },
+            // `container:`, `ns:`, `cni:` and the rest: the host's resolvers.
             _ => EtcInfo {
                 keep_host_servers: true,
                 ..EtcInfo::default()

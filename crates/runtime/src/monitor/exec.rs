@@ -21,6 +21,7 @@ use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
 use rustix::process::Pid;
 
 use super::config::MonitorConfig;
+use super::server::{pipe, set_nonblocking};
 use velarx_wire::monitor::proto::ExecRequest;
 use velarx_wire::monitor::sys;
 
@@ -308,14 +309,6 @@ fn container_rlimits(spec: &Path) -> Vec<(rustix::process::Resource, u64, u64)> 
         .unwrap_or_default()
 }
 
-fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
-    rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(io::Error::from)
-}
-
-fn nonblocking(fd: &OwnedFd) -> io::Result<()> {
-    rustix::fs::fcntl_setfl(fd, rustix::fs::OFlags::NONBLOCK).map_err(io::Error::from)
-}
-
 impl ExecSession {
     /// Start `req` in the container.
     pub fn spawn(
@@ -371,19 +364,19 @@ impl ExecSession {
         let mut out_r = None;
         let mut stdin_w = None;
         let (err_r, err_w) = pipe()?;
-        nonblocking(&err_r)?;
+        set_nonblocking(&err_r)?;
         if req.tty {
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::from(err_w));
         } else {
             let (o_r, o_w) = pipe()?;
-            nonblocking(&o_r)?;
+            set_nonblocking(&o_r)?;
             out_r = Some(o_r);
             cmd.stdout(Stdio::from(o_w)).stderr(Stdio::from(err_w));
             if req.stdin {
                 let (i_r, i_w) = pipe()?;
-                nonblocking(&i_w)?;
+                set_nonblocking(&i_w)?;
                 // (its client writes to it: a bigger buffer, fewer wake-ups
                 // of the command for a fast input)
                 let _ = rustix::pipe::fcntl_setpipe_size(&i_w, STDIN_PIPE);
@@ -623,7 +616,7 @@ impl ExecSession {
         };
         if let Ok(conn) = net::accept_with(&l, SocketFlags::CLOEXEC) {
             if let Some(fd) = super::server::receive_fd(&conn) {
-                if nonblocking(&fd).is_ok() {
+                if set_nonblocking(&fd).is_ok() {
                     self.pty = Some(fd);
                     if let Some((rows, cols)) = self.pending_size.take() {
                         self.resize(rows, cols);
