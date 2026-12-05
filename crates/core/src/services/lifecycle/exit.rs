@@ -111,8 +111,8 @@ impl ContainerService {
 
     /// `monitor_gone` in a task that nobody waits for: what it cannot do is
     /// logged, unless the process closed the store meanwhile (a command that
-    /// ends while the monitor of a container does): the store is empty then,
-    /// and there is nothing left to look after.
+    /// ends while the monitor of a container does): every call is refused
+    /// then, and there is nothing left to look after.
     pub(super) async fn look_after_monitor_gone(self: &Arc<Self>, id: &str) {
         if let Err(e) = self.monitor_gone(id).await {
             if self.db.is_closed() {

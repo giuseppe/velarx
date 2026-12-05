@@ -920,6 +920,30 @@ async fn test_the_service_leaves_a_container_its_starter_removed() {
     adopting.await.unwrap().unwrap();
 }
 
+/// A service that ends while it looks after the containers (the store is
+/// closed under it) stops without a fault: it did not look at an empty
+/// store, and there is nothing to tell.
+#[tokio::test]
+async fn test_the_adoption_ends_quietly_when_the_store_is_closed() {
+    // (a store in a file: it is the one that the close replaces by an
+    // empty database)
+    let tmp = tempfile::tempdir().unwrap();
+    let db = velarx_db::Database::open(tmp.path().join("db.sqlite"))
+        .await
+        .unwrap();
+    let e = super::common::env_on(
+        db,
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        None,
+    )
+    .await;
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    e.db.close().await.unwrap();
+    with.containers.adopt_containers().await.unwrap();
+}
+
 /// A rename to the name of another container is refused with podman's
 /// words, not those of the index of SQLite.
 #[tokio::test]

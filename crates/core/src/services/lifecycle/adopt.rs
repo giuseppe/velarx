@@ -12,6 +12,16 @@ impl ContainerService {
     /// The service starts: observe the monitors that outlived the previous
     /// one, and look after the containers that ended without a word.
     pub async fn adopt_containers(self: &Arc<Self>) -> ContainerResult<()> {
+        let adopted = self.adopt_all().await;
+        // (the process ends: the store is closed, nothing is left to look
+        // after, and what failed is not a fault)
+        if self.db.is_closed() {
+            return Ok(());
+        }
+        adopted
+    }
+
+    async fn adopt_all(self: &Arc<Self>) -> ContainerResult<()> {
         let containers = self.db.list_containers(true).await?;
         // (one container that cannot be looked after does not keep the
         // others from being adopted: its error is told, the first given back)

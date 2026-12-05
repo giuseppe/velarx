@@ -162,9 +162,9 @@ pub struct Conn {
     /// Whether it has a log to write back (not a database in memory, nor
     /// a read-only store opened immutable)
     file: bool,
-    /// Whether it was closed (`close_connection`): what it answers from
-    /// then on is the empty database that took its place
-    closed: std::sync::atomic::AtomicBool,
+    /// Whether it was closed (`close_connection`): every call fails from
+    /// then on (the empty database that took its place is not the store)
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Conn {
@@ -173,7 +173,7 @@ impl Conn {
             conn: Some(conn),
             changes: changes.map(Arc::new),
             file,
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -193,11 +193,24 @@ impl Conn {
         R: Send + 'static,
     {
         let connection = self.raw();
+        // (checked on the thread of the connection, after the close that
+        // set it: a call queued behind the close finds it set)
+        let closed = self.closed.clone();
         let Some(changes) = self.changes.clone() else {
-            return connection.call(function).await;
+            return connection
+                .call(move |conn| {
+                    if closed.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(tokio_rusqlite::Error::ConnectionClosed);
+                    }
+                    function(conn)
+                })
+                .await;
         };
         connection
             .call(move |conn| {
+                if closed.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(tokio_rusqlite::Error::ConnectionClosed);
+                }
                 let before = conn.total_changes();
                 volatile::call_begins();
                 let result = function(conn);
@@ -550,8 +563,8 @@ impl Database {
     }
 
     /// Whether the database was closed, at the end of the process: a task
-    /// that still runs finds it empty, and what it cannot read is not a
-    /// fault of the store.
+    /// that still runs finds every call refused, which is not a fault of
+    /// the store.
     pub fn is_closed(&self) -> bool {
         self.conn.closed.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -3742,8 +3755,9 @@ mod tests {
         assert!(matches!(e, DbError::Sqlite(_)), "{e}");
     }
 
-    /// A task that still runs when the process closes the store finds it
-    /// empty: the database says that it was closed, so that the task can
+    /// A task that still runs when the process closes the store is refused,
+    /// and does not read the empty database that took the place of the
+    /// store: the database says that it was closed, so that the task can
     /// tell that from a fault.
     #[tokio::test]
     async fn a_closed_database_says_so() {
@@ -3754,6 +3768,8 @@ mod tests {
         assert!(db.is_closed());
         // (the clones of the handle are closed with it)
         assert!(db.clone().is_closed());
+        let err = db.get_container_ext("x").await.unwrap_err().to_string();
+        assert!(!err.contains("no such table"), "{err}");
         assert!(db.list_containers(true).await.is_err());
     }
 
