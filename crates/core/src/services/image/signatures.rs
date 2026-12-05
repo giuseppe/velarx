@@ -46,7 +46,7 @@ async fn accepted_blocking(
     manifest: Vec<u8>,
     signatures: Vec<Signature>,
 ) -> ImageResult<Vec<usize>> {
-    let job = tokio::task::spawn_blocking(move || {
+    verify_on_thread(move || {
         evaluate::accepted(
             mode,
             &requirements,
@@ -57,8 +57,16 @@ async fn accepted_blocking(
             },
             now(),
         )
-    });
-    match tokio::time::timeout(VERIFY_TIMEOUT, job).await {
+    })
+    .await
+}
+
+/// Run the verification `job` on a blocking thread, in VERIFY_TIMEOUT at
+/// most.
+async fn verify_on_thread<T: Send + 'static>(
+    job: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> ImageResult<T> {
+    match tokio::time::timeout(VERIFY_TIMEOUT, tokio::task::spawn_blocking(job)).await {
         Err(_) => Err(rejected("the verification of the signatures took too long")),
         Ok(Err(e)) => Err(ImageError::Storage(e.to_string())),
         Ok(Ok(result)) => result.map_err(rejected),
@@ -73,14 +81,7 @@ async fn newest_blocking(
     reference: DockerRef,
     records: Vec<name::Record>,
 ) -> ImageResult<Option<name::Named>> {
-    let job = tokio::task::spawn_blocking(move || {
-        name::newest(&requirements, &reference, records, now())
-    });
-    match tokio::time::timeout(VERIFY_TIMEOUT, job).await {
-        Err(_) => Err(rejected("the verification of the signatures took too long")),
-        Ok(Err(e)) => Err(ImageError::Storage(e.to_string())),
-        Ok(Ok(result)) => result.map_err(rejected),
-    }
+    verify_on_thread(move || name::newest(&requirements, &reference, records, now())).await
 }
 
 /// Whether the image of `record` is one that `platform` accepts: a record

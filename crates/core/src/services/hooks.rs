@@ -219,53 +219,30 @@ impl When {
         command: Option<&str>,
         has_bind_mounts: bool,
     ) -> bool {
-        let mut matches = 0;
-        if let Some(always) = self.always {
-            if always {
-                if self.or {
-                    return true;
-                }
-                matches += 1;
-            } else if !self.or {
-                return false;
+        // (each condition that is set, in turn: whether it holds; a command
+        // is a condition like the others, so with the other ones all must
+        // hold, and a container with no command matches none)
+        let conditions =
+            self.always
+                .into_iter()
+                .chain(self.has_bind_mounts.map(|want| want && has_bind_mounts))
+                .chain(self.annotations.iter().map(|(k, v)| {
+                    annotations
+                        .iter()
+                        .any(|(ak, av)| k.is_match(ak) && v.is_match(av))
+                }))
+                .chain((!self.commands.is_empty()).then(|| {
+                    command.is_some_and(|cmd| self.commands.iter().any(|c| c.is_match(cmd)))
+                }));
+        let mut any = false;
+        for holds in conditions {
+            // (one that holds settles `or`, one that fails settles `and`)
+            if holds == self.or {
+                return holds;
             }
+            any = true;
         }
-        if let Some(want) = self.has_bind_mounts {
-            if want && has_bind_mounts {
-                if self.or {
-                    return true;
-                }
-                matches += 1;
-            } else if !self.or {
-                return false;
-            }
-        }
-        for (k, v) in &self.annotations {
-            let hit = annotations
-                .iter()
-                .any(|(ak, av)| k.is_match(ak) && v.is_match(av));
-            if hit {
-                if self.or {
-                    return true;
-                }
-                matches += 1;
-            } else if !self.or {
-                return false;
-            }
-        }
-        if !self.commands.is_empty() {
-            // (a condition like the others: with the other ones all must
-            // hold, and a container with no command matches none)
-            if command.is_some_and(|cmd| self.commands.iter().any(|c| c.is_match(cmd))) {
-                if self.or {
-                    return true;
-                }
-                matches += 1;
-            } else if !self.or {
-                return false;
-            }
-        }
-        matches > 0
+        !self.or && any
     }
 }
 
@@ -585,6 +562,62 @@ mod tests {
         for bad in [r"\pL", r"(?<=a)b", "(", "a{2,1}", "[z-a]"] {
             let e = hook(bad).err().unwrap();
             assert!(e.starts_with(&format!("invalid command {bad:?}: ")), "{e}");
+        }
+    }
+
+    /// Every combination of conditions, all of them (`or` false) or any of
+    /// them (`or` true): with all, each one set must hold and one must be
+    /// set; with any, one set must hold.  A container with no command holds
+    /// no command condition, and one with no bind mounts no such condition.
+    #[test]
+    fn the_conditions_of_a_hook_are_all_or_any() {
+        let ann: HashMap<String, String> = [("a".to_string(), "1".to_string())].into();
+        for or in [false, true] {
+            for always in [None, Some(false), Some(true)] {
+                for binds in [None, Some(false), Some(true)] {
+                    for annotations in 0..=2 {
+                        for hook_commands in [false, true] {
+                            for cmd in [None, Some("run"), Some("x")] {
+                                for has in [false, true] {
+                                    // (each condition that is set, and whether it holds;
+                                    // an annotation condition holds when its key is `a`)
+                                    let mut results: Vec<bool> = Vec::new();
+                                    results.extend(always);
+                                    results.extend(binds.map(|w| w && has));
+                                    let mut when = When {
+                                        always,
+                                        has_bind_mounts: binds,
+                                        or,
+                                        ..When::default()
+                                    };
+                                    for i in 0..annotations {
+                                        let key = if i == 0 { "^a$" } else { "^z$" };
+                                        when.annotations.push((
+                                            regex("k", key).unwrap(),
+                                            regex("v", "^1$").unwrap(),
+                                        ));
+                                        results.push(i == 0);
+                                    }
+                                    if hook_commands {
+                                        when.commands.push(regex("c", "^run$").unwrap());
+                                        results.push(cmd == Some("run"));
+                                    }
+                                    let want = if or {
+                                        results.iter().any(|r| *r)
+                                    } else {
+                                        !results.is_empty() && results.iter().all(|r| *r)
+                                    };
+                                    assert_eq!(
+                                        when.matches(&ann, cmd, has),
+                                        want,
+                                        "{or} {always:?} {binds:?} {annotations} {hook_commands} {cmd:?} {has}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
