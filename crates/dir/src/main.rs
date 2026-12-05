@@ -266,10 +266,9 @@ fn try_push_confinement(
     Ok(())
 }
 
-/// What confines the origin of `scheme` to its target `target`: the runtime's
-/// files, the directory (for a layout, read), and the staging.
+/// What confines the origin to its target `target`: the runtime's files, the
+/// directory (for a layout, read), and the staging.
 fn origin_reach(
-    _scheme: velarx_content::origin::PathScheme,
     target: &std::os::fd::OwnedFd,
     staging: &Arc<std::os::fd::OwnedFd>,
 ) -> anyhow::Result<velarx_sandbox::fetch::Reach> {
@@ -293,23 +292,23 @@ fn serve_origin(args: &Args, startup: &velarx_sys::fd::Startup) -> anyhow::Resul
     let staging = Arc::new(args.adopt(startup, "staging", args.staging)?);
     if let Some(scheme) = &args.self_test {
         // (the test hook: the origin of the scheme is the descriptor 5)
-        let scheme = PathScheme::of(scheme.trim_end_matches(':')).ok_or_else(|| {
+        PathScheme::of(scheme.trim_end_matches(':')).ok_or_else(|| {
             anyhow::anyhow!(
                 "--self-test needs a scheme: oci, dir, oci-archive, docker-archive, docker-daemon, rootfs or archive"
             )
         })?;
         let target = args.adopt(startup, "target", Some(5))?;
         startup.close_range(3, u32::MAX);
-        return try_origin_confinement(scheme, target, staging);
+        return try_origin_confinement(target, staging);
     }
     let started = args.start(startup)?;
     velarx_base::hardening::limit_file_size(started.settings.max_file_bytes)?;
     let origin = velarx_content::dir_origin::DirOrigin::new(
         Box::new({
             let staging = staging.clone();
-            move |scheme, target| {
+            move |_, target| {
                 let target = rustix::io::dup(target).map_err(|e| e.to_string())?;
-                let reach = origin_reach(scheme, &target, &staging).map_err(|e| e.to_string())?;
+                let reach = origin_reach(&target, &staging).map_err(|e| e.to_string())?;
                 velarx_sandbox::fetch::enter(&reach, velarx_sandbox::fetch::Role::Dir)
                     .map(|_| ())
                     .map_err(|e| format!("the directory origin cannot confine itself: {e}"))
@@ -330,11 +329,10 @@ fn serve_origin(args: &Args, startup: &velarx_sys::fd::Startup) -> anyhow::Resul
 /// path on descriptor 5 with the staging, try what that allows and refuses
 /// and print the results as JSON `[[what, as it should be], ...]`.
 fn try_origin_confinement(
-    scheme: velarx_content::origin::PathScheme,
     target: std::os::fd::OwnedFd,
     staging: Arc<std::os::fd::OwnedFd>,
 ) -> anyhow::Result<()> {
-    let reach = origin_reach(scheme, &target, &staging)?;
+    let reach = origin_reach(&target, &staging)?;
     let socket = velarx_sys::fd::proc_path(&*staging).join(velarx_sandbox::fetch::PROBE_SOCKET);
     let listener = std::os::unix::net::UnixListener::bind(&socket)?;
     velarx_sandbox::fetch::enter(&reach, velarx_sandbox::fetch::Role::Dir)

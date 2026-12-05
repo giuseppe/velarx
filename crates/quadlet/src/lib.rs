@@ -128,7 +128,11 @@ impl Kind {
     }
 
     /// The states of the units, from one `systemctl show`.
-    fn states(self, units: &[&String]) -> Result<HashMap<String, String>> {
+    fn states<'a>(
+        self,
+        units: impl IntoIterator<Item = &'a String>,
+    ) -> Result<HashMap<String, String>> {
+        let units: Vec<&String> = units.into_iter().collect();
         if units.is_empty() {
             return Ok(HashMap::new());
         }
@@ -227,12 +231,7 @@ pub fn list(kind: Kind) -> Result<Vec<Entry>> {
             state: None,
         })
         .collect();
-    let mut states = kind.states(
-        &entries
-            .iter()
-            .filter_map(|e| e.unit.as_ref())
-            .collect::<Vec<_>>(),
-    )?;
+    let mut states = kind.states(entries.iter().filter_map(|e| e.unit.as_ref()))?;
     for entry in &mut entries {
         entry.state = entry.unit.as_ref().and_then(|u| states.remove(u));
     }
@@ -281,12 +280,7 @@ pub fn rm(kind: Kind, names: &[String], force: bool, reload: bool) -> Result<()>
         );
         targets.push((path.clone(), units.remove(&path)));
     }
-    let active = kind.states(
-        &targets
-            .iter()
-            .filter_map(|t| t.1.as_ref())
-            .collect::<Vec<_>>(),
-    )?;
+    let active = kind.states(targets.iter().filter_map(|t| t.1.as_ref()))?;
     for unit in targets.iter().filter_map(|t| t.1.as_ref()) {
         if matches!(
             active.get(unit).map(String::as_str),

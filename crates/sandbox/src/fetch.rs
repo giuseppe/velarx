@@ -65,8 +65,8 @@ use std::path::{Path, PathBuf};
 use velarx_storage::{FS_IOC_ENABLE_VERITY, FS_IOC_MEASURE_VERITY};
 use velarx_sys::allow::{self, Allow};
 
-/// The user a worker of a root process becomes.
-const NOBODY: u64 = 65534;
+/// The user a worker of a root process becomes, as a seccomp argument.
+const NOBODY: u64 = crate::NOBODY as u64;
 
 /// The Landlock ABI the front needs: every right of its ruleset is of it or
 /// older.

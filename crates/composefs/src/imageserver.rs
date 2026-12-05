@@ -203,7 +203,7 @@ fn io_err(e: impl std::fmt::Display) -> io::Error {
 
 /// The mode of the files the FUSE file system opens: `verity` of the
 /// overlay, strictly where every file must be checked (`require`).
-pub(crate) fn fuse_verity(verity: &str, require: bool) -> VerityMode {
+fn fuse_verity(verity: &str, require: bool) -> VerityMode {
     match (require, verity) {
         (true, _) | (false, "require") => VerityMode::Require,
         (false, "on") => VerityMode::On,
@@ -213,27 +213,12 @@ pub(crate) fn fuse_verity(verity: &str, require: bool) -> VerityMode {
 
 /// The checks of the FUSE file system on the files it opens, for the mounts
 /// made from now on.
-pub(crate) fn set_verity(mounts: &ImageMounts, verity: &str, require: bool, enforce: bool) {
+fn set_verity(mounts: &ImageMounts, verity: &str, require: bool, enforce: bool) {
     let verity = Verity::new(Default::default(), fuse_verity(verity, require || enforce));
     mounts.set_verity(Arc::new(match enforce {
         true => verity.enforced(),
         false => verity,
     }));
-}
-
-/// The layers of the checked and open images `files` (the lowest first,
-/// each with the name it is shown by in an error).
-pub(crate) fn layers_of(
-    files: Vec<(File, PathBuf)>,
-    indexes: Option<Vec<velarx_fuse::erofs_tree::Index>>,
-    userxattr: bool,
-    stubs: Stubs,
-) -> io::Result<Layers> {
-    let layers = files
-        .into_iter()
-        .map(|(file, name)| Layer::of_checked_file(file, &name))
-        .collect::<io::Result<Vec<_>>>()?;
-    Ok(Layers::new(layers, indexes, userxattr, stubs))
 }
 
 /// The process that runs the server for the descriptor 0 of this process
@@ -564,7 +549,11 @@ fn serve(request: &Request, images: Vec<(File, PathBuf)>, given: &Given) -> io::
                 .collect::<io::Result<Vec<_>>>()?,
         );
     }
-    let tree = layers_of(images, indexes, request.userxattr, stubs)?;
+    let layers = images
+        .into_iter()
+        .map(|(file, name)| Layer::of_checked_file(file, &name))
+        .collect::<io::Result<Vec<_>>>()?;
+    let tree = Layers::new(layers, indexes, request.userxattr, stubs);
     let mount = mounts
         .mount_tree_detached(
             Arc::new(tree),

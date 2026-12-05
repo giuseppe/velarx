@@ -305,7 +305,7 @@ pub fn has_userns() -> bool {
 }
 
 /// The user a worker of a root daemon runs as.
-const NOBODY: u32 = 65534;
+pub(crate) const NOBODY: u32 = 65534;
 
 fn userns_inode() -> u64 {
     use std::os::unix::fs::MetadataExt;
