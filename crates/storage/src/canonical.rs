@@ -114,7 +114,7 @@ pub(crate) const MAX_XATTR_VALUE: usize = 65536;
 /// The most bytes of the PAX records of one entry, the most xattrs of an
 /// entry and the longest path or link target: what the tar reader of a pull
 /// takes, so that every canonical tar can be pulled whole.
-pub const MAX_PAX_DATA: u64 = 1 << 20;
+pub(crate) const MAX_PAX_DATA: u64 = 1 << 20;
 pub(crate) const MAX_XATTRS: usize = 1024;
 pub(crate) const MAX_PATH: usize = 4096;
 /// The most entries of a layer, as many as a pull takes.

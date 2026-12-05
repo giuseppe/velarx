@@ -4,12 +4,6 @@
 //! This module implements fs-verity for files stored in the file store.
 //! fs-verity provides transparent integrity protection using Merkle trees,
 //! ensuring that any tampering with file contents is detected at read time.
-//!
-//! Features:
-//! - Enable fs-verity on files after they are stored
-//! - Verify fs-verity status of existing files
-//! - Measure fs-verity digest for stored files
-//! - Support for both SHA-256 and SHA-512 hash algorithms
 
 use std::fs::File;
 use std::io::{self};
@@ -398,7 +392,7 @@ pub fn probe_algorithm(dir: &Path, alg: Algorithm, required: bool) -> Result<(),
 /// The longest [`FsVerityManager::enable_file`] waits for the other writers
 /// of a file to close it: an upper bound (a process that forked while the
 /// file was open for writing holds it until it executes).
-pub const WRITERS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const WRITERS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The wait for the other writers of a file, which keep the kernel from
 /// enabling fs-verity (ETXTBSY) until they close it: a process that forked
@@ -413,7 +407,7 @@ pub const WRITERS_WAIT: std::time::Duration = std::time::Duration::from_secs(60)
 /// that ends it.  The watch is made after the close of the writer of the
 /// caller ([`Writers::new`]), so it can miss a release that started before
 /// it: the wait ends at the deadline then, an error.
-pub struct Writers {
+pub(crate) struct Writers {
     watch: Option<velarx_sys::watch::Watch>,
     released: bool,
     deadline: std::time::Instant,
@@ -422,7 +416,7 @@ pub struct Writers {
 impl Writers {
     /// The writers of a file whose own writer is closed already: the event
     /// is watched at the first refusal.
-    pub fn new(deadline: std::time::Instant) -> Self {
+    pub(crate) fn new(deadline: std::time::Instant) -> Self {
         Self {
             watch: None,
             released: false,
@@ -519,7 +513,12 @@ impl FsVerityManager {
 
     /// [`Self::enable_file`], waiting for the other writers of the file
     /// with `writers` (see [`Writers`]).
-    pub fn enable_file_by(&self, file: &File, name: &Path, writers: Writers) -> FsVerityResult<()> {
+    pub(crate) fn enable_file_by(
+        &self,
+        file: &File,
+        name: &Path,
+        writers: Writers,
+    ) -> FsVerityResult<()> {
         self.enable_keeping_mode(file, name, writers)?;
         // its content cannot change now; its mode says so too
         let mut perms = file.metadata()?.permissions();
@@ -530,18 +529,17 @@ impl FsVerityManager {
         Ok(())
     }
 
-    /// [`Self::enable_file`] without the change of mode that follows it, as
-    /// [`Self::enable_keeping_mode`].
+    /// [`Self::enable_file`] without the change of mode that follows it:
+    /// for a process that cannot change the mode of a file (a fetcher, whose
+    /// seccomp filter has no `fchmod`: the engine makes the file read-only
+    /// when it takes it).
     pub fn enable_file_keeping_mode(&self, file: &File, name: &Path) -> FsVerityResult<()> {
         let deadline = std::time::Instant::now() + WRITERS_WAIT;
         self.enable_keeping_mode(file, name, Writers::new(deadline))
     }
 
-    /// [`Self::enable_file_by`] without the change of mode that follows it:
-    /// for a process that cannot change the mode of a file (a fetcher, whose
-    /// seccomp filter has no `fchmod`: the engine makes the file read-only
-    /// when it takes it).
-    pub fn enable_keeping_mode(
+    /// [`Self::enable_file_by`] without the change of mode that follows it.
+    pub(crate) fn enable_keeping_mode(
         &self,
         file: &File,
         path: &Path,

@@ -87,6 +87,19 @@ impl Object {
     }
 }
 
+/// What the tests of a store count, and the barrier they make fail.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct Counters {
+    barriers: std::sync::atomic::AtomicUsize,
+    /// The number (from 1) of the barrier that fails, 0: none
+    failing_barrier: std::sync::atomic::AtomicUsize,
+    /// The bytes of files a commit read to hash them
+    hashed: std::sync::atomic::AtomicU64,
+    /// The bytes of files a commit wrote to a copy
+    copied: std::sync::atomic::AtomicU64,
+}
+
 /// FileStore stores files, each once, named by its fs-verity digest (SHA-256
 /// or SHA-512, blocks of 4096 bytes: its id, `fsverity-sha256-12:HEX` or
 /// `fsverity-sha512-12:HEX`), at `{root}/xx/yyyy...`, the layout of the
@@ -104,17 +117,9 @@ pub struct FileStore {
     verity: crate::VerityMode,
     /// Whether its file system gives files fs-verity, once known.
     gives_verity: std::sync::OnceLock<bool>,
+    /// What tests count and make fail.
     #[cfg(any(test, feature = "test-support"))]
-    barriers: std::sync::atomic::AtomicUsize,
-    /// The number (from 1) of the barrier that fails, 0: none
-    #[cfg(any(test, feature = "test-support"))]
-    failing_barrier: std::sync::atomic::AtomicUsize,
-    /// The bytes of files a commit read to hash them (tests count them)
-    #[cfg(any(test, feature = "test-support"))]
-    hashed: std::sync::atomic::AtomicU64,
-    /// The bytes of files a commit wrote to a copy (tests count them)
-    #[cfg(any(test, feature = "test-support"))]
-    copied: std::sync::atomic::AtomicU64,
+    counters: Counters,
 }
 
 impl FileStore {
@@ -134,13 +139,7 @@ impl FileStore {
             verity: crate::VerityMode::Off,
             gives_verity: std::sync::OnceLock::new(),
             #[cfg(any(test, feature = "test-support"))]
-            barriers: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(any(test, feature = "test-support"))]
-            failing_barrier: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(any(test, feature = "test-support"))]
-            hashed: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(any(test, feature = "test-support"))]
-            copied: std::sync::atomic::AtomicU64::new(0),
+            counters: Counters::default(),
         })
     }
 
@@ -153,10 +152,12 @@ impl FileStore {
                 #[cfg(any(test, feature = "test-support"))]
                 {
                     let number = 1 + self
+                        .counters
                         .barriers
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if number
                         == self
+                            .counters
                             .failing_barrier
                             .load(std::sync::atomic::Ordering::Relaxed)
                     {
@@ -187,7 +188,8 @@ impl FileStore {
     /// fail with an I/O error, as a `syncfs` of a disk that fails does.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_barrier(&self, number: usize) {
-        self.failing_barrier
+        self.counters
+            .failing_barrier
             .store(number, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -195,7 +197,8 @@ impl FileStore {
     /// a file is read once).
     pub fn note_hashed(&self, bytes: usize) {
         #[cfg(any(test, feature = "test-support"))]
-        self.hashed
+        self.counters
+            .hashed
             .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = bytes;
@@ -204,7 +207,8 @@ impl FileStore {
     /// A commit wrote `bytes` of a file to a copy (counted in tests only).
     pub fn note_copied(&self, bytes: usize) {
         #[cfg(any(test, feature = "test-support"))]
-        self.copied
+        self.counters
+            .copied
             .fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(any(test, feature = "test-support")))]
         let _ = bytes;
@@ -213,18 +217,24 @@ impl FileStore {
     /// The bytes of files the commits of this store wrote to copies.
     #[cfg(any(test, feature = "test-support"))]
     pub fn copied(&self) -> u64 {
-        self.copied.load(std::sync::atomic::Ordering::Relaxed)
+        self.counters
+            .copied
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The bytes of files the commits of this store read to hash them.
     #[cfg(any(test, feature = "test-support"))]
     pub fn hashed(&self) -> u64 {
-        self.hashed.load(std::sync::atomic::Ordering::Relaxed)
+        self.counters
+            .hashed
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn barriers(&self) -> usize {
-        self.barriers.load(std::sync::atomic::Ordering::Relaxed)
+        self.counters
+            .barriers
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The store, with the durability `sync` asks for.
@@ -262,8 +272,9 @@ impl FileStore {
         self.more.get().map_or(&[], Vec::as_slice)
     }
 
-    /// Where a file is: this store, or a read-only store.
-    fn locate(&self, id: &str) -> Option<PathBuf> {
+    /// The path of the file `id`, if it exists (in this store or in a
+    /// read-only one: never to be written)
+    pub fn get_path(&self, id: &str) -> Option<PathBuf> {
         let rel = Object::new(id, false)?.rel();
         let path = self.root.join(&rel);
         if path.exists() {
@@ -342,18 +353,12 @@ impl FileStore {
         if self.additional().is_empty() || self.contains_local(id) {
             return None;
         }
-        self.locate(id)
+        self.get_path(id)
     }
 
     /// Whether this store or a read-only one has the file `id`.
     pub fn contains(&self, id: &str) -> bool {
-        self.locate(id).is_some()
-    }
-
-    /// The path of the file `id`, if it exists (in this store or in a
-    /// read-only one: never to be written)
-    pub fn get_path(&self, id: &str) -> Option<PathBuf> {
-        self.locate(id)
+        self.get_path(id).is_some()
     }
 
     /// Open the file `id` for whoever serves its content under enforced
@@ -460,7 +465,7 @@ impl FileStore {
     /// Read the file `id`.
     pub fn get(&self, id: &str) -> StoreResult<Vec<u8>> {
         let path = self
-            .locate(id)
+            .get_path(id)
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
         let mut file = File::open(&path)?;
         let mut data = Vec::new();
@@ -471,7 +476,7 @@ impl FileStore {
     /// The size of the file `id`.
     pub fn size(&self, id: &str) -> StoreResult<u64> {
         let path = self
-            .locate(id)
+            .get_path(id)
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
         Ok(fs::metadata(&path)?.len())
     }

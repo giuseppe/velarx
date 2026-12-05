@@ -352,52 +352,24 @@ mod tests {
         assert_eq!(entry.chunk_digest, Some("sha256:chunk123".to_string()));
     }
 
-    /// Test symlink entry with linkName field
+    /// A symlink and a hardlink entry carry the name they point at in
+    /// `linkName`.
     #[test]
-    fn test_symlink_entry() {
-        let toc_json = r#"{
-            "version": 1,
-            "entries": [
-                {
-                    "type": "symlink",
-                    "name": "/usr/bin/python",
-                    "linkName": "/usr/bin/python3",
-                    "mode": 511,
-                    "uid": 0,
-                    "gid": 0
-                }
-            ]
-        }"#;
-
-        let toc: Toc = serde_json::from_str(toc_json).unwrap();
-        let entry = &toc.entries[0];
-        assert_eq!(entry.entry_type, TocEntryType::Symlink);
-        assert_eq!(entry.name, "/usr/bin/python");
-        assert_eq!(entry.link_name, Some("/usr/bin/python3".to_string()));
-    }
-
-    /// Test hardlink entry with linkName field
-    #[test]
-    fn test_hardlink_entry() {
-        let toc_json = r#"{
-            "version": 1,
-            "entries": [
-                {
-                    "type": "hardlink",
-                    "name": "/usr/bin/link",
-                    "linkName": "/usr/bin/original",
-                    "mode": 493,
-                    "uid": 0,
-                    "gid": 0
-                }
-            ]
-        }"#;
-
-        let toc: Toc = serde_json::from_str(toc_json).unwrap();
-        let entry = &toc.entries[0];
-        assert_eq!(entry.entry_type, TocEntryType::Hardlink);
-        assert_eq!(entry.name, "/usr/bin/link");
-        assert_eq!(entry.link_name, Some("/usr/bin/original".to_string()));
+    fn test_link_entries() {
+        for (kind, expected, target) in [
+            ("symlink", TocEntryType::Symlink, "/usr/bin/python3"),
+            ("hardlink", TocEntryType::Hardlink, "/usr/bin/original"),
+        ] {
+            let toc_json = format!(
+                r#"{{"version": 1, "entries": [{{"type": "{kind}", "name": "/usr/bin/link",
+                    "linkName": "{target}", "mode": 511, "uid": 0, "gid": 0}}]}}"#
+            );
+            let toc: Toc = serde_json::from_str(&toc_json).unwrap();
+            let entry = &toc.entries[0];
+            assert_eq!(entry.entry_type, expected);
+            assert_eq!(entry.name, "/usr/bin/link");
+            assert_eq!(entry.link_name.as_deref(), Some(target));
+        }
     }
 
     /// Test device entries with devMajor/devMinor
@@ -597,27 +569,15 @@ mod tests {
         let original = Toc {
             version: 1,
             entries: vec![TocEntry {
-                name: "/test/file".to_string(),
-                entry_type: TocEntryType::Reg,
                 mode: 0o644,
                 uid: 1000,
                 gid: 1000,
                 size: 1234,
                 digest: Some("sha256:abc".to_string()),
-                fsverity: None,
                 offset: 100,
                 end_offset: 1334,
-                chunk_digest: None,
-                chunk_size: 0,
-                chunk_offset: 0,
-                chunk_type: None,
-                link_name: None,
                 mod_time: Some("2024-01-15T10:30:00Z".to_string()),
-                access_time: None,
-                change_time: None,
-                dev_major: None,
-                dev_minor: None,
-                xattrs: HashMap::new(),
+                ..TocEntry::new("/test/file", TocEntryType::Reg)
             }],
             tar_split_digest: Some("sha256:tarsplit".to_string()),
         };
@@ -702,27 +662,11 @@ mod tests {
     #[test]
     fn test_chunk_type_omit_empty() {
         let entry = TocEntry {
-            name: "test".to_string(),
-            entry_type: TocEntryType::Reg,
             mode: 0o644,
-            uid: 0,
-            gid: 0,
             size: 100,
-            digest: None,
-            fsverity: None,
-            offset: 0,
             end_offset: 100,
-            chunk_digest: None,
             chunk_size: 100,
-            chunk_offset: 0,
-            chunk_type: None, // Should not appear in JSON
-            link_name: None,
-            mod_time: None,
-            access_time: None,
-            change_time: None,
-            dev_major: None,
-            dev_minor: None,
-            xattrs: HashMap::new(),
+            ..TocEntry::new("test", TocEntryType::Reg)
         };
 
         let json = serde_json::to_string(&entry).unwrap();
