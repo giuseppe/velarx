@@ -232,8 +232,7 @@ impl Task {
             match mail {
                 Mail::Add(held) => {
                     let containers = self.service.containers_use(&held.id).await;
-                    let pull = self.next_pull;
-                    self.next_pull += 1;
+                    let pull = take_id(&mut self.next_pull);
                     self.pulls.insert(pull, *held);
                     let containers = containers.unwrap_or_default();
                     self.feed(Event::Added { pull, containers }, None);
@@ -414,8 +413,7 @@ impl Task {
                 part.or_insert_with(|| (plan.clone(), at));
             }
             for (at, group) in plan.groups.iter().enumerate() {
-                let id = self.next_group;
-                self.next_group += 1;
+                let id = take_id(&mut self.next_group);
                 let needed_by = group.needed_by.iter().map(|&l| layers[l]).collect();
                 groups.push(GroupFact { id, needed_by });
                 self.parts.insert(Work::Group(id), (plan.clone(), at));
@@ -792,6 +790,18 @@ impl ImageService {
             None => false,
         }
     }
+}
+
+/// The next id of a counter of pulls or groups.  The ids name them for
+/// as long as the process lives and a release build does not check
+/// overflow: a wrapped counter would give two live pulls one id, so the
+/// process stops first.
+fn take_id(next: &mut u32) -> u32 {
+    let id = *next;
+    *next = id
+        .checked_add(1)
+        .expect("the ids of the pulls and groups ran out");
+    id
 }
 
 /// What an error is to the completion: the class it is mapped to, once.
