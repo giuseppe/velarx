@@ -75,16 +75,8 @@ pub async fn serve(conn: Conn, handler: Arc<dyn Handler>) -> ServeError {
         let (header, payload) = match reader.recv().await {
             Ok(Incoming::Message { header, payload }) => (header, payload),
             Ok(Incoming::Oversize(h)) => {
-                let status = Status::new(
-                    Code::ResourceExhausted,
-                    format!(
-                        "message length {} exceed maximum message size of {}",
-                        h.len,
-                        framing::MAX_MESSAGE
-                    ),
-                );
                 if h.kind == framing::KIND_REQUEST && h.from_client() {
-                    let _ = reply(&writer, h.stream, Err(status)).await;
+                    reply(&writer, h.stream, Err(too_large(h.len as usize))).await;
                 }
                 continue;
             }
@@ -110,33 +102,33 @@ pub async fn serve(conn: Conn, handler: Arc<dyn Handler>) -> ServeError {
         };
         if full {
             let status = Status::new(Code::ResourceExhausted, "too many calls at a time");
-            let _ = reply(&writer, header.stream, Err(status)).await;
+            reply(&writer, header.stream, Err(status)).await;
             continue;
         }
         if !fresh {
             return ServeError::Protocol("a call has the id of a call that is running");
         }
-        let request = match Request::decode(payload.as_slice()) {
+        // (a body that is not a request, then a call that opens a stream)
+        let request = Request::decode(payload.as_slice())
+            .map_err(|e| Status::new(Code::InvalidArgument, format!("bad request: {e}")))
+            .and_then(|r| match header.flags {
+                0 => Ok(r),
+                _ => Err(Status::new(
+                    Code::Unimplemented,
+                    "streams are not supported",
+                )),
+            });
+        let request = match request {
             Ok(r) => r,
-            Err(e) => {
+            Err(status) => {
                 running
                     .lock()
                     .expect("the running calls")
                     .remove(&header.stream);
-                let status = Status::new(Code::InvalidArgument, format!("bad request: {e}"));
-                let _ = reply(&writer, header.stream, Err(status)).await;
+                reply(&writer, header.stream, Err(status)).await;
                 continue;
             }
         };
-        if header.flags != 0 {
-            running
-                .lock()
-                .expect("the running calls")
-                .remove(&header.stream);
-            let status = Status::new(Code::Unimplemented, "streams are not supported");
-            let _ = reply(&writer, header.stream, Err(status)).await;
-            continue;
-        }
         tokio::spawn(handle(
             handler.clone(),
             writer.clone(),
@@ -174,12 +166,12 @@ async fn handle(
         None => handler.call(call).await,
     };
     running.lock().expect("the running calls").remove(&stream);
-    let _ = reply(&writer, stream, answer).await;
+    reply(&writer, stream, answer).await;
 }
 
 /// Write the answer to the call `stream`.  An answer over the limit of a
 /// message is an error: the caller finds out instead of a closed trunk.
-async fn reply(writer: &ConnWriter, stream: u32, answer: Answer) -> Result<(), MuxError> {
+async fn reply(writer: &ConnWriter, stream: u32, answer: Answer) {
     let response = match answer {
         Ok(payload) => Response {
             status: None,
@@ -192,25 +184,23 @@ async fn reply(writer: &ConnWriter, stream: u32, answer: Answer) -> Result<(), M
     };
     let mut bytes = response.encode_to_vec();
     if bytes.len() > framing::MAX_MESSAGE {
-        let status = Status::new(
-            Code::ResourceExhausted,
-            format!(
-                "message length {} exceed maximum message size of {}",
-                bytes.len(),
-                framing::MAX_MESSAGE
-            ),
-        );
         bytes = Response {
-            status: Some(status.to_wire()),
+            status: Some(too_large(bytes.len()).to_wire()),
             payload: Vec::new(),
         }
         .encode_to_vec();
     }
-    writer
-        .send(framing::KIND_RESPONSE, stream, bytes)
-        .await
-        .map_err(|e| match e {
-            crate::mux::SendError::Closed(m) => m,
-            crate::mux::SendError::TooLarge { .. } => MuxError::Closed,
-        })
+    // (a trunk that is closed ends `serve`: nobody is told here)
+    let _ = writer.send(framing::KIND_RESPONSE, stream, bytes).await;
+}
+
+/// The answer to a message of `len` bytes, more than a message may have.
+fn too_large(len: usize) -> Status {
+    Status::new(
+        Code::ResourceExhausted,
+        format!(
+            "message length {len} exceed maximum message size of {}",
+            framing::MAX_MESSAGE
+        ),
+    )
 }
