@@ -45,12 +45,14 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
+pub(crate) fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
     Err(Error(msg.into()))
 }
 
-fn ssl(e: openssl::error::ErrorStack) -> Error {
-    Error(e.to_string())
+impl From<openssl::error::ErrorStack> for Error {
+    fn from(e: openssl::error::ErrorStack) -> Self {
+        Error(e.to_string())
+    }
 }
 
 /// A sigstore signature: its media type, its payload, the annotations
@@ -393,7 +395,7 @@ impl TrustRoot {
                 let mut why = Vec::new();
                 let mut found = None;
                 for k in &self.public_keys {
-                    let der = k.public_key_to_der().map_err(ssl)?;
+                    let der = k.public_key_to_der()?;
                     match verify_rekor_set(
                         &self.rekor_keys,
                         set.as_bytes(),
@@ -453,12 +455,12 @@ fn leaf_and_chain(cert_pem: &[u8], chain_pem: Option<&[u8]>) -> Result<(X509, St
     if leaf.len() != 1 {
         return err("unexpected multiple certificates in the signature certificate");
     }
-    let mut stack = Stack::new().map_err(ssl)?;
+    let mut stack = Stack::new()?;
     if let Some(c) = chain_pem.filter(|c| !c.is_empty()) {
         let mut certs = certificates(c)?;
         certs.pop();
         for cert in certs {
-            stack.push(cert).map_err(ssl)?;
+            stack.push(cert)?;
         }
     }
     Ok((leaf.remove(0), stack))
@@ -473,23 +475,21 @@ fn verify_chain(
     time: i64,
     hostname: Option<&str>,
 ) -> Result<(), Error> {
-    let mut store = X509StoreBuilder::new().map_err(ssl)?;
+    let mut store = X509StoreBuilder::new()?;
     for r in roots {
-        store.add_cert(r.clone()).map_err(ssl)?;
+        store.add_cert(r.clone())?;
     }
-    let mut param = openssl::x509::verify::X509VerifyParam::new().map_err(ssl)?;
+    let mut param = openssl::x509::verify::X509VerifyParam::new()?;
     param.set_time(time as libc::time_t);
     if let Some(h) = hostname {
         // the subject alternative names only, never the common name
         param.set_hostflags(openssl::x509::verify::X509CheckFlags::NEVER_CHECK_SUBJECT);
-        param.set_host(h).map_err(ssl)?;
+        param.set_host(h)?;
     }
-    store.set_param(&param).map_err(ssl)?;
+    store.set_param(&param)?;
     let store = store.build();
-    let mut ctx = X509StoreContext::new().map_err(ssl)?;
-    let (ok, result) = ctx
-        .init(&store, leaf, chain, |c| Ok((c.verify_cert()?, c.error())))
-        .map_err(ssl)?;
+    let mut ctx = X509StoreContext::new()?;
+    let (ok, result) = ctx.init(&store, leaf, chain, |c| Ok((c.verify_cert()?, c.error())))?;
     if !ok || result != X509VerifyResult::OK {
         return err(format!(
             "verifying the leaf certificate failed: {}",
@@ -497,7 +497,7 @@ fn verify_chain(
         ));
     }
     // the extended key usage, which OpenSSL does not check for code signing
-    let exts = extensions(&leaf.to_der().map_err(ssl)?)?;
+    let exts = extensions(&leaf.to_der()?)?;
     if let Some((_, eku)) = exts.iter().find(|(oid, _)| oid == OID_EKU) {
         let usages = der_sequence_items(eku)?;
         if !usages
@@ -508,6 +508,16 @@ fn verify_chain(
         }
     }
     Ok(())
+}
+
+/// Refuse a certificate that does not name `email` among its subject
+/// alternative names.
+fn require_email(leaf: &X509, email: &str) -> Result<(), Error> {
+    let got = emails(leaf);
+    if got.iter().any(|e| e == email) {
+        return Ok(());
+    }
+    err(format!("required email {email:?} not found (got {got:?})"))
 }
 
 fn emails(cert: &X509) -> Vec<String> {
@@ -530,18 +540,12 @@ impl Fulcio {
     ) -> Result<PKey<Public>, Error> {
         let (leaf, chain) = leaf_and_chain(cert_pem, chain_pem)?;
         verify_chain(&leaf, &chain, &self.ca, time, None)?;
-        let issuer = fulcio_issuer(&leaf.to_der().map_err(ssl)?)?;
+        let issuer = fulcio_issuer(&leaf.to_der()?)?;
         if issuer != self.oidc_issuer {
             return err(format!("unexpected Fulcio OIDC issuer {issuer:?}"));
         }
-        let got = emails(&leaf);
-        if !got.contains(&self.subject_email) {
-            return err(format!(
-                "required email {:?} not found (got {got:?})",
-                self.subject_email
-            ));
-        }
-        leaf.public_key().map_err(ssl)
+        require_email(&leaf, &self.subject_email)?;
+        leaf.public_key().map_err(Error::from)
     }
 }
 
@@ -554,7 +558,7 @@ impl Pki {
     ) -> Result<PKey<Public>, Error> {
         let (leaf, mut chain) = leaf_and_chain(cert_pem, chain_pem)?;
         for c in &self.intermediates {
-            chain.push(c.clone()).map_err(ssl)?;
+            chain.push(c.clone())?;
         }
         verify_chain(
             &leaf,
@@ -564,12 +568,9 @@ impl Pki {
             self.subject_hostname.as_deref(),
         )?;
         if let Some(e) = &self.subject_email {
-            let got = emails(&leaf);
-            if !got.contains(e) {
-                return err(format!("required email {e:?} not found (got {got:?})"));
-            }
+            require_email(&leaf, e)?;
         }
-        leaf.public_key().map_err(ssl)
+        leaf.public_key().map_err(Error::from)
     }
 }
 
@@ -805,7 +806,7 @@ pub fn verify_rekor_set(
     }
     let logged = hex::decode(string(&hash["value"], "the logged hash")?)
         .map_err(|_| Error("invalid hash in the Rekor SET".into()))?;
-    let actual = openssl::hash::hash(MessageDigest::sha256(), payload).map_err(ssl)?;
+    let actual = openssl::hash::hash(MessageDigest::sha256(), payload)?;
     if logged != actual.as_ref() {
         return err("the payload in the Rekor SET does not match");
     }

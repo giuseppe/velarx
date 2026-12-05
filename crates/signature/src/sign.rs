@@ -10,7 +10,9 @@
 //! passphrase: scrypt is OpenSSL's, XSalsa20 and Poly1305 (which OpenSSL
 //! lacks) are RustCrypto's.
 
-use crate::sigstore::{Error, Sigstore, SIGNATURE_ANNOTATION, SIGSTORE_MEDIA_TYPE, SIGSTORE_TYPE};
+use crate::sigstore::{
+    err, Error, Sigstore, SIGNATURE_ANNOTATION, SIGSTORE_MEDIA_TYPE, SIGSTORE_TYPE,
+};
 use base64::Engine;
 use openssl::hash::MessageDigest;
 use openssl::pkey::{Id, PKey, Private};
@@ -28,10 +30,6 @@ const KEY_LABELS: &[&str] = &[
 
 /// Largest scrypt memory a key may ask for.
 const MAX_SCRYPT_MEMORY: u64 = 1 << 30;
-
-fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
-    Err(Error(msg.into()))
-}
 
 /// The private key and passphrase of a signature as they were read from
 /// the user's files, to load in the engine.  It never prints them.
@@ -220,20 +218,27 @@ fn decrypt_key(pem: &[u8], passphrase: &[u8]) -> Result<Zeroizing<Vec<u8>>, Erro
         .ok_or_else(|| Error("cannot decrypt the private key: wrong passphrase?".into()))
 }
 
+/// The XSalsa20 stream of `key` and `nonce`, past its first 32 bytes, which
+/// are the one-time key of Poly1305 (returned).
+fn keystream(key: &[u8; 32], nonce: &[u8; 24]) -> (salsa20::XSalsa20, Zeroizing<[u8; 32]>) {
+    use salsa20::cipher::{KeyIvInit, StreamCipher};
+    let mut cipher = salsa20::XSalsa20::new(key.into(), nonce.into());
+    let mut mac_key = Zeroizing::new([0u8; 32]);
+    cipher.apply_keystream(mac_key.as_mut_slice());
+    (cipher, mac_key)
+}
+
 /// Open a NaCl secretbox (the tag, then the ciphertext): XSalsa20 and
 /// Poly1305 of RustCrypto, the tag compared in constant time before
 /// anything is decrypted.
 fn secretbox_open(key: &[u8; 32], nonce: &[u8; 24], boxed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     use poly1305::universal_hash::KeyInit;
-    use salsa20::cipher::{KeyIvInit, StreamCipher};
+    use salsa20::cipher::StreamCipher;
     if boxed.len() < 16 {
         return None;
     }
     let (tag, ciphertext) = boxed.split_at(16);
-    let mut cipher = salsa20::XSalsa20::new(key.into(), nonce.into());
-    // the first 32 bytes of the stream are the one-time key of Poly1305
-    let mut mac_key = Zeroizing::new([0u8; 32]);
-    cipher.apply_keystream(mac_key.as_mut_slice());
+    let (mut cipher, mac_key) = keystream(key, nonce);
     let expected = poly1305::Poly1305::new(poly1305::Key::from_slice(mac_key.as_slice()))
         .compute_unpadded(ciphertext);
     if !openssl::memcmp::eq(expected.as_slice(), tag) {
@@ -248,10 +253,8 @@ fn secretbox_open(key: &[u8; 32], nonce: &[u8; 24], boxed: &[u8]) -> Option<Zero
 /// XSalsa20 ciphertext.
 fn secretbox_seal(key: &[u8; 32], nonce: &[u8; 24], plain: &[u8]) -> Vec<u8> {
     use poly1305::universal_hash::KeyInit;
-    use salsa20::cipher::{KeyIvInit, StreamCipher};
-    let mut cipher = salsa20::XSalsa20::new(key.into(), nonce.into());
-    let mut mac_key = Zeroizing::new([0u8; 32]);
-    cipher.apply_keystream(mac_key.as_mut_slice());
+    use salsa20::cipher::StreamCipher;
+    let (mut cipher, mac_key) = keystream(key, nonce);
     let mut data = plain.to_vec();
     cipher.apply_keystream(&mut data);
     let mut out = poly1305::Poly1305::new(poly1305::Key::from_slice(mac_key.as_slice()))

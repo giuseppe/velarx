@@ -20,6 +20,9 @@ use openssl::sign::Verifier;
 use std::io::Read;
 use velarx_sigparse_core as sigparse;
 
+use crate::sigstore::err;
+pub use crate::sigstore::Error;
+
 /// Largest signed content (the JSON of a simple signing signature is
 /// a few hundred bytes), and what all the compressed packets of a message
 /// may inflate to together.
@@ -55,18 +58,6 @@ const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
 const OID_P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
 const OID_ED25519: &[u8] = &[0x2b, 0x06, 0x01, 0x04, 0x01, 0xda, 0x47, 0x0f, 0x01];
 
-/// Why a keyring or a signature is refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error(pub String);
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Error {}
-
 impl From<sigparse::Error> for Error {
     fn from(e: sigparse::Error) -> Self {
         use sigparse::Error as E;
@@ -82,10 +73,6 @@ impl From<sigparse::Error> for Error {
             E::Algorithm(n) => format!("unsupported signature algorithm {n}"),
         })
     }
-}
-
-fn err<T>(msg: impl Into<String>) -> Result<T, Error> {
-    Err(Error(msg.into()))
 }
 
 /// Bytes read in order, every read checked.
@@ -205,18 +192,18 @@ impl std::fmt::Debug for Key {
 }
 
 fn ec_point_key(curve: Nid, point: &[u8]) -> Result<PKey<Public>, Error> {
-    let group = EcGroup::from_curve_name(curve).map_err(|e| Error(e.to_string()))?;
-    let mut ctx = openssl::bn::BigNumContext::new().map_err(|e| Error(e.to_string()))?;
+    let group = EcGroup::from_curve_name(curve)?;
+    let mut ctx = openssl::bn::BigNumContext::new()?;
     let point = EcPoint::from_bytes(&group, point, &mut ctx)
         .map_err(|_| Error("invalid ECDSA public key".into()))?;
-    let key = EcKey::from_public_key(&group, &point).map_err(|e| Error(e.to_string()))?;
+    let key = EcKey::from_public_key(&group, &point)?;
     key.check_key()
         .map_err(|_| Error("invalid ECDSA public key".into()))?;
-    PKey::from_ec_key(key).map_err(|e| Error(e.to_string()))
+    PKey::from_ec_key(key).map_err(Error::from)
 }
 
 fn bn(b: &[u8]) -> Result<BigNum, Error> {
-    BigNum::from_slice(b).map_err(|e| Error(e.to_string()))
+    BigNum::from_slice(b).map_err(Error::from)
 }
 
 /// A public key: the key, its algorithm, the size of an RSA modulus, its
@@ -237,23 +224,21 @@ fn parse_public_key(body: &[u8]) -> Result<Option<PublicKeyFields>, Error> {
         ALGO_RSA | ALGO_RSA_SIGN => {
             let n = c.mpi()?;
             let e = c.mpi()?;
-            let rsa = openssl::rsa::Rsa::from_public_components(bn(n)?, bn(e)?)
-                .map_err(|e| Error(e.to_string()))?;
+            let rsa = openssl::rsa::Rsa::from_public_components(bn(n)?, bn(e)?)?;
             // weak keys are left out of the keyring
             if rsa.size() < 256 {
                 return Ok(None);
             }
             let len = rsa.size() as usize;
-            (PKey::from_rsa(rsa).map_err(|e| Error(e.to_string()))?, len)
+            (PKey::from_rsa(rsa)?, len)
         }
         ALGO_DSA => {
             let (p, q, g, y) = (c.mpi()?, c.mpi()?, c.mpi()?, c.mpi()?);
             if bn(p)?.num_bits() < 2048 {
                 return Ok(None);
             }
-            let dsa = openssl::dsa::Dsa::from_public_components(bn(p)?, bn(q)?, bn(g)?, bn(y)?)
-                .map_err(|e| Error(e.to_string()))?;
-            (PKey::from_dsa(dsa).map_err(|e| Error(e.to_string()))?, 0)
+            let dsa = openssl::dsa::Dsa::from_public_components(bn(p)?, bn(q)?, bn(g)?, bn(y)?)?;
+            (PKey::from_dsa(dsa)?, 0)
         }
         ALGO_ECDSA => {
             let n = usize::from(c.u8()?);
@@ -276,19 +261,11 @@ fn parse_public_key(body: &[u8]) -> Result<Option<PublicKeyFields>, Error> {
                 [0x40, raw @ ..] if raw.len() == 32 => raw,
                 _ => return err("invalid Ed25519 public key"),
             };
-            (
-                PKey::public_key_from_raw_bytes(raw, Id::ED25519)
-                    .map_err(|e| Error(e.to_string()))?,
-                0,
-            )
+            (PKey::public_key_from_raw_bytes(raw, Id::ED25519)?, 0)
         }
         ALGO_ED25519 => {
             let raw = c.take(32)?;
-            (
-                PKey::public_key_from_raw_bytes(raw, Id::ED25519)
-                    .map_err(|e| Error(e.to_string()))?,
-                0,
-            )
+            (PKey::public_key_from_raw_bytes(raw, Id::ED25519)?, 0)
         }
         _ => return Ok(None),
     };
@@ -298,13 +275,12 @@ fn parse_public_key(body: &[u8]) -> Result<Option<PublicKeyFields>, Error> {
 /// The v4 fingerprint of a public key packet body.
 fn fingerprint(body: &[u8]) -> Result<[u8; 20], Error> {
     let len = u16::try_from(body.len()).map_err(|_| Error("public key too long".into()))?;
-    let mut h =
-        openssl::hash::Hasher::new(MessageDigest::sha1()).map_err(|e| Error(e.to_string()))?;
-    let mut feed = |b: &[u8]| h.update(b).map_err(|e| Error(e.to_string()));
+    let mut h = openssl::hash::Hasher::new(MessageDigest::sha1())?;
+    let mut feed = |b: &[u8]| h.update(b).map_err(Error::from);
     feed(&[0x99])?;
     feed(&len.to_be_bytes())?;
     feed(body)?;
-    let d = h.finish().map_err(|e| Error(e.to_string()))?;
+    let d = h.finish()?;
     let mut out = [0u8; 20];
     out.copy_from_slice(&d);
     Ok(out)
@@ -375,9 +351,8 @@ fn pad(v: &[u8], n: usize) -> Result<Vec<u8>, Error> {
 }
 
 fn der_sig(r: &[u8], s: &[u8]) -> Result<Vec<u8>, Error> {
-    let sig = openssl::ecdsa::EcdsaSig::from_private_components(bn(r)?, bn(s)?)
-        .map_err(|e| Error(e.to_string()))?;
-    sig.to_der().map_err(|e| Error(e.to_string()))
+    let sig = openssl::ecdsa::EcdsaSig::from_private_components(bn(r)?, bn(s)?)?;
+    sig.to_der().map_err(Error::from)
 }
 
 impl Key {
@@ -391,27 +366,23 @@ impl Key {
         }
         let md = digest_of(sig.hash)?;
         // the digest of the data and the trailer
-        let mut h = openssl::hash::Hasher::new(md).map_err(|e| Error(e.to_string()))?;
-        h.update(data).map_err(|e| Error(e.to_string()))?;
-        h.update(&sig.trailer).map_err(|e| Error(e.to_string()))?;
-        let digest = h.finish().map_err(|e| Error(e.to_string()))?;
+        let mut h = openssl::hash::Hasher::new(md)?;
+        h.update(data)?;
+        h.update(&sig.trailer)?;
+        let digest = h.finish()?;
         if digest.get(..2) != Some(&sig.left16[..]) {
             return Ok(false);
         }
         let ok = match self.algo {
-            ALGO_RSA | ALGO_RSA_SIGN => {
-                let s = pad(&sig.mpis[0], self.rsa_len)?;
-                let mut v = Verifier::new(md, &self.pkey).map_err(|e| Error(e.to_string()))?;
-                v.update(data).map_err(|e| Error(e.to_string()))?;
-                v.update(&sig.trailer).map_err(|e| Error(e.to_string()))?;
-                v.verify(&s).unwrap_or(false)
-            }
-            ALGO_DSA | ALGO_ECDSA => {
-                let der = der_sig(&sig.mpis[0], &sig.mpis[1])?;
-                let mut v = Verifier::new(md, &self.pkey).map_err(|e| Error(e.to_string()))?;
-                v.update(data).map_err(|e| Error(e.to_string()))?;
-                v.update(&sig.trailer).map_err(|e| Error(e.to_string()))?;
-                v.verify(&der).unwrap_or(false)
+            ALGO_RSA | ALGO_RSA_SIGN | ALGO_DSA | ALGO_ECDSA => {
+                let signature = match self.algo {
+                    ALGO_RSA | ALGO_RSA_SIGN => pad(&sig.mpis[0], self.rsa_len)?,
+                    _ => der_sig(&sig.mpis[0], &sig.mpis[1])?,
+                };
+                let mut v = Verifier::new(md, &self.pkey)?;
+                v.update(data)?;
+                v.update(&sig.trailer)?;
+                v.verify(&signature).unwrap_or(false)
             }
             // EdDSA signs the digest itself
             ALGO_EDDSA_LEGACY | ALGO_ED25519 => {
@@ -422,8 +393,7 @@ impl Key {
                     r.extend(pad(&sig.mpis[1], 32)?);
                     r
                 };
-                let mut v =
-                    Verifier::new_without_digest(&self.pkey).map_err(|e| Error(e.to_string()))?;
+                let mut v = Verifier::new_without_digest(&self.pkey)?;
                 v.verify_oneshot(&raw, &digest).unwrap_or(false)
             }
             _ => false,
