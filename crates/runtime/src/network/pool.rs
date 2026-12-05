@@ -111,9 +111,7 @@ impl ContainerNetworks {
             debug!("{id} takes a pooled network namespace");
             self.hold(id, &ns);
             NetworkStatus {
-                mode: Some(NetworkDriver::Bridge),
                 interfaces: self.interfaces(id).await?,
-                prepared: true,
             }
         } else {
             let ns = tokio::task::spawn_blocking(Netns::create)

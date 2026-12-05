@@ -315,7 +315,6 @@ pub struct PlayReport {
 pub struct PlayedPod {
     pub id: String,
     pub containers: Vec<String>,
-    pub init_containers: Vec<String>,
 }
 
 /// What a down removed.
@@ -561,10 +560,9 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
             .pod_create(serde_json::to_vec(&pod_spec).map_err(|e| Error::new(e.to_string()))?)
             .await?;
         match populate(engine, p, &pod_id, args.start, &digests).await {
-            Ok((init_containers, containers)) => report.pods.push(PlayedPod {
+            Ok(containers) => report.pods.push(PlayedPod {
                 id: pod_id,
                 containers,
-                init_containers,
             }),
             Err(e) => {
                 // what this play made of the pod goes
@@ -576,18 +574,17 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
     Ok(report)
 }
 
-/// The containers of a pod, made and (with `start`) started: the ids of its
-/// init containers, which ran first, and of the others.
+/// The containers of a pod, made and (with `start`) started: the ids of the
+/// others, after the init containers, which ran first and are removed.
 async fn populate(
     engine: &Engine,
     p: &PodPlan,
     pod_id: &str,
     start: bool,
     digests: &[String],
-) -> Result<(Vec<String>, Vec<String>)> {
+) -> Result<Vec<String>> {
     // the init containers first, one after the other to their end
     // (podman's `once`: removed once they succeeded)
-    let mut init_ids = Vec::new();
     for c in &p.init_containers {
         let mut spec = c.spec.clone();
         spec["pod"] = json!(pod_id);
@@ -601,7 +598,6 @@ async fn populate(
             )));
         }
         engine.container_remove(&id).await?;
-        init_ids.push(id);
     }
     let mut ids = Vec::new();
     for c in &p.containers {
@@ -612,7 +608,7 @@ async fn populate(
     if start {
         engine.pod_start(pod_id, digests).await?;
     }
-    Ok((init_ids, ids))
+    Ok(ids)
 }
 
 /// Remove the pods and the secrets of the documents (and with `force` their

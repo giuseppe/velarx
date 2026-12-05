@@ -870,7 +870,6 @@ fn chain_bridge(name: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bridge::Attachment;
     use velarx_wire::addr::{PortSpec, Subnet};
 
     fn fw() -> Firewall {
@@ -880,36 +879,9 @@ mod tests {
     }
 
     fn container(internal: bool) -> BridgeContainer {
-        BridgeContainer {
-            id: "c0ffee".into(),
-            name: "web".into(),
-            attachments: vec![Attachment {
-                net: NetDef {
-                    id: "n1".into(),
-                    name: "n".into(),
-                    bridge: "shbr7".into(),
-                    subnet: Subnet::parse("10.88.7.0/24").unwrap(),
-                    gateway: "10.88.7.1".parse().unwrap(),
-                    internal,
-                    dns: true,
-                    mtu: 0,
-                    dns_servers: vec![],
-                    subnet6: None,
-                    gateway6: None,
-                    macvlan: None,
-                    routes: vec![],
-                },
-                ifname: "eth0".into(),
-                ip: "10.88.7.5".parse().unwrap(),
-                mac: None,
-                aliases: vec!["www".into()],
-                ip6: None,
-            }],
-            ports: vec![
-                PortSpec::parse("8080-8081:80-81").unwrap(),
-                PortSpec::parse("127.0.0.1:53:53/udp").unwrap(),
-            ],
-        }
+        let mut c = crate::bridge::tests::sample();
+        c.attachments[0].net.internal = internal;
+        c
     }
 
     fn dual_stack(internal: bool) -> BridgeContainer {

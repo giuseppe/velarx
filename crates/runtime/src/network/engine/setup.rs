@@ -84,9 +84,7 @@ impl ContainerNetworks {
                 .map_err(|e| NetworkError::Netlink(e.to_string()))??;
             velarx_base::trace::point("network pasta started");
             return Ok(Some(NetworkStatus {
-                mode: Some(NetworkDriver::Pasta),
                 interfaces: Vec::new(),
-                prepared: false,
             }));
         }
         // A namespace `prepare` or `prepare_own` set up before the
@@ -97,9 +95,7 @@ impl ContainerNetworks {
                 self.add_holder(id, pid, "container");
             }
             return Ok(Some(NetworkStatus {
-                mode: spec.mode,
                 interfaces: self.interfaces(id).await?,
-                prepared: true,
             }));
         }
         let ns = match self.held(id) {
@@ -147,13 +143,11 @@ impl ContainerNetworks {
             .map_err(|e| NetworkError::Netlink(e.to_string()))??;
         info!("the network of {id} is set up");
         Ok(Some(NetworkStatus {
-            mode: spec.mode,
             // (pasta's: what the host has, read when asked)
             interfaces: match spec.mode {
                 Some(NetworkDriver::Pasta) => Vec::new(),
                 _ => self.interfaces(id).await?,
             },
-            prepared: false,
         }))
     }
 

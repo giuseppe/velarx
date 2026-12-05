@@ -498,7 +498,7 @@ fn verify_chain(
     }
     // the extended key usage, which OpenSSL does not check for code signing
     let exts = extensions(&leaf.to_der().map_err(ssl)?)?;
-    if let Some((_, _, eku)) = exts.iter().find(|(oid, _, _)| oid == OID_EKU) {
+    if let Some((_, eku)) = exts.iter().find(|(oid, _)| oid == OID_EKU) {
         let usages = der_sequence_items(eku)?;
         if !usages
             .iter()
@@ -603,9 +603,9 @@ fn der_sequence_items(data: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
     }
 }
 
-/// An extension of a certificate: its OID, whether it is critical, its
-/// value.
-type Extension = (Vec<u8>, bool, Vec<u8>);
+/// An extension of a certificate: its OID and its value (whether it is
+/// critical is not asked).
+type Extension = (Vec<u8>, Vec<u8>);
 
 /// The extensions of a DER certificate.
 fn extensions(cert: &[u8]) -> Result<Vec<Extension>, Error> {
@@ -623,17 +623,11 @@ fn extensions(cert: &[u8]) -> Result<Vec<Extension>, Error> {
         while !list.is_empty() {
             let (_, ext, rest) = der(list)?;
             list = rest;
-            let (_, oid, mut ext) = der(ext)?;
-            let mut critical = false;
+            let (_, oid, ext) = der(ext)?;
             let (t, c, r) = der(ext)?;
-            let value = if t == 0x01 {
-                critical = c == [0xff];
-                ext = r;
-                der(ext)?.1
-            } else {
-                c
-            };
-            out.push((oid.to_vec(), critical, value.to_vec()));
+            // (a BOOLEAN, the critical flag, comes before the value)
+            let value = if t == 0x01 { der(r)?.1 } else { c };
+            out.push((oid.to_vec(), value.to_vec()));
         }
     }
     Ok(out)
@@ -644,7 +638,7 @@ fn extensions(cert: &[u8]) -> Result<Vec<Extension>, Error> {
 fn fulcio_issuer(cert: &[u8]) -> Result<String, Error> {
     let mut v1 = None;
     let mut v2 = None;
-    for (oid, _, value) in extensions(cert)? {
+    for (oid, value) in extensions(cert)? {
         if oid == OID_FULCIO_ISSUER_V1 {
             if v1.is_some() {
                 return err("a duplicate OIDC issuer v1 extension");
@@ -1462,7 +1456,7 @@ pub(crate) mod tests {
         let cert = leaf(&ca_key, &ca_cert, &ec_key(), "a@b", Some("https://x"), true);
         let der = cert.to_der().unwrap();
         let all = extensions(&der).unwrap();
-        assert!(all.iter().any(|(oid, _, _)| oid == OID_EKU), "{all:02x?}");
+        assert!(all.iter().any(|(oid, _)| oid == OID_EKU), "{all:02x?}");
         // the data after the certificate is not looked at
         let mut more = der.clone();
         more.extend([1, 2, 3]);

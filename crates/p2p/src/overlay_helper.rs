@@ -389,15 +389,11 @@ fn handle(
             // (the entry goes once its veth is gone: a failure keeps it for
             // the next try)
             if let Some(old) = made.get(id) {
-                if let Some(l) = nl.link(&old.veth_host)? {
-                    if l.kind == "veth" {
-                        nl.link_del(l.index)?;
-                    }
-                }
+                del_veth(&mut nl, &old.veth_host)?;
                 made.remove(id);
             }
             nl.veth_pair_add(&veth_host, &veth_container)?;
-            let setup = (|| -> io::Result<(u32, [u8; 6], OwnedFd)> {
+            let setup = (|| -> io::Result<([u8; 6], OwnedFd)> {
                 // (what the container sends goes through a packet socket to
                 // another node: its checksums are complete, not left to a
                 // device that never comes)
@@ -426,10 +422,10 @@ fn handle(
                     .and_then(|l| l.mac)
                     .ok_or_else(|| io::Error::other("the veth has no address"))?;
                 // (a failure from here on removes the pair like the ones above)
-                let sock = packet_socket(host)?;
-                Ok((host, mac, sock))
+                let sock = velarx_sys::packet::bound_socket(host)?;
+                Ok((mac, sock))
             })();
-            let (_host, host_mac, sock) = match setup {
+            let (host_mac, sock) = match setup {
                 Ok(r) => r,
                 Err(e) => {
                     if let Ok(i) = nl.link_index(&veth_host) {
@@ -470,11 +466,7 @@ fn handle(
         Request::Cleanup { id } => {
             if let Some(m) = made.get(id) {
                 let mut nl = Netlink::open()?;
-                if let Some(l) = nl.link(&m.veth_host)? {
-                    if l.kind == "veth" {
-                        nl.link_del(l.index)?;
-                    }
-                }
+                del_veth(&mut nl, &m.veth_host)?;
                 // (kept when the veth could not go: a later Prepare or
                 // Cleanup tries again)
                 made.remove(id);
@@ -511,9 +503,12 @@ fn dns_socket(veth: &str, address: Ipv4Addr, tcp: bool) -> io::Result<OwnedFd> {
 /// The connections waiting to be accepted on a DNS listener.
 const DNS_BACKLOG: i32 = 16;
 
-/// A packet socket for every protocol, bound to the link INDEX.
-fn packet_socket(index: u32) -> io::Result<OwnedFd> {
-    velarx_sys::packet::bound_socket(index)
+/// Delete the link `name` when it exists and is a veth.
+fn del_veth(nl: &mut Netlink, name: &str) -> io::Result<()> {
+    match nl.link(name)? {
+        Some(l) if l.kind == "veth" => nl.link_del(l.index),
+        _ => Ok(()),
+    }
 }
 
 /// The routes in the network namespace NETNS, once the runtime moved the

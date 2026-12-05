@@ -18,6 +18,7 @@
 
 use super::reference::DockerRef;
 use super::types::*;
+use crate::reference::SignedIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -140,8 +141,6 @@ pub struct PkiConfig {
     pub subject_email: Option<String>,
     pub subject_hostname: Option<String>,
 }
-
-pub use super::reference::SignedIdentity;
 
 impl SignaturePolicy {
     /// Load policy from file

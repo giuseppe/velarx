@@ -7,12 +7,8 @@ use thiserror::Error;
 pub enum SignatureError {
     #[error("invalid signature format: {0}")]
     InvalidFormat(String),
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error(transparent)]
-    Ids(#[from] velarx_base::ids::IdsError),
 }
 
 pub type SignatureResult<T> = Result<T, SignatureError>;

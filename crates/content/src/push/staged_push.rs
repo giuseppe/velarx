@@ -153,9 +153,8 @@ fn failure_error(party: &str, failure: Failure) -> ImageError {
 pub struct StagedPush {
     /// In the order of `[push] sinks`, the origin last
     sinks: Vec<Sink>,
-    /// The pushers this push does not ask again (a failure), and why
+    /// The pushers this push does not ask again (a failure)
     broken: Vec<AtomicBool>,
-    why: Vec<Mutex<Option<String>>>,
     /// The pusher that placed each object, by digest (not the origin): the
     /// one a commit that lacks the object names
     placed: Mutex<HashMap<String, usize>>,
@@ -265,7 +264,6 @@ impl StagedPush {
         Ok(Arc::new(Self {
             sinks,
             broken: (0..n).map(|_| AtomicBool::default()).collect(),
-            why: (0..n).map(|_| Mutex::default()).collect(),
             placed: Mutex::default(),
         }))
     }
@@ -273,15 +271,6 @@ impl StagedPush {
     /// The names of the pushers of the push, in the order they are asked.
     pub fn sinks(&self) -> Vec<&str> {
         self.sinks.iter().map(|s| s.name.as_str()).collect()
-    }
-
-    /// Why the pusher at `at` is not asked any more by this push, if it is
-    /// not.
-    pub fn broken(&self, at: usize) -> Option<String> {
-        self.why[at]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     /// `call`, which ends with an error when the pusher at `at` (a helper)
@@ -328,10 +317,6 @@ impl StagedPush {
             self.sinks[at].name
         );
         self.broken[at].store(true, Ordering::Relaxed);
-        self.why[at]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| why.to_string());
     }
 
     fn lost(&self, at: usize, e: &CallError) {
@@ -1075,7 +1060,7 @@ mod tests {
                 how: How::Placed
             }]
         );
-        assert!(staged.broken(0).is_some());
+        assert!(!staged.usable(0));
         assert!(seen.lock().unwrap().contains(&(0, 1)));
         // the next object does not go to the pusher that failed
         staged
@@ -1151,7 +1136,7 @@ mod tests {
         locals.remove(0);
         let found = staged.probe(&[object(b"a")]).await.unwrap();
         assert_eq!(found[0].map(|f| f.sink), Some(1));
-        assert!(staged.broken(0).is_some());
+        assert!(!staged.usable(0));
     }
 
     /// Rule 1 holds for every pusher but the last, whatever it is: one that
@@ -1167,7 +1152,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found[0].sink, 1);
-        assert!(staged.broken(0).is_some());
+        assert!(!staged.usable(0));
         // the helper that is lost is no failure of the push either
         let helper = Script::new(true);
         let origin = Script::new(true).probing(b"a", Have::Present);

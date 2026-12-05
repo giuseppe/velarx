@@ -1155,7 +1155,7 @@ pub fn unpin_netns(path: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// The host's routes and addresses that lead into a subnet refuse it:

@@ -78,11 +78,7 @@ pub const DNS_SEARCH: &str = velarx_netkernel::dns::DOMAIN;
 /// What `setup` did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NetworkStatus {
-    pub mode: Option<NetworkDriver>,
     pub interfaces: Vec<Interface>,
-    /// `prepare` pinned and configured the namespace (a shareable one,
-    /// maybe from the pool) before the runtime created the container.
-    pub prepared: bool,
 }
 
 pub struct EngineOptions {
