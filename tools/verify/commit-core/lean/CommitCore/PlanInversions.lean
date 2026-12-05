@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- What this file shows: what can be said of a plan (`PlanIs`, ThePlan.lean) once something is
+-- What this file shows: what can be said of a plan (`PlanIs`, PlanAnswers.lean) once something is
 -- known of the facts: the store has the object, the file is measured, it is unmeasured and the
 -- engine does not vouch for it, it is off the store's file system, it is vouched for, or the store
 -- has an object nothing disagrees with.  Each theorem names the plan, or the few plans, that can
@@ -9,7 +9,7 @@
 -- direction ("the honest file is named") both come to knowing which plan was made.  Here that is
 -- done once for each case, by taking the cases of `PlanIs` apart.
 --
--- Read before this file: Spec.lean, ThePlan.lean.
+-- Read before this file: Spec.lean, PlanAnswers.lean.
 --
 -- Notation: `cases planned with | keep ... => ...` makes one case for each way `planned` can be
 -- true and names what is known in it; `exact absurd a b` closes a case in which `a` and its

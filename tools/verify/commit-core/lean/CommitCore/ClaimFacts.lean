@@ -7,11 +7,11 @@
 --
 -- Why it is needed: each of these would otherwise be proved again in each case of each claim.
 --
--- Read before this file: Spec.lean, ThePlan.lean, TheVerdict.lean.
+-- Read before this file: Spec.lean, PlanAnswers.lean, VerdictAnswers.lean.
 --
 -- Notation: `Allows claim d` is "the claim allows `d` as its fs-verity digest"; `by_contra h`
 -- supposes the opposite and looks for a contradiction; `simp_all` simplifies all the facts.
-import CommitCore.TheVerdict
+import CommitCore.VerdictAnswers
 import CommitCore.SameDigest
 open Aeneas Aeneas.Std Result velarx_commit_core
 namespace CommitCore

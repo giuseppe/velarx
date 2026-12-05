@@ -5,9 +5,9 @@
 -- `need_asks_for_more_but_no_more_than_a_head_takes`, `bad_is_said_when_no_head_can_begin`,
 -- `an_unknown_algorithm_is_refused` and `most_is_the_longest_head`.
 -- Why it is needed: Theorems.lean ties each claim of Spec.lean to a proof, and these are the
--- proofs: each reads the answer of `parse` as `answer` (TheAnswer.lean) and then uses what
+-- proofs: each reads the answer of `parse` as `answer` (ParseAnswer.lean) and then uses what
 -- WhatTheAnswerSays.lean and WhatNeedAsksFor.lean show of it.
--- Read before this file: Spec.lean, TheAnswer.lean, WhatTheAnswerSays.lean, WhatNeedAsksFor.lean.
+-- Read before this file: Spec.lean, ParseAnswer.lean, WhatTheAnswerSays.lean, WhatNeedAsksFor.lean.
 -- Notation: `WP.spec_mono h ?_` is "use the result `h` about the function, and show that what it
 -- says is enough"; `cases r` takes the answer `r` apart into its three kinds.
 import RequestCore.WhatNeedAsksFor

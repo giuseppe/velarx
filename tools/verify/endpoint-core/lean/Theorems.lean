@@ -12,7 +12,7 @@
 -- Read before this file: EndpointCore/Spec.lean.
 import Proved
 import EndpointCore.ClaimsOfSelect
-import EndpointCore.ClaimsOfTheEndpoints
+import EndpointCore.ClaimsOfEndpoints
 import EndpointCore.ClaimsOfExamples
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each

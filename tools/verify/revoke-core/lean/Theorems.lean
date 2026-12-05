@@ -11,8 +11,8 @@
 --
 -- Read before this file: RevokeCore/Spec.lean.
 import Proved
-import RevokeCore.ClaimsOfWhichPartsAreAdopted
-import RevokeCore.ClaimsOfWhatIsHeldAfter
+import RevokeCore.ClaimsOfAdoption
+import RevokeCore.ClaimsOfHeldAfter
 import RevokeCore.ClaimsOfExamples
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each

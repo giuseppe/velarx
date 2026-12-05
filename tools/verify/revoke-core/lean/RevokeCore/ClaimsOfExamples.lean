@@ -8,10 +8,10 @@
 -- the examples; they show that the claims can be met by the cases that matter (the junk that
 -- claims the highest number is not adopted and hides nothing, the same lists are adopted
 -- whatever the order).
--- Read before this file: Spec.lean, ClaimsOfWhichPartsAreAdopted.lean.
+-- Read before this file: Spec.lean, ClaimsOfAdoption.lean.
 -- Notation: `simp [...]` computes with the facts it is given; `decide` computes a statement about
 -- small numbers.
-import RevokeCore.ClaimsOfWhichPartsAreAdopted
+import RevokeCore.ClaimsOfAdoption
 
 open Aeneas Aeneas.Std Result velarx_revoke_core
 

@@ -7,10 +7,10 @@
 -- Why it is needed: this is the central claim of the store (NamedImpliesEvidence), and two others
 -- (ReplayedByAnotherProducerIsNeverTrusted, ANameIsAnFsVerityDigest) are read from it.
 -- It is proved one way of answering at a time, from the cases of `VerdictIs`
--- (TheVerdict.lean); each case says which of the three evidences it is.
+-- (VerdictAnswers.lean); each case says which of the three evidences it is.
 --
 -- Read before this file: Spec.lean (`Evidence`, `KernelEvidence`, `ReadEvidence`,
--- `TrustedEvidence`, `TheStoreHoldsIt`), TheVerdict.lean, ClaimFacts.lean.
+-- `TrustedEvidence`, `TheStoreHoldsIt`), VerdictAnswers.lean, ClaimFacts.lean.
 --
 -- Notation: `left`/`right` choose a side of an "or"; `⟨a, b, c⟩` builds an "and" of three
 -- facts; `rintro n is_answer; cases is_answer` takes the name `n` and finds that it is the one the

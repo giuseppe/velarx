@@ -2,10 +2,10 @@
 -- What this file shows: the proofs of the claims about `parse`, `contains` and `overlap` of
 --    Spec.lean.
 -- Why it is needed: Theorems.lean lists them.
--- Read before this file: TheParse.lean, TheOverlap.lean.
+-- Read before this file: ParseAnswer.lean, LevelOverlap.lean.
 -- Notation: `In cats c`: the category `c` is in the set.
-import McsCore.TheOverlap
-import McsCore.TheReadPair
+import McsCore.LevelOverlap
+import McsCore.ReadPair
 open Aeneas Aeneas.Std Result velarx_mcs_core
 namespace McsCore
 

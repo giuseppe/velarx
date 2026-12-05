@@ -1,16 +1,16 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the claims of Spec.lean about `parse`, proved of `answer` (the plain
--- description of what `parse` answers, TheAnswer.lean): when it says `Done`, `Need` and `Bad`,
+-- description of what `parse` answers, ParseAnswer.lean): when it says `Done`, `Need` and `Bad`,
 -- and what `Need` asks for.  They are about lists of bytes; ClaimsOfParse.lean turns them into
 -- the claims about `parse`.
 -- Why it is needed: this is where the code is compared with what a head is.  A head is read
 -- as `BeginsWithAHead` and `CanBecomeAHead` (BeginningsOfHeads.lean) say, and `answer` decides
 -- with the same facts: the count is valid, the algorithm bytes that are there are known, the
 -- algorithm bytes are all there, the head is all there.
--- Read before this file: Spec.lean, TheAnswer.lean, BeginningsOfHeads.lean.
+-- Read before this file: Spec.lean, ParseAnswer.lean, BeginningsOfHeads.lean.
 -- Notation: `rcases b with _ | ⟨x, rest⟩` splits a list into the empty one and `x :: rest`;
 -- `split_ifs` splits the cases of the `if`s of a definition.
-import RequestCore.TheAnswer
+import RequestCore.ParseAnswer
 import RequestCore.BeginningsOfHeads
 
 open Aeneas Aeneas.Std Result velarx_request_core

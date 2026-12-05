@@ -74,8 +74,9 @@
 --
 --   Not claimed at all: memory exhaustion (an allocation that fails aborts the process); the
 --   counters `next_pull` and `next_group` of the shell (`u32` in the completer, crates/core/src/
---   services/image/completer.rs): they only grow over the life of the task and could wrap and
---   reuse a number that is live, which is outside every claim here; that anything is ever asked
+--   services/image/completer.rs): they only grow over the life of the task, and `take_id` stops
+--   the process before one wraps and reuses a number that is live; that is the shell's check,
+--   outside every claim here; that anything is ever asked
 --   (no liveness); that an action is asked once;
 --   which groups `let_go` keeps (`wanting`); `groups_of` and `layers_of`, which only report the
 --   groups and layers of a pull to the shell (`layers_of` gives the counts as a `u32`); the

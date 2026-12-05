@@ -9,9 +9,9 @@
 -- `VerdictIs` for that plan are left, and the other cases are shown not to be (their plan, or what
 -- they say was seen, is not what the claim says).
 --
--- Read before this file: Spec.lean, TheVerdict.lean, PlanInversions.lean.
+-- Read before this file: Spec.lean, VerdictAnswers.lean, PlanInversions.lean.
 --
--- Notation: as in ClaimsOfTheStore.lean; `simp at shape` closes a case whose plan is not the
+-- Notation: as in ClaimsOfStore.lean; `simp at shape` closes a case whose plan is not the
 -- plan it was shown to be.
 import CommitCore.NamesHaveEvidence
 import CommitCore.PlanInversions

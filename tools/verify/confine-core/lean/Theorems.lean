@@ -10,9 +10,9 @@
 --
 -- Read before this file: ConfineCore/Spec.lean.
 import Proved
-import ConfineCore.ClaimsOfTheDecision
+import ConfineCore.ClaimsOfDecision
 import ConfineCore.ClaimsOfIndependence
-import ConfineCore.ClaimsOfTheCri
+import ConfineCore.ClaimsOfCri
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each
 -- line below, so Theorems.lean and Spec.lean suffice.

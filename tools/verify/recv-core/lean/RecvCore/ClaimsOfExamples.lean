@@ -3,11 +3,11 @@
 --   tests of the crate), and of `TheFunctionsAlwaysReturn`.
 -- Why it is needed: the examples show that the exact claims give what a reader expects, and that a function that
 --   refuses everything, or takes everything, does not pass; `TheFunctionsAlwaysReturn` reads off the exact claims.
--- Read before this file: Spec.lean, ClaimsOfTheReading.lean, ClaimsOfTheFilter.lean, ClaimsOfTheSeen.lean,
---   ClaimsOfTheNode.lean.
+-- Read before this file: Spec.lean, ClaimsOfReading.lean, ClaimsOfFilter.lean, ClaimsOfSeen.lean,
+--   ClaimsOfNode.lean.
 -- Notation: `simp [f]` unfolds `f` and computes what is fixed numbers; `step*` runs the lines of a function that
 --   are left, proving that none overflows.
-import RecvCore.ClaimsOfTheNode
+import RecvCore.ClaimsOfNode
 open Aeneas Aeneas.Std Result velarx_recv_core
 namespace RecvCore
 

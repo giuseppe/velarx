@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the proofs of the claims about `pair_label` and `read_pair` of Spec.lean.
 -- Why it is needed: Theorems.lean lists them.
--- Read before this file: ThePair.lean, TheReadPair.lean.
--- Notation: `⦃ ⦄`: see ThePair.lean.
+-- Read before this file: PairLabel.lean, ReadPair.lean.
+-- Notation: `⦃ ⦄`: see PairLabel.lean.
 import McsCore.ClaimsOfLevels
-import McsCore.ThePick
+import McsCore.PickAnswer
 open Aeneas Aeneas.Std Result velarx_mcs_core
 namespace McsCore
 

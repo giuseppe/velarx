@@ -3,9 +3,9 @@
 -- crate, each answered as the claims say.
 -- Why it is needed: the examples show that the claims give the answers a reader expects; they are not run on
 -- the code but worked out from `class_answers` and `rdev_answers`.
--- Read before this file: Spec.lean, ClaimsOfTheNames.lean, ClaimsOfTheDevices.lean.
+-- Read before this file: Spec.lean, ClaimsOfNames.lean, ClaimsOfDevices.lean.
 -- Notation: `decide` computes a statement about fixed lists and fixed 32-bit numbers.
-import OverlayCore.ClaimsOfTheDevices
+import OverlayCore.ClaimsOfDevices
 open Aeneas Aeneas.Std Result velarx_overlay_core
 namespace OverlayCore
 

@@ -15,7 +15,7 @@
 -- Notation: `Run b tr s a` is a run of the request `b` with turns `tr`, ending in state `s` and
 -- action `a`; `step s e = ok (n, a)` is "`step` returns `n` and `a`"; `∀`, `∃`, `∧`, `∨`, `→`,
 -- `↔` are "for every", "there is", "and", "or", "if ... then", "exactly when".
-import SendCore.ClaimsOfTheLimits
+import SendCore.ClaimsOfLimits
 open Aeneas Aeneas.Std Result velarx_send_core
 namespace SendCore
 

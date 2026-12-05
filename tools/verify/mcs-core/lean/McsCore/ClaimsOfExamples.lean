@@ -2,11 +2,11 @@
 -- What this file shows: the proofs of the claim about `strict` and of the worked examples of
 --    Spec.lean.
 -- Why it is needed: Theorems.lean lists them.
--- Read before this file: ClaimsOfPairs.lean, TheStrict.lean.
--- Notation: `⦃ ⦄` as in ThePair.lean.
+-- Read before this file: ClaimsOfPairs.lean, StrictAnswer.lean.
+-- Notation: `⦃ ⦄` as in PairLabel.lean.
 import McsCore.ClaimsOfPairs
-import McsCore.TheColons
-import McsCore.TheStrict
+import McsCore.ContextColons
+import McsCore.StrictAnswer
 open Aeneas Aeneas.Std Result velarx_mcs_core
 namespace McsCore
 

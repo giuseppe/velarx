@@ -14,7 +14,7 @@
 -- follows and the cases of its answer; `refine WP.spec_mono answered ?_` is "the answer satisfies
 -- something that implies what is claimed"; `intro` takes the hypotheses of a claim.
 import CommitCore.EvidenceMeansFsVerity
-import CommitCore.TheKeep
+import CommitCore.KeepAnswers
 open Aeneas Aeneas.Std Result velarx_commit_core
 namespace CommitCore
 

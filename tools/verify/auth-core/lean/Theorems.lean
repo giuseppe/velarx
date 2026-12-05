@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the list of what is proved of crates/auth-core.  The statements are in
--- AuthCore/Spec.lean, the proofs in the other files of AuthCore/ (TheClaims.lean has the ones that
+-- AuthCore/Spec.lean, the proofs in the other files of AuthCore/ (ClaimsFromAnswers.lean has the ones that
 -- put the answers of the functions together; the others are one function each).
 -- ../../run ends on this file: it fails unless every line `#proved T` below prints "proved: T".
 --
@@ -11,9 +11,9 @@
 --
 -- Read before this file: AuthCore/Spec.lean.
 import Proved
-import AuthCore.TheClaims
-import AuthCore.TheNormalizeTwice
-import AuthCore.TheExamples
+import AuthCore.ClaimsFromAnswers
+import AuthCore.NormalizeTwice
+import AuthCore.Examples
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each
 -- line below, so Theorems.lean and Spec.lean suffice.

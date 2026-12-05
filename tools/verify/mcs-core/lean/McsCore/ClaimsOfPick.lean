@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the proofs of the claims about `pick` of Spec.lean.
 -- Why it is needed: Theorems.lean lists them.
--- Read before this file: ThePick.lean.
+-- Read before this file: PickAnswer.lean.
 -- Notation: `Offers`, `ReachesNone`, `CoversNone` are in Spec.lean.
 import McsCore.ClaimsOfPairs
 open Aeneas Aeneas.Std Result velarx_mcs_core

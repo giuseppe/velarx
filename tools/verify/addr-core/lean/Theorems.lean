@@ -11,7 +11,7 @@
 --
 -- Read before this file: AddrCore/Spec.lean.
 import Proved
-import AddrCore.ClaimsOfTheDial
+import AddrCore.ClaimsOfDial
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each
 -- line below, so Theorems.lean and Spec.lean suffice.

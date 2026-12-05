@@ -5,13 +5,13 @@
 -- moved to another host does not get them, a mirror on the host named does.
 -- Why it is needed: a statement that is true of every input says nothing a reader can check by
 -- eye; the examples show what it says on inputs one can read.
--- Read before this file: Spec.lean, ClaimsOfSelect.lean, ClaimsOfTheEndpoints.lean,
+-- Read before this file: Spec.lean, ClaimsOfSelect.lean, ClaimsOfEndpoints.lean,
 -- GovernsMeansGoverns.lean, ChoicesAreUnique.lean.
 -- Notation: `WP.spec_mono h ?_` is "use the result `h` about the function, and show that what it
 -- says is enough"; `WP.spec_and h h'` is "both results hold of the same run".
 import EndpointCore.Spec
 import EndpointCore.ClaimsOfSelect
-import EndpointCore.ClaimsOfTheEndpoints
+import EndpointCore.ClaimsOfEndpoints
 import EndpointCore.GovernsMeansGoverns
 import EndpointCore.ChoicesAreUnique
 import EndpointCore.VectorsAreSlices

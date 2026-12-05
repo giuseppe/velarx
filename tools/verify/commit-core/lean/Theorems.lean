@@ -15,8 +15,8 @@
 -- Read before this file: CommitCore/Spec.lean.
 import Proved
 import CommitCore.ClaimsOfEvidence
-import CommitCore.ClaimsOfTheStore
-import CommitCore.ClaimsOfThePlan
+import CommitCore.ClaimsOfStore
+import CommitCore.ClaimsOfPlan
 import CommitCore.ClaimsOfLiveness
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean

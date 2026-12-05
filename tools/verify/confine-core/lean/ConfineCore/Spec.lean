@@ -4,8 +4,8 @@
 -- `unmask=`, a host `/sys`, no-new-privileges) into a decision, and `cri.from_cri` turns the
 -- security context of the kubelet into the seccomp request and the choice of path lists that
 -- `decide` takes.  This file is what a reviewer reads, in words and in statements, with no proof;
--- Lean checks the rest (the proofs are in ClaimsOfTheDecision.lean, ClaimsOfIndependence.lean
--- and ClaimsOfTheCri.lean), and Theorems.lean ties each claim below to its proof.
+-- Lean checks the rest (the proofs are in ClaimsOfDecision.lean, ClaimsOfIndependence.lean
+-- and ClaimsOfCri.lean), and Theorems.lean ties each claim below to its proof.
 --
 -- Why it is needed: the confinement of a container is the sum of several switches (the device
 -- rule, the seccomp filter, the masked paths, the read-only paths, `/sys`), and the danger is a

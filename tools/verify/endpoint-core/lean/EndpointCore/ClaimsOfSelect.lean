@@ -4,12 +4,12 @@
 -- `no_block_is_chosen_without_a_boundary` and `select_and_endpoints_always_return`.
 -- Why it is needed: Theorems.lean ties each claim of Spec.lean to a proof, and these are the
 -- proofs, each a short step from what the other files show.
--- Read before this file: Spec.lean, SelectChoosesTheBlock.lean, TheAnswerOfEndpoints.lean.
+-- Read before this file: Spec.lean, SelectChoosesTheBlock.lean, EndpointsAnswer.lean.
 -- Notation: `WP.spec_mono h ?_` is "use the result `h` about the function, and show that what it
 -- says is enough".
 import EndpointCore.Spec
 import EndpointCore.SelectChoosesTheBlock
-import EndpointCore.TheAnswerOfEndpoints
+import EndpointCore.EndpointsAnswer
 import EndpointCore.FactsOfPairedLists
 
 open Aeneas Aeneas.Std Result velarx_endpoint_core

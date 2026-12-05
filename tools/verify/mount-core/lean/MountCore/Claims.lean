@@ -6,13 +6,13 @@
 -- Why it is needed: the claims are about the answer of one function, so they are proved from one
 -- statement of what it answers rather than by going through the code eight times.
 --
--- Read before this file: MountCore/Spec.lean and MountCore/TheLoops.lean.
+-- Read before this file: MountCore/Spec.lean and MountCore/LoopAnswers.lean.
 --
 -- Notation: `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns and its answer `r`
 -- satisfies `P r`.  `step as ⟨ a, b ⟩` goes through one line of the Rust function that calls a
 -- function proved before, and names what it says; `by_cases c` goes through the two cases of a
 -- test.
-import MountCore.TheLoops
+import MountCore.LoopAnswers
 
 open Aeneas Aeneas.Std Result velarx_mount_core
 

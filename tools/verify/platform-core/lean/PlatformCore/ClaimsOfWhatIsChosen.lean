@@ -4,10 +4,10 @@
 -- acceptable image, the best and the first of the best, and that it names nothing exactly when
 -- nothing matches.
 -- Why it is needed: Theorems.lean ties each claim to its proof.
--- Read before this file: Spec.lean, TheBestOfAPart.lean.
+-- Read before this file: Spec.lean, BestOfAPart.lean.
 -- Notation: `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns and its answer `r`
 -- satisfies `P r`.
-import PlatformCore.ClaimsOfTheTable
+import PlatformCore.ClaimsOfTable
 
 open Aeneas Aeneas.Std Result velarx_platform_core
 

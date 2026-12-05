@@ -4,10 +4,10 @@
 --   of the metadata address are local, the neighbours of every edge.
 -- Why it is needed: the examples show that the exact answer of `WhatIsLocalExactly` gives what a reader
 --   expects, and that a function that refuses everything does not pass.
--- Read before this file: Spec.lean, ClaimsOfTheNames.lean.
+-- Read before this file: Spec.lean, ClaimsOfNames.lean.
 -- Notation: `decide +kernel` has Lean's kernel compute a statement about fixed numbers; `generalize Number
 --   a.val = n` forgets that the number is of an address.
-import AddrCore.ClaimsOfTheNames
+import AddrCore.ClaimsOfNames
 open Aeneas Aeneas.Std Result velarx_addr_core
 namespace AddrCore
 

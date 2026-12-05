@@ -7,7 +7,7 @@
 -- is such and such".
 --
 -- Why it is needed: `plan` and `verdict` are built of these functions.  The proofs of the
--- next files (ThePlan.lean, TheVerdict.lean) use them instead of unfolding the code each
+-- next files (PlanAnswers.lean, VerdictAnswers.lean) use them instead of unfolding the code each
 -- time, so a reader of those files sees "the claim has a digest that is not the one expected"
 -- where Aeneas wrote a call and a match.
 --

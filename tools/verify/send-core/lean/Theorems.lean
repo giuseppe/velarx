@@ -14,9 +14,9 @@
 -- Read before this file: SendCore/Spec.lean.
 import Proved
 import SendCore.ClaimsOfAuthorization
-import SendCore.ClaimsOfTheTarget
-import SendCore.ClaimsOfTheBody
-import SendCore.ClaimsOfTheLimits
+import SendCore.ClaimsOfTarget
+import SendCore.ClaimsOfBody
+import SendCore.ClaimsOfLimits
 import SendCore.ClaimsOfTokens
 import SendCore.ClaimsOfLiveness
 

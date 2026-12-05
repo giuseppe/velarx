@@ -6,8 +6,8 @@
 -- to the proof here, and Lean checks the type of each.
 --
 -- Read before this file: AnswerCore/Spec.lean.
-import AnswerCore.TheDigests
-import AnswerCore.TheClash
+import AnswerCore.CheckVerity
+import AnswerCore.FirstClash
 
 open Aeneas Aeneas.Std Result velarx_answer_core
 
