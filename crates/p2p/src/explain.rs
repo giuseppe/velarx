@@ -286,6 +286,20 @@ pub fn note(event: impl FnOnce() -> Event) {
     let _ = CURRENT.try_with(|log| log.add(event()));
 }
 
+/// Note that `peer` was asked and what it came to after `took`; `took` and
+/// `outcome` are not run when there is no record.
+pub fn note_asked(
+    peer: PeerId,
+    took: impl FnOnce() -> std::time::Duration,
+    outcome: impl FnOnce() -> Outcome,
+) {
+    note(|| Event::Asked {
+        peer,
+        outcome: outcome(),
+        took: took(),
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

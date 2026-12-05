@@ -352,6 +352,18 @@ async fn ask_with(
         .map_err(std::io::Error::other)?
 }
 
+/// The Ethernet frame of an IPv4 packet as from the gateway (`host_mac`,
+/// the host side's address) to `dest_mac`, the address of the container's
+/// `eth0`.
+fn ipv4_frame(dest_mac: &[u8; 6], host_mac: &[u8; 6], ip_packet: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(14 + ip_packet.len());
+    frame.extend_from_slice(dest_mac);
+    frame.extend_from_slice(host_mac);
+    frame.extend_from_slice(&[0x08, 0x00]);
+    frame.extend_from_slice(ip_packet);
+    frame
+}
+
 /// Send FRAME on the packet socket FD (bound to its veth).
 fn send_frame(fd: &OwnedFd, frame: &[u8]) -> std::io::Result<usize> {
     Ok(rustix::net::send(
@@ -863,12 +875,8 @@ impl TunOverlayManager {
             );
             return;
         };
-        // (the MACs are made by the forward: its frame starts with 12 bytes
-        // of them)
-        let mut frame = vec![0u8; 12];
-        frame.extend_from_slice(&[0x08, 0x00]);
-        frame.extend_from_slice(ip_packet);
-        if let Err(e) = Self::forward_packet_to_veth(&packets, &host_mac, mac, &frame) {
+        let frame = ipv4_frame(&mac, &host_mac, ip_packet);
+        if let Err(e) = send_frame(&packets, &frame) {
             debug!("Failed to deliver a packet of {} to {}: {}", peer, dest, e);
         }
     }
@@ -888,32 +896,19 @@ impl TunOverlayManager {
         );
         Some(reply)
     }
-
-    /// Forward a packet to a container's veth interface, on its packet
-    /// socket, as from the gateway (HOST_MAC, the host side's address)
-    /// to DEST_MAC (the address of the container's `eth0`).
-    fn forward_packet_to_veth(
-        packets: &OwnedFd,
-        host_mac: &[u8; 6],
-        dest_container_mac: [u8; 6],
-        packet: &[u8],
-    ) -> std::io::Result<()> {
-        if packet.len() < 14 {
-            return Ok(());
-        }
-        let mut frame = Vec::with_capacity(packet.len());
-        frame.extend_from_slice(&dest_container_mac);
-        frame.extend_from_slice(host_mac);
-        frame.extend_from_slice(&packet[12..]);
-        let sent = send_frame(packets, &frame)?;
-        debug!("forward_packet_to_veth: sent {} bytes", sent);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inbound_frame_has_the_macs_the_type_and_the_packet() {
+        let frame = ipv4_frame(&[1; 6], &[2; 6], &[0x45, 0, 0, 20]);
+        assert_eq!(frame[..6], [1; 6]);
+        assert_eq!(frame[6..12], [2; 6]);
+        assert_eq!(frame[12..], [0x08, 0x00, 0x45, 0, 0, 20]);
+    }
 
     /// A frame of IPv4 from `src` to `dst`.
     fn frame(src: Ipv4Addr, dst: Ipv4Addr) -> Vec<u8> {

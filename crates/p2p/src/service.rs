@@ -69,41 +69,25 @@ fn decision(r: super::explain::Record) -> Decision {
     let mut unsent: Option<(usize, &str)> = None;
     for event in &r.events {
         match event {
-            Event::Candidates(peers) => steps.extend(peers.iter().map(|(p, why)| Step {
-                what: "candidate".into(),
-                peer_id: Some(p.to_string()),
-                detail: why.name().into(),
-                took_ms: None,
-                chunks: None,
-                bytes: None,
-            })),
-            Event::Filters { maybe, no, unknown } => steps.push(Step {
-                what: "filters".into(),
-                peer_id: None,
-                detail: format!(
+            Event::Candidates(peers) => steps.extend(
+                peers
+                    .iter()
+                    .map(|(p, why)| Step::new("candidate", Some(p), why.name())),
+            ),
+            Event::Filters { maybe, no, unknown } => steps.push(Step::new(
+                "filters",
+                None,
+                format!(
                     "{maybe} peers' filters say maybe, {no} say no (not asked, not probed), \
                      {unknown} have no filter that is believed"
                 ),
-                took_ms: None,
-                chunks: None,
-                bytes: None,
-            }),
-            Event::Probe { peer, answer } => steps.push(Step {
-                what: "probe".into(),
-                peer_id: Some(peer.to_string()),
-                detail: (*answer).into(),
-                took_ms: None,
-                chunks: None,
-                bytes: None,
-            }),
-            Event::Striped(peers) => steps.extend(peers.iter().map(|p| Step {
-                what: "striped".into(),
-                peer_id: Some(p.to_string()),
-                detail: "the group is spread over it".into(),
-                took_ms: None,
-                chunks: None,
-                bytes: None,
-            })),
+            )),
+            Event::Probe { peer, answer } => steps.push(Step::new("probe", Some(peer), *answer)),
+            Event::Striped(peers) => steps.extend(
+                peers
+                    .iter()
+                    .map(|p| Step::new("striped", Some(p), "the group is spread over it")),
+            ),
             Event::Asked {
                 peer,
                 outcome,
@@ -119,35 +103,26 @@ fn decision(r: super::explain::Record) -> Decision {
                     other => (other.name().to_string(), None, None),
                 };
                 steps.push(Step {
-                    what: "asked".into(),
-                    peer_id: Some(peer.to_string()),
-                    detail,
                     took_ms: Some(ms(*took)),
                     chunks,
                     bytes,
+                    ..Step::new("asked", Some(peer), detail)
                 });
             }
-            Event::Slow { rate, best } => steps.push(Step {
-                what: "slow".into(),
-                peer_id: None,
-                detail: format!(
+            Event::Slow { rate, best } => steps.push(Step::new(
+                "slow",
+                None,
+                format!(
                     "the peers give {} KiB/s, they gave {} KiB/s before",
                     rate >> 10,
                     best >> 10
                 ),
-                took_ms: None,
-                chunks: None,
-                bytes: None,
-            }),
+            )),
             Event::Unsent { items, reason } => {
                 unsent = Some((*items, reason));
                 steps.push(Step {
-                    what: "unsent".into(),
-                    peer_id: None,
-                    detail: (*reason).into(),
-                    took_ms: None,
                     chunks: Some(*items as u64),
-                    bytes: None,
+                    ..Step::new("unsent", None, *reason)
                 });
             }
         }

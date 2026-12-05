@@ -121,15 +121,27 @@ impl StoreContent {
         }
     }
 
-    /// The bytes of the file at position `at` among the descriptors the
-    /// store service passed.
-    fn item(mut fds: Vec<OwnedFd>, at: u32) -> io::Result<Vec<u8>> {
-        if at as usize >= fds.len() {
-            return Err(io::Error::other(
-                "the store service named a descriptor it did not pass",
-            ));
+    /// The bytes of the file an answer of the store service names (`fd_of`
+    /// is the position of its descriptor among those passed); none when the
+    /// store has no such item.
+    fn item<R>(
+        answer: (Result<R, store_service::StoreError>, Vec<OwnedFd>),
+        fd_of: impl FnOnce(R) -> u32,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let (reply, mut fds) = answer;
+        match reply {
+            Ok(reply) => {
+                let at = fd_of(reply) as usize;
+                if at >= fds.len() {
+                    return Err(io::Error::other(
+                        "the store service named a descriptor it did not pass",
+                    ));
+                }
+                Self::read_all(fds.swap_remove(at)).map(Some)
+            }
+            Err(store_service::StoreError::NotFound { .. }) => Ok(None),
+            Err(e) => Err(io::Error::other(e)),
         }
-        Self::read_all(fds.swap_remove(at as usize))
     }
 }
 
@@ -160,11 +172,7 @@ impl ChunkProvider for StoreContent {
                 .await
                 .map_err(|e| self.failed(e))?;
             self.keep(conn);
-            match answer {
-                (Ok(reply), fds) => Self::item(fds, reply.fd).map(Some),
-                (Err(store_service::StoreError::NotFound { .. }), _) => Ok(None),
-                (Err(e), _) => Err(io::Error::other(e)),
-            }
+            Self::item(answer, |reply| reply.fd)
         })
     }
 
@@ -176,11 +184,7 @@ impl ChunkProvider for StoreContent {
                 .await
                 .map_err(|e| self.failed(e))?;
             self.keep(conn);
-            match answer {
-                (Ok(reply), fds) => Self::item(fds, reply.file).map(Some),
-                (Err(store_service::StoreError::NotFound { .. }), _) => Ok(None),
-                (Err(e), _) => Err(io::Error::other(e)),
-            }
+            Self::item(answer, |reply| reply.file)
         })
     }
 
@@ -195,11 +199,7 @@ impl ChunkProvider for StoreContent {
                 .await
                 .map_err(|e| self.failed(e))?;
             self.keep(conn);
-            match answer {
-                (Ok(reply), fds) => Self::item(fds, reply.file).map(Some),
-                (Err(store_service::StoreError::NotFound { .. }), _) => Ok(None),
-                (Err(e), _) => Err(io::Error::other(e)),
-            }
+            Self::item(answer, |reply| reply.file)
         })
     }
 
@@ -445,5 +445,45 @@ async fn wait_for(
             }
         },
         _ = shutdown.recv() => false,
+    }
+}
+
+#[cfg(test)]
+mod item_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn file(bytes: &[u8]) -> OwnedFd {
+        let mut f = tempfile::tempfile().unwrap();
+        f.write_all(bytes).unwrap();
+        OwnedFd::from(f)
+    }
+
+    /// The three answers of the store service for an item: the file it
+    /// names, none for a store that lacks it, an error for the rest.
+    #[test]
+    fn an_item_is_the_named_file_none_or_an_error() {
+        type Answer = (Result<u32, store_service::StoreError>, Vec<OwnedFd>);
+        let found: Answer = (Ok(1), vec![file(b"zero"), file(b"one")]);
+        assert_eq!(
+            StoreContent::item(found, |at| at).unwrap(),
+            Some(b"one".to_vec())
+        );
+        let lacks: Answer = (
+            Err(store_service::StoreError::NotFound {
+                reason: "no".into(),
+            }),
+            Vec::new(),
+        );
+        assert_eq!(StoreContent::item(lacks, |at| at).unwrap(), None);
+        let broken: Answer = (
+            Err(store_service::StoreError::Unavailable {
+                reason: "db".into(),
+            }),
+            Vec::new(),
+        );
+        assert!(StoreContent::item(broken, |at| at).is_err());
+        let missing: Answer = (Ok(2), vec![file(b"zero")]);
+        assert!(StoreContent::item(missing, |at| at).is_err());
     }
 }

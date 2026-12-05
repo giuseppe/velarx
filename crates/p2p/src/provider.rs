@@ -10,7 +10,7 @@
 //! a time.
 
 use super::entropy::Entropy;
-use super::explain::{note, Decisions, Event, Kind, Outcome, Why};
+use super::explain::{note, note_asked, Decisions, Event, Kind, Outcome, Why};
 use super::knowledge::{Filtered, Knowledge};
 use super::limits::{short, MAX_ITEM_BYTES, MAX_REQUEST_DIGESTS};
 use super::probes::{self, Probed};
@@ -1297,21 +1297,17 @@ impl PeerSource {
             };
             match asked {
                 Ok(Some((false, _))) => {
-                    note(|| Event::Asked {
-                        peer: provider,
-                        outcome: Outcome::Failed("not an index".into()),
-                        took: started.elapsed(),
-                    });
+                    note_asked(
+                        provider,
+                        || started.elapsed(),
+                        || Outcome::Failed("not an index".into()),
+                    );
                     self.knowledge.failed(provider);
                     self.knowledge.count(provider, started.elapsed(), None);
                 }
                 Ok(Some((true, index))) => {
                     let took = started.elapsed();
-                    note(|| Event::Asked {
-                        peer: provider,
-                        outcome: Outcome::Sent(1, index.len() as u64),
-                        took,
-                    });
+                    note_asked(provider, || took, || Outcome::Sent(1, index.len() as u64));
                     self.knowledge
                         .count(provider, took, Some((1, index.len() as u64)));
                     self.knowledge.served(Some(&layer), provider, took);
@@ -1319,28 +1315,20 @@ impl PeerSource {
                     return Ok(Some(provider));
                 }
                 Ok(None) => {
-                    note(|| Event::Asked {
-                        peer: provider,
-                        outcome: Outcome::Lacks,
-                        took: started.elapsed(),
-                    });
+                    note_asked(provider, || started.elapsed(), || Outcome::Lacks);
                     self.knowledge.missed(Some(&layer), provider);
                 }
                 // (it may have the index: nothing is recorded of the layer)
                 Err(PeerError::Busy) => {
-                    note(|| Event::Asked {
-                        peer: provider,
-                        outcome: Outcome::Busy,
-                        took: started.elapsed(),
-                    });
+                    note_asked(provider, || started.elapsed(), || Outcome::Busy);
                     self.knowledge.busy(provider);
                 }
                 Err(PeerError::NoQuic(why)) => {
-                    note(|| Event::Asked {
-                        peer: provider,
-                        outcome: Outcome::NoPath(why.clone()),
-                        took: started.elapsed(),
-                    });
+                    note_asked(
+                        provider,
+                        || started.elapsed(),
+                        || Outcome::NoPath(why.clone()),
+                    );
                     self.knowledge.failed(provider);
                     debug!(
                         "P2P: the index of {} from {}: no QUIC path: {why}",
@@ -1349,11 +1337,11 @@ impl PeerSource {
                     )
                 }
                 Err(PeerError::Failed(e)) => {
-                    note(|| Event::Asked {
-                        peer: provider,
-                        outcome: Outcome::Failed(e.clone()),
-                        took: started.elapsed(),
-                    });
+                    note_asked(
+                        provider,
+                        || started.elapsed(),
+                        || Outcome::Failed(e.clone()),
+                    );
                     self.knowledge.failed(provider);
                     self.knowledge.count(provider, started.elapsed(), None);
                     debug!(
@@ -1440,11 +1428,7 @@ impl PeerSource {
             match self.peers.profile(peer, &item.digest, max).await {
                 Ok(Some(profile)) if looks_like_a_profile(&profile) => {
                     let took = started.elapsed();
-                    note(|| Event::Asked {
-                        peer,
-                        outcome: Outcome::Sent(1, profile.len() as u64),
-                        took,
-                    });
+                    note_asked(peer, || took, || Outcome::Sent(1, profile.len() as u64));
                     self.knowledge
                         .count(peer, took, Some((1, profile.len() as u64)));
                     debug!(
@@ -1456,25 +1440,13 @@ impl PeerSource {
                     out.put(&item.digest, &profile).await?;
                     return Ok(());
                 }
-                Ok(_) => note(|| Event::Asked {
-                    peer,
-                    outcome: Outcome::Lacks,
-                    took: started.elapsed(),
-                }),
+                Ok(_) => note_asked(peer, || started.elapsed(), || Outcome::Lacks),
                 Err(PeerError::Busy) => {
-                    note(|| Event::Asked {
-                        peer,
-                        outcome: Outcome::Busy,
-                        took: started.elapsed(),
-                    });
+                    note_asked(peer, || started.elapsed(), || Outcome::Busy);
                     self.knowledge.busy(peer);
                 }
                 Err(PeerError::NoQuic(why)) => {
-                    note(|| Event::Asked {
-                        peer,
-                        outcome: Outcome::NoPath(why.clone()),
-                        took: started.elapsed(),
-                    });
+                    note_asked(peer, || started.elapsed(), || Outcome::NoPath(why.clone()));
                     debug!(
                         "P2P: the profile of {} from {}: no QUIC path: {why}",
                         short(&item.digest),
@@ -1482,11 +1454,7 @@ impl PeerSource {
                     )
                 }
                 Err(PeerError::Failed(e)) => {
-                    note(|| Event::Asked {
-                        peer,
-                        outcome: Outcome::Failed(e.clone()),
-                        took: started.elapsed(),
-                    });
+                    note_asked(peer, || started.elapsed(), || Outcome::Failed(e.clone()));
                     debug!(
                         "P2P: the profile of {} from {}: {}",
                         short(&item.digest),
@@ -2060,11 +2028,7 @@ impl PeerSource {
             // the peer is no worse for it)
             Err(PeerError::Busy) => {
                 debug!(%peer, outcome = "busy", "chunk request");
-                note(|| Event::Asked {
-                    peer,
-                    outcome: Outcome::Busy,
-                    took,
-                });
+                note_asked(peer, || took, || Outcome::Busy);
                 self.knowledge.busy(peer);
                 return Ok(Taken::Busy);
             }
@@ -2072,21 +2036,13 @@ impl PeerSource {
             // another peer is asked)
             Err(PeerError::NoQuic(why)) => {
                 debug!(%peer, outcome = "no-quic-path", "chunk request: {why}");
-                note(|| Event::Asked {
-                    peer,
-                    outcome: Outcome::NoPath(why),
-                    took,
-                });
+                note_asked(peer, || took, || Outcome::NoPath(why));
                 self.knowledge.failed(peer);
                 return Ok(Taken::Failed);
             }
             Err(PeerError::Failed(e)) => {
                 warn!(%peer, outcome = "error", "P2P chunk request error from provider: {e}");
-                note(|| Event::Asked {
-                    peer,
-                    outcome: Outcome::Failed(e.clone()),
-                    took,
-                });
+                note_asked(peer, || took, || Outcome::Failed(e.clone()));
                 self.knowledge.failed(peer);
                 // (what it sent right before it failed was given)
                 self.knowledge.count_failed(peer, (n as u64, bytes));
@@ -2099,14 +2055,14 @@ impl PeerSource {
         // was quicker with them
         self.knowledge.count(peer, took, Some((n as u64, bytes)));
         self.rate.add(bytes);
-        note(|| Event::Asked {
+        note_asked(
             peer,
-            outcome: match n {
+            || took,
+            || match n {
                 0 => Outcome::Lacks,
                 n => Outcome::Sent(n as u64, bytes),
             },
-            took,
-        });
+        );
         debug!(
             %peer,
             outcome = if n == 0 { "not-have" } else { "have" },

@@ -281,6 +281,20 @@ pub struct Step {
     pub bytes: Option<u64>,
 }
 
+impl Step {
+    /// A step with no time, no chunks and no bytes.
+    pub fn new(what: &str, peer: Option<&libp2p::PeerId>, detail: impl Into<String>) -> Self {
+        Step {
+            what: what.into(),
+            peer_id: peer.map(ToString::to_string),
+            detail: detail.into(),
+            took_ms: None,
+            chunks: None,
+            bytes: None,
+        }
+    }
+}
+
 /// A call that asked the peers for something, and what came of it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
