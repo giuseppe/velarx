@@ -187,7 +187,9 @@ teardown_file () {
     as_root true || skip "needs root (E2E_AS_ROOT or sudo)"
     HOSTMNT=$(mktemp -d "${E2E_TMPDIR:-/var/tmp}/velarx-e2e-hostmnt.XXXXXX")
     save HOSTMNT
-    as_root "mount -t tmpfs tmpfs '$HOSTMNT' && echo from-the-host > '$HOSTMNT/f' && chmod 755 '$HOSTMNT' && chmod 644 '$HOSTMNT/f'"
+    # (the label lets a container read the file where SELinux enforces: the
+    # default one, user_tmp_t, is not for container_t; chcon fails without SELinux)
+    as_root "mount -t tmpfs tmpfs '$HOSTMNT' && echo from-the-host > '$HOSTMNT/f' && chmod 755 '$HOSTMNT' && chmod 644 '$HOSTMNT/f' && { chcon -R -t container_file_t '$HOSTMNT' || true; }"
     check "the host has the mount" 1 "$(grep -c " $HOSTMNT " /proc/self/mountinfo)"
     check "a mount made on the host after the pair exists is seen by the next command" from-the-host \
         "$(sh_ unshare cat "$HOSTMNT/f" 2> /dev/null)"

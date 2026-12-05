@@ -146,21 +146,51 @@ fn record_tree(tx: &rusqlite::Transaction<'_>, boot_id: &str) -> io::Result<()> 
     record_pair(tx, boot_id, !in_user, in_user, &[], &me)
 }
 
-/// Whether a holder of `stored` lives in its namespace of `kind`: a live
-/// holder whose namespace this process may not open (it is in another user
-/// namespace) is taken to be in it.
+/// Whether a holder that lives is in the recorded namespace `recorded` of
+/// `kind`.
+pub enum Membership {
+    /// It is not (another namespace, or it is gone: its namespace file does
+    /// not exist).
+    No,
+    /// It is, and this is the descriptor of the namespace.
+    Yes(std::os::fd::OwnedFd),
+    /// The file of its namespace cannot be opened by this process (a holder
+    /// that is not dumpable, looked at from another user namespace than the
+    /// pair's): it lives, and nothing says it is not in the recorded one, so
+    /// it is taken to be in it.  Taking it for absent would make a second
+    /// pair while it lives.  The error of the open.
+    Unknown(io::Error),
+}
+
+/// What the live holder `h` is to the recorded namespace of `kind`.  The
+/// one test of who lives in a namespace: whoever decides that nobody does
+/// (and so makes a pair, or replaces a namespace) asks this.
+pub fn membership(h: &Holder, kind: Kind, recorded: &crate::NamespaceId) -> Membership {
+    match crate::open_of(&h.pid.to_string(), kind) {
+        Ok(fd) => {
+            if crate::id_of(std::os::fd::AsFd::as_fd(&fd)).is_ok_and(|id| id.is_same(recorded)) {
+                Membership::Yes(fd)
+            } else {
+                Membership::No
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Membership::No,
+        // (gone since its start time was read: the kernel answers EACCES
+        // for a process reaped during the open, and its pid may be another
+        // process's now, one this process may not open)
+        Err(_) if start_time(h.pid) != Some(h.start) => Membership::No,
+        Err(e) => Membership::Unknown(e),
+    }
+}
+
+/// Whether a holder of `stored` lives in its namespace of `kind`.
 fn lives(stored: &crate::Stored, kind: Kind) -> bool {
     let Some(recorded) = stored.namespace(kind) else {
         return false;
     };
     stored.holders.iter().any(|h| {
         start_time(h.pid) == Some(h.start)
-            && match crate::open_of(&h.pid.to_string(), kind) {
-                Ok(fd) => {
-                    crate::id_of(std::os::fd::AsFd::as_fd(&fd)).is_ok_and(|id| id.is_same(recorded))
-                }
-                Err(_) => true,
-            }
+            && !matches!(membership(h, kind, recorded), Membership::No)
     })
 }
 

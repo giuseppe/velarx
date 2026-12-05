@@ -45,7 +45,8 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::Path;
 use tracing::debug;
 use velarx_nsid::store;
-use velarx_nsid::{id_of, own, start_time, Holder, Kind, NamespaceId, Stored};
+use velarx_nsid::tree::{membership, Membership};
+use velarx_nsid::{own, start_time, Holder, Kind, NamespaceId, Stored};
 
 use super::rootless::write_maps;
 
@@ -58,6 +59,9 @@ fn context(what: &str, e: io::Error) -> io::Error {
 struct Live {
     user: Option<OwnedFd>,
     mnt: Option<OwnedFd>,
+    /// Kinds of which a holder lives that this process cannot open, with
+    /// the error of the open.
+    unknown: Vec<(Kind, io::Error)>,
     /// Holders that are gone (or whose pid another process has now).
     gone: Vec<Holder>,
 }
@@ -87,11 +91,13 @@ fn find_live(stored: &Stored, kinds: &[Kind]) -> Live {
             // A process is the holder if it is in the recorded namespace;
             // the descriptor is what is checked, so the process may exit
             // or change namespaces between the look and the join.
-            let Ok(fd) = velarx_nsid::open_of(&h.pid.to_string(), kind) else {
-                continue;
-            };
-            if id_of(fd.as_fd()).is_ok_and(|id| id.is_same(recorded)) {
-                *slot = Some(fd);
+            match membership(h, kind, recorded) {
+                Membership::Yes(fd) => *slot = Some(fd),
+                Membership::Unknown(e) => live.unknown.push((
+                    kind,
+                    io::Error::new(e.kind(), format!("process {}: {e}", h.pid)),
+                )),
+                Membership::No => {}
             }
         }
     }
@@ -111,6 +117,9 @@ enum Plan {
     },
     /// No member of the pair is alive: make both.
     Fresh,
+    /// A holder lives in a recorded namespace that none opened (why it
+    /// could not): neither join nor replace it.
+    Blocked(Kind, io::Error),
 }
 
 /// The plan for a process in `here`, given what is recorded and who lives.
@@ -131,10 +140,19 @@ fn plan(stored: &Stored, here: &Here) -> (Plan, Vec<Holder>) {
     if !in_mnt {
         kinds.push(Kind::Mnt);
     }
-    let live = find_live(stored, &kinds);
+    let mut live = find_live(stored, &kinds);
     let gone = live.gone;
+    let mut blocked = |kind: Kind| {
+        let at = live.unknown.iter().position(|(k, _)| *k == kind)?;
+        Some(Plan::Blocked(kind, live.unknown.swap_remove(at).1))
+    };
     if !in_user && live.user.is_none() {
-        return (Plan::Fresh, gone);
+        return (blocked(Kind::User).unwrap_or(Plan::Fresh), gone);
+    }
+    if !in_mnt && live.mnt.is_none() {
+        if let Some(plan) = blocked(Kind::Mnt) {
+            return (plan, gone);
+        }
     }
     let new_mnt = !in_mnt && live.mnt.is_none();
     (
@@ -298,6 +316,15 @@ fn execute(
     };
     let (fresh, new_mnt) = match plan {
         Plan::Inside => return Ok(()),
+        Plan::Blocked(kind, e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "a process lives in the recorded {} namespace and this one cannot open it (is it in another user namespace?): {e}",
+                    kind.name()
+                ),
+            ))
+        }
         Plan::Fresh => {
             make_user_and_mount_namespaces()?;
             (true, false)
@@ -366,6 +393,7 @@ fn enter_boot(
         // outlives it to be found through; `register_holder` records the
         // pair when it starts what does)
         Plan::Fresh => register,
+        Plan::Blocked(..) => false,
     };
     let recorded = if needs_write {
         // The check, the join or the making, and the record of this process
@@ -401,6 +429,7 @@ mod tests {
     use std::io::Read;
     use std::path::PathBuf;
     use velarx_base::testing::in_child;
+    use velarx_nsid::id_of;
     use velarx_nsid::tree::{members, register_holder, remember};
 
     fn ns_mut(s: &mut Stored, kind: Kind) -> &mut NamespaceId {
@@ -468,6 +497,69 @@ mod tests {
         let mut other = stored(vec![holder(me, start)]);
         ns_mut(&mut other, Kind::User).ino += 1;
         assert!(find_live(&other, &[Kind::User]).user.is_none());
+    }
+
+    /// A holder that lives but whose namespace file this process may not
+    /// open (it is not dumpable and this process is in another user
+    /// namespace) is a member: the plan is not to make a second pair.
+    #[test]
+    fn a_holder_that_cannot_be_opened_is_not_taken_for_absent() {
+        in_child(|| {
+            // (exec'd in its own user namespace, as the monitors are: such a
+            // process is not dumpable, and only the processes of the user
+            // namespaces that own its own may open its namespace files)
+            let mut holder = std::process::Command::new("unshare")
+                .args(["--user", "sleep", "60"])
+                .spawn()
+                .unwrap();
+            let pid = holder.id() as i32;
+            while std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap() != "sleep\n" {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let recorded = id_of(
+                velarx_nsid::open_of(&pid.to_string(), Kind::User)
+                    .unwrap()
+                    .as_fd(),
+            )
+            .unwrap();
+            let stored = Stored {
+                namespaces: vec![(Kind::User, recorded)],
+                holders: vec![Holder {
+                    pid,
+                    start: start_time(pid).unwrap(),
+                    role: "t".into(),
+                }],
+            };
+            // another user namespace than the holder's
+            let mut finder = fork_holding(None, || {
+                assert!(velarx_sys::ns::unshare(rustix::thread::UnshareFlags::NEWUSER).is_ok());
+                let (plan, gone) = plan(&stored, &Here::read().unwrap());
+                assert!(gone.is_empty());
+                let plan = match plan {
+                    Plan::Fresh => "fresh",
+                    Plan::Blocked(_, e) if e.kind() == io::ErrorKind::PermissionDenied => "blocked",
+                    _ => "other",
+                };
+                // the pid of a holder that is gone, now another process's
+                // that cannot be opened, is no member
+                let (recorded, h) = (&stored.namespaces[0].1, &stored.holders[0]);
+                let recycled = Holder {
+                    start: h.start + 1,
+                    ..h.clone()
+                };
+                let member = match membership(&recycled, Kind::User, recorded) {
+                    Membership::No => "no",
+                    Membership::Yes(_) => "yes",
+                    Membership::Unknown(_) => "unknown",
+                };
+                format!("{plan} {member}")
+            });
+            let found = finder.result();
+            finder.finish();
+            holder.kill().unwrap();
+            holder.wait().unwrap();
+            assert_eq!(found, "blocked no");
+        });
     }
 
     #[test]
