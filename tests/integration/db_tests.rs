@@ -1038,23 +1038,67 @@ async fn a_new_container_has_its_layers_and_needs_its_image() {
     let db = Database::open_in_memory().await.unwrap();
     let image = create_test_image(&db).await;
     let layers = vec![LayerKey::Whole(digest_of(1)), LayerKey::Toc(digest_of(2))];
-    db.insert_new_container(&named_record("a", "a", &image), layers.clone(), true, None)
-        .await
-        .unwrap();
+    db.insert_new_container(
+        &named_record("a", "a", &image),
+        layers.clone(),
+        vec![image.clone()],
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(db.container_layers("a").await.unwrap().len(), 2);
 
     db.delete_image(&image).await.unwrap_err(); // used by "a"
     db.delete_container("a").await.unwrap();
     db.delete_image(&image).await.unwrap();
     let err = db
-        .insert_new_container(&named_record("b", "b", &image), layers.clone(), true, None)
+        .insert_new_container(
+            &named_record("b", "b", &image),
+            layers.clone(),
+            vec![image.clone()],
+            None,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, DbError::NotFound(_)), "{err}");
     assert!(db.get_container("b").await.is_err(), "the row is there");
     assert!(db.container_layers("b").await.unwrap().is_empty());
     // (an image that is being pulled is not a row)
-    db.insert_new_container(&named_record("c", "c", &image), layers, false, None)
+    db.insert_new_container(&named_record("c", "c", &image), layers, vec![], None)
         .await
         .unwrap();
+}
+
+/// The images of the image mounts of a new container are checked like its
+/// own: the one that was removed is named, nothing is recorded.
+#[tokio::test]
+async fn a_new_container_needs_the_images_of_its_mounts() {
+    use velarx_types::DbError;
+    let db = Database::open_in_memory().await.unwrap();
+    let image = create_test_image(&db).await;
+    let layers = vec![LayerKey::Whole(digest_of(1))];
+    let gone = "gone".to_string();
+    let err = db
+        .insert_new_container(
+            &named_record("a", "a", &image),
+            layers.clone(),
+            vec![image.clone(), gone.clone()],
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, DbError::NotFound(what) if what.ends_with(&gone)),
+        "{err}"
+    );
+    assert!(db.get_container("a").await.is_err(), "the row is there");
+    assert!(db.container_layers("a").await.unwrap().is_empty());
+    db.insert_new_container(
+        &named_record("a", "a", &image),
+        layers,
+        vec![image.clone()],
+        None,
+    )
+    .await
+    .unwrap();
 }

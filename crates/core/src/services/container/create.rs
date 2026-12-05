@@ -1528,9 +1528,24 @@ impl ContainerService {
         // The layers stay while the container does, whatever becomes of
         // the images.
         let mut used: Vec<velarx_db::LayerKey> = layers.iter().map(|l| l.key).collect();
+        // (the images that must still be rows, with the names they were
+        // asked for by)
+        let mut rows: Vec<(String, String)> = Vec::new();
+        if !image.is_lazy && image.id != velarx_db::ROOTFS_IMAGE_ID {
+            rows.push((image.id.clone(), req.image.clone()));
+        }
         for m in config.mounts.iter().filter_map(|m| m.image.as_ref()) {
-            if let Ok(img) = self.image_service.get(&m.image).await {
-                used.extend(self.image_layers(&img).await?.into_iter().map(|l| l.key));
+            // (resolved to its id with the mounts: one removed since then,
+            // by the `--rmi` of a container that ended, is refused as the
+            // insert refuses one removed from here on)
+            let img = self
+                .image_service
+                .get(&m.image)
+                .await
+                .map_err(|_| ContainerError::ImageNotFound(m.image.clone()))?;
+            used.extend(self.image_layers(&img).await?.into_iter().map(|l| l.key));
+            if !img.is_lazy {
+                rows.push((img.id.clone(), m.image.clone()));
             }
         }
         // The row, its layers and the check that the image is still there
@@ -1540,15 +1555,19 @@ impl ContainerService {
         // recorded first.  (an image that is being pulled is not a row)
         let distinct: Option<fn(&str, &str) -> bool> =
             fresh_level.then_some(crate::container::selinux::level_taken);
-        let in_store = !image.is_lazy && image.id != velarx_db::ROOTFS_IMAGE_ID;
+        let ids = rows.iter().map(|(id, _)| id.clone()).collect();
         match self
             .db
-            .insert_new_container(&record, used, in_store, distinct)
+            .insert_new_container(&record, used, ids, distinct)
             .await
         {
             Ok(()) => {}
-            Err(velarx_types::DbError::NotFound(_)) => {
-                return Err(ContainerError::ImageNotFound(req.image.clone()))
+            Err(velarx_types::DbError::NotFound(what)) => {
+                let gone = rows
+                    .iter()
+                    .find(|(id, _)| *what == format!("image {id}"))
+                    .map_or(&req.image, |(_, name)| name);
+                return Err(ContainerError::ImageNotFound(gone.clone()));
             }
             // (the loser of a race for the name: what it made is its own)
             Err(velarx_types::DbError::AlreadyExists(why)) if why.contains("containers.name") => {

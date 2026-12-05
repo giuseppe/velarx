@@ -1264,19 +1264,20 @@ impl Database {
 
     /// Insert a container that is being created, with the layers it keeps
     /// (`container_layers`) in the same transaction: a row is never there
-    /// without them.  When `image_row`, the image must still be a row of the
-    /// store (one that is being removed with `--force` is not seen by
-    /// the create that has resolved it): [`DbError::NotFound`] when it is
-    /// gone, nothing recorded.  `distinct` is as in
+    /// without them.  Each of `images` (the image of the container and those of
+    /// its image mounts) must still be a row of the store (one that is being
+    /// removed with `--force` is not seen by the create that has resolved
+    /// it): [`DbError::NotFound`] naming the first that is gone, nothing
+    /// recorded.  `distinct` is as in
     /// [`Database::insert_container_distinct`].
     pub async fn insert_new_container(
         &self,
         container: &ContainerRecord,
         layers: Vec<LayerKey>,
-        image_row: bool,
+        images: Vec<String>,
         distinct: Option<fn(&str, &str) -> bool>,
     ) -> DbResult<()> {
-        self.insert_container_in(container, Some((layers, image_row)), distinct)
+        self.insert_container_in(container, Some((layers, images)), distinct)
             .await
     }
 
@@ -1299,7 +1300,7 @@ impl Database {
     async fn insert_container_in(
         &self,
         container: &ContainerRecord,
-        new: Option<(Vec<LayerKey>, bool)>,
+        new: Option<(Vec<LayerKey>, Vec<String>)>,
         distinct: Option<fn(&str, &str) -> bool>,
     ) -> DbResult<()> {
         // the image of a container is an image of this store
@@ -1325,12 +1326,16 @@ impl Database {
                         ))));
                     }
                 }
-                if let Some((_, true)) = &new {
-                    if !tx
-                        .prepare_cached("SELECT 1 FROM images WHERE id = ?1")?
-                        .exists([&container.image_id])?
-                    {
-                        return Err(no_row());
+                if let Some((_, images)) = &new {
+                    for image in images {
+                        if !tx
+                            .prepare_cached("SELECT 1 FROM images WHERE id = ?1")?
+                            .exists([image])?
+                        {
+                            return Err(tokio_rusqlite::Error::Other(Box::new(MissingImage(
+                                image.clone(),
+                            ))));
+                        }
                     }
                 }
                 tx.execute(
@@ -2631,6 +2636,19 @@ impl std::fmt::Display for LevelTaken {
 
 impl std::error::Error for LevelTaken {}
 
+/// The refusal of a container whose image (or the image of a mount) is not
+/// a row any more (its text is the id).
+#[derive(Debug)]
+struct MissingImage(String);
+
+impl std::fmt::Display for MissingImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingImage {}
+
 fn already_exists(why: String) -> tokio_rusqlite::Error {
     tokio_rusqlite::Error::Other(Box::new(AlreadyExists(why)))
 }
@@ -2660,6 +2678,9 @@ fn refusal(e: tokio_rusqlite::Error, what: impl FnOnce() -> String) -> DbError {
         }
         if let Some(AlreadyExists(why)) = inner.downcast_ref::<AlreadyExists>() {
             return DbError::AlreadyExists(why.clone());
+        }
+        if let Some(MissingImage(id)) = inner.downcast_ref::<MissingImage>() {
+            return DbError::NotFound(format!("image {id}"));
         }
         if let Some(LevelTaken(level)) = inner.downcast_ref::<LevelTaken>() {
             return DbError::LevelTaken(level.clone());
