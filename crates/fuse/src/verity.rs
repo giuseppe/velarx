@@ -159,23 +159,14 @@ impl Verity {
         match &measured {
             Ok(Some(m)) if *m == expected => Ok(()),
             _ => {
-                self.broken(
-                    digest,
-                    &expected,
-                    &match &measured {
-                        Ok(Some(m)) => m.clone(),
-                        Ok(None) => "none".into(),
-                        Err(e) => format!("unknown ({e})"),
-                    },
-                );
+                let found = match &measured {
+                    Ok(Some(m)) => m.clone(),
+                    Ok(None) => "none".into(),
+                    Err(e) => format!("unknown ({e})"),
+                };
+                self.broken(digest, &expected, &found);
                 error!(
-                    "{digest} of the store is not served: its fs-verity digest is {}, not {}",
-                    match &measured {
-                        Ok(Some(m)) => m.clone(),
-                        Ok(None) => "none".into(),
-                        Err(e) => format!("unknown ({e})"),
-                    },
-                    expected
+                    "{digest} of the store is not served: its fs-verity digest is {found}, not {expected}"
                 );
                 Err(libc::EIO)
             }

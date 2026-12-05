@@ -81,11 +81,7 @@ impl MergedTree {
 
     /// The node at `path`, without following symbolic links.
     pub fn resolve(&self, path: &str) -> Option<usize> {
-        self.resolve_from(ROOT, path)
-    }
-
-    fn resolve_from(&self, base: usize, path: &str) -> Option<usize> {
-        let mut cur = base;
+        let mut cur = ROOT;
         for c in components(path).ok()? {
             cur = self.lookup(cur, c)?;
         }
@@ -113,7 +109,7 @@ impl MergedTree {
     /// directories take the place of those below with their attributes and
     /// merge with them unless they are opaque, whose whiteouts hide what is
     /// below, and whose other files take the place of what is below.
-    pub fn push_layer(&mut self, layer: usize, entries: &[TocEntry]) -> Result<(), String> {
+    fn push_layer(&mut self, layer: usize, entries: &[TocEntry]) -> Result<(), String> {
         let (own, opaque) = Self::of_layer(entries).map_err(|m| format!("layer {layer}, {m}"))?;
         // (the node of the layer each file of its tree is: a file with
         // several names is one node)
