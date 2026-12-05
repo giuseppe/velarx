@@ -428,16 +428,8 @@ fn infra_security_of(
     let Some(sc) = sc else {
         return Ok(i);
     };
-    i.run_as_user = sc
-        .run_as_user
-        .as_ref()
-        .map(|v| id_of(v.value, "run_as_user"))
-        .transpose()?;
-    i.run_as_group = sc
-        .run_as_group
-        .as_ref()
-        .map(|v| id_of(v.value, "run_as_group"))
-        .transpose()?;
+    i.run_as_user = opt_id(&sc.run_as_user, "run_as_user")?;
+    i.run_as_group = opt_id(&sc.run_as_group, "run_as_group")?;
     // (the `Strict` supplemental groups policy is the infra container's
     // anyway: its image, catatonit alone, has no /etc/group to add groups)
     i.supplemental_groups = sc
@@ -514,6 +506,11 @@ fn id_of(v: i64, what: &str) -> Result<u32> {
         .ok_or_else(|| Status::invalid_argument(format!("invalid {what}")))
 }
 
+/// [`id_of`] of an id the request may leave out.
+fn opt_id(v: &Option<cri::Int64Value>, what: &str) -> Result<Option<u32>> {
+    v.as_ref().map(|v| id_of(v.value, what)).transpose()
+}
+
 /// The user a container runs as, from its security context: `UID[:GID]`, a
 /// name, or empty (the image's).
 pub fn user_of(cfg: &cri::ContainerConfig) -> Result<String> {
@@ -525,16 +522,8 @@ pub fn user_of(cfg: &cri::ContainerConfig) -> Result<String> {
             "run_as_group is set without run_as_user",
         ));
     }
-    let uid = sc
-        .run_as_user
-        .as_ref()
-        .map(|v| id_of(v.value, "run_as_user"))
-        .transpose()?;
-    let gid = sc
-        .run_as_group
-        .as_ref()
-        .map(|v| id_of(v.value, "run_as_group"))
-        .transpose()?;
+    let uid = opt_id(&sc.run_as_user, "run_as_user")?;
+    let gid = opt_id(&sc.run_as_group, "run_as_group")?;
     Ok(match (uid, gid, sc.run_as_username.as_str()) {
         (Some(u), Some(g), _) => format!("{u}:{g}"),
         (Some(u), None, _) => u.to_string(),
@@ -791,12 +780,9 @@ pub fn container_create_of(
             // (the engine gives them to the nodes when it is configured to:
             // `[containers] device_ownership_from_security_context`; a
             // privileged container too, as CRI-O does)
-            let owner = |v: &Option<cri::Int64Value>, what: &str| {
-                v.as_ref().map(|v| id_of(v.value, what)).transpose()
-            };
             let (uid, gid) = (
-                owner(&sc.run_as_user, "run_as_user")?,
-                owner(&sc.run_as_group, "run_as_group")?,
+                opt_id(&sc.run_as_user, "run_as_user")?,
+                opt_id(&sc.run_as_group, "run_as_group")?,
             );
             for d in c
                 .devices

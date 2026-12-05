@@ -82,10 +82,7 @@ impl Adaptation {
                         .map_err(|e| Failure::Merge(e.to_string()))?;
                     asked
                         .evictions
-                        .extend(r.evict.into_iter().map(|e| Eviction {
-                            container: e.container_id,
-                            reason: e.reason,
-                        }));
+                        .extend(r.evict.into_iter().map(Eviction::from));
                 }
                 Reply::Unimplemented => {
                     let n =

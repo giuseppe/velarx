@@ -11,7 +11,7 @@
 //! directory only ([`velarx_proto::confine::Reach::create`]); `location` has
 //! to be a file of it.
 
-use super::varlink::{check_args, refused};
+use super::varlink::{check_args, protocol, refused};
 use super::{EngineError, Result};
 use rustix::fs::{linkat, unlinkat, AtFlags, Mode, OFlags, CWD};
 use std::ffi::OsStr;
@@ -191,7 +191,7 @@ impl Checkpoints {
         check_args("container_checkpoint", &(container, &flags))?;
         conn.container_checkpoint(container, flags, Some(0), vec![given])
             .await
-            .map_err(|e| EngineError::Other(format!("the engine: {e}")))?
+            .map_err(protocol)?
             .map_err(refused)?;
         Ok(file)
     }
@@ -261,7 +261,7 @@ impl Checkpoints {
         for c in containers {
             conn.container_pause(c, true, Some(lease))
                 .await
-                .map_err(|e| EngineError::Other(format!("the engine: {e}")))?
+                .map_err(protocol)?
                 .map_err(refused)?;
             paused.push(c);
         }
@@ -450,7 +450,7 @@ impl Checkpoints {
         let mut conn = self.connect().await?;
         conn.container_restore(Some(container), flags, Some(0), None, true, vec![file])
             .await
-            .map_err(|e| EngineError::Other(format!("the engine: {e}")))?
+            .map_err(protocol)?
             .map_err(refused)?;
         Ok(())
     }

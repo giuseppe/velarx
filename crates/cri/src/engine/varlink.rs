@@ -81,7 +81,7 @@ fn other(e: impl std::fmt::Display) -> EngineError {
 
 /// A call that did not get an answer: the connection broke or the engine
 /// said something else.
-fn protocol(e: zlink::Error) -> EngineError {
+pub(super) fn protocol(e: zlink::Error) -> EngineError {
     EngineError::Other(format!("the engine: {e}"))
 }
 

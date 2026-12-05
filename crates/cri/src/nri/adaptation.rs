@@ -125,6 +125,15 @@ pub struct Eviction {
     pub reason: String,
 }
 
+impl From<p::ContainerEviction> for Eviction {
+    fn from(e: p::ContainerEviction) -> Self {
+        Self {
+            container: e.container_id,
+            reason: e.reason,
+        }
+    }
+}
+
 /// Why a call to the plugins fails.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
@@ -561,13 +570,7 @@ impl Adaptation {
             warn!("NRI plugin {}: its updates are refused: {e}", plugin.id());
             return updates;
         }
-        let evictions = evictions
-            .into_iter()
-            .map(|e| Eviction {
-                container: e.container_id,
-                reason: e.reason,
-            })
-            .collect();
+        let evictions = evictions.into_iter().map(Eviction::from).collect();
         self.inner
             .host
             .update(&plugin.id(), merged, evictions)

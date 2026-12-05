@@ -68,10 +68,8 @@ impl Adaptation {
                     done.updates
                         .merge(&plugin.id(), &super::convert::updates(&r.update))
                         .map_err(|e| merge(&e))?;
-                    done.evictions.extend(r.evict.into_iter().map(|e| Eviction {
-                        container: e.container_id,
-                        reason: e.reason,
-                    }));
+                    done.evictions
+                        .extend(r.evict.into_iter().map(Eviction::from));
                     velarx_nri_core::apply(&mut now, &adjustment);
                     done.answers.push((plugin.id(), adjustment));
                     consulted.push(plugin);

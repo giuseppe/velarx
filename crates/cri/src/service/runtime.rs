@@ -251,28 +251,19 @@ impl<E: Engine> Cri<E> {
         Ok(out)
     }
 
+    /// The stats of the containers of LIST that run.
     async fn stats_of(
         &self,
         list: &[velarx_proto::workload::ContainerRecord],
         each: Each,
     ) -> Result<Vec<ContainerStats>, Status> {
-        Ok(self.stats_and_processes(list, each).await?.0)
-    }
-
-    /// The stats of the containers of LIST that run, and how many processes
-    /// they have in all.
-    async fn stats_and_processes(
-        &self,
-        list: &[velarx_proto::workload::ContainerRecord],
-        each: Each,
-    ) -> Result<(Vec<ContainerStats>, u64), Status> {
         let running: Vec<String> = list
             .iter()
             .filter(|c| run_state(c) == RunState::Running)
             .map(|c| c.id.clone())
             .collect();
         if running.is_empty() {
-            return Ok((Vec::new(), 0));
+            return Ok(Vec::new());
         }
         let named = match each {
             Each::Named => running.as_slice(),
@@ -280,7 +271,7 @@ impl<E: Engine> Cri<E> {
         };
         let stats = self.engine.container_stats(named).await.map_err(status)?;
         let mountpoint = self.engine.store_usage().await.map_err(status)?.mountpoint;
-        stats_among(list, &stats, &mountpoint)
+        Ok(stats_among(list, &stats, &mountpoint)?.0)
     }
 
     /// The metrics of the pods this frontend made that run.
