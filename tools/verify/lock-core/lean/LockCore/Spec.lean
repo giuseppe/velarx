@@ -84,7 +84,9 @@
 --     after its directory, the move back of a directory when the row cannot be deleted, a crash)
 --     is not a step; the check that removes the `.dead-` trees and the orphans after a crash
 --     (volcheck) and `volume rename`, `volume rm -f`, the restart of a stopped container,
---     the removal of a container (`rm`), and the forced removal of an image are not programs;
+--     the removal of a container (`rm`), and the forced removal of an image are not programs; nor is
+--     the `--rmi` of a settle (it lets the shared store go and takes it exclusive
+--     for the image rows alone: the model keeps the settle shared to its end);
 --   - the removers of a staging other than the sweep;
 --   - that a layer stays unpinned and not lazily staged while the sweep removes it: the sweep
 --     looks at both at the step before it removes, and the world does not change them, so

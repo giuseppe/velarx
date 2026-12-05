@@ -36,7 +36,7 @@ pub struct Prepared {
     volumes: Vec<PathBuf>,
     /// The lock of the store, shared until the removal is done: a
     /// collection of the store waits for the removal of a container's root
-    _storage: velarx_storage::StorageLock,
+    storage: velarx_storage::StorageLock,
 }
 
 impl Prepared {
@@ -138,7 +138,7 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
     Ok(Prepare::Go(Box::new(Prepared {
         container,
         volumes,
-        _storage: storage,
+        storage,
     })))
 }
 
@@ -239,7 +239,7 @@ pub fn finish(
     let Prepared {
         container,
         volumes,
-        _storage,
+        storage,
     } = prepared;
     if let Err(e) = files(&plan.removal, &volumes) {
         tracing::warn!("Cannot remove the files of container {}: {e}", plan.id);
@@ -255,6 +255,26 @@ pub fn finish(
             image: None,
         };
     }
+    // (the image goes under the lock of the store EXCLUSIVE, as every other
+    // removal of an image: a create or a pull holding it shared never sees
+    // half of it.  The shared hold is let go first, one process asking for
+    // both would wait for itself; the files are gone, and what the
+    // transaction below reads is read again under the exclusive hold)
+    let _storage = if plan.image.is_some() {
+        drop(storage);
+        match velarx_storage::StorageLock::exclusive_blocking(&plan.storage_lock) {
+            Ok(held) => held,
+            Err(e) => {
+                return Removal {
+                    removed: false,
+                    failure: Some(format!("the lock of the store: {e}")),
+                    image: None,
+                }
+            }
+        }
+    } else {
+        storage
+    };
     let (image, _) = event_details(&container);
     let mut event = container_event(
         &container.id,
@@ -555,6 +575,31 @@ mod tests {
         assert!(removal.removed && removal.image.is_none());
         assert_eq!(rows(&f, "SELECT count(*) FROM images"), 1);
         assert_eq!(rows(&f, "SELECT count(*) FROM containers"), 1);
+    }
+
+    /// `--rmi` takes the store exclusive for the image: a create or a pull that
+    /// holds it shared is done before the image goes.
+    #[test]
+    fn the_image_goes_only_when_no_one_holds_the_store() {
+        let f = fixture(true);
+        let held = velarx_storage::StorageLock::shared_blocking(&f.plan.storage_lock).unwrap();
+        let prepared = go(&f);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let t = s.spawn(|| {
+                let store = Store::open(&f.plan.db).unwrap();
+                let r = finish(&store, &f.plan, prepared, None);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+                r
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!done.load(std::sync::atomic::Ordering::SeqCst));
+            assert_eq!(rows(&f, "SELECT count(*) FROM images"), 1);
+            drop(held);
+            let removal = t.join().unwrap();
+            assert!(removal.image.is_some_and(|i| i.removed));
+        });
+        assert_eq!(rows(&f, "SELECT count(*) FROM images"), 0);
     }
 
     /// A container others depend on stays, and nobody tries its removal
