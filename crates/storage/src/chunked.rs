@@ -50,7 +50,7 @@ pub struct TocEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub digest: Option<String>,
     /// The fs-verity digest of a regular file with content, read once from
-    /// the `sha256-12:HEX` of the TOC (see [`crate::from_toc`]).
+    /// the `sha256-12:HEX` of the TOC (see [`velarx_types::digest::parse_toc_fsverity`]).
     #[serde(
         default,
         with = "crate::toc_verity::field",
@@ -59,19 +59,19 @@ pub struct TocEntry {
     pub fsverity: Option<Digest>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offset: u64,
-    #[serde(default, rename = "endOffset", skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub end_offset: u64,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "chunkDigest")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_digest: Option<String>,
-    #[serde(default, rename = "chunkSize", skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub chunk_size: u64,
-    #[serde(default, rename = "chunkOffset", skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub chunk_offset: u64,
     /// Chunk type: "" for data chunks, "zeros" for zero-filled chunks
     /// Matches Go's ChunkTypeData and ChunkTypeZeros constants
-    #[serde(skip_serializing_if = "Option::is_none", rename = "chunkType")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chunk_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "linkName")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub link_name: Option<String>,
     /// Modification time - Go uses lowercase "modtime"
     #[serde(skip_serializing_if = "Option::is_none", rename = "modtime")]
@@ -82,9 +82,9 @@ pub struct TocEntry {
     /// Change time - Go uses lowercase "changetime"
     #[serde(skip_serializing_if = "Option::is_none", rename = "changetime")]
     pub change_time: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "devMajor")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_major: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "devMinor")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dev_minor: Option<u32>,
     /// (written sorted by name: a table of contents has one JSON, and the
     /// blob of a layer is the same at every push)
@@ -145,11 +145,10 @@ pub fn toc_time(t: Option<&str>) -> Option<(i64, u32)> {
 pub fn rfc3339((secs, nanos): (i64, u32)) -> Option<String> {
     // RFC 3339 has four digit years: a time outside of them is clamped
     // (chrono would write `+10000-...`, which the Go parsers refuse)
-    const FIRST: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
-    const LAST: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+    use crate::canonical::{FIRST_TIME, LAST_TIME};
     let (secs, nanos) = match secs {
-        ..FIRST => (FIRST, 0),
-        _ if secs > LAST => (LAST, 0),
+        ..FIRST_TIME => (FIRST_TIME, 0),
+        _ if secs > LAST_TIME => (LAST_TIME, 0),
         _ => (secs, nanos),
     };
     chrono::DateTime::from_timestamp(secs, nanos).map(|t| t.to_rfc3339())

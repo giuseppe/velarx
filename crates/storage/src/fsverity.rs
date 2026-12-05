@@ -59,14 +59,6 @@ impl FsVerityHashAlgorithm {
             Self::Sha512 => "SHA-512",
         }
     }
-
-    /// Get the name of this algorithm
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Sha256 => "sha256",
-            Self::Sha512 => "sha512",
-        }
-    }
 }
 
 /// fs-verity enable arguments (fsverity_enable_arg)
@@ -197,7 +189,12 @@ impl std::fmt::Display for FsVerityMeasurement {
     /// The digest as a hex string with algorithm prefix (`sha256:HEX`, the
     /// form of `io.containers.composefs.digest`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}:{}", self.algorithm.name(), hex::encode(&self.digest))
+        write!(
+            f,
+            "{}:{}",
+            self.algorithm.algorithm().name(),
+            hex::encode(&self.digest)
+        )
     }
 }
 
@@ -551,23 +548,16 @@ impl FsVerityManager {
     pub fn enable_keeping_mode(
         &self,
         file: &File,
-        name: &Path,
+        path: &Path,
         mut writers: Writers,
     ) -> FsVerityResult<()> {
-        let path = name;
         // The file is made read-only after: the ioctl needs write access to
         // the inode (EACCES without, unless the caller can override it).
 
         let arg = FsVerityEnableArg {
-            version: 1,
             hash_algorithm: self.config.hash_algorithm as u32,
             block_size: merkle_block_size(file, self.config.block_size),
-            salt_size: 0,
-            salt_ptr: 0,
-            sig_size: 0,
-            reserved1: 0,
-            sig_ptr: 0,
-            reserved2: [0; 11],
+            ..FsVerityEnableArg::default()
         };
 
         while let Err(err) = velarx_sys::ioctl::read_arg(file.as_fd(), FS_IOC_ENABLE_VERITY, &arg) {
@@ -1229,7 +1219,7 @@ mod tests {
             (FsVerityHashAlgorithm::Sha256, 32),
             (FsVerityHashAlgorithm::Sha512, 64),
         ] {
-            let path = dir.path().join(algorithm.name());
+            let path = dir.path().join(algorithm.algorithm().name());
             std::fs::write(&path, b"content of the file").unwrap();
             let m = FsVerityManager::with_config(FsVerityConfig {
                 hash_algorithm: algorithm,
@@ -1241,7 +1231,9 @@ mod tests {
             assert_eq!(measured.algorithm, algorithm);
             assert_eq!(measured.digest.len(), size);
             // the same content measures the same
-            let again = dir.path().join(format!("{}-again", algorithm.name()));
+            let again = dir
+                .path()
+                .join(format!("{}-again", algorithm.algorithm().name()));
             std::fs::write(&again, b"content of the file").unwrap();
             m.enable(&again).unwrap();
             assert_eq!(measure_path(&again).unwrap().digest, measured.digest);
@@ -1426,20 +1418,6 @@ mod tests {
     }
 
     #[test]
-    fn test_fsverity_config_default() {
-        let config = FsVerityConfig::default();
-        assert_eq!(config.hash_algorithm, FsVerityHashAlgorithm::Sha256);
-        assert_eq!(config.block_size, 4096);
-        assert!(!config.required);
-    }
-
-    #[test]
-    fn test_hash_algorithm_name() {
-        assert_eq!(FsVerityHashAlgorithm::Sha256.name(), "sha256");
-        assert_eq!(FsVerityHashAlgorithm::Sha512.name(), "sha512");
-    }
-
-    #[test]
     fn test_fsverity_measurement_to_string() {
         let measurement = FsVerityMeasurement {
             algorithm: FsVerityHashAlgorithm::Sha256,
@@ -1465,11 +1443,15 @@ mod tests {
             let object = measurement.object().unwrap().to_string();
             assert_eq!(
                 object,
-                format!("fsverity-{}-12:{}", hash.name(), "ab".repeat(len))
+                format!(
+                    "fsverity-{}-12:{}",
+                    hash.algorithm().name(),
+                    "ab".repeat(len)
+                )
             );
             assert_eq!(
                 measurement.to_string(),
-                format!("{}:{}", hash.name(), "ab".repeat(len))
+                format!("{}:{}", hash.algorithm().name(), "ab".repeat(len))
             );
         }
         let wrong = FsVerityMeasurement {

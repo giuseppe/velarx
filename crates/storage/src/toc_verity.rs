@@ -7,8 +7,7 @@
 //! here (`sha256-12`, `sha512-12`); a value of another kind is not one (the
 //! file is treated as if the TOC had none).
 
-use super::VerityHasher;
-use velarx_types::digest::{parse_toc_fsverity, Algorithm, Digest};
+use velarx_types::digest::{parse_toc_fsverity, Digest};
 
 /// The fs-verity digest the object digest `fsverity-<alg>-12:<hex>` is, as
 /// the `fsverity` of a TOC entry keeps it.
@@ -62,38 +61,11 @@ pub(crate) mod field {
     }
 }
 
-/// The object digest (`fsverity-<alg>-12:<hex>`) a TOC value names, if it is
-/// of a kind the store uses.
-pub fn from_toc(value: &str) -> Option<String> {
-    parse_toc_fsverity(value).map(|d| d.to_string())
-}
-
-/// The TOC value of the content fed to it in `alg`, as a layer is written.
-pub struct TocVerityHasher(VerityHasher);
-
-impl TocVerityHasher {
-    pub fn new(alg: Algorithm) -> Self {
-        Self(VerityHasher::new(alg))
-    }
-
-    pub fn update(&mut self, data: &[u8]) {
-        self.0.update(data);
-    }
-
-    /// The same as `update` with `len` bytes of zeros.
-    pub fn update_zeros(&mut self, len: u64) {
-        self.0.update_zeros(len);
-    }
-
-    pub fn finish(self) -> Digest {
-        let object = self.0.finish();
-        Digest::parse_fsverity(&object).expect("the object digest of a hasher")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::VerityHasher;
+    use velarx_types::digest::Algorithm;
 
     #[test]
     fn values_name_the_kind_of_digest() {
@@ -102,11 +74,11 @@ mod tests {
             let digest = to_toc(&object).unwrap();
             let toc = toc_value(&digest);
             assert!(toc.starts_with(&format!("{alg}-12:")), "{toc}");
-            assert_eq!(from_toc(&toc).as_deref(), Some(object.as_str()));
-            let mut h = TocVerityHasher::new(alg);
+            assert_eq!(parse_toc_fsverity(&toc).unwrap().to_string(), object);
+            let mut h = VerityHasher::new(alg);
             h.update(b"hel");
             h.update(b"lo\n");
-            assert_eq!(h.finish(), digest);
+            assert_eq!(Digest::parse_fsverity(&h.finish()).unwrap(), digest);
             // other kinds and malformed values are no digest
             let hex = object.split_once(':').unwrap().1;
             for bad in [
@@ -116,14 +88,14 @@ mod tests {
                 format!("{alg}-12:{}", hex.to_uppercase()),
                 format!("{alg}-12:abc"),
             ] {
-                assert_eq!(from_toc(&bad), None, "{bad}");
+                assert_eq!(parse_toc_fsverity(&bad), None, "{bad}");
             }
         }
         // the digits tell the algorithm: a SHA-256 value with the digits of
         // a SHA-512 one is none
         let sha512 = crate::fsverity_digest_of(Algorithm::Sha512, b"hello\n");
         let hex = sha512.split_once(':').unwrap().1;
-        assert_eq!(from_toc(&format!("sha256-12:{hex}")), None);
+        assert_eq!(parse_toc_fsverity(&format!("sha256-12:{hex}")), None);
         assert_eq!(to_toc("sha256:xyz"), None);
         // an OCI digest is no object
         let oci = Digest::of(Algorithm::Sha256, b"x").to_string();

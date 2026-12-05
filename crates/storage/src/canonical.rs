@@ -110,21 +110,21 @@ const NAME_FIELD: usize = 100;
 /// What of the last component goes in the name of an `x` header.
 const PAX_BASE_MAX: usize = NAME_FIELD - "PaxHeaders.0/".len();
 const MAX_XATTR_NAME: usize = 255;
-const MAX_XATTR_VALUE: usize = 65536;
+pub(crate) const MAX_XATTR_VALUE: usize = 65536;
 /// The most bytes of the PAX records of one entry, the most xattrs of an
 /// entry and the longest path or link target: what the tar reader of a pull
 /// takes, so that every canonical tar can be pulled whole.
 pub const MAX_PAX_DATA: u64 = 1 << 20;
-const MAX_XATTRS: usize = 1024;
-const MAX_PATH: usize = 4096;
+pub(crate) const MAX_XATTRS: usize = 1024;
+pub(crate) const MAX_PATH: usize = 4096;
 /// The most entries of a layer, as many as a pull takes.
 pub const MAX_ENTRIES: usize = 4 << 20;
 /// The most bytes of the names of a layer together: a table of contents
 /// with more is larger than a pull takes (128 MiB).  With `MAX_ENTRIES` it
 /// bounds what a reader of a tar remembers of the entries before.
-const MAX_NAMES: usize = 128 << 20;
-const FIRST_TIME: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
-const LAST_TIME: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+pub(crate) const MAX_NAMES: usize = 128 << 20;
+pub(crate) const FIRST_TIME: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
+pub(crate) const LAST_TIME: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
 const END: [u8; 2 * BLOCK] = [0; 2 * BLOCK];
 
 /// What is wrong with a table of contents that has no canonical tar: the

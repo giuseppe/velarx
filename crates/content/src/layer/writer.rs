@@ -16,8 +16,7 @@ use crate::pull::tarsplit;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use velarx_storage::{
-    canonical, table, Toc, TocEntry, TocEntryType, TocVerityHasher, TOC_VERSION,
-    TOC_VERSION_CANONICAL,
+    canonical, table, Toc, TocEntry, TocEntryType, VerityHasher, TOC_VERSION, TOC_VERSION_CANONICAL,
 };
 use velarx_types::digest::{Algorithm, Digest, DigestWriter, Hashing};
 
@@ -357,14 +356,14 @@ impl<W: Write> Backend<W> {
 
 /// The digests of a regular file the TOC gives.
 struct FileHashes {
-    verity: TocVerityHasher,
+    verity: VerityHasher,
     sha256: Option<DigestWriter>,
 }
 
 impl FileHashes {
     fn new(alg: Algorithm, sha256: bool) -> Self {
         Self {
-            verity: TocVerityHasher::new(alg),
+            verity: VerityHasher::new(alg),
             sha256: sha256.then(|| DigestWriter::new(alg)),
         }
     }
@@ -379,7 +378,7 @@ impl FileHashes {
     /// The `fsverity` and `digest` of the entry.
     fn finish(self) -> (Digest, Option<String>) {
         (
-            self.verity.finish(),
+            Digest::parse_fsverity(&self.verity.finish()).expect("the object digest of a hasher"),
             self.sha256.map(|h| h.finalize().to_string()),
         )
     }

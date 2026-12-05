@@ -189,22 +189,7 @@ pub fn copy_region(
     to: &File,
     to_at: u64,
     len: u64,
-    step: impl FnMut() -> io::Result<()>,
-) -> io::Result<()> {
-    copy_region_holes(from, from_at, to, to_at, len, step, &mut |_, _| {})
-}
-
-/// [`copy_region`], telling `hole(at, length)` of each hole the region has
-/// (offsets from the start of the region, in order), as the copy leaves it.
-/// A file system that cannot tell the holes tells none.
-pub fn copy_region_holes(
-    from: &File,
-    from_at: u64,
-    to: &File,
-    to_at: u64,
-    len: u64,
     mut step: impl FnMut() -> io::Result<()>,
-    hole: &mut dyn FnMut(u64, u64),
 ) -> io::Result<()> {
     use rustix::fs::{seek, SeekFrom};
     use std::os::unix::fs::{FileExt, MetadataExt};
@@ -238,9 +223,6 @@ pub fn copy_region_holes(
             Ok(d) => d.min(end_of),
             // nothing but a hole is left
             Err(rustix::io::Errno::NXIO) => {
-                if pos < end_of {
-                    hole(pos - from_at, end_of - pos);
-                }
                 break;
             }
             // a file system that cannot tell, and a file with holes
@@ -250,9 +232,6 @@ pub fn copy_region_holes(
             // a file system that cannot tell: all data
             Err(_) => pos,
         };
-        if data > pos {
-            hole(pos - from_at, data - pos);
-        }
         let stop = match seek(from, SeekFrom::Hole(data)) {
             Ok(h) => h.min(end_of),
             Err(_) => end_of,
@@ -353,21 +332,21 @@ fn copy_range(from: &File, at: u64, to: &File, to_at: u64, len: u64) -> io::Resu
     Ok(n as u64)
 }
 
-/// A piece of the content of a file [`read_sparse`] gives: bytes it read,
+/// A piece of the content of a file `read_sparse_by` gives: bytes it read,
 /// or the length of a hole (zeros it did not read).
 pub enum Piece<'a> {
     Data(&'a [u8]),
     Zeros(u64),
 }
 
-/// Give all of `file` to `f` in order, its holes (`SEEK_HOLE`) as lengths;
-/// a file system that cannot tell has none.  Returns the size.
-pub fn read_sparse(file: &File, f: impl FnMut(Piece<'_>)) -> io::Result<u64> {
-    read_sparse_by(file, 1 << 20, f)
-}
-
-/// [`read_sparse`], its data given in pieces of at most `most` bytes.
-pub fn read_sparse_by(file: &File, most: u64, mut f: impl FnMut(Piece<'_>)) -> io::Result<u64> {
+/// Give all of `file` to `f` in order, its holes (`SEEK_HOLE`) as lengths
+/// (a file system that cannot tell has none), its data in pieces of at most
+/// `most` bytes.  Returns the size.
+pub(crate) fn read_sparse_by(
+    file: &File,
+    most: u64,
+    mut f: impl FnMut(Piece<'_>),
+) -> io::Result<u64> {
     use rustix::fs::{seek, SeekFrom};
     let size = file.metadata()?.len();
     // (not a megabyte cleared for each of 100,000 small files)
@@ -415,12 +394,11 @@ mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
 
-    /// A region is copied with its holes, which are told with offsets from
-    /// the start of the region; a region of less than a block is copied
-    /// without a look at the holes, and one past the end of the source is
-    /// an error either way.
+    /// A region is copied; a region of less than a block is copied without
+    /// a look at the holes, and one past the end of the source is an error
+    /// either way.
     #[test]
-    fn the_holes_of_a_region_are_told() {
+    fn a_region_is_copied_with_its_holes() {
         let dir = tempfile::tempdir().unwrap();
         let from = File::create(dir.path().join("from")).unwrap();
         let mut data = vec![3u8; 100];
@@ -439,29 +417,18 @@ mod tests {
                 .unwrap()
         };
         let to = rw("to");
-        let mut holes = Vec::new();
-        copy_region_holes(
-            &from,
-            0,
-            &to,
-            4096,
-            data.len() as u64,
-            || Ok(()),
-            &mut |at, len| holes.push((at, len)),
-        )
-        .unwrap();
-        // (a file system that cannot tell holes tells none)
-        if !holes.is_empty() {
-            assert_eq!(holes, [(4096, 2 * 4096), (4 * 4096, 2 * 4096)]);
-        }
+        copy_region(&from, 0, &to, 4096, data.len() as u64, || Ok(())).unwrap();
         let mut got = vec![0u8; data.len()];
         std::os::unix::fs::FileExt::read_exact_at(&to, &mut got, 4096).unwrap();
         assert!(got == data);
-        // a small region: read and written, no hole told
-        let mut told = 0;
+        // (the holes stay holes: not written as zeros, where the file
+        // system tells holes at all)
+        if from.metadata().unwrap().blocks() * 512 < data.len() as u64 {
+            assert!(to.metadata().unwrap().blocks() * 512 < 4096 + data.len() as u64);
+        }
+        // a small region: read and written
         let small = rw("small");
-        copy_region_holes(&from, 10, &small, 7, 50, || Ok(()), &mut |_, _| told += 1).unwrap();
-        assert_eq!(told, 0);
+        copy_region(&from, 10, &small, 7, 50, || Ok(())).unwrap();
         assert_eq!(small.metadata().unwrap().len(), 57);
         let mut got = [0u8; 50];
         std::os::unix::fs::FileExt::read_exact_at(&small, &mut got, 7).unwrap();
@@ -493,7 +460,7 @@ mod tests {
             copy_sparse(&data[..], &f, |_| {}).unwrap();
             let f = File::open(&path).unwrap();
             let (mut read, mut zeros) = (Vec::new(), 0);
-            let size = read_sparse(&f, |p| match p {
+            let size = read_sparse_by(&f, 1 << 20, |p| match p {
                 Piece::Data(d) => read.extend_from_slice(d),
                 Piece::Zeros(n) => {
                     zeros += n;

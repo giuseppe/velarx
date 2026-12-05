@@ -73,21 +73,14 @@ const IMPLIED: u8 = 1;
 const ROOT_PARENT: u32 = u32::MAX;
 const ZEROS: u64 = 1 << 63;
 const MAX_NAME: usize = 255;
-const MAX_PATH: usize = 4096;
-const MAX_XATTRS: usize = 1024;
-const MAX_XATTR_VALUE: usize = 65536;
 /// The most bytes of the names and values of the extended attributes of an
 /// entry, as a tar header has (`velarx_tarsplit`).
 const MAX_XATTR_BYTES: usize = 1 << 20;
 /// The most components of a path, as a tar header has (`velarx_tarsplit`).
 pub const MAX_DEPTH: usize = 512;
-const FIRST_TIME: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z
-const LAST_TIME: i64 = 253_402_300_799; // 9999-12-31T23:59:59Z
-/// The most entries of a table, as many as a layer has.
-const MAX_ENTRIES: usize = crate::canonical::MAX_ENTRIES;
-/// The most bytes of the names of the table of contents a table decodes to
-/// (paths, link targets, the names of chunk entries).
-const MAX_NAMES: usize = 128 << 20;
+use crate::canonical::{
+    FIRST_TIME, LAST_TIME, MAX_ENTRIES, MAX_NAMES, MAX_PATH, MAX_XATTRS, MAX_XATTR_VALUE,
+};
 
 /// The length of the header of a table of digests of `alg`.
 fn header_len(alg: Algorithm) -> usize {
@@ -193,7 +186,7 @@ pub fn head(table: &[u8]) -> Result<Head, String> {
 }
 
 /// An entry of section 0.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Raw {
     name: (u32, u16),
     kind: u8,
@@ -981,15 +974,9 @@ pub fn encode(toc: &Toc, alg: Algorithm) -> Result<Vec<u8>, String> {
         let name = n.name.as_slice();
         let mut raw = Raw {
             name: (names.len() as u32, name.len() as u16),
-            kind: 0,
             flags: IMPLIED,
-            mode: 0,
-            owner: 0,
-            time: 0,
             parent: parent[node],
-            a: 0,
-            b: 0,
-            xattrs: 0,
+            ..Raw::default()
         };
         names.extend_from_slice(name);
         if let Some(&first) = n.children.values().next() {
