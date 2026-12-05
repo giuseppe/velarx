@@ -44,6 +44,11 @@ impl From<tokio_rusqlite::Error> for DbError {
 #[cfg(feature = "sqlite")]
 fn inner(e: &tokio_rusqlite::Error) -> String {
     match e {
+        tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(f, _))
+            if f.code == rusqlite::ErrorCode::DatabaseBusy =>
+        {
+            "the store is locked by another command that did not finish its change in time".into()
+        }
         tokio_rusqlite::Error::Rusqlite(e) => e.to_string(),
         tokio_rusqlite::Error::Other(e) => e.to_string(),
         e => e.to_string(),
@@ -51,3 +56,21 @@ fn inner(e: &tokio_rusqlite::Error) -> String {
 }
 
 pub type DbResult<T> = Result<T, DbError>;
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+
+    /// A write that waited for the lock of the database and did not get it
+    /// says so, not "database is locked".
+    #[test]
+    fn a_busy_database_is_told_in_plain_words() {
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".into()),
+        );
+        let text = DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(busy)).to_string();
+        assert!(!text.contains("database is locked"), "{text}");
+        assert!(text.contains("locked by another command"), "{text}");
+    }
+}

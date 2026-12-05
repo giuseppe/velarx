@@ -719,7 +719,15 @@ impl ContainerService {
         }
         let container = self.db.get_container(id).await?;
 
-        self.db.rename_container(&container.id, new_name).await?;
+        match self.db.rename_container(&container.id, new_name).await {
+            Err(velarx_types::DbError::AlreadyExists(_)) => {
+                return Err(ContainerError::AlreadyExists(format!(
+                    "renaming container {}: name \"{new_name}\" is in use: container already exists",
+                    container.id
+                )))
+            }
+            r => r?,
+        }
 
         info!("Renamed container {} to {}", container.id, new_name);
         let old = container.name.clone().unwrap_or_default();

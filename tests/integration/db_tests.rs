@@ -993,3 +993,39 @@ async fn the_alive_containers_are_the_running_and_the_paused() {
         .map(|c| &c.id)
         .eq(&alive));
 }
+
+fn named_record(id: &str, name: &str, image_id: &str) -> ContainerRecord {
+    ContainerRecord {
+        id: id.into(),
+        name: Some(name.into()),
+        image_id: image_id.into(),
+        config: "{}".into(),
+        state: RecordState::Created,
+        created_at: "2024-01-01T00:00:00Z".into(),
+        ..Default::default()
+    }
+}
+
+/// The loser of a race for a name or an id is told it is taken, not the
+/// words of the index of SQLite.
+#[tokio::test]
+async fn a_name_or_an_id_that_is_taken_is_refused_as_such() {
+    use velarx_types::DbError;
+    let db = Database::open_in_memory().await.unwrap();
+    let image = create_test_image(&db).await;
+    db.insert_container(&named_record("a", "n", &image))
+        .await
+        .unwrap();
+    for (id, name) in [("b", "n"), ("a", "m")] {
+        let err = db
+            .insert_container(&named_record(id, name, &image))
+            .await
+            .unwrap_err();
+        // (the create tells a name from an id by the words of the index)
+        match err {
+            DbError::AlreadyExists(why) => assert_eq!(why.contains("containers.name"), id == "b"),
+            err => panic!("{err}"),
+        }
+    }
+    assert_eq!(db.list_containers(true).await.unwrap().len(), 1);
+}

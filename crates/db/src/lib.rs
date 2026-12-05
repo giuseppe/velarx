@@ -2634,6 +2634,15 @@ fn refusal(e: tokio_rusqlite::Error, what: impl FnOnce() -> String) -> DbError {
             return DbError::LevelTaken(level.clone());
         }
     }
+    // (the unique index or the key that decides a race of two inserts)
+    if let tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(f, why)) = &e {
+        if matches!(
+            f.extended_code,
+            rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
+        ) {
+            return DbError::AlreadyExists(why.clone().unwrap_or_default());
+        }
+    }
     DbError::Sqlite(e)
 }
 

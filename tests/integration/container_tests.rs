@@ -870,3 +870,27 @@ async fn test_the_service_leaves_a_container_its_starter_removed() {
     drop(starter);
     adopting.await.unwrap().unwrap();
 }
+
+/// A rename to the name of another container is refused with podman's
+/// words, not those of the index of SQLite.
+#[tokio::test]
+async fn test_a_rename_to_a_taken_name_is_refused() {
+    use velarx_core::services::ContainerError;
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    for id in ["a", "b"] {
+        e.db.insert_container(&with.record(id, RecordState::Created))
+            .await
+            .unwrap();
+    }
+    let err = with.containers.rename("a", "b").await.unwrap_err();
+    assert!(matches!(err, ContainerError::AlreadyExists(_)), "{err}");
+    assert!(err.to_string().contains("name \"b\" is in use"), "{err}");
+    assert_eq!(
+        e.db.get_container("a").await.unwrap().name.as_deref(),
+        Some("a")
+    );
+}
