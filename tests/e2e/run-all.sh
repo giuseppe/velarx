@@ -61,7 +61,7 @@ mkdir -p "$LOGDIR"
 # file; then the others in the order given (of their names by default).
 # The files that reload the user manager come first of all: unit.bats waits
 # for them.
-LONGEST="quadlet units engine engine-api unit races races-shared api/* run-* logs-follow cli-compat pod-parity flags kube build-loop userns/* userns-tree"
+LONGEST="quadlet units engine engine-api unit verity-digest races races-shared api/* run-* logs-follow inline-threshold network cgroups cri cli-compat pod-parity flags kube build-loop userns/* userns-tree"
 # unit.bats times its units' start (TimeoutStartSec): a daemon-reload of the
 # manager in the middle cuts the extension, so the files that reload it end
 # before unit.bats starts.

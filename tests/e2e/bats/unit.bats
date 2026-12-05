@@ -79,6 +79,15 @@ unit () {
         -p Delegate=yes -p KillMode=mixed -p TimeoutStartSec=90 "${ENVP[@]}" "${props[@]}" "$@"
 }
 row () { "${ENGINE[@]}" container list --all --format '{{.Names}} {{.State}}' 2> /dev/null | awk -v n="$1" '$1 == n {print $2}'; }
+started () { # container, unit: until the container runs and the monitor is the unit's main process (30 s at most)
+    local _
+    for _ in $(seq 300); do
+        [ "$(row "$1")" = running ] &&
+            [ "$(cat "/proc/$(prop "$2" MainPID)/comm" 2> /dev/null)" = velarx-monitor ] && return 0
+        sleep 0.1
+    done
+    return 1
+}
 procs () { # the processes in the cgroup of a unit (none when it is gone)
     local cg
     cg=$(prop "$1" ControlGroup)
@@ -503,12 +512,13 @@ else:
     # container: the unit waits for the container's READY; meanwhile its main
     # process is the monitor; STATUS reaches it, MAINPID does not.
     unit "$P-t12" --no-block -- "${SH[@]}" "${NRUN[@]}" --name t12 --sdnotify=container "$NIMG" \
-        sh -c 'sleep 4; systemd-notify --status="from the container" MAINPID=1; systemd-notify --ready; sleep inf'
-    # (a window: the container is ready after 4 s)
-    sleep 2
+        sh -c 'while [ ! -e /go ]; do sleep 0.1; done; systemd-notify --status="from the container" MAINPID=1; systemd-notify --ready; sleep inf'
+    # (the container is ready when the test says so, not after a time)
+    started t12 "$P-t12" || e2e_die "t12 does not run under its unit"
     check "T12 container: activating until the container is ready" activating "$(prop "$P-t12" ActiveState)"
     check "T12 container: the main process is the monitor" velarx-monitor \
         "$(cat "/proc/$(prop "$P-t12" MainPID)/comm" 2> /dev/null)"
+    "${ENGINE[@]}" container exec t12 touch /go
     e2e_wait_unit_state "$P-t12" active 20
     check "T12 container: READY of the container activates the unit" active "$(prop "$P-t12" ActiveState)"
     check "T12 container: STATUS of the container" "from the container" "$(prop "$P-t12" StatusText)"
@@ -520,10 +530,11 @@ else:
 @test "NOTIFY_SOCKET and no --sdnotify means container" {
     # NOTIFY_SOCKET and no --sdnotify: container, as podman.
     unit "$P-t13" --no-block -- "${SH[@]}" "${NRUN[@]}" --name t13 "$NIMG" \
-        sh -c 'sleep 4; systemd-notify --ready; sleep inf'
-    # (a window: the container is ready after 4 s)
-    sleep 2
+        sh -c 'while [ ! -e /go ]; do sleep 0.1; done; systemd-notify --ready; sleep inf'
+    # (the container is ready when the test says so, not after a time)
+    started t13 "$P-t13" || e2e_die "t13 does not run under its unit"
     check "T13 the default under a manager is container" activating "$(prop "$P-t13" ActiveState)"
+    "${ENGINE[@]}" container exec t13 touch /go
     e2e_wait_unit_state "$P-t13" active 20
     check "T13 and the container's READY activates it" active "$(prop "$P-t13" ActiveState)"
     "${SCTL[@]}" stop "$P-t13.service"

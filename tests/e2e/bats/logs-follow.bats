@@ -202,6 +202,10 @@ switches () {
     done
     echo $n
 }
+# A container that prints `first`, stays until it gets USR1, then prints
+# `last` and ends: followers stay open as long as the test wants, with no
+# sleep to outlast.
+ENDS_ON_USR1='trap "echo last; exit" USR1; echo first; sleep 1000 & wait'
 # hold N FOLLOWERS...: followers of the containers kept open (a fifo tells
 # when they follow), then wait for them
 hold_followers () {
@@ -215,7 +219,8 @@ hold_followers () {
 
 @test "120 followers of one container use one inotify instance and wake nothing while idle" {
     local EP before during a b line
-    S container create --name many "$IMG" sh -c 'echo first; sleep 40; echo last' > /dev/null 2>&1
+    # (it ends when the test sends USR1, not after a time)
+    S container create --name many "$IMG" sh -c "$ENDS_ON_USR1" > /dev/null 2>&1
     EP=$(engine_pid)
     [ -n "$EP" ] || { echo "no engine" >&2; exit 1; }
     # (the engine has served requests by now: the instances it has for other
@@ -233,6 +238,7 @@ hold_followers () {
     sleep 10
     b=$(switches "$EP" logfollow)
     check "...and idle they do not wake up for 10 seconds" 0 "$((b - a))"
+    S container kill -s USR1 many > /dev/null
     read -r -t 120 line < "$WORKDIR/hold1"
     check "...each got the first and the last line, and the end" ok "$line"
     wait $HOLD
@@ -241,7 +247,7 @@ hold_followers () {
 @test "a follower for each of 100 containers" {
     local EP before during names=() i line
     for i in $(seq 100); do names+=(hc$i); done
-    printf '%s\n' "${names[@]}" | xargs -P 8 -I{} "$BIN/velarx" --config "$CONF" container run -d --name {} "$IMG" sh -c 'echo first; sleep 40; echo last' > /dev/null 2>&1
+    printf '%s\n' "${names[@]}" | xargs -P 8 -I{} "$BIN/velarx" --config "$CONF" container run -d --name {} "$IMG" sh -c "$ENDS_ON_USR1" > /dev/null 2>&1
     EP=$(engine_pid)
     before=$(inotify_instances "$EP")
     hold_followers 100 "$WORKDIR/hold2" "${names[@]}"
@@ -249,6 +255,7 @@ hold_followers () {
     check "100 containers followed at once" ready "$line"
     during=$(inotify_instances "$EP")
     [ "$during" -le $((before + 1)) ] || { echo "FAIL inotify instances: $before before, $during with 100 followers" >&2; exit 1; }
+    S container kill -s USR1 "${names[@]}" > /dev/null
     read -r -t 120 line < "$WORKDIR/hold2"
     check "...each got its lines and the end" ok "$line"
     wait $HOLD

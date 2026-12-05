@@ -453,13 +453,25 @@ PY
     pm rm -t 0 -f "$id" > /dev/null
 }
 
+# stream_live FILE REGEX: containers are made and removed until the events
+# stream writing FILE shows one (REGEX with %s for its name): a mark made
+# before the stream subscribed is never shown, so one mark is not enough.
+stream_live () {
+    local i
+    for i in $(seq 15); do
+        pm create --name "evmark$i" "$IMG" true > /dev/null
+        pm rm "evmark$i" > /dev/null
+        # shellcheck disable=SC2059
+        e2e_wait_line "$1" "$(printf "$2" "evmark$i")" 2 && return 0
+    done
+    return 1
+}
+
 @test "events" {
     pm events --format '{{.Type}} {{.Status}} {{.Name}} {{.ContainerExitCode}}' > "$WORKDIR/events" 2>&1 3>&- &
     events_pid=$!
     # (the stream is there once it shows an event made after it)
-    pm create --name evmark "$IMG" true > /dev/null
-    e2e_wait_line "$WORKDIR/events" '^container create evmark ' 30 || fail "the events stream starts"
-    pm rm evmark > /dev/null
+    stream_live "$WORKDIR/events" '^container create %s ' || fail "the events stream starts"
     pm run --rm --name evc "$IMG" sh -c 'exit 3' > /dev/null 2>&1
     e2e_wait_line "$WORKDIR/events" '^container remove evc 3$' 30 || fail "the remove event of evc"
     kill $events_pid 2> /dev/null
@@ -472,9 +484,7 @@ PY
     # every --rm run has its died event, once, before its removal
     pm events --format '{{.Status}} {{.Name}}' > "$WORKDIR/events.rm" 2>&1 3>&- &
     events_pid=$!
-    pm create --name evmark "$IMG" true > /dev/null
-    e2e_wait_line "$WORKDIR/events.rm" '^create evmark$' 30 || fail "the events stream starts"
-    pm rm evmark > /dev/null
+    stream_live "$WORKDIR/events.rm" '^create %s$' || fail "the events stream starts"
     for i in $(seq 10); do
         pm run --rm --name "evr$i" "$IMG" sh -c 'exit 3' > /dev/null 2>&1
     done

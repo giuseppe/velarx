@@ -507,8 +507,12 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     check "a member with --rm" ok "$(sc container run --rm --pod rmpod "$IMAGE" echo ok)"
     cg=$(sc pod inspect --format '{{.CgroupPath}}' rmpod)
     check_match "the pod has a cgroup" "^/." "$cg"
-    check "the cgroup of the pod has the infra container's only" 1 \
-        "$(find "/sys/fs/cgroup$cg" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+    # (the monitor answers `run` before it removes the cgroup of the member:
+    # the one directory is waited for, not counted at once)
+    cgroup_dirs () { find "/sys/fs/cgroup$cg" -mindepth 1 -maxdepth 1 -type d | wc -l; }
+    only_infra () { [ "$(cgroup_dirs)" = 1 ]; }
+    wait_for 30 only_infra || true
+    check "the cgroup of the pod has the infra container's only" 1 "$(cgroup_dirs)"
     local start=$SECONDS
     sc pod rm -t 0 -f rmpod > /dev/null
     check "pod rm -t 0 -f does not wait for the cgroup" yes "$([ $((SECONDS - start)) -lt 5 ] && echo yes)"

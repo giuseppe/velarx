@@ -216,10 +216,15 @@ events_logfile_path = \"$WORKDIR/ev/events.log\""
     since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
     "$SH" events --format '{{.Type}} {{.Status}} {{.Name}} {{.ContainerExitCode}}' > "$WORKDIR/evcstream" 2>&1 3>&- &
     evpid=$!
-    # (the stream is there once it shows an event made after it)
-    sh_ container create --name evmark --network none "$IMAGE" true > /dev/null
-    e2e_wait_line "$WORKDIR/evcstream" '^container create evmark ' 30 || e2e_die "the events stream does not start"
-    sh_ container rm evmark > /dev/null
+    # (the stream is there once it shows an event made after it: a mark
+    # made before it subscribed is never shown, so marks are made until one is)
+    local live='' i
+    for i in $(seq 15); do
+        sh_ container create --name "evmark$i" --network none "$IMAGE" true > /dev/null
+        sh_ container rm "evmark$i" > /dev/null
+        e2e_wait_line "$WORKDIR/evcstream" "^container create evmark$i " 2 && live=1 && break
+    done
+    [ -n "$live" ] || e2e_die "the events stream does not start"
     sh_ container run --name evc --network none "$IMAGE" sh -c 'exit 3' > /dev/null 2>&1
     sh_ container rm evc > /dev/null
     e2e_wait_line "$WORKDIR/evcstream" '^container remove evc 3$' 30 || e2e_die "no remove event of evc in the stream"

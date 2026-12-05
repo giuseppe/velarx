@@ -32,11 +32,13 @@ parallel_run () {
 # What a container leaves on disk and in the process table, by its id: the
 # directory of its logs, the one of its monitor, its lock.
 leftovers_of () {
-    local id=$1 p out=
+    local id=$1 p c out=
     [ -e "$XDG_DATA_HOME/velarx/logs/$id" ] && out="$out logs"
     [ -e "$XDG_RUNTIME_DIR/velarx/mon/${id:0:12}" ] && out="$out mon"
     for p in /proc/[0-9]*; do
-        case "$(cat "$p/comm" 2> /dev/null)" in
+        # (a builtin: this runs once per process of the host)
+        { read -r c < "$p/comm"; } 2> /dev/null || continue
+        case "$c" in
         pasta*) ;;
         *) continue ;;
         esac

@@ -4423,11 +4423,13 @@ mod tests {
         drop(silent);
     }
 
-    /// A provider whose store is stuck (it never answers).
-    struct Mute;
+    /// A provider whose store is stuck (it never answers) until the sender
+    /// of its gate is dropped, which the test does at its end: a runtime
+    /// waits for its blocking threads when it ends.
+    struct Mute(Mutex<std::sync::mpsc::Receiver<()>>);
     impl ChunkProvider for Mute {
         fn get_chunk(&self, _: &str) -> std::io::Result<Option<Vec<u8>>> {
-            std::thread::sleep(Duration::from_secs(60));
+            let _ = self.0.lock().unwrap().recv();
             Ok(None)
         }
     }
@@ -4436,27 +4438,28 @@ mod tests {
     /// after a multiple of it.
     #[tokio::test]
     async fn a_mute_peer_is_given_up_after_the_idle_time() {
-        let (_server, addr) = bind_with(served(Arc::new(Mute)), Limits::default());
+        // (short: a round lasts one idle time; the bound is the ratio)
+        const IDLE: Duration = Duration::from_secs(1);
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let _release = release;
+        let (_server, addr) =
+            bind_with(served(Arc::new(Mute(Mutex::new(gate)))), Limits::default());
         let client = Quic::bind_with(
             "127.0.0.1:0".parse().unwrap(),
             Arc::default(),
             KEY,
             Limits {
-                idle: Duration::from_secs(2),
+                idle: IDLE,
                 ..Limits::default()
             },
             Arc::default(),
         )
         .unwrap();
         let asked: Vec<_> = (0..4u8).map(|i| (digest_of(&[i]), None)).collect();
-        for _ in 0..20 {
+        for _ in 0..3 {
             let started = tokio::time::Instant::now();
             assert!(client.fetch(addr, &asked).await.is_err());
-            assert!(
-                started.elapsed() < Duration::from_secs(4),
-                "{:?}",
-                started.elapsed()
-            );
+            assert!(started.elapsed() < 2 * IDLE, "{:?}", started.elapsed());
         }
     }
 

@@ -906,7 +906,11 @@ YAML
     local port; port=$(free_port)
     python3 -I -m http.server --bind 127.0.0.1 --directory "$WORKDIR" "$port" > /dev/null 2>&1 &
     local srv=$!
-    until curl -s -o /dev/null "http://127.0.0.1:$port/web.yaml"; do sleep 0.1; done
+    local tries=0
+    until curl -s -o /dev/null "http://127.0.0.1:$port/web.yaml"; do
+        [ $((tries += 1)) -lt 300 ] || e2e_die "the http server of the test does not answer"
+        sleep 0.1
+    done
     kc play --tls-verify=false --annotation io.containers.autoupdate=registry "http://127.0.0.1:$port/web.yaml" > /dev/null 2>&1
     check "play of an http address" 0 $?
     check "--annotation is an annotation of the pod: the label of auto-update" "registry" \

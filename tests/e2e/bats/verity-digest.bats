@@ -1048,7 +1048,7 @@ json.dump(s, open(p, "w"))' "$store/bundles/$id/config.json" || exit 1
 podm () { # store, pod, member name, image, [options]: a member that sleeps
     local store=$1 pod=$2 name=$3 image=$4
     shift 4
-    shs "$store" create --pod "$pod" --name "$name" --network none --security-opt verity=enforce "$@" "$image" sleep 300 > /dev/null || exit 1
+    shs "$store" create --pod "$pod" --name "$name" --network none --stop-timeout 1 --security-opt verity=enforce "$@" "$image" sleep 300 > /dev/null || exit 1
 }
 
 running () { # store: the names of the running containers, one line
@@ -1168,7 +1168,7 @@ running () { # store: the names of the running containers, one line
     shs "$store" image pull --tls-verify=false "$REPO:zstd" > /dev/null || exit 1
     shs "$store" pod create --infra=false --name pp > /dev/null || exit 1
     # (made from a tag that no signature vouches for: held to nothing)
-    shs "$store" create --pod pp --name plain --network none "$REPO:zstd" sleep 300 > /dev/null || exit 1
+    shs "$store" create --pod pp --name plain --network none --stop-timeout 1 "$REPO:zstd" sleep 300 > /dev/null || exit 1
     # (a digest that names no image: nothing holds the member to it)
     out=$(shs "$store" pod start --verify-image "sha256:$(printf 'a%.0s' $(seq 64))" pp 2>&1)
     check_match "not held" "--verify-image: the digests of the images of the containers that start are not held" "$out"
@@ -1235,6 +1235,7 @@ kind: Pod
 metadata:
   name: $2
 spec:
+  terminationGracePeriodSeconds: 1
   containers:
   - name: c
     image: $1
@@ -1272,6 +1273,7 @@ kind: Pod
 metadata:
   name: km
 spec:
+  terminationGracePeriodSeconds: 1
   initContainers:
   - name: i
     image: $REPO@$D

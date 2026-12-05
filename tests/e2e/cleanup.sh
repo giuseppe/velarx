@@ -38,15 +38,19 @@ e2e_store_processes () {
     for p in $(e2e_monitors "$1"); do
         echo "$p $(cat "/proc/$p/comm" 2> /dev/null)"
     done
+    local c
     for p in /proc/[0-9]*; do
-        case "$(cat "$p/comm" 2> /dev/null)" in
+        # (a builtin: a fork per process of the host made this scan take
+        # a second, and each file runs it three times)
+        { read -r c < "$p/comm"; } 2> /dev/null || continue
+        case "$c" in
         velarx-monitor*) continue ;;
         velarx*) ;;
         *) continue ;;
         esac
         tr '\0' '\n' < "$p/cmdline" 2> /dev/null |
             awk -v d="$1/" 'index($0, d) == 1 { found = 1 } END { exit !found }' || continue
-        echo "${p#/proc/} $(cat "$p/comm" 2> /dev/null)"
+        echo "${p#/proc/} $c"
     done
 }
 

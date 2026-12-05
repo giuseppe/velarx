@@ -464,17 +464,22 @@ answer () { # socket method path [body]
     ct_later hx-idle
     "$BIN/velarx" --config "$CONF" container run -d -i --name hx-idle "$IMG" sleep 300 > /dev/null 2>&1
     fds () { ls "/proc/$1/fd" 2> /dev/null | wc -l; }
+    fd_targets () { ls -l "/proc/$1/fd" 2> /dev/null | awk 'NR > 1 { print $NF }' | sort; }
     leave () { python3 "$HC" "$1" POST "/v1.44/containers/hx-idle/attach?stream=1&stdin=1&stdout=1" --input 'x\n@0.2' "${@:2}" --read 1 > /dev/null 2>&1; }
     for p in "$API $ep engine"; do
         set -- $p
         sock=$1 pid=$2
         shift 2
         before=$(fds $pid)
+        held=$(fd_targets $pid)
         for _ in $(seq 10); do leave $sock --close-after 0.3; leave $sock --eof --close-after 0.6; done
         after=$(fds $pid)
         # (polled: the descriptors of a process notify nobody; a loaded
         # machine may take seconds to run the closes, a leak never does)
         for _ in $(seq 300); do [ "$after" -le "$before" ] && break; sleep 0.1; after=$(fds $pid); done
+        # (what is held now that was not before: a leak and closes that
+        # take longer than the wait look the same by their number)
+        [ "$after" -le "$before" ] || diff <(echo "$held") <(fd_targets $pid) | sed 's/^/# fd of '"$pid"': /' >&3
         check "abandoned idle attaches (half closed first or not) leave no descriptor in the $*" 0 "$([ "$before" -eq 0 ] && echo "no /proc/$pid/fd" || { [ "$after" -gt "$before" ] && echo "$((after - before)) more" || echo 0; })"
     done
     check "...and the engine is the one that was measured" "$ep" "$(engine_pid)"

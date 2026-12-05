@@ -676,8 +676,9 @@ from-hot1" "$out"
     # over TCP, for as many queries as a connection brings.  (Not through
     # nse: $! would be the subshell of the function, and the teardown would
     # kill it and leave the server.)
+    rm -f "$WORKDIR/dns.ready"
     $NSE python3 -I -c '
-import socket, struct, threading
+import socket, struct, sys, threading
 def reply(q, tc):
     r = bytearray(q); r[2] |= 0x80
     if tc:
@@ -699,11 +700,12 @@ def serve(c):
         while len(q) < n: q += c.recv(n - len(q))
         r = reply(q, False); c.sendall(struct.pack(">H", len(r)) + r)
 threading.Thread(target=udp, daemon=True).start()
+open(sys.argv[1], "w").close()
 while True:
     c, _ = t.accept(); threading.Thread(target=serve, args=(c,), daemon=True).start()
-' > /dev/null 2>&1 3>&- &
+' "$WORKDIR/dns.ready" > /dev/null 2>&1 3>&- &
     hostsvc=$!
-    sleep 1
+    e2e_wait_path "$WORKDIR/dns.ready" 10 || e2e_die "the DNS server of the test does not listen"
     sh_ network create --subnet 10.213.16.0/24 --dns 127.0.0.2 tcpdns > /dev/null
     q='\x00\x1a\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x03tcp\x04test\x00\x00\x01\x00\x01'
     out=$(run_ctr --network tcpdns "$IMG" sh -c "printf '$q$q' | nc -w 2 10.213.16.1 53 | wc -c")

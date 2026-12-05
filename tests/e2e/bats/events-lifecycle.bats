@@ -55,7 +55,8 @@ stubborn () { sh_ container run -d --name "$1" --network none --stop-timeout 1 "
     stubborn ev4 --stop-timeout 3
     sh_ container restart ev4 > /dev/null 2>&1 3>&- &
     local restarting=$!
-    until [ "$(evs ev4)" != "create init start" ]; do sleep 0.1; done
+    restart_under_way () { [ "$(evs ev4)" != "create init start" ]; }
+    wait_for 30 restart_under_way || e2e_die "the restart of ev4 did not begin"
     sh_ container stop -t 0 ev4 > /dev/null
     check "stop succeeds" 0 $?
     wait "$restarting"
