@@ -258,50 +258,33 @@ impl Firewall {
             b.flush_chain(&t, chain);
         }
         let port_reg = reg(f.words());
-        for (proto, p) in [(TCP, "tcp"), (UDP, "udp")] {
-            b.rule(
-                &t,
-                "portfw",
-                &rule(vec![
-                    l4proto(proto),
-                    vec![
-                        network_load(f.offset(true), f.len(), REG_1),
-                        dport(port_reg),
-                        Expr::Lookup {
-                            set: &format!("dnat_ip_{p}"),
-                            sreg: REG_1,
-                            dreg: Some(REG_1),
-                        },
-                        Expr::Dnat {
-                            family: f.nf(),
-                            addr: REG_1,
-                            proto: port_reg,
-                        },
-                    ],
-                ]),
-            );
-        }
-        for (proto, p) in [(TCP, "tcp"), (UDP, "udp")] {
-            b.rule(
-                &t,
-                "portfw",
-                &rule(vec![
-                    l4proto(proto),
-                    vec![
-                        dport(REG_1),
-                        Expr::Lookup {
-                            set: &format!("dnat_{p}"),
-                            sreg: REG_1,
-                            dreg: Some(REG_1),
-                        },
-                        Expr::Dnat {
-                            family: f.nf(),
-                            addr: REG_1,
-                            proto: port_reg,
-                        },
-                    ],
-                ]),
-            );
+        // (the rules keyed by the address and the port first, then those
+        // keyed by the port alone)
+        for by_address in [true, false] {
+            for (proto, p) in [(TCP, "tcp"), (UDP, "udp")] {
+                let (set, mut exprs) = if by_address {
+                    (
+                        format!("dnat_ip_{p}"),
+                        vec![
+                            network_load(f.offset(true), f.len(), REG_1),
+                            dport(port_reg),
+                        ],
+                    )
+                } else {
+                    (format!("dnat_{p}"), vec![dport(REG_1)])
+                };
+                exprs.push(Expr::Lookup {
+                    set: &set,
+                    sreg: REG_1,
+                    dreg: Some(REG_1),
+                });
+                exprs.push(Expr::Dnat {
+                    family: f.nf(),
+                    addr: REG_1,
+                    proto: port_reg,
+                });
+                b.rule(&t, "portfw", &rule(vec![l4proto(proto), exprs]));
+            }
         }
         // (::1 cannot be routed to a bridge: the forwarder has it)
         let not_lo: Vec<Expr> = if v4 {

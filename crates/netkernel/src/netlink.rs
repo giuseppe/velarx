@@ -167,6 +167,22 @@ fn ifinfomsg(index: i32, flags: u32, change: u32) -> [u8; IFINFOMSG_LEN] {
     h
 }
 
+/// The `struct rtmsg` header of a route of `family` to a destination of
+/// `dst_len` bits in `table`, of the `scope` and the type `ty`.  A request
+/// with no type (a dump) has no protocol either.
+fn rtmsg(family: u8, dst_len: u8, table: u8, scope: u8, ty: u8) -> [u8; RTMSG_LEN] {
+    let mut h = [0u8; RTMSG_LEN];
+    h[0] = family;
+    h[1] = dst_len;
+    h[4] = table;
+    if ty != 0 {
+        h[5] = RTPROT_BOOT;
+    }
+    h[6] = scope;
+    h[7] = ty;
+    h
+}
+
 pub fn read_u16(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_ne_bytes(b.get(at..at + 2)?.try_into().ok()?))
 }
@@ -483,17 +499,12 @@ impl Netlink {
     ) -> io::Result<()> {
         const RT_SCOPE_LINK: u8 = 253;
         const RTNH_F_ONLINK: u32 = 4;
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET;
-        h[1] = prefix;
-        h[4] = RT_TABLE_MAIN;
-        h[5] = RTPROT_BOOT;
-        h[6] = if gateway.is_some() {
+        let scope = if gateway.is_some() {
             RT_SCOPE_UNIVERSE
         } else {
             RT_SCOPE_LINK
         };
-        h[7] = RTN_UNICAST;
+        let mut h = rtmsg(AF_INET, prefix, RT_TABLE_MAIN, scope, RTN_UNICAST);
         if gateway.is_some() {
             h[8..12].copy_from_slice(&RTNH_F_ONLINK.to_ne_bytes());
         }
@@ -510,8 +521,7 @@ impl Netlink {
 
     /// The link of the IPv4 default route of the main table, 0 if none.
     pub fn default_route_link(&mut self) -> io::Result<u32> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET;
+        let h = rtmsg(AF_INET, 0, 0, 0, 0);
         let mut out = 0;
         self.dump(Msg::new(RTM_GETROUTE, NLM_F_DUMP, &h), RTM_NEWROUTE, |p| {
             if out != 0 || p.len() < RTMSG_LEN || p[0] != AF_INET || p[1] != 0 {
@@ -535,8 +545,7 @@ impl Netlink {
 
     /// The gateway of the IPv4 default route of the main table.
     pub fn default_gateway(&mut self) -> io::Result<Option<Ipv4Addr>> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET;
+        let h = rtmsg(AF_INET, 0, 0, 0, 0);
         let mut out = None;
         self.dump(Msg::new(RTM_GETROUTE, NLM_F_DUMP, &h), RTM_NEWROUTE, |p| {
             if out.is_some() || p.len() < RTMSG_LEN || p[0] != AF_INET || p[1] != 0 {
@@ -618,12 +627,7 @@ impl Netlink {
         addr: Ipv4Addr,
         index: u32,
     ) -> io::Result<bool> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET;
-        h[1] = 32;
-        h[5] = RTPROT_BOOT;
-        h[6] = RT_SCOPE_HOST;
-        h[7] = RTN_LOCAL;
+        let h = rtmsg(AF_INET, 32, 0, RT_SCOPE_HOST, RTN_LOCAL);
         let (ty, flags) = if add {
             (RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL)
         } else {
@@ -643,13 +647,13 @@ impl Netlink {
     /// dropped (not sent out by the default route).  With `add` false, the
     /// route is deleted; false when there was none.
     pub fn blackhole_route(&mut self, add: bool, dst: Ipv4Addr, prefix: u8) -> io::Result<bool> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET;
-        h[1] = prefix;
-        h[4] = RT_TABLE_MAIN;
-        h[5] = RTPROT_BOOT;
-        h[6] = RT_SCOPE_UNIVERSE;
-        h[7] = RTN_BLACKHOLE;
+        let h = rtmsg(
+            AF_INET,
+            prefix,
+            RT_TABLE_MAIN,
+            RT_SCOPE_UNIVERSE,
+            RTN_BLACKHOLE,
+        );
         let (ty, flags) = if add {
             (RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL)
         } else {
@@ -722,12 +726,7 @@ impl Netlink {
     /// The default route through GATEWAY on the link INDEX.  EEXIST when
     /// there is one.
     pub fn default_route_add(&mut self, index: u32, gateway: Ipv4Addr) -> io::Result<()> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET;
-        h[4] = RT_TABLE_MAIN;
-        h[5] = RTPROT_BOOT;
-        h[6] = RT_SCOPE_UNIVERSE;
-        h[7] = RTN_UNICAST;
+        let h = rtmsg(AF_INET, 0, RT_TABLE_MAIN, RT_SCOPE_UNIVERSE, RTN_UNICAST);
         let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, &h);
         m.attr(RTA_GATEWAY, &gateway.octets());
         m.attr_u32(RTA_OIF, index);
@@ -738,17 +737,18 @@ impl Netlink {
     /// when there is one.
     pub fn static_route_add(&mut self, index: u32, r: &Route) -> io::Result<()> {
         const RTA_PRIORITY: u16 = 6;
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = if r.destination.is_ipv4() {
+        let family = if r.destination.is_ipv4() {
             AF_INET
         } else {
             AF_INET6
         };
-        h[1] = r.prefix;
-        h[4] = RT_TABLE_MAIN;
-        h[5] = RTPROT_BOOT;
-        h[6] = RT_SCOPE_UNIVERSE;
-        h[7] = RTN_UNICAST;
+        let h = rtmsg(
+            family,
+            r.prefix,
+            RT_TABLE_MAIN,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+        );
         let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, &h);
         let octets = |a: std::net::IpAddr| match a {
             std::net::IpAddr::V4(a) => a.octets().to_vec(),
@@ -784,12 +784,7 @@ impl Netlink {
     /// The IPv6 default route through GATEWAY on the link INDEX.  EEXIST
     /// when there is one.
     pub fn default_route6_add(&mut self, index: u32, gateway: Ipv6Addr) -> io::Result<()> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET6;
-        h[4] = RT_TABLE_MAIN;
-        h[5] = RTPROT_BOOT;
-        h[6] = RT_SCOPE_UNIVERSE;
-        h[7] = RTN_UNICAST;
+        let h = rtmsg(AF_INET6, 0, RT_TABLE_MAIN, RT_SCOPE_UNIVERSE, RTN_UNICAST);
         let mut m = Msg::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL, &h);
         m.attr(RTA_GATEWAY, &gateway.octets());
         m.attr_u32(RTA_OIF, index);
@@ -988,8 +983,7 @@ impl Netlink {
 
     /// The gateway of the IPv6 default route of the main table.
     pub fn default_gateway6(&mut self) -> io::Result<Option<Ipv6Addr>> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET6;
+        let h = rtmsg(AF_INET6, 0, 0, 0, 0);
         let mut out = None;
         self.dump(Msg::new(RTM_GETROUTE, NLM_F_DUMP, &h), RTM_NEWROUTE, |p| {
             if out.is_some() || p.len() < RTMSG_LEN || p[0] != AF_INET6 || p[1] != 0 {
@@ -1014,8 +1008,7 @@ impl Netlink {
     /// The IPv6 routes of the main table but the default one, link-local
     /// and multicast ones: (output link index, destination, prefix).
     pub fn routes6(&mut self) -> io::Result<Vec<(u32, Ipv6Addr, u8)>> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET6;
+        let h = rtmsg(AF_INET6, 0, 0, 0, 0);
         let mut out = Vec::new();
         self.dump(Msg::new(RTM_GETROUTE, NLM_F_DUMP, &h), RTM_NEWROUTE, |p| {
             if p.len() < RTMSG_LEN || p[0] != AF_INET6 || p[1] == 0 {
@@ -1048,8 +1041,7 @@ impl Netlink {
     /// The IPv4 routes of the main table but the default one: (output link
     /// index, destination, prefix).
     pub fn routes(&mut self) -> io::Result<Vec<(u32, Ipv4Addr, u8)>> {
-        let mut h = [0u8; RTMSG_LEN];
-        h[0] = AF_INET;
+        let h = rtmsg(AF_INET, 0, 0, 0, 0);
         let mut out = Vec::new();
         self.dump(Msg::new(RTM_GETROUTE, NLM_F_DUMP, &h), RTM_NEWROUTE, |p| {
             if p.len() < RTMSG_LEN || p[0] != AF_INET || p[1] == 0 {

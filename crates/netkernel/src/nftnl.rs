@@ -16,6 +16,12 @@ pub const IP: u8 = 2;
 pub const IP6: u8 = 10;
 
 const SUBSYS_NFTABLES: u16 = 10;
+
+/// An nf_tables message: the operation `op` of the subsystem, then the
+/// `nfgenmsg` header of the address `family`.
+fn nfmsg(op: u16, flags: u16, family: u8) -> Msg {
+    Msg::new(SUBSYS_NFTABLES << 8 | op, flags, &[family, 0, 0, 0])
+}
 const NFNL_MSG_BATCH_BEGIN: u16 = 0x10;
 const NFNL_MSG_BATCH_END: u16 = 0x11;
 const NLM_F_APPEND: u16 = 0x800;
@@ -392,11 +398,7 @@ impl Batch {
     }
 
     fn push(&mut self, op: u16, flags: u16, family: u8, what: String) -> &mut Msg {
-        let m = Msg::new(
-            SUBSYS_NFTABLES << 8 | op,
-            NLM_F_ACK | flags,
-            &[family, 0, 0, 0],
-        );
+        let m = nfmsg(op, NLM_F_ACK | flags, family);
         self.msgs.push((m, what));
         &mut self.msgs.last_mut().expect("just pushed").0
     }
@@ -642,11 +644,7 @@ impl Nft {
     /// The chains of the table: (name, whether it is a base chain); none for
     /// a table that is not there.
     pub fn chains(&mut self, t: &Tab) -> io::Result<Vec<(String, bool)>> {
-        let req = Msg::new(
-            SUBSYS_NFTABLES << 8 | GETCHAIN,
-            NLM_F_DUMP,
-            &[t.family, 0, 0, 0],
-        );
+        let req = nfmsg(GETCHAIN, NLM_F_DUMP, t.family);
         let mut out = Vec::new();
         self.nl.dump(req, SUBSYS_NFTABLES << 8 | NEWCHAIN, |p| {
             let (mut table, mut name, mut base) = (String::new(), String::new(), false);
@@ -667,11 +665,7 @@ impl Nft {
 
     /// The elements of the set; none when the set or the table is not there.
     pub fn elements(&mut self, t: &Tab, set: &str) -> io::Result<Vec<Elem>> {
-        let mut req = Msg::new(
-            SUBSYS_NFTABLES << 8 | GETSETELEM,
-            NLM_F_DUMP,
-            &[t.family, 0, 0, 0],
-        );
+        let mut req = nfmsg(GETSETELEM, NLM_F_DUMP, t.family);
         req.attr_str(1, t.name);
         req.attr_str(2, set);
         let mut out = Vec::new();
