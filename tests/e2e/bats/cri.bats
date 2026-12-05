@@ -114,6 +114,12 @@ teardown_file () {
     e2e_teardown_file
 }
 
+@test "the credentials of the sandbox image need a sandbox image" {
+    run "$BIN/velarx-cri" --socket "$WORKDIR/never.sock" --sandbox-image-auth-file "$WORKDIR/auth.json"
+    check "refused" 2 "$status"
+    check_match "naming the option it needs" "--sandbox-image" "$output"
+}
+
 @test "the version of the runtime" {
     check_match "version" "RuntimeName: +velarx" "$(cc version)"
 }

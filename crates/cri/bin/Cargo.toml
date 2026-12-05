@@ -23,6 +23,7 @@ velarx-cri = { path = ".." }
 velarx-sys = { path = "../../sys" }
 velarx-proto = { path = "../../proto" }
 velarx-base = { path = "../../base" }
+velarx-registry = { path = "../../registry", default-features = false }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }
 clap.workspace = true
 tracing.workspace = true

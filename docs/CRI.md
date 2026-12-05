@@ -80,6 +80,14 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   it, which a handler that reads its settings from the sandbox's annotations
   (Kata, gVisor) needs; that part, and a table form of `[runtimes]` for
   per handler settings, is not done.
+* `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
+  `NetworkReady` true for that long after the network was last seen ready, so
+  that a plugin that is not ready for a moment does not make the node NotReady;
+  0 (the default) is no grace.
+* `--sandbox-image-auth-file FILE` (CRI-O's `pause_image_auth_file`): the
+  credentials (`containers-auth.json`, Docker `config.json`; read at the
+  start) the sandbox image is pulled with when it is missing, before the
+  sandbox is made; without it the engine pulls it with its own.
 * `--included-pod-metrics GROUP` (repeat for more) limits the metrics of
   `ListPodSandboxMetrics` and `ListMetricDescriptors` to the groups CRI-O's
   `included_pod_metrics` names (`cpu`, `memory`, `network`, `disk`, `diskIO`,
@@ -383,13 +391,12 @@ tracker's gap analysis.
   `[nri] allow_seccomp = true`, and then never an unconfined one for a
   container that is not privileged; the three would be more ways to relax
   that, so they are not added.
-* `hostnetwork_disable_selinux`, `cni_status_grace_period`,
-  `absent_mount_sources_to_reject` and `pause_image_auth_file` are not
-  implemented, and nothing was analysed beyond that: none of them is read by
-  a kubelet, and each ties to behaviour of CRI-O's own (its SELinux labels for
-  host network pods, its CNI status check, the creation of bind sources, the
-  credentials of its pause image).
-
+* `absent_mount_sources_to_reject` and `hostnetwork_disable_selinux` are not
+  implemented.  The first has to look at the host's paths, which the confined
+  frontend cannot do and the engine's container request has no field for;
+  the second changes the SELinux label of the infra container of a pod on the
+  host network, which the engine's pod record cannot carry.  Both need a field
+  in the engine's requests first.
 ## exec, attach and port-forward
 
 The RPCs answer with a URL of the streaming server of `velarx-cri`

@@ -2342,6 +2342,30 @@ async fn the_verbose_status_calls_say_what_the_engine_knows() {
 }
 
 #[tokio::test]
+async fn a_missing_sandbox_image_is_pulled_with_its_credentials() {
+    let access = velarx_registry::auth::RegistryAccess {
+        auths: [(
+            "registry.k8s.io".to_string(),
+            velarx_registry::auth::Credentials::basic("u", "p"),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let (mock, cri) = Mock::cri_with(|cri| {
+        cri.with_sandbox_image("registry.k8s.io/pause:3.10")
+            .with_sandbox_image_access(access)
+    });
+    run_pod(&cri).await;
+    let pulls = mock.st.lock().unwrap().pulls.clone();
+    assert_eq!(pulls.len(), 1, "{pulls:?}");
+    assert_eq!(pulls[0].0, "registry.k8s.io/pause:3.10");
+    assert!(pulls[0]
+        .1
+        .as_ref()
+        .is_some_and(|a| a.auths.contains_key("registry.k8s.io")));
+}
+
+#[tokio::test]
 async fn the_sandbox_image_is_the_infra_image_of_every_sandbox() {
     // unset: the engine's own infra image
     let (mock, cri) = Mock::cri();

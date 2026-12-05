@@ -42,6 +42,14 @@ struct Args {
     /// is missing. Empty: the engine's `infra_image`.
     #[arg(long, default_value = "")]
     sandbox_image: String,
+    /// The registry credentials (a `containers-auth.json` or Docker
+    /// `config.json`, read at the start) the sandbox image is pulled with when
+    /// it is missing, as CRI-O's `pause_image_auth_file`; without it the
+    /// engine pulls it with its own.  It is the credentials of
+    /// `--sandbox-image`, which it needs: the engine's own infra image is
+    /// pulled by the engine
+    #[arg(long, value_name = "FILE", requires = "sandbox_image")]
+    sandbox_image_auth_file: Option<PathBuf>,
     /// A pattern (`*`, `?`, `[a-z]`) of the names and ids of the images the
     /// kubelet's garbage collection leaves, as CRI-O's `pinned_images`
     /// (repeat for more); the sandbox image is always pinned
@@ -278,6 +286,20 @@ fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let sandbox_access = match &args.sandbox_image_auth_file {
+        Some(file) => {
+            let auths = velarx_registry::auth::AuthConfig::load_file(file)
+                .export()
+                .map_err(|e| {
+                    anyhow::anyhow!("--sandbox-image-auth-file {}: {e}", file.display())
+                })?;
+            Some(velarx_registry::auth::RegistryAccess {
+                auths,
+                ..Default::default()
+            })
+        }
+        None => None,
+    };
     let stream_tls = match (&args.stream_tls_cert, &args.stream_tls_key) {
         (Some(cert), Some(key)) => Some(
             velarx_cri::tls::acceptor(cert, key, args.stream_tls_ca.as_deref())
@@ -374,6 +396,9 @@ fn main() -> anyhow::Result<()> {
                 .with_included_pod_metrics(included_pod_metrics)
                 .with_allowed_annotations(allowed_annotations)
                 .with_cni_status_grace_period(cni_grace);
+            if let Some(access) = sandbox_access {
+                cri = cri.with_sandbox_image_access(access);
+            }
             if stream_tls.is_some() {
                 cri = cri.with_stream_tls();
             }

@@ -34,6 +34,9 @@ pub struct Cri<E: Engine> {
     /// The patterns of the images the kubelet's garbage collection leaves
     /// (`--pinned-image`)
     pub(crate) pinned_images: Vec<String>,
+    /// The credentials the sandbox image is pulled with when it is missing
+    /// (`--sandbox-image-auth-file`)
+    pub(crate) sandbox_image_access: Option<velarx_registry::auth::RegistryAccess>,
     /// The groups of pod metrics `ListPodSandboxMetrics` and
     /// `ListMetricDescriptors` give (`--included-pod-metrics`); none: all
     pub(crate) included_pod_metrics: Vec<String>,
@@ -66,6 +69,7 @@ impl<E: Engine> Cri<E> {
             pod_network: String::new(),
             sandbox_image: String::new(),
             pinned_images: Vec::new(),
+            sandbox_image_access: None,
             included_pod_metrics: Vec::new(),
             cni_grace: std::time::Duration::ZERO,
             network_ready_at: Mutex::new(None),
@@ -111,6 +115,15 @@ impl<E: Engine> Cri<E> {
     /// to its containers (CRI-O's `allowed_annotations`, for the whole node).
     pub fn with_allowed_annotations(mut self, patterns: Vec<String>) -> Self {
         self.allowed_annotations = patterns;
+        self
+    }
+
+    /// The sandbox image is pulled with ACCESS when it is missing.
+    pub fn with_sandbox_image_access(
+        mut self,
+        access: velarx_registry::auth::RegistryAccess,
+    ) -> Self {
+        self.sandbox_image_access = Some(access);
         self
     }
 

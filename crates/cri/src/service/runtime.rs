@@ -530,6 +530,21 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .ok_or_else(|| Status::invalid_argument("no sandbox config"))?;
         let (mut spec, _) = pod_create_of(cfg, &r.runtime_handler)?;
         spec.infra_image = self.sandbox_image.clone();
+        // (the engine pulls a missing infra image with its own credentials: with
+        // those of --sandbox-image-auth-file the image is pulled first)
+        if let (Some(access), false) = (&self.sandbox_image_access, self.sandbox_image.is_empty()) {
+            if self
+                .engine
+                .image_inspect(&self.sandbox_image)
+                .await
+                .is_err()
+            {
+                self.engine
+                    .image_pull(&self.sandbox_image, Some(access))
+                    .await
+                    .map_err(status)?;
+            }
+        }
         if spec.net != crate::engine::NsMode::Host {
             spec.network = self.pod_network.clone();
             if spec.network.starts_with("cni:") {
