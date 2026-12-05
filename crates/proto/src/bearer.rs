@@ -20,32 +20,31 @@ impl Token {
     /// other user can read, with a token of at least [`MIN_LEN`] bytes made of
     /// printable characters (the end of line is not part of it).
     pub fn load(path: &Path) -> Result<Self, String> {
-        let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Self::read(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    fn read(path: &Path) -> Result<Self, String> {
+        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
         if !meta.is_file() {
-            return Err(format!("{}: not a regular file", path.display()));
+            return Err("not a regular file".into());
         }
         if meta.mode() & 0o077 != 0 {
             return Err(format!(
-                "{}: mode {:o}: the token must not be readable by others (chmod 600)",
-                path.display(),
+                "mode {:o}: the token must not be readable by others (chmod 600)",
                 meta.mode() & 0o777
             ));
         }
         let me = rustix::process::geteuid().as_raw();
         if meta.uid() != me && meta.uid() != 0 {
             return Err(format!(
-                "{}: owned by uid {}, not by this user or root",
-                path.display(),
+                "owned by uid {}, not by this user or root",
                 meta.uid()
             ));
         }
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut &file, &mut bytes)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        Self::new(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+        std::io::Read::read_to_end(&mut &file, &mut bytes).map_err(|e| e.to_string())?;
+        Self::new(&bytes)
     }
 
     fn new(bytes: &[u8]) -> Result<Self, String> {

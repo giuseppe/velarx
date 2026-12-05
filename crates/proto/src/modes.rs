@@ -252,12 +252,16 @@ impl UsernsChoice {
     }
 }
 
+/// `word`, or `word:arg` when there is an argument.
+fn with(f: &mut fmt::Formatter<'_>, word: &str, arg: &Option<String>) -> fmt::Result {
+    match arg {
+        Some(arg) => write!(f, "{word}:{arg}"),
+        None => f.write_str(word),
+    }
+}
+
 impl fmt::Display for UsernsChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let with = |f: &mut fmt::Formatter<'_>, word: &str, opts: &Option<String>| match opts {
-            Some(o) => write!(f, "{word}:{o}"),
-            None => f.write_str(word),
-        };
         match self {
             Self::Host => f.write_str("host"),
             Self::Private => f.write_str("private"),
@@ -535,10 +539,6 @@ impl NetworkMode {
 
 impl fmt::Display for NetworkMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let with = |f: &mut fmt::Formatter<'_>, word: &str, arg: &Option<String>| match arg {
-            Some(arg) => write!(f, "{word}:{arg}"),
-            None => f.write_str(word),
-        };
         match self {
             Self::Unset => Ok(()),
             Self::Default => f.write_str("default"),
