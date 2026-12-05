@@ -126,6 +126,13 @@ pub struct PodPlan {
     pub host_paths: Vec<HostPath>,
 }
 
+impl PodPlan {
+    /// The init containers, then the containers.
+    pub fn all_containers(&self) -> impl Iterator<Item = &ContainerPlan> {
+        self.init_containers.iter().chain(&self.containers)
+    }
+}
+
 #[derive(Default, Clone, PartialEq)]
 pub struct Plan {
     pub volumes: Vec<VolumePlan>,
@@ -237,18 +244,12 @@ fn apply_publish(ports: &mut Vec<Value>, publish: &[String]) -> Result<(), Strin
     Ok(())
 }
 
-/// Where the values of ConfigMaps and Secrets come from: those of the
-/// YAML, else the engine's (secrets stored by an earlier play or made by
-/// the user).
-pub trait Sources {
-    /// The data of the stored secret NAME, if any.
-    fn secret(&self, name: &str) -> Option<Vec<u8>>;
-}
-
 struct Lookup<'a> {
     configmaps: HashMap<String, BTreeMap<String, Vec<u8>>>,
     secrets: HashMap<String, BTreeMap<String, Vec<u8>>>,
-    store: &'a dyn Sources,
+    /// The secrets the engine stores (by an earlier play or made by the
+    /// user), by name: the values of a secret that the YAML does not have.
+    store: &'a HashMap<String, Vec<u8>>,
 }
 
 impl Lookup<'_> {
@@ -263,7 +264,7 @@ impl Lookup<'_> {
         if let Some(s) = self.secrets.get(name) {
             return Some(s.clone());
         }
-        let data = self.store.secret(name)?;
+        let data = self.store.get(name)?.clone();
         match serde_json::from_slice::<BTreeMap<String, String>>(&data) {
             Ok(m) => Some(m.into_iter().map(|(k, v)| (k, v.into_bytes())).collect()),
             Err(_) => Some(BTreeMap::from([(String::new(), data)])),
@@ -461,6 +462,29 @@ fn pod_volumes(
     for v in list(spec, "volumes") {
         let name = text(v, "name");
         check_name("volume", name)?;
+        // (the volume of a ConfigMap or a Secret: a volume of the play with
+        // its files, or none for one that is optional and not there)
+        let files_volume = |plan: &mut Plan,
+                            src: &Value,
+                            data: Option<&BTreeMap<String, Vec<u8>>>,
+                            what: &str,
+                            source: &str|
+         -> Result<PodVolume, String> {
+            match data {
+                Some(data) => {
+                    let files = volume_files(src, data, 0o644)?;
+                    let vname = format!("{pod}-{name}");
+                    plan.volumes.push(VolumePlan {
+                        name: vname.clone(),
+                        files: Some(files),
+                        ..Default::default()
+                    });
+                    Ok(PodVolume::Files(vname))
+                }
+                None if flag(src, "optional") => Ok(PodVolume::Anonymous),
+                None => Err(format!("no {what} `{source}` for the volume {name}")),
+            }
+        };
         let vol = if let Some(c) = v.get("persistentVolumeClaim") {
             let claim = text(c, "claimName");
             check_name("volume claim", claim)?;
@@ -506,36 +530,10 @@ fn pod_volumes(
             }
         } else if let Some(c) = v.get("configMap") {
             let cm = text(c, "name");
-            match look.configmap(cm) {
-                Some(data) => {
-                    let files = volume_files(c, data, 0o644)?;
-                    let vname = format!("{pod}-{name}");
-                    plan.volumes.push(VolumePlan {
-                        name: vname.clone(),
-                        files: Some(files),
-                        ..Default::default()
-                    });
-                    PodVolume::Files(vname)
-                }
-                None if flag(c, "optional") => PodVolume::Anonymous,
-                None => return Err(format!("no ConfigMap `{cm}` for the volume {name}")),
-            }
+            files_volume(plan, c, look.configmap(cm), "ConfigMap", cm)?
         } else if let Some(s) = v.get("secret") {
             let sn = text(s, "secretName");
-            match look.secret(sn) {
-                Some(data) => {
-                    let files = volume_files(s, &data, 0o644)?;
-                    let vname = format!("{pod}-{name}");
-                    plan.volumes.push(VolumePlan {
-                        name: vname.clone(),
-                        files: Some(files),
-                        ..Default::default()
-                    });
-                    PodVolume::Files(vname)
-                }
-                None if flag(s, "optional") => PodVolume::Anonymous,
-                None => return Err(format!("no Secret `{sn}` for the volume {name}")),
-            }
+            files_volume(plan, s, look.secret(sn).as_ref(), "Secret", sn)?
         } else if let Some(i) = v.get("image") {
             let r = text(i, "reference");
             if r.is_empty() {
@@ -1174,6 +1172,14 @@ fn container_plan(
             v => v.to_string(),
         }
     };
+    // (a whole block of the container's, else the pod's)
+    let inherited = |k: &str| {
+        if sc.get(k).is_some() {
+            &sc[k]
+        } else {
+            &ctx.pod_sc[k]
+        }
+    };
     if flag(sc, "privileged") {
         s.insert("privileged".into(), json!(true));
     }
@@ -1216,11 +1222,7 @@ fn container_plan(
         }
         v => return Err(format!("invalid procMount `{v}` of {cname}")),
     }
-    let apparmor = if sc.get("appArmorProfile").is_some() {
-        &sc["appArmorProfile"]
-    } else {
-        &ctx.pod_sc["appArmorProfile"]
-    };
+    let apparmor = inherited("appArmorProfile");
     match text(apparmor, "type") {
         "" | "RuntimeDefault" => {}
         "Unconfined" => {
@@ -1253,11 +1255,7 @@ fn container_plan(
     if !groups.is_empty() {
         s.insert("groups".into(), json!(groups));
     }
-    let se = if sc.get("seLinuxOptions").is_some() {
-        &sc["seLinuxOptions"]
-    } else {
-        &ctx.pod_sc["seLinuxOptions"]
-    };
+    let se = inherited("seLinuxOptions");
     let mut selinux = Vec::new();
     for k in ["user", "role", "type", "level"] {
         let v = text(se, k);
@@ -1271,11 +1269,7 @@ fn container_plan(
     if !selinux.is_empty() {
         s.insert("selinux_opts".into(), json!(selinux));
     }
-    let seccomp = if sc.get("seccompProfile").is_some() {
-        &sc["seccompProfile"]
-    } else {
-        &ctx.pod_sc["seccompProfile"]
-    };
+    let seccomp = inherited("seccompProfile");
     let root = ctx
         .opts
         .seccomp_profile_root
@@ -1818,7 +1812,11 @@ fn pod_plan(
 }
 
 /// The plan of the documents of a YAML.
-pub fn plan(docs: &[Value], opts: &Options, store: &dyn Sources) -> Result<Plan, String> {
+pub fn plan(
+    docs: &[Value],
+    opts: &Options,
+    store: &HashMap<String, Vec<u8>>,
+) -> Result<Plan, String> {
     let mut look = Lookup {
         configmaps: HashMap::new(),
         secrets: HashMap::new(),
@@ -1936,7 +1934,7 @@ mod tests {
             "      containers:\n      - {name: s, image: not-played}\n",
         ))
         .unwrap();
-        let plan = plan(&docs, &Options::default(), &NoStore).unwrap();
+        let plan = plan(&docs, &Options::default(), &stored()).unwrap();
         let images: Vec<&str> = plan
             .pods
             .iter()
@@ -1973,11 +1971,9 @@ mod tests {
         assert!(resource_devices(&json!({"limits": {"memory": "1"}})).is_empty());
     }
 
-    struct NoStore;
-    impl Sources for NoStore {
-        fn secret(&self, name: &str) -> Option<Vec<u8>> {
-            (name == "stored").then(|| br#"{"pw": "fromstore"}"#.to_vec())
-        }
+    /// The one secret the engine stores in these tests.
+    fn stored() -> HashMap<String, Vec<u8>> {
+        HashMap::from([("stored".into(), br#"{"pw": "fromstore"}"#.to_vec())])
     }
 
     const WEB: &str = r#"
@@ -2101,7 +2097,7 @@ spec:
     #[test]
     fn a_deployment_with_everything() {
         let docs = parse_documents(WEB).unwrap();
-        let p = plan(&docs, &Options::default(), &NoStore).unwrap();
+        let p = plan(&docs, &Options::default(), &stored()).unwrap();
         assert_eq!(p.secrets.len(), 1);
         assert_eq!(p.secrets[0].0, "sec");
         let stored: BTreeMap<String, String> = serde_json::from_slice(&p.secrets[0].1).unwrap();
@@ -2241,18 +2237,46 @@ spec:
         ];
         for b in bad {
             let docs = parse_documents(&b).unwrap();
-            assert!(plan(&docs, &Options::default(), &NoStore).is_err(), "{b}");
+            assert!(plan(&docs, &Options::default(), &stored()).is_err(), "{b}");
         }
         // an optional source that is missing is no error
         let ok = pod("  containers:\n  - name: c\n    image: i\n    env:\n    - name: A\n      valueFrom:\n        configMapKeyRef: {name: none, key: k, optional: true}\n");
         let p = plan(
             &parse_documents(&ok).unwrap(),
             &Options::default(),
-            &NoStore,
+            &stored(),
         )
         .unwrap();
         assert!(p.pods[0].containers[0].spec.get("env").is_none());
         assert_eq!(p.pods[0].containers[0].pull_policy, "Always");
+    }
+
+    /// The volume of a ConfigMap or a Secret that is not there is an error
+    /// that names it, unless it is optional.
+    #[test]
+    fn a_missing_source_of_a_volume_is_named_or_optional() {
+        let pod = |volume: &str| {
+            format!(
+                "kind: Pod\nmetadata:\n  name: p\nspec:\n  volumes:\n  - name: v\n    {volume}\n  \
+                 containers:\n  - name: c\n    image: i\n"
+            )
+        };
+        let plan_of = |volume: &str| {
+            plan(
+                &parse_documents(&pod(volume)).unwrap(),
+                &Options::default(),
+                &stored(),
+            )
+        };
+        let e = plan_of("configMap: {name: none}").err().unwrap();
+        assert_eq!(e, "no ConfigMap `none` for the volume v");
+        let e = plan_of("secret: {secretName: none}").err().unwrap();
+        assert_eq!(e, "no Secret `none` for the volume v");
+        assert!(plan_of("configMap: {name: none, optional: true}").is_ok());
+        assert!(plan_of("secret: {secretName: none, optional: true}").is_ok());
+        // (a stored secret is a volume of the play)
+        let p = plan_of("secret: {secretName: stored}").unwrap();
+        assert_eq!(p.volumes[0].name, "p-v");
     }
 
     /// A label, an annotation or a ConfigMap value that is not a string is
@@ -2268,7 +2292,7 @@ spec:
         ];
         for (yaml, what) in bad {
             let docs = parse_documents(yaml).unwrap();
-            let e = plan(&docs, &Options::default(), &NoStore).unwrap_err();
+            let e = plan(&docs, &Options::default(), &stored()).unwrap_err();
             assert!(
                 e.contains(what) && e.contains("not a string"),
                 "{yaml}: {e}"
@@ -2325,7 +2349,7 @@ spec:
         ];
         for (yaml, field) in cases {
             let docs = parse_documents(&yaml).unwrap();
-            let e = plan(&docs, &Options::default(), &NoStore).unwrap_err();
+            let e = plan(&docs, &Options::default(), &stored()).unwrap_err();
             assert!(e.contains(field), "{yaml}: {e}");
         }
         // the defaults Kubernetes fills in, and what only steers a cluster
@@ -2336,7 +2360,7 @@ spec:
         let p = plan(
             &parse_documents(&ok).unwrap(),
             &Options::default(),
-            &NoStore,
+            &stored(),
         )
         .unwrap();
         assert_eq!(p.pods[0].containers[0].spec["stop_timeout"], 7);
@@ -2344,7 +2368,12 @@ spec:
             "Deployment",
             "  replicas: 1\n  strategy: {type: Recreate}\n",
         );
-        plan(&parse_documents(&d).unwrap(), &Options::default(), &NoStore).unwrap();
+        plan(
+            &parse_documents(&d).unwrap(),
+            &Options::default(),
+            &stored(),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2393,7 +2422,7 @@ spec:
             seccomp_profile_root: Some("/etc/seccomp/".into()),
             ..Default::default()
         };
-        let p = plan(&parse_documents(y).unwrap(), &opts, &NoStore).unwrap();
+        let p = plan(&parse_documents(y).unwrap(), &opts, &stored()).unwrap();
         let pod = &p.pods[0];
         assert_eq!(pod.spec["userns"], json!({"nsmode": "auto", "value": ""}));
         let [a, b, c] = &pod.containers[..] else {
@@ -2438,7 +2467,7 @@ spec:
         assert!(c.spec.get("healthconfig").is_none());
         // a 0 below the least of Kubernetes is its default, as podman's
         let z = "kind: Pod\nmetadata:\n  name: z\nspec:\n  containers:\n  - name: z\n    image: i\n    livenessProbe: {exec: {command: [x]}, periodSeconds: 0, timeoutSeconds: 0, failureThreshold: 0}\n";
-        let p = plan(&parse_documents(z).unwrap(), &opts, &NoStore).unwrap();
+        let p = plan(&parse_documents(z).unwrap(), &opts, &stored()).unwrap();
         assert_eq!(
             p.pods[0].containers[0].spec["healthconfig"],
             json!({"Test": ["CMD", "x"], "Interval": 10 * ns, "Timeout": ns, "StartPeriod": 0, "Retries": 3})
@@ -2447,7 +2476,7 @@ spec:
         // replicas and completions: one played, with a warning; a Job's
         // backoffLimit runs its containers again
         let d = "kind: Deployment\nmetadata:\n  name: d\nspec:\n  replicas: 3\n  template:\n    spec:\n      containers:\n      - name: c\n        image: i\n---\nkind: Job\nmetadata:\n  name: j\nspec:\n  completions: 2\n  backoffLimit: 4\n  template:\n    spec:\n      restartPolicy: Never\n      containers:\n      - name: c\n        image: i\n";
-        let p = plan(&parse_documents(d).unwrap(), &Options::default(), &NoStore).unwrap();
+        let p = plan(&parse_documents(d).unwrap(), &Options::default(), &stored()).unwrap();
         assert_eq!(p.pods.len(), 2);
         assert_eq!(p.warnings.len(), 2, "{:?}", p.warnings);
         assert!(p.warnings[0].contains("replica") && p.warnings[1].contains("completions"));
@@ -2463,7 +2492,7 @@ spec:
     fn options_of_the_play() {
         let y = "kind: Pod\nmetadata:\n  name: p\nspec:\n  containers:\n  - name: c\n    image: i\n    ports:\n    - containerPort: 80\n    - {containerPort: 53, protocol: UDP}\n    - {containerPort: 443, hostPort: 8443}\n";
         let docs = parse_documents(y).unwrap();
-        let p = plan(&docs, &Options::default(), &NoStore).unwrap();
+        let p = plan(&docs, &Options::default(), &stored()).unwrap();
         assert_eq!(p.pods[0].spec["portmappings"].as_array().unwrap().len(), 1);
         assert_eq!(p.pods[0].containers[0].name, "p-c");
         assert!(p.pods[0].containers[0]
@@ -2477,7 +2506,7 @@ spec:
             no_pod_prefix: true,
             ..Default::default()
         };
-        let p = plan(&docs, &opts, &NoStore).unwrap();
+        let p = plan(&docs, &opts, &stored()).unwrap();
         assert_eq!(
             p.pods[0].spec["portmappings"],
             json!([
@@ -2524,7 +2553,7 @@ spec:
             annotations: BTreeMap::from([("a".into(), "b".into())]),
             ..Default::default()
         };
-        let p = plan(&docs, &opts, &NoStore).unwrap();
+        let p = plan(&docs, &opts, &stored()).unwrap();
         assert_eq!(p.pods[0].spec["netns"], json!({"nsmode": "host"}));
         assert_eq!(
             p.pods[0].spec["userns"],
@@ -2542,7 +2571,7 @@ spec:
                 userns: Some(userns.into()),
                 ..Default::default()
             };
-            let p = plan(&docs, &opts, &NoStore).unwrap();
+            let p = plan(&docs, &opts, &stored()).unwrap();
             assert_eq!(p.pods[0].spec["userns"], spec, "{userns}");
         }
         let c = &p.pods[0].containers[0].spec;
@@ -2554,7 +2583,7 @@ spec:
             "kind: Pod\nmetadata:\n  name: p\nspec:\n  containers:\n  - name: c\n    image: i:1\n",
         )
         .unwrap();
-        let p = plan(&docs, &opts, &NoStore).unwrap();
+        let p = plan(&docs, &opts, &stored()).unwrap();
         assert_eq!(p.pods[0].spec["Networks"], json!({"n1": {}}));
     }
 
@@ -2565,7 +2594,7 @@ spec:
             systemd_unit: Some("x.service".into()),
             ..Options::default()
         };
-        let p = plan(&parse_documents(y).unwrap(), &opts, &NoStore).unwrap();
+        let p = plan(&parse_documents(y).unwrap(), &opts, &stored()).unwrap();
         assert_eq!(p.pods.len(), 1);
         assert_eq!(
             p.pods[0].containers[0].spec["labels"],
@@ -2584,7 +2613,7 @@ spec:
         let e = plan(
             &parse_documents("kind: Service\nmetadata:\n  name: s\n").unwrap(),
             &Options::default(),
-            &NoStore,
+            &stored(),
         )
         .unwrap_err();
         assert!(e.contains("no pod"), "{e}");
@@ -2593,7 +2622,7 @@ spec:
         let p = plan(
             &parse_documents(plain).unwrap(),
             &Options::default(),
-            &NoStore,
+            &stored(),
         )
         .unwrap();
         assert!(p.pods[0].containers[0].spec.get("labels").is_none());
@@ -2602,7 +2631,7 @@ spec:
     #[test]
     fn an_always_init_container_is_made_with_the_others() {
         let y = "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.init.container.type/a: always\nspec:\n  initContainers:\n  - name: a\n    image: i:1\n  - name: o\n    image: i:1\n  containers:\n  - name: c\n    image: i:1\n";
-        let p = plan(&parse_documents(y).unwrap(), &Options::default(), &NoStore).unwrap();
+        let p = plan(&parse_documents(y).unwrap(), &Options::default(), &stored()).unwrap();
         let pod = &p.pods[0];
         assert_eq!(pod.init_containers.len(), 1);
         assert_eq!(pod.init_containers[0].name, "p-o");
@@ -2623,7 +2652,7 @@ spec:
             annotations: BTreeMap::from([("io.containers.autoupdate".into(), "registry".into())]),
             ..Default::default()
         };
-        let p = plan(&parse_documents(y).unwrap(), &opts, &NoStore).unwrap();
+        let p = plan(&parse_documents(y).unwrap(), &opts, &stored()).unwrap();
         assert_eq!(
             p.pods[0].containers[0].spec["labels"]["io.containers.autoupdate"],
             "registry"
@@ -2633,7 +2662,7 @@ spec:
     #[test]
     fn annotations_and_init_containers() {
         let y = "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.podman.annotations.init/c: \"true\"\n    io.podman.annotations.autoremove/c: \"TRUE\"\n    io.podman.annotations.label/c: type:spc_t,level:s0\n    io.podman.annotations.seccomp/c: unconfined\n    io.podman.annotations.apparmor/c: unconfined\n    io.podman.annotations.ulimit/c: nofile=1024:2048,core=-1\n    io.podman.annotations.pids-limit/c: \"100\"\n    io.podman.annotations.cpuset/c: 0-1\n    io.podman.annotations.userns: auto\n    io.podman.annotations.infra.name: p-infra\n    other.annotation: ignored\nspec:\n  initContainers:\n  - name: setup\n    image: i:1\n    command: [touch, /v/ready]\n  containers:\n  - name: c\n    image: i:1\n";
-        let p = plan(&parse_documents(y).unwrap(), &Options::default(), &NoStore).unwrap();
+        let p = plan(&parse_documents(y).unwrap(), &Options::default(), &stored()).unwrap();
         let pod = &p.pods[0];
         assert_eq!(pod.spec["userns"], json!({"nsmode": "auto", "value": ""}));
         assert_eq!(pod.spec["infra_name"], "p-infra");
@@ -2662,7 +2691,7 @@ spec:
         let p = plan(
             &parse_documents(plain).unwrap(),
             &Options::default(),
-            &NoStore,
+            &stored(),
         )
         .unwrap();
         assert!(p.pods[0].containers[0]
@@ -2697,7 +2726,7 @@ spec:
             publish: vec!["8081:81".into()],
             ..Default::default()
         };
-        let p = plan(&docs, &opts, &NoStore).unwrap();
+        let p = plan(&docs, &opts, &stored()).unwrap();
         let pod = &p.pods[0];
         assert_eq!(pod.spec["portmappings"][0]["host_port"], 8081);
         assert_eq!(

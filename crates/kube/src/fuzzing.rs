@@ -30,17 +30,11 @@ pub fn yaml(data: &[u8]) {
 
 /// Kubernetes YAML as `play` maps it.
 pub fn kube_play(data: &[u8]) {
-    struct NoSecrets;
-    impl crate::play::Sources for NoSecrets {
-        fn secret(&self, _: &str) -> Option<Vec<u8>> {
-            None
-        }
-    }
     let Ok(s) = std::str::from_utf8(data) else {
         return;
     };
     if let Ok(docs) = crate::yaml::parse_documents(s) {
-        let _ = crate::play::plan(&docs, &Default::default(), &NoSecrets);
+        let _ = crate::play::plan(&docs, &Default::default(), &Default::default());
         let _ = crate::play::pod_names(&docs);
     }
 }

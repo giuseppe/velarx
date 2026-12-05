@@ -3,31 +3,33 @@
 
 use velarx_kube::commands::{DownReport, PlayReport};
 
+/// A line of `heading`, then a line for each of `items`.
+fn section(out: &mut String, heading: &str, items: &[String]) {
+    out.push_str(heading);
+    out.push('\n');
+    for item in items {
+        out.push_str(item);
+        out.push('\n');
+    }
+}
+
 /// What a play made, as podman prints it.
 pub fn play(report: &PlayReport) -> String {
     let mut out = String::new();
     if !report.volumes.is_empty() {
-        out.push_str("Volumes:\n");
-        for v in &report.volumes {
-            out.push_str(&format!("{v}\n"));
-        }
+        section(&mut out, "Volumes:", &report.volumes);
     }
     if !report.secret_ids.is_empty() {
-        out.push_str("Secrets:\n");
-        for s in &report.secret_ids {
-            out.push_str(&format!("{s}\n"));
-        }
+        section(&mut out, "Secrets:", &report.secret_ids);
     }
     for p in &report.pods {
         out.push_str(&format!("Pod:\n{}\n", p.id));
-        match p.containers.len() {
+        let heading = match p.containers.len() {
             0 => continue,
-            1 => out.push_str("Container:\n"),
-            _ => out.push_str("Containers:\n"),
-        }
-        for c in &p.containers {
-            out.push_str(&format!("{c}\n"));
-        }
+            1 => "Container:",
+            _ => "Containers:",
+        };
+        section(&mut out, heading, &p.containers);
         out.push('\n');
     }
     out
@@ -37,19 +39,13 @@ pub fn play(report: &PlayReport) -> String {
 /// nothing.
 pub fn down(report: &DownReport) -> String {
     let mut out = String::new();
-    for heading in ["Pods stopped:", "Pods removed:"] {
-        out.push_str(&format!("{heading}\n"));
-        for p in &report.pods {
-            out.push_str(&format!("{p}\n"));
-        }
-    }
-    out.push_str("Secrets removed:\n");
-    for s in &report.secret_ids {
-        out.push_str(&format!("{s}\n"));
-    }
-    out.push_str("Volumes removed:\n");
-    for v in &report.volumes {
-        out.push_str(&format!("{v}\n"));
+    for (heading, items) in [
+        ("Pods stopped:", &report.pods),
+        ("Pods removed:", &report.pods),
+        ("Secrets removed:", &report.secret_ids),
+        ("Volumes removed:", &report.volumes),
+    ] {
+        section(&mut out, heading, items);
     }
     out
 }

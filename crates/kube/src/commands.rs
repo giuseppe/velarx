@@ -113,15 +113,6 @@ pub struct Prepared {
     builds: BTreeMap<String, OwnedFd>,
 }
 
-/// The stored secrets the documents refer to.
-struct Stored(HashMap<String, Vec<u8>>);
-
-impl play::Sources for Stored {
-    fn secret(&self, name: &str) -> Option<Vec<u8>> {
-        self.0.get(name).cloned()
-    }
-}
-
 /// The names of the secrets a YAML refers to.
 fn secret_refs(v: &Value, out: &mut Vec<String>) {
     match v {
@@ -250,18 +241,14 @@ pub async fn prepare(engine: &Engine, docs: &[Value], args: PlayArgs) -> Result<
             stored.insert(r, data);
         }
     }
-    let mut plan = play::plan(docs, &args.options, &Stored(stored)).map_err(Error::new)?;
+    let mut plan = play::plan(docs, &args.options, &stored).map_err(Error::new)?;
     for w in &plan.warnings {
         eprintln!("Warning: kube play: {w}");
     }
     static_addresses(&mut plan.pods, &args.static_ips, &args.static_macs)?;
     let mut builds = BTreeMap::new();
     if args.build != Some(false) {
-        for c in plan
-            .pods
-            .iter()
-            .flat_map(|p| p.init_containers.iter().chain(&p.containers))
-        {
+        for c in plan.pods.iter().flat_map(PodPlan::all_containers) {
             if builds.contains_key(&c.image) {
                 continue;
             }
@@ -282,7 +269,7 @@ impl Prepared {
         self.plan
             .pods
             .iter()
-            .flat_map(|p| p.init_containers.iter().chain(&p.containers))
+            .flat_map(PodPlan::all_containers)
             .map(|c| c.image.clone())
             .collect()
     }
@@ -521,13 +508,9 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
     for p in &plan.pods {
         // (the digests of the images in the YAML are typed at the play, as
         // those of a `run`)
-        let digests = velarx_proto::request::typed_digests(
-            p.init_containers
-                .iter()
-                .chain(&p.containers)
-                .map(|c| c.image.as_str()),
-        );
-        for c in p.init_containers.iter().chain(&p.containers) {
+        let digests =
+            velarx_proto::request::typed_digests(p.all_containers().map(|c| c.image.as_str()));
+        for c in p.all_containers() {
             match builds.get(&c.image) {
                 Some(dir) => {
                     engine
@@ -660,9 +643,7 @@ mod tests {
             networks: networks.iter().map(|n| n.to_string()).collect(),
             ..Default::default()
         };
-        play::plan(&docs, &opts, &Stored(Default::default()))
-            .unwrap()
-            .pods
+        play::plan(&docs, &opts, &HashMap::new()).unwrap().pods
     }
 
     /// Plays that make one FileOrCreate path at the same time all find

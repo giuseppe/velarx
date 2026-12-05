@@ -50,6 +50,7 @@ enum Frame {
     },
 }
 
+#[derive(Default)]
 struct Builder {
     stack: Vec<Frame>,
     docs: Vec<Value>,
@@ -391,12 +392,7 @@ pub fn parse_documents(input: &str) -> Result<Vec<Value>, YamlError> {
     if input.len() > MAX_SIZE {
         return Err(YamlError::Limit("larger than 4 MiB"));
     }
-    let mut b = Builder {
-        stack: Vec::new(),
-        docs: Vec::new(),
-        anchors: std::collections::HashMap::new(),
-        nodes: 0,
-    };
+    let mut b = Builder::default();
     let mut parser = Parser::new_from_str(input);
     loop {
         let (event, mark) = parser
