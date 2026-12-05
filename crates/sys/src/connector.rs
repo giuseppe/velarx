@@ -17,7 +17,7 @@ pub struct Connector {
 impl Connector {
     /// Start the helper for `path` (this process must have one thread).
     pub fn start(path: &std::path::Path) -> std::io::Result<Self> {
-        let (ours, theirs) = pair()?;
+        let (ours, theirs) = crate::scm::seqpacket_pair()?;
         match crate::process::fork_single_threaded("the connector")? {
             crate::process::Fork::Child(child) => {
                 // (no handler of the process: see the other start)
@@ -38,7 +38,7 @@ impl Connector {
     /// waits for the thread that runs the test.
     pub fn start_beside_idle_threads(path: &std::path::Path) -> std::io::Result<Self> {
         use std::os::fd::{AsRawFd, FromRawFd};
-        let (ours, theirs) = pair()?;
+        let (ours, theirs) = crate::scm::seqpacket_pair()?;
         let (raw, child_path) = (ours.as_raw_fd(), path.to_path_buf());
         crate::process::fork_beside_idle_threads(move |child| {
             // (no handler of the process: the one of a runtime's signal
@@ -62,16 +62,8 @@ impl Connector {
     /// connected).
     pub fn connect(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
         let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-        crate::scm::send(&*requests, &[0], &[])?;
-        let mut reply = [0u8; 4];
-        let got = crate::scm::recv(&*requests, &mut reply, 1, rustix::net::RecvFlags::empty())?;
-        match got.fds.into_iter().next() {
-            Some(fd) => Ok(std::os::unix::net::UnixStream::from(fd)),
-            None if got.bytes == 4 => {
-                Err(std::io::Error::from_raw_os_error(i32::from_le_bytes(reply)))
-            }
-            None => Err(std::io::Error::other("the connector is gone")),
-        }
+        let fd = crate::scm::ask_for_fd(&*requests, &[0], "the connector")?;
+        Ok(std::os::unix::net::UnixStream::from(fd))
     }
 }
 
@@ -87,16 +79,6 @@ fn connect_long(path: &std::path::Path) -> std::io::Result<std::os::unix::net::U
     std::os::unix::net::UnixStream::connect(crate::fd::proc_str(&fd))
 }
 
-fn pair() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    use rustix::net::{AddressFamily, SocketFlags, SocketType};
-    Ok(rustix::net::socketpair(
-        AddressFamily::UNIX,
-        SocketType::SEQPACKET,
-        SocketFlags::CLOEXEC,
-        None,
-    )?)
-}
-
 /// The helper: connect to `path` for each request on `theirs` (the process
 /// that asked closes `ours` in the child), until the requests end.
 fn serve(theirs: &std::os::fd::OwnedFd, ours: std::os::fd::OwnedFd, path: &std::path::Path) {
@@ -107,15 +89,7 @@ fn serve(theirs: &std::os::fd::OwnedFd, ours: std::os::fd::OwnedFd, path: &std::
         if got.bytes == 0 {
             break;
         }
-        let reply = match connect_long(path) {
-            Ok(stream) => crate::scm::send(theirs, &[0; 4], &[std::os::fd::AsFd::as_fd(&stream)]),
-            Err(e) => crate::scm::send(
-                theirs,
-                &e.raw_os_error().unwrap_or(libc::EIO).to_le_bytes(),
-                &[],
-            ),
-        };
-        if reply.is_err() {
+        if crate::scm::reply_fd(theirs, connect_long(path)).is_err() {
             break;
         }
     }

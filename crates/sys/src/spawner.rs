@@ -162,16 +162,6 @@ impl Child {
     }
 }
 
-fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    use rustix::net::{AddressFamily, SocketFlags, SocketType};
-    Ok(rustix::net::socketpair(
-        AddressFamily::UNIX,
-        SocketType::SEQPACKET,
-        SocketFlags::CLOEXEC,
-        None,
-    )?)
-}
-
 // The replies
 const READY: u8 = 0;
 const STARTED: u8 = 1;
@@ -186,7 +176,8 @@ impl Spawner {
         programs: Vec<Program>,
         confine: impl FnOnce(&[Program]) -> Result<(), String>,
     ) -> Result<Self, String> {
-        let (ours, theirs) = pair().map_err(|e| format!("the spawner: {e}"))?;
+        let (ours, theirs) =
+            crate::scm::seqpacket_pair().map_err(|e| format!("the spawner: {e}"))?;
         match crate::process::fork_single_threaded("the spawner") {
             Err(e) => Err(format!("cannot fork the spawner: {e}")),
             Ok(crate::process::Fork::Child(child)) => {
@@ -199,16 +190,7 @@ impl Spawner {
             }
             Ok(crate::process::Fork::Parent(_)) => {
                 drop((theirs, programs));
-                let mut buf = [0u8; 1024];
-                let got = crate::scm::recv(&ours, &mut buf, 0, rustix::net::RecvFlags::empty())
-                    .map_err(|e| format!("the spawner: {e}"))?;
-                match buf[..got.bytes].split_first() {
-                    Some((&READY, _)) => Ok(Self {
-                        requests: Mutex::new(ours),
-                    }),
-                    Some((&FAILED, why)) => Err(String::from_utf8_lossy(why).into_owned()),
-                    _ => Err("the spawner ended before it was ready".into()),
-                }
+                Self::ready(ours)
             }
         }
     }
@@ -219,13 +201,19 @@ impl Spawner {
         programs: Vec<Program>,
         confine: impl FnOnce(&[Program]) -> Result<(), String>,
     ) -> Result<Self, String> {
-        let (ours, theirs) = pair().map_err(|e| format!("the spawner: {e}"))?;
+        let (ours, theirs) =
+            crate::scm::seqpacket_pair().map_err(|e| format!("the spawner: {e}"))?;
         // (the closure runs in the child only: the parent drops its copy of
         // the descriptors with the closure)
         crate::process::fork_beside_idle_threads(move |child| {
             run(child, theirs, programs, confine)
         })
         .map_err(|e| format!("cannot fork the spawner: {e}"))?;
+        Self::ready(ours)
+    }
+
+    /// Wait for the spawner to say that it is ready, or why it is not.
+    fn ready(ours: OwnedFd) -> Result<Self, String> {
         let mut buf = [0u8; 1024];
         let got = crate::scm::recv(&ours, &mut buf, 0, rustix::net::RecvFlags::empty())
             .map_err(|e| format!("the spawner: {e}"))?;

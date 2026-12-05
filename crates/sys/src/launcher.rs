@@ -16,7 +16,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -131,20 +131,12 @@ impl Launcher {
     /// process must have one thread).
     pub fn start(dir: &Path, programs: Vec<Program>) -> io::Result<Launcher> {
         let dirfd = open_dir(dir)?;
-        let (ours, theirs) = pair()?;
+        let (ours, theirs) = crate::scm::seqpacket_pair()?;
         let parent = rustix::process::getpid();
         match crate::process::fork_single_threaded("the launcher")? {
             crate::process::Fork::Child(child) => {
-                crate::signal::reset_handlers();
-                // (the programs it starts are not its children to wait for)
-                crate::signal::ignore(libc::SIGCHLD);
-                child.close_all_but(&[theirs.as_raw_fd(), ours.as_raw_fd(), dirfd.as_raw_fd()]);
-                // with the process that started it, even when that ended
-                // before this was set
-                let _ = rustix::process::set_parent_process_death_signal(Some(
-                    rustix::process::Signal::KILL,
-                ));
-                if rustix::process::getppid() != Some(parent) {
+                let keep = [theirs.as_raw_fd(), ours.as_raw_fd(), dirfd.as_raw_fd()];
+                if !prologue(&child, &keep, parent) {
                     crate::process::exit_now(0);
                 }
                 serve(&theirs, ours, (&dirfd, dir), &programs);
@@ -161,18 +153,12 @@ impl Launcher {
     /// for the thread that runs the test.
     pub fn start_beside_idle_threads(dir: &Path, programs: Vec<Program>) -> io::Result<Launcher> {
         let dirfd = open_dir(dir)?;
-        let (ours, theirs) = pair()?;
+        let (ours, theirs) = crate::scm::seqpacket_pair()?;
         let parent = rustix::process::getpid();
         let (raw, theirs_raw, dir_raw) = (ours.as_raw_fd(), theirs.as_raw_fd(), dirfd.as_raw_fd());
         let (listed, path) = (programs.clone(), dir.to_path_buf());
         crate::process::fork_beside_idle_threads(move |child| {
-            crate::signal::reset_handlers();
-            crate::signal::ignore(libc::SIGCHLD);
-            child.close_all_but(&[theirs_raw, raw, dir_raw]);
-            let _ = rustix::process::set_parent_process_death_signal(Some(
-                rustix::process::Signal::KILL,
-            ));
-            if rustix::process::getppid() != Some(parent) {
+            if !prologue(child, &[theirs_raw, raw, dir_raw], parent) {
                 return 0;
             }
             // SAFETY: the child has its own copies of the three descriptors,
@@ -203,14 +189,8 @@ impl Launcher {
     pub fn launch(&self, index: usize) -> io::Result<UnixStream> {
         let n = u32::try_from(index).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
         let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
-        crate::scm::send(&*requests, &n.to_le_bytes(), &[])?;
-        let mut reply = [0u8; 4];
-        let got = crate::scm::recv(&*requests, &mut reply, 1, rustix::net::RecvFlags::empty())?;
-        match got.fds.into_iter().next() {
-            Some(fd) => Ok(UnixStream::from(fd)),
-            None if got.bytes == 4 => Err(io::Error::from_raw_os_error(i32::from_le_bytes(reply))),
-            None => Err(io::Error::other("the launcher is gone")),
-        }
+        let fd = crate::scm::ask_for_fd(&*requests, &n.to_le_bytes(), "the launcher")?;
+        Ok(UnixStream::from(fd))
     }
 }
 
@@ -222,14 +202,16 @@ fn open_dir(dir: &Path) -> io::Result<OwnedFd> {
     )?)
 }
 
-fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
-    use rustix::net::{AddressFamily, SocketFlags, SocketType};
-    Ok(rustix::net::socketpair(
-        AddressFamily::UNIX,
-        SocketType::SEQPACKET,
-        SocketFlags::CLOEXEC,
-        None,
-    )?)
+/// What the helper does first in the child: no handler of the process, no
+/// wait for the programs it starts (they are not its children to wait
+/// for), no descriptor but `keep`, and an end with the process that started
+/// it, even when that ended before this was set.  False when it did.
+fn prologue(child: &crate::spawn::InChild, keep: &[RawFd], parent: rustix::process::Pid) -> bool {
+    crate::signal::reset_handlers();
+    crate::signal::ignore(libc::SIGCHLD);
+    child.close_all_but(keep);
+    let _ = rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
+    rustix::process::getppid() == Some(parent)
 }
 
 /// Start the program `program` of `dir`, with the socket `theirs` as its
@@ -268,18 +250,15 @@ fn start_program(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    crate::exec::place_fds(&mut cmd, vec![(theirs.as_raw_fd(), 3)]);
-    crate::exec::new_session(&mut cmd);
+    let theirs = theirs.as_raw_fd();
     // (the helper ignores SIGCHLD, and an ignored signal stays ignored
     // through execve: a plugin that waits for its children would not)
-    // SAFETY: the closure runs in the child between fork and exec and only
-    // calls signal with SIG_DFL, which is async-signal-safe.
-    unsafe {
-        cmd.pre_exec(|| {
-            crate::signal::set_default(libc::SIGCHLD);
-            Ok(())
-        });
-    }
+    crate::spawn::pre_exec(&mut cmd, move |child| {
+        child.place_fds(&[theirs], 3)?;
+        rustix::process::setsid()?;
+        crate::signal::set_default(libc::SIGCHLD);
+        Ok(())
+    });
     cmd.spawn().map(drop)
 }
 
@@ -302,15 +281,7 @@ fn serve(theirs: &OwnedFd, ours: OwnedFd, dir: (&OwnedFd, &Path), programs: &[Pr
                 start_program(dir.0, &dir.1.join(&program.file), program, &theirs_end)?;
                 Ok(mine)
             });
-        let reply = match started {
-            Ok(mine) => crate::scm::send(theirs, &[0; 4], &[mine.as_fd()]),
-            Err(e) => crate::scm::send(
-                theirs,
-                &e.raw_os_error().unwrap_or(libc::EIO).to_le_bytes(),
-                &[],
-            ),
-        };
-        if reply.is_err() {
+        if crate::scm::reply_fd(theirs, started).is_err() {
             break;
         }
     }
@@ -405,7 +376,7 @@ mod tests {
         let d = dir();
         write_script(
             &d.path().join("10-probe"),
-            "{ env; echo FDS=$(ls /proc/self/fd | tr '\\n' ' '); grep SigIgn /proc/self/status; } >&3\nexit 0",
+            "{ env; echo FDS=$(ls /proc/self/fd | tr '\\n' ' '); grep SigIgn /proc/self/status; read -r pid comm state ppid pgrp sid rest < /proc/$$/stat; echo SESSION=$sid PID=$$; } >&3\nexit 0",
         );
         let programs = scan(d.path()).unwrap();
         // (the main thread of a test binary waits for the thread of the test)
@@ -437,6 +408,10 @@ mod tests {
         let ignored = out.lines().find(|l| l.starts_with("SigIgn:")).unwrap();
         let mask = u64::from_str_radix(ignored["SigIgn:".len()..].trim(), 16).unwrap();
         assert_eq!(mask & (1 << (libc::SIGCHLD - 1)), 0, "{ignored}");
+        // the plugin leads a session of its own
+        let session = out.lines().find(|l| l.starts_with("SESSION=")).unwrap();
+        let (sid, pid) = session["SESSION=".len()..].split_once(" PID=").unwrap();
+        assert_eq!(sid, pid, "{session}");
     }
 
     #[test]

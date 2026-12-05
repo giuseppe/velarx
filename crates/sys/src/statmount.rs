@@ -12,7 +12,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
@@ -219,16 +219,22 @@ fn parse(buf: &[u8]) -> io::Result<Mount> {
     })
 }
 
+/// The request of `statmount` and `listmount`: the mount `mnt_id` of this
+/// mount namespace, and `param` (the fields wanted, or the id to list after).
+fn request(mnt_id: u64, param: u64) -> MntIdReq {
+    MntIdReq {
+        size: std::mem::size_of::<MntIdReq>() as u32,
+        spare: 0,
+        mnt_id,
+        param,
+        mnt_ns_id: 0,
+    }
+}
+
 /// `statmount` of the mount `id` of this mount namespace, in `buf`, which
 /// grows as the strings need.
 fn stat(id: u64, buf: &mut Vec<u8>) -> io::Result<Mount> {
-    let req = MntIdReq {
-        size: std::mem::size_of::<MntIdReq>() as u32,
-        spare: 0,
-        mnt_id: id,
-        param: WANTED,
-        mnt_ns_id: 0,
-    };
+    let req = request(id, WANTED);
     loop {
         // SAFETY: statmount reads the request and writes at most
         // `buf.len()` bytes at `buf`, both live for the call.
@@ -279,34 +285,21 @@ pub fn file_mount(
     name: &std::ffi::OsStr,
     flags: libc::c_int,
 ) -> io::Result<FileMount> {
-    use std::os::unix::ffi::OsStrExt;
-    let name = std::ffi::CString::new(name.as_bytes())
-        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    statx_mount(dir.as_raw_fd(), &name, flags)
+    statx_mount(dir, name, flags)
 }
 
 fn statx_mount(
-    dir: libc::c_int,
-    name: &std::ffi::CStr,
+    dir: impl AsFd,
+    name: impl rustix::path::Arg,
     flags: libc::c_int,
 ) -> io::Result<FileMount> {
-    let mut st = std::mem::MaybeUninit::<libc::statx>::uninit();
-    // SAFETY: statx reads the NUL terminated `name` and fills `st`, both
-    // live for the call.
-    let r = unsafe {
-        libc::statx(
-            dir,
-            name.as_ptr(),
-            flags,
-            libc::STATX_TYPE | libc::STATX_MNT_ID_UNIQUE,
-            st.as_mut_ptr(),
-        )
-    };
-    if r < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: statx returned 0, so it filled the struct.
-    let st = unsafe { st.assume_init() };
+    use rustix::fs::{statx, AtFlags, StatxFlags};
+    let st = statx(
+        dir,
+        name,
+        AtFlags::from_bits_retain(flags as u32),
+        StatxFlags::TYPE | StatxFlags::from_bits_retain(libc::STATX_MNT_ID_UNIQUE),
+    )?;
     if st.stx_mask & libc::STATX_MNT_ID_UNIQUE == 0 {
         return Err(io::Error::from_raw_os_error(libc::ENOSYS));
     }
@@ -319,15 +312,12 @@ fn statx_mount(
 
 /// The unique id of the mount of `path`, following a link at its end.
 pub fn id_of_path(path: &std::path::Path) -> io::Result<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
-    statx_mount(libc::AT_FDCWD, &path, 0).map(|f| f.mount)
+    statx_mount(rustix::fs::CWD, path, 0).map(|f| f.mount)
 }
 
 /// The unique id of the mount of the file `fd`.
 pub fn id_of_fd(fd: BorrowedFd<'_>) -> io::Result<u64> {
-    statx_mount(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH).map(|f| f.mount)
+    statx_mount(fd, c"", libc::AT_EMPTY_PATH).map(|f| f.mount)
 }
 
 /// Whether `path` (a link at its end is not followed) is the root of its
@@ -351,13 +341,7 @@ fn list() -> io::Result<Vec<u64>> {
     let mut ids = Vec::new();
     let mut page = [0u64; PAGE];
     loop {
-        let req = MntIdReq {
-            size: std::mem::size_of::<MntIdReq>() as u32,
-            spare: 0,
-            mnt_id: LSMT_ROOT,
-            param: ids.last().copied().unwrap_or(0),
-            mnt_ns_id: 0,
-        };
+        let req = request(LSMT_ROOT, ids.last().copied().unwrap_or(0));
         // SAFETY: listmount reads the request and writes at most `PAGE`
         // ids at `page`, both live for the call.
         let n = unsafe {
@@ -405,6 +389,21 @@ mod tests {
     use rustix::mount::{mount, mount_change, MountFlags, MountPropagationFlags};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
+
+    /// A file of a directory has its type and the mount of the directory,
+    /// by name, by path and by descriptor; a name with a NUL is `EINVAL`.
+    #[test]
+    fn a_file_has_its_type_and_its_mount() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f"), b"").unwrap();
+        let fd = std::fs::File::open(dir.path()).unwrap();
+        let f = file_mount(fd.as_fd(), "f".as_ref(), libc::AT_SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(f.mode & libc::S_IFMT, libc::S_IFREG);
+        assert_eq!(f.mount, id_of_fd(fd.as_fd()).unwrap());
+        assert_eq!(f.mount, id_of_path(&dir.path().join("f")).unwrap());
+        let e = file_mount(fd.as_fd(), std::ffi::OsStr::from_bytes(b"a\0b"), 0).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EINVAL));
+    }
 
     /// Run `body` in a child with a mount namespace of its own: false
     /// (nothing to test) where this user may not have one.

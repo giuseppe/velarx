@@ -109,6 +109,45 @@ pub fn send(sock: impl AsFd, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result
     }
 }
 
+/// A connected pair of `SOCK_SEQPACKET` unix sockets (close-on-exec).
+pub fn seqpacket_pair() -> io::Result<(OwnedFd, OwnedFd)> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+    Ok(rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?)
+}
+
+/// The client side of a helper that answers a request with a descriptor or
+/// an error: send `request` on `sock` and wait for the reply of
+/// [`reply_fd`].  `who` names the helper in the error of a reply that is
+/// neither (it ended).
+pub fn ask_for_fd(sock: impl AsFd, request: &[u8], who: &str) -> io::Result<OwnedFd> {
+    send(&sock, request, &[])?;
+    let mut reply = [0u8; 4];
+    let got = recv(&sock, &mut reply, 1, RecvFlags::empty())?;
+    match got.fds.into_iter().next() {
+        Some(fd) => Ok(fd),
+        None if got.bytes == 4 => Err(io::Error::from_raw_os_error(i32::from_le_bytes(reply))),
+        None => Err(io::Error::other(format!("{who} is gone"))),
+    }
+}
+
+/// The server side of [`ask_for_fd`]: answer with the descriptor, or with
+/// the errno of the error (`EIO` for one that has none).
+pub fn reply_fd(sock: impl AsFd, result: io::Result<impl AsFd>) -> io::Result<()> {
+    match result {
+        Ok(fd) => send(sock, &[0; 4], &[fd.as_fd()]),
+        Err(e) => send(
+            sock,
+            &e.raw_os_error().unwrap_or(libc::EIO).to_le_bytes(),
+            &[],
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +190,39 @@ mod tests {
                 .bytes,
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod ask_tests {
+    use super::*;
+
+    /// A reply with a descriptor, a reply with an errno (or none) and the
+    /// end of the helper are the four answers of a request.
+    #[test]
+    fn a_request_gets_a_descriptor_an_errno_or_the_end() {
+        let (ours, theirs) = seqpacket_pair().unwrap();
+        let helper = std::thread::spawn(move || {
+            let null = std::fs::File::open("/dev/null").unwrap();
+            let mut request = [0u8; 1];
+            recv(&theirs, &mut request, 0, RecvFlags::empty()).unwrap();
+            reply_fd(&theirs, Ok(&null)).unwrap();
+            recv(&theirs, &mut request, 0, RecvFlags::empty()).unwrap();
+            let e = io::Error::from_raw_os_error(libc::ENOENT);
+            reply_fd(&theirs, Err::<&std::fs::File, _>(e)).unwrap();
+            recv(&theirs, &mut request, 0, RecvFlags::empty()).unwrap();
+            let e = io::Error::other("no errno");
+            reply_fd(&theirs, Err::<&std::fs::File, _>(e)).unwrap();
+            recv(&theirs, &mut request, 0, RecvFlags::empty()).unwrap();
+            // (the helper ends: `theirs` is closed)
+        });
+        assert!(ask_for_fd(&ours, &[0], "the helper").is_ok());
+        let e = ask_for_fd(&ours, &[0], "the helper").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOENT));
+        let e = ask_for_fd(&ours, &[0], "the helper").unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO));
+        let e = ask_for_fd(&ours, &[0], "the helper").unwrap_err();
+        assert_eq!(e.to_string(), "the helper is gone");
+        helper.join().unwrap();
     }
 }
