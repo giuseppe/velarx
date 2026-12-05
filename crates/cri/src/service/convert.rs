@@ -74,6 +74,14 @@ fn unsupported(what: &str) -> Status {
     Status::unimplemented(format!("velarx: {what} is not supported by the engine"))
 }
 
+/// The prefixes of the annotations that settings of the engine and of the
+/// OCI runtime are made of (crun's `run.oci.seccomp_bpf_data` and
+/// `keep_original_groups`, the engine's, CRIU's): the kubelet copies only
+/// annotations of device plugins into a container, and a request that sets
+/// one of these would replace what the engine decided.  NRI plugins cannot
+/// adjust them either.
+const RESERVED_ANNOTATIONS: [&str; 3] = ["run.oci.", "io.velarx.", "org.criu."];
+
 /// The annotations of a container that name CDI devices, the older way of
 /// a device plugin (the CDI library's `ParseAnnotations`): the value is a
 /// comma separated list of names.
@@ -597,6 +605,15 @@ pub fn container_create_of(
 ) -> Result<(CreateContainerRequest, meta::ContainerMeta)> {
     if cfg.windows.is_some() {
         return Err(unsupported("the windows config of a container"));
+    }
+    if let Some(k) = cfg
+        .annotations
+        .keys()
+        .find(|k| RESERVED_ANNOTATIONS.iter().any(|p| k.starts_with(p)))
+    {
+        return Err(Status::invalid_argument(format!(
+            "the annotation {k} is the engine's and the OCI runtime's: it cannot be set by a CRI request"
+        )));
     }
     let (no_metadata, no_image) = (cri::ContainerMetadata::default(), cri::ImageSpec::default());
     let md = cfg.metadata.as_ref().unwrap_or(&no_metadata);
@@ -2641,6 +2658,29 @@ mod tests {
             status("r.io/a@sha256:0", &untagged),
             ("r.io/a@sha256:0".into(), "r.io/a@sha256:0".into())
         );
+    }
+
+    /// A request cannot set the annotations the engine and the OCI runtime
+    /// read their own settings from.
+    #[test]
+    fn reserved_annotations_are_refused() {
+        for key in [
+            "run.oci.keep_original_groups",
+            "io.velarx.x",
+            "org.criu.config",
+        ] {
+            let e = container(|c| {
+                c.annotations.insert(key.into(), "1".into());
+            })
+            .unwrap_err();
+            assert_eq!(e.code(), tonic::Code::InvalidArgument, "{key}");
+            assert!(e.message().contains(key), "{}", e.message());
+        }
+        container(|c| {
+            c.annotations
+                .insert("io.kubernetes.cri.x".into(), "1".into());
+        })
+        .unwrap();
     }
 
     /// The CDI devices a plugin names by the `cdi.k8s.io/` annotations join
