@@ -300,6 +300,15 @@ so (`user_namespaces_host_network`): the kernel refuses a sysfs mount in a
 user namespace that does not own the network namespace, so `/sys` of such a
 pod is a bind of the host's.
 
+The root of a container is an overlay that the engine opens first: its lower
+layers, `upperdir` and `workdir` are given by descriptor, so nothing can be
+swapped between the check and the mount.  The mount line of `/` inside the
+container therefore shows `/proc/self/fd/N` paths (CRI-O and containerd show
+real ones), and a command that counts the lines of `mount | grep /proc` finds
+that one too.  This is kept on purpose; the spec of the node e2e suite that
+counts those lines (`ProcMount will unmask proc mounts if requested`) is
+skipped for it in `tests/cri/node-e2e-userns-skip.txt`.
+
 ## exec, attach and port-forward
 
 The RPCs answer with a URL of the streaming server of `velarx-cri`
