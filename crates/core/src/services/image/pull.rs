@@ -2532,6 +2532,45 @@ mod stored_tests {
         assert!(pull.await.unwrap().unwrap().is_none());
     }
 
+    /// A forced removal of an image takes the lock of the store like the
+    /// others: it waits for the pull that holds it shared.
+    #[tokio::test]
+    async fn a_forced_removal_waits_for_what_holds_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(service_of(&tmp).await);
+        let id = "abcdef0123456789".repeat(4);
+        service
+            .db
+            .insert_image(&velarx_db::ImageRecord {
+                id: id.clone(),
+                manifest_digest: digest("m"),
+                config_digest: digest("c"),
+                manifest: "{}".into(),
+                config: "{}".into(),
+                created_at: "2024-01-01T00:00:00Z".into(),
+                is_lazy: false,
+            })
+            .await
+            .unwrap();
+        let pull = StorageLock::shared(&StorageLock::path_of_staging(&tmp.path().join("pulls")))
+            .await
+            .unwrap();
+        let removal = {
+            let (service, id) = (service.clone(), id.clone());
+            tokio::spawn(async move { service.remove(&id, true).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // (the layers wait for the lock too, so it is not the end of the
+        // removal that tells: the row is)
+        service
+            .get(&id)
+            .await
+            .expect("the image was removed under a pull of the store");
+        drop(pull);
+        removal.await.unwrap().unwrap();
+        assert!(service.get(&id).await.is_err());
+    }
+
     /// An engine whose database has layer 1 complete.
     async fn service_of(tmp: &tempfile::TempDir) -> ImageService {
         let db = velarx_db::Database::open_in_memory().await.unwrap();

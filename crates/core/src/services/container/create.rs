@@ -118,6 +118,15 @@ impl ContainerService {
     ) -> ContainerResult<String> {
         velarx_base::trace::point("create start");
         self.prepared(&mut req)?;
+        // The store is held shared from here to the end, not narrowed to
+        // the read of the image and the commit of the layers: from the
+        // first thing the create makes (the bundle, a volume, the root of
+        // the container) to its row nothing names it, and a collection
+        // (exclusive) or `sweep_unowned` (try-exclusive) that came in
+        // between would take it for a leftover; the order store, then
+        // volumes, that the proofs of `velarx-lock-core` rest on needs the
+        // store held where the volumes are.  Shared holders never wait for
+        // each other.
         let _store = self.lock_store().await?;
         let image_name = req.image.clone();
         let result = retry_on_level_taken(|| async {

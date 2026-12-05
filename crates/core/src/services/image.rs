@@ -1251,24 +1251,22 @@ impl ImageService {
                 }
             )));
         }
-        // (a build that pins the image holds the lock shared while it does:
-        // asked under the exclusive one, the image is pinned or still free)
-        let exclusive = if unless_pinned || !force {
-            let lock = StorageLock::exclusive(&StorageLock::path_of_staging(&self.staging_dir))
-                .await
-                .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))?;
-            if self.image_is_pinned(&image.id)? {
-                if unless_pinned {
-                    return Ok(None);
-                }
-                return Err(ImageError::Storage(
-                    "image is in use by a build in progress: wait for it, or force".into(),
-                ));
+        // (the rows go with the lock of the store held exclusive, for a
+        // forced removal too: what a pull reads of the image holds it shared.
+        // A build that pins the image holds it shared while it does: asked
+        // under the exclusive one, the image is pinned or still free; a
+        // forced removal takes it away pinned)
+        let exclusive = StorageLock::exclusive(&StorageLock::path_of_staging(&self.staging_dir))
+            .await
+            .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))?;
+        if (unless_pinned || !force) && self.image_is_pinned(&image.id)? {
+            if unless_pinned {
+                return Ok(None);
             }
-            Some(lock)
-        } else {
-            None
-        };
+            return Err(ImageError::Storage(
+                "image is in use by a build in progress: wait for it, or force".into(),
+            ));
+        }
         // (a removal that had the lock first may have removed it: then it
         // is not there, as for a removal that comes after)
         self.db.delete_image(&image.id).await.map_err(|e| match e {
