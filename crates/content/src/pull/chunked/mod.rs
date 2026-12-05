@@ -37,12 +37,13 @@ use velarx_chunk_core::{check, comp_range, Caps, Chunk, File as CoreFile, Refusa
 use velarx_db::ChunkLocation as ChunkLocationRecord;
 use velarx_proto::transfer::FailureClass;
 use velarx_storage::{canonical, table, Toc, TocEntry, TocEntryType, TOC_VERSION};
+use velarx_toc_core::{batch_ends, batch_target, total_bytes, Span};
 use velarx_types::digest::{Algorithm, Digest, DigestWriter, Offloaded};
 use velarx_types::{ImageError, ImageResult, LayerKey, OciDescriptor};
 
 /// Largest compressed TOC or tar-split fetched, and largest TOC once
 /// decompressed.
-pub const MAX_METADATA_COMPRESSED: u64 = 64 * 1024 * 1024;
+pub const MAX_METADATA_COMPRESSED: u64 = velarx_toc_core::MAX_METADATA_COMPRESSED;
 pub const MAX_TOC_JSON: u64 = 128 * 1024 * 1024;
 pub const MAX_TARSPLIT: u64 = 512 * 1024 * 1024;
 
@@ -50,13 +51,12 @@ pub const MAX_TARSPLIT: u64 = 512 * 1024 * 1024;
 const MAX_ZEROS: u64 = 4 * 1024 * 1024 * 1024;
 
 /// A range request carries at least this much unless the layer has less.
-const MIN_BATCH_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_BATCH_BYTES: u64 = 32 * 1024 * 1024;
+const MIN_BATCH_BYTES: u64 = velarx_toc_core::MIN_BATCH_BYTES;
 /// The TOC and the tar-split of a layer are fetched in one request when no
 /// more than this lies between them and both are no larger than the second
 /// limit (a fetcher keeps a blob that is not a layer in memory).
-pub const METADATA_GAP: u64 = 64 * 1024;
-pub const METADATA_TOGETHER: u64 = 8 * 1024 * 1024;
+pub const METADATA_GAP: u64 = velarx_toc_core::METADATA_GAP;
+pub const METADATA_TOGETHER: u64 = velarx_toc_core::METADATA_TOGETHER;
 
 /// Times a request is retried after an error.
 pub(crate) const RETRIES: usize = 3;
@@ -433,14 +433,12 @@ fn vouched_metadata(
     if let Some((_, reason)) = velarx_storage::size_conflict(&toc.entries) {
         return Err(fail(reason));
     }
-    let mut files = toc
+    let files = toc
         .entries
         .iter()
         .filter(|e| e.entry_type == TocEntryType::Reg);
-    if files
-        .try_fold(0u64, |sum, e| sum.checked_add(e.size))
-        .is_none_or(|sum| sum > max_tar)
-    {
+    let sizes: Vec<u64> = files.map(|e| e.size).collect();
+    if !velarx_toc_core::sum_within(&sizes, max_tar) {
         return Err(fail(format!(
             "the files of the layer are more than {max_tar} bytes"
         )));
@@ -1063,10 +1061,6 @@ where
 }
 
 impl Batch {
-    pub(crate) fn bytes(&self) -> u64 {
-        self.ranges.iter().map(|r| r.end - r.start).sum()
-    }
-
     pub(crate) fn chunks(&self) -> usize {
         self.members.iter().map(Vec::len).sum()
     }
@@ -1116,36 +1110,21 @@ pub fn make_batches(
         }
     }
 
-    let total: u64 = ranges.iter().map(|(r, _)| r.end - r.start).sum();
-    let target = (total / (concurrency.max(1) as u64 * 2)).clamp(MIN_BATCH_BYTES, MAX_BATCH_BYTES);
+    let spans: Vec<Span> = ranges
+        .iter()
+        .map(|(r, _)| Span {
+            start: r.start,
+            end: r.end,
+        })
+        .collect();
+    let target = batch_target(total_bytes(&spans), concurrency as u64);
     let mut batches: Vec<Batch> = Vec::new();
-    let mut cur = Batch {
-        ranges: Vec::new(),
-        members: Vec::new(),
-    };
-    let mut header = "bytes=".len();
-    for (r, m) in ranges {
-        let item = format!("{}-{},", r.start, r.end - 1).len();
-        if !cur.ranges.is_empty()
-            && (cur.bytes() >= target
-                || cur.ranges.len() >= per_request
-                || header + item > MAX_RANGE_HEADER)
-        {
-            batches.push(std::mem::replace(
-                &mut cur,
-                Batch {
-                    ranges: Vec::new(),
-                    members: Vec::new(),
-                },
-            ));
-            header = "bytes=".len();
-        }
-        header += item;
-        cur.ranges.push(r);
-        cur.members.push(m);
-    }
-    if !cur.ranges.is_empty() {
-        batches.push(cur);
+    let mut rest = ranges.into_iter();
+    let mut taken = 0;
+    for end in batch_ends(&spans, target, per_request, MAX_RANGE_HEADER) {
+        let (ranges, members) = rest.by_ref().take(end - taken).unzip();
+        taken = end;
+        batches.push(Batch { ranges, members });
     }
     batches
 }

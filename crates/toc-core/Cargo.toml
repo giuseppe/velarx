@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-toc-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The numbers of the metadata of a zstd:chunked layer: the positions of its annotations, the ranges asked for them, and the batches of the ranges of its chunks"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on numbers and slices: no dependency, no I/O.  The shells
+# that read the annotations, ask the registry and make the requests are
+# `velarx-types` (layer), `velarx-registry-lib` and `velarx-content`
+# (pull/chunked).
+
+[lib]
+name = "velarx_toc_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

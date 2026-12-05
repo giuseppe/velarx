@@ -167,16 +167,9 @@ pub fn is_zstd(media_type: &str) -> bool {
 
 /// `s`, `N` numbers of decimal digits joined by `:`.
 pub fn parse_numbers<const N: usize>(s: &str) -> Option<[u64; N]> {
-    let mut out = [0u64; N];
-    let mut parts = s.split(':');
-    for slot in out.iter_mut() {
-        let p = parts.next()?;
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        *slot = p.parse().ok()?;
-    }
-    parts.next().is_none().then_some(out)
+    velarx_toc_core::parse_numbers(s.as_bytes(), N)?
+        .try_into()
+        .ok()
 }
 
 /// The table a descriptor with zstd:chunked labels is pulled by.

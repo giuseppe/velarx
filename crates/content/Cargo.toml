@@ -37,6 +37,7 @@ velarx-overlay-core = { path = "../overlay-core" }
 velarx-wire = { path = "../wire" }
 velarx-tarsplit = { path = "../tarsplit" }
 velarx-chunk-core = { path = "../chunk-core" }
+velarx-toc-core = { path = "../toc-core" }
 velarx-commit-core = { path = "../commit-core" }
 velarx-lock-core = { path = "../lock-core" }
 velarx-tarsplit-header = { path = "../tarsplit-header" }

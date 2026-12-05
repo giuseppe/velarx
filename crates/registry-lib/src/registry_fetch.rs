@@ -33,9 +33,7 @@ use velarx_content::fetcher::fetch::{
     sealed, Blob, EventKind, Failure, FetchEvent as Event, FetcherError, FileKind, NotLazy, Parts,
     Probed, SignedRecord, TocSource, CAPABILITIES, MAX_FDS,
 };
-use velarx_content::pull::chunked::{
-    self, fetch_with_tries, make_batches, Batch, MAX_METADATA_COMPRESSED,
-};
+use velarx_content::pull::chunked::{self, fetch_with_tries, make_batches, Batch};
 use velarx_content::pull::ranges::{self, Piece, RangesError};
 use velarx_content::serve_fetch::{
     BlobFile, Described, FetchCall, Gone, LayerScope, Out, Scope, StagingFetcher, UnpackCall,
@@ -45,6 +43,7 @@ use velarx_content::stager::{
 };
 use velarx_registry::target::MAX_MANIFEST_SIZE;
 use velarx_storage::Toc;
+use velarx_toc_core::{metadata_fetch, metadata_span, Fetch, Span};
 use velarx_types::digest::Digest;
 use velarx_types::{ImageError, OciDescriptor};
 
@@ -319,10 +318,8 @@ impl RegistryFetch {
         (info, parts): (&chunked::Info, Parts),
     ) -> Result<(Vec<u8>, Vec<u8>), ImageError> {
         let span = |(o, l): (u64, u64)| -> Result<Range<u64>, ImageError> {
-            let end = o.checked_add(l).filter(|&e| {
-                l > 0 && l <= MAX_METADATA_COMPRESSED && (layer.size < 0 || e <= layer.size as u64)
-            });
-            end.map(|e| o..e)
+            metadata_span(o, l, u64::try_from(layer.size).ok())
+                .map(|s| s.start..s.end)
                 .ok_or_else(|| ImageError::Layer("metadata outside the blob".into()))
         };
         let toc = span((info.toc.0, info.toc.1))?;
@@ -348,7 +345,8 @@ impl RegistryFetch {
         if swapped {
             wanted.swap(0, 1);
         }
-        if wanted[0].end > wanted[1].start {
+        let fetch = metadata_fetch(span_of(&wanted[0]), span_of(&wanted[1]));
+        if fetch == Fetch::Overlap {
             return Err(ImageError::Layer(
                 "the TOC and the tar-split overlap".into(),
             ));
@@ -357,8 +355,7 @@ impl RegistryFetch {
         // (one request for both when they are close: the bytes between them
         // are read and dropped, as a pull does)
         let (a, b) = (wanted[0].clone(), wanted[1].clone());
-        if b.start - a.end <= chunked::METADATA_GAP && b.end - a.start <= chunked::METADATA_TOGETHER
-        {
+        if fetch == Fetch::Together {
             let mut one: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
             self.ranges_into(
                 scope,
@@ -771,6 +768,14 @@ impl RegistryFetch {
 /// The names in the staging directory of a layer a fetcher unpacked whole:
 /// its table of contents (a claim) and its tar-split.
 pub use velarx_content::fetcher::fetch::{TARSPLIT, TOC_CLAIM};
+
+/// The range of the blob as the numbers of the core have it.
+fn span_of(r: &Range<u64>) -> Span {
+    Span {
+        start: r.start,
+        end: r.end,
+    }
+}
 
 /// Unpack the tar stream of `frames`, handing the files over to `files`
 /// ([`velarx_content::unpack::unpack_tar`]).
