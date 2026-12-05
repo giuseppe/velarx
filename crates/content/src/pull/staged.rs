@@ -1786,7 +1786,14 @@ mod tests {
             let area = area.clone();
             std::thread::spawn(move || area.publish_pull(&pull(1, "second")).unwrap())
         };
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // (asleep in the lock: a thread that never ran would prove nothing)
+        assert!(
+            velarx_base::testing::wait_lock_waiter(
+                &area.image_dir(&id).join("names.lock"),
+                std::time::Duration::from_secs(10)
+            ),
+            "the joining pull never waited for the lock"
+        );
         let read = area.pull(&id).unwrap().unwrap();
         assert_eq!(read.tags.len(), 1, "joined under the lock");
         area.remove_pull(&id).unwrap();

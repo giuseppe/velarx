@@ -807,9 +807,13 @@ mod tests {
                     .await
             })
         };
-        // (time for it to reach the lock: a task that never ran would prove
-        // nothing)
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // (asleep in the lock: a task that never ran would prove nothing)
+        let lock = StorageLock::path_of_staging(&staging);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !velarx_base::testing::lock_has_waiter(&lock) {
+            assert!(std::time::Instant::now() < until, "it never waited");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
         assert!(!waiting.is_finished(), "it waits for the create");
         assert!(told().is_empty());
 

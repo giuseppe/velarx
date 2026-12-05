@@ -511,9 +511,18 @@ async fn counting_listener() -> (String, Arc<AtomicUsize>) {
     (host, accepted)
 }
 
-async fn connected(accepted: &AtomicUsize) -> usize {
-    // (the listener counts a connection as it accepts it: let it)
-    tokio::task::yield_now().await;
+/// The connections the listener accepted, once it has accepted `want`
+/// (waited for, with a deadline: it counts a connection as it accepts it,
+/// in a task of its own) and a moment has passed for one more to show.
+async fn connected(accepted: &AtomicUsize, want: usize) -> usize {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while accepted.load(Ordering::SeqCst) < want {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the connections were not made");
+    tokio::time::sleep(Duration::from_millis(20)).await;
     accepted.load(Ordering::SeqCst)
 }
 
@@ -524,7 +533,7 @@ async fn a_cdn_is_connected_to_in_advance_once_for_each_ask() {
     let (client, t) = client(spec(&host, None));
     let url = format!("http://{cdn}/");
     futures::future::join_all((0..4).map(|_| client.preconnect(&t, Some(&url)))).await;
-    assert_eq!(connected(&accepted).await, 4);
+    assert_eq!(connected(&accepted, 4).await, 4);
 }
 
 #[tokio::test]
@@ -550,7 +559,7 @@ async fn nothing_is_connected_to_that_a_registry_could_not_be_sent_to() {
     ] {
         client.preconnect(&t, url.as_deref()).await;
     }
-    assert_eq!(connected(&accepted).await, 0);
+    assert_eq!(connected(&accepted, 0).await, 0);
 }
 
 /// Connect in advance to a CDN in a process whose proxy is `proxy`, with
@@ -661,7 +670,7 @@ async fn a_name_that_resolves_to_a_private_address_is_not_connected_to_in_advanc
             .await;
         assert_eq!(asked_for(name), 1, "{name} was resolved");
     }
-    assert_eq!(connected(&accepted).await, 0);
+    assert_eq!(connected(&accepted, 0).await, 0);
 }
 
 #[tokio::test]
@@ -676,7 +685,7 @@ async fn a_name_is_resolved_once_and_the_connection_goes_to_what_was_checked() {
     let (client, t) = client(s);
     let url = format!("https://pinned.dns.test:{}/", port_of(&cdn));
     client.preconnect(&t, Some(&url)).await;
-    assert_eq!(connected(&accepted).await, 1);
+    assert_eq!(connected(&accepted, 1).await, 1);
     assert_eq!(asked_for("pinned.dns.test"), 1);
     assert_eq!(
         client.host(&t).unwrap().pinned_names(),
@@ -701,7 +710,7 @@ async fn a_checked_name_is_connected_to_at_the_address_that_was_checked() {
     // the connection of the client itself)
     client.preconnect(&t, Some(&url)).await;
     drop(_pin);
-    assert_eq!(connected(&accepted).await, 1);
+    assert_eq!(connected(&accepted, 1).await, 1);
 }
 
 #[tokio::test]

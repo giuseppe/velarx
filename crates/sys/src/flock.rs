@@ -135,8 +135,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         crate::signal::tgkill(tid, libc::SIGUSR2).unwrap();
-        // (the signal is handled before the lock is let go)
-        std::thread::sleep(Duration::from_millis(50));
+        // (the signal is handled before the lock is let go: it is not
+        // pending any more for the thread)
+        let bit = 1u64 << (libc::SIGUSR2 - 1);
+        let pending = || {
+            let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status")).unwrap();
+            let mask = status
+                .lines()
+                .find_map(|l| l.strip_prefix("SigPnd:"))
+                .unwrap();
+            u64::from_str_radix(mask.trim(), 16).unwrap() & bit != 0
+        };
+        while pending() {
+            assert!(Instant::now() < until, "the signal was never handled");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         drop(held);
         waiting.join().unwrap().unwrap();
     }

@@ -471,15 +471,18 @@ mod tests {
     /// container sees one source port) past the time without an answer.
     #[test]
     fn a_flow_lives_while_the_client_sends() {
+        // (a send every 100 ms: a stall of the host up to IDLE minus that
+        // does not lose the flow)
+        const IDLE: Duration = Duration::from_millis(600);
         let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
         let to = sink.local_addr().unwrap();
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         let at = s.local_addr().unwrap();
-        std::thread::spawn(move || serve_udp_idle(s, to, Duration::from_millis(300)));
+        std::thread::spawn(move || serve_udp_idle(s, to, IDLE));
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         sink.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut seen = Vec::new();
-        for _ in 0..12 {
+        for _ in 0..10 {
             client.send_to(b"x", at).unwrap();
             let mut b = [0u8; 4];
             let (_, from) = sink.recv_from(&mut b).unwrap();
@@ -488,7 +491,7 @@ mod tests {
         }
         assert!(seen.iter().all(|f| *f == seen[0]), "{seen:?}");
         // a client that stops loses it
-        std::thread::sleep(Duration::from_millis(900));
+        std::thread::sleep(3 * IDLE);
         client.send_to(b"x", at).unwrap();
         let mut b = [0u8; 4];
         let (_, from) = sink.recv_from(&mut b).unwrap();
