@@ -293,7 +293,11 @@ The RPCs answer with a URL of the streaming server of `velarx-cri`
 (`--stream-address`, `127.0.0.1:0` by default, its only TCP listener); a URL
 is good once and for a minute.  The streams are SPDY/3.1 or WebSocket.  A
 port-forward session idle for `--stream-idle-timeout` seconds (1800; 0:
-never) is closed.  Only TCP is forwarded: the engine connects inside the
+never) is closed.  With `--stream-tls-cert` and `--stream-tls-key` (PEM files,
+read at the start) the server speaks TLS 1.3 and the URLs are `https`, as with
+CRI-O's `stream_enable_tls`; `--stream-tls-ca` limits it to the clients whose
+certificate one of those authorities signed.  Without them the listener is
+plain HTTP, for an address on the loopback, where the kubelet proxies.  Only TCP is forwarded: the engine connects inside the
 pod's network namespace and passes the socket, the frontend copies.
 
 ## NRI plugins

@@ -51,6 +51,18 @@ struct Args {
     /// kubelet connects to
     #[arg(long, default_value = "127.0.0.1:0")]
     stream_address: String,
+    /// The certificate chain (PEM) of the streaming server: given with
+    /// `--stream-tls-key`, the server speaks TLS 1.3 and the URLs it gives
+    /// the kubelet are `https`
+    #[arg(long, requires = "stream_tls_key")]
+    stream_tls_cert: Option<PathBuf>,
+    /// The private key (PEM) of the certificate of the streaming server
+    #[arg(long, requires = "stream_tls_cert")]
+    stream_tls_key: Option<PathBuf>,
+    /// The certificate authorities (PEM) of the clients of the streaming
+    /// server: only a client whose certificate one of them signed is served
+    #[arg(long, requires = "stream_tls_cert")]
+    stream_tls_ca: Option<PathBuf>,
     /// Seconds after which a port-forward session with no connection open is
     /// closed (0: never)
     #[arg(long, default_value_t = 1800)]
@@ -222,6 +234,13 @@ fn main() -> anyhow::Result<()> {
     let tcp = std::net::TcpListener::bind(&args.stream_address)?;
     tcp.set_nonblocking(true)?;
     let stream_addr = tcp.local_addr()?.to_string();
+    let stream_tls = match (&args.stream_tls_cert, &args.stream_tls_key) {
+        (Some(cert), Some(key)) => Some(
+            velarx_cri::tls::acceptor(cert, key, args.stream_tls_ca.as_deref())
+                .map_err(|e| anyhow::anyhow!("the TLS of the streaming server: {e}"))?,
+        ),
+        _ => None,
+    };
     let uds = match activated {
         Some(l) => l,
         None => bind_socket(&socket)?,
@@ -272,12 +291,15 @@ fn main() -> anyhow::Result<()> {
                     sessions: sessions.clone(),
                     idle_timeout,
                 })
-                .serve(tokio::net::TcpListener::from_std(tcp)?),
+                .serve(tokio::net::TcpListener::from_std(tcp)?, stream_tls.clone()),
             );
             let mut cri = Cri::new(engine.clone(), sessions, stream_addr)
                 .with_pod_network(&pod_network)
                 .with_sandbox_image(&sandbox_image)
                 .with_pinned_images(pinned_images);
+            if stream_tls.is_some() {
+                cri = cri.with_stream_tls();
+            }
             if let Some(config) = nri {
                 let adaptation = velarx_cri::nri::Adaptation::new(
                     config,

@@ -592,7 +592,7 @@ async fn the_streaming_server_holds_a_limited_number_of_connections() {
         sessions: Arc::new(Sessions::default()),
         idle_timeout: Duration::ZERO,
     });
-    let task = tokio::spawn(server.serve_limited(listener, slots.clone()));
+    let task = tokio::spawn(server.serve_limited(listener, slots.clone(), None));
     // a request for a session that does not exist is answered 404
     let ask = |mut c: tokio::net::TcpStream| async move {
         c.write_all(b"GET /exec/none HTTP/1.1\r\nhost: x\r\n\r\n")
@@ -612,6 +612,107 @@ async fn the_streaming_server_holds_a_limited_number_of_connections() {
     drop(c1);
     let c3 = third.await.unwrap();
     drop((c2, c3));
+    task.abort();
+}
+
+/// With a certificate the streaming server speaks TLS 1.3 and a client
+/// that trusts the certificate is served; with a client CA a client with
+/// no certificate is not.
+#[tokio::test]
+async fn the_streaming_server_speaks_tls() {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, ServerName};
+    use velarx_cri::stream::{Sessions, StreamServer};
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = (dir.path().join("cert.pem"), dir.path().join("key.pem"));
+    let made = std::process::Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+        ])
+        .args(["-nodes", "-days", "1", "-subj", "/CN=localhost"])
+        .args(["-addext", "subjectAltName=DNS:localhost"])
+        .args(["-addext", "basicConstraints=CA:FALSE"])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&cert)
+        .output();
+    if !matches!(made, Ok(ref o) if o.status.success()) {
+        eprintln!("skipped: openssl cannot make a certificate");
+        return;
+    }
+    let (mock, cri) = Mock::cri();
+    drop(cri);
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let connect = |config: rustls::ClientConfig| async move {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (
+            tokio_rustls::TlsConnector::from(Arc::new(config)),
+            addr,
+            listener,
+        )
+    };
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_file(&cert).unwrap())
+        .unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let (connector, addr, listener) = connect(client).await;
+    let acceptor = velarx_cri::tls::acceptor(&cert, &key, None).unwrap();
+    let server = Arc::new(StreamServer {
+        engine: mock.clone(),
+        sessions: Arc::new(Sessions::default()),
+        idle_timeout: Duration::ZERO,
+    });
+    let task = tokio::spawn(server.serve(listener, Some(acceptor)));
+    let mut c = connector
+        .connect(
+            ServerName::try_from("localhost").unwrap(),
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    c.write_all(b"GET /exec/none HTTP/1.1\r\nhost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 12];
+    c.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"HTTP/1.1 404", "{}", String::from_utf8_lossy(&buf));
+    task.abort();
+
+    // with a client CA, a client with no certificate is refused
+    let acceptor = velarx_cri::tls::acceptor(&cert, &key, Some(&cert)).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::new(StreamServer {
+        engine: mock,
+        sessions: Arc::new(Sessions::default()),
+        idle_timeout: Duration::ZERO,
+    });
+    let task = tokio::spawn(server.serve(listener, Some(acceptor)));
+    let mut c = connector
+        .connect(
+            ServerName::try_from("localhost").unwrap(),
+            tokio::net::TcpStream::connect(addr).await.unwrap(),
+        )
+        .await
+        .unwrap();
+    // (TLS 1.3 completes the handshake of the client before the server
+    // judges its certificate: the refusal comes on the first read)
+    c.write_all(b"GET /exec/none HTTP/1.1\r\nhost: x\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 12];
+    assert!(c.read_exact(&mut buf).await.is_err());
     task.abort();
 }
 

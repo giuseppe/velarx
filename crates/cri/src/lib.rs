@@ -28,3 +28,4 @@ pub mod server;
 pub mod service;
 pub mod spdy;
 pub mod stream;
+pub mod tls;

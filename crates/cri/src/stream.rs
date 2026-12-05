@@ -339,10 +339,17 @@ pub struct StreamServer<E: Engine> {
     pub idle_timeout: Duration,
 }
 
+const TLS_HANDSHAKE: Duration = Duration::from_secs(10);
+
 impl<E: Engine> StreamServer<E> {
-    pub async fn serve(self: Arc<Self>, listener: tokio::net::TcpListener) {
+    /// Serve the connections of `listener`, over TLS when `tls` is given.
+    pub async fn serve(
+        self: Arc<Self>,
+        listener: tokio::net::TcpListener,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+    ) {
         let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
-        self.serve_limited(listener, slots).await
+        self.serve_limited(listener, slots, tls).await
     }
 
     /// `serve`, with the places for connections that `slots` holds.
@@ -350,6 +357,7 @@ impl<E: Engine> StreamServer<E> {
         self: Arc<Self>,
         listener: tokio::net::TcpListener,
         slots: Arc<tokio::sync::Semaphore>,
+        tls: Option<tokio_rustls::TlsAcceptor>,
     ) {
         loop {
             // (a connection is accepted when there is a place for it)
@@ -381,21 +389,40 @@ impl<E: Engine> StreamServer<E> {
                 }
             };
             let this = self.clone();
+            let tls = tls.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                let svc = hyper::service::service_fn(move |req| {
-                    let this = this.clone();
-                    async move { Ok::<_, std::convert::Infallible>(this.handle(req).await) }
-                });
-                // (a connection that sends no request in the header timeout,
-                // 30 seconds, gives its place back)
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .timer(hyper_util::rt::TokioTimer::new())
-                    .serve_connection(TokioIo::new(conn), svc)
-                    .with_upgrades()
-                    .await;
+                match tls {
+                    None => this.serve_connection(conn).await,
+                    // (a client that stalls in the handshake holds only its
+                    // own task and place, for a while)
+                    Some(acceptor) => {
+                        match tokio::time::timeout(TLS_HANDSHAKE, acceptor.accept(conn)).await {
+                            Ok(Ok(conn)) => this.serve_connection(conn).await,
+                            Ok(Err(e)) => tracing::debug!("TLS handshake failed: {e}"),
+                            Err(_) => tracing::debug!("TLS handshake timed out"),
+                        }
+                    }
+                }
             });
         }
+    }
+
+    async fn serve_connection<I>(self: Arc<Self>, conn: I)
+    where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let svc = hyper::service::service_fn(move |req| {
+            let this = self.clone();
+            async move { Ok::<_, std::convert::Infallible>(this.handle(req).await) }
+        });
+        // (a connection that sends no request in the header timeout,
+        // 30 seconds, gives its place back)
+        let _ = hyper::server::conn::http1::Builder::new()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .serve_connection(TokioIo::new(conn), svc)
+            .with_upgrades()
+            .await;
     }
 
     pub async fn handle(self: Arc<Self>, mut req: Request<Incoming>) -> Response<Full<Bytes>> {

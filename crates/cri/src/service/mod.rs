@@ -23,6 +23,8 @@ pub struct Cri<E: Engine> {
     pub(crate) streams: Arc<Sessions>,
     /// `host:port` the streaming server listens on
     pub(crate) stream_addr: String,
+    /// The streaming server speaks TLS
+    pub(crate) stream_tls: bool,
     /// The network of the pods, as the engine names it (`cni:`, `cni:NAME`);
     /// empty: the engine's default
     pub(crate) pod_network: String,
@@ -49,6 +51,7 @@ impl<E: Engine> Cri<E> {
             engine,
             streams,
             stream_addr,
+            stream_tls: false,
             pod_network: String::new(),
             sandbox_image: String::new(),
             pinned_images: Vec::new(),
@@ -87,6 +90,20 @@ impl<E: Engine> Cri<E> {
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
         self
+    }
+
+    /// The streaming server speaks TLS: the URLs of the sessions are
+    /// `https`.
+    pub fn with_stream_tls(mut self) -> Self {
+        self.stream_tls = true;
+        self
+    }
+
+    /// The URL of the session TOKEN of KIND (`exec`, `attach`,
+    /// `portforward`) on the streaming server.
+    pub(crate) fn stream_url(&self, kind: &str, token: &str) -> String {
+        let scheme = if self.stream_tls { "https" } else { "http" };
+        format!("{scheme}://{}/{kind}/{token}", self.stream_addr)
     }
 
     /// The images whose name or id matches one of PATTERNS are pinned: the

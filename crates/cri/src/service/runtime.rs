@@ -977,7 +977,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             },
         });
         Ok(Response::new(ExecResponse {
-            url: format!("http://{}/exec/{token}", self.stream_addr),
+            url: self.stream_url("exec", &token),
         }))
     }
 
@@ -1002,7 +1002,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             stderr: r.stderr,
         });
         Ok(Response::new(AttachResponse {
-            url: format!("http://{}/attach/{token}", self.stream_addr),
+            url: self.stream_url("attach", &token),
         }))
     }
 
@@ -1034,7 +1034,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 .collect::<Result<_, _>>()?,
         });
         Ok(Response::new(PortForwardResponse {
-            url: format!("http://{}/portforward/{token}", self.stream_addr),
+            url: self.stream_url("portforward", &token),
         }))
     }
 
