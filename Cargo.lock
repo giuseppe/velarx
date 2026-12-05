@@ -5722,6 +5722,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-tar-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-tarsplit"
 version = "0.1.0"
 dependencies = [
@@ -5732,6 +5736,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tar",
+ "velarx-tar-core",
  "velarx-tarsplit-header",
  "zstd",
 ]

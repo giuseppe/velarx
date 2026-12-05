@@ -11,56 +11,30 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 
+use velarx_tar_core::{
+    check_names, classify, consume, entry_size, extension_padding, fits_u32, has_devices,
+    may_extend, mode_bits, mtime_secs, prefix_field, settle_kind, source, step, Class, Refusal,
+    Source,
+};
+pub use velarx_tar_core::{Kind, MAX_NAME_LEN, MAX_PATH_DEPTH};
 use velarx_tarsplit_header::{
     self as header, checksum_ok, cstr, decimal, padding, pax_record, pax_time, NumError, PaxError,
     BLOCK,
 };
 
-/// Longest path or link target accepted.
-pub const MAX_NAME_LEN: usize = 4096;
-
-/// The most components of the name of an entry: deeper than any image
-/// needs, and well below what a name of `MAX_NAME_LEN` bytes can hold.
-pub const MAX_PATH_DEPTH: usize = 512;
+// (the core and the header crate have each their constant)
+const _: () = assert!(velarx_tar_core::BLOCK == BLOCK);
 
 /// Whether a name has more than `MAX_PATH_DEPTH` components.
 pub fn too_deep(path: &str) -> bool {
-    path.split('/')
-        .filter(|p| !p.is_empty() && *p != ".")
-        .count()
-        > MAX_PATH_DEPTH
+    velarx_tar_core::too_deep(path.as_bytes())
 }
-
-/// Largest PAX extended header or GNU long name record accepted.
-const MAX_EXTENSION_SIZE: u64 = 1024 * 1024;
-
-/// Extension headers (PAX, GNU long name) before the header they belong to.
-const MAX_EXTENSION_HEADERS: usize = 16;
 
 /// Extended attributes of one entry.
 pub const MAX_XATTRS: usize = 1024;
 
 /// Total size of the names and values of the extended attributes of an entry.
 pub const MAX_XATTR_BYTES: usize = 1024 * 1024;
-
-/// The type of an entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// A regular file, with content.
-    Regular,
-    /// A directory.
-    Directory,
-    /// A symbolic link to [`Header::link`].
-    Symlink,
-    /// A hard link to the entry [`Header::link`] names.
-    Hardlink,
-    /// A character device.
-    Char,
-    /// A block device.
-    Block,
-    /// A named pipe.
-    Fifo,
-}
 
 /// The header of an entry, with the PAX and GNU extensions applied.
 #[derive(Debug, Clone)]
@@ -93,6 +67,33 @@ pub struct Header {
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// The error of a header the core refuses.
+fn refused(r: Refusal) -> io::Error {
+    match r {
+        Refusal::Sparse => invalid("sparse files are not supported"),
+        Refusal::Unsupported(flag) => invalid(format!("unsupported tar entry type {flag:#x}")),
+        Refusal::ExtensionTooLarge => invalid("tar extension header is too large"),
+        Refusal::TooManyExtensions => invalid("too many tar extension headers"),
+        Refusal::NameTooLong => invalid(format!(
+            "tar path is too long (more than {MAX_NAME_LEN} bytes)"
+        )),
+        Refusal::NameTooDeep => invalid(format!(
+            "tar path is too deep (more than {MAX_PATH_DEPTH} components)"
+        )),
+        Refusal::NulInName => invalid("tar path contains a NUL"),
+    }
+}
+
+/// The value of a property by the rules of the core: what a GNU record
+/// says, else what a PAX record says, else `None` for the header block.
+fn chosen<T>(gnu: Option<T>, pax: Option<T>) -> Option<T> {
+    match source(gnu.is_some(), pax.is_some()) {
+        Source::Gnu => gnu,
+        Source::Pax => pax,
+        Source::Header => None,
+    }
 }
 
 /// An octal or base-256 number field.  NULs and spaces in front of octal
@@ -273,7 +274,7 @@ impl<R: Read, S: Sink> TarReader<R, S> {
     fn skip(&mut self, mut n: u64, data: bool) -> io::Result<()> {
         let mut buf = [0u8; 8192];
         while n > 0 {
-            let want = n.min(buf.len() as u64) as usize;
+            let want = step(n, buf.len());
             let got = self.inner.read(&mut buf[..want])?;
             if got == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
@@ -283,7 +284,7 @@ impl<R: Read, S: Sink> TarReader<R, S> {
             } else {
                 self.sink.segment(&buf[..got])?;
             }
-            n -= got as u64;
+            n = consume(n, got);
         }
         Ok(())
     }
@@ -338,12 +339,10 @@ impl<R: Read, S: Sink> TarReader<R, S> {
     }
 
     fn read_extension(&mut self, size: u64) -> io::Result<Vec<u8>> {
-        if size > MAX_EXTENSION_SIZE {
-            return Err(invalid("tar extension header is too large"));
-        }
+        let padding = extension_padding(size).map_err(refused)?;
         let mut data = vec![0u8; size as usize];
         self.read_raw(&mut data)?;
-        self.skip(size.next_multiple_of(BLOCK as u64) - size, false)?;
+        self.skip(padding, false)?;
         Ok(data)
     }
 
@@ -358,7 +357,8 @@ impl<R: Read, S: Sink> TarReader<R, S> {
         let mut gnu_path: Option<String> = None;
         let mut gnu_link: Option<String> = None;
 
-        for _ in 0..=MAX_EXTENSION_HEADERS {
+        let mut extensions = 0;
+        loop {
             let Some(block) = self.read_block()? else {
                 self.finished = true;
                 return Ok(None);
@@ -367,8 +367,13 @@ impl<R: Read, S: Sink> TarReader<R, S> {
                 return Err(invalid("invalid tar header checksum"));
             }
             let size = number(&block[124..136], "size")?;
-            match block[156] {
-                b'x' => {
+            let class = classify(block[156]).map_err(refused)?;
+            if !matches!(class, Class::Entry(_)) {
+                may_extend(extensions).map_err(refused)?;
+                extensions += 1;
+            }
+            match class {
+                Class::Pax => {
                     // (the records of a second one replace those of the
                     // first, as for Go)
                     let data = self.read_extension(size)?;
@@ -376,7 +381,7 @@ impl<R: Read, S: Sink> TarReader<R, S> {
                     parse_pax(&data, &mut ov)?;
                     continue;
                 }
-                b'g' => {
+                Class::Global => {
                     // Global extended headers are not applied.  Go returns
                     // one as an entry: what came before it is dropped.
                     self.read_extension(size)?;
@@ -385,23 +390,23 @@ impl<R: Read, S: Sink> TarReader<R, S> {
                     gnu_link = None;
                     continue;
                 }
-                b'L' | b'K' => {
+                Class::GnuName | Class::GnuLink => {
                     let data = self.read_extension(size)?;
                     let name = nonempty(utf8(cstr(&data), "GNU long name")?);
-                    if block[156] == b'L' {
+                    if class == Class::GnuName {
                         gnu_path = name;
                     } else {
                         gnu_link = name;
                     }
                     continue;
                 }
-                _ => {}
+                Class::Entry(kind) => {
+                    return self
+                        .finish_header(&block, size, kind, ov, gnu_path, gnu_link)
+                        .map(Some);
+                }
             }
-            return self
-                .finish_header(&block, size, ov, gnu_path, gnu_link)
-                .map(Some);
         }
-        Err(invalid("too many tar extension headers"))
     }
 
     /// The header of an entry once its extensions are known. The type and
@@ -412,50 +417,29 @@ impl<R: Read, S: Sink> TarReader<R, S> {
         &mut self,
         block: &[u8; BLOCK],
         size: u64,
+        kind: Kind,
         ov: Overrides,
         gnu_path: Option<String>,
         gnu_link: Option<String>,
     ) -> io::Result<Header> {
-        let mut kind = match block[156] {
-            0 | b'0' | b'7' => Kind::Regular,
-            b'1' => Kind::Hardlink,
-            b'2' => Kind::Symlink,
-            b'3' => Kind::Char,
-            b'4' => Kind::Block,
-            b'5' => Kind::Directory,
-            b'6' => Kind::Fifo,
-            b'S' => return Err(invalid("sparse files are not supported")),
-            other => return Err(invalid(format!("unsupported tar entry type {other:#x}"))),
-        };
-
-        let posix = &block[257..263] == b"ustar\0";
-        // (star has a shorter prefix, then its times)
-        let prefix_end = if posix && &block[508..512] == b"tar\0" {
-            476
-        } else {
-            500
+        let prefix = {
+            let (start, end) = prefix_field(block);
+            cstr(&block[start..end])
         };
         // A GNU long name wins over a PAX one, as for Go.
-        let path = if let Some(p) = gnu_path.or(ov.path) {
-            p
-        } else {
-            let name = cstr(&block[0..100]);
-            let prefix = if posix {
-                cstr(&block[345..prefix_end])
-            } else {
-                &[]
-            };
-            if prefix.is_empty() {
-                utf8(name, "path")?
-            } else {
-                format!("{}/{}", utf8(prefix, "path prefix")?, utf8(name, "path")?)
+        let path = match chosen(gnu_path, ov.path) {
+            Some(p) => p,
+            None => {
+                let name = cstr(&block[0..100]);
+                if prefix.is_empty() {
+                    utf8(name, "path")?
+                } else {
+                    format!("{}/{}", utf8(prefix, "path prefix")?, utf8(name, "path")?)
+                }
             }
         };
-        // An old-style regular file named like a directory is one.
-        if block[156] == 0 && path.ends_with('/') {
-            kind = Kind::Directory;
-        }
-        let link = match gnu_link.or(ov.link) {
+        let kind = settle_kind(kind, block[156], path.as_bytes());
+        let link = match chosen(gnu_link, ov.link) {
             Some(l) => Some(l),
             None => {
                 let l = cstr(&block[157..257]);
@@ -466,46 +450,26 @@ impl<R: Read, S: Sink> TarReader<R, S> {
                 }
             }
         };
-        if path.len() > MAX_NAME_LEN || link.as_ref().is_some_and(|l| l.len() > MAX_NAME_LEN) {
-            return Err(invalid(format!(
-                "tar path is too long (more than {MAX_NAME_LEN} bytes)"
-            )));
-        }
-        if too_deep(&path) {
-            return Err(invalid(format!(
-                "tar path is too deep (more than {MAX_PATH_DEPTH} components)"
-            )));
-        }
-        if path.as_bytes().contains(&0) {
-            return Err(invalid("tar path contains a NUL"));
-        }
+        let link_bytes = link.as_deref().unwrap_or("").as_bytes();
+        check_names(path.as_bytes(), link_bytes).map_err(refused)?;
 
-        // Only a regular file has data, whatever the size field says.
-        let size = if kind == Kind::Regular {
-            ov.size.unwrap_or(size)
-        } else {
-            0
-        };
-        let uid = ov.uid.map_or_else(|| number(&block[108..116], "uid"), Ok)?;
-        let gid = ov.gid.map_or_else(|| number(&block[116..124], "gid"), Ok)?;
-        let mtime = match ov.mtime {
+        let size = entry_size(kind, size, ov.size);
+        let uid = chosen(None, ov.uid).map_or_else(|| number(&block[108..116], "uid"), Ok)?;
+        let gid = chosen(None, ov.gid).map_or_else(|| number(&block[116..124], "gid"), Ok)?;
+        let mtime = match chosen(None, ov.mtime) {
             Some(m) => m,
-            None => (
-                i64::try_from(number(&block[136..148], "mtime")?).unwrap_or(0),
-                0,
-            ),
+            None => (mtime_secs(number(&block[136..148], "mtime")?), 0),
         };
-        let uid = u32::try_from(uid).map_err(|_| invalid("uid is too large"))?;
-        let gid = u32::try_from(gid).map_err(|_| invalid("gid is too large"))?;
-        let mode = (number(&block[100..108], "mode")? & 0o7777) as u32;
+        let uid = fits_u32(uid).ok_or_else(|| invalid("uid is too large"))?;
+        let gid = fits_u32(gid).ok_or_else(|| invalid("gid is too large"))?;
+        let mode = mode_bits(number(&block[100..108], "mode")?);
         // (an old header, with no magic, has no device numbers)
-        let v7 = !posix && &block[257..265] != b"ustar  \0";
-        let (dev_major, dev_minor) = if matches!(kind, Kind::Char | Kind::Block) && !v7 {
+        let (dev_major, dev_minor) = if has_devices(kind, block) {
             (
-                u32::try_from(number(&block[329..337], "device major")?)
-                    .map_err(|_| invalid("device major is too large"))?,
-                u32::try_from(number(&block[337..345], "device minor")?)
-                    .map_err(|_| invalid("device minor is too large"))?,
+                fits_u32(number(&block[329..337], "device major")?)
+                    .ok_or_else(|| invalid("device major is too large"))?,
+                fits_u32(number(&block[337..345], "device minor")?)
+                    .ok_or_else(|| invalid("device minor is too large"))?,
             )
         } else {
             (0, 0)
@@ -538,15 +502,13 @@ impl<R: Read, S: Sink> Read for TarReader<R, S> {
         if self.remaining == 0 || buf.is_empty() {
             return Ok(0);
         }
-        let want = buf
-            .len()
-            .min(usize::try_from(self.remaining).unwrap_or(usize::MAX));
+        let want = step(self.remaining, buf.len());
         let n = self.inner.read(&mut buf[..want])?;
         if n == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         self.sink.file_data(&buf[..n])?;
-        self.remaining -= n as u64;
+        self.remaining = consume(self.remaining, n);
         Ok(n)
     }
 }
@@ -925,6 +887,35 @@ mod tests {
         let entries = read_all(finished(stream)).unwrap();
         assert_eq!(entries[0].0.path, "gnu");
         assert_eq!(entries[1].0.link.as_deref(), Some("gnulink"));
+    }
+
+    /// The extension headers before an entry are counted whatever their
+    /// kind (`x`, `g`, `L`, `K`, mixed): the 17th is refused before its data
+    /// is read.
+    #[test]
+    fn test_every_kind_of_extension_header_counts() {
+        let max = velarx_tar_core::MAX_EXTENSION_HEADERS;
+        let kinds = *b"xgLK";
+        let stream = |flags: Vec<u8>| {
+            let mut s = Vec::new();
+            for flag in flags {
+                s.extend(raw("ext", flag, 0));
+            }
+            s.extend(raw("file", b'0', 0));
+            finished(s)
+        };
+        let mut sets: Vec<Vec<u8>> = kinds.iter().map(|&k| vec![k; max + 1]).collect();
+        sets.push((0..=max).map(|i| kinds[i % kinds.len()]).collect());
+        for flags in sets {
+            let mut fits = flags.clone();
+            fits.pop();
+            assert_eq!(read_all(stream(fits)).unwrap().len(), 1, "{flags:?}");
+            let err = read_all(stream(flags.clone())).unwrap_err();
+            assert!(
+                err.to_string().contains("too many tar extension headers"),
+                "{flags:?}: {err}"
+            );
+        }
     }
 
     #[test]
