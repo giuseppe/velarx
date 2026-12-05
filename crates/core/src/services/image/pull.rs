@@ -1034,6 +1034,9 @@ impl ImageService {
         platform: Option<(&Platform, &mpsc::Sender<TransferProgress>)>,
         start: std::time::Instant,
     ) -> ImageResult<Option<PullResult>> {
+        // (the removal of an image holds the lock of the store exclusive:
+        // the rows read here do not go before the names are added)
+        let _store = self.lock_store().await?;
         let Ok(image) = self.db.get_image_by_digest(manifest_digest).await else {
             return Ok(None);
         };
@@ -2485,6 +2488,48 @@ mod stored_tests {
             stored.iter().all(|ok| !ok),
             "a layer the driver does not have is not stored: {stored:?}"
         );
+    }
+
+    /// The fast path of a pull reads the rows of the image and adds its names:
+    /// the removal of an image holds the lock of the store exclusive, so the
+    /// rows are not taken away between the reads (a pull failed with a
+    /// foreign key error, or with no layers for the image).
+    #[tokio::test]
+    async fn the_fast_path_of_a_pull_waits_for_a_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(service_of(&tmp).await);
+        let removal =
+            StorageLock::exclusive(&StorageLock::path_of_staging(&tmp.path().join("pulls")))
+                .await
+                .unwrap();
+        let manifest: OciManifest = serde_json::from_str(
+            r#"{"schemaVersion":2,"config":{"mediaType":"x","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","size":0},"layers":[]}"#,
+        )
+        .unwrap();
+        let pull = {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .already_stored(
+                        &digest("none"),
+                        &manifest,
+                        PullNames {
+                            tags: &[],
+                            digest_names: &[],
+                        },
+                        None,
+                        std::time::Instant::now(),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !pull.is_finished(),
+            "the pull read the store under a removal"
+        );
+        drop(removal);
+        assert!(pull.await.unwrap().unwrap().is_none());
     }
 
     /// An engine whose database has layer 1 complete.
