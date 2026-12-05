@@ -6,6 +6,7 @@ use crate::{own, start_time, store, Holder, Kind};
 use std::io;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use velarx_tree_core::{self as tree_core, Record, Replaced, Seen, Write};
 
 /// The store's database (its namespaces tables) this process joined, and
 /// the boot: where the processes it starts record themselves
@@ -61,17 +62,21 @@ pub fn register_holder(pid: u32, role: &str) {
         // (one transaction: the holder, and the others that are gone, so the
         // list stays the size of what lives)
         with_connection(db, |conn| {
+            let recorded = RECORDED.load(std::sync::atomic::Ordering::Relaxed);
+            velarx_lock_core::traced!(saw_tree(|s| s.later = Some(true)));
             let tx = conn
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(db_error("lock"))?;
+            let notes = TxNotes::begun();
             // A process that joined or made the namespaces and recorded
             // nothing (a command that only reads, a process started in
             // them) records the pair it is in, if it is not the recorded
             // one, now that it starts what outlives it.
-            let recorded = RECORDED.load(std::sync::atomic::Ordering::Relaxed);
-            if !recorded {
-                record_tree(&tx, boot_id)?;
-            }
+            let write = if recorded {
+                Write::Add
+            } else {
+                record_tree(&tx, boot_id)?
+            };
             store::add_holder(&tx, boot_id, store::TREE, &holder).map_err(db_error("add"))?;
             let gone: Vec<Holder> = store::load(&tx, boot_id, store::TREE)
                 .map_err(db_error("read"))?
@@ -81,6 +86,7 @@ pub fn register_holder(pid: u32, role: &str) {
                 .collect();
             store::remove_holders(&tx, boot_id, store::TREE, &gone).map_err(db_error("forget"))?;
             tx.commit().map_err(db_error("commit"))?;
+            notes.committed(write);
             RECORDED.store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         })
@@ -90,24 +96,58 @@ pub fn register_holder(pid: u32, role: &str) {
     }
 }
 
-/// Record in `tx` that this process, `me`, is in the pair of the tree:
-/// with `fresh` a pair of its own (the holders of the pair recorded before
-/// are not in it), with `new_mnt` a mount namespace of its own in the
-/// recorded user namespace.  The holders that are `gone` are forgotten.
+/// The notes of one write transaction of the tree, for the replay of the
+/// steps through `velarx_tree_core` (a test with the feature `trace`): the
+/// begin when the transaction has begun, and its end when the guard goes: a
+/// commit if `committed` was called after the real one, an abort if not
+/// (the transaction is rolled back with it).  What the commit wrote is what
+/// the decision said, as the caller gives it.
+pub struct TxNotes {
+    // (read only by the notes, which are nothing without the feature)
+    #[allow(dead_code)]
+    written: Option<Write>,
+}
+
+impl TxNotes {
+    /// The write lock of the database is taken.
+    pub fn begun() -> Self {
+        velarx_lock_core::traced!(did_tree(velarx_tree_core::Op::Begin));
+        Self { written: None }
+    }
+
+    /// The transaction is committed, having written `write`.
+    pub fn committed(mut self, write: Write) {
+        self.written = Some(write);
+    }
+}
+
+impl Drop for TxNotes {
+    fn drop(&mut self) {
+        velarx_lock_core::traced!(did_tree(match self.written {
+            Some(write) => velarx_tree_core::Op::Commit(write),
+            None => velarx_tree_core::Op::Abort,
+        }));
+    }
+}
+
+/// Record in `tx` that this process, `me`, is in the pair of the tree.  What
+/// `write` says (`velarx_tree_core::written`): with `Fresh` a pair of its
+/// own (the holders of the pair recorded before are not in it), with
+/// `NewMnt` a mount namespace of its own in the recorded user namespace.
+/// The holders that are `gone` are forgotten.
 pub fn record_pair(
     tx: &rusqlite::Connection,
     boot_id: &str,
-    fresh: bool,
-    new_mnt: bool,
+    write: Write,
     gone: &[Holder],
     me: &Holder,
 ) -> io::Result<()> {
-    if fresh {
+    if matches!(write, Write::Fresh) {
         store::clear_holders(tx, boot_id, store::TREE).map_err(db_error("clear"))?;
         store::store(tx, boot_id, store::TREE, Kind::User, &own(Kind::User)?)
             .map_err(db_error("store user"))?;
     }
-    if fresh || new_mnt {
+    if matches!(write, Write::Fresh | Write::NewMnt) {
         store::store(tx, boot_id, store::TREE, Kind::Mnt, &own(Kind::Mnt)?)
             .map_err(db_error("store mnt"))?;
     }
@@ -116,34 +156,50 @@ pub fn record_pair(
 }
 
 /// This process recorded nothing when it joined: record the pair it is in
-/// when it is not the recorded one.  A recorded namespace that a holder
-/// lives in is not replaced (this process made its own while the holder of
-/// that one was not recorded yet): what this process starts would split the
-/// processes of the user in two trees, so it is an error.
-fn record_tree(tx: &rusqlite::Transaction<'_>, boot_id: &str) -> io::Result<()> {
+/// when it is not the recorded one (`velarx_tree_core::record`).  A recorded
+/// namespace that a holder lives in is not replaced (this process made its
+/// own while the holder of that one was not recorded yet): what this
+/// process starts would split the processes of the user in two trees, so it
+/// is an error.  What it writes is what the commit that follows, in
+/// `register_holder`, makes of the holder as well.
+fn record_tree(tx: &rusqlite::Transaction<'_>, boot_id: &str) -> io::Result<Write> {
     let stored = store::load(tx, boot_id, store::TREE).map_err(db_error("read"))?;
     let is_recorded = |kind: Kind| -> io::Result<bool> {
         let own = own(kind)?;
         Ok(stored.namespace(kind).is_some_and(|s| s.is_same(&own)))
     };
     let (in_user, in_mnt) = (is_recorded(Kind::User)?, is_recorded(Kind::Mnt)?);
-    if in_user && in_mnt {
-        return Ok(());
-    }
-    let replaced = if in_user { Kind::Mnt } else { Kind::User };
-    if lives(&stored, replaced) {
-        return Err(io::Error::other(format!(
-            "this process is not in the recorded {} namespace, which a process lives in",
-            replaced.name()
-        )));
-    }
+    let replaced = tree_core::replaced(in_user, in_mnt);
+    velarx_lock_core::traced!(saw_tree(|s| {
+        s.in_user = Some(in_user);
+        s.in_mnt = Some(in_mnt);
+    }));
+    let (kind, seen) = match replaced {
+        Replaced::Nothing => return Ok(Write::Add),
+        Replaced::User => (Kind::User, holders_seen(&stored, Kind::User)),
+        Replaced::Mnt => (Kind::Mnt, holders_seen(&stored, Kind::Mnt)),
+    };
+    velarx_lock_core::traced!(saw_tree(|s| match kind {
+        Kind::User => s.user = Some(seen),
+        _ => s.mnt = Some(seen),
+    }));
+    let write = match tree_core::record(replaced, seen) {
+        Record::Refuse => {
+            return Err(io::Error::other(format!(
+                "this process is not in the recorded {} namespace, which a process lives in",
+                kind.name()
+            )));
+        }
+        Record::Do(write) => write,
+    };
     let pid = std::process::id() as i32;
     let me = Holder {
         pid,
         start: start_time(pid).ok_or_else(|| io::Error::other("cannot read my start time"))?,
         role: "engine".to_string(),
     };
-    record_pair(tx, boot_id, !in_user, in_user, &[], &me)
+    record_pair(tx, boot_id, write, &[], &me)?;
+    Ok(write)
 }
 
 /// Whether a holder that lives is in the recorded namespace `recorded` of
@@ -183,15 +239,26 @@ pub fn membership(h: &Holder, kind: Kind, recorded: &crate::NamespaceId) -> Memb
     }
 }
 
-/// Whether a holder of `stored` lives in its namespace of `kind`.
-fn lives(stored: &crate::Stored, kind: Kind) -> bool {
+/// What the holders of `stored` that live are to its namespace of `kind`: one
+/// is in it (`Found`), none is but one cannot be looked at (`Unknown`), or
+/// none lives in it (`Absent`).
+fn holders_seen(stored: &crate::Stored, kind: Kind) -> Seen {
     let Some(recorded) = stored.namespace(kind) else {
-        return false;
+        return Seen::Absent;
     };
-    stored.holders.iter().any(|h| {
-        start_time(h.pid) == Some(h.start)
-            && !matches!(membership(h, kind, recorded), Membership::No)
-    })
+    let mut seen = Seen::Absent;
+    for h in stored
+        .holders
+        .iter()
+        .filter(|h| start_time(h.pid) == Some(h.start))
+    {
+        match membership(h, kind, recorded) {
+            Membership::Yes(_) => return Seen::Found,
+            Membership::Unknown(_) => seen = Seen::Unknown,
+            Membership::No => {}
+        }
+    }
+    seen
 }
 
 /// The processes that live in the namespaces of this store, as far as the

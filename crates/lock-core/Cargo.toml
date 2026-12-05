@@ -22,9 +22,13 @@ doctest = false
 
 # `trace`: the shells record the steps they take and a test replays them
 # through `step` (src/trace.rs); off in a normal build, and in the
-# translation to Lean.
+# translation to Lean.  The program of the namespace tree is in
+# velarx-tree-core, which only the replay needs.
 [features]
-trace = []
+trace = ["dep:velarx-tree-core"]
+
+[dependencies]
+velarx-tree-core = { path = "../tree-core", features = ["trace"], optional = true }
 
 [lints]
 workspace = true

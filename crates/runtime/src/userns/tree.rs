@@ -47,6 +47,7 @@ use tracing::debug;
 use velarx_nsid::store;
 use velarx_nsid::tree::{membership, Membership};
 use velarx_nsid::{own, start_time, Holder, Kind, NamespaceId, Stored};
+use velarx_tree_core as tree_core;
 
 use super::rootless::write_maps;
 
@@ -104,35 +105,30 @@ fn find_live(stored: &Stored, kinds: &[Kind]) -> Live {
     live
 }
 
-/// What a process has to do to be in the pair.
-enum Plan {
-    /// It is in it.
-    Inside,
-    /// Join the namespaces opened (the user namespace first); with
-    /// `new_mnt`, make the mount namespace then: the recorded one is gone.
-    Join {
-        user: Option<OwnedFd>,
-        mnt: Option<OwnedFd>,
-        new_mnt: bool,
-    },
-    /// No member of the pair is alive: make both.
-    Fresh,
-    /// A holder lives in a recorded namespace that none opened (why it
-    /// could not): neither join nor replace it.
-    Blocked(Kind, io::Error),
+/// What was seen of the holders in the namespace of `kind`.
+fn seen(live: &Live, kind: Kind) -> tree_core::Seen {
+    let found = match kind {
+        Kind::User => live.user.is_some(),
+        _ => live.mnt.is_some(),
+    };
+    if found {
+        tree_core::Seen::Found
+    } else if live.unknown.iter().any(|(k, _)| *k == kind) {
+        tree_core::Seen::Unknown
+    } else {
+        tree_core::Seen::Absent
+    }
 }
 
-/// The plan for a process in `here`, given what is recorded and who lives.
-fn plan(stored: &Stored, here: &Here) -> (Plan, Vec<Holder>) {
+/// The plan for a process in `here`, given what is recorded and who lives
+/// (`velarx_tree_core::plan`), and what the look at the holders opened.
+fn plan(stored: &Stored, here: &Here) -> (tree_core::Plan, Live) {
     let in_user = stored
         .namespace(Kind::User)
         .is_some_and(|s| s.is_same(&here.user));
     let in_mnt = stored
         .namespace(Kind::Mnt)
         .is_some_and(|s| s.is_same(&here.mnt));
-    if in_user && in_mnt {
-        return (Plan::Inside, Vec::new());
-    }
     let mut kinds = Vec::new();
     if !in_user {
         kinds.push(Kind::User);
@@ -140,29 +136,20 @@ fn plan(stored: &Stored, here: &Here) -> (Plan, Vec<Holder>) {
     if !in_mnt {
         kinds.push(Kind::Mnt);
     }
-    let mut live = find_live(stored, &kinds);
-    let gone = live.gone;
-    let mut blocked = |kind: Kind| {
-        let at = live.unknown.iter().position(|(k, _)| *k == kind)?;
-        Some(Plan::Blocked(kind, live.unknown.swap_remove(at).1))
+    let live = if kinds.is_empty() {
+        Live::default()
+    } else {
+        find_live(stored, &kinds)
     };
-    if !in_user && live.user.is_none() {
-        return (blocked(Kind::User).unwrap_or(Plan::Fresh), gone);
-    }
-    if !in_mnt && live.mnt.is_none() {
-        if let Some(plan) = blocked(Kind::Mnt) {
-            return (plan, gone);
-        }
-    }
-    let new_mnt = !in_mnt && live.mnt.is_none();
-    (
-        Plan::Join {
-            user: live.user,
-            mnt: live.mnt,
-            new_mnt,
-        },
-        gone,
-    )
+    let (user, mnt) = (seen(&live, Kind::User), seen(&live, Kind::Mnt));
+    velarx_lock_core::traced!(saw_tree(|s| {
+        s.in_user = Some(in_user);
+        s.in_mnt = Some(in_mnt);
+        s.user = Some(user);
+        s.mnt = Some(mnt);
+    }));
+    velarx_lock_core::traced!(did_tree(tree_core::Op::Look));
+    (tree_core::plan(in_user, in_mnt, user, mnt), live)
 }
 
 /// The namespaces of this process.
@@ -278,7 +265,9 @@ fn make_user_and_mount_namespaces() -> io::Result<()> {
         let _ = wait_for(maps.pid);
         return Err(context("cannot create a user namespace", e));
     }
+    velarx_lock_core::traced!(did_tree(tree_core::Op::Unshare));
     maps.write()?;
+    velarx_lock_core::traced!(did_tree(tree_core::Op::Maps));
     isolate_mounts()
 }
 
@@ -298,50 +287,62 @@ fn myself(role: &str) -> io::Result<Holder> {
     })
 }
 
-/// Do what `plan` says, and record in `tx` (the transaction that holds the
-/// lock) what is made and this process as a holder.  With no `tx` the plan
-/// is a join of namespaces that are recorded already: nothing is written.
+/// Do what `plan` says (the descriptors it needs are in `live`), and record
+/// in `tx` (the transaction that holds the lock) what is made and this
+/// process as a holder.  With no `tx` the plan is a join of namespaces that
+/// are recorded already, or a pair that nothing outlives: nothing is written.
 fn execute(
-    plan: Plan,
-    gone: &[Holder],
+    plan: tree_core::Plan,
+    mut live: Live,
     tx: Option<&Transaction<'_>>,
     boot_id: &str,
     role: &str,
 ) -> io::Result<()> {
     let cwd = match plan {
-        Plan::Inside => None,
+        tree_core::Plan::Inside => None,
         _ => Some(
             std::env::current_dir().map_err(|e| context("cannot read the working directory", e))?,
         ),
     };
-    let (fresh, new_mnt) = match plan {
-        Plan::Inside => return Ok(()),
-        Plan::Blocked(kind, e) => {
+    match plan {
+        tree_core::Plan::Inside => return Ok(()),
+        tree_core::Plan::Blocked(kind) => {
+            let kind = match kind {
+                tree_core::Kind::User => Kind::User,
+                tree_core::Kind::Mnt => Kind::Mnt,
+            };
+            // (the plan names a namespace that a holder was seen in and
+            // that this process could not open)
+            let (_, e) = live
+                .unknown
+                .into_iter()
+                .find(|(k, _)| *k == kind)
+                .expect("a refused plan names a namespace that could not be opened");
             return Err(io::Error::new(
                 e.kind(),
                 format!(
                     "a process lives in the recorded {} namespace and this one cannot open it (is it in another user namespace?): {e}",
                     kind.name()
                 ),
-            ))
+            ));
         }
-        Plan::Fresh => {
-            make_user_and_mount_namespaces()?;
-            (true, false)
+        tree_core::Plan::Fresh => make_user_and_mount_namespaces()?,
+        tree_core::Plan::Join(user, way) => {
+            if let Some(fd) = live.user.take().filter(|_| user) {
+                setns(&fd, rustix::thread::LinkNameSpaceType::User, "user")?;
+            }
+            match way {
+                tree_core::MntWay::Stay => {}
+                tree_core::MntWay::Join => {
+                    if let Some(fd) = &live.mnt {
+                        setns(fd, rustix::thread::LinkNameSpaceType::Mount, "mount")?;
+                    }
+                }
+                tree_core::MntWay::Make => make_mount_namespace()?,
+            }
+            velarx_lock_core::traced!(did_tree(tree_core::Op::Join(user, way)));
         }
-        Plan::Join { user, mnt, new_mnt } => {
-            if let Some(fd) = &user {
-                setns(fd, rustix::thread::LinkNameSpaceType::User, "user")?;
-            }
-            if let Some(fd) = &mnt {
-                setns(fd, rustix::thread::LinkNameSpaceType::Mount, "mount")?;
-            }
-            if new_mnt {
-                make_mount_namespace()?;
-            }
-            (false, new_mnt)
-        }
-    };
+    }
     // (a new mount namespace is at the root of the old one, and joining one
     // at the root of that: back to where the command was run)
     if let Some(cwd) = cwd {
@@ -358,7 +359,13 @@ fn execute(
     let Some(tx) = tx else {
         return Ok(());
     };
-    velarx_nsid::tree::record_pair(tx, boot_id, fresh, new_mnt, gone, &myself(role)?)
+    velarx_nsid::tree::record_pair(
+        tx,
+        boot_id,
+        tree_core::written(plan),
+        &live.gone,
+        &myself(role)?,
+    )
 }
 
 /// Put this process in the user and mount namespaces that the store `db`
@@ -381,21 +388,16 @@ fn enter_boot(
 ) -> io::Result<velarx_db::volatile::Connection> {
     let mut conn = store::open(db)?;
     let here = Here::read()?;
+    velarx_lock_core::traced!(saw_tree(|s| s.register = Some(register)));
     // What is recorded is read without a lock first: a process that joins
     // namespaces that are recorded and has nothing to record writes nothing.
     let stored =
         store::load(&conn, boot_id, store::TREE).map_err(velarx_nsid::tree::db_error("read"))?;
-    let (first, gone) = plan(&stored, &here);
-    let needs_write = match &first {
-        Plan::Inside => false,
-        Plan::Join { .. } => register,
-        // (a process that records nothing and makes the namespaces: nothing
-        // outlives it to be found through; `register_holder` records the
-        // pair when it starts what does)
-        Plan::Fresh => register,
-        Plan::Blocked(..) => false,
-    };
-    let recorded = if needs_write {
+    let (first, live) = plan(&stored, &here);
+    // (a process that records nothing and makes the namespaces: nothing
+    // outlives it to be found through; `register_holder` records the pair
+    // when it starts what does)
+    let recorded = if tree_core::needs_write(first, register) {
         // The check, the join or the making, and the record of this process
         // as a holder are one transaction: of processes that start
         // together, one makes the pair and the others join what it made;
@@ -403,18 +405,20 @@ fn enter_boot(
         // so that while it lives (its monitors not started yet, the holder
         // it joined through gone) no other process takes the pair for dead
         // and makes a second one.
-        drop(first);
+        drop(live);
         let tx = Transaction::new(&mut conn, TransactionBehavior::Immediate)
             .map_err(velarx_nsid::tree::db_error("lock"))?;
+        let notes = velarx_nsid::tree::TxNotes::begun();
         let stored =
             store::load(&tx, boot_id, store::TREE).map_err(velarx_nsid::tree::db_error("read"))?;
-        let (plan, gone) = plan(&stored, &here);
-        let recorded = !matches!(plan, Plan::Inside);
-        execute(plan, &gone, Some(&tx), boot_id, role)?;
+        let (plan, live) = plan(&stored, &here);
+        let recorded = tree_core::recorded(tree_core::written(plan));
+        execute(plan, live, Some(&tx), boot_id, role)?;
         tx.commit().map_err(velarx_nsid::tree::db_error("commit"))?;
+        notes.committed(tree_core::written(plan));
         recorded
     } else {
-        execute(first, &gone, None, boot_id, role)?;
+        execute(first, live, None, boot_id, role)?;
         false
     };
     debug!("the user namespace tree: {role}");
@@ -533,11 +537,13 @@ mod tests {
             // another user namespace than the holder's
             let mut finder = fork_holding(None, || {
                 assert!(velarx_sys::ns::unshare(rustix::thread::UnshareFlags::NEWUSER).is_ok());
-                let (plan, gone) = plan(&stored, &Here::read().unwrap());
-                assert!(gone.is_empty());
+                let (plan, live) = plan(&stored, &Here::read().unwrap());
+                assert!(live.gone.is_empty());
                 let plan = match plan {
-                    Plan::Fresh => "fresh",
-                    Plan::Blocked(_, e) if e.kind() == io::ErrorKind::PermissionDenied => "blocked",
+                    tree_core::Plan::Fresh => "fresh",
+                    tree_core::Plan::Blocked(tree_core::Kind::User) if matches!(&live.unknown[..], [(Kind::User, e)] if e.kind() == io::ErrorKind::PermissionDenied) => {
+                        "blocked"
+                    }
                     _ => "other",
                 };
                 // the pid of a holder that is gone, now another process's
@@ -572,21 +578,20 @@ mod tests {
             ],
             holders: Vec::new(),
         };
-        assert!(matches!(plan(&stored, &here).0, Plan::Inside));
+        assert!(matches!(plan(&stored, &here).0, tree_core::Plan::Inside));
         let mut gone = stored.clone();
         ns_mut(&mut gone, Kind::Mnt).ino += 1;
         // the user namespace is the one, the mount namespace is not and
         // nobody lives in the recorded one
         assert!(matches!(
             plan(&gone, &here).0,
-            Plan::Join {
-                user: None,
-                mnt: None,
-                new_mnt: true
-            }
+            tree_core::Plan::Join(false, tree_core::MntWay::Make)
         ));
         // nothing is recorded: make both
-        assert!(matches!(plan(&Stored::default(), &here).0, Plan::Fresh));
+        assert!(matches!(
+            plan(&Stored::default(), &here).0,
+            tree_core::Plan::Fresh
+        ));
     }
 
     /// Processes of the tests below: forked from a thread of the test
@@ -932,6 +937,108 @@ mod tests {
             let stored = store::load(&conn, "boot-y", store::TREE).unwrap();
             let roles: Vec<_> = stored.holders.iter().map(|h| h.role.as_str()).collect();
             assert_eq!(roles, ["creator"], "the recorded pair and its holder stay");
+            reader.finish();
+            creator.finish();
+        });
+    }
+
+    /// Run `f`, a process that enters the tree and perhaps registers a holder,
+    /// and say where the program of `velarx_tree_core` is when the steps it
+    /// noted are replayed through it (or why they are not a run of it).
+    fn replayed(f: impl FnOnce() -> io::Result<()>) -> String {
+        use velarx_lock_core::trace::{replay, start_record, take_record, Tree};
+        start_record();
+        let ran = f();
+        let record = take_record();
+        if let Err(e) = ran {
+            return format!("error: {e}");
+        }
+        match replay::<Tree>(tree_core::Pc::Start, &record) {
+            Ok(r) => format!("{:?}", r.pc),
+            Err(e) => format!("{e:?}"),
+        }
+    }
+
+    /// The steps of `enter` and `register_holder` are the steps of the
+    /// program the proofs are about (tools/verify/tree-core): the one that
+    /// makes the pair, one that joins it and records itself, a command that
+    /// joins and records nothing and then starts what outlives it.
+    #[test]
+    fn the_steps_of_a_process_are_a_run_of_the_program() {
+        in_child(|| {
+            if !can_make_a_user_namespace() {
+                eprintln!("skipped: no user namespaces here");
+                return;
+            }
+            let (_dir, db) = scratch_db();
+            let boot = "boot-replay";
+            let entering = |register: bool, later: bool| {
+                let db = db.clone();
+                fork_holding(None, move || {
+                    replayed(|| {
+                        enter_boot(&db, "p", register, boot)?;
+                        if later {
+                            register_holder(std::process::id(), "monitor");
+                        }
+                        Ok(())
+                    })
+                })
+            };
+            let mut creator = entering(true, false);
+            assert_eq!(creator.result(), "Done");
+            let mut joiner = entering(true, false);
+            assert_eq!(joiner.result(), "Done");
+            let mut reader = entering(false, false);
+            assert_eq!(reader.result(), "Entered(false)");
+            let mut starter = entering(false, true);
+            assert_eq!(starter.result(), "Done");
+            for p in [creator, joiner, reader, starter] {
+                p.finish();
+            }
+        });
+    }
+
+    /// A command that made a pair of its own records it when it starts what
+    /// outlives it, and a command that made one while a holder of the
+    /// recorded pair lives records nothing: both are runs of the program.
+    #[test]
+    fn the_steps_of_a_command_that_made_its_own_pair_are_a_run_of_the_program() {
+        in_child(|| {
+            if !can_make_a_user_namespace() {
+                eprintln!("skipped: no user namespaces here");
+                return;
+            }
+            let (_dir, db) = scratch_db();
+            let d = db.clone();
+            let mut alone = fork_holding(None, move || {
+                replayed(|| {
+                    enter_boot(&d, "reader", false, "boot-a")?;
+                    register_holder(std::process::id(), "monitor");
+                    Ok(())
+                })
+            });
+            assert_eq!(alone.result(), "Done");
+            alone.finish();
+
+            let (entered_r, entered_w) = pipe();
+            let (then_r, mut then_w) = pipe();
+            let d = db.clone();
+            let mut reader = fork_holding(None, move || {
+                replayed(|| {
+                    enter_boot(&d, "reader", false, "boot-b")?;
+                    drop(entered_w);
+                    let _ = (&then_r).read(&mut [0u8; 1]);
+                    register_holder(std::process::id(), "monitor");
+                    Ok(())
+                })
+            });
+            let _ = (&entered_r).read(&mut [0u8; 1]);
+            let d = db.clone();
+            let mut creator = fork_holding(None, move || enter_and_report(&d, "boot-b", "creator"));
+            let made = creator.result();
+            assert!(!made.starts_with("error"), "{made}");
+            then_w.write_all(&[1]).unwrap();
+            assert_eq!(reader.result(), "Failed");
             reader.finish();
             creator.finish();
         });

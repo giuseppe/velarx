@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-tree-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The decisions of the namespace tree of a rootless user: join the pair or make one, what to record, and the order of the steps of a process that enters it"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain enums and functions, no dependency, no I/O.  The shells that open the
+# namespace files, join, make and record are velarx-runtime (userns/tree.rs,
+# `enter`) and velarx-nsid (tree.rs, `register_holder`).
+
+[lib]
+name = "velarx_tree_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+# `trace`: Debug and PartialEq for the types, for the test that replays the
+# steps of a shell through `step` (velarx-lock-core, feature `trace`); off in
+# a normal build, and in the translation to Lean.
+[features]
+trace = []

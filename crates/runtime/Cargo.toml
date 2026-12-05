@@ -34,6 +34,7 @@ velarx-proto = { path = "../proto", default-features = false, features = ["proxy
 velarx-config = { path = "../config", features = ["engine"] }
 velarx-db = { path = "../db" }
 velarx-nsid = { path = "../nsid" }
+velarx-tree-core = { path = "../tree-core" }
 velarx-caps-core = { path = "../caps-core" }
 velarx-user-core = { path = "../user-core" }
 velarx-limit-core = { path = "../limit-core" }

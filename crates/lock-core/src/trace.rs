@@ -18,6 +18,7 @@
 use crate::{claim, lease, start, volume};
 use std::cell::RefCell;
 use std::fmt::Debug;
+use velarx_tree_core as tree;
 
 /// One line of a record: what the shell saw of the world (`S`: the parts of
 /// an observation it looked at), a step it took, or the start of a new run
@@ -36,6 +37,7 @@ pub enum Entry {
     Start(Line<StartSeen, start::Op>),
     Claim(Line<ClaimSeen, claim::Op>),
     Lease(Line<LeaseSeen, lease::Op>),
+    Tree(Line<TreeSeen, tree::Op>),
 }
 
 /// What a shell saw of the world, field by field: a field it did not look at
@@ -51,6 +53,10 @@ macro_rules! seen {
             /// Whether the observation `o` is one this could be.
             fn allows(&self, o: &$obs) -> bool {
                 true $(&& self.$f.is_none_or(|v| v == o.$f))*
+            }
+            /// What was seen, and then also `later`.
+            fn then(self, later: Self) -> Self {
+                Self { $($f: later.$f.or(self.$f)),* }
             }
         }
     };
@@ -90,6 +96,19 @@ seen!(
         lock_free: bool,
         lazily_staged: bool,
         pinned: bool
+    }
+);
+
+seen!(
+    /// What `enter` and `register_holder` looked at.
+    TreeSeen,
+    tree::Obs {
+        register: bool,
+        later: bool,
+        in_user: bool,
+        in_mnt: bool,
+        user: tree::Seen,
+        mnt: tree::Seen
     }
 );
 
@@ -165,6 +184,19 @@ pub fn again_lease() {
     note(Entry::Lease(Line::Again));
 }
 
+pub fn saw_tree(set: impl FnOnce(&mut TreeSeen)) {
+    let mut seen = TreeSeen::default();
+    set(&mut seen);
+    note(Entry::Tree(Line::Saw(seen)));
+}
+pub fn did_tree(op: tree::Op) {
+    note(Entry::Tree(Line::Did(op)));
+}
+/// The actor starts again from the beginning of its program.
+pub fn again_tree() {
+    note(Entry::Tree(Line::Again));
+}
+
 /// A protocol, for the replay: its program and what is needed to tell the
 /// steps that do nothing from the others.
 pub trait Protocol {
@@ -181,6 +213,9 @@ pub trait Protocol {
     fn step(pc: Self::Pc, obs: Self::Obs) -> (Self::Op, Self::Pc);
     /// Whether `obs` is one the shell may have seen, from what it noted.
     fn allows(seen: &Self::Seen, obs: &Self::Obs) -> bool;
+    /// What was seen, and then also `later`: what a shell notes in two
+    /// goes between two steps is all of it.
+    fn then(seen: Self::Seen, later: Self::Seen) -> Self::Seen;
     fn line(e: &Entry) -> Option<Line<Self::Seen, Self::Op>>;
 }
 
@@ -204,6 +239,9 @@ macro_rules! protocol {
             }
             fn allows(seen: &$seen, obs: &$m::Obs) -> bool {
                 seen.allows(obs)
+            }
+            fn then(seen: $seen, later: $seen) -> $seen {
+                seen.then(later)
             }
             fn line(e: &Entry) -> Option<Line<$seen, $m::Op>> {
                 match e {
@@ -235,6 +273,18 @@ protocol!(Lease, lease, Lease, LeaseSeen, 32, |n| lease::Obs {
     lock_free: n & 4 != 0,
     lazily_staged: n & 8 != 0,
     pinned: n & 16 != 0
+});
+
+protocol!(Tree, tree, Tree, TreeSeen, 144, |n| {
+    const SEEN: [tree::Seen; 3] = [tree::Seen::Absent, tree::Seen::Unknown, tree::Seen::Found];
+    tree::Obs {
+        register: n & 1 != 0,
+        later: n & 2 != 0,
+        in_user: n & 4 != 0,
+        in_mnt: n & 8 != 0,
+        user: SEEN[((n / 16) % 3) as usize],
+        mnt: SEEN[((n / 48) % 3) as usize],
+    }
 });
 
 /// Why a record is not a run of the program.
@@ -286,7 +336,7 @@ pub fn replay<P: Protocol>(start: P::Pc, record: &[Entry]) -> Result<Replayed<P>
     for line in record.iter().filter_map(P::line) {
         match line {
             Line::Again => (pc, seen) = (start, P::Seen::default()),
-            Line::Saw(s) => seen = s,
+            Line::Saw(s) => seen = P::then(seen, s),
             Line::Did(did) => loop {
                 let (op, next) = next_step::<P>(pc, seen)?;
                 if op == P::NOP {
@@ -435,6 +485,88 @@ mod tests {
     fn a_record_that_stops_early_says_where() {
         let r = replay::<Volume>(Pc::RemoveStart, &take_away()[..3]).unwrap();
         assert_eq!(r.pc, Pc::RemoveMoved(false));
+    }
+
+    fn tree_seen(register: Option<bool>, user: tree::Seen) -> (Entry, Entry) {
+        let first = TreeSeen {
+            register,
+            ..Default::default()
+        };
+        let look = TreeSeen {
+            in_user: Some(false),
+            in_mnt: Some(false),
+            user: Some(user),
+            mnt: Some(tree::Seen::Absent),
+            ..Default::default()
+        };
+        (Entry::Tree(Line::Saw(first)), Entry::Tree(Line::Saw(look)))
+    }
+
+    fn tree_did(op: tree::Op) -> Entry {
+        Entry::Tree(Line::Did(op))
+    }
+
+    /// What `enter` of a process that records itself notes when it makes the pair.
+    fn making_the_pair() -> Vec<Entry> {
+        let (register, look) = tree_seen(Some(true), tree::Seen::Absent);
+        vec![
+            register,
+            look,
+            tree_did(tree::Op::Look),
+            tree_did(tree::Op::Begin),
+            look,
+            tree_did(tree::Op::Look),
+            tree_did(tree::Op::Unshare),
+            tree_did(tree::Op::Maps),
+            tree_did(tree::Op::Commit(tree::Write::Fresh)),
+        ]
+    }
+
+    #[test]
+    fn a_pair_made_in_the_order_of_the_program_ends_it() {
+        let r = replay::<Tree>(tree::Pc::Start, &making_the_pair()).unwrap();
+        assert_eq!(r.pc, tree::Pc::Done);
+    }
+
+    #[test]
+    fn a_step_of_the_tree_out_of_order_is_found() {
+        let mut t = making_the_pair();
+        t.swap(6, 7);
+        assert!(matches!(
+            replay::<Tree>(tree::Pc::Start, &t).unwrap_err(),
+            Mismatch::Order {
+                expected: tree::Op::Unshare,
+                did: tree::Op::Maps,
+                ..
+            }
+        ));
+        let mut t = making_the_pair();
+        t.swap(7, 8);
+        assert!(replay::<Tree>(tree::Pc::Start, &t).is_err());
+    }
+
+    #[test]
+    fn a_tree_that_is_made_without_the_lock_is_found() {
+        let mut t = making_the_pair();
+        t.remove(3);
+        assert!(replay::<Tree>(tree::Pc::Start, &t).is_err());
+    }
+
+    /// What a shell notes in two goes between two steps is all of it: the
+    /// look at the holders and, apart, whether the process records itself.
+    #[test]
+    fn what_is_noted_in_two_goes_before_a_step_is_seen_together() {
+        let t = making_the_pair();
+        let r = replay::<Tree>(tree::Pc::Start, &t[..4]).unwrap();
+        assert_eq!(r.pc, tree::Pc::Locked);
+        // without the first of the two, the decision to take the lock is not seen
+        let e = replay::<Tree>(tree::Pc::Start, &t[1..4]).unwrap_err();
+        assert_eq!(
+            e,
+            Mismatch::Unseen {
+                pc: tree::Pc::Start
+            }
+        );
     }
 
     #[test]

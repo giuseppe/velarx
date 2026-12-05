@@ -24,11 +24,14 @@ doctest = false
 velarx-sys = { path = "../sys" }
 velarx-base = { path = "../base" }
 velarx-db = { path = "../db" }
+velarx-tree-core = { path = "../tree-core" }
+velarx-lock-core = { path = "../lock-core" }
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 tracing.workspace = true
 
 [dev-dependencies]
+velarx-lock-core = { path = "../lock-core", features = ["trace"] }
 tempfile.workspace = true
 rustix = { workspace = true, features = ["fs", "thread"] }
 
