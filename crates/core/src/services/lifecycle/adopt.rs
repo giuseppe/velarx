@@ -88,22 +88,36 @@ impl ContainerService {
                     // Created by `init`: it waits to be started.
                     RunState::Created if container.state == RecordState::Initialized => {}
                     RunState::Created => {
-                        // Its starter went away before it started the
-                        // container.  (a monitor that cannot be told stays
-                        // as it is, its container too: the error says so)
-                        let quit_dir = dir.to_path_buf();
-                        crate::off_thread(move || client::quit(&quit_dir)).await?;
-                        self.db
-                            .update_container_state(
-                                &container.id,
-                                RecordState::Stopped,
-                                None,
-                                None,
-                                None,
-                                Some(255),
-                            )
-                            .await?;
-                        return Ok(());
+                        // Under the lock of the start: a starter that
+                        // holds it has the container made and not started
+                        // yet, and it is not ours to take.  What it did is
+                        // read again once it is done.
+                        // (a starter that failed may have removed it)
+                        let _lock = self.start_lock(&container.id).await?;
+                        let now = match self.db.get_container(&container.id).await {
+                            Ok(now) => now,
+                            Err(velarx_types::DbError::NotFound(_)) => return Ok(()),
+                            Err(e) => return Err(e.into()),
+                        };
+                        if now.state == RecordState::Created {
+                            // Its starter went away before it started the
+                            // container.  (a monitor that cannot be told
+                            // stays as it is, its container too: the error
+                            // says so)
+                            let quit_dir = dir.to_path_buf();
+                            crate::off_thread(move || client::quit(&quit_dir)).await?;
+                            self.db
+                                .update_container_state(
+                                    &container.id,
+                                    RecordState::Stopped,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(255),
+                                )
+                                .await?;
+                            return Ok(());
+                        }
                     }
                     RunState::Running | RunState::Paused | RunState::Stopping => {
                         // The monitor may have failed

@@ -769,3 +769,104 @@ async fn test_a_create_applies_the_answers_of_the_plugins_and_a_refused_one_leav
         .unwrap()
         .contains(&serde_json::json!("FROM_NRI=yes")));
 }
+
+/// The service that starts and finds a container made and not started
+/// yet (its starter holds the lock of its start) leaves it alone: it waits
+/// for the starter, then looks at what it did.
+#[tokio::test]
+async fn test_the_service_does_not_take_a_container_a_starter_is_starting() {
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let mut fx = super::monitor_common::Fixture::new("sleep 60");
+    let id = fx.config.id.clone();
+    fx.run_dir = tmp.path().join("state/mon").join(&id);
+    std::fs::create_dir_all(&fx.run_dir).unwrap();
+    let _monitor = fx.start_monitor();
+    e.db.insert_container(&with.record(&id, RecordState::Created))
+        .await
+        .unwrap();
+
+    // The starter: it has the lock and the monitor, not yet the start.
+    let starter = with.containers.change_lock(&id).await.unwrap();
+    let service = with.containers.clone();
+    let adopting = tokio::spawn(async move { service.adopt_containers().await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(
+        !adopting.is_finished(),
+        "the service did not wait for the starter"
+    );
+    assert!(
+        velarx_wire::monitor::client::status(&fx.run_dir).is_ok(),
+        "the service ended the monitor of a container in the start"
+    );
+
+    // The starter is done.
+    e.db.update_container_state(&id, RecordState::Running, Some(1), None, None, None)
+        .await
+        .unwrap();
+    drop(starter);
+    let _ = adopting.await.unwrap();
+    assert!(velarx_wire::monitor::client::status(&fx.run_dir).is_ok());
+    assert_eq!(
+        e.db.get_container(&id).await.unwrap().state,
+        RecordState::Running
+    );
+}
+
+/// A create that finds its id taken (the bundle of the other create with
+/// that id is there) is refused, and what it does to undo itself does not
+/// reach the files of the other.
+#[tokio::test]
+async fn test_a_create_that_loses_the_id_leaves_the_files_of_the_winner() {
+    use velarx_core::services::ContainerError;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    let bundle = with.containers.bundle_dir(NRI_ID);
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("config.json"), "the winner's").unwrap();
+
+    let err = with
+        .containers
+        .create(create_with_id(&rootfs, NRI_ID))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ContainerError::AlreadyExists(_)), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(bundle.join("config.json")).unwrap(),
+        "the winner's"
+    );
+}
+
+/// A container whose starter failed and removed it while the service
+/// waited for the lock of its start is nothing left to look after.
+#[tokio::test]
+async fn test_the_service_leaves_a_container_its_starter_removed() {
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let mut fx = super::monitor_common::Fixture::new("sleep 60");
+    let id = fx.config.id.clone();
+    fx.run_dir = tmp.path().join("state/mon").join(&id);
+    std::fs::create_dir_all(&fx.run_dir).unwrap();
+    let _monitor = fx.start_monitor();
+    e.db.insert_container(&with.record(&id, RecordState::Created))
+        .await
+        .unwrap();
+
+    let starter = with.containers.change_lock(&id).await.unwrap();
+    let service = with.containers.clone();
+    let adopting = tokio::spawn(async move { service.adopt_containers().await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    e.db.delete_container(&id).await.unwrap();
+    drop(starter);
+    adopting.await.unwrap().unwrap();
+}
