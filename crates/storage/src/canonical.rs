@@ -537,17 +537,23 @@ fn pax_number(out: &mut Vec<u8>, key: &str, n: u64) {
     pax_record(out, key, &value);
 }
 
+/// The type of an entry and the type flag of its header.
+const TYPES: [(TocEntryType, u8); 7] = [
+    (TocEntryType::Reg, b'0'),
+    (TocEntryType::Hardlink, b'1'),
+    (TocEntryType::Symlink, b'2'),
+    (TocEntryType::Char, b'3'),
+    (TocEntryType::Block, b'4'),
+    (TocEntryType::Dir, b'5'),
+    (TocEntryType::Fifo, b'6'),
+];
+
 fn type_flag(kind: TocEntryType) -> u8 {
-    match kind {
-        TocEntryType::Reg => b'0',
-        TocEntryType::Hardlink => b'1',
-        TocEntryType::Symlink => b'2',
-        TocEntryType::Char => b'3',
-        TocEntryType::Block => b'4',
-        TocEntryType::Dir => b'5',
-        TocEntryType::Fifo => b'6',
-        TocEntryType::Chunk => unreachable!("a chunk has no entry in the tar"),
-    }
+    TYPES
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, flag)| *flag)
+        .expect("a chunk has no entry in the tar")
 }
 
 fn pax_data(f: &Fields, first: bool) -> Vec<u8> {
@@ -891,16 +897,11 @@ fn header_number(field: &[u8], what: &str) -> Result<u64, String> {
 
 /// The entry a header describes, with the records before it.
 fn decode(h: &[u8; BLOCK], pax: &Pax) -> Result<Fields, String> {
-    let kind = match h[156] {
-        b'0' => TocEntryType::Reg,
-        b'1' => TocEntryType::Hardlink,
-        b'2' => TocEntryType::Symlink,
-        b'3' => TocEntryType::Char,
-        b'4' => TocEntryType::Block,
-        b'5' => TocEntryType::Dir,
-        b'6' => TocEntryType::Fifo,
-        t => return Err(format!("the type {:?} is not allowed", t as char)),
-    };
+    let kind = TYPES
+        .iter()
+        .find(|(_, flag)| *flag == h[156])
+        .map(|(k, _)| *k)
+        .ok_or_else(|| format!("the type {:?} is not allowed", h[156] as char))?;
     let text =
         |v: &[u8]| String::from_utf8(v.to_vec()).map_err(|_| "a name is not UTF-8".to_string());
     let id = |p: Option<u64>, at: usize, what: &str| {

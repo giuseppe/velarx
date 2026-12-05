@@ -277,11 +277,7 @@ pub fn verity_parameters(file: &File) -> FsVerityResult<VerityParameters> {
     };
     // (the ioctl writes at most `length` bytes to `buf_ptr`, which is `buf`)
     let ret = velarx_sys::ioctl::read_arg(file.as_fd(), FS_IOC_READ_VERITY_METADATA, &arg)
-        .map_err(|err| match err.raw_os_error() {
-            Some(libc::ENODATA) => FsVerityError::NotEnabled,
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => FsVerityError::NotSupported,
-            _ => FsVerityError::MeasureFailed(err.to_string()),
-        })?;
+        .map_err(read_error)?;
     if ret as usize != buf.len() {
         return Err(FsVerityError::MeasureFailed("short descriptor".into()));
     }
@@ -595,6 +591,16 @@ impl FsVerityManager {
     }
 }
 
+/// What an ioctl that reads the fs-verity data of a file gave: NotEnabled
+/// when the file has none, NotSupported when its file system cannot have it.
+fn read_error(err: io::Error) -> FsVerityError {
+    match err.raw_os_error() {
+        Some(libc::ENODATA) => FsVerityError::NotEnabled,
+        Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => FsVerityError::NotSupported,
+        _ => FsVerityError::MeasureFailed(err.to_string()),
+    }
+}
+
 /// The fs-verity digest of an open file: NotEnabled when the file has no
 /// fs-verity, NotSupported when its file system cannot have it.
 pub fn measure_file(file: &File) -> FsVerityResult<FsVerityMeasurement> {
@@ -602,18 +608,8 @@ pub fn measure_file(file: &File) -> FsVerityResult<FsVerityMeasurement> {
 
     // (the ioctl writes at most `digest_size`, the size of `digest.digest`,
     // bytes into the struct)
-    if let Err(err) = velarx_sys::ioctl::fill_arg(file.as_fd(), FS_IOC_MEASURE_VERITY, &mut digest)
-    {
-        match err.raw_os_error() {
-            Some(libc::ENODATA) => return Err(FsVerityError::NotEnabled),
-            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY) => {
-                return Err(FsVerityError::NotSupported);
-            }
-            _ => {
-                return Err(FsVerityError::MeasureFailed(err.to_string()));
-            }
-        }
-    }
+    velarx_sys::ioctl::fill_arg(file.as_fd(), FS_IOC_MEASURE_VERITY, &mut digest)
+        .map_err(read_error)?;
 
     let algorithm = match digest.digest_algorithm {
         1 => FsVerityHashAlgorithm::Sha256,

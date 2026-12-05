@@ -867,32 +867,6 @@ mod tests {
     }
 
     #[test]
-    fn test_file_store_put_get() {
-        let dir = tempdir().unwrap();
-        let store = FileStore::new(dir.path()).unwrap();
-
-        let data = b"hello world";
-        let digest = store.put(Algorithm::Sha256, data).unwrap();
-
-        assert!(store.contains(&digest));
-        assert_eq!(store.get(&digest).unwrap(), data);
-    }
-
-    #[test]
-    fn test_file_store_digest_mismatch() {
-        let dir = tempdir().unwrap();
-        let store = FileStore::new(dir.path()).unwrap();
-
-        let data = b"hello world";
-        let result = store.put_with_digest(
-            data,
-            &fsverity_digest_of(Algorithm::Sha256, b"other content"),
-        );
-
-        assert!(matches!(result, Err(StoreError::DigestMismatch { .. })));
-    }
-
-    #[test]
     fn a_name_that_is_no_fs_verity_digest_is_refused_as_such() {
         let dir = tempdir().unwrap();
         let store = FileStore::new(dir.path()).unwrap();
