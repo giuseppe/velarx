@@ -36,6 +36,7 @@
 //! `StateChange`.  An event whose errors are only logged ([`Adaptation::notify`]
 //! not `strict`) is sent to every plugin whatever the others answered.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -80,6 +81,10 @@ pub struct Config {
     /// The plugins (`NN-name`) that must be connected for a container to be
     /// made.
     pub required_plugins: Vec<String>,
+    /// The annotation of a pod whose value, plugins (`NN-name`) separated by
+    /// commas, lists those of `required_plugins` that may be missing when a
+    /// container of the pod is made; empty: no annotation is read.
+    pub tolerate_missing_annotation: String,
 }
 
 impl Default for Config {
@@ -90,6 +95,7 @@ impl Default for Config {
             plugin_config_dir: PathBuf::from("/etc/nri/conf.d"),
             accept_connections: true,
             required_plugins: Vec::new(),
+            tolerate_missing_annotation: String::new(),
         }
     }
 }
@@ -312,14 +318,21 @@ impl Adaptation {
         Held(self.inner.gate.clone().read_owned().await)
     }
 
-    /// The plugins of `required_plugins` that are not connected.
-    pub fn missing(&self) -> Option<String> {
+    /// The first of the plugins of `required_plugins` that is not connected
+    /// and that the annotations of the pod do not say may be missing.
+    pub fn missing(&self, pod_annotations: &BTreeMap<String, String>) -> Option<String> {
+        let cfg = &self.inner.cfg;
+        let tolerated = pod_annotations
+            .get(&cfg.tolerate_missing_annotation)
+            .filter(|_| !cfg.tolerate_missing_annotation.is_empty())
+            .map_or("", String::as_str);
         let plugins = self.inner.plugins.lock().expect("the plugins");
-        self.inner
-            .cfg
-            .required_plugins
+        cfg.required_plugins
             .iter()
-            .find(|r| !plugins.iter().any(|p| p.id() == **r))
+            .find(|r| {
+                !plugins.iter().any(|p| p.id() == **r)
+                    && !tolerated.split(',').any(|t| t.trim() == r.as_str())
+            })
             .cloned()
     }
 

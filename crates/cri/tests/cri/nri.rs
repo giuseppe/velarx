@@ -625,23 +625,37 @@ async fn a_call_that_changes_the_state_waits_for_a_plugin_that_synchronizes() {
 async fn a_required_plugin_is_missing_until_it_connects() {
     let (_, a) = setup(Config {
         required_plugins: vec!["10-needed".into(), "20-other".into()],
+        tolerate_missing_annotation: "tolerate.example.com/plugins".into(),
         ..config()
     });
-    assert_eq!(a.missing().as_deref(), Some("10-needed"));
+    let none = std::collections::BTreeMap::new();
+    // (the annotation of a pod names the plugins that may be missing)
+    let tolerate = |v: &str| [("tolerate.example.com/plugins".to_string(), v.to_string())].into();
+    assert_eq!(
+        a.missing(&tolerate("20-other")).as_deref(),
+        Some("10-needed")
+    );
+    assert_eq!(a.missing(&tolerate("10-needed, 20-other")), None);
+    assert_eq!(
+        a.missing(&[("other/annotation".to_string(), "10-needed".to_string())].into())
+            .as_deref(),
+        Some("10-needed")
+    );
+    assert_eq!(a.missing(&none).as_deref(), Some("10-needed"));
     let m = Arc::new(MockPlugin::new(&[]));
     connect(&a, &m, "10", "needed").await.0.unwrap();
-    assert_eq!(a.missing().as_deref(), Some("20-other"));
+    assert_eq!(a.missing(&none).as_deref(), Some("20-other"));
     let o = Arc::new(MockPlugin::new(&[]));
     let (_, conn) = connect(&a, &o, "20", "other").await;
-    assert_eq!(a.missing(), None);
+    assert_eq!(a.missing(&none), None);
     conn.close();
     for _ in 0..100 {
-        if a.missing().is_some() {
+        if a.missing(&none).is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(a.missing().as_deref(), Some("20-other"));
+    assert_eq!(a.missing(&none).as_deref(), Some("20-other"));
 }
 
 fn validate_request() -> p::ValidateContainerAdjustmentRequest {

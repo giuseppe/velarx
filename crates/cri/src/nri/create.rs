@@ -6,6 +6,7 @@
 //! until the last step, so a container that the plugins are still told of is
 //! not listed, and one that fails leaves nothing.
 
+use std::collections::BTreeMap;
 use tracing::debug;
 use velarx_nri_core::Spec;
 use velarx_nri_proto::Container;
@@ -38,14 +39,16 @@ fn new_id() -> String {
 }
 
 impl Nri {
-    /// Make the container of `request` in the pod `pod_id`: its id.
+    /// Make the container of `request` in the pod `pod_id` (whose annotations
+    /// are `pod_annotations`): its id.
     pub async fn create<E: Engine>(
         &self,
         engine: &E,
         pod_id: &str,
+        pod_annotations: &BTreeMap<String, String>,
         request: &CreateContainerRequest,
     ) -> Result<String, CreateError> {
-        if let Some(missing) = self.adaptation.missing() {
+        if let Some(missing) = self.adaptation.missing(pod_annotations) {
             return Err(CreateError::Plugins(Failure::Missing(missing)));
         }
         let asked = !self

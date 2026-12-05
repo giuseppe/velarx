@@ -100,6 +100,11 @@ struct Args {
     /// created (repeat for more)
     #[arg(long = "nri-required-plugin", value_name = "NN-NAME")]
     nri_required_plugins: Vec<String>,
+    /// The annotation of a pod whose value lists, separated by commas, the
+    /// required plugins that may be missing when a container of the pod is
+    /// created (CRI-O's `tolerate_missing_plugins_annotation`)
+    #[arg(long, value_name = "ANNOTATION", default_value = "")]
+    nri_tolerate_missing_annotation: String,
 }
 
 /// The CRI socket, `0600` from its creation (no window with the mode of the
@@ -267,12 +272,19 @@ fn main() -> anyhow::Result<()> {
         tracing::debug!("confined, not every Landlock right is enforced by this kernel");
     }
 
+    if !args.nri_tolerate_missing_annotation.is_empty() && !args.nri_required_plugins.is_empty() {
+        tracing::warn!(
+            "a pod with the annotation {} can skip the required NRI plugins it lists",
+            args.nri_tolerate_missing_annotation
+        );
+    }
     let nri = (!args.no_nri).then(|| velarx_cri::nri::Config {
         registration_timeout: std::time::Duration::from_secs(args.nri_registration_timeout),
         request_timeout: std::time::Duration::from_secs(args.nri_request_timeout),
         plugin_config_dir: args.nri_plugin_config_dir.clone(),
         accept_connections: !args.nri_no_connections,
         required_plugins: args.nri_required_plugins.clone(),
+        tolerate_missing_annotation: args.nri_tolerate_missing_annotation.clone(),
     });
     let pod_network = args.pod_network;
     let sandbox_image = args.sandbox_image;

@@ -337,6 +337,7 @@ off: no socket, no plugin is started.  NRI is for the pods of the CRI only:
 | `--nri-request-timeout SECS` | 2 | to answer a call |
 | `--nri-no-connections` | | only the pre-installed plugins are served |
 | `--nri-required-plugin NN-name` | | repeatable: no container is created while it is not connected |
+| `--nri-tolerate-missing-annotation KEY` | | a pod with the annotation KEY, whose value lists plugins (`NN-name`, separated by commas), may have its containers created while those required plugins are not connected (CRI-O's `tolerate_missing_plugins_annotation`) |
 
 A plugin registers with a two digit index and a name of letters, digits and
 `_ . + -`; the plugins are called in the order of `index-name`, each one

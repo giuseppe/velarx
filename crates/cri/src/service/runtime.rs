@@ -713,7 +713,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             Some(nri) => {
                 let _held = nri.adaptation.hold().await;
                 let id = nri
-                    .create(self.engine.as_ref(), &pod.id, &spec)
+                    .create(self.engine.as_ref(), &pod.id, &sm.annotations, &spec)
                     .await
                     .map_err(create_status)?;
                 nri.container_created(self.engine.as_ref(), &id).await;
