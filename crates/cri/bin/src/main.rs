@@ -75,6 +75,12 @@ struct Args {
     /// container gets none
     #[arg(long = "allowed-annotation", value_name = "PATTERN")]
     allowed_annotations: Vec<String>,
+    /// Seconds after the network of the pods was last ready that `Status` still
+    /// says `NetworkReady` when it is not (CRI-O's `cni_status_grace_period`:
+    /// a plugin that is not ready for a moment does not make the node
+    /// NotReady); 0: no grace
+    #[arg(long, default_value_t = 0)]
+    cni_status_grace_period: u64,
     /// A group of the metrics `ListPodSandboxMetrics` gives, as CRI-O's
     /// `included_pod_metrics` (`cpu`, `memory`, `network`, `disk`, `diskIO`,
     /// `process`, `oom`, `hugetlb`, `pressure`, `spec`; repeat for more);
@@ -325,6 +331,7 @@ fn main() -> anyhow::Result<()> {
     let pod_network = args.pod_network;
     let sandbox_image = args.sandbox_image;
     let pinned_images = args.pinned_images;
+    let cni_grace = std::time::Duration::from_secs(args.cni_status_grace_period);
     let allowed_annotations = args.allowed_annotations;
     let included_pod_metrics = args.included_pod_metrics;
     let tracing_endpoint = args.tracing_endpoint;
@@ -365,7 +372,8 @@ fn main() -> anyhow::Result<()> {
                 .with_sandbox_image(&sandbox_image)
                 .with_pinned_images(pinned_images)
                 .with_included_pod_metrics(included_pod_metrics)
-                .with_allowed_annotations(allowed_annotations);
+                .with_allowed_annotations(allowed_annotations)
+                .with_cni_status_grace_period(cni_grace);
             if stream_tls.is_some() {
                 cri = cri.with_stream_tls();
             }

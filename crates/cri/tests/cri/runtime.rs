@@ -2092,6 +2092,40 @@ async fn the_events_of_a_sandbox_and_the_update_of_its_resources() {
 }
 
 #[tokio::test]
+async fn a_network_that_was_ready_is_ready_for_the_grace_period() {
+    let (mock, cri) = Mock::cri_with(|cri| {
+        cri.with_pod_network("cni:k8s")
+            .with_cni_status_grace_period(std::time::Duration::from_secs(3600))
+    });
+    let ready = || async {
+        cri.status(Request::new(StatusRequest { verbose: false }))
+            .await
+            .unwrap()
+            .into_inner()
+            .status
+            .unwrap()
+            .conditions
+            .iter()
+            .find(|c| c.r#type == "NetworkReady")
+            .unwrap()
+            .status
+    };
+    let set = |ready: bool| {
+        mock.st.lock().unwrap().network = velarx_proto::engine::CniStatus {
+            ready,
+            message: "gone".into(),
+        };
+    };
+    // (not ready before it was ever ready: not ready)
+    set(false);
+    assert!(!ready().await);
+    set(true);
+    assert!(ready().await);
+    set(false);
+    assert!(ready().await, "ready within the grace period");
+}
+
+#[tokio::test]
 async fn the_pods_on_a_cni_network() {
     let (mock, cri) = Mock::cri_with(|cri| cri.with_pod_network("cni:k8s"));
     let ready = |cri: &std::sync::Arc<velarx_cri::service::Cri<Mock>>| {

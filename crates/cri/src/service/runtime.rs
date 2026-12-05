@@ -168,6 +168,16 @@ fn check_namespaces_of_member(
 }
 
 impl<E: Engine> Cri<E> {
+    /// The network was ready less than `--cni-status-grace-period` ago: a
+    /// plugin that is not ready for a moment (its configuration rewritten,
+    /// a restart) does not make the node NotReady.
+    fn network_within_grace(&self) -> bool {
+        self.network_ready_at
+            .lock()
+            .expect("the network time")
+            .is_some_and(|t| t.elapsed() < self.cni_grace)
+    }
+
     async fn sandbox_meta(
         &self,
         pod: &str,
@@ -1179,6 +1189,10 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let err = v.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
         let ok = v.is_ok();
         let network = self.network_ready().await;
+        if network.is_ok() {
+            *self.network_ready_at.lock().expect("the network time") =
+                Some(std::time::Instant::now());
+        }
         let mut info = HashMap::new();
         if req.get_ref().verbose {
             if let Ok(v) = &v {
@@ -1246,7 +1260,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 conditions: vec![
                     cond("RuntimeReady", ok, "EngineUnavailable", err.clone()),
                     match &network {
-                        Err(why) if ok => {
+                        Err(why) if ok && !self.network_within_grace() => {
                             cond("NetworkReady", false, "NetworkPluginNotReady", why.clone())
                         }
                         _ => cond("NetworkReady", ok, "EngineUnavailable", err),

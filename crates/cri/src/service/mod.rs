@@ -37,6 +37,11 @@ pub struct Cri<E: Engine> {
     /// The groups of pod metrics `ListPodSandboxMetrics` and
     /// `ListMetricDescriptors` give (`--included-pod-metrics`); none: all
     pub(crate) included_pod_metrics: Vec<String>,
+    /// How long after the network was last ready a network that is not ready
+    /// is still reported ready (`--cni-status-grace-period`)
+    pub(crate) cni_grace: std::time::Duration,
+    /// When `Status` last saw the network ready
+    pub(crate) network_ready_at: Mutex<Option<std::time::Instant>>,
     /// The patterns of the keys of the pod annotations that reach the
     /// annotations of its containers (`--allowed-annotation`)
     pub(crate) allowed_annotations: Vec<String>,
@@ -62,6 +67,8 @@ impl<E: Engine> Cri<E> {
             sandbox_image: String::new(),
             pinned_images: Vec::new(),
             included_pod_metrics: Vec::new(),
+            cni_grace: std::time::Duration::ZERO,
+            network_ready_at: Mutex::new(None),
             allowed_annotations: Vec::new(),
             pod_cidr: Mutex::default(),
             controllers: tokio::sync::OnceCell::new(),
@@ -104,6 +111,12 @@ impl<E: Engine> Cri<E> {
     /// to its containers (CRI-O's `allowed_annotations`, for the whole node).
     pub fn with_allowed_annotations(mut self, patterns: Vec<String>) -> Self {
         self.allowed_annotations = patterns;
+        self
+    }
+
+    /// A network that stops being ready is still reported ready for GRACE.
+    pub fn with_cni_status_grace_period(mut self, grace: std::time::Duration) -> Self {
+        self.cni_grace = grace;
         self
     }
 
