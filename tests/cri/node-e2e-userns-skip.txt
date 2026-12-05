@@ -1,6 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
 # The specs of tests/cri/e2e.sh step node-e2e-userns skipped against velarx-cri:
 # REGEXP<TAB>REASON, the regexp a ginkgo --skip of the spec names.
-LocalStorageCapacityIsolationFSQuotaMonitoring	the spec restarts the kubelet as a systemd unit (it looks for the unit kubelet); here the suite's kubelet is a child of the run, and the specs of the group are about the kubelet's quota monitoring, not the runtime
-honors idsPerPod in userns pods	the spec restarts the kubelet as a systemd unit (it looks for the unit kubelet); here the suite's kubelet is a child of the run
 will unmask proc mounts if requested	the spec counts the lines of `mount | grep /proc` and expects the one of /proc: the root overlay of a container is mounted with upperdir=/proc/self/fd/N and workdir=/proc/self/fd/N (the engine opens them first, so no path can be swapped), which its mount line shows

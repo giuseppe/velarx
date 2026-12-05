@@ -1,0 +1,175 @@
+#!/bin/bash
+# SPDX-License-Identifier: Apache-2.0
+# The node e2e suite (tests/cri/e2e.sh) starts the kubelet as a systemd unit when it
+# finds systemd-run, and the specs that change the kubelet's configuration restart it
+# with systemctl.  The suite runs in a mount namespace of its own, where there is no
+# systemd to ask: this script, linked as systemd-run, systemctl, journalctl and sudo
+# in a directory the suite finds first in its PATH, keeps the units itself.
+#
+# A unit is a process group: $SHIM_DIR/NAME.cmd (the command, the working directory
+# and the environment it was started with, to start it again), NAME.pid and NAME.log
+# (what it prints, unless systemd-run was told a file with -p StandardError=append:FILE:
+# NAME.out names it and the unit prints there, which is where the suite reads the
+# kubelet's log).  systemd-run starts the command detached; systemctl restart,
+# stop, start, kill, is-active, list-units and reset-failed act on the record.
+# Everything else systemctl is asked is not implemented and fails, so that a spec
+# that needs it says so.  SHIM_DIR is the one variable the script reads.
+
+set -u
+: "${SHIM_DIR:?SHIM_DIR}"
+
+unit_name () { local n=${1%.service}; echo "$n"; }
+
+alive () { [ -s "$SHIM_DIR/$1.pid" ] && kill -0 "$(cat "$SHIM_DIR/$1.pid")" 2> /dev/null; }
+
+# unit_log NAME: where the unit's output goes: the file systemd-run's output went to (the
+# suite reads the kubelet's log there while a spec runs), else the log of the unit
+unit_log () { cat "$SHIM_DIR/$1.out" 2> /dev/null || echo "$SHIM_DIR/$1.log"; }
+
+# start_unit NAME: the command of the record, in a process group of its own, its
+# output in the log, no descriptor of ours (the caller waits for its pipes to close)
+start_unit () {
+    local name=$1
+    (
+        # shellcheck disable=SC1090
+        . "$SHIM_DIR/$name.cmd"
+        cd "$SHIM_CWD" || exit 1
+        setsid "${SHIM_ARGV[@]}" >> "$(unit_log "$name")" 2>&1 < /dev/null 8>&- 9>&- &
+        echo $! > "$SHIM_DIR/$name.pid"
+    )
+}
+
+# stop_unit NAME [SIGNAL]: the signal to the group, then wait until the leader is gone
+stop_unit () {
+    alive "$1" || return 0
+    local pid
+    pid=$(cat "$SHIM_DIR/$1.pid")
+    kill "-${2:-TERM}" -- "-$pid" 2> /dev/null
+    tail --pid="$pid" -f /dev/null
+}
+
+systemd_run () {
+    local unit='' out=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+        --version) echo "systemd-run: not systemd" >&2; return 1 ;;
+        --unit=*) unit=${1#--unit=} ;;
+        -u | --unit) unit=$2; shift ;;
+        -p | --property)
+            # (the suite sends the unit's output to the kubelet's log: StandardError=append:FILE)
+            case $2 in StandardError=append:* | StandardOutput=append:*) out=${2#*append:} ;; esac
+            shift ;;
+        --slice | --description | -E | --setenv | --uid | --gid) shift ;;
+        -*) ;;
+        *) break ;;
+        esac
+        shift
+    done
+    [ $# -gt 0 ] || { echo "systemd-run: no command" >&2; return 1; }
+    [ -n "$unit" ] || unit=run-$$
+    unit=$(unit_name "$unit")
+    alive "$unit" && { echo "systemd-run: unit $unit exists" >&2; return 1; }
+    {
+        printf 'SHIM_CWD=%q\nSHIM_ARGV=(' "$PWD"
+        printf '%q ' "$@"
+        printf ')\n'
+        # (the environment of the caller: what the unit would have of a manager's is
+        # not what a spec relies on, but the kubelet needs HOME and PATH)
+        export -p | grep -v -e '^declare -x SHIM_' -e '^declare -x _=' -e '^declare -x OLDPWD'
+    } > "$SHIM_DIR/$unit.cmd"
+    : > "$SHIM_DIR/$unit.log"
+    if [ -n "$out" ]; then echo "$out" > "$SHIM_DIR/$unit.out"; else rm -f "$SHIM_DIR/$unit.out"; fi
+    start_unit "$unit"
+    echo "Running as unit: $unit.service"
+}
+
+# list_units [PATTERN] [--state=running]: a line for each unit of the records whose name
+# matches the pattern, as `systemctl list-units --plain` prints it
+list_units () {
+    local pattern='*' state='' legend=1 u n count=0
+    for a in "$@"; do
+        case $a in
+        --state=*) state=${a#--state=} ;;
+        --no-legend) legend= ;;
+        -*) ;;
+        *) pattern=$a ;;
+        esac
+    done
+    for u in "$SHIM_DIR"/*.cmd; do
+        [ -e "$u" ] || continue
+        n=$(basename "$u" .cmd)
+        # shellcheck disable=SC2254
+        case "$n.service" in $pattern) ;; *) continue ;; esac
+        if alive "$n"; then
+            echo "$n.service loaded active running $n"
+        else
+            [ "$state" != running ] || continue
+            echo "$n.service loaded inactive dead $n"
+        fi
+        count=$((count + 1))
+    done
+    [ -z "$legend" ] || printf '\n%d loaded units listed.\n' "$count"
+}
+
+systemctl () {
+    local verb='' rest=() a name signal=TERM
+    for a in "$@"; do
+        if [ -z "$verb" ] && [ "${a#-}" = "$a" ]; then verb=$a; else rest+=("$a"); fi
+    done
+    case $verb in
+    list-units) list_units "${rest[@]}" ;;
+    daemon-reload | reset-failed | reset) ;;
+    is-active)
+        if alive "$(unit_name "${rest[0]}")"; then echo active; else echo inactive; return 3; fi ;;
+    stop | start | restart | kill)
+        for a in "${rest[@]}"; do
+            case $a in
+            --signal=*) signal=${a#--signal=} ;;
+            -*) ;;
+            *) name=$(unit_name "$a") ;;
+            esac
+        done
+        [ -e "$SHIM_DIR/${name:-}.cmd" ] || { echo "Unit ${name:-}.service not found." >&2; return 5; }
+        case $verb in
+        kill) stop_unit "$name" "$signal" ;;
+        stop) stop_unit "$name" ;;
+        start) alive "$name" || start_unit "$name" ;;
+        restart) stop_unit "$name"; start_unit "$name" ;;
+        esac ;;
+    *) echo "systemctl $verb: not implemented by the shim of the node e2e" >&2; return 1 ;;
+    esac
+}
+
+# journalctl [-u|--unit NAME] [-n|--lines N] [--since T] [-o FORMAT] [--no-pager]...: the
+# log of the unit, the last N lines with -n.  The log has no times a --since could
+# be compared with (the kubelet's are klog's, with no year), so it is whole.
+journalctl () {
+    local unit='' lines=''
+    while [ $# -gt 0 ]; do
+        case $1 in
+        -u | --unit) unit=$(unit_name "$2"); shift ;;
+        --unit=*) unit=$(unit_name "${1#--unit=}") ;;
+        -n | --lines) lines=$2; shift ;;
+        --lines=*) lines=${1#--lines=} ;;
+        --since | --until | -o | --output | -p | --priority) shift ;;
+        esac
+        shift
+    done
+    [ -n "$unit" ] || return 0
+    if [ -n "$lines" ] && [ "$lines" -ge 0 ] 2> /dev/null; then
+        tail -n "$lines" "$(unit_log "$unit")" 2> /dev/null
+    else
+        cat "$(unit_log "$unit")" 2> /dev/null
+    fi
+    return 0
+}
+
+case $(basename "$0") in
+systemd-run) systemd_run "$@" ;;
+systemctl) systemctl "$@" ;;
+journalctl) journalctl "$@" ;;
+sudo)
+    while [ $# -gt 0 ]; do case $1 in -*) shift ;; *) break ;; esac; done
+    exec "$@" ;;
+*) echo "systemd-shim: called as $0" >&2; exit 2 ;;
+esac

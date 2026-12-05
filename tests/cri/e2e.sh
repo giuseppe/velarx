@@ -289,9 +289,12 @@ node_run () {
         chcon -t container_var_lib_t "$RUN/fixed/var/lib/kubelet" &&
             chcon -t container_log_t "$RUN/fixed/var/log/pods" "$RUN/fixed/var/log/containers" || return 1
     fi
-    # the suite starts the kubelet with systemd-run when it finds it, outside this
-    # namespace: hidden, the kubelet is its child
-    mount --bind /dev/null "$(command -v systemd-run)" || return 1
+    # the suite starts the kubelet as a systemd unit and restarts it with systemctl (the
+    # specs that change its configuration): there is no systemd in this namespace, the
+    # shim keeps the units (tests/cri/systemd-shim); the kubelet's own mounts are not
+    # made with it (systemd-run --version fails)
+    mkdir -p "$RUN/shim/bin" "$RUN/shim/units" || return 1
+    for t in systemd-run systemctl journalctl sudo; do ln -s "$TOP/tests/cri/systemd-shim" "$RUN/shim/bin/$t" || return 1; done
     mkdir -p "$RUN/run" "$RUN/data" "$RUN/cni/net.d" "$RUN/cni-cache" "$RUN/work" "$LOGDIR/$NODE_STEP"
     cat > "$RUN/cni/net.d/10-node.conflist" <<JSON
 {"cniVersion": "1.0.0", "name": "velarx-node", "plugins": [
@@ -357,11 +360,11 @@ YAML
     local focus=${FOCUS:-$NODE_FOCUS}
     # (in the background: an interrupt reaches node_cleanup, which stops it)
     cd "$RUN/work" || return 1
-    "$RUN/k8s/ginkgo" --procs="${NODE_E2E_PROCS:-8}" --timeout=4h --focus="$focus" --skip="$(node_skip)" \
+    SHIM_DIR=$RUN/shim/units PATH="$RUN/shim/bin:$PATH" "$RUN/k8s/ginkgo" --procs="${NODE_E2E_PROCS:-8}" --timeout=4h --focus="$focus" --skip="$(node_skip)" \
         --junit-report="$LOGDIR/$NODE_STEP/junit.xml" --no-color "$RUN/k8s/e2e_node.test" -- \
         --container-runtime-endpoint="unix://$RUN/cri.sock" --container-runtime-process-name="$BINDIR/velarx" \
         --container-runtime-pid-file= --node-name="$(hostname)" --report-dir="$LOGDIR/$NODE_STEP" \
-        --feature-gates=PodAndContainerStatsFromCRI=true \
+        --feature-gates=PodAndContainerStatsFromCRI=true${NODE_GATES:+,$NODE_GATES} \
         --kubelet-config-file="$RUN/work/kubeletconfig.yaml" \
         --kubelet-flags="--runtime-cgroups= --kubelet-cgroups= --system-cgroups=" \
         > "$LOGDIR/$NODE_STEP/ginkgo.log" 2>&1 8>&- 9>&- &
