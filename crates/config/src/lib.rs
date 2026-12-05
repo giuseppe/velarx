@@ -19,37 +19,54 @@ pub enum ConfigError {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[serde(default)]
 pub struct Config {
+    // (a default for each field: a struct-level one builds the whole default
+    // first, the paths of the runtime directory among them)
     /// This engine adopts the store it finds when it is not the one it
     /// wrote to (its database lost, or the store replaced): what
     /// `system check --repair` asks.  Never in a file.
     #[serde(skip)]
     pub adopt_store: bool,
+    #[serde(default)]
     pub server: ServerConfig,
+    #[serde(default)]
     pub storage: StorageConfig,
     /// The stores of the images: none is one composefs store at
     /// `[storage] root`.
+    #[serde(default)]
     pub store: Vec<StoreConfig>,
+    #[serde(default)]
     pub userns: UserNamespaceConfig,
+    #[serde(default)]
     pub network: NetworkConfig,
+    #[serde(default)]
     pub pull: PullConfig,
+    #[serde(default)]
     pub push: PushConfig,
     /// Processes that are the origin of a scheme of their own, for both
     /// directions
+    #[serde(default)]
     pub transports: Vec<TransportConfig>,
+    #[serde(default)]
     pub sources: SourcesConfig,
+    #[serde(default)]
     pub sinks: SinksConfig,
+    #[serde(default)]
     pub containers: ContainersConfig,
+    #[serde(default)]
     pub build: BuildConfig,
     /// What the NRI plugins of the CRI frontend may change in a container.
+    #[serde(default)]
     pub nri: NriConfig,
     /// The engine service (`org.velarx.Engine`).
+    #[serde(default)]
     pub engine: EngineConfig,
     /// The limits of the varlink services (the engine, the store service,
     /// the fetchers, the services of external programs).
+    #[serde(default)]
     pub services: ServicesConfig,
     /// `velarx-api` reads this section itself; here it is checked.
+    #[serde(default)]
     pub api: ApiConfig,
     /// The OCI runtimes a container can be made with besides the default one:
     /// a name and the path of the runtime, or a list of paths (the first
@@ -57,6 +74,7 @@ pub struct Config {
     /// alone (`oci_runtime` of the API, the runtime handlers of the CRI,
     /// `[server] runtime` and `--runtime` by name).  The options of `[server]
     /// runtime_args` go to every runtime.
+    #[serde(default)]
     pub runtimes: std::collections::BTreeMap<String, RuntimePaths>,
     /// The file this configuration was read from, when there was one.
     #[serde(skip)]
@@ -1897,10 +1915,19 @@ mod tests {
         // the defaults of the paths ask for the runtime directory of a
         // rootless user; a file that names them all does not
         velarx_base::testing::in_child(|| {
+            // a user that has no `/run/user/UID`, with no `XDG_RUNTIME_DIR`
+            // and no directory to make its own in: the defaults fail here
+            if !velarx_base::testing::become_user(4242) {
+                return;
+            }
             // child-only
             std::env::remove_var("XDG_RUNTIME_DIR");
             // child-only
             std::env::set_var("TMPDIR", "/nonexistent/velarx");
+            assert!(
+                velarx_base::dirs::DefaultDirs::current().is_err(),
+                "the defaults of the paths work here: the test proves nothing"
+            );
             let config: Config = toml::from_str(
                 "[server]\nsocket = \"/s/sock\"\nstate_dir = \"/s\"\nroot_dir = \"/r\"\n\
                  [storage]\nroot = \"/r\"\n",

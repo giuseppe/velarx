@@ -421,6 +421,22 @@ pub fn private_namespace() -> bool {
     true
 }
 
+/// A user namespace of the test's child in which this process is the user
+/// `uid` (one that has no `/run/user/UID`, and is not the host's root): false
+/// where the kernel does not let this user have one.
+pub fn become_user(uid: u32) -> bool {
+    let host_uid = rustix::process::getuid().as_raw();
+    let host_gid = rustix::process::getgid().as_raw();
+    if velarx_sys::ns::unshare(rustix::thread::UnshareFlags::NEWUSER).is_err() {
+        eprintln!("SKIPPED: no user namespace for this user");
+        return false;
+    }
+    std::fs::write("/proc/self/setgroups", "deny").unwrap();
+    std::fs::write("/proc/self/uid_map", format!("{uid} {host_uid} 1")).unwrap();
+    std::fs::write("/proc/self/gid_map", format!("{uid} {host_gid} 1")).unwrap();
+    true
+}
+
 /// The nft binary: in $PATH, else the system directories.  The code never
 /// runs it; the tests use it as another view of the ruleset than ours.
 pub fn find_nft() -> Option<PathBuf> {
