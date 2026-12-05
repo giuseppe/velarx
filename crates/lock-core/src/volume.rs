@@ -18,8 +18,9 @@
 //!
 //! The world of one volume name: `dir` is a directory of that name in the
 //! volumes directory, `row` a row of the table of volumes, `users` a
-//! container row that mounts it, `dead` the `.dead-` directories not
-//! deleted yet.  `rm -f` does not look at the users and is not here.
+//! container row that mounts it (for a settle: of another container than
+//! the one it removes), `dead` the `.dead-` directories not deleted yet.
+//! `rm -f` does not look at the users and is not here.
 
 use crate::{Hold, Mode};
 
@@ -46,6 +47,13 @@ pub fn volumes_mode(role: Role) -> Mode {
         Role::Make => Mode::Shared,
         Role::Take => Mode::Exclusive,
     }
+}
+
+/// The mode in which the lock of the store is taken by whatever collects it
+/// (a collection, the removal of an image): exclusive, so that no create or
+/// settle holding the store shared is running.
+pub fn collection_mode() -> Mode {
+    Mode::Exclusive
 }
 
 /// What is to be done with a volume that is asked to go (the lock is held
@@ -238,7 +246,7 @@ pub fn step(pc: Pc, obs: Obs) -> Step {
         Pc::RemoveFree(false) => go(Op::DeleteTree, Pc::Done),
         Pc::SettleLeave => go(Op::Unlock(Lock::Storage), Pc::Done),
 
-        Pc::GcStart => go(Op::Lock(Lock::Storage, Mode::Exclusive), Pc::GcHeld),
+        Pc::GcStart => go(Op::Lock(Lock::Storage, collection_mode()), Pc::GcHeld),
         Pc::GcHeld => go(Op::Unlock(Lock::Storage), Pc::Done),
         Pc::Done => go(Op::Nop, Pc::Done),
     }
@@ -252,6 +260,20 @@ mod tests {
     fn a_volume_is_taken_away_under_the_exclusive_lock_and_made_under_the_shared_one() {
         assert_eq!(volumes_mode(Role::Take), Mode::Exclusive);
         assert_eq!(volumes_mode(Role::Make), Mode::Shared);
+    }
+
+    #[test]
+    fn a_collection_takes_the_store_exclusive() {
+        assert_eq!(collection_mode(), Mode::Exclusive);
+        let obs = Obs {
+            row: false,
+            dir: false,
+            users: false,
+        };
+        assert_eq!(
+            step(Pc::GcStart, obs).op,
+            Op::Lock(Lock::Storage, Mode::Exclusive)
+        );
     }
 
     #[test]

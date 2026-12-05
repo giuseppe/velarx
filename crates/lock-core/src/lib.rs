@@ -11,8 +11,9 @@
 //!
 //! - the decisions the shells call themselves: [`volume::volumes_mode`] (in
 //!   which mode a volume operation takes the lock of the volumes),
-//!   [`volume::verdict`], [`start::adopt_verdict`], [`claim::insert_verdict`],
-//!   [`lease::sweep_may_remove`] and [`lease::check`];
+//!   [`volume::verdict`], [`start::adopt_verdict`],
+//!   [`lease::sweep_may_remove`] and [`lease::check`] ([`claim::insert_verdict`]
+//!   is the rule of the unique indexes: the database decides, no shell calls it);
 //! - the order of the steps of each protocol (`step`): what the code
 //!   of the shells does in the order they do it.  That the shells do it is
 //!   NOT checked; tools/verify/lock-core lists what a shell must keep.

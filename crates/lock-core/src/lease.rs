@@ -9,6 +9,11 @@
 //! that the path still names the inode it holds, and starts again when not
 //! (`lease_stem_if`).
 //!
+//! Every remover (the sweep, `remove_layer`, `forget_earlier_boots`, a puller
+//! that lets go of a layer it does not keep) holds the lease and removes the
+//! lease file last (`remove_stem`): once the file is gone a puller makes
+//! another and leases the layer.  The removal here is one step.
+//!
 //! The world: the directory `dir`, the file `lease` in it (an inode, or none),
 //! and the lock of each inode.  An actor holds an open file (`fd`).
 
@@ -68,6 +73,10 @@ pub struct Obs {
     pub same_inode: bool,
     /// No other holds the lock of this actor's file
     pub lock_free: bool,
+    /// The layer is staged lazily (its containers read the staging)
+    pub lazily_staged: bool,
+    /// A pull pins the layer
+    pub pinned: bool,
 }
 
 #[cfg_attr(test, derive(Debug, PartialEq))]
@@ -156,10 +165,20 @@ pub fn step(pc: Pc, obs: Obs) -> Step {
                 go(Op::Unlock, Pc::Done)
             }
         }
-        Pc::SweeperLocked => match check(obs.same_inode) {
-            Check::Held => go(Op::Nop, Pc::SweeperRemoving),
-            Check::Retry => go(Op::Unlock, Pc::SweeperStart),
-        },
+        // (a staging that stays is left as it is: the lease is let go)
+        Pc::SweeperLocked => {
+            let leased = match check(obs.same_inode) {
+                Check::Held => true,
+                Check::Retry => false,
+            };
+            if sweep_may_remove(leased, obs.lazily_staged, obs.pinned) {
+                go(Op::Nop, Pc::SweeperRemoving)
+            } else if leased {
+                go(Op::Unlock, Pc::Done)
+            } else {
+                go(Op::Unlock, Pc::SweeperStart)
+            }
+        }
         Pc::SweeperRemoving => go(Op::RemoveStaging, Pc::SweeperRelease),
         Pc::SweeperRelease => go(Op::Unlock, Pc::Done),
         Pc::Done => go(Op::Nop, Pc::Done),
@@ -176,6 +195,31 @@ mod tests {
         assert!(!sweep_may_remove(false, false, false));
         assert!(!sweep_may_remove(true, true, false));
         assert!(!sweep_may_remove(true, false, true));
+    }
+
+    #[test]
+    fn the_sweep_lets_go_of_a_staging_that_stays() {
+        let obs = |lazily_staged, pinned| Obs {
+            dir: true,
+            same_inode: true,
+            lock_free: true,
+            lazily_staged,
+            pinned,
+        };
+        assert_eq!(
+            step(Pc::SweeperLocked, obs(false, false)).next,
+            Pc::SweeperRemoving
+        );
+        for (lazily, pinned) in [(true, false), (false, true)] {
+            let s = step(Pc::SweeperLocked, obs(lazily, pinned));
+            assert_eq!((s.op, s.next), (Op::Unlock, Pc::Done));
+        }
+        let gone = Obs {
+            same_inode: false,
+            ..obs(false, false)
+        };
+        let s = step(Pc::SweeperLocked, gone);
+        assert_eq!((s.op, s.next), (Op::Unlock, Pc::SweeperStart));
     }
 
     #[test]
