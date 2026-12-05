@@ -14,8 +14,10 @@ use velarx_graph::feed::{
     Pulled, Settlement,
 };
 use velarx_graph::{LayerRef, LayerStore, Mountable};
+use velarx_lock_core::store::{pull_finds, Found as PullFound};
 use velarx_proto::workload::{SOURCE_REGISTRY, SOURCE_STORE};
 use velarx_registry::target::Platform;
+use velarx_storage::StoreHeld;
 use velarx_types::digest::Digest;
 
 /// Progress is reported when at least this many bytes arrived since the last
@@ -30,12 +32,12 @@ struct EngineFeed {
     staging_dir: std::path::PathBuf,
     expected: Vec<LayerKey>,
     /// The store, held from the check of what it has to the hold
-    store: std::sync::Mutex<Option<velarx_storage::StorageLock>>,
+    store: std::sync::Mutex<Option<StoreHeld>>,
     /// The hold of the pull, taken when the driver opens it
     hold: std::sync::Mutex<Option<Hold>>,
     /// The store, held from the commit of the files to the record of the
     /// image (until the feed is dropped)
-    commit_lock: std::sync::Mutex<Option<velarx_storage::StorageLock>>,
+    commit_lock: std::sync::Mutex<Option<StoreHeld>>,
 }
 
 #[async_trait]
@@ -80,9 +82,12 @@ impl PullFeed for EngineFeed {
 
     async fn finish(&self) -> ImageResult<()> {
         self.inner.finish().await?;
-        let lock = StorageLock::shared(&StorageLock::path_of_staging(&self.staging_dir))
-            .await
-            .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))?;
+        let lock = StoreHeld::wait(
+            &StorageLock::path_of_staging(&self.staging_dir),
+            StoreRole::Use,
+        )
+        .await
+        .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))?;
         *self.commit_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock);
         Ok(())
     }
@@ -1037,12 +1042,17 @@ impl ImageService {
         // (the removal of an image holds the lock of the store exclusive:
         // the rows read here do not go before the names are added)
         let _store = self.lock_store().await?;
-        let Ok(image) = self.db.get_image_by_digest(manifest_digest).await else {
-            return Ok(None);
+        let image = self.db.get_image_by_digest(manifest_digest).await.ok();
+        velarx_lock_core::traced!(saw_store(|s| s.image = Some(image.is_some())));
+        let layers = match &image {
+            Some(image) => self.layers_stored(image).await,
+            None => false,
         };
-        if !self.layers_stored(&image).await {
-            return Ok(None);
-        }
+        velarx_lock_core::traced!(saw_store(|s| s.layer = Some(layers)));
+        let image = match (pull_finds(image.is_some(), layers), image) {
+            (PullFound::Stored, Some(image)) => image,
+            _ => return Ok(None),
+        };
         // (the same rule as a pull that fetches: `require` may be newer than
         // the image; the layers are those the image records)
         let ours: Vec<Option<String>> = self
@@ -1058,6 +1068,7 @@ impl ImageService {
         {
             Self::check_platform(&config, p, progress);
         }
+        velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::AddNames));
         for tag in names.tags {
             self.db.insert_image_tag(tag).await?;
         }
@@ -2559,6 +2570,119 @@ mod stored_tests {
         drop(pull);
         removal.await.unwrap().unwrap();
         assert!(service.get(&id).await.is_err());
+    }
+
+    /// An image that has its row and its layers is not fetched: the pull
+    /// holds the store shared, looks at the image and its layers, adds the
+    /// names and lets go; one that is not there is looked for under the same
+    /// hold, which is let go to fetch.  The steps of the program of
+    /// `velarx_lock_core::store`.
+    #[tokio::test]
+    async fn the_fast_path_of_a_pull_follows_the_program_of_the_store_lock() {
+        use velarx_lock_core::store::Pc;
+        use velarx_lock_core::trace::{replay, start_record, take_record, Store};
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service_of(&tmp).await;
+        let id = "abcdef0123456789".repeat(4);
+        let config = format!(
+            r#"{{"architecture":"amd64","os":"linux","rootfs":{{"type":"layers","diff_ids":["{}"]}}}}"#,
+            digest("diff1")
+        );
+        let manifest: OciManifest = serde_json::from_str(&format!(
+            r#"{{"schemaVersion":2,"config":{{"mediaType":"x","digest":"{0}","size":0}},"layers":[{{"mediaType":"x","digest":"{1}","size":1}}]}}"#,
+            digest("c"),
+            digest("blob1")
+        ))
+        .unwrap();
+        service
+            .db
+            .insert_image(&velarx_db::ImageRecord {
+                id: id.clone(),
+                manifest_digest: digest("m"),
+                config_digest: digest("c"),
+                manifest: "{}".into(),
+                config,
+                created_at: "2024-01-01T00:00:00Z".into(),
+                is_lazy: false,
+            })
+            .await
+            .unwrap();
+        service
+            .db
+            .insert_image_layer(&id, &LayerKey::Whole(digest("blob1")), 0)
+            .await
+            .unwrap();
+        let names = PullNames {
+            tags: &[],
+            digest_names: &[],
+        };
+        let now = std::time::Instant::now;
+        start_record();
+        let found = service
+            .already_stored(&digest("m"), &manifest, names, None, now())
+            .await
+            .unwrap();
+        let record = take_record();
+        assert!(found.is_some(), "the image is stored");
+        assert_eq!(
+            replay::<Store>(Pc::PullStart, &record).unwrap().pc,
+            Pc::Done,
+            "{record:?}"
+        );
+        start_record();
+        let found = service
+            .already_stored(&digest("none"), &manifest, names, None, now())
+            .await
+            .unwrap();
+        let record = take_record();
+        assert!(found.is_none());
+        // (the pull goes on to the lease of its layers)
+        assert_eq!(
+            replay::<Store>(Pc::PullStart, &record).unwrap().pc,
+            Pc::PullLeasing,
+            "{record:?}"
+        );
+    }
+
+    /// The removal of an image takes the store exclusive, looks at the image
+    /// and the containers that use it, deletes the row and lets go; the
+    /// release of its layers takes it again, looks at each layer and removes
+    /// the one no image names: the steps of the program of
+    /// `velarx_lock_core::store`.
+    #[tokio::test]
+    async fn the_removal_of_an_image_follows_the_program_of_the_store_lock() {
+        use velarx_lock_core::store::Pc;
+        use velarx_lock_core::trace::{replay, start_record, take_record, Store};
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service_of(&tmp).await;
+        let id = "abcdef0123456789".repeat(4);
+        service
+            .db
+            .insert_image(&velarx_db::ImageRecord {
+                id: id.clone(),
+                manifest_digest: digest("m"),
+                config_digest: digest("c"),
+                manifest: "{}".into(),
+                config: "{}".into(),
+                created_at: "2024-01-01T00:00:00Z".into(),
+                is_lazy: false,
+            })
+            .await
+            .unwrap();
+        service
+            .db
+            .insert_image_layer(&id, &LayerKey::Whole(digest("blob1")), 0)
+            .await
+            .unwrap();
+        start_record();
+        service.remove(&id, false).await.unwrap();
+        let record = take_record();
+        assert_eq!(
+            replay::<Store>(Pc::RmStart, &record).unwrap().pc,
+            Pc::Done,
+            "{record:?}"
+        );
+        assert!(service.db.layer_digests().await.unwrap().is_empty());
     }
 
     /// An engine whose database has layer 1 complete.

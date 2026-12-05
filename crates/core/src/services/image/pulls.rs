@@ -233,6 +233,20 @@ impl ImageService {
         let entry = area
             .find(reference)
             .ok_or_else(|| ImageError::NotFound(reference.to_string()))?;
+        // (asked with the lock of the store exclusive, as the removal of an
+        // image asks: a create holds it shared from its look at the pull to
+        // its row, so no container is made on the pull between the look
+        // here and the mark `Cancelled`.  A pull handed to the engine that
+        // completes it is marked by that engine, which runs this function
+        // itself: it asks and marks under its own hold of the lock.  The
+        // hold here is let go first, as that engine may wait for the store
+        // too; what was asked here is asked again there)
+        let exclusive = StoreHeld::wait(
+            &StorageLock::path_of_staging(&self.staging_dir),
+            StoreRole::Take,
+        )
+        .await
+        .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))?;
         if let Some(c) = self
             .db
             .containers_using_image(&entry.pull.id)
@@ -252,10 +266,12 @@ impl ImageService {
         // it fetches for it)
         if entry.completer_alive {
             if let Some(h) = self.hand_off() {
+                drop(exclusive);
                 return h.cancel(&entry.pull.id, force).await;
             }
         }
         area.set_state(&entry.pull.id, PullState::Cancelled, entry.state.pid)?;
+        drop(exclusive);
         // (the completion stops: its fetches in flight are dropped; the
         // staging of a pull that nothing completes goes now, the other with
         // the next garbage collection)

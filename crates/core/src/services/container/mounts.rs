@@ -330,7 +330,7 @@ impl ContainerService {
         // (the API resolved these before the lock of the volumes was taken:
         // a volume renamed or removed since is not found)
         for name in req.mounts.iter().filter_map(|m| m.volume.as_ref()) {
-            self.volume_service.get(name).await?;
+            self.volume_service.whole(name).await?;
         }
         let mut mounts = req.mounts.clone();
         let mut specs = Vec::new();

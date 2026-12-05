@@ -21,7 +21,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tracing::warn;
-use velarx_storage::StorageLock;
+use velarx_lock_core::volume::{repair, Repair, Role};
 
 /// What a repair does about a finding.
 enum Fix {
@@ -144,13 +144,15 @@ fn whole(name: &str, dir: &Path, mode: u32, row: Option<&Volume>, found: &mut Ve
             return;
         }
     };
-    match row {
-        None => found.push(finding(
+    // (a directory with its data: what `repair` does with it depends on
+    // whether a row names it)
+    match (repair(row.is_some(), true, false), row) {
+        (Repair::WriteRow, _) => found.push(finding(
             "orphan_volume",
             "a volume no row of the database names".to_string(),
             Fix::Row(said),
         )),
-        Some(row) => {
+        (_, Some(row)) => {
             let fields = differs(&said, row);
             if !fields.is_empty() {
                 found.push(finding(
@@ -163,6 +165,7 @@ fn whole(name: &str, dir: &Path, mode: u32, row: Option<&Volume>, found: &mut Ve
                 ));
             }
         }
+        (_, None) => {}
     }
 }
 
@@ -205,12 +208,17 @@ fn scan(volumes: &Path, rows: &HashMap<String, Volume>, me: u32) -> io::Result<V
         if !meta.is_dir() {
             found.push(bad(format!("{name} is not a directory")));
         } else if name.starts_with(DEAD) {
+            // (it names no volume: `repair` of a `.dead-` entry)
+            let fix = match repair(rows.contains_key(&name), true, name.starts_with(DEAD)) {
+                Repair::RemoveDead => Fix::Tree(dir.clone()),
+                _ => Fix::None,
+            };
             found.push(VolumeFinding::new(
                 "unfinished_volume_removal",
                 &name,
                 "the data of a volume that was removed",
                 &dir,
-                Fix::Tree(dir.clone()),
+                fix,
             ));
         } else if name.starts_with(".new-") {
             found.push(VolumeFinding::new(
@@ -251,14 +259,20 @@ fn scan(volumes: &Path, rows: &HashMap<String, Volume>, me: u32) -> io::Result<V
         }
     }
     let checked = names.len();
-    for name in rows.keys().filter(|n| !names.contains(*n)) {
+    for name in rows.keys() {
         let dir = volumes.join(name);
+        // (a row whose name is no entry of the directory: `repair` of a
+        // row with no directory)
+        let fix = match repair(true, names.contains(name), false) {
+            Repair::DropRow => Fix::DropRow(name.clone()),
+            _ => continue,
+        };
         found.push(VolumeFinding::new(
             "stale_volume_row",
             name,
             format!("{name} is recorded and its directory is gone"),
             &dir,
-            Fix::DropRow(name.clone()),
+            fix,
         ));
     }
     Ok(VolumeCheck {
@@ -285,7 +299,7 @@ impl VolumeService {
     /// say what the directories say.  The lock of the volumes is held
     /// exclusive, so no change is in flight.
     pub async fn check(&self, repair: bool) -> VolumeResult<VolumeCheck> {
-        let _lock = StorageLock::exclusive(self.lock_path()).await?;
+        let _lock = self.volumes_lock(Role::Take).await?;
         let rows: HashMap<String, Volume> = self
             .list()
             .await?
@@ -316,6 +330,7 @@ impl VolumeService {
                     }
                 };
             }
+            velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Check));
         }
         Ok(check)
     }
@@ -361,6 +376,7 @@ mod tests {
     use crate::services::volume::CreateVolume;
     use std::sync::Arc;
     use velarx_db::Database;
+    use velarx_storage::StorageLock;
 
     async fn service() -> (VolumeService, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -389,6 +405,15 @@ mod tests {
     /// The volume as a row has it, with no row statement run.
     async fn forget_row(svc: &VolumeService, name: &str) {
         svc.drop_row(name).await.unwrap();
+    }
+
+    fn entries(svc: &VolumeService) -> Vec<String> {
+        let mut all: Vec<String> = fs::read_dir(svc.volumes_dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        all.sort();
+        all
     }
 
     fn kinds(c: &VolumeCheck) -> Vec<(&'static str, &str)> {
@@ -719,6 +744,42 @@ mod tests {
         }
         all.sort();
         all
+    }
+
+    /// What the deaths of a removal, a create and a prune leave, all at once
+    /// (a row with no directory and its `.dead-` directory; a directory with
+    /// no row): the check ends in a world at rest, and the steps it takes are
+    /// those of its program.
+    #[tokio::test]
+    async fn a_check_ends_in_a_world_at_rest() {
+        use velarx_lock_core::trace::{replay, start_record, take_record, Volume as Run};
+        use velarx_lock_core::volume::Pc;
+        let (svc, _dir) = service().await;
+        volume(&svc, "killed_removal").await;
+        volume(&svc, "killed_create").await;
+        volume(&svc, "whole").await;
+        // (the removal died between its move and the delete of its row)
+        fs::rename(
+            svc.volume_path("killed_removal"),
+            svc.volume_path(".dead-killed"),
+        )
+        .unwrap();
+        forget_row(&svc, "killed_create").await;
+        start_record();
+        svc.check(true).await.unwrap();
+        let steps = take_record();
+        assert_eq!(replay::<Run>(Pc::CheckStart, &steps).unwrap().pc, Pc::Done);
+        assert_eq!(entries(&svc), ["killed_create", "whole"]);
+        let rows: Vec<_> = svc
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.contains(&"killed_create".to_string()) && rows.contains(&"whole".to_string()));
+        clean(&svc).await;
     }
 
     /// A change of a volume holds the lock shared, and the check does not

@@ -18,7 +18,8 @@ use velarx_config::StorePaths;
 use velarx_content::pull::holds;
 use velarx_content::pull::staged::{PullState, Staging};
 use velarx_db::Database;
-use velarx_storage::StorageLock;
+use velarx_lock_core::store::{layer_verdict, Layer, Role as StoreRole};
+use velarx_storage::{StorageLock, StoreHeld};
 
 #[derive(Error, Debug)]
 pub enum GcError {
@@ -86,13 +87,14 @@ impl GcReport {
     }
 }
 
-/// The layers no image and no container uses (what a pull in progress pins
-/// is left out by the caller).
-/// A container keeps the layers it was made from even when its image
-/// was removed (`container_layers`).
-const UNREFERENCED_LAYERS: &str = "SELECT l.id, l.stream_size FROM layers l
-     WHERE NOT EXISTS (SELECT 1 FROM image_layers il WHERE il.layer_id = l.id)
-       AND NOT EXISTS (SELECT 1 FROM container_layers cl WHERE cl.layer_id = l.id)";
+/// Every layer of the store, with whether an image names it and whether a
+/// container keeps it (a container keeps the layers it was made from even
+/// when its image was removed: `container_layers`).  Which of them go is
+/// `layer_verdict`'s (with what a pull in progress pins).
+const LAYERS: &str = "SELECT l.id, l.stream_size,
+            EXISTS (SELECT 1 FROM image_layers il WHERE il.layer_id = l.id),
+            EXISTS (SELECT 1 FROM container_layers cl WHERE cl.layer_id = l.id)
+     FROM layers l";
 
 /// Forget a layer (`?1`, its key): its files, and the repositories of its
 /// blob when no other layer is of that blob (a layer of its TOC and one
@@ -198,28 +200,47 @@ impl GcService {
         Ok(pinned)
     }
 
+    /// The layers a collection removes, with the store held exclusive: those
+    /// `layer_verdict` says go, from what the rows say (no image names
+    /// them, no container keeps them) and what a pull in progress pins.
+    async fn free_layers(&self) -> GcResult<Vec<(String, i64)>> {
+        let rows: Vec<(String, i64, bool, bool)> = self
+            .db
+            .conn()
+            .call(|conn| {
+                let mut stmt = conn.prepare(LAYERS)?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            })
+            .await?;
+        let pinned = self.pinned_layers()?;
+        Ok(rows
+            .into_iter()
+            .filter(|(d, _, named, used)| {
+                let pinned = pinned.contains(d);
+                velarx_lock_core::traced!(saw_store(|s| {
+                    s.layer = Some(true);
+                    s.image = Some(*named);
+                    s.rows = Some(*used);
+                    s.pinned = Some(pinned);
+                }));
+                matches!(layer_verdict(true, *named, *used, pinned), Layer::Remove)
+            })
+            .map(|(d, size, _, _)| (d, size))
+            .collect())
+    }
+
     /// After images were removed: remove the layers no image uses and no
     /// pull pins, then the files only those layers had.  Waits for the
     /// pulls and commits in progress (the exclusive lock of the store).
     pub async fn release_unused_layers(&self) -> GcResult<GcReport> {
-        let _lock = StorageLock::exclusive(&self.lock_path).await?;
+        let _lock = StoreHeld::wait(&self.lock_path, StoreRole::Take).await?;
         let mut report = GcReport::default();
-        let layers: Vec<(String, i64)> = self
-            .db
-            .conn()
-            .call(|conn| {
-                let mut stmt = conn.prepare(UNREFERENCED_LAYERS)?;
-                let layers = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(layers)
-            })
-            .await?;
-        let pinned = self.pinned_layers()?;
-        let layers: Vec<(String, i64)> = layers
-            .into_iter()
-            .filter(|(d, _)| !pinned.contains(d))
-            .collect();
+        let layers = self.free_layers().await?;
         // (a layer a mount or a server uses stays; the others are held until
         // their rows and files are gone, so many at a time)
         for batch in self.unused_batches(layers) {
@@ -284,6 +305,7 @@ impl GcService {
             })
             .await?;
         for (digest, size) in &layers {
+            velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::RemoveLayer));
             debug!("Released the layer {}", digest);
             report.layers_removed += 1;
             report.add_layer_size(*size);
@@ -364,9 +386,9 @@ impl GcService {
     pub async fn collect(&self, options: GcOptions) -> GcResult<GcReport> {
         let mut report = GcReport::default();
         let lock = if options.wait {
-            Some(StorageLock::exclusive(&self.lock_path).await?)
+            Some(StoreHeld::wait(&self.lock_path, StoreRole::Take).await?)
         } else {
-            StorageLock::try_exclusive(&self.lock_path)?
+            StoreHeld::try_take(&self.lock_path, StoreRole::Take)?
         };
         let Some(_lock) = lock else {
             debug!("The store is in use: no garbage collection this time");
@@ -573,22 +595,7 @@ impl GcService {
     ) -> GcResult<HashSet<String>> {
         let mut would_go = HashSet::new();
         debug!("Collecting unreferenced layers");
-        let unreferenced: Vec<(String, i64)> = self
-            .db
-            .conn()
-            .call(|conn| {
-                let mut stmt = conn.prepare(UNREFERENCED_LAYERS)?;
-                let layers = stmt
-                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(layers)
-            })
-            .await?;
-        let pinned = self.pinned_layers()?;
-        let unreferenced: Vec<(String, i64)> = unreferenced
-            .into_iter()
-            .filter(|(d, _)| !pinned.contains(d))
-            .collect();
+        let unreferenced = self.free_layers().await?;
         // (a layer a mount or a server uses stays; the others are held until
         // their rows are gone, so many at a time)
         for batch in self.unused_batches(unreferenced) {
@@ -629,6 +636,7 @@ impl GcService {
                 continue;
             }
             for (digest, size) in &batch {
+                velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::RemoveLayer));
                 debug!("Removed unreferenced layer: {}", digest);
                 report.layers_removed += 1;
                 report.add_layer_size(*size);

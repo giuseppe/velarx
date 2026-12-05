@@ -187,6 +187,24 @@ struct WithRuntime {
 
 impl WithRuntime {
     async fn new(e: &super::common::Env, tmp: &std::path::Path) -> Self {
+        Self::with(e, tmp, Default::default()).await
+    }
+
+    /// The same, for an engine that holds the lock of the store (`store_lock`)
+    /// while it makes a container, as the daemon and the commands do.
+    async fn with_store_lock(e: &super::common::Env, tmp: &std::path::Path) -> Self {
+        let supervision = velarx_core::services::Supervision {
+            store_lock: Some(tmp.join("storage.lock")),
+            ..Default::default()
+        };
+        Self::with(e, tmp, supervision).await
+    }
+
+    async fn with(
+        e: &super::common::Env,
+        tmp: &std::path::Path,
+        supervision: velarx_core::services::Supervision,
+    ) -> Self {
         use std::sync::Arc;
         use velarx_core::services::{ContainerParts, ContainerService, VolumeService};
         use velarx_db::ImageRecord;
@@ -244,7 +262,8 @@ impl WithRuntime {
                 network: net,
                 volume_service: volumes.clone(),
             })
-            .unwrap(),
+            .unwrap()
+            .with_supervision(supervision),
         );
         Self {
             containers,
@@ -640,6 +659,120 @@ async fn test_the_steps_of_a_create_are_those_of_the_claim_program() {
     assert!(with.containers.bundle_dir(ID2).join("theirs").exists());
 }
 
+/// What a create does with the volumes it names follows the program of a
+/// create of `velarx-lock-core` that the Lean proofs are about (the store
+/// shared, the volumes shared from the volume to the row of the container):
+/// the record of its steps is replayed through `step`, for a volume that is
+/// there, one the create makes, and a directory with no row.
+///
+/// Where the shell differs on purpose, the replay maps it to the program:
+///
+/// - `create_with`, which makes a volume of a create, takes the volumes lock
+///   shared again while the create holds it: the nested hold is one step of
+///   no program (a shared lock is given while an exclusive one waits, so it
+///   waits for no one) and is left out of the record, the lock and the
+///   release of it;
+/// The shell looks at the row and the directory of a name (`look`) and
+/// decides with `ensure`, as the program does: a volume that is whole is
+/// used, one that is not there is made, and half of one (a directory no
+/// row names, a row with no directory) is refused at once, the locks let go
+/// and no row of a container written.  The record is replayed as it is.
+#[tokio::test]
+async fn test_the_steps_of_a_create_on_volumes_are_those_of_the_program() {
+    use velarx_lock_core::trace::{replay, start_record, take_record, Entry, Line, Volume};
+    use velarx_lock_core::volume::{Lock, Op, Pc};
+    use velarx_lock_core::Mode;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::with_store_lock(&e, tmp.path()).await;
+    let rootfs = tmp.path().join("rootfs");
+    std::fs::create_dir(&rootfs).unwrap();
+    let did = |op| Entry::Volume(Line::Did(op));
+    let (lock, unlock) = (
+        did(Op::Lock(Lock::Volumes, Mode::Shared)),
+        did(Op::Unlock(Lock::Volumes)),
+    );
+    // the record of the program, without the nested hold of `create_with`
+    let program_of = |mut record: Vec<Entry>| {
+        let locks: Vec<_> = (0..record.len()).filter(|i| record[*i] == lock).collect();
+        if let [_, inner] = locks[..] {
+            let release = record.iter().position(|e| *e == unlock).unwrap();
+            record.remove(release);
+            record.remove(inner);
+        }
+        record
+    };
+    let end = |record: Vec<Entry>| {
+        let record = program_of(record);
+        replay::<Volume>(Pc::CreateStart, &record)
+            .map(|r| r.pc)
+            .map_err(|e| format!("{e:?}: {record:?}"))
+    };
+
+    // a volume that is there (the API resolved it before the create)
+    let mount = volume_mount(&with).await;
+    start_record();
+    with.containers
+        .create(create_on_volume(&rootfs, mount))
+        .await
+        .unwrap();
+    let record = take_record();
+    assert_eq!(end(record.clone()), Ok(Pc::Done));
+    assert!(record.contains(&did(Op::InsertUser)));
+
+    // a volume the create makes (given to the user the container runs as,
+    // which a test that is not root can do for its own)
+    let own = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(tmp.path()).unwrap());
+    let group = std::os::unix::fs::MetadataExt::gid(&std::fs::metadata(tmp.path()).unwrap());
+    start_record();
+    let req = velarx_wire::request::CreateContainerRequest {
+        volumes: vec!["fresh:/x".into()],
+        user: format!("{own}:{group}"),
+        ..create_with_id(&rootfs, NRI_ID)
+    };
+    with.containers.create(req).await.unwrap();
+    let record = take_record();
+    assert_eq!(end(record.clone()), Ok(Pc::Done));
+    assert!(record.contains(&did(Op::MakeDir)) && record.contains(&did(Op::StoreRow)));
+    assert!(record.contains(&did(Op::InsertUser)));
+
+    // a directory no row names: the create is refused, with nothing written
+    std::fs::create_dir(tmp.path().join("volumes/orphan")).unwrap();
+    start_record();
+    let req = velarx_wire::request::CreateContainerRequest {
+        volumes: vec!["orphan:/x".into()],
+        ..create_with_id(&rootfs, &NRI_ID.replace('a', "b"))
+    };
+    with.containers.create(req).await.unwrap_err();
+    let record = take_record();
+    assert_eq!(end(record.clone()), Ok(Pc::Done));
+    assert!(!record.contains(&did(Op::InsertUser)));
+
+    // a row no directory has (what a remover that died leaves): refused as
+    // well, as `ensure` says, and the row stays for the check
+    with.volumes
+        .create(
+            "stale",
+            velarx_core::services::VolumeDriver::Local,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(tmp.path().join("volumes/stale")).unwrap();
+    start_record();
+    let req = velarx_wire::request::CreateContainerRequest {
+        volumes: vec!["stale:/x".into()],
+        ..create_with_id(&rootfs, &NRI_ID.replace('a', "c"))
+    };
+    with.containers.create(req).await.unwrap_err();
+    let record = take_record();
+    assert_eq!(end(record.clone()), Ok(Pc::Done));
+    assert!(!record.contains(&did(Op::InsertUser)));
+    assert!(with.volumes.get("stale").await.is_ok());
+}
+
 /// A request resolves its volumes before the create locks them, as the
 /// podman API does: a volume renamed in between is not found, and no
 /// container names it (an overlay volume as well, which is mounted from
@@ -851,6 +984,103 @@ async fn test_the_service_does_not_take_a_container_a_starter_is_starting() {
         e.db.get_container(&id).await.unwrap().state,
         RecordState::Running
     );
+}
+
+/// What a starter did to the row of its container while the service waited
+/// for the lock of the start.
+enum Meanwhile {
+    Nothing,
+    Started,
+    Removed,
+}
+
+/// What happens to a container whose monitor waits to start it, between the
+/// moment the service that starts holds the lock of its start and reads its
+/// row: the record of the steps of the service is replayed through the
+/// program of the start lock of `velarx-lock-core` (the adopter, from its
+/// first step to its end).  The starter is not replayed: a start needs a
+/// monitor, a runtime and a network (the bats tests).
+async fn adoption_record(
+    meanwhile: Meanwhile,
+) -> (
+    Vec<velarx_lock_core::trace::Entry>,
+    Option<velarx_db::RecordState>,
+    bool,
+) {
+    use velarx_db::RecordState;
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let mut fx = super::monitor_common::Fixture::new("sleep 60");
+    let id = fx.config.id.clone();
+    fx.run_dir = tmp.path().join("state/mon").join(&id);
+    std::fs::create_dir_all(&fx.run_dir).unwrap();
+    let _monitor = fx.start_monitor();
+    e.db.insert_container(&with.record(&id, RecordState::Created))
+        .await
+        .unwrap();
+
+    // (the lock of the start is held by a starter until the row is as the
+    // test wants it: the service waits for it)
+    let starter = with.containers.change_lock(&id).await.unwrap();
+    velarx_lock_core::trace::start_record();
+    let service = with.containers.clone();
+    let adopting = tokio::spawn(async move { service.adopt_containers().await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    match meanwhile {
+        Meanwhile::Nothing => {}
+        Meanwhile::Started => {
+            e.db.update_container_state(&id, RecordState::Running, Some(1), None, None, None)
+                .await
+                .unwrap()
+        }
+        Meanwhile::Removed => e.db.delete_container(&id).await.unwrap(),
+    }
+    drop(starter);
+    adopting.await.unwrap().unwrap();
+    let record = velarx_lock_core::trace::take_record();
+    let state = e.db.get_container(&id).await.ok().map(|c| c.state);
+    let lives = velarx_wire::monitor::client::status(&fx.run_dir).is_ok();
+    (record, state, lives)
+}
+
+/// The service that starts, finding a container made and not started,
+/// takes the start lock, reads the row, and ends the monitor only when the
+/// row still says `created`: its steps are those of the adopter.
+#[tokio::test]
+async fn test_the_steps_of_an_adoption_are_those_of_the_start_lock_program() {
+    use velarx_db::RecordState;
+    use velarx_lock_core::start::{Op, Pc};
+    use velarx_lock_core::trace::{replay, Entry, Line, Start};
+
+    // (the row is still `created`: the starter went away; the monitor ends)
+    let (record, state, lives) = adoption_record(Meanwhile::Nothing).await;
+    assert_eq!(state, Some(RecordState::Stopped));
+    assert!(!lives);
+    assert_eq!(
+        replay::<Start>(Pc::AdopterStart, &record).unwrap().pc,
+        Pc::Done,
+        "{record:?}"
+    );
+    assert!(record.contains(&Entry::Start(Line::Did(Op::EndMonitor))));
+
+    // (the starter did start it: the monitor is left alone; or it failed
+    // and removed the container: nothing is left to look after)
+    for (meanwhile, state) in [
+        (Meanwhile::Started, Some(RecordState::Running)),
+        (Meanwhile::Removed, None),
+    ] {
+        let (record, now, lives) = adoption_record(meanwhile).await;
+        assert_eq!(now, state);
+        assert!(lives);
+        assert_eq!(
+            replay::<Start>(Pc::AdopterStart, &record).unwrap().pc,
+            Pc::Done,
+            "{record:?}"
+        );
+        assert!(!record.contains(&Entry::Start(Line::Did(Op::EndMonitor))));
+    }
 }
 
 /// A create that finds its id taken (the bundle of the other create with

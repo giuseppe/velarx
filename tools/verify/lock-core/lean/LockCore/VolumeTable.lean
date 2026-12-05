@@ -19,7 +19,7 @@ def Hold.ofMode : Mode → Hold
 theorem step_returns (pc : volume.Pc) (obs : volume.Obs) : ∃ r, volume.step pc obs = ok r := by
   rcases obs with ⟨row, dir, users⟩
   cases pc <;> (try (rename_i s; cases s)) <;> cases row <;> cases dir <;> cases users <;>
-    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, volume.collection_mode]
+    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, store.store_mode]
 
 /-- A lock is taken by an actor that does not hold it, and the actor holds it in the mode asked,
 nothing else changes. -/
@@ -43,7 +43,7 @@ theorem held_is_taken (pc : volume.Pc) (obs : volume.Obs) (r : volume.Step)
     TakesWhatItAsks pc r ∧ LetsGoWhatItUnlocks pc r ∧ KeepsTheRest pc r := by
   rcases obs with ⟨row, dir, users⟩
   cases pc <;> (try (rename_i s; cases s)) <;> cases row <;> cases dir <;> cases users <;>
-    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, volume.collection_mode] at h <;>
+    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, store.store_mode] at h <;>
     subst h <;>
     simp [TakesWhatItAsks, LetsGoWhatItUnlocks, KeepsTheRest, holds, volume.held, Hold.ofMode] <;>
     (try intro l) <;> (try cases l) <;> simp
@@ -55,7 +55,7 @@ theorem lock_order (pc : volume.Pc) (obs : volume.Obs) (r : volume.Step)
     holds pc l = Hold.No ∧ holds pc volume.Lock.Volumes = Hold.No := by
   rcases obs with ⟨row, dir, users⟩
   cases pc <;> (try (rename_i s; cases s)) <;> cases row <;> cases dir <;> cases users <;>
-    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, volume.collection_mode] at h <;>
+    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, store.store_mode] at h <;>
     subst h <;> simp at hl <;> (try obtain ⟨rfl, rfl⟩ := hl) <;> simp [holds, volume.held]
 
 /-- Who changes the world: the directory, the row and the container row only under the volumes
@@ -68,7 +68,7 @@ theorem changes_need_the_lock (pc : volume.Pc) (obs : volume.Obs) (r : volume.St
       holds pc volume.Lock.Volumes = Hold.Exclusive) := by
   rcases obs with ⟨row, dir, users⟩
   cases pc <;> (try (rename_i s; cases s)) <;> cases row <;> cases dir <;> cases users <;>
-    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, volume.collection_mode] at h <;>
+    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, store.store_mode] at h <;>
     subst h <;> simp [holds, volume.held]
 
 /-- A tree is deleted with no lock of the volumes held. -/
@@ -77,7 +77,7 @@ theorem tree_without_lock (pc : volume.Pc) (obs : volume.Obs) (r : volume.Step)
     holds pc volume.Lock.Volumes = Hold.No := by
   rcases obs with ⟨row, dir, users⟩
   cases pc <;> (try (rename_i s; cases s)) <;> cases row <;> cases dir <;> cases users <;>
-    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, volume.collection_mode] at h <;>
+    simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, store.store_mode] at h <;>
     subst h <;> simp [holds, volume.held] at hop ⊢
 
 end LockCore.Volume

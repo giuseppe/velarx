@@ -29,6 +29,20 @@ structure W where
 /-- What an actor sees of the world. -/
 def W.obs (w : W) : volume.Obs := { row := w.row, dir := w.dir, users := w.users }
 
+/-- What the check of the volumes does to a name: the row is written or deleted as
+`volume::repair` says of what the check finds (a directory with no row, a row with no directory),
+and every `.dead-` directory goes (`repair` of a `.dead-` entry).  The directory and the
+container rows are not touched. -/
+def W.check (w : W) : W :=
+  { w with
+    row := match (volume.repair w.row w.dir false).match with
+      | MatchResult.ok volume.Repair.WriteRow => true
+      | MatchResult.ok volume.Repair.DropRow => false
+      | _ => w.row
+    dead := match (volume.repair false false true).match with
+      | MatchResult.ok volume.Repair.RemoveDead => 0
+      | _ => w.dead }
+
 /-- What a step does to the world (locks are not part of it). -/
 def W.apply : volume.Op → W → W
   | volume.Op.Nop, w => w
@@ -37,9 +51,10 @@ def W.apply : volume.Op → W → W
   | volume.Op.MakeDir, w => { w with dir := true }
   | volume.Op.StoreRow, w => { w with row := true }
   | volume.Op.InsertUser, w => { w with users := true }
-  | volume.Op.MoveAway, w => { w with dir := false, dead := w.dead + 1 }
+  | volume.Op.MoveAway, w => { w with dir := false, dead := if w.dir then w.dead + 1 else w.dead }
   | volume.Op.DeleteRow, w => { w with row := false }
   | volume.Op.DeleteTree, w => { w with dead := w.dead - 1 }
+  | volume.Op.Check, w => w.check
 
 /-- What an actor at `pc` holds of the lock `l`, as `volume::held` says. -/
 def holds (pc : volume.Pc) (l : volume.Lock) : Hold :=
@@ -74,7 +89,7 @@ inductive Move {n : Nat} : G n → G n → Prop where
 /-- Where an actor starts. -/
 def AtStart : volume.Pc → Prop
   | volume.Pc.CreateStart | volume.Pc.VolumeStart | volume.Pc.RemoveStart
-  | volume.Pc.SettleStart | volume.Pc.GcStart => True
+  | volume.Pc.SettleStart | volume.Pc.GcStart | volume.Pc.CheckStart => True
   | _ => False
 
 /-- The world a run starts in: a volume has its directory and its row or neither, and a container

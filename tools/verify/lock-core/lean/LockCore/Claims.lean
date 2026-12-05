@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the proof of each claim of Spec.lean, from the invariants of the protocols
--- (VolumeInv.lean, StartInv.lean, ClaimInv.lean, LeaseInv.lean) and the facts about one step
--- (VolumeTable.lean).
+-- (VolumeInv.lean, StartInv.lean, ClaimInv.lean, LeaseInv.lean, StoreInv.lean) and the facts about
+-- one step (VolumeTable.lean, StoreTable.lean).
 -- Why it is needed: Theorems.lean ties each claim to its proof.
 -- Read before this file: Spec.lean.
 import LockCore.Spec
@@ -9,14 +9,12 @@ import LockCore.VolumeInv
 import LockCore.StartInv
 import LockCore.ClaimInv
 import LockCore.LeaseInv
+import LockCore.StoreInv
 open Aeneas Aeneas.Std Result velarx_lock_core
 namespace LockCore
 
 theorem the_mode_of_a_volume_operation : TheModeOfAVolumeOperation := by
   simp [TheModeOfAVolumeOperation, volume.volumes_mode]
-
-theorem the_mode_of_a_collection : TheModeOfACollection := by
-  simp [TheModeOfACollection, volume.collection_mode]
 
 theorem the_ensure_of_a_volume_name : TheEnsureOfAVolumeName := by
   intro row dir
@@ -91,6 +89,102 @@ theorem no_directory_without_a_row_at_rest : NoDirectoryWithoutARowAtRest := by
 
 theorem no_deadlock : NoDeadlock :=
   fun _ g _ => Volume.no_deadlock g
+
+theorem the_repair_of_the_check : TheRepairOfTheCheck := by
+  constructor
+  · intro row dir
+    cases row <;> cases dir <;> simp [volume.repair]
+  · intro row dir
+    simp [volume.repair]
+
+theorem the_check_ends_at_rest : TheCheckEndsAtRest := by
+  intro w
+  obtain ⟨hr, hd, _, hdead⟩ := Volume.check_rests w
+  exact ⟨by rw [hr, hd], hdead⟩
+
+theorem the_check_removes_no_directory : TheCheckRemovesNoDirectory := by
+  intro w
+  obtain ⟨hr, hd, hu, _⟩ := Volume.check_rests w
+  exact ⟨hd, hu, fun h => by rw [hr, h]⟩
+
+theorem the_check_holds_the_volumes_exclusive : TheCheckHoldsTheVolumesExclusive := by
+  intro pc obs r h hop
+  rw [(Volume.shape pc obs.row obs.dir obs.users r h).check_pc hop]
+  simp [Volume.holds, volume.held]
+
+theorem the_check_runs_alone : TheCheckRunsAlone := by
+  intro n g h i hi hpc j hij
+  have hx : g.holds i volume.Lock.Volumes = Hold.Exclusive := by
+    simp [Crash.F.holds, hi, hpc, Volume.holds, volume.held]
+  exact (Crash.reach_inv h).excl i j (Ne.symm hij) _ hx
+
+theorem a_death_changes_nothing_but_its_locks : ADeathChangesNothingButItsLocks := by
+  intro n g i
+  refine ⟨rfl, rfl, rfl, fun l => ?_, fun j hj l => ?_⟩
+  · simp [Crash.F.holds, Crash.F.kill]
+  · simp [Crash.F.holds, Crash.F.kill, hj]
+
+theorem the_dead_hold_no_lock : TheDeadHoldNoLock := by
+  intro n g _ i hd l
+  simp [Crash.F.holds, hd]
+
+theorem exclusive_excludes_after_deaths : ExclusiveExcludesAfterDeaths :=
+  fun _ _ h i j hij l hl => (Crash.reach_inv h).excl i j hij l hl
+
+theorem no_deadlock_with_the_dead : NoDeadlockWithTheDead :=
+  fun _ g _ => Crash.no_deadlock g
+
+theorem a_create_keeps_its_mount_source_after_deaths : ACreateKeepsItsMountSourceAfterDeaths :=
+  fun _ _ h i hi hh => (Crash.reach_inv h).holding i hi hh
+
+theorem a_container_row_keeps_its_volume_after_deaths : AContainerRowKeepsItsVolumeAfterDeaths :=
+  fun _ _ h a hu => (Crash.reach_inv h).mounted a hu
+
+theorem what_deaths_leave : WhatDeathsLeave := by
+  intro n g h hall a
+  have hI := Crash.reach_inv h
+  cases hr : (g.ws a).row <;> cases hd : (g.ws a).dir
+  · left; rfl
+  · right; left
+    obtain ⟨i, hi, hin⟩ := hI.dir_only a hd hr
+    refine ⟨rfl, rfl, i, ?_, hi, hin⟩
+    rcases hall i with h' | h'
+    · exact h'
+    · rw [h'] at hi; simp [Volume.Made] at hi
+  · right; right
+    obtain ⟨i, hi, hin⟩ := hI.row_only a hr hd
+    refine ⟨rfl, rfl, i, ?_, hi, hin⟩
+    rcases hall i with h' | h'
+    · exact h'
+    · rw [h'] at hi; simp [Volume.Moved] at hi
+  · left; rfl
+
+theorem no_directory_without_a_row_at_rest_on_every_name : NoDirectoryWithoutARowAtRestOnEveryName := by
+  intro n g h _ hrest a
+  have hI := Crash.reach_inv h
+  cases hr : (g.ws a).row <;> cases hd : (g.ws a).dir
+  · rfl
+  · obtain ⟨i, hi, _⟩ := hI.dir_only a hd hr
+    have := (Volume.holds_of_pc (g.pc i)).1 hi
+    rw [hrest i] at this
+    exact absurd this (by simp)
+  · obtain ⟨i, hi, _⟩ := hI.row_only a hr hd
+    have := (Volume.holds_of_pc (g.pc i)).2.2.1 hi
+    rw [hrest i] at this
+    exact absurd this (by simp)
+  · rfl
+
+theorem the_other_names_stay_as_they_were : TheOtherNamesStayAsTheyWere := by
+  intro n g i r _ hop a ha
+  show g.apply i r.op a = g.ws a
+  cases hop' : r.op <;> simp_all [Crash.F.apply]
+
+theorem the_locks_stay_to_the_next_name : TheLocksStayToTheNextName := by
+  intro n g i s b hal hpc
+  refine ⟨fun l => ?_, rfl, by simp [Crash.F.goNext], by simp [Crash.F.goNext]⟩
+  simp only [Crash.F.holds, Crash.F.goNext, hal]
+  simp only [ite_true, ite_false, Bool.false_eq_true]
+  rcases hpc with h | h <;> rw [h] <;> cases l <;> simp [Volume.holds, volume.held]
 
 theorem the_start_lock_is_exclusive : TheStartLockIsExclusive :=
   fun _ _ h i j hij hi => (Start.reach_inv h).excl i j hij hi
@@ -256,5 +350,115 @@ theorem the_sweep_never_removes_a_leased_staging : TheSweepNeverRemovesALeasedSt
   have h2 := (hI.leased j hj).2
   rw [h1] at h2
   exact hI.excl i j hij ((Lease.locked_of _).2 hi) ((Lease.locked_of _).1 hj) (Option.some.inj h2)
+
+/-! ## The store -/
+
+theorem the_mode_of_the_store : TheModeOfTheStore := by
+  simp [TheModeOfTheStore, store.store_mode]
+
+theorem the_pull_finds_only_a_whole_image : ThePullFindsOnlyAWholeImage := by
+  intro image layers
+  cases image <;> cases layers <;> simp [store.pull_finds]
+
+theorem the_verdict_of_a_layer : TheVerdictOfALayer := by
+  intro a b c d
+  cases a <;> cases b <;> cases c <;> cases d <;> simp [store.layer_verdict]
+
+theorem the_verdict_of_an_image : TheVerdictOfAnImage := by
+  intro present used
+  cases present <;> cases used <;> simp [store.image_verdict]
+
+theorem the_verdict_of_a_create : TheVerdictOfACreate := by
+  intro image
+  cases image <;> simp [store.create_verdict]
+
+theorem the_sweep_removes_only_what_no_row_names : TheSweepRemovesOnlyWhatNoRowNames := by
+  intro row
+  cases row <;> simp [store.orphan_goes]
+
+theorem the_store_locks_held_are_the_locks_taken : TheStoreLocksHeldAreTheLocksTaken :=
+  fun pc obs r h =>
+    let ⟨a, b, c, d⟩ := Store.held_is_taken pc obs r h
+    ⟨a, b, c, d⟩
+
+theorem the_store_locks_are_taken_in_order : TheStoreLocksAreTakenInOrder :=
+  fun _ _ _ _ _ h hl => Store.lock_order _ _ _ h _ _ hl
+
+theorem the_store_changes_only_under_its_lock : TheStoreChangesOnlyUnderItsLock :=
+  fun pc obs r h => Store.changes_need_the_lock pc obs r h
+
+theorem the_store_no_actor_ends_holding : TheStoreNoActorEndsHolding :=
+  fun l => Store.holds_done l
+
+theorem the_store_excludes : TheStoreExcludes :=
+  fun _ _ h i j hij l hl => (Store.reach_inv h).excl i j hij l hl
+
+theorem a_collection_excludes_what_relies : ACollectionExcludesWhatRelies := by
+  intro n g h i hi j hij
+  have hx := (Store.holds_of_pc (g.pc i)).2.2.2.2.2 hi
+  exact (Store.reach_inv h).excl i j (Ne.symm hij) _ hx
+
+theorem a_collection_removes_only_a_free_layer : ACollectionRemovesOnlyAFreeLayer :=
+  fun _ _ h i hi => (Store.reach_inv h).removing i hi
+
+theorem only_a_collection_removes_a_layer : OnlyACollectionRemovesALayer :=
+  fun pc obs r h hop => (Store.shape pc obs r h).remove_layer hop
+
+theorem an_image_goes_only_when_no_container_uses_it : AnImageGoesOnlyWhenNoContainerUsesIt := by
+  intro n g h i r hs hop
+  have hsh := (Store.shape _ _ _ hs).delete_image hop
+  refine ⟨hsh.1, ?_⟩
+  exact (Store.rows_false g.w).1 hsh.2
+
+theorem an_image_keeps_its_layer : AnImageKeepsItsLayer :=
+  fun _ _ h => (Store.reach_inv h).layer_of_image
+
+theorem a_container_row_keeps_its_image : AContainerRowKeepsItsImage := by
+  intro n g h j hj
+  have hI := Store.reach_inv h
+  exact ⟨hI.image_of_row j hj, hI.layer_of_image (hI.image_of_row j hj)⟩
+
+theorem a_create_keeps_its_image : ACreateKeepsItsImage := by
+  intro n g h i
+  have hI := Store.reach_inv h
+  refine ⟨fun hb => ?_, hI.rowed i⟩
+  have := hI.bundled i hb
+  exact ⟨this.1, hI.layer_of_image this.1, this.2⟩
+
+theorem the_sweep_takes_no_bundle_of_a_create : TheSweepTakesNoBundleOfACreate := by
+  intro n g h i r hs hop j hij
+  have hC := (Store.changes_need_the_lock _ _ _ hs).2 (Or.inr (Or.inr hop))
+  exact (Store.reach_inv h).excl i j (Ne.symm hij) _ hC
+
+theorem a_pull_finding_is_kept_while_it_adds_names : APullFindingIsKeptWhileItAddsNames :=
+  fun _ _ h j hj => (Store.reach_inv h).naming j hj
+
+theorem a_pin_keeps_a_layer_the_pull_found : APinKeepsALayerThePullFound :=
+  fun _ _ h j hj => (Store.reach_inv h).found_keeps j hj
+
+theorem a_pull_keeps_its_image_until_it_lets_go : APullKeepsItsImageUntilItLetsGo := by
+  intro n g h j hj
+  have hI := Store.reach_inv h
+  exact ⟨hI.recorded j hj, hI.layer_of_image (hI.recorded j hj)⟩
+
+theorem a_finished_actor_has_no_pin : AFinishedActorHasNoPin := by
+  intro n g h j hj
+  have hI := Store.reach_inv h
+  have := hI.pin_is_pinning j
+  cases hp : g.w.pin j
+  · rfl
+  · rw [hp] at this
+    have := this.1 rfl
+    rw [hj] at this
+    simp [Store.Pinning] at this
+
+theorem a_staging_is_removed_only_under_its_lease : AStagingIsRemovedOnlyUnderItsLease := by
+  intro n g h i hi
+  have hx : Store.holds (g.pc i) store.Lock.Lease = Hold.Exclusive := by
+    rw [hi]; simp [Store.holds, store.held]
+  exact ⟨hx, fun j hij => (Store.reach_inv h).excl i j (Ne.symm hij) _ hx⟩
+
+theorem the_store_has_no_deadlock : TheStoreHasNoDeadlock :=
+  fun _ g _ => Store.no_deadlock g
 
 end LockCore

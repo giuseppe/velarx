@@ -30,6 +30,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
+use velarx_lock_core::store::{orphan_goes, Role as StoreRole};
 use velarx_runtime::settle::{self, mounts};
 
 /// The names in `dir` that are the id of a container, or `<id>.json` of
@@ -62,7 +63,7 @@ impl ContainerService {
         // and calls it, or a command that waits for the boot lock; what is
         // left stays for the next boot or start of the service)
         let _store = match &self.supervision.store_lock {
-            Some(path) => match velarx_storage::StorageLock::try_exclusive(path)? {
+            Some(path) => match velarx_storage::StoreHeld::try_take(path, StoreRole::Take)? {
                 Some(lock) => Some(lock),
                 None => {
                     debug!("The store is in use: what no container record names is left for now");
@@ -94,7 +95,7 @@ impl ContainerService {
         .await?;
         let unowned: Vec<String> = unowned
             .into_iter()
-            .filter(|id| !known.contains(id))
+            .filter(|id| orphan_goes(known.contains(id)))
             .collect();
         if unowned.is_empty() {
             return Ok(0);

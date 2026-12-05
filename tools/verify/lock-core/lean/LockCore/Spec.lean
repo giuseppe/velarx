@@ -23,11 +23,29 @@
 -- the other steps are noted next to the call that makes them.  The tests, by program:
 --   - volume `VolumeStart`: `VolumeService::create` (services/volume.rs), made and refused;
 --     `RemoveStart`: `remove` (removed, refused for a user, refused as absent; `rm -f` looks at no
---     user, so the replay of it is refused as a decision on what was not looked at);
---     `SettleStart`: `prepare` and `finish` of settle/remove.rs, one anonymous volume, no `--rmi`
---     (a test pins what `--rmi` notes: the shared hold let go, the exclusive one taken);
+--     user, so the replay of it is refused as a decision on what was not looked at) and `prune`
+--     (one run of the program for each volume it looks at, the one a container uses refused);
+--     `SettleStart`: `prepare` and `finish` of settle/remove.rs, one anonymous volume; with `--rmi`
+--     the record is a `SettleStart` run (the store let go when the files are gone) and then a
+--     `GcStart` run (the store taken exclusive for the image rows), the two one after the other;
+--     `CreateStart`: `create` of a container (container/create.rs, mounts.rs, `resolve_mount_new`)
+--     on a volume that is there, on one it makes, and on a directory no row names (refused, the
+--     create fails in `mount` and writes no row); tests/integration/container_tests.rs.  The
+--     shell differs from the program on purpose in two places, and the test maps them: the
+--     second shared hold of the volumes lock that `create_with` takes inside the create's own
+--     is no step of the program (the test drops it, with its release, from the record), and the
+--     directory with no row is refused later, in `mount`, not at once (the program has the
+--     refusal at the look at the name; both end with the locks let go and no row written);
+--   - start lock `AdopterStart`: `adopt` of lifecycle/adopt.rs, for a container whose row still
+--     says `created` (the monitor is ended, the row says `stopped`), one that its starter
+--     started, and one its starter removed (tests/integration/container_tests.rs);
 --   - lease `PullerStart`: `lease_stem_if` and the drop of the lease; `SweeperStart`: `sweep`, for a
 --     layer leased by another, one a pull pins, and one nobody holds (content, staged_fetch.rs);
+--   - store `RmStart`: `ImageService::remove` with the release of its layers (`release_unused_layers`:
+--     the layer is looked at once and removed; the replay of a release of several layers is not
+--     claimed); `PullStart`: `already_stored`, for an image stored (its names added) and one not
+--     there (services/image/pull.rs); every door of the store lock (`StoreHeld`: the lock, the try,
+--     the release) is noted for every shell that takes it;
 --   - claim `Start`: `create` with a free id (ends `Committed`) and with a bundle that is there
 --     (ends `Refused`, nothing of the bundle touched); tests/integration/container_tests.rs.
 -- What a test does not see: the other actors (the notes are of one thread, one actor at a time: not
@@ -59,12 +77,43 @@
 --   create takes the volumes lock shared a second time in `create_with` (`flock` gives a shared
 --   lock while an exclusive one waits, so it waits for no one); it does not refuse a directory
 --   with no row at once (`AlreadyExists` of `create_with`) but looks the row up again in `mount`,
---   which fails while there is none.
+--   which fails while there is none (the test of a create maps both: see the tests above).  NOT the same: for a row with no directory (what a death
+--   of a remover leaves) the program refuses (`ensure`), and the shell does not look for the
+--   directory (`mount` reads the row only); the create goes on and what the container finds at
+--   the mount source is not claimed.  `ensure` is the function the program calls; no shell does.
+--   check (volcheck.rs `check`, `scan`): the check holds the volumes lock exclusive (and nothing
+--   else) from before it looks to after its repairs, and takes `repair` of what it finds: a
+--   directory with its data and no row gets its row, a row with no directory is deleted, a
+--   `.dead-` directory is removed with its data; it removes no directory of a name.
 --   adopt (lifecycle/adopt.rs `adopt`, lifecycle/start.rs `start`):
 --   - the starter holds the start lock from its read of the row to its write of `running` or
 --     the removal of the container; the service holds it from its read of the row to the end of
 --     the monitor and the write of `stopped`, and decides with `adopt_verdict` of the row it read
 --     once it holds the lock.
+--   store (storage/src/lock.rs `StoreHeld`, services/image.rs `remove_checked`, gc.rs, unowned.rs,
+--   image/pull.rs, settle/remove.rs):
+--   - what adds to the store or relies on what it has (a pull from its look to its begin, and again
+--     from the commit of its layers to the record of its image; a create for its whole length; a
+--     settle) holds it SHARED, and what takes away (a collection, `release_unused_layers`, the
+--     removal of an image, the sweep of unowned files, `sweep_layer_files`) EXCLUSIVE: the mode is
+--     `store_mode`;
+--   - the removal of an image asks whether a container uses it AFTER it holds the lock
+--     (`image_verdict`), and so does the `--rmi` of a settle (it is one transaction under the
+--     exclusive lock); a collection decides a layer with `layer_verdict`, from the rows (image,
+--     container) and what a pull in flight pins;
+--   - a pull drops its hold (the pin) before the store lock it holds from the commit of its layers,
+--     and records its image before it drops the pin; it takes the lease of its layers before the
+--     store; the collection takes a lease only with a try, while it holds the store
+--     (`remove_layer_unless_leased`);
+--   - the sweep of unowned files tries the store and never waits for it, and the create holds the
+--     store from its bundle to its row.
+--   Where the shell differs from the program: a collection removes the staging of every layer, not
+--   of one, and removes layers in batches; the program has one of each (the claims are about one
+--   layer, the others are the same).  The first look of a pull and its second (the one under which
+--   it pins) are two holds, as in the program.  A pull found staged (a lazy pull) and the images of
+--   a read-only store are not in the world.  NOT kept: a create reads its image with
+--   `image_for_create`, which also finds an image being pulled (staged) and may complete it: the
+--   create's look is `create_verdict`'s only for an image with a row.
 --   claim (container/create.rs): the bundle is made with `mkdir` (not `create_dir_all`); the
 --   create that finds it made removes nothing of the bundle; the rollback of a create that owns
 --   the bundle removes the bundle, never another; the row is one insert whose unique indexes
@@ -78,8 +127,10 @@
 --   the program removes the staging and the lease file in one step, the shell in several.
 --
 -- Index.  What each claim is about:
---   Functions the shells call   TheModeOfAVolumeOperation, TheModeOfACollection,
---                               TheVerdictOfAVolumeToTakeAway, TheEnsureOfAVolumeName,
+--   Functions the shells call   TheModeOfAVolumeOperation, TheModeOfTheStore,
+--                               ThePullFindsOnlyAWholeImage, TheVerdictOfALayer,
+--                               TheVerdictOfAnImage, TheVerdictOfACreate,
+--                               TheSweepRemovesOnlyWhatNoRowNames, TheVerdictOfAVolumeToTakeAway, TheEnsureOfAVolumeName,
 --                               TheVerdictOfAnAdoption, TheCheckOfALease,
 --                               TheSweepRemovesOnlyWhatItLeases
 --   The rule of the unique      TheVerdictOfAnInsert (the database decides in the real code;
@@ -90,6 +141,24 @@
 --                               ADirectoryIsMadeOnlyWhereNoneIs, ACreateKeepsItsMountSource,
 --                               AContainerRowKeepsItsVolume, NoDirectoryWithoutARowAtRest,
 --                               NoDeadlock
+--   Store                       TheStoreLocksHeldAreTheLocksTaken, TheStoreLocksAreTakenInOrder,
+--                               TheStoreChangesOnlyUnderItsLock, TheStoreNoActorEndsHolding,
+--                               TheStoreExcludes, ACollectionExcludesWhatRelies,
+--                               ACollectionRemovesOnlyAFreeLayer, OnlyACollectionRemovesALayer,
+--                               AnImageGoesOnlyWhenNoContainerUsesIt, AnImageKeepsItsLayer,
+--                               AContainerRowKeepsItsImage, ACreateKeepsItsImage,
+--                               TheSweepTakesNoBundleOfACreate,
+--                               APullFindingIsKeptWhileItAddsNames, APinKeepsALayerThePullFound,
+--                               APullKeepsItsImageUntilItLetsGo, AFinishedActorHasNoPin,
+--                               AStagingIsRemovedOnlyUnderItsLease, TheStoreHasNoDeadlock
+--   Deaths, the check and       TheRepairOfTheCheck, TheCheckEndsAtRest,
+--   several names               TheCheckRemovesNoDirectory, TheCheckHoldsTheVolumesExclusive,
+--                               TheCheckRunsAlone, ADeathChangesNothingButItsLocks,
+--                               TheDeadHoldNoLock, ExclusiveExcludesAfterDeaths,
+--                               NoDeadlockWithTheDead, ACreateKeepsItsMountSourceAfterDeaths,
+--                               AContainerRowKeepsItsVolumeAfterDeaths, WhatDeathsLeave,
+--                               NoDirectoryWithoutARowAtRestOnEveryName,
+--                               TheOtherNamesStayAsTheyWere, TheLocksStayToTheNextName
 --   Start lock                  TheStartLockIsExclusive, TheStartLockIsHeldFromLockToUnlock,
 --                               AnAdopterEndsOnlyAloneOnACreatedRow,
 --                               AStarterKeepsItsMonitor, ARemovedRowStaysRemoved
@@ -104,29 +173,67 @@
 --
 -- Not claimed (the biggest gap first):
 --   - that the shells run the programs: the list above is what each must keep.  The tests above
---     replay the steps of the shells listed there; NOT replayed, so by reading only: the start
---     lock (the starter `start`, and `adopt`: it is reached with a live monitor only), the
---     volume steps of a container create (the second shared hold of `create_with`, the late
---     refusal in `mount`), the refusal of the row of a create by the unique indexes and the
---     removal of its bundle (it takes two creates at once), the `--rmi` of a settle, a collection
---     (no shell takes `collection_mode`), `volume rm -f`, `prune` as its own program, and the
---     removers of a staging other than the sweep;
---   - the world is ONE volume name, ONE container, ONE staging and ONE set of creates: what two
---     names share (the store lock, the volumes directory) is the locks only; that actors on
---     other names do not disturb these is not claimed;
---   - failures: an I/O error in the middle of a program (the rollbacks of a create that fails
---     after its directory, the move back of a directory when the row cannot be deleted, a crash)
---     is not a step; the check that removes the `.dead-` trees and the orphans after a crash
---     (volcheck) and `volume rename`, `volume rm -f`, the restart of a stopped container,
---     the removal of a container (`rm`), and the forced removal of an image are not programs; nor is
---     the `--rmi` of a settle (it lets the shared store go and takes it exclusive
---     for the image rows alone: the model keeps the settle shared to its end);
+--     replay the steps of the shells listed there; NOT replayed, so by reading only: the STARTER
+--     of the start lock (`start_checked` of lifecycle/start.rs: a start needs a monitor, a
+--     runtime, a root file system and a network, which only the bats tests have, and the
+--     program's failure path, where the starter removes the container while it holds the lock,
+--     is not how the shell is written: it returns the error and the lock is let go, and a removal
+--     that follows is another hold of the lock, in `remove`; a restart of a stopped container, a row the
+--     program calls `Other`, makes the monitor, which the program does not), and `adopt` of a
+--     container whose monitor waits since `init`; a create that tries again after its level was
+--     taken (the store stays held, so its second run does not start at `CreateStart`); the
+--     refusal of the row of a create by the unique indexes and the removal of its bundle (it
+--     takes two creates at once), `collect` (its steps are not noted: it removes the staging of many layers, one try each), a create's look at its image and the sweep of unowned files (no unit test runs them), `volume rm -f`, and the removers of
+--     a staging other than the sweep;
+--   - the world of the sections up to "The start lock" is ONE volume name and nobody dies; that of
+--     the section "Deaths, the check and several names" is M volume names and any actor may die.
+--     In both, ONE container, ONE staging and ONE set of creates for the other protocols; what
+--     two names share (the store lock, the volumes directory) is the locks only: the frame
+--     lemma says a step of an actor changes the volume of its name and no other;
+--   - failures other than a death: an I/O error that the code answers with a rollback (the
+--     rollbacks of a create that fails after its directory, the move back of a directory when the
+--     row cannot be deleted) is not a step: only the death that leaves the world as it was is
+--     modelled.  A death is a move of the model, not of `step`: no shell takes it.  The model
+--     counts the `.dead-` directories of a name, it does not name them (so it does not say that
+--     one exists where a remover died: it says that a remover stopped there); `.new-`
+--     directories (a create that died while it built its directory) are not in the model: they
+--     carry no volume name and no row, and the check removes them (volcheck.rs);
+--   - the check (volcheck.rs) as a whole: the claims are about what `repair` decides for the
+--     existence of the row, the directory (with its data) and the `.dead-` directories; the
+--     checks of the mode and of `volume.json`, a directory of another owner or a name that is
+--     no volume name or has a `_data` that is no directory (findings left as they are: the world
+--     of such a name is not at rest after the check), a directory with no `_data` and nothing
+--     else (to the core there is no directory: the shell removes it with `unlink` and `rmdir`,
+--     and the row), and the removal itself (`remove_dir_all_confined`) are the shell's.  A
+--     `volume rm` that deletes its tree while the check deletes the same `.dead-` one is not
+--     modelled (both end with the data gone; one may report a missing file);  A check that only looks
+--     (no `repair`) takes the lock and lets it go without the step `Check`;
+--   - `volume rename` (two names, an exclusive hold), `volume rm -f`, the restart of a stopped
+--     container, the removal of a container (`rm`), and the forced removal of an image are not
+--     programs; nor is the `--rmi` of a settle ONE program (it lets the shared store go and takes it
+--     exclusive for the image rows alone): its two holds are replayed as two actors, a
+--     `SettleStart` run and a `GcStart` run, and no claim holds of them as one actor.  `volume prune`
+--     and a settle of several volumes are modelled as one hold over several names
+--     (`Move.next_name`), which NO shell does today: each takes the lock once for each name;
 --   - the removers of a staging other than the sweep;
 --   - that a layer stays unpinned and not lazily staged while the sweep removes it: the sweep
 --     looks at both at the step before it removes, and the world does not change them, so
 --     TheSweepRemovesOnlyWhatStaysFree is a claim about that step, not about every order;
---   - whether a collection is taken by the real code in `collection_mode`: the store lock of
---     the engine is its own code (crates/storage), and no shell calls the function;
+--   - the STORE protocol's world: ONE image, ONE layer it names, one pin, bundle directory and
+--     container row per actor.  What many layers or images share (a layer that two images name,
+--     the files two layers share, the batches of a collection) is not here: a layer another image
+--     names is `named` for `layer_verdict`, which the SQL answers; that the SQL answers it right is
+--     not claimed.  The initial world is assumed consistent (the image has its layer, a container
+--     row has its image): a store that is not (a crash, the images of a read-only store, a
+--     container whose image was removed by an engine that did not look) is `check`'s to repair;
+--   - in the store protocol: the files of a layer (the removal of its rows is not the removal of its
+--     objects and its EROFS image: `collect_storage` does that after, under the same lock, and a
+--     layer a mount holds is kept by `unused_batches`, a look the model does not have), a lazy pull
+--     (its staged layers are pinned in the staging area), the lock of the volumes (volume
+--     protocol: store before volumes, proved there), the build's pin of an image
+--     (`image_is_pinned`), `check` and `reset` (they take the store exclusive and are not
+--     programs), and a pull that fails (its pin and its locks go with the guard: the drop of
+--     `LetGo` is not a step);
 --   - that a `.dead-` directory is deleted (a deletion that fails leaves it for the check);
 --   - the kernel: that `flock` is given as `Grants` and `Locked` say (shared with shared,
 --     exclusive with nothing), that `mkdir` and the unique indexes give one winner, that an open
@@ -139,11 +246,21 @@
 --   - `Reach g` is "a run of the actors of `g` can be in this state"; `g.pc i` is where the actor
 --     `i` is; `g.w` is the world; `Move g g'` is "one actor takes one step";
 --   - `Volume.holds pc l` is how much of the lock `l` an actor at `pc` holds (`volume::held`);
+--   - in the section "Deaths, the check and several names": `Crash.Reach g` is "a run of the actors
+--     of `g`, any of which may die, on any number of volume names, can be in this state";
+--     `g.ws a` is the world of the volume name `a` (`.row`, `.dir`, `.users`, `.dead`: its row, its
+--     directory, a container row that mounts it, the number of `.dead-` directories not deleted),
+--     `g.nm i` the name the actor `i` works on, `g.died i` whether it died, `g.holds i l` what it
+--     holds of the lock `l` (nothing once it died), `g.Enabled i r` "the actor `i` can take the
+--     step `r`", `w.check` the world `w` after the check;
 --   - `ok r` is "the function returned `r`".
 import LockCore.VolumeModel
+import LockCore.CrashModel
 import LockCore.StartModel
 import LockCore.ClaimModel
 import LockCore.LeaseModel
+import LockCore.StoreModel
+import LockCore.StoreTable
 open Aeneas Aeneas.Std Result velarx_lock_core
 namespace LockCore
 
@@ -156,18 +273,15 @@ def TheModeOfAVolumeOperation : Prop :=
   volume.volumes_mode volume.Role.Make = ok Mode.Shared ∧
   volume.volumes_mode volume.Role.Take = ok Mode.Exclusive
 
-/-- **The mode of a collection.**  Whatever collects the store (a collection, the removal of an
-image) takes the store lock exclusive.  NOT said: where the shells take it. -/
-def TheModeOfACollection : Prop :=
-  volume.collection_mode = ok Mode.Exclusive
-
-/-- **What a create finds of a volume name.**  It uses a volume that has a row; it makes one only
-where there is neither a row nor a directory; it refuses a directory that no row names. -/
+/-- **What a create finds of a volume name.**  It uses a volume that has a row and its directory;
+it makes one only where there is neither a row nor a directory; it refuses half of a volume (a
+directory that no row names, or a row that has no directory: another create or a removal is
+between its two writes, or one died there). -/
 def TheEnsureOfAVolumeName : Prop :=
   ∀ row dir, volume.ensure row dir ⦃ v =>
-    (v = volume.Ensure.Use ↔ row = true) ∧
+    (v = volume.Ensure.Use ↔ (row = true ∧ dir = true)) ∧
     (v = volume.Ensure.Make ↔ (row = false ∧ dir = false)) ∧
-    (v = volume.Ensure.Refuse ↔ (row = false ∧ dir = true)) ⦄
+    (v = volume.Ensure.Refuse ↔ row ≠ dir) ⦄
 
 /-- **What is done with a volume asked to go.**  With the lock held exclusive: it goes exactly
 when it has a row and no container uses it; it has no row (it is gone) or a container uses it
@@ -296,6 +410,313 @@ some actor can take a step. -/
 def NoDeadlock : Prop :=
   ∀ (n : Nat) (g : Volume.G n), Volume.Reach g →
     (∀ i, g.pc i = volume.Pc.Done) ∨ ∃ g', Volume.Move g g'
+
+
+/-! ## The store -/
+
+/-- **The mode of the store lock.**  What adds to the store or relies on what it has (a pull, a
+create, a settle) takes the store lock shared; what takes something away (a collection, the removal
+of an image, the sweep of what no row names) takes it exclusive.  NOT said: where the shells take
+it. -/
+def TheModeOfTheStore : Prop :=
+  store.store_mode store.Role.Use = ok Mode.Shared ∧
+  store.store_mode store.Role.Take = ok Mode.Exclusive
+
+/-- **What a pull finds.**  An image is taken as stored (only its names are added) exactly when it
+has its row and its layers; any other case fetches. -/
+def ThePullFindsOnlyAWholeImage : Prop :=
+  ∀ image layers, store.pull_finds image layers ⦃ v =>
+    (v = store.Found.Stored ↔ (image = true ∧ layers = true)) ⦄
+
+/-- **What a collection does with a layer.**  It removes the layer exactly when the layer is there
+and no image names it, no container row keeps it and no pull in flight pins it. -/
+def TheVerdictOfALayer : Prop :=
+  ∀ present named used pinned, store.layer_verdict present named used pinned ⦃ v =>
+    (v = store.Layer.Remove ↔
+      (present = true ∧ named = false ∧ used = false ∧ pinned = false)) ⦄
+
+/-- **What the removal of an image does.**  With the store held exclusive, the image goes exactly
+when it is there and no container uses it; it is absent when it has no row. -/
+def TheVerdictOfAnImage : Prop :=
+  ∀ present used, store.image_verdict present used ⦃ v =>
+    (v = store.Image.Go ↔ (present = true ∧ used = false)) ∧
+    (v = store.Image.Absent ↔ present = false) ⦄
+
+/-- **What a create does with its image.**  It goes on exactly when its image has a row. -/
+def TheVerdictOfACreate : Prop :=
+  ∀ image, store.create_verdict image ⦃ v => (v = store.Create.Go ↔ image = true) ⦄
+
+/-- **What the sweep of unowned files removes.**  The files of a container id exactly when no row
+names it. -/
+def TheSweepRemovesOnlyWhatNoRowNames : Prop :=
+  ∀ row, store.orphan_goes row ⦃ r => (r = true ↔ row = false) ⦄
+
+/-- **What an actor holds of the store and the lease is what its steps took.**  A step that waits
+for a lock finds it not held by the actor and the actor holds it, in the mode asked, after; a
+`TryLock` is for the lock of the program, not held, and is given exactly when no other actor holds
+it; a lock let go was held and is held no more; every other step leaves what is held. -/
+def TheStoreLocksHeldAreTheLocksTaken : Prop :=
+  ∀ pc obs r, store.step pc obs = ok r →
+    Store.TakesWhatItAsks pc r ∧ Store.TriesWhatItAsks pc obs r ∧ Store.LetsGoWhatItUnlocks pc r ∧
+    Store.KeepsTheRest pc r
+
+/-- **The order of the locks.**  An actor that waits for a lock does not hold it, and waits for the
+lease only while it holds no store: the lease is taken before the store, never the other way.  (The
+collection asks for a lease with the store held, and only TRIES: see
+`TheStoreLocksHeldAreTheLocksTaken`.) -/
+def TheStoreLocksAreTakenInOrder : Prop :=
+  ∀ pc obs r l m, store.step pc obs = ok r → r.op = store.Op.Lock l m →
+    Store.holds pc l = Hold.No ∧ (l = store.Lock.Lease → Store.holds pc store.Lock.Store = Hold.No)
+
+/-- **The world changes only under the store lock.**  A pin, a layer, an image, a bundle
+directory and a container row are written (and a directory and a row of the actor deleted) only by
+an actor that holds the store, shared at least; an image, a layer and the unowned directories
+are taken away only by one that holds it exclusive. -/
+def TheStoreChangesOnlyUnderItsLock : Prop :=
+  ∀ pc obs r, store.step pc obs = ok r →
+    (r.op = store.Op.Pin ∨ r.op = store.Op.Unpin ∨ r.op = store.Op.StoreLayer ∨
+        r.op = store.Op.StoreImage ∨ r.op = store.Op.MakeDir ∨ r.op = store.Op.StoreRow ∨
+        r.op = store.Op.RemoveDir ∨ r.op = store.Op.DeleteRow →
+      Store.holds pc store.Lock.Store ≠ Hold.No) ∧
+    (r.op = store.Op.DeleteImage ∨ r.op = store.Op.RemoveLayer ∨ r.op = store.Op.RemoveOrphans →
+      Store.holds pc store.Lock.Store = Hold.Exclusive)
+
+/-- **No actor ends holding a lock.**  An actor that is done holds neither the lease nor the
+store. -/
+def TheStoreNoActorEndsHolding : Prop :=
+  ∀ l, Store.holds store.Pc.Done l = Hold.No
+
+/-- **Exclusive excludes.**  In every order: an actor that holds a lock exclusive (the store, or a
+lease) is the only one that holds it, whatever the others are. -/
+def TheStoreExcludes : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ i j, i ≠ j → ∀ l,
+    Store.holds (g.pc i) l = Hold.Exclusive → Store.holds (g.pc j) l = Hold.No
+
+/-- **A collection excludes pulls, creates and removals.**  In every order: while an actor is in a
+collection (from the store it took to the one it lets go), no other actor holds the store, so no
+pull is between its look at the store and its record, no create and no settle is at work, and no
+other collection or removal of an image is. -/
+def ACollectionExcludesWhatRelies : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ i, Store.Collecting (g.pc i) →
+    ∀ j, j ≠ i → Store.holds (g.pc j) store.Lock.Store = Hold.No
+
+/-- **A collection removes only a free layer.**  In every order: a collection at the step that
+removes the layer finds it there, and no image, no container row and no pin of a pull in flight
+that names or keeps it. -/
+def ACollectionRemovesOnlyAFreeLayer : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ i, g.pc i = store.Pc.GcRemoving →
+    g.w.layer = true ∧ g.w.image = false ∧ (∀ k, g.w.row k ≠ true) ∧ (∀ k, g.w.pin k ≠ true)
+
+/-- **Only a collection removes a layer.**  The step that removes the layer is taken only at the
+place of the program of the collection where it removed the layer after `layer_verdict` said so. -/
+def OnlyACollectionRemovesALayer : Prop :=
+  ∀ pc obs r, store.step pc obs = ok r → r.op = store.Op.RemoveLayer → pc = store.Pc.GcRemoving
+
+/-- **An image goes only when no container uses it.**  In every order: the step that deletes the
+row of the image is taken when the image has its row and no container row exists (a container
+row names its image).  NOT said: the containers that mount a directory of an image
+(`containers_using_image` finds them; the world has the one kind of row). -/
+def AnImageGoesOnlyWhenNoContainerUsesIt : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ i r,
+    store.step (g.pc i) (g.obs i) = ok r → r.op = store.Op.DeleteImage →
+      g.w.image = true ∧ ∀ k, g.w.row k ≠ true
+
+/-- **An image has its layer.**  In every order: whenever the image has its row, its layer has
+its row (a pull commits the layer before it records the image; only a collection that finds the
+image gone removes the layer). -/
+def AnImageKeepsItsLayer : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → g.w.image = true → g.w.layer = true
+
+/-- **A container row keeps its image and its layer.**  In every order: a container row names an
+image that has its row, and so its layer. -/
+def AContainerRowKeepsItsImage : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ j, g.w.row j = true →
+    g.w.image = true ∧ g.w.layer = true
+
+/-- **A create keeps its image for its whole length.**  In every order: a create between its
+bundle directory and its row finds the image, its layer and its directory; one that wrote its row
+finds the row and the directory (the sweep of unowned files keeps a directory that has a row). -/
+def ACreateKeepsItsImage : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ i,
+    (g.pc i = store.Pc.CreateBundled →
+      g.w.image = true ∧ g.w.layer = true ∧ g.w.dir i = true) ∧
+    (g.pc i = store.Pc.CreateRowed → g.w.row i = true ∧ g.w.dir i = true)
+
+/-- **The sweep of unowned files takes no bundle of a create.**  In every order: the step that
+removes the files of the containers no row names is taken when no other actor holds the store,
+so no create is between its first look and its end (its bundle has no row yet, and is not
+the sweep's to remove). -/
+def TheSweepTakesNoBundleOfACreate : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ i r,
+    store.step (g.pc i) (g.obs i) = ok r → r.op = store.Op.RemoveOrphans →
+      ∀ j, j ≠ i → Store.holds (g.pc j) store.Lock.Store = Hold.No
+
+/-- **A pull that found its image stored finds it when it adds the names.**  In every order: a
+pull between the look that found the image and its layers stored and the release of the store has
+the image and its layer. -/
+def APullFindingIsKeptWhileItAddsNames : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ j, Store.Naming (g.pc j) →
+    g.w.image = true ∧ g.w.layer = true
+
+/-- **A pin keeps a layer the pull found.**  In every order: a pull that pinned a layer it found
+stored (or whose commit has put it there) finds it until it drops its pin, though it holds no store
+while it downloads: a collection reads the pin. -/
+def APinKeepsALayerThePullFound : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ j, Store.Found (g.pc j) → g.w.layer = true
+
+/-- **A pull keeps its image until it lets go of the store.**  In every order: a pull that
+recorded its image finds it, and its layer, until it has dropped its pin and let go of the
+store. -/
+def APullKeepsItsImageUntilItLetsGo : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ j, Store.Recorded (g.pc j) →
+    g.w.image = true ∧ g.w.layer = true
+
+/-- **A pull that ends has dropped its pin.**  In every order: an actor that is done has no pin. -/
+def AFinishedActorHasNoPin : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ j, g.pc j = store.Pc.Done → g.w.pin j = false
+
+/-- **A staging is removed only under its lease.**  In every order: the collection at the step
+that goes on with a lease it tried holds it exclusive, and no other actor holds it (a puller
+that holds the lease and waits for the store does not make the collection wait: it only tried). -/
+def AStagingIsRemovedOnlyUnderItsLease : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g → ∀ i, g.pc i = store.Pc.GcStaged →
+    Store.holds (g.pc i) store.Lock.Lease = Hold.Exclusive ∧
+    ∀ j, j ≠ i → Store.holds (g.pc j) store.Lock.Lease = Hold.No
+
+/-- **No deadlock on the store.**  In every order, in every state a run can reach, either every
+actor is done or some actor can take a step. -/
+def TheStoreHasNoDeadlock : Prop :=
+  ∀ (n : Nat) (g : Store.G n), Store.Reach g →
+    (∀ i, g.pc i = store.Pc.Done) ∨ ∃ g', Store.Move g g'
+/-! ## Deaths, the check and several names
+
+The model of these claims (CrashModel.lean) puts N actors on any number of volume names, the
+actors of the programs above plus the check (`CheckStart`), and lets any actor die at any step:
+the world stays as the actor left it, and the locks it held are let go.  An actor that holds the
+volumes lock exclusive at the end of a removal may go on to the next name with the lock still
+held (`prune`, a settle of several volumes); that is a move of the model that no shell makes
+today, and the claims say what would hold if one did. -/
+
+/-- **What the check does about what it finds.**  A directory with its data and a row: nothing; a
+directory and no row: the row is written; a row and no directory: the row is deleted; a `.dead-`
+directory: it is removed.  (It is `repair` the check calls for each entry it finds.) -/
+def TheRepairOfTheCheck : Prop :=
+  (∀ row dir, volume.repair row dir false ⦃ v =>
+    (v = volume.Repair.Keep ↔ row = dir) ∧
+    (v = volume.Repair.WriteRow ↔ (row = false ∧ dir = true)) ∧
+    (v = volume.Repair.DropRow ↔ (row = true ∧ dir = false)) ⦄) ∧
+  (∀ row dir, volume.repair row dir true = ok volume.Repair.RemoveDead)
+
+/-- **The check ends in a world at rest.**  From ANY world of a name (any of the four ways the row and
+the directory can be there or not, any number of `.dead-` directories, a container row or not): after
+the check the row is there exactly when the directory is, and no `.dead-` directory is left.  NOT
+said: that the repairs of the shell succeed (a directory it cannot read is a finding it leaves),
+nor what the check does to a directory that is no volume (see "Not claimed"). -/
+def TheCheckEndsAtRest : Prop :=
+  ∀ w : Volume.W, w.check.row = w.check.dir ∧ w.check.dead = 0
+
+/-- **The check removes no directory a row names.**  From ANY world of a name: the directory (a
+volume with its data) is there after the check exactly when it was before (it is never removed,
+only a `.dead-` one is),
+a directory that is there has its row after (written when it had none), and the container
+rows are as they were.  So the data of a volume a row names is kept; what the check deletes is
+the row of a volume with no directory, and the data of the `.dead-` directories. -/
+def TheCheckRemovesNoDirectory : Prop :=
+  ∀ w : Volume.W, w.check.dir = w.dir ∧ w.check.users = w.users ∧
+    (w.dir = true → w.check.row = true)
+
+/-- **The check holds the volumes lock exclusive.**  The step that repairs is taken by an actor
+that holds the lock of the volumes exclusive: no create, no removal and no other check is between
+two writes meanwhile. -/
+def TheCheckHoldsTheVolumesExclusive : Prop :=
+  ∀ pc obs r, volume.step pc obs = ok r → r.op = volume.Op.Check →
+    Volume.holds pc volume.Lock.Volumes = Hold.Exclusive
+
+/-- **The check runs alone.**  In every order, any actor may die: while a check repairs, no
+other actor that is alive holds the lock of the volumes, in any mode. -/
+def TheCheckRunsAlone : Prop :=
+  ∀ (n : Nat) (g : Crash.F n), Crash.Reach g → ∀ i, g.died i = false →
+    g.pc i = volume.Pc.CheckHeld → ∀ j, j ≠ i → g.holds j volume.Lock.Volumes = Hold.No
+
+/-- **A death changes nothing but the locks of the dead.**  The actor that dies stays where it was
+(its `pc`, its name), no volume changes, the actors that live hold what they held, and the dead one
+holds nothing: `flock` lets go of a lock when the process ends. -/
+def ADeathChangesNothingButItsLocks : Prop :=
+  ∀ (n : Nat) (g : Crash.F n) (i : Fin n),
+    (g.kill i).ws = g.ws ∧ (g.kill i).pc = g.pc ∧ (g.kill i).nm = g.nm ∧
+    (∀ l, (g.kill i).holds i l = Hold.No) ∧
+    (∀ j, j ≠ i → ∀ l, (g.kill i).holds j l = g.holds j l)
+
+/-- **No lock is held by a dead actor.**  In every order, with any deaths. -/
+def TheDeadHoldNoLock : Prop :=
+  ∀ (n : Nat) (g : Crash.F n), Crash.Reach g → ∀ i, g.died i = true →
+    ∀ l, g.holds i l = Hold.No
+
+/-- **Exclusive excludes, whoever dies.**  In every order, with any deaths, on any number of
+names: an actor that holds a lock exclusive is the only one that holds it. -/
+def ExclusiveExcludesAfterDeaths : Prop :=
+  ∀ (n : Nat) (g : Crash.F n), Crash.Reach g → ∀ i j, i ≠ j → ∀ l,
+    g.holds i l = Hold.Exclusive → g.holds j l = Hold.No
+
+/-- **No deadlock, with the dead.**  In every order, with any deaths: either every actor is done
+or dead, or some actor that is alive can take a step (a lock it asks for is given by those that
+live: the dead hold none). -/
+def NoDeadlockWithTheDead : Prop :=
+  ∀ (n : Nat) (g : Crash.F n), Crash.Reach g →
+    (∀ i, g.died i = true ∨ g.pc i = volume.Pc.Done) ∨ ∃ i r, g.Enabled i r
+
+/-- **A create keeps its mount source, whoever dies.**  In every order, with any deaths and any
+number of names: a container create that is alive and holds the volumes lock after it found or made
+its volume finds the directory and the row of that volume there. -/
+def ACreateKeepsItsMountSourceAfterDeaths : Prop :=
+  ∀ (n : Nat) (g : Crash.F n), Crash.Reach g → ∀ i, g.died i = false →
+    Volume.Holding (g.pc i) → (g.ws (g.nm i)).dir = true ∧ (g.ws (g.nm i)).row = true
+
+/-- **A container row keeps its volume, whoever dies.**  In every order, with any deaths, for
+every name: when a container row names the volume, the volume has its directory and its row. -/
+def AContainerRowKeepsItsVolumeAfterDeaths : Prop :=
+  ∀ (n : Nat) (g : Crash.F n), Crash.Reach g → ∀ a, (g.ws a).users = true →
+    (g.ws a).dir = true ∧ (g.ws a).row = true
+
+/-- **What deaths leave.**  In every order, when every actor is done or dead, each volume name is
+in one of three states: at rest (its row exactly when its directory); a directory and no row,
+because a create died between its directory and its row; or a row and no directory, because a
+removal died between the move of the directory away and the delete of the row.  There is no
+other state: a death never leaves a row with half a directory, and never a row that names a
+directory that was never made.  (The data of the removal that died is in a `.dead-` directory;
+the model counts those and does not say there is one here.  The check ends all three states, and
+a create or a removal that finds the second or the third state does not take it: see
+`TheEnsureOfAVolumeName`; a removal finishes the third.) -/
+def WhatDeathsLeave : Prop :=
+  ∀ (n : Nat) (g : Crash.F n), Crash.Reach g →
+    (∀ i, g.died i = true ∨ g.pc i = volume.Pc.Done) → ∀ a,
+      (g.ws a).row = (g.ws a).dir ∨
+      ((g.ws a).dir = true ∧ (g.ws a).row = false ∧
+        ∃ i, g.died i = true ∧ Volume.Made (g.pc i) ∧ g.nm i = a) ∨
+      ((g.ws a).row = true ∧ (g.ws a).dir = false ∧
+        ∃ i, g.died i = true ∧ Volume.Moved (g.pc i) ∧ g.nm i = a)
+
+/-- **No directory without a row, no row without a directory, on every name.**  In every order, when
+nobody died and no actor holds the volumes lock: every volume name has its directory exactly when
+it has its row. -/
+def NoDirectoryWithoutARowAtRestOnEveryName : Prop :=
+  ∀ (n : Nat) (g : Crash.F n), Crash.Reach g → (∀ i, g.died i = false) →
+    (∀ i, Volume.holds (g.pc i) volume.Lock.Volumes = Hold.No) → ∀ a, (g.ws a).row = (g.ws a).dir
+
+/-- **The other names stay as they were.**  A step of an actor changes the volume of its name and no
+other (the check, which repairs every name, is the one step that does). -/
+def TheOtherNamesStayAsTheyWere : Prop :=
+  ∀ (n : Nat) (g : Crash.F n) (i : Fin n) (r : volume.Step), g.Enabled i r →
+    r.op ≠ volume.Op.Check → ∀ a, a ≠ g.nm i → (g.after i r).ws a = g.ws a
+
+/-- **The locks stay to the next name.**  An actor at the end of a removal (or its refusal) that goes on to
+the check of the next name holds exactly what it held (the volumes lock exclusive, and the store
+shared for a settle), no volume changes, and its next step is the check of the verdict. -/
+def TheLocksStayToTheNextName : Prop :=
+  ∀ (n : Nat) (g : Crash.F n) (i : Fin n) (s : Bool) (b : Nat), g.died i = false →
+    (g.pc i = volume.Pc.RemoveRowGone s ∨ g.pc i = volume.Pc.RemoveRefused s) →
+    (∀ l, (g.goNext i s b).holds i l = g.holds i l) ∧ (g.goNext i s b).ws = g.ws ∧
+    (g.goNext i s b).pc i = volume.Pc.RemoveCheck s ∧ (g.goNext i s b).nm i = b
 
 /-! ## The start lock -/
 

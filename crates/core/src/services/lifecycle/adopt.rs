@@ -104,13 +104,14 @@ impl ContainerService {
                         // yet, and it is not ours to take.  What it did is
                         // read again once it is done.
                         // (a starter that failed may have removed it)
-                        let _lock = self.start_lock(&container.id).await?;
+                        let _lock = self.start_lock_held(&container.id).await?;
                         let row = match self.db.get_container(&container.id).await {
                             Ok(now) if now.state == RecordState::Created => Row::Created,
                             Ok(_) => Row::Other,
                             Err(velarx_types::DbError::NotFound(_)) => Row::Absent,
                             Err(e) => return Err(e.into()),
                         };
+                        velarx_lock_core::traced!(saw_start(|s| s.row = Some(row)));
                         let verdict = adopt_verdict(row);
                         if matches!(verdict, Adopt::Gone) {
                             return Ok(());
@@ -132,6 +133,9 @@ impl ContainerService {
                                     Some(255),
                                 )
                                 .await?;
+                            velarx_lock_core::traced!(did_start(
+                                velarx_lock_core::start::Op::EndMonitor
+                            ));
                             return Ok(());
                         }
                     }

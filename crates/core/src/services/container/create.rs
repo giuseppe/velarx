@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::container::PinnedImage;
+use velarx_lock_core::store::{create_verdict, Create};
 use velarx_proto::health::{Healthcheck, OnFailure};
 
 /// What a create that fails halfway made and must undo.  The cleanup is
@@ -58,6 +59,36 @@ impl CreateUndo {
                 Ok(()) | Err(VolumeError::InUse(_)) => {}
                 Err(e) => warn!("Could not remove the volume {v} of a failed create: {e}"),
             }
+        }
+    }
+}
+
+/// The lock of the store, held shared by a create (a process that has none
+/// to hold, an engine with no `store_lock`, holds nothing); its release is
+/// noted for the replay of the steps through `velarx_lock_core` (a test
+/// with the feature `trace`), as the release of the volumes lock is.
+struct StoreShared {
+    held: Option<velarx_storage::StoreHeld>,
+}
+
+impl StoreShared {
+    fn new(held: Option<velarx_storage::StoreHeld>) -> Self {
+        if held.is_some() {
+            velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Lock(
+                velarx_lock_core::volume::Lock::Storage,
+                velarx_lock_core::Mode::Shared
+            )));
+        }
+        Self { held }
+    }
+}
+
+impl Drop for StoreShared {
+    fn drop(&mut self) {
+        if self.held.is_some() {
+            velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Unlock(
+                velarx_lock_core::volume::Lock::Storage
+            )));
         }
     }
 }
@@ -135,7 +166,7 @@ impl ContainerService {
         // volumes, that the proofs of `velarx-lock-core` rest on needs the
         // store held where the volumes are.  Shared holders never wait for
         // each other.
-        let _store = self.lock_store().await?;
+        let _store = StoreShared::new(self.lock_store().await?);
         let image_name = req.image.clone();
         let result = retry_on_level_taken(|| async {
             let mut undo = CreateUndo::default();
@@ -1192,6 +1223,8 @@ impl ContainerService {
             Ok(()) => {
                 velarx_lock_core::traced!(saw_claim(|s| s.bundle_free = Some(true)));
                 velarx_lock_core::traced!(did_claim(velarx_lock_core::claim::Op::ClaimBundle));
+                // (the bundle is what the create makes of its own, for the store program)
+                velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::MakeDir));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 velarx_lock_core::traced!(saw_claim(|s| s.bundle_free = Some(false)));
@@ -1617,6 +1650,12 @@ impl ContainerService {
                     s.id_free = Some(true);
                 }));
                 velarx_lock_core::traced!(did_claim(velarx_lock_core::claim::Op::InsertRow));
+                velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::StoreRow));
+                // (the row names the volumes in its mounts: the user of the
+                // volume program; a create with none is no actor of it)
+                if config.mounts.iter().any(|m| m.volume.is_some()) {
+                    velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::InsertUser));
+                }
             }
             Err(velarx_types::DbError::NotFound(what)) => {
                 let gone = rows
@@ -1717,17 +1756,29 @@ impl ContainerService {
                 .staged_image(&req.image)
                 .await?
                 .map(|(_, _, pull)| pull);
-            match (stored, staged) {
-                (Some(image), Some(pull)) if !newer(&pull.started_at, &image.created_at) => {
+            // (the store is held shared: what a stored row or a staged pull
+            // shows now stays until the row of the container is written.  A
+            // staged pull is an image there too, though it has no row: its
+            // layers are held by the pull and the container)
+            let there = stored.is_some() || staged.is_some();
+            velarx_lock_core::traced!(saw_store(|s| s.image = Some(there)));
+            match (create_verdict(there), stored, staged) {
+                (Create::Go, Some(image), Some(pull))
+                    if !newer(&pull.started_at, &image.created_at) =>
+                {
                     return Ok((image, None))
                 }
-                (None, None) => return Err(ContainerError::ImageNotFound(req.image.clone())),
-                (Some(image), None) => return Ok((image, None)),
-                (_, Some(pull)) if req.lazy => return Ok((pull.image_record(), Some(pull))),
-                (_, Some(pull)) => {
+                (Create::Go, Some(image), None) => return Ok((image, None)),
+                (Create::Go, _, Some(pull)) if req.lazy => {
+                    return Ok((pull.image_record(), Some(pull)))
+                }
+                (Create::Go, _, Some(pull)) => {
                     // run without --lazy: the pull is finished first
                     images.complete_staged(&pull.id).await?;
                     continue;
+                }
+                (Create::Refuse, ..) | (Create::Go, None, None) => {
+                    return Err(ContainerError::ImageNotFound(req.image.clone()))
                 }
             }
         }

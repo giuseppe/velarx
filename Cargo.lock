@@ -5684,6 +5684,7 @@ dependencies = [
  "tokio",
  "tracing",
  "velarx-base",
+ "velarx-lock-core",
  "velarx-overlay-core",
  "velarx-sys",
  "velarx-tarsplit-header",

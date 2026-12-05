@@ -13,7 +13,7 @@ mod unfinished;
 pub use chunked::*;
 pub use content_store::*;
 pub use fsverity::*;
-pub use lock::{locks, users, StorageLock};
+pub use lock::{locks, users, StorageLock, StoreHeld};
 pub use served::*;
 pub use sparse::*;
 pub use toc_verity::*;

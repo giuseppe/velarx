@@ -1,7 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the list of what is proved of crates/lock-core.  The statements are in
 -- LockCore/Spec.lean, the proofs in LockCore/Claims.lean (which rests on LockCore/VolumeInv.lean,
--- StartInv.lean, ClaimInv.lean, LeaseInv.lean and VolumeTable.lean).
+-- StartInv.lean, ClaimInv.lean, LeaseInv.lean, StoreInv.lean, VolumeTable.lean and
+-- StoreTable.lean).
 -- ../../run ends on this file: it fails unless every line `#proved T` below prints "proved: T".
 --
 -- Why it is needed: Lean checks a proof when it is read, but nothing says that the theorem is the
@@ -14,7 +15,6 @@ import Proved
 import LockCore.Claims
 
 example : LockCore.TheModeOfAVolumeOperation := LockCore.the_mode_of_a_volume_operation
-example : LockCore.TheModeOfACollection := LockCore.the_mode_of_a_collection
 example : LockCore.TheVerdictOfAVolumeToTakeAway := LockCore.the_verdict_of_a_volume_to_take_away
 example : LockCore.TheEnsureOfAVolumeName := LockCore.the_ensure_of_a_volume_name
 example : LockCore.TheVerdictOfAnAdoption := LockCore.the_verdict_of_an_adoption
@@ -32,6 +32,21 @@ example : LockCore.ACreateKeepsItsMountSource := LockCore.a_create_keeps_its_mou
 example : LockCore.AContainerRowKeepsItsVolume := LockCore.a_container_row_keeps_its_volume
 example : LockCore.NoDirectoryWithoutARowAtRest := LockCore.no_directory_without_a_row_at_rest
 example : LockCore.NoDeadlock := LockCore.no_deadlock
+example : LockCore.TheRepairOfTheCheck := LockCore.the_repair_of_the_check
+example : LockCore.TheCheckEndsAtRest := LockCore.the_check_ends_at_rest
+example : LockCore.TheCheckRemovesNoDirectory := LockCore.the_check_removes_no_directory
+example : LockCore.TheCheckHoldsTheVolumesExclusive := LockCore.the_check_holds_the_volumes_exclusive
+example : LockCore.TheCheckRunsAlone := LockCore.the_check_runs_alone
+example : LockCore.ADeathChangesNothingButItsLocks := LockCore.a_death_changes_nothing_but_its_locks
+example : LockCore.TheDeadHoldNoLock := LockCore.the_dead_hold_no_lock
+example : LockCore.ExclusiveExcludesAfterDeaths := LockCore.exclusive_excludes_after_deaths
+example : LockCore.NoDeadlockWithTheDead := LockCore.no_deadlock_with_the_dead
+example : LockCore.ACreateKeepsItsMountSourceAfterDeaths := LockCore.a_create_keeps_its_mount_source_after_deaths
+example : LockCore.AContainerRowKeepsItsVolumeAfterDeaths := LockCore.a_container_row_keeps_its_volume_after_deaths
+example : LockCore.WhatDeathsLeave := LockCore.what_deaths_leave
+example : LockCore.NoDirectoryWithoutARowAtRestOnEveryName := LockCore.no_directory_without_a_row_at_rest_on_every_name
+example : LockCore.TheOtherNamesStayAsTheyWere := LockCore.the_other_names_stay_as_they_were
+example : LockCore.TheLocksStayToTheNextName := LockCore.the_locks_stay_to_the_next_name
 example : LockCore.TheStartLockIsExclusive := LockCore.the_start_lock_is_exclusive
 example : LockCore.TheStartLockIsHeldFromLockToUnlock := LockCore.the_start_lock_is_held_from_lock_to_unlock
 example : LockCore.AnAdopterEndsOnlyAloneOnACreatedRow := LockCore.an_adopter_ends_only_alone_on_a_created_row
@@ -53,9 +68,33 @@ example : LockCore.TheSweepNeverRemovesALeasedStaging := LockCore.the_sweep_neve
 example : LockCore.OnlyOnePullerLeases := LockCore.only_one_puller_leases
 example : LockCore.TheLeaseIsHeldFromLockToUnlock := LockCore.the_lease_is_held_from_lock_to_unlock
 example : LockCore.TheSweepRemovesOnlyWhatStaysFree := LockCore.the_sweep_removes_only_what_stays_free
+example : LockCore.TheModeOfTheStore := LockCore.the_mode_of_the_store
+example : LockCore.ThePullFindsOnlyAWholeImage := LockCore.the_pull_finds_only_a_whole_image
+example : LockCore.TheVerdictOfALayer := LockCore.the_verdict_of_a_layer
+example : LockCore.TheVerdictOfAnImage := LockCore.the_verdict_of_an_image
+example : LockCore.TheVerdictOfACreate := LockCore.the_verdict_of_a_create
+example : LockCore.TheSweepRemovesOnlyWhatNoRowNames := LockCore.the_sweep_removes_only_what_no_row_names
+example : LockCore.TheStoreLocksHeldAreTheLocksTaken := LockCore.the_store_locks_held_are_the_locks_taken
+example : LockCore.TheStoreLocksAreTakenInOrder := LockCore.the_store_locks_are_taken_in_order
+example : LockCore.TheStoreChangesOnlyUnderItsLock := LockCore.the_store_changes_only_under_its_lock
+example : LockCore.TheStoreNoActorEndsHolding := LockCore.the_store_no_actor_ends_holding
+example : LockCore.TheStoreExcludes := LockCore.the_store_excludes
+example : LockCore.ACollectionExcludesWhatRelies := LockCore.a_collection_excludes_what_relies
+example : LockCore.ACollectionRemovesOnlyAFreeLayer := LockCore.a_collection_removes_only_a_free_layer
+example : LockCore.OnlyACollectionRemovesALayer := LockCore.only_a_collection_removes_a_layer
+example : LockCore.AnImageGoesOnlyWhenNoContainerUsesIt := LockCore.an_image_goes_only_when_no_container_uses_it
+example : LockCore.AnImageKeepsItsLayer := LockCore.an_image_keeps_its_layer
+example : LockCore.AContainerRowKeepsItsImage := LockCore.a_container_row_keeps_its_image
+example : LockCore.ACreateKeepsItsImage := LockCore.a_create_keeps_its_image
+example : LockCore.TheSweepTakesNoBundleOfACreate := LockCore.the_sweep_takes_no_bundle_of_a_create
+example : LockCore.APullFindingIsKeptWhileItAddsNames := LockCore.a_pull_finding_is_kept_while_it_adds_names
+example : LockCore.APinKeepsALayerThePullFound := LockCore.a_pin_keeps_a_layer_the_pull_found
+example : LockCore.APullKeepsItsImageUntilItLetsGo := LockCore.a_pull_keeps_its_image_until_it_lets_go
+example : LockCore.AFinishedActorHasNoPin := LockCore.a_finished_actor_has_no_pin
+example : LockCore.AStagingIsRemovedOnlyUnderItsLease := LockCore.a_staging_is_removed_only_under_its_lease
+example : LockCore.TheStoreHasNoDeadlock := LockCore.the_store_has_no_deadlock
 
 #proved LockCore.the_mode_of_a_volume_operation
-#proved LockCore.the_mode_of_a_collection
 #proved LockCore.the_verdict_of_a_volume_to_take_away
 #proved LockCore.the_ensure_of_a_volume_name
 #proved LockCore.the_verdict_of_an_adoption
@@ -73,6 +112,21 @@ example : LockCore.TheSweepRemovesOnlyWhatStaysFree := LockCore.the_sweep_remove
 #proved LockCore.a_container_row_keeps_its_volume
 #proved LockCore.no_directory_without_a_row_at_rest
 #proved LockCore.no_deadlock
+#proved LockCore.the_repair_of_the_check
+#proved LockCore.the_check_ends_at_rest
+#proved LockCore.the_check_removes_no_directory
+#proved LockCore.the_check_holds_the_volumes_exclusive
+#proved LockCore.the_check_runs_alone
+#proved LockCore.a_death_changes_nothing_but_its_locks
+#proved LockCore.the_dead_hold_no_lock
+#proved LockCore.exclusive_excludes_after_deaths
+#proved LockCore.no_deadlock_with_the_dead
+#proved LockCore.a_create_keeps_its_mount_source_after_deaths
+#proved LockCore.a_container_row_keeps_its_volume_after_deaths
+#proved LockCore.what_deaths_leave
+#proved LockCore.no_directory_without_a_row_at_rest_on_every_name
+#proved LockCore.the_other_names_stay_as_they_were
+#proved LockCore.the_locks_stay_to_the_next_name
 #proved LockCore.the_start_lock_is_exclusive
 #proved LockCore.the_start_lock_is_held_from_lock_to_unlock
 #proved LockCore.an_adopter_ends_only_alone_on_a_created_row
@@ -94,3 +148,28 @@ example : LockCore.TheSweepRemovesOnlyWhatStaysFree := LockCore.the_sweep_remove
 #proved LockCore.only_one_puller_leases
 #proved LockCore.the_lease_is_held_from_lock_to_unlock
 #proved LockCore.the_sweep_removes_only_what_stays_free
+#proved LockCore.the_mode_of_the_store
+#proved LockCore.the_pull_finds_only_a_whole_image
+#proved LockCore.the_verdict_of_a_layer
+#proved LockCore.the_verdict_of_an_image
+#proved LockCore.the_verdict_of_a_create
+#proved LockCore.the_sweep_removes_only_what_no_row_names
+#proved LockCore.the_store_locks_held_are_the_locks_taken
+#proved LockCore.the_store_locks_are_taken_in_order
+#proved LockCore.the_store_changes_only_under_its_lock
+#proved LockCore.the_store_no_actor_ends_holding
+#proved LockCore.the_store_excludes
+#proved LockCore.a_collection_excludes_what_relies
+#proved LockCore.a_collection_removes_only_a_free_layer
+#proved LockCore.only_a_collection_removes_a_layer
+#proved LockCore.an_image_goes_only_when_no_container_uses_it
+#proved LockCore.an_image_keeps_its_layer
+#proved LockCore.a_container_row_keeps_its_image
+#proved LockCore.a_create_keeps_its_image
+#proved LockCore.the_sweep_takes_no_bundle_of_a_create
+#proved LockCore.a_pull_finding_is_kept_while_it_adds_names
+#proved LockCore.a_pin_keeps_a_layer_the_pull_found
+#proved LockCore.a_pull_keeps_its_image_until_it_lets_go
+#proved LockCore.a_finished_actor_has_no_pin
+#proved LockCore.a_staging_is_removed_only_under_its_lease
+#proved LockCore.the_store_has_no_deadlock

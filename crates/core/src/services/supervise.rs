@@ -182,9 +182,11 @@ impl ContainerService {
     /// made under it too, so that [`Self::sweep_unowned`] never takes it for
     /// what a crash left.  The create takes it again (flock: one more shared
     /// holder never waits for a shared one).
-    pub async fn lock_store(&self) -> std::io::Result<Option<velarx_storage::StorageLock>> {
+    pub async fn lock_store(&self) -> std::io::Result<Option<velarx_storage::StoreHeld>> {
         match &self.supervision.store_lock {
-            Some(path) => velarx_storage::StorageLock::shared(path).await.map(Some),
+            Some(path) => velarx_storage::StoreHeld::wait(path, velarx_lock_core::store::Role::Use)
+                .await
+                .map(Some),
             None => Ok(None),
         }
     }

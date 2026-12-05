@@ -16,6 +16,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use velarx_lock_core::store::{store_mode, Role};
+use velarx_lock_core::Mode;
 use velarx_sys::flock::{flock_retrying, Held};
 
 /// A held lock of the store, released when dropped (for every copy of its
@@ -65,6 +67,34 @@ impl StorageLock {
         Self::take(path, FlockOperation::NonBlockingLockExclusive)
     }
 
+    /// Wait for the lock in `mode`, as the protocols of `velarx_lock_core`
+    /// say (`store_mode`, `volumes_mode`).
+    pub fn blocking(path: &Path, mode: Mode) -> io::Result<Self> {
+        match mode {
+            Mode::Shared => Self::shared_blocking(path),
+            Mode::Exclusive => Self::exclusive_blocking(path),
+        }
+    }
+
+    /// [`Self::blocking`] off the async runtime.
+    pub async fn wait(path: &Path, mode: Mode) -> io::Result<Self> {
+        match mode {
+            Mode::Shared => Self::shared(path).await,
+            Mode::Exclusive => Self::exclusive(path).await,
+        }
+    }
+
+    /// The lock in `mode` if nothing that excludes it holds it.
+    pub fn try_take(path: &Path, mode: Mode) -> io::Result<Option<Self>> {
+        Self::take(
+            path,
+            match mode {
+                Mode::Shared => FlockOperation::NonBlockingLockShared,
+                Mode::Exclusive => FlockOperation::NonBlockingLockExclusive,
+            },
+        )
+    }
+
     /// [`Self::shared_blocking`] off the async runtime.
     pub async fn shared(path: &Path) -> io::Result<Self> {
         let path = path.to_path_buf();
@@ -79,6 +109,64 @@ impl StorageLock {
         tokio::task::spawn_blocking(move || Self::exclusive_blocking(&path))
             .await
             .map_err(io::Error::other)?
+    }
+}
+
+/// The lock of the store as the protocol of `velarx_lock_core::store` holds
+/// it: taken in the mode `store_mode` gives for the role of the holder, and
+/// noted when it is taken and when it is let go (the notes are for the
+/// replay of the steps of a shell through the program: a test with the
+/// feature `trace` of lock-core).
+#[derive(Debug)]
+pub struct StoreHeld {
+    _lock: StorageLock,
+}
+
+impl StoreHeld {
+    fn held(lock: StorageLock) -> Self {
+        Self { _lock: lock }
+    }
+
+    /// Wait for the lock of the store whose lock file is `path`.
+    pub async fn wait(path: &Path, role: Role) -> io::Result<Self> {
+        let mode = store_mode(role);
+        let lock = StorageLock::wait(path, mode).await?;
+        velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::Lock(
+            velarx_lock_core::store::Lock::Store,
+            mode
+        )));
+        Ok(Self::held(lock))
+    }
+
+    /// [`Self::wait`] on the calling thread.
+    pub fn blocking(path: &Path, role: Role) -> io::Result<Self> {
+        let mode = store_mode(role);
+        let lock = StorageLock::blocking(path, mode)?;
+        velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::Lock(
+            velarx_lock_core::store::Lock::Store,
+            mode
+        )));
+        Ok(Self::held(lock))
+    }
+
+    /// The lock if no holder excludes it, else None: never waited for.
+    pub fn try_take(path: &Path, role: Role) -> io::Result<Option<Self>> {
+        let mode = store_mode(role);
+        let lock = StorageLock::try_take(path, mode)?;
+        velarx_lock_core::traced!(saw_store(|s| s.free = Some(lock.is_some())));
+        velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::TryLock(
+            velarx_lock_core::store::Lock::Store,
+            mode
+        )));
+        Ok(lock.map(Self::held))
+    }
+}
+
+impl Drop for StoreHeld {
+    fn drop(&mut self) {
+        velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::Unlock(
+            velarx_lock_core::store::Lock::Store
+        )));
     }
 }
 

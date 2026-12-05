@@ -9,7 +9,8 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
 use velarx_db::{Database, ImageRecord, ImageTag, LayerKey};
-use velarx_storage::{StorageLock, Toc, TocEntryType};
+use velarx_lock_core::store::{image_verdict, Image as ImageVerdict, Role as StoreRole};
+use velarx_storage::{StorageLock, StoreHeld, Toc, TocEntryType};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{
     printable, ImageError, ImageReference, ImageResult, OciConfig, OciDescriptor, OciManifest,
@@ -421,8 +422,8 @@ impl ImageService {
         let area = velarx_content::pull::staged::Staging::new(&staging_dir);
         let lock_path = StorageLock::path_of_staging(&staging_dir);
         let alone = match area.is_of_this_boot() {
-            Ok(true) => StorageLock::try_exclusive(&lock_path),
-            _ => StorageLock::exclusive_blocking(&lock_path).map(Some),
+            Ok(true) => StoreHeld::try_take(&lock_path, StoreRole::Take),
+            _ => StoreHeld::blocking(&lock_path, StoreRole::Take).map(Some),
         };
         match alone {
             Ok(Some(_alone)) => {
@@ -1206,10 +1207,13 @@ impl ImageService {
 
     /// The lock of the store, shared: held while what a pull or a fetch
     /// found in the store and added to it is not recorded yet.
-    pub(crate) async fn lock_store(&self) -> ImageResult<StorageLock> {
-        StorageLock::shared(&StorageLock::path_of_staging(&self.staging_dir))
-            .await
-            .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))
+    pub(crate) async fn lock_store(&self) -> ImageResult<StoreHeld> {
+        StoreHeld::wait(
+            &StorageLock::path_of_staging(&self.staging_dir),
+            StoreRole::Use,
+        )
+        .await
+        .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))
     }
 
     /// Remove the image `reference`.  Returns the space it freed: the bytes of
@@ -1247,27 +1251,45 @@ impl ImageService {
                 store.display()
             )));
         }
-        // A container that uses the image, or mounts a directory of it,
-        // needs its record (the database refuses too): the callers remove
-        // those containers first when they force (podman's rmi -f).
-        if let Some(c) = self.db.containers_using_image(&image.id).await?.first() {
-            return Err(ImageError::Storage(format!(
-                "image is in use by the container {c}{}",
-                if force {
-                    ""
-                } else {
-                    ": remove it first, or force"
-                }
-            )));
-        }
         // (the rows go with the lock of the store held exclusive, for a
         // forced removal too: what a pull reads of the image holds it shared.
         // A build that pins the image holds it shared while it does: asked
         // under the exclusive one, the image is pinned or still free; a
         // forced removal takes it away pinned)
-        let exclusive = StorageLock::exclusive(&StorageLock::path_of_staging(&self.staging_dir))
-            .await
-            .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))?;
+        let exclusive = StoreHeld::wait(
+            &StorageLock::path_of_staging(&self.staging_dir),
+            StoreRole::Take,
+        )
+        .await
+        .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))?;
+        // A container that uses the image, or mounts a directory of it,
+        // needs its record (the database refuses too): the callers remove
+        // those containers first when they force (podman's rmi -f).  Asked
+        // under the lock: a create holds it shared from its look at the
+        // image to its row, so no row of a container appears between this
+        // look and the delete.  The image is looked up again by its id, not
+        // by the name: the name may have moved (a pull of it) or have gone
+        // to an image of a read-only store (the removal of the writable
+        // one) since the first look, and what is removed is the image that
+        // was looked at and checked.  (a removal that had the lock first may
+        // have removed the image: then it is not there, as for a removal
+        // that comes after)
+        let (found, users) = self.look_under_lock(&image.id).await?;
+        let image = match (image_verdict(found.is_some(), !users.is_empty()), found) {
+            (ImageVerdict::Go, Some(found)) => found,
+            (ImageVerdict::InUse, _) => {
+                return Err(ImageError::Storage(format!(
+                    "image is in use by the container {}{}",
+                    users.first().map_or("", String::as_str),
+                    if force {
+                        ""
+                    } else {
+                        ": remove it first, or force"
+                    }
+                )))
+            }
+            _ => return Err(ImageError::NotFound(reference.to_string())),
+        };
         if (unless_pinned || !force) && self.image_is_pinned(&image.id)? {
             if unless_pinned {
                 return Ok(None);
@@ -1282,6 +1304,7 @@ impl ImageService {
             e if e.is_not_found() => ImageError::NotFound(reference.to_string()),
             e => e.into(),
         })?;
+        velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::DeleteImage));
         // (what the driver keeps of the image is forgotten; one it cannot
         // remove now goes with the next collection, which keeps only what the
         // images have: the removal of the image, recorded above, stands)
@@ -1295,6 +1318,26 @@ impl ImageService {
         // removal keep theirs (`container_layers`).
         let layers = self.release_unused_layers(&image.id).await;
         Ok(Some(image.metadata_size().saturating_add(layers)))
+    }
+
+    /// The image `id` (None: it is gone) and the containers that use it,
+    /// as the removal of an image looks at them with the store exclusive:
+    /// what it notes for the replay is what these two lookups returned.
+    async fn look_under_lock(&self, id: &str) -> ImageResult<(Option<ImageRecord>, Vec<String>)> {
+        let found = match self.get(id).await {
+            Ok(found) => Some(found),
+            Err(ImageError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let users = match &found {
+            Some(found) => self.db.containers_using_image(&found.id).await?,
+            None => Vec::new(),
+        };
+        velarx_lock_core::traced!(saw_store(|s| {
+            s.image = Some(found.is_some());
+            s.rows = Some(!users.is_empty());
+        }));
+        Ok((found, users))
     }
 
     /// Release the layers no image and no container uses, for the image
@@ -1321,7 +1364,7 @@ impl ImageService {
     /// collection, which does it too).
     pub async fn sweep_layer_files(&self) {
         let lock = StorageLock::path_of_staging(&self.staging_dir);
-        let _alone = match StorageLock::try_exclusive(&lock) {
+        let _alone = match StoreHeld::try_take(&lock, StoreRole::Take) {
             Ok(Some(alone)) => alone,
             Ok(None) => return,
             Err(e) => {

@@ -84,6 +84,20 @@ pub struct StartLock {
     _file: std::fs::File,
 }
 
+/// The start lock, held by the adopter of a container (the program of
+/// `velarx_lock_core::start`): its release is noted for the replay of the
+/// steps (a test with the feature `trace`), as the drop of the guards of the
+/// other locks is.
+pub(in crate::services) struct StartHeld {
+    _lock: StartLock,
+}
+
+impl Drop for StartHeld {
+    fn drop(&mut self) {
+        velarx_lock_core::traced!(did_start(velarx_lock_core::start::Op::Unlock));
+    }
+}
+
 /// Point the namespaces of the spec at SPEC_PATH whose kind PATHS names at
 /// the path given there.
 fn set_namespace_paths(spec_path: &Path, paths: &[(&str, String)]) -> io::Result<()> {
@@ -2514,6 +2528,17 @@ impl ContainerService {
             let _ = std::fs::remove_file(&path);
         }
         Ok(StartLock { _file })
+    }
+
+    /// [`Self::start_lock`] as a step of the start lock program: the take and
+    /// the release are noted.
+    pub(in crate::services) async fn start_lock_held(
+        &self,
+        id: &str,
+    ) -> ContainerResult<StartHeld> {
+        let lock = self.start_lock(id).await?;
+        velarx_lock_core::traced!(did_start(velarx_lock_core::start::Op::Lock));
+        Ok(StartHeld { _lock: lock })
     }
 
     /// The lock file `path` of the monitors' directory, taken with `flock`.

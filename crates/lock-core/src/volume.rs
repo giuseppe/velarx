@@ -14,14 +14,23 @@
 //!   name and the delete of its row; the data is deleted after the lock is
 //!   let go; the settle holds the store shared from before until after;
 //! - whatever takes the store exclusive (a collection, the removal of an
-//!   image): it holds nothing else.
+//!   image): it holds nothing else;
+//! - the check of the volumes (`system check`, `volcheck.rs`): the volumes
+//!   EXCLUSIVE, and nothing else, while it makes every row say what the
+//!   directories say and deletes the `.dead-` directories.
 //!
 //! The world of one volume name: `dir` is a directory of that name in the
 //! volumes directory, `row` a row of the table of volumes, `users` a
 //! container row that mounts it (for a settle: of another container than
 //! the one it removes), `dead` the `.dead-` directories not deleted yet.
 //! `rm -f` does not look at the users and is not here.
+//!
+//! An actor may also die at any `Pc` (a kill, or an I/O error the code does
+//! not undo): `flock` lets go of its locks and the world stays as it was.
+//! That is not a step of `step`: the model of the Lean proofs adds it, and
+//! no shell takes it.
 
+use crate::store::{store_mode, Role as StoreRole};
 use crate::{Hold, Mode};
 
 /// The two locks, in the order they are taken.
@@ -49,13 +58,6 @@ pub fn volumes_mode(role: Role) -> Mode {
     }
 }
 
-/// The mode in which the lock of the store is taken by whatever collects it
-/// (a collection, the removal of an image): exclusive, so that no create or
-/// settle holding the store shared is running.
-pub fn collection_mode() -> Mode {
-    Mode::Exclusive
-}
-
 /// What is to be done with a volume that is asked to go (the lock is held
 /// exclusive): it has no row (it is gone already), a container uses it, or
 /// it goes.
@@ -77,9 +79,11 @@ pub fn verdict(row: bool, users: bool) -> Verdict {
     }
 }
 
-/// What a create finds of a name it wants: a volume (a row), nothing, or a
-/// directory no row names (another create is between its directory and its
-/// row, or a crash left it: the one that finds it does not take it).
+/// What a create finds of a name it wants: a volume (a row and its
+/// directory), nothing, or half of one (a directory no row names, or a row
+/// no directory has: another create is between its directory and its row, a
+/// removal is between its two writes, or a crash left it; the one that
+/// finds it does not take it, and the check completes it).
 #[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Ensure {
@@ -89,12 +93,43 @@ pub enum Ensure {
 }
 
 pub fn ensure(row: bool, dir: bool) -> Ensure {
-    if row {
+    if row && dir {
         Ensure::Use
-    } else if dir {
+    } else if row || dir {
         Ensure::Refuse
     } else {
         Ensure::Make
+    }
+}
+
+/// What the check of the volumes (it holds the lock of the volumes
+/// exclusive, so nothing is half done but what a death left) does about one
+/// thing it finds: the directory is the truth, the row a copy of it.
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
+#[derive(Clone, Copy)]
+pub enum Repair {
+    /// The row and the directory agree: nothing.
+    Keep,
+    /// A directory no row names: its row is written.
+    WriteRow,
+    /// A row no directory has: the row is deleted.
+    DropRow,
+    /// A `.dead-` directory: it is deleted with its data.
+    RemoveDead,
+}
+
+/// What the check does about a name with or without a `row` and a `dir`,
+/// or about a `.dead-` entry (`dead`: it names no volume).  It removes no
+/// directory of a name, and no `.dead-` directory stays.
+pub fn repair(row: bool, dir: bool, dead: bool) -> Repair {
+    if dead {
+        Repair::RemoveDead
+    } else if row == dir {
+        Repair::Keep
+    } else if dir {
+        Repair::WriteRow
+    } else {
+        Repair::DropRow
     }
 }
 
@@ -126,6 +161,9 @@ pub enum Pc {
     SettleLeave,
     GcStart,
     GcHeld,
+    CheckStart,
+    CheckHeld,
+    CheckEnd,
     Done,
 }
 
@@ -153,11 +191,14 @@ pub enum Op {
     StoreRow,
     /// `users`: the row of a container that mounts the volume is written.
     InsertUser,
-    /// `dir` goes, a `.dead-` directory comes.
+    /// `dir` goes (when there is one), a `.dead-` directory comes.
     MoveAway,
     DeleteRow,
     /// A `.dead-` directory is deleted.
     DeleteTree,
+    /// The check repairs every name and deletes every `.dead-` directory
+    /// (`repair` says what is done with each).
+    Check,
 }
 
 #[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
@@ -187,11 +228,13 @@ pub fn held(pc: Pc) -> (Hold, Hold) {
         }
         Pc::RemoveFree(s) => (if s { Hold::Shared } else { Hold::No }, Hold::No),
         Pc::GcHeld => (Hold::Exclusive, Hold::No),
+        Pc::CheckHeld | Pc::CheckEnd => (Hold::No, Hold::Exclusive),
         Pc::CreateStart
         | Pc::VolumeStart
         | Pc::RemoveStart
         | Pc::SettleStart
         | Pc::GcStart
+        | Pc::CheckStart
         | Pc::Done => (Hold::No, Hold::No),
     }
 }
@@ -247,8 +290,17 @@ pub fn step(pc: Pc, obs: Obs) -> Step {
         Pc::RemoveFree(false) => go(Op::DeleteTree, Pc::Done),
         Pc::SettleLeave => go(Op::Unlock(Lock::Storage), Pc::Done),
 
-        Pc::GcStart => go(Op::Lock(Lock::Storage, collection_mode()), Pc::GcHeld),
+        Pc::GcStart => go(
+            Op::Lock(Lock::Storage, store_mode(StoreRole::Take)),
+            Pc::GcHeld,
+        ),
         Pc::GcHeld => go(Op::Unlock(Lock::Storage), Pc::Done),
+        Pc::CheckStart => go(
+            Op::Lock(Lock::Volumes, volumes_mode(Role::Take)),
+            Pc::CheckHeld,
+        ),
+        Pc::CheckHeld => go(Op::Check, Pc::CheckEnd),
+        Pc::CheckEnd => go(Op::Unlock(Lock::Volumes), Pc::Done),
         Pc::Done => go(Op::Nop, Pc::Done),
     }
 }
@@ -265,7 +317,7 @@ mod tests {
 
     #[test]
     fn a_collection_takes_the_store_exclusive() {
-        assert_eq!(collection_mode(), Mode::Exclusive);
+        assert_eq!(store_mode(StoreRole::Take), Mode::Exclusive);
         let obs = Obs {
             row: false,
             dir: false,
@@ -288,9 +340,18 @@ mod tests {
     #[test]
     fn a_name_is_made_only_when_nothing_has_it() {
         assert_eq!(ensure(true, true), Ensure::Use);
-        assert_eq!(ensure(true, false), Ensure::Use);
+        assert_eq!(ensure(true, false), Ensure::Refuse);
         assert_eq!(ensure(false, true), Ensure::Refuse);
         assert_eq!(ensure(false, false), Ensure::Make);
+    }
+
+    #[test]
+    fn the_check_makes_the_row_say_what_the_directory_says() {
+        assert_eq!(repair(true, true, false), Repair::Keep);
+        assert_eq!(repair(false, false, false), Repair::Keep);
+        assert_eq!(repair(false, true, false), Repair::WriteRow);
+        assert_eq!(repair(true, false, false), Repair::DropRow);
+        assert_eq!(repair(false, false, true), Repair::RemoveDead);
     }
 
     /// Every program ends: from each start, taking the first step with the
@@ -303,6 +364,7 @@ mod tests {
             Pc::RemoveStart,
             Pc::SettleStart,
             Pc::GcStart,
+            Pc::CheckStart,
         ] {
             let obs = Obs {
                 row: false,
@@ -325,6 +387,7 @@ mod tests {
                     Op::StoreRow => world.0 = true,
                     Op::MoveAway => world.1 = false,
                     Op::DeleteRow => world.0 = false,
+                    Op::Check => world.0 = world.1,
                     _ => {}
                 }
                 pc = s.next;

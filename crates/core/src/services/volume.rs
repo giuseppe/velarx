@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 use velarx_db::Database;
-use velarx_lock_core::volume::{verdict, volumes_mode, Role, Verdict};
+use velarx_lock_core::volume::{ensure, verdict, volumes_mode, Ensure, Role, Verdict};
 use velarx_lock_core::Mode;
 
 #[derive(Error, Debug)]
@@ -1229,6 +1229,21 @@ pub struct CreateVolume {
     pub container: Option<String>,
 }
 
+/// What there is of a volume name: see [`VolumeService::look`].
+pub(crate) enum Look {
+    Whole(Box<Volume>),
+    Missing,
+    Half,
+}
+
+/// The refusal of a volume name that has a row or a directory but not both.
+fn half(name: &str) -> VolumeError {
+    VolumeError::Parse(format!(
+        "volume {name} is half there (a row or a directory is missing): \
+         `system check` completes it"
+    ))
+}
+
 /// Move the directory `from` to `to`, which must not be there.
 fn move_into_place(from: &Path, to: &Path, name: &str) -> VolumeResult<()> {
     velarx_sys::unnamed::rename_noreplace_path(from, to).map_err(|e| match e.raw_os_error() {
@@ -1345,7 +1360,7 @@ impl VolumeService {
     }
 
     /// The lock of the volumes, in the mode `volumes_mode` gives the operation.
-    async fn volumes_lock(&self, role: Role) -> VolumeResult<VolumesLock> {
+    pub(super) async fn volumes_lock(&self, role: Role) -> VolumeResult<VolumesLock> {
         let mode = volumes_mode(role);
         let lock = match mode {
             Mode::Shared => velarx_storage::StorageLock::shared(&self.lock).await?,
@@ -1356,6 +1371,40 @@ impl VolumeService {
             mode
         )));
         Ok(VolumesLock { _held: lock })
+    }
+
+    /// What there is of the volume `name`, asked with the lock of the volumes
+    /// held and decided by `velarx_lock_core::volume::ensure`: the volume
+    /// (its row and its directory), nothing, or half of one (a row with no
+    /// directory, or a directory no row names: a create or a removal is
+    /// between its two writes, or a death left it; it is not taken, and the
+    /// check of the volumes completes it).
+    pub(crate) async fn look(&self, name: &str) -> VolumeResult<Look> {
+        let row = match self.get(name).await {
+            Ok(v) => Some(v),
+            Err(VolumeError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let dir = self.volumes_dir.join(name).exists();
+        velarx_lock_core::traced!(saw_volume(|s| {
+            s.row = Some(row.is_some());
+            s.dir = Some(dir);
+        }));
+        Ok(match (ensure(row.is_some(), dir), row) {
+            (Ensure::Use, Some(volume)) => Look::Whole(Box::new(volume)),
+            (Ensure::Make, _) => Look::Missing,
+            _ => Look::Half,
+        })
+    }
+
+    /// The volume `name` as [`Self::look`] finds it: whole, or an error
+    /// (not found, or half of one).
+    pub(crate) async fn whole(&self, name: &str) -> VolumeResult<Volume> {
+        match self.look(name).await? {
+            Look::Whole(volume) => Ok(*volume),
+            Look::Missing => Err(VolumeError::NotFound(name.to_string())),
+            Look::Half => Err(half(name)),
+        }
     }
 
     /// Create a new named volume
@@ -1405,6 +1454,13 @@ impl VolumeService {
                     )));
                 }
             }
+        }
+
+        // (a name that has a row or a directory is not made again: a row
+        // with no directory, or a directory with no row, is half of a
+        // volume and is left to the check, not replaced)
+        if !matches!(self.look(&name).await?, Look::Missing) {
+            return Err(VolumeError::AlreadyExists(name));
         }
 
         let (uid, gid) = (
@@ -1467,14 +1523,6 @@ impl VolumeService {
             }
             return Err(e);
         }
-        // The move succeeds where no directory is: that is what was seen.  The
-        // row is not looked at: the volumes lock is held, and a row goes with
-        // its directory (the take-away holds the lock exclusive for both), so
-        // there is none (the check removes a stray one).
-        velarx_lock_core::traced!(saw_volume(|s| {
-            s.dir = Some(false);
-            s.row = Some(false);
-        }));
         velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::MakeDir));
         if let Err(e) = self.store_volume(&volume).await {
             discard(&dir);
@@ -1696,6 +1744,8 @@ impl VolumeService {
         // (`remove` asks again, with the lock, whether the volume is used:
         // a create that made it meanwhile has its container's row by then)
         for vol in volumes {
+            // (each volume is the program of a removal, run again)
+            velarx_lock_core::traced!(again_volume());
             match self.remove(&vol.name, false).await {
                 Ok(()) => pruned.push(vol.name),
                 Err(VolumeError::InUse(_) | VolumeError::NotFound(_)) => {}
@@ -1859,18 +1909,22 @@ impl VolumeService {
                         v.name
                     }
                 };
-                if self.get(&name).await.is_err() {
-                    match self
-                        .create_with(CreateVolume {
-                            name: Some(name.clone()),
-                            ..Default::default()
-                        })
-                        .await
-                    {
-                        Ok(_) => created = true,
-                        // Another container made it first.
-                        Err(VolumeError::AlreadyExists(_)) => {}
-                        Err(e) => return Err(e),
+                match self.look(&name).await? {
+                    Look::Whole(_) => {}
+                    Look::Half => return Err(half(&name)),
+                    Look::Missing => {
+                        match self
+                            .create_with(CreateVolume {
+                                name: Some(name.clone()),
+                                ..Default::default()
+                            })
+                            .await
+                        {
+                            Ok(_) => created = true,
+                            // Another container made it first.
+                            Err(VolumeError::AlreadyExists(_)) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
                 let mountpoint = self.mount(&name).await?;
@@ -2993,6 +3047,90 @@ mod tests {
         ));
     }
 
+    /// A name that has a row and no directory (a remover died between its
+    /// two writes) or a directory and no row (a creator died) is half of a
+    /// volume: `create` does not take it (`ensure` says refuse), leaves the
+    /// row and the directory as they were, and the replay of what it looked
+    /// at is the program's refusal.  The check completes it, and then the
+    /// name is free.
+    #[tokio::test]
+    async fn a_create_does_not_take_half_of_a_volume() {
+        use velarx_lock_core::trace::{replay, start_record, take_record, Volume};
+        use velarx_lock_core::volume::Pc;
+        let (svc, dir) = service().await;
+        let none = HashMap::new;
+        svc.create("stale", VolumeDriver::Local, none(), none())
+            .await
+            .unwrap();
+        let first = svc.get("stale").await.unwrap();
+        fs::remove_dir_all(dir.path().join("volumes/stale")).unwrap();
+        fs::create_dir(dir.path().join("volumes/orphan")).unwrap();
+        for name in ["stale", "orphan"] {
+            start_record();
+            let again = svc.create(name, VolumeDriver::Local, none(), none()).await;
+            assert!(
+                matches!(again, Err(VolumeError::AlreadyExists(_))),
+                "{name}"
+            );
+            let record = take_record();
+            assert_eq!(
+                replay::<Volume>(Pc::VolumeStart, &record).unwrap().pc,
+                Pc::Done,
+                "{name}: {record:?}"
+            );
+        }
+        assert_eq!(svc.get("stale").await.unwrap().created_at, first.created_at);
+        assert!(!dir.path().join("volumes/stale").exists());
+        assert!(svc.get("orphan").await.is_err());
+        svc.check(true).await.unwrap();
+        svc.create("stale", VolumeDriver::Local, none(), none())
+            .await
+            .unwrap();
+        assert!(dir.path().join("volumes/stale").exists());
+    }
+
+    /// `prune` is the program of a removal, run once for each volume (the
+    /// record has a new start for each): the ones nothing uses go, the one a
+    /// container uses is refused with the lock let go.
+    #[tokio::test]
+    async fn a_prune_is_a_removal_for_each_volume() {
+        use velarx_lock_core::trace::{replay, start_record, take_record, Volume};
+        use velarx_lock_core::volume::Pc;
+        let (svc, _dir) = service().await;
+        for name in ["a", "b", "used"] {
+            svc.create(name, VolumeDriver::Local, HashMap::new(), HashMap::new())
+                .await
+                .unwrap();
+        }
+        let config = crate::container::ContainerConfig {
+            id: "c".into(),
+            mounts: vec![MountConfig {
+                volume: Some("used".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        svc.db
+            .insert_container(&velarx_db::ContainerRecord {
+                id: "c".into(),
+                config: serde_json::to_string(&config).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        start_record();
+        let mut pruned = svc.prune().await.unwrap();
+        pruned.sort();
+        assert_eq!(pruned, ["a", "b"]);
+        let record = take_record();
+        assert_eq!(
+            replay::<Volume>(Pc::RemoveStart, &record).unwrap().pc,
+            Pc::Done,
+            "{record:?}"
+        );
+        assert_eq!(entries(&svc), ["used"]);
+    }
+
     /// A create holds the lock shared from the volume it makes to the row of
     /// its container: a prune does not look at the users, and remove the
     /// volume, in that time (the container found its mount source gone).
@@ -3156,7 +3294,9 @@ mod tests {
     }
 
     /// The directory decides whether a name is taken: one no row names is,
-    /// and nothing of it is touched; a row whose directory is gone is not.
+    /// and nothing of it is touched; so is a row whose directory is gone
+    /// (what a remover that died leaves: half of a volume, which a create
+    /// does not take), until a removal or the check completes it.
     #[tokio::test]
     async fn the_directory_decides_that_a_name_is_taken() {
         let (svc, _dir) = service().await;
@@ -3183,9 +3323,17 @@ mod tests {
         );
         assert_eq!(entries(&svc), ["a"]);
 
-        // the row of a directory that is gone does not block
+        // the row of a directory that is gone blocks too, and is kept
         fs::remove_dir_all(svc.volume_path("a")).unwrap();
         svc.store_volume(&v).await.unwrap();
+        assert!(matches!(
+            svc.create("a", VolumeDriver::Local, HashMap::new(), HashMap::new())
+                .await,
+            Err(VolumeError::AlreadyExists(_))
+        ));
+        assert!(svc.get("a").await.is_ok());
+        // (the removal completes it)
+        svc.remove("a", false).await.unwrap();
         svc.create("a", VolumeDriver::Local, HashMap::new(), HashMap::new())
             .await
             .unwrap();

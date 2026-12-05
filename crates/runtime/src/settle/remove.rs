@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use velarx_db::sync::Access;
 use velarx_db::ContainerRecord;
+use velarx_lock_core::store::{image_verdict, Image as ImageVerdict, Role as StoreRole};
 use velarx_lock_core::volume::{verdict, volumes_mode, Role, Verdict};
 use velarx_lock_core::Mode;
 use velarx_types::{DbError, DbResult};
@@ -53,11 +54,24 @@ impl Drop for VolumesHeld {
     }
 }
 
-/// The lock of the store, held by a removal; its release is noted for the
-/// replay of the steps through `velarx_lock_core` (a test with the feature
-/// `trace`).
+/// The lock of the store, held by a removal: the lock and its release are
+/// noted for the replay of the steps through `velarx_lock_core` (a test with
+/// the feature `trace`), for the program of the store by the guard of the
+/// lock and for the one of the volumes here.
 struct StoreHeld {
-    _held: velarx_storage::StorageLock,
+    _held: velarx_storage::StoreHeld,
+}
+
+impl StoreHeld {
+    /// Wait for the lock of the store at `path`, in the mode `role` asks.
+    fn take(path: &Path, role: StoreRole) -> io::Result<Self> {
+        let held = velarx_storage::StoreHeld::blocking(path, role)?;
+        velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Lock(
+            velarx_lock_core::volume::Lock::Storage,
+            velarx_lock_core::store::store_mode(role)
+        )));
+        Ok(Self { _held: held })
+    }
 }
 
 impl Drop for StoreHeld {
@@ -149,13 +163,7 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
         a.call(move |c| velarx_db::clear_removal(c, &id))?;
         return Ok(Prepare::Kept);
     }
-    let storage = StoreHeld {
-        _held: velarx_storage::StorageLock::shared_blocking(&plan.storage_lock)?,
-    };
-    velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Lock(
-        velarx_lock_core::volume::Lock::Storage,
-        velarx_lock_core::Mode::Shared
-    )));
+    let storage = StoreHeld::take(&plan.storage_lock, StoreRole::Use)?;
     let r = &plan.removal;
     if let Some(public) = r.public_rootfs.as_deref().filter(|p| p.exists()) {
         mounts::detach_mounts_below(public);
@@ -264,6 +272,9 @@ pub fn files(r: &super::RemovalPlan, volumes: &[PathBuf]) -> io::Result<()> {
     for f in &r.lock_files {
         note(remove_file(f));
     }
+    if first.is_none() {
+        velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::RemoveDir));
+    }
     first.map_or(Ok(()), Err)
 }
 
@@ -313,14 +324,8 @@ pub fn finish(
     // transaction below reads is read again under the exclusive hold)
     let _storage = if plan.image.is_some() {
         drop(storage);
-        match velarx_storage::StorageLock::exclusive_blocking(&plan.storage_lock) {
-            Ok(held) => {
-                velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::Lock(
-                    velarx_lock_core::volume::Lock::Storage,
-                    velarx_lock_core::Mode::Exclusive
-                )));
-                StoreHeld { _held: held }
-            }
+        match StoreHeld::take(&plan.storage_lock, StoreRole::Take) {
+            Ok(held) => held,
             Err(e) => {
                 return Removal {
                     removed: false,
@@ -347,6 +352,8 @@ pub fn finish(
     let (id, rmi) = (plan.id.clone(), plan.image.clone());
     let deleted = a.call(move |c| {
         velarx_db::delete_container_then(c, &id, |c| {
+            // (the row is deleted: the transaction goes on with the image)
+            velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::DeleteRow));
             rmi.as_ref().and_then(|i| remove_image(c, &id, i))
         })
     });
@@ -407,12 +414,21 @@ fn remove_image(
             return None;
         }
     }
+    // (the image is there: the tags above are its)
     match velarx_db::containers_using_image(conn, &image.id) {
-        // (podman's words when another container uses it)
-        Ok(users) if !users.is_empty() => {
-            return warn(&"image is in use by a container");
+        Ok(users) => {
+            velarx_lock_core::traced!(saw_store(|s| {
+                s.image = Some(true);
+                s.rows = Some(!users.is_empty());
+            }));
+            // (podman's words when another container uses it)
+            match image_verdict(true, !users.is_empty()) {
+                ImageVerdict::Go => {}
+                ImageVerdict::InUse => return warn(&"image is in use by a container"),
+                // (it was looked at above: not reached, and said as it is)
+                ImageVerdict::Absent => return warn(&"the image is not there"),
+            }
         }
-        Ok(_) => {}
         Err(e) => return warn(&e),
     }
     let only_the_name = image.name.is_some() && tags.len() > 1;
@@ -448,6 +464,9 @@ fn remove_image(
             // nothing)
             velarx_db::set_gc_pending(conn, true)
                 .and_then(|()| velarx_db::delete_image_rows(conn, &image.id))
+                .inspect(|()| {
+                    velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::DeleteImage));
+                })
                 .map_err(|e| e.to_string())
         };
         match written {
@@ -797,34 +816,74 @@ mod tests {
         );
     }
 
-    /// `--rmi` is not the program of a settle: the shared hold of the store is
-    /// let go and the store is taken exclusive.  The steps say so.
+    /// The `--rmi` of a settle is two programs one after the other, and the
+    /// record of its steps is replayed as that: the settle (the store shared
+    /// until its files are gone, and let go), then an actor that takes the
+    /// store exclusive and holds nothing else (`GcStart`, the program of a
+    /// collection: the image rows are removed under it).  What the model does
+    /// not have is the one actor that is both, the two holds of the store
+    /// being apart in time (and that the image goes only when the
+    /// transaction of the container's row says so: not a step of it).
     #[test]
-    fn the_rmi_of_a_settle_lets_the_store_go_and_takes_it_exclusive() {
-        use velarx_lock_core::trace::{start_record, take_record, Entry, Line};
-        use velarx_lock_core::volume::{Lock::Storage, Op};
+    fn the_rmi_of_a_settle_is_a_settle_and_then_a_collection_of_the_store() {
+        use velarx_lock_core::trace::{replay, start_record, take_record, Entry, Line, Volume};
+        use velarx_lock_core::volume::{Lock, Op, Pc};
         let f = fixture(true);
+        anonymous_volume(&f);
         start_record();
         let prepared = go(&f);
         assert!(finish(&f.store, &f.plan, prepared, None).removed);
-        let store: Vec<Op> = take_record()
-            .into_iter()
-            .filter_map(|e| match e {
-                Entry::Volume(Line::Did(op @ (Op::Lock(Storage, _) | Op::Unlock(Storage)))) => {
-                    Some(op)
-                }
-                _ => None,
+        let record = take_record();
+        let exclusive = record
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    Entry::Volume(Line::Did(Op::Lock(Lock::Storage, Mode::Exclusive)))
+                )
             })
-            .collect();
+            .expect("the image goes under the exclusive lock of the store");
+        let (settle, collection) = record.split_at(exclusive);
         assert_eq!(
-            store,
-            [
-                Op::Lock(Storage, Mode::Shared),
-                Op::Unlock(Storage),
-                Op::Lock(Storage, Mode::Exclusive),
-                Op::Unlock(Storage)
-            ]
+            replay::<Volume>(Pc::SettleStart, settle).unwrap().pc,
+            Pc::Done,
+            "{settle:?}"
         );
+        assert_eq!(
+            replay::<Volume>(Pc::GcStart, collection).unwrap().pc,
+            Pc::Done,
+            "{collection:?}"
+        );
+    }
+
+    /// The removal of a container, with its files, its row and with `--rmi`
+    /// its image, is the program of a settle of the store lock: the store
+    /// shared (taken by the guard) while the files go and the row is
+    /// deleted; with `--rmi` it is let go and taken exclusive for the row
+    /// and the image, which `image_verdict` decides on the containers that
+    /// use it.  (An `--rmi` that only untags an image that has other names
+    /// is no step of the program.)
+    #[test]
+    fn the_settle_follows_the_program_of_the_store_lock() {
+        use velarx_lock_core::store::Pc;
+        use velarx_lock_core::trace::{replay, start_record, take_record, Store};
+        for (rmi, start) in [
+            (false, Pc::SettleStart(false)),
+            (true, Pc::SettleStart(true)),
+        ] {
+            let f = fixture(rmi);
+            start_record();
+            let prepared = go(&f);
+            let removal = finish(&f.store, &f.plan, prepared, None);
+            let record = take_record();
+            assert!(removal.removed);
+            assert_eq!(removal.image.is_some(), rmi);
+            assert_eq!(
+                replay::<Store>(start, &record).unwrap().pc,
+                Pc::Done,
+                "{record:?}"
+            );
+        }
     }
 
     /// A create that names the volume (`--volumes-from`) holds the lock

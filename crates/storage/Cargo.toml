@@ -28,6 +28,7 @@ velarx-overlay-core = { path = "../overlay-core" }
 velarx-tarsplit-header = { path = "../tarsplit-header" }
 rustix = { workspace = true, features = ["fs", "process"] }
 velarx-sys = { path = "../sys" }
+velarx-lock-core = { path = "../lock-core" }
 libc.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

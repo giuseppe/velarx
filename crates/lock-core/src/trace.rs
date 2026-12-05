@@ -15,7 +15,7 @@
 //!
 //! Not translated to Lean (the feature is off there): it uses `std`.
 
-use crate::{claim, lease, start, volume};
+use crate::{claim, lease, start, store, volume};
 use std::cell::RefCell;
 use std::fmt::Debug;
 use velarx_tree_core as tree;
@@ -37,6 +37,7 @@ pub enum Entry {
     Start(Line<StartSeen, start::Op>),
     Claim(Line<ClaimSeen, claim::Op>),
     Lease(Line<LeaseSeen, lease::Op>),
+    Store(Line<StoreSeen, store::Op>),
     Tree(Line<TreeSeen, tree::Op>),
 }
 
@@ -96,6 +97,19 @@ seen!(
         lock_free: bool,
         lazily_staged: bool,
         pinned: bool
+    }
+);
+
+seen!(
+    /// What the store protocol looked at: the image, the layer, the container
+    /// rows, the pins, and whether a try got its lock.
+    StoreSeen,
+    store::Obs {
+        image: bool,
+        layer: bool,
+        rows: bool,
+        pinned: bool,
+        free: bool
     }
 );
 
@@ -182,6 +196,19 @@ pub fn did_lease(op: lease::Op) {
 /// The actor starts again from the beginning of its program.
 pub fn again_lease() {
     note(Entry::Lease(Line::Again));
+}
+
+pub fn saw_store(set: impl FnOnce(&mut StoreSeen)) {
+    let mut seen = StoreSeen::default();
+    set(&mut seen);
+    note(Entry::Store(Line::Saw(seen)));
+}
+pub fn did_store(op: store::Op) {
+    note(Entry::Store(Line::Did(op)));
+}
+/// The actor starts again from the beginning of its program.
+pub fn again_store() {
+    note(Entry::Store(Line::Again));
 }
 
 pub fn saw_tree(set: impl FnOnce(&mut TreeSeen)) {
@@ -273,6 +300,14 @@ protocol!(Lease, lease, Lease, LeaseSeen, 32, |n| lease::Obs {
     lock_free: n & 4 != 0,
     lazily_staged: n & 8 != 0,
     pinned: n & 16 != 0
+});
+
+protocol!(Store, store, Store, StoreSeen, 32, |n| store::Obs {
+    image: n & 1 != 0,
+    layer: n & 2 != 0,
+    rows: n & 4 != 0,
+    pinned: n & 8 != 0,
+    free: n & 16 != 0
 });
 
 protocol!(Tree, tree, Tree, TreeSeen, 144, |n| {
@@ -485,6 +520,59 @@ mod tests {
     fn a_record_that_stops_early_says_where() {
         let r = replay::<Volume>(Pc::RemoveStart, &take_away()[..3]).unwrap();
         assert_eq!(r.pc, Pc::RemoveMoved(false));
+    }
+
+    fn store_did(op: store::Op) -> Entry {
+        Entry::Store(Line::Did(op))
+    }
+    fn store_saw(image: bool, rows: bool) -> Entry {
+        Entry::Store(Line::Saw(StoreSeen {
+            image: Some(image),
+            rows: Some(rows),
+            ..Default::default()
+        }))
+    }
+
+    /// What the removal of an image notes: the store taken, the look, the
+    /// delete, the store let go.
+    fn image_removal() -> Vec<Entry> {
+        vec![
+            store_did(store::Op::Lock(store::Lock::Store, crate::Mode::Exclusive)),
+            store_saw(true, false),
+            store_did(store::Op::DeleteImage),
+            store_did(store::Op::Unlock(store::Lock::Store)),
+        ]
+    }
+
+    #[test]
+    fn the_removal_of_an_image_in_the_order_of_the_program_is_replayed() {
+        let r = replay::<Store>(store::Pc::RmStart, &image_removal()).unwrap();
+        assert_eq!(r.pc, store::Pc::ReleaseStart);
+    }
+
+    /// The shell that deletes an image a container uses, or one that is not
+    /// there, does not follow the verdict.
+    #[test]
+    fn a_removal_against_the_verdict_is_found() {
+        for (image, rows) in [(true, true), (false, false)] {
+            let mut t = image_removal();
+            t[1] = store_saw(image, rows);
+            assert!(replay::<Store>(store::Pc::RmStart, &t).is_err());
+        }
+    }
+
+    #[test]
+    fn a_removal_that_deletes_before_it_holds_the_store_is_found() {
+        let mut t = image_removal();
+        t.swap(0, 2);
+        assert!(replay::<Store>(store::Pc::RmStart, &t).is_err());
+    }
+
+    #[test]
+    fn a_removal_that_lets_go_before_the_delete_is_found() {
+        let mut t = image_removal();
+        t.swap(2, 3);
+        assert!(replay::<Store>(store::Pc::RmStart, &t).is_err());
     }
 
     fn tree_seen(register: Option<bool>, user: tree::Seen) -> (Entry, Entry) {
