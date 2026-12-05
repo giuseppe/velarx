@@ -93,10 +93,10 @@ impl velarx_registry::client::AuthBroker for SocketBroker {
                 refresh,
             };
             self.out
-                .frame(Kind::AuthRequest, &json(&ask).map_err(io_error)?, &[])
+                .frame(Kind::AuthRequest, &json(&ask).map_err(ImageError::Io)?, &[])
                 .await
-                .map_err(io_error)?;
-            let header = read_header(&mut *reader, 0).await.map_err(io_error)?;
+                .map_err(ImageError::Io)?;
+            let header = read_header(&mut *reader, 0).await.map_err(ImageError::Io)?;
             if header.kind != Kind::AuthReply {
                 return Err(ImageError::Registry(
                     "the daemon did not answer the authorization".into(),
@@ -105,9 +105,9 @@ impl velarx_registry::client::AuthBroker for SocketBroker {
             let reply: AuthReply = parse(
                 &read_bytes(&mut *reader, header.json_len)
                     .await
-                    .map_err(io_error)?,
+                    .map_err(ImageError::Io)?,
             )
-            .map_err(io_error)?;
+            .map_err(ImageError::Io)?;
             match reply.error {
                 Some(e) => Err(ImageError::Registry(e)),
                 None => Ok(reply.header),
@@ -160,8 +160,7 @@ fn missing(e: impl std::fmt::Display) -> ErrorMsg {
     ErrorMsg {
         kind: ErrorKind::Missing,
         status: Some(404),
-        message: e.to_string(),
-        notices: Default::default(),
+        ..failed(e)
     }
 }
 
@@ -169,14 +168,8 @@ fn missing(e: impl std::fmt::Display) -> ErrorMsg {
 fn too_large(limit: u64) -> ErrorMsg {
     ErrorMsg {
         kind: ErrorKind::TooLarge,
-        status: None,
-        message: velarx_content::pull::net::origin::UrlError::TooLarge(limit).to_string(),
-        notices: Default::default(),
+        ..failed(velarx_content::pull::net::origin::UrlError::TooLarge(limit))
     }
-}
-
-fn io_error(e: io::Error) -> ImageError {
-    ImageError::Io(e)
 }
 
 struct State {
@@ -510,9 +503,11 @@ impl State {
         let out = self.out.clone();
         let forward = async move {
             while let Some(frame) = frames_rx.recv().await {
-                let frame = frame.map_err(io_error)?;
+                let frame = frame.map_err(ImageError::Io)?;
                 let progress = read.load(std::sync::atomic::Ordering::Relaxed);
-                out.whole(0, progress, &frame).await.map_err(io_error)?;
+                out.whole(0, progress, &frame)
+                    .await
+                    .map_err(ImageError::Io)?;
             }
             Ok::<(), ImageError>(())
         };
@@ -543,8 +538,11 @@ impl State {
         let out = self.out.clone();
         let mut sink = move |p: Piece| {
             let out = out.clone();
-            Box::pin(async move { out.data(p.range, p.offset, &p.data).await.map_err(io_error) })
-                as futures::future::BoxFuture<'static, ImageResult<()>>
+            Box::pin(async move {
+                out.data(p.range, p.offset, &p.data)
+                    .await
+                    .map_err(ImageError::Io)
+            }) as futures::future::BoxFuture<'static, ImageResult<()>>
         };
         match &file {
             Some(file) => crate::net::ranges::read_ranges(file, &ranges, &mut sink).await,
@@ -611,7 +609,9 @@ impl State {
                             spec.size
                         )));
                     }
-                    out.whole(spec.idx, 0, &data).await.map_err(io_error)?;
+                    out.whole(spec.idx, 0, &data)
+                        .await
+                        .map_err(ImageError::Io)?;
                 }
                 Ok(())
             }) as futures::future::BoxFuture<'_, ImageResult<()>>
@@ -667,14 +667,11 @@ fn ranges_error(e: RangesError) -> ErrorMsg {
         RangesError::Rejected(status) => ErrorMsg {
             kind: ErrorKind::Rejected,
             status: Some(status),
-            message: format!("the registry refuses the ranges: {status}"),
-            notices: Default::default(),
+            ..failed(format!("the registry refuses the ranges: {status}"))
         },
         RangesError::WholeBlob => ErrorMsg {
             kind: ErrorKind::WholeBlob,
-            status: None,
-            message: "the registry cannot give the ranges of the blob".into(),
-            notices: Default::default(),
+            ..failed("the registry cannot give the ranges of the blob")
         },
         RangesError::Other(e @ ImageError::Contradicted(_)) => image_failed(e),
         RangesError::Other(e) => failed(e),
@@ -995,12 +992,9 @@ pub fn main(startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
 /// Send an error frame on the standard input, which is the socket of the
 /// daemon when the sandbox could not be entered.
 fn report_start_failure(message: &str) {
-    let body = serde_json::to_vec(&ErrorMsg {
-        kind: ErrorKind::Failed,
-        status: None,
-        message: format!("the pull worker cannot confine itself: {message}"),
-        notices: Default::default(),
-    })
+    let body = serde_json::to_vec(&failed(format!(
+        "the pull worker cannot confine itself: {message}"
+    )))
     .unwrap_or_default();
     let mut frame = vec![Kind::Error as u8, 0, 0, 0];
     frame.extend((body.len() as u32).to_le_bytes());

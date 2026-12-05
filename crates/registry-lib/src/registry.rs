@@ -161,9 +161,9 @@ fn read_piece(file: &std::fs::File, at: u64, len: usize) -> std::io::Result<byte
 }
 
 impl RegistryService {
-    /// Where the downloads are made, with the confinement of `pull`.
-    fn fetcher(&self, pull: &PullConfig) -> crate::net::url::Fetcher {
-        let fetcher = crate::net::url::Fetcher::new(self.spawner(), pull);
+    /// Where the downloads are made, with the confinement of `[pull]`.
+    fn fetcher(&self) -> crate::net::url::Fetcher {
+        let fetcher = crate::net::url::Fetcher::new(self.spawner(), &self.pull);
         match self.names.get() {
             Some(names) => fetcher.with_names(names.clone()),
             None => fetcher,
@@ -172,7 +172,7 @@ impl RegistryService {
 
     /// Where a URL is read: [`Self::fetcher`] at the speed `[pull]` asks.
     pub(crate) fn url_fetcher(&self) -> crate::net::url::Fetcher {
-        self.fetcher(&self.pull)
+        self.fetcher()
             .with_min_speed(velarx_content::pull::min_speed(&self.pull))
     }
 
@@ -180,9 +180,7 @@ impl RegistryService {
     pub(crate) fn spawner(&self) -> Arc<Spawner> {
         self.spawner.clone()
     }
-}
 
-impl RegistryService {
     /// The service of the confined front: `names` resolves the names its
     /// workers ask for (it opens no socket itself).
     pub fn new(
@@ -452,7 +450,7 @@ impl RegistryCalls for RegistryService {
         let tls_verify = tls_verify && !target.endpoint.insecure;
         // (a confined worker asks the registry, as for every request: this
         // process opens no connection)
-        let checker = self.fetcher(&self.pull);
+        let checker = self.fetcher();
         // (a registry that did not take the credentials, in podman's words)
         tokio::select! {
             checked = checker.login(&target.endpoint.host, &access, tls_verify) => {

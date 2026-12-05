@@ -356,7 +356,7 @@ impl Pool {
         max_workers: usize,
     ) -> Arc<Self> {
         let ports = connect_ports(&endpoints);
-        Self::with_ports(spawner, endpoints, max_workers, ports)
+        Self::with_ports(spawner, endpoints, max_workers, ports, Vec::new())
     }
 
     /// A pool of one worker for the requests to `authority` (`host[:port]`
@@ -375,7 +375,7 @@ impl Pool {
         ports.extend(proxy_ports());
         ports.sort_unstable();
         ports.dedup();
-        Self::with_ports(spawner, Vec::new(), 1, ports)
+        Self::with_ports(spawner, Vec::new(), 1, ports, Vec::new())
     }
 
     fn with_ports(
@@ -383,12 +383,13 @@ impl Pool {
         endpoints: Vec<EndpointSpec>,
         max_workers: usize,
         ports: Vec<u16>,
+        auth: Vec<Option<Arc<Pool>>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             spawner,
             endpoints,
             ports,
-            auth: Vec::new(),
+            auth,
             idle: Mutex::new(Vec::new()),
             slots: Arc::new(Semaphore::new(max_workers.max(1))),
             max_workers: max_workers.max(1),
@@ -734,25 +735,7 @@ impl Pool {
             .map(|spec| spec.map(|s| Pool::new(spawner.clone(), vec![s], 1)))
             .collect();
         let ports = connect_ports(&endpoints);
-        Arc::new(Self {
-            spawner,
-            endpoints,
-            ports,
-            auth,
-            idle: Mutex::new(Vec::new()),
-            slots: Arc::new(Semaphore::new(max_workers.max(1))),
-            max_workers: max_workers.max(1),
-            redirects: Mutex::default(),
-            warming: std::sync::atomic::AtomicUsize::new(0),
-            confinement: std::sync::OnceLock::new(),
-            hints: std::sync::OnceLock::new(),
-            warning: std::sync::OnceLock::new(),
-            warned: Mutex::new(Vec::new()),
-            cdn_told: Mutex::default(),
-            schemes: Mutex::default(),
-            require_userns: std::sync::atomic::AtomicBool::new(false),
-            names: std::sync::OnceLock::new(),
-        })
+        Self::with_ports(spawner, endpoints, max_workers, ports, auth)
     }
 
     /// The `Authorization` of the endpoint of this pool (a pool of the
