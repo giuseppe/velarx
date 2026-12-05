@@ -10,8 +10,8 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# Everything that moves image content into the store (22k LOC of pull, 7k
-# of fetchers) and nothing of the services above it.
+# Everything that moves image content into the store (pull, the fetchers,
+# the pushers, layers and archives) and nothing of the services above it.
 
 [lib]
 name = "velarx_content"
@@ -40,13 +40,12 @@ velarx-chunk-core = { path = "../chunk-core" }
 velarx-commit-core = { path = "../commit-core" }
 velarx-lock-core = { path = "../lock-core" }
 velarx-tarsplit-header = { path = "../tarsplit-header" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "signal", "fs", "io-util", "io-std"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 zlink = { workspace = true, features = ["tokio", "proxy", "service", "tracing"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 zeroize.workspace = true
-toml.workspace = true
-rustix = { workspace = true, features = ["mount", "fs", "termios", "process", "net", "rand", "event", "pipe", "pty", "stdio", "thread"] }
+rustix = { workspace = true, features = ["fs", "process", "net", "pipe"] }
 zstd.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
@@ -63,7 +62,6 @@ tempfile.workspace = true
 rayon.workspace = true
 async-trait.workspace = true
 sha2.workspace = true
-tokio-stream.workspace = true
 
 [dev-dependencies]
 velarx-lock-core = { path = "../lock-core", features = ["trace"] }

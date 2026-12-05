@@ -55,16 +55,6 @@ impl Read for ChannelReader {
     }
 }
 
-/// What the decompression stage found.
-pub struct Stream {
-    /// None if the stream was not hashed.
-    pub diff_id: Option<Digest>,
-    pub size: u64,
-    /// The stream is the bytes of the blob (it is not compressed): the
-    /// digest of the blob is the one of the stream, hashed once.
-    pub plain: bool,
-}
-
 fn read_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<()> {
     buf.clear();
     buf.resize(FRAME_SIZE, 0);
@@ -80,17 +70,13 @@ fn read_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-/// Stage 2: decompress, hash the tar stream with `diff_alg` if there is one,
-/// hand out the frames.  A stream that is not compressed is not hashed when
-/// `blob_alg` (the algorithm the network stage hashes the blob with) is
-/// `diff_alg`: they are the same bytes, and the one hash is both digests.
+/// Decompress the blob and hand out the frames of the tar stream; its size
+/// once uncompressed.
 pub fn decompress(
     compressed: mpsc::Receiver<Frame>,
     frames: mpsc::Sender<Frame>,
     max_size: u64,
-    diff_alg: Option<Algorithm>,
-    blob_alg: Option<Algorithm>,
-) -> io::Result<Stream> {
+) -> io::Result<u64> {
     let mut input = ChannelReader::new(compressed);
     let mut head = [0u8; 4];
     let mut got = 0;
@@ -103,29 +89,12 @@ pub fn decompress(
     }
     let input = io::Cursor::new(head[..got].to_vec()).chain(input);
     let kind = velarx_tarsplit::decompress::sniff(&head[..got]);
-    let plain = matches!(kind, velarx_tarsplit::decompress::Kind::None)
-        && diff_alg.is_some()
-        && diff_alg == blob_alg;
     let mut reader = velarx_tarsplit::decompress::Decoder::new(kind, io::BufReader::new(input))?;
 
-    let mut stream = frames_of(&mut reader, &frames, max_size, diff_alg.filter(|_| !plain))?;
-    stream.plain = plain;
-    Ok(stream)
-}
-
-/// The frames of the tar stream `reader`, hashed with `diff_alg` if there
-/// is one, handed out (the decompression and a made layer end here).
-fn frames_of<R: Read>(
-    reader: &mut R,
-    frames: &mpsc::Sender<Frame>,
-    max_size: u64,
-    diff_alg: Option<Algorithm>,
-) -> io::Result<Stream> {
-    let mut hasher = diff_alg.map(DigestWriter::new);
     let mut size = 0u64;
     let mut buf = Vec::new();
     loop {
-        read_frame(reader, &mut buf)?;
+        read_frame(&mut reader, &mut buf)?;
         if buf.is_empty() {
             break;
         }
@@ -136,9 +105,6 @@ fn frames_of<R: Read>(
                 format!("the layer is larger than {max_size} bytes once uncompressed ([pull] max_inflate_ratio, inflate_floor_mib, max_layer_gib)"),
             ));
         }
-        if let Some(h) = &mut hasher {
-            h.update(&buf);
-        }
         if frames
             .blocking_send(Ok(Bytes::copy_from_slice(&buf)))
             .is_err()
@@ -147,11 +113,7 @@ fn frames_of<R: Read>(
             break;
         }
     }
-    Ok(Stream {
-        diff_id: hasher.map(DigestWriter::finalize),
-        size,
-        plain: false,
-    })
+    Ok(size)
 }
 
 pub use crate::pull::entry::FileUse;

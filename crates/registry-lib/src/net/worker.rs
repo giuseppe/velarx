@@ -461,9 +461,8 @@ impl State {
         }
         let (compressed_tx, compressed_rx) = mpsc::channel::<Frame>(CHANNEL_DEPTH * 2);
         let (frames_tx, mut frames_rx) = mpsc::channel::<Frame>(CHANNEL_DEPTH);
-        let inflate = tokio::task::spawn_blocking(move || {
-            stream::decompress(compressed_rx, frames_tx, max, None, None)
-        });
+        let inflate =
+            tokio::task::spawn_blocking(move || stream::decompress(compressed_rx, frames_tx, max));
 
         let read = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let reading = read.clone();
@@ -518,17 +517,17 @@ impl State {
             Ok::<(), ImageError>(())
         };
         let (network, forward) = tokio::join!(network, forward);
-        let stream = inflate
+        let uncompressed = inflate
             .await
             .map_err(|e| failed(format!("decompression task: {e}")))?;
         let (blob_digest, blob_size) = network.map_err(failed)?;
         forward.map_err(failed)?;
-        let stream = stream.map_err(failed)?;
+        let uncompressed = uncompressed.map_err(failed)?;
         self.out
             .reply(&LayerTrailer {
                 blob_digest,
                 blob_size,
-                uncompressed: stream.size,
+                uncompressed,
             })
             .await
             .map_err(failed)

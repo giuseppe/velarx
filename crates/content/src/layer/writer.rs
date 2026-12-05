@@ -437,7 +437,7 @@ struct Writer<W: Write> {
     /// The algorithm of every digest the layer has.
     alg: Algorithm,
     compression: Compression,
-    backend: Option<Backend<W>>,
+    backend: Backend<W>,
     toc: Vec<TocEntry>,
     split: Option<tarsplit::Writer<Vec<u8>>>,
     skeleton: Option<Skeleton>,
@@ -480,7 +480,7 @@ impl<W: Write> Writer<W> {
         Ok(Self {
             alg,
             compression,
-            backend: Some(Backend::new(alg, compression, level, out)?),
+            backend: Backend::new(alg, compression, level, out)?,
             toc: Vec::new(),
             split: (chunked && !canonical).then(|| tarsplit::Writer::new(Vec::new())),
             skeleton: (chunked && canonical).then(Skeleton::new),
@@ -504,12 +504,6 @@ impl<W: Write> Writer<W> {
         })
     }
 
-    fn backend(&mut self) -> io::Result<&mut Backend<W>> {
-        self.backend
-            .as_mut()
-            .ok_or_else(|| io::Error::other("the layer was finished"))
-    }
-
     fn chunked(&self) -> bool {
         self.compression == Compression::ZstdChunked
     }
@@ -518,7 +512,7 @@ impl<W: Write> Writer<W> {
         self.chunk_zeros = zeros;
         self.chunk_start = self.file_offset;
         self.chunk_len = 0;
-        self.chunk_blob_offset = self.backend()?.size();
+        self.chunk_blob_offset = self.backend.size();
         self.chunk_hasher = DigestWriter::new(self.alg);
         Ok(())
     }
@@ -533,7 +527,7 @@ impl<W: Write> Writer<W> {
         if self.chunk_len == 0 {
             return Ok(());
         }
-        self.backend()?.end_frame()?;
+        self.backend.end_frame()?;
         let digest = match &self.file_hashes.sha256 {
             Some(file) if self.chunks.is_empty() => file.clone().finalize().to_string(),
             _ => {
@@ -562,7 +556,7 @@ impl<W: Write> Writer<W> {
         if !self.first_chunk_of_file_digest() {
             self.chunk_hasher.update(data);
         }
-        self.backend()?.feed(data)?;
+        self.backend.feed(data)?;
         self.chunk_len += data.len() as u64;
         self.file_offset += data.len() as u64;
         Ok(())
@@ -680,7 +674,7 @@ impl<W: Write> Writer<W> {
         }
         self.in_hole = false;
         self.close_chunk()?;
-        let blob_size = self.backend()?.size();
+        let blob_size = self.backend.size();
         let Some(index) = self.current else {
             return Ok(());
         };
@@ -773,7 +767,7 @@ impl<W: Write> Writer<W> {
         let table = table::encode(&toc, self.alg).ok();
         let alg = self.alg;
 
-        let backend = self.backend()?;
+        let backend = &mut self.backend;
         if let Some(table) = table {
             // (the files end where the table starts: what the reader checks)
             let offset = backend.size() + 8;
@@ -843,7 +837,7 @@ impl<W: Write> Sink for Writer<W> {
         if let Some(s) = &mut self.skeleton {
             s.hasher.update(data);
         }
-        self.backend()?.feed(data)
+        self.backend.feed(data)
     }
 
     fn file_begin(&mut self, h: &Header) -> io::Result<()> {
@@ -863,8 +857,8 @@ impl<W: Write> Sink for Writer<W> {
         if h.size == 0 || !self.chunked() {
             return Ok(());
         }
-        self.backend()?.end_frame()?;
-        self.file_blob_offset = self.backend()?.size();
+        self.backend.end_frame()?;
+        self.file_blob_offset = self.backend.size();
         self.rollsum = Rollsum::new();
         self.in_hole = false;
         self.pending_zeros = 0;
@@ -878,7 +872,7 @@ impl<W: Write> Sink for Writer<W> {
         if !self.chunked() {
             self.file_hashes.update(data);
             self.file_offset += data.len() as u64;
-            return self.backend()?.feed(data);
+            return self.backend.feed(data);
         }
         self.file_hashes.verity.update(data);
         self.chunk_data(data)
@@ -1043,14 +1037,10 @@ fn write_layer_with<R: Read, W: Write>(
     let (hashing, mut writer) = reader.finish()?;
     let mut annotations = BTreeMap::new();
     if compression == Compression::ZstdChunked {
-        writer.backend()?.end_frame()?;
+        writer.backend.end_frame()?;
         writer.write_chunked_metadata(&mut annotations)?;
     }
-    let out = writer
-        .backend
-        .take()
-        .ok_or_else(|| io::Error::other("the layer was finished"))?
-        .finish()?;
+    let out = writer.backend.finish()?;
     let diff_id = hashing.hasher.finalize();
     Ok(Written {
         // (a layer that is not compressed is its stream)

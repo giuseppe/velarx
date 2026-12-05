@@ -413,7 +413,7 @@ struct Peer {
 /// A stream of answers.
 /// How a call's replies are made of what the fetcher says, and the error of a
 /// task that stopped.
-type Wrapping<T, R, E> = (fn(T) -> Option<R>, fn(String) -> E, Option<fn() -> R>);
+type Wrapping<T, R, E> = (fn(T) -> Option<R>, fn(String) -> E, fn() -> R);
 
 type Answers<T, E = FetcherError> =
     Pin<Box<dyn Stream<Item = (Result<Reply<T>, E>, Vec<OwnedFd>)> + Send>>;
@@ -473,7 +473,6 @@ impl FetchEndpoint {
         cancel: Cancel,
         rx: mpsc::Receiver<(T, Vec<OwnedFd>)>,
         task: tokio::task::JoinHandle<Result<(), E>>,
-        done: Option<Box<dyn Fn() -> T + Send>>,
         (wrap, stopped, empty): Wrapping<T, R, E>,
     ) -> Answers<R, E> {
         struct Guard(Cancel);
@@ -490,8 +489,8 @@ impl FetchEndpoint {
             Over,
         }
         Box::pin(futures::stream::unfold(
-            (Run::Going(rx, task), Guard(cancel), done),
-            move |(run, guard, done)| async move {
+            (Run::Going(rx, task), Guard(cancel)),
+            move |(run, guard)| async move {
                 let Run::Going(mut rx, task) = run else {
                     return None;
                 };
@@ -499,20 +498,14 @@ impl FetchEndpoint {
                     // (what the call's reply has no word for is not said)
                     if let Some(message) = wrap(message) {
                         let reply = Reply::new(Some(message)).set_continues(Some(true));
-                        return Some(((Ok(reply), fds), (Run::Going(rx, task), guard, done)));
+                        return Some(((Ok(reply), fds), (Run::Going(rx, task), guard)));
                     }
                 }
                 let outcome = task
                     .await
                     .unwrap_or_else(|e| Err(stopped(format!("the fetcher stopped: {e}"))));
-                let last = match (outcome, &done) {
-                    (Ok(()), Some(done)) => Ok(Reply::new(wrap(done())).set_continues(Some(false))),
-                    (Ok(()), None) => {
-                        Ok(Reply::new(empty.map(|empty| empty())).set_continues(Some(false)))
-                    }
-                    (Err(e), _) => Err(e),
-                };
-                Some(((last, Vec::new()), (Run::Over, guard, done)))
+                let last = outcome.map(|()| Reply::new(Some(empty())).set_continues(Some(false)));
+                Some(((last, Vec::new()), (Run::Over, guard)))
             },
         ))
     }
@@ -1287,11 +1280,10 @@ mod service {
                 cancel,
                 rx,
                 task,
-                None,
                 (
                     |bytes| Some(BlobReply { bytes: Some(bytes) }),
                     |reason| FetcherError::failed(reason),
-                    Some(|| BlobReply { bytes: None }),
+                    || BlobReply { bytes: None },
                 ),
             )
         }
@@ -1340,7 +1332,6 @@ mod service {
                 cancel,
                 rx,
                 task,
-                None,
                 (
                     |probed| {
                         Some(ProbeReply {
@@ -1348,7 +1339,7 @@ mod service {
                         })
                     },
                     |reason| FetcherError::failed(reason),
-                    Some(|| ProbeReply { probed: None }),
+                    || ProbeReply { probed: None },
                 ),
             )
         }
@@ -1411,11 +1402,10 @@ mod service {
                 cancel,
                 rx,
                 task,
-                None,
                 (
                     |event| Some(FetchReply { event: Some(event) }),
                     |reason| FetcherError::failed(reason),
-                    Some(|| FetchReply { event: None }),
+                    || FetchReply { event: None },
                 ),
             )
         }
@@ -1520,11 +1510,10 @@ mod service {
                 cancel,
                 rx,
                 task,
-                None,
                 (
                     |event| Some(FetchReply { event: Some(event) }),
                     |reason| FetcherError::failed(reason),
-                    Some(|| FetchReply { event: None }),
+                    || FetchReply { event: None },
                 ),
             )
         }
@@ -1582,11 +1571,10 @@ mod service {
                 cancel,
                 rx,
                 task,
-                None,
                 (
                     |tag| Some(Tagged { tag: Some(tag) }),
                     |reason| RegistryError::failed(reason),
-                    Some(|| Tagged { tag: None }),
+                    || Tagged { tag: None },
                 ),
             )
         }
@@ -1632,11 +1620,10 @@ mod service {
                 cancel,
                 rx,
                 task,
-                None,
                 (
                     |hit| Some(Found { hit: Some(hit) }),
                     |reason| RegistryError::failed(reason),
-                    Some(|| Found { hit: None }),
+                    || Found { hit: None },
                 ),
             )
         }
@@ -1790,7 +1777,6 @@ mod service {
                 cancel,
                 rx,
                 task,
-                None,
                 (
                     |probed| {
                         Some(PushProbeReply {
@@ -1798,7 +1784,7 @@ mod service {
                         })
                     },
                     |reason| PusherError::failed(reason),
-                    Some(|| PushProbeReply { probed: None }),
+                    || PushProbeReply { probed: None },
                 ),
             )
         }
@@ -1866,11 +1852,10 @@ mod service {
                 cancel,
                 rx,
                 task,
-                None,
                 (
                     |event| Some(PutReply { event: Some(event) }),
                     |reason| PusherError::failed(reason),
-                    Some(|| PutReply { event: None }),
+                    || PutReply { event: None },
                 ),
             )
         }
