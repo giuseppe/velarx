@@ -796,6 +796,45 @@ pub struct InterfaceName<'a> {
 
 #[cfg(test)]
 mod tests {
+    /// The methods of an interface description and the names of their
+    /// parameters, in the order of the text: `method Name(a: t, b: ?t) -> ...`,
+    /// on one line or on several (a comment line between the parameters is
+    /// skipped).  For the contract test of an interface.
+    fn described_methods(definition: &str) -> Vec<(String, Vec<String>)> {
+        let mut out = Vec::new();
+        let mut lines = definition.lines();
+        while let Some(l) = lines.next() {
+            let Some(rest) = l.strip_prefix("method ") else {
+                continue;
+            };
+            let Some((name, mut rest)) = rest.split_once('(').map(|(n, r)| (n, r.to_string()))
+            else {
+                continue;
+            };
+            // the parameters end at the first `)`: no type of a parameter has one
+            let mut params = String::new();
+            loop {
+                let code = rest.split('#').next().unwrap_or_default();
+                if let Some((p, _)) = code.split_once(')') {
+                    params.push_str(p);
+                    break;
+                }
+                params.push_str(code);
+                params.push(' ');
+                match lines.next() {
+                    Some(next) => rest = next.to_string(),
+                    None => break,
+                }
+            }
+            let names = params
+                .split(',')
+                .filter_map(|p| p.split_once(':').map(|(n, _)| n.trim().to_string()))
+                .collect();
+            out.push((name.to_string(), names));
+        }
+        out
+    }
+
     use super::super::proto::{
         CoreState, ExitPlan, HealthResult, HealthStatus, HealthUpdate, RestartPolicy,
         RestartSettings, RestartUpdate, RestoreRequest, RunState, Settled,
@@ -1179,7 +1218,7 @@ mod tests {
             of(&OpenInit {}),
             of(&Detach {}),
         ];
-        let described = crate::varlink::described_methods(DEFINITION);
+        let described = described_methods(DEFINITION);
         for (name, params) in &described {
             let found: Vec<_> = served.iter().filter(|(n, _)| n == name).collect();
             assert_eq!(found.len(), 1, "{name} has {} request types", found.len());

@@ -177,44 +177,6 @@ pub trait Method: Serialize {
     type Reply: DeserializeOwned;
 }
 
-/// The methods of an interface description and the names of their
-/// parameters, in the order of the text: `method Name(a: t, b: ?t) -> ...`,
-/// on one line or on several (a comment line between the parameters is
-/// skipped).  For the contract test of an interface.
-pub fn described_methods(definition: &str) -> Vec<(String, Vec<String>)> {
-    let mut out = Vec::new();
-    let mut lines = definition.lines();
-    while let Some(l) = lines.next() {
-        let Some(rest) = l.strip_prefix("method ") else {
-            continue;
-        };
-        let Some((name, mut rest)) = rest.split_once('(').map(|(n, r)| (n, r.to_string())) else {
-            continue;
-        };
-        // the parameters end at the first `)`: no type of a parameter has one
-        let mut params = String::new();
-        loop {
-            let code = rest.split('#').next().unwrap_or_default();
-            if let Some((p, _)) = code.split_once(')') {
-                params.push_str(p);
-                break;
-            }
-            params.push_str(code);
-            params.push(' ');
-            match lines.next() {
-                Some(next) => rest = next.to_string(),
-                None => break,
-            }
-        }
-        let names = params
-            .split(',')
-            .filter_map(|p| p.split_once(':').map(|(n, _)| n.trim().to_string()))
-            .collect();
-        out.push((name.to_string(), names));
-    }
-    out
-}
-
 /// A connection to a varlink service.
 pub struct Conn {
     stream: UnixStream,

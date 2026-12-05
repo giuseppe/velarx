@@ -520,10 +520,15 @@ fn the_log_is_rotated_by_size_and_reopened_on_request() {
     let _ = std::fs::rename(&fx.log, &moved);
     client::reopen_log(&fx.run_dir).unwrap();
     fx.wait_for_exit(&mut m);
-    let rotated = velarx_wire::monitor::logfmt::rotated_path(&fx.log, 1);
+    let rotated_path = |n: u32| {
+        let mut name = fx.log.clone().into_os_string();
+        name.push(format!(".{n}"));
+        std::path::PathBuf::from(name)
+    };
+    let rotated = rotated_path(1);
     assert!(fx.log.exists());
     assert!(rotated.exists() || moved.exists());
-    assert!(!velarx_wire::monitor::logfmt::rotated_path(&fx.log, 3).exists());
+    assert!(!rotated_path(3).exists());
     for f in [&fx.log, &rotated] {
         if let Ok(meta) = std::fs::metadata(f) {
             assert!(meta.len() <= 1000, "{f:?} {}", meta.len());

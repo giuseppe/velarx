@@ -699,7 +699,7 @@ pub fn read_logs_with(
 
     // Watch before reading so that nothing written in between is missed.
     let watch = if opts.follow {
-        Some(super::logwatch::DirWatch::new(&dir)?)
+        Some(super::logwatch::watch_dir(&dir)?)
     } else {
         None
     };
@@ -800,7 +800,7 @@ pub fn read_logs_with(
 pub struct Follower {
     dir: OwnedFd,
     name: String,
-    watch: super::logwatch::DirWatch,
+    watch: velarx_sys::watch::Watch,
     cur: Option<(File, u64)>,
 }
 
@@ -811,7 +811,7 @@ impl Follower {
         let (dir, name) = open_log_dir(path, allow_dir)?;
         // (before the snapshot: what is written after it makes the
         // descriptor readable)
-        let watch = super::logwatch::DirWatch::new(&dir)?;
+        let watch = super::logwatch::watch_dir(&dir)?;
         Ok(Self {
             dir,
             name,
@@ -1052,18 +1052,18 @@ impl LineAssembler {
     }
 }
 
-/// The path of the `n`th rotated file of a log.
-pub fn rotated_path(path: &Path, n: u32) -> PathBuf {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let mut name: OsString = OsString::from_vec(path.as_os_str().as_bytes().to_vec());
-    name.push(format!(".{n}"));
-    PathBuf::from(name)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The path of the `n`th rotated file of a log.
+    fn rotated_path(path: &Path, n: u32) -> PathBuf {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let mut name: OsString = OsString::from_vec(path.as_os_str().as_bytes().to_vec());
+        name.push(format!(".{n}"));
+        PathBuf::from(name)
+    }
 
     fn records(path: &Path, opts: &ReadOptions) -> Vec<(Stream, bool, String)> {
         let mut out = Vec::new();

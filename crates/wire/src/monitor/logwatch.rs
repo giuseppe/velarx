@@ -2,8 +2,9 @@
 //! The change of a log directory, told to every reader that follows a log
 //! in it.
 //!
-//! A reader holds a [`DirWatch`]: a descriptor that is readable once the
-//! directory changed after the last [`DirWatch::clear`], to be waited on with
+//! A reader gets a [`Watch`] from [`watch_dir`]: a descriptor that is
+//! readable once the directory changed after the last [`Watch::clear`], to
+//! be waited on with
 //! `poll` together with its other descriptors.  The watches of a process
 //! share its one inotify instance (`velarx_sys::watch`: a host allows 128 to
 //! a user, shared with all the programs of the user), and the readers of one
@@ -16,10 +17,11 @@
 //! an event after the watch.
 
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::AsFd;
 use std::path::Path;
 
 use rustix::fs::inotify::WatchFlags;
+use velarx_sys::watch::Watch;
 
 /// What of a directory is watched: the log is appended, created, rotated.
 const MASK: WatchFlags = WatchFlags::MODIFY
@@ -27,42 +29,22 @@ const MASK: WatchFlags = WatchFlags::MODIFY
     .union(WatchFlags::MOVED_TO)
     .union(WatchFlags::MOVED_FROM);
 
-/// Tells that a log directory changed.
-pub struct DirWatch(velarx_sys::watch::Watch);
-
-impl DirWatch {
-    /// Watch the directory `dir`, from now on.
-    pub fn new(dir: &impl AsFd) -> io::Result<Self> {
-        let watch = velarx_sys::watch::Watch::new()?;
-        // (the directory opened, not its path again)
-        let path = velarx_sys::fd::proc_str(&dir.as_fd());
-        watch.add(Path::new(&path), MASK)?;
-        Ok(Self(watch))
-    }
-
-    /// Readable when the directory changed since the last [`clear`](Self::clear).
-    pub fn fd(&self) -> BorrowedFd<'_> {
-        self.0.fd()
-    }
-
-    /// Forget the changes told so far: read the log after this.
-    pub fn clear(&self) {
-        self.0.clear();
-    }
-
-    /// Wake whoever waits on this watch, as a change would.
-    pub fn wake(&self) {
-        self.0.wake();
-    }
+/// Tell that the directory `dir` changed, from now on: a descriptor that
+/// is readable when it did since the last `clear`.
+pub fn watch_dir(dir: &impl AsFd) -> io::Result<Watch> {
+    let watch = Watch::new()?;
+    // (the directory opened, not its path again)
+    let path = velarx_sys::fd::proc_str(&dir.as_fd());
+    watch.add(Path::new(&path), MASK)?;
+    Ok(watch)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsFd;
     use std::sync::Mutex;
 
-    fn readable(w: &DirWatch, ms: u16) -> bool {
+    fn readable(w: &Watch, ms: u16) -> bool {
         let mut fds = [rustix::event::PollFd::from_borrowed_fd(
             w.fd(),
             rustix::event::PollFlags::IN,
@@ -75,7 +57,7 @@ mod tests {
     }
 
     /// Until the events of what was done are told (a write is several).
-    fn settle(w: &DirWatch) {
+    fn settle(w: &Watch) {
         loop {
             w.clear();
             if !readable(w, 100) {
@@ -84,9 +66,9 @@ mod tests {
         }
     }
 
-    fn watch(path: &std::path::Path) -> DirWatch {
+    fn watch(path: &std::path::Path) -> Watch {
         let dir = std::fs::File::open(path).unwrap();
-        DirWatch::new(&dir.as_fd()).unwrap()
+        watch_dir(&dir).unwrap()
     }
 
     fn instances() -> usize {
