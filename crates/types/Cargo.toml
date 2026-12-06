@@ -37,6 +37,7 @@ sqlite = ["dep:rusqlite", "dep:tokio-rusqlite"]
 velarx-base = { path = "../base" }
 velarx-proto = { path = "../proto", default-features = false }
 velarx-ref-core = { path = "../ref-core" }
+velarx-digest-core = { path = "../digest-core" }
 velarx-inline-core = { path = "../inline-core" }
 velarx-toc-core = { path = "../toc-core" }
 serde = { workspace = true, features = ["derive"] }

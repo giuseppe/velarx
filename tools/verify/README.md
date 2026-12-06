@@ -69,6 +69,7 @@ the `Spec.lean` of the crate.
 | `chunk-core` | the judgement of the chunks of one file of a zstd:chunked layer: what is accepted tiles the file exactly | - | the shell that reads the table and builds the file |
 | `commit-core` | the decision that gives a staged file a name in the object store | - | that the shell observes truthfully (the measure is of the inode it links) |
 | `confine-core` | which confinement a container gets from its request (`--privileged`, `--security-opt`, `unmask=`) | - | the default lists of paths themselves |
+| `digest-core` | the grammar of a digest `algorithm:hex`: sha256 with 64 and sha512 with 128 lower-case hex digits, exactly, the four readers of a whole text (OCI, fs-verity, the TOC form, a key), the digits alone and an image id, the first fault named exactly, decode and encode as inverses | - | the hashing, and the types and messages around the core (`Digest` of crates/types) |
 | `dns-core` | the DNS messages of the container name servers: a query any container sends is read without panic, replies are well formed | - | anything of the shell and the servers that use it |
 | `endpoint-core` | which registries a reference is fetched from (`select`, mirrors, blocked registries) | - | the reading of registries.conf |
 | `group-core` | the turns of a group fetch of the peer-to-peer provider: at most the peers, one search at a time, hedges, and when a group ends | - | that a group ends |

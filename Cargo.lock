@@ -5041,6 +5041,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-digest-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-dir"
 version = "0.1.0"
 dependencies = [
@@ -5784,6 +5788,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio-rusqlite",
  "velarx-base",
+ "velarx-digest-core",
  "velarx-inline-core",
  "velarx-proto",
  "velarx-ref-core",

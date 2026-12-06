@@ -62,6 +62,7 @@ AREAS=(
     "crates/ws-core/:cri cri-checkpoint"
     "crates/tarsplit/:images layer-digests sha512-*"
     "crates/tar-core/:images layer-digests"
+    "crates/digest-core/:images layer-digests sha512-*"
     "crates/tarsplit-header/:images layer-digests"
     "systemd/:unit units quadlet engine engine-api reboot"
     "tools/tests-for-diff:test-diff"

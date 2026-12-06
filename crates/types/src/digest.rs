@@ -15,6 +15,7 @@
 use sha2::{Digest as _, Sha256, Sha512};
 use std::fmt;
 use std::str::FromStr;
+use velarx_digest_core as core;
 
 /// The algorithms digests are made with.
 #[derive(
@@ -29,7 +30,7 @@ pub enum Algorithm {
 /// Whether `s` is an id or a prefix of one: hexadecimal digits only (any
 /// case), at least one.
 pub fn is_hex_id(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
+    core::is_hex_id(s.as_bytes())
 }
 
 impl Algorithm {
@@ -37,17 +38,25 @@ impl Algorithm {
 
     /// The name in the text of a digest.
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Sha256 => "sha256",
-            Self::Sha512 => "sha512",
-        }
+        std::str::from_utf8(core::alg_name(self.to_core())).expect("an ASCII name")
     }
 
     /// The length of a digest in bytes.
     pub fn len(self) -> usize {
+        core::alg_len(self.to_core())
+    }
+
+    fn to_core(self) -> core::Alg {
         match self {
-            Self::Sha256 => 32,
-            Self::Sha512 => 64,
+            Self::Sha256 => core::Alg::Sha256,
+            Self::Sha512 => core::Alg::Sha512,
+        }
+    }
+
+    fn of_core(alg: core::Alg) -> Self {
+        match alg {
+            core::Alg::Sha256 => Self::Sha256,
+            core::Alg::Sha512 => Self::Sha512,
         }
     }
 
@@ -67,11 +76,10 @@ impl Algorithm {
 
     /// The registered algorithm called `name`.
     pub fn from_name(name: &str) -> Result<Self, DigestError> {
-        match name {
-            "sha256" => Ok(Self::Sha256),
-            "sha512" => Ok(Self::Sha512),
-            _ => Err(DigestError::UnknownAlgorithm(name.to_string())),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|alg| alg.name() == name)
+            .ok_or_else(|| DigestError::UnknownAlgorithm(name.to_string()))
     }
 }
 
@@ -217,43 +225,72 @@ impl Digest {
 
     /// The content digest `alg` with the hex digits `hex`.
     pub fn from_hex(alg: Algorithm, hex: &str) -> Result<Self, DigestError> {
-        Self::from_hex_kind(Kind::Content(alg), hex)
+        let mut raw = [0; core::MAX_RAW];
+        match core::from_hex(alg.to_core(), hex.as_bytes(), &mut raw) {
+            Ok(()) => Ok(Self {
+                kind: Kind::Content(alg),
+                raw,
+            }),
+            Err(e) => Err(Self::refusal(hex, e)),
+        }
     }
 
-    fn from_hex_kind(kind: Kind, digits: &str) -> Result<Self, DigestError> {
-        let alg = kind.alg();
-        if digits.len() != alg.len() * 2 {
-            return Err(DigestError::Length {
+    /// What `read` made of `text`: the digest, or the error that names
+    /// the value.
+    fn read(
+        text: &str,
+        read: impl FnOnce(&[u8], &mut [u8; core::MAX_RAW]) -> Result<core::Parsed, core::Error>,
+    ) -> Result<Self, DigestError> {
+        let mut raw = [0; core::MAX_RAW];
+        match read(text.as_bytes(), &mut raw) {
+            Ok(parsed) => {
+                let alg = Algorithm::of_core(parsed.alg);
+                let kind = match parsed.kind {
+                    core::Kind::Content => Kind::Content(alg),
+                    core::Kind::FsVerity => Kind::FsVerity { alg, log_block: 12 },
+                };
+                Ok(Self { kind, raw })
+            }
+            Err(e) => Err(Self::refusal(text, e)),
+        }
+    }
+
+    /// The error of the core as the engine words it, with what it names.
+    fn refusal(text: &str, e: core::Error) -> DigestError {
+        let digits = |at: usize| text[at..].to_string();
+        match e {
+            core::Error::NoAlgorithm => DigestError::NoAlgorithm(text.to_string()),
+            core::Error::UnknownAlgorithm(at) => {
+                DigestError::UnknownAlgorithm(text[..at].to_string())
+            }
+            core::Error::UnknownKind(at) => DigestError::UnknownKind(text[..at].to_string()),
+            core::Error::Length {
                 alg,
-                value: digits.to_string(),
-                got: digits.len(),
-                want: alg.len() * 2,
-            });
+                digits: at,
+                got,
+                want,
+            } => DigestError::Length {
+                alg: Algorithm::of_core(alg),
+                value: digits(at),
+                got,
+                want,
+            },
+            core::Error::NotHex { digits: at } => DigestError::NotHex(digits(at)),
+            core::Error::IdLength(got) => DigestError::IdLength(text.to_string(), got),
         }
-        let mut buf = [0u8; 64];
-        let nibble = |b: u8| match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            _ => None,
-        };
-        let (pairs, _) = digits.as_bytes().as_chunks::<2>();
-        for (byte, [hi, lo]) in buf.iter_mut().zip(pairs) {
-            let (Some(hi), Some(lo)) = (nibble(*hi), nibble(*lo)) else {
-                return Err(DigestError::NotHex(digits.to_string()));
-            };
-            *byte = hi << 4 | lo;
-        }
-        Ok(Self { kind, raw: buf })
     }
 
     /// The digest an image id is the hex of: 64 digits are a sha256, 128 a
     /// sha512.
     pub fn from_id(id: &str) -> Result<Self, DigestError> {
-        let alg = Algorithm::ALL
-            .into_iter()
-            .find(|a| a.len() * 2 == id.len())
-            .ok_or_else(|| DigestError::IdLength(id.to_string(), id.len()))?;
-        Self::from_hex(alg, id)
+        let mut raw = [0; core::MAX_RAW];
+        match core::from_id(id.as_bytes(), &mut raw) {
+            Ok(alg) => Ok(Self {
+                kind: Kind::Content(Algorithm::of_core(alg)),
+                raw,
+            }),
+            Err(e) => Err(Self::refusal(id, e)),
+        }
     }
 
     /// The same bytes as an fs-verity digest of 4096-byte blocks: the form in
@@ -289,14 +326,11 @@ impl Digest {
         self.hex_in(&mut [0; 128]).to_string()
     }
 
-    /// The hex digits in `buf`, written at once (`hex::encode` pushes them
-    /// one by one: half the time of a pull that names the files of a big
-    /// table).
+    /// The hex digits in `buf`, written at once, with no allocation (a pull
+    /// names the files of a big table by them).
     fn hex_in<'a>(&self, buf: &'a mut [u8; 128]) -> &'a str {
-        let raw = self.raw();
-        let digits = &mut buf[..raw.len() * 2];
-        hex::encode_to_slice(raw, digits).expect("two digits a byte");
-        std::str::from_utf8(digits).expect("hex digits")
+        let n = core::encode(self.alg().to_core(), &self.raw, buf);
+        std::str::from_utf8(&buf[..n]).expect("hex digits")
     }
 
     /// The first 12 hex digits: what the short image ids show.
@@ -338,30 +372,13 @@ impl Digest {
     /// different digests of the same bytes, never one for the other: the
     /// kind of the result says which the text was.
     pub fn parse_key(text: &str) -> Result<Self, DigestError> {
-        match text.starts_with("fsverity-") {
-            true => Self::parse_fsverity(text),
-            false => Self::parse(text),
-        }
+        Self::read(text, core::parse_key)
     }
 
     /// Parse the explicit text of an fs-verity digest,
     /// `fsverity-<alg>-12:<hex>`.
     pub fn parse_fsverity(text: &str) -> Result<Self, DigestError> {
-        let (name, digits) = text
-            .split_once(':')
-            .ok_or_else(|| DigestError::NoAlgorithm(text.to_string()))?;
-        let kind = name
-            .strip_prefix("fsverity-")
-            .ok_or_else(|| DigestError::UnknownKind(name.to_string()))?;
-        let (alg, block) = kind
-            .split_once('-')
-            .ok_or_else(|| DigestError::UnknownKind(name.to_string()))?;
-        let alg =
-            Algorithm::from_name(alg).map_err(|_| DigestError::UnknownKind(name.to_string()))?;
-        if block != "12" {
-            return Err(DigestError::UnknownKind(name.to_string()));
-        }
-        Self::from_hex_kind(Kind::FsVerity { alg, log_block: 12 }, digits)
+        Self::read(text, core::parse_fsverity)
     }
 }
 
@@ -369,11 +386,8 @@ impl FromStr for Digest {
     type Err = DigestError;
 
     fn from_str(text: &str) -> Result<Self, DigestError> {
-        let (name, digits) = text
-            .split_once(':')
-            .ok_or_else(|| DigestError::NoAlgorithm(text.to_string()))?;
         // (an fs-verity digest is no OCI digest: Digest::parse_fsverity)
-        Self::from_hex(Algorithm::from_name(name)?, digits)
+        Self::read(text, core::parse)
     }
 }
 
@@ -695,9 +709,7 @@ pub fn without_algorithm(text: &str) -> &str {
 
 /// The TOC field `fsverity` of zstd:chunked layers: `<alg>-12:<hex>`.
 pub fn parse_toc_fsverity(text: &str) -> Option<Digest> {
-    let (kind, digits) = text.split_once(':')?;
-    let alg = Algorithm::from_name(kind.strip_suffix("-12")?).ok()?;
-    Digest::from_hex_kind(Kind::FsVerity { alg, log_block: 12 }, digits).ok()
+    Digest::read(text, core::parse_toc_fsverity).ok()
 }
 
 /// The value of `io.containers.composefs.digest`: `<alg>:<hex>` of an
