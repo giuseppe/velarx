@@ -156,11 +156,15 @@ teardown_file () {
     command -v setpriv > /dev/null || skip "no setpriv"
     # whatever the permissions of the socket say, only root and the user of the
     # process are served (the check needs a user to be)
+    # (the engine refuses to start in a directory of another mode: put it
+    # back whatever the checks say)
+    mode=$(stat -c %a "$WORKDIR")
     chmod 0711 "$WORKDIR"; chmod 0666 "$CRISOCK"
     out=$(setpriv --reuid=65534 --regid=65534 --clear-groups crictl --timeout 10s -r "unix://$CRISOCK" version 2>&1)
-    check "another user is not served" 1 $(( $? != 0 ? 1 : 0 ))
+    status=$?
+    chmod 0600 "$CRISOCK"; chmod "$mode" "$WORKDIR"
+    check "another user is not served" 1 $(( status != 0 ? 1 : 0 ))
     check_match "another user: the connection is closed" "EOF|connection|closed|Unavailable|unavailable" "$out"
-    chmod 0600 "$CRISOCK"
 }
 
 @test "pull and list the image" {
