@@ -56,7 +56,12 @@ use velarx_registry::auth::RegistryAccess;
 #[async_trait::async_trait]
 pub trait PullHandOff: Send + Sync {
     /// Pull `reference` lazily in the service: what it pulled.
-    async fn pull_lazy(&self, reference: &str, options: &PullOptions) -> ImageResult<PullResult>;
+    async fn pull_lazy(
+        &self,
+        reference: &str,
+        lazy: LazyPolicy,
+        options: &PullOptions,
+    ) -> ImageResult<PullResult>;
     /// Complete the pull `id` in the service, and wait for it.
     async fn complete(&self, id: &str, access: &RegistryAccess) -> ImageResult<TransferStats>;
     /// Cancel the pull `id` in the service.

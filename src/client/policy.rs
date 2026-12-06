@@ -63,14 +63,14 @@ pub struct EnsureImage<'a> {
     pub pull: PullOptions<'a>,
     pub quiet: bool,
     pub show: Option<&'a ShowPull>,
-    /// Pull lazily (`run --lazy`)
-    pub lazy: bool,
+    /// How lazily to pull (`run --lazy`)
+    pub lazy: velarx_proto::lazy::LazyPolicy,
 }
 
 /// Make sure the image is there as the pull policy says, pulling it when it
 /// is not (the engine tries a failed pull again as `pull.retry` says);
 /// `quiet`: with nothing said of the pull; `show`: how the pull is shown
-/// (the progress bars of a terminal); `lazy`: pulled lazily.  A pull in
+/// (the progress bars of a terminal); `lazy`: how lazily it is pulled.  A pull in
 /// progress of the image is there for `--pull=never`: the engine runs on
 /// it (`--lazy`) or completes it first.
 pub fn ensure_image_with(client: &EngineClient, ask: &EnsureImage<'_>) -> ClientResult<()> {
@@ -125,8 +125,8 @@ pub fn pull_with(client: &EngineClient, ask: &EnsureImage<'_>) -> ClientResult<(
         eprintln!("Trying to pull {image}...");
     }
     match show {
-        _ if lazy => {
-            client.pull_image_lazy(image, &pull)?;
+        _ if lazy.is_lazy() => {
+            client.pull_image_policy(image, lazy, &pull)?;
         }
         Some(show) => show(client, image, &pull, quiet)?,
         None => {

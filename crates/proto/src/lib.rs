@@ -43,6 +43,7 @@ pub mod descriptors;
 pub mod duration;
 pub mod health;
 pub mod info;
+pub mod lazy;
 pub mod modes;
 pub mod nri;
 

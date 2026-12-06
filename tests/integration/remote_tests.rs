@@ -355,13 +355,23 @@ async fn test_a_pull_with_credentials_is_made_by_the_fetcher() {
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     r.env
         .service
-        .pull_with(&format!("{host}/test:latest"), false, &options, tx.clone())
+        .pull_with(
+            &format!("{host}/test:latest"),
+            velarx_proto::lazy::LazyPolicy::Full,
+            &options,
+            tx.clone(),
+        )
         .await
         .unwrap();
     let lazy = format!("{host}/test:lazy");
     r.env
         .service
-        .pull_with(&lazy, true, &options, tx)
+        .pull_with(
+            &lazy,
+            velarx_proto::lazy::LazyPolicy::Progressive,
+            &options,
+            tx,
+        )
         .await
         .unwrap();
     r.env

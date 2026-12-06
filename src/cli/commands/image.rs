@@ -651,15 +651,21 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                     return Ok(());
                 }
             }
+            let policy = lazy;
+            let lazy = lazy.is_lazy();
             if quiet && !lazy {
                 // (streamed for its warnings, which podman shows with -q)
                 let id = stream_pull(&client, &image, &ask, &mut Renderer::silent())?.id;
                 println!("{id}");
             } else if lazy {
                 println!("Lazy pulling {} (metadata only)...", image);
-                let result = client.pull_image_lazy(&image, &ask)?;
+                let result = client.pull_image_policy(&image, policy, &ask)?;
                 println!("Pulled (lazy): {}", result.id);
-                println!("  Files will be fetched on-demand when accessed");
+                if policy.completes() {
+                    println!("  Files will be fetched when accessed, the rest in the background");
+                } else {
+                    println!("  Files will be fetched when accessed and never otherwise");
+                }
             } else {
                 // bars on a terminal, lines elsewhere
                 let terminal = progress::on_terminal();

@@ -1163,6 +1163,9 @@ pub enum PullState {
     NeedsCredentials,
     Failed,
     Cancelled,
+    /// An `on-demand` pull: its files are fetched when they are read and
+    /// nothing completes it
+    OnDemand,
     /// It should run and no process completes it
     Stalled,
 }
@@ -1177,6 +1180,7 @@ impl PullState {
             Self::NeedsCredentials => "needs-credentials",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::OnDemand => "on-demand",
             Self::Stalled => "stalled",
         }
     }

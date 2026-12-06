@@ -2102,7 +2102,7 @@ impl<'a> Build<'a> {
                     let r = self
                         .svc
                         .image_service
-                        .pull_with(reference, false, &opts, tx)
+                        .pull_with(reference, Default::default(), &opts, tx)
                         .await;
                     // what the pull reported comes before what the build says
                     // next
@@ -2889,7 +2889,7 @@ impl<'a> Build<'a> {
             let (tx, forwarded) = self.blobs();
             let pulled = self
                 .cancel
-                .unless(images.pull_with(&reference, false, &opts, tx))
+                .unless(images.pull_with(&reference, Default::default(), &opts, tx))
                 .await;
             let _ = forwarded.await;
             let image = match pulled {

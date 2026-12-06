@@ -3,6 +3,7 @@
 //! (which builds it), the API (which decodes it), the services and the
 //! definition of the engine (`ContainerCreate`).
 
+use crate::lazy::LazyPolicy;
 pub use crate::modes::{
     cgroup_mode_word, CgroupMode, CgroupsMode, ModeError, NetworkMode, NsMode, UsernsChoice,
 };
@@ -460,9 +461,11 @@ pub struct CreateContainerRequest {
     /// Do not create /etc/hosts
     #[serde(default)]
     pub no_hosts: bool,
-    /// Allow running with lazy-pulled image (files fetched on-demand)
-    #[serde(default)]
-    pub lazy: bool,
+    /// `progressive` or `on_demand`: run on an image whose pull is in
+    /// progress (and pull a missing one that way); `full`: complete the
+    /// pull first
+    #[serde(default, deserialize_with = "crate::lazy::policy_or_flag")]
+    pub lazy: LazyPolicy,
     /// Secrets to add; the API layer turns them into mounts and variables
     #[serde(default)]
     pub secrets: Vec<SecretRef>,

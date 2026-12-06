@@ -500,7 +500,7 @@ pub struct RunContainerArgs {
     pub pod_id_file: Option<std::path::PathBuf>,
     pub replace: bool,
     pub no_hosts: bool,
-    pub lazy: bool,
+    pub lazy: velarx_proto::lazy::LazyPolicy,
     pub pull: PullPolicy,
     /// `OS/ARCH[/VARIANT]` of `--platform`, `--os`, `--arch`, `--variant`
     /// (or podman's error for them)

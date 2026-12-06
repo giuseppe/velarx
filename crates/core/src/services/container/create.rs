@@ -288,13 +288,18 @@ impl ContainerService {
             velarx_base::trace::point("create signatures");
             if image.is_lazy {
                 // (the monitor of the container fetches the files, the ones
-                // the container asks for first, and the pull is completed
-                // in the background)
+                // the container asks for first; a progressive pull is
+                // completed in the background, an on-demand one is not)
                 info!("Running with an image being pulled: files will be fetched on-demand");
             }
             // (the program of the container and what its loader reads come
             // while the container is made)
-            if let Some(pull) = &staged {
+            // (an on-demand pull fetches what the container reads: not the
+            // program ahead of it, nor its libraries)
+            let ahead = staged
+                .as_ref()
+                .filter(|pull| !self.image_service.pull_is_on_demand(&pull.id));
+            if let Some(pull) = ahead {
                 let config: velarx_types::OciConfig = serde_json::from_str(&image.config)?;
                 let (entrypoint, command) = process_args(&req, &config.config);
                 if let Some(program) = entrypoint.into_iter().chain(command).next() {
@@ -1769,8 +1774,23 @@ impl ContainerService {
                     return Ok((image, None))
                 }
                 (Create::Go, Some(image), None) => return Ok((image, None)),
-                (Create::Go, _, Some(pull)) if req.lazy => {
-                    return Ok((pull.image_record(), Some(pull)))
+                (Create::Go, _, Some(pull)) if req.lazy.is_lazy() => {
+                    // (the policy belongs to the pull: a container never
+                    // changes it, and one that names another is not refused)
+                    let on_demand = images.pull_is_on_demand(&pull.id);
+                    if on_demand != (req.lazy == velarx_proto::lazy::LazyPolicy::OnDemand) {
+                        info!(
+                            "The pull of {} is {}: the container runs on it as it is, not {}",
+                            req.image,
+                            if on_demand {
+                                "on-demand"
+                            } else {
+                                "progressive"
+                            },
+                            req.lazy
+                        );
+                    }
+                    return Ok((pull.image_record(), Some(pull)));
                 }
                 (Create::Go, _, Some(pull)) => {
                     // run without --lazy: the pull is finished first

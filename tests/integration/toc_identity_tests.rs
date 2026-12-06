@@ -29,7 +29,12 @@ async fn pull_tag(
     match lazy {
         true => {
             e.service
-                .pull_lazy_with_client(&e.client(), &image, tx)
+                .pull_lazy_with_client(
+                    &e.client(),
+                    &image,
+                    velarx_proto::lazy::LazyPolicy::Progressive,
+                    tx,
+                )
                 .await
         }
         false => e.service.pull_with_client(&e.client(), &image, tx).await,
@@ -525,7 +530,12 @@ async fn test_one_toc_named_by_two_blobs_is_one_layer() {
             let (tx, mut rx) = tokio::sync::mpsc::channel(8);
             tokio::spawn(async move { while rx.recv().await.is_some() {} });
             service
-                .pull_lazy_with_client(&client, &format!("{host}/test:latest"), tx)
+                .pull_lazy_with_client(
+                    &client,
+                    &format!("{host}/test:latest"),
+                    velarx_proto::lazy::LazyPolicy::Progressive,
+                    tx,
+                )
                 .await
                 .unwrap()
         }

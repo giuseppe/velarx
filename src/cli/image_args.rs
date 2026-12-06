@@ -45,9 +45,20 @@ pub enum ImageCommands {
         /// A Docker option with no effect (as in podman)
         #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
         disable_content_trust: Option<bool>,
-        /// Pull metadata only (TOC + manifest), fetch files on-demand when accessed
-        #[arg(long)]
-        lazy: bool,
+        /// How much the pull fetches: `full` (the default) the whole image;
+        /// `progressive` the metadata (TOC + manifest) first, the files when
+        /// they are read and the rest in the background; `on-demand` the
+        /// files when they are read and nothing else.  `--lazy` alone is
+        /// `--lazy=progressive`.  A policy is NAME[:KEY=VALUE,...]
+        #[arg(
+            long,
+            value_name = "POLICY",
+            num_args = 0..=1,
+            require_equals = true,
+            default_value = "full",
+            default_missing_value = "progressive"
+        )]
+        lazy: velarx_proto::lazy::LazyPolicy,
         /// The fetchers of this pull, in the order they are asked: names of
         /// `[[sources.external]]` and `registry`; the default is `registry`
         /// alone, a list without it never asks the registry and cannot pull

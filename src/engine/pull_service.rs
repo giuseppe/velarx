@@ -18,6 +18,7 @@ use std::sync::Arc;
 use velarx_config::Config;
 use velarx_core::services::{PullHandOff, PullOptions, PullResult};
 use velarx_proto::engine::{EngineError, EngineProxy, PlatformSpec, PullSpec};
+use velarx_proto::lazy::LazyPolicy;
 use velarx_proto::transfer::{Failure, FailureClass};
 use velarx_proto::workload::TransferStats;
 use velarx_registry::auth::RegistryAccess;
@@ -196,7 +197,12 @@ fn stats_of(s: Option<TransferStats>) -> velarx_core::services::TransferStats {
 
 #[async_trait::async_trait]
 impl PullHandOff for PullService {
-    async fn pull_lazy(&self, reference: &str, options: &PullOptions) -> ImageResult<PullResult> {
+    async fn pull_lazy(
+        &self,
+        reference: &str,
+        lazy: LazyPolicy,
+        options: &PullOptions,
+    ) -> ImageResult<PullResult> {
         if !self.config.storage_opts.is_empty() {
             return Err(ImageError::Invalid(
                 "--storage-opt: a lazy pull is made by the engine service of the store, \
@@ -212,7 +218,7 @@ impl PullHandOff for PullService {
                 ..Default::default()
             },
             tls_verify: options.tls_verify,
-            lazy: true,
+            lazy,
             sources: options.sources.clone(),
             ..Default::default()
         };

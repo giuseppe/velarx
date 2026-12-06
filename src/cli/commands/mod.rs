@@ -824,6 +824,51 @@ mod tests {
         );
     }
 
+    /// `--lazy` alone is progressive and takes its policy with `=` only, so
+    /// that the image after it is still the image; without it the pull is
+    /// full; an unknown policy is refused with the valid ones.
+    #[test]
+    fn the_lazy_flag_takes_a_policy() {
+        use velarx_proto::lazy::LazyPolicy::{Full, OnDemand, Progressive};
+        let pull = |args: &[&str]| {
+            let argv = ["velarx", "image", "pull"].iter().chain(args);
+            let cli = cli::parse_for_test(argv)?;
+            let Commands::Image(ImageCommands::Pull { lazy, image, .. }) = cli.command else {
+                panic!()
+            };
+            Ok::<_, clap::Error>((lazy, image))
+        };
+        let img = vec!["alpine".to_string()];
+        assert_eq!(pull(&["alpine"]).unwrap(), (Full, img.clone()));
+        assert_eq!(
+            pull(&["--lazy", "alpine"]).unwrap(),
+            (Progressive, img.clone())
+        );
+        assert_eq!(
+            pull(&["--lazy=progressive", "alpine"]).unwrap().0,
+            Progressive
+        );
+        assert_eq!(pull(&["--lazy=on-demand", "alpine"]).unwrap().0, OnDemand);
+        assert_eq!(pull(&["--lazy=full", "alpine"]).unwrap().0, Full);
+        let refused = pull(&["--lazy=bogus", "alpine"]).unwrap_err().to_string();
+        assert!(
+            refused.contains("full, progressive and on-demand"),
+            "{refused}"
+        );
+        assert!(pull(&["--lazy=on-demand:x=1", "alpine"]).is_err());
+        let run = |args: &[&str]| {
+            let argv = ["velarx", "container", "run"].iter().chain(args);
+            let cli = cli::parse_for_test(argv).unwrap();
+            let Commands::Container(ContainerCommands::Run { create, .. }) = cli.command else {
+                panic!()
+            };
+            create.lazy
+        };
+        assert_eq!(run(&["alpine"]), Full);
+        assert_eq!(run(&["--lazy", "alpine"]), Progressive);
+        assert_eq!(run(&["--lazy=on-demand", "alpine"]), OnDemand);
+    }
+
     #[test]
     fn check_flags_are_podmans() {
         let cli = cli::parse_for_test([

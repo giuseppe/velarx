@@ -55,6 +55,7 @@
 
 use crate::health::OnFailure;
 use crate::hides;
+use crate::lazy::LazyPolicy;
 use crate::pod::{PodAction, PodResources, RestartPolicy};
 use crate::retry::Retry;
 use crate::system::{
@@ -828,8 +829,9 @@ pub struct PullSpec {
     pub retry: Retry,
     pub platform: PlatformSpec,
     pub tls_verify: bool,
-    /// Only the metadata: the files are fetched when they are read
-    pub lazy: bool,
+    /// Whether the image is fetched whole or as it is read (`--lazy`)
+    #[serde(default)]
+    pub lazy: LazyPolicy,
     /// The fetchers of this pull, in the order they are asked (`--sources`);
     /// absent: `[pull] sources`
     #[serde(default, skip_serializing_if = "Option::is_none")]

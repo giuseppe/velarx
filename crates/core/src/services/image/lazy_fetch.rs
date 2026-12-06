@@ -175,6 +175,10 @@ struct LayerCtx {
     /// The repository, its TLS verification, whether its pull had credentials
     walk: WalkKey,
     manifest: Vec<u8>,
+    /// Whether a miss may fetch the files that follow it (the window): not
+    /// when every pull that names the layer is on-demand, which fetches the
+    /// file a container read and nothing else
+    window: bool,
 }
 
 impl LazyFunnel {
@@ -412,6 +416,7 @@ impl ImageService {
         opened: impl std::future::Future<Output = OpenedWalker>,
         (first, config): (Vec<Vec<String>>, velarx_types::OciImageConfig),
         profile: Option<impl std::future::Future<Output = Vec<String>> + Send + 'static>,
+        policy: velarx_proto::lazy::LazyPolicy,
     ) {
         // (what a fetch of the layers needs is what the pull has in hand:
         // it is not read from the staging and parsed again)
@@ -427,6 +432,8 @@ impl ImageService {
             layers
                 .iter()
                 .map(|(key, desc, toc, toc_z)| {
+                    // (a layer that a progressive pull names keeps its window)
+                    let window = policy.completes() || kept.get(key).is_some_and(|c| c.window);
                     let ctx = Arc::new(LayerCtx {
                         desc: desc.clone(),
                         files: std::sync::OnceLock::new(),
@@ -435,12 +442,18 @@ impl ImageService {
                         toc_z: toc_z.clone(),
                         walk: walk.clone(),
                         manifest: pulled.manifest.clone(),
+                        window,
                     });
                     kept.insert(*key, ctx.clone());
                     ctx
                 })
                 .collect()
         };
+        // (an on-demand pull fetches what a container reads: no start set,
+        // no startup profile)
+        if !policy.completes() {
+            return;
+        }
         // (the fetches are in the table of those in flight when this
         // returns: a read of one of the files joins it)
         let first = self.begin_set(&layers, first);
@@ -880,6 +893,12 @@ impl ImageService {
                 .pull_records()
                 .find(|p| p.layers.contains(&name))
                 .ok_or_else(|| ImageError::Layer(format!("no pull names the layer {k}")))?;
+            let window = area.pull_records().any(|p| {
+                p.layers.contains(&name)
+                    && area
+                        .state(&p.id)
+                        .is_ok_and(|s| s.state != velarx_content::pull::staged::PullState::OnDemand)
+            });
             let manifest: OciManifest = serde_json::from_str(&pull.manifest)?;
             let at = pull.layers.iter().position(|l| *l == name).unwrap_or(0);
             let mut desc = manifest
@@ -908,6 +927,7 @@ impl ImageService {
                 toc_z: layer.toc_z()?.into(),
                 walk: walk_key(repository, &layer.meta.reach),
                 manifest: pull.manifest.into_bytes(),
+                window,
             })
         })
         .await?;
@@ -1053,6 +1073,10 @@ impl ImageService {
         if ahead.is_off() || setting {
             return;
         }
+        // (the layer of an on-demand pull: the file that was read, alone)
+        if !self.lazy_layer_ctx(key).await.is_ok_and(|ctx| ctx.window) {
+            return;
+        }
         let misses = {
             let mut windows = self.funnel.windows.locked();
             let misses = windows.entry(*key).or_default();
@@ -1143,6 +1167,7 @@ impl ImageService {
                 toc: Arc::new(toc),
                 walk: walk.clone(),
                 manifest: Vec::new(),
+                window: true,
             }),
         );
         self.funnel.walkers.lock().await.insert(walk, (0, walker));
@@ -1413,15 +1438,22 @@ mod tests {
         );
     }
 
-    /// The files a start reads are staged in the background while the
-    /// layer's window waits for them.
-    #[tokio::test]
-    async fn the_start_set_is_staged_and_the_window_waits_for_it() {
+    /// A layer with one file, a fetcher that has it and the service that
+    /// holds both (the files of a start are read from this layer).
+    async fn start_rig(
+        dir: &std::path::Path,
+    ) -> (
+        ImageService,
+        LayerKey,
+        String,
+        OciDescriptor,
+        Toc,
+        velarx_content::serve_fetch::LocalFetcher,
+    ) {
         use velarx_content::fakes::{Fake, Stages};
         use velarx_content::fetcher::fetch_client::FetchConn;
         use velarx_content::serve_fetch::LocalFetcher;
-        let tmp = tempfile::tempdir().unwrap();
-        let service = service(tmp.path()).await;
+        let service = service(dir).await;
         let area = service.staging_area();
         area.create().unwrap();
         let key = LayerKey::Whole(Digest::of(Algorithm::Sha256, b"blob"));
@@ -1471,6 +1503,27 @@ mod tests {
             .with_lazy_walker(&key, (desc.clone(), toc.clone()), walker)
             .await;
         assert!(service.lazy_file(&key, &file).unwrap().is_none());
+        (service, key, file, desc, toc, registry)
+    }
+
+    fn pulled_from() -> PulledFrom {
+        PulledFrom {
+            repository: "localhost/a".into(),
+            reach: velarx_db::LayerReach {
+                tls_verify: true,
+                creds: false,
+                certs: false,
+            },
+            manifest: Vec::new(),
+        }
+    }
+
+    /// The files a start reads are staged in the background while the
+    /// layer's window waits for them.
+    #[tokio::test]
+    async fn the_start_set_is_staged_and_the_window_waits_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, key, file, desc, toc, _registry) = start_rig(tmp.path()).await;
         let profile = futures::future::ready(vec![file.clone()]);
         let toc_z = zstd::bulk::compress(&serde_json::to_vec(&toc).unwrap(), 1).unwrap();
         let layers = vec![(key, desc, Arc::new(toc), toc_z.into())];
@@ -1479,21 +1532,11 @@ mod tests {
         assert_eq!(first, [[file.clone()]]);
         service
             .fetch_start_set(
-                (
-                    layers,
-                    PulledFrom {
-                        repository: "localhost/a".into(),
-                        reach: velarx_db::LayerReach {
-                            tls_verify: true,
-                            creds: false,
-                            certs: false,
-                        },
-                        manifest: Vec::new(),
-                    },
-                ),
+                (layers, pulled_from()),
                 async { None },
                 (first, config),
                 Some(profile),
+                velarx_proto::lazy::LazyPolicy::Progressive,
             )
             .await;
         // (a read of the file joins the fetch begun above)
@@ -1519,5 +1562,51 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the start set never ended");
+    }
+
+    /// An on-demand pull stages nothing a container did not read: no start
+    /// set, no startup profile, and the layer has no window.
+    #[tokio::test]
+    async fn an_on_demand_pull_fetches_no_start_set_and_its_layer_has_no_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (service, key, file, desc, toc, _registry) = start_rig(tmp.path()).await;
+        let toc_z = zstd::bulk::compress(&serde_json::to_vec(&toc).unwrap(), 1).unwrap();
+        let layers = vec![(key, desc, Arc::new(toc), toc_z.into())];
+        let config = velarx_types::OciImageConfig::default();
+        let first = plan_start_set(&layers, &config, &[]);
+        assert_eq!(first, [[file.clone()]]);
+        let profile = futures::future::ready(vec![file.clone()]);
+        // (the rig's layer, made as a progressive pull's, is the pull's now)
+        service.funnel.layers.locked().remove(&key);
+        service
+            .fetch_start_set(
+                (layers, pulled_from()),
+                async { None },
+                (first, config),
+                Some(profile),
+                velarx_proto::lazy::LazyPolicy::OnDemand,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(service.funnel.inflight.lock().unwrap().is_empty());
+        assert!(service.funnel.setting.lock().unwrap().is_empty());
+        assert!(service.lazy_file(&key, &file).unwrap().is_none());
+        let ctx = service.funnel.layers.lock().unwrap()[&key].clone();
+        assert!(!ctx.window && ctx.profile.get().is_none());
+        // (the window of a miss is off: the read file is the only one)
+        service.read_ahead(&key, &file).await;
+        assert!(service.funnel.inflight.lock().unwrap().is_empty());
+        // (a progressive pull of the layer gives it its window)
+        let layers = vec![(key, ctx.desc.clone(), ctx.toc.clone(), ctx.toc_z.clone())];
+        service
+            .fetch_start_set(
+                (layers, pulled_from()),
+                async { None },
+                (Vec::new(), velarx_types::OciImageConfig::default()),
+                None::<futures::future::Ready<Vec<String>>>,
+                velarx_proto::lazy::LazyPolicy::Progressive,
+            )
+            .await;
+        assert!(service.funnel.layers.lock().unwrap()[&key].window);
     }
 }

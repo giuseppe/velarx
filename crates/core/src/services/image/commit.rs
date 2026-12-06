@@ -798,7 +798,7 @@ impl ImageService {
             registry_ref: None,
             tags,
             digest_names: Vec::new(),
-            lazy: false,
+            lazy: Default::default(),
             sources: None,
             reach: Default::default(),
             seal: true,

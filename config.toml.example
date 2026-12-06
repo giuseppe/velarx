@@ -399,7 +399,8 @@ lazy_complete_fetches = 4
 # Lazy pulls the engine service completes in the background at the same time;
 # the others are queued (a pull that a container is made on, or that a command
 # waits for, is not).  0: none is completed in the background, only when a
-# command asks for it (`velarx image complete`, a pull or a run without --lazy)
+# command asks for it (`velarx image complete`, a pull or a run without --lazy).
+# A pull of `--lazy=on-demand` is never completed in the background.
 lazy_completers = 2
 # Seconds a completion waits at most between two tries of a fetch that failed
 # for a reason that may pass (the network, a registry that answers 5xx or 429);

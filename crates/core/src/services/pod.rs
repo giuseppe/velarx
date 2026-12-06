@@ -896,7 +896,7 @@ impl PodService {
         info!("Pulling the infra image {}", image);
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-        let pulled = images.pull(&image, false, tx).await;
+        let pulled = images.pull(&image, Default::default(), tx).await;
         let _ = drain.await;
         pulled.map_err(|e| PodError::Container(format!("pull the infra image {image}: {e}")))?;
         Ok(image)

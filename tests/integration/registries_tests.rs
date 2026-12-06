@@ -344,7 +344,7 @@ async fn test_platform_selects_the_instance_of_an_index() {
     s.service
         .pull_with(
             &format!("{host}/test:single"),
-            false,
+            velarx_proto::lazy::LazyPolicy::Full,
             &velarx_core::services::PullOptions {
                 tls_verify: true,
                 platform: Some("linux/arm64".into()),

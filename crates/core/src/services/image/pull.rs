@@ -188,8 +188,9 @@ impl Drop for LayerLocks {
 /// How the engine pulls an image.
 #[derive(Debug, Clone, Default)]
 pub(super) struct EngineOptions {
-    /// Fetch only the metadata of the layers that allow it.
-    pub lazy: bool,
+    /// Fetch only the metadata of the layers that allow it, and complete the
+    /// image in the background or not.
+    pub lazy: LazyPolicy,
     /// The names of the fetchers of the pull, in the order they are asked,
     /// as given ([`ImageService::sources_of`]); none: `[pull] sources`
     pub sources: Option<Vec<String>>,
@@ -219,8 +220,9 @@ pub(super) struct Incoming {
     pub tags: Vec<ImageTag>,
     /// The (repository, digest) names of a pull by digest.
     pub digest_names: Vec<(String, Digest)>,
-    /// Fetch only the metadata of the layers that allow it.
-    pub lazy: bool,
+    /// Fetch only the metadata of the layers that allow it, and complete the
+    /// image in the background or not.
+    pub lazy: LazyPolicy,
     /// The fetchers of a pull from a registry, as
     /// [`EngineOptions::sources`] says
     pub sources: Option<Vec<String>>,
@@ -497,11 +499,12 @@ impl ImageService {
     }
 
     /// Like `pull_with_client`, fetching only the metadata of the layers that
-    /// allow it.
+    /// allow it, as `lazy` says.
     pub async fn pull_lazy_with_client(
         &self,
         client: &Resolver,
         reference: &str,
+        lazy: LazyPolicy,
         progress_tx: mpsc::Sender<TransferProgress>,
     ) -> ImageResult<PullResult> {
         self.policy_for(&ImageReference::parse(reference)?)?;
@@ -510,7 +513,7 @@ impl ImageService {
             reference,
             progress_tx,
             &EngineOptions {
-                lazy: true,
+                lazy,
                 ..EngineOptions::default()
             },
         )
@@ -1121,7 +1124,7 @@ impl ImageService {
         id: &str,
         names: PullNames<'_>,
         signed: &[(String, Vec<u8>)],
-        (lazy, access): (bool, &velarx_registry::auth::RegistryAccess),
+        (policy, access): (LazyPolicy, &velarx_registry::auth::RegistryAccess),
         start: std::time::Instant,
     ) -> ImageResult<Option<PullResult>> {
         use velarx_content::pull::staged as st;
@@ -1159,8 +1162,9 @@ impl ImageService {
             started_at: st::now(),
             ..there
         };
-        area.publish_pull(&again)?;
-        let mut stats = if lazy {
+        area.publish_pull_as(&again, policy)?;
+        let mut stats = if policy.is_lazy() {
+            self.set_lazy_access(access.clone());
             self.ensure_completer(id, access);
             TransferStats::default()
         } else {
@@ -1184,11 +1188,12 @@ impl ImageService {
             return Err(ImageError::Storage(why));
         }
         let EngineOptions {
-            lazy,
+            lazy: policy,
             reach,
             ref platform,
             ref sources,
         } = *options;
+        let lazy = policy.is_lazy();
         // (an option the driver lacks is refused before anything is fetched)
         self.storage
             .capabilities()
@@ -1350,7 +1355,7 @@ impl ImageService {
         // The pull of this image is in progress: this one joins it, and an
         // eager one waits for it.
         if let Some(done) = self
-            .join_staged(&image_id, names, &signed, (lazy, &access), start)
+            .join_staged(&image_id, names, &signed, (policy, &access), start)
             .await?
         {
             self.keep_indexes(&indexes).await?;
@@ -1376,7 +1381,7 @@ impl ImageService {
             registry_ref: Some(image_ref.full_name()),
             tags,
             digest_names,
-            lazy,
+            lazy: policy,
             sources: sources.clone(),
             reach,
             seal: false,
@@ -1392,9 +1397,16 @@ impl ImageService {
         // it (the pull is staged unless every layer was pulled whole)
         if lazy && self.staging_area().pull(&result.id)?.is_some() {
             // (one whose layers hold all their files in their images has
-            // nothing to fetch: it is completed at once)
+            // nothing to fetch: it is completed at once; an on-demand one
+            // is not completed, it was published as one nothing completes)
             if self.holds_objects(&result.id).await? {
-                self.ensure_completer(&result.id, &access);
+                if policy.completes() {
+                    self.ensure_completer(&result.id, &access);
+                } else {
+                    // (no completer takes the credentials of the pull: the
+                    // fetches of the reads of its containers do)
+                    self.set_lazy_access(access.clone());
+                }
             } else {
                 self.complete_waiting(&result.id, access).await?;
             }
@@ -1422,7 +1434,7 @@ impl ImageService {
             registry_ref,
             mut tags,
             digest_names,
-            lazy,
+            lazy: policy,
             sources,
             reach,
             seal,
@@ -1433,6 +1445,7 @@ impl ImageService {
             access,
             recorded,
         } = incoming;
+        let lazy = policy.is_lazy();
         let started_at = chrono::Utc::now().to_rfc3339();
         let inline = self.inline_threshold;
         // (an image made here is named by the digest of its configuration,
@@ -1604,7 +1617,7 @@ impl ImageService {
             .map(|from| self.open_walker(from, accepted_rx));
         // (the profile of the image comes while the layers are probed)
         let profile = match &from {
-            Some(_) => {
+            Some(_) if policy.completes() => {
                 let names = self.sources_of(sources.as_deref())?;
                 let (this, id) = (self.clone(), image_id.clone());
                 let (ask, asked) = futures::FutureExt::remote_handle(async move {
@@ -1613,7 +1626,7 @@ impl ImageService {
                 tokio::spawn(ask);
                 Some(asked)
             }
-            None => None,
+            _ => None,
         };
         let accepted = match (&staged, lazy) {
             (Some(staged), true) => {
@@ -1821,8 +1834,13 @@ impl ImageService {
                     })
                     .collect::<ImageResult<Vec<super::lazy_fetch::StartLayer>>>()?;
                 let (tocs, config) = (layers.clone(), config.config.clone());
+                // (an on-demand pull has no start set)
                 let planned = tokio::task::spawn_blocking(move || {
-                    super::lazy_fetch::plan_start_set(&tocs, &config, &[])
+                    if policy.completes() {
+                        super::lazy_fetch::plan_start_set(&tocs, &config, &[])
+                    } else {
+                        Vec::new()
+                    }
                 });
                 Ok::<_, ImageError>((from, layers, walker, planned))
             });
@@ -1897,7 +1915,7 @@ impl ImageService {
                 }
                 // the publish point: from here on the pull is visible, and
                 // its layers are pinned by it
-                area.publish_pull_after(&staged, barrier)?;
+                area.publish_pull_after(&staged, barrier, policy)?;
                 drop(hold);
                 Ok(())
             })
@@ -1907,7 +1925,7 @@ impl ImageService {
             if let Some((from, layers, walker, planned)) = set {
                 let first = planned.await.unwrap_or_default();
                 let first = (first, config.config.clone());
-                self.fetch_start_set((layers, from), walker, first, profile)
+                self.fetch_start_set((layers, from), walker, first, profile, policy)
                     .await;
             }
             debug!("Pull staged after {:?}", start.elapsed());

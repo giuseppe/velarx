@@ -49,6 +49,14 @@ impl ImageService {
         self.staging_area().find(reference)
     }
 
+    /// Whether the pull `id` is an `on-demand` one, which nothing completes
+    /// (its policy belongs to the pull).
+    pub fn pull_is_on_demand(&self, id: &str) -> bool {
+        self.staging_area()
+            .state(id)
+            .is_ok_and(|s| s.state == PullState::OnDemand)
+    }
+
     /// The pulls in progress.
     pub async fn pulls(&self) -> ImageResult<Vec<PullInfo>> {
         self.resume_pulls();
@@ -90,6 +98,7 @@ impl ImageService {
             PullState::NeedsCredentials => (Shown::NeedsCredentials, entry.progress.error.clone()),
             PullState::WaitingForSpace => (Shown::WaitingForSpace, entry.progress.error.clone()),
             PullState::Cancelled => (Shown::Cancelled, entry.progress.error.clone()),
+            PullState::OnDemand => (Shown::OnDemand, entry.progress.error.clone()),
         };
         // (a pull that should run and has no process: stalled until a
         // command starts the completer)

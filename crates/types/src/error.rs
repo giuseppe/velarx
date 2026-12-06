@@ -102,7 +102,7 @@ pub enum ImageError {
     #[error(
         "image {image} has {layers} layers, more than the {limit} that {} here (the overlay of a container takes {overlay} layers altogether, {stores} of them for the objects of the stores{})",
         if *.lazy { "a lazy pull can mount" } else { "can be mounted" },
-        if *.lazy { ", and a lazy image two for each of its layers: the layer and the files fetched for it; pull it without --lazy" } else { "" }
+        if *.lazy { ", and a lazy image two for each of its layers: the layer and the files fetched for it; pull it without --lazy (or with --lazy=full)" } else { "" }
     )]
     TooManyLayers {
         image: String,
@@ -153,7 +153,7 @@ pub fn not_lazy_text(image: &str, layers: &[NotLazyLayer]) -> String {
         .map(|l| format!("layer {} ({}): {}", l.index + 1, l.digest, why(l)))
         .collect();
     format!(
-        "{image} cannot be pulled lazily: {}.  Pull it without --lazy",
+        "{image} cannot be pulled lazily: {}.  Pull it without --lazy (or with --lazy=full)",
         each.join("; ")
     )
 }

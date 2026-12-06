@@ -519,8 +519,8 @@ type PullSpec (
 	retry: Retry,
 	platform: PlatformSpec,
 	tls_verify: bool,
-	# Only the metadata: the files are fetched when they are read
-	lazy: bool,
+	# Whether the image is fetched whole or as it is read (`--lazy`)
+	lazy: LazyPolicy,
 	# The fetchers of this pull, in the order they are asked (`--sources`);
 	# absent: `[pull] sources`
 	sources: ?[]string,
@@ -1623,6 +1623,9 @@ type PullState (
 	needs_credentials,
 	failed,
 	cancelled,
+	# An `on-demand` pull: its files are fetched when they are read and
+	# nothing completes it
+	on_demand,
 	# It should run and no process completes it
 	stalled
 )
@@ -1932,6 +1935,21 @@ type PullPolicy (
 	always,
 	# When the registry has another image than the store
 	newer
+)
+
+# How much of the image a pull fetches, and when.
+type LazyPolicy (
+	# The image is fetched whole, as a pull without the flag does (the
+	# default)
+	full,
+	# Metadata first (the table of contents and the manifest), the files
+	# when they are read, and the rest completed in the background as
+	# `[pull]` says
+	progressive,
+	# Metadata first, the files when a container reads them and never
+	# otherwise: nothing completes the image in the background, until a
+	# command asks for the whole image
+	on_demand
 )
 
 # The format of the manifests a push writes.
@@ -2908,8 +2926,10 @@ type CreateContainerRequest (
 	replace: bool,
 	# Do not create /etc/hosts
 	no_hosts: bool,
-	# Allow running with lazy-pulled image (files fetched on-demand)
-	lazy: bool,
+	# `progressive` or `on_demand`: run on an image whose pull is in
+	# progress (and pull a missing one that way); `full`: complete the
+	# pull first
+	lazy: LazyPolicy,
 	# Secrets to add; the API layer turns them into mounts and variables
 	secrets: []RequestSecret,
 	# Set by the engine, never by a client: the secrets the API resolved

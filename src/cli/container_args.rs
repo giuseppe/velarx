@@ -527,9 +527,19 @@ pub struct CreateArgs {
     #[arg(long)]
     pub no_hosts: bool,
 
-    /// Allow running with lazy-pulled image (files fetched on-demand)
-    #[arg(long)]
-    pub lazy: bool,
+    /// Lazy pull policy: `progressive` and `on-demand` run on an image whose
+    /// pull is in progress (and pull a missing one that way), `full` (the
+    /// default) completes the pull first; `--lazy` alone is
+    /// `--lazy=progressive`
+    #[arg(
+        long,
+        value_name = "POLICY",
+        num_args = 0..=1,
+        require_equals = true,
+        default_value = "full",
+        default_missing_value = "progressive"
+    )]
+    pub lazy: velarx_proto::lazy::LazyPolicy,
 
     /// Pull policy: always, missing, never or newer (true is always, false is never)
     #[arg(

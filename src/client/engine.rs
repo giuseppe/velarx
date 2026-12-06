@@ -17,6 +17,7 @@ use velarx_proto::engine::{
     LayerCompression, LogOptions, PlatformSpec, PodLogOptions, PullSpec, PushSpec, SessionReply,
     UpdateSpec, Waited,
 };
+use velarx_proto::lazy::LazyPolicy;
 use velarx_proto::pod::{PodAction, PodSpec};
 use velarx_proto::workload::{
     ArtifactListed, ArtifactRecord, Committed, ContainerListed, ContainerRecord, ExecSpec,
@@ -1241,12 +1242,12 @@ impl EngineClient {
 }
 
 impl EngineClient {
-    /// Pull `reference` (with `lazy` only its metadata), the progress of
-    /// its blobs told to `on`: what was pulled.
+    /// Pull `reference` as `lazy` says (`progressive`, `on_demand`: its metadata first), the
+    /// progress of its blobs told to `on`: what was pulled.
     fn pull_request(
         &self,
         reference: &str,
-        lazy: bool,
+        lazy: LazyPolicy,
         ask: &PullOptions<'_>,
         mut on: Option<Progress>,
     ) -> ClientResult<PullResponse> {
@@ -1437,7 +1438,7 @@ impl EngineClient {
 impl EngineClient {
     // Image operations
     pub fn pull_image(&self, reference: &str, ask: &PullOptions<'_>) -> ClientResult<PullResponse> {
-        self.pull_request(reference, false, ask, None)
+        self.pull_request(reference, LazyPolicy::Full, ask, None)
     }
 
     /// The digest of the manifest the registry has for `reference` (of
@@ -1458,13 +1459,15 @@ impl EngineClient {
         Ok(RemoteDigest { remote, local })
     }
 
-    /// Pull image lazily - download metadata only, fetch files on-demand
-    pub fn pull_image_lazy(
+    /// Pull the image as `lazy` says: metadata only, the files fetched as
+    /// they are read, and completed in the background or not.
+    pub fn pull_image_policy(
         &self,
         reference: &str,
+        lazy: LazyPolicy,
         ask: &PullOptions<'_>,
     ) -> ClientResult<PullResponse> {
-        self.pull_request(reference, true, ask, None)
+        self.pull_request(reference, lazy, ask, None)
     }
 
     /// Pull, telling the progress as it goes.
@@ -1474,7 +1477,7 @@ impl EngineClient {
         ask: &PullOptions<'_>,
         on: Progress,
     ) -> ClientResult<PullResponse> {
-        self.pull_request(reference, false, ask, Some(on))
+        self.pull_request(reference, LazyPolicy::Full, ask, Some(on))
     }
 
     /// The images and the manifest lists `filters` (podman's, `KEY=VALUE`)
@@ -3528,7 +3531,7 @@ mod tests {
             },
             quiet: true,
             show: None,
-            lazy: false,
+            lazy: Default::default(),
         };
         assert!(pull_with(&client, &ask).is_err());
         assert_eq!(*asked.lock().unwrap(), ["ImagePull"]);

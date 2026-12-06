@@ -690,7 +690,7 @@ async fn do_pull(call: Call, reference: String, compat: bool) -> ApiResult {
             variant: call.q_set("Variant"),
         },
         tls_verify,
-        lazy: false,
+        lazy: Default::default(),
         sources: None,
         policy_namespace: None,
     };

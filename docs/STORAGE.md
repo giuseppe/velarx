@@ -37,7 +37,55 @@ ends, so that running an image costs the same however big it is. A lazy pull
 (zstd:chunked) fetches only the TOC to start a container; files come on
 demand. It is transient until it is complete: nothing of its staging is made
 durable and a reboot discards it; its completion makes the layers and the
-image durable before they are named in the store. Names appear only for whole, checked files and the database is written
+image durable before they are named in the store. The policy of a lazy pull
+is `--lazy[=POLICY]` (`NAME[:KEY=VALUE,...]`; none of the policies has an
+option yet, and a new policy or option does not need a new flag): `full` (the
+default without the flag) fetches the whole image; `progressive` (what `--lazy`
+alone means) fetches the files a container reads and the engine service
+fetches the rest in the background (`[pull] lazy_completers` and the other
+`lazy_` settings); `on-demand` fetches the files a container reads and nothing else: a
+miss fetches the missed file alone (no start set, no program or libraries
+ahead of the start, no startup profile, no files that follow it in its
+directory: `[pull] lazy_window_files` does not apply to a layer that only
+on-demand pulls name): no completer ever takes it, for a large
+image of which a few files are read and that nothing needs afterwards.  An
+`on-demand` pull is a pull in progress that is never complete: `image pulls`
+lists it as `on-demand` (and `image list` with the `LAZY` column `yes`, for
+as long as it stays), the engine service neither queues nor resumes it, and
+`velarx check` has nothing to say of it (it is not stalled).  The fetchers
+of the pull (`[pull] sources`, the registry) must stay reachable for the life
+of the image: a read of a file that cannot be fetched fails with an I/O error
+in the container, as for any lazy pull.  `image rm` cancels it as any pull in
+progress, and the staging goes with the image; `system prune` does not remove it;
+like every lazy pull it does not survive a reboot.  The policy belongs to the pull, and
+the first pull of an image sets it: a lazy pull of the same image with another
+policy joins the pull in progress as it is (its policy wins, and the command
+says nothing), a pull without `--lazy` or with `--lazy=full`, `image complete`
+and a `run` or `create` without `--lazy` or with `--lazy=full` fetch every
+missing file and make it an ordinary image, which leaves the staging.  A
+container never changes the policy: `run --lazy`, `--lazy=progressive` and
+`--lazy=on-demand` run on the pull as it is (a policy other than the pull's
+is not an error, the engine logs it at info and the pull's wins), so an
+on-demand pull stays on-demand and a progressive one is still completed in
+the background.  A command that completes an on-demand pull (`full`, `image
+complete`) opens it: if that command dies the service goes on completing it
+as a progressive pull.  The credentials of a pull from a private registry
+(`--creds`, `--cert-dir`) are kept in the memory of the engine service, for
+the reads of its containers as for a completion; when the service restarts
+they are lost, and an on-demand image of such a registry reads no more file
+it lacks until a lazy pull of it (`image pull --lazy=on-demand --creds ...`)
+brings them again.  The containers of one pull share its staging: a file is
+fetched once.  A container that completes the pull (`full`) does not break the
+others on it: they go on, and read from the store when it is complete.
+`image list --filter lazy` and
+the `LAZY` column say whether the image is still a pull in progress, not
+which policy it has.  Which to
+use: `full` when the image is used whole or lasts; `progressive` to start a
+container at once on an image that will be used whole, which the service then
+makes an ordinary image; `on-demand` for a large image of which a few files
+are read, that is not needed afterwards, and whose registry stays there while
+it runs.
+Names appear only for whole, checked files and the database is written
 after the names are durable: the files of a layer are written with the images
 of the layers, before the barrier of the store that makes them durable, and the
 row that names the layer comes after it. The collection removes the directory

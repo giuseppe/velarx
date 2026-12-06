@@ -668,7 +668,12 @@ async fn pull_lazy_tag(e: &Env, tag: &str) -> velarx_core::services::PullResult 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     e.service
-        .pull_lazy_with_client(&e.client(), &format!("{}/test:{tag}", e.host), tx)
+        .pull_lazy_with_client(
+            &e.client(),
+            &format!("{}/test:{tag}", e.host),
+            velarx_proto::lazy::LazyPolicy::Progressive,
+            tx,
+        )
         .await
         .unwrap()
 }
@@ -823,7 +828,14 @@ async fn pull_lazy_with(
 ) -> velarx_types::ImageResult<velarx_core::services::PullResult> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    service.pull_with(reference, true, options, tx).await
+    service
+        .pull_with(
+            reference,
+            velarx_proto::lazy::LazyPolicy::Progressive,
+            options,
+            tx,
+        )
+        .await
 }
 
 /// A lazy image behind an HTTPS front with a self-signed certificate.

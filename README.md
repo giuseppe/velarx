@@ -17,8 +17,11 @@ an upgrade start from an empty store (`/var/lib/velarx`, or
   fs-verity digest. Where the file system has fs-verity, the kernel checks
   the files on every read and each start checks the layer images against the
   manifest.
-* **Lazy pulls.** `--lazy` fetches only the table of contents of a
-  zstd:chunked image; the files are fetched when a container reads them.
+* **Lazy pulls.** `--lazy[=POLICY]` fetches only the table of contents of a
+  zstd:chunked image; the files are fetched when a container reads them:
+  `progressive` (what `--lazy` alone means) goes on with the rest in the
+  background, `on-demand` fetches nothing else, `full` is the whole image
+  (the default).
 * **Peer-to-peer layer sharing.** The optional `velarx-p2p` service lets nodes
   pull layers from each other before asking the registry; what a peer sends
   is checked like what a registry sends.
@@ -53,6 +56,10 @@ velarx image pull --lazy registry.example/app:chunked
 velarx run --lazy registry.example/app:chunked
 velarx image list --lazy
 ```
+
+`--lazy=full` is the default (the whole image), `--lazy=on-demand` fetches
+only the files a container reads and never completes the image in the
+background (see `docs/STORAGE.md`).
 
 `image list --lazy` lists the images still being pulled too, with a `LAZY`
 column (`{{.Lazy}}` of `--format`, the filter `lazy=true` lists those

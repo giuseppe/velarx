@@ -1308,7 +1308,12 @@ impl Env {
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
         let image = format!("{}/test:latest", self.host);
         self.service
-            .pull_lazy_with_client(&self.client(), &image, tx)
+            .pull_lazy_with_client(
+                &self.client(),
+                &image,
+                velarx_proto::lazy::LazyPolicy::Progressive,
+                tx,
+            )
             .await
     }
 
@@ -1657,7 +1662,7 @@ impl Side {
         self.service
             .pull_with(
                 reference,
-                false,
+                velarx_proto::lazy::LazyPolicy::Full,
                 &velarx_core::services::PullOptions {
                     tls_verify: true,
                     platform: platform.map(str::to_string),
@@ -1687,7 +1692,12 @@ impl Side {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
         self.service
-            .pull_lazy_with_client(client, reference, tx)
+            .pull_lazy_with_client(
+                client,
+                reference,
+                velarx_proto::lazy::LazyPolicy::Progressive,
+                tx,
+            )
             .await
     }
 }

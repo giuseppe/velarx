@@ -1581,7 +1581,7 @@ mod tests {
                 r.conmon_pidfile = Some("/etc/shadow".into());
                 r.cidfile = Some("/etc/group".into());
                 r.no_monitor = true;
-                r.lazy = true;
+                r.lazy = velarx_proto::lazy::LazyPolicy::Progressive;
                 r.init_path = Some("/bin/evil".into());
                 r.cgroup_parent = Some("/".into());
                 r.annotations.insert("org.criu.config".into(), "/x".into());
@@ -1590,7 +1590,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert!(r.id.is_none() && !r.replace && !r.no_monitor && !r.lazy);
+        assert!(r.id.is_none() && !r.replace && !r.no_monitor && !r.lazy.is_lazy());
         assert!(r.pidfile.is_none() && r.conmon_pidfile.is_none() && r.cidfile.is_none());
         assert!(r.pod.is_none() && r.init_path.is_none() && r.cgroup_parent.is_none());
         assert!(r.annotations.is_empty() && r.sysctls.is_empty());

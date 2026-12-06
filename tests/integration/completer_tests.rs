@@ -10,6 +10,7 @@ use crate::common::*;
 use std::sync::{Arc, Mutex};
 use velarx_content::pull::staged::PullState;
 use velarx_core::services::{ImageService, PullHandOff, PullOptions, PullResult, TransferStats};
+use velarx_proto::lazy::LazyPolicy;
 use velarx_registry::auth::RegistryAccess;
 use velarx_types::ImageResult;
 
@@ -50,7 +51,12 @@ struct Recorder {
 
 #[async_trait::async_trait]
 impl PullHandOff for Recorder {
-    async fn pull_lazy(&self, reference: &str, _: &PullOptions) -> ImageResult<PullResult> {
+    async fn pull_lazy(
+        &self,
+        reference: &str,
+        _: velarx_proto::lazy::LazyPolicy,
+        _: &PullOptions,
+    ) -> ImageResult<PullResult> {
         self.calls.lock().unwrap().push(format!("pull {reference}"));
         Ok(PullResult {
             id: "f".repeat(64),
@@ -84,10 +90,18 @@ fn command_engine(e: &Env, recorder: &Arc<Recorder>) -> std::mem::ManuallyDrop<I
 }
 
 async fn pull_lazily(service: &ImageService, e: &Env) -> velarx_core::services::PullResult {
+    pull_as(service, e, LazyPolicy::Progressive).await
+}
+
+async fn pull_as(
+    service: &ImageService,
+    e: &Env,
+    lazy: LazyPolicy,
+) -> velarx_core::services::PullResult {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     service
-        .pull_lazy_with_client(&e.client(), &format!("{}/test:latest", e.host), tx)
+        .pull_lazy_with_client(&e.client(), &format!("{}/test:latest", e.host), lazy, tx)
         .await
         .unwrap()
 }
@@ -109,7 +123,12 @@ async fn the_engine_of_a_command_hands_a_lazy_pull_to_the_service() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let pulled = service
-        .pull_with(&reference, true, &PullOptions::default(), tx.clone())
+        .pull_with(
+            &reference,
+            velarx_proto::lazy::LazyPolicy::Progressive,
+            &PullOptions::default(),
+            tx.clone(),
+        )
         .await
         .unwrap();
     assert_eq!(pulled.id, "f".repeat(64));
@@ -143,6 +162,42 @@ async fn the_service_completes_a_lazy_pull_in_the_background() {
     // the files are in the store, linked (no copy), and none is left staged
     assert!(e.store.contains(&vid(b"hello\n")));
     assert!(e.pooled().is_empty());
+}
+
+/// An `on-demand` pull is nobody's to complete: the service that
+/// completes a `progressive` pull on a task of its own leaves it as it is,
+/// also when it looks for the pulls nobody completes, until a command asks
+/// for the whole image.
+#[tokio::test]
+async fn the_service_leaves_an_on_demand_pull_alone() {
+    let e = lazy_env_published().await;
+    let service = engine_service(&e, true);
+    let pulled = pull_as(&service, &e, LazyPolicy::OnDemand).await;
+    let area = e.area();
+    assert!(!area.lease_held(&pulled.id), "a task completes the pull");
+    assert!(service.pull_is_on_demand(&pulled.id));
+    service.resume_pulls();
+    service.ensure_completer(&pulled.id, &RegistryAccess::default());
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!area.lease_held(&pulled.id));
+    assert_eq!(
+        area.state(&pulled.id).unwrap().state,
+        velarx_content::pull::staged::PullState::OnDemand
+    );
+    assert!(service.get(&pulled.id).await.is_err(), "it was completed");
+    // (no file was fetched: no start set, no profile, no completion)
+    assert!(e.pooled().is_empty(), "files were staged: {:?}", e.pooled());
+    // (the pull is listed, as one nothing completes)
+    let listed = service.pulls().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, velarx_proto::workload::PullState::OnDemand);
+    // a command that wants the whole image completes it
+    service
+        .complete_waiting(&pulled.id, RegistryAccess::default())
+        .await
+        .unwrap();
+    assert!(service.get(&pulled.id).await.is_ok());
+    assert!(e.area().pulls().is_empty());
 }
 
 /// With no background completion (`lazy_completers` 0) a pull waits for

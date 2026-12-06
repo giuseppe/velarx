@@ -275,7 +275,7 @@ async fn pulled(
     service
         .pull_with(
             &image,
-            lazy,
+            velarx_proto::lazy::LazyPolicy::of_flag(lazy),
             &velarx_core::services::PullOptions::default(),
             tx,
         )
@@ -346,7 +346,7 @@ async fn test_the_fetcher_tells_a_contradiction_from_a_refusal() {
     let err = service
         .pull_with(
             &format!("{}/test:latest", e.host),
-            false,
+            velarx_proto::lazy::LazyPolicy::Full,
             &velarx_core::services::PullOptions::default(),
             tx,
         )
@@ -390,7 +390,12 @@ async fn test_a_pull_with_credentials_of_its_own_uses_the_registry_fetcher() {
         ..Default::default()
     };
     service
-        .pull_with(&format!("{}/test:latest", e.host), false, &options, tx)
+        .pull_with(
+            &format!("{}/test:latest", e.host),
+            velarx_proto::lazy::LazyPolicy::Full,
+            &options,
+            tx,
+        )
         .await
         .unwrap();
     assert!(e.reg.requests.load(Ordering::SeqCst) > 0);

@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
 use velarx_db::{Database, ImageRecord, ImageTag, LayerKey};
 use velarx_lock_core::store::{image_verdict, Image as ImageVerdict, Role as StoreRole};
+use velarx_proto::lazy::LazyPolicy;
 use velarx_storage::{StorageLock, StoreHeld, Toc, TocEntryType};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{
@@ -732,7 +733,7 @@ impl ImageService {
     pub async fn pull(
         &self,
         reference: &str,
-        lazy: bool,
+        lazy: LazyPolicy,
         progress_tx: mpsc::Sender<TransferProgress>,
     ) -> ImageResult<PullResult> {
         self.pull_with(reference, lazy, &PullOptions::default(), progress_tx)
@@ -742,14 +743,14 @@ impl ImageService {
     pub async fn pull_with(
         &self,
         reference: &str,
-        lazy: bool,
+        lazy: LazyPolicy,
         options: &PullOptions,
         progress_tx: mpsc::Sender<TransferProgress>,
     ) -> ImageResult<PullResult> {
         // (a lazy pull outlives this command: the engine service makes it)
-        if lazy {
+        if lazy.is_lazy() {
             if let Some(h) = self.hand_off() {
-                return h.pull_lazy(reference, options).await;
+                return h.pull_lazy(reference, lazy, options).await;
             }
         }
         let client = self
@@ -786,7 +787,7 @@ impl ImageService {
             match result {
                 Ok(done) => {
                     // (a lazy image is not all in the store: nothing to seal)
-                    if !engine.lazy {
+                    if !engine.lazy.is_lazy() {
                         self.seal_measured(&done.id).await?;
                     }
                     return Ok(done);

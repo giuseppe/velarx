@@ -42,6 +42,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use velarx_db::{ImageRecord, LayerKey, LayerReach, LayerRecord};
+use velarx_proto::lazy::LazyPolicy;
 use velarx_types::digest::Digest;
 
 /// A lease (of a pull, of a layer) or the lock of a pull's directory: let go
@@ -118,6 +119,14 @@ pub const META: &str = "meta";
 /// staging directory of the store.
 pub const BOOT: &str = "boot";
 
+/// The state a pull of `policy` is published in.
+fn initial_state(policy: LazyPolicy) -> PullState {
+    match policy {
+        LazyPolicy::OnDemand => PullState::OnDemand,
+        LazyPolicy::Full | LazyPolicy::Progressive => PullState::Queued,
+    }
+}
+
 /// The state of a pull that is not committed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
@@ -131,6 +140,11 @@ pub enum PullState {
     NeedsCredentials,
     /// The file system is full; retried
     WaitingForSpace,
+    /// An `on-demand` pull: the files are fetched when a container reads
+    /// them and nothing completes the pull in the background; a command
+    /// that wants the whole image (a pull without `--lazy`, `image
+    /// complete`, a `run` without `--lazy`) opens it
+    OnDemand,
     /// An error that retrying cannot fix: the staging is kept.
     /// `contradicted`: a layer was refused for its table of contents
     /// (`ImageError::Contradicted`, `reason` says why), which a command
@@ -141,7 +155,8 @@ pub enum PullState {
 }
 
 impl PullState {
-    /// The engine service is to complete the pull.
+    /// The engine service is to complete the pull (an `on-demand` one is
+    /// not: it waits for a command).
     pub fn is_open(&self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::WaitingForSpace)
     }
@@ -842,7 +857,13 @@ impl Staging {
     /// that is there already, under its lease.  Returns the pull as it is
     /// published.
     pub fn publish_pull(&self, pull: &StagedPull) -> io::Result<StagedPull> {
-        self.publish_pull_after(pull, Barrier::default())
+        self.publish_pull_as(pull, LazyPolicy::Progressive)
+    }
+
+    /// [`Self::publish_pull`] of a pull of the policy `policy`: an
+    /// `on-demand` one is published as one nothing completes.
+    pub fn publish_pull_as(&self, pull: &StagedPull, policy: LazyPolicy) -> io::Result<StagedPull> {
+        self.publish_pull_after(pull, Barrier::default(), policy)
     }
 
     /// [`Self::publish_pull`] once `barrier`, which holds what the pull
@@ -852,22 +873,24 @@ impl Staging {
         &self,
         pull: &StagedPull,
         barrier: Barrier,
+        policy: LazyPolicy,
     ) -> io::Result<StagedPull> {
         self.create()?;
+        let wanted = initial_state(policy);
         let dir = self.image_dir(&pull.id);
         if dir.join("pull.json").is_file() {
             // (read under the lock: two pulls that join at once keep both
             // their names)
             let _lock = match self.lock_names(&pull.id) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return self.publish_new(pull, barrier)
+                    return self.publish_new(pull, barrier, policy)
                 }
                 other => other?,
             };
             let Some(mut there) = read_json::<StagedPull>(&dir.join("pull.json"))? else {
                 // (removed meanwhile: committed or cancelled; published anew)
                 drop(_lock);
-                return self.publish_new(pull, barrier);
+                return self.publish_new(pull, barrier, policy);
             };
             there.join(pull);
             // (the layers it names first)
@@ -876,18 +899,31 @@ impl Staging {
                 &dir.join("pull.json"),
                 &serde_json::to_vec(&there).map_err(io::Error::other)?,
             )?;
-            // (a pull again of a failed or cancelled one starts it over)
-            if !self.state(&pull.id)?.state.is_open() {
-                self.set_state(&pull.id, PullState::Queued, None)?;
+            // (a pull again of a failed or cancelled one starts it over; the
+            // policy of one that goes on is the first pull's: a lazy pull
+            // joins it as it is, a full pull completes it)
+            // (one that waits for credentials was opened by a command that
+            // completes it: it is opened again, whatever the new policy)
+            match self.state(&pull.id)?.state {
+                PullState::NeedsCredentials => self.set_state(&pull.id, PullState::Queued, None)?,
+                is if !is.is_open() && is != PullState::OnDemand => {
+                    self.set_state(&pull.id, wanted, None)?
+                }
+                _ => {}
             }
             return Ok(there);
         }
-        self.publish_new(pull, barrier)
+        self.publish_new(pull, barrier, policy)
     }
 
     /// Publish a pull that is not there by the rename of a directory made
     /// aside; one published meanwhile by another command is joined.
-    fn publish_new(&self, pull: &StagedPull, mut barrier: Barrier) -> io::Result<StagedPull> {
+    fn publish_new(
+        &self,
+        pull: &StagedPull,
+        mut barrier: Barrier,
+        policy: LazyPolicy,
+    ) -> io::Result<StagedPull> {
         let dir = self.image_dir(&pull.id);
         let new = tempfile::Builder::new()
             .prefix(".new-")
@@ -899,7 +935,7 @@ impl Staging {
         barrier.write(
             &new.path().join("state.json"),
             &serde_json::to_vec(&StateFile {
-                state: PullState::Queued,
+                state: initial_state(policy),
                 at: now(),
                 pid: None,
             })
@@ -912,7 +948,7 @@ impl Staging {
             // (published meanwhile by another command: join it)
             Err(_) if dir.join("pull.json").is_file() => {
                 let _ = velarx_base::tree::remove_dir_all(&new);
-                self.publish_pull(pull)
+                self.publish_pull_as(pull, policy)
             }
             Err(e) => {
                 let _ = velarx_base::tree::remove_dir_all(&new);
@@ -1371,7 +1407,8 @@ mod tests {
             .collect();
         assert!(keys.iter().all(|k| area.layer(k).unwrap().is_none()));
         let p = pull(1, "latest");
-        area.publish_pull_after(&p, barrier).unwrap();
+        area.publish_pull_after(&p, barrier, LazyPolicy::Progressive)
+            .unwrap();
         for k in &keys {
             assert_eq!(area.layer(k).unwrap().unwrap().tarsplit().unwrap(), b"ts");
         }
@@ -1743,6 +1780,51 @@ mod tests {
         // (a pull again of it starts it over)
         area.set_state(&p.id, PullState::Queued, None).unwrap();
         assert!(area.advance_state(&p.id, PullState::Running, None).unwrap());
+    }
+
+    /// An on-demand pull is published as one nothing completes (it is not
+    /// open, so no completer takes it); a lazy pull of another policy joins
+    /// a pull that goes on as it is (the first policy wins).
+    #[test]
+    fn an_on_demand_pull_is_not_open_until_a_pull_asks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let area = Staging::new(tmp.path());
+        let p = pull(1, "latest");
+        area.publish_pull_as(&p, LazyPolicy::OnDemand).unwrap();
+        assert_eq!(area.state(&p.id).unwrap().state, PullState::OnDemand);
+        assert!(!PullState::OnDemand.is_open());
+        area.publish_pull_as(&p, LazyPolicy::OnDemand).unwrap();
+        assert_eq!(area.state(&p.id).unwrap().state, PullState::OnDemand);
+        // (a lazy pull joins the pull as it is: the first policy wins)
+        area.publish_pull_as(&p, LazyPolicy::Progressive).unwrap();
+        assert_eq!(area.state(&p.id).unwrap().state, PullState::OnDemand);
+        area.set_state(&p.id, PullState::Queued, None).unwrap();
+        area.publish_pull_as(&p, LazyPolicy::OnDemand).unwrap();
+        assert_eq!(area.state(&p.id).unwrap().state, PullState::Queued);
+        // (a failed one starts over as the new pull says)
+        area.set_state(&p.id, PullState::Cancelled, None).unwrap();
+        area.publish_pull_as(&p, LazyPolicy::OnDemand).unwrap();
+        assert_eq!(area.state(&p.id).unwrap().state, PullState::OnDemand);
+    }
+
+    /// A pull that loses the race to publish joins the one that won with
+    /// its own policy, not a default one.
+    #[test]
+    fn a_pull_that_loses_the_publish_race_keeps_its_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let area = Staging::new(tmp.path());
+        let p = pull(1, "latest");
+        area.publish_pull_as(&p, LazyPolicy::OnDemand).unwrap();
+        area.set_state(&p.id, PullState::Cancelled, None).unwrap();
+        // (the rename of `publish_new` fails: the directory is there)
+        area.publish_new(&p, Barrier::default(), LazyPolicy::OnDemand)
+            .unwrap();
+        assert_eq!(area.state(&p.id).unwrap().state, PullState::OnDemand);
+        // (a pull that waits for credentials is opened again, as it was)
+        area.set_state(&p.id, PullState::NeedsCredentials, None)
+            .unwrap();
+        area.publish_pull_as(&p, LazyPolicy::OnDemand).unwrap();
+        assert_eq!(area.state(&p.id).unwrap().state, PullState::Queued);
     }
 
     #[test]

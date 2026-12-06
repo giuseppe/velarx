@@ -178,8 +178,8 @@ pub(crate) struct PullArgs {
     pub retry: velarx_proto::retry::Retry,
     pub platform: Option<String>,
     pub tls_verify: bool,
-    /// Only the metadata: the files are fetched when they are read
-    pub lazy: bool,
+    /// How lazily the image is pulled (the podman API asks for `full`)
+    pub lazy: velarx_proto::lazy::LazyPolicy,
     pub access: velarx_registry::auth::RegistryAccess,
     /// The fetchers of the pull, in order; none: `[pull] sources`
     pub sources: Option<Vec<String>>,

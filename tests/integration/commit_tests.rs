@@ -1019,7 +1019,12 @@ async fn test_a_layer_built_here_is_a_version_2_layer_to_every_reader() {
         if lazy {
             other
                 .service
-                .pull_lazy_with_client(&client, &reference, tx)
+                .pull_lazy_with_client(
+                    &client,
+                    &reference,
+                    velarx_proto::lazy::LazyPolicy::Progressive,
+                    tx,
+                )
                 .await
                 .unwrap();
             other.service.complete_image(&reference).await.unwrap();

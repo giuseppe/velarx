@@ -135,7 +135,10 @@ lengths before allocating and verifies every digest.
   and nothing of it is stored.  A lazy pull stages a layer and runs
   containers on it once every byte is checked against the table, and
   replays its tar-split at the completion, which commits nothing of a pull
-  whose tar-split is not the table's.  A layer whose descriptor names a
+  whose tar-split is not the table's.  An `on-demand` pull (`--lazy=on-demand`)
+  has no completion until a command asks for one: what its containers read
+  is checked against the table as for any lazy pull, and what they do not
+  read is never fetched, so nothing of it is committed to the store.  A layer whose descriptor names a
   binary table (`table-checksum`) has a third description, which velarx
   pulls it by alone, with the same rules: its JSON table and the table
   velarx reads may differ as the table and the stream may, and nothing
