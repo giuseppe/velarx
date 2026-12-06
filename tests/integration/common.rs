@@ -1381,6 +1381,33 @@ impl Env {
         velarx_content::pull::staged::Staging::new(&self.staging)
     }
 
+    /// The files of the object store, by fs-verity digest.
+    pub fn objects(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for prefix in std::fs::read_dir(self.store.root())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            for f in std::fs::read_dir(prefix.path())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let rel = format!(
+                    "{}/{}",
+                    prefix.file_name().to_string_lossy(),
+                    f.file_name().to_string_lossy()
+                );
+                if let Some(o) = velarx_storage::Object::from_rel(std::path::Path::new(&rel)) {
+                    out.push(o.verity);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// The files staged in the staging directories of the layers, by
     /// fs-verity digest.
     pub fn pooled(&self) -> Vec<String> {

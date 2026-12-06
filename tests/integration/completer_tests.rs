@@ -164,6 +164,198 @@ async fn the_service_completes_a_lazy_pull_in_the_background() {
     assert!(e.pooled().is_empty());
 }
 
+/// A deterministic body of `n` bytes that differs with `seed`.
+fn body(n: usize, seed: usize) -> Vec<u8> {
+    (0..n).map(|i| ((i * 31 + seed * 17) % 251) as u8).collect()
+}
+
+/// An image of four layers with many files: files of one chunk and of
+/// several, of different sizes, an empty file, and a layer of 150 small
+/// files, which a pull cuts in three groups (a group has at most 64 files,
+/// `services/image/lazy.rs`).  The layers, and the contents of its files
+/// that have bytes.
+fn four_layers() -> (Vec<Built>, Vec<Vec<u8>>) {
+    let first = sample();
+    let second = vec![
+        Item::Dir("opt/"),
+        Item::File {
+            name: "opt/a",
+            data: body(10_000, 1),
+            chunk: 4096,
+        },
+        Item::File {
+            name: "opt/b",
+            data: b"x".to_vec(),
+            chunk: 4096,
+        },
+        Item::File {
+            name: "opt/c",
+            data: body(200_000, 2),
+            chunk: 32 * 1024,
+        },
+        Item::File {
+            name: "opt/d",
+            data: body(70_000, 3),
+            chunk: 16 * 1024,
+        },
+    ];
+    let third = vec![
+        Item::Dir("srv/"),
+        Item::File {
+            name: "srv/e",
+            data: body(50_000, 4),
+            chunk: 8 * 1024,
+        },
+        Item::File {
+            name: "srv/f",
+            data: body(5_000, 5),
+            chunk: 4096,
+        },
+        Item::File {
+            name: "srv/empty",
+            data: vec![],
+            chunk: 1,
+        },
+    ];
+    // (names must outlive the items: they are leaked, in a test)
+    let many: Vec<Item> = std::iter::once(Item::Dir("var/"))
+        .chain((0..150).map(|i| Item::File {
+            name: Box::leak(format!("var/f{i:03}").into_boxed_str()),
+            data: body(20 + i, 10 + i),
+            chunk: 4096,
+        }))
+        .collect();
+    let mut files = Vec::new();
+    for items in [&first, &second, &third, &many] {
+        for item in items {
+            if let Item::File { data, .. } = item {
+                if !data.is_empty() {
+                    files.push(data.clone());
+                }
+            }
+        }
+    }
+    let layers = [&first, &second, &third, &many].map(|items| build_chunked(items));
+    (layers.into(), files)
+}
+
+fn publish_all(e: &Env, layers: &[Built]) {
+    let refs: Vec<&Built> = layers.iter().collect();
+    e.publish(&refs, &[ZSTD; 4]);
+}
+
+/// With `progressive` every file of the image is eventually requested: after
+/// the pull is completed in the background the store holds exactly the files
+/// of a pull of the whole image (none missing, none extra), every file of
+/// every layer among them.
+#[tokio::test]
+async fn a_progressive_pull_ends_with_every_file_a_full_pull_has() {
+    let (layers, files) = four_layers();
+    let full = env().await;
+    publish_all(&full, &layers);
+    full.pull().await.unwrap();
+    let whole = full.objects();
+    // (a store that has nothing would be equal to one that has nothing)
+    assert!(whole.len() >= files.len() - 1, "{} objects", whole.len());
+
+    let e = lazy_env_of(&layers).await;
+    let service = engine_service(&e, true);
+    let pulled = pull_lazily(&service, &e).await;
+    service
+        .complete_waiting(&pulled.id, RegistryAccess::default())
+        .await
+        .unwrap();
+    assert!(e.area().pulls().is_empty());
+    assert_eq!(
+        e.objects(),
+        whole,
+        "the files of the store differ from a full pull's"
+    );
+    for data in &files {
+        assert!(
+            e.store.contains(&vid(data)),
+            "a file of {} bytes",
+            data.len()
+        );
+    }
+    assert!(e.pooled().is_empty());
+}
+
+async fn lazy_env_of(layers: &[Built]) -> Env {
+    let e = env().await;
+    publish_all(&e, layers);
+    e
+}
+
+/// A pull whose state cannot be read is a progressive one, for the program
+/// ahead of a container as for the window of a layer.
+#[tokio::test]
+async fn a_pull_whose_state_cannot_be_read_is_progressive() {
+    let e = lazy_env_published().await;
+    let service = engine_service(&e, false);
+    let pulled = pull_as(&service, &e, LazyPolicy::OnDemand).await;
+    assert_eq!(service.pull_policy(&pulled.id), LazyPolicy::OnDemand);
+    std::fs::write(e.area().image_dir(&pulled.id).join("state.json"), b"?").unwrap();
+    assert_eq!(service.pull_policy(&pulled.id), LazyPolicy::Progressive);
+}
+
+/// With `on-demand` the files in the staging area are exactly the files that
+/// were read, with the window of a miss on (`[pull] lazy_window_files`): one
+/// file read is one file staged, and so are two, and the pull is still one
+/// nothing completes.
+#[tokio::test]
+async fn an_on_demand_pull_stages_exactly_the_files_that_were_read() {
+    let (layers, files) = four_layers();
+    let e = lazy_env_of(&layers).await;
+    // (the window of a miss is on: the default `[pull]`)
+    let make = || {
+        std::mem::ManuallyDrop::new(
+            ImageService::new(
+                e.db.clone(),
+                e.pool(),
+                e.staging.clone(),
+                velarx_storage::VerityMode::Off,
+            )
+            .unwrap()
+            .with_pull_config(velarx_config::PullConfig {
+                lazy_completers: 1,
+                worker_path: Some(registry_bin().into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .with_resolver(client_for(&[&e.host]))
+            .with_origin(e.origin.clone())
+            .serve_pulls(),
+        )
+    };
+    let service = make();
+    let pulled = pull_as(&service, &e, LazyPolicy::OnDemand).await;
+    assert!(e.pooled().is_empty());
+    // (`opt/c` and `opt/a` are files of the second layer)
+    let layer = layers[1].key();
+    let mut read = Vec::new();
+    for data in [&files[6], &files[4]] {
+        // (the second read is made by a service that starts on the staged
+        // pull, as one does after a restart: the window of the layer is
+        // read from the state of the pull)
+        let service = if read.is_empty() { &service } else { &make() };
+        let file = service.fetch_lazy_file(&vid(data), &layer).await.unwrap();
+        assert_eq!(&read_file(file), data);
+        read.push(vid(data));
+        // (what a window would fetch is fetched in the background)
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut staged = e.pooled();
+        staged.sort();
+        let mut wanted = read.clone();
+        wanted.sort();
+        assert_eq!(staged, wanted, "the files staged are not the files read");
+    }
+    assert_eq!(
+        e.area().state(&pulled.id).unwrap().state,
+        PullState::OnDemand
+    );
+}
+
 /// An `on-demand` pull is nobody's to complete: the service that
 /// completes a `progressive` pull on a task of its own leaves it as it is,
 /// also when it looks for the pulls nobody completes, until a command asks

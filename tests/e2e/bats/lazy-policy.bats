@@ -109,6 +109,10 @@ fresh_store () {
 sh_ () { "$BIN/velarx" --socket "$WORKDIR/sh.sock" "$@"; }
 
 files_in_store () { find "$WORKDIR/store/composefs/objects" -type f 2> /dev/null | wc -l; }
+# the objects of the store, by name (their digests): the set of files
+objects_in_store () { (cd "$WORKDIR/store/composefs/objects" 2> /dev/null && find . -type f | sort); }
+# the files staged in the staging directories of the layers, by name
+pool_names () { find "$BASE/layers" -path '*/files/*' -type f -printf '%f\n' 2> /dev/null | sort; }
 # the files staged in the staging directories of the layers
 files_in_pool () { find "$BASE/layers" -path '*/files/*' -type f 2> /dev/null | wc -l; }
 # the layers a lazy pull staged
@@ -159,6 +163,7 @@ waits_for_the_completion () {
 }
 
 @test "a bare --lazy is progressive: the service fetches the rest in the background" {
+    local progressive bare full
     fresh_store
     sh_ image pull --lazy --tls-verify=false "$IMAGE" > /dev/null 2>&1
     check "it is a pull in progress or already complete" 0 $?
@@ -166,14 +171,23 @@ waits_for_the_completion () {
     check "the pull completes by itself" 0 $?
     check "the image is in the store" 1 "$(db 'SELECT count(*) FROM images')"
     check_match "with its files" "^[1-9][0-9]*$" "$(files_in_store)"
+    bare=$(objects_in_store)
     fresh_store
     sh_ image pull --lazy=progressive --tls-verify=false "$IMAGE" > /dev/null 2>&1
     waits_for_the_completion
     check "--lazy=progressive does the same" 1 "$(db 'SELECT count(*) FROM images')"
+    progressive=$(objects_in_store)
+    fresh_store
+    sh_ image pull --lazy=full --tls-verify=false "$IMAGE" > /dev/null 2>&1
+    full=$(objects_in_store)
+    check_match "the full pull has files" "^[.]/" "$full"
+    # every file of the image was requested: the same files as the whole image
+    check "a bare --lazy ends with the files of a full pull" "$full" "$bare"
+    check "so does --lazy=progressive" "$full" "$progressive"
 }
 
 @test "--lazy=on-demand: nothing completes the pull, a container fetches only the files it reads" {
-    local out all n0
+    local out all n0 before added
     fresh_store
     out=$(sh_ image pull --lazy=on-demand --tls-verify=false "$IMAGE" 2>&1)
     check "it pulls" 0 $?
@@ -182,14 +196,35 @@ waits_for_the_completion () {
     check "no process completes it: nobody holds its lease" free "$(lease_held)"
     sleep 3
     check "a pull with no container staged no file: no start set, no profile" 0 "$(files_in_pool)"
+    # (a container made and not started: the program and its libraries are
+    # not fetched ahead of it, as a progressive pull would)
+    sh_ container create --lazy=on-demand --network none --name odc "$IMAGE" sleep 600 > /dev/null 2>&1
+    check "a container is made on it" 0 $?
+    sleep 3
+    # (what the engine reads to make it, the user files, is a miss; the
+    # program and the libraries are large)
+    check "no program was fetched ahead of a container that never ran" 0 \
+        "$(find "$BASE/layers" -path '*/files/*' -type f -size +300k | wc -l)"
+    sh_ container rm -t 0 -f odc > /dev/null 2>&1
     sh_ container run -d --lazy=on-demand --network none --name od "$IMAGE" sleep 600 > /dev/null 2>&1
     check "a container runs on it" 0 $?
     sleep 3
     n0=$(files_in_pool)
     check_match "its start staged the files it read" "^[1-9][0-9]*$" "$n0"
+    before=$(pool_names)
     check_match "it reads a file" "^[0-9]+\.[0-9]+" "$(sh_ container exec od cat /etc/alpine-release 2>&1)"
     sleep 3
     check "only that file was staged: no neighbour, no window" "$((n0 + 1))" "$(files_in_pool)"
+    # (the staged files are the ones read: the one more has the bytes read)
+    added=$(comm -13 <(printf '%s\n' "$before") <(pool_names))
+    check "exactly one file is new" 1 "$(printf '%s\n' "$added" | grep -c .)"
+    check "it is the file that was read" "$(sh_ container exec od cat /etc/alpine-release 2>&1)" \
+        "$(cat "$(find "$BASE/layers" -path "*/files/*" -name "$added" -type f | head -n 1)")"
+    before=$(pool_names)
+    sh_ container exec od cat /etc/os-release > /dev/null 2>&1
+    sleep 3
+    added=$(comm -13 <(printf '%s\n' "$before") <(pool_names))
+    check "a second read stages exactly one more file" 1 "$(printf '%s\n' "$added" | grep -c .)"
     check_match "still a pull in progress, on-demand" "^on-demand$" "$(pulls)"
     check "no image is in the store" 0 "$(db 'SELECT count(*) FROM images')"
     check "no file is in the store" 0 "$(files_in_store)"
