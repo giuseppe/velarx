@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::model::*;
-use crate::policy::{self, Facts, Policy};
+use crate::policy::{self, Facts, Policy, SeccompKind};
 use crate::{apply, Merged};
 use velarx_path::clean;
 
@@ -332,6 +332,13 @@ impl<'a> Gen<'a> {
     pub fn facts(&mut self) -> Facts {
         Facts {
             privileged: self.chance(3),
+            seccomp: if self.chance(3) {
+                SeccompKind::Custom
+            } else if self.chance(2) {
+                SeccompKind::Unconfined
+            } else {
+                SeccompKind::RuntimeDefault
+            },
             own_net: self.chance(2),
             own_ipc: self.chance(2),
             hugetlb: self.chance(2),
@@ -346,6 +353,9 @@ impl<'a> Gen<'a> {
         Policy {
             allow_hooks: self.chance(2),
             allow_seccomp: self.chance(2),
+            reject_runtime_default_seccomp: self.chance(4),
+            reject_unconfined_seccomp: self.chance(4),
+            reject_custom_seccomp: self.chance(4),
         }
     }
 

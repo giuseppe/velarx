@@ -445,6 +445,9 @@ impl ContainerService {
         self.nri_policy = velarx_nri_core::Policy {
             allow_hooks: config.allow_hooks,
             allow_seccomp: config.allow_seccomp,
+            reject_runtime_default_seccomp: config.reject_runtime_default_seccomp,
+            reject_unconfined_seccomp: config.reject_unconfined_seccomp,
+            reject_custom_seccomp: config.reject_custom_seccomp,
         };
         self
     }

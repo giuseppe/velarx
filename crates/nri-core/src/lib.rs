@@ -74,4 +74,4 @@ pub use model::{
     Seccomp, SeccompPolicy, Spec, Syscall, SyscallArg, Update,
 };
 pub use owners::{Conflict, Merged, Owners, ResourceMerge, UpdateError, Updates};
-pub use policy::{Facts, Policy, Refusal, Rule};
+pub use policy::{Facts, Policy, Refusal, Rule, SeccompKind};

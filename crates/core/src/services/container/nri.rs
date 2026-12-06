@@ -11,7 +11,7 @@
 
 use super::*;
 use sha2::{Digest, Sha256};
-use velarx_nri_core::{apply, policy, Facts, Merged, Policy, Spec};
+use velarx_nri_core::{apply, policy, Facts, Merged, Policy, SeccompKind, Spec};
 use velarx_proto::nri::{spec_of_oci, write_oci, NriAdjust};
 
 /// What a preview made: the configuration, the image and the draft.
@@ -171,6 +171,12 @@ fn facts_of(
         serde_json::from_str(features).unwrap_or(serde_json::Value::Null);
     Facts {
         privileged: req.privileged,
+        seccomp: match config.security_opt.seccomp.as_str() {
+            _ if req.privileged => SeccompKind::Unconfined,
+            "unconfined" => SeccompKind::Unconfined,
+            "" => SeccompKind::RuntimeDefault,
+            _ => SeccompKind::Custom,
+        },
         own_net: own(joined_net, req.has_network_mode(&NetworkMode::Host)),
         own_ipc: own(req.ipc_mode.is_joined(), req.ipc_mode == NsMode::Host),
         hugetlb,

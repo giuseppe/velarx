@@ -134,6 +134,14 @@ pub struct NriConfig {
     /// A plugin may replace the seccomp profile of a container (never
     /// remove it)
     pub allow_seccomp: bool,
+    /// A plugin may not adjust the seccomp profile of a container that has
+    /// the runtime's default one (CRI-O's `reject_runtime_default_seccomp_adjustment`)
+    pub reject_runtime_default_seccomp: bool,
+    /// ... one that has none or is privileged
+    /// (`reject_unconfined_seccomp_adjustment`)
+    pub reject_unconfined_seccomp: bool,
+    /// ... one that has a profile of its own (`reject_custom_seccomp_adjustment`)
+    pub reject_custom_seccomp: bool,
 }
 
 impl Default for NriConfig {
@@ -141,6 +149,9 @@ impl Default for NriConfig {
         Self {
             allow_hooks: true,
             allow_seccomp: false,
+            reject_runtime_default_seccomp: false,
+            reject_unconfined_seccomp: false,
+            reject_custom_seccomp: false,
         }
     }
 }
@@ -2893,6 +2904,9 @@ mode = "ro"
         assert!(d.allow_hooks && !d.allow_seccomp);
         let c = parse("[nri]\nallow_hooks = false\nallow_seccomp = true\n").unwrap();
         assert!(!c.nri.allow_hooks && c.nri.allow_seccomp);
+        assert!(!d.reject_runtime_default_seccomp && !d.reject_unconfined_seccomp);
+        let c = parse("[nri]\nreject_custom_seccomp = true\n").unwrap();
+        assert!(c.nri.reject_custom_seccomp && !c.nri.reject_runtime_default_seccomp);
         for bad in ["[nri]\nallow_hooks = 1\n", "[nri]\nallow_cgroups = true\n"] {
             assert!(parse(bad).is_err(), "{bad}");
         }

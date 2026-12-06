@@ -570,6 +570,13 @@ insecure_entitlements = []
 # allow_hooks = true
 # A plugin may replace the seccomp profile of a container (never remove it)
 # allow_seccomp = false
+# A plugin may not adjust the seccomp policy of a container by the profile the
+# request gave it, even with allow_seccomp: the runtime's default one, none
+# (unconfined or privileged), or one of its own (CRI-O's
+# reject_*_seccomp_adjustment)
+# reject_runtime_default_seccomp = false
+# reject_unconfined_seccomp = false
+# reject_custom_seccomp = false
 
 [containers]
 # What the signature policy must say of the image of a container.  "policy":

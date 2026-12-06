@@ -57,8 +57,15 @@ fn nothing_is_allowed_and_the_defaults_are() {
         Policy::default(),
         Policy {
             allow_hooks: true,
-            allow_seccomp: false
+            allow_seccomp: false,
+            ..Default::default()
         }
+    );
+    let d = Policy::default();
+    assert!(
+        !d.reject_runtime_default_seccomp
+            && !d.reject_unconfined_seccomp
+            && !d.reject_custom_seccomp
     );
 }
 
@@ -637,6 +644,53 @@ fn a_seccomp_policy_needs_the_policy_and_must_still_filter() {
     let mut f = facts();
     f.privileged = true;
     assert!(verdict(yes, &f, p("SCMP_ACT_ALLOW", &[])).is_ok());
+}
+
+#[test]
+fn a_seccomp_adjustment_can_be_refused_by_the_profile_the_container_has() {
+    use velarx_nri_core::SeccompKind;
+    let adjust = || Adjustment {
+        seccomp_policy: Some(SeccompPolicy {
+            default_action: "SCMP_ACT_ERRNO".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let allow = Policy {
+        allow_seccomp: true,
+        ..Default::default()
+    };
+    let kinds = [
+        SeccompKind::RuntimeDefault,
+        SeccompKind::Unconfined,
+        SeccompKind::Custom,
+    ];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let mut f = facts();
+        f.seccomp = kind;
+        // none refused: all of them are adjusted
+        assert!(verdict(allow, &f, adjust()).is_ok());
+        // the one of the profile that the container has is refused, and
+        // only that one
+        for (j, other) in kinds.into_iter().enumerate() {
+            let mut reject = allow;
+            match other {
+                SeccompKind::RuntimeDefault => reject.reject_runtime_default_seccomp = true,
+                SeccompKind::Unconfined => reject.reject_unconfined_seccomp = true,
+                SeccompKind::Custom => reject.reject_custom_seccomp = true,
+            }
+            let v = verdict(reject, &f, adjust());
+            if i == j {
+                assert_eq!(v.unwrap_err().rule, Rule::SeccompKindDenied);
+            } else {
+                assert!(v.is_ok(), "{kind:?} with {other:?} rejected");
+            }
+        }
+    }
+    // an adjustment of nothing is not one
+    let mut reject = allow;
+    reject.reject_runtime_default_seccomp = true;
+    assert!(verdict(reject, &facts(), Adjustment::default()).is_ok());
 }
 
 #[test]

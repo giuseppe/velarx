@@ -127,6 +127,14 @@ pub struct Policy {
     /// A plugin may replace the seccomp profile of a container (never
     /// remove it).
     pub allow_seccomp: bool,
+    /// A plugin may not adjust the seccomp policy of a container that has
+    /// the profile of the runtime (`reject_runtime_default_seccomp` of
+    /// `[nri]`).
+    pub reject_runtime_default_seccomp: bool,
+    /// ... one that has no profile, or is privileged (`reject_unconfined_seccomp`).
+    pub reject_unconfined_seccomp: bool,
+    /// ... one that has a profile of its own (`reject_custom_seccomp`).
+    pub reject_custom_seccomp: bool,
 }
 
 impl Default for Policy {
@@ -134,6 +142,34 @@ impl Default for Policy {
         Policy {
             allow_hooks: true,
             allow_seccomp: false,
+            reject_runtime_default_seccomp: false,
+            reject_unconfined_seccomp: false,
+            reject_custom_seccomp: false,
+        }
+    }
+}
+
+/// The seccomp profile a container was asked to have: what the plugins'
+/// adjustment of its seccomp policy is judged by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeccompKind {
+    /// The profile of the engine (the runtime's default).
+    #[default]
+    RuntimeDefault,
+    /// None: the request or a privileged container says so.
+    Unconfined,
+    /// A profile of the request's own (a file or a document).
+    Custom,
+}
+
+impl Policy {
+    /// Whether the plugins may not adjust the seccomp policy of a container
+    /// that has the profile `facts` say.
+    fn rejects(&self, facts: &Facts) -> bool {
+        match facts.seccomp {
+            SeccompKind::RuntimeDefault => self.reject_runtime_default_seccomp,
+            SeccompKind::Unconfined => self.reject_unconfined_seccomp,
+            SeccompKind::Custom => self.reject_custom_seccomp,
         }
     }
 }
@@ -148,6 +184,8 @@ pub struct Facts {
     pub own_net: bool,
     /// The container is in an IPC namespace of its own.
     pub own_ipc: bool,
+    /// The seccomp profile the request asked for.
+    pub seccomp: SeccompKind,
     /// The cgroups of the engine have the `hugetlb` controller.
     pub hugetlb: bool,
     /// The runtime supports a memory policy.
@@ -194,6 +232,7 @@ pub enum Rule {
     Sysctl,
     NetDevices,
     SeccompDenied,
+    SeccompKindDenied,
     SeccompUnconfined,
     Namespaces,
 }
@@ -228,6 +267,7 @@ impl Rule {
             Rule::Sysctl => "the sysctl cannot be set in this container",
             Rule::NetDevices => "net devices need a network namespace of the container's own",
             Rule::SeccompDenied => "the seccomp policy cannot be adjusted (nri.allow_seccomp)",
+            Rule::SeccompKindDenied => "the seccomp policy of this container cannot be adjusted (nri.reject_*_seccomp)",
             Rule::SeccompUnconfined => "a seccomp policy that allows everything or has a listener cannot replace the profile",
             Rule::Namespaces => "namespaces cannot be adjusted",
         }
@@ -672,6 +712,9 @@ impl Checker<'_> {
         if !self.policy.allow_seccomp {
             return self.refuse(Rule::SeccompDenied, Field::SeccompPolicy, None, None);
         }
+        if self.policy.rejects(self.facts) {
+            return self.refuse(Rule::SeccompKindDenied, Field::SeccompPolicy, None, None);
+        }
         if !self.facts.privileged && allows_everything(p) {
             return self.refuse(Rule::SeccompUnconfined, Field::SeccompPolicy, None, None);
         }
@@ -973,7 +1016,10 @@ pub fn kept(policy: &Policy, facts: &Facts, before: &Spec, after: &Spec) -> Resu
         return Err(Violation("the seccomp filter is gone"));
     }
     if let (Seccomp::Policy(p), true) = (&after.seccomp, after.seccomp != before.seccomp) {
-        if !policy.allow_seccomp || (!facts.privileged && allows_everything(p)) {
+        if !policy.allow_seccomp
+            || policy.rejects(facts)
+            || (!facts.privileged && allows_everything(p))
+        {
             return Err(Violation("a seccomp policy that may not be there"));
         }
     }

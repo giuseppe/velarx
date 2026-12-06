@@ -400,12 +400,6 @@ tracker's gap analysis.
   controller in a container request (RDT groups come through CDI devices or an
   NRI plugin, the `blockio_class` of an NRI adjustment is refused), and no
   listener of seccomp notifications to hand to a process of the node.
-* The three refusals of the default validator of NRI for seccomp adjustments
-  (RuntimeDefault, Unconfined, custom): they restrict a plugin that is
-  allowed to adjust seccomp.  Velarx allows no seccomp adjustment unless
-  `[nri] allow_seccomp = true`, and then never an unconfined one for a
-  container that is not privileged; the three would be more ways to relax
-  that, so they are not added.
 
 ## exec, attach and port-forward
 
@@ -726,7 +720,14 @@ memory, pids, cpuset, the unified files of the controllers `cpu`, `cpuset`,
 [nri]
 allow_hooks = true     # OCI hooks that a plugin adds
 allow_seccomp = false  # a plugin may replace the seccomp profile (never remove it)
+reject_runtime_default_seccomp = false  # ... but not that of a container that has the runtime's default
+reject_unconfined_seccomp = false       # ... none (unconfined, privileged)
+reject_custom_seccomp = false           # ... one of its own
 ```
+The three `reject_*_seccomp` are CRI-O's `reject_*_seccomp_adjustment` of its
+default validator: a plugin may adjust the seccomp policy only of the
+containers whose profile (the one the request gave, the handler's default
+profile counting as a profile of its own) none of those names.
 
 ## In-place resize
 
