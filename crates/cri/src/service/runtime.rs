@@ -3,6 +3,7 @@
 
 use super::convert::*;
 use super::{once, status, Cri, Stream, CRI_API_VERSION, KUBE_RUNTIME_API};
+use crate::api::runtime_service_server::RuntimeService;
 use crate::api::*;
 use crate::engine::{Engine, EngineError};
 use crate::meta;
@@ -171,7 +172,148 @@ fn check_namespaces_of_member(
     Ok(())
 }
 
+/// The path of the checkpoint archive an image of a container config is, when
+/// it is one: no name of an image starts with `/`.
+fn archive_of(image: &ImageSpec) -> Option<String> {
+    let name = if image.user_specified_image.is_empty() {
+        &image.image
+    } else {
+        &image.user_specified_image
+    };
+    name.starts_with('/').then(|| name.clone())
+}
+
+/// A container config that restores the container `was` checkpointed:
+/// what the processes it brings back are told they run with (the image,
+/// the command and arguments, the working directory, the environment and
+/// the user) is the config's, as it was; the rest (mounts, resources, the
+/// security context...) is the request's.
+fn check_restored_config(
+    name: &str,
+    cc: &ContainerConfig,
+    was: &meta::ContainerMeta,
+) -> Result<(), Status> {
+    let image = cc.image.clone().unwrap_or_default();
+    let image = if image.user_specified_image.is_empty() {
+        image.image
+    } else {
+        image.user_specified_image
+    };
+    for (what, ok) in [
+        ("image", image == was.image),
+        ("command", cc.command == was.command),
+        ("args", cc.args == was.args),
+        ("working directory", cc.working_dir == was.working_dir),
+        ("environment", env_digest(cc) == was.env_digest),
+        ("user", user_of(cc)? == was.user),
+    ] {
+        if !ok {
+            return Err(Status::invalid_argument(format!(
+                "the {what} of the container {name} is not the one it was checkpointed with"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl<E: Engine> Cri<E> {
+    /// A container restored from the checkpoint archive `archive`, the
+    /// image of the request: the container the archive holds names its
+    /// image and what it runs; the request has the same name, command,
+    /// arguments, working directory, environment and user (what
+    /// [`check_restored_config`] checks, as a restore of a pod does) and
+    /// gives the rest.  The container is made as any other, from the image
+    /// of the archive, and staged: its start restores it.
+    async fn create_from_archive(
+        &self,
+        r: &CreateContainerRequest,
+        cfg: &ContainerConfig,
+        archive: &str,
+    ) -> Result<Response<CreateContainerResponse>, Status> {
+        // (as a path of the checkpoint directory: no `.`, no `..`, no `/` at
+        // the end, one `/` between the parts)
+        let path = std::path::Path::new(archive);
+        if archive
+            .split('/')
+            .skip(1)
+            .any(|p| matches!(p, "" | "." | ".."))
+        {
+            return Err(Status::invalid_argument(format!(
+                "{archive} is not the path of a file: no ., no .., no // and no / at the end"
+            )));
+        }
+        let clean: std::path::PathBuf = path.components().collect();
+        let archive = clean.to_str().unwrap_or(archive);
+        let dump = self
+            .engine
+            .checkpoint_archive_config(archive)
+            .await
+            .map_err(status)?;
+        let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|e| {
+            Status::invalid_argument(format!("{archive} is not a checkpoint of velarx: {e}"))
+        })?;
+        let labels: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(dump["request"]["labels"].clone()).unwrap_or_default();
+        let (was, _): (meta::ContainerMeta, _) = meta::decode(&labels).map_err(|_| {
+            Status::invalid_argument(format!(
+                "{archive} is a checkpoint of a container that did not come from the CRI"
+            ))
+        })?;
+        let mut restoring = cfg.clone();
+        restoring.image = Some(ImageSpec {
+            image: was.image.clone(),
+            ..Default::default()
+        });
+        let name = restoring
+            .metadata
+            .as_ref()
+            .map(|m| m.name.as_str())
+            .unwrap_or("");
+        if name != was.name {
+            return Err(Status::invalid_argument(format!(
+                "the container is {name:?}, the archive's is {:?}",
+                was.name
+            )));
+        }
+        check_restored_config(name, &restoring, &was)?;
+        // (the archive of the checkpoint of a container made from an
+        // archive is not restored again: one level)
+        if was.image.starts_with('/') {
+            return Err(Status::invalid_argument(format!(
+                "{archive} is a checkpoint of a container whose image is an archive too: {}",
+                was.image
+            )));
+        }
+        let (dir, file) = (
+            clean.parent().and_then(|d| d.to_str()).unwrap_or("/"),
+            clean.file_name().and_then(|f| f.to_str()).unwrap_or(""),
+        );
+        let created = Box::pin(self.create_container(Request::new(CreateContainerRequest {
+            config: Some(restoring),
+            ..r.clone()
+        })))
+        .await?
+        .into_inner();
+        if let Err(e) = self
+            .engine
+            .container_restore_staged(
+                &created.container_id,
+                if dir.is_empty() { "/" } else { dir },
+                file,
+            )
+            .await
+        {
+            if let Err(gone) = self.engine.container_remove(&created.container_id).await {
+                tracing::warn!(
+                    "cannot remove the container {} that could not stage {archive}: {gone}",
+                    created.container_id
+                );
+            }
+            return Err(status(e));
+        }
+        Ok(Response::new(created))
+    }
+
     /// The network was ready less than `--cni-status-grace-period` ago: a
     /// plugin that is not ready for a moment (its configuration rewritten,
     /// a restart) does not make the node NotReady.
@@ -743,6 +885,10 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             .config
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("no container config"))?;
+        // (an image that is the path of an archive: a checkpoint to restore)
+        if let Some(archive) = cfg.image.as_ref().and_then(archive_of) {
+            return self.create_from_archive(r, cfg, &archive).await;
+        }
         let (pod, sm) = self.sandbox_meta(&r.pod_sandbox_id).await?;
         // (a sandbox that was stopped is never used again)
         if !pod.status.is_running() {
@@ -1517,26 +1663,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                     "the checkpoint has no container {name}"
                 )));
             };
-            let image = cc.image.clone().unwrap_or_default();
-            let image = if image.user_specified_image.is_empty() {
-                image.image
-            } else {
-                image.user_specified_image
-            };
-            for (what, ok) in [
-                ("image", image == was.meta.image),
-                ("command", cc.command == was.meta.command),
-                ("args", cc.args == was.meta.args),
-                ("working directory", cc.working_dir == was.meta.working_dir),
-                ("environment", env_digest(cc) == was.meta.env_digest),
-                ("user", user_of(cc)? == was.meta.user),
-            ] {
-                if !ok {
-                    return Err(Status::invalid_argument(format!(
-                        "the {what} of the container {name} is not the one it was checkpointed with"
-                    )));
-                }
-            }
+            check_restored_config(name, cc, &was.meta)?;
             plan.push((name, cc, was));
         }
         if let Some(missing) = saved

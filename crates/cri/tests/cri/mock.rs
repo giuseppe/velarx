@@ -88,6 +88,8 @@ pub struct State {
     pub pod_checkpoints: Vec<(Vec<String>, String)>,
     /// The manifests written, by directory
     pub manifests: std::collections::HashMap<String, Vec<u8>>,
+    /// The `config.dump` of the archives, by path
+    pub archives: std::collections::HashMap<String, Vec<u8>>,
     /// `container_restore_staged`: the container, the directory, the archive
     pub staged: Vec<(String, String, String)>,
     /// The container whose staging fails
@@ -486,6 +488,15 @@ impl Engine for Mock {
             Some(m) => Ok(m.clone()),
             None => nf("pod checkpoint", path),
         }
+    }
+
+    async fn checkpoint_archive_config(&self, archive: &str) -> Result<Vec<u8>> {
+        let mut s = self.st.lock().unwrap();
+        s.calls.push(format!("checkpoint_archive_config {archive}"));
+        s.archives
+            .get(archive)
+            .cloned()
+            .map_or_else(|| nf("archive", archive), Ok)
     }
 
     async fn container_restore_staged(&self, id: &str, path: &str, archive: &str) -> Result<()> {

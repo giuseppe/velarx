@@ -122,6 +122,20 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   is used by a container of any namespace, as with CRI-O, so a policy of
   a namespace that rejects an image does not remove it.  A namespace name that
   is not a DNS label is refused, so that a request cannot name another file.
+* A container is restored from a checkpoint archive given as the image of
+  `CreateContainer` (CRI-O's `CRImportCheckpoint`): an image that is the
+  absolute path of an archive of the checkpoint directory (`--checkpoint-dir`;
+  the archives `CheckpointContainer` writes, uncompressed tars; no name of an
+  image starts with `/`) is read for its `config.dump`, which has the
+  container's image, name and what it was asked to run.  The merge rule: the
+  container is made from the image of the archive, and the request must name
+  the same container and say the same command, arguments, working directory,
+  environment and user (the checks `RestorePod` makes; a request that differs
+  is refused naming what), because the processes that come back were
+  told those; everything else (mounts, resources, the security context, the
+  log path, labels and annotations) is the request's.  The container is
+  staged: its start restores it, as with `RestorePod`.  An archive that is
+  compressed, or from a container that did not come from the CRI, is refused.
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;
@@ -410,11 +424,6 @@ tracker's gap analysis.
   with that runtime, not only those of the CRI.  `runtime_type` is not there:
   a handler is an OCI runtime, and a virtual machine one (Kata) is one whose
   binary is the runtime.
-* Restoring a container from a checkpoint archive given as the image of
-  `CreateContainer`: `RestorePod` restores a pod from the checkpoint made by
-  `CheckpointPod`; a single container restored from a CRIU archive needs the
-  configuration of the container that the archive holds to be merged with the
-  request's, which has no rule yet.
 * The seccomp notifier (`seccomp-notifier-action.crio.io`): a pod or a
   container that sets the annotation is refused with `Unimplemented`, naming
   it, instead of running without what it asked for.  The engine has no

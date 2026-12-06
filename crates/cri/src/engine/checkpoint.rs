@@ -427,6 +427,25 @@ impl Checkpoints {
         Ok(out)
     }
 
+    /// What `config.dump` of the archive `archive` (a file of the checkpoint
+    /// directory, or of a directory of it) holds: the creation record of the
+    /// container that was checkpointed.
+    pub fn read_archive_config(&self, archive: &str) -> Result<Vec<u8>> {
+        let path = Path::new(archive);
+        let (dir, name) = match (path.parent(), path.file_name().and_then(OsStr::to_str)) {
+            (Some(dir), Some(name)) => (dir, name),
+            _ => {
+                return Err(EngineError::Invalid(format!(
+                    "{archive} is not the path of an archive"
+                )))
+            }
+        };
+        let dir = self.open_dir(&dir.to_string_lossy())?;
+        let file = self.open_in(&dir, name)?;
+        config_dump_of(std::fs::File::from(file), MAX_CONFIG_DUMP)
+            .map_err(|e| EngineError::Invalid(format!("{archive}: {e}")))
+    }
+
     /// A regular file of `dir` open to read.
     fn open_in(&self, dir: &impl AsFd, name: &str) -> Result<OwnedFd> {
         open_beneath(dir.as_fd(), Path::new(name), Beneath::File).map_err(|e| match e {
@@ -456,6 +475,66 @@ impl Checkpoints {
     }
 }
 
+/// The most `config.dump` of an archive may be (the engine's limit for it).
+const MAX_CONFIG_DUMP: u64 = 16 << 20;
+
+/// The content of `config.dump`, the first entry of that name of the tar
+/// `archive`, which has to be uncompressed (the archives of the CRI are: the
+/// kubelet and its tools read them as they are) and is read no further than
+/// the entry.  Only the names of the entries are looked at; the entry is not
+/// extracted.
+fn config_dump_of(mut archive: impl Read, max: u64) -> std::result::Result<Vec<u8>, String> {
+    let mut header = [0u8; 512];
+    let mut first = true;
+    loop {
+        archive
+            .read_exact(&mut header)
+            .map_err(|e| format!("not an archive of a checkpoint: {e}"))?;
+        if header.iter().all(|b| *b == 0) {
+            return Err("it has no config.dump".into());
+        }
+        if first && &header[257..262] != b"ustar" {
+            return Err("it is not an uncompressed tar archive".into());
+        }
+        first = false;
+        let field = |from: usize, to: usize| {
+            let raw = &header[from..to];
+            let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+            String::from_utf8_lossy(&raw[..end]).into_owned()
+        };
+        // (a size of 12 characters in octal, or, past 8 GiB, in base 256: the
+        // first bit of the field is set and the rest is a number)
+        let size = if header[124] & 0x80 != 0 {
+            let mut n = u64::from(header[124] & 0x7f);
+            for b in &header[125..136] {
+                n = n
+                    .checked_mul(256)
+                    .and_then(|n| n.checked_add(u64::from(*b)))
+                    .ok_or_else(|| "an entry of the archive is bigger than 2^64".to_string())?;
+            }
+            n
+        } else {
+            u64::from_str_radix(field(124, 136).trim(), 8)
+                .map_err(|_| "a header of the archive has no size".to_string())?
+        };
+        let name = field(0, 100);
+        if name.trim_start_matches("./") == "config.dump" && matches!(header[156], b'0' | 0) {
+            if size > max {
+                return Err(format!("config.dump is bigger than {max} bytes"));
+            }
+            let mut out = vec![0; size as usize];
+            archive
+                .read_exact(&mut out)
+                .map_err(|e| format!("config.dump: {e}"))?;
+            return Ok(out);
+        }
+        // (the data, to a multiple of 512 bytes)
+        let skip = size.div_ceil(512) * 512;
+        std::io::copy(&mut (&mut archive).take(skip), &mut std::io::sink())
+            .map_err(|e| format!("the archive: {e}"))?;
+    }
+}
+
 /// The file of a pod checkpoint that says what is in it.
 pub const MANIFEST: &str = "pod.json";
 const MAX_MANIFEST: u64 = 1 << 20;
@@ -466,6 +545,70 @@ mod tests {
 
     fn in_dir(dir: &Path) -> Checkpoints {
         Checkpoints::open(Dial::Path(dir.join("engine.sock")), dir, false).unwrap()
+    }
+
+    /// A tar entry: the header and the data to a multiple of 512 bytes.
+    fn entry(name: &str, kind: u8, data: &[u8]) -> Vec<u8> {
+        let mut h = [0u8; 512];
+        h[..name.len()].copy_from_slice(name.as_bytes());
+        h[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        h[156] = kind;
+        h[257..262].copy_from_slice(b"ustar");
+        let mut out = h.to_vec();
+        out.extend_from_slice(data);
+        out.resize(512 + data.len().div_ceil(512) * 512, 0);
+        out
+    }
+
+    #[test]
+    fn config_dump_is_found_in_an_uncompressed_tar_and_nothing_else_is() {
+        let mut tar = entry("checkpoint/a", b'0', &[7; 700]);
+        // (the tar crate leaves the type of a regular file as NUL)
+        tar.extend(entry("config.dump", 0, b"{\"version\":1}"));
+        tar.extend(entry("spec.dump", b'0', b"{}"));
+        tar.extend([0u8; 1024]);
+        assert_eq!(
+            config_dump_of(&tar[..], 1 << 20).unwrap(),
+            b"{\"version\":1}"
+        );
+        // too big, or not there
+        assert!(config_dump_of(&tar[..], 4)
+            .unwrap_err()
+            .contains("bigger than"));
+        let mut none = entry("spec.dump", b'0', b"{}");
+        none.extend([0u8; 1024]);
+        assert!(config_dump_of(&none[..], 1 << 20)
+            .unwrap_err()
+            .contains("no config.dump"));
+        // a directory of that name is no file, and a compressed archive
+        // or a file that is not one is refused
+        let mut dir = entry("config.dump", b'5', b"");
+        dir.extend([0u8; 1024]);
+        assert!(config_dump_of(&dir[..], 1 << 20).is_err());
+        assert!(config_dump_of(&[0x28, 0xb5, 0x2f, 0xfd][..], 1 << 20).is_err());
+        assert!(config_dump_of(&[1u8; 600][..], 1 << 20)
+            .unwrap_err()
+            .contains("not an uncompressed tar"));
+    }
+
+    #[test]
+    fn a_size_in_base_256_is_read_and_a_big_config_dump_is_refused_by_name() {
+        // an entry of 700 bytes whose size is in base 256, then config.dump
+        let mut first = entry("checkpoint/a", b'0', &[7; 700]);
+        first[124..136].copy_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0xbc]);
+        let mut tar = first;
+        tar.extend(entry("config.dump", b'0', b"{}"));
+        tar.extend([0u8; 1024]);
+        assert_eq!(config_dump_of(&tar[..], 1 << 20).unwrap(), b"{}");
+        // a config.dump of 2^40 bytes is refused, naming it and the limit
+        let mut huge = entry("config.dump", b'0', b"");
+        huge[124..136].copy_from_slice(&[0x80, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        let e = config_dump_of(&huge[..], 1 << 20).unwrap_err();
+        assert!(e.contains("config.dump is bigger than 1048576"), "{e}");
+        // and a size that is no number
+        let mut odd = entry("x", b'0', b"");
+        odd[124..136].copy_from_slice(b"not a number");
+        assert!(config_dump_of(&odd[..], 1 << 20).is_err());
     }
 
     #[test]

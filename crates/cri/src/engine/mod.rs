@@ -265,6 +265,12 @@ pub trait Engine: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send;
     /// The manifest of the pod checkpoint in the directory `path`.
     fn pod_checkpoint_manifest(&self, path: &str) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    /// The creation record of the container the checkpoint archive `archive`
+    /// holds (its `config.dump`, JSON).
+    fn checkpoint_archive_config(
+        &self,
+        archive: &str,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send;
     /// Stage the archive `archive` of the directory `path` in the container
     /// `id`, which was never started: its start restores it.
     fn container_restore_staged(

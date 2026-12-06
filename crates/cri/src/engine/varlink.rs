@@ -669,6 +669,10 @@ impl Engine for Varlink {
         self.checkpoint_dir()?.read_pod_manifest(path)
     }
 
+    async fn checkpoint_archive_config(&self, archive: &str) -> Result<Vec<u8>> {
+        self.checkpoint_dir()?.read_archive_config(archive)
+    }
+
     async fn container_restore_staged(&self, id: &str, path: &str, archive: &str) -> Result<()> {
         self.checkpoint_dir()?
             .restore_staged(id, path, archive)

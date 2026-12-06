@@ -226,3 +226,42 @@ JSON
     cc rmp "$newpod" > /dev/null
     check "the restored sandbox is removed" 0 "$(cc pods -q | wc -l)"
 }
+
+@test "CreateContainer with the archive of a checkpoint for its image restores the container when it starts" {
+    cat > "$WORKDIR/pod3.json" <<JSON
+{"metadata": {"name": "solo", "namespace": "default", "uid": "u3", "attempt": 0}, "log_directory": "$WORKDIR/logs"}
+JSON
+    sed 's/"u3"/"u4"/' "$WORKDIR/pod3.json" > "$WORKDIR/pod4.json"
+    pod3=$(cc runp "$WORKDIR/pod3.json")
+    check "runp" 0 $?
+    ctr=$(cc create "$pod3" "$WORKDIR/main.json" "$WORKDIR/pod3.json")
+    cc start "$ctr" > /dev/null
+    cc exec -s "$ctr" timeout 60 sh -c 'until [ "$(cat /tmp/n 2> /dev/null || echo 0)" -ge 5 ]; do :; done'
+    cc checkpoint --export="$CKDIR/main.tar" "$ctr" > /dev/null
+    check "the container is checkpointed into the directory of the frontend" 0 $?
+    at=$(cc exec -s "$ctr" cat /tmp/n)
+    cc stopp "$pod3" > /dev/null
+    cc rmp "$pod3" > /dev/null
+    pod4=$(cc runp "$WORKDIR/pod4.json")
+    # the same config, the archive for its image
+    sed "s#\"image\": {\"image\": \"$IMAGE\"}#\"image\": {\"image\": \"$CKDIR/main.tar\"}#" "$WORKDIR/main.json" > "$WORKDIR/main-restore.json"
+    r=$(cc create "$pod4" "$WORKDIR/main-restore.json" "$WORKDIR/pod4.json")
+    st=$?
+    [ "$st" = 0 ] || cat "$WORKDIR/crictl.err" >&2
+    check "a container is created from the archive" 0 $st
+    check "it is created, not running" 1 "$(cc ps -a | grep -c Created)"
+    check "its image is the container's own" "$IMAGE" "$(cc inspect "$r" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["image"]["image"])')"
+    cc start "$r" > /dev/null
+    check "start" 0 $?
+    cc exec -s "$r" timeout 60 sh -c "until [ \"\$(cat /tmp/n 2> /dev/null || echo 0)\" -gt $at ]; do :; done"
+    n=$(cc exec -s "$r" cat /tmp/n)
+    test "${n:-0}" -gt "$at"
+    check "it counts on from the checkpoint ($at, then $n)" 0 $?
+    # a config that is not the one that ran is refused
+    sed 's/"sh", "-c"/"sh", "-ce"/' "$WORKDIR/main-restore.json" > "$WORKDIR/main-other.json"
+    cc create "$pod4" "$WORKDIR/main-other.json" "$WORKDIR/pod4.json" > /dev/null
+    check "a command that is not the one that ran" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "names what differs" "command" "$(cat "$WORKDIR/crictl.err")"
+    cc stopp "$pod4" > /dev/null
+    cc rmp "$pod4" > /dev/null
+}

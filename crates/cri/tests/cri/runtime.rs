@@ -2700,3 +2700,120 @@ async fn an_image_is_pulled_for_the_namespace_of_the_pod() {
         [Some("default".to_string()), None, None]
     );
 }
+
+#[tokio::test]
+async fn a_container_is_restored_from_the_archive_that_is_its_image() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let create = |config: ContainerConfig| {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(config),
+            sandbox_config: Some(sandbox_config()),
+        }))
+    };
+    // the container that is checkpointed: its creation record is in the
+    // archive, with the labels of the CRI
+    create(container_config()).await.unwrap();
+    let labels = mock.st.lock().unwrap().container_creates[0].labels.clone();
+    let dump = serde_json::json!({"version": 1, "request": {"labels": labels}});
+    mock.st
+        .lock()
+        .unwrap()
+        .archives
+        .insert("/ckpt/main.tar".into(), dump.to_string().into_bytes());
+    let from = |archive: &str| {
+        let mut config = container_config();
+        config.image = Some(ImageSpec {
+            image: archive.into(),
+            ..Default::default()
+        });
+        config
+    };
+    // a config like the one the container was made with, and the archive
+    // for its image: the image is the container's own, and it is staged
+    let id = create(from("/ckpt/main.tar"))
+        .await
+        .unwrap()
+        .into_inner()
+        .container_id;
+    {
+        let s = mock.st.lock().unwrap();
+        assert_eq!(s.container_creates[1].image, "busybox");
+        assert_eq!(
+            s.staged,
+            [(id.clone(), "/ckpt".to_string(), "main.tar".to_string())]
+        );
+    }
+    // what the processes were told must be as it was
+    let mut other = from("/ckpt/main.tar");
+    other.args = vec!["1".into()];
+    let e = create(other).await.unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+    assert!(e.message().contains("args"), "{}", e.message());
+    let mut named = from("/ckpt/main.tar");
+    named.metadata.as_mut().unwrap().name = "other".into();
+    assert_eq!(
+        create(named).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    // an archive that is not there, and one that cannot be staged
+    assert_eq!(
+        create(from("/ckpt/none.tar")).await.unwrap_err().code(),
+        Code::NotFound
+    );
+    mock.st.lock().unwrap().stage_fails = Some("ctr4".into());
+    assert!(create(from("/ckpt/main.tar")).await.is_err());
+    let s = mock.st.lock().unwrap();
+    assert!(
+        !s.containers.iter().any(|c| c.id == "ctr4"),
+        "the container that could not be staged is removed"
+    );
+}
+#[tokio::test]
+async fn an_archive_is_one_level_and_a_plain_path() {
+    let (mock, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let create = |image: &str| {
+        let mut config = container_config();
+        config.image = Some(ImageSpec {
+            image: image.into(),
+            ..Default::default()
+        });
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(config),
+            sandbox_config: Some(sandbox_config()),
+        }))
+    };
+    // the creation record of a container whose image is an archive itself
+    create("busybox").await.unwrap();
+    let mut labels = mock.st.lock().unwrap().container_creates[0].labels.clone();
+    let mut meta: serde_json::Value = serde_json::from_str(&labels["io.velarx.cri.meta"]).unwrap();
+    meta["image"] = "/ckpt/inner.tar".into();
+    labels.insert("io.velarx.cri.meta".into(), meta.to_string());
+    let dump = serde_json::json!({"version": 1, "request": {"labels": labels}});
+    mock.st
+        .lock()
+        .unwrap()
+        .archives
+        .insert("/ckpt/outer.tar".into(), dump.to_string().into_bytes());
+    let e = create("/ckpt/outer.tar").await.unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+    assert!(e.message().contains("an archive too"), "{}", e.message());
+    // a path with a `..`, a `.`, or a `/` at the end is no file
+    for bad in [
+        "/ckpt/../x.tar",
+        "/ckpt/./x.tar",
+        "/ckpt/x.tar/",
+        "/ckpt//x.tar",
+    ] {
+        let e = create(bad).await.unwrap_err();
+        assert!(
+            e.message().contains("not the path of a file"),
+            "{bad}: {}",
+            e.message()
+        );
+    }
+    assert_eq!(mock.st.lock().unwrap().container_creates.len(), 1);
+}
