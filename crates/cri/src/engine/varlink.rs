@@ -778,10 +778,12 @@ impl Engine for Varlink {
     async fn image_pull(
         &self,
         reference: &str,
+        namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
     ) -> Result<String> {
         let spec = wire::PullSpec {
             source: reference.to_string(),
+            policy_namespace: namespace.map(str::to_string),
             or_artifact: true,
             tls_verify: true,
             ..Default::default()

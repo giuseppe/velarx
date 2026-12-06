@@ -3777,6 +3777,7 @@ mod service {
                     lazy: spec.lazy,
                     access,
                     sources: spec.sources,
+                    policy_namespace: spec.policy_namespace,
                 };
                 podman::images::pull::pull_images(&state, args, tx).await
             });

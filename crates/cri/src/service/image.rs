@@ -185,9 +185,16 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
             return Err(Status::invalid_argument("no image to pull"));
         }
         let access = r.auth.as_ref().map(auth_of).transpose()?.flatten();
+        // (the namespace of the pod the kubelet pulls for)
+        let namespace = r
+            .sandbox_config
+            .as_ref()
+            .and_then(|s| s.metadata.as_ref())
+            .map(|m| m.namespace.as_str())
+            .filter(|n| !n.is_empty());
         let id = self
             .engine
-            .image_pull(&reference, access.as_ref())
+            .image_pull(&reference, namespace, access.as_ref())
             .await
             .map_err(status)?;
         // (an artifact is answered by its digest: its id is the hex of it)

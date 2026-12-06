@@ -2676,3 +2676,27 @@ async fn a_block_io_class_of_a_node_with_none_is_refused_naming_the_option() {
     assert_eq!(e.code(), Code::Unimplemented);
     assert!(e.message().contains("--blockio-config"), "{}", e.message());
 }
+
+#[tokio::test]
+async fn an_image_is_pulled_for_the_namespace_of_the_pod() {
+    let (mock, cri) = Mock::cri();
+    let pull = |sandbox_config| {
+        cri.pull_image(Request::new(PullImageRequest {
+            image: Some(ImageSpec {
+                image: "alpine".into(),
+                ..Default::default()
+            }),
+            auth: None,
+            sandbox_config,
+        }))
+    };
+    pull(Some(sandbox_config())).await.unwrap();
+    pull(None).await.unwrap();
+    let mut no_namespace = sandbox_config();
+    no_namespace.metadata.as_mut().unwrap().namespace.clear();
+    pull(Some(no_namespace)).await.unwrap();
+    assert_eq!(
+        mock.st.lock().unwrap().pull_namespaces,
+        [Some("default".to_string()), None, None]
+    );
+}

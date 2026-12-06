@@ -63,6 +63,8 @@ pub struct State {
     pub pod_updates: Vec<(String, Resources)>,
     pub calls: Vec<String>,
     pub pulls: Vec<(String, Option<velarx_registry::auth::RegistryAccess>)>,
+    /// The namespace each of the pulls was for
+    pub pull_namespaces: Vec<Option<String>>,
     pub exec_exit: i32,
     pub next: u32,
     /// `pod_dial` gives a connection (of 64 bytes of buffer) whose other
@@ -613,10 +615,12 @@ impl Engine for Mock {
     async fn image_pull(
         &self,
         reference: &str,
+        namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
     ) -> Result<String> {
         let mut s = self.st.lock().unwrap();
         s.pulls.push((reference.into(), access.cloned()));
+        s.pull_namespaces.push(namespace.map(str::to_string));
         if let Some(answer) = &s.pull_answer {
             return Ok(answer.clone());
         }

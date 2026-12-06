@@ -583,6 +583,11 @@ pub struct PullConfig {
     /// (rootless) or /etc/velarx/policy.json; without either, the built-in
     /// policy accepts every image
     pub policy_path: Option<PathBuf>,
+    /// A directory of signature policies for the namespaces of Kubernetes
+    /// (CRI-O's `signature_policy_dir`): the pull of an image for a pod of
+    /// the namespace NAME is judged by `NAME.json` there when it exists,
+    /// else by `policy_path` or the default
+    pub policy_dir: Option<PathBuf>,
     /// The registries.d directory of the signature storage, instead
     /// of the drop-in directories (the user's for a rootless engine,
     /// /etc/velarx/registries.d...); it must exist
@@ -676,6 +681,7 @@ impl Default for PullConfig {
             max_archive_gib: 256,
             docker_socket: PathBuf::from("/var/run/docker.sock"),
             policy_path: None,
+            policy_dir: None,
             registries_d: None,
             require_userns: false,
             worker_path: None,

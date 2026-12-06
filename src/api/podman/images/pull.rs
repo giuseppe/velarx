@@ -183,6 +183,9 @@ pub(crate) struct PullArgs {
     pub access: velarx_registry::auth::RegistryAccess,
     /// The fetchers of the pull, in order; none: `[pull] sources`
     pub sources: Option<Vec<String>>,
+    /// The namespace the image is pulled for: its policy file, when
+    /// `[pull] policy_dir` has one, judges the pull
+    pub policy_namespace: Option<String>,
 }
 
 /// The path of a pull as the client gave it.
@@ -237,6 +240,7 @@ pub(crate) async fn pull_images(
         lazy,
         access,
         sources,
+        policy_namespace,
     } = args;
     use velarx_proto::engine::PullPolicy;
     // the lazy pulls that have no completer go on
@@ -337,7 +341,22 @@ pub(crate) async fn pull_images(
         reference
     };
     parse_name(&reference)?;
-    let svc = &state.image_service;
+    // (the policy of the namespace the image is pulled for, when it has one)
+    let scoped;
+    let svc = match (&state.config.pull.policy_dir, &policy_namespace) {
+        (Some(dir), Some(namespace)) => {
+            match velarx_signature::trust::namespace_policy(dir, namespace)
+                .map_err(ApiError::bad_request)?
+            {
+                Some(file) => {
+                    scoped = state.image_service.with_policy_file(file);
+                    &scoped
+                }
+                None => &*state.image_service,
+            }
+        }
+        _ => &*state.image_service,
+    };
     let opts = PullOptions {
         tls_verify,
         platform,

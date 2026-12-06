@@ -523,7 +523,10 @@ type PullSpec (
 	lazy: bool,
 	# The fetchers of this pull, in the order they are asked (`--sources`);
 	# absent: `[pull] sources`
-	sources: ?[]string
+	sources: ?[]string,
+	# The Kubernetes namespace the image is pulled for: the signature policy
+	# of the namespace (`[pull] policy_dir`) judges the pull when it has one
+	policy_namespace: ?string
 )
 
 # A layer of an image that cannot be pulled lazily, and why: `no_toc`,

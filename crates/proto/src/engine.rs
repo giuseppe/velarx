@@ -834,6 +834,10 @@ pub struct PullSpec {
     /// absent: `[pull] sources`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources: Option<Vec<String>>,
+    /// The Kubernetes namespace the image is pulled for: the signature policy
+    /// of the namespace (`[pull] policy_dir`) judges the pull when it has one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_namespace: Option<String>,
 }
 
 /// A layer of an image that cannot be pulled lazily, and why: `no_toc`,

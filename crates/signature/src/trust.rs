@@ -47,6 +47,25 @@ pub fn policy_paths() -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+/// The policy file of the Kubernetes namespace `namespace` in `dir`
+/// (`NAMESPACE.json`), when it is there.  A name that is not one of a
+/// namespace (a DNS label: lower case letters, digits and `-`, at most 63
+/// characters) is refused, so that a request cannot name a file elsewhere.
+pub fn namespace_policy(dir: &Path, namespace: &str) -> Result<Option<PathBuf>, String> {
+    let label = !namespace.is_empty()
+        && namespace.len() <= 63
+        && !namespace.starts_with('-')
+        && !namespace.ends_with('-')
+        && namespace
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !label {
+        return Err(format!("{namespace:?} is not the name of a namespace"));
+    }
+    let file = dir.join(format!("{namespace}.json"));
+    Ok(is_there(&file)?.then_some(file))
+}
+
 /// Whether the policy file `path` is there.  Only a path that does not
 /// exist is not: one that cannot be looked at, or a file that is a symlink to
 /// nothing, is an error, never "no policy".
@@ -314,6 +333,28 @@ pub fn attachments_yaml(scope: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::namespace_policy;
+
+    #[test]
+    fn a_namespace_has_the_policy_file_of_its_name_when_there_is_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("team-a.json"), "{}").unwrap();
+        assert_eq!(
+            namespace_policy(dir.path(), "team-a").unwrap(),
+            Some(dir.path().join("team-a.json"))
+        );
+        assert_eq!(namespace_policy(dir.path(), "team-b").unwrap(), None);
+        // only a name of a namespace is looked up
+        for bad in ["", "../x", "a/b", "A", "-a", "a-", "a.b", &"a".repeat(64)] {
+            assert!(namespace_policy(dir.path(), bad).is_err(), "{bad:?}");
+        }
+        // a link to nothing is a policy that cannot be read, never no policy
+        std::os::unix::fs::symlink("/no/such", dir.path().join("gone.json")).unwrap();
+        assert_eq!(
+            namespace_policy(dir.path(), "gone").unwrap(),
+            Some(dir.path().join("gone.json"))
+        );
+    }
     use super::*;
 
     const BASE: &str = r#"{"default":[{"type":"insecureAcceptAnything"}]}"#;

@@ -707,6 +707,15 @@ impl ImageService {
         Ok(self)
     }
 
+    /// This service with the signature policy file `path` in place of the
+    /// configured one: the pulls of a namespace of Kubernetes with a policy
+    /// of its own (`[pull] policy_dir`).
+    pub fn with_policy_file(&self, path: PathBuf) -> ImageService {
+        let mut scoped = self.clone();
+        scoped.pull_config.policy_path = Some(path);
+        scoped
+    }
+
     /// The objects the storage driver holds, as everything that reads the
     /// content of a stored layer or image back takes them: through the driver
     /// ([`velarx_graph::LayerStore::open_object`]).

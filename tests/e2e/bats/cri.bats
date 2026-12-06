@@ -58,11 +58,16 @@ setup_file () {
     cat >> "$XDG_CONFIG_HOME/velarx/config.toml" <<TOML
 [runtimes]
 logged = "$WORKDIR/logged-runtime"
+[pull]
+policy_dir = "$WORKDIR/policies"
 [network.cni]
 conf_dir = "$WORKDIR/cni/conf"
 bin_dirs = ["$WORKDIR/cni/bin"$([ -n "${VELARX_CNI_PLUGINS:-}" ] && printf ', "%s"' "$VELARX_CNI_PLUGINS")]
 cache_dir = "$WORKDIR/cni/cache"
 TOML
+    # a policy for the namespace `locked`: it rejects every image
+    mkdir -p "$WORKDIR/policies"
+    echo '{"default": [{"type": "reject"}]}' > "$WORKDIR/policies/locked.json"
     # a runtime handler: a script that says what it is asked, then is crun
     CRUN=$(command -v crun)
     printf '#!/bin/sh\necho "$@" >> "%s/runtime.log"\nexec %s "$@"\n' "$WORKDIR" "$CRUN" > "$WORKDIR/logged-runtime"
@@ -415,6 +420,21 @@ JSON
     cc rm "$ctr" > /dev/null
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
+}
+
+@test "the signature policy of the namespace of the pod judges the pull" {
+    for ns in locked default; do
+        cat > "$WORKDIR/ns-$ns.json" <<JSON
+{"metadata": {"name": "p", "namespace": "$ns", "uid": "u8", "attempt": 0}, "log_directory": "$WORKDIR/logs"}
+JSON
+    done
+    cc pull --pod-config "$WORKDIR/ns-locked.json" "$IMAGE" > /dev/null
+    check "a pull for the namespace that has a policy is judged by it" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "which rejects the image" "signature policy.*rejects" "$(cat "$WORKDIR/crictl.err")"
+    cc pull --pod-config "$WORKDIR/ns-default.json" "$IMAGE" > /dev/null
+    check "a namespace with no policy file has the engine's" 0 $?
+    cc pull "$IMAGE" > /dev/null
+    check "and a pull for no pod too" 0 $?
 }
 
 @test "an absent source of a mount is made as a directory unless it is to be rejected" {

@@ -307,9 +307,12 @@ pub trait Engine: Send + Sync + 'static {
 
     fn image_list(&self) -> impl Future<Output = Result<Vec<ImageRecord>>> + Send;
     fn image_inspect(&self, id: &str) -> impl Future<Output = Result<ImageRecord>> + Send;
+    /// Pull `reference` for a pod of the Kubernetes namespace `namespace`,
+    /// whose signature policy judges the pull when it has one.
     fn image_pull(
         &self,
         reference: &str,
+        namespace: Option<&str>,
         access: Option<&velarx_registry::auth::RegistryAccess>,
     ) -> impl Future<Output = Result<String>> + Send;
     fn image_remove(&self, id: &str) -> impl Future<Output = Result<()>> + Send;

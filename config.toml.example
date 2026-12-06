@@ -325,6 +325,12 @@ docker_socket = "/var/run/docker.sock"
 # image; `sigstore-attachments-write: cosign-tag | referrers | both`, default
 # cosign-tag, where a push that signs writes them).
 # policy_path = "/etc/velarx/policy.json"
+# A directory of policies per Kubernetes namespace, as CRI-O's
+# signature_policy_dir: the pull of an image for a pod of the namespace NAME
+# (the CRI says it) is judged by NAME.json there when that file exists, else by
+# policy_path or the default.  The policy of the namespace applies to that pull
+# only: an image that is in the store is used without being judged again.
+# policy_dir = "/etc/velarx/policies"
 # The registries.d directory of the signature storage, instead of the
 # drop-in directories (~/.config/velarx/registries.d for a rootless engine,
 # /etc/velarx/registries.d, /usr/share/velarx/registries.d); it must exist.

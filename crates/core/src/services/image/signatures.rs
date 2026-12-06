@@ -1151,6 +1151,24 @@ mod tests {
         }
     }
 
+    /// The service of a namespace with a policy of its own judges by that
+    /// file, and the service it was made of by its own.
+    #[tokio::test]
+    async fn a_service_with_the_policy_of_a_namespace_judges_by_it() {
+        let (tmp, service) =
+            with_policy(r#"{"default": [{"type": "insecureAcceptAnything"}]}"#).await;
+        let strict = tmp.path().join("team-a.json");
+        std::fs::write(&strict, r#"{"default": [{"type": "reject"}]}"#).unwrap();
+        let image = ImageReference::parse("quay.io/x/y:1").unwrap();
+        let scoped = service.with_policy_file(strict);
+        assert!(scoped
+            .policy_for(&image)
+            .unwrap_err()
+            .to_string()
+            .contains("rejects it"));
+        service.policy_for(&image).unwrap();
+    }
+
     /// The pre-check of a pull answers before any signature is fetched: a
     /// list with a `reject` is refused whatever else it holds; the other
     /// lists give their requirements.

@@ -692,6 +692,7 @@ async fn do_pull(call: Call, reference: String, compat: bool) -> ApiResult {
         tls_verify,
         lazy: false,
         sources: None,
+        policy_namespace: None,
     };
     let format = if compat {
         PullFormat::Docker

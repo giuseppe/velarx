@@ -553,7 +553,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 .is_err()
             {
                 self.engine
-                    .image_pull(&self.sandbox_image, Some(access))
+                    .image_pull(&self.sandbox_image, None, Some(access))
                     .await
                     .map_err(status)?;
             }

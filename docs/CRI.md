@@ -113,6 +113,15 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   root_dir`, and when their devices differ the answer gives each its own
   directory, bytes and inodes in use (the stats of a container's writable
   layer name the second); on one device both name the store's directory.
+* The signature policy per Kubernetes namespace is CRI-O's
+  `signature_policy_dir`: `[pull] policy_dir` of the engine's configuration is
+  a directory, and `PullImage` for a pod of the namespace NAME (the kubelet
+  sends the pod's sandbox config; a pull with none has no namespace) is judged
+  by `NAME.json` there when the file exists, else by `[pull] policy_path` or the
+  default policy.  Only that pull is judged by it: an image that is in the store
+  is used by a container of any namespace, as with CRI-O, so a policy of
+  a namespace that rejects an image does not remove it.  A namespace name that
+  is not a DNS label is refused, so that a request cannot name another file.
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;
@@ -401,10 +410,6 @@ tracker's gap analysis.
   with that runtime, not only those of the CRI.  `runtime_type` is not there:
   a handler is an OCI runtime, and a virtual machine one (Kata) is one whose
   binary is the runtime.
-* Signature policy per Kubernetes namespace (`signature_policy_dir`): the
-  engine has one `policy.json` (`[pull] policy_path`), which its pull path and
-  the registry process read; the namespace of the pod is not in what a pull
-  carries.
 * Restoring a container from a checkpoint archive given as the image of
   `CreateContainer`: `RestorePod` restores a pod from the checkpoint made by
   `CheckpointPod`; a single container restored from a CRIU archive needs the
