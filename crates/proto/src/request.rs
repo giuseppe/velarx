@@ -1246,6 +1246,11 @@ pub struct OverlayMountConfig {
     pub owner: Option<Owner>,
 }
 
+/// The annotation of a create request that asks for the seccomp notifier:
+/// `stop` (the first call the profile denies stops the container) or empty
+/// (the calls are logged).
+pub const SECCOMP_NOTIFIER_ACTION: &str = "io.velarx.seccomp-notifier-action";
+
 /// A directory or file of the host bind-mounted in a container.
 #[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -630,6 +630,18 @@ impl ContainerService {
                 .and_then(|h| h.default_seccomp_profile.as_ref())
                 .map(|p| p.to_string_lossy().into_owned());
         }
+        if let Some(action) = req
+            .annotations
+            .get(crate::services::lifecycle::notifier::ACTION_ANNOTATION)
+        {
+            crate::services::lifecycle::notifier::action_of(action)
+                .map_err(ContainerError::InvalidArgument)?;
+            if so.seccomp_unconfined || req.privileged {
+                return Err(ContainerError::InvalidArgument(
+                    "the seccomp notifier needs a seccomp profile: this container has none".into(),
+                ));
+            }
+        }
         let security_config = SecurityConfig {
             seccomp: if so.seccomp_unconfined {
                 "unconfined".to_string()

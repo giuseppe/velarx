@@ -1880,6 +1880,7 @@ impl ContainerService {
         // The namespaces of other containers (`--pid container:ID`...), as
         // they are now: their processes stay pinned until the container
         // exists in them.
+        self.prepare_notifier(&container.id, &bundle_path, config)?;
         let pins = self.join_namespaces(&bundle_path, config).await?;
         // (released when the container is not made: no exit says so)
         let shm = self.share_shm(&bundle_path, container, config).await?;

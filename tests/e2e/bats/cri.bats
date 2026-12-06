@@ -90,7 +90,7 @@ TOML
     # frontend talks to its socket and starts nothing
     e2e_start_daemon
     "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
-        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" > "$WORKDIR/cri.log" 2>&1 3>&- &
+        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" > "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
     export CRI_PID
@@ -503,6 +503,41 @@ JSON
     check_match "as one the node does not allow" "is not one the node allows" "$(cat "$WORKDIR/crictl.err")"
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
+}
+
+@test "the seccomp notifier: a call the profile denies stops the container (action stop) and is named, or is only logged" {
+    cat > "$WORKDIR/npod.json" <<JSON
+{"metadata": {"name": "notifier", "namespace": "default", "uid": "u9", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    cc pull "$IMAGE" > /dev/null
+    pod=$(cc runp "$WORKDIR/npod.json")
+    check "runp" 0 $?
+    # a profile of the test that denies mkdir (the default profile's denials are
+    # not calls a shell makes)
+    echo '{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["mkdir", "mkdirat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]}' > "$WORKDIR/nomkdir.json"
+    local cmd='"command": ["sh", "-c", "sleep 1; mkdir /x 2> /tmp/err; echo $? > /tmp/after; sleep 300"]'
+    local sc="\"linux\": {\"security_context\": {\"seccomp\": {\"profile_type\": 2, \"localhost_ref\": \"$WORKDIR/nomkdir.json\"}}}"
+    echo "{\"metadata\": {\"name\": \"n1\"}, \"image\": {\"image\": \"$IMAGE\"}, $cmd, $sc, \"annotations\": {\"io.kubernetes.cri-o.seccompNotifierAction\": \"stop\"}}" > "$WORKDIR/n1.json"
+    echo "{\"metadata\": {\"name\": \"n2\"}, \"image\": {\"image\": \"$IMAGE\"}, $cmd, $sc, \"annotations\": {\"seccomp-notifier-action.crio.io\": \"\"}}" > "$WORKDIR/n2.json"
+    stopper=$(cc create "$pod" "$WORKDIR/n1.json" "$WORKDIR/npod.json")
+    check "a container with the notifier is made" 0 $?
+    logger=$(cc create "$pod" "$WORKDIR/n2.json" "$WORKDIR/npod.json")
+    cc start "$stopper" > /dev/null
+    cc start "$logger" > /dev/null
+    for _ in $(seq 1 40); do
+        [ "$(cc inspect "$stopper" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')" = CONTAINER_EXITED ] && break
+        sleep 0.5
+    done
+    check "action stop: the container is stopped" CONTAINER_EXITED "$(cc inspect "$stopper" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    check_match "and its status names the call" "called mkdir" "$(cc inspect "$stopper" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["message"])')"
+    check "the log only container goes on after its denied call" CONTAINER_RUNNING "$(cc inspect "$logger" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    check "the call failed (the exit status of mkdir) as the profile says" 1 "$(cc exec -s "$logger" cat /tmp/after)"
+    check_match "with the error of the rule, EPERM" "Operation not permitted" "$(cc exec -s "$logger" cat /tmp/err)"
+    check_match "and the engine logged the call" "seccomp notifier of .*mkdir, which the profile denies, has been called 1 time" "$(cat "$WORKDIR/daemon.log")"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"
 }
 
 @test "a pod that only declares an SCTP container port runs; an SCTP host port is refused" {

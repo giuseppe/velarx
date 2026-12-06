@@ -49,6 +49,9 @@ pub use exec::{condition_of as exec_condition_of, ExecEvent, ExecStream};
 pub use gc::*;
 pub use image::*;
 pub use lifecycle::conn::Input;
+/// The file of a bundle that says why the seccomp notifier stopped the
+/// container.
+pub use lifecycle::notifier::MESSAGE_FILE as SECCOMP_NOTIFIER_MESSAGE;
 /// The one driver call of a start, checked and written in the bundle (for the
 /// tests that start a monitor with what the engine asked of a driver).
 #[doc(hidden)]

@@ -89,6 +89,12 @@ struct Args {
     /// CRI-O do
     #[arg(long = "absent-mount-source-to-reject", value_name = "PATH")]
     absent_mount_sources_to_reject: Vec<PathBuf>,
+    /// A group of the resctrl file system that a pod may join with the
+    /// annotation `io.kubernetes.cri.rdt-class` (repeat for more; none: the
+    /// annotation is refused).  The engine joins the group, which the
+    /// operator made, and refuses one that is not there
+    #[arg(long = "rdt-class", value_name = "GROUP")]
+    rdt_classes: Vec<String>,
     /// A JSON file of block IO classes (CRI-O's `blockio_config_file`): a
     /// container or a pod that names one with the annotation
     /// `io.kubernetes.cri.blockio-class` gets its weights and its limits per
@@ -304,6 +310,7 @@ fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let rdt_classes = args.rdt_classes.clone();
     let blockio_classes = match &args.blockio_config {
         Some(file) => velarx_cri::blockio::Classes::load(file)
             .map_err(|e| anyhow::anyhow!("--blockio-config {e}"))?,
@@ -426,7 +433,7 @@ fn main() -> anyhow::Result<()> {
                 .with_allowed_annotations(allowed_annotations)
                 .with_absent_mount_sources_to_reject(absent_mount_sources_to_reject)
                 .with_cni_status_grace_period(cni_grace);
-            cri = cri.with_blockio_classes(blockio_classes);
+            cri = cri.with_blockio_classes(blockio_classes).with_rdt_classes(rdt_classes);
             if hostnetwork_disable_selinux {
                 cri = cri.with_hostnetwork_disable_selinux();
             }

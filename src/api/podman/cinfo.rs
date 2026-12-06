@@ -1100,6 +1100,16 @@ pub(crate) async fn with_spec(
         .container_service
         .bundle_dir(&c.id)
         .join("config.json");
+    // (what the seccomp notifier stopped the container for)
+    if c.error.is_empty() {
+        if let Ok(why) = tokio::fs::read_to_string(
+            path.with_file_name(velarx_core::services::SECCOMP_NOTIFIER_MESSAGE),
+        )
+        .await
+        {
+            c.error = why;
+        }
+    }
     let Ok(text) = tokio::fs::read_to_string(&path).await else {
         return c;
     };

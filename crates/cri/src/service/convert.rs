@@ -82,27 +82,6 @@ fn unsupported(what: &str) -> Status {
 /// adjust them either.
 const RESERVED_ANNOTATIONS: [&str; 3] = ["run.oci.", "io.velarx.", "org.criu."];
 
-/// The annotations of CRI-O and containerd that ask for something the engine
-/// cannot give: the seccomp notifier.  A pod that sets one is refused, not
-/// run without what it asked for.
-const UNSUPPORTED_ANNOTATIONS: [(&str, &str); 1] = [(
-    "seccomp-notifier-action.crio.io",
-    "the seccomp notifier (a listener for the system calls of the container)",
-)];
-
-/// Refuse `annotations` (those of a pod or of a container) that ask for what
-/// [`UNSUPPORTED_ANNOTATIONS`] lists.
-fn refuse_unsupported_annotations<'a>(
-    annotations: impl IntoIterator<Item = &'a String>,
-) -> Result<()> {
-    for key in annotations {
-        if let Some((_, what)) = UNSUPPORTED_ANNOTATIONS.iter().find(|(k, _)| k == key) {
-            return Err(unsupported(&format!("the annotation {key}: {what}")));
-        }
-    }
-    Ok(())
-}
-
 /// The annotations of a pod that `--allowed-annotation` lets into the
 /// annotations of its containers (the OCI runtime and its handlers read
 /// them: `module.wasm.image/variant`, gVisor's, ...): the keys that match a
@@ -281,7 +260,6 @@ pub fn pod_create_of(
     if cfg.windows.is_some() {
         return Err(unsupported("the windows config of a pod"));
     }
-    refuse_unsupported_annotations(cfg.annotations.keys())?;
     let none = cri::PodSandboxMetadata::default();
     let md = cfg.metadata.as_ref().unwrap_or(&none);
     let sm = meta::SandboxMeta {
@@ -643,7 +621,6 @@ pub fn container_create_of(
     if cfg.windows.is_some() {
         return Err(unsupported("the windows config of a container"));
     }
-    refuse_unsupported_annotations(cfg.annotations.keys())?;
     if let Some(k) = cfg
         .annotations
         .keys()
@@ -2760,23 +2737,6 @@ mod tests {
             status("r.io/a@sha256:0", &untagged),
             ("r.io/a@sha256:0".into(), "r.io/a@sha256:0".into())
         );
-    }
-
-    /// A request cannot set the annotations the engine and the OCI runtime
-    /// read their own settings from.
-    #[test]
-    fn annotations_that_ask_for_what_the_engine_cannot_give_are_refused() {
-        let key = "seccomp-notifier-action.crio.io";
-        let e = container(|c| {
-            c.annotations.insert(key.into(), "stop".into());
-        })
-        .unwrap_err();
-        assert_eq!(e.code(), tonic::Code::Unimplemented, "{key}");
-        assert!(e.message().contains(key), "{}", e.message());
-        let mut pod = cri::PodSandboxConfig::default();
-        pod.annotations.insert(key.into(), "x".into());
-        let e = pod_create_of(&pod, "").map(|_| ()).unwrap_err();
-        assert_eq!(e.code(), tonic::Code::Unimplemented, "{key}");
     }
 
     #[test]

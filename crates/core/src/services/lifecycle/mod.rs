@@ -33,6 +33,7 @@ pub(in crate::services) mod conn;
 mod control;
 use conn::MonitorConn;
 mod exit;
+pub(in crate::services) mod notifier;
 mod pause;
 pub(in crate::services) mod root_fd;
 mod settle;

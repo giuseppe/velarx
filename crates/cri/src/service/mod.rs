@@ -56,6 +56,8 @@ pub struct Cri<E: Engine> {
     pub(crate) hostnetwork_disable_selinux: bool,
     /// The block IO classes of the node (`--blockio-config`)
     pub(crate) blockio_classes: crate::blockio::Classes,
+    /// The groups of resctrl a pod may name as its RDT class (`--rdt-class`)
+    pub(crate) rdt_classes: Vec<String>,
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
@@ -90,6 +92,7 @@ impl<E: Engine> Cri<E> {
             absent_mount_sources_to_reject: Vec::new(),
             hostnetwork_disable_selinux: false,
             blockio_classes: Default::default(),
+            rdt_classes: Vec::new(),
             pod_cidr: Mutex::default(),
             handler_annotations: tokio::sync::OnceCell::new(),
             controllers: tokio::sync::OnceCell::new(),
@@ -150,6 +153,12 @@ impl<E: Engine> Cri<E> {
     /// when it is missing).
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
+        self
+    }
+
+    /// The groups of resctrl a pod or a container may name as its RDT class.
+    pub fn with_rdt_classes(mut self, classes: Vec<String>) -> Self {
+        self.rdt_classes = classes;
         self
     }
 

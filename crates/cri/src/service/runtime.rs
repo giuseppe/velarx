@@ -30,6 +30,22 @@ async fn hold(
 /// short deadline (kubeadm reset's `crictl stopp`) gets its answer within it.
 const STOP_POD_TIMEOUT: u32 = 0;
 
+/// The annotations, of a container or of its pod, that ask for the seccomp
+/// notifier: CRI-O's, and the one its documents of the first versions use.
+const NOTIFIER_ANNOTATIONS: [&str; 2] = [
+    "io.kubernetes.cri-o.seccompNotifierAction",
+    "seccomp-notifier-action.crio.io",
+];
+
+/// The notifier annotation `annotations` has, and its value.
+fn notifier_in(
+    annotations: &std::collections::HashMap<String, String>,
+) -> Option<(&'static str, &String)> {
+    NOTIFIER_ANNOTATIONS
+        .iter()
+        .find_map(|k| annotations.get(*k).map(|v| (*k, v)))
+}
+
 /// The annotation, of a container or of its pod, that names the RDT class
 /// of the container: a group of the resctrl file system.
 const RDT_ANNOTATION: &str = "io.kubernetes.cri.rdt-class";
@@ -934,7 +950,40 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                     }
                 })?;
         }
+        let allowed = self.allowed_annotations_of(&sm.runtime_handler).await?;
+        // (only a class the node names: the name is written in the path of a
+        // group of resctrl, so no request makes it)
         spec.rdt_class = class_of(RDT_ANNOTATION).cloned();
+        if let Some(class) = &spec.rdt_class {
+            if !self.rdt_classes.contains(class) {
+                return Err(Status::permission_denied(format!(
+                    "velarx: the RDT class {class:?} is not one the node allows (--rdt-class, which names the groups of resctrl pods may join; {})",
+                    if self.rdt_classes.is_empty() {
+                        "there are none".to_string()
+                    } else {
+                        self.rdt_classes.join(", ")
+                    }
+                )));
+            }
+        }
+        // (the notifier: CRI-O's annotation, of the container or its pod;
+        // empty is the value that only logs.  As in CRI-O, a pod gets it only
+        // when its runtime handler allows the annotation)
+        let sm_annotations: std::collections::HashMap<String, String> =
+            sm.annotations.clone().into_iter().collect();
+        if let Some((key, action)) =
+            notifier_in(&cfg.annotations).or_else(|| notifier_in(&sm_annotations))
+        {
+            if !allowed.iter().any(|p| velarx_wire::parse::fnmatch(p, key)) {
+                return Err(Status::permission_denied(format!(
+                    "velarx: the annotation {key} is not allowed: the runtime handler's allowed_annotations in [runtimes], or --allowed-annotation, must list it"
+                )));
+            }
+            spec.annotations.insert(
+                velarx_proto::request::SECCOMP_NOTIFIER_ACTION.to_string(),
+                action.clone(),
+            );
+        }
         if pod.host_network && self.hostnetwork_disable_selinux {
             spec.security_opts.retain(|o| !o.starts_with("label="));
             spec.security_opts.push("label=disable".into());
@@ -946,7 +995,6 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 .iter()
                 .any(|r| r == source);
         }
-        let allowed = self.allowed_annotations_of(&sm.runtime_handler).await?;
         for (k, v) in allowed_pod_annotations(&sm.annotations, &allowed) {
             spec.annotations.entry(k).or_insert(v);
         }

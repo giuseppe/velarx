@@ -94,17 +94,20 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   `io.kubernetes.cri.rdt-class` (of a container or of its pod; the
   container's wins) puts the container in the group of the resctrl file system
   of that name, which the operator makes (the engine's `rdt_class`: the
-  runtime joins the group, and makes it when it is not there); a host
-  without resctrl (the kernel needs a CPU with RDT and
-  `CONFIG_X86_CPU_RESCTRL`, then `mount -t resctrl resctrl /sys/fs/resctrl`)
-  refuses the container, saying so.  `io.kubernetes.cri.blockio-class` names
-  a class of `--blockio-config FILE` (CRI-O's `blockio_config_file`, in JSON:
+  engine refuses a name that is not a plain one or not a group of resctrl,
+  and the runtime joins the group); a pod names only the groups of
+  `--rdt-class`, the node's own, and any other (`../../etc`) is refused
+  (`PermissionDenied`).  A host without resctrl (the kernel needs a CPU with
+  RDT and `CONFIG_X86_CPU_RESCTRL`, then `mount -t resctrl resctrl
+  /sys/fs/resctrl`) refuses the container, saying so.  `io.kubernetes.cri.blockio-class` names
+  a class of `--blockio-config FILE` (CRI-O's `blockio_config_file`, but in JSON
+  of velarx's, not the YAML of goresctrl: a file for CRI-O is not read;
   `{"classes": {"slow": {"weight": 100, "devices": [{"path": "/dev/sda",
-  "weight": 50, "read_bps": 1048576, "write_bps": 0, "read_iops": 0,
-  "write_iops": 100}]}}}`, a limit left out is none): the container gets the
+  "weight": 50, "read_bps": 1048576, "write_iops": 100}]}}}`, a limit left out
+  is none and one of 0 is refused): the container gets the
   weights (`io.weight`) and the limits (`io.max`) of the class, besides those
   the kubelet gave; without the file, or with another class, it is refused,
-  naming the option or the classes there are.  The `blockio_class` and
+  naming the option or the classes there are.  The file is read at the start.  The `blockio_class` and
   `rdt_class` of an NRI adjustment are still refused.
 * `ImageFsInfo` splits the image file system and the container file system
   (KEP-4191, the kubelet's eviction of a node with two disks) where the store
@@ -136,6 +139,24 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   log path, labels and annotations) is the request's.  The container is
   staged: its start restores it, as with `RestorePod`.  An archive that is
   compressed, or from a container that did not come from the CRI, is refused.
+* `--stream-tls-cert FILE`, `--stream-tls-key FILE` and `--stream-tls-ca FILE`
+  are CRI-O's `stream_tls_cert`, `stream_tls_key` and `stream_tls_ca`: with a
+  certificate and its key (PEM, read at the start) the streaming server speaks
+  TLS 1.3 only and its URLs are `https`; with a CA only clients whose
+  certificate it signed are served.  The files are not read again: a new
+  certificate needs a restart of `velarx-cri`.
+* `--nri-tolerate-missing-annotation KEY` is CRI-O's
+  `tolerate_missing_plugins_annotation`: a pod that has the annotation KEY
+  lists, separated by commas, the required NRI plugins that may be missing when
+  its containers are made.  Whoever may set the annotation of a pod (anyone who
+  can make pods) can make the node skip a required plugin for it, so a plugin
+  that enforces security (an admission of devices, a policy) must not be
+  required on a node that sets it; it is off unless the flag is given, and
+  `velarx-cri` says so in its log when it starts with it.
+* `--rdt-class GROUP` (repeat for more) names the groups of resctrl a pod may
+  join with `io.kubernetes.cri.rdt-class`; without it the annotation is
+  refused (the engine writes the name in a path below resctrl: only the
+  operator's own names).
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;
@@ -420,14 +441,45 @@ tracker's gap analysis.
   with those of `--allowed-annotation`), `default_annotations`,
   `privileged_without_host_devices` and `default_seccomp_profile`, as CRI-O's
   runtime tables have them; the table of `[server] runtime` is the default
-  handler's.  They are the engine's, so they hold for every container made
+  handler's.  `velarx-cri` reads the `allowed_annotations` of the handlers
+  once, at its first need: a change of `[runtimes]` needs a restart of it.  They are the engine's, so they hold for every container made
   with that runtime, not only those of the CRI.  `runtime_type` is not there:
   a handler is an OCI runtime, and a virtual machine one (Kata) is one whose
   binary is the runtime.
-* The seccomp notifier (`seccomp-notifier-action.crio.io`): a pod or a
-  container that sets the annotation is refused with `Unimplemented`, naming
-  it, instead of running without what it asked for.  The engine has no
-  listener of seccomp notifications to hand to a process of the node.
+* The seccomp notifier, as CRI-O's: the annotation
+  `io.kubernetes.cri-o.seccompNotifierAction` (or `seccomp-notifier-action.crio.io`),
+  of a container or of its pod (the container's wins), with the value `stop`
+  or empty (log only).  As in CRI-O a pod gets it only where the node
+  allows the annotation: the `allowed_annotations` of its runtime handler in
+  `[runtimes]`, or `--allowed-annotation`, must list it, else the container
+  is refused (`PermissionDenied`).  The engine rewrites the container's
+  seccomp profile when it starts: what the profile denies with an error (its
+  `ERRNO` actions, the default one too) becomes `SCMP_ACT_NOTIFY`, with a
+  `listenerPath` of a socket of the engine's state directory that is named for
+  this start (`sn-ID-RANDOM.sock`); crun sends the descriptor of the listener
+  there when it creates the container.  A thread of the engine accepts a
+  client of the engine's user or of root only, takes the descriptor within five
+  seconds and only if it is a seccomp listener (its `/proc/self/fd` link says
+  so), and answers each call with the error the profile gave it: the
+  `errnoRet` of the rule that names it, else the profile's default (`ENOSYS`
+  for the default profile of the engine, which is also what a call such as
+  `clone3` that the profile does not list needs, so that its callers go back
+  to `clone`).  The log has the first call of a name and then each power of two
+  of the count, and at most 32 listeners (the container's and its `exec`s)
+  are answered at a time.  With `stop` the container is stopped at the first
+  call, and `ContainerStatus.message` says `seccomp notifier: the container
+  called NAME, which its profile denies, and was stopped`.  The socket stays
+  for the life of the container, because every `exec` loads the profile again
+  and crun connects once more; all the threads end with the container, when
+  the socket is removed.  A container with no seccomp profile (unconfined,
+  privileged) cannot have the notifier and the create is refused.  Limits:
+  the engine must run as long as the container does: when it ends, the calls
+  the profile denied get `ENOSYS` (not the profile's error) and an `exec`
+  into the container fails with crun's "open seccomp receiver" until the
+  container starts again (the socket is not made again by an engine that
+  starts); a call is named for x86-64 and aarch64 (`syscall N` elsewhere);
+  CRI-O's kill after a delay of a container that went on calling is not done:
+  `stop` stops at the first call.
 
 ## exec, attach and port-forward
 

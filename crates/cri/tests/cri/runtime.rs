@@ -2612,7 +2612,10 @@ async fn the_classes_of_a_pod_or_a_container_are_resources_and_a_group_of_resctr
         r#"{"classes": {"slow": {"weight": 100, "devices": [{"path": "/dev/sda", "read_bps": 4096}]}}}"#,
     )
     .unwrap();
-    let (mock, cri) = Mock::cri_with(|cri| cri.with_blockio_classes(classes));
+    let (mock, cri) = Mock::cri_with(|cri| {
+        cri.with_blockio_classes(classes)
+            .with_rdt_classes(vec!["gold".into(), "silver".into()])
+    });
     let mut pod_config = sandbox_config();
     pod_config
         .annotations
@@ -2816,4 +2819,123 @@ async fn an_archive_is_one_level_and_a_plain_path() {
         );
     }
     assert_eq!(mock.st.lock().unwrap().container_creates.len(), 1);
+}
+
+#[tokio::test]
+async fn the_seccomp_notifier_is_asked_of_the_engine_by_the_annotation_of_the_container_or_the_pod()
+{
+    let (mock, cri) = Mock::cri_with(|cri| {
+        cri.with_allowed_annotations(vec![
+            "io.kubernetes.cri-o.seccompNotifierAction".into(),
+            "seccomp-notifier-action.crio.io".into(),
+        ])
+    });
+    let mut pod_config = sandbox_config();
+    pod_config.annotations.insert(
+        "io.kubernetes.cri-o.seccompNotifierAction".into(),
+        "stop".into(),
+    );
+    let pod = cri
+        .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+            config: Some(pod_config.clone()),
+            runtime_handler: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .pod_sandbox_id;
+    let create = |config: ContainerConfig| {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(config),
+            sandbox_config: Some(pod_config.clone()),
+        }))
+    };
+    create(container_config()).await.unwrap();
+    // the container's own annotation, empty: it only logs
+    let mut own = container_config();
+    own.annotations
+        .insert("seccomp-notifier-action.crio.io".into(), String::new());
+    create(own).await.unwrap();
+    let s = mock.st.lock().unwrap();
+    let key = velarx_proto::request::SECCOMP_NOTIFIER_ACTION;
+    assert_eq!(s.container_creates[0].annotations[key], "stop");
+    assert_eq!(s.container_creates[1].annotations[key], "");
+}
+
+#[tokio::test]
+async fn the_seccomp_notifier_is_refused_where_no_allowed_annotation_lists_it() {
+    // (the annotation of any pod: the node has to list it)
+    for allowed in [vec![], vec!["other/*".to_string()]] {
+        let (mock, cri) = Mock::cri_with(|cri| cri.with_allowed_annotations(allowed.clone()));
+        let mut pod_config = sandbox_config();
+        pod_config.annotations.insert(
+            "io.kubernetes.cri-o.seccompNotifierAction".into(),
+            "stop".into(),
+        );
+        let pod = cri
+            .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+                config: Some(pod_config.clone()),
+                runtime_handler: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .pod_sandbox_id;
+        let e = cri
+            .create_container(Request::new(CreateContainerRequest {
+                pod_sandbox_id: pod,
+                config: Some(container_config()),
+                sandbox_config: Some(pod_config),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::PermissionDenied);
+        assert!(
+            e.message().contains("seccompNotifierAction"),
+            "{}",
+            e.message()
+        );
+        assert!(mock.st.lock().unwrap().container_creates.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_rdt_class_is_one_the_node_names_and_never_a_path() {
+    let (mock, cri) = Mock::cri_with(|cri| cri.with_rdt_classes(vec!["gold".into()]));
+    let pod = run_pod(&cri).await;
+    let create = |class: &str| {
+        let mut config = container_config();
+        config
+            .annotations
+            .insert("io.kubernetes.cri.rdt-class".into(), class.into());
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(config),
+            sandbox_config: Some(sandbox_config()),
+        }))
+    };
+    create("gold").await.unwrap();
+    for bad in ["../../../etc", "silver", "gold/../x", "/etc", "gold "] {
+        let e = create(bad).await.unwrap_err();
+        assert_eq!(e.code(), Code::PermissionDenied, "{bad}");
+        assert!(e.message().contains("--rdt-class"), "{}", e.message());
+    }
+    assert_eq!(mock.st.lock().unwrap().container_creates.len(), 1);
+    // with no class named by the node, none is allowed
+    let (_, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let mut config = container_config();
+    config
+        .annotations
+        .insert("io.kubernetes.cri.rdt-class".into(), "gold".into());
+    let e = cri
+        .create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            config: Some(config),
+            sandbox_config: Some(sandbox_config()),
+        }))
+        .await
+        .unwrap_err();
+    assert!(e.message().contains("there are none"), "{}", e.message());
 }
