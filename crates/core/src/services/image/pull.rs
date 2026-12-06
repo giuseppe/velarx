@@ -289,11 +289,12 @@ impl ImageService {
         // it is: a registry that announces more is not asked for anything)
         let max_blob = pull.max_layer_gib.max(1).saturating_mul(1 << 30);
         let max_blob = max_blob.saturating_add(max_blob / 64);
-        if let Some(layer) = manifest
-            .layers
-            .iter()
-            .find(|l| l.size > 0 && l.size as u64 > max_blob)
-        {
+        if let Some(layer) = manifest.layers.iter().find(|l| {
+            matches!(
+                velarx_manifest_core::descriptor_size(l.size, max_blob),
+                velarx_manifest_core::Size::TooLarge
+            )
+        }) {
             return Err(ImageError::Manifest(format!(
                 "the layer {} announces {} bytes, more than the {} GiB ([pull] max_layer_gib) a layer may inflate to",
                 layer.digest, layer.size, pull.max_layer_gib.max(1)
@@ -307,7 +308,10 @@ impl ImageService {
             )));
         }
         for layer in &manifest.layers {
-            if layer.size < 0 {
+            if matches!(
+                velarx_manifest_core::descriptor_size(layer.size, max_blob),
+                velarx_manifest_core::Size::Negative
+            ) {
                 return Err(ImageError::Manifest(format!(
                     "invalid layer `{}` in the manifest",
                     layer.digest

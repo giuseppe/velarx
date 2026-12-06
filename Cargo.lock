@@ -4767,6 +4767,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "velarx-idmap-core",
+ "velarx-manifest-core",
  "velarx-proto",
  "velarx-ref-core",
  "velarx-sys",
@@ -4874,6 +4875,7 @@ dependencies = [
  "velarx-db",
  "velarx-fuse",
  "velarx-lock-core",
+ "velarx-manifest-core",
  "velarx-overlay-core",
  "velarx-path",
  "velarx-proto",
@@ -4934,6 +4936,7 @@ dependencies = [
  "velarx-lazy-core",
  "velarx-limit-core",
  "velarx-lock-core",
+ "velarx-manifest-core",
  "velarx-mount-core",
  "velarx-netdetach",
  "velarx-netkernel",
@@ -5212,6 +5215,10 @@ version = "0.1.0"
 dependencies = [
  "velarx-tree-core",
 ]
+
+[[package]]
+name = "velarx-manifest-core"
+version = "0.1.0"
 
 [[package]]
 name = "velarx-mcs-core"
@@ -5513,6 +5520,7 @@ dependencies = [
  "velarx-base",
  "velarx-endpoint-core",
  "velarx-http-core",
+ "velarx-manifest-core",
  "velarx-platform-core",
  "velarx-ref-core",
  "velarx-send-core",

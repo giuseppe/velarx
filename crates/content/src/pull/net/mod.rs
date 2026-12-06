@@ -140,7 +140,10 @@ impl Net {
     /// descriptor.
     pub async fn config_raw(&self, desc: &OciDescriptor) -> ImageResult<(OciConfig, Bytes)> {
         let origin = self.origin()?;
-        if desc.size < 0 || desc.size as u64 > MAX_CONFIG_SIZE {
+        if !matches!(
+            velarx_manifest_core::descriptor_size(desc.size, MAX_CONFIG_SIZE),
+            velarx_manifest_core::Size::Fits
+        ) {
             return Err(ImageError::transfer_of(
                 origin.party(),
                 desc.digest.to_string(),

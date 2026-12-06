@@ -4,6 +4,8 @@
 //! tells a Docker media type or format name.  (The checks of manifests and the
 //! errors of the engine are in `velarx-types`, which uses these.)
 
+use velarx_manifest_core::{docker_class, Docker};
+
 /// What the refusals of the Docker formats Velarx does not write (or load
 /// from an archive) say after what was refused.
 pub const NOT_SUPPORTED: &str =
@@ -13,35 +15,6 @@ pub const NOT_SUPPORTED: &str =
 /// what was refused.
 pub const NOT_READ: &str =
     "Docker schema 1 images and foreign layers are not supported: only OCI and Docker schema 2 images are read";
-
-/// The media types of the Docker formats start with this.
-const DOCKER_PREFIX: &str = "application/vnd.docker.";
-
-/// The Docker media types Velarx reads and the OCI ones it parses them as:
-/// the schema 2 manifest and its list, the image configuration and the
-/// gzip and uncompressed layers (as containers/image reads them).
-const READ: [(&str, &str); 5] = [
-    (
-        "application/vnd.docker.distribution.manifest.v2+json",
-        "application/vnd.oci.image.manifest.v1+json",
-    ),
-    (
-        "application/vnd.docker.distribution.manifest.list.v2+json",
-        "application/vnd.oci.image.index.v1+json",
-    ),
-    (
-        "application/vnd.docker.container.image.v1+json",
-        "application/vnd.oci.image.config.v1+json",
-    ),
-    (
-        "application/vnd.docker.image.rootfs.diff.tar.gzip",
-        "application/vnd.oci.image.layer.v1.tar+gzip",
-    ),
-    (
-        "application/vnd.docker.image.rootfs.diff.tar",
-        "application/vnd.oci.image.layer.v1.tar",
-    ),
-];
 
 /// The media type without its parameters.
 pub fn essence(media_type: &str) -> &str {
@@ -63,16 +36,23 @@ pub fn unreadable(what: &str) -> String {
 /// Whether `media_type` is one of Docker's (the schema 2 manifest and its
 /// list, the schema 1 manifests, the image configuration, the layers).
 pub fn is_docker_media_type(media_type: &str) -> bool {
-    essence(media_type)
-        .to_ascii_lowercase()
-        .starts_with(DOCKER_PREFIX)
+    !matches!(
+        docker_class(essence(media_type).as_bytes()),
+        Docker::NotDocker
+    )
 }
 
 /// The OCI media type a Docker one is parsed as, None when it is not one
 /// Velarx reads (an OCI one, or a Docker one it refuses).
 pub fn oci_media_type(media_type: &str) -> Option<&'static str> {
-    let essence = essence(media_type).to_ascii_lowercase();
-    READ.iter().find(|(d, _)| *d == essence).map(|(_, o)| *o)
+    match docker_class(essence(media_type).as_bytes()) {
+        Docker::Manifest => Some("application/vnd.oci.image.manifest.v1+json"),
+        Docker::Index => Some("application/vnd.oci.image.index.v1+json"),
+        Docker::Config => Some("application/vnd.oci.image.config.v1+json"),
+        Docker::LayerGzip => Some("application/vnd.oci.image.layer.v1.tar+gzip"),
+        Docker::LayerPlain => Some("application/vnd.oci.image.layer.v1.tar"),
+        Docker::Unread | Docker::NotDocker => None,
+    }
 }
 
 /// `media_type` as an OCI one: a Docker media type Velarx reads is mapped,

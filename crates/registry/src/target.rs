@@ -22,10 +22,10 @@ use velarx_types::digest::Digest;
 use velarx_types::{ImageError, ImageReference, ImageResult, OciManifest};
 
 /// Largest manifest accepted (container-libs uses the same limit).
-pub const MAX_MANIFEST_SIZE: u64 = 4 * 1024 * 1024;
+pub const MAX_MANIFEST_SIZE: u64 = velarx_manifest_core::MAX_MANIFEST;
 
 /// Largest image configuration accepted.
-pub const MAX_CONFIG_SIZE: u64 = 4 * 1024 * 1024;
+pub const MAX_CONFIG_SIZE: u64 = velarx_manifest_core::MAX_CONFIG;
 
 /// Directories searched for `certs.d/<host>`.
 pub fn default_certs_dirs() -> Result<Vec<PathBuf>, velarx_base::ids::IdsError> {
@@ -746,7 +746,7 @@ where
         let Some(instances) = instances_of(&value)? else {
             break;
         };
-        if level == 2 {
+        if !velarx_manifest_core::level_ok(level) {
             return Err(ImageError::Manifest(
                 "an index under two others is not read".into(),
             ));
@@ -762,9 +762,9 @@ where
             ))
         })?;
         let kept = match known {
-            Some(known) => known(&wanted)
-                .await
-                .filter(|b| b.len() as u64 <= MAX_MANIFEST_SIZE && wanted.verify(b)),
+            Some(known) => known(&wanted).await.filter(|b| {
+                velarx_manifest_core::fits(b.len() as u64, MAX_MANIFEST_SIZE) && wanted.verify(b)
+            }),
             None => None,
         };
         indexes.push((digest, body.clone()));
@@ -790,7 +790,7 @@ where
 /// A manifest or index of the registry is read only when it is no larger
 /// than [`MAX_MANIFEST_SIZE`], whoever fetched it.
 fn check_size(body: &[u8]) -> ImageResult<()> {
-    if body.len() as u64 > MAX_MANIFEST_SIZE {
+    if !velarx_manifest_core::fits(body.len() as u64, MAX_MANIFEST_SIZE) {
         return Err(ImageError::Manifest(format!(
             "a manifest of more than {MAX_MANIFEST_SIZE} bytes"
         )));
@@ -802,29 +802,24 @@ fn check_size(body: &[u8]) -> ImageResult<()> {
 /// manifest.  A document that is both, by its fields or its media type, is
 /// an error: other tools would read it as the one Velarx did not.
 fn instances_of(value: &serde_json::Value) -> ImageResult<Option<&Vec<serde_json::Value>>> {
-    const INDEXES: [&str; 2] = [
-        "application/vnd.oci.image.index.v1+json",
-        "application/vnd.docker.distribution.manifest.list.v2+json",
-    ];
+    use velarx_manifest_core::Document;
     let typed = value.get("mediaType").and_then(|t| t.as_str());
-    let both =
-        || ImageError::Manifest("the document is both an index and an image manifest".into());
-    let Some(listed) = value.get("manifests") else {
-        return match typed.is_some_and(|t| INDEXES.contains(&t)) {
-            true => Err(both()),
-            false => Ok(None),
-        };
-    };
-    if value.get("config").is_some()
-        || value.get("layers").is_some()
-        || typed.is_some_and(|t| !INDEXES.contains(&t))
-    {
-        return Err(both());
+    let listed = value.get("manifests");
+    match velarx_manifest_core::document_kind(
+        typed.map(str::as_bytes),
+        listed.is_some(),
+        value.get("config").is_some(),
+        value.get("layers").is_some(),
+    ) {
+        Document::ImageManifest => Ok(None),
+        Document::Both => Err(ImageError::Manifest(
+            "the document is both an index and an image manifest".into(),
+        )),
+        Document::Index => listed
+            .and_then(|l| l.as_array())
+            .map(Some)
+            .ok_or_else(|| ImageError::Manifest("the manifests of the index are no list".into())),
     }
-    listed
-        .as_array()
-        .map(Some)
-        .ok_or_else(|| ImageError::Manifest("the manifests of the index are no list".into()))
 }
 
 /// An OS and architecture (and variant) images are built for.

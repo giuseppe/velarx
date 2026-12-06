@@ -1051,7 +1051,7 @@ impl ImageService {
             })?;
             let file = std::fs::File::open(&path)?;
             let size = file.metadata()?.len();
-            if size != blob.size.max(0) as u64 {
+            if !velarx_manifest_core::length_matches(blob.size, size) {
                 return Err(ImageError::Layer(format!(
                     "the blob {} has {size} bytes, not {}",
                     blob.digest, blob.size

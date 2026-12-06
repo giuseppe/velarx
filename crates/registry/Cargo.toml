@@ -33,6 +33,7 @@ net = ["engine", "velarx-types/http", "dep:velarx-addr-core", "dep:velarx-send-c
 velarx-addr-core = { path = "../addr-core", optional = true }
 velarx-auth-core = { path = "../auth-core" }
 velarx-base = { path = "../base" }
+velarx-manifest-core = { path = "../manifest-core" }
 velarx-endpoint-core = { path = "../endpoint-core" }
 velarx-http-core = { path = "../http-core" }
 velarx-platform-core = { path = "../platform-core", optional = true }

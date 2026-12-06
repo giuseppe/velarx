@@ -24,6 +24,7 @@ doctest = false
 rustix = { workspace = true, features = ["fs", "process", "net", "pipe", "thread", "time", "event", "mount", "rand"] }
 thiserror.workspace = true
 velarx-idmap-core = { path = "../idmap-core" }
+velarx-manifest-core = { path = "../manifest-core" }
 velarx-proto = { path = "../proto", default-features = false }
 velarx-ref-core = { path = "../ref-core" }
 libc.workspace = true

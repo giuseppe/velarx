@@ -66,6 +66,7 @@ AREAS=(
     "crates/tarsplit/:images layer-digests sha512-*"
     "crates/tar-core/:images layer-digests"
     "crates/digest-core/:images layer-digests sha512-*"
+    "crates/manifest-core/:images fetcher-* sha512-* many-layers"
     "crates/tarsplit-header/:images layer-digests"
     "systemd/:unit units quadlet engine engine-api reboot"
     "tools/tests-for-diff:test-diff"

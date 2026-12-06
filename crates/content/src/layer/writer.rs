@@ -88,19 +88,11 @@ impl Compression {
     /// layer that is not known (a layer is not taken for uncompressed because
     /// its type is not understood).
     pub fn from_media_type(media_type: &str) -> Option<Self> {
-        match media_type {
-            "application/vnd.oci.image.layer.v1.tar"
-            | "application/vnd.oci.image.layer.nondistributable.v1.tar"
-            | "application/vnd.docker.image.rootfs.diff.tar" => Some(Self::None),
-            "application/vnd.oci.image.layer.v1.tar+gzip"
-            | "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip"
-            | "application/vnd.docker.image.rootfs.diff.tar.gzip" => Some(Self::Gzip),
-            "application/vnd.oci.image.layer.v1.tar+zstd"
-            | "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd" => {
-                Some(Self::ZstdChunked)
-            }
-            _ => None,
-        }
+        velarx_manifest_core::layer_kind(media_type.as_bytes()).map(|kind| match kind {
+            velarx_manifest_core::Layer::Plain => Self::None,
+            velarx_manifest_core::Layer::Gzip => Self::Gzip,
+            velarx_manifest_core::Layer::Zstd => Self::ZstdChunked,
+        })
     }
 
     /// Check a compression level of `--compression-level` against what

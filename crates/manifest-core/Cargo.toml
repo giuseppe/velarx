@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-manifest-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The decisions on the manifests, indexes and descriptors a registry sends: size caps, media type tables, whether a document is an index or an image manifest"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes and numbers: no dependency, no I/O.  The JSON is
+# read by serde in `velarx-registry` and `velarx-types`, which call these.
+
+[lib]
+name = "velarx_manifest_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
