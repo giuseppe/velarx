@@ -86,6 +86,10 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   line and the API still refuse an absent source, as podman does); a path of
   the list is refused instead, naming it.  The paths are compared as
   written.
+* `--hostnetwork-disable-selinux` is CRI-O's `hostnetwork_disable_selinux`: the
+  infra container of a pod on the host network and the containers of the pod
+  get `label=disable`, whatever SELinux options the kubelet sent.  CRI-O has
+  it on by default; here it is off.
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;
@@ -402,9 +406,6 @@ tracker's gap analysis.
   `[nri] allow_seccomp = true`, and then never an unconfined one for a
   container that is not privileged; the three would be more ways to relax
   that, so they are not added.
-* `hostnetwork_disable_selinux` is not implemented: it changes the SELinux
-  label of the infra container of a pod on the host network, which the
-  engine's pod record cannot carry.
 
 ## exec, attach and port-forward
 

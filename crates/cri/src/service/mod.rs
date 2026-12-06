@@ -51,6 +51,9 @@ pub struct Cri<E: Engine> {
     /// The host paths of bind mounts that are refused when they are absent
     /// (`--absent-mount-source-to-reject`); any other absent one is made
     pub(crate) absent_mount_sources_to_reject: Vec<String>,
+    /// A pod on the host network and its containers have no SELinux label
+    /// (`--hostnetwork-disable-selinux`)
+    pub(crate) hostnetwork_disable_selinux: bool,
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
@@ -83,6 +86,7 @@ impl<E: Engine> Cri<E> {
             network_ready_at: Mutex::new(None),
             allowed_annotations: Vec::new(),
             absent_mount_sources_to_reject: Vec::new(),
+            hostnetwork_disable_selinux: false,
             pod_cidr: Mutex::default(),
             handler_annotations: tokio::sync::OnceCell::new(),
             controllers: tokio::sync::OnceCell::new(),
@@ -143,6 +147,13 @@ impl<E: Engine> Cri<E> {
     /// when it is missing).
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
+        self
+    }
+
+    /// A pod on the host network runs without an SELinux label, its
+    /// containers too (CRI-O's `hostnetwork_disable_selinux`).
+    pub fn with_hostnetwork_disable_selinux(mut self) -> Self {
+        self.hostnetwork_disable_selinux = true;
         self
     }
 

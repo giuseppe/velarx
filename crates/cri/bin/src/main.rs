@@ -89,6 +89,11 @@ struct Args {
     /// CRI-O do
     #[arg(long = "absent-mount-source-to-reject", value_name = "PATH")]
     absent_mount_sources_to_reject: Vec<PathBuf>,
+    /// A pod on the host network runs without an SELinux label (`label=disable`),
+    /// its containers too (CRI-O's `hostnetwork_disable_selinux`, which is on
+    /// there by default)
+    #[arg(long)]
+    hostnetwork_disable_selinux: bool,
     /// Seconds after the network of the pods was last ready that `Status` still
     /// says `NetworkReady` when it is not (CRI-O's `cni_status_grace_period`:
     /// a plugin that is not ready for a moment does not make the node
@@ -361,6 +366,7 @@ fn main() -> anyhow::Result<()> {
     let pinned_images = args.pinned_images;
     let cni_grace = std::time::Duration::from_secs(args.cni_status_grace_period);
     let allowed_annotations = args.allowed_annotations;
+    let hostnetwork_disable_selinux = args.hostnetwork_disable_selinux;
     let absent_mount_sources_to_reject: Vec<String> = args
         .absent_mount_sources_to_reject
         .iter()
@@ -408,6 +414,9 @@ fn main() -> anyhow::Result<()> {
                 .with_allowed_annotations(allowed_annotations)
                 .with_absent_mount_sources_to_reject(absent_mount_sources_to_reject)
                 .with_cni_status_grace_period(cni_grace);
+            if hostnetwork_disable_selinux {
+                cri = cri.with_hostnetwork_disable_selinux();
+            }
             if let Some(access) = sandbox_access {
                 cri = cri.with_sandbox_image_access(access);
             }

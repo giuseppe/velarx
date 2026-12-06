@@ -549,6 +549,12 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             &sm.annotations,
             &self.allowed_annotations_of(&r.runtime_handler).await?,
         );
+        if spec.net == crate::engine::NsMode::Host && self.hostnetwork_disable_selinux {
+            spec.infra
+                .security_opts
+                .retain(|o| !o.starts_with("label="));
+            spec.infra.security_opts.push("label=disable".into());
+        }
         if spec.net != crate::engine::NsMode::Host {
             spec.network = self.pod_network.clone();
             if spec.network.starts_with("cni:") {
@@ -747,6 +753,10 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let hugetlb = huge && self.has_controller("hugetlb").await?;
         let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
         keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
+        if pod.host_network && self.hostnetwork_disable_selinux {
+            spec.security_opts.retain(|o| !o.starts_with("label="));
+            spec.security_opts.push("label=disable".into());
+        }
         for m in &mut spec.bind_mounts {
             let source = m.source.trim_end_matches('/');
             m.create_absent = !self

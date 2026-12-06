@@ -2504,3 +2504,75 @@ async fn an_absent_mount_source_is_made_unless_it_is_to_be_rejected() {
         ]
     );
 }
+
+#[tokio::test]
+async fn a_pod_on_the_host_network_has_no_selinux_label_when_asked() {
+    let host = || {
+        let mut config = sandbox_config();
+        config.linux = Some(LinuxPodSandboxConfig {
+            security_context: Some(LinuxSandboxSecurityContext {
+                namespace_options: Some(NamespaceOption {
+                    network: NamespaceMode::Node as i32,
+                    ..Default::default()
+                }),
+                selinux_options: Some(SeLinuxOption {
+                    r#type: "container_t".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        config
+    };
+    for (disable, infra, member) in [
+        (false, vec!["label=type:container_t"], 0),
+        (true, vec!["label=disable"], 1),
+    ] {
+        let (mock, cri) = Mock::cri_with(|cri| {
+            if disable {
+                cri.with_hostnetwork_disable_selinux()
+            } else {
+                cri
+            }
+        });
+        let pod = cri
+            .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+                config: Some(host()),
+                runtime_handler: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .pod_sandbox_id;
+        let mut config = container_config();
+        config
+            .linux
+            .as_mut()
+            .unwrap()
+            .security_context
+            .as_mut()
+            .unwrap()
+            .selinux_options = Some(SeLinuxOption {
+            r#type: "container_t".into(),
+            ..Default::default()
+        });
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            config: Some(config),
+            sandbox_config: Some(host()),
+        }))
+        .await
+        .unwrap();
+        let s = mock.st.lock().unwrap();
+        assert_eq!(s.pod_creates[0].infra.security_opts, infra);
+        assert_eq!(
+            s.container_creates[0]
+                .security_opts
+                .contains(&"label=disable".to_string()),
+            member == 1,
+            "{:?}",
+            s.container_creates[0].security_opts
+        );
+    }
+}
