@@ -40,6 +40,7 @@ AREAS=(
     "crates/dns-core/:network"
     "crates/fuse/:lazy-* image-server"
     "crates/erofs-core/:lazy-* image-server"
+    "crates/lock-core/:races races-shared rm-interrupted orphan-sweep system-check system-prune rmi-store stores many-layers"
     "crates/lazy-core/:lazy-* image-server"
     "crates/chunk-core/:lazy-* layer-digests zstd-table"
     "crates/toc-core/:lazy-* layer-digests zstd-table"
@@ -47,7 +48,7 @@ AREAS=(
     "crates/http-core/:images fetcher-* sha512-* many-layers referrers"
     "crates/signature/:signature signing referrers verity-default verity-start"
     "crates/sigparse-core/:signature signing"
-    "crates/sigstore-core/:signature signing"
+    "crates/sigstore-core/:signature signing referrers verity-default verity-start"
     "crates/policy-core/:signature signing"
     "crates/registry/:images fetcher-* sha512-* many-layers referrers"
     "crates/registry-lib/:images fetcher-* sha512-* many-layers referrers"
@@ -64,13 +65,28 @@ AREAS=(
     "crates/notify-core/:unit run-health"
     "crates/ws-core/:cri cri-checkpoint"
     "crates/tarsplit/:images layer-digests sha512-*"
-    "crates/tar-core/:images layer-digests"
-    "crates/digest-core/:images layer-digests sha512-*"
-    "crates/manifest-core/:images fetcher-* sha512-* many-layers"
+    "crates/tar-core/:images layer-digests sha512-*"
+    "crates/digest-core/:images layer-digests sha512-* verity-* lazy-*"
+    "crates/manifest-core/:images fetcher-* sha512-* many-layers artifact"
     "crates/tarsplit-header/:images layer-digests"
     "systemd/:unit units quadlet engine engine-api reboot"
     "tools/tests-for-diff:test-diff"
     "Makefile:test-diff"
+)
+# path prefix -> the packages that call a core: a change to the core runs
+# their tests too (what they do with its answers is tested there, not in
+# the core).  The tests of the pages of a listing are those of
+# velarx-registry (client.rs, the feature net).
+CALLERS=(
+    "crates/digest-core/:velarx-types velarx-tarsplit velarx-content velarx-registry-lib"
+    "crates/tar-core/:velarx-tarsplit"
+    "crates/toc-core/:velarx-content velarx-registry-lib velarx-types"
+    "crates/range-core/:velarx-content"
+    "crates/sigstore-core/:velarx-signature"
+    "crates/http-core/:velarx-registry velarx-registry-lib"
+    "crates/manifest-core/:velarx-base velarx-core velarx-content velarx-registry"
+    "crates/erofs-core/:velarx-fuse"
+    "crates/lock-core/:velarx-content velarx-core velarx-runtime velarx-nsid velarx-storage"
 )
 # prefixes whose code every file runs: the whole tier
 EVERYTHING="src/ crates/bin/ crates/core/ crates/runtime/ crates/config/ crates/db/ crates/wire/ crates/base/ crates/sys/
@@ -112,6 +128,11 @@ for f in "${files[@]}"; do
     tests/e2e/*.py)
         while read -r g; do names[${g#"$bats"/}]=1; done < <(grep -rlF "$(basename "$f")" "$bats" --include='*.bats') ;;
     esac
+    for a in "${CALLERS[@]}"; do
+        case $f in
+        "${a%%:*}"*) for p in ${a#*:}; do pkgs[$p]=1; done ;;
+        esac
+    done
     for a in "${AREAS[@]}"; do
         case $f in
         "${a%%:*}"*)
@@ -122,7 +143,12 @@ for f in "${files[@]}"; do
     done
 done
 
-[ ${#pkgs[@]} -eq 0 ] || echo "cargo test $(printf '%s\n' "${!pkgs[@]}" | sort | sed 's/^/-p /' | paste -sd' ')"
+if [ ${#pkgs[@]} -gt 0 ]; then
+    # (the client of the registries is built only with its feature net)
+    feat=
+    [ -z "${pkgs[velarx-registry]:-}" ] || feat=" --features velarx-registry/net"
+    echo "cargo test $(printf '%s\n' "${!pkgs[@]}" | sort | sed 's/^/-p /' | paste -sd' ')$feat"
+fi
 if [ -n "$all" ]; then
     echo "make test        # code every bats file runs changed: the quick tier"
 elif [ ${#names[@]} -gt 0 ]; then
