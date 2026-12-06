@@ -2576,3 +2576,74 @@ async fn a_pod_on_the_host_network_has_no_selinux_label_when_asked() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_classes_of_a_pod_or_a_container_are_resources_and_a_group_of_resctrl() {
+    let classes = velarx_cri::blockio::Classes::parse(
+        r#"{"classes": {"slow": {"weight": 100, "devices": [{"path": "/dev/sda", "read_bps": 4096}]}}}"#,
+    )
+    .unwrap();
+    let (mock, cri) = Mock::cri_with(|cri| cri.with_blockio_classes(classes));
+    let mut pod_config = sandbox_config();
+    pod_config
+        .annotations
+        .insert("io.kubernetes.cri.blockio-class".into(), "slow".into());
+    pod_config
+        .annotations
+        .insert("io.kubernetes.cri.rdt-class".into(), "gold".into());
+    let pod = cri
+        .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+            config: Some(pod_config.clone()),
+            runtime_handler: String::new(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .pod_sandbox_id;
+    let create = |config: ContainerConfig| {
+        cri.create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod.clone(),
+            config: Some(config),
+            sandbox_config: Some(pod_config.clone()),
+        }))
+    };
+    // the pod's class is the container's
+    create(container_config()).await.unwrap();
+    // the container's own wins, and one the node does not have is refused
+    let mut own = container_config();
+    own.annotations
+        .insert("io.kubernetes.cri.rdt-class".into(), "silver".into());
+    create(own.clone()).await.unwrap();
+    own.annotations
+        .insert("io.kubernetes.cri.blockio-class".into(), "fast".into());
+    let e = create(own).await.unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+    assert!(e.message().contains("\"fast\""), "{}", e.message());
+    let s = mock.st.lock().unwrap();
+    assert_eq!(s.container_creates.len(), 2);
+    let r = s.container_creates[0].resources.as_ref().unwrap();
+    assert_eq!(r.blkio_weight, Some(100));
+    assert_eq!(r.blkio_device_read_bps[0].rate, 4096);
+    assert_eq!(s.container_creates[0].rdt_class.as_deref(), Some("gold"));
+    assert_eq!(s.container_creates[1].rdt_class.as_deref(), Some("silver"));
+}
+
+#[tokio::test]
+async fn a_block_io_class_of_a_node_with_none_is_refused_naming_the_option() {
+    let (_, cri) = Mock::cri();
+    let pod = run_pod(&cri).await;
+    let mut config = container_config();
+    config
+        .annotations
+        .insert("io.kubernetes.cri.blockio-class".into(), "slow".into());
+    let e = cri
+        .create_container(Request::new(CreateContainerRequest {
+            pod_sandbox_id: pod,
+            config: Some(config),
+            sandbox_config: Some(sandbox_config()),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::Unimplemented);
+    assert!(e.message().contains("--blockio-config"), "{}", e.message());
+}

@@ -235,6 +235,40 @@ pub(super) fn client_runtime(
     ))
 }
 
+/// A container of an RDT class joins a group of the resctrl file system,
+/// at `root` where the mounts of the engine say it is: the kernel makes it
+/// with `CONFIG_X86_CPU_RESCTRL` on a CPU with RDT, and a mount of type
+/// `resctrl` shows it.  The class is written in a path below it by the
+/// runtime, so it must be a plain name (letters, digits, `.`, `_` and `-`,
+/// no `/` and no `..`) of a group that is there, made by the operator; the
+/// directories of resctrl that are no groups are not.  The words say what
+/// is missing, not the runtime's failure at the start.
+fn rdt_available(class: &str, root: Option<&Path>) -> Result<(), String> {
+    let plain = velarx_nri_core::policy::group_written(class)
+        && !class.starts_with('.')
+        && class
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !plain {
+        return Err(format!(
+            "the RDT class {class:?} is not the name of a group of resctrl: letters, digits, `.`, `_` and `-`"
+        ));
+    }
+    let Some(root) = root else {
+        return Err(format!(
+            "the RDT class {class:?} needs the resctrl file system, which is not mounted \
+             (the kernel needs a CPU with RDT and CONFIG_X86_CPU_RESCTRL; then `mount -t \
+             resctrl resctrl /sys/fs/resctrl`)"
+        ));
+    };
+    if !root.join(class).is_dir() {
+        return Err(format!(
+            "resctrl has no group {class:?}: the operator makes the groups of the classes"
+        ));
+    }
+    Ok(())
+}
+
 impl ContainerService {
     /// A `--workdir` the image lacked, at the start: podman looks at each
     /// start, so what was copied into the container since the create
@@ -635,6 +669,9 @@ impl ContainerService {
                 "--rdt-class needs the name of a class of service".into()
             ));
         }
+        if let Some(class) = &out.rdt_class {
+            rdt_available(class, velarx_runtime::resctrl::root().as_deref()).map_err(inv)?;
+        }
         out.rootfs_propagation = req
             .rootfs_propagation
             .as_deref()
@@ -898,5 +935,48 @@ mod text_file_tests {
                 .contains("/etc/shadow of the image is not a regular file"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod rdt_tests {
+    use super::*;
+
+    /// Without the resctrl file system the class is refused, naming it and
+    /// what the kernel needs; with it, the class is a group that is there.
+    #[test]
+    fn an_rdt_class_is_a_group_of_the_resctrl_file_system() {
+        let e = rdt_available("gold", None).unwrap_err();
+        assert!(
+            e.contains("\"gold\"") && e.contains("resctrl") && e.contains("CONFIG_X86_CPU_RESCTRL")
+        );
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["gold", "info", "mon_groups", ".hidden"] {
+            std::fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(root.path().join("schemata"), "").unwrap();
+        assert!(rdt_available("gold", Some(root.path())).is_ok());
+        // no group of that name
+        let e = rdt_available("silver", Some(root.path())).unwrap_err();
+        assert!(e.contains("has no group"), "{e}");
+        // a name that is a path: refused before any file is looked at
+        for bad in [
+            "../../../etc",
+            "..",
+            ".",
+            "",
+            "a/b",
+            "/etc",
+            ".hidden",
+            "schemata",
+            "info",
+            "mon_groups",
+            "gold\0",
+            "gold x",
+            &"a".repeat(300),
+        ] {
+            let e = rdt_available(bad, Some(root.path())).unwrap_err();
+            assert!(e.contains("not the name of a group"), "{bad:?}: {e}");
+        }
     }
 }

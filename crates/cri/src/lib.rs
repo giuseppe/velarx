@@ -19,6 +19,7 @@ pub mod api {
     tonic::include_proto!("runtime.v1");
 }
 
+pub mod blockio;
 pub mod engine;
 pub mod fuzzing;
 pub mod meta;

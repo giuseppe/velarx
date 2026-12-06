@@ -54,6 +54,8 @@ pub struct Cri<E: Engine> {
     /// A pod on the host network and its containers have no SELinux label
     /// (`--hostnetwork-disable-selinux`)
     pub(crate) hostnetwork_disable_selinux: bool,
+    /// The block IO classes of the node (`--blockio-config`)
+    pub(crate) blockio_classes: crate::blockio::Classes,
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
@@ -87,6 +89,7 @@ impl<E: Engine> Cri<E> {
             allowed_annotations: Vec::new(),
             absent_mount_sources_to_reject: Vec::new(),
             hostnetwork_disable_selinux: false,
+            blockio_classes: Default::default(),
             pod_cidr: Mutex::default(),
             handler_annotations: tokio::sync::OnceCell::new(),
             controllers: tokio::sync::OnceCell::new(),
@@ -147,6 +150,12 @@ impl<E: Engine> Cri<E> {
     /// when it is missing).
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
+        self
+    }
+
+    /// The block IO classes a pod or a container can name.
+    pub fn with_blockio_classes(mut self, classes: crate::blockio::Classes) -> Self {
+        self.blockio_classes = classes;
         self
     }
 

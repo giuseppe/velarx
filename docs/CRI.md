@@ -90,6 +90,22 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   infra container of a pod on the host network and the containers of the pod
   get `label=disable`, whatever SELinux options the kubelet sent.  CRI-O has
   it on by default; here it is off.
+* The classes of the node's resources.  The annotation
+  `io.kubernetes.cri.rdt-class` (of a container or of its pod; the
+  container's wins) puts the container in the group of the resctrl file system
+  of that name, which the operator makes (the engine's `rdt_class`: the
+  runtime joins the group, and makes it when it is not there); a host
+  without resctrl (the kernel needs a CPU with RDT and
+  `CONFIG_X86_CPU_RESCTRL`, then `mount -t resctrl resctrl /sys/fs/resctrl`)
+  refuses the container, saying so.  `io.kubernetes.cri.blockio-class` names
+  a class of `--blockio-config FILE` (CRI-O's `blockio_config_file`, in JSON:
+  `{"classes": {"slow": {"weight": 100, "devices": [{"path": "/dev/sda",
+  "weight": 50, "read_bps": 1048576, "write_bps": 0, "read_iops": 0,
+  "write_iops": 100}]}}}`, a limit left out is none): the container gets the
+  weights (`io.weight`) and the limits (`io.max`) of the class, besides those
+  the kubelet gave; without the file, or with another class, it is refused,
+  naming the option or the classes there are.  The `blockio_class` and
+  `rdt_class` of an NRI adjustment are still refused.
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;
@@ -391,14 +407,9 @@ tracker's gap analysis.
   system): the engine has one store, and the kubelet gets one file system for
   both, which is what it needs for eviction unless the node has two disks for
   them.
-* The seccomp notifier (`seccomp-notifier-action.crio.io`) and the RDT and
-  block IO classes of the node's configuration files
-  (`io.kubernetes.cri.rdt-class`, `io.kubernetes.cri.blockio-class`): a pod or
-  a container that sets one of these annotations is refused with
-  `Unimplemented`, naming the annotation, instead of running without what it
-  asked for.  The engine has no field for a class of resctrl or of the block IO
-  controller in a container request (RDT groups come through CDI devices or an
-  NRI plugin, the `blockio_class` of an NRI adjustment is refused), and no
+* The seccomp notifier (`seccomp-notifier-action.crio.io`): a pod or a
+  container that sets the annotation is refused with `Unimplemented`, naming
+  it, instead of running without what it asked for.  The engine has no
   listener of seccomp notifications to hand to a process of the node.
 
 ## exec, attach and port-forward

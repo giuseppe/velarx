@@ -29,6 +29,10 @@ async fn hold(
 /// short deadline (kubeadm reset's `crictl stopp`) gets its answer within it.
 const STOP_POD_TIMEOUT: u32 = 0;
 
+/// The annotation, of a container or of its pod, that names the RDT class
+/// of the container: a group of the resctrl file system.
+const RDT_ANNOTATION: &str = "io.kubernetes.cri.rdt-class";
+
 /// How the stats of containers are asked of the engine.
 #[derive(Clone, Copy)]
 enum Each {
@@ -753,6 +757,29 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let hugetlb = huge && self.has_controller("hugetlb").await?;
         let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
         keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
+        // (the annotation of the container, else of its pod)
+        let class_of = |key: &str| {
+            cfg.annotations
+                .get(key)
+                .or_else(|| sm.annotations.get(key))
+                .filter(|c| !c.is_empty())
+        };
+        if let Some(class) = class_of(crate::blockio::ANNOTATION) {
+            let limits = spec.resources.get_or_insert_with(Default::default);
+            self.blockio_classes
+                .apply(class, limits)
+                .map_err(|why| {
+                    if self.blockio_classes.is_empty() {
+                        Status::unimplemented(format!(
+                            "velarx: the annotation {}: {why} (the node has no block IO classes: --blockio-config)",
+                            crate::blockio::ANNOTATION
+                        ))
+                    } else {
+                        Status::invalid_argument(why)
+                    }
+                })?;
+        }
+        spec.rdt_class = class_of(RDT_ANNOTATION).cloned();
         if pod.host_network && self.hostnetwork_disable_selinux {
             spec.security_opts.retain(|o| !o.starts_with("label="));
             spec.security_opts.push("label=disable".into());

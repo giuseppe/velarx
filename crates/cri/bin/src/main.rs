@@ -89,6 +89,13 @@ struct Args {
     /// CRI-O do
     #[arg(long = "absent-mount-source-to-reject", value_name = "PATH")]
     absent_mount_sources_to_reject: Vec<PathBuf>,
+    /// A JSON file of block IO classes (CRI-O's `blockio_config_file`): a
+    /// container or a pod that names one with the annotation
+    /// `io.kubernetes.cri.blockio-class` gets its weights and its limits per
+    /// device (`{"classes": {"slow": {"weight": 100, "devices": [{"path":
+    /// "/dev/sda", "read_bps": 1048576}]}}}`); read at the start
+    #[arg(long, value_name = "FILE")]
+    blockio_config: Option<PathBuf>,
     /// A pod on the host network runs without an SELinux label (`label=disable`),
     /// its containers too (CRI-O's `hostnetwork_disable_selinux`, which is on
     /// there by default)
@@ -297,6 +304,11 @@ fn main() -> anyhow::Result<()> {
         }
         None => None,
     };
+    let blockio_classes = match &args.blockio_config {
+        Some(file) => velarx_cri::blockio::Classes::load(file)
+            .map_err(|e| anyhow::anyhow!("--blockio-config {e}"))?,
+        None => Default::default(),
+    };
     let sandbox_access = match &args.sandbox_image_auth_file {
         Some(file) => {
             let auths = velarx_registry::auth::AuthConfig::load_file(file)
@@ -414,6 +426,7 @@ fn main() -> anyhow::Result<()> {
                 .with_allowed_annotations(allowed_annotations)
                 .with_absent_mount_sources_to_reject(absent_mount_sources_to_reject)
                 .with_cni_status_grace_period(cni_grace);
+            cri = cri.with_blockio_classes(blockio_classes);
             if hostnetwork_disable_selinux {
                 cri = cri.with_hostnetwork_disable_selinux();
             }

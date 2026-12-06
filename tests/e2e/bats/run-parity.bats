@@ -224,9 +224,17 @@ err" "$(echo "$out" | sort -r)"
     out=$(sh_ container run --rm --blkio-weight-device /dev/sda "$IMAGE" true 2>&1)
     check_match "no weight" "invalid weight device" "$out"
 
-    sh_ container create --name rdt --rdt-class gold "$IMAGE" true > /dev/null
-    check "--rdt-class: the class of service is in the spec" "{'closID': 'gold'}" "$(spec_of rdt "d['linux']['intelRdt']")"
-    sh_ container rm rdt > /dev/null
+    if [ -d /sys/fs/resctrl/info ] && mkdir -p /sys/fs/resctrl/gold 2> /dev/null; then
+        sh_ container create --name rdt --rdt-class gold "$IMAGE" true > /dev/null
+        check "--rdt-class: the class of service is in the spec" "{'closID': 'gold'}" "$(spec_of rdt "d['linux']['intelRdt']")"
+        sh_ container rm rdt > /dev/null
+        rmdir /sys/fs/resctrl/gold
+    else
+        out=$(sh_ container create --name rdt --rdt-class gold "$IMAGE" true 2>&1)
+        check_match "--rdt-class: a host without resctrl says so" "resctrl file system, which is not mounted" "$out"
+    fi
+    out=$(sh_ container create --name rdtpath --rdt-class ../../../etc "$IMAGE" true 2>&1)
+    check_match "--rdt-class: a path is no class" "not the name of a group" "$out"
     sh_ container create --name rdt "$IMAGE" true > /dev/null
     check "and only there" "None" "$(spec_of rdt "d['linux'].get('intelRdt')")"
     sh_ container rm rdt > /dev/null

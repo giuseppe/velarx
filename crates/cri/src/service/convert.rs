@@ -83,23 +83,12 @@ fn unsupported(what: &str) -> Status {
 const RESERVED_ANNOTATIONS: [&str; 3] = ["run.oci.", "io.velarx.", "org.criu."];
 
 /// The annotations of CRI-O and containerd that ask for something the engine
-/// cannot give: a class of the resctrl (RDT) or of the block IO controller
-/// from the node's configuration files, and the seccomp notifier.  A pod that
-/// sets one is refused, not run without what it asked for.
-const UNSUPPORTED_ANNOTATIONS: [(&str, &str); 3] = [
-    (
-        "io.kubernetes.cri.rdt-class",
-        "RDT classes of the node's configuration (a class comes from an NRI plugin or a CDI device)",
-    ),
-    (
-        "io.kubernetes.cri.blockio-class",
-        "block IO classes of the node's configuration",
-    ),
-    (
-        "seccomp-notifier-action.crio.io",
-        "the seccomp notifier (a listener for the system calls of the container)",
-    ),
-];
+/// cannot give: the seccomp notifier.  A pod that sets one is refused, not
+/// run without what it asked for.
+const UNSUPPORTED_ANNOTATIONS: [(&str, &str); 1] = [(
+    "seccomp-notifier-action.crio.io",
+    "the seccomp notifier (a listener for the system calls of the container)",
+)];
 
 /// Refuse `annotations` (those of a pod or of a container) that ask for what
 /// [`UNSUPPORTED_ANNOTATIONS`] lists.
@@ -2777,22 +2766,17 @@ mod tests {
     /// read their own settings from.
     #[test]
     fn annotations_that_ask_for_what_the_engine_cannot_give_are_refused() {
-        for key in [
-            "io.kubernetes.cri.rdt-class",
-            "io.kubernetes.cri.blockio-class",
-            "seccomp-notifier-action.crio.io",
-        ] {
-            let e = container(|c| {
-                c.annotations.insert(key.into(), "stop".into());
-            })
-            .unwrap_err();
-            assert_eq!(e.code(), tonic::Code::Unimplemented, "{key}");
-            assert!(e.message().contains(key), "{}", e.message());
-            let mut pod = cri::PodSandboxConfig::default();
-            pod.annotations.insert(key.into(), "x".into());
-            let e = pod_create_of(&pod, "").map(|_| ()).unwrap_err();
-            assert_eq!(e.code(), tonic::Code::Unimplemented, "{key}");
-        }
+        let key = "seccomp-notifier-action.crio.io";
+        let e = container(|c| {
+            c.annotations.insert(key.into(), "stop".into());
+        })
+        .unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unimplemented, "{key}");
+        assert!(e.message().contains(key), "{}", e.message());
+        let mut pod = cri::PodSandboxConfig::default();
+        pod.annotations.insert(key.into(), "x".into());
+        let e = pod_create_of(&pod, "").map(|_| ()).unwrap_err();
+        assert_eq!(e.code(), tonic::Code::Unimplemented, "{key}");
     }
 
     #[test]

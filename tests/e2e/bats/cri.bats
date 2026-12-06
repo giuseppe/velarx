@@ -75,13 +75,17 @@ TOML
         printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$r"
     done > "$XDG_CONFIG_HOME/velarx/registries.conf"
     export VELARX_REGISTRIES_CONF=${VELARX_REGISTRIES_CONF:-$XDG_CONFIG_HOME/velarx/registries.conf}
+    # a block IO class on the device of the work directory (when it is one)
+    BLOCKDEV=$(findmnt -n -o MAJ:MIN -T "$WORKDIR" | tr -d ' ')
+    export BLOCKDEV
+    printf '{"classes": {"slow": {"weight": 100, "devices": [{"path": "/dev/block/%s", "read_bps": 10485760}]}}}\n' "$BLOCKDEV" > "$WORKDIR/blockio.json"
     METRICS_PORT=$(free_port)
     export METRICS_PORT
     # the engine of the test (root does not read $XDG_CONFIG_HOME: told); the
     # frontend talks to its socket and starts nothing
     e2e_start_daemon
     "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
-        --pinned-image "*/${IMAGE##*/}" --absent-mount-source-to-reject "$WORKDIR/rejected" --metrics-address "127.0.0.1:$METRICS_PORT" > "$WORKDIR/cri.log" 2>&1 3>&- &
+        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" > "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
     export CRI_PID
@@ -431,6 +435,52 @@ JSON
     check "an absent source of the list is refused" 1 $(( $? != 0 ? 1 : 0 ))
     check_match "naming the path" "rejected" "$(cat "$WORKDIR/crictl.err")"
     check "and is not made" no "$(test -e "$WORKDIR/rejected" && echo yes || echo no)"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
+@test "a block IO class of the node is the weight and the limits of the cgroup of a container" {
+    case "$BLOCKDEV" in 0:*) skip "the work directory is not on a block device" ;; esac
+    grep -q io /sys/fs/cgroup/cgroup.controllers || skip "no io controller"
+    cat > "$WORKDIR/bpod.json" <<JSON
+{"metadata": {"name": "blockio", "namespace": "default", "uid": "u6", "attempt": 0},
+ "log_directory": "$WORKDIR/logs", "annotations": {"io.kubernetes.cri.blockio-class": "slow"}}
+JSON
+    cc pull "$IMAGE" > /dev/null
+    pod=$(cc runp "$WORKDIR/bpod.json")
+    check "runp" 0 $?
+    echo "{\"metadata\": {\"name\": \"b\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"]}" > "$WORKDIR/b1.json"
+    ctr=$(cc create "$pod" "$WORKDIR/b1.json" "$WORKDIR/bpod.json")
+    check "a container of a pod with the class is made" 0 $?
+    cc start "$ctr" > /dev/null
+    check_match "its io.max has the limit of the class" "$BLOCKDEV rbps=10485760" "$(cc exec -s "$ctr" cat /sys/fs/cgroup/io.max)"
+    echo "{\"metadata\": {\"name\": \"c\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], \"annotations\": {\"io.kubernetes.cri.blockio-class\": \"nosuch\"}}" > "$WORKDIR/b2.json"
+    cc create "$pod" "$WORKDIR/b2.json" "$WORKDIR/bpod.json" > /dev/null
+    check "a class the node does not have is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "naming it and the classes there are" "nosuch.*slow" "$(cat "$WORKDIR/crictl.err")"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
+@test "an RDT class of a pod is a group of resctrl, and a host without resctrl refuses it" {
+    [ -d /sys/fs/resctrl/info ] && skip "resctrl is mounted here: the group is the operator's"
+    cat > "$WORKDIR/rpod2.json" <<JSON
+{"metadata": {"name": "rdt", "namespace": "default", "uid": "u7", "attempt": 0},
+ "log_directory": "$WORKDIR/logs", "annotations": {"io.kubernetes.cri.rdt-class": "gold"}}
+JSON
+    pod=$(cc runp "$WORKDIR/rpod2.json")
+    check "runp" 0 $?
+    echo "{\"metadata\": {\"name\": \"r\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"]}" > "$WORKDIR/r4.json"
+    cc create "$pod" "$WORKDIR/r4.json" "$WORKDIR/rpod2.json" > /dev/null
+    check "the class is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "saying what the host lacks" "resctrl file system, which is not mounted" "$(cat "$WORKDIR/crictl.err")"
+    sed 's/"gold"/"..\/..\/..\/etc"/' "$WORKDIR/rpod2.json" > "$WORKDIR/rpod3.json"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    pod=$(cc runp "$WORKDIR/rpod3.json")
+    cc create "$pod" "$WORKDIR/r4.json" "$WORKDIR/rpod3.json" > /dev/null
+    check "a class that is a path is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "as one the node does not allow" "is not one the node allows" "$(cat "$WORKDIR/crictl.err")"
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
 }
