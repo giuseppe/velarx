@@ -186,6 +186,22 @@ impl World {
             "groups are held for no pull\n{log}"
         );
 
+        // nothing is left to fetch for a layer that is past fetching: every
+        // group that names it is done (so a pull whose layers are stored
+        // has nothing left to fetch, and its image is committed then)
+        for l in c1.layers.iter().filter(|l| l.state != LayerState::Fetching) {
+            for g in c1.groups.iter().filter(|g| g.needed_by.contains(&l.id)) {
+                assert_eq!(
+                    g.state,
+                    GroupState::Done,
+                    "the layer {} is {:?} and its group {} is not done\n{log}",
+                    l.id,
+                    l.state,
+                    g.id
+                );
+            }
+        }
+
         // what the caller is told of is held, or forgotten once
         let (mut layers, mut groups) = (Vec::new(), Vec::new());
         if let Event::Prepared {
@@ -338,13 +354,20 @@ impl World {
                 }
                 _ => {}
             }
-            // an image is committed after its layers
+            // an image is committed after its layers, and so after every
+            // group of the table of contents of each: all were fetched
             if let Action::CommitImage(p) = *action {
                 for l in &self.lacks[&p] {
                     assert!(
                         self.stored.contains(l),
                         "the image of {p} is committed before the layer {l}\n{log}"
                     );
+                    for g in &self.named[l] {
+                        assert!(
+                            self.fetched.contains(g),
+                            "the image of {p} is committed before the group {g} of {l}\n{log}"
+                        );
+                    }
                 }
             }
             self.perform(*action);
@@ -631,8 +654,9 @@ fn the_rules_hold_in_the_states_a_few_events_reach() {
 
 /// The same, further: every state there is when a failure ends a pull,
 /// and those ten events reach when it is tried again (the waits make
-/// them too many to see all).  Ten minutes, 8 million states:
-/// `cargo test --release -p velarx-lazy-core -- --ignored`.
+/// them too many to see all).  About 2.5 minutes, 1.2 million
+/// states without retries and 1.7 million with them, to depth ten:
+/// `cargo test -p velarx-lazy-core -- --ignored`.
 #[test]
 #[ignore]
 fn the_rules_hold_in_every_state_of_a_small_world() {

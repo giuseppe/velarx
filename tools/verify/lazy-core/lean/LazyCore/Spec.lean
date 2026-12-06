@@ -71,6 +71,16 @@
 --   a wait) are only tested, and so are the window of fetches and the places of the completers
 --   over a whole step: they are claimed of `advance`, and of `add` and `leave`, only (`let_go`
 --   hands the groups in flight of a pull to another, over its window).
+--   Completeness ("a pull is complete only if nothing is left to fetch") is checked by the walk,
+--   not by a claim about the whole `step`.  The walk checks at every step, in the exhaustive run
+--   too, that a layer that is no longer `Fetching` has no group of its own that is not `Done`,
+--   and that `CommitImage` is asked only when every group of the table of contents of each layer
+--   of the pull was fetched; the completion tests of velarx-core (tests/integration/
+--   completer_tests.rs) and of the end to end suite check that the files of a completed pull are
+--   those of a full one.  What is proved are the two halves (`AnImageIsCommittedAfterItsLayers`:
+--   every layer the pull lacks is `Stored`; `ALayerIsCommittedAfterItsGroups`: when a layer is
+--   committed its groups are `Done`).  The three claims of `advance`, `add` and `leave` above
+--   are not claimed of the whole `step`.
 --
 --   Not claimed at all: memory exhaustion (an allocation that fails aborts the process); the
 --   counters `next_pull` and `next_group` of the shell (`u32` in the completer, crates/core/src/
