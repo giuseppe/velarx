@@ -274,7 +274,7 @@ fn dropin_files(dir: &Path, path: &Path) -> Result<Vec<PathBuf>> {
     Ok(found.into_values().collect())
 }
 
-/// The file NAME, then its drop-ins (see [`dropin_files`]), each after a
+/// The file NAME, then its drop-ins (the files of `NAME.d`), each after a
 /// line `# PATH`.
 pub fn print(kind: Kind, name: &str) -> Result<String> {
     let path = kind.file(name)?;
@@ -451,113 +451,123 @@ pub fn install(kind: Kind, paths: &[PathBuf], replace: bool, reload: bool) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    // the directory is an environment variable: one test at a time
-    static ENV: Mutex<()> = Mutex::new(());
-
+    // the directory is an environment variable: a test that uses it runs
+    // in a child (`in_child`) and calls this there
     fn with_dir(f: impl FnOnce(&Path)) {
-        let _lock = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
+        // child-only
         std::env::set_var("QUADLET_UNIT_DIRS", dir.path());
         f(dir.path());
     }
 
     #[test]
     fn print_shows_the_file_then_its_dropins() {
-        with_dir(|dir| {
-            fs::write(dir.join("web.container"), "[Container]\nImage=x").unwrap();
-            fs::create_dir(dir.join("web.container.d")).unwrap();
-            fs::write(dir.join("web.container.d/b.conf"), "B\n").unwrap();
-            fs::write(dir.join("web.container.d/a.conf"), "A\n").unwrap();
-            fs::write(dir.join("web.container.d/skip.txt"), "no\n").unwrap();
-            let text = print(Kind::System, "web.container").unwrap();
-            let at = |f: &str| text.find(&format!("# {}", dir.join(f).display())).unwrap();
-            assert!(at("web.container") < at("web.container.d/a.conf"));
-            assert!(at("web.container.d/a.conf") < at("web.container.d/b.conf"));
-            assert!(!text.contains("skip.txt"));
-            assert!(text.contains("Image=x\n# "), "{text}");
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                fs::write(dir.join("web.container"), "[Container]\nImage=x").unwrap();
+                fs::create_dir(dir.join("web.container.d")).unwrap();
+                fs::write(dir.join("web.container.d/b.conf"), "B\n").unwrap();
+                fs::write(dir.join("web.container.d/a.conf"), "A\n").unwrap();
+                fs::write(dir.join("web.container.d/skip.txt"), "no\n").unwrap();
+                let text = print(Kind::System, "web.container").unwrap();
+                let at = |f: &str| text.find(&format!("# {}", dir.join(f).display())).unwrap();
+                assert!(at("web.container") < at("web.container.d/a.conf"));
+                assert!(at("web.container.d/a.conf") < at("web.container.d/b.conf"));
+                assert!(!text.contains("skip.txt"));
+                assert!(text.contains("Image=x\n# "), "{text}");
+            })
         });
     }
 
     #[test]
     fn names_outside_the_directory_are_refused() {
-        with_dir(|_| {
-            for name in ["../web.container", "/etc/web.container", "web.txt", ""] {
-                assert!(print(Kind::System, name).is_err(), "{name}");
-                assert!(
-                    rm(Kind::System, &[name.into()], true, false).is_err(),
-                    "{name}"
-                );
-            }
+        velarx_base::testing::in_child(|| {
+            with_dir(|_| {
+                for name in ["../web.container", "/etc/web.container", "web.txt", ""] {
+                    assert!(print(Kind::System, name).is_err(), "{name}");
+                    assert!(
+                        rm(Kind::System, &[name.into()], true, false).is_err(),
+                        "{name}"
+                    );
+                }
+            })
         });
     }
 
     #[test]
     fn install_refuses_an_existing_file_without_replace() {
-        with_dir(|dir| {
-            let src = tempfile::tempdir().unwrap();
-            let new = src.path().join("web.container");
-            fs::write(&new, "new").unwrap();
-            fs::write(dir.join("web.container"), "old").unwrap();
-            assert!(install(Kind::System, &[new], false, false).is_err());
-            assert_eq!(fs::read(dir.join("web.container")).unwrap(), b"old");
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                let src = tempfile::tempdir().unwrap();
+                let new = src.path().join("web.container");
+                fs::write(&new, "new").unwrap();
+                fs::write(dir.join("web.container"), "old").unwrap();
+                assert!(install(Kind::System, &[new], false, false).is_err());
+                assert_eq!(fs::read(dir.join("web.container")).unwrap(), b"old");
+            })
         });
     }
 
     #[test]
     fn rm_removes_the_file_and_its_dropins() {
-        with_dir(|dir| {
-            fs::write(dir.join("web.container"), "x").unwrap();
-            fs::create_dir(dir.join("web.container.d")).unwrap();
-            fs::write(dir.join("web.container.d/a.conf"), "x").unwrap();
-            rm(Kind::System, &["web.container".into()], false, false).unwrap();
-            assert!(!dir.join("web.container").exists());
-            assert!(!dir.join("web.container.d").exists());
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                fs::write(dir.join("web.container"), "x").unwrap();
+                fs::create_dir(dir.join("web.container.d")).unwrap();
+                fs::write(dir.join("web.container.d/a.conf"), "x").unwrap();
+                rm(Kind::System, &["web.container".into()], false, false).unwrap();
+                assert!(!dir.join("web.container").exists());
+                assert!(!dir.join("web.container.d").exists());
+            })
         });
     }
 
     #[test]
     fn print_merges_type_wide_and_prefix_dropins() {
-        with_dir(|dir| {
-            fs::write(dir.join("foo-bar.container"), "F\n").unwrap();
-            for (d, f, c) in [
-                ("container.d", "10.conf", "type10"),
-                ("container.d", "20.conf", "type20"),
-                ("foo-.container.d", "20.conf", "prefix20"),
-                ("foo-bar.container.d", "05.conf", "own05"),
-                ("other-.container.d", "30.conf", "other30"),
-            ] {
-                fs::create_dir_all(dir.join(d)).unwrap();
-                fs::write(dir.join(d).join(f), format!("{c}\n")).unwrap();
-            }
-            let text = print(Kind::System, "foo-bar.container").unwrap();
-            let order: Vec<_> = ["own05", "type10", "prefix20"]
-                .iter()
-                .map(|c| text.find(c).unwrap())
-                .collect();
-            assert!(
-                order.windows(2).all(|w| w[0] < w[1]) || order[0] > order[1],
-                "{text}"
-            );
-            // sorted by file name: 05, 10, 20 (the more specific 20)
-            assert!(order[0] < order[1] && order[1] < order[2], "{text}");
-            assert!(
-                !text.contains("type20") && !text.contains("other30"),
-                "{text}"
-            );
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                fs::write(dir.join("foo-bar.container"), "F\n").unwrap();
+                for (d, f, c) in [
+                    ("container.d", "10.conf", "type10"),
+                    ("container.d", "20.conf", "type20"),
+                    ("foo-.container.d", "20.conf", "prefix20"),
+                    ("foo-bar.container.d", "05.conf", "own05"),
+                    ("other-.container.d", "30.conf", "other30"),
+                ] {
+                    fs::create_dir_all(dir.join(d)).unwrap();
+                    fs::write(dir.join(d).join(f), format!("{c}\n")).unwrap();
+                }
+                let text = print(Kind::System, "foo-bar.container").unwrap();
+                let order: Vec<_> = ["own05", "type10", "prefix20"]
+                    .iter()
+                    .map(|c| text.find(c).unwrap())
+                    .collect();
+                assert!(
+                    order.windows(2).all(|w| w[0] < w[1]) || order[0] > order[1],
+                    "{text}"
+                );
+                // sorted by file name: 05, 10, 20 (the more specific 20)
+                assert!(order[0] < order[1] && order[1] < order[2], "{text}");
+                assert!(
+                    !text.contains("type20") && !text.contains("other30"),
+                    "{text}"
+                );
+            })
         });
     }
 
     #[test]
     fn rm_leaves_the_shared_dropin_directories() {
-        with_dir(|dir| {
-            fs::write(dir.join("foo-bar.container"), "x").unwrap();
-            fs::create_dir(dir.join("container.d")).unwrap();
-            fs::create_dir(dir.join("foo-.container.d")).unwrap();
-            rm(Kind::System, &["foo-bar.container".into()], false, false).unwrap();
-            assert!(dir.join("container.d").is_dir());
-            assert!(dir.join("foo-.container.d").is_dir());
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                fs::write(dir.join("foo-bar.container"), "x").unwrap();
+                fs::create_dir(dir.join("container.d")).unwrap();
+                fs::create_dir(dir.join("foo-.container.d")).unwrap();
+                rm(Kind::System, &["foo-bar.container".into()], false, false).unwrap();
+                assert!(dir.join("container.d").is_dir());
+                assert!(dir.join("foo-.container.d").is_dir());
+            })
         });
     }
 
@@ -569,77 +579,87 @@ mod tests {
 
     #[test]
     fn install_replace_of_a_link_to_the_file_keeps_it() {
-        with_dir(|dir| {
-            let file = volume(dir, "data.volume");
-            let other = tempfile::tempdir().unwrap();
-            let sym = other.path().join("data.volume");
-            std::os::unix::fs::symlink(&file, &sym).unwrap();
-            let hard_dir = tempfile::tempdir().unwrap();
-            let hard = hard_dir.path().join("data.volume");
-            fs::hard_link(&file, &hard).unwrap();
-            for src in [sym, hard, file.clone()] {
-                install(Kind::System, &[src], true, false).unwrap();
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                let file = volume(dir, "data.volume");
+                let other = tempfile::tempdir().unwrap();
+                let sym = other.path().join("data.volume");
+                std::os::unix::fs::symlink(&file, &sym).unwrap();
+                let hard_dir = tempfile::tempdir().unwrap();
+                let hard = hard_dir.path().join("data.volume");
+                fs::hard_link(&file, &hard).unwrap();
+                for src in [sym, hard, file.clone()] {
+                    install(Kind::System, &[src], true, false).unwrap();
+                    assert_eq!(fs::read(&file).unwrap(), b"[Volume]\n");
+                }
+                // a relative path of the directory itself
+                let cwd = std::env::current_dir().unwrap();
+                // child-only
+                std::env::set_current_dir(dir).unwrap();
+                let done = install(Kind::System, &["./data.volume".into()], true, false);
+                // child-only
+                std::env::set_current_dir(cwd).unwrap();
+                done.unwrap();
                 assert_eq!(fs::read(&file).unwrap(), b"[Volume]\n");
-            }
-            // a relative path of the directory itself
-            let cwd = std::env::current_dir().unwrap();
-            std::env::set_current_dir(dir).unwrap();
-            let done = install(Kind::System, &["./data.volume".into()], true, false);
-            std::env::set_current_dir(cwd).unwrap();
-            done.unwrap();
-            assert_eq!(fs::read(&file).unwrap(), b"[Volume]\n");
+            })
         });
     }
 
     #[test]
     fn install_does_not_write_through_a_link() {
-        with_dir(|dir| {
-            let elsewhere = tempfile::tempdir().unwrap();
-            let real = elsewhere.path().join("real");
-            fs::write(&real, "keep").unwrap();
-            std::os::unix::fs::symlink(&real, dir.join("data.volume")).unwrap();
-            let src = tempfile::tempdir().unwrap();
-            let new = volume(src.path(), "data.volume");
-            assert!(install(Kind::System, &[new], true, false).is_err());
-            assert_eq!(fs::read(&real).unwrap(), b"keep");
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                let elsewhere = tempfile::tempdir().unwrap();
+                let real = elsewhere.path().join("real");
+                fs::write(&real, "keep").unwrap();
+                std::os::unix::fs::symlink(&real, dir.join("data.volume")).unwrap();
+                let src = tempfile::tempdir().unwrap();
+                let new = volume(src.path(), "data.volume");
+                assert!(install(Kind::System, &[new], true, false).is_err());
+                assert_eq!(fs::read(&real).unwrap(), b"keep");
+            })
         });
     }
 
     #[test]
     fn install_with_supporting_files_needs_a_quadlet_file() {
-        with_dir(|dir| {
-            let src = tempfile::tempdir().unwrap();
-            let yaml = src.path().join("pod.yaml");
-            fs::write(&yaml, "kind: Pod\n").unwrap();
-            assert!(install(Kind::System, std::slice::from_ref(&yaml), false, false).is_err());
-            assert!(!dir.join("pod.yaml").exists());
-            let vol = volume(src.path(), "data.volume");
-            let dropins = src.path().join("data.volume.d");
-            fs::create_dir(&dropins).unwrap();
-            fs::write(dropins.join("a.conf"), "[Volume]\n").unwrap();
-            install(Kind::System, &[vol, yaml, dropins], false, false).unwrap();
-            assert!(dir.join("pod.yaml").is_file());
-            assert!(dir.join("data.volume.d/a.conf").is_file());
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                let src = tempfile::tempdir().unwrap();
+                let yaml = src.path().join("pod.yaml");
+                fs::write(&yaml, "kind: Pod\n").unwrap();
+                assert!(install(Kind::System, std::slice::from_ref(&yaml), false, false).is_err());
+                assert!(!dir.join("pod.yaml").exists());
+                let vol = volume(src.path(), "data.volume");
+                let dropins = src.path().join("data.volume.d");
+                fs::create_dir(&dropins).unwrap();
+                fs::write(dropins.join("a.conf"), "[Volume]\n").unwrap();
+                install(Kind::System, &[vol, yaml, dropins], false, false).unwrap();
+                assert!(dir.join("pod.yaml").is_file());
+                assert!(dir.join("data.volume.d/a.conf").is_file());
+            })
         });
     }
 
     #[test]
     fn install_undoes_a_partial_copy_in_reverse() {
-        with_dir(|dir| {
-            let src = tempfile::tempdir().unwrap();
-            let first = src.path().join("a");
-            fs::create_dir(&first).unwrap();
-            let one = volume(&first, "w.volume");
-            let two = src.path().join("w.volume.d");
-            fs::create_dir(&two).unwrap();
-            fs::write(two.join("a.conf"), "x").unwrap();
-            // the second w.volume of the call exists by then: --replace is
-            // not given, so the call stops half way
-            let second = src.path().join("b");
-            fs::create_dir(&second).unwrap();
-            let again = volume(&second, "w.volume");
-            assert!(install(Kind::System, &[one, two, again], false, false).is_err());
-            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        velarx_base::testing::in_child(|| {
+            with_dir(|dir| {
+                let src = tempfile::tempdir().unwrap();
+                let first = src.path().join("a");
+                fs::create_dir(&first).unwrap();
+                let one = volume(&first, "w.volume");
+                let two = src.path().join("w.volume.d");
+                fs::create_dir(&two).unwrap();
+                fs::write(two.join("a.conf"), "x").unwrap();
+                // the second w.volume of the call exists by then: --replace is
+                // not given, so the call stops half way
+                let second = src.path().join("b");
+                fs::create_dir(&second).unwrap();
+                let again = volume(&second, "w.volume");
+                assert!(install(Kind::System, &[one, two, again], false, false).is_err());
+                assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+            })
         });
     }
 }
