@@ -2,7 +2,7 @@
 //! What the engine tells of the networks of containers: their setups, their
 //! interfaces, the CNI status.
 
-use super::plan::remote_subnet;
+use super::plan::{remote_subnet, remote_subnet6};
 use super::*;
 use velarx_db::network_ext::AttachmentRow;
 
@@ -208,6 +208,7 @@ impl ContainerNetworks {
     async fn remote_interface(&self, row: &AttachmentRow, spec: &NetSpec) -> Option<Interface> {
         let net = self.db.get_network(&row.network_id).await.ok()?;
         let (subnet, gateway) = remote_subnet(&net).ok().flatten()?;
+        let v6 = remote_subnet6(&net).ok().flatten();
         let asked = spec.remote.iter().find(|r| r.network == net.name)?;
         Some(Interface {
             network: net.name,
@@ -218,9 +219,9 @@ impl ContainerNetworks {
             gateway,
             mac: asked.options.mac.map(|m| m.to_string()).unwrap_or_default(),
             aliases: row.aliases.clone(),
-            ip6: None,
-            prefix6: 0,
-            gateway6: None,
+            ip6: row.ip6,
+            prefix6: v6.map_or(0, |(s, _)| s.prefix),
+            gateway6: v6.map(|(_, g)| g),
             no_gateway: false,
         })
     }

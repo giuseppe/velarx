@@ -427,6 +427,55 @@ pub(super) fn remote_subnet(row: &NetworkRecord) -> NetworkResult<Option<(Subnet
     Ok(Some((subnet, gateway)))
 }
 
+/// The IPv6 subnet and gateway of a network of a driver that is a process of
+/// its own, when the engine gives its addresses too (a dual-stack network).
+pub(super) fn remote_subnet6(row: &NetworkRecord) -> NetworkResult<Option<(Subnet6, Ipv6Addr)>> {
+    let Some(s) = row.subnet6.as_deref().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let unreadable = || {
+        NetworkError::InvalidConfig(format!(
+            "invalid IPv6 subnet or gateway of the network `{}`",
+            row.name
+        ))
+    };
+    let subnet = Subnet6::parse(s).ok_or_else(unreadable)?;
+    let gateway = match row.gateway6.as_deref().filter(|g| !g.is_empty()) {
+        Some(g) => g.parse().map_err(|_| unreadable())?,
+        None => subnet.first_host(),
+    };
+    Ok(Some((subnet, gateway)))
+}
+
+/// A static IPv6 address asked for on a network whose IPv6 subnet and
+/// gateway are GIVEN (none: the network has no IPv6 subnet), as
+/// [`check_static_ip6`].
+pub(super) fn check_remote_ip6(
+    row: &NetworkRecord,
+    given: Option<(Subnet6, Ipv6Addr)>,
+    ip: Ipv6Addr,
+) -> NetworkResult<()> {
+    let Some((subnet, gateway)) = given else {
+        return Err(NetworkError::InvalidConfig(format!(
+            "the network `{}` has no IPv6 subnet",
+            row.name
+        )));
+    };
+    if !subnet.contains(ip) {
+        return Err(NetworkError::InvalidConfig(format!(
+            "requested static ip {ip} not in any subnet on network {}",
+            row.name
+        )));
+    }
+    if !subnet.is_host(ip) || ip == gateway {
+        return Err(NetworkError::InvalidConfig(format!(
+            "the address `{ip}` is not usable in the network `{}`",
+            row.name
+        )));
+    }
+    Ok(())
+}
+
 /// A static address asked for on a network whose subnet and gateway are
 /// SUBNET: as [`check_static_ip`].
 pub(super) fn check_remote_ip(
@@ -453,7 +502,9 @@ pub(super) fn check_remote_ip(
 /// process of its own: the whole subnet but the gateway.
 pub(super) fn remote_choice(
     (subnet, gateway): (Subnet, Ipv4Addr),
+    v6: Option<(Subnet6, Ipv6Addr)>,
     requested: Option<Ipv4Addr>,
+    requested6: Option<Ipv6Addr>,
 ) -> IpChoice {
     let (first, last) = span_v4(
         subnet.network().into(),
@@ -467,7 +518,15 @@ pub(super) fn remote_choice(
         first: Ipv4Addr::from(first as u32),
         last: Ipv4Addr::from(last as u32),
         excluded: vec![gateway],
-        v6: None,
+        v6: v6.map(|(subnet, gateway)| {
+            let (first, last) = span_v6(subnet.network(), subnet.prefix);
+            Ip6Choice {
+                requested: requested6,
+                first: Ipv6Addr::from(first),
+                last: Ipv6Addr::from(last),
+                excluded: vec![gateway],
+            }
+        }),
     }
 }
 
@@ -709,6 +768,8 @@ impl ContainerNetworks {
         let mut options = Vec::new();
         let mut names = Vec::new();
         let mut remote = Vec::new();
+        // (a network of a driver on a socket that has an IPv6 subnet)
+        let mut remote_v6 = false;
         if mode == Some(NetworkDriver::Bridge) {
             for (name, o) in bridges {
                 if let Some((mut r, row)) = self.remote_network(&name).await? {
@@ -726,10 +787,11 @@ impl ContainerNetworks {
                         if let Some(ip) = o.ip {
                             check_remote_ip(&row, given, ip)?;
                         }
-                        if o.ip6.is_some() {
-                            return bad(&format!("the network `{}` has no IPv6 subnet", row.name));
+                        if let Some(ip) = o.ip6 {
+                            check_remote_ip6(&row, remote_subnet6(&row)?, ip)?;
                         }
                     }
+                    remote_v6 |= remote_subnet6(&row)?.is_some();
                     r.options = RemoteOptions {
                         aliases: o.aliases,
                         ip: o.ip,
@@ -865,7 +927,7 @@ impl ContainerNetworks {
                         vec![DNS_SEARCH.to_string()]
                     },
                     keep_host_servers: dns.is_empty(),
-                    ipv6: nets.iter().any(|n| n.subnet6.is_some()),
+                    ipv6: remote_v6 || nets.iter().any(|n| n.subnet6.is_some()),
                     nameservers: match dns.is_empty() {
                         false => dns,
                         // Rootless: the loopback of the host is the forwarder
@@ -897,6 +959,7 @@ impl ContainerNetworks {
             // `container:`, `ns:`, `cni:` and the rest: the host's resolvers.
             _ => EtcInfo {
                 keep_host_servers: true,
+                ipv6: remote_v6,
                 ..EtcInfo::default()
             },
         };
@@ -1030,32 +1093,31 @@ impl ContainerNetworks {
             let Some(given) = remote_subnet(&row)? else {
                 continue;
             };
-            let (ip, _) = self
+            let (ip, ip6) = self
                 .db
                 .net_attach_by(
                     id,
                     &row.id,
                     (p.nets.len() + i) as u32,
                     &r.options.aliases,
-                    remote_choice(given, r.options.ip),
+                    remote_choice(given, remote_subnet6(&row)?, r.options.ip, r.options.ip6),
                     Some(&r.driver),
                 )
                 .await
                 .map_err(|e| remote_attach_error(&row.name, e))?;
             r.options.ip = Some(ip);
-            remote_ips.push((i, ip));
+            r.options.ip6 = ip6;
+            remote_ips.push((i, ip, ip6));
         }
         let spec = serde_json::to_string(&planned)
             .map_err(|e| NetworkError::InvalidConfig(e.to_string()))?;
         self.db.net_set_container_spec(id, &spec).await?;
         let mut first = Vec::new();
         if p.nets.is_empty() {
-            first.extend(
-                remote_ips
-                    .iter()
-                    .find(|(i, _)| *i == 0)
-                    .map(|(_, ip)| IpAddr::V4(*ip)),
-            );
+            if let Some((_, ip, ip6)) = remote_ips.iter().find(|(i, ..)| *i == 0) {
+                first.push(IpAddr::V4(*ip));
+                first.extend(ip6.map(IpAddr::V6));
+            }
         }
         for (idx, (n, o)) in p.nets.iter().zip(&p.options).enumerate() {
             let mut aliases = p.aliases.clone();

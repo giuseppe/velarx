@@ -3,8 +3,8 @@
 //! running container.
 
 use super::plan::{
-    check_remote_ip, check_static_ip, check_static_ip6, free_ifname, remote_attach_error,
-    remote_choice, remote_subnet,
+    check_remote_ip, check_remote_ip6, check_static_ip, check_static_ip6, free_ifname,
+    remote_attach_error, remote_choice, remote_subnet, remote_subnet6,
 };
 use super::*;
 use velarx_db::NetworkRecord;
@@ -359,15 +359,13 @@ impl ContainerNetworks {
         }
         // (the engine gives the address when the network has a subnet)
         let given = remote_subnet(row)?;
+        let given6 = remote_subnet6(row)?;
         if let Some(given) = given {
             if let Some(ip) = r.options.ip {
                 check_remote_ip(row, given, ip)?;
             }
-            if r.options.ip6.is_some() {
-                return Err(NetworkError::InvalidConfig(format!(
-                    "the network `{}` has no IPv6 subnet",
-                    row.name
-                )));
+            if let Some(ip) = r.options.ip6 {
+                check_remote_ip6(row, given6, ip)?;
             }
             let idx = self
                 .db
@@ -377,19 +375,20 @@ impl ContainerNetworks {
                 .map(|a| a.idx + 1)
                 .max()
                 .unwrap_or(0);
-            let (ip, _) = self
+            let (ip, ip6) = self
                 .db
                 .net_attach_by(
                     id,
                     &row.id,
                     idx,
                     &r.options.aliases,
-                    remote_choice(given, r.options.ip),
+                    remote_choice(given, given6, r.options.ip, r.options.ip6),
                     Some(&r.driver),
                 )
                 .await
                 .map_err(|e| remote_attach_error(&row.name, e))?;
             r.options.ip = Some(ip);
+            r.options.ip6 = ip6;
         }
         let own_row = given.is_some().then_some(row.id.as_str());
         // (a container that runs: the engine names the interface, as it

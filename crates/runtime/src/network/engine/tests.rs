@@ -766,6 +766,7 @@ async fn a_network_of_a_driver_with_a_subnet_has_addresses_of_the_engine() {
         async move { nets.plan(&req).await }
     };
     let first = plan("web", "snet").await.unwrap();
+    assert!(!first.etc.ipv6);
     let ips = nets.commit("c1", &first).await.unwrap();
     assert_eq!(ips, ["10.77.0.2".parse::<IpAddr>().unwrap()]);
     let stored = nets.spec("c1").await.unwrap().unwrap();
@@ -836,6 +837,119 @@ async fn a_network_of_a_driver_with_a_subnet_has_addresses_of_the_engine() {
         .unwrap()
         .is_empty());
     assert!(nets.spec("c3").await.unwrap().unwrap().remote.is_empty());
+}
+
+/// A network of a driver on a socket with an IPv4 and an IPv6 subnet has
+/// both addresses from the engine: the plan and the attachment carry them,
+/// the interface lists the IPv6 one, a taken, foreign or gateway IPv6
+/// address is refused, and `connect` gives one too.
+#[tokio::test]
+async fn a_dual_stack_network_of_a_driver_has_both_addresses_of_the_engine() {
+    let dir = tempfile::tempdir().unwrap();
+    let (nets, _seen) = engine_with_a_driver_of(dir.path(), Default::default(), true).await;
+    let nid = "f4".repeat(32);
+    nets.db
+        .insert_network(&NetworkRecord {
+            id: nid.clone(),
+            name: "dnet".into(),
+            driver: "fake".into(),
+            subnet: Some("10.78.0.0/29".into()),
+            gateway: Some("10.78.0.1".into()),
+            options: None,
+            created_at: "now".into(),
+            subnet6: Some("fd00:78::/124".into()),
+            gateway6: Some("fd00:78::1".into()),
+        })
+        .await
+        .unwrap();
+    nets.db
+        .conn()
+        .call(|c| {
+            c.execute_batch(
+                "INSERT INTO containers (id, image_id, config, created_at) VALUES ('c2','i','{}','now'), ('c3','i','{}','now'), ('c4','i','{}','now');",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let plan = |name: &str, network: &str| {
+        let req = NetRequest {
+            name: name.into(),
+            networks: vec![network.into()],
+            ..Default::default()
+        };
+        let nets = &nets;
+        async move { nets.plan(&req).await }
+    };
+    let first = plan("web", "dnet").await.unwrap();
+    // (a container on this network alone has the IPv6 name servers of the
+    // host too)
+    assert!(first.etc.ipv6);
+    let ips = nets.commit("c1", &first).await.unwrap();
+    assert_eq!(
+        ips,
+        [
+            "10.78.0.2".parse::<IpAddr>().unwrap(),
+            "fd00:78::2".parse::<IpAddr>().unwrap()
+        ]
+    );
+    let stored = nets.spec("c1").await.unwrap().unwrap();
+    assert_eq!(
+        stored.remote[0].options.ip6,
+        Some("fd00:78::2".parse().unwrap())
+    );
+    let at = nets.remote("c1", &stored).unwrap().pop().unwrap().1;
+    assert_eq!(at.ip6, Some("fd00:78::2".parse().unwrap()));
+    let ifaces = nets.interfaces("c1").await.unwrap();
+    assert_eq!(
+        (ifaces[0].ip6, ifaces[0].prefix6, ifaces[0].gateway6),
+        (
+            Some("fd00:78::2".parse().unwrap()),
+            124,
+            Some("fd00:78::1".parse().unwrap())
+        )
+    );
+    // another container: the next address of each family
+    let second = plan("db", "dnet").await.unwrap();
+    assert_eq!(
+        nets.commit("c2", &second).await.unwrap(),
+        [
+            "10.78.0.3".parse::<IpAddr>().unwrap(),
+            "fd00:78::3".parse::<IpAddr>().unwrap()
+        ]
+    );
+    let taken = plan("x", "dnet:ip6=fd00:78::2").await.unwrap();
+    let e = nets.commit("c3", &taken).await.unwrap_err().to_string();
+    assert!(e.contains("already used"), "{e}");
+    for ip in ["fd00:78::1", "fd00:99::2"] {
+        let e = plan("x", &format!("dnet:ip6={ip}")).await.unwrap_err();
+        assert!(
+            e.to_string().contains("static ip") || e.to_string().contains("not usable"),
+            "{e}"
+        );
+    }
+    let wanted = plan("x", "dnet:ip6=fd00:78::6").await.unwrap();
+    assert_eq!(
+        nets.commit("c3", &wanted).await.unwrap()[1],
+        "fd00:78::6".parse::<IpAddr>().unwrap()
+    );
+    nets.db.net_detach("c3", &nid).await.unwrap();
+
+    // connect, with an address asked and with none
+    nets.store_spec("c3", &NetSpec::default()).await.unwrap();
+    let request =
+        ConnectRequest::parse(("c3", "late"), None, Some("fd00:78::5"), None, &[]).unwrap();
+    nets.connect("dnet", &request).await.unwrap();
+    let rows = nets.db.net_attachments_of_container("c3").await.unwrap();
+    assert_eq!(rows[0].ip6, Some("fd00:78::5".parse().unwrap()));
+    assert_eq!(
+        nets.spec("c3").await.unwrap().unwrap().remote[0]
+            .options
+            .ip6,
+        rows[0].ip6
+    );
+    let bad = ConnectRequest::parse(("c4", "db"), None, Some("fd00:78::1"), None, &[]).unwrap();
+    assert!(nets.connect("dnet", &bad).await.is_err());
 }
 
 /// The interface the engine names for a network of a driver on a socket

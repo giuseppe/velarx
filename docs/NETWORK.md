@@ -60,7 +60,7 @@ by its driver and opaque to the engine.
 | `ports` | the published ports go to the attachment, which publishes them | a `-p` on that network is refused, naming it |
 | `shareable` | an attachment can stay in a pooled namespace for the next container (`io.velarx.shareableNetworkNamespace`) | such a container is refused on that network |
 | `live` | a container that was created is attached and detached (`network connect`, `network disconnect`) | refused, naming the network |
-| `ipam` | it attaches with the address, the MAC address and the interface name the attachment carries, and a network of it may have a subnet (the engine gives the addresses) | `network create --subnet` is refused, and a request for an address or a MAC address is its error |
+| `ipam` | it attaches with the addresses (`ip` and, on a dual-stack network, `ip6`), the MAC address and the interface name the attachment carries, and a network of it may have a subnet (the engine gives the addresses) | `network create --subnet` is refused, and a request for an address or a MAC address is its error |
 
 A refusal answers an explicit request only.
 
@@ -106,9 +106,27 @@ engine reads those rows as the driver's; the bridge setup and the pool leave
 them out, and so does the bridge `network disconnect` where it counts the
 networks left).  `network rm` of a network in use is refused as for a bridge
 network, and `network rm -f` detaches the containers on it (the driver is told
-for those that run) and removes their rows.  The subnet is IPv4 alone; it may
+for those that run) and removes their rows.  The subnet is IPv4; it may
 not overlap another network's, a bridge network's or another such network's,
 and a bridge network made without a subnet does not pick it.
+
+Such a network may be dual-stack, as a bridge network is: with an IPv6
+subnet (`--subnet fd00::/64`, and `--gateway`, the first address of it by
+default) beside the IPv4 one, or with `--ipv6`, which picks a random unique
+local /64.  The engine then gives an IPv6 address too (`ip6` of the
+attachment, the `ip6` column of `network_attachments`), the next after the
+last one given and never the gateway, or the one a container asks for
+(`--network NET:ip6=...` or `--ip6`, `network connect --ip6`) when it is
+free and inside the subnet; without an IPv6 subnet that request is refused.
+The IPv6 subnet may not overlap another network's, a bridge network's or
+another such network's, and a bridge network made without one does not pick
+it.  An IPv6 subnet alone gets an IPv4 one picked as a
+bridge network's is (a network that is IPv6 only is not made: the engine
+addresses both families); `--ipv6` or a gateway without any subnet is
+refused, as a network without a subnet is addressed by the driver.  A driver
+without the word `ipam` is refused every subnet.  The attachment has no
+prefix or gateway field, for IPv6 as for IPv4: the driver applies the `ip`
+and `ip6` it is given with the prefix and gateway of its own network.
 
 The columns are those of a database made by this version: a database made
 before has no `remote` column and gets none (there is no migration).

@@ -129,6 +129,24 @@ fn remote_subnets(rows: &[NetworkRecord]) -> Vec<(String, Subnet)> {
         .collect()
 }
 
+/// The IPv6 subnets (network name, subnet) of the networks among ROWS that
+/// a driver on a socket attaches and the engine gives the addresses of.
+fn remote_subnets6(rows: &[NetworkRecord]) -> Vec<(String, Subnet6)> {
+    rows.iter()
+        .filter(|r| NetworkDriver::from_name(&r.driver).is_none())
+        .filter_map(|r| Some((r.name.clone(), Subnet6::parse(r.subnet6.as_deref()?)?)))
+        .collect()
+}
+
+/// The IPv6 subnets of DEFS and of the networks of drivers on a socket
+/// among ROWS: what a new IPv6 subnet may not overlap.
+fn subnets6_in_use(defs: &[NetworkDef], rows: &[NetworkRecord]) -> Vec<(String, Subnet6)> {
+    defs.iter()
+        .filter_map(|d| Some((d.name.clone(), d.subnet6?)))
+        .chain(remote_subnets6(rows))
+        .collect()
+}
+
 /// The subnets of DEFS and of the networks of drivers on a socket among
 /// ROWS: what a new subnet may not overlap.
 fn subnets_in_use(defs: &[NetworkDef], rows: &[NetworkRecord]) -> Vec<(String, Subnet)> {
@@ -153,26 +171,41 @@ fn no_network_in_the_way(
             return Ok(());
         };
         let mut others: Vec<(String, Subnet)> = remote;
+        let mut defs = Vec::new();
         for r in rows {
-            others.extend(
-                NetworkDef::from_record(r)
-                    .map_err(|e| e.to_string())?
-                    .map(|d| (d.name, d.subnet)),
-            );
+            defs.extend(NetworkDef::from_record(r).map_err(|e| e.to_string())?);
         }
-        others.push((builtin.name, builtin.subnet));
-        return match others.iter().find(|(_, s)| s.overlaps(&subnet)) {
-            Some((name, _)) => Err(format!(
+        defs.push(builtin);
+        others.extend(defs.iter().map(|d| (d.name.clone(), d.subnet)));
+        if let Some((name, _)) = others.iter().find(|(_, s)| s.overlaps(&subnet)) {
+            return Err(format!(
                 "the subnet `{subnet}` overlaps with the network `{name}`"
-            )),
-            None => Ok(()),
-        };
+            ));
+        }
+        if let Some((_, subnet6)) = remote_subnets6(std::slice::from_ref(new)).pop() {
+            if let Some((name, _)) = subnets6_in_use(&defs, rows)
+                .iter()
+                .find(|(_, s)| s.overlaps(&subnet6))
+            {
+                return Err(format!(
+                    "the subnet `{subnet6}` overlaps with the network `{name}`"
+                ));
+            }
+        }
+        return Ok(());
     };
     if let Some((name, _)) = remote.iter().find(|(_, s)| s.overlaps(&def.subnet)) {
         return Err(format!(
             "the subnet `{}` overlaps with the network `{name}`",
             def.subnet
         ));
+    }
+    if let Some(b) = def.subnet6 {
+        if let Some((name, _)) = remote_subnets6(rows).iter().find(|(_, s)| s.overlaps(&b)) {
+            return Err(format!(
+                "the subnet `{b}` overlaps with the network `{name}`"
+            ));
+        }
     }
     let mut others = Vec::new();
     for r in rows {
@@ -513,11 +546,19 @@ impl NetworkService {
             req.subnet6 = req.subnet.take();
             req.gateway6 = req.gateway.take();
         }
+        // (an empty word is none given)
+        req.subnet6 = req.subnet6.take().filter(|s| !s.is_empty());
+        req.gateway6 = req.gateway6.take().filter(|g| !g.is_empty());
         let driver = NetworkDriver::from_name(&req.driver);
-        if driver != Some(NetworkDriver::Bridge)
+        // (a driver on a socket whose network has a subnet gives the
+        // addresses of the IPv6 one too)
+        if driver.is_some_and(|d| d != NetworkDriver::Bridge)
             && (req.subnet6.is_some() || req.gateway6.is_some())
         {
-            return Err(bad("an IPv6 subnet needs the bridge driver"));
+            return Err(bad(
+                "an IPv6 subnet needs the bridge driver or a driver of the configuration \
+                 (a macvlan, host or none network has none)",
+            ));
         }
         match driver {
             Some(NetworkDriver::Bridge) => {
@@ -526,23 +567,7 @@ impl NetworkService {
                     Some(s) => {
                         Subnet::parse(s).ok_or_else(|| bad(format!("invalid IPv4 subnet `{s}`")))?
                     }
-                    None => {
-                        // The first /24 that neither a network nor the
-                        // host uses.
-                        let mut used: Vec<Subnet> = subnets_in_use(&defs, existing)
-                            .into_iter()
-                            .map(|(_, s)| s)
-                            .collect();
-                        loop {
-                            let s = free_subnet(&used, &self.config.subnet_pools)
-                                .ok_or_else(|| bad("cannot find a free subnet"))?;
-                            match self.engine.check_host(None, &s).await {
-                                Ok(()) => break s,
-                                Err(NetworkError::InvalidConfig(_)) => used.push(s),
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
+                    None => self.pick_subnet(&defs, existing).await?,
                 };
                 let gateway = free_subnet_gateway(
                     &subnets_in_use(&defs, existing),
@@ -564,7 +589,9 @@ impl NetworkService {
                 }
                 // Never an interface of the host, never its addresses.
                 self.engine.check_host(Some(&bridge), &subnet).await?;
-                let v6 = self.ipv6_subnet(&req, &defs).await?;
+                let v6 = self
+                    .ipv6_subnet(&req, &subnets6_in_use(&defs, existing))
+                    .await?;
                 req.options.remove("ipv6");
                 req.subnet = Some(subnet.to_string());
                 req.gateway = Some(gateway.to_string());
@@ -630,37 +657,67 @@ impl NetworkService {
                         req.driver
                     )));
                 }
-                match req.subnet.as_deref().filter(|s| !s.is_empty()) {
-                    Some(s) => {
-                        if !self.engine.remote_words(&req.driver, &req.name).await?.ipam {
-                            return Err(bad(format!(
-                                "the network driver `{}` gives its own addresses (it has not the \
-                                 word `ipam`): a network of it has no subnet",
-                                req.driver
-                            )));
-                        }
-                        let subnet = Subnet::parse(s)
-                            .ok_or_else(|| bad(format!("invalid IPv4 subnet `{s}`")))?;
-                        let gateway = match req.gateway.as_deref().filter(|g| !g.is_empty()) {
-                            Some(g) => g
-                                .parse::<Ipv4Addr>()
-                                .ok()
-                                .filter(|g| subnet.is_host(*g))
-                                .ok_or_else(|| {
-                                    bad(format!("invalid gateway `{g}` for the subnet `{subnet}`"))
-                                })?,
-                            None => subnet.first_host(),
-                        };
-                        req.subnet = Some(subnet.to_string());
-                        req.gateway = Some(gateway.to_string());
+                let v6_asked = req.subnet6.is_some()
+                    || req.gateway6.is_some()
+                    || req.options.get("ipv6").is_some_and(|v| v == "true");
+                match req.options.get("ipv6").map(String::as_str) {
+                    None | Some("true" | "false") => {}
+                    Some(v) => {
+                        return Err(bad(format!("invalid value `{v}` of the option `ipv6`")))
                     }
-                    None if req.gateway.as_deref().is_some_and(|g| !g.is_empty()) => {
+                }
+                let asked = req.subnet.clone().filter(|s| !s.is_empty());
+                // (the engine gives the addresses of a network that has a
+                // subnet, IPv4 or IPv6)
+                if (asked.is_some() || v6_asked)
+                    && !self.engine.remote_words(&req.driver, &req.name).await?.ipam
+                {
+                    return Err(bad(format!(
+                        "the network driver `{}` gives its own addresses (it has not the \
+                         word `ipam`): a network of it has no subnet",
+                        req.driver
+                    )));
+                }
+                if asked.is_none() && !v6_asked {
+                    if req.gateway.as_deref().is_some_and(|g| !g.is_empty()) {
                         return Err(bad("a gateway needs a subnet"));
                     }
-                    None => {
-                        req.subnet = None;
-                        req.gateway = None;
-                    }
+                    req.options.remove("ipv6");
+                    req.subnet = None;
+                    req.gateway = None;
+                } else {
+                    let defs = network_defs(existing, builtin)?;
+                    let subnet = match asked {
+                        Some(s) => Subnet::parse(&s)
+                            .ok_or_else(|| bad(format!("invalid IPv4 subnet `{s}`")))?,
+                        // An IPv6 subnet alone: the IPv4 one is picked as a
+                        // bridge network's is.
+                        None if req.subnet6.is_some() => self.pick_subnet(&defs, existing).await?,
+                        None => {
+                            return Err(bad(
+                                "the options `ipv6` and `gateway6` of a network of a driver \
+                                 need a subnet: without one the driver gives the addresses",
+                            ))
+                        }
+                    };
+                    let gateway = match req.gateway.as_deref().filter(|g| !g.is_empty()) {
+                        Some(g) => g
+                            .parse::<Ipv4Addr>()
+                            .ok()
+                            .filter(|g| subnet.is_host(*g))
+                            .ok_or_else(|| {
+                                bad(format!("invalid gateway `{g}` for the subnet `{subnet}`"))
+                            })?,
+                        None => subnet.first_host(),
+                    };
+                    let v6 = self
+                        .ipv6_subnet(&req, &subnets6_in_use(&defs, existing))
+                        .await?;
+                    req.options.remove("ipv6");
+                    req.subnet = Some(subnet.to_string());
+                    req.gateway = Some(gateway.to_string());
+                    req.subnet6 = v6.map(|(s, _)| s.to_string());
+                    req.gateway6 = v6.map(|(_, g)| g.to_string());
                 }
                 if !req.routes.is_empty() {
                     return Err(bad("the network option `route` needs the bridge driver"));
@@ -682,12 +739,33 @@ impl NetworkService {
         })
     }
 
+    /// The first /24 that neither a network nor the host uses.
+    async fn pick_subnet(
+        &self,
+        defs: &[NetworkDef],
+        existing: &[NetworkRecord],
+    ) -> NetworkResult<Subnet> {
+        let mut used: Vec<Subnet> = subnets_in_use(defs, existing)
+            .into_iter()
+            .map(|(_, s)| s)
+            .collect();
+        loop {
+            let s = free_subnet(&used, &self.config.subnet_pools)
+                .ok_or_else(|| bad("cannot find a free subnet"))?;
+            match self.engine.check_host(None, &s).await {
+                Ok(()) => break Ok(s),
+                Err(NetworkError::InvalidConfig(_)) => used.push(s),
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// The IPv6 subnet and gateway of a bridge network: the one asked for,
     /// a random unique local /64 with the `ipv6` option alone, else none.
     async fn ipv6_subnet(
         &self,
         req: &CreateNetworkRequest,
-        defs: &[NetworkDef],
+        used: &[(String, Subnet6)],
     ) -> NetworkResult<Option<(Subnet6, Ipv6Addr)>> {
         let asked = req.subnet6.as_deref().filter(|s| !s.is_empty());
         let wanted = asked.is_some() || req.options.get("ipv6").is_some_and(|v| v == "true");
@@ -701,13 +779,9 @@ impl NetworkService {
             Some(s) => {
                 let s6 =
                     Subnet6::parse(s).ok_or_else(|| bad(format!("invalid IPv6 subnet `{s}`")))?;
-                if let Some(o) = defs
-                    .iter()
-                    .find(|d| d.subnet6.is_some_and(|d6| d6.overlaps(&s6)))
-                {
+                if let Some((name, _)) = used.iter().find(|(_, u)| u.overlaps(&s6)) {
                     return Err(NetworkError::AlreadyExists(format!(
-                        "the subnet `{s6}` overlaps with the network `{}`",
-                        o.name
+                        "the subnet `{s6}` overlaps with the network `{name}`"
                     )));
                 }
                 self.engine.check_host6(&s6).await?;
@@ -717,9 +791,7 @@ impl NetworkService {
                 let mut tries = 0;
                 loop {
                     let s6 = Subnet6::random_ula().map_err(NetworkError::Io)?;
-                    let free = defs
-                        .iter()
-                        .all(|d| !d.subnet6.is_some_and(|d6| d6.overlaps(&s6)));
+                    let free = used.iter().all(|(_, u)| !u.overlaps(&s6));
                     if free {
                         match self.engine.check_host6(&s6).await {
                             Ok(()) => break s6,
@@ -1318,6 +1390,170 @@ mod driver_tests {
             .unwrap_err();
         assert!(e.to_string().contains("word `ipam`"), "{e}");
         svc.create(req("plain", None)).await.unwrap();
+    }
+
+    /// A network of a driver with the word `ipam` is made dual-stack by an
+    /// IPv6 subnet (and its gateway) or by the option `ipv6` (a unique local
+    /// /64 is picked), as a bridge network is; the IPv6 subnet may not
+    /// overlap another network's, an IPv6 subnet alone gets an IPv4 one
+    /// picked as a bridge network's is, an empty word is none given, and a
+    /// driver that gives its own addresses is refused it.
+    #[tokio::test]
+    async fn a_network_of_a_driver_can_be_dual_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sockets = std::collections::BTreeMap::new();
+        for (name, ipam) in [("fake", true), ("plain", false)] {
+            let socket = dir.path().join(format!("{name}.sock"));
+            velarx_netkernel::remote::testing::serve(
+                &socket,
+                Box::new(Fixed(velarx_netkernel::driver::Words {
+                    ipam,
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+            sockets.insert(name.to_string(), socket);
+        }
+        let (_dir, db, mut svc, _engine) = service_with(sockets.clone()).await;
+        svc.config.driver = sockets
+            .iter()
+            .map(|(name, socket)| velarx_config::NetworkDriverConfig {
+                name: name.clone(),
+                socket: socket.clone(),
+            })
+            .collect();
+        let req = |name: &str, driver: &str| CreateNetworkRequest {
+            name: name.into(),
+            driver: driver.into(),
+            subnet: Some("10.213.53.0/24".into()),
+            gateway: None,
+            subnet6: None,
+            gateway6: None,
+            options: HashMap::new(),
+            routes: vec![],
+        };
+        let mut asks = req("d1", "fake");
+        asks.subnet6 = Some("fd00:213::/64".into());
+        asks.gateway6 = Some("fd00:213::5".into());
+        let id = svc.create(asks).await.unwrap();
+        let r = db.get_network(&id).await.unwrap();
+        assert_eq!(
+            (r.subnet6.as_deref(), r.gateway6.as_deref()),
+            (Some("fd00:213::/64"), Some("fd00:213::5"))
+        );
+        // the option `ipv6` alone: a unique local /64 is picked
+        let mut asks = req("d2", "fake");
+        asks.subnet = Some("10.213.54.0/24".into());
+        asks.options.insert("ipv6".into(), "true".into());
+        let id = svc.create(asks).await.unwrap();
+        let r = db.get_network(&id).await.unwrap();
+        assert!(
+            r.subnet6.as_deref().is_some_and(|s| s.starts_with("fd")),
+            "{r:?}"
+        );
+        assert!(!r.options.unwrap().contains("ipv6"));
+        // not over another network's
+        let mut asks = req("d3", "fake");
+        asks.subnet = Some("10.213.55.0/24".into());
+        asks.subnet6 = Some("fd00:213::/80".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(
+            e.to_string().contains("overlaps with the network `d1`"),
+            "{e}"
+        );
+        // and a bridge network may not take it
+        let mut asks = req("b1", "bridge");
+        asks.subnet = Some("10.213.56.0/24".into());
+        asks.subnet6 = Some("fd00:213::/64".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(
+            e.to_string().contains("overlaps with the network `d1`"),
+            "{e}"
+        );
+        // an IPv6 subnet alone: the IPv4 one is picked
+        let mut asks = req("d4", "fake");
+        asks.subnet = Some("fd00:214::/64".into());
+        let id = svc.create(asks).await.unwrap();
+        let r = db.get_network(&id).await.unwrap();
+        assert_eq!(r.subnet6.as_deref(), Some("fd00:214::/64"));
+        assert!(r.subnet.is_some_and(|s| s.ends_with("/24")));
+        // an empty IPv6 subnet and gateway are none given
+        let mut asks = req("d5", "fake");
+        asks.subnet = Some("10.213.58.0/24".into());
+        asks.subnet6 = Some(String::new());
+        asks.gateway6 = Some(String::new());
+        let id = svc.create(asks).await.unwrap();
+        assert!(db.get_network(&id).await.unwrap().subnet6.is_none());
+        let mut asks = req("d5b", "fake");
+        asks.subnet = None;
+        asks.subnet6 = Some(String::new());
+        asks.gateway6 = Some(String::new());
+        let id = svc.create(asks).await.unwrap();
+        let r = db.get_network(&id).await.unwrap();
+        assert!(r.subnet.is_none() && r.subnet6.is_none());
+        // ... and `ipv6` alone, without any subnet, needs one
+        let mut asks = req("d6", "fake");
+        asks.subnet = None;
+        asks.options.insert("ipv6".into(), "true".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(e.to_string().contains("need a subnet"), "{e}");
+        // a gateway without a subnet and a bad value
+        let mut asks = req("d7", "fake");
+        asks.subnet = Some("10.213.57.0/24".into());
+        asks.gateway6 = Some("fd00:214::1".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(e.to_string().contains("needs an IPv6 subnet"), "{e}");
+        let mut asks = req("d7", "fake");
+        asks.options.insert("ipv6".into(), "yes".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(e.to_string().contains("invalid value"), "{e}");
+        // a driver that gives its own addresses has no IPv6 subnet either
+        let mut asks = req("p1", "plain");
+        asks.subnet = None;
+        asks.options.insert("ipv6".into(), "true".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(e.to_string().contains("word `ipam`"), "{e}");
+        let mut asks = req("p1", "plain");
+        asks.subnet6 = Some("fd00:215::/64".into());
+        let e = svc.create(asks).await.unwrap_err();
+        assert!(e.to_string().contains("word `ipam`"), "{e}");
+    }
+
+    /// The IPv6 subnet of a network of a driver on a socket is in the way of
+    /// a bridge network's IPv6 subnet and of another such network's, and
+    /// theirs of it.
+    #[test]
+    fn the_ipv6_subnet_of_a_remote_network_is_in_the_way_both_ways() {
+        let builtin = NetworkDef::builtin(&velarx_config::BridgeConfig::default()).unwrap();
+        let remote = |name: &str, subnet: &str, subnet6: &str| NetworkRecord {
+            driver: "fake".into(),
+            subnet6: Some(subnet6.into()),
+            ..row(name, subnet, None)
+        };
+        let ovl = remote("r", "10.213.52.0/24", "fd00:52::/64");
+        let e = no_network_in_the_way(
+            &remote("s", "10.213.53.0/24", "fd00:52::/96"),
+            std::slice::from_ref(&ovl),
+            builtin.clone(),
+        )
+        .unwrap_err();
+        assert!(e.contains("overlaps with the network `r`"), "{e}");
+        let bridge6 = NetworkRecord {
+            subnet6: Some("fd00:52::/96".into()),
+            gateway6: Some("fd00:52::1".into()),
+            ..row("b", "10.9.0.0/24", None)
+        };
+        let e = no_network_in_the_way(&bridge6, std::slice::from_ref(&ovl), builtin.clone())
+            .unwrap_err();
+        assert!(e.contains("overlaps with the network `r`"), "{e}");
+        let e = no_network_in_the_way(&ovl, &[bridge6], builtin.clone()).unwrap_err();
+        assert!(e.contains("overlaps with the network `b`"), "{e}");
+        assert!(no_network_in_the_way(
+            &remote("s", "10.213.53.0/24", "fd00:53::/64"),
+            std::slice::from_ref(&ovl),
+            builtin
+        )
+        .is_ok());
     }
 
     fn row(name: &str, subnet: &str, options: Option<&str>) -> NetworkRecord {
