@@ -90,39 +90,6 @@ impl Prepared {
     }
 }
 
-/// The volumes `config` mounts that no other container uses and that were
-/// made for it, with the directory of their own the volume service made.
-fn anonymous_volumes(
-    a: &impl Access,
-    plan: &SettlePlan,
-    config: &ContainerConfig,
-) -> DbResult<Vec<(String, String, Option<PathBuf>)>> {
-    let mut out = Vec::new();
-    for name in config.mounts.iter().filter_map(|m| m.volume.as_deref()) {
-        let owned = name.to_string();
-        let found = match a.call(move |c| velarx_db::volumes::get(c, &owned)) {
-            Ok(v) => v,
-            Err(DbError::NotFound(_)) => continue,
-            Err(e) => return Err(e),
-        };
-        if !found.anonymous() {
-            continue;
-        }
-        let used = used_by_others(a, &plan.id, name, &found.mountpoint)?;
-        velarx_lock_core::traced!(saw_volume(|s| {
-            s.row = Some(true);
-            s.users = Some(used);
-        }));
-        if !matches!(verdict(true, used), Verdict::Go) {
-            continue;
-        }
-        let dir = plan.removal.volumes_dir.join(name);
-        let own = (Path::new(&found.mountpoint) == dir.join("_data")).then_some(dir);
-        out.push((name.to_string(), found.mountpoint, own));
-    }
-    Ok(out)
-}
-
 /// Whether a container other than `me` mounts the volume `name`
 /// (`mountpoint`): a configuration that cannot be read may, so the volume
 /// stays.
@@ -195,16 +162,43 @@ pub fn prepare(a: &impl Access, plan: &SettlePlan, with_volumes: bool) -> Settle
     })))
 }
 
-/// The anonymous volumes of `config` that go (the lock of the volumes is
-/// held exclusive): unmounted, their directories moved away and their rows
-/// deleted.  Returns what is left to delete.
+/// The anonymous volumes of `config` that no other container uses and that
+/// were made for it, taken away (the lock of the volumes is held exclusive,
+/// once for all of them: the program of a removal goes on to the next name
+/// with the lock it holds): each is unmounted, its directory moved away and
+/// its row deleted.  Returns what is left to delete.
 fn take_away(
     a: &impl Access,
     plan: &SettlePlan,
     config: &ContainerConfig,
 ) -> DbResult<Vec<PathBuf>> {
     let mut left = Vec::new();
-    for (name, mountpoint, own) in anonymous_volumes(a, plan, config)? {
+    let mut asked = false;
+    for name in config.mounts.iter().filter_map(|m| m.volume.as_deref()) {
+        let owned = name.to_string();
+        let found = match a.call(move |c| velarx_db::volumes::get(c, &owned)) {
+            Ok(v) => v,
+            Err(DbError::NotFound(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if !found.anonymous() {
+            continue;
+        }
+        let used = used_by_others(a, &plan.id, name, &found.mountpoint)?;
+        if asked {
+            velarx_lock_core::traced!(next_volume());
+        }
+        asked = true;
+        velarx_lock_core::traced!(saw_volume(|s| {
+            s.row = Some(true);
+            s.users = Some(used);
+        }));
+        if !matches!(verdict(true, used), Verdict::Go) {
+            continue;
+        }
+        let dir = plan.removal.volumes_dir.join(name);
+        let own = (Path::new(&found.mountpoint) == dir.join("_data")).then_some(dir);
+        let (name, mountpoint) = (name.to_string(), found.mountpoint);
         mounts::detach_mounts_below(Path::new(&mountpoint));
         let parent = plan.removal.volumes_dir.clone();
         let dir = own.clone();
@@ -256,6 +250,9 @@ pub fn files(r: &super::RemovalPlan, volumes: &[PathBuf]) -> io::Result<()> {
     note(remove_tree(&r.bundle));
     for v in volumes {
         note(remove_tree(v));
+    }
+    // (the data of every volume that went is the one step of the program)
+    if !volumes.is_empty() {
         velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::DeleteTree));
     }
     if let Some(public) = r.public_rootfs.as_deref() {
@@ -724,36 +721,47 @@ mod tests {
     /// The anonymous volume of the container, as the row and the directory
     /// the volume service made.
     fn anonymous_volume(f: &Fixture) {
+        anonymous_volumes(f, &["anon"]);
+    }
+
+    /// The anonymous volumes `names` of the container, each as the row and
+    /// the directory the volume service made.
+    fn anonymous_volumes(f: &Fixture, names: &[&str]) {
+        let dir = &f.plan.removal.volumes_dir;
         let config = ContainerConfig {
             id: "c1".into(),
-            mounts: vec![crate::container::MountConfig {
-                source: f
-                    .plan
-                    .removal
-                    .volumes_dir
-                    .join("anon/_data")
-                    .display()
-                    .to_string(),
-                target: "/d".into(),
-                volume: Some("anon".into()),
-                ..Default::default()
-            }],
+            mounts: names
+                .iter()
+                .map(|name| crate::container::MountConfig {
+                    source: dir.join(name).join("_data").display().to_string(),
+                    target: format!("/{name}"),
+                    volume: Some(name.to_string()),
+                    ..Default::default()
+                })
+                .collect(),
             ..Default::default()
         };
-        let data = f.plan.removal.volumes_dir.join("anon/_data");
-        std::fs::create_dir_all(&data).unwrap();
-        std::fs::write(data.join("file"), b"x").unwrap();
-        let mountpoint = data.display().to_string();
+        for name in names {
+            let data = dir.join(name).join("_data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("file"), b"x").unwrap();
+            let (name, mountpoint) = (name.to_string(), data.display().to_string());
+            f.store
+                .call(move |c| {
+                    c.execute(
+                        r#"INSERT INTO volumes (name, driver, mountpoint, labels, options, created_at, scope, state)
+                             VALUES (?1, '"local"', ?2, '{}', '{}', 't', 'local', '{"anonymous":true}')"#,
+                        [name, mountpoint],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
         f.store
             .call(move |c| {
                 c.execute(
                     "UPDATE containers SET config = ?1",
                     [serde_json::to_string(&config).unwrap()],
-                )?;
-                c.execute(
-                    r#"INSERT INTO volumes (name, driver, mountpoint, labels, options, created_at, scope, state)
-                         VALUES ('anon', '"local"', ?1, '{}', '{}', 't', 'local', '{"anonymous":true}')"#,
-                    [mountpoint],
                 )?;
                 Ok(())
             })
@@ -854,6 +862,60 @@ mod tests {
             Pc::Done,
             "{collection:?}"
         );
+    }
+
+    /// A container with three anonymous volumes, one of them used by another
+    /// container: the lock of the volumes is taken once, held from the check
+    /// of the first volume to the delete of the row of the last, and the
+    /// record goes on from one name to the next (`Next`), as the program of a
+    /// settle does; the volume another container uses stays.
+    #[test]
+    fn a_settle_of_several_volumes_holds_one_lock_for_every_name() {
+        use velarx_lock_core::trace::{replay, start_record, take_record, Entry, Line, Volume};
+        use velarx_lock_core::volume::{Op, Pc};
+        let f = fixture(false);
+        anonymous_volumes(&f, &["a1", "a2", "a3"]);
+        let other = ContainerConfig {
+            id: "c2".into(),
+            mounts: vec![crate::container::MountConfig {
+                source: "x".into(),
+                target: "/d".into(),
+                volume: Some("a2".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let other = serde_json::to_string(&other).unwrap();
+        f.store
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO containers (id, image_id, config, created_at) VALUES ('c2','img',?1,'now')",
+                    [other],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        start_record();
+        let prepared = go(&f);
+        assert_eq!(prepared.volumes().len(), 2);
+        assert!(finish(&f.store, &f.plan, prepared, None).removed);
+        let record = take_record();
+        assert_eq!(
+            replay::<Volume>(Pc::SettleStart, &record).unwrap().pc,
+            Pc::Done,
+            "{record:?}"
+        );
+        let nexts = record
+            .iter()
+            .filter(|e| matches!(e, Entry::Volume(Line::Next)))
+            .count();
+        assert_eq!(nexts, 2, "{record:?}");
+        let moves = record
+            .iter()
+            .filter(|e| **e == Entry::Volume(Line::Did(Op::MoveAway)))
+            .count();
+        assert_eq!(moves, 2);
+        assert_eq!(rows(&f, "SELECT count(*) FROM volumes"), 1);
     }
 
     /// The removal of a container, with its files, its row and with `--rmi`

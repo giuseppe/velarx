@@ -21,13 +21,15 @@ use std::fmt::Debug;
 use velarx_tree_core as tree;
 
 /// One line of a record: what the shell saw of the world (`S`: the parts of
-/// an observation it looked at), a step it took, or the start of a new run
-/// of the program (a shell that tries again).
+/// an observation it looked at), a step it took, the start of a new run
+/// of the program (a shell that tries again), or the go-on of an actor that
+/// holds its locks from one name to the next (`Protocol::next_name`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Line<S, P> {
     Saw(S),
     Did(P),
     Again,
+    Next,
 }
 
 /// A line of the record of one of the protocols.
@@ -161,6 +163,10 @@ pub fn did_volume(op: volume::Op) {
 pub fn again_volume() {
     note(Entry::Volume(Line::Again));
 }
+/// The actor goes on to the next volume name with the locks it holds.
+pub fn next_volume() {
+    note(Entry::Volume(Line::Next));
+}
 pub fn saw_start(set: impl FnOnce(&mut StartSeen)) {
     let mut seen = StartSeen::default();
     set(&mut seen);
@@ -244,10 +250,19 @@ pub trait Protocol {
     /// goes between two steps is all of it.
     fn then(seen: Self::Seen, later: Self::Seen) -> Self::Seen;
     fn line(e: &Entry) -> Option<Line<Self::Seen, Self::Op>>;
+    /// Where an actor at `pc` that has done with a name goes on to the next
+    /// one holding its locks: None for a program that has no such move.
+    fn next_name(_pc: Self::Pc) -> Option<Self::Pc> {
+        None
+    }
 }
 
 macro_rules! protocol {
     ($name:ident, $m:ident, $variant:ident, $seen:ident, $probes:expr, |$n:ident| $probe:expr) => {
+        protocol!($name, $m, $variant, $seen, $probes, |$n| $probe, next_name: |_pc| None);
+    };
+    ($name:ident, $m:ident, $variant:ident, $seen:ident, $probes:expr, |$n:ident| $probe:expr,
+     next_name: |$pc:ident| $next:expr) => {
         #[derive(Debug, PartialEq)]
         pub struct $name;
         impl Protocol for $name {
@@ -276,6 +291,9 @@ macro_rules! protocol {
                     _ => None,
                 }
             }
+            fn next_name($pc: $m::Pc) -> Option<$m::Pc> {
+                $next
+            }
         }
     };
 }
@@ -284,6 +302,9 @@ protocol!(Volume, volume, Volume, VolumeSeen, 8, |n| volume::Obs {
     row: n & 1 != 0,
     dir: n & 2 != 0,
     users: n & 4 != 0
+}, next_name: |pc| match pc {
+    volume::Pc::RemoveRowGone(s) | volume::Pc::RemoveRefused(s) => Some(volume::Pc::RemoveCheck(s)),
+    _ => None,
 });
 protocol!(Start, start, Start, StartSeen, 6, |n| start::Obs {
     row: [start::Row::Absent, start::Row::Created, start::Row::Other][(n % 3) as usize],
@@ -335,6 +356,8 @@ pub enum Mismatch<P: Protocol> {
     Over { did: P::Op },
     /// The program decides at `pc` on what the shell never said it saw.
     Unseen { pc: P::Pc },
+    /// The shell went on to the next name, and the program at `pc` does not.
+    NoNext { pc: P::Pc },
 }
 
 /// Where the program is when a record ends.
@@ -372,6 +395,19 @@ pub fn replay<P: Protocol>(start: P::Pc, record: &[Entry]) -> Result<Replayed<P>
         match line {
             Line::Again => (pc, seen) = (start, P::Seen::default()),
             Line::Saw(s) => seen = P::then(seen, s),
+            // (the steps that do nothing of this name are taken, then the
+            // program goes on to the check of the next one)
+            Line::Next => {
+                loop {
+                    let (op, next) = next_step::<P>(pc, seen)?;
+                    if op != P::NOP || next == pc {
+                        break;
+                    }
+                    pc = next;
+                }
+                let next = P::next_name(pc).ok_or(Mismatch::NoNext { pc })?;
+                (pc, seen) = (next, P::Seen::default());
+            }
             Line::Did(did) => loop {
                 let (op, next) = next_step::<P>(pc, seen)?;
                 if op == P::NOP {
@@ -432,6 +468,49 @@ mod tests {
     fn a_take_away_in_the_order_of_the_program_ends_it() {
         let r = replay::<Volume>(Pc::RemoveStart, &take_away()).unwrap();
         assert_eq!(r.pc, Pc::Done);
+    }
+
+    /// Two names under one hold: the next name is checked with the lock the
+    /// first was taken away under, and the data of both is deleted at the end.
+    #[test]
+    fn two_names_under_one_lock_are_a_run_of_the_program() {
+        let t = vec![
+            did(Op::Lock(Lock::Volumes, crate::Mode::Exclusive)),
+            world(true, true, false),
+            did(Op::MoveAway),
+            did(Op::DeleteRow),
+            Entry::Volume(Line::Next),
+            world(true, true, true),
+            Entry::Volume(Line::Next),
+            world(true, true, false),
+            did(Op::MoveAway),
+            did(Op::DeleteRow),
+            did(Op::Unlock(Lock::Volumes)),
+            did(Op::DeleteTree),
+        ];
+        assert_eq!(replay::<Volume>(Pc::RemoveStart, &t).unwrap().pc, Pc::Done);
+        // (a second name that is taken away without its check)
+        let mut t = t;
+        t.remove(5);
+        assert!(replay::<Volume>(Pc::RemoveStart, &t).is_err());
+    }
+
+    /// A go-on of an actor that has not done with its name, or that holds
+    /// nothing, is not a step of the program.
+    #[test]
+    fn a_next_name_before_the_end_of_the_name_is_found() {
+        let t = vec![
+            did(Op::Lock(Lock::Volumes, crate::Mode::Exclusive)),
+            world(true, true, false),
+            did(Op::MoveAway),
+            Entry::Volume(Line::Next),
+        ];
+        assert_eq!(
+            replay::<Volume>(Pc::RemoveStart, &t).unwrap_err(),
+            Mismatch::NoNext {
+                pc: Pc::RemoveMoved(false)
+            }
+        );
     }
 
     #[test]

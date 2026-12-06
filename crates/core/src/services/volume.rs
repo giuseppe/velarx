@@ -1736,23 +1736,48 @@ impl VolumeService {
         Ok(volume)
     }
 
-    /// Prune unused volumes
+    /// Prune unused volumes: the lock of the volumes is taken once, exclusive,
+    /// and held from the check of the first volume to the delete of the row of
+    /// the last (the program of a removal goes on to the next name with the
+    /// lock it holds), so no create finds a volume between the check that
+    /// nothing uses it and its removal.  The data of all of them is deleted
+    /// after, with no lock held.
     pub async fn prune(&self) -> VolumeResult<Vec<String>> {
-        let volumes = self.list().await?;
         let mut pruned = Vec::new();
-
-        // (`remove` asks again, with the lock, whether the volume is used:
-        // a create that made it meanwhile has its container's row by then)
-        for vol in volumes {
-            // (each volume is the program of a removal, run again)
-            velarx_lock_core::traced!(again_volume());
-            match self.remove(&vol.name, false).await {
-                Ok(()) => pruned.push(vol.name),
-                Err(VolumeError::InUse(_) | VolumeError::NotFound(_)) => {}
-                Err(e) => warn!("Failed to prune volume {}: {}", vol.name, e),
+        let mut doomed = Vec::new();
+        {
+            let _lock = self.volumes_lock(Role::Take).await?;
+            let mut asked = false;
+            for vol in self.list().await? {
+                if asked {
+                    velarx_lock_core::traced!(next_volume());
+                }
+                asked = true;
+                match self.take_away(&vol.name, false).await {
+                    Ok(dead) => {
+                        pruned.push(vol.name);
+                        doomed.extend(dead);
+                    }
+                    Err(VolumeError::InUse(_) | VolumeError::NotFound(_)) => {}
+                    Err(e) => warn!("Failed to prune volume {}: {}", vol.name, e),
+                }
             }
         }
-
+        if !doomed.is_empty() {
+            let deleted = crate::off_thread(move || {
+                for d in doomed.iter().filter(|d| d.exists()) {
+                    velarx_base::tree::remove_dir_all_confined(d)?;
+                }
+                Ok(())
+            })
+            .await;
+            // (the rows are gone: what is left is a `.dead-` directory the
+            // check removes)
+            if let Err(e) = deleted {
+                warn!("Failed to delete the data of the pruned volumes: {e}");
+            }
+            velarx_lock_core::traced!(did_volume(velarx_lock_core::volume::Op::DeleteTree));
+        }
         Ok(pruned)
     }
 
@@ -3089,15 +3114,18 @@ mod tests {
         assert!(dir.path().join("volumes/stale").exists());
     }
 
-    /// `prune` is the program of a removal, run once for each volume (the
-    /// record has a new start for each): the ones nothing uses go, the one a
-    /// container uses is refused with the lock let go.
+    /// `prune` is the program of a removal that holds the lock of the volumes
+    /// once and goes on from one name to the next (the record has a `Next`
+    /// between two names): the ones nothing uses go, the one a container
+    /// uses is refused, the data of those that went is deleted once, after
+    /// the lock is let go.  (The last name here is one that goes: the program
+    /// deletes data only after a name that went.)
     #[tokio::test]
-    async fn a_prune_is_a_removal_for_each_volume() {
+    async fn a_prune_is_a_removal_that_holds_one_lock_for_every_name() {
         use velarx_lock_core::trace::{replay, start_record, take_record, Volume};
         use velarx_lock_core::volume::Pc;
         let (svc, _dir) = service().await;
-        for name in ["a", "b", "used"] {
+        for name in ["a", "used", "z"] {
             svc.create(name, VolumeDriver::Local, HashMap::new(), HashMap::new())
                 .await
                 .unwrap();
@@ -3121,7 +3149,7 @@ mod tests {
         start_record();
         let mut pruned = svc.prune().await.unwrap();
         pruned.sort();
-        assert_eq!(pruned, ["a", "b"]);
+        assert_eq!(pruned, ["a", "z"]);
         let record = take_record();
         assert_eq!(
             replay::<Volume>(Pc::RemoveStart, &record).unwrap().pc,
@@ -3129,6 +3157,19 @@ mod tests {
             "{record:?}"
         );
         assert_eq!(entries(&svc), ["used"]);
+        // (one hold: the lock is taken once and let go once)
+        let locks = record
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    velarx_lock_core::trace::Entry::Volume(velarx_lock_core::trace::Line::Did(
+                        velarx_lock_core::volume::Op::Lock(..)
+                    ))
+                )
+            })
+            .count();
+        assert_eq!(locks, 1, "{record:?}");
     }
 
     /// A create holds the lock shared from the volume it makes to the row of
