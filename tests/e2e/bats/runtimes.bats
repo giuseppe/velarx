@@ -95,7 +95,7 @@ teardown () {
     [ -n "${WORKDIR:-}" ] || return 0
     mv "$WORKDIR/logged-runtime.gone" "$WORKDIR/logged-runtime" 2> /dev/null
     sh_ pod rm -f -t 0 rtpod > /dev/null 2>&1
-    sh_ rm -f -t 0 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rtm > /dev/null 2>&1
+    sh_ rm -f -t 0 rt1 rt2 rt3 rt4 rt5 rt6 rt7 rt8 rt9 rtm > /dev/null 2>&1
     return 0
 }
 

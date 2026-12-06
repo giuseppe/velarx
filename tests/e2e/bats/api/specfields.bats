@@ -72,7 +72,7 @@ docker_create_code () { # spec, name
     pm rm -f -t 0 hz2 > /dev/null 2>&1
 }
 
-@test "libpod create: hostusers, chroot_directories, base_hosts_file, seccomp_policy, intelRdt" {
+@test "libpod create: hostusers, chroot_directories, base_hosts_file, seccomp_policy" {
     # a user of the host that the image does not know
     pm run --rm "$IMG" cat /etc/passwd > "$WORKDIR/image.passwd" 2>&1
     me=$(awk -F: 'NR == FNR { known[$1] = 1; next } !($1 in known) && $3 > 0 && $3 < 60000 { print $1; exit }' \
@@ -90,11 +90,26 @@ docker_create_code () { # spec, name
     code=$(libpod_create_code '{"image":"'"$IMG"'","name":"sfimg","command":["true"],"seccomp_policy":"image"}')
     check "seccomp_policy image of an image without the label" 400 "$code"
     check_match "is refused as podman does" "no seccomp policy defined by image" "$(cat "$WORKDIR/specfields.out")"
+}
+
+# the class of service is written by the runtime in a group of resctrl that
+# the operator made: a host that has none refuses the create
+@test "libpod create: intelRdt closID" {
+    [ -d /sys/fs/resctrl/info ] && mkdir -p /sys/fs/resctrl/gold 2> /dev/null ||
+        skip "no resctrl file system, or no right to make a group in it"
     code=$(libpod_create_code '{"image":"'"$IMG"'","name":"sfrdt","command":["true"],"intelRdt":{"closID":"gold"}}')
     check "intelRdt closID" 201 "$code"
     check "is in the spec" "{'closID': 'gold'}" "$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["linux"]["intelRdt"])' \
         "$XDG_DATA_HOME/velarx/bundles/$(api http://d/v5.0.0/libpod/containers/sfrdt/json | jq -r .Id)/config.json")"
     pm rm -t 0 -f sfrdt > /dev/null 2>&1
+    rmdir /sys/fs/resctrl/gold
+}
+
+@test "libpod create: intelRdt closID without resctrl is refused" {
+    ! grep -q ' resctrl ' /proc/self/mountinfo || skip "resctrl is mounted"
+    code=$(libpod_create_code '{"image":"'"$IMG"'","name":"sfrdt","command":["true"],"intelRdt":{"closID":"gold"}}')
+    check "intelRdt closID without resctrl" 400 "$code"
+    check_match "says what the host lacks" "resctrl file system, which is not mounted" "$(cat "$WORKDIR/specfields.out")"
 }
 
 @test "libpod create: mask, r_o_paths and unmask ALL" {
