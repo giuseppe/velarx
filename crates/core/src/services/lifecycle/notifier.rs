@@ -11,14 +11,16 @@
 //! descriptor of the listener when it creates the container.  A thread of
 //! the engine reads that descriptor until its last user is gone (the end of
 //! the container).  An engine that ends while the container runs leaves it
-//! with no one to answer: the kernel gives the calls `ENOSYS`, and an `exec`
-//! into the container fails (crun cannot open the receiver) until the
-//! container starts again.
+//! with no one to answer: the kernel gives the calls of the container's own
+//! processes `ENOSYS`, for the descriptor of their listener went with the
+//! engine and cannot be had again.  The engine that starts makes the socket
+//! of the profile again, at the same path, for the container is running: an
+//! `exec` loads the profile anew and its listener is answered as before.
 
 use super::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -229,14 +231,21 @@ impl Answering {
 /// its own.  It ends, and removes the socket, when the first descriptor, the
 /// container's, is gone.  The socket has a name of this start alone, so an
 /// earlier thread never removes the socket of a later one.
-fn serve(listener: UnixListener, socket: PathBuf, answering: Answering) {
+///
+/// `first_end` is the write end of the pipe `ended_rx` reads, for a container
+/// this engine started: the thread ends when the first descriptor, the
+/// container's, is gone, and waits `CONNECT_WAIT` for it.  An engine that
+/// adopts a running container has lost that descriptor: `first_end` is
+/// `None` and `ended_rx` is a pidfd of the container's init, readable when
+/// it ends.
+fn serve(
+    listener: UnixListener,
+    socket: PathBuf,
+    answering: Answering,
+    ended_rx: OwnedFd,
+    mut first_end: Option<Arc<OwnedFd>>,
+) {
     use rustix::event::{poll, PollFd, PollFlags};
-    let Ok((ended_rx, ended_tx)) = rustix::pipe::pipe() else {
-        warn!("seccomp notifier of {}: no pipe", answering.id);
-        return;
-    };
-    let ended_tx = Arc::new(ended_tx);
-    let mut first = true;
     let _ = listener.set_nonblocking(true);
     let me = rustix::process::geteuid().as_raw();
     loop {
@@ -248,7 +257,7 @@ fn serve(listener: UnixListener, socket: PathBuf, answering: Answering) {
             PollFd::new(&listener, PollFlags::IN),
             PollFd::new(&ended_rx, PollFlags::IN),
         ];
-        match poll(&mut waiting, first.then_some(&wait)) {
+        match poll(&mut waiting, first_end.is_some().then_some(&wait)) {
             Ok(0) => {
                 warn!(
                     "seccomp notifier of {}: the runtime did not connect",
@@ -290,7 +299,7 @@ fn serve(listener: UnixListener, socket: PathBuf, answering: Answering) {
                 continue;
             }
         };
-        if answering.live.fetch_add(1, Ordering::SeqCst) >= MAX_LISTENERS && !first {
+        if answering.live.fetch_add(1, Ordering::SeqCst) >= MAX_LISTENERS && first_end.is_none() {
             answering.live.fetch_sub(1, Ordering::SeqCst);
             warn!(
                 "seccomp notifier of {}: more than {MAX_LISTENERS} listeners",
@@ -298,8 +307,7 @@ fn serve(listener: UnixListener, socket: PathBuf, answering: Answering) {
             );
             continue;
         }
-        let (answer, ended) = (answering.clone(), first.then(|| Arc::clone(&ended_tx)));
-        first = false;
+        let (answer, ended) = (answering.clone(), first_end.take());
         std::thread::spawn(move || {
             answer.run(fd);
             answer.live.fetch_sub(1, Ordering::SeqCst);
@@ -353,14 +361,38 @@ impl ContainerService {
             serde_json::to_vec(&spec).map_err(|e| ContainerError::Io(io::Error::other(e)))?,
         )?;
         // (the socket of an earlier start of this container, of an engine
-        // that ended)
-        if let Some(old) = old {
+        // that ended; a path of the profile that is not one of ours is the
+        // user's)
+        if let Some(old) = old.filter(|o| is_notifier_socket(&self.state_dir, o)) {
             let _ = std::fs::remove_file(old);
         }
         let _ = std::fs::remove_file(bundle.join(MESSAGE_FILE));
+        let answering = self.answering(id, bundle, action, errnos);
+        let (ended_rx, ended_tx) = rustix::pipe::pipe().map_err(io::Error::from)?;
+        std::thread::spawn(move || {
+            serve(
+                listener,
+                socket,
+                answering,
+                ended_rx,
+                Some(Arc::new(ended_tx)),
+            )
+        });
+        Ok(())
+    }
+
+    /// What answers the notifications of the container `id`; with the
+    /// action `stop` the container is stopped at the first call, and the
+    /// bundle says why.
+    fn answering(
+        self: &Arc<Self>,
+        id: &str,
+        bundle: &Path,
+        action: Action,
+        errnos: Errnos,
+    ) -> Answering {
         let (svc, handle) = (Arc::clone(self), tokio::runtime::Handle::current());
         let (container, message) = (id.to_string(), bundle.join(MESSAGE_FILE));
-        let name = container.clone();
         let stopped: Box<dyn FnOnce(String) + Send> = Box::new(move |syscall| {
             let text = format!(
                 "seccomp notifier: the container called {syscall}, which its profile denies, and was stopped"
@@ -374,17 +406,93 @@ impl ContainerService {
                 }
             });
         });
-        let answering = Answering {
+        Answering {
             action,
             errnos,
-            id: name,
+            id: id.to_string(),
             stopped: Arc::new(Mutex::new(Some(stopped))),
             counts: Arc::default(),
             live: Arc::default(),
+        }
+    }
+
+    /// The engine starts and the container, whose init is `pid`, runs
+    /// with a notifier: the socket its profile names is made again (the
+    /// engine that made it is gone), so that the `exec`s, which load the
+    /// profile anew, find someone to answer.  The container's own listener
+    /// went with that engine: its calls get `ENOSYS` until it starts again.
+    /// The thread ends with the init, which it watches through a pidfd, not
+    /// through the notices of the engine (a notice can be lost).
+    pub(super) async fn adopt_notifier(
+        self: &Arc<Self>,
+        container: &ContainerRecord,
+        pid: Option<i32>,
+    ) -> ContainerResult<()> {
+        // (the most containers have none: the annotation is looked for in
+        // the text of the configuration, before it is read)
+        let Some(pid) = pid.filter(|_| container.config.contains(ACTION_ANNOTATION)) else {
+            return Ok(());
         };
-        std::thread::spawn(move || serve(listener, socket, answering));
+        let (svc, container) = (Arc::clone(self), container.clone());
+        tokio::task::spawn_blocking(move || svc.adopt_notifier_blocking(&container, pid))
+            .await
+            .map_err(|e| ContainerError::Io(io::Error::other(e)))?
+    }
+
+    fn adopt_notifier_blocking(
+        self: &Arc<Self>,
+        container: &ContainerRecord,
+        pid: i32,
+    ) -> ContainerResult<()> {
+        let config = crate::services::container::stored_config(container)?;
+        let Some(value) = config.options.annotations.get(ACTION_ANNOTATION) else {
+            return Ok(());
+        };
+        let action = action_of(value).map_err(ContainerError::InvalidArgument)?;
+        let bundle = self.bundle_dir(&container.id);
+        let spec: Value = serde_json::from_slice(&std::fs::read(bundle.join("config.json"))?)
+            .map_err(|e| ContainerError::Io(io::Error::other(e)))?;
+        let seccomp = &spec["linux"]["seccomp"];
+        let (Some(socket), Some(errnos)) = (
+            seccomp["listenerPath"].as_str().map(PathBuf::from),
+            seccomp["listenerMetadata"]
+                .as_str()
+                .and_then(Errnos::from_metadata),
+        ) else {
+            return Ok(());
+        };
+        let init = velarx_sys::pidfd::open(pid)?;
+        let listener = bind_again(&self.state_dir, &socket)?;
+        let answering = self.answering(&container.id, &bundle, action, errnos);
+        std::thread::spawn(move || serve(listener, socket, answering, init, None));
         Ok(())
     }
+}
+
+/// Whether `path` is a socket of a notifier: a file `sn-*.sock` of the
+/// engine's state directory.  What the profile of a container names is not
+/// that when the container's author wrote it.
+fn is_notifier_socket(state_dir: &Path, path: &Path) -> bool {
+    path.parent() == Some(state_dir)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("sn-") && n.ends_with(".sock"))
+}
+
+/// Listen on `socket`, whose file an earlier engine may have left.
+fn bind_again(state_dir: &Path, socket: &Path) -> io::Result<UnixListener> {
+    if !is_notifier_socket(state_dir, socket) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a socket of a notifier", socket.display()),
+        ));
+    }
+    match std::fs::remove_file(socket) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    UnixListener::bind(socket)
 }
 
 #[cfg(test)]
@@ -468,6 +576,61 @@ mod tests {
         assert_eq!(logged, [1, 2, 4, 8, 16]);
         // each call has its own count
         assert_eq!(a.counted("mount"), Some(1));
+    }
+
+    #[test]
+    fn the_socket_an_earlier_engine_left_is_made_again_and_ends_with_the_init() {
+        use std::os::unix::net::UnixStream;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sn-c.sock");
+        // the file of an engine that ended: nobody listens
+        drop(UnixListener::bind(&socket).unwrap());
+        assert!(UnixStream::connect(&socket).is_err());
+        let listener = bind_again(dir.path(), &socket).unwrap();
+        // the init of the container
+        let mut init = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pidfd = velarx_sys::pidfd::open(init.id() as i32).unwrap();
+        let path = socket.clone();
+        let thread = std::thread::spawn(move || serve(listener, path, answering(), pidfd, None));
+        // an `exec` connects, and sends no listener: it is refused, the
+        // thread stays
+        drop(UnixStream::connect(&socket).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!thread.is_finished());
+        // the init ends, whatever the notices of the engine did
+        init.kill().unwrap();
+        init.wait().unwrap();
+        thread.join().unwrap();
+        assert!(!socket.exists());
+    }
+
+    #[test]
+    fn only_the_sockets_of_the_notifiers_of_the_state_directory_are_ours() {
+        let state = Path::new("/run/velarx");
+        assert!(is_notifier_socket(
+            state,
+            Path::new("/run/velarx/sn-abc-0123.sock")
+        ));
+        for other in [
+            "/home/u/profile.sock",
+            "/run/velarx/containers.db",
+            "/run/velarx/sn-abc",
+            "/run/velarx/sub/sn-abc.sock",
+            "/run/velarx/../sn-abc.sock",
+            "sn-abc.sock",
+        ] {
+            assert!(!is_notifier_socket(state, Path::new(other)), "{other}");
+        }
+        // a path that is not ours is not unlinked
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("their-file");
+        std::fs::write(&theirs, b"x").unwrap();
+        let state = dir.path().join("state");
+        assert!(bind_again(&state, &theirs).is_err());
+        assert!(theirs.exists());
     }
 
     #[test]

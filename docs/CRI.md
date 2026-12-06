@@ -474,11 +474,19 @@ tracker's gap analysis.
   the socket is removed.  A container with no seccomp profile (unconfined,
   privileged) cannot have the notifier and the create is refused.  Limits:
   the engine must run as long as the container does: when it ends, the calls
-  the profile denied get `ENOSYS` (not the profile's error) and an `exec`
-  into the container fails with crun's "open seccomp receiver" until the
-  container starts again (the socket is not made again by an engine that
-  starts); a call is named for x86-64 and aarch64 (`syscall N` elsewhere);
-  CRI-O's kill after a delay of a container that went on calling is not done:
+  the profile denied get `ENOSYS` (not the profile's error) until the
+  container starts again, because the descriptor of the container's own
+  listener went with the engine and cannot be had again.  An engine that
+  starts makes the socket of a running container again, so an `exec` into it
+  works and the calls of the `exec` are answered as before.  The socket is
+  made again only for a container that runs under its monitor: not for one
+  that was created and not started (`Initialized`), nor for one whose
+  monitor is gone and which the engine follows by its process alone; an
+  `exec` into those fails until the container starts again.  Nor is there a
+  socket for a container the restart policy starts again (the monitor does
+  it, and the socket ended with the first run): its `exec`s fail until it
+  is started by hand.  A call is named for x86-64 and
+  aarch64 (`syscall N` elsewhere); CRI-O's kill after a delay of a container that went on calling is not done:
   `stop` stops at the first call.
 
 ## exec, attach and port-forward

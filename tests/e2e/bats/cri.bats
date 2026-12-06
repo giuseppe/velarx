@@ -42,6 +42,15 @@ teardown () {
     return 0
 }
 
+# the frontend, with the options the tests of the file need (its log is appended to)
+start_frontend () {
+    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
+        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" >> "$WORKDIR/cri.log" 2>&1 3>&- &
+    CRI_PID=$!
+    echo "$CRI_PID" > "$WORKDIR/cri.pid"
+    export CRI_PID
+}
+
 setup_file () {
     # (the CRI is run and tested as root, as a kubelet runs it: docs/CRI.md)
     [ "$(id -u)" = 0 ] || skip "the CRI is tested as root"
@@ -89,11 +98,7 @@ TOML
     # the engine of the test (root does not read $XDG_CONFIG_HOME: told); the
     # frontend talks to its socket and starts nothing
     e2e_start_daemon
-    "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
-        --pinned-image "*/${IMAGE##*/}" --rdt-class gold --allowed-annotation io.kubernetes.cri-o.seccompNotifierAction --allowed-annotation seccomp-notifier-action.crio.io --absent-mount-source-to-reject "$WORKDIR/rejected" --blockio-config "$WORKDIR/blockio.json" --metrics-address "127.0.0.1:$METRICS_PORT" > "$WORKDIR/cri.log" 2>&1 3>&- &
-    CRI_PID=$!
-    echo "$CRI_PID" > "$WORKDIR/cri.pid"
-    export CRI_PID
+    start_frontend
     # (the socket, unless the process ends first)
     e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60 && test -S "$CRISOCK" || { echo "velarx-cri does not start"; tail "$WORKDIR/cri.log"; exit 1; }
 }
@@ -537,6 +542,40 @@ JSON
     check_match "and the engine logged the call" "seccomp notifier of .*mkdir, which the profile denies, has been called 1 time" "$(cat "$WORKDIR/daemon.log")"
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
+    check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"
+}
+
+@test "the seccomp notifier: an exec still works in a container after the engine started again" {
+    cat > "$WORKDIR/npod2.json" <<JSON
+{"metadata": {"name": "notifier2", "namespace": "default", "uid": "u10", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    cc pull "$IMAGE" > /dev/null
+    pod=$(cc runp "$WORKDIR/npod2.json")
+    echo '{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["mkdir", "mkdirat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]}' > "$WORKDIR/nomkdir2.json"
+    local sc="\"linux\": {\"security_context\": {\"seccomp\": {\"profile_type\": 2, \"localhost_ref\": \"$WORKDIR/nomkdir2.json\"}}}"
+    echo "{\"metadata\": {\"name\": \"n3\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], $sc, \"annotations\": {\"io.kubernetes.cri-o.seccompNotifierAction\": \"\"}}" > "$WORKDIR/n3.json"
+    ctr=$(cc create "$pod" "$WORKDIR/n3.json" "$WORKDIR/npod2.json")
+    cc start "$ctr" > /dev/null
+    check "an exec works" hi "$(cc exec -s "$ctr" echo hi)"
+    # the engine ends and starts again (the containers go on)
+    local engine; engine=$(cat "$WORKDIR/daemon.pid")
+    kill -INT "$engine"
+    tail --pid="$engine" -f /dev/null
+    timeout 30 tail --pid="$CRI_PID" -f /dev/null
+    e2e_start_daemon
+    start_frontend
+    e2e_wait_path_of "$CRISOCK" "$CRI_PID" 60
+    check "the container still runs" CONTAINER_RUNNING "$(cc inspect "$ctr" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
+    check "an exec works after the engine started again" hi "$(cc exec -s "$ctr" echo hi)"
+    check_match "and a call the profile denies in it is answered with the profile's error" "Operation not permitted" "$(cc exec -s "$ctr" sh -c 'mkdir /x 2>&1; true')"
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+    # (the thread hears of the end from the monitor)
+    for _ in $(seq 1 20); do
+        ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock > /dev/null 2>&1 || break
+        sleep 0.25
+    done
     check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"
 }
 
