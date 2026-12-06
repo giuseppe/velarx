@@ -4874,6 +4874,7 @@ dependencies = [
  "velarx-config",
  "velarx-db",
  "velarx-fuse",
+ "velarx-lazy-policy-core",
  "velarx-lock-core",
  "velarx-manifest-core",
  "velarx-overlay-core",
@@ -4934,6 +4935,7 @@ dependencies = [
  "velarx-fuse",
  "velarx-graph",
  "velarx-lazy-core",
+ "velarx-lazy-policy-core",
  "velarx-limit-core",
  "velarx-lock-core",
  "velarx-manifest-core",
@@ -5206,6 +5208,10 @@ name = "velarx-lazy-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-lazy-policy-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-limit-core"
 version = "0.1.0"
 
@@ -5449,6 +5455,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "velarx-lazy-policy-core",
  "velarx-limit-core",
  "velarx-nri-core",
  "velarx-sys",

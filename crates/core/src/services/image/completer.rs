@@ -46,6 +46,7 @@ use velarx_content::pull::staged_fetch::Walked;
 use velarx_lazy_core::{
     step, Action, Cfg, Class, Core, Event, GroupFact, GroupId, PullId, State, Tick, Work,
 };
+use velarx_lazy_policy_core::Asked;
 use velarx_proto::transfer::FailureClass;
 use velarx_proto::workload::{SOURCE_REGISTRY, SOURCE_STORE};
 use velarx_registry::auth::RegistryAccess;
@@ -723,10 +724,10 @@ impl ImageService {
         let cancelled = || ImageError::Pulling(format!("the pull of image {id} was cancelled"));
         for round in 0..3 {
             // (a pull again of one that stopped starts it over)
-            match area.state(id)?.state {
-                PullState::Cancelled => return Err(cancelled()),
-                s if !s.is_open() => area.set_state(id, PullState::Queued, None)?,
-                _ => {}
+            match velarx_lazy_policy_core::whole_asked(area.state(id)?.state.core()) {
+                Asked::Refused => return Err(cancelled()),
+                Asked::Reopen => area.set_state(id, PullState::Queued, None)?,
+                Asked::Goes => {}
             }
             self.add_completion(&completions, id, &access);
             let moved = match completions.tell(id, Event::Hurry).await {

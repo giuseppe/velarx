@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::container::PinnedImage;
+use velarx_lazy_policy_core as lazy_core;
 use velarx_lock_core::store::{create_verdict, Create};
 use velarx_proto::health::{Healthcheck, OnFailure};
 
@@ -296,9 +297,11 @@ impl ContainerService {
             // while the container is made)
             // (an on-demand pull fetches what the container reads: not the
             // program ahead of it, nor its libraries)
-            let ahead = staged
-                .as_ref()
-                .filter(|pull| !self.image_service.pull_is_on_demand(&pull.id));
+            let ahead = staged.as_ref().filter(|pull| {
+                self.image_service
+                    .pull_policy(&pull.id)
+                    .may_fetch(velarx_proto::lazy::Reason::Program)
+            });
             if let Some(pull) = ahead {
                 let config: velarx_types::OciConfig = serde_json::from_str(&image.config)?;
                 let (entrypoint, command) = process_args(&req, &config.config);
@@ -1774,29 +1777,26 @@ impl ContainerService {
                     return Ok((image, None))
                 }
                 (Create::Go, Some(image), None) => return Ok((image, None)),
-                (Create::Go, _, Some(pull)) if req.lazy.is_lazy() => {
-                    // (the policy belongs to the pull: a container never
-                    // changes it, and one that names another is not refused)
-                    let on_demand = images.pull_is_on_demand(&pull.id);
-                    if on_demand != (req.lazy == velarx_proto::lazy::LazyPolicy::OnDemand) {
-                        info!(
-                            "The pull of {} is {}: the container runs on it as it is, not {}",
-                            req.image,
-                            if on_demand {
-                                "on-demand"
-                            } else {
-                                "progressive"
-                            },
-                            req.lazy
-                        );
+                (Create::Go, _, Some(pull)) => match lazy_core::run_on(req.lazy.core()) {
+                    lazy_core::Run::OnThePull => {
+                        // (the policy belongs to the pull: a container never
+                        // changes it, and one that names another is not
+                        // refused)
+                        let policy = images.pull_policy(&pull.id);
+                        if lazy_core::run_differs(policy.core(), req.lazy.core()) {
+                            info!(
+                                "The pull of {} is {}: the container runs on it as it is, not {}",
+                                req.image, policy, req.lazy
+                            );
+                        }
+                        return Ok((pull.image_record(), Some(pull)));
                     }
-                    return Ok((pull.image_record(), Some(pull)));
-                }
-                (Create::Go, _, Some(pull)) => {
-                    // run without --lazy: the pull is finished first
-                    images.complete_staged(&pull.id).await?;
-                    continue;
-                }
+                    lazy_core::Run::CompleteFirst => {
+                        // run without --lazy: the pull is finished first
+                        images.complete_staged(&pull.id).await?;
+                        continue;
+                    }
+                },
                 (Create::Refuse, ..) | (Create::Go, None, None) => {
                     return Err(ContainerError::ImageNotFound(req.image.clone()))
                 }

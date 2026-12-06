@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-lazy-policy-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "What each lazy policy (--lazy=full, progressive, on-demand) may fetch, when a pull is open to a completer, and how a pull or a container meets one in progress"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain enums and functions, no dependency, no I/O.  The shells are
+# velarx-proto (`LazyPolicy`), velarx-content (pull/staged.rs: the state of
+# a pull) and velarx-core (services/image: pull.rs, lazy_fetch.rs,
+# completer.rs; services/container/create.rs).
+
+[lib]
+name = "velarx_lazy_policy_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

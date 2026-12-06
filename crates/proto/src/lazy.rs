@@ -9,7 +9,9 @@
 //! never a new flag.  [`LazyPolicy`]'s `FromStr` is the one place that
 //! parses it.
 
+pub use core::Reason;
 use serde::{Deserialize, Serialize};
+use velarx_lazy_policy_core as core;
 
 /// How much of the image a pull fetches, and when.
 #[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
@@ -38,17 +40,36 @@ impl LazyPolicy {
     /// What `--lazy` alone means.
     pub const BARE: LazyPolicy = LazyPolicy::Progressive;
 
-    /// Whether the image is pulled as metadata, the files coming later.
-    pub fn is_lazy(self) -> bool {
-        self != Self::Full
+    /// The policy as the decisions of `velarx-lazy-policy-core` know it.
+    pub fn core(self) -> core::Policy {
+        match self {
+            Self::Full => core::Policy::Full,
+            Self::Progressive => core::Policy::Progressive,
+            Self::OnDemand => core::Policy::OnDemand,
+        }
     }
 
-    /// Whether the engine fetches files no container has read: the rest of
-    /// the image in the background, the start set, the program of a
-    /// container, the files that follow a missed one.  An on-demand pull
-    /// fetches the missed file alone.
-    pub fn completes(self) -> bool {
-        self == Self::Progressive
+    /// The policy of the decisions of `velarx-lazy-policy-core`.
+    pub fn of(policy: core::Policy) -> Self {
+        match policy {
+            core::Policy::Full => Self::Full,
+            core::Policy::Progressive => Self::Progressive,
+            core::Policy::OnDemand => Self::OnDemand,
+        }
+    }
+
+    /// Whether the image is pulled as metadata, the files coming later.
+    pub fn is_lazy(self) -> bool {
+        core::is_lazy(self.core())
+    }
+
+    /// Whether the engine may fetch a file for `reason`: an on-demand pull
+    /// fetches the file a container missed alone, a progressive one the
+    /// files no container has read too (the rest of the image in the
+    /// background, the start set, the program of a container, the files that
+    /// follow a missed one).
+    pub fn may_fetch(self, reason: Reason) -> bool {
+        core::may_fetch(self.core(), reason)
     }
 
     /// The policy of a pull that is lazy or is not (what the podman API
@@ -170,9 +191,10 @@ mod tests {
         assert_eq!(LazyPolicy::BARE, LazyPolicy::Progressive);
         assert_eq!(LazyPolicy::default(), LazyPolicy::Full);
         assert!(!LazyPolicy::of_flag(false).is_lazy());
-        assert!(LazyPolicy::of_flag(true).completes());
-        assert!(LazyPolicy::OnDemand.is_lazy() && !LazyPolicy::OnDemand.completes());
-        assert!(!LazyPolicy::Full.is_lazy() && !LazyPolicy::Full.completes());
+        let completes = |p: LazyPolicy| p.may_fetch(Reason::Completion);
+        assert!(completes(LazyPolicy::of_flag(true)));
+        assert!(LazyPolicy::OnDemand.is_lazy() && !completes(LazyPolicy::OnDemand));
+        assert!(!LazyPolicy::Full.is_lazy() && !completes(LazyPolicy::Full));
     }
 
     #[test]

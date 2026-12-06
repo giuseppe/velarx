@@ -42,6 +42,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use velarx_db::{ImageRecord, LayerKey, LayerReach, LayerRecord};
+use velarx_lazy_policy_core as core;
 use velarx_proto::lazy::LazyPolicy;
 use velarx_types::digest::Digest;
 
@@ -121,10 +122,7 @@ pub const BOOT: &str = "boot";
 
 /// The state a pull of `policy` is published in.
 fn initial_state(policy: LazyPolicy) -> PullState {
-    match policy {
-        LazyPolicy::OnDemand => PullState::OnDemand,
-        LazyPolicy::Full | LazyPolicy::Progressive => PullState::Queued,
-    }
+    PullState::of(core::initial_state(policy.core()))
 }
 
 /// The state of a pull that is not committed.
@@ -158,7 +156,34 @@ impl PullState {
     /// The engine service is to complete the pull (an `on-demand` one is
     /// not: it waits for a command).
     pub fn is_open(&self) -> bool {
-        matches!(self, Self::Queued | Self::Running | Self::WaitingForSpace)
+        core::is_open(self.core())
+    }
+
+    /// The state as the decisions of `velarx-lazy-policy-core` know it.
+    pub fn core(&self) -> core::State {
+        match self {
+            Self::Queued => core::State::Queued,
+            Self::Running => core::State::Running,
+            Self::NeedsCredentials => core::State::NeedsCredentials,
+            Self::WaitingForSpace => core::State::WaitingForSpace,
+            Self::OnDemand => core::State::OnDemand,
+            Self::Failed { .. } => core::State::Failed,
+            Self::Cancelled => core::State::Cancelled,
+        }
+    }
+
+    /// The state a pull is published or opened in.
+    pub fn of(open: core::Open) -> Self {
+        match open {
+            core::Open::Queued => Self::Queued,
+            core::Open::OnDemand => Self::OnDemand,
+        }
+    }
+
+    /// The policy of the pull in this state (an on-demand pull is in its
+    /// own state: its policy belongs to the pull).
+    pub fn policy(&self) -> LazyPolicy {
+        LazyPolicy::of(core::pull_policy(self.core()))
     }
 
     /// Why a failed pull stopped, as it is shown (a refused layer says
@@ -876,7 +901,6 @@ impl Staging {
         policy: LazyPolicy,
     ) -> io::Result<StagedPull> {
         self.create()?;
-        let wanted = initial_state(policy);
         let dir = self.image_dir(&pull.id);
         if dir.join("pull.json").is_file() {
             // (read under the lock: two pulls that join at once keep both
@@ -904,12 +928,8 @@ impl Staging {
             // joins it as it is, a full pull completes it)
             // (one that waits for credentials was opened by a command that
             // completes it: it is opened again, whatever the new policy)
-            match self.state(&pull.id)?.state {
-                PullState::NeedsCredentials => self.set_state(&pull.id, PullState::Queued, None)?,
-                is if !is.is_open() && is != PullState::OnDemand => {
-                    self.set_state(&pull.id, wanted, None)?
-                }
-                _ => {}
+            if let Some(next) = core::join(self.state(&pull.id)?.state.core(), policy.core()) {
+                self.set_state(&pull.id, PullState::of(next), None)?;
             }
             return Ok(there);
         }
@@ -1825,6 +1845,83 @@ mod tests {
             .unwrap();
         area.publish_pull_as(&p, LazyPolicy::OnDemand).unwrap();
         assert_eq!(area.state(&p.id).unwrap().state, PullState::Queued);
+    }
+
+    /// What a pull of each policy does to the pull it finds in each state,
+    /// by a table written apart from the code that decides it: one in
+    /// progress is kept as it is (the first policy wins), one that waits for
+    /// credentials is opened again, one that stopped starts over as the new
+    /// pull says.
+    #[test]
+    fn a_pull_meets_a_pull_in_every_state_as_the_rules_say() {
+        use PullState::{Cancelled, NeedsCredentials, OnDemand, Queued, Running, WaitingForSpace};
+        let failed = PullState::Failed {
+            reason: "x".into(),
+            contradicted: false,
+        };
+        let policies = [
+            LazyPolicy::Full,
+            LazyPolicy::Progressive,
+            LazyPolicy::OnDemand,
+        ];
+        let table = [
+            (Queued, [Queued, Queued, Queued]),
+            (Running, [Running, Running, Running]),
+            (
+                WaitingForSpace,
+                [WaitingForSpace, WaitingForSpace, WaitingForSpace],
+            ),
+            (OnDemand, [OnDemand, OnDemand, OnDemand]),
+            (NeedsCredentials, [Queued, Queued, Queued]),
+            (failed, [Queued, Queued, OnDemand]),
+            (Cancelled, [Queued, Queued, OnDemand]),
+        ];
+        for (there, after) in table {
+            for (policy, expected) in policies.into_iter().zip(after) {
+                let tmp = tempfile::tempdir().unwrap();
+                let area = Staging::new(tmp.path());
+                let p = pull(1, "latest");
+                area.publish_pull_as(&p, LazyPolicy::Progressive).unwrap();
+                area.set_state(&p.id, there.clone(), None).unwrap();
+                area.publish_pull_as(&p, policy).unwrap();
+                assert_eq!(
+                    area.state(&p.id).unwrap().state,
+                    expected,
+                    "a {policy} pull meets {there:?}"
+                );
+            }
+        }
+        // (and one that is not there is published as its policy says)
+        for (policy, expected) in policies.into_iter().zip([Queued, Queued, OnDemand]) {
+            let tmp = tempfile::tempdir().unwrap();
+            let area = Staging::new(tmp.path());
+            let p = pull(1, "latest");
+            area.publish_pull_as(&p, policy).unwrap();
+            assert_eq!(area.state(&p.id).unwrap().state, expected);
+        }
+    }
+
+    /// The states a completer takes, and the policy a state means, by a
+    /// table written apart from the code.
+    #[test]
+    fn the_states_a_completer_takes_and_the_policy_they_mean() {
+        use PullState::{Cancelled, NeedsCredentials, OnDemand, Queued, Running, WaitingForSpace};
+        let failed = PullState::Failed {
+            reason: "x".into(),
+            contradicted: true,
+        };
+        for (state, open, policy) in [
+            (Queued, true, LazyPolicy::Progressive),
+            (Running, true, LazyPolicy::Progressive),
+            (WaitingForSpace, true, LazyPolicy::Progressive),
+            (NeedsCredentials, false, LazyPolicy::Progressive),
+            (OnDemand, false, LazyPolicy::OnDemand),
+            (failed, false, LazyPolicy::Progressive),
+            (Cancelled, false, LazyPolicy::Progressive),
+        ] {
+            assert_eq!(state.is_open(), open, "{state:?}");
+            assert_eq!(state.policy(), policy, "{state:?}");
+        }
     }
 
     #[test]

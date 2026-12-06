@@ -661,7 +661,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                 println!("Lazy pulling {} (metadata only)...", image);
                 let result = client.pull_image_policy(&image, policy, &ask)?;
                 println!("Pulled (lazy): {}", result.id);
-                if policy.completes() {
+                if policy.may_fetch(velarx_proto::lazy::Reason::Completion) {
                     println!("  Files will be fetched when accessed, the rest in the background");
                 } else {
                     println!("  Files will be fetched when accessed and never otherwise");

@@ -42,6 +42,7 @@ velarx-toc-core = { path = "../toc-core" }
 velarx-range-core = { path = "../range-core" }
 velarx-commit-core = { path = "../commit-core" }
 velarx-lock-core = { path = "../lock-core" }
+velarx-lazy-policy-core = { path = "../lazy-policy-core" }
 velarx-tarsplit-header = { path = "../tarsplit-header" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 zlink = { workspace = true, features = ["tokio", "proxy", "service", "tracing"] }

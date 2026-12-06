@@ -175,7 +175,7 @@ async fn the_service_leaves_an_on_demand_pull_alone() {
     let pulled = pull_as(&service, &e, LazyPolicy::OnDemand).await;
     let area = e.area();
     assert!(!area.lease_held(&pulled.id), "a task completes the pull");
-    assert!(service.pull_is_on_demand(&pulled.id));
+    assert_eq!(service.pull_policy(&pulled.id), LazyPolicy::OnDemand);
     service.resume_pulls();
     service.ensure_completer(&pulled.id, &RegistryAccess::default());
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;

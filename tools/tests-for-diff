@@ -42,6 +42,7 @@ AREAS=(
     "crates/erofs-core/:lazy-* image-server"
     "crates/lock-core/:races races-shared rm-interrupted orphan-sweep system-check system-prune rmi-store stores many-layers"
     "crates/lazy-core/:lazy-* image-server"
+    "crates/lazy-policy-core/:lazy-* image-server"
     "crates/chunk-core/:lazy-* layer-digests zstd-table"
     "crates/toc-core/:lazy-* layer-digests zstd-table"
     "crates/range-core/:lazy-* fetcher-* zstd-table"

@@ -49,12 +49,16 @@ impl ImageService {
         self.staging_area().find(reference)
     }
 
-    /// Whether the pull `id` is an `on-demand` one, which nothing completes
-    /// (its policy belongs to the pull).
-    pub fn pull_is_on_demand(&self, id: &str) -> bool {
-        self.staging_area()
-            .state(id)
-            .is_ok_and(|s| s.state == PullState::OnDemand)
+    /// The policy of the pull `id` (it belongs to the pull: an `on-demand`
+    /// one is not completed by anything until a command asks for the whole
+    /// image).  A pull whose state cannot be read is a progressive one
+    /// (`velarx_lazy_policy_core::known_policy`, as for the window of a
+    /// layer).
+    pub fn pull_policy(&self, id: &str) -> LazyPolicy {
+        let state = self.staging_area().state(id).ok();
+        LazyPolicy::of(velarx_lazy_policy_core::known_policy(
+            state.map(|s| s.state.core()),
+        ))
     }
 
     /// The pulls in progress.

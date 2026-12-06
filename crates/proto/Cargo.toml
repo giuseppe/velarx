@@ -38,6 +38,7 @@ service = ["proxy", "session", "dep:zlink", "dep:flate2", "dep:tokio", "dep:rust
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 velarx-limit-core = { path = "../limit-core" }
+velarx-lazy-policy-core = { path = "../lazy-policy-core" }
 # (what a plugin of NRI changes in a container: the wire types of the CRI frontend)
 velarx-nri-core = { path = "../nri-core", features = ["serde"] }
 thiserror.workspace = true

@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, Semaphore};
 use tracing::{debug, info, warn};
 use velarx_db::{Database, ImageRecord, ImageTag, LayerKey};
 use velarx_lock_core::store::{image_verdict, Image as ImageVerdict, Role as StoreRole};
-use velarx_proto::lazy::LazyPolicy;
+use velarx_proto::lazy::{LazyPolicy, Reason};
 use velarx_storage::{StorageLock, StoreHeld, Toc, TocEntryType};
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{

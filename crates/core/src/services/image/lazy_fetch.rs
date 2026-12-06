@@ -181,6 +181,18 @@ struct LayerCtx {
     window: bool,
 }
 
+/// Whether a miss in the staged layer `name` fetches the files that follow
+/// it: by the states of the pulls that name the layer (the pulls that do not
+/// name it do not count).
+fn layer_has_window(area: &velarx_content::pull::staged::Staging, name: &str) -> bool {
+    let states: Vec<_> = area
+        .pull_records()
+        .filter(|p| p.layers.iter().any(|l| l == name))
+        .map(|p| area.state(&p.id).ok().map(|s| s.state.core()))
+        .collect();
+    velarx_lazy_policy_core::layer_window(&states)
+}
+
 impl LazyFunnel {
     /// The number of the layer `key` in the state machine of the
     /// completions.
@@ -433,7 +445,10 @@ impl ImageService {
                 .iter()
                 .map(|(key, desc, toc, toc_z)| {
                     // (a layer that a progressive pull names keeps its window)
-                    let window = policy.completes() || kept.get(key).is_some_and(|c| c.window);
+                    let window = velarx_lazy_policy_core::window_after(
+                        policy.core(),
+                        kept.get(key).is_some_and(|c| c.window),
+                    );
                     let ctx = Arc::new(LayerCtx {
                         desc: desc.clone(),
                         files: std::sync::OnceLock::new(),
@@ -451,12 +466,16 @@ impl ImageService {
         };
         // (an on-demand pull fetches what a container reads: no start set,
         // no startup profile)
-        if !policy.completes() {
+        let (set, profile) = (
+            policy.may_fetch(Reason::StartSet),
+            profile.filter(|_| policy.may_fetch(Reason::StartupProfile)),
+        );
+        if !set && profile.is_none() {
             return;
         }
         // (the fetches are in the table of those in flight when this
         // returns: a read of one of the files joins it)
-        let first = self.begin_set(&layers, first);
+        let first = self.begin_set(&layers, if set { first } else { Vec::new() });
         let this = self.clone();
         tokio::spawn(async move {
             let mut done = first.await;
@@ -893,12 +912,7 @@ impl ImageService {
                 .pull_records()
                 .find(|p| p.layers.contains(&name))
                 .ok_or_else(|| ImageError::Layer(format!("no pull names the layer {k}")))?;
-            let window = area.pull_records().any(|p| {
-                p.layers.contains(&name)
-                    && area
-                        .state(&p.id)
-                        .is_ok_and(|s| s.state != velarx_content::pull::staged::PullState::OnDemand)
-            });
+            let window = layer_has_window(&area, &name);
             let manifest: OciManifest = serde_json::from_str(&pull.manifest)?;
             let at = pull.layers.iter().position(|l| *l == name).unwrap_or(0);
             let mut desc = manifest
@@ -1608,5 +1622,53 @@ mod tests {
             )
             .await;
         assert!(service.funnel.layers.lock().unwrap()[&key].window);
+    }
+
+    fn staged_pull(n: u8, layers: &[&str]) -> velarx_content::pull::staged::StagedPull {
+        let digest = |n: u8| Digest::of(Algorithm::Sha256, &[n]);
+        velarx_content::pull::staged::StagedPull {
+            id: digest(n).hex().to_string(),
+            manifest_digest: digest(n),
+            config_digest: digest(n + 100),
+            manifest: "{}".into(),
+            config: "{}".into(),
+            layers: layers.iter().map(|l| l.to_string()).collect(),
+            tags: Vec::new(),
+            digest_names: Vec::new(),
+            pulls: Vec::new(),
+            registry_ref: None,
+            started_at: "2026-01-01T00:00:00+00:00".into(),
+        }
+    }
+
+    /// The window of a layer comes from the pulls that name it: not from
+    /// the ones that do not, and a pull whose state cannot be read counts as
+    /// a progressive one.
+    #[test]
+    fn the_window_of_a_layer_is_decided_by_the_pulls_that_name_it() {
+        use velarx_content::pull::staged::Staging;
+        let tmp = tempfile::tempdir().unwrap();
+        let area = Staging::new(tmp.path());
+        let (a, b) = (
+            staged_pull(1, &["toc:a", "toc:shared"]),
+            staged_pull(2, &["toc:b", "toc:shared"]),
+        );
+        area.publish_pull_as(&a, velarx_proto::lazy::LazyPolicy::OnDemand)
+            .unwrap();
+        // (a progressive pull of another image, which does not name `toc:a`)
+        area.publish_pull_as(&b, velarx_proto::lazy::LazyPolicy::Progressive)
+            .unwrap();
+        assert!(
+            !layer_has_window(&area, "toc:a"),
+            "the pull of toc:b gave it a window"
+        );
+        assert!(layer_has_window(&area, "toc:b"));
+        assert!(layer_has_window(&area, "toc:shared"));
+        assert!(!layer_has_window(&area, "toc:none"));
+        // (the state of the pull that gives the window cannot be read)
+        std::fs::write(area.image_dir(&b.id).join("state.json"), b"not json").unwrap();
+        assert!(area.state(&b.id).is_err());
+        assert!(layer_has_window(&area, "toc:b"));
+        assert!(!layer_has_window(&area, "toc:a"));
     }
 }

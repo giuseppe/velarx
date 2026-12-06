@@ -1400,7 +1400,7 @@ impl ImageService {
             // nothing to fetch: it is completed at once; an on-demand one
             // is not completed, it was published as one nothing completes)
             if self.holds_objects(&result.id).await? {
-                if policy.completes() {
+                if policy.may_fetch(Reason::Completion) {
                     self.ensure_completer(&result.id, &access);
                 } else {
                     // (no completer takes the credentials of the pull: the
@@ -1615,9 +1615,11 @@ impl ImageService {
         let walker = from
             .as_ref()
             .map(|from| self.open_walker(from, accepted_rx));
-        // (the profile of the image comes while the layers are probed)
+        // (the profile of the image comes while the layers are probed; one
+        // the policy does not allow is not asked for, and `fetch_start_set`
+        // would not use it)
         let profile = match &from {
-            Some(_) if policy.completes() => {
+            Some(_) if policy.may_fetch(Reason::StartupProfile) => {
                 let names = self.sources_of(sources.as_deref())?;
                 let (this, id) = (self.clone(), image_id.clone());
                 let (ask, asked) = futures::FutureExt::remote_handle(async move {
@@ -1834,13 +1836,9 @@ impl ImageService {
                     })
                     .collect::<ImageResult<Vec<super::lazy_fetch::StartLayer>>>()?;
                 let (tocs, config) = (layers.clone(), config.config.clone());
-                // (an on-demand pull has no start set)
+                // (`fetch_start_set` fetches it only as the policy allows)
                 let planned = tokio::task::spawn_blocking(move || {
-                    if policy.completes() {
-                        super::lazy_fetch::plan_start_set(&tocs, &config, &[])
-                    } else {
-                        Vec::new()
-                    }
+                    super::lazy_fetch::plan_start_set(&tocs, &config, &[])
                 });
                 Ok::<_, ImageError>((from, layers, walker, planned))
             });
