@@ -81,7 +81,7 @@ TOML
     # frontend talks to its socket and starts nothing
     e2e_start_daemon
     "$BIN/velarx-cri" --socket "$CRISOCK" --engine-socket "$ESOCK" \
-        --pinned-image "*/${IMAGE##*/}" --metrics-address "127.0.0.1:$METRICS_PORT" > "$WORKDIR/cri.log" 2>&1 3>&- &
+        --pinned-image "*/${IMAGE##*/}" --absent-mount-source-to-reject "$WORKDIR/rejected" --metrics-address "127.0.0.1:$METRICS_PORT" > "$WORKDIR/cri.log" 2>&1 3>&- &
     CRI_PID=$!
     echo "$CRI_PID" > "$WORKDIR/cri.pid"
     export CRI_PID
@@ -409,6 +409,28 @@ JSON
         "$(cc info | python3 -I -c 'import json, sys; print(str(all(h["features"]["recursive_read_only_mounts"] for h in json.load(sys.stdin)["runtimeHandlers"])).lower())')"
     cc stop "$ctr" > /dev/null
     cc rm "$ctr" > /dev/null
+    cc stopp "$pod" > /dev/null
+    cc rmp "$pod" > /dev/null
+}
+
+@test "an absent source of a mount is made as a directory unless it is to be rejected" {
+    cat > "$WORKDIR/apod.json" <<JSON
+{"metadata": {"name": "absent", "namespace": "default", "uid": "u5", "attempt": 0},
+ "log_directory": "$WORKDIR/logs"}
+JSON
+    pod=$(cc runp "$WORKDIR/apod.json")
+    check "runp" 0 $?
+    local base="\"metadata\": {\"name\": \"a\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"]"
+    echo "{$base, \"mounts\": [{\"container_path\": \"/m\", \"host_path\": \"$WORKDIR/made/sub\"}]}" > "$WORKDIR/a1.json"
+    ctr=$(cc create "$pod" "$WORKDIR/a1.json" "$WORKDIR/apod.json")
+    check "an absent source is no error" 0 $?
+    check "the engine made it a directory" yes "$(test -d "$WORKDIR/made/sub" && echo yes)"
+    cc rm "$ctr" > /dev/null
+    echo "{$base, \"mounts\": [{\"container_path\": \"/m\", \"host_path\": \"$WORKDIR/rejected\"}]}" > "$WORKDIR/a2.json"
+    cc create "$pod" "$WORKDIR/a2.json" "$WORKDIR/apod.json" > /dev/null
+    check "an absent source of the list is refused" 1 $(( $? != 0 ? 1 : 0 ))
+    check_match "naming the path" "rejected" "$(cat "$WORKDIR/crictl.err")"
+    check "and is not made" no "$(test -e "$WORKDIR/rejected" && echo yes || echo no)"
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
 }

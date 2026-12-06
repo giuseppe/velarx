@@ -1819,6 +1819,7 @@ mod tests {
                         source: "/".into(),
                         target: "/host".into(),
                         options: vec![],
+                        create_absent: false,
                     }]
                 }),
             ),

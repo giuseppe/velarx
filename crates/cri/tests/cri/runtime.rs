@@ -2467,3 +2467,40 @@ async fn a_runtime_handler_allows_the_pod_annotations_of_its_settings() {
     assert!(!annotations.contains_key("note"));
     assert_eq!(keys(&s.pod_creates[1].infra_annotations), ["wasm/variant"]);
 }
+
+#[tokio::test]
+async fn an_absent_mount_source_is_made_unless_it_is_to_be_rejected() {
+    let (mock, cri) =
+        Mock::cri_with(|cri| cri.with_absent_mount_sources_to_reject(vec!["/no/such/a/".into()]));
+    let pod = run_pod(&cri).await;
+    let mut config = container_config();
+    config.mounts = ["/no/such/a", "/no/such/b", "/no/such/a/"]
+        .iter()
+        .map(|p| Mount {
+            container_path: p.to_string(),
+            host_path: p.to_string(),
+            ..Default::default()
+        })
+        .collect();
+    cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod,
+        config: Some(config),
+        sandbox_config: Some(sandbox_config()),
+    }))
+    .await
+    .unwrap();
+    let s = mock.st.lock().unwrap();
+    let made: Vec<_> = s.container_creates[0]
+        .bind_mounts
+        .iter()
+        .map(|m| (m.source.as_str(), m.create_absent))
+        .collect();
+    assert_eq!(
+        made,
+        [
+            ("/no/such/a", false),
+            ("/no/such/b", true),
+            ("/no/such/a/", false)
+        ]
+    );
+}

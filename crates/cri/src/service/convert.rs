@@ -818,6 +818,7 @@ pub fn container_create_of(
             source: m.host_path.clone(),
             target: m.container_path.clone(),
             options,
+            create_absent: true,
         });
     }
     for d in &cfg.devices {

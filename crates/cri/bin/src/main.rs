@@ -83,6 +83,12 @@ struct Args {
     /// container of the pod gets them too
     #[arg(long = "allowed-annotation", value_name = "PATTERN")]
     allowed_annotations: Vec<String>,
+    /// A host path whose absence refuses a container that mounts it (CRI-O's
+    /// `absent_mount_sources_to_reject`; repeat for more); the engine makes
+    /// any other absent source of a mount as a directory, as containerd and
+    /// CRI-O do
+    #[arg(long = "absent-mount-source-to-reject", value_name = "PATH")]
+    absent_mount_sources_to_reject: Vec<PathBuf>,
     /// Seconds after the network of the pods was last ready that `Status` still
     /// says `NetworkReady` when it is not (CRI-O's `cni_status_grace_period`:
     /// a plugin that is not ready for a moment does not make the node
@@ -355,6 +361,11 @@ fn main() -> anyhow::Result<()> {
     let pinned_images = args.pinned_images;
     let cni_grace = std::time::Duration::from_secs(args.cni_status_grace_period);
     let allowed_annotations = args.allowed_annotations;
+    let absent_mount_sources_to_reject: Vec<String> = args
+        .absent_mount_sources_to_reject
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
     let included_pod_metrics = args.included_pod_metrics;
     let tracing_endpoint = args.tracing_endpoint;
     let engine_gone = engine.engine_gone();
@@ -395,6 +406,7 @@ fn main() -> anyhow::Result<()> {
                 .with_pinned_images(pinned_images)
                 .with_included_pod_metrics(included_pod_metrics)
                 .with_allowed_annotations(allowed_annotations)
+                .with_absent_mount_sources_to_reject(absent_mount_sources_to_reject)
                 .with_cni_status_grace_period(cni_grace);
             if let Some(access) = sandbox_access {
                 cri = cri.with_sandbox_image_access(access);

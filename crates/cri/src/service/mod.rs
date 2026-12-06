@@ -48,6 +48,9 @@ pub struct Cri<E: Engine> {
     /// The patterns of the keys of the pod annotations that reach the
     /// annotations of its containers (`--allowed-annotation`)
     pub(crate) allowed_annotations: Vec<String>,
+    /// The host paths of bind mounts that are refused when they are absent
+    /// (`--absent-mount-source-to-reject`); any other absent one is made
+    pub(crate) absent_mount_sources_to_reject: Vec<String>,
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
@@ -79,6 +82,7 @@ impl<E: Engine> Cri<E> {
             cni_grace: std::time::Duration::ZERO,
             network_ready_at: Mutex::new(None),
             allowed_annotations: Vec::new(),
+            absent_mount_sources_to_reject: Vec::new(),
             pod_cidr: Mutex::default(),
             handler_annotations: tokio::sync::OnceCell::new(),
             controllers: tokio::sync::OnceCell::new(),
@@ -139,6 +143,21 @@ impl<E: Engine> Cri<E> {
     /// when it is missing).
     pub fn with_sandbox_image(mut self, image: &str) -> Self {
         self.sandbox_image = image.to_string();
+        self
+    }
+
+    /// A bind mount whose host path is one of `paths` and is absent is
+    /// refused; any other absent source is made as a directory (CRI-O's
+    /// `absent_mount_sources_to_reject`).
+    pub fn with_absent_mount_sources_to_reject(mut self, paths: Vec<String>) -> Self {
+        // (as the mounts name them: no `/` at the end)
+        self.absent_mount_sources_to_reject = paths
+            .into_iter()
+            .map(|p| match p.trim_end_matches('/') {
+                "" => "/".to_string(),
+                p => p.to_string(),
+            })
+            .collect();
         self
     }
 

@@ -362,6 +362,9 @@ impl ContainerService {
             }
         }
         for m in &req.bind_mounts {
+            if m.create_absent {
+                make_absent_source(Path::new(&m.source))?;
+            }
             specs.push(MountSpec::bind(&m.source, &m.target, &m.options)?);
         }
         for (m, artifact) in req.image_mounts.iter().zip(artifact_volumes) {
@@ -1552,5 +1555,91 @@ mod label_tests {
         let shm = tempfile::tempdir_in("/dev/shm").unwrap();
         link_blob(&blob, &shm.path().join("l2"), "localhost/t/a").unwrap();
         assert_eq!(std::fs::read(shm.path().join("l2")).unwrap(), b"x");
+    }
+}
+/// Make `source`, the host path of a bind mount that is not there, as a
+/// directory (mode 0755, the engine's user as owner).  It must be an
+/// absolute path with no `.` and no `..`; a directory below a link that
+/// leads nowhere is not made (what the mount would reach is not what the
+/// path says), and a path that is there, whatever it is, is left as it is.
+fn make_absent_source(source: &Path) -> ContainerResult<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let invalid = |why: String| ContainerError::InvalidArgument(why);
+    if !source.is_absolute()
+        || source.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return Err(invalid(format!(
+            "the source {} of a mount to make is not an absolute path with no . and no ..",
+            source.display()
+        )));
+    }
+    let mut at = PathBuf::new();
+    let mut absent = false;
+    for part in source.components() {
+        at.push(part);
+        if absent {
+            fs::DirBuilder::new().mode(0o755).create(&at)?;
+            continue;
+        }
+        match fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_symlink() && fs::metadata(&at).is_err() => {
+                return Err(invalid(format!(
+                    "the source {} of a mount to make is below a link that leads nowhere: {}",
+                    source.display(),
+                    at.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                absent = true;
+                fs::DirBuilder::new().mode(0o755).create(&at)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod absent_source_tests {
+    use super::*;
+
+    #[test]
+    fn an_absent_source_is_made_as_a_directory_of_a_plain_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let made = dir.path().join("a/b/c");
+        make_absent_source(&made).unwrap();
+        assert!(made.is_dir());
+        // there already: as it is, a file too
+        make_absent_source(&made).unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        make_absent_source(&file).unwrap();
+        assert!(file.is_file());
+        // a link that leads somewhere is no obstacle, one that leads
+        // nowhere is, whether it is the path or a parent of it
+        std::os::unix::fs::symlink(dir.path().join("a"), dir.path().join("good")).unwrap();
+        make_absent_source(&dir.path().join("good/new")).unwrap();
+        assert!(dir.path().join("a/new").is_dir());
+        std::os::unix::fs::symlink("/no/such/place", dir.path().join("dangling")).unwrap();
+        for path in [dir.path().join("dangling"), dir.path().join("dangling/x")] {
+            let e = make_absent_source(&path).unwrap_err();
+            assert!(e.to_string().contains("leads nowhere"), "{e}");
+        }
+        assert!(!Path::new("/no/such/place").exists());
+        // a path that is not plain
+        for bad in ["relative/dir", "/a/../b", "/a/./b"] {
+            assert!(make_absent_source(Path::new(bad)).is_err(), "{bad}");
+        }
+        let mode = std::fs::metadata(&made).unwrap();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o777,
+            0o755
+        );
     }
 }

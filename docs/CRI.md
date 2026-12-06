@@ -79,6 +79,13 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   that reads its settings from the sandbox's annotations, Kata or gVisor,
   finds them there).  A runtime handler allows more with `allowed_annotations`
   of its `[runtimes.NAME]`.
+* `--absent-mount-source-to-reject PATH` (repeat for more) is CRI-O's
+  `absent_mount_sources_to_reject`.  A mount whose host path is absent gets
+  it made as a directory, as with containerd and CRI-O (the engine does it,
+  `create_absent` of the bind mount of its container request; the command
+  line and the API still refuse an absent source, as podman does); a path of
+  the list is refused instead, naming it.  The paths are compared as
+  written.
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;
@@ -395,12 +402,10 @@ tracker's gap analysis.
   `[nri] allow_seccomp = true`, and then never an unconfined one for a
   container that is not privileged; the three would be more ways to relax
   that, so they are not added.
-* `absent_mount_sources_to_reject` and `hostnetwork_disable_selinux` are not
-  implemented.  The first has to look at the host's paths, which the confined
-  frontend cannot do and the engine's container request has no field for;
-  the second changes the SELinux label of the infra container of a pod on the
-  host network, which the engine's pod record cannot carry.  Both need a field
-  in the engine's requests first.
+* `hostnetwork_disable_selinux` is not implemented: it changes the SELinux
+  label of the infra container of a pod on the host network, which the
+  engine's pod record cannot carry.
+
 ## exec, attach and port-forward
 
 The RPCs answer with a URL of the streaming server of `velarx-cri`

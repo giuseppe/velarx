@@ -747,6 +747,13 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let hugetlb = huge && self.has_controller("hugetlb").await?;
         let (mut spec, _) = container_create_of(&pod.id, cfg, &log_dir, &sm.name, &sm, hugetlb)?;
         keep_labels_of_spc(&mut spec, cfg, r.sandbox_config.as_ref());
+        for m in &mut spec.bind_mounts {
+            let source = m.source.trim_end_matches('/');
+            m.create_absent = !self
+                .absent_mount_sources_to_reject
+                .iter()
+                .any(|r| r == source);
+        }
         let allowed = self.allowed_annotations_of(&sm.runtime_handler).await?;
         for (k, v) in allowed_pod_annotations(&sm.annotations, &allowed) {
             spec.annotations.entry(k).or_insert(v);

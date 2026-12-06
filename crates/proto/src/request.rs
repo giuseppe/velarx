@@ -1258,6 +1258,10 @@ pub struct BindMountRequest {
     /// `z`, `idmap=...`)
     #[serde(default)]
     pub options: Vec<String>,
+    /// A source that is not there is made, as a directory, instead of
+    /// refusing the container (what the CRI of containerd and CRI-O do)
+    #[serde(default)]
+    pub create_absent: bool,
 }
 
 /// An image (or a directory of it) to mount, read-only, in a container.
