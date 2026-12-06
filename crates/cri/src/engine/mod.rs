@@ -123,6 +123,8 @@ pub struct PodCreate {
     /// The name, namespace and UID of the pod (its metadata), which the
     /// plugins of a CNI `network` get in `CNI_ARGS`
     pub identity: BTreeMap<String, String>,
+    /// The annotations of the infra container's OCI configuration
+    pub infra_annotations: BTreeMap<String, String>,
     pub cni_ip_ranges: Vec<String>,
     /// The image of the infra container; empty: the engine's `infra_image`
     pub infra_image: String,

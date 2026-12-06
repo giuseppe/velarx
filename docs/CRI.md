@@ -75,11 +75,9 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   matches (`*`, `?`, `[a-z]`) are added to the annotations of its containers
   (those the kubelet gave a container win), where the OCI runtime reads them
   (crun's wasm and krun annotations, for example); `run.oci.`, `io.velarx.` and
-  `org.criu.` never.  It is not per runtime handler, and the infra container
-  of a pod gets none: the pod record of the engine has no annotations to give
-  it, which a handler that reads its settings from the sandbox's annotations
-  (Kata, gVisor) needs; that part, and a table form of `[runtimes]` for
-  per handler settings, is not done.
+  `org.criu.` never.  The infra container of the pod gets them too (a handler
+  that reads its settings from the sandbox's annotations, Kata or gVisor,
+  finds them there).  It is not per runtime handler.
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;

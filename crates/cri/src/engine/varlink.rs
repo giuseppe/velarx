@@ -433,6 +433,7 @@ pub fn pod_spec(s: &PodCreate) -> Result<PodSpec> {
         cni_annotations: s.cni_annotations.clone(),
         cni_ip_ranges: s.cni_ip_ranges.clone(),
         annotations: s.identity.clone(),
+        infra_annotations: s.infra_annotations.clone(),
         infra_image: Some(s.infra_image.clone()).filter(|i| !i.is_empty()),
         security_opts: s.infra.security_opts.clone(),
         infra_oom_score_adj: s.infra.oom_score_adj,

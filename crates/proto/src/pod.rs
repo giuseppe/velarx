@@ -599,6 +599,11 @@ pub struct PodSpec {
     /// capability); they are not annotations of the infra container
     #[serde(default)]
     pub cni_annotations: BTreeMap<String, String>,
+    /// Annotations of the infra container, as they are in its OCI
+    /// configuration: what a runtime handler of virtual machines or
+    /// sandboxes (Kata, gVisor) reads from the pod
+    #[serde(default)]
+    pub infra_annotations: BTreeMap<String, String>,
     /// The subnets the node gives its pods (the pod CIDR of a kubelet), for
     /// the CNI plugins that ask for `ipRanges`
     #[serde(default)]

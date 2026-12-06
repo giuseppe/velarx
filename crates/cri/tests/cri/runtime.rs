@@ -2394,3 +2394,27 @@ async fn the_sandbox_image_is_the_infra_image_of_every_sandbox() {
     let config: serde_json::Value = serde_json::from_str(&s.info["config"]).unwrap();
     assert_eq!(config["sandboxImage"], "registry.k8s.io/pause:3.10");
 }
+
+#[tokio::test]
+async fn the_allowed_annotations_of_a_pod_go_to_its_infra_container() {
+    let (mock, cri) = Mock::cri_with(|cri| cri.with_allowed_annotations(vec!["wasm/*".into()]));
+    let mut config = sandbox_config();
+    config.annotations = [
+        ("wasm/variant", "compat"),
+        ("run.oci.keep_original_groups", "1"),
+        ("note", "n"),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .into();
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(config),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap();
+    let creates = &mock.st.lock().unwrap().pod_creates;
+    assert_eq!(
+        creates[0].infra_annotations,
+        [("wasm/variant".to_string(), "compat".to_string())].into()
+    );
+}

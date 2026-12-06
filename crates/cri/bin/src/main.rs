@@ -80,7 +80,7 @@ struct Args {
     /// are given to the containers of the pod, which the OCI runtime reads
     /// (CRI-O's `allowed_annotations`, here for every runtime handler; repeat
     /// for more).  Never `run.oci.`, `io.velarx.` or `org.criu.`; the infra
-    /// container gets none
+    /// container of the pod gets them too
     #[arg(long = "allowed-annotation", value_name = "PATTERN")]
     allowed_annotations: Vec<String>,
     /// Seconds after the network of the pods was last ready that `Status` still

@@ -91,6 +91,24 @@ pub fn init_kind(rec: &velarx_db::ContainerRecord) -> Option<InitKind> {
         .and_then(|t| InitKind::parse(t))
 }
 
+/// Add `extra` to the annotations of the infra container: not those the
+/// engine decides (the identity the CNI plugins are told, which pod and
+/// namespace this is, and whether the network namespace is shareable) and not
+/// one it has already, so that what a pod asks to have passed on never makes
+/// it another pod to the plugins of its network.
+fn add_infra_annotations(
+    annotations: &mut std::collections::BTreeMap<String, String>,
+    extra: &std::collections::BTreeMap<String, String>,
+) {
+    let engine = crate::network::engine::SHAREABLE_ANNOTATION;
+    for (k, v) in extra {
+        if k == engine || crate::network::engine::CNI_POD_KEYS.contains(&k.as_str()) {
+            continue;
+        }
+        annotations.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+}
+
 pub use velarx_proto::pod::{
     PodDnsConfig, PodPortMapping, PodResources, PodSecurityContext, PodSpec,
 };
@@ -989,6 +1007,7 @@ impl PodService {
                 req.annotations.insert(key.to_string(), v.clone());
             }
         }
+        add_infra_annotations(&mut req.annotations, &spec.infra_annotations);
         req.labels
             .insert("io.velarx.pod.id".to_string(), pod_id.to_string());
         req.labels
@@ -1637,6 +1656,43 @@ struct LogTarget {
 
 #[cfg(test)]
 mod tests {
+    /// The annotations a pod passes on to its infra container are added, but
+    /// never over what the engine decided: with a pattern that lets every
+    /// annotation through, the pod cannot be another one to the CNI plugins.
+    #[test]
+    fn the_annotations_passed_to_the_infra_container_never_replace_its_identity() {
+        let mut annotations = std::collections::BTreeMap::from([
+            (
+                "io.kubernetes.pod.namespace".to_string(),
+                "mine".to_string(),
+            ),
+            ("kept".to_string(), "1".to_string()),
+        ]);
+        let extra = std::collections::BTreeMap::from(
+            [
+                ("io.kubernetes.pod.namespace", "kube-system"),
+                ("io.kubernetes.pod.name", "apiserver"),
+                ("io.kubernetes.pod.uid", "x"),
+                (crate::network::engine::SHAREABLE_ANNOTATION, "true"),
+                ("kept", "2"),
+                ("wasm/variant", "compat"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string())),
+        );
+        add_infra_annotations(&mut annotations, &extra);
+        assert_eq!(
+            annotations.into_iter().collect::<Vec<_>>(),
+            [
+                (
+                    "io.kubernetes.pod.namespace".to_string(),
+                    "mine".to_string()
+                ),
+                ("kept".to_string(), "1".to_string()),
+                ("wasm/variant".to_string(), "compat".to_string()),
+            ]
+        );
+    }
+
     use crate::services::{CgroupMode, CgroupsMode};
 
     fn mode(text: &str) -> CgroupsMode {

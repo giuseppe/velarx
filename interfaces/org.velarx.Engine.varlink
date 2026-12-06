@@ -1325,6 +1325,10 @@ type PodSpec (
 	# (the bandwidth ones and the `io.kubernetes.cri.pod-annotations`
 	# capability); they are not annotations of the infra container
 	cni_annotations: [string]string,
+	# Annotations of the infra container, as they are in its OCI
+	# configuration: what a runtime handler of virtual machines or
+	# sandboxes (Kata, gVisor) reads from the pod
+	infra_annotations: [string]string,
 	# The subnets the node gives its pods (the pod CIDR of a kubelet), for
 	# the CNI plugins that ask for `ipRanges`
 	cni_ip_ranges: []string,
