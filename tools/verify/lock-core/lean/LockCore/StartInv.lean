@@ -18,13 +18,12 @@ structure Shape (pc : start.Pc) (row : start.Row) (r : start.Step) : Prop where
   lock : r.op = start.Op.Lock → heldB pc = false ∧ heldB r.next = true
   unlock : r.op = start.Op.Unlock → heldB pc = true ∧ heldB r.next = false
   same : r.op ≠ start.Op.Lock → r.op ≠ start.Op.Unlock → heldB r.next = heldB pc
-  writes : (r.op = start.Op.MakeMonitor ∨ r.op = start.Op.Start ∨ r.op = start.Op.Remove ∨
+  writes : (r.op = start.Op.MakeMonitor ∨ r.op = start.Op.Start ∨
       r.op = start.Op.EndMonitor) → heldB pc = true
   make : r.op = start.Op.MakeMonitor → row = start.Row.Created ∧ Mid r.next
   start_ : r.op = start.Op.Start → Mid pc
-  remove : r.op = start.Op.Remove → Mid pc
   end_ : r.op = start.Op.EndMonitor → Ending pc
-  mid_next : Mid r.next → r.op = start.Op.MakeMonitor ∨ (Mid pc ∧ r.op = start.Op.Nop)
+  mid_next : Mid r.next → r.op = start.Op.MakeMonitor
   ending_next : Ending r.next → row = start.Row.Created ∧ r.op = start.Op.Nop ∧ ¬ Ending pc
   held_mid : Mid pc → heldB pc = true
   held_ending : Ending pc → heldB pc = true
@@ -54,7 +53,7 @@ theorem inv_init {n : Nat} (g : G n) (h : Init g) : Inv g := by
 
 theorem inv_move {n : Nat} {g g' : G n} (hI : Inv g) (hm : Move g g') : Inv g' := by
   obtain ⟨i, fails, r, hne, hs, hgr⟩ := hm
-  obtain ⟨sLock, sUnlock, sSame, sWrites, sMake, sStart, sRemove, sEnd, sMidNext, sEndingNext,
+  obtain ⟨sLock, sUnlock, sSame, sWrites, sMake, sStart, sEnd, sMidNext, sEndingNext,
     sHeldMid, sHeldEnding⟩ := shape _ _ _ _ hs
   obtain ⟨hex, hmid, hending⟩ := hI
   have hpc : ∀ j, (g.after i r).pc j = if j = i then r.next else g.pc j := fun _ => rfl

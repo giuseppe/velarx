@@ -6,6 +6,7 @@
 -- Read before this file: Spec.lean.
 import LockCore.Spec
 import LockCore.VolumeInv
+import LockCore.RenameInv
 import LockCore.StartInv
 import LockCore.ClaimInv
 import LockCore.LeaseInv
@@ -19,6 +20,10 @@ theorem the_mode_of_a_volume_operation : TheModeOfAVolumeOperation := by
 theorem the_ensure_of_a_volume_name : TheEnsureOfAVolumeName := by
   intro row dir
   cases row <;> cases dir <;> simp [volume.ensure]
+
+theorem the_verdict_of_a_rename : TheVerdictOfARename := by
+  intro row users free
+  cases row <;> cases users <;> cases free <;> simp [volume.rename_verdict]
 
 theorem the_verdict_of_a_volume_to_take_away : TheVerdictOfAVolumeToTakeAway := by
   intro row users
@@ -186,6 +191,26 @@ theorem the_locks_stay_to_the_next_name : TheLocksStayToTheNextName := by
   simp only [ite_true, ite_false, Bool.false_eq_true]
   rcases hpc with h | h <;> rw [h] <;> cases l <;> simp [Volume.holds, volume.held]
 
+theorem the_lock_of_a_rename_is_exclusive : TheLockOfARenameIsExclusive :=
+  fun _ _ h i j hij hi => (Rename.reach_inv h).excl i j hij hi
+
+theorem the_lock_of_a_rename_is_held_from_take_to_release :
+    TheLockOfARenameIsHeldFromTakeToRelease :=
+  fun _ _ _ h => Rename.lock_shape _ _ _ h
+
+theorem a_rename_moves_a_volume_exactly_when_it_goes : ARenameMovesAVolumeExactlyWhenItGoes :=
+  fun _ _ _ h => ⟨(Rename.world_shape _ _ _ h).1, (Rename.world_shape _ _ _ h).2.1⟩
+
+theorem a_rename_finds_what_it_moved : ARenameFindsWhatItMoved :=
+  fun _ _ h i hi => (Rename.reach_inv h).moved i hi
+
+theorem no_name_is_half_outside_a_rename : NoNameIsHalfOutsideARename :=
+  fun _ _ h hno a => ((Rename.reach_inv h).rest a (fun i hi => absurd hi (hno i))).1
+
+theorem a_container_row_keeps_its_volume_through_a_rename :
+    AContainerRowKeepsItsVolumeThroughARename :=
+  fun _ _ h a hu => (Rename.reach_inv h).mounted a hu
+
 theorem the_start_lock_is_exclusive : TheStartLockIsExclusive :=
   fun _ _ h i j hij hi => (Start.reach_inv h).excl i j hij hi
 
@@ -209,26 +234,6 @@ theorem an_adopter_ends_only_alone_on_a_created_row : AnAdopterEndsOnlyAloneOnAC
 
 theorem a_starter_keeps_its_monitor : AStarterKeepsItsMonitor :=
   fun _ _ h i hi => (Start.reach_inv h).mid i hi
-
-theorem a_removed_row_stays_removed : ARemovedRowStaysRemoved := by
-  intro n g g' h hm habs
-  have hI := Start.reach_inv h
-  obtain ⟨i, fails, r, hne, hs, hgr⟩ := hm
-  obtain ⟨_, _, _, _, _, sStart, sRemove, sEnd, _⟩ := Start.shape _ _ _ _ hs
-  have hw : (g.after i r).w = g.w.apply r.op := rfl
-  rw [hw]
-  cases hop : r.op
-  · exact habs
-  · exact habs
-  · exact habs
-  · exact habs
-  · have := (hI.mid i (sStart hop)).2
-    rw [habs] at this
-    exact absurd this (by simp)
-  · rfl
-  · have := hI.ending i (sEnd hop)
-    rw [habs] at this
-    exact absurd this (by simp)
 
 theorem only_one_create_wins_a_name : OnlyOneCreateWinsAName := by
   intro n a g h i j hi hj hn

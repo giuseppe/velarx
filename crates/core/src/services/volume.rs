@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 use velarx_db::Database;
-use velarx_lock_core::volume::{ensure, verdict, volumes_mode, Ensure, Role, Verdict};
+use velarx_lock_core::volume::{
+    ensure, rename_verdict, verdict, volumes_mode, Ensure, Rename, Role, Verdict,
+};
 use velarx_lock_core::Mode;
 
 #[derive(Error, Debug)]
@@ -1266,6 +1268,27 @@ impl Drop for VolumesLock {
     }
 }
 
+/// The lock of the volumes, held by a rename: its take and its release are
+/// noted for the replay of the steps of the program of `velarx_lock_core::rename`.
+struct RenameHeld {
+    _held: VolumesLock,
+}
+
+impl RenameHeld {
+    fn take(held: VolumesLock) -> Self {
+        velarx_lock_core::traced!(did_rename(velarx_lock_core::rename::Op::Lock(
+            volumes_mode(Role::Take)
+        )));
+        Self { _held: held }
+    }
+}
+
+impl Drop for RenameHeld {
+    fn drop(&mut self) {
+        velarx_lock_core::traced!(did_rename(velarx_lock_core::rename::Op::Unlock));
+    }
+}
+
 /// Remove the directory of a volume nothing was put into: `volume.json`,
 /// the empty `_data`, itself.  Never a tree.
 fn discard(dir: &Path) {
@@ -1662,23 +1685,55 @@ impl VolumeService {
         }
         // (a create holds the lock shared from its mounts to its row: no
         // container starts to use the volume between the users and the move)
-        let _lock = velarx_storage::StorageLock::exclusive(&self.lock).await?;
-        let mut volume = self.get(name).await?;
-        if volume.name == new_name {
-            return Ok(volume);
+        let _lock = RenameHeld::take(self.volumes_lock(Role::Take).await?);
+        let found = match self.get(name).await {
+            Ok(volume) => Some(volume),
+            Err(VolumeError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        velarx_lock_core::traced!(saw_rename(|s| s.row = Some(found.is_some())));
+        if let Some(volume) = &found {
+            if volume.name == new_name {
+                return Ok(volume.clone());
+            }
+            if volume.driver != VolumeDriver::Local {
+                return Err(VolumeError::Parse(format!(
+                    "renaming volume {name}: rename is not supported for this driver"
+                )));
+            }
         }
-        if volume.driver != VolumeDriver::Local {
-            return Err(VolumeError::Parse(format!(
-                "renaming volume {name}: rename is not supported for this driver"
-            )));
+        let users = match &found {
+            Some(volume) => self.users(&volume.name).await?,
+            None => Vec::new(),
+        };
+        let old_dir = self.volumes_dir.join(name);
+        let new_dir = self.volumes_dir.join(new_name);
+        // (the new name is free when it has neither a row nor a directory)
+        let free =
+            !new_dir.exists() && matches!(self.get(new_name).await, Err(VolumeError::NotFound(_)));
+        if found.is_some() {
+            velarx_lock_core::traced!(saw_rename(|s| {
+                s.users = Some(!users.is_empty());
+                s.free = Some(free);
+            }));
         }
-        let users = self.users(&volume.name).await?;
-        if !users.is_empty() {
-            return Err(VolumeError::InUse(format!(
-                "volume {name} is being used by the following container(s): {}",
-                users.join(", ")
-            )));
-        }
+        let volume = match (
+            rename_verdict(found.is_some(), !users.is_empty(), free),
+            found,
+        ) {
+            (Rename::Go, Some(volume)) => volume,
+            (Rename::InUse, _) => {
+                return Err(VolumeError::InUse(format!(
+                    "volume {name} is being used by the following container(s): {}",
+                    users.join(", ")
+                )))
+            }
+            (Rename::Taken, _) => return Err(VolumeError::AlreadyExists(new_name.to_string())),
+            (Rename::Absent | Rename::Go, _) => {
+                return Err(VolumeError::NotFound(name.to_string()))
+            }
+        };
+        let mut volume = volume;
         if is_mount_point(&volume.mountpoint)? {
             return Err(VolumeError::InUse(format!(
                 "{name}: volume is currently mounted"
@@ -1688,11 +1743,6 @@ impl VolumeService {
         // whatever the rows say, and one transaction replaces its row.  A
         // crash before it leaves a volume directory no row names and a row
         // no directory has, which the check completes.
-        let old_dir = self.volumes_dir.join(name);
-        let new_dir = self.volumes_dir.join(new_name);
-        if new_dir.exists() {
-            return Err(VolumeError::AlreadyExists(new_name.to_string()));
-        }
         // (a volume made for a container is a named one once renamed: said
         // before it moves, so a crash keeps the volume rather than leaving
         // a renamed one that goes with a container; a failure says it back)
@@ -1714,6 +1764,7 @@ impl VolumeService {
             undo(&old_dir, &volume);
             return Err(e);
         }
+        velarx_lock_core::traced!(did_rename(velarx_lock_core::rename::Op::MoveDir));
         volume.name = new_name.to_string();
         volume.mountpoint = new_dir.join(VOLUME_DATA);
         let (from, row) = (
@@ -1732,6 +1783,7 @@ impl VolumeService {
             }
             return Err(VolumeError::Database(e.to_string()));
         }
+        velarx_lock_core::traced!(did_rename(velarx_lock_core::rename::Op::MoveRow));
         info!("Renamed volume {} to {}", name, volume.name);
         Ok(volume)
     }
@@ -3112,6 +3164,99 @@ mod tests {
             .await
             .unwrap();
         assert!(dir.path().join("volumes/stale").exists());
+    }
+
+    /// A name that is half of a volume (a row with no directory, a directory
+    /// with no row) is taken for a rename too: `rename_verdict` says taken,
+    /// and the volume stays under its name.
+    #[tokio::test]
+    async fn a_rename_does_not_take_half_of_a_volume() {
+        let (svc, dir) = service().await;
+        let none = HashMap::new;
+        for name in ["a", "stale"] {
+            svc.create(name, VolumeDriver::Local, none(), none())
+                .await
+                .unwrap();
+        }
+        fs::remove_dir_all(dir.path().join("volumes/stale")).unwrap();
+        fs::create_dir(dir.path().join("volumes/orphan")).unwrap();
+        for new in ["stale", "orphan"] {
+            assert!(
+                matches!(
+                    svc.rename("a", new).await,
+                    Err(VolumeError::AlreadyExists(_))
+                ),
+                "{new}"
+            );
+        }
+        assert!(svc.get("a").await.is_ok());
+        assert!(dir.path().join("volumes/a").exists());
+        assert!(!dir.path().join("volumes/orphan/volume.json").exists());
+    }
+
+    /// The steps of `rename` are a run of the program of
+    /// `velarx_lock_core::rename`: the lock, the look (the volume, its users,
+    /// the new name), the move of the directory, the replace of the row, the
+    /// release; and for a refusal (a volume that is not there, one a container
+    /// uses, a new name that is taken or half of a volume) the lock and its
+    /// release and no move.
+    #[tokio::test]
+    async fn the_steps_of_a_rename_are_those_of_the_program() {
+        use velarx_lock_core::rename::{Op, Pc};
+        use velarx_lock_core::trace::{replay, start_record, take_record, Entry, Line, Rename};
+        let (svc, dir) = service().await;
+        let none = HashMap::new;
+        for name in ["a", "b", "used", "stale"] {
+            svc.create(name, VolumeDriver::Local, none(), none())
+                .await
+                .unwrap();
+        }
+        fs::remove_dir_all(dir.path().join("volumes/stale")).unwrap();
+        let config = crate::container::ContainerConfig {
+            id: "c".into(),
+            mounts: vec![MountConfig {
+                volume: Some("used".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        svc.db
+            .insert_container(&velarx_db::ContainerRecord {
+                id: "c".into(),
+                config: serde_json::to_string(&config).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let moves = |record: &[Entry]| {
+            record
+                .iter()
+                .filter(|e| matches!(e, Entry::Rename(Line::Did(Op::MoveDir | Op::MoveRow))))
+                .count()
+        };
+
+        start_record();
+        svc.rename("a", "c").await.unwrap();
+        let record = take_record();
+        assert_eq!(moves(&record), 2, "{record:?}");
+        assert_eq!(
+            replay::<Rename>(Pc::Start, &record).unwrap().pc,
+            Pc::Done,
+            "{record:?}"
+        );
+        assert!(svc.get("c").await.is_ok() && svc.get("a").await.is_err());
+
+        for (from, to) in [("nothing", "x"), ("used", "x"), ("b", "c"), ("b", "stale")] {
+            start_record();
+            assert!(svc.rename(from, to).await.is_err(), "{from} {to}");
+            let record = take_record();
+            assert_eq!(moves(&record), 0, "{record:?}");
+            assert_eq!(
+                replay::<Rename>(Pc::Start, &record).unwrap().pc,
+                Pc::Done,
+                "{from} {to}: {record:?}"
+            );
+        }
     }
 
     /// `prune` is the program of a removal that holds the lock of the volumes

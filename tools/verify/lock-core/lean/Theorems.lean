@@ -17,6 +17,7 @@ import LockCore.Claims
 example : LockCore.TheModeOfAVolumeOperation := LockCore.the_mode_of_a_volume_operation
 example : LockCore.TheVerdictOfAVolumeToTakeAway := LockCore.the_verdict_of_a_volume_to_take_away
 example : LockCore.TheEnsureOfAVolumeName := LockCore.the_ensure_of_a_volume_name
+example : LockCore.TheVerdictOfARename := LockCore.the_verdict_of_a_rename
 example : LockCore.TheVerdictOfAnAdoption := LockCore.the_verdict_of_an_adoption
 example : LockCore.TheVerdictOfAnInsert := LockCore.the_verdict_of_an_insert
 example : LockCore.TheCheckOfALease := LockCore.the_check_of_a_lease
@@ -51,7 +52,6 @@ example : LockCore.TheStartLockIsExclusive := LockCore.the_start_lock_is_exclusi
 example : LockCore.TheStartLockIsHeldFromLockToUnlock := LockCore.the_start_lock_is_held_from_lock_to_unlock
 example : LockCore.AnAdopterEndsOnlyAloneOnACreatedRow := LockCore.an_adopter_ends_only_alone_on_a_created_row
 example : LockCore.AStarterKeepsItsMonitor := LockCore.a_starter_keeps_its_monitor
-example : LockCore.ARemovedRowStaysRemoved := LockCore.a_removed_row_stays_removed
 example : LockCore.OnlyOneCreateWinsAName := LockCore.only_one_create_wins_a_name
 example : LockCore.OnlyOneCreateWinsAnId := LockCore.only_one_create_wins_an_id
 example : LockCore.ABundleIsMadeOnlyWhereNoneIs := LockCore.a_bundle_is_made_only_where_none_is
@@ -97,6 +97,7 @@ example : LockCore.TheStoreHasNoDeadlock := LockCore.the_store_has_no_deadlock
 #proved LockCore.the_mode_of_a_volume_operation
 #proved LockCore.the_verdict_of_a_volume_to_take_away
 #proved LockCore.the_ensure_of_a_volume_name
+#proved LockCore.the_verdict_of_a_rename
 #proved LockCore.the_verdict_of_an_adoption
 #proved LockCore.the_verdict_of_an_insert
 #proved LockCore.the_check_of_a_lease
@@ -127,11 +128,16 @@ example : LockCore.TheStoreHasNoDeadlock := LockCore.the_store_has_no_deadlock
 #proved LockCore.no_directory_without_a_row_at_rest_on_every_name
 #proved LockCore.the_other_names_stay_as_they_were
 #proved LockCore.the_locks_stay_to_the_next_name
+#proved LockCore.the_lock_of_a_rename_is_exclusive
+#proved LockCore.the_lock_of_a_rename_is_held_from_take_to_release
+#proved LockCore.a_rename_moves_a_volume_exactly_when_it_goes
+#proved LockCore.a_rename_finds_what_it_moved
+#proved LockCore.no_name_is_half_outside_a_rename
+#proved LockCore.a_container_row_keeps_its_volume_through_a_rename
 #proved LockCore.the_start_lock_is_exclusive
 #proved LockCore.the_start_lock_is_held_from_lock_to_unlock
 #proved LockCore.an_adopter_ends_only_alone_on_a_created_row
 #proved LockCore.a_starter_keeps_its_monitor
-#proved LockCore.a_removed_row_stays_removed
 #proved LockCore.only_one_create_wins_a_name
 #proved LockCore.only_one_create_wins_an_id
 #proved LockCore.a_bundle_is_made_only_where_none_is

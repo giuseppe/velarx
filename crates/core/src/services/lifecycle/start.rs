@@ -1445,8 +1445,16 @@ impl ContainerService {
         }
         // One start of a container at a time, whatever process asks: the
         // second finds the container running (or its start failed).
-        let _lock = self.start_lock(&container.id).await?;
-        let container = self.db.get_container(&container.id).await?;
+        let _lock = self.start_lock_held(&container.id).await?;
+        let container = self.db.get_container(&container.id).await;
+        velarx_lock_core::traced!(saw_start(|s| {
+            s.row = Some(match &container {
+                Ok(c) if c.state == RecordState::Created => velarx_lock_core::start::Row::Created,
+                Ok(_) => velarx_lock_core::start::Row::Other,
+                Err(_) => velarx_lock_core::start::Row::Absent,
+            })
+        }));
+        let container = container?;
         let name = container.name.as_deref().unwrap_or(&container.id);
         if container.state == RecordState::Running {
             check.refuse_running(
@@ -1814,7 +1822,10 @@ impl ContainerService {
             // image of its plan is gone, the layer is marked incomplete and
             // the error says to pull the image again; the failure path only)
             Err(e) => Err(self.damaged_root(container, config).await.unwrap_or(e)),
-            ok => ok,
+            ok => {
+                velarx_lock_core::traced!(did_start(velarx_lock_core::start::Op::MakeMonitor));
+                ok
+            }
         }
     }
 
@@ -2385,6 +2396,7 @@ impl ContainerService {
             .await
             .map_err(|e| io_error(io::Error::other(e)))?;
         velarx_base::trace::point("start started");
+        velarx_lock_core::traced!(saw_start(|s| s.fails = Some(started.is_err())));
         let started = match started {
             Ok(status) => status,
             Err(e)
@@ -2424,6 +2436,7 @@ impl ContainerService {
                 None,
             )
             .await?;
+        velarx_lock_core::traced!(did_start(velarx_lock_core::start::Op::Start));
         if let Some(events) = events {
             self.observe_started(&container.id, events);
         }

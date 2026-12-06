@@ -124,4 +124,26 @@ def Holding : volume.Pc → Prop
   | volume.Pc.CreateUsing | volume.Pc.CreateRecorded => True
   | _ => False
 
+/-- The hold a mode asks for. -/
+def Hold.ofMode : Mode → Hold
+  | Mode.Shared => Hold.Shared
+  | Mode.Exclusive => Hold.Exclusive
+
+/-- A lock is taken by an actor that does not hold it, and the actor holds it in the mode asked,
+nothing else changes. -/
+def TakesWhatItAsks (pc : volume.Pc) (r : volume.Step) : Prop :=
+  ∀ l m, r.op = volume.Op.Lock l m →
+    holds pc l = Hold.No ∧ holds r.next l = Hold.ofMode m ∧
+      ∀ l', l' ≠ l → holds r.next l' = holds pc l'
+
+/-- A lock let go is one the actor held, and it holds none of it after; nothing else changes. -/
+def LetsGoWhatItUnlocks (pc : volume.Pc) (r : volume.Step) : Prop :=
+  ∀ l, r.op = volume.Op.Unlock l →
+    holds pc l ≠ Hold.No ∧ holds r.next l = Hold.No ∧ ∀ l', l' ≠ l → holds r.next l' = holds pc l'
+
+/-- Every other step leaves what is held. -/
+def KeepsTheRest (pc : volume.Pc) (r : volume.Step) : Prop :=
+  (∀ l m, r.op ≠ volume.Op.Lock l m) → (∀ l, r.op ≠ volume.Op.Unlock l) →
+    ∀ l, holds r.next l = holds pc l
+
 end LockCore.Volume

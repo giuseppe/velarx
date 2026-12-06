@@ -300,6 +300,60 @@ async fn the_engine_of_a_command_hands_completions_and_cancels_to_the_service() 
     assert!(e.area().pulls().is_empty());
 }
 
+/// The cancel of a pull asks whether a container uses it, and marks it, with
+/// the lock of the store held exclusive, as the removal of an image does: a
+/// container made on the pull refuses it (nothing is marked), and a create
+/// that holds the store (shared, from its look at the pull to its row) makes
+/// the cancel wait.
+#[tokio::test]
+async fn the_cancel_of_a_pull_is_asked_and_marked_under_the_store_lock() {
+    let e = lazy_env_published().await;
+    let service = Arc::new(service_of(&e, Default::default()));
+    let pulled = pull_lazily(&service, &e).await;
+    e.db.insert_container(&velarx_db::ContainerRecord {
+        id: "c1".into(),
+        name: Some("c1".into()),
+        image_id: pulled.id.clone(),
+        config: "{}".into(),
+        state: velarx_db::RecordState::Created,
+        created_at: "now".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let refused = service.cancel_pull(&pulled.id, false).await;
+    assert!(
+        matches!(&refused, Err(velarx_types::ImageError::Storage(why)) if why.contains("in use by the container c1")),
+        "{refused:?}"
+    );
+    assert_ne!(
+        e.area().state(&pulled.id).unwrap().state,
+        PullState::Cancelled
+    );
+    e.db.delete_container("c1").await.unwrap();
+    // (a create holds the store shared: the cancel waits for it)
+    let create = velarx_storage::StorageLock::shared(
+        &velarx_storage::StorageLock::path_of_staging(&e.staging),
+    )
+    .await
+    .unwrap();
+    let cancel = {
+        let (service, id) = (service.clone(), pulled.id.clone());
+        tokio::spawn(async move { service.cancel_pull(&id, false).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        !cancel.is_finished(),
+        "the cancel did not wait for the store"
+    );
+    assert_ne!(
+        e.area().state(&pulled.id).unwrap().state,
+        PullState::Cancelled
+    );
+    drop(create);
+    cancel.await.unwrap().unwrap();
+}
+
 /// The completion stopped on an error: the command that waits is told why.
 #[tokio::test]
 async fn a_command_that_waits_is_told_why_the_completion_stopped() {

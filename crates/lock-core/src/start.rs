@@ -3,8 +3,10 @@
 //! of a container that is made and not started.
 //!
 //! - the starter (`velarx start`, `run -d`) holds the lock while the monitor
-//!   is made and the container started, or while it removes the container
-//!   when that fails;
+//!   is made and the container started.  When the start fails it lets the
+//!   lock go and leaves the container as it is (the monitor says what became
+//!   of it); a removal that follows (`--rm`) is another actor's, the settle,
+//!   and is not here;
 //! - the service that starts (`adopt_containers`, `adopt.rs`) finds a
 //!   container row in `created` state whose monitor says `Created`: that
 //!   is a starter that went away, or one that is at work.  It takes the
@@ -20,7 +22,7 @@
 #[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Row {
-    /// There is none (the starter that failed removed the container)
+    /// There is none (a removal that this program does not have went first)
     Absent,
     Created,
     /// Running, stopped, or any other state a starter or an adoption left
@@ -31,7 +33,7 @@ pub enum Row {
 #[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
 #[derive(Clone, Copy)]
 pub enum Adopt {
-    /// Gone: its starter failed and removed it, nothing is left to look after
+    /// Gone: removed meanwhile, nothing is left to look after
     Gone,
     /// Not ours: no longer in the state the service came for
     Leave,
@@ -56,8 +58,6 @@ pub enum Pc {
     StarterLocked,
     /// The monitor is made and the container is not started
     StarterMade,
-    /// The start failed: the container is being removed
-    StarterFailing,
     StarterEnd,
     AdopterStart,
     /// The lock is held; the row is read next
@@ -85,8 +85,6 @@ pub enum Op {
     MakeMonitor,
     /// The container is started: the row says running
     Start,
-    /// The monitor and the row of the container go
-    Remove,
     /// The monitor is told to quit and the row says stopped
     EndMonitor,
 }
@@ -107,7 +105,6 @@ pub fn held(pc: Pc) -> bool {
     match pc {
         Pc::StarterLocked
         | Pc::StarterMade
-        | Pc::StarterFailing
         | Pc::StarterEnd
         | Pc::AdopterLocked
         | Pc::AdopterEnding
@@ -125,14 +122,14 @@ pub fn step(pc: Pc, obs: Obs) -> Step {
             Row::Created => go(Op::MakeMonitor, Pc::StarterMade),
             Row::Absent | Row::Other => go(Op::Nop, Pc::StarterEnd),
         },
+        // (a start that fails leaves the container as it is: the lock goes)
         Pc::StarterMade => {
             if obs.fails {
-                go(Op::Nop, Pc::StarterFailing)
+                go(Op::Nop, Pc::StarterEnd)
             } else {
                 go(Op::Start, Pc::StarterEnd)
             }
         }
-        Pc::StarterFailing => go(Op::Remove, Pc::StarterEnd),
         Pc::StarterEnd => go(Op::Unlock, Pc::Done),
         Pc::AdopterStart => go(Op::Lock, Pc::AdopterLocked),
         Pc::AdopterLocked => match adopt_verdict(obs.row) {

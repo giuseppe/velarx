@@ -9,15 +9,15 @@
 -- of Spec.lean (section "Deaths and names") are about every order of those steps.
 --
 -- It is not the code of the shells.  A death is not a step of `volume::step`: it is a move of
--- this model and no shell takes it.  The same holds for "the next name" (`Move.next_name`): a
--- shell that held one lock for several names would take it; `volume prune` and the settle do
--- not today (they take the lock once for each name).  What the other steps do to the locks and
--- to the world is written in VolumeModel.lean.
+-- this model and no shell takes it.  "The next name" (`Move.next_name`) is a move of the model
+-- that the shells take: `volume prune` and the settle of a container hold the lock once for
+-- all their names, and their record has a line (`Next`) that the replay maps to this move.
+-- What the other steps do to the locks and to the world is written in VolumeModel.lean.
 --
 -- Read before this file: VolumeModel.lean and the comments of crates/lock-core/src/volume.rs.
 -- Notation: `{ g with f := v }` is `g` with the field `f` changed; `fun j => ...` is the
 -- function that takes `j`; `Fin n` are the actors; `Nat` are the volume names.
-import LockCore.VolumeTable
+import LockCore.VolumeModel
 open Aeneas Aeneas.Std Result velarx_lock_core
 namespace LockCore.Crash
 open LockCore.Volume

@@ -21,37 +21,60 @@
 -- limits are listed below.  The release of a lock is noted by the drop of the guard that holds it
 -- (`VolumesLock`, `StoreHeld`, `VolumesHeld`, `LayerHeld`), so it stands where the lock really goes;
 -- the other steps are noted next to the call that makes them.  The tests, by program:
---   - volume `VolumeStart`: `VolumeService::create` (services/volume.rs), made and refused;
+--   - volume `VolumeStart`: `VolumeService::create` (services/volume.rs), made and refused, and
+--     refused for half of a volume (a row with no directory, a directory with no row);
 --     `RemoveStart`: `remove` (removed, refused for a user, refused as absent; `rm -f` looks at no
 --     user, so the replay of it is refused as a decision on what was not looked at) and `prune`
---     (one run of the program for each volume it looks at, the one a container uses refused);
---     `SettleStart`: `prepare` and `finish` of settle/remove.rs, one anonymous volume; with `--rmi`
+--     (ONE run: the lock is taken once, exclusive, and the record goes on from one name to the
+--     next with the line `Next`; the volumes it looks at, the one a container uses refused, the
+--     data of those that went deleted once, after the lock is let go: the program deletes data
+--     only after a name that went, so the replay is of a prune whose last name goes);
+--     `SettleStart`: `prepare` and `finish` of settle/remove.rs, one anonymous volume and three
+--     (one of them used by another container, refused; one hold for the three names); with `--rmi`
 --     the record is a `SettleStart` run (the store let go when the files are gone) and then a
 --     `GcStart` run (the store taken exclusive for the image rows), the two one after the other;
 --     `CreateStart`: `create` of a container (container/create.rs, mounts.rs, `resolve_mount_new`)
---     on a volume that is there, on one it makes, and on a directory no row names (refused, the
---     create fails in `mount` and writes no row); tests/integration/container_tests.rs.  The
---     shell differs from the program on purpose in two places, and the test maps them: the
---     second shared hold of the volumes lock that `create_with` takes inside the create's own
---     is no step of the program (the test drops it, with its release, from the record), and the
---     directory with no row is refused later, in `mount`, not at once (the program has the
---     refusal at the look at the name; both end with the locks let go and no row written);
+--     on a volume that is there, on one it makes, on a directory no row names and on a row no
+--     directory has (both refused at the look, with `ensure`, the locks let go and no row
+--     written); tests/integration/container_tests.rs.  The shell differs from the program on
+--     purpose in one place, and the test maps it: the second shared hold of the volumes lock
+--     that `create_with` takes inside the create's own is no step of the program (the test drops
+--     it, with its release, from the record);
+--   - rename `Start` (rename.rs): `rename` of services/volume.rs, for a volume that goes (the
+--     lock, the look at the volume, its users and the new name, the move of its directory, the
+--     replace of its row, the release), and for four refusals (a volume that is not there, one a
+--     container uses, a new name that is taken, one that is half of a volume; no move);
 --   - start lock `AdopterStart`: `adopt` of lifecycle/adopt.rs, for a container whose row still
 --     says `created` (the monitor is ended, the row says `stopped`), one that its starter
---     started, and one its starter removed (tests/integration/container_tests.rs);
+--     started, and one removed meanwhile (tests/integration/container_tests.rs); `StarterMade`:
+--     the start of a container whose monitor waits (a fixture monitor, as `init` leaves it): the
+--     record from the monitor on, `start_created` with the answer of the start and the step
+--     `Start`, then the release of the lock; the part of the starter before the monitor
+--     (`create_in_monitor`: the network, the cgroups, a runtime of the host) is noted
+--     (`MakeMonitor`) and not replayed, there is no test harness for it short of the bats tests;
 --   - lease `PullerStart`: `lease_stem_if` and the drop of the lease; `SweeperStart`: `sweep`, for a
 --     layer leased by another, one a pull pins, and one nobody holds (content, staged_fetch.rs);
 --   - store `RmStart`: `ImageService::remove` with the release of its layers (`release_unused_layers`:
 --     the layer is looked at once and removed; the replay of a release of several layers is not
---     claimed); `PullStart`: `already_stored`, for an image stored (its names added) and one not
---     there (services/image/pull.rs); every door of the store lock (`StoreHeld`: the lock, the try,
---     the release) is noted for every shell that takes it;
+--     claimed), and refused for an image a container uses; `PullStart`: `already_stored`, for an
+--     image stored (its names added) and one not there (services/image/pull.rs); `SettleStart`:
+--     `prepare` and `finish` of settle/remove.rs, with and without `--rmi` (the row of the
+--     container, then the image under the exclusive store; an `--rmi` that only untags an image
+--     that has other names is not a step of the program); `CreateStart`: a create from an image
+--     that is not there (refused, the store let go) and from one that is (its bundle made; the
+--     steps after the bundle of a create that fails are not a program step and are not
+--     replayed); every door of the store lock (`StoreHeld`: the lock, the try, the release; the
+--     settle's own guard for the shared and the exclusive hold) is noted for every shell that
+--     takes it;
 --   - claim `Start`: `create` with a free id (ends `Committed`) and with a bundle that is there
 --     (ends `Refused`, nothing of the bundle touched); tests/integration/container_tests.rs.
 -- What a test does not see: the other actors (the notes are of one thread, one actor at a time: not
--- how the steps of several interleave); the world (what the shell notes it looked at is believed,
--- and `create_with` notes "no row" without looking: a row goes with its directory, and the move
--- into place that succeeded shows there was none); a step the shell takes and does not note, unless
+-- how the steps of several interleave); the world (what the shell notes it looked at is believed:
+-- each note stands next to the lookup it reports, and for a decision the shell takes from a lookup
+-- made BEFORE the lock was taken the note, being after the lock in the record, would say the
+-- lookup was made under it: the notes of the removal of an image and of a pull are made at the
+-- lookup for that reason, so a lookup moved before its lock shows as a decision on what was not
+-- seen); a step the shell takes and does not note, unless
 -- the program wants it before one that is noted; the order of the two writes inside `take_away` of
 -- the database (they are noted after the call, on the thread of the shell; the database thread's
 -- notes are not seen); a note that is not tied to its step by anything but its place in the source
@@ -73,14 +96,16 @@
 --   - the users a settle looks at are the containers other than the one it removes (its own row
 --     names the volume until the settle ends): `users` of the model is those;
 --   - `rm -f` skips the check of the users (the user asked): it is not a program here.
+--   - a name that has a row or a directory but not both (what a death of a creator or of a remover
+--     leaves) is not taken by a create or a rename: `look` (services/volume.rs) reads the row and
+--     the directory under the lock and decides with `ensure`; it is refused, the row and the
+--     directory stay as they were, and the check (or `volume rm`, which finishes a removal)
+--     completes it.  A volume create used to replace the row of a name whose directory was
+--     gone; it does not any more.  `volume rename` decides with `rename_verdict` from the
+--     volume, the users and whether the new name has neither a row nor a directory.
 --   Where the shell differs from the program, and why it is the same for the claims: a container
 --   create takes the volumes lock shared a second time in `create_with` (`flock` gives a shared
---   lock while an exclusive one waits, so it waits for no one); it does not refuse a directory
---   with no row at once (`AlreadyExists` of `create_with`) but looks the row up again in `mount`,
---   which fails while there is none (the test of a create maps both: see the tests above).  NOT the same: for a row with no directory (what a death
---   of a remover leaves) the program refuses (`ensure`), and the shell does not look for the
---   directory (`mount` reads the row only); the create goes on and what the container finds at
---   the mount source is not claimed.  `ensure` is the function the program calls; no shell does.
+--   lock while an exclusive one waits, so it waits for no one).
 --   check (volcheck.rs `check`, `scan`): the check holds the volumes lock exclusive (and nothing
 --   else) from before it looks to after its repairs, and takes `repair` of what it finds: a
 --   directory with its data and no row gets its row, a row with no directory is deleted, a
@@ -111,9 +136,12 @@
 --   of one, and removes layers in batches; the program has one of each (the claims are about one
 --   layer, the others are the same).  The first look of a pull and its second (the one under which
 --   it pins) are two holds, as in the program.  A pull found staged (a lazy pull) and the images of
---   a read-only store are not in the world.  NOT kept: a create reads its image with
---   `image_for_create`, which also finds an image being pulled (staged) and may complete it: the
---   create's look is `create_verdict`'s only for an image with a row.
+--   a read-only store are not in the world.  A create reads its image with `image_for_create`,
+--   which also finds an image being pulled (staged) and may complete it; its look is
+--   `create_verdict`'s of "the image is there", which for a staged pull is the pull (it has no
+--   row; its layers are held by the pull's pin and then by the container's rows).  The program
+--   does not say anything of the layers of a staged image, and a create from a directory
+--   (`--rootfs`) looks at no image: neither is replayed.
 --   claim (container/create.rs): the bundle is made with `mkdir` (not `create_dir_all`); the
 --   create that finds it made removes nothing of the bundle; the rollback of a create that owns
 --   the bundle removes the bundle, never another; the row is one insert whose unique indexes
@@ -131,6 +159,7 @@
 --                               ThePullFindsOnlyAWholeImage, TheVerdictOfALayer,
 --                               TheVerdictOfAnImage, TheVerdictOfACreate,
 --                               TheSweepRemovesOnlyWhatNoRowNames, TheVerdictOfAVolumeToTakeAway, TheEnsureOfAVolumeName,
+--                               TheVerdictOfARename,
 --                               TheVerdictOfAnAdoption, TheCheckOfALease,
 --                               TheSweepRemovesOnlyWhatItLeases
 --   The rule of the unique      TheVerdictOfAnInsert (the database decides in the real code;
@@ -159,9 +188,14 @@
 --                               AContainerRowKeepsItsVolumeAfterDeaths, WhatDeathsLeave,
 --                               NoDirectoryWithoutARowAtRestOnEveryName,
 --                               TheOtherNamesStayAsTheyWere, TheLocksStayToTheNextName
+--   A rename                    TheLockOfARenameIsExclusive,
+--                               TheLockOfARenameIsHeldFromTakeToRelease,
+--                               ARenameMovesAVolumeExactlyWhenItGoes, ARenameFindsWhatItMoved,
+--                               NoNameIsHalfOutsideARename,
+--                               AContainerRowKeepsItsVolumeThroughARename
 --   Start lock                  TheStartLockIsExclusive, TheStartLockIsHeldFromLockToUnlock,
 --                               AnAdopterEndsOnlyAloneOnACreatedRow,
---                               AStarterKeepsItsMonitor, ARemovedRowStaysRemoved
+--                               AStarterKeepsItsMonitor
 --   Claim of an id and a name   OnlyOneCreateWinsAName, OnlyOneCreateWinsAnId,
 --                               ABundleIsMadeOnlyWhereNoneIs, ACreateThatFindsABundleIsRefused,
 --                               AFileIsTouchedOnlyByItsOwner, ACreateOwnsTheBundleItTouches,
@@ -176,14 +210,13 @@
 --     replay the steps of the shells listed there; NOT replayed, so by reading only: the STARTER
 --     of the start lock (`start_checked` of lifecycle/start.rs: a start needs a monitor, a
 --     runtime, a root file system and a network, which only the bats tests have, and the
---     program's failure path, where the starter removes the container while it holds the lock,
---     is not how the shell is written: it returns the error and the lock is let go, and a removal
+--     start of a container that makes its monitor itself; the program's failure path is the
+--     shell's now: a start that fails returns the error and lets the lock go, and a removal
 --     that follows is another hold of the lock, in `remove`; a restart of a stopped container, a row the
---     program calls `Other`, makes the monitor, which the program does not), and `adopt` of a
---     container whose monitor waits since `init`; a create that tries again after its level was
+--     program calls `Other`, makes the monitor, which the program does not); a create that tries again after its level was
 --     taken (the store stays held, so its second run does not start at `CreateStart`); the
 --     refusal of the row of a create by the unique indexes and the removal of its bundle (it
---     takes two creates at once), `collect` (its steps are not noted: it removes the staging of many layers, one try each), a create's look at its image and the sweep of unowned files (no unit test runs them), `volume rm -f`, and the removers of
+--     takes two creates at once), `collect` (its steps are not noted: it removes the staging of many layers, one try each), the sweep of unowned files (no unit test runs it), the cancel of a pull (it takes the store exclusive for the look at the containers and the mark; a pull handed to the engine that completes it is marked after the lock is let go), `volume rm -f`, and the removers of
 --     a staging other than the sweep;
 --   - the world of the sections up to "The start lock" is ONE volume name and nobody dies; that of
 --     the section "Deaths, the check and several names" is M volume names and any actor may die.
@@ -208,13 +241,23 @@
 --     `volume rm` that deletes its tree while the check deletes the same `.dead-` one is not
 --     modelled (both end with the data gone; one may report a missing file);  A check that only looks
 --     (no `repair`) takes the lock and lets it go without the step `Check`;
---   - `volume rename` (two names, an exclusive hold), `volume rm -f`, the restart of a stopped
---     container, the removal of a container (`rm`), and the forced removal of an image are not
---     programs; nor is the `--rmi` of a settle ONE program (it lets the shared store go and takes it
---     exclusive for the image rows alone): its two holds are replayed as two actors, a
---     `SettleStart` run and a `GcStart` run, and no claim holds of them as one actor.  `volume prune`
---     and a settle of several volumes are modelled as one hold over several names
---     (`Move.next_name`), which NO shell does today: each takes the lock once for each name;
+--   - `volume rename` is a program of its own (rename.rs: two names, the directory moved before
+--     the row, an exclusive hold), with a world of its own, because the world of the volume model
+--     has one name per actor and a rename works on two.  The two worlds are NOT put together: the
+--     creates, the removals and the check are not actors of the rename model, and the renames are
+--     not actors of the volume model; that the others wait for a rename is the exclusive lock's
+--     (proved in the volume model for its own actors, by the same `volumes_mode`), and that a
+--     rename that dies between the move of its directory and the replace of its row leaves the
+--     new name a directory with no row and the old one a row with no directory, which the check
+--     completes, is NOT modelled (no death in the rename model); `volume rm -f`, the
+--     restart of a stopped container, the removal of a container (`rm`), and the forced removal
+--     of an image are not programs either; nor is the `--rmi` of a settle ONE program of the
+--     volume protocol (it lets the shared store go and takes it exclusive for the image rows
+--     alone): there its two holds are replayed as two actors, a `SettleStart` run and a
+--     `GcStart` run, and no volume claim holds of them as one actor (the store protocol has
+--     it as one: `SettleRmi*`).  `volume prune` and a settle of several volumes are one hold over
+--     several names, as the model has it (`Move.next_name`), and the shells do it: the data of
+--     the names is deleted once after the hold, which the model counts and does not name;
 --   - the removers of a staging other than the sweep;
 --   - that a layer stays unpinned and not lazily staged while the sweep removes it: the sweep
 --     looks at both at the step before it removes, and the world does not change them, so
@@ -256,11 +299,11 @@
 --   - `ok r` is "the function returned `r`".
 import LockCore.VolumeModel
 import LockCore.CrashModel
+import LockCore.RenameModel
 import LockCore.StartModel
 import LockCore.ClaimModel
 import LockCore.LeaseModel
 import LockCore.StoreModel
-import LockCore.StoreTable
 open Aeneas Aeneas.Std Result velarx_lock_core
 namespace LockCore
 
@@ -276,12 +319,26 @@ def TheModeOfAVolumeOperation : Prop :=
 /-- **What a create finds of a volume name.**  It uses a volume that has a row and its directory;
 it makes one only where there is neither a row nor a directory; it refuses half of a volume (a
 directory that no row names, or a row that has no directory: another create or a removal is
-between its two writes, or one died there). -/
+between its two writes, or one died there).  The shells call it (`look` of services/volume.rs:
+a volume create, the mounts of a container create); a create refuses half of a volume and
+writes nothing of it.  NOT said: how the row and the directory are found. -/
 def TheEnsureOfAVolumeName : Prop :=
   ∀ row dir, volume.ensure row dir ⦃ v =>
     (v = volume.Ensure.Use ↔ (row = true ∧ dir = true)) ∧
     (v = volume.Ensure.Make ↔ (row = false ∧ dir = false)) ∧
     (v = volume.Ensure.Refuse ↔ row ≠ dir) ⦄
+
+/-- **What a rename finds.**  With the lock held exclusive: the volume goes to its new name exactly
+when it has a row, no container uses it and the new name has neither a row nor a directory; it
+has no row (it is gone), a container uses it, or the new name is taken (half of a volume is
+taken), otherwise, in that order.  The shell (`rename` of services/volume.rs) calls it.  NOT
+said: the steps of a rename: see the section "A rename". -/
+def TheVerdictOfARename : Prop :=
+  ∀ row users free, volume.rename_verdict row users free ⦃ v =>
+    (v = volume.Rename.Go ↔ (row = true ∧ users = false ∧ free = true)) ∧
+    (v = volume.Rename.Absent ↔ row = false) ∧
+    (v = volume.Rename.InUse ↔ (row = true ∧ users = true)) ∧
+    (v = volume.Rename.Taken ↔ (row = true ∧ users = false ∧ free = false)) ⦄
 
 /-- **What is done with a volume asked to go.**  With the lock held exclusive: it goes exactly
 when it has a row and no container uses it; it has no row (it is gone) or a container uses it
@@ -292,8 +349,7 @@ def TheVerdictOfAVolumeToTakeAway : Prop :=
     (v = volume.Verdict.Absent ↔ row = false) ⦄
 
 /-- **What the service does with a container it reads under the start lock.**  It ends the monitor
-exactly when the row says `created`; a container whose row is gone (its starter failed and
-removed it) is left as gone, one in any other state is left to be observed.  NOT said: what a
+exactly when the row says `created`; a container whose row is gone (a removal went first) is left as gone, one in any other state is left to be observed.  NOT said: what a
 starter did before. -/
 def TheVerdictOfAnAdoption : Prop :=
   ∀ row, start.adopt_verdict row ⦃ v =>
@@ -685,8 +741,8 @@ removal died between the move of the directory away and the delete of the row.  
 other state: a death never leaves a row with half a directory, and never a row that names a
 directory that was never made.  (The data of the removal that died is in a `.dead-` directory;
 the model counts those and does not say there is one here.  The check ends all three states, and
-a create or a removal that finds the second or the third state does not take it: see
-`TheEnsureOfAVolumeName`; a removal finishes the third.) -/
+a create (of a volume or of a container on one) or a rename that finds the second or the third
+state does not take it: see `TheEnsureOfAVolumeName`; a removal finishes the third.) -/
 def WhatDeathsLeave : Prop :=
   ∀ (n : Nat) (g : Crash.F n), Crash.Reach g →
     (∀ i, g.died i = true ∨ g.pc i = volume.Pc.Done) → ∀ a,
@@ -718,6 +774,60 @@ def TheLocksStayToTheNextName : Prop :=
     (∀ l, (g.goNext i s b).holds i l = g.holds i l) ∧ (g.goNext i s b).ws = g.ws ∧
     (g.goNext i s b).pc i = volume.Pc.RemoveCheck s ∧ (g.goNext i s b).nm i = b
 
+/-! ## A rename -/
+
+/-- **The lock of a rename is exclusive.**  In every order of N renames, at most one holds the
+lock of the volumes when one holds it exclusive: the others hold nothing, so none looks at a
+volume or moves it meanwhile.  NOT said: that the creates, the removals and the check, which are
+not actors of this model, wait for it (that is `ExclusiveExcludes`, of the volume model). -/
+def TheLockOfARenameIsExclusive : Prop :=
+  ∀ (n : Nat) (g : Rename.G n), Rename.Reach g → ∀ i j, i ≠ j →
+    Rename.holdOf (g.pc i) = Hold.Exclusive → Rename.holdOf (g.pc j) = Hold.No
+
+/-- **The lock of a rename is held from its take to its release.**  A step that asks for the lock
+asks for it exclusive, finds the actor holding nothing and leaves it holding it exclusive; the step
+that lets go finds it held and leaves nothing held; every other step leaves what is held.  So the
+look at the volume, the move of the directory and the replace of the row are all under the lock,
+and no rename ends holding it. -/
+def TheLockOfARenameIsHeldFromTakeToRelease : Prop :=
+  ∀ pc obs r, rename.step pc obs = ok r →
+    (∀ m, r.op = rename.Op.Lock m → m = Mode.Exclusive ∧ Rename.holdOf pc = Hold.No ∧
+        Rename.holdOf r.next = Hold.Exclusive) ∧
+    (r.op = rename.Op.Unlock → Rename.holdOf pc = Hold.Exclusive ∧ Rename.holdOf r.next = Hold.No) ∧
+    ((∀ m, r.op ≠ rename.Op.Lock m) → r.op ≠ rename.Op.Unlock →
+      Rename.holdOf r.next = Rename.holdOf pc)
+
+/-- **A rename moves a volume exactly when it goes.**  The directory is moved at the look, and only
+when the volume has a row, no container row mounts it and the new name has neither a row nor a
+directory (`rename_verdict`: a refused rename takes no step that changes a name); the row is
+replaced at the step after the move and at no other. -/
+def ARenameMovesAVolumeExactlyWhenItGoes : Prop :=
+  ∀ pc obs r, rename.step pc obs = ok r →
+    (r.op = rename.Op.MoveDir ↔
+      (pc = rename.Pc.Check ∧ obs.row = true ∧ obs.users = false ∧ obs.free = true)) ∧
+    (r.op = rename.Op.MoveRow ↔ pc = rename.Pc.Moved)
+
+/-- **A rename finds what it moved.**  In every order: a rename between the move of its directory
+and the replace of its row finds the directory at the new name and the row at the old one, no
+container row on the volume, and no row at the new name (nobody took it meanwhile). -/
+def ARenameFindsWhatItMoved : Prop :=
+  ∀ (n : Nat) (g : Rename.G n), Rename.Reach g → ∀ i, g.pc i = rename.Pc.Moved →
+    (g.ws (g.src i)).dir = false ∧ (g.ws (g.src i)).row = true ∧ (g.ws (g.src i)).users = false ∧
+    (g.ws (g.dst i)).dir = true ∧ (g.ws (g.dst i)).row = false ∧ (g.ws (g.dst i)).users = false
+
+/-- **No name is half of a volume outside a rename.**  In every order, with no rename between the
+move of its directory and the replace of its row: every volume name has its row exactly when it
+has its directory.  NOT said: a rename that dies between the two (see "Not claimed"). -/
+def NoNameIsHalfOutsideARename : Prop :=
+  ∀ (n : Nat) (g : Rename.G n), Rename.Reach g → (∀ i, g.pc i ≠ rename.Pc.Moved) →
+    ∀ a, (g.ws a).row = (g.ws a).dir
+
+/-- **A container row keeps its volume through a rename.**  In every order, for every name: when a
+container row mounts the volume, the name has its row and its directory. -/
+def AContainerRowKeepsItsVolumeThroughARename : Prop :=
+  ∀ (n : Nat) (g : Rename.G n), Rename.Reach g → ∀ a, (g.ws a).users = true →
+    (g.ws a).row = true ∧ (g.ws a).dir = true
+
 /-! ## The start lock -/
 
 /-- **The start lock is exclusive.**  In every order, at most one actor holds it. -/
@@ -743,17 +853,10 @@ def AnAdopterEndsOnlyAloneOnACreatedRow : Prop :=
     g.w.row = start.Row.Created ∧ ∀ j, ¬ Start.Mid (g.pc j)
 
 /-- **A starter keeps its monitor.**  In every order: a starter that made the monitor and has not
-started or removed the container finds the monitor there and the row still `created`. -/
+started the container finds the monitor there and the row still `created`. -/
 def AStarterKeepsItsMonitor : Prop :=
   ∀ (n : Nat) (g : Start.G n), Start.Reach g → ∀ i, Start.Mid (g.pc i) →
     g.w.monitor = true ∧ g.w.row = start.Row.Created
-
-/-- **A removed container stays removed.**  In every order: when the row is gone (the starter
-that failed removed the container) no step writes it again: the adopter that waited for the lock
-leaves the container, it does not resurrect the row with `stopped`. -/
-def ARemovedRowStaysRemoved : Prop :=
-  ∀ (n : Nat) (g g' : Start.G n), Start.Reach g → Start.Move g g' →
-    g.w.row = start.Row.Absent → g'.w.row = start.Row.Absent
 
 /-! ## The claim of an id and a name -/
 

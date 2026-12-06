@@ -884,6 +884,57 @@ async fn test_a_volume_renamed_after_the_request_is_not_found() {
     }
 }
 
+/// The start of a container whose monitor waits to start it (it was
+/// initialized: the fixture monitor stands for what `init` made) is the
+/// step `Start` of the program of the start lock, taken with the lock held,
+/// after what the start saw (the row, whether the start fails), and the lock
+/// is let go.  The starter is replayed from its monitor: a start that makes
+/// the monitor itself needs the network, the cgroups and a runtime of the
+/// host (the bats tests), and an initialized container does not make one, so
+/// `MakeMonitor` and the first look at the row, which the program has for a
+/// container still `created`, are not in this record.
+#[tokio::test]
+async fn test_the_start_of_a_waiting_monitor_is_the_start_step_of_the_program() {
+    use velarx_db::RecordState;
+    use velarx_lock_core::start::{Op, Pc};
+    use velarx_lock_core::trace::{replay, start_record, take_record, Entry, Line, Start};
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::new(&e, tmp.path()).await;
+    let mut fx = super::monitor_common::Fixture::new("sleep 60");
+    let id = fx.config.id.clone();
+    fx.run_dir = tmp.path().join("state/mon").join(&id);
+    std::fs::create_dir_all(&fx.run_dir).unwrap();
+    let _monitor = fx.start_monitor();
+    let mut row = with.record(&id, RecordState::Initialized);
+    row.pid = Some(1);
+    e.db.insert_container(&row).await.unwrap();
+    start_record();
+    with.containers.start(&id).await.unwrap();
+    let record = take_record();
+    assert_eq!(
+        e.db.get_container(&id).await.unwrap().state,
+        RecordState::Running
+    );
+    assert_eq!(
+        record.first(),
+        Some(&Entry::Start(Line::Did(Op::Lock))),
+        "{record:?}"
+    );
+    let seen = record
+        .iter()
+        .position(|e| matches!(e, Entry::Start(Line::Saw(s)) if s.fails.is_some()))
+        .unwrap();
+    assert_eq!(
+        replay::<Start>(Pc::StarterMade, &record[seen..])
+            .unwrap()
+            .pc,
+        Pc::Done,
+        "{record:?}"
+    );
+}
+
 /// A request for a container of the directory `rootfs`, with the id `id`
 /// (a preview is for the id the container is created with: its cgroup path
 /// has it).
@@ -1146,8 +1197,8 @@ async fn test_the_steps_of_an_adoption_are_those_of_the_start_lock_program() {
     );
     assert!(record.contains(&Entry::Start(Line::Did(Op::EndMonitor))));
 
-    // (the starter did start it: the monitor is left alone; or it failed
-    // and removed the container: nothing is left to look after)
+    // (the starter did start it: the monitor is left alone; or the container
+    // was removed meanwhile: nothing is left to look after)
     for (meanwhile, state) in [
         (Meanwhile::Started, Some(RecordState::Running)),
         (Meanwhile::Removed, None),

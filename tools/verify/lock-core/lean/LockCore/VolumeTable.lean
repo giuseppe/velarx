@@ -10,32 +10,11 @@ import LockCore.VolumeModel
 open Aeneas Aeneas.Std Result velarx_lock_core
 namespace LockCore.Volume
 
-/-- The hold a mode asks for. -/
-def Hold.ofMode : Mode → Hold
-  | Mode.Shared => Hold.Shared
-  | Mode.Exclusive => Hold.Exclusive
-
 /-- Every step returns, for every actor and every world. -/
 theorem step_returns (pc : volume.Pc) (obs : volume.Obs) : ∃ r, volume.step pc obs = ok r := by
   rcases obs with ⟨row, dir, users⟩
   cases pc <;> (try (rename_i s; cases s)) <;> cases row <;> cases dir <;> cases users <;>
     simp [volume.step, volume.go, volume.ensure, volume.verdict, volume.volumes_mode, store.store_mode]
-
-/-- A lock is taken by an actor that does not hold it, and the actor holds it in the mode asked,
-nothing else changes. -/
-def TakesWhatItAsks (pc : volume.Pc) (r : volume.Step) : Prop :=
-  ∀ l m, r.op = volume.Op.Lock l m →
-    holds pc l = Hold.No ∧ holds r.next l = Hold.ofMode m ∧
-      ∀ l', l' ≠ l → holds r.next l' = holds pc l'
-
-def LetsGoWhatItUnlocks (pc : volume.Pc) (r : volume.Step) : Prop :=
-  ∀ l, r.op = volume.Op.Unlock l →
-    holds pc l ≠ Hold.No ∧ holds r.next l = Hold.No ∧ ∀ l', l' ≠ l → holds r.next l' = holds pc l'
-
-def KeepsTheRest (pc : volume.Pc) (r : volume.Step) : Prop :=
-  (∀ l m, r.op ≠ volume.Op.Lock l m) → (∀ l, r.op ≠ volume.Op.Unlock l) →
-    ∀ l, holds r.next l = holds pc l
-
 
 /-- What an actor holds is what its steps took and let go. -/
 theorem held_is_taken (pc : volume.Pc) (obs : volume.Obs) (r : volume.Step)

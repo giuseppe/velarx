@@ -151,4 +151,36 @@ def Collecting : store.Pc → Prop
   | store.Pc.GcEnd => True
   | _ => False
 
+/-- The hold a mode asks for. -/
+def Hold.ofMode : Mode → Hold
+  | Mode.Shared => Hold.Shared
+  | Mode.Exclusive => Hold.Exclusive
+
+/-- A lock is taken by an actor that does not hold it, and the actor holds it in the mode asked,
+nothing else changes. -/
+def TakesWhatItAsks (pc : store.Pc) (r : store.Step) : Prop :=
+  ∀ l m, r.op = store.Op.Lock l m →
+    holds pc l = Hold.No ∧ holds r.next l = Hold.ofMode m ∧
+      ∀ l', l' ≠ l → holds r.next l' = holds pc l'
+
+/-- A `TryLock` is for a lock the actor does not hold and is the lock `tried` names; it is given
+(the actor holds it, exclusive, after) exactly when the answer `free` of the actor is yes, and
+nothing else changes. -/
+def TriesWhatItAsks (pc : store.Pc) (obs : store.Obs) (r : store.Step) : Prop :=
+  ∀ l m, r.op = store.Op.TryLock l m →
+    l = tried pc ∧ holds pc l = Hold.No ∧
+      (obs.free = true → holds r.next l = Hold.Exclusive) ∧
+      (obs.free = false → holds r.next l = Hold.No) ∧
+      ∀ l', l' ≠ l → holds r.next l' = holds pc l'
+
+/-- A lock let go is one the actor held, and it holds none of it after; nothing else changes. -/
+def LetsGoWhatItUnlocks (pc : store.Pc) (r : store.Step) : Prop :=
+  ∀ l, r.op = store.Op.Unlock l →
+    holds pc l ≠ Hold.No ∧ holds r.next l = Hold.No ∧ ∀ l', l' ≠ l → holds r.next l' = holds pc l'
+
+/-- Every other step leaves what is held. -/
+def KeepsTheRest (pc : store.Pc) (r : store.Step) : Prop :=
+  (∀ l m, r.op ≠ store.Op.Lock l m) → (∀ l m, r.op ≠ store.Op.TryLock l m) →
+    (∀ l, r.op ≠ store.Op.Unlock l) → ∀ l, holds r.next l = holds pc l
+
 end LockCore.Store

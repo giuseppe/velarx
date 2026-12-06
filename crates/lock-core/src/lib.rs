@@ -12,7 +12,7 @@
 //! - the decisions the shells call themselves: [`volume::volumes_mode`] (in
 //!   which mode a volume operation takes the lock of the volumes),
 //!   [`volume::verdict`], [`volume::ensure`] (what a create finds of a name),
-//!   [`volume::repair`] (what the check does), [`store::store_mode`] (the mode of the lock of the
+//!   [`volume::repair`] (what the check does), [`volume::rename_verdict`], [`store::store_mode`] (the mode of the lock of the
 //!   store), [`store::layer_verdict`], [`store::image_verdict`],
 //!   [`store::create_verdict`], [`store::pull_finds`], [`store::orphan_goes`],
 //!   [`start::adopt_verdict`],
@@ -29,6 +29,7 @@
 
 pub mod claim;
 pub mod lease;
+pub mod rename;
 pub mod start;
 pub mod store;
 pub mod volume;

@@ -79,6 +79,35 @@ pub fn verdict(row: bool, users: bool) -> Verdict {
     }
 }
 
+/// What `volume rename` finds (the lock of the volumes is held exclusive, so
+/// no create names the volume meanwhile): the volume has no row, a container
+/// uses it, the new name is taken (it has a row or a directory, or both: half
+/// of a volume is taken too), or it is moved.
+#[cfg_attr(any(test, feature = "trace"), derive(Debug, PartialEq))]
+#[derive(Clone, Copy)]
+pub enum Rename {
+    Absent,
+    InUse,
+    Taken,
+    Go,
+}
+
+/// What a rename does: `row` (the volume is there), `users` (a container
+/// mounts it), `free` (the new name has neither a row nor a directory).
+/// The volume goes, directory then row, to the new name only when it is there,
+/// nothing uses it and the new name is free.
+pub fn rename_verdict(row: bool, users: bool, free: bool) -> Rename {
+    if !row {
+        Rename::Absent
+    } else if users {
+        Rename::InUse
+    } else if !free {
+        Rename::Taken
+    } else {
+        Rename::Go
+    }
+}
+
 /// What a create finds of a name it wants: a volume (a row and its
 /// directory), nothing, or half of one (a directory no row names, or a row
 /// no directory has: another create is between its directory and its row, a
@@ -313,6 +342,18 @@ mod tests {
     fn a_volume_is_taken_away_under_the_exclusive_lock_and_made_under_the_shared_one() {
         assert_eq!(volumes_mode(Role::Take), Mode::Exclusive);
         assert_eq!(volumes_mode(Role::Make), Mode::Shared);
+    }
+
+    #[test]
+    fn a_volume_is_renamed_only_when_it_is_there_unused_and_the_new_name_is_free() {
+        for bits in 0..8u8 {
+            let (row, users, free) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let go = row && !users && free;
+            assert_eq!(rename_verdict(row, users, free) == Rename::Go, go);
+        }
+        assert_eq!(rename_verdict(false, true, false), Rename::Absent);
+        assert_eq!(rename_verdict(true, true, false), Rename::InUse);
+        assert_eq!(rename_verdict(true, false, false), Rename::Taken);
     }
 
     #[test]

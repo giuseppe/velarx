@@ -27,7 +27,6 @@ def W.apply : start.Op → W → W
   | start.Op.Unlock, w => w
   | start.Op.MakeMonitor, w => { w with monitor := true }
   | start.Op.Start, w => { w with row := start.Row.Other }
-  | start.Op.Remove, _ => { row := start.Row.Absent, monitor := false }
   | start.Op.EndMonitor, _ => { row := start.Row.Other, monitor := false }
 
 /-- Whether an actor at `pc` holds the start lock, as `start::held` says. -/
@@ -68,7 +67,7 @@ inductive Reach {n : Nat} : G n → Prop where
 
 /-- A starter between its monitor and the end of its start. -/
 def Mid : start.Pc → Prop
-  | start.Pc.StarterMade | start.Pc.StarterFailing => True
+  | start.Pc.StarterMade => True
   | _ => False
 
 /-- An adopter about to end a monitor. -/

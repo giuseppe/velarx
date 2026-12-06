@@ -15,7 +15,7 @@
 //!
 //! Not translated to Lean (the feature is off there): it uses `std`.
 
-use crate::{claim, lease, start, store, volume};
+use crate::{claim, lease, rename, start, store, volume};
 use std::cell::RefCell;
 use std::fmt::Debug;
 use velarx_tree_core as tree;
@@ -41,6 +41,7 @@ pub enum Entry {
     Lease(Line<LeaseSeen, lease::Op>),
     Store(Line<StoreSeen, store::Op>),
     Tree(Line<TreeSeen, tree::Op>),
+    Rename(Line<RenameSeen, rename::Op>),
 }
 
 /// What a shell saw of the world, field by field: a field it did not look at
@@ -71,6 +72,15 @@ seen!(
         row: bool,
         dir: bool,
         users: bool
+    }
+);
+seen!(
+    /// What a rename looked at.
+    RenameSeen,
+    rename::Obs {
+        row: bool,
+        users: bool,
+        free: bool
     }
 );
 seen!(
@@ -166,6 +176,14 @@ pub fn again_volume() {
 /// The actor goes on to the next volume name with the locks it holds.
 pub fn next_volume() {
     note(Entry::Volume(Line::Next));
+}
+pub fn saw_rename(set: impl FnOnce(&mut RenameSeen)) {
+    let mut seen = RenameSeen::default();
+    set(&mut seen);
+    note(Entry::Rename(Line::Saw(seen)));
+}
+pub fn did_rename(op: rename::Op) {
+    note(Entry::Rename(Line::Did(op)));
 }
 pub fn saw_start(set: impl FnOnce(&mut StartSeen)) {
     let mut seen = StartSeen::default();
@@ -305,6 +323,11 @@ protocol!(Volume, volume, Volume, VolumeSeen, 8, |n| volume::Obs {
 }, next_name: |pc| match pc {
     volume::Pc::RemoveRowGone(s) | volume::Pc::RemoveRefused(s) => Some(volume::Pc::RemoveCheck(s)),
     _ => None,
+});
+protocol!(Rename, rename, Rename, RenameSeen, 8, |n| rename::Obs {
+    row: n & 1 != 0,
+    users: n & 2 != 0,
+    free: n & 4 != 0
 });
 protocol!(Start, start, Start, StartSeen, 6, |n| start::Obs {
     row: [start::Row::Absent, start::Row::Created, start::Row::Other][(n % 3) as usize],
