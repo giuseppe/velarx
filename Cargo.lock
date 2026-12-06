@@ -5666,6 +5666,7 @@ dependencies = [
  "velarx-policy-core",
  "velarx-ref-core",
  "velarx-sigparse-core",
+ "velarx-sigstore-core",
  "yaml-rust2",
  "zeroize",
 ]
@@ -5673,6 +5674,13 @@ dependencies = [
 [[package]]
 name = "velarx-sigparse-core"
 version = "0.1.0"
+
+[[package]]
+name = "velarx-sigstore-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+]
 
 [[package]]
 name = "velarx-storage"

@@ -23,6 +23,7 @@ velarx-base = { path = "../base" }
 velarx-policy-core = { path = "../policy-core" }
 velarx-ref-core = { path = "../ref-core" }
 velarx-sigparse-core = { path = "../sigparse-core" }
+velarx-sigstore-core = { path = "../sigstore-core" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

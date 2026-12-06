@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-sigstore-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The decisions of a sigstore bundle on bytes: base64, the frame of a signature blob, the shape of a digest, the shape of a trust root"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on byte slices and numbers: no dependency, no I/O, no
+# cryptography.  The shell that verifies the signatures with OpenSSL is
+# `velarx-signature` (sigstore.rs).
+
+[lib]
+name = "velarx_sigstore_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# the oracle of the tests: what the shell used before this crate
+base64.workspace = true

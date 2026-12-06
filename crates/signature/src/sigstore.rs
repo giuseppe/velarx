@@ -8,7 +8,6 @@
 //! The cryptography and the certificate chains are OpenSSL's.  Everything
 //! here but the trust roots comes from an untrusted signature.
 
-use base64::Engine;
 use openssl::hash::MessageDigest;
 use openssl::pkey::{Id, PKey, Public};
 use openssl::sign::Verifier;
@@ -17,6 +16,7 @@ use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::{X509StoreContext, X509VerifyResult, X509};
 use std::collections::BTreeMap;
 use velarx_sigparse_core as sigparse;
+use velarx_sigstore_core::{base64, blob, digest, roots};
 
 pub const SIGNATURE_ANNOTATION: &str = "dev.cosignproject.cosign/signature";
 pub const CERTIFICATE_ANNOTATION: &str = "dev.sigstore.cosign/certificate";
@@ -79,20 +79,12 @@ impl Signature {
     /// A signature of lookaside storage: an OpenPGP message as is, or a
     /// NUL, the name of the format, a newline and the format's bytes.
     pub fn from_blob(blob: &[u8]) -> Result<Self, Error> {
-        match blob.first() {
-            None => err("an empty signature"),
-            // the first byte of a compressed data, one-pass signature or
-            // signature packet
-            Some(0xA0..=0xA3 | 0xC8 | 0x90..=0x92 | 0x3d | 0xC4 | 0x88..=0x8B | 0xC2) => {
-                Ok(Signature::Simple(blob.to_vec()))
-            }
-            Some(0) => {
-                let rest = &blob[1..];
-                let nl = rest
-                    .iter()
-                    .position(|b| *b == b'\n')
-                    .ok_or_else(|| Error("invalid signature format, missing newline".into()))?;
-                let (format, chunk) = (&rest[..nl], &rest[nl + 1..]);
+        match blob::head(blob) {
+            blob::Head::Empty => err("an empty signature"),
+            blob::Head::Message => Ok(Signature::Simple(blob.to_vec())),
+            blob::Head::NoNewline => err("invalid signature format, missing newline"),
+            blob::Head::Framed(start) => {
+                let (format, chunk) = (&blob[1..start - 1], &blob[start..]);
                 match format {
                     b"simple-signing" => Ok(Signature::Simple(chunk.to_vec())),
                     b"sigstore-json" => serde_json::from_slice(chunk)
@@ -104,7 +96,7 @@ impl Signature {
                     )),
                 }
             }
-            Some(b) => err(format!(
+            blob::Head::Unknown(b) => err(format!(
                 "unrecognized signature format, starting with {b:#x}"
             )),
         }
@@ -129,19 +121,22 @@ fn annotation<'a>(sig: &'a Sigstore, name: &str) -> Result<&'a String, Error> {
         .ok_or_else(|| Error(format!("missing {name} annotation")))
 }
 
+/// The base64 text of `data` (ASCII).
+fn base64_text(data: &[u8]) -> String {
+    String::from_utf8_lossy(&base64::encode(data)).into_owned()
+}
+
 pub(crate) mod b64 {
-    use base64::Engine;
     use serde::{Deserialize, Deserializer, Serializer};
+    use velarx_sigstore_core::base64;
 
     pub fn serialize<S: Serializer>(v: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&base64::engine::general_purpose::STANDARD.encode(v))
+        s.serialize_str(&super::base64_text(v))
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
         let s = String::deserialize(d)?;
-        base64::engine::general_purpose::STANDARD
-            .decode(s.as_bytes())
-            .map_err(serde::de::Error::custom)
+        base64::decode(s.as_bytes()).ok_or_else(|| serde::de::Error::custom("invalid base64"))
     }
 }
 
@@ -235,18 +230,11 @@ pub fn parse_payload(data: &[u8], kind: &str) -> Result<Payload, Error> {
 
 /// The hash of a digest `ALGO:HEX`, when it is a valid one.
 fn digest_algorithm(digest: &str) -> Option<MessageDigest> {
-    let (algo, hex) = digest.split_once(':')?;
-    let (md, len) = match algo {
-        "sha256" => (MessageDigest::sha256(), 64),
-        "sha384" => (MessageDigest::sha384(), 96),
-        "sha512" => (MessageDigest::sha512(), 128),
-        _ => return None,
-    };
-    (hex.len() == len
-        && hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-    .then_some(md)
+    Some(match digest::algorithm(digest.as_bytes())? {
+        digest::Algorithm::Sha256 => MessageDigest::sha256(),
+        digest::Algorithm::Sha384 => MessageDigest::sha384(),
+        digest::Algorithm::Sha512 => MessageDigest::sha512(),
+    })
 }
 
 /// Whether `digest` (`ALGO:HEX`) is the digest of `manifest`, with the
@@ -307,9 +295,8 @@ fn pem_one(data: &[u8]) -> Result<(String, Vec<u8>), Error> {
         .map(str::trim)
         .filter(|l| !l.contains(':'))
         .collect();
-    let der = base64::engine::general_purpose::STANDARD
-        .decode(body.as_bytes())
-        .map_err(|_| Error("invalid base64 in PEM data".into()))?;
+    let der = base64::decode(body.as_bytes())
+        .ok_or_else(|| Error("invalid base64 in PEM data".into()))?;
     Ok((label.to_string(), der))
 }
 
@@ -349,28 +336,38 @@ impl TrustRoot {
     /// the requirement; `fulcio` and `pki` are checked as containers/image
     /// does: one source of keys, and Rekor with Fulcio, not with a PKI.
     pub fn check(&self) -> Result<(), Error> {
-        let sources = usize::from(!self.public_keys.is_empty())
-            + usize::from(self.fulcio.is_some())
-            + usize::from(self.pki.is_some());
-        if sources != 1 {
-            return err(
+        let shape = roots::Roots {
+            public_keys: self.public_keys.len(),
+            fulcio: self.fulcio.is_some(),
+            fulcio_incomplete: self
+                .fulcio
+                .as_ref()
+                .is_some_and(|f| f.oidc_issuer.is_empty() || f.subject_email.is_empty()),
+            rekor_keys: self.rekor_keys.len(),
+            pki: self.pki.is_some(),
+            pki_nameless: self
+                .pki
+                .as_ref()
+                .is_some_and(|p| p.subject_email.is_none() && p.subject_hostname.is_none()),
+        };
+        match roots::check(&shape) {
+            None => {}
+            Some(roots::Refusal::Sources) => return err(
                 "a sigstoreSigned requirement needs exactly one of public keys, Fulcio and a PKI",
-            );
-        }
-        if self.fulcio.is_some() && self.rekor_keys.is_empty() {
-            return err("a sigstoreSigned requirement with Fulcio needs a Rekor public key");
-        }
-        if self.pki.is_some() && !self.rekor_keys.is_empty() {
-            return err("a sigstoreSigned requirement with a PKI cannot have a Rekor public key");
-        }
-        if let Some(f) = &self.fulcio {
-            if f.oidc_issuer.is_empty() || f.subject_email.is_empty() {
-                return err("Fulcio needs an OIDC issuer and a subject email");
+            ),
+            Some(roots::Refusal::FulcioWithoutRekor) => {
+                return err("a sigstoreSigned requirement with Fulcio needs a Rekor public key")
             }
-        }
-        if let Some(p) = &self.pki {
-            if p.subject_email.is_none() && p.subject_hostname.is_none() {
-                return err("a PKI needs a subject email or a subject hostname");
+            Some(roots::Refusal::PkiWithRekor) => {
+                return err(
+                    "a sigstoreSigned requirement with a PKI cannot have a Rekor public key",
+                )
+            }
+            Some(roots::Refusal::FulcioIncomplete) => {
+                return err("Fulcio needs an OIDC issuer and a subject email")
+            }
+            Some(roots::Refusal::PkiNameless) => {
+                return err("a PKI needs a subject email or a subject hostname")
             }
         }
         if self.rekor_keys.iter().any(|k| k.id() != Id::EC) {
@@ -384,9 +381,8 @@ impl TrustRoot {
     pub fn verify(&self, sig: &Sigstore, now: i64) -> Result<Payload, Error> {
         self.check()?;
         let b64sig = annotation(sig, SIGNATURE_ANNOTATION)?;
-        let raw_sig = base64::engine::general_purpose::STANDARD
-            .decode(b64sig.as_bytes())
-            .map_err(|_| Error("the signature is not base64".into()))?;
+        let raw_sig = base64::decode(b64sig.as_bytes())
+            .ok_or_else(|| Error("the signature is not base64".into()))?;
         let keys: Vec<PKey<Public>> = if !self.public_keys.is_empty() {
             if self.rekor_keys.is_empty() {
                 self.public_keys.clone()
@@ -732,9 +728,8 @@ fn canonical_string(s: &str, out: &mut String) {
 }
 
 fn b64_field(v: &serde_json::Value, what: &str) -> Result<Vec<u8>, Error> {
-    base64::engine::general_purpose::STANDARD
-        .decode(string(v, what)?.as_bytes())
-        .map_err(|_| Error(format!("{what} is not base64")))
+    base64::decode(string(v, what)?.as_bytes())
+        .ok_or_else(|| Error(format!("{what} is not base64")))
 }
 
 /// Verify the Rekor SET (`bundle` annotation) of a signature: signed by
@@ -854,7 +849,7 @@ pub(crate) mod tests {
     }
 
     fn b64(b: &[u8]) -> String {
-        base64::engine::general_purpose::STANDARD.encode(b)
+        base64_text(b)
     }
 
     /// A signature of `payload` by `key`, with a Rekor SET logging
