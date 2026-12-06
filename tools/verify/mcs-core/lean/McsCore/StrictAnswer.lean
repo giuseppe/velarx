@@ -10,7 +10,7 @@ namespace McsCore
 /-- Reading a place of a slice answers its byte. -/
 theorem index_bang (s : Slice Std.U8) (j : Std.Usize) (h : j.val < s.length) :
     s.index_usize j = ok s.val[j.val]! := by
-  obtain ⟨x, hx, hx'⟩ := spec_returns (Slice.index_usize_spec s j h)
+  obtain ⟨x, hx, hx'⟩ := spec_ok_eq (Slice.index_usize_spec s j h)
   rw [hx]
   congr 1
   rw [hx']
@@ -38,14 +38,14 @@ theorem strict_window (level : Slice Std.U8) (ok1 : Bool) (i : Std.Usize) (below
         IsDigit level.val[i.val + 2]!)) := by
   have is_len : (Slice.len level).val = level.length := by simp [Slice.len]
   obtain ⟨i2, hi2, hi2v⟩ : ∃ i2 : Std.Usize, (i + 2#usize : Result Std.Usize) = ok i2 ∧ i2.val = i.val + 2 := by
-    obtain ⟨x, hx, hx'⟩ := spec_returns (Std.Usize.add_spec (x := i) (y := 2#usize) (by simpa using room))
+    obtain ⟨x, hx, hx'⟩ := spec_ok_eq (Std.Usize.add_spec (x := i) (y := 2#usize) (by simpa using room))
     exact ⟨x, hx, by simpa using hx'⟩
   rw [hi2, bind_ok]
   by_cases lt2 : i2 < Slice.len level
   · have lt2' : i.val + 2 < level.length := by scalar_tac
     simp only [lt2, ite_true]
     obtain ⟨i4, hi4, hi4v⟩ : ∃ i4 : Std.Usize, (i + 1#usize : Result Std.Usize) = ok i4 ∧ i4.val = i.val + 1 := by
-      obtain ⟨x, hx, hx'⟩ := spec_returns (Std.Usize.add_spec (x := i) (y := 1#usize)
+      obtain ⟨x, hx, hx'⟩ := spec_ok_eq (Std.Usize.add_spec (x := i) (y := 1#usize)
         (by simpa using (by omega : i.val + 1 ≤ Usize.max)))
       exact ⟨x, hx, by simpa using hx'⟩
     rw [hi4, bind_ok]
@@ -107,7 +107,7 @@ theorem strict_loop_spec (level : Slice Std.U8) (ok1 : Bool) (dashes : Std.Usize
           else ok dashes' : Result Std.Usize) = ok d ∧
           d.val = dashes'.val + (if level.val[i'.val]! = 45#u8 then 1 else 0) := by
         by_cases d45 : level.val[i'.val]! = 45#u8
-        · obtain ⟨x, hx, hx'⟩ := spec_returns (Std.Usize.add_spec (x := dashes') (y := 1#usize)
+        · obtain ⟨x, hx, hx'⟩ := spec_ok_eq (Std.Usize.add_spec (x := dashes') (y := 1#usize)
             (by simpa using (by omega : dashes'.val + 1 ≤ Usize.max)))
           exact ⟨x, by rw [if_pos d45, hx], by rw [if_pos d45]; simpa using hx'⟩
         · exact ⟨dashes', by rw [if_neg d45], by rw [if_neg d45, Nat.add_zero]⟩

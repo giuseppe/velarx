@@ -14,7 +14,7 @@
 import EndpointCore.Spec
 import EndpointCore.MirrorEndpoint
 import EndpointCore.ListedMirrorsOneByOne
-import EndpointCore.PrefixesOfLists
+import Lists
 import EndpointCore.VectorsAreSlices
 import EndpointCore.ComparingBytes
 

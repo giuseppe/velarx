@@ -5,14 +5,9 @@
 -- Read before this file: nothing.  Notation: `l.take k` is the first `k` elements of `l`;
 -- `l[k]` is the element `k` of `l`, counted from 0; `∀ e ∈ l, P e` is "every element satisfies P".
 import Aeneas
+import Lists
 
 namespace IdmapCore
-
-/-- Taking one more element of a list adds the element `k` at the end. -/
-theorem take_one_more {α : Type} (l : List α) (k : Nat) (inside : k < l.length) :
-    l.take (k + 1) = l.take k ++ [l[k]] := by
-  rw [List.take_add_one, List.getElem?_eq_getElem inside]
-  rfl
 
 /-- "Every one of the first `k + 1` elements satisfies `P`" is "every one of the first `k` does,
 and so does the element `k`". -/

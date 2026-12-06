@@ -13,6 +13,7 @@
 -- after this file); `x.val` is the natural number a machine integer is; `min a b` the smaller
 -- of two numbers; `omega` is the tactic that decides facts about sums and comparisons of numbers.
 import ChunkCore.Spec
+import Steps
 
 open Aeneas Aeneas.Std Result velarx_chunk_core
 
@@ -50,15 +51,6 @@ theorem within_spec (total more cap : Std.U64) :
       refine ⟨by simp, fun _ => ?_⟩
       have : cap.val < s.val := by simpa using within
       omega
-
-/-- `saturating_add` is the sum, or the largest `u64` if that is more. -/
-theorem saturating_add_val (x y : Std.U64) :
-    (core.num.U64.saturating_add x y).val = min Std.U64.max (x.val + y.val) := by
-  simp only [core.num.U64.saturating_add, UScalar.saturating_add, UScalar.val, BitVec.toNat_ofNat]
-  have positive : 0 < 2 ^ UScalarTy.U64.numBits := by positivity
-  have same : Std.U64.max = UScalar.max UScalarTy.U64 := by simp [Std.U64.max]
-  rw [same]
-  apply Nat.mod_eq_of_lt (by simp only [UScalar.max]; omega)
 
 
 /-- `compressed_bound` is `size + size / 64 + 2^20`, or the largest `u64` when that is more.

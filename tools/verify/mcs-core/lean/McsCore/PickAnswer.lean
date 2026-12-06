@@ -78,10 +78,10 @@ theorem inner_overlap (used : Slice (alloc.vec.Vec Std.U8)) (b0 : Slice Std.U8) 
       (free2 = true ↔ free = true ∧ ¬ Reach b0.val used.val[u.val]!.val) := by
   have is_v : used.index_usize u = ok used.val[u.val] := by
     have := Slice.index_usize_spec used u below
-    obtain ⟨x, hx, hx'⟩ := spec_returns this
+    obtain ⟨x, hx, hx'⟩ := spec_ok_eq this
     rw [hx, hx']
   rw [is_v, bind_ok]
-  obtain ⟨r1, hr1, h1⟩ := spec_returns (overlap_spec b0 (used.val[u.val]).deref)
+  obtain ⟨r1, hr1, h1⟩ := spec_ok_eq (overlap_spec b0 (used.val[u.val]).deref)
   have vget : used.val[u.val]! = used.val[u.val] := by
     simp [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem below]
   rw [hr1, bind_ok]
@@ -107,10 +107,10 @@ theorem inner_covers (used : Slice (alloc.vec.Vec Std.U8)) (b0 : Slice Std.U8) (
       (free2 = true ↔ free = true ∧ ¬ Covers b0.val used.val[u.val]!.val) := by
   have is_v : used.index_usize u = ok used.val[u.val] := by
     have := Slice.index_usize_spec used u below
-    obtain ⟨x, hx, hx'⟩ := spec_returns this
+    obtain ⟨x, hx, hx'⟩ := spec_ok_eq this
     rw [hx, hx']
   rw [is_v, bind_ok]
-  obtain ⟨r1, hr1, h1⟩ := spec_returns (contains_spec b0 (used.val[u.val]).deref)
+  obtain ⟨r1, hr1, h1⟩ := spec_ok_eq (contains_spec b0 (used.val[u.val]).deref)
   have vget : used.val[u.val]! = used.val[u.val] := by
     simp [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem below]
   rw [hr1, bind_ok]
@@ -286,15 +286,15 @@ theorem pick_middle_spec (rand : Slice Std.U32) (used : Slice (alloc.vec.Vec Std
         omega
       obtain ⟨i0, hi0, is_i0⟩ : ∃ i0 : Std.Usize, (a' + 1#usize : Result Std.Usize) = ok i0 ∧
           i0.val = a'.val + 1 := by
-        obtain ⟨x, hx, hx'⟩ := spec_returns (Std.Usize.add_spec (x := a') (y := 1#usize) (by simpa using room1))
+        obtain ⟨x, hx, hx'⟩ := spec_ok_eq (Std.Usize.add_spec (x := a') (y := 1#usize) (by simpa using room1))
         exact ⟨x, hx, by simpa using hx'⟩
       rw [hi0, bind_ok]
       by_cases lt' : a'.val + 1 < rand.length
       · have lt : i0 < Slice.len rand := by scalar_tac
         simp only [lt, ite_true]
-        obtain ⟨o, ho, hex⟩ := spec_returns (attempt_spec rand a' lt')
+        obtain ⟨o, ho, hex⟩ := spec_ok_eq (attempt_spec rand a' lt')
         obtain ⟨label0, rfl, lo, hi, hlt, hhi, hbytes⟩ := hex
-        obtain ⟨b0, hb0, _⟩ := spec_returns hbytes
+        obtain ⟨b0, hb0, _⟩ := spec_ok_eq hbytes
         rw [ho, bind_ok]
         step with pick_inner_spec used pass label0 b0 hb0 true 0#usize (by simp) as ⟨ free, hfree ⟩
         have free_iff : free = true ↔ ∀ u ∈ used.val, Cond pass b0.val u := by

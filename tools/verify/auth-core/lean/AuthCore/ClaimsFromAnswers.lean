@@ -13,36 +13,25 @@ import AuthCore.Matches
 import AuthCore.Pick
 import AuthCore.Exact
 import AuthCore.Normalize
+import Steps
 
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_auth_core
 
 namespace AuthCore
 
-unseal Result in
-attribute [local implicit_reducible] Result in
-/-- A call that satisfies a claim returns a value (of which the claim holds). -/
-theorem spec_returns {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ y => P y ⦄) :
-    ∃ x, m = ok x ∧ P x := by
-  cases m using ITree.cases with
-  | ret x =>
-    change ok x ⦃ y => P y ⦄ at h
-    exact ⟨x, rfl, (WP.spec_ok x).mp h⟩
-  | vis e k => exact ((WP.spec_vis e k).mp h).elim
-  | div => exact (WP.spec_div.mp h).elim
-
 /-- **`EveryFunctionReturns`**: each function of the crate returns for any input. -/
 theorem every_function_returns : EveryFunctionReturns := by
   refine ⟨fun key => ?_, fun key host repo => ?_, fun keys host repo => ?_, fun keys host => ?_,
     fun host => ?_⟩
-  · obtain ⟨r, e, _⟩ := spec_returns (normalize_is_the_rule key)
+  · obtain ⟨r, e, _⟩ := spec_ok_eq (normalize_is_the_rule key)
     exact ⟨r, e⟩
-  · obtain ⟨r, e, _⟩ := spec_returns (matches_says key host repo)
+  · obtain ⟨r, e, _⟩ := spec_ok_eq (matches_says key host repo)
     exact ⟨r, e⟩
-  · obtain ⟨r, e, _⟩ := spec_returns (pick_picks keys host repo)
+  · obtain ⟨r, e, _⟩ := spec_ok_eq (pick_picks keys host repo)
     exact ⟨r, e⟩
-  · obtain ⟨r, e, _⟩ := spec_returns (exact_finds_the_host keys host)
+  · obtain ⟨r, e, _⟩ := spec_ok_eq (exact_finds_the_host keys host)
     exact ⟨r, e⟩
-  · obtain ⟨r, e, _⟩ := spec_returns (hub_alias_is_the_two_names host)
+  · obtain ⟨r, e, _⟩ := spec_ok_eq (hub_alias_is_the_two_names host)
     exact ⟨r, e⟩
 
 theorem matches_is_exactly_the_definition : MatchesIsExactlyTheDefinition :=
@@ -200,8 +189,8 @@ theorem the_hub_is_one_host : TheHubIsOneHost := by
   have same_matches : ∀ k repo, Matches k a.val repo ↔ Matches k b.val repo := by
     intro k repo; simp only [Matches, same]
   refine ⟨fun key repo => ?_, fun keys repo => ?_, fun keys => ?_⟩
-  · obtain ⟨r1, e1, p1⟩ := spec_returns (matches_says key a repo)
-    obtain ⟨r2, e2, p2⟩ := spec_returns (matches_says key b repo)
+  · obtain ⟨r1, e1, p1⟩ := spec_ok_eq (matches_says key a repo)
+    obtain ⟨r2, e2, p2⟩ := spec_ok_eq (matches_says key b repo)
     rw [e1, e2]
     congr 1
     have := same_matches key.val repo.val
@@ -210,8 +199,8 @@ theorem the_hub_is_one_host : TheHubIsOneHost := by
     · exact absurd (this.mp m1) m2
     · exact absurd (this.mpr m2) m1
     · rfl
-  · obtain ⟨r1, e1, p1⟩ := spec_returns (pick_picks keys a repo)
-    obtain ⟨r2, e2, p2⟩ := spec_returns (pick_picks keys b repo)
+  · obtain ⟨r1, e1, p1⟩ := spec_ok_eq (pick_picks keys a repo)
+    obtain ⟨r2, e2, p2⟩ := spec_ok_eq (pick_picks keys b repo)
     rw [e1, e2]
     congr 1
     have := picks_are_unique keys.val a.val b.val repo.val (fun k => same_matches k _) _ _ p1 p2
@@ -224,8 +213,8 @@ theorem the_hub_is_one_host : TheHubIsOneHost := by
       | some j =>
         simp only [Option.map_some, Option.some.injEq] at this
         rw [UScalar.eq_of_val_eq this]
-  · obtain ⟨r1, e1, p1⟩ := spec_returns (exact_finds_the_host keys a)
-    obtain ⟨r2, e2, p2⟩ := spec_returns (exact_finds_the_host keys b)
+  · obtain ⟨r1, e1, p1⟩ := spec_ok_eq (exact_finds_the_host keys a)
+    obtain ⟨r2, e2, p2⟩ := spec_ok_eq (exact_finds_the_host keys b)
     rw [e1, e2]
     congr 1
     have := finds_are_unique _ a.val b.val same _ _ p1 p2

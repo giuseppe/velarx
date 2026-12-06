@@ -39,7 +39,7 @@ theorem the_fresh_level_is_separate : TheFreshLevelIsSeparate := by
     intro pass isp k b ⟨lt, ⟨k', hk', hatt⟩, hbl, hall⟩
     obtain ⟨o, ho, label0, rfl, lo, hi, lo_lt, hi_lt, hbytes⟩ :=
       (by
-        obtain ⟨o, ho, h⟩ := spec_returns (attempt_spec rand k' (by omega))
+        obtain ⟨o, ho, h⟩ := spec_ok_eq (attempt_spec rand k' (by omega))
         obtain ⟨label0, h1, h2⟩ := h
         exact ⟨o, ho, label0, h1, h2⟩ :
         ∃ o, attempt rand k' = ok o ∧ ∃ label0, o = some label0 ∧ ∃ lo hi : Std.U16, lo.val < hi.val ∧
@@ -47,7 +47,7 @@ theorem the_fresh_level_is_separate : TheFreshLevelIsSeparate := by
     rw [ho] at hatt
     have l_is : label0 = label := Option.some.inj (Result.ok_injective hatt)
     subst l_is
-    obtain ⟨b', hb', hb'v⟩ := spec_returns hbytes
+    obtain ⟨b', hb', hb'v⟩ := spec_ok_eq hbytes
     rw [hb'] at hbl
     have b_is : b' = b := Result.ok_injective hbl
     subst b_is
@@ -103,12 +103,12 @@ theorem with_no_level_in_use_a_label_is_answered : WithNoLevelInUseALabelIsAnswe
     simp at hu
   obtain ⟨o, ho, label0, rfl, lo, hi, lo_lt, hi_lt, hbytes⟩ :=
     (by
-      obtain ⟨o, ho, h⟩ := spec_returns (attempt_spec rand 0#usize (by simp; omega))
+      obtain ⟨o, ho, h⟩ := spec_ok_eq (attempt_spec rand 0#usize (by simp; omega))
       obtain ⟨label0, h1, h2⟩ := h
       exact ⟨o, ho, label0, h1, h2⟩ :
       ∃ o, attempt rand 0#usize = ok o ∧ ∃ label0, o = some label0 ∧ ∃ lo hi : Std.U16, lo.val < hi.val ∧
         hi.val < 1024 ∧ Label.as_bytes label0 ⦃ b => b.val = PairText lo.val hi.val ⦄)
-  obtain ⟨b, hb, _⟩ := spec_returns hbytes
+  obtain ⟨b, hb, _⟩ := spec_ok_eq hbytes
   have wins := a_pair_that_reaches_no_level_wins rand used
     ⟨0, label0, b, ⟨by simp; omega, rfl, ⟨0#usize, rfl, ho⟩, hb⟩, fun u hu => (no_used u hu).elim⟩
   refine WP.spec_mono wins ?_

@@ -11,7 +11,7 @@
 -- function and names its result `x` and what is known of it `hx`; `l.take i` is the first `i`
 -- elements of `l`.
 import AuthCore.Spec
-import AuthCore.TakeFacts
+import Lists
 
 open Aeneas Aeneas.Std Result velarx_auth_core
 

@@ -15,6 +15,7 @@
 -- a machine integer is; `v.val` is the list inside a vector or a slice.
 import DnsCore.Spec
 import DnsCore.ByteLists
+import Steps
 
 open Aeneas Aeneas.Std Result velarx_dns_core
 
@@ -23,10 +24,6 @@ namespace DnsCore
 /-- `HEADER` is 12. -/
 theorem header_is_12 : HEADER.val = 12 := by
   simp [global_simps]
-
-/-- The length of a vector is the length of the list inside it. -/
-theorem vec_length_is_the_list_length {α : Type} (v : alloc.vec.Vec α) :
-    v.length = v.val.length := rfl
 
 /-- A message and its bytes as numbers have the same length. -/
 @[simp] theorem bytes_length (bytes : List Std.U8) : (Bytes bytes).length = bytes.length := by

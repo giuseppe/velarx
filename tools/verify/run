@@ -26,7 +26,10 @@
 # of a design, with no crate: no Charon, no Aeneas, and no Mathlib (only
 # Lean itself), so the run takes a minute, not hours.
 # Ok.lean, the notion "if it returns" that the proofs of the crates that
-# need it are written in, is shared.  The versions of the tools are in
+# need it are written in, is shared, and so are Lists.lean and Steps.lean (the
+# small facts about lists and about what Aeneas gives that several crates
+# use, proved once; a crate that needs one lists it in its lakefile.lean.in).
+# The versions of the tools are in
 # pins.
 #
 # A passing run of a crate on a clean tree records its key (./key: the git
@@ -69,7 +72,7 @@ if [ "$(wc -l <<<"$specs")" != 1 ] || [[ $specs != ./*/Spec.lean ]] ||
     exit 1
 fi
 spec=$(basename "$(dirname "$specs")").Spec
-for f in Proved.lean ProvedTest.lean ProvedTest Ok.lean AllClaims.lean Extracted; do
+for f in Proved.lean ProvedTest.lean ProvedTest Ok.lean Lists.lean Steps.lean AllClaims.lean Extracted; do
     if [ -e "$lean/$f" ]; then
         echo "verify: $crate ships lean/$f, which the run writes" >&2
         exit 1
@@ -123,7 +126,8 @@ $runtime container run --rm --userns=keep-id --security-opt label=disable \
         # (the files of the harness last)
         cp -r /src/tools/verify/$CRATE/lean/. /work
         cp -r /src/tools/verify/Proved.lean /src/tools/verify/ProvedTest.lean \
-            /src/tools/verify/ProvedTest /src/tools/verify/Ok.lean /work
+            /src/tools/verify/ProvedTest /src/tools/verify/Ok.lean \
+            /src/tools/verify/Lists.lean /src/tools/verify/Steps.lean /work
         cd /work
         # (a warning of a sorry is an error in every module of the crate)
         sed -e "s/@AENEAS@/$AENEAS/" \

@@ -113,7 +113,7 @@ for f in "${files[@]}"; do
         case $f in "$e"*) all=yes ;; esac
     done
     case $f in
-    tools/verify/Ok.lean | tools/verify/Proved.lean | tools/verify/ProvedTest.lean | tools/verify/ProvedTest/* | \
+    tools/verify/Ok.lean | tools/verify/Lists.lean | tools/verify/Steps.lean | tools/verify/Proved.lean | tools/verify/ProvedTest.lean | tools/verify/ProvedTest/* | \
     tools/verify/pins | tools/verify/Containerfile | tools/verify/externals.awk | tools/verify/run)
         # the files every crate shares
         for d in tools/verify/*/lean; do c=${d#tools/verify/}; leans[${c%/lean}]=1; done ;;

@@ -3,7 +3,7 @@
 # The key of a crate for `passed`: one hash of the git trees of everything a
 # passing run of the crate rests on, as committed (HEAD):
 #   crates/CRATE, tools/verify/CRATE, and the files every crate shares
-#   (Ok.lean, Proved*, ProvedTest*, pins, Containerfile, externals.awk, run).
+#   (Ok.lean, Lists.lean, Steps.lean, Proved*, ProvedTest*, pins, Containerfile, externals.awk, run).
 # Crate-to-crate dependencies are not tracked (there is none today): when a
 # crate depends on another, add crates/OTHER to `inputs` below.
 #
@@ -21,7 +21,7 @@ clean=
 crate=${1:?usage: key [--clean] CRATE}
 
 inputs=(crates/$crate tools/verify/$crate
-        tools/verify/{Ok.lean,Proved.lean,ProvedTest.lean,ProvedTest,pins,Containerfile,externals.awk,run})
+        tools/verify/{Ok.lean,Lists.lean,Steps.lean,Proved.lean,ProvedTest.lean,ProvedTest,pins,Containerfile,externals.awk,run})
 
 cd "$top"
 git rev-parse --git-dir > /dev/null 2>&1 || { echo "not in a git work tree" >&2; exit 2; }

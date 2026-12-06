@@ -19,5 +19,8 @@ lean_lib Extracted where
 -- `#proved` (../../Proved.lean)
 @[default_target] lean_lib Proved
 
+-- `take_one_more` and the other facts about lists (../../Lists.lean)
+@[default_target] lean_lib Lists
+
 @[default_target] lean_lib EndpointCore where
   globs := #[.submodules `EndpointCore]

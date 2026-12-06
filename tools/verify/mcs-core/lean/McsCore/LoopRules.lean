@@ -6,6 +6,7 @@
 -- Read before this file: Spec.lean.
 -- Notation: `loop body x` is a Rust `while` that starts in the state `x`.
 import McsCore.Spec
+import Steps
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_mcs_core
 namespace McsCore
 
@@ -47,17 +48,5 @@ theorem spec_all {α ι : Type} {m : Result α} (I : ι → Prop) (P : ι → α
     exact (WP.spec_ok x).mp hx
   | vis e k => exact ((WP.spec_vis e k).mp h0).elim
   | div => exact (WP.spec_div.mp h0).elim
-
-unseal Result in
-attribute [local implicit_reducible] Result in
-/-- A call that satisfies a claim returns a value (of which the claim holds). -/
-theorem spec_returns {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ y => P y ⦄) :
-    ∃ x, m = ok x ∧ P x := by
-  cases m using ITree.cases with
-  | ret x =>
-    change ok x ⦃ y => P y ⦄ at h
-    exact ⟨x, rfl, (WP.spec_ok x).mp h⟩
-  | vis e k => exact ((WP.spec_vis e k).mp h).elim
-  | div => exact (WP.spec_div.mp h).elim
 
 end McsCore

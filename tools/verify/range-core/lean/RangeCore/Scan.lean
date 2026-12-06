@@ -16,6 +16,7 @@
 -- is why the loop ends.  `step as ⟨ x, hx ⟩` goes through one line of the Rust function and names
 -- its answer `x` and what is known of it `hx`; `scalar_tac` and `omega` prove facts about numbers.
 import RangeCore.Spec
+import Lists
 
 open Aeneas Aeneas.Std Result velarx_range_core
 
@@ -158,22 +159,6 @@ def Compare (fold : Bool) (b : Std.U8) : Nat := if fold then Lower b else b.val
 /-- With `fold` off a byte is compared as the number it is. -/
 theorem compare_false : Compare false = fun b : Std.U8 => b.val := by
   funext b; simp [Compare]
-
-/-- The first `n` bytes of `w`, taken as numbers by `f`, are the list `p` of `n` numbers exactly
-when each place below `n` of `w` holds a byte of which `f` says the number of `p`. -/
-theorem take_map_iff (w : List Std.U8) (f : Std.U8 → Nat) (p : List Nat) (n : Nat)
-    (len : p.length = n) :
-    (w.take n).map f = p ↔ ∀ k, k < n → (w[k]?).map f = p[k]? := by
-  rw [List.ext_getElem?_iff]
-  constructor
-  · intro h k hk
-    have := h k
-    simpa [List.getElem?_map, List.getElem?_take, hk] using this
-  · intro h k
-    by_cases hk : k < n
-    · simpa [List.getElem?_map, List.getElem?_take, hk] using h k hk
-    · have : p[k]? = none := by simp; omega
-      simp [List.getElem?_map, List.getElem?_take, hk, this]
 
 /-- The places of `v` from `i` to `j`: the one `k` of them is the place `i + k` of `v`. -/
 theorem win_get (v : Slice Std.U8) (i j k : Nat) :

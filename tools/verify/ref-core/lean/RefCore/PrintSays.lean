@@ -6,6 +6,7 @@
 -- Read before this file: Normal.lean.
 -- Notation: as in Hosts.lean.
 import RefCore.Normal
+import Steps
 open Aeneas Aeneas.Std Result velarx_ref_core
 namespace RefCore
 
@@ -33,10 +34,6 @@ theorem append_a_vector (out : alloc.vec.Vec Std.U8) (v : alloc.vec.Vec Std.U8)
   have := append_a_slice out v.deref (by simpa [alloc.vec.Vec.deref] using room)
   rw [same_len]
   simpa only [deref_val] using this
-
-/-- The length of a vector is the length of the list inside it. -/
-theorem vec_length_is_the_list_length (v : alloc.vec.Vec Std.U8) :
-    v.length = (↑v : List Std.U8).length := rfl
 
 /-- `print` writes the host, a `/`, the path, and the tag after a `:` and the digest after an `@`
 when there are. -/

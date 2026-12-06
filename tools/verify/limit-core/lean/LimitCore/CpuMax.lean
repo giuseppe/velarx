@@ -7,19 +7,12 @@
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` (or `x.val`) is the number
 --    a machine integer is.
 import LimitCore.Simple
+import Steps
 open Aeneas Aeneas.Std Aeneas.Data.Coinductive Result velarx_limit_core
 namespace LimitCore
 
 unseal Result
 attribute [local implicit_reducible] Result
-
-/-- A call that returns what a claim says returns something: the call is `ok x` for an `x` that satisfies the claim. -/
-theorem spec_ok_eq {α : Type} {m : Result α} {P : α → Prop} (h : m ⦃ r => P r ⦄) :
-    ∃ x, m = ok x ∧ P x := by
-  cases m using ITree.cases with
-  | ret x => exact ⟨x, rfl, (WP.spec_ok x).mp h⟩
-  | vis e k => exact ((WP.spec_vis e k).mp h).elim
-  | div => exact (WP.spec_div.mp h).elim
 
 /-- The constant `MAX_QUOTA` (`(1 << 44) - 1`) is computed without overflow and is 17592186044415. -/
 theorem max_quota_is : MAX_QUOTA ⦃ r => r.val = 17592186044415 ⦄ := by

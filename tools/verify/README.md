@@ -50,6 +50,16 @@ be recorded (no git, a dirty tree, a change during the run) says so;
 tracked (there is none today; `key` is the one place to add them).
 `tools/tests-for-diff` names the crates whose Lean to run for a change.
 
+## Shared Lean files
+
+`Ok.lean` (the notion "if it returns"), `Lists.lean` (facts about the first
+elements of a list that loops keep true) and `Steps.lean` (facts about what
+Aeneas gives: a call that returns, a `Vec`, a saturating sum) are copied by
+`run` next to a crate's proofs.  A crate that uses one lists it as a
+`lean_lib` in its `lakefile.lean.in` and writes `import Lists` (or `Steps`).
+A lemma that two crates need goes there, once; the files are inputs of every
+crate's key.
+
 ## What each directory proves
 
 "Trusted" is what the claims rest on and a statement does not show: for a

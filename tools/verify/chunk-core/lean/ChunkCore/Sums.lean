@@ -12,6 +12,7 @@
 -- Notation: `l.take k` is the first `k` elements of the list `l`; `l.drop k` the others;
 -- `l ++ m` the list `l` followed by `m`; `simp [...]` rewrites with the facts in the brackets.
 import ChunkCore.Spec
+import Lists
 
 open Aeneas Aeneas.Std Result velarx_chunk_core
 
@@ -38,12 +39,6 @@ theorem bytes_after_data (first : List Chunk) (c : Chunk) (data : c.zeros = fals
     HoleBytes (first ++ [c]) = HoleBytes first ∧
     DataBytes (first ++ [c]) = DataBytes first + c.size.val := by
   simp [HoleBytes, DataBytes, List.filter_append, List.sum_append, data]
-
-/-- The first `k + 1` chunks of a list are its first `k` and the chunk `k`. -/
-theorem take_one_more (chunks : List Chunk) (k : Nat) (inside : k < chunks.length) :
-    chunks.take (k + 1) = chunks.take k ++ [chunks[k]] := by
-  rw [List.take_add_one, List.getElem?_eq_getElem inside]
-  rfl
 
 /-- The first chunks of a list have no more holes than the whole list. -/
 theorem hole_bytes_of_the_first_are_at_most (chunks : List Chunk) (k : Nat) :

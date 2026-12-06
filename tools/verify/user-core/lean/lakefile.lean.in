@@ -18,5 +18,8 @@ lean_lib Extracted where
 -- `#proved` (../../Proved.lean)
 @[default_target] lean_lib Proved
 
+-- `spec_ok_eq` and other facts about what Aeneas gives (../../Steps.lean)
+@[default_target] lean_lib Steps
+
 @[default_target] lean_lib UserCore where
   globs := #[.submodules `UserCore]

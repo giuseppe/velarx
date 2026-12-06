@@ -17,5 +17,8 @@ lean_lib Models
 -- `#proved` (../../Proved.lean)
 @[default_target] lean_lib Proved
 
+-- `take_one_more` and the other facts about lists (../../Lists.lean)
+@[default_target] lean_lib Lists
+
 @[default_target] lean_lib IdmapCore where
   globs := #[.submodules `IdmapCore]

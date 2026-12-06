@@ -13,19 +13,11 @@
 -- turn and a fact (the invariant) is kept by each turn; `l.take i` is the first `i` elements of
 -- `l`; `l.sum` the sum of a list of numbers; the other tactics are as in Spans.lean.
 import TocCore.Spans
+import Steps
 
 open Aeneas Aeneas.Std Result velarx_toc_core
 
 namespace TocCore
-
-/-- `saturating_add` is the sum, or the largest `u64` if that is more. -/
-theorem saturating_add_val (x y : Std.U64) :
-    (core.num.U64.saturating_add x y).val = min Std.U64.max (x.val + y.val) := by
-  simp only [core.num.U64.saturating_add, UScalar.saturating_add, UScalar.val, BitVec.toNat_ofNat]
-  have positive : 0 < 2 ^ UScalarTy.U64.numBits := by positivity
-  have same : Std.U64.max = UScalar.max UScalarTy.U64 := by simp [Std.U64.max]
-  rw [same]
-  apply Nat.mod_eq_of_lt (by simp only [UScalar.max]; omega)
 
 /-- The sum of the first `i` sizes of a list, and one more. -/
 theorem sum_take_succ_of_lt (l : List Nat) (i : Nat) (inside : i < l.length) :

@@ -12,7 +12,7 @@
 import EndpointCore.Spec
 import EndpointCore.GovernsMeansGoverns
 import EndpointCore.ExtendingTheChoice
-import EndpointCore.PrefixesOfLists
+import Lists
 
 open Aeneas Aeneas.Std Result velarx_endpoint_core
 

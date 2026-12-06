@@ -10,7 +10,7 @@
 -- fact (the invariant) is kept by each turn; `step as ⟨ x, hx ⟩` runs one line of a Rust function
 -- and names its result `x` and what is known of it `hx`.
 import EndpointCore.Spec
-import EndpointCore.PrefixesOfLists
+import Lists
 
 open Aeneas Aeneas.Std Result velarx_endpoint_core
 

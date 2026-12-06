@@ -13,7 +13,7 @@ namespace McsCore
 theorem in_iff_mem (cats : Cats) (c : Nat) : In cats c ↔ Mem cats c := by
   constructor
   · rintro ⟨u, rfl, h⟩
-    obtain ⟨b, hb, hiff⟩ := spec_returns (has_spec cats u)
+    obtain ⟨b, hb, hiff⟩ := spec_ok_eq (has_spec cats u)
     rw [hb] at h
     have := Result.ok_injective h
     subst this
@@ -22,7 +22,7 @@ theorem in_iff_mem (cats : Cats) (c : Nat) : In cats c ↔ Mem cats c := by
     have lt : c < 1024 := m.1
     refine ⟨⟨BitVec.ofNat 16 c⟩, ?_, ?_⟩
     · simp [UScalar.val, BitVec.toNat_ofNat]; omega
-    · obtain ⟨b, hb, hiff⟩ := spec_returns (has_spec cats ⟨BitVec.ofNat 16 c⟩)
+    · obtain ⟨b, hb, hiff⟩ := spec_ok_eq (has_spec cats ⟨BitVec.ofNat 16 c⟩)
       rw [hb]
       have : b = true := hiff.mpr (by
         have : (⟨BitVec.ofNat 16 c⟩ : Std.U16).val = c := by

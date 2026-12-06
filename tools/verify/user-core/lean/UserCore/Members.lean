@@ -7,7 +7,7 @@
 --    `scalar_tac` proves a fact about machine numbers by arithmetic; `↑x` is the number a
 --    machine integer is.
 import UserCore.Groups
-import UserCore.SpecEq
+import Steps
 open Aeneas Aeneas.Std Result velarx_user_core
 namespace UserCore
 
