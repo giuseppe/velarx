@@ -9,6 +9,7 @@ mod exec;
 pub(crate) mod image;
 pub mod initrec;
 mod journal;
+pub mod notifier;
 pub mod notify;
 mod oom;
 pub mod relay;

@@ -28,6 +28,8 @@ tokio = ["dep:tokio"]
 seccompiler = ["dep:seccompiler"]
 # `ruleset`: the one builder of Landlock rulesets
 landlock = ["dep:landlock"]
+# `seccomp_notify::notify_call`: a listener for the tests of the servers
+test-support = []
 
 [dependencies]
 velarx-bpf-core = { path = "../bpf-core" }

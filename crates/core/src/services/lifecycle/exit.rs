@@ -45,6 +45,10 @@ impl ContainerService {
                 status: h.status,
             },
             Event::Oom => ContainerNotice::Oom { id: id.to_string() },
+            Event::Seccomp(call) => {
+                self.seccomp_called(id, &call).await;
+                return Ok(());
+            }
             Event::Started {
                 restarted: true, ..
             } => ContainerNotice::Restarted { id: id.to_string() },

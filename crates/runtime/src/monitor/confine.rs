@@ -485,6 +485,25 @@ fn remove_filter(root: bool) -> &'static [libc::sock_filter] {
     cell.get_or_init(|| limited_filter(UNIX_CALLS, AF_UNIX, keep))
 }
 
+/// What the thread of the seccomp notifier makes of [`DENIED`]: it accepts
+/// the connections of the OCI runtime.
+const ACCEPT_CALLS: &[i64] = &[libc::SYS_accept, libc::SYS_accept4];
+
+/// The filter of the notifier thread: the calls of [`DENIED`] but `accept`.
+fn notifier_filter() -> &'static [libc::sock_filter] {
+    static FILTER: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
+    FILTER.get_or_init(|| limited_filter(ACCEPT_CALLS, &[], false))
+}
+
+/// Confine the calling thread (and those it makes) for the seccomp notifier:
+/// it reads the descriptors the runtime sends to a socket the monitor
+/// bound and answers the calls of the listeners, so it reaches no file at
+/// all, opens no socket, connects to none and starts no program.
+pub fn notifier_thread() -> io::Result<()> {
+    landlock_rules(&[])?;
+    sys::seccomp_thread(notifier_filter())
+}
+
 /// Confine the calling thread for the FUSE session of a mount: it reads
 /// beneath `read`, nothing else.
 #[cfg(any(test, feature = "fuse"))]
@@ -511,6 +530,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             assert!(fetch_thread(&Fetching::default()).is_err());
             assert!(fuse_thread(&[dir.path().to_path_buf()]).is_err());
+            assert!(notifier_thread().is_err());
             let recording = recording_in(dir.path());
             assert!(record_thread(&recording).is_err());
             assert!(exit_thread(&Releasing {
@@ -596,6 +616,7 @@ mod tests {
         for (name, program, want) in [
             ("fuse", filter(), (204, 18413975421747261794)),
             ("record", record_filter(), (205, 11720819298011521642)),
+            ("notifier", notifier_filter(), (200, 8697700083774513826)),
             ("exit", exit_filter(), (203, 9208526778207930462)),
             (
                 "remove (root)",
@@ -638,6 +659,12 @@ mod tests {
                 exit_filter(),
                 limited_denied(EXIT_CALLS, false),
                 AF_UNIX_NETLINK,
+            ),
+            (
+                "notifier",
+                notifier_filter(),
+                limited_denied(ACCEPT_CALLS, false),
+                none,
             ),
             (
                 "remove (root)",
@@ -944,6 +971,38 @@ mod tests {
         }
         // (this thread is not confined)
         assert!(std::fs::read(&secret).is_ok());
+    }
+
+    /// The notifier thread accepts the connections of a socket made before
+    /// it and reaches no file; it makes no socket, binds and connects to
+    /// none and starts no program.
+    #[test]
+    fn a_notifier_thread_accepts_and_reaches_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("secret");
+        std::fs::write(&secret, b"s").unwrap();
+        let socket = dir.path().join("sn-x.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let _client = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        if sys::landlock_abi() == 0 {
+            eprintln!("skipped: no Landlock in this kernel");
+            return;
+        }
+        let (secret_read, accepted, bound, started) = std::thread::spawn({
+            let dir = dir.path().to_path_buf();
+            move || {
+                notifier_thread().unwrap();
+                (
+                    std::fs::read(&secret).is_err(),
+                    listener.accept().is_ok(),
+                    std::os::unix::net::UnixListener::bind(dir.join("sn-y.sock")).is_err(),
+                    std::process::Command::new("/bin/true").status().is_err(),
+                )
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(secret_read && accepted && bound && started);
     }
 
     /// A fetching thread reads beneath its directories, makes and names

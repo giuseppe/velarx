@@ -72,6 +72,7 @@ yaml-rust2.workspace = true
 [dev-dependencies]
 velarx-lock-core = { path = "../lock-core", features = ["trace"] }
 velarx-netkernel = { path = "../netkernel", features = ["test-support"] }
+velarx-sys = { path = "../sys", features = ["tokio", "seccompiler", "test-support"] }
 velarx-bpf-core = { path = "../bpf-core", features = ["check"] }
 velarx-storage = { path = "../storage", features = ["test-support"] }
 rand.workspace = true

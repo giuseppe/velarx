@@ -72,6 +72,59 @@ pub fn is_waiting(listener: BorrowedFd<'_>, id: u64) -> bool {
     read_arg(listener, NOTIF_ID_VALID, &id).is_ok()
 }
 
+/// Whether the descriptor is a listener of seccomp (the file the kernel makes
+/// for `SECCOMP_FILTER_FLAG_NEW_LISTENER`), whatever a client sent: only a
+/// listener answers the question of a call number that no call has (`0`)
+/// with `ENOENT`, any other file refuses the request (`ENOTTY`).
+pub fn is_listener(fd: BorrowedFd<'_>) -> bool {
+    matches!(
+        read_arg(fd, NOTIF_ID_VALID, &0u64),
+        Err(e) if e.raw_os_error() == Some(libc::ENOENT)
+    )
+}
+
+/// For a test: load, on the calling thread, a filter that makes every call
+/// of the number `nr` wait for an answer (`SCMP_ACT_NOTIFY`), and the
+/// listener that answers them.  The filter stays for the life of the thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn notify_call(nr: i64) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    /// BPF: load the number of the call, compare it, answer
+    const LOAD_NR: u16 = 0x20;
+    const JUMP_IF_EQUAL: u16 = 0x15;
+    const ANSWER: u16 = 0x06;
+    const RET_USER_NOTIF: u32 = 0x7fc0_0000;
+    const RET_ALLOW: u32 = 0x7fff_0000;
+    const NEW_LISTENER: u32 = 1 << 3;
+    let insn = |code, jf, k| libc::sock_filter { code, jt: 0, jf, k };
+    let program = [
+        insn(LOAD_NR, 0, 0),
+        insn(JUMP_IF_EQUAL, 1, nr as u32),
+        insn(ANSWER, 0, RET_USER_NOTIF),
+        insn(ANSWER, 0, RET_ALLOW),
+    ];
+    let prog = libc::sock_fprog {
+        len: program.len() as u16,
+        filter: program.as_ptr() as *mut libc::sock_filter,
+    };
+    rustix::thread::set_no_new_privs(true)?;
+    // SAFETY: `prog` points to `program`, which lives during the call (the
+    // kernel copies it).
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            NEW_LISTENER,
+            &prog as *const libc::sock_fprog,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the kernel made the descriptor for this call, which owns it.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) })
+}
+
 const X86_64: &str = include_str!("seccomp_notify/x86_64.txt");
 const AARCH64: &str = include_str!("seccomp_notify/aarch64.txt");
 
@@ -109,6 +162,24 @@ mod tests {
         assert_eq!(u64::from(iowr(0, 80)), NOTIF_RECV);
         assert_eq!(u64::from(iowr(1, 24)), NOTIF_SEND);
         assert_eq!(NOTIF_ID_VALID, (1 << 30) | (8 << 16) | (0x21 << 8) | 2);
+    }
+
+    #[test]
+    fn only_a_listener_of_seccomp_is_one() {
+        use std::os::fd::AsFd;
+        for path in ["/dev/null", "/proc/self/status"] {
+            let f = std::fs::File::open(path).unwrap();
+            assert!(!is_listener(f.as_fd()), "{path}");
+        }
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!is_listener(a.as_fd()));
+        // (the filter is the thread's own)
+        std::thread::spawn(|| {
+            let fd = notify_call(libc::SYS_getppid).unwrap();
+            assert!(is_listener(fd.as_fd()));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

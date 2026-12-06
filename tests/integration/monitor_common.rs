@@ -583,6 +583,7 @@ impl Fixture {
             monitor_pid_file: None,
             private_mounts: false,
             auto_remove: false,
+            seccomp_notifier: None,
         };
         Self {
             dir,

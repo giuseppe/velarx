@@ -426,6 +426,8 @@ pub enum EventKind {
     Health,
     /// The kernel killed a process of it for lack of memory.
     Oom,
+    /// A call the seccomp profile denies was answered (`seccomp`).
+    Seccomp,
     /// The exit for good is settled (`settled`).
     Settled,
 }
@@ -485,6 +487,8 @@ pub struct EventRecord {
     pub health: Option<Health>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled: Option<super::proto::Settled>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seccomp: Option<super::proto::SeccompCall>,
 }
 
 impl From<&super::proto::Event> for EventRecord {
@@ -499,6 +503,7 @@ impl From<&super::proto::Event> for EventRecord {
             exit: None,
             health: None,
             settled: None,
+            seccomp: None,
         };
         match e {
             Event::Started {
@@ -530,6 +535,10 @@ impl From<&super::proto::Event> for EventRecord {
                 r.health = Some(h.clone());
             }
             Event::Oom => {}
+            Event::Seccomp(c) => {
+                r.kind = EventKind::Seccomp;
+                r.seccomp = Some(c.clone());
+            }
             Event::Settled(s) => {
                 r.kind = EventKind::Settled;
                 r.settled = Some(s.clone());
@@ -557,6 +566,7 @@ impl EventRecord {
             },
             EventKind::Health => Event::Health(self.health?),
             EventKind::Oom => Event::Oom,
+            EventKind::Seccomp => Event::Seccomp(self.seccomp?),
             EventKind::Settled => Event::Settled(self.settled?),
         })
     }
@@ -837,7 +847,7 @@ mod tests {
 
     use super::super::proto::{
         CoreState, ExitPlan, HealthResult, HealthStatus, HealthUpdate, RestartPolicy,
-        RestartSettings, RestartUpdate, RestoreRequest, RunState, Settled,
+        RestartSettings, RestartUpdate, RestoreRequest, RunState, SeccompCall, Settled,
     };
     use super::*;
     use zlink_core::idl;
@@ -876,6 +886,7 @@ mod tests {
             CoreStatus::CUSTOM_TYPE.clone(),
             ExitPlan::CUSTOM_TYPE.clone(),
             Settled::CUSTOM_TYPE.clone(),
+            SeccompCall::CUSTOM_TYPE.clone(),
             velarx_proto::transfer::Failure::CUSTOM_TYPE.clone(),
             velarx_proto::transfer::FailureClass::CUSTOM_TYPE.clone(),
             RestartUpdate::CUSTOM_TYPE.clone(),
@@ -1267,6 +1278,12 @@ mod tests {
             },
             Event::Health(Health::default()),
             Event::Oom,
+            Event::Seccomp(SeccompCall {
+                call: "mkdir".into(),
+                times: 4,
+                pid: 12,
+                stopped: true,
+            }),
             Event::Settled(Settled {
                 recorded: true,
                 removed: true,
@@ -1289,6 +1306,8 @@ mod tests {
         let r: EventRecord = serde_json::from_str(r#"{"kind":"exited"}"#).unwrap();
         assert_eq!(r.into_event(), None);
         let r: EventRecord = serde_json::from_str(r#"{"kind":"settled"}"#).unwrap();
+        assert_eq!(r.into_event(), None);
+        let r: EventRecord = serde_json::from_str(r#"{"kind":"seccomp"}"#).unwrap();
         assert_eq!(r.into_event(), None);
     }
 

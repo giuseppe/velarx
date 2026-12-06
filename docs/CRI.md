@@ -456,36 +456,36 @@ tracker's gap analysis.
   seccomp profile when it starts: what the profile denies with an error (its
   `ERRNO` actions, the default one too) becomes `SCMP_ACT_NOTIFY`, with a
   `listenerPath` of a socket of the engine's state directory that is named for
-  this start (`sn-ID-RANDOM.sock`); crun sends the descriptor of the listener
-  there when it creates the container.  A thread of the engine accepts a
-  client of the engine's user or of root only, takes the descriptor within five
-  seconds and only if it is a seccomp listener (its `/proc/self/fd` link says
-  so), and answers each call with the error the profile gave it: the
+  this start (`sn-ID-RANDOM.sock`; nothing else is bound).  The container's
+  monitor binds that socket before it creates the container, and crun sends
+  the descriptor of the listener there when it creates the container and
+  again for every `exec` (which loads the profile anew).  A thread of the
+  monitor, confined to what it needs (no file, no new socket, no program),
+  accepts a client of the engine's user or of root only, takes the
+  descriptor within five seconds and only if it is a seccomp listener, and a
+  thread of its own answers each call with the error the profile gave it: the
   `errnoRet` of the rule that names it, else the profile's default (`ENOSYS`
   for the default profile of the engine, which is also what a call such as
   `clone3` that the profile does not list needs, so that its callers go back
-  to `clone`).  The log has the first call of a name and then each power of two
-  of the count, and at most 32 listeners (the container's and its `exec`s)
-  are answered at a time.  With `stop` the container is stopped at the first
-  call, and `ContainerStatus.message` says `seccomp notifier: the container
-  called NAME, which its profile denies, and was stopped`.  The socket stays
-  for the life of the container, because every `exec` loads the profile again
-  and crun connects once more; all the threads end with the container, when
-  the socket is removed.  A container with no seccomp profile (unconfined,
-  privileged) cannot have the notifier and the create is refused.  Limits:
-  the engine must run as long as the container does: when it ends, the calls
-  the profile denied get `ENOSYS` (not the profile's error) until the
-  container starts again, because the descriptor of the container's own
-  listener went with the engine and cannot be had again.  An engine that
-  starts makes the socket of a running container again, so an `exec` into it
-  works and the calls of the `exec` are answered as before.  The socket is
-  made again only for a container that runs under its monitor: not for one
-  that was created and not started (`Initialized`), nor for one whose
-  monitor is gone and which the engine follows by its process alone; an
-  `exec` into those fails until the container starts again.  Nor is there a
-  socket for a container the restart policy starts again (the monitor does
-  it, and the socket ended with the first run): its `exec`s fail until it
-  is started by hand.  A call is named for x86-64 and
+  to `clone`).  At most 32 listeners (the container's and its `exec`s) are
+  answered at a time.  The monitor tells the engine the first call of a name
+  and then each power of two of the count, and the engine logs them; with
+  `stop` the monitor stops its container at the first call, and the engine
+  says in `ContainerStatus.message` `seccomp notifier: the container called
+  NAME, which its profile denies, and was stopped`.  The monitor answers and
+  stops with no engine at all, and for as long as the container lives: an
+  engine that ends and starts again changes nothing for it, the container's
+  own calls and those of its `exec`s are answered with the profile's error
+  all the time.  What the monitor tells while no engine is connected is
+  dropped (so is what does not fit its queue of 64 calls): the log and the
+  message of the engine miss those calls, the answers and the stop do not.
+  The socket is removed when the container ends; a container that the
+  monitor starts again (restart policy) keeps it.  A container with no
+  seccomp profile (unconfined, privileged) cannot have the notifier and the
+  create is refused.  A kernel without Landlock, which the monitor needs to
+  confine the thread, refuses the container.  A container whose monitor is
+  gone (the engine follows it by its process alone) has no one to answer: its
+  denied calls get `ENOSYS` and its `exec`s fail.  A call is named for x86-64 and
   aarch64 (`syscall N` elsewhere); CRI-O's kill after a delay of a container that went on calling is not done:
   `stop` stops at the first call.
 

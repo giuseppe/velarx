@@ -154,12 +154,6 @@ impl ContainerService {
                             e.restart_count = restarts;
                         })
                         .await?;
-                        if let Err(e) = self.adopt_notifier(container, status.pid).await {
-                            warn!(
-                                "Cannot make the seccomp notifier of {} again: {e}",
-                                container.id
-                            );
-                        }
                         if container.state != RecordState::Running || container.pid != status.pid {
                             self.db
                                 .update_container_state(

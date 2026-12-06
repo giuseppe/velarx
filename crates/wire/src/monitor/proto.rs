@@ -378,6 +378,26 @@ pub struct Settled {
     pub failure: Option<velarx_proto::transfer::Failure>,
 }
 
+/// A call the seccomp profile of the container denies, as the notifier of
+/// its monitor answered it: the first call of each name and then each power
+/// of two of its count are told.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    test,
+    derive(zlink_core::introspect::CustomType),
+    zlink(crate = "zlink_core")
+)]
+pub struct SeccompCall {
+    /// The name of the call (`syscall N` when it has none)
+    pub call: String,
+    /// How many times it was called, this one included
+    pub times: u64,
+    /// The process that made it, as the monitor sees it
+    pub pid: u32,
+    /// The action `stop` stopped the container for this call
+    pub stopped: bool,
+}
+
 /// How a run of the container ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(
@@ -443,6 +463,8 @@ pub enum Event {
     },
     Health(Health),
     Oom,
+    /// The seccomp notifier answered a call its profile denies.
+    Seccomp(SeccompCall),
     /// The monitor settled the exit for good: the store, the network, with
     /// the plan the removal and the image of `--rmi`.
     Settled(Settled),

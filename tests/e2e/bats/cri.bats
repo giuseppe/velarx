@@ -549,7 +549,7 @@ JSON
     check "the sockets of the notifiers are gone with the containers" 0 "$(ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock 2> /dev/null | wc -l)"
 }
 
-@test "the seccomp notifier: an exec still works in a container after the engine started again" {
+@test "the seccomp notifier: the monitor answers the container's own calls and its execs after the engine started again" {
     cat > "$WORKDIR/npod2.json" <<JSON
 {"metadata": {"name": "notifier2", "namespace": "default", "uid": "u10", "attempt": 0},
  "log_directory": "$WORKDIR/logs"}
@@ -558,7 +558,7 @@ JSON
     pod=$(cc runp "$WORKDIR/npod2.json")
     echo '{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{"names": ["mkdir", "mkdirat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]}' > "$WORKDIR/nomkdir2.json"
     local sc="\"linux\": {\"security_context\": {\"seccomp\": {\"profile_type\": 2, \"localhost_ref\": \"$WORKDIR/nomkdir2.json\"}}}"
-    echo "{\"metadata\": {\"name\": \"n3\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sleep\", \"300\"], $sc, \"annotations\": {\"io.kubernetes.cri-o.seccompNotifierAction\": \"\"}}" > "$WORKDIR/n3.json"
+    echo "{\"metadata\": {\"name\": \"n3\"}, \"image\": {\"image\": \"$IMAGE\"}, \"command\": [\"sh\", \"-c\", \"while ! [ -e /tmp/go ]; do sleep 0.2; done; mkdir /x 2> /tmp/err; echo \$? > /tmp/after; sleep 300\"], $sc, \"annotations\": {\"io.kubernetes.cri-o.seccompNotifierAction\": \"\"}}" > "$WORKDIR/n3.json"
     ctr=$(cc create "$pod" "$WORKDIR/n3.json" "$WORKDIR/npod2.json")
     cc start "$ctr" > /dev/null
     check "an exec works" hi "$(cc exec -s "$ctr" echo hi)"
@@ -573,9 +573,19 @@ JSON
     check "the container still runs" CONTAINER_RUNNING "$(cc inspect "$ctr" | python3 -I -c 'import sys, json; print(json.load(sys.stdin)["status"]["state"])')"
     check "an exec works after the engine started again" hi "$(cc exec -s "$ctr" echo hi)"
     check_match "and a call the profile denies in it is answered with the profile's error" "Operation not permitted" "$(cc exec -s "$ctr" sh -c 'mkdir /x 2>&1; true')"
+    # the container's own process makes its denied call only now, after the
+    # engine started again: its listener is the monitor's, not the engine's
+    cc exec -s "$ctr" touch /tmp/go > /dev/null
+    for _ in $(seq 1 40); do
+        [ "$(cc exec -s "$ctr" sh -c 'cat /tmp/after 2> /dev/null; true')" = 1 ] && break
+        sleep 0.25
+    done
+    check "the own call of the container failed" 1 "$(cc exec -s "$ctr" cat /tmp/after)"
+    # (ENOSYS would say "Function not implemented": this tells the monitor's answer from the lost listener's)
+    check_match "with the error of the rule, EPERM" "Operation not permitted" "$(cc exec -s "$ctr" cat /tmp/err)"
     cc stopp "$pod" > /dev/null
     cc rmp "$pod" > /dev/null
-    # (the thread hears of the end from the monitor)
+    # (the monitor removes the socket when the container ends)
     for _ in $(seq 1 20); do
         ls "$XDG_RUNTIME_DIR"/velarx*/sn-*.sock > /dev/null 2>&1 || break
         sleep 0.25

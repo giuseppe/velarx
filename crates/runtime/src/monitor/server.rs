@@ -194,6 +194,8 @@ enum Src {
     ClientIn(u64),
     Oom,
     Notify,
+    /// The seccomp notifier has calls to tell or a container to stop.
+    Seccomp,
     /// A job thread that records or releases reported.
     Settle,
     ExecChild(u64),
@@ -308,6 +310,9 @@ pub struct Monitor {
     oom: bool,
     /// Where the container sends its sd_notify messages.
     notify_sock: Option<OwnedFd>,
+    /// The seccomp notifier of the container, made at its first creation
+    /// and kept for as long as the container lives.
+    notifier: Option<super::notifier::Notifier>,
     ready_sent: bool,
     /// The socket of the service manager this monitor was started under.
     notify_target: Option<String>,
@@ -825,6 +830,7 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
         oom_watch: None,
         oom: false,
         notify_sock: None,
+        notifier: None,
         ready_sent: false,
         notify_target,
         extend_next: None,
@@ -1625,6 +1631,14 @@ impl Monitor {
             )?);
         }
 
+        // (the first creation: the runs after it find the socket as it is)
+        if let (Some(n), None) = (&cfg.seccomp_notifier, &self.notifier) {
+            self.notifier = Some(super::notifier::Notifier::start(&cfg.id, n)?);
+        }
+        if let Some(n) = &self.notifier {
+            n.expect_own();
+        }
+
         // What the init of the container inherits.
         let (err_r, err_w) = pipe()?;
         set_nonblocking(&err_r)?;
@@ -2187,6 +2201,9 @@ impl Monitor {
         if let Some(fd) = &self.notify_sock {
             set.add(Src::Notify, fd.as_fd(), PollFlags::IN);
         }
+        if let Some(n) = &self.notifier {
+            set.add(Src::Seccomp, n.fd(), PollFlags::IN);
+        }
         if self.settler.enabled() {
             set.add(Src::Settle, self.settler.fd(), PollFlags::IN);
         }
@@ -2292,6 +2309,7 @@ impl Monitor {
             Src::ClientIn(id) => self.read_client_input(id),
             Src::Oom => self.check_oom(),
             Src::Notify => self.forward_notifications(),
+            Src::Seccomp => self.tell_seccomp_calls(),
             Src::Settle => self.settler.reap(),
             Src::ExecChild(id) => self.exec_child_exited(id),
             Src::ExecConsole(id) => {
@@ -2783,6 +2801,21 @@ impl Monitor {
         }
     }
 
+    /// The calls the notifier answered are told to the engine that is
+    /// connected (the others are dropped, as the queue drops what does not
+    /// fit), and the container is stopped when the action says so.
+    fn tell_seccomp_calls(&mut self) {
+        let Some(taken) = self.notifier.as_ref().map(|n| n.take()) else {
+            return;
+        };
+        for call in taken.calls {
+            self.broadcast_event(&Event::Seccomp(call));
+        }
+        if taken.stop {
+            self.stop(libc::SIGKILL, Duration::ZERO, true);
+        }
+    }
+
     fn check_oom(&mut self) {
         if self.oom_watch.as_mut().is_some_and(|w| w.check()) && !self.oom {
             self.oom = true;
@@ -3029,6 +3062,7 @@ impl Monitor {
     /// The container exited and its output is read: record the exit.
     fn finalize(&mut self) {
         velarx_base::trace::point("monitor exited");
+        self.notifier = None;
         self.answer_health_waiters();
         if let Err(e) = self.logger.finish(true) {
             diag(&format!("finish the log: {e}"));

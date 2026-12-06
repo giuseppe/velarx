@@ -2263,3 +2263,156 @@ fn a_container_has_the_limit_of_open_files_the_engine_user_gave() {
         );
     });
 }
+
+/// The notifier of a container whose profile denies `mkdirat` with `EPERM`
+/// (and the rest with `ENOSYS`), its socket in the directory of `fx`.
+fn notifier_of(fx: &Fixture, stop: bool) -> velarx_runtime::monitor::notifier::NotifierConfig {
+    let mut spec = serde_json::json!({"linux": {"seccomp": {
+        "defaultAction": "SCMP_ACT_ALLOW",
+        "syscalls": [{"names": ["mkdirat"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}]
+    }}});
+    let state_dir = fx.dir.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let socket = state_dir.join("sn-abcdef123456-01.sock");
+    let errnos =
+        velarx_runtime::monitor::notifier::rewrite(&mut spec, &socket.to_string_lossy()).unwrap();
+    velarx_runtime::monitor::notifier::NotifierConfig {
+        socket,
+        state_dir,
+        stop,
+        errnos,
+    }
+}
+
+/// What the OCI runtime does when it creates a container with a notifier,
+/// and what the container's process does: a thread that loads a filter that
+/// notifies `mkdirat`, sends the listener to `socket`, calls `mkdirat` and
+/// says what came of it.  The thread lives until `hold` is dropped.
+fn denied_call(
+    socket: &std::path::Path,
+    hold: std::sync::mpsc::Receiver<()>,
+) -> std::sync::mpsc::Receiver<i32> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let socket = socket.to_path_buf();
+    std::thread::spawn(move || {
+        let listener = velarx_sys::seccomp_notify::notify_call(libc::SYS_mkdirat).unwrap();
+        let stream = UnixStream::connect(&socket).unwrap();
+        velarx_sys::scm::send(&stream, b"x", &[listener.as_fd()]).unwrap();
+        drop(listener);
+        let made = rustix::fs::mkdirat(
+            rustix::fs::CWD,
+            "/nonexistent/x",
+            rustix::fs::Mode::from_raw_mode(0o755),
+        );
+        tx.send(made.err().map_or(0, |e| e.raw_os_error())).unwrap();
+        let _ = hold.recv();
+    });
+    rx
+}
+
+/// The monitor serves the notifier by itself: with no engine connected at
+/// all it answers the denied calls of the container, and of an exec (a
+/// second listener), with the profile's error.
+#[test]
+fn the_monitor_answers_the_denied_calls_of_the_container_and_its_execs_with_no_engine() {
+    let mut fx = Fixture::new("sleep 60");
+    fx.config.seccomp_notifier = Some(notifier_of(&fx, false));
+    let socket = fx.config.seccomp_notifier.clone().unwrap().socket;
+    let m = fx.start_monitor();
+    assert!(m.first.ok, "{:?}", m.first.error);
+    assert!(
+        socket.exists(),
+        "the monitor binds the socket at the creation"
+    );
+    assert!(ctl(&fx.run_dir, &Ctl::Start { attach_wait_ms: 0 }).ok);
+    // (no engine: the connection of the one that created it is gone)
+    let Started { events, .. } = m;
+    drop(events);
+    let (own_tx, own_rx) = std::sync::mpsc::channel();
+    let own = denied_call(&socket, own_rx);
+    assert_eq!(
+        own.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+        libc::EPERM
+    );
+    let (exec_tx, exec_rx) = std::sync::mpsc::channel();
+    let exec = denied_call(&socket, exec_rx);
+    assert_eq!(
+        exec.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+        libc::EPERM
+    );
+    // the container was not stopped
+    assert_eq!(status_state(&fx.run_dir), RunState::Running);
+    drop((own_tx, exec_tx));
+}
+
+/// With the action `stop` and no engine, the monitor kills its container at
+/// the first call, and removes the socket.
+#[test]
+fn the_monitor_stops_the_container_at_the_first_denied_call_with_no_engine() {
+    let mut fx = Fixture::new("sleep 60");
+    fx.config.seccomp_notifier = Some(notifier_of(&fx, true));
+    let socket = fx.config.seccomp_notifier.clone().unwrap().socket;
+    let m = fx.start_monitor();
+    assert!(ctl(&fx.run_dir, &Ctl::Start { attach_wait_ms: 0 }).ok);
+    let Started {
+        mut child, events, ..
+    } = m;
+    drop(events);
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel();
+    let own = denied_call(&socket, hold_rx);
+    assert_eq!(
+        own.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+        libc::EPERM
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(137));
+    let on_disk: proto::ExitInfo =
+        serde_json::from_slice(&std::fs::read(fx.run_dir.join(proto::EXIT_FILE)).unwrap()).unwrap();
+    assert_eq!(on_disk.code, 137);
+    assert!(!socket.exists(), "the socket goes with the container");
+    drop(hold_tx);
+}
+
+/// An engine that is connected hears of the call (the name, the count and
+/// the stop), before the exit.
+#[test]
+fn an_engine_that_is_connected_hears_of_the_denied_call_and_the_stop() {
+    let mut fx = Fixture::new("sleep 60");
+    fx.config.seccomp_notifier = Some(notifier_of(&fx, true));
+    let socket = fx.config.seccomp_notifier.clone().unwrap().socket;
+    let mut m = fx.start_monitor();
+    assert!(ctl(&fx.run_dir, &Ctl::Start { attach_wait_ms: 0 }).ok);
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel();
+    let own = denied_call(&socket, hold_rx);
+    assert_eq!(
+        own.recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap(),
+        libc::EPERM
+    );
+    let ev = wait_event(&m.events, |e| matches!(e, Event::Seccomp(_)));
+    let Event::Seccomp(call) = ev else {
+        unreachable!()
+    };
+    assert_eq!(call.call, "mkdirat");
+    assert_eq!((call.times, call.stopped), (1, true));
+    assert_eq!(fx.wait_for_exit(&mut m).code, 137);
+    drop(hold_tx);
+}
+
+/// A socket that is not a notifier's (the engine's state directory, `sn-*.sock`)
+/// is refused: the container is not created, and what is there stays.
+#[test]
+fn a_notifier_socket_that_is_not_one_is_refused() {
+    let mut fx = Fixture::new("sleep 60");
+    let mut cfg = notifier_of(&fx, false);
+    let theirs = fx.dir.path().join("their-file");
+    std::fs::write(&theirs, b"x").unwrap();
+    cfg.socket = theirs.clone();
+    fx.config.seccomp_notifier = Some(cfg);
+    let mut m = fx.start_monitor();
+    assert!(!m.first.ok);
+    assert!(theirs.exists());
+    let _ = m.child.wait();
+}

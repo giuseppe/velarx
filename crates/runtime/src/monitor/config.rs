@@ -365,6 +365,11 @@ pub struct MonitorConfig {
     /// for a container whose mounts must reach the host (`rshared`).
     #[serde(default)]
     pub private_mounts: bool,
+    /// The seccomp notifier of the container: the monitor binds its socket
+    /// before it creates the container and answers the calls the profile
+    /// denies for as long as the container lives (`monitor::notifier`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seccomp_notifier: Option<super::notifier::NotifierConfig>,
     /// The container goes with its exit (`--rm`): the exit plan it starts
     /// with, which `Update` changes.
     #[serde(default)]

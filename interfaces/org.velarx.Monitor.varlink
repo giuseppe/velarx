@@ -94,6 +94,20 @@ type Settled (
 	failure: ?Failure
 )
 
+# A call the seccomp profile of the container denies, as the notifier of
+# its monitor answered it: the first call of each name and then each power
+# of two of its count are told.
+type SeccompCall (
+	# The name of the call (`syscall N` when it has none)
+	call: string,
+	# How many times it was called, this one included
+	times: int,
+	# The process that made it, as the monitor sees it
+	pid: int,
+	# The action `stop` stopped the container for this call
+	stopped: bool
+)
+
 # Why something failed.
 type Failure (class: FailureClass, reason: string)
 
@@ -244,7 +258,8 @@ type EventRecord (
 	restarted: ?bool,
 	exit: ?ExitInfo,
 	health: ?HealthState,
-	settled: ?Settled
+	settled: ?Settled,
+	seccomp: ?SeccompCall
 )
 
 # The kind of an event.
@@ -260,6 +275,8 @@ type EventKind (
 	health,
 	# The kernel killed a process of it for lack of memory.
 	oom,
+	# A call the seccomp profile denies was answered (`seccomp`).
+	seccomp,
 	# The exit for good is settled (`settled`).
 	settled
 )

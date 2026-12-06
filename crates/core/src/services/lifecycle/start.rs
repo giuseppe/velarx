@@ -512,6 +512,7 @@ impl ContainerService {
             preserve_holes: self.supervision.preserve_holes.clone(),
             notify_label: notify_label(config),
             private_mounts: !mounts_reach_the_host(config),
+            seccomp_notifier: None,
             pid_file: config.pid_file.as_ref().map(PathBuf::from),
             monitor_pid_file: config.conmon_pid_file.as_ref().map(PathBuf::from),
         };
@@ -1905,7 +1906,7 @@ impl ContainerService {
         // The namespaces of other containers (`--pid container:ID`...), as
         // they are now: their processes stay pinned until the container
         // exists in them.
-        self.prepare_notifier(&container.id, &bundle_path, config)?;
+        let notifier = self.prepare_notifier(&container.id, &bundle_path, config)?;
         let pins = self.join_namespaces(&bundle_path, config).await?;
         // (released when the container is not made: no exit says so)
         let shm = self.share_shm(&bundle_path, container, config).await?;
@@ -1958,6 +1959,7 @@ impl ContainerService {
             self.wait_monitor_gone(dir).await?;
             let mut mc = self.monitor_config(container, config)?;
             mc.settle = Some(self.settle_plan(container, config).await);
+            mc.seccomp_notifier = notifier;
             // the chain of trust first: a refusal names the image (or the
             // `--mount`) it is about, and nothing is mounted for it
             self.verify_start_chain(container, config, &mut mc, check, &judged)
