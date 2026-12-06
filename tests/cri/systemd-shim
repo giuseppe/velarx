@@ -8,7 +8,7 @@
 #
 # A unit is a process group: $SHIM_DIR/NAME.cmd (the command, the working directory
 # and the environment it was started with, to start it again), NAME.pid and NAME.log
-# (what it prints, unless systemd-run was told a file with -p StandardError=append:FILE:
+# (what it prints, unless systemd-run was told a file with -p StandardError=append:FILE or =file:FILE:
 # NAME.out names it and the unit prints there, which is where the suite reads the
 # kubelet's log).  systemd-run starts the command detached; systemctl restart,
 # stop, start, kill, is-active, list-units and reset-failed act on the record.
@@ -56,8 +56,10 @@ systemd_run () {
         --unit=*) unit=${1#--unit=} ;;
         -u | --unit) unit=$2; shift ;;
         -p | --property)
-            # (the suite sends the unit's output to the kubelet's log: StandardError=append:FILE)
-            case $2 in StandardError=append:* | StandardOutput=append:*) out=${2#*append:} ;; esac
+            # (the suite sends the unit's output to the kubelet's log: StandardError=append:FILE,
+            # or =file:FILE when systemd-run --version does not say a systemd of 240 or later,
+            # as here; the log is appended to in both, restarts keep what came before)
+            case $2 in StandardError=append:* | StandardError=file:* | StandardOutput=append:* | StandardOutput=file:*) out=${2#*:} ;; esac
             shift ;;
         --slice | --description | -E | --setenv | --uid | --gid) shift ;;
         -*) ;;
