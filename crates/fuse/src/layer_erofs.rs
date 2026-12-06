@@ -38,16 +38,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
+use velarx_erofs_core as erofs;
 use velarx_overlay_core::{class, rdev, Class};
 use velarx_storage::canonical::MAX_ENTRIES;
 use velarx_storage::{FsVerityHashAlgorithm, TocEntry, TocEntryType};
 use velarx_types::digest::Digest;
 
-const BLOCK: usize = 4096;
+use erofs::{BLOCK, INODE_SIZE};
 const SUPERBLOCK_OFFSET: usize = 1024;
 const SUPERBLOCK_SIZE: usize = 128;
-const INODE_SIZE: usize = 64;
-const SLOT: usize = 32;
 const MAGIC: u32 = 0xE0F5_E1E2;
 const FEATURE_INCOMPAT_CHUNKED_FILE: u32 = 0x4;
 const LAYOUT_FLAT_PLAIN: u16 = 0;
@@ -578,6 +577,16 @@ struct Placed {
     size: u64,
 }
 
+/// The layout and the numbers of an inode, from its shape.
+fn shape_layout(s: erofs::Shape) -> (u16, u64, usize, usize) {
+    let layout = if s.inline {
+        LAYOUT_FLAT_INLINE
+    } else {
+        LAYOUT_FLAT_PLAIN
+    };
+    (layout, s.size, s.tail, s.blocks)
+}
+
 /// The entries of a directory, `.` and `..` with them, sorted by name.
 fn dir_names(node: &Node) -> Vec<(Vec<u8>, Option<usize>)> {
     let Kind::Dir(children) = &node.kind else {
@@ -592,24 +601,30 @@ fn dir_names(node: &Node) -> Vec<(Vec<u8>, Option<usize>)> {
     all
 }
 
-/// The entries of a directory in blocks: as many as fit in each.
-fn dir_blocks(names: &[(Vec<u8>, Option<usize>)]) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let (mut start, mut used) = (0, 0);
-    for (i, (name, _)) in names.iter().enumerate() {
-        let need = 12 + name.len();
-        if used + need > BLOCK {
-            out.push(start..i);
-            (start, used) = (i, 0);
-        }
-        used += need;
-    }
-    out.push(start..names.len());
-    out
+/// A block of the entries of a directory: which entries, and the bytes
+/// they take.
+struct DirBlock {
+    range: std::ops::Range<usize>,
+    bytes: usize,
 }
 
-fn dir_block_len(names: &[(Vec<u8>, Option<usize>)]) -> usize {
-    names.iter().map(|(n, _)| 12 + n.len()).sum()
+/// The entries of a directory in blocks: as many as fit in each.
+fn dir_blocks(names: &[(Vec<u8>, Option<usize>)]) -> Result<Vec<DirBlock>, String> {
+    let lens: Vec<usize> = names.iter().map(|(n, _)| n.len()).collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    loop {
+        let block = erofs::dir_block(&lens, start)
+            .ok_or_else(|| "the name of an entry is longer than 255 bytes".to_string())?;
+        out.push(DirBlock {
+            range: start..block.end,
+            bytes: block.bytes,
+        });
+        start = block.end;
+        if start >= lens.len() {
+            return Ok(out);
+        }
+    }
 }
 
 /// The index of an attribute name and the rest of it that the record
@@ -659,24 +674,24 @@ fn xattr_body(xattrs: &BTreeMap<&[u8], &[u8]>) -> Result<Vec<u8>, String> {
         return Ok(Vec::new());
     }
     // the header: no name filter, no shared attribute
-    let size = xattrs
-        .iter()
-        .map(|(k, v)| 8 + k.len() + v.len())
-        .sum::<usize>();
-    let mut out = Vec::with_capacity(12 + size);
-    out.resize(12, 0);
+    let mut out = vec![0u8; erofs::XATTR_HEADER];
     for (name, value) in xattrs {
         let (suffix, index) = split_name(name)?;
-        let name_len = u8::try_from(suffix.len())
-            .map_err(|_| format!("the attribute name {} is too long", name.escape_ascii()))?;
-        let value_len = u16::try_from(value.len())
-            .map_err(|_| format!("the attribute {} is too big", name.escape_ascii()))?;
-        out.push(name_len);
-        out.push(index);
-        out.extend_from_slice(&value_len.to_le_bytes());
-        out.extend_from_slice(suffix);
-        out.extend_from_slice(value);
-        out.resize(out.len().next_multiple_of(4), 0);
+        let len = erofs::xattr_entry_len(suffix.len(), value.len()).ok_or_else(|| {
+            format!(
+                "the attribute {} has a name or a value too long",
+                name.escape_ascii()
+            )
+        })?;
+        let at = out.len();
+        out.resize(at + len, 0);
+        out[at] = suffix.len() as u8;
+        out[at + 1] = index;
+        out[at + 2..at + 4].copy_from_slice(&(value.len() as u16).to_le_bytes());
+        let name_at = at + erofs::XATTR_ENTRY_HEADER;
+        out[name_at..name_at + suffix.len()].copy_from_slice(suffix);
+        let value_at = name_at + suffix.len();
+        out[value_at..value_at + value.len()].copy_from_slice(value);
     }
     Ok(out)
 }
@@ -775,15 +790,11 @@ impl<W: Write> Sink<W> {
 
 /// The entries of a directory in one of its blocks, as the image has them:
 /// the headers, then the names.
-fn dir_block(
-    names: &[(Vec<u8>, Option<usize>)],
-    nids: &[(u64, u8)],
-    range: std::ops::Range<usize>,
-) -> Vec<u8> {
-    let mut out = vec![0u8; dir_block_len(&names[range.clone()])];
-    let mut name_at = 12 * range.len();
-    for (k, j) in range.enumerate() {
-        let d = 12 * k;
+fn dir_block(names: &[(Vec<u8>, Option<usize>)], nids: &[(u64, u8)], block: &DirBlock) -> Vec<u8> {
+    let mut out = vec![0u8; block.bytes];
+    let mut name_at = erofs::DIRENT_SIZE * block.range.len();
+    for (k, j) in block.range.clone().enumerate() {
+        let d = erofs::DIRENT_SIZE * k;
         out[d..d + 8].copy_from_slice(&nids[j].0.to_le_bytes());
         out[d + 8..d + 10].copy_from_slice(&(name_at as u16).to_le_bytes());
         out[d + 10] = nids[j].1;
@@ -860,38 +871,17 @@ pub fn write_layer_image(
         let xattrs = xattrs_of(node)?.len();
         let (layout, size, tail, blocks) = match &node.kind {
             Kind::Dir(_) => {
-                let names = dir_names(node);
-                let split = dir_blocks(&names);
-                let last = dir_block_len(&names[split.last().unwrap().clone()]);
-                let full = split.len() - 1;
-                let size = (full * BLOCK + last) as u64;
-                if INODE_SIZE + xattrs + last <= BLOCK && last < BLOCK {
-                    (LAYOUT_FLAT_INLINE, size, last, full)
-                } else {
-                    (LAYOUT_FLAT_PLAIN, size, 0, split.len())
-                }
+                let split = dir_blocks(&dir_names(node))?;
+                let last = split.last().map_or(0, |b| b.bytes);
+                shape_layout(erofs::dir_shape(split.len(), last, xattrs).ok_or_else(too_big)?)
             }
-            Kind::Symlink(target) => {
-                if target.len() > BLOCK {
-                    return Err("a symbolic link longer than a block".into());
-                }
-                if INODE_SIZE + xattrs + target.len() <= BLOCK && target.len() < BLOCK {
-                    (LAYOUT_FLAT_INLINE, target.len() as u64, target.len(), 0)
-                } else {
-                    (LAYOUT_FLAT_PLAIN, target.len() as u64, 0, 1)
-                }
-            }
+            Kind::Symlink(target) => shape_layout(
+                erofs::symlink_shape(target.len(), xattrs)
+                    .ok_or("a symbolic link longer than a block")?,
+            ),
             Kind::Reg {
                 size, held: true, ..
-            } => {
-                if *size < BLOCK as u64 && INODE_SIZE + xattrs + *size as usize <= BLOCK {
-                    (LAYOUT_FLAT_INLINE, *size, *size as usize, 0)
-                } else {
-                    let blocks =
-                        usize::try_from(size.div_ceil(BLOCK as u64)).map_err(|_| too_big())?;
-                    (LAYOUT_FLAT_PLAIN, *size, 0, blocks)
-                }
-            }
+            } => shape_layout(erofs::file_shape(*size, xattrs).ok_or_else(too_big)?),
             Kind::Reg {
                 size,
                 digest: Some(d),
@@ -911,34 +901,34 @@ pub fn write_layer_image(
             }
             _ => (LAYOUT_FLAT_PLAIN, 0, 0, 0),
         };
-        let record = INODE_SIZE + xattrs + tail;
-        cursor = cursor.next_multiple_of(SLOT);
-        if record <= BLOCK && cursor % BLOCK + record > BLOCK {
-            cursor = cursor.next_multiple_of(BLOCK);
-        }
+        let record = INODE_SIZE
+            .checked_add(xattrs)
+            .and_then(|r| r.checked_add(tail))
+            .ok_or_else(too_big)?;
+        let spot = erofs::place(cursor, record).ok_or_else(too_big)?;
         placed[n] = Some(Placed {
-            offset: cursor,
+            offset: spot.offset,
             layout,
             inline: tail,
             blocks,
             blkaddr: 0,
             size,
         });
-        cursor += record;
+        cursor = spot.end;
     }
     // the blocks of data after the inodes
-    let mut block = cursor.div_ceil(BLOCK);
+    let mut block = erofs::first_data_block(cursor);
     for &n in &order {
         let p = placed[n].as_mut().unwrap();
-        if p.blocks > 0 {
-            p.blkaddr = u32::try_from(block).map_err(|_| too_big())?;
-            block = block.checked_add(p.blocks).ok_or_else(too_big)?;
-        }
+        let run = erofs::give_blocks(block, p.blocks).ok_or_else(too_big)?;
+        p.blkaddr = run.blkaddr;
+        block = run.next;
     }
-    let total = block.max(1);
-    let total_blocks = u32::try_from(total).map_err(|_| too_big())?;
-    let nid = |n: usize| (placed[n].as_ref().unwrap().offset / SLOT) as u64;
-    let root_nid = u16::try_from(nid(ROOT)).map_err(|_| "the root is too far".to_string())?;
+    let size = erofs::image_size(block).ok_or_else(too_big)?;
+    let (total_blocks, total_bytes) = (size.blocks, size.bytes);
+    let nid = |n: usize| erofs::nid_of(placed[n].as_ref().unwrap().offset);
+    let root_nid = erofs::root_nid(placed[ROOT].as_ref().unwrap().offset)
+        .ok_or_else(|| "the root is too far".to_string())?;
     let mut out = Sink { out, pos: 0 };
     let mut sb = [0u8; SUPERBLOCK_SIZE];
     sb[0..4].copy_from_slice(&MAGIC.to_le_bytes());
@@ -956,6 +946,7 @@ pub fn write_layer_image(
     // the entries of the directory `n`: the names and what each is
     let entries_of = |n: usize| {
         let names = dir_names(&tree.nodes[n]);
+        let split = dir_blocks(&names)?;
         let nids: Vec<(u64, u8)> = names
             .iter()
             .map(|(name, c)| match (name.as_slice(), c) {
@@ -964,8 +955,7 @@ pub fn write_layer_image(
                 _ => (nid(parent[n]), 2),
             })
             .collect();
-        let split = dir_blocks(&names);
-        (names, nids, split)
+        Ok::<_, String>((names, nids, split))
     };
     let mut extents: Vec<Extent> = Vec::new();
     let mut extent = |digest: &Digest, offset: usize, size: u64| {
@@ -991,8 +981,7 @@ pub fn write_layer_image(
         let icount: u16 = if xattrs.is_empty() {
             0
         } else {
-            u16::try_from((xattrs.len() - 12) / 4 + 1)
-                .map_err(|_| "too many attributes".to_string())?
+            erofs::xattr_icount(xattrs.len()).ok_or("too many attributes")?
         };
         let mut h = [0u8; INODE_SIZE];
         h[0..2].copy_from_slice(&(1 | (p.layout << 1)).to_le_bytes());
@@ -1010,8 +999,8 @@ pub fn write_layer_image(
         out.put(p.offset + INODE_SIZE, &xattrs)?;
         match &node.kind {
             Kind::Dir(_) if p.inline > 0 => {
-                let (names, nids, split) = entries_of(n);
-                let last = split.last().unwrap().clone();
+                let (names, nids, split) = entries_of(n)?;
+                let last = split.last().unwrap();
                 out.write_all(&dir_block(&names, &nids, last))
                     .map_err(|e| e.to_string())?;
             }
@@ -1046,9 +1035,9 @@ pub fn write_layer_image(
         out.pad_to(p.blkaddr as usize * BLOCK)?;
         match &node.kind {
             Kind::Dir(_) => {
-                let (names, nids, split) = entries_of(n);
-                for range in &split[..p.blocks] {
-                    out.write_all(&dir_block(&names, &nids, range.clone()))
+                let (names, nids, split) = entries_of(n)?;
+                for block in &split[..p.blocks] {
+                    out.write_all(&dir_block(&names, &nids, block))
                         .map_err(|e| e.to_string())?;
                     out.pad_to(out.pos.next_multiple_of(BLOCK))?;
                 }
@@ -1068,7 +1057,7 @@ pub fn write_layer_image(
         }
         out.pad_to(out.pos.next_multiple_of(BLOCK))?;
     }
-    out.pad_to(total * BLOCK)?;
+    out.pad_to(total_bytes)?;
     out.flush().map_err(|e| e.to_string())?;
     // (a layer has the digests of one algorithm: the one of its index)
     let alg = index

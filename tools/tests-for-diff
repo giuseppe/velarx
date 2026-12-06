@@ -39,6 +39,7 @@ AREAS=(
     "crates/netdetach/:network pasta no-pasta"
     "crates/dns-core/:network"
     "crates/fuse/:lazy-* image-server"
+    "crates/erofs-core/:lazy-* image-server"
     "crates/lazy-core/:lazy-* image-server"
     "crates/chunk-core/:lazy-* layer-digests zstd-table"
     "crates/toc-core/:lazy-* layer-digests zstd-table"

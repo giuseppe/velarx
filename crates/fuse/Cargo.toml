@@ -24,6 +24,7 @@ velarx-storage = { path = "../storage" }
 velarx-types = { path = "../types" }
 velarx-overlay-core = { path = "../overlay-core" }
 velarx-answer-core = { path = "../answer-core" }
+velarx-erofs-core = { path = "../erofs-core" }
 velarx-proto = { path = "../proto", default-features = false }
 fuser = { version = "0.16", features = ["abi-7-40"] }
 composefs.workspace = true

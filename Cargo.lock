@@ -5068,6 +5068,10 @@ name = "velarx-endpoint-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-erofs-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-fuse"
 version = "0.1.0"
 dependencies = [
@@ -5087,6 +5091,7 @@ dependencies = [
  "tracing",
  "velarx-answer-core",
  "velarx-base",
+ "velarx-erofs-core",
  "velarx-overlay-core",
  "velarx-proto",
  "velarx-storage",

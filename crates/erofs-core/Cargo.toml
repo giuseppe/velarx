@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-erofs-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The layout arithmetic of the EROFS image of a layer: alignment, packing of directory entries, sizes of attributes, where inodes and data go"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on numbers: no dependency, no I/O.  The shell that builds
+# the tree of the layer and writes the bytes is `velarx-fuse`
+# (src/layer_erofs.rs).
+
+[lib]
+name = "velarx_erofs_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
