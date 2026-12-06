@@ -284,7 +284,12 @@ impl<E: Engine> Cri<E> {
             Each::BestEffort => &[],
         };
         let stats = self.engine.container_stats(named).await.map_err(status)?;
-        let mountpoint = self.engine.store_usage().await.map_err(status)?.mountpoint;
+        let mountpoint = self
+            .engine
+            .store_usage()
+            .await
+            .map_err(status)?
+            .containers_mountpoint;
         Ok(stats_among(list, &stats, &mountpoint)?.0)
     }
 
@@ -336,7 +341,11 @@ impl<E: Engine> Cri<E> {
         let (stats, mountpoint) = if containers.iter().any(|c| run_state(c) == RunState::Running) {
             (
                 self.engine.container_stats(&[]).await.map_err(status)?,
-                self.engine.store_usage().await.map_err(status)?.mountpoint,
+                self.engine
+                    .store_usage()
+                    .await
+                    .map_err(status)?
+                    .containers_mountpoint,
             )
         } else {
             (Vec::new(), String::new())

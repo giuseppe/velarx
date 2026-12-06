@@ -436,7 +436,7 @@ async fn host_tool(name: &'static str) -> HostTool {
 
 /// The inodes of the file system of `path` and those in use, none when it
 /// cannot be asked.
-fn inodes_of(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
+pub(crate) fn inodes_of(path: &std::path::Path) -> (Option<u64>, Option<u64>) {
     match rustix::fs::statvfs(path) {
         Ok(st) => (
             Some(st.f_files),

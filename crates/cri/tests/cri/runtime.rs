@@ -2273,7 +2273,36 @@ async fn image_fs_info_has_the_inodes() {
     };
     assert_eq!(inodes(cri.clone()).await, (None, None));
     mock.st.lock().unwrap().inodes_used = Some(1234);
-    assert_eq!(inodes(cri).await, (Some(1234), Some(1234)));
+    assert_eq!(inodes(cri.clone()).await, (Some(1234), Some(1234)));
+}
+
+#[tokio::test]
+async fn the_image_and_container_file_systems_are_split_where_the_engine_says() {
+    let (mock, cri) = Mock::cri();
+    let info = |cri: std::sync::Arc<velarx_cri::service::Cri<Mock>>| async move {
+        let r = cri
+            .image_fs_info(Request::new(ImageFsInfoRequest {}))
+            .await
+            .unwrap()
+            .into_inner();
+        let fs = |f: &FilesystemUsage| {
+            (
+                f.fs_id.as_ref().unwrap().mountpoint.clone(),
+                f.used_bytes.as_ref().unwrap().value,
+                f.inodes_used.as_ref().map(|v| v.value),
+            )
+        };
+        (fs(&r.image_filesystems[0]), fs(&r.container_filesystems[0]))
+    };
+    // one file system: both name the store's
+    let (images, containers) = info(cri.clone()).await;
+    assert_eq!((images.0.as_str(), images.1), ("/store", 100));
+    assert_eq!((containers.0.as_str(), containers.1), ("/store", 5));
+    // another one for the containers: its own directory and inodes
+    mock.st.lock().unwrap().split_containers = Some(77);
+    let (images, containers) = info(cri).await;
+    assert_eq!(images.0, "/store");
+    assert_eq!(containers, ("/containers".to_string(), 5, Some(77)));
 }
 
 #[tokio::test]

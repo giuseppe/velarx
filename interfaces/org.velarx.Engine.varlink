@@ -3832,12 +3832,19 @@ method ExecInspect(id: string) -> (exec: ExecRecord)
 
 # What the images and the containers use of the storage.
 method StorageInspect() -> (
+	# A directory of the file system of the images
 	mountpoint: string,
 	images_bytes: int,
 	containers_bytes: int,
 	# The inodes in use on the file system of the storage; none when the
 	# engine cannot tell
-	inodes_used: ?int
+	inodes_used: ?int,
+	# A directory of the file system of the writable layers of the
+	# containers: `mountpoint` when it is the same file system, so that a
+	# reader tells a split by comparing the two
+	containers_mountpoint: string,
+	# The inodes in use on the file system of the containers
+	containers_inodes_used: ?int
 )
 
 # Whether the plugins of the CNI network `network` (`cni:NAME`)

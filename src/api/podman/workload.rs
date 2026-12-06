@@ -32,12 +32,36 @@ pub(crate) async fn runtime_spec(state: &AppState, name: &str) -> ApiResult<Stri
 pub(crate) async fn storage_usage(state: &AppState) -> ApiResult<StorageUsage> {
     let usage = system::disk_usage(state, false).await?;
     let store = system::system_record(state).await?.store;
+    let containers = &state.config.server.root_dir;
+    // (the writable layers are in the bundles, below `root_dir`: another
+    // file system than the store's when the operator put them there)
+    let split = !same_device(std::path::Path::new(&store.graph_root), containers);
+    let (containers_mountpoint, containers_inodes_used) = if split {
+        (
+            containers.to_string_lossy().into_owned(),
+            system::inodes_of(containers).1,
+        )
+    } else {
+        (store.graph_root.clone(), store.graph_root_inodes_used)
+    };
     Ok(StorageUsage {
         mountpoint: store.graph_root,
         images_bytes: usage.images_size,
         containers_bytes: usage.containers.iter().map(|c| c.rw_size).sum(),
         inodes_used: store.graph_root_inodes_used,
+        containers_mountpoint,
+        containers_inodes_used,
     })
+}
+
+/// Whether the two paths are on one file system (one device).
+fn same_device(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev(),
+        // (what cannot be looked at is not told apart)
+        _ => true,
+    }
 }
 
 /// What a runtime can do for the CRI, by the `features` it prints (as
@@ -139,5 +163,16 @@ mod handler_tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[test]
+    fn two_directories_are_on_one_file_system_when_their_devices_are_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        assert!(same_device(dir.path(), &dir.path().join("a")));
+        // /proc is a file system of its own
+        assert!(!same_device(dir.path(), std::path::Path::new("/proc")));
+        // a directory that is not there is not told apart
+        assert!(same_device(dir.path(), &dir.path().join("none")));
     }
 }

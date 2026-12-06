@@ -72,6 +72,9 @@ pub struct State {
     /// What `network_status` answers
     pub network: CniStatus,
     pub inodes_used: Option<u64>,
+    /// The writable layers are on a file system of their own, with this
+    /// many inodes in use
+    pub split_containers: Option<u64>,
     /// `store_usage` fails
     pub store_usage_fails: bool,
     /// The running containers the engine cannot sample (left out of its
@@ -686,11 +689,18 @@ impl Engine for Mock {
         if self.st.lock().unwrap().store_usage_fails {
             return Err(EngineError::Other("the store cannot be measured".into()));
         }
+        let s = self.st.lock().unwrap();
         Ok(StorageUsage {
             mountpoint: "/store".into(),
             images_bytes: 100,
             containers_bytes: 5,
-            inodes_used: self.st.lock().unwrap().inodes_used,
+            inodes_used: s.inodes_used,
+            containers_mountpoint: if s.split_containers.is_some() {
+                "/containers".into()
+            } else {
+                "/store".into()
+            },
+            containers_inodes_used: s.split_containers.or(s.inodes_used),
         })
     }
 

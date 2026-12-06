@@ -234,17 +234,21 @@ impl<E: Engine> image_service_server::ImageService for Cri<E> {
         _req: Request<ImageFsInfoRequest>,
     ) -> Result<Response<ImageFsInfoResponse>, Status> {
         let u = self.engine.store_usage().await.map_err(status)?;
-        let usage = |bytes: u64| FilesystemUsage {
+        let usage = |mountpoint: &str, bytes: u64, inodes: Option<u64>| FilesystemUsage {
             timestamp: now_ns(),
             fs_id: Some(FilesystemIdentifier {
-                mountpoint: u.mountpoint.clone(),
+                mountpoint: mountpoint.to_string(),
             }),
             used_bytes: u64v(bytes),
-            inodes_used: u.inodes_used.and_then(u64v),
+            inodes_used: inodes.and_then(u64v),
         };
         Ok(Response::new(ImageFsInfoResponse {
-            image_filesystems: vec![usage(u.images_bytes)],
-            container_filesystems: vec![usage(u.containers_bytes)],
+            image_filesystems: vec![usage(&u.mountpoint, u.images_bytes, u.inodes_used)],
+            container_filesystems: vec![usage(
+                &u.containers_mountpoint,
+                u.containers_bytes,
+                u.containers_inodes_used,
+            )],
         }))
     }
 }

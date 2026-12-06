@@ -486,12 +486,19 @@ impl LayerCompression {
 /// What `StorageInspect` answers: the file system of the storage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, introspect::Type)]
 pub struct StorageUsage {
+    /// A directory of the file system of the images
     pub mountpoint: String,
     pub images_bytes: u64,
     pub containers_bytes: u64,
     /// The inodes in use on the file system of the storage; none when the
     /// engine cannot tell
     pub inodes_used: Option<u64>,
+    /// A directory of the file system of the writable layers of the
+    /// containers: `mountpoint` when it is the same file system, so that a
+    /// reader tells a split by comparing the two
+    pub containers_mountpoint: String,
+    /// The inodes in use on the file system of the containers
+    pub containers_inodes_used: Option<u64>,
 }
 
 /// What `CniStatus` answers: what the plugins of a CNI network say

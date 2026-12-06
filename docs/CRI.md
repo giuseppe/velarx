@@ -106,6 +106,13 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   the kubelet gave; without the file, or with another class, it is refused,
   naming the option or the classes there are.  The `blockio_class` and
   `rdt_class` of an NRI adjustment are still refused.
+* `ImageFsInfo` splits the image file system and the container file system
+  (KEP-4191, the kubelet's eviction of a node with two disks) where the store
+  is on another file system than the writable layers: the images are those of
+  `[storage] root`, the layers of the containers are below `[server]
+  root_dir`, and when their devices differ the answer gives each its own
+  directory, bytes and inodes in use (the stats of a container's writable
+  layer name the second); on one device both name the store's directory.
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;
@@ -403,10 +410,6 @@ tracker's gap analysis.
   `CheckpointPod`; a single container restored from a CRIU archive needs the
   configuration of the container that the archive holds to be merged with the
   request's, which has no rule yet.
-* A split image file system (`ImageFsInfo` with its own container file
-  system): the engine has one store, and the kubelet gets one file system for
-  both, which is what it needs for eviction unless the node has two disks for
-  them.
 * The seccomp notifier (`seccomp-notifier-action.crio.io`): a pod or a
   container that sets the annotation is refused with `Unimplemented`, naming
   it, instead of running without what it asked for.  The engine has no
