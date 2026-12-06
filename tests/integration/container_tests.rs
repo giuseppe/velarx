@@ -659,6 +659,87 @@ async fn test_the_steps_of_a_create_are_those_of_the_claim_program() {
     assert!(with.containers.bundle_dir(ID2).join("theirs").exists());
 }
 
+/// What a create does with its image follows the program of the store lock
+/// of `velarx-lock-core`: the store held shared, a look at the image
+/// (`create_verdict`), and for an image that is not there a refusal with the
+/// store let go and nothing made.  An image that is there is looked at and
+/// the bundle made, as the program says; the container is not completed
+/// here (it needs the layers of a real image), so the steps after the
+/// bundle are not replayed.  A container of a directory looks at no image.
+#[tokio::test]
+async fn test_a_create_without_its_image_follows_the_store_program() {
+    use velarx_lock_core::store::{Op, Pc};
+    use velarx_lock_core::trace::{replay, start_record, take_record, Entry, Line, Store};
+
+    let e = super::common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let with = WithRuntime::with_store_lock(&e, tmp.path()).await;
+    start_record();
+    let err = with
+        .containers
+        .create(velarx_wire::request::CreateContainerRequest {
+            id: Some(NRI_ID.into()),
+            image: "nothing".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    let record = take_record();
+    assert!(
+        matches!(err, velarx_core::services::ContainerError::ImageNotFound(_)),
+        "{err:?}"
+    );
+    assert_eq!(
+        replay::<Store>(Pc::CreateStart, &record).unwrap().pc,
+        Pc::Done,
+        "{record:?}"
+    );
+    assert!(!with.containers.bundle_dir(NRI_ID).exists());
+    let manifest = r#"{"schemaVersion":2,"config":{"mediaType":"x","digest":"sha256:0404040404040404040404040404040404040404040404040404040404040404","size":0},"layers":[]}"#;
+    let manifest_digest = velarx_types::digest::Digest::of(
+        velarx_types::digest::Algorithm::Sha256,
+        manifest.as_bytes(),
+    );
+    let id = manifest_digest.to_string().replace("sha256:", "");
+    e.db.insert_image(&velarx_db::ImageRecord {
+        id: id.clone(),
+        manifest_digest,
+        config_digest: "sha256:0404040404040404040404040404040404040404040404040404040404040404"
+            .parse()
+            .unwrap(),
+        manifest: manifest.into(),
+        config: r#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]},"config":{"Cmd":["/bin/true"]}}"#.into(),
+        created_at: "2024-01-01T00:00:00Z".into(),
+        is_lazy: false,
+    })
+    .await
+    .unwrap();
+    start_record();
+    let made = with
+        .containers
+        .create(velarx_wire::request::CreateContainerRequest {
+            id: Some(NRI_ID.into()),
+            image: id.clone(),
+            ..Default::default()
+        })
+        .await;
+    let record = take_record();
+    // (this image has no layer: the create fails once its bundle is made
+    // and removes it, which the store program has no step for)
+    assert!(made.is_err());
+    let bundled = record
+        .iter()
+        .position(|e| *e == Entry::Store(Line::Did(Op::MakeDir)))
+        .unwrap();
+    assert_eq!(
+        replay::<Store>(Pc::CreateStart, &record[..=bundled])
+            .unwrap()
+            .pc,
+        Pc::CreateBundled,
+        "{record:?}"
+    );
+}
+
 /// What a create does with the volumes it names follows the program of a
 /// create of `velarx-lock-core` that the Lean proofs are about (the store
 /// shared, the volumes shared from the volume to the row of the container):

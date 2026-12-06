@@ -1468,6 +1468,30 @@ mod freed_tests {
         assert_eq!(again.bytes_freed, 0, "{again:?}");
     }
 
+    /// A layer a pull in flight pins survives a collection and the release
+    /// after an image removal, whatever the rows say (no image names it, no
+    /// container keeps it): `layer_verdict` is asked with what the live holds
+    /// pin.  Once the pull lets go it is removed.
+    #[tokio::test]
+    async fn a_layer_a_pull_pins_survives_a_collection() {
+        let s = store().await;
+        let pinned = s.layer(1, 50, &[(1, 100)], 0).await;
+        s.layer(2, 60, &[(2, 100)], 0).await;
+        std::fs::create_dir_all(&s.staging).unwrap();
+        let held = holds::Hold::create(&s.staging, "pull-0000cafe").unwrap();
+        held.pin(holds::LAYER, [pinned.to_string()]).unwrap();
+        let report = s.gc.release_unused_layers().await.unwrap();
+        assert_eq!(report.layers_removed, 1, "{report:?}");
+        assert!(s.db.get_layer(&pinned).await.is_ok());
+        let report = s.gc.collect(GcOptions::default()).await.unwrap();
+        assert_eq!(report.layers_removed, 0, "{report:?}");
+        assert!(s.db.get_layer(&pinned).await.is_ok());
+        drop(held);
+        let report = s.gc.collect(GcOptions::default()).await.unwrap();
+        assert_eq!(report.layers_removed, 1, "{report:?}");
+        assert!(s.db.get_layer(&pinned).await.is_err());
+    }
+
     /// A dry run counts what the collection then frees: an object no row
     /// names (what a pull that died left) too, and nothing of the files
     /// with a row while a pull runs, which the collection keeps.

@@ -2576,6 +2576,125 @@ mod stored_tests {
         assert!(service.get(&id).await.is_err());
     }
 
+    /// An image row with the id `id` and nothing else.
+    async fn bare_image(service: &ImageService, id: &str) {
+        service
+            .db
+            .insert_image(&velarx_db::ImageRecord {
+                id: id.into(),
+                manifest_digest: digest(id),
+                config_digest: digest("c"),
+                manifest: "{}".into(),
+                config: "{}".into(),
+                created_at: "2024-01-01T00:00:00Z".into(),
+                is_lazy: false,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A removal that waits for the lock of the store removes the image its
+    /// name was of when it looked, not the one the name has become: a pull
+    /// that moved the tag while it waited keeps its new image.
+    #[tokio::test]
+    async fn a_removal_waiting_for_the_store_removes_the_image_it_looked_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(service_of(&tmp).await);
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        for id in [&old, &new] {
+            bare_image(&service, id).await;
+        }
+        let tag = |image_id: &str| velarx_db::ImageTag {
+            repository: "localhost/foo".into(),
+            tag: "latest".into(),
+            image_id: image_id.into(),
+        };
+        service.db.insert_image_tag(&tag(&old)).await.unwrap();
+        let held = StorageLock::exclusive(&StorageLock::path_of_staging(&tmp.path().join("pulls")))
+            .await
+            .unwrap();
+        let removal = {
+            let service = service.clone();
+            tokio::spawn(async move { service.remove("foo", false).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!removal.is_finished(), "the removal did not wait");
+        // (a pull of foo records its image and moves the tag to it)
+        service
+            .db
+            .delete_image_tag("localhost/foo", "latest")
+            .await
+            .unwrap();
+        service.db.insert_image_tag(&tag(&new)).await.unwrap();
+        drop(held);
+        removal.await.unwrap().unwrap();
+        assert!(service.get(&new).await.is_ok(), "the new image was removed");
+        assert!(service.get(&old).await.is_err(), "the old image is kept");
+    }
+
+    /// A removal that waits for the lock, whose image another removal took
+    /// away meanwhile, finds nothing: the name does not fall to another image.
+    #[tokio::test]
+    async fn a_removal_waiting_for_the_store_finds_nothing_of_an_image_that_went() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = std::sync::Arc::new(service_of(&tmp).await);
+        let id = "a".repeat(64);
+        bare_image(&service, &id).await;
+        let held = StorageLock::exclusive(&StorageLock::path_of_staging(&tmp.path().join("pulls")))
+            .await
+            .unwrap();
+        let removal = {
+            let (service, id) = (service.clone(), id.clone());
+            tokio::spawn(async move { service.remove(&id, false).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        service.db.delete_image(&id).await.unwrap();
+        drop(held);
+        assert!(matches!(
+            removal.await.unwrap(),
+            Err(ImageError::NotFound(_))
+        ));
+    }
+
+    /// The removal of an image a container uses is refused, with the container
+    /// named, and the image stays; the program of the store lock sees the
+    /// container and ends at the refusal.
+    #[tokio::test]
+    async fn an_image_a_container_uses_is_refused_and_stays() {
+        use velarx_lock_core::store::Pc;
+        use velarx_lock_core::trace::{replay, start_record, take_record, Store};
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service_of(&tmp).await;
+        let id = "a".repeat(64);
+        bare_image(&service, &id).await;
+        service
+            .db
+            .insert_container(&velarx_db::ContainerRecord {
+                id: "c1".into(),
+                name: Some("c1".into()),
+                image_id: id.clone(),
+                config: "{}".into(),
+                state: velarx_db::RecordState::Created,
+                created_at: "now".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        start_record();
+        let refused = service.remove(&id, false).await;
+        let record = take_record();
+        let Err(ImageError::Storage(why)) = refused else {
+            panic!("the image of a container was removed: {refused:?}");
+        };
+        assert!(why.contains("in use by the container c1"), "{why}");
+        assert!(service.get(&id).await.is_ok());
+        assert_eq!(
+            replay::<Store>(Pc::RmStart, &record).unwrap().pc,
+            Pc::Done,
+            "{record:?}"
+        );
+    }
+
     /// An image that has its row and its layers is not fetched: the pull
     /// holds the store shared, looks at the image and its layers, adds the
     /// names and lets go; one that is not there is looked for under the same
