@@ -2,7 +2,7 @@
 # rpmlint -r contrib/velarx.rpmlintrc RPMS/*/*.rpm SRPMS/*.src.rpm
 #
 # Names of tools and of the project that are no words of the dictionary.
-addFilter(r"spelling-error \('(crun|dir|tmpfiles|frontend|varlink|Kubernetes|kube|systemd)'")
+addFilter(r"spelling-error \('(crun|dir|tmpfiles|frontend|varlink|Kubernetes|kube|systemd|Quadlet|quadlet)'")
 # The sources are the files of tools/rpm: the download location of the
 # release is not decided yet.
 addFilter("invalid-url Source[01]")

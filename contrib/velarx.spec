@@ -78,7 +78,8 @@ BuildRequires:  systemd-rpm-macros
 # What a running velarx wants on the host (README.md, Requirements).
 Requires:       crun >= 1.30
 Recommends:     passt
-Recommends:     podman
+# the init of the pause container and of --init
+Recommends:     catatonit
 # ADD of an xz or bzip2 archive runs them
 Recommends:     xz
 Recommends:     bzip2

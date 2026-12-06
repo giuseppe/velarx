@@ -23,8 +23,10 @@ The tree must be clean: what is packaged is what is committed.  The steps:
    of `vendor/` are already in Source0.
 3. `rpmbuild -bs`, then, for `make rpm`, `rpmbuild --rebuild`, which runs
    `make build-engine build-kube build-quadlet build-client build-api
-   man licenses-binary install-files` offline, with `API=yes` and `P2P` and `CRI` set by the spec: what is installed does not depend on stray binaries (`--locked --offline`, the
-   vendored crates replacing crates.io in `.cargo/config.toml`).
+   man licenses-binary install-files` offline, with `API=yes` and `P2P` and
+   `CRI` set by the spec: what is installed does not depend on stray
+   binaries (`--locked --offline`, the vendored crates replacing crates.io
+   in `.cargo/config.toml`).
 
 The `Version` of the spec must be the one of `Cargo.toml`; `tools/rpm` fails
 when they differ.  Install the build dependencies first
@@ -51,10 +53,10 @@ of ciphers instead of following the system's crypto policy.
 
 | Package | Carries |
 | --- | --- |
-| `velarx` | `velarx`, `velarx-monitor`, `velarx-registry`, `velarx-dir`, the units of the engine, the pulls, the store and the auto-update (system and user), the tmpfiles.d file, `config.toml.example`, the man pages, the completions |
+| `velarx` (recommends `passt`, `catatonit` for the pause container and `--init`, `xz`, `bzip2`) | `velarx`, `velarx-monitor`, `velarx-registry`, `velarx-dir`, the units of the engine, the pulls, the store and the auto-update (system and user), the tmpfiles.d file, `config.toml.example`, the man pages, the completions |
 | `velarx-client` | the thin client |
 | `velarx-kube` | `velarx-kube` |
-| `velarx-quadlet` | `velarx-quadlet` and the system and user Quadlet generators |
+| `velarx-quadlet` | `velarx-quadlet`, the system and user Quadlet generators (links to it) and its man page; requires podman, whose `/usr/libexec/podman/quadlet` makes the units |
 | `velarx-api` | `velarx-api` and its socket and service units |
 | `velarx-cri` | with `--with cri` (`RPM_ARGS="--with cri"`): the CRI frontend, needs `protobuf-compiler` |
 | `velarx-p2p` | with `--with p2p`: the peer-to-peer service |

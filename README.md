@@ -79,8 +79,9 @@ The Quadlet files (`.container`, `.volume`, `.network`, `.pod`, `.build`,
 `/etc/velarx/systemd` for system units and `~/.config/velarx/systemd`
 (`$XDG_CONFIG_HOME/velarx/systemd`) for user units. `systemctl [--user]
 daemon-reload` makes the units, which run velarx. The translation is done
-by podman's `/usr/libexec/podman/quadlet` (the package podman is
-recommended, not required: without it no unit is made); no podman
+by podman's `/usr/libexec/podman/quadlet` (podman's generator
+is needed, and the RPM package velarx-quadlet requires podman: without it
+no unit is made); no podman
 storage, configuration or service is used. `velarx-quadlet` is the
 generator and manages the files:
 
@@ -149,6 +150,8 @@ only when `protoc` is installed):
 * glibc 2.36 or later: the binaries are linked with packed relative
   relocations (`DT_RELR`).
 * crun 1.30 or later on `PATH`.
+* `catatonit` for the init of the pause container and of `--init` (the RPM
+  recommends it).
 * Rootless: `pasta` 2026_10_02 or later (package `passt`), `newuidmap` and
   `newgidmap` with sub ids, and `/dev/fuse`.
 * systemd is optional; without it containers run without scopes and resource
