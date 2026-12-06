@@ -459,7 +459,7 @@ theorem the_names_stay_distinct : TheNamesStayDistinct := by
         cancel_ok := fun pull => cancel_distinct c pull out distinct_c
         prepared_ok := fun pull layers groups _ =>
           prepared_distinct c pull layers groups out distinct_c
-        succeeded_ok := fun work => succeeded_distinct c work out distinct_c
+        succeeded_ok := fun work _ => succeeded_distinct c work out distinct_c
         failed_ok := fun work cl => failed_distinct c now work cl out distinct_c
         hurry_of_none := distinct_c
         hurry_boosts := boosted

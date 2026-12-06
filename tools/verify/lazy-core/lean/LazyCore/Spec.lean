@@ -3,7 +3,8 @@
 -- in words and in statements, all of them, with no proof.  This file and
 -- ../Models.lean are what a reviewer reads; Lean checks the rest (the
 -- proofs are in Step.lean, Cancel.lean, Verdict.lean, Names.lean, Stopping.lean,
--- Sharers.lean, Tables.lean, Image.lean, Commits.lean, Limits.lean and Held.lean; that `step` returns:
+-- Sharers.lean, Tables.lean, Image.lean, Commits.lean, Limits.lean, Held.lean and
+-- NothingLeftEvents.lean (on NothingLeft.lean and NothingLeftPrepared.lean); that `step` returns:
 -- Returns.lean, on ReturnsStep.lean and the files `Returns*.lean` it rests on).
 --
 -- Why it is needed: a proof is worth what its statement says.  Each
@@ -11,7 +12,8 @@
 -- asks Lean to prove.  Each has a comment of what it claims and of what
 -- it does NOT.  The small definitions before a claim (`held`, `phase`,
 -- `distinct`, `asked`, `over`, `waits`, `after`, `about`, `share`, `PastPreparing`,
--- `WellFormed`, `WellTold`, `Short`, `Roomy`, `Reachable`, `fresh`, `waitedFor`) are its
+-- `WellFormed`, `WellTold`, `PastFetchingMeansDone`, `Short`, `Roomy`, `Reachable`, `fresh`,
+-- `waitedFor`) are its
 -- vocabulary.
 -- `PullId`, `LayerId` and `Tick` are the names lib.rs gives to a `u32`, a `u32` and a `u64`;
 -- `Actions` is short for `Vec<Action>`.
@@ -22,10 +24,11 @@
 -- Index.  What each claim is about (the Rust function of crates/lazy-core), what is trusted,
 -- what is only tested and what is not claimed, in one place.
 --
---   Claimed.  Fourteen claims are about a `step` (or `advance`, `add`, `leave`, which it calls)
---   that RETURNS ("if it returns, then ..."); two are about `Core::new`; then come the first
+--   Claimed.  Eighteen claims are about a `step` (or `advance`, `add`, `leave`, which it calls)
+--   that RETURNS ("if it returns, then ..."); three are about `Core::new`; then come the first
 --   state (`ANewCoreIsShort`) and four claims that it returns, which are what makes the others
---   hold without the "if" (on the cores the machine reaches):
+--   hold without the "if" (on the cores the machine reaches), and one that the invariant of
+--   completeness holds on every core the machine reaches:
 --     AStepOnlyAddsActions                   step: what `out` had stays, more is added after it
 --     ACancelIsNeverLost                     cancel, advance: a cancel ends or stops the pull
 --     TheVerdictOfAFailure                   failed, try_failed, advance: what a failure does
@@ -37,15 +40,27 @@
 --     AnImageIsCommittedAfterItsLayers       advance: CommitImage only when the layers are stored
 --     ALayerIsCommittedAfterItsGroups        advance: CommitLayer only when its groups are done
 --     AGroupIsHeldForTheNewLayersThatNeedIt  prepared: a group is kept for a new layer or forgotten
---     OneCommitForEachWorkingPull            advance: adds at most (working pulls - layers Committing) commits
---     TheFetchWindowIsKept                   advance: no pull gets more groups in flight than its window
---     TheCompleterPlacesAreNotOverGiven      add, leave: no more pulls hold a place than `completers`
+--     OneCommitForEachWorkingPull            advance: adds at most (working pulls - layers
+--                                            Committing) commits
+--     TheFetchWindowIsKept                   advance: no pull gets more groups in flight than its
+--                                            window
+--     TheCompleterPlacesAreNotOverGiven      add, leave: no more pulls hold a place than
+--                                            `completers`
+--     PastFetchingStaysDone                  step: a layer past `Fetching` has only `Done` groups
+--     AGroupIsDoneOnlyAfterItsFetch          step: a group is `Done` only on the answer for it
+--     ALayerIsStoredOnlyAfterItsCommit       step: a layer is `Stored` only on the answer for it
+--     APullIsCompleteOnlyWhenNothingIsLeftToFetch
+--                                            step: CommitImage only when every group of every
+--                                            layer of the pull is `Done`
 --     ANewCoreIsWellFormed                   Core::new
 --     ANewCoreHasNoPull                      Core::new
+--     ANewCoreHasNothingPastFetching         Core::new
 --     ANewCoreIsShort                        Core::new: the first state has short tables
 --     AStepAlwaysReturns                     step and everything it calls: it returns (no panic,
 --                                            no overflow, no index out of range) on a short core
 --     StepReturnsOnEveryReachableCore        step: it returns on every state the machine reaches
+--     EveryReachableCoreHasNothingPastFetching  the invariant of completeness holds on every
+--                                            state the machine reaches
 --     AStepReturnsAndKeepsTheTablesWellFormed  the same, and the tables agree afterwards
 --     TheOtherClaimsHoldWithoutTheIf         step: the schema below, once for all of them
 --
@@ -71,16 +86,24 @@
 --   a wait) are only tested, and so are the window of fetches and the places of the completers
 --   over a whole step: they are claimed of `advance`, and of `add` and `leave`, only (`let_go`
 --   hands the groups in flight of a pull to another, over its window).
---   Completeness ("a pull is complete only if nothing is left to fetch") is checked by the walk,
---   not by a claim about the whole `step`.  The walk checks at every step, in the exhaustive run
---   too, that a layer that is no longer `Fetching` has no group of its own that is not `Done`,
---   and that `CommitImage` is asked only when every group of the table of contents of each layer
---   of the pull was fetched; the completion tests of velarx-core (tests/integration/
---   completer_tests.rs) and of the end to end suite check that the files of a completed pull are
---   those of a full one.  What is proved are the two halves (`AnImageIsCommittedAfterItsLayers`:
---   every layer the pull lacks is `Stored`; `ALayerIsCommittedAfterItsGroups`: when a layer is
---   committed its groups are `Done`).  The three claims of `advance`, `add` and `leave` above
---   are not claimed of the whole `step`.
+--   Completeness ("a pull is complete only if nothing is left to fetch") is claimed of the whole
+--   `step` by `APullIsCompleteOnlyWhenNothingIsLeftToFetch`: when `CommitImage p` is asked,
+--   every layer `p` lacks is `Stored` and every group of the table that names it is `Done`.  It
+--   rests on the invariant `PastFetchingMeansDone` (a layer past `Fetching` has only `Done`
+--   groups of the table), which `PastFetchingStaysDone` shows every step keeps, on
+--   `AnImageIsCommittedAfterItsLayers`, and, for what `Done` and `Stored` are worth, on
+--   `AGroupIsDoneOnlyAfterItsFetch` and `ALayerIsStoredOnlyAfterItsCommit` (they are the
+--   caller's word, nothing of the core's own).  What these do not reach is a group dropped from
+--   the table.  The walk of crates/lazy-core/src/walk.rs has two rules about groups.  The one it
+--   checks at every step (a layer past `Fetching` has no group of its own that is not `Done`)
+--   reads the table, so it is `PastFetchingMeansDone` and sees no dropped group.  The one that
+--   does see it is the check of `CommitImage`: every group the pull's `Prepared` told
+--   (`self.named`) was fetched.  That a group is dropped by `let_go` while a layer it names is in
+--   the table only when that layer is `Stored` is argued in the notes of
+--   `APullIsCompleteOnlyWhenNothingIsLeftToFetch`, not proved.  The completion tests of
+--   velarx-core (tests/integration/completer_tests.rs) and of the end to end suite check that
+--   the files of a completed pull are those of a full one.  The three claims of `advance`, `add`
+--   and `leave` above are not claimed of the whole `step`.
 --
 --   Not claimed at all: memory exhaustion (an allocation that fails aborts the process); the
 --   counters `next_pull` and `next_group` of the shell (`u32` in the completer, crates/core/src/
@@ -114,7 +137,7 @@
 --   - `step c now event out = ok (c', out')` reads: the Rust `step`, told
 --     `event` at the time `now`, with the core `c` and the actions `out`,
 --     returns, and leaves the core `c'` and the actions `out'`.  The first
---     fourteen claims say nothing of a step that does not return (a panic, a loop
+--     eighteen claims of the index say nothing of a step that does not return (a panic, a loop
 --     that does not end); the claims that follow the first state say that it returns.
 --   - `∃ q ∈ l, P` is "there is an element q of l such that P".
 --   - `∃ c' out', step c now ev out = ok (c', out') ∧ P` reads: the Rust `step` RETURNS (it does
@@ -490,6 +513,131 @@ Not said: anything of the other fields of the core. -/
 def ANewCoreHasNoPull : Prop :=
   ∀ (cfg : Cfg) (c : Core), Core.new cfg = ok c → c.pulls.val = []
 
+/-- Nothing is left to fetch for a layer past `Fetching`: every layer of the table that is
+`Committing` or `Stored` has every group of the table that names it (that has it in `needed_by`)
+`Done`.  It is a state of the tables, not of the pulls: `PastFetchingStaysDone` says that `step`
+keeps it, and `APullIsCompleteOnlyWhenNothingIsLeftToFetch` that a pull is complete only in such a
+core. -/
+def PastFetchingMeansDone (c : Core) : Prop :=
+  ∀ x ∈ c.layers.val, x.state ≠ LayerState.Fetching →
+    ∀ g ∈ c.groups.val, x.id ∈ g.needed_by.val → g.state = GroupState.Done
+
+/-- **A new core has nothing past `Fetching`.**  The Rust `Core::new` returns a core with no layer,
+so `PastFetchingMeansDone` holds of it (there is no layer past `Fetching` to look at).
+
+Not said: anything of the other fields of the core. -/
+def ANewCoreHasNothingPastFetching : Prop :=
+  ∀ (cfg : Cfg) (c : Core), Core.new cfg = ok c → PastFetchingMeansDone c
+
+/-- **A layer past `Fetching` stays done.**  Take a core that satisfies `PastFetchingMeansDone`.
+Whatever the event, if the step (the Rust `step`) returns, the core it leaves satisfies it too.
+With `ANewCoreHasNothingPastFetching` it holds of every core `step` is called on, by induction on
+the steps (`EveryReachableCoreHasNothingPastFetching`); no hypothesis on the event (`WellTold`) is
+needed.  It is the invariant that `advance` (a layer is committed only after `waits_for_groups`),
+`prepared` (the groups it adds name only new layers, which it adds as `Fetching`) and the functions
+that change a group (a group in flight never names a layer past `Fetching`, so `Sent` goes back to
+`Todo`, to `Sent` of another pull, or to `Done`) keep together.
+
+Not said:
+- that the step returns (see the index);
+- that a group the layer needs is in the table: `let_go` drops a group when no working pull wants
+  it, and `PastFetchingMeansDone` is true of a layer whose group was dropped (see the notes of
+  `APullIsCompleteOnlyWhenNothingIsLeftToFetch`);
+- that a group `Done` is in the store (`Done` is what the caller answered). -/
+def PastFetchingStaysDone : Prop :=
+  ∀ (c : Core) (now : Tick) (ev : Event) (out : Actions) (c' : Core) (out' : Actions),
+    PastFetchingMeansDone c → step c now ev out = ok (c', out') → PastFetchingMeansDone c'
+
+/-- **A group is `Done` only after its fetch.**  Take a core that satisfies
+`PastFetchingMeansDone`. When the step (the Rust `step`) returns, every group of the core it leaves
+that is `Done` is one that was `Done` in the core it was given, or one that was in flight (`Sent`)
+when the event is the answer `Done (Group g, Ok)` for it.  So the core marks nothing `Done` of its
+own accord: a group becomes `Done` only on the word of the caller, which
+`ALayerIsCommittedAfterItsGroups` and `APullIsCompleteOnlyWhenNothingIsLeftToFetch` rest on.
+(Groups are found by name.)
+
+Not said:
+- that the step returns (see the index);
+- that the group was fetched: `Done` is what the caller answered;
+- that the answer was for a group that is in the table, or when it is late: a late answer changes
+  nothing;
+- that the group stays `Done`: it may be dropped from the table, but never made `Todo` or `Sent`
+  again (`PastFetchingStaysDone` says no layer past `Fetching` names one that is not `Done`). -/
+def AGroupIsDoneOnlyAfterItsFetch : Prop :=
+  ∀ (c : Core) (now : Tick) (ev : Event) (out : Actions) (c' : Core) (out' : Actions),
+    PastFetchingMeansDone c → step c now ev out = ok (c', out') →
+    ∀ g' ∈ c'.groups.val, g'.state = GroupState.Done → ∃ g ∈ c.groups.val, g.id = g'.id ∧
+      (g.state = GroupState.Done ∨
+        ((∃ s, g.state = GroupState.Sent s) ∧
+          ev = Event.Done (Work.Group g.id) (core.result.Result.Ok ())))
+
+/-- **A layer is `Stored` only after its commit.**  Take a core that satisfies
+`PastFetchingMeansDone`.  When the step (the Rust `step`) returns, every layer of the core it
+leaves that is `Stored` is one that was `Stored` in the core it was given, or one that was
+`Committing` when the event is the answer `Done (Layer l, Ok)` for it.  So nothing is `Stored`
+unless the caller said its commit ended (and `AnImageIsCommittedAfterItsLayers` asks for `Stored`).
+(Layers are found by name.)
+
+Not said:
+- that the step returns (see the index);
+- that the commit ended in the store: `Stored` is what the caller answered;
+- where a layer that is `Committing` comes from: it is `Fetching` and has only `Done` groups
+  (`PastFetchingStaysDone`), and `ALayerIsCommittedAfterItsGroups` says that `advance` commits a
+  layer
+  only so; that it is never `Stored` before is not claimed;
+- that a layer stays `Stored`. -/
+def ALayerIsStoredOnlyAfterItsCommit : Prop :=
+  ∀ (c : Core) (now : Tick) (ev : Event) (out : Actions) (c' : Core) (out' : Actions),
+    PastFetchingMeansDone c → step c now ev out = ok (c', out') →
+    ∀ x' ∈ c'.layers.val, x'.state = LayerState.Stored → ∃ x ∈ c.layers.val, x.id = x'.id ∧
+      (x.state = LayerState.Stored ∨
+        (x.state = LayerState.Committing ∧
+          ev = Event.Done (Work.Layer x.id) (core.result.Result.Ok ())))
+
+/-- **A pull is complete only when nothing is left to fetch.**  Take a core whose tables agree
+(`WellFormed`), which satisfies `PastFetchingMeansDone`, and an event told as the caller promises
+(`WellTold`).  When the step (the Rust `step`) asks for the commit of the image of the pull `p`
+(`CommitImage p`), the core it leaves holds `p` at the step `Image`, and every layer `p` lacks is in
+the table, is `Stored`, and every group of the table that names it is `Done`.  So an image is never
+asked to be named in the store while a group of one of its layers is still to be fetched.  It is
+`AnImageIsCommittedAfterItsLayers` with `PastFetchingStaysDone`; with
+`AGroupIsDoneOnlyAfterItsFetch` and `ALayerIsStoredOnlyAfterItsCommit`, a group is `Done` and a layer
+`Stored` only on the word of the caller.
+
+Not said:
+- that the step returns (see the index);
+- that a group dropped from the table was fetched.  The Rust `let_go` drops a group when no working
+  pull wants it, and `PastFetchingMeansDone` and this claim look at the table, so they see no group
+  that is gone.  What sees it is the walk of crates/lazy-core/src/walk.rs: when `CommitImage` is
+  asked, every group the `Prepared` of the pull named for each of its layers (`self.named`) was
+  fetched (`self.fetched`).  The risk is small, and here is why, in words (not proved): a group is
+  dropped while a layer it names is in the table only if no working pull lacks that layer.  By
+  `WellFormed` some pull lacks every layer of the table, and a pull that lacks a layer is working or
+  at `Image` (it is past its preparation).  So it is at `Image`, and its layers were all `Stored`
+  when its image was asked for; `Stored` is never undone (`failed` acts on a layer only if it is
+  `Committing`, and a layer stays in the table while a pull lacks it).  So a group goes only when
+  the layers it names that are still in the table are `Stored`, which no group is needed for;
+- that the groups and the layers the `Prepared` of the pull listed are those of its table of
+  contents: they are the plan, which the shell makes (the one input of completeness that is
+  trusted);
+- that the files are in the store: `Done` and `Stored` are what the caller answered, as for the
+  other claims;
+- that the pull ends well after the commit (the caller answers `Done (Pull p)`), nor that the
+  commit is ever asked (no liveness); the end of a pull that was at `Image` is not claimed here;
+- that the invariant holds of the core the claim starts from: that is
+  `EveryReachableCoreHasNothingPastFetching`.  That the tables agree (`WellFormed`) of a core of a
+  run follows from `ANewCoreIsWellFormed` and `TheTablesStayWellFormed` by induction on the steps
+  when every earlier event is `WellTold`, the shell's promise (see the trusted list in the index);
+  `Reachable` does not carry that promise, so `WellFormed` is not proved of a reachable core. -/
+def APullIsCompleteOnlyWhenNothingIsLeftToFetch : Prop :=
+  ∀ (c : Core) (now : Tick) (ev : Event) (out : Actions)
+    (c' : Core) (out' : Actions) (p : PullId),
+    WellFormed c → WellTold c ev → PastFetchingMeansDone c →
+    step c now ev out = ok (c', out') → asked out out' (Action.CommitImage p) →
+    held c' p ∧ ∀ q ∈ c'.pulls.val, q.id = p → q.phase = Phase.Running Step.Image ∧
+      ∀ l ∈ q.layers.val, ∃ x ∈ c'.layers.val, x.id = l ∧ x.state = LayerState.Stored ∧
+        ∀ g ∈ c'.groups.val, l ∈ g.needed_by.val → g.state = GroupState.Done
+
 /-- The machine has 64-bit words: a `usize` has 64 bits.  Lean does not know the width of a `usize`
 (it is 32 or 64), so the claims that `step` returns are for a 64-bit machine, as a hypothesis: with
 32 bits a table of 2^32 entries could not be pushed to.  A hypothesis of the claims, not a claim
@@ -589,6 +737,19 @@ def StepReturnsOnEveryReachableCore : Prop :=
   ∀ (c : Core), Reachable c → ∀ (now : Tick) (ev : Event) (out : Actions),
     OnA64BitMachine → Roomy c ev → out.val.length ≤ 2 ^ 62 →
     ∃ (c' : Core) (out' : Actions), step c now ev out = ok (c', out')
+
+/-- **Every reachable core has nothing past `Fetching`.**  Take a core that is reached from the
+first
+one by steps that returned (`Reachable`): `PastFetchingMeansDone` holds of it.  It is
+`ANewCoreHasNothingPastFetching` and `PastFetchingStaysDone` by induction on the steps; the events
+of a run need not be `WellTold` for it.
+
+Not said: that the tables agree (`WellFormed`), which is proved of the cores of a run whose every
+event is `WellTold` (the shell's promise, see `WellTold`), and `Reachable` does not carry the
+promise; so the premises of `APullIsCompleteOnlyWhenNothingIsLeftToFetch` for a whole run are the
+promise of the shell and this claim. -/
+def EveryReachableCoreHasNothingPastFetching : Prop :=
+  ∀ (c : Core), Reachable c → PastFetchingMeansDone c
 
 /-- **A step returns and keeps the tables well formed.**  Take a 64-bit machine, a core whose
 tables agree (`WellFormed`) and are short, an event told as the caller promises (`WellTold`) that

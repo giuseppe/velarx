@@ -360,7 +360,7 @@ theorem step_commits (c : Core) (now : Std.U64) (ev : Event) (out : alloc.vec.Ve
       cancel_ok := fun pull => (cancel_kinds c pull out).appends.mono fun _ h => h.notCommit
       prepared_ok := fun pull layers groups _ =>
         (prepared_kinds c pull layers groups out).appends.mono fun _ h => h.notCommit
-      succeeded_ok := fun work =>
+      succeeded_ok := fun work _ =>
         (succeeded_kinds c work out).appends.mono fun _ h => h.notCommit
       failed_ok := fun work cl =>
         (failed_kinds c now work cl out).appends.mono fun _ h => h.notCommit

@@ -56,8 +56,9 @@ structure StepFacts (c : Core) (now : Std.U64) (out : alloc.vec.Vec Action)
   /-- `prepared` leaves `A`, for what the caller promises of the event. -/
   prepared_ok : ∀ pull layers groups, told (Event.Prepared pull layers groups) →
     Ok (prepared c pull layers groups out) A
-  /-- `succeeded` leaves `A`. -/
-  succeeded_ok : ∀ work, Ok (succeeded c work out) A
+  /-- `succeeded` leaves `A`, when the event is `Done work (Ok ())`, the one that calls it. -/
+  succeeded_ok : ∀ work, told (Event.Done work (core.result.Result.Ok ())) →
+    Ok (succeeded c work out) A
   /-- `failed` leaves `A`. -/
   failed_ok : ∀ work cl, Ok (failed c now work cl out) A
   /-- `Hurry` of a name no pull has: `step` returns `(c, out)`, and it is `Q`. -/
@@ -116,7 +117,7 @@ theorem StepFacts.holds {c : Core} {now : Std.U64} {out : alloc.vec.Vec Action}
   | Prepared pull layers groups => exact then_advance (facts.prepared_ok pull layers groups is_told)
   | Done work r =>
     cases r with
-    | Ok done => exact then_advance (facts.succeeded_ok work)
+    | Ok done => exact then_advance (facts.succeeded_ok work is_told)
     | Err cl => exact then_advance (facts.failed_ok work cl)
   | StartBegan layer =>
     refine Ok.bind (facts.start_of_a_layer layer) ?_
@@ -157,7 +158,7 @@ theorem step_only_adds (c : Core) (now : Std.U64) (ev : Event) (out : alloc.vec.
       cancel_ok := fun pull => (cancel_kinds c pull out).appends.mono fun _ h => h.grows
       prepared_ok := fun pull layers groups _ =>
         (prepared_kinds c pull layers groups out).appends.mono fun _ h => h.grows
-      succeeded_ok := fun work => (succeeded_kinds c work out).appends.mono fun _ h => h.grows
+      succeeded_ok := fun work _ => (succeeded_kinds c work out).appends.mono fun _ h => h.grows
       failed_ok := fun work cl => (failed_kinds c now work cl out).appends.mono fun _ h => h.grows
       hurry_of_none := nothing
       hurry_boosts := fun _ _ => nothing

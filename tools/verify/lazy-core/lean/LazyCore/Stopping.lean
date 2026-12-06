@@ -875,7 +875,7 @@ theorem step_keeps_stopping (p : Std.U32) (c : Core) (now : Std.U64) (ev : Event
       cancel_ok := fun pull => cancel_keeps_stopping p c pull out distinct_c stopping
       prepared_ok := fun pull layers groups _ =>
         prepared_keeps_stopping p c pull layers groups out distinct_c stopping
-      succeeded_ok := fun work => succeeded_keeps_stopping p c work out distinct_c stopping
+      succeeded_ok := fun work _ => succeeded_keeps_stopping p c work out distinct_c stopping
       failed_ok := fun work cl => failed_keeps_stopping p c now work cl out distinct_c stopping
       hurry_of_none := KeepsStopping.refl out distinct_c stopping
       hurry_boosts := hurried_keeps_stopping p c out distinct_c stopping

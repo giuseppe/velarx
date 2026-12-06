@@ -3,7 +3,8 @@
 -- The statements are in LazyCore/Spec.lean, the proofs in LazyCore/Step.lean, LazyCore/Cancel.lean,
 -- LazyCore/Verdict.lean, LazyCore/Names.lean, LazyCore/Stopping.lean,
 -- LazyCore/Sharers.lean, LazyCore/Held.lean, LazyCore/Tables.lean,
--- LazyCore/Image.lean, LazyCore/Commits.lean, LazyCore/Limits.lean and LazyCore/Returns.lean (which rests on
+-- LazyCore/Image.lean, LazyCore/Commits.lean, LazyCore/Limits.lean, LazyCore/NothingLeftEvents.lean (which
+-- rests on LazyCore/NothingLeft.lean and LazyCore/NothingLeftPrepared.lean) and LazyCore/Returns.lean (which rests on
 -- LazyCore/ReturnsStep.lean and the files it rests on).
 -- ../../run ends on this file: it fails unless every line `#proved T` below
 -- prints "proved: T".
@@ -27,6 +28,7 @@ import LazyCore.Image
 import LazyCore.Commits
 import LazyCore.Held
 import LazyCore.Limits
+import LazyCore.NothingLeftEvents
 import LazyCore.Returns
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean
@@ -51,6 +53,17 @@ example : LazyCore.OneCommitForEachWorkingPull := LazyCore.one_commit_for_each_w
 example : LazyCore.TheFetchWindowIsKept := LazyCore.the_fetch_window_is_kept
 example : LazyCore.TheCompleterPlacesAreNotOverGiven :=
   LazyCore.the_completer_places_are_not_over_given
+example : LazyCore.PastFetchingStaysDone := LazyCore.past_fetching_stays_done
+example : LazyCore.AGroupIsDoneOnlyAfterItsFetch :=
+  LazyCore.a_group_is_done_only_after_its_fetch
+example : LazyCore.ALayerIsStoredOnlyAfterItsCommit :=
+  LazyCore.a_layer_is_stored_only_after_its_commit
+example : LazyCore.EveryReachableCoreHasNothingPastFetching :=
+  LazyCore.every_reachable_core_has_nothing_past_fetching
+example : LazyCore.ANewCoreHasNothingPastFetching :=
+  LazyCore.a_new_core_has_nothing_past_fetching
+example : LazyCore.APullIsCompleteOnlyWhenNothingIsLeftToFetch :=
+  LazyCore.a_pull_is_complete_only_when_nothing_is_left_to_fetch
 example : LazyCore.ANewCoreIsWellFormed := LazyCore.a_new_core_is_well_formed
 example : LazyCore.ANewCoreIsShort := LazyCore.a_new_core_is_short
 example : LazyCore.AStepAlwaysReturns := LazyCore.a_step_always_returns
@@ -76,6 +89,12 @@ example : LazyCore.TheOtherClaimsHoldWithoutTheIf :=
 #proved LazyCore.one_commit_for_each_working_pull
 #proved LazyCore.the_fetch_window_is_kept
 #proved LazyCore.the_completer_places_are_not_over_given
+#proved LazyCore.past_fetching_stays_done
+#proved LazyCore.a_group_is_done_only_after_its_fetch
+#proved LazyCore.a_layer_is_stored_only_after_its_commit
+#proved LazyCore.every_reachable_core_has_nothing_past_fetching
+#proved LazyCore.a_new_core_has_nothing_past_fetching
+#proved LazyCore.a_pull_is_complete_only_when_nothing_is_left_to_fetch
 #proved LazyCore.a_new_core_is_well_formed
 #proved LazyCore.a_new_core_is_short
 #proved LazyCore.a_step_always_returns

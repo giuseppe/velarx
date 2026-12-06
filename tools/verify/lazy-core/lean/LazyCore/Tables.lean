@@ -1001,7 +1001,7 @@ theorem the_tables_stay_well_formed : TheTablesStayWellFormed := by
         cancel_ok := fun pull => cancel_well_formed c pull out wf
         prepared_ok := fun pull layers groups ⟨nodup, groups_nodup, groups_new⟩ =>
           prepared_well_formed c pull layers groups out wf nodup groups_nodup groups_new
-        succeeded_ok := fun work => succeeded_well_formed c work out wf
+        succeeded_ok := fun work _ => succeeded_well_formed c work out wf
         failed_ok := fun work cl => failed_well_formed c now work cl out wf
         hurry_of_none := wf
         hurry_boosts := hurried_well_formed c wf
