@@ -77,7 +77,8 @@ kubelet --container-runtime-endpoint unix:///run/velarx/cri.sock ...
   (crun's wasm and krun annotations, for example); `run.oci.`, `io.velarx.` and
   `org.criu.` never.  The infra container of the pod gets them too (a handler
   that reads its settings from the sandbox's annotations, Kata or gVisor,
-  finds them there).  It is not per runtime handler.
+  finds them there).  A runtime handler allows more with `allowed_annotations`
+  of its `[runtimes.NAME]`.
 * `--cni-status-grace-period SECS` (CRI-O's `cni_status_grace_period`) keeps
   `NetworkReady` true for that long after the network was last seen ready, so
   that a plugin that is not ready for a moment does not make the node NotReady;
@@ -356,11 +357,16 @@ skipped for it in `tests/cri/node-e2e-userns-skip.txt`.
 Each of these is a decision, not an oversight; they are in the table of the
 tracker's gap analysis.
 
-* Per runtime handler settings (`privileged_without_host_devices`,
-  `default_annotations`, a seccomp profile per handler, a pod-annotation
-  allowlist per handler, `runtime_type`): `[runtimes]` is a name and a path,
-  and the engine does not know a handler's settings.  The node-wide
-  `--allowed-annotation` is the part that needs no change of the engine.
+* Per runtime handler settings: a table `[runtimes.NAME]` of the engine's
+  configuration has `allowed_annotations` (the pod annotations, as patterns,
+  that go to the containers and the infra container of a pod of that handler,
+  with those of `--allowed-annotation`), `default_annotations`,
+  `privileged_without_host_devices` and `default_seccomp_profile`, as CRI-O's
+  runtime tables have them; the table of `[server] runtime` is the default
+  handler's.  They are the engine's, so they hold for every container made
+  with that runtime, not only those of the CRI.  `runtime_type` is not there:
+  a handler is an OCI runtime, and a virtual machine one (Kata) is one whose
+  binary is the runtime.
 * Signature policy per Kubernetes namespace (`signature_policy_dir`): the
   engine has one `policy.json` (`[pull] policy_path`), which its pull path and
   the registry process read; the namespace of the pod is not in what a pull

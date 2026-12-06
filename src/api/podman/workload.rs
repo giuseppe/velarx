@@ -45,7 +45,11 @@ pub(crate) async fn storage_usage(state: &AppState) -> ApiResult<StorageUsage> {
 /// mount options; user namespaces need the `user` namespace and ID-mapped
 /// mounts (`idmap` among the mount options, or `linux.mountExtensions.idmap`).  A
 /// runtime that prints none (runsc, an old youki) can do neither.
-fn handler_support(name: &str, features: &str) -> RuntimeHandlerSupport {
+fn handler_support(
+    name: &str,
+    features: &str,
+    table: Option<&velarx_config::RuntimeTable>,
+) -> RuntimeHandlerSupport {
     let doc: Value = serde_json::from_str(features).unwrap_or(Value::Null);
     let has =
         |list: &Value, what: &str| list.as_array().is_some_and(|l| l.iter().any(|v| v == what));
@@ -56,6 +60,9 @@ fn handler_support(name: &str, features: &str) -> RuntimeHandlerSupport {
         name: name.into(),
         recursive_read_only_mounts: has(options, "rro"),
         user_namespaces: has(&doc["linux"]["namespaces"], "user") && idmap,
+        allowed_annotations: table
+            .map(|t| t.allowed_annotations.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -64,12 +71,16 @@ pub(crate) async fn runtime_info(state: &AppState) -> ApiResult<RuntimeInfo> {
     let handler_support = std::iter::once(handler_support(
         &s.host.oci_runtime.name,
         &s.host.oci_runtime.features,
+        state
+            .config
+            .runtime_table(&s.host.oci_runtime.name)
+            .or_else(|| state.config.runtime_table("")),
     ))
     .chain(
         s.host
             .runtimes
             .iter()
-            .map(|r| handler_support(&r.name, &r.features)),
+            .map(|r| handler_support(&r.name, &r.features, state.config.runtime_table(&r.name))),
     )
     .collect();
     Ok(RuntimeInfo {
@@ -109,20 +120,20 @@ mod handler_tests {
     fn the_features_of_a_runtime_say_what_its_handler_can_do() {
         let both =
             r#"{"mountOptions":["ro","rro","idmap"],"linux":{"namespaces":["mount","user"]}}"#;
-        let h = handler_support("crun", both);
+        let h = handler_support("crun", both, None);
         assert_eq!(h.name, "crun");
         assert!(h.recursive_read_only_mounts && h.user_namespaces);
         // runc: the extension of `linux` says idmap, a mount option does not
         let ext = r#"{"mountOptions":["ro"],"linux":{"namespaces":["user"],"mountExtensions":{"idmap":{"enabled":true}}}}"#;
-        let h = handler_support("runc", ext);
+        let h = handler_support("runc", ext, None);
         assert!(!h.recursive_read_only_mounts && h.user_namespaces);
         // a user namespace without ID-mapped mounts is not enough
         let noidmap = r#"{"mountOptions":["rro"],"linux":{"namespaces":["user"]}}"#;
-        let h = handler_support("runc", noidmap);
+        let h = handler_support("runc", noidmap, None);
         assert!(h.recursive_read_only_mounts && !h.user_namespaces);
         // no features, no support
         assert_eq!(
-            handler_support("runsc", ""),
+            handler_support("runsc", "", None),
             RuntimeHandlerSupport {
                 name: "runsc".into(),
                 ..Default::default()

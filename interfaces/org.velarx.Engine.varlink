@@ -3693,7 +3693,10 @@ method RuntimeInspect() -> (
 		# It makes mounts read-only recursively (`rro`)
 		recursive_read_only_mounts: bool,
 		# It makes user namespaces and ID-mapped mounts
-		user_namespaces: bool
+		user_namespaces: bool,
+		# The patterns of the annotations of a pod that go to its containers
+		# (`allowed_annotations` of the runtime in `[runtimes]`)
+		allowed_annotations: []string
 	),
 	# The cgroup controllers the containers can have (`hugetlb`...)
 	cgroup_controllers: []string,

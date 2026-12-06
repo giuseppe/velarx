@@ -813,6 +813,26 @@ pub struct RuntimeTable {
     /// runtime_args`.
     #[serde(default)]
     pub args: Vec<String>,
+    /// The pod annotations (patterns: `*`, `?`, `[a-z]`) a pod of this
+    /// runtime handler passes on to the OCI configuration of its containers,
+    /// the infra container's too (CRI-O's `allowed_annotations`): what a
+    /// handler of virtual machines or sandboxes reads
+    #[serde(default)]
+    pub allowed_annotations: Vec<String>,
+    /// Annotations every container of this runtime has in its OCI
+    /// configuration, unless the request sets the key (CRI-O's
+    /// `default_annotations`)
+    #[serde(default)]
+    pub default_annotations: std::collections::BTreeMap<String, String>,
+    /// A privileged container of this runtime is given no device nodes of
+    /// the host (CRI-O's `privileged_without_host_devices`): its device
+    /// cgroup still allows every device
+    #[serde(default)]
+    pub privileged_without_host_devices: bool,
+    /// The seccomp profile (a file) of the containers of this runtime that
+    /// ask for none, in place of the engine's default one
+    #[serde(default)]
+    pub default_seccomp_profile: Option<PathBuf>,
 }
 
 /// One path or a list of them.
@@ -862,6 +882,20 @@ impl Config {
                 list.join(", ")
             )
         }))
+    }
+
+    /// The settings of the runtime `name` of `[runtimes]` in its table form;
+    /// the runtime of `[server] runtime` when `name` is empty.
+    pub fn runtime_table(&self, name: &str) -> Option<&RuntimeTable> {
+        let name = if name.is_empty() {
+            self.server.runtime.as_deref()?
+        } else {
+            name
+        };
+        match self.runtimes.get(name)? {
+            RuntimePaths::Table(t) => Some(t),
+            RuntimePaths::Paths(_) => None,
+        }
     }
 
     /// The options of the runtimes of `[runtimes]` that have their own, by
@@ -2281,6 +2315,31 @@ mode = "ro"
         assert_eq!(by_name["runsc"], ["--rootless", "--ignore-cgroups"]);
         // a table takes no other key
         assert!(parse("[runtimes.x]\npath = \"/x\"\nflags = []\n").is_err());
+    }
+
+    #[test]
+    fn a_runtime_table_has_the_settings_of_its_handler() {
+        let c = parse(
+            "[server]\nruntime = \"kata\"\n[runtimes]\nplain = \"/bin/sh\"\n\
+             [runtimes.kata]\npath = \"/bin/sh\"\n\
+             allowed_annotations = [\"io.katacontainers.*\"]\n\
+             default_annotations = { \"a/b\" = \"c\" }\n\
+             privileged_without_host_devices = true\n\
+             default_seccomp_profile = \"/etc/kata-seccomp.json\"\n",
+        )
+        .unwrap();
+        let kata = c.runtime_table("kata").unwrap();
+        assert_eq!(kata.allowed_annotations, ["io.katacontainers.*"]);
+        assert_eq!(kata.default_annotations["a/b"], "c");
+        assert!(kata.privileged_without_host_devices);
+        assert_eq!(
+            kata.default_seccomp_profile.as_deref(),
+            Some(std::path::Path::new("/etc/kata-seccomp.json"))
+        );
+        // the unnamed handler is the runtime of `[server]`
+        assert_eq!(c.runtime_table(""), Some(kata));
+        assert!(c.runtime_table("plain").is_none());
+        assert!(c.runtime_table("none").is_none());
     }
 
     #[test]

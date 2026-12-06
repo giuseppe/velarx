@@ -361,6 +361,10 @@ pub struct RuntimeHandlerSupport {
     pub recursive_read_only_mounts: bool,
     /// It makes user namespaces and ID-mapped mounts
     pub user_namespaces: bool,
+    /// The patterns of the annotations of a pod that go to its containers
+    /// (`allowed_annotations` of the runtime in `[runtimes]`)
+    #[serde(default)]
+    pub allowed_annotations: Vec<String>,
 }
 
 /// What `RuntimeInspect` answers.

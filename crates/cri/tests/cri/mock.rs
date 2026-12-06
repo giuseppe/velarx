@@ -189,11 +189,13 @@ impl Engine for Mock {
                     name: "crun".into(),
                     recursive_read_only_mounts: true,
                     user_namespaces: true,
+                    allowed_annotations: Vec::new(),
                 },
                 velarx_proto::engine::RuntimeHandlerSupport {
                     name: "kata".into(),
                     recursive_read_only_mounts: true,
                     user_namespaces: false,
+                    allowed_annotations: vec!["io.katacontainers.*".into()],
                 },
             ],
             cgroup_controllers: s.controllers.clone(),

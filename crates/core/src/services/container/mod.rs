@@ -476,6 +476,12 @@ impl ContainerService {
         )
     }
 
+    /// The settings of the runtime handler `name` (the default runtime when
+    /// empty) in `[runtimes]`.
+    pub(crate) fn handler(&self, name: &str) -> Option<&velarx_config::RuntimeTable> {
+        self.monitor_env.as_deref()?.runtime_table(name)
+    }
+
     /// The OCI runtime at `path` asked for by `name`: another than the
     /// default one, kept.
     pub(crate) fn runtime_at(&self, path: &Path, name: Option<&str>) -> Arc<OciRuntime> {

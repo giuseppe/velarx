@@ -584,7 +584,10 @@ impl ContainerService {
                 d,
             ));
         }
-        if req.privileged {
+        let host_devices = !self
+            .handler(req.runtime.as_deref().unwrap_or_default())
+            .is_some_and(|h| h.privileged_without_host_devices);
+        if req.privileged && host_devices {
             // no device cgroup: every device is allowed
             out.devices
                 .extend(o::privileged_devices(out.bind_devices, systemd));

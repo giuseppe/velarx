@@ -2418,3 +2418,52 @@ async fn the_allowed_annotations_of_a_pod_go_to_its_infra_container() {
         [("wasm/variant".to_string(), "compat".to_string())].into()
     );
 }
+
+#[tokio::test]
+async fn a_runtime_handler_allows_the_pod_annotations_of_its_settings() {
+    let (mock, cri) = Mock::cri_with(|cri| cri.with_allowed_annotations(vec!["wasm/*".into()]));
+    let mut config = sandbox_config();
+    config.annotations = [
+        ("wasm/variant", "compat"),
+        ("io.katacontainers.config.memory", "512"),
+        ("note", "n"),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .into();
+    // the handler `kata` allows its own, with the node's
+    let pod = cri
+        .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+            config: Some(config.clone()),
+            runtime_handler: "kata".into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .pod_sandbox_id;
+    cri.create_container(Request::new(CreateContainerRequest {
+        pod_sandbox_id: pod,
+        config: Some(container_config()),
+        sandbox_config: Some(config.clone()),
+    }))
+    .await
+    .unwrap();
+    // the default handler allows the node's alone
+    cri.run_pod_sandbox(Request::new(RunPodSandboxRequest {
+        config: Some(config),
+        runtime_handler: String::new(),
+    }))
+    .await
+    .unwrap();
+    let s = mock.st.lock().unwrap();
+    let keys =
+        |a: &std::collections::BTreeMap<String, String>| a.keys().cloned().collect::<Vec<_>>();
+    assert_eq!(
+        keys(&s.pod_creates[0].infra_annotations),
+        ["io.katacontainers.config.memory", "wasm/variant"]
+    );
+    let annotations = &s.container_creates[0].annotations;
+    assert_eq!(annotations["io.katacontainers.config.memory"], "512");
+    assert_eq!(annotations["wasm/variant"], "compat");
+    assert!(!annotations.contains_key("note"));
+    assert_eq!(keys(&s.pod_creates[1].infra_annotations), ["wasm/variant"]);
+}

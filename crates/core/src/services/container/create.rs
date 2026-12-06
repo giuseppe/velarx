@@ -213,6 +213,14 @@ impl ContainerService {
             )));
         }
 
+        if let Some(handler) = self.handler(req.runtime.as_deref().unwrap_or_default()) {
+            for (k, v) in &handler.default_annotations {
+                req.annotations
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+        }
+
         if let Some(mode) = dns_conflict(&req) {
             return Err(ContainerError::InvalidArgument(format!(
                 "conflicting options: dns and the network mode: {mode}"
@@ -611,6 +619,16 @@ impl ContainerService {
                     "invalid seccomp policy {p:?}: valid policies are \"default\", \"image\""
                 )))
             }
+        }
+        if !so.seccomp_unconfined
+            && so.seccomp_profile.is_none()
+            && so.seccomp_bpf.is_none()
+            && !req.privileged
+        {
+            so.seccomp_profile = self
+                .handler(req.runtime.as_deref().unwrap_or_default())
+                .and_then(|h| h.default_seccomp_profile.as_ref())
+                .map(|p| p.to_string_lossy().into_owned());
         }
         let security_config = SecurityConfig {
             seccomp: if so.seccomp_unconfined {

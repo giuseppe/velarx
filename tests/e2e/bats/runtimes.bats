@@ -41,6 +41,10 @@ echo "flagged \$@" >> "$LOG"
 exec $CRUN "\$@"
 EOT
     chmod +x "$WORKDIR/flagged-runtime"
+    # a profile that allows everything but mkdir
+    cat > "$WORKDIR/no-mkdir.json" <<EOT
+{"defaultAction":"SCMP_ACT_ALLOW","syscalls":[{"names":["mkdir","mkdirat"],"action":"SCMP_ACT_ERRNO","errnoRet":1}]}
+EOT
     cat > "$CONF" <<EOT
 $(e2e_bridge_toml)
 [engine]
@@ -59,6 +63,11 @@ logged = "$WORKDIR/logged-runtime"
 [runtimes.flagged]
 path = "$WORKDIR/flagged-runtime"
 args = ["--debug"]
+[runtimes.handler]
+path = "$WORKDIR/logged-runtime"
+default_annotations = { "example.test/by-default" = "yes", "example.test/set" = "default" }
+privileged_without_host_devices = true
+default_seccomp_profile = "$WORKDIR/no-mkdir.json"
 EOT
     cat > "$XDG_CONFIG_HOME/velarx/registries.conf" <<EOT
 [[registry]]
@@ -91,8 +100,8 @@ teardown () {
 }
 
 @test "the runtimes of the engine are told, in libpod's and Docker's info" {
-    check "the runtimes of the engine are told" '["flagged", "logged"]' "$(api http://d/v5.0.0/libpod/info | python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["host"]["ociRuntimes"]))')"
-    check "and Docker's info lists them" 'crun flagged logged' "$(api http://d/v1.44/info | python3 -I -c 'import json, sys; print(" ".join(sorted(json.load(sys.stdin)["Runtimes"])))')"
+    check "the runtimes of the engine are told" '["flagged", "handler", "logged"]' "$(api http://d/v5.0.0/libpod/info | python3 -I -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["host"]["ociRuntimes"]))')"
+    check "and Docker's info lists them" 'crun flagged handler logged' "$(api http://d/v1.44/info | python3 -I -c 'import json, sys; print(" ".join(sorted(json.load(sys.stdin)["Runtimes"])))')"
 }
 
 # a container of the runtime of [runtimes]
@@ -121,6 +130,30 @@ teardown () {
     other=$(create '{"image":"'"$IMG"'","name":"rt3","command":["sleep","300"],"oci_runtime":"logged"}')
     sh_ start rt3 > /dev/null
     check "another runtime got none of them" 0 "$(grep -c -e "--debug.* $other\$" "$LOG")"
+}
+
+# the settings of a runtime handler
+@test "[runtimes.NAME] gives its containers default annotations and a default seccomp profile" {
+    id=$(create '{"image":"'"$IMG"'","name":"rt6","command":["sleep","300"],"oci_runtime":"handler","annotations":{"example.test/set":"mine"}}')
+    check "a container is made with a runtime that has settings" 64 ${#id}
+    sh_ start rt6 > /dev/null
+    check "a default annotation is there" yes "$(sh_ inspect rt6 --format '{{index .Config.Annotations "example.test/by-default"}}')"
+    check "the request's own wins" mine "$(sh_ inspect rt6 --format '{{index .Config.Annotations "example.test/set"}}')"
+    run sh_ exec rt6 mkdir /x
+    check "the default profile of the runtime is in force" 1 "$status"
+    create '{"image":"'"$IMG"'","name":"rt7","command":["sleep","300"],"oci_runtime":"logged"}' > /dev/null
+    sh_ start rt7 > /dev/null
+    check "another runtime has neither the annotation" "<no value>" "$(sh_ inspect rt7 --format '{{index .Config.Annotations "example.test/by-default"}}')"
+    check "nor the profile" 0 "$(sh_ exec rt7 mkdir /x; echo $?)"
+}
+
+@test "a privileged container of a handler without host devices has none of them" {
+    create '{"image":"'"$IMG"'","name":"rt8","command":["sleep","300"],"oci_runtime":"handler","privileged":true}' > /dev/null
+    create '{"image":"'"$IMG"'","name":"rt9","command":["sleep","300"],"oci_runtime":"logged","privileged":true}' > /dev/null
+    sh_ start rt8 rt9 > /dev/null
+    check "it has the default devices" 1 "$(sh_ exec rt8 sh -c 'test -e /dev/null && echo 1')"
+    check "the host's devices are not there" 0 "$(sh_ exec rt8 sh -c 'ls /dev | grep -c -e fuse -e kvm -e loop' || true)"
+    check "without the setting they are" 1 "$(sh_ exec rt9 sh -c 'ls /dev | grep -c -e fuse -e kvm -e loop -e mem' | awk '$1>0{print 1}')"
 }
 
 @test "a container made with --runtime keeps it for the later commands" {

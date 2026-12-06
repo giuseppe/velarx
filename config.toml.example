@@ -539,13 +539,26 @@ insecure_entitlements = []
 # these names and the default one.  The options of [server] runtime_args go to
 # every runtime (crun's --cgroup-manager only to crun and krun).  A table
 # gives a runtime options of its own, after those: gVisor's runsc rootless needs
-# --rootless and --ignore-cgroups, which no other runtime knows.
+# --rootless and --ignore-cgroups, which no other runtime knows; it has also the
+# settings of a Kubernetes runtime handler: allowed_annotations (patterns of the
+# annotations of a pod that go to the OCI configuration of its containers, the
+# infra container's too), default_annotations (those every container of the
+# runtime has, unless its request sets the key), privileged_without_host_devices
+# (a privileged container gets no device nodes of the host; its device cgroup
+# still allows every device) and default_seccomp_profile (a file: the profile of
+# the containers that ask for none, in place of the engine's).  A table for
+# the runtime of [server] runtime sets them for the default handler.
 # [runtimes]
 # krun = "/usr/bin/krun"
 # runc = ["/usr/bin/runc", "/usr/local/bin/runc"]
 # [runtimes.runsc]
 # path = "/usr/local/bin/runsc"
 # args = ["--rootless", "--ignore-cgroups"]
+# [runtimes.kata]
+# path = "/usr/bin/kata-runtime"
+# allowed_annotations = ["org.example.vm/*"]
+# default_annotations = { "org.example.vm/memory" = "512" }
+# privileged_without_host_devices = true
 
 # What the plugins of NRI may change in a container.  NRI is run by the CRI
 # frontend (velarx-cri); the engine applies what the plugins ask for and

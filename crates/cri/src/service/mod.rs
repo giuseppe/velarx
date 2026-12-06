@@ -51,6 +51,11 @@ pub struct Cri<E: Engine> {
     /// The pod CIDR the kubelet gave with `UpdateRuntimeConfig`: the subnets
     /// (one for each address family) of the pods of this node
     pub(crate) pod_cidr: Mutex<Vec<String>>,
+    /// The patterns of the pod annotations each runtime handler allows (its
+    /// `allowed_annotations` in `[runtimes]`), once asked; the default
+    /// runtime is also under the empty name
+    pub(crate) handler_annotations:
+        tokio::sync::OnceCell<std::collections::HashMap<String, Vec<String>>>,
     /// The cgroup controllers of the containers of the engine, once asked
     pub(crate) controllers: tokio::sync::OnceCell<Vec<String>>,
     /// The infra image of the engine (its configuration), once asked
@@ -75,6 +80,7 @@ impl<E: Engine> Cri<E> {
             network_ready_at: Mutex::new(None),
             allowed_annotations: Vec::new(),
             pod_cidr: Mutex::default(),
+            handler_annotations: tokio::sync::OnceCell::new(),
             controllers: tokio::sync::OnceCell::new(),
             engine_infra_image: tokio::sync::OnceCell::new(),
             nri: None,
@@ -95,6 +101,31 @@ impl<E: Engine> Cri<E> {
             })
             .await?;
         Ok(list.iter().any(|c| c == name))
+    }
+
+    /// The patterns of the pod annotations that go to the containers of a
+    /// pod of the runtime handler `handler`: the node's and the handler's.
+    pub(crate) async fn allowed_annotations_of(
+        &self,
+        handler: &str,
+    ) -> Result<Vec<String>, tonic::Status> {
+        let by_handler = self
+            .handler_annotations
+            .get_or_try_init(|| async {
+                let v = self.engine.version().await.map_err(status)?;
+                let mut by_handler = std::collections::HashMap::new();
+                for h in v.handler_support {
+                    if h.name == v.oci_runtime {
+                        by_handler.insert(String::new(), h.allowed_annotations.clone());
+                    }
+                    by_handler.insert(h.name, h.allowed_annotations);
+                }
+                Ok::<_, tonic::Status>(by_handler)
+            })
+            .await?;
+        let mut patterns = self.allowed_annotations.clone();
+        patterns.extend(by_handler.get(handler).cloned().unwrap_or_default());
+        Ok(patterns)
     }
 
     /// The pods are on the network NETWORK of the engine (`cni:` or
