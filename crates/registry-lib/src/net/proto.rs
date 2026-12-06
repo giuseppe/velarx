@@ -14,6 +14,7 @@
 use serde::{Deserialize, Serialize};
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use velarx_http_core as http_core;
 use velarx_registry::hints::Notices;
 use velarx_registry::target::EndpointSpec;
 use velarx_types::digest::{Algorithm, Digest};
@@ -50,37 +51,37 @@ impl std::fmt::Debug for AuthReply {
 }
 
 /// Largest JSON of a frame.
-pub const MAX_JSON: usize = 4 * 1024 * 1024;
+pub const MAX_JSON: usize = http_core::MAX_JSON;
 
-const HEADER: usize = 24;
+const HEADER: usize = http_core::FRAME_HEADER;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Kind {
     /// Daemon to worker.
-    Request = 1,
+    Request = http_core::KIND_REQUEST,
     /// Worker to daemon: bytes, with a JSON that says what they are.
-    Data = 2,
+    Data = http_core::KIND_DATA,
     /// Worker to daemon: the request is done.
-    Reply = 3,
+    Reply = http_core::KIND_REPLY,
     /// Worker to daemon: the request failed.
-    Error = 4,
+    Error = http_core::KIND_ERROR,
     /// Worker to daemon, during a request: the `Authorization` of an
     /// endpoint whose credentials it does not have ([`AuthRequest`]).
-    AuthRequest = 5,
+    AuthRequest = http_core::KIND_AUTH_REQUEST,
     /// Daemon to worker: the answer to an [`AuthRequest`] ([`AuthReply`]).
-    AuthReply = 6,
+    AuthReply = http_core::KIND_AUTH_REPLY,
 }
 
 impl Kind {
     fn from_u8(b: u8) -> Option<Self> {
         Some(match b {
-            1 => Kind::Request,
-            2 => Kind::Data,
-            3 => Kind::Reply,
-            4 => Kind::Error,
-            5 => Kind::AuthRequest,
-            6 => Kind::AuthReply,
+            http_core::KIND_REQUEST => Kind::Request,
+            http_core::KIND_DATA => Kind::Data,
+            http_core::KIND_REPLY => Kind::Reply,
+            http_core::KIND_ERROR => Kind::Error,
+            http_core::KIND_AUTH_REQUEST => Kind::AuthRequest,
+            http_core::KIND_AUTH_REPLY => Kind::AuthReply,
             _ => return None,
         })
     }
@@ -170,24 +171,20 @@ pub async fn read_header<R: AsyncRead + Unpin>(
 }
 
 fn parse_header(b: &[u8; HEADER], max_payload: usize) -> io::Result<Header> {
-    let kind = Kind::from_u8(b[0]).ok_or_else(|| invalid("unknown frame kind"))?;
-    if b[1..4] != [0, 0, 0] {
-        return Err(invalid("invalid frame header"));
+    match http_core::parse_header(b, max_payload) {
+        http_core::Parsed::Frame(f) => Ok(Header {
+            kind: Kind::from_u8(f.kind).ok_or_else(|| invalid("unknown frame kind"))?,
+            json_len: f.json_len,
+            payload_len: f.payload_len,
+            tag: f.tag,
+            offset: f.offset,
+        }),
+        http_core::Parsed::UnknownKind => Err(invalid("unknown frame kind")),
+        http_core::Parsed::Short | http_core::Parsed::Reserved => {
+            Err(invalid("invalid frame header"))
+        }
+        http_core::Parsed::TooLarge => Err(invalid("frame too large")),
     }
-    let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
-    let (json_len, payload_len) = (word(4), word(8));
-    if json_len > MAX_JSON || payload_len > max_payload {
-        return Err(invalid("frame too large"));
-    }
-    let mut offset = [0u8; 8];
-    offset.copy_from_slice(&b[16..24]);
-    Ok(Header {
-        kind,
-        json_len,
-        payload_len,
-        tag: word(12),
-        offset: u64::from_le_bytes(offset),
-    })
 }
 
 /// Write a frame whose header carries the descriptor `fd` (`SCM_RIGHTS`):

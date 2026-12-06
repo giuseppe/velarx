@@ -23,6 +23,7 @@ velarx-sys = { path = "../sys", features = ["tokio", "seccompiler"] }
 velarx-base = { path = "../base" }
 velarx-types = { path = "../types" }
 velarx-toc-core = { path = "../toc-core" }
+velarx-http-core = { path = "../http-core" }
 velarx-registry = { path = "../registry", features = ["net"] }
 velarx-config = { path = "../config", features = ["engine"] }
 velarx-wire = { path = "../wire" }

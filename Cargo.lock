@@ -5136,6 +5136,10 @@ name = "velarx-group-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-http-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-idmap-core"
 version = "0.1.0"
 
@@ -5503,6 +5507,7 @@ dependencies = [
  "velarx-auth-core",
  "velarx-base",
  "velarx-endpoint-core",
+ "velarx-http-core",
  "velarx-platform-core",
  "velarx-ref-core",
  "velarx-send-core",
@@ -5544,6 +5549,7 @@ dependencies = [
  "velarx-base",
  "velarx-config",
  "velarx-content",
+ "velarx-http-core",
  "velarx-proto",
  "velarx-registry",
  "velarx-sandbox",

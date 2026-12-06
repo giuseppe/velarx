@@ -43,6 +43,7 @@ AREAS=(
     "crates/chunk-core/:lazy-* layer-digests zstd-table"
     "crates/toc-core/:lazy-* layer-digests zstd-table"
     "crates/range-core/:lazy-* fetcher-* zstd-table"
+    "crates/http-core/:images fetcher-* sha512-* many-layers referrers"
     "crates/signature/:signature signing referrers verity-default verity-start"
     "crates/sigparse-core/:signature signing"
     "crates/sigstore-core/:signature signing"

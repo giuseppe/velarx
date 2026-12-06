@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-http-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The decisions of the registry HTTP client on bytes from a stranger: the frame header of a pull worker, the WWW-Authenticate challenge, the Link of the next page, the size limit of a body, the class of a status"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes and numbers: no dependency, no I/O.  The shell
+# that holds the buffers and builds the errors is `velarx-registry` (the
+# client) and `velarx-registry-lib` (the frames of a pull worker).
+
+[lib]
+name = "velarx_http_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

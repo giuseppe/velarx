@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
+use velarx_http_core as http_core;
 use velarx_send_core as send_core;
 use velarx_send_core::{Action, Answer, Event, Request, Why};
 use velarx_types::digest::{Algorithm, Digest};
@@ -1366,11 +1367,7 @@ impl RegistryClient {
                     ),
                 ));
             }
-            let next = resp
-                .headers()
-                .get(reqwest::header::LINK)
-                .and_then(|l| l.to_str().ok())
-                .and_then(|l| next_page(l, &list));
+            let next = next_page_of(resp.headers(), &list)?;
             let body = read_limited_by(resp, left, self.resolver.speed()).await?;
             pages += 1;
             let Some(next) = next else {
@@ -1504,11 +1501,7 @@ impl RegistryClient {
                     format!("listing the referrers of {digest}: page {page}: {status}"),
                 ));
             }
-            let next = resp
-                .headers()
-                .get(reqwest::header::LINK)
-                .and_then(|l| l.to_str().ok())
-                .and_then(|l| next_page(l, &list));
+            let next = next_page_of(resp.headers(), &list)?;
             let body = read_limited_by(resp, left, self.resolver.speed()).await?;
             left = left.saturating_sub(body.len() as u64);
             let listed = serde_json::from_slice::<serde_json::Value>(&body)
@@ -1624,11 +1617,7 @@ impl RegistryClient {
                     ),
                 ));
             }
-            let next = resp
-                .headers()
-                .get(reqwest::header::LINK)
-                .and_then(|l| l.to_str().ok())
-                .and_then(next_catalog_page);
+            let next = next_page_of(resp.headers(), "/v2/_catalog")?;
             let body = read_limited_by(resp, left, self.resolver.speed()).await?;
             left = left.saturating_sub(body.len() as u64);
             let page: serde_json::Value = serde_json::from_slice(&body)?;
@@ -2370,45 +2359,47 @@ const REFERRERS_WRAPPER: u64 = 1024;
 /// What a listing of referrers is: an OCI index.
 const REFERRERS_INDEX: &str = "application/vnd.oci.image.index.v1+json";
 
-/// The path of the next page of a catalog from its `Link` header
-/// (`</v2/_catalog?last=x&n=100>; rel="next"`): a path of the catalog of
-/// the same registry only.
-fn next_catalog_page(link: &str) -> Option<String> {
-    next_page(link, "/v2/_catalog")
-}
-
 /// The path of the next page from a `Link` header: a path of `list` with a
 /// query, of the same registry.  A link with a scheme and a host gives only
-/// its path and query (as podman reads it): the next page is asked of the
-/// registry, never of the host a link names.
-fn next_page(link: &str, list: &str) -> Option<String> {
-    link.split(',').find_map(|part| {
-        let (target, params) = part.trim().split_once(';')?;
-        let target = target.trim().strip_prefix('<')?.strip_suffix('>')?;
-        let next = params
-            .split(';')
-            .any(|p| matches!(p.trim(), "rel=\"next\"" | "rel=next"));
-        let path = match reqwest::Url::parse(target) {
-            Ok(url) if matches!(url.scheme(), "https" | "http") => {
-                format!("{}?{}", url.path(), url.query()?)
-            }
-            Ok(_) => return None,
-            Err(_) => target.to_string(),
-        };
-        (next && path.starts_with(&format!("{list}?")) && !path.contains(['#', ' ']))
-            .then_some(path)
-    })
+/// its path and query: the next page is asked of the registry, never of the
+/// host a link names.  `None` when no link of the header is a next page.  A
+/// link that is the next page and names none that can be asked (another
+/// list, no query, a `#` or a space in it) is an error: the listing would
+/// be cut short without a word.
+fn next_page(link: &str, list: &str) -> ImageResult<Option<String>> {
+    match http_core::next_page(link.as_bytes(), list.as_bytes()) {
+        http_core::Next::End => Ok(None),
+        http_core::Next::Page(start, end) => Ok(Some(link[start..end].to_string())),
+        http_core::Next::Unusable => Err(ImageError::Registry(format!(
+            "the registry's Link header names a next page that is not a path of {list}"
+        ))),
+    }
+}
+
+/// The next page of `list` from the `Link` header of an answer: `None` for
+/// an answer with no `Link`; a header that is not text is refused as a link
+/// that cannot be used (see `next_page`).
+fn next_page_of(headers: &HeaderMap, list: &str) -> ImageResult<Option<String>> {
+    match headers.get(reqwest::header::LINK) {
+        None => Ok(None),
+        Some(link) => match link.to_str() {
+            Ok(link) => next_page(link, list),
+            Err(_) => Err(ImageError::Registry(format!(
+                "the registry's Link header is not text: no next page of {list} can be read from it"
+            ))),
+        },
+    }
 }
 
 /// The error for a registry that answered STATUS to a request: the registry
 /// refused the credentials (401) or what they allow (403), does not have it
 /// (404), or failed.
 pub fn answered(status: StatusCode, message: String) -> ImageError {
-    match status {
-        StatusCode::UNAUTHORIZED => ImageError::Unauthorized(message),
-        StatusCode::FORBIDDEN => ImageError::Forbidden(message),
-        StatusCode::NOT_FOUND => ImageError::RegistryNotFound(message),
-        _ => ImageError::Registry(message),
+    match http_core::answer_of(status.as_u16()) {
+        http_core::Answer::Unauthorized => ImageError::Unauthorized(message),
+        http_core::Answer::Forbidden => ImageError::Forbidden(message),
+        http_core::Answer::NotFound => ImageError::RegistryNotFound(message),
+        http_core::Answer::Failed => ImageError::Registry(message),
     }
 }
 
@@ -2432,7 +2423,7 @@ pub async fn read_limited_by(
     let mut out = Vec::new();
     let mut body = crate::body::Body::new(resp, speed);
     while let Some(chunk) = body.chunk().await? {
-        if out.len() as u64 + chunk.len() as u64 > limit {
+        if http_core::would_exceed(out.len() as u64, chunk.len() as u64, limit) {
             return Err(ImageError::Registry(format!(
                 "response exceeds the limit of {limit} bytes"
             )));
@@ -2567,22 +2558,33 @@ mod tests {
 
     #[test]
     fn test_the_next_page_of_a_catalog_is_one_of_the_same_registry() {
+        let catalog = |link: &str| next_page(link, "/v2/_catalog");
         assert_eq!(
-            next_catalog_page(r#"</v2/_catalog?last=e2e%2Fx&n=100>; rel="next""#).as_deref(),
+            catalog(r#"</v2/_catalog?last=e2e%2Fx&n=100>; rel="next""#)
+                .unwrap()
+                .as_deref(),
             Some("/v2/_catalog?last=e2e%2Fx&n=100")
         );
         // (a link with a host gives its path: the registry is asked)
         assert_eq!(
-            next_catalog_page(r#"<https://elsewhere/v2/_catalog?last=a>; rel="next""#).as_deref(),
+            catalog(r#"<https://elsewhere/v2/_catalog?last=a>; rel="next""#)
+                .unwrap()
+                .as_deref(),
             Some("/v2/_catalog?last=a")
         );
+        // (no next page: the end of the catalog)
+        for end in [r#"</v2/_catalog?last=a>; rel="prev""#, ""] {
+            assert_eq!(catalog(end).unwrap(), None, "{end}");
+        }
+        // (a next page that cannot be asked is an error, not an end)
         for other in [
             r#"<https://elsewhere/v2/x/tags/list?last=a>; rel="next""#,
             r#"</v2/x/tags/list?last=a>; rel="next""#,
-            r#"</v2/_catalog?last=a>; rel="prev""#,
-            "",
+            r#"</v2/_catalog?last=a#x>; rel="next""#,
+            r#"</v2/_catalog?last=a b>; rel="next""#,
         ] {
-            assert_eq!(next_catalog_page(other), None, "{other}");
+            let err = catalog(other).unwrap_err();
+            assert!(err.to_string().contains("next page"), "{other}: {err}");
         }
     }
 
@@ -2933,10 +2935,14 @@ mod tests {
 
     #[test]
     fn test_auth_params_with_escapes() {
-        let p = parse_auth_params(r#"a="x\"y", b=z , c="1,2""#);
-        assert_eq!(p["a"], "x\"y");
-        assert_eq!(p["b"], "z");
-        assert_eq!(p["c"], "1,2");
+        let c = Challenge::parse(r#"Bearer scope="1,2", realm="x\"y", service=z , a=b"#).unwrap();
+        assert_eq!(
+            c,
+            Challenge::Bearer {
+                realm: "x\"y".into(),
+                service: Some("z".into())
+            }
+        );
     }
 
     #[test]
@@ -3966,12 +3972,8 @@ mod tests {
                     r#"{"name":"r","tags":["c","d"]}"#,
                 )
                     .into_response(),
-                // (a link to another repository is not followed)
-                _ => (
-                    [(header::LINK, "</v2/other/tags/list?n=2>; rel=\"next\"")],
-                    r#"{"name":"r","tags":["e"]}"#,
-                )
-                    .into_response(),
+                // (the last page: no link)
+                _ => r#"{"name":"r","tags":["e"]}"#.into_response(),
             }
         };
         let app = Router::new()
@@ -3984,6 +3986,30 @@ mod tests {
         let t = client.target(&reference(&host)).unwrap();
         let body = client.list_tags_raw(&t).await.unwrap();
         assert_eq!(parse_tags(&body).unwrap(), ["a", "b", "c", "d", "e"]);
+    }
+
+    /// A link to another repository is not followed, and is not the end of
+    /// the listing either: the tags would be cut short without a word.
+    #[tokio::test]
+    async fn test_a_link_to_another_repository_is_an_error_not_an_end() {
+        let app = Router::new()
+            .route("/v2/", get(|| async { AxStatus::OK }))
+            .route(
+                "/v2/r/tags/list",
+                get(|| async {
+                    (
+                        [(header::LINK, "</v2/other/tags/list?n=2>; rel=\"next\"")],
+                        r#"{"name":"r","tags":["a"]}"#,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = client_for(&host, true, true);
+        let t = client.target(&reference(&host)).unwrap();
+        let err = client.list_tags_raw(&t).await.unwrap_err();
+        assert!(err.to_string().contains("next page"), "{err}");
     }
 
     const REFERRERS_DIGEST: &str =
@@ -4082,15 +4108,16 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
-    /// A link to a page of another listing ends the listing: the registry
-    /// is never asked for it.
+    /// A link to a page of another listing is an error, not the end of the
+    /// listing: the registry is never asked for it.
     #[tokio::test]
     async fn test_a_link_to_another_listing_is_not_followed() {
         let (host, asked) = referrers_registry(|_| {
             index_page(Some("/v2/other/referrers/sha256:00?last=b"), &["a"])
         })
         .await;
-        assert_eq!(referrers_of(&host, 100).await.unwrap().unwrap(), ["a"]);
+        let err = referrers_of(&host, 100).await.unwrap_err();
+        assert!(err.to_string().contains("next page"), "{err}");
         assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
@@ -4459,19 +4486,22 @@ mod tests {
     #[test]
     fn test_the_next_page_of_a_listing_is_a_path_of_that_listing() {
         let link = |path: &str| format!("<{path}>; rel=\"next\"");
+        let list = "/v2/r/tags/list";
         assert_eq!(
-            next_page(&link("/v2/r/tags/list?last=b"), "/v2/r/tags/list").as_deref(),
+            next_page(&link("/v2/r/tags/list?last=b"), list)
+                .unwrap()
+                .as_deref(),
             Some("/v2/r/tags/list?last=b")
         );
         // (a link with a host: its path, asked of the registry)
         assert_eq!(
-            next_page(
-                &link("https://elsewhere/v2/r/tags/list?last=b"),
-                "/v2/r/tags/list"
-            )
-            .as_deref(),
+            next_page(&link("https://elsewhere/v2/r/tags/list?last=b"), list)
+                .unwrap()
+                .as_deref(),
             Some("/v2/r/tags/list?last=b")
         );
+        // (a next page that cannot be asked: an error, the listing is not
+        // taken as ended)
         for other in [
             "/v2/s/tags/list?last=b",
             "http://elsewhere/v2/s/tags/list?last=b",
@@ -4479,8 +4509,9 @@ mod tests {
             "https://elsewhere/v2/r/tags/list",
             "/v2/r/tags/list",
             "/v2/r/tags/list?a#b",
+            "/v2/r/tags/list?a b",
         ] {
-            assert_eq!(next_page(&link(other), "/v2/r/tags/list"), None, "{other}");
+            assert!(next_page(&link(other), list).is_err(), "{other}");
         }
     }
 

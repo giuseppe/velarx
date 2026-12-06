@@ -34,6 +34,7 @@ velarx-addr-core = { path = "../addr-core", optional = true }
 velarx-auth-core = { path = "../auth-core" }
 velarx-base = { path = "../base" }
 velarx-endpoint-core = { path = "../endpoint-core" }
+velarx-http-core = { path = "../http-core" }
 velarx-platform-core = { path = "../platform-core", optional = true }
 velarx-ref-core = { path = "../ref-core" }
 velarx-send-core = { path = "../send-core", optional = true }

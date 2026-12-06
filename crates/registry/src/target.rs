@@ -16,6 +16,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, warn};
+use velarx_http_core as http_core;
 use velarx_platform_core as plat;
 use velarx_types::digest::Digest;
 use velarx_types::{ImageError, ImageReference, ImageResult, OciManifest};
@@ -240,66 +241,41 @@ pub enum Challenge {
     },
 }
 
-/// Parse the parameters of a `WWW-Authenticate` challenge: `k="v", k=v`.
-/// Quoted values may contain commas (`scope="repository:a:pull,push"`).
-pub(crate) fn parse_auth_params(s: &str) -> std::collections::HashMap<String, String> {
-    let mut params = std::collections::HashMap::new();
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        while i < b.len() && (b[i] == b',' || b[i].is_ascii_whitespace()) {
-            i += 1;
-        }
-        let start = i;
-        while i < b.len() && b[i] != b'=' && b[i] != b',' {
-            i += 1;
-        }
-        if i >= b.len() || b[i] != b'=' {
-            continue;
-        }
-        let key = s[start..i].trim().to_ascii_lowercase();
-        i += 1;
-        let mut value = String::new();
-        if i < b.len() && b[i] == b'"' {
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                if b[i] == b'\\' && i + 1 < b.len() {
-                    i += 1;
-                }
-                value.push(b[i] as char);
-                i += 1;
-            }
-            i += 1;
-        } else {
-            let vstart = i;
-            while i < b.len() && b[i] != b',' {
-                i += 1;
-            }
-            value = s[vstart..i].trim().to_string();
-        }
-        params.insert(key, value);
+/// The value of the parameter `key` (in small letters) of a
+/// `WWW-Authenticate` challenge: `k="v", k=v`, quoted values may contain
+/// commas (`scope="repository:a:pull,push"`).
+fn auth_param(header: &str, from: usize, key: &str) -> Option<String> {
+    let h = header.as_bytes();
+    let p = http_core::find_param(h, from, key.as_bytes());
+    if !p.found {
+        return None;
     }
-    params
+    let mut value = Vec::new();
+    if p.quoted {
+        http_core::unquote(h, p.start, p.end, &mut value);
+    } else {
+        value.extend_from_slice(&h[p.start..p.end]);
+    }
+    Some(String::from_utf8_lossy(&value).into_owned())
 }
 
 impl Challenge {
     pub fn parse(header: &str) -> ImageResult<Challenge> {
-        let header = header.trim();
-        let (scheme, rest) = header.split_once(' ').unwrap_or((header, ""));
-        match scheme.to_ascii_lowercase().as_str() {
-            "basic" => Ok(Challenge::Basic),
-            "bearer" => {
-                let params = parse_auth_params(rest);
-                let realm = params.get("realm").cloned().ok_or_else(|| {
+        let head = http_core::challenge_head(header.as_bytes());
+        match head.scheme {
+            http_core::Scheme::Basic => Ok(Challenge::Basic),
+            http_core::Scheme::Bearer => {
+                let realm = auth_param(header, head.rest, "realm").ok_or_else(|| {
                     ImageError::Registry("Missing realm in WWW-Authenticate".into())
                 })?;
                 Ok(Challenge::Bearer {
                     realm,
-                    service: params.get("service").cloned(),
+                    service: auth_param(header, head.rest, "service"),
                 })
             }
-            other => Err(ImageError::Registry(format!(
-                "Unsupported authentication scheme `{other}`"
+            http_core::Scheme::Other => Err(ImageError::Registry(format!(
+                "Unsupported authentication scheme `{}`",
+                header[head.start..head.end].to_ascii_lowercase()
             ))),
         }
     }

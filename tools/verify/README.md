@@ -73,6 +73,7 @@ the `Spec.lean` of the crate.
 | `dns-core` | the DNS messages of the container name servers: a query any container sends is read without panic, replies are well formed | - | anything of the shell and the servers that use it |
 | `endpoint-core` | which registries a reference is fetched from (`select`, mirrors, blocked registries) | - | the reading of registries.conf |
 | `group-core` | the turns of a group fetch of the peer-to-peer provider: at most the peers, one search at a time, hedges, and when a group ends | - | that a group ends |
+| `http-core` | the decisions of the registry HTTP client on bytes from a stranger: the 24-byte frame header of a pull worker is read exactly as its layout says, a body is cut at the limit, the head and the last `realm`/`service` of a `WWW-Authenticate` challenge, and a `Link` header names only a path of the list being read | - | the shells (the loops and error messages) and which link of a header is taken |
 | `idmap-core` | the id mappings of a user namespace: the checks, the sets of ids and the `--userns=auto` layouts | - | anything of the shell (syntax of the options, the files) |
 | `inline-core` | the inline threshold: `holds_inline` holds exactly the files with content, all for -1, those of at most the threshold above 0 | - | that the callers ask it for every file they place |
 | `inline-model` | the inline threshold: which files a layer holds in its EROFS image and how the store answers by digest | the model itself (no Rust) | that the content of a digest is the file of that digest |
