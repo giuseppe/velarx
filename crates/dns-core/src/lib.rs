@@ -572,8 +572,11 @@ const TYPE_OPT: u16 = 41;
 /// QUERY (whose question ends at QUESTION_END), if it has one; the size of
 /// the answer the client takes: what it offered, at least 512 bytes, at
 /// most MAX (MAX is not less than 512).  Only the two bytes of the size of
-/// that record can change.  A query with answer or authority records, or
-/// whose additional records cannot be walked to the end, is left as it is.
+/// that record can change.  A query with answer or authority records (or
+/// with a header of fewer than 12 bytes) is left as it is.  Additional
+/// records that cannot be walked to the end are walked as far as they go:
+/// the EDNS records before the broken one are already lowered, and the size
+/// taken is that of the last of them.
 pub fn clamp_edns(query: &mut [u8], question_end: usize, max: u16) -> u16 {
     let mut takes = MIN_ANSWER;
     let (Some(an), Some(ns), Some(ar)) = (get16(query, 6), get16(query, 8), get16(query, 10))

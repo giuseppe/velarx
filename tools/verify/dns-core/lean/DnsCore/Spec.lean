@@ -686,7 +686,9 @@ limit of at least 512 bytes: no panic, no byte read or written outside the query
 it gives back is the query clamped (`ClampedFrom`): the size the client takes is from 512 to the
 limit, the length of the query, its header and its question are the same, and what changed is a 16-bit
 number that is lowered to at most the limit (the size that an EDNS record offers).  A query with
-answer or authority records, or with records that cannot be walked to the end, is left as it is.
+answer or authority records, or a header shorter than 12 bytes, is left as it is.  A query whose
+additional records cannot be walked to the end is walked as far as it goes: the EDNS records before the
+broken one are already lowered (nothing after it is), and the size taken is that of the last of them.
 
 The bytes that change are exactly the size fields of the EDNS records that the walk of the
 additional records meets (a record is found from the end of the question by its name, its 10 bytes

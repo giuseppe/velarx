@@ -25,7 +25,9 @@ def TailPost (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)) (
       ∀ x, GroupIs group.val s.val x → x ∈ res.gids.val) ∧
     (own_group = true → strict = false → ∀ e, entry = some e → e.name.1.val < e.name.2.val →
       ∀ x, ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x →
-        x ∈ res.gids.val)) ∧
+        x ∈ res.gids.val) ∧
+    (∀ (k : Nat) (s : alloc.vec.Vec Std.U8), ga.val[k]? = some s →
+      ∃ x, NamesGroup group.val s.val x)) ∧
   (∀ ref, r = core.result.Result.Err ref → GroupRefusal ref ∧
     (ref = Refusal.TooManyGroups → FullList group ga gid (fun x => own_group = true ∧
       strict = false ∧ ∃ e, entry = some e ∧ e.name.1.val < e.name.2.val ∧
@@ -89,7 +91,7 @@ theorem tail_spec (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U
   have state0 : GroupState (alloc.slice.Slice.into_vec y) (alloc.slice.Slice.into_vec y1) := by
     refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> simp [hv, hv1, small]
   step with add_groups_spec group ga _ _ short state0
-    as ⟨ o, gids2, seen2, st, extra, hext, hsrc, hrefs, hcompl, hover, hbad, hnog ⟩
+    as ⟨ o, gids2, seen2, st, extra, hext, hsrc, hrefs, hcompl, hover, hbad, hnog, hnamed ⟩
   unfold TailPost
   rw [hv] at hext
   have heads : gids2.val.head? = some gid := by
@@ -111,7 +113,7 @@ theorem tail_spec (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U
       · rw [if_yes hs]
         refine (WP.spec_ok _).mpr ⟨?_, by simp⟩
         intro res hres; cases hres
-        refine ⟨rfl, rfl, rfl, heads, st.1, st.2.1, st.2.2.1, ?_, ?_, ?_⟩
+        refine ⟨rfl, rfl, rfl, heads, st.1, st.2.1, st.2.2.1, ?_, ?_, ?_, hnamed rfl⟩
         · intro x hx
           rcases from_ga x hx with h | h
           · exact Or.inl h
@@ -126,7 +128,7 @@ theorem tail_spec (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U
         · rw [if_yes hb]
           refine (WP.spec_ok _).mpr ⟨?_, by simp⟩
           intro res hres; cases hres
-          refine ⟨rfl, rfl, rfl, ?_, st4.1, st4.2.1, st4.2.2.1, ?_, ?_, ?_⟩
+          refine ⟨rfl, rfl, rfl, ?_, st4.1, st4.2.1, st4.2.2.1, ?_, ?_, ?_, hnamed rfl⟩
           · rw [hext4, hext]; cases extra <;> simp
           · intro x hx
             rw [hext4] at hx
@@ -159,7 +161,7 @@ theorem tail_spec (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U
     · rw [if_no own]
       refine (WP.spec_ok _).mpr ⟨?_, by simp⟩
       intro res hres; cases hres
-      refine ⟨rfl, rfl, rfl, heads, st.1, st.2.1, st.2.2.1, ?_, ?_, ?_⟩
+      refine ⟨rfl, rfl, rfl, heads, st.1, st.2.1, st.2.2.1, ?_, ?_, ?_, hnamed rfl⟩
       · intro x hx
         rcases from_ga x hx with h | h
         · exact Or.inl h

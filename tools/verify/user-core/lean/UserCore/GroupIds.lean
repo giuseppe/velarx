@@ -111,7 +111,9 @@ theorem add_group_spec (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)
       (∀ w, r.1 = some (Refusal.BadGroupId w) → w = Group.Add i ∧
         ∃ s, ga.val[i.val]? = some s ∧ IsDigits s.val ∧ NoId ≤ Value s.val) ∧
       (∀ w, r.1 = some (Refusal.NoGroup w) → w = Group.Add i ∧
-        ∃ s, ga.val[i.val]? = some s ∧ ¬ IsDigits s.val ∧ NoGroupNamed group.val s.val) ⦄ := by
+        ∃ s, ga.val[i.val]? = some s ∧ ¬ IsDigits s.val ∧ NoGroupNamed group.val s.val) ∧
+      (∀ s : alloc.vec.Vec Std.U8, ga.val[i.val]? = some s → r.1 = none →
+        ∃ x, NamesGroup group.val s.val x) ⦄ := by
   unfold add_group
   -- the group at the place `i`
   step as ⟨ v, v_post ⟩
@@ -137,14 +139,18 @@ theorem add_group_spec (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)
     · rw [if_yes hb]
       refine (WP.spec_ok _).mpr ⟨st1, ?_, by simp, (fun s hs _ => complete s hs hb),
         (fun h => by cases h),
-        (fun w h => by cases h), (fun w h => by cases h)⟩
+        (fun w h => by cases h), (fun w h => by cases h),
+        (fun s hs _ => by
+          rw [at_i] at hs
+          cases hs
+          exact ⟨x, names⟩)⟩
       rcases grew with h | h
       · exact Or.inl h
       · exact Or.inr ⟨x, v, h, at_i, names⟩
     · rw [if_no hb]
       have hbf : b = false := by simpa using hb
       refine (WP.spec_ok _).mpr ⟨st1, ?_, ?_, (fun _ _ h => by cases h), ?_,
-        (fun w h => by cases h), (fun w h => by cases h)⟩
+        (fun w h => by cases h), (fun w h => by cases h), (fun _ _ h => by cases h)⟩
       · rcases grew with h | h
         · exact Or.inl h
         · exact Or.inr ⟨x, v, h, at_i, names⟩
@@ -154,7 +160,8 @@ theorem add_group_spec (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)
         exact ⟨x, hlen, hnot, v, at_i, names⟩
   · -- it is refused
     simp only []
-    refine (WP.spec_ok _).mpr ⟨state, Or.inl rfl, ?_, (fun _ _ h => by cases h), ?_, ?_, ?_⟩
+    refine (WP.spec_ok _).mpr ⟨state, Or.inl rfl, ?_, (fun _ _ h => by cases h), ?_, ?_, ?_,
+      (fun _ _ h => by cases h)⟩
     · intro ref href; cases href
       rcases err_post e rfl with h | h
       · exact Or.inr (Or.inl ⟨_, h⟩)
@@ -201,7 +208,9 @@ theorem add_groups_spec (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8
           w = Group.Add i ∧ ga.val[i.val]? = some s ∧ IsDigits s.val ∧ NoId ≤ Value s.val) ∧
         (∀ w, r.1 = some (Refusal.NoGroup w) → ∃ (i : Std.Usize) (s : alloc.vec.Vec Std.U8),
           w = Group.Add i ∧ ga.val[i.val]? = some s ∧ ¬ IsDigits s.val ∧
-            NoGroupNamed group.val s.val) ⦄ := by
+            NoGroupNamed group.val s.val) ∧
+        (r.1 = none → ∀ (k : Nat) (s : alloc.vec.Vec Std.U8), ga.val[k]? = some s →
+          ∃ x, NamesGroup group.val s.val x) ⦄ := by
   unfold add_groups add_groups_loop
   -- the loop goes through the groups in order, until the end or a refusal
   apply loop.spec_decr_nat
@@ -222,10 +231,12 @@ theorem add_groups_spec (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8
         w = Group.Add i ∧ ga.val[i.val]? = some s ∧ IsDigits s.val ∧ NoId ≤ Value s.val) ∧
       (∀ w, q.2.2.1 = some (Refusal.NoGroup w) → ∃ (i : Std.Usize) (s : alloc.vec.Vec Std.U8),
         w = Group.Add i ∧ ga.val[i.val]? = some s ∧ ¬ IsDigits s.val ∧
-          NoGroupNamed group.val s.val))
+          NoGroupNamed group.val s.val) ∧
+      (q.2.2.1 = none → ∀ (k : Nat) (s : alloc.vec.Vec Std.U8), k < q.2.2.2.val →
+        ga.val[k]? = some s → ∃ x, NamesGroup group.val s.val x))
   · rintro ⟨gids1, seen1, refusal1, i1⟩
-      ⟨h_le, st1, ⟨extra1, hext1, src1⟩, refs1, done1, over1, bad1, nog1⟩
-    simp only at h_le st1 hext1 src1 refs1 done1 over1 bad1 nog1 ⊢
+      ⟨h_le, st1, ⟨extra1, hext1, src1⟩, refs1, done1, over1, bad1, nog1, named1⟩
+    simp only at h_le st1 hext1 src1 refs1 done1 over1 bad1 nog1 named1 ⊢
     unfold add_groups_loop.body
     by_cases more : i1 < Slice.len ga
     · have lt : i1.val < ga.length := by scalar_tac
@@ -235,9 +246,9 @@ theorem add_groups_spec (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8
         have hnone : refusal1 = none := by cases refusal1 <;> simp_all
         simp only [core.option.Option.is_none, none_yet, ↓reduceIte]
         step with add_group_spec group ga i1 gids1 seen1 short lt st1
-          as ⟨ o, gids2, seen2, st2, grew, refused, completes, over, bad, nog ⟩
+          as ⟨ o, gids2, seen2, st2, grew, refused, completes, over, bad, nog, named ⟩
         step as ⟨ i2, i2_post ⟩
-        refine ⟨by omega, st2, ?_, refused, ?_, ?_, ?_, ?_, by omega⟩
+        refine ⟨by omega, st2, ?_, refused, ?_, ?_, ?_, ?_, ?_, by omega⟩
         · rcases grew with h | ⟨x, s, h, hs, hnames⟩
           · exact ⟨extra1, by rw [h, hext1], src1⟩
           · refine ⟨extra1 ++ [x], by rw [h, hext1]; simp, ?_⟩
@@ -263,21 +274,33 @@ theorem add_groups_spec (group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8
         · intro w h
           obtain ⟨hw, s, hs, hd⟩ := nog w h
           exact ⟨i1, s, hw, hs, hd⟩
+        · intro none2 k s hk hs
+          by_cases here : k = i1.val
+          · subst here
+            exact named s hs none2
+          · exact named1 hnone k s (by omega) hs
       · -- a refusal ends the loop
         simp only [core.option.Option.is_none, none_yet, Bool.false_eq_true, ↓reduceIte]
-        refine (WP.spec_ok _).mpr ⟨st1, extra1, hext1, src1, refs1, fun h => ?_, over1, bad1, nog1⟩
-        have h' : refusal1 = none := h
-        exact absurd (by rw [h']; rfl) none_yet
+        refine (WP.spec_ok _).mpr ⟨st1, extra1, hext1, src1, refs1, fun h => ?_, over1, bad1, nog1,
+          fun h => ?_⟩
+        · have h' : refusal1 = none := h
+          exact absurd (by rw [h']; rfl) none_yet
+        · have h' : refusal1 = none := h
+          exact absurd (by rw [h']; rfl) none_yet
     · -- the end of the list ends the loop
       simp only [more, ↓reduceIte]
-      refine (WP.spec_ok _).mpr ⟨st1, extra1, hext1, src1, refs1, ?_, over1, bad1, nog1⟩
-      intro none1 k s hs x hx
-      have none1' : refusal1 = none := none1
       have hlen : ga.val.length = ga.length := rfl
-      have hk : k < ga.val.length := (List.getElem?_eq_some_iff.mp hs).1
       have hge : ¬ i1.val < ga.length := by scalar_tac
-      exact done1 none1' k s (by omega) hs x hx
+      refine (WP.spec_ok _).mpr ⟨st1, extra1, hext1, src1, refs1, ?_, over1, bad1, nog1, ?_⟩
+      · intro none1 k s hs x hx
+        have none1' : refusal1 = none := none1
+        have hk : k < ga.val.length := (List.getElem?_eq_some_iff.mp hs).1
+        exact done1 none1' k s (by omega) hs x hx
+      · intro none1 k s hs
+        have none1' : refusal1 = none := none1
+        have hk : k < ga.val.length := (List.getElem?_eq_some_iff.mp hs).1
+        exact named1 none1' k s (by omega) hs
   · exact ⟨by simp, state, ⟨[], by simp, by simp⟩, by simp, by simp, (fun h => by cases h),
-      (fun w h => by cases h), (fun w h => by cases h)⟩
+      (fun w h => by cases h), (fun w h => by cases h), (fun h k s hk hs => absurd hk (by simp))⟩
 
 end UserCore

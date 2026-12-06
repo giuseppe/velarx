@@ -44,7 +44,9 @@ def ResolvePost (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec Std.U8)
     (gp = none → strict = false → ∀ e, TheEntryOf passwd.val n res.uid e →
       e.name.1.val < e.name.2.val →
       ∀ x, ListedIn group.val (List.slice e.name.1.val e.name.2.val passwd.val) x →
-        x ∈ res.gids.val)) ∧
+        x ∈ res.gids.val) ∧
+    (∀ (k : Nat) (s : alloc.vec.Vec Std.U8), ga.val[k]? = some s →
+      ∃ x, NamesGroup group.val s.val x)) ∧
   (¬ IsDigits n → ¬ (n = [] ∨ gp = some []) → ∀ nm : Slice Std.U8, nm.val = n →
     (passwd_find passwd (some nm) none = ok none ↔ r = core.result.Result.Err Refusal.NoUser)) ∧
   (∀ ref, r = core.result.Result.Err ref → (ref = Refusal.NoUser → ¬ IsDigits n) ∧
@@ -123,9 +125,9 @@ theorem post_of_tail (passwd group : Slice Std.U8) (ga : Slice (alloc.vec.Vec St
   · intro ref href
     exact Or.inr (Or.inr (Or.inr (errp ref href).1))
   · intro res hres
-    obtain ⟨hu, hg, hh, hhead, hnd, hlen, hall, hsrc, hca, hcb⟩ := okp res hres
+    obtain ⟨hu, hg, hh, hhead, hnd, hlen, hall, hsrc, hca, hcb, hadd_named⟩ := okp res hres
     refine ⟨notmal, by rw [hg]; exact hhead, hnd, hlen, by rw [hu]; exact hsmall.1,
-      by rw [hg]; exact hsmall.2, hall, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+      by rw [hg]; exact hsmall.2, hall, ?_, ?_, ?_, ?_, ?_, ?_, ?_, hadd_named⟩
     · intro dig
       obtain ⟨parsed, hfind⟩ := hdig dig
       refine ⟨by rw [hu]; exact parsed, ?_, ?_⟩

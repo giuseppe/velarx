@@ -45,6 +45,8 @@
 --     TheGroupsAreComplete             and each such group is there: the gid of the group part,
 -- every
 --                                      `group_add`, every group line that lists the user
+--     ABadGroupAddIsRefused            a `group_add` that names no gid (digits that are no id, a
+--                                      name no group line has) gives a refusal, never an answer
 --     TheRefusalsAreOnlyThese          every refusal has its reason: a number is never `NoUser`,
 --                                      `TooManyGroups` only with 65537 different gids of the user,
 --                                      `BadGroupId` and `NoGroup` only for a group that names none
@@ -57,10 +59,10 @@
 --     and `Option::from_residual` (the `?` on an option) and `Option::eq`; Lean itself.
 --
 --   Not claimed (the biggest gap first):
---     - that a group that names no gid is refused: a `group_add` that is digits too big for an id
---       or a name no group line has could be left out of an answer (`TheRefusalsAreOnlyThese` says
---       what a `BadGroupId` or `NoGroup` is for, not that it is answered; a bad group part cannot
---       be answered, it has no gid);
+--     - that a bad group PART (digits too big for an id, or a name no group line has) is refused:
+--       `TheRefusalsAreOnlyThese` says what a `BadGroupId` or `NoGroup` is for, not that it is
+--       answered (a bad group part cannot be answered, it has no gid); a bad `group_add` is
+--       refused (`ABadGroupAddIsRefused`);
 --     - which of `BadGroupId` and `NoGroup` is answered when a group is bad, and that
 --       `TooManyGroups` is answered, rather than some other refusal, when more than 65536 gids
 --       are asked for (an answer there is shown impossible, not what the refusal is);
@@ -441,5 +443,18 @@ def TheRefusalsOfTheUserString : Prop :=
 def TheEmptyUserIsZero : Prop :=
   ∀ passwd group user ga strict, user.val = [] → ∀ zero : Slice Std.U8, zero.val = [48#u8] →
     resolve passwd group user ga strict = resolve passwd group zero ga strict
+
+/-- **A `group_add` that names no gid is refused**: when one of the groups of `group_add` is digits
+that are no id (a number that is not below 4294967295) or a name that no group line of the file has,
+`resolve` answers a refusal (and no user): it never leaves that group out of an answer.  Which
+refusal it is (it may be another one that comes first: a user that is unknown, a group part that is
+bad, more gids than a process may have) is not said here; `TheRefusalsAreOnlyThese` says why each
+refusal is given.  This is the other side of `TheGroupsAreComplete`: that says every group that
+names a gid is in an answer, this that no answer is given while one does not. -/
+def ABadGroupAddIsRefused : Prop :=
+  ∀ passwd group user ga strict, Short passwd group →
+    (∃ (k : Nat) (s : alloc.vec.Vec Std.U8), ga.val[k]? = some s ∧
+      ¬ ∃ x, NamesGroup group.val s.val x) →
+    resolve passwd group user ga strict ⦃ r => ∃ ref, r = core.result.Result.Err ref ⦄
 
 end UserCore

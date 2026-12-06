@@ -190,7 +190,7 @@ theorem the_groups_are_complete : TheGroupsAreComplete := by
   intro passwd group user ga strict ⟨a, b⟩
   refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
   intro r post res hres
-  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hgpc, hga, hmem⟩ := post.2.2.2.1 res hres
+  obtain ⟨_, _, _, _, _, _, _, _, _, _, _, hgpc, hga, hmem, _⟩ := post.2.2.2.1 res hres
   exact ⟨hgpc, hga, hmem⟩
 
 /-- Proof of `TheRefusalsAreOnlyThese`. -/
@@ -242,5 +242,17 @@ theorem the_empty_user_is_zero : TheEmptyUserIsZero := by
     Slice.ext _ _ (by simp [hzero, Std.Array.to_slice])
   rw [e, ez]
   simp [to_zero, lift]
+
+/-- Proof of `ABadGroupAddIsRefused`: when `resolve` answers a user, every group of `group_add` names
+a gid (the loop over them refuses at the first that does not). -/
+theorem a_bad_group_add_is_refused : ABadGroupAddIsRefused := by
+  intro passwd group user ga strict ⟨a, b⟩ ⟨k, s, hk, bad⟩
+  refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
+  intro r post
+  cases r with
+  | Ok res =>
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, hadd⟩ := post.2.2.2.1 res rfl
+    exact absurd (hadd k s hk) bad
+  | Err ref => exact ⟨ref, rfl⟩
 
 end UserCore
