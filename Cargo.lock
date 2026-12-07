@@ -5450,6 +5450,7 @@ dependencies = [
  "landlock",
  "libc",
  "rustix",
+ "rustls",
  "seccompiler",
  "serde",
  "serde_json",

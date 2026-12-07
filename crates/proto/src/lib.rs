@@ -76,6 +76,8 @@ pub mod size;
 pub mod stream;
 pub mod system;
 pub mod time;
+#[cfg(feature = "tls")]
+pub mod tls;
 pub mod transfer;
 pub mod wait;
 pub mod workload;

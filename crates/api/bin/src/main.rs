@@ -243,7 +243,7 @@ fn main() -> anyhow::Result<()> {
     // TLS of the TCP listeners; the files are read before the confinement
     let tls = match (&config.api.tls_cert, &config.api.tls_key) {
         (Some(cert), Some(key)) => Some(
-            velarx_api::tls::server_config(cert, key, config.api.tls_client_ca.as_deref())
+            velarx_proto::tls::server_config(cert, key, config.api.tls_client_ca.as_deref())
                 .map_err(|e| anyhow::anyhow!("TLS: {e}"))?,
         ),
         (None, None) if config.api.tls_client_ca.is_none() => None,

@@ -21,7 +21,7 @@ doctest = false
 
 [dependencies]
 velarx-limit-core = { path = "../limit-core" }
-velarx-proto = { path = "../proto" }
+velarx-proto = { path = "../proto", features = ["tls"] }
 # the words of the refusals of Docker's formats
 velarx-base = { path = "../base" }
 # podman's and Docker's documents of the engine's records

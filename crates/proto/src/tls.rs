@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! TLS 1.3 for the TCP listeners, as podman's `system service` has it
-//! (`--tls-cert`, `--tls-key`, `--tls-client-ca`): the server's certificate
-//! chain and key, and, with a client CA, only clients whose certificate that
-//! CA signed.  The files are PEM and are read before the process confines
-//! itself.
+//! TLS 1.3 for the TCP listeners of the frontends: the REST API (podman's
+//! `system service`: `--tls-cert`, `--tls-key`, `--tls-client-ca`) and the
+//! streaming server of the CRI (CRI-O's `stream_enable_tls`,
+//! `stream_tls_cert`, `stream_tls_key`, `stream_tls_ca`).  The server's
+//! certificate chain and key, and, with a client CA, only clients whose
+//! certificate that CA signed.  The files are PEM and are read before the
+//! process confines itself.
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -11,7 +13,7 @@ use rustls::server::WebPkiClientVerifier;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The configuration of the TLS listeners.  Clients that send no certificate
+/// The configuration of a TLS listener.  Clients that send no certificate
 /// are refused when `client_ca` is given.
 pub fn server_config(
     cert: &Path,
@@ -47,7 +49,7 @@ pub fn server_config(
     let mut config = builder
         .with_single_cert(chain, key)
         .map_err(|e| format!("{}: {e}", cert.display()))?;
-    // (the API is HTTP/1: the upgrades of attach and exec)
+    // (the servers speak HTTP/1: the upgrades of attach, exec and streams)
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
