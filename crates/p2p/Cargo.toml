@@ -94,6 +94,8 @@ hex.workspace = true
 
 [dev-dependencies]
 velarx-db = { path = "../db" }
+# (the corpus tests of the fuzz targets)
+velarx-base = { path = "../base", features = ["fuzz-testing"] }
 # the log capture of the tests of the DNS answers (velarx_wire::logcapture)
 velarx-wire = { path = "../wire", features = ["test-support"] }
 velarx-registry = { path = "../registry", features = ["engine"] }

@@ -64,6 +64,8 @@ velarx-base = { path = "../base" }
 tonic-build = { version = "0.12", default-features = false, features = ["prost"] }
 
 [dev-dependencies]
+# (the corpus tests of the fuzz targets)
+velarx-base = { path = "../base", features = ["fuzz-testing"] }
 tempfile.workspace = true
 # a client of the gRPC server, over HTTP/2
 h2 = "0.4"

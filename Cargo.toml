@@ -246,6 +246,8 @@ hyper-util.workspace = true
 velarx-storage = { path = "crates/storage", features = ["test-support"] }
 velarx-netkernel = { path = "crates/netkernel", features = ["test-support"] }
 velarx-db = { path = "crates/db", features = ["test-support"] }
+# (the corpus tests of the fuzz targets)
+velarx-base = { path = "crates/base", features = ["fuzz-testing"] }
 # (the test-only driver with image volumes: a monitor started with what the
 # engine asked of a driver)
 velarx-graph = { path = "crates/graph", features = ["conformance"] }

@@ -4762,6 +4762,7 @@ name = "velarx-base"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rand 0.8.8",
  "rustix",
  "serde",
  "tempfile",
@@ -5311,6 +5312,7 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
+ "velarx-base",
  "velarx-path",
 ]
 
@@ -5796,10 +5798,10 @@ name = "velarx-ttrpc"
 version = "0.1.0"
 dependencies = [
  "prost 0.13.5",
- "rand 0.8.8",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "velarx-base",
  "velarx-ttrpc-core",
 ]
 

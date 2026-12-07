@@ -20,6 +20,10 @@ name = "velarx_base"
 path = "src/lib.rs"
 doctest = false
 
+[features]
+# the corpus and mutation tests of the fuzz targets (`testing::fuzz`)
+fuzz-testing = ["dep:rand"]
+
 [dependencies]
 rustix = { workspace = true, features = ["fs", "process", "net", "pipe", "thread", "time", "event", "mount", "rand"] }
 thiserror.workspace = true
@@ -28,6 +32,7 @@ velarx-manifest-core = { path = "../manifest-core" }
 velarx-proto = { path = "../proto", default-features = false }
 velarx-ref-core = { path = "../ref-core" }
 libc.workspace = true
+rand = { workspace = true, optional = true }
 velarx-sys = { path = "../sys" }
 serde = { workspace = true, features = ["derive"] }
 

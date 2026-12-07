@@ -502,3 +502,152 @@ mod tests {
         });
     }
 }
+
+/// The tests of the fuzz targets of a package (`fuzz/`) that run in
+/// `cargo test`, without a fuzzer: the corpora replayed, and mutations of
+/// the seeds.  A target is `run(name, input) -> false` for a name that is
+/// not one of the targets.
+#[cfg(feature = "fuzz-testing")]
+pub mod fuzz {
+    use rand::{Rng, SeedableRng};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::path::{Path, PathBuf};
+
+    /// How `mutations_of_the_seeds` changes the seeds of a package.
+    pub struct Mutations<'a> {
+        /// The generator is seeded: a failure happens again.
+        pub seed: u64,
+        /// The bytes that are worth trying in a place.
+        pub interesting: &'a [u8],
+        /// Also splice in a piece of another seed.
+        pub splice_seeds: bool,
+        /// The targets that do slow work in a run: a tenth of the mutations.
+        pub slow: &'a [&'a str],
+    }
+
+    /// The files of the corpus of `target` under `root`, with their bytes,
+    /// by name.
+    pub fn corpus(root: &Path, target: &str) -> Vec<(PathBuf, Vec<u8>)> {
+        let dir = root.join(target);
+        let mut out: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_file())
+            .map(|p| {
+                let data = std::fs::read(&p).unwrap();
+                (p, data)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Every target has a seed and runs on an empty input; a name that is
+    /// none does not.
+    pub fn every_target_has_seeds(
+        root: &Path,
+        targets: &[&str],
+        run: impl Fn(&str, &[u8]) -> bool,
+    ) {
+        for t in targets {
+            assert!(!corpus(root, t).is_empty(), "no seed for {t}");
+            assert!(run(t, b""), "{t} is not a target");
+        }
+        assert!(!run("nope", b""));
+    }
+
+    /// Every file of every corpus goes through its target, which must not
+    /// panic.
+    pub fn the_corpora_replay(root: &Path, targets: &[&str], run: impl Fn(&str, &[u8]) -> bool) {
+        for t in targets {
+            for (path, data) in corpus(root, t) {
+                let r = catch_unwind(AssertUnwindSafe(|| run(t, &data)));
+                assert!(r.is_ok(), "{t} panics on {}", path.display());
+            }
+        }
+    }
+
+    /// Every file of every corpus, cut at each of a few lengths too.
+    pub fn the_corpora_replay_whole_and_cut(
+        root: &Path,
+        targets: &[&str],
+        run: impl Fn(&str, &[u8]) -> bool,
+    ) {
+        for t in targets {
+            for (path, data) in corpus(root, t) {
+                for cut in (0..=data.len()).step_by(1.max(data.len() / 64)) {
+                    let piece = &data[..cut];
+                    let r = catch_unwind(AssertUnwindSafe(|| run(t, piece)));
+                    assert!(r.is_ok(), "{t} panics on {} cut at {cut}", path.display());
+                }
+            }
+        }
+    }
+
+    /// Mutations of the seeds: bytes changed, cut, inserted, a piece of the
+    /// input repeated or another seed's spliced in.  FUZZ_ITERATIONS
+    /// changes how many per target.
+    pub fn mutations_of_the_seeds(
+        root: &Path,
+        targets: &[&str],
+        run: impl Fn(&str, &[u8]) -> bool,
+        how: &Mutations<'_>,
+    ) {
+        let n: usize = std::env::var("FUZZ_ITERATIONS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1500);
+        for (k, t) in targets.iter().enumerate() {
+            let seeds: Vec<Vec<u8>> = corpus(root, t).into_iter().map(|(_, d)| d).collect();
+            let mut rng = rand::rngs::StdRng::seed_from_u64(how.seed + k as u64);
+            let rounds = if how.slow.contains(t) { n / 10 } else { n };
+            for i in 0..rounds {
+                let mut d = seeds[i % seeds.len()].clone();
+                for _ in 0..rng.gen_range(1..6) {
+                    let len = d.len();
+                    match rng.gen_range(0..if how.splice_seeds { 6 } else { 5 }) {
+                        0 if len > 0 => {
+                            let at = rng.gen_range(0..len);
+                            d[at] = rng.gen();
+                        }
+                        1 if len > 0 => d.truncate(rng.gen_range(0..len)),
+                        2 => {
+                            let at = rng.gen_range(0..=len);
+                            d.insert(at, rng.gen());
+                        }
+                        3 if len > 0 => {
+                            let at = rng.gen_range(0..len);
+                            d[at] = *how
+                                .interesting
+                                .get(rng.gen_range(0..how.interesting.len()))
+                                .unwrap_or(&0);
+                        }
+                        4 if len > 1 => {
+                            let a = rng.gen_range(0..len);
+                            let b = rng.gen_range(a..len.min(a + 64) + 1);
+                            let piece = d[a..b.min(len)].to_vec();
+                            let at = rng.gen_range(0..=d.len());
+                            d.splice(at..at, piece);
+                        }
+                        _ if how.splice_seeds => {
+                            let other = &seeds[rng.gen_range(0..seeds.len())];
+                            if !other.is_empty() {
+                                let a = rng.gen_range(0..other.len());
+                                let at = rng.gen_range(0..=d.len());
+                                d.splice(at..at, other[a..].iter().take(128).copied());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let r = catch_unwind(AssertUnwindSafe(|| run(t, &d)));
+                assert!(
+                    r.is_ok(),
+                    "{t} panics on mutation {i}: {}",
+                    std::str::from_utf8(&d).map_or_else(|_| format!("{d:?}"), |s| format!("{s:?}"))
+                );
+            }
+        }
+    }
+}

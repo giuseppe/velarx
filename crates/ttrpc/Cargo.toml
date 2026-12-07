@@ -30,7 +30,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "time", "io-util", "macros", "test-util"] }
-rand.workspace = true
+# (the corpus tests of the fuzz targets)
+velarx-base = { path = "../base", features = ["fuzz-testing"] }
 
 [lints]
 workspace = true

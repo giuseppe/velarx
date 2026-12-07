@@ -39,6 +39,8 @@ reqwest.workspace = true
 yaml-rust2.workspace = true
 
 [dev-dependencies]
+# (the corpus tests of the fuzz targets)
+velarx-base = { path = "../base", features = ["fuzz-testing"] }
 rand.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }

@@ -30,6 +30,8 @@ velarx-path = { path = "../path" }
 serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
+# (the corpus tests of the fuzz targets)
+velarx-base = { path = "../base", features = ["fuzz-testing"] }
 rand.workspace = true
 serde_json.workspace = true
 
