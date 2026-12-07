@@ -692,8 +692,8 @@ async fn the_pieces_of_a_big_file_are_in_the_table() {
             .entries
             .retain(|e| e.entry_type != TocEntryType::Chunk);
         assert_eq!(
-            crate::layer::reproduce::stream_size(&done.toc, &done.tarsplit).unwrap(),
-            crate::layer::reproduce::stream_size(&without, &done.tarsplit).unwrap()
+            crate::layer::reproduce::stream_size(&done.toc, done.tarsplit.clone()).unwrap(),
+            crate::layer::reproduce::stream_size(&without, done.tarsplit.clone()).unwrap()
         );
         // (the objects of the files the origin handed over are known at the
         // commit)

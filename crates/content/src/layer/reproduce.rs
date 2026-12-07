@@ -70,11 +70,11 @@ fn content_error(e: io::Error, name: &str, key: &str) -> io::Error {
 
 /// The size of the uncompressed tar stream of a layer: what its table of
 /// contents or its compressed tar-split says.
-pub fn stream_size(toc: &Toc, tarsplit_z: &[u8]) -> io::Result<u64> {
+pub fn stream_size(toc: &Toc, tarsplit_z: impl AsRef<[u8]> + Send + 'static) -> io::Result<u64> {
     if toc.is_canonical() {
         canonical::stream_size(&toc.entries)
     } else {
-        tarsplit_stream_size(tarsplit_z.to_vec())
+        tarsplit_stream_size(tarsplit_z)
     }
 }
 
@@ -178,7 +178,7 @@ impl StoredLayer {
     /// The size of the uncompressed stream, from the tar-split alone (from
     /// the table of contents of a canonical layer).
     pub fn stream_size(&self) -> io::Result<u64> {
-        stream_size(&self.toc, &self.tarsplit)
+        stream_size(&self.toc, self.tarsplit.clone())
     }
 
     /// Whether the stream is the canonical tar of the table of contents.
@@ -271,7 +271,7 @@ mod tests {
             .read_to_end(&mut got)
             .unwrap();
         assert_eq!(got, tar);
-        assert_eq!(stream_size(&toc, &[]).unwrap(), tar.len() as u64);
+        assert_eq!(stream_size(&toc, [] as [u8; 0]).unwrap(), tar.len() as u64);
         canonical::validate_tar(&tar[..]).unwrap();
 
         // a diff id that is not the tar's is found at the end of the stream

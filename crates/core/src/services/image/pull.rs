@@ -1781,14 +1781,19 @@ impl ImageService {
 
         debug!("Files committed after {:?}", start.elapsed());
         let sealed = self.layers_sealed_now();
-        let commits = done_layers
-            .values()
-            .filter(|d| !d.lazy)
-            .map(|d| {
-                layer_commit(d, registry_ref.as_deref())
-                    .map(|c| super::storage::with_image(c, &made, &inlining, sealed))
-            })
-            .collect::<ImageResult<Vec<velarx_db::LayerCommit>>>()?;
+        // (the size of the tar of each layer is read from its tar-split:
+        // the layers at once, not one after the other on this thread)
+        let to_commit: Vec<&LayerDone> = done_layers.values().filter(|d| !d.lazy).collect();
+        let commits = {
+            use rayon::prelude::*;
+            to_commit
+                .par_iter()
+                .map(|d| {
+                    layer_commit(d, registry_ref.as_deref())
+                        .map(|c| super::storage::with_image(c, &made, &inlining, sealed))
+                })
+                .collect::<ImageResult<Vec<velarx_db::LayerCommit>>>()?
+        };
         debug!("Rows prepared after {:?}", start.elapsed());
         let image = ImageRecord {
             id: image_id.clone(),
