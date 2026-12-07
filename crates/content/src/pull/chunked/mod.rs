@@ -1296,7 +1296,10 @@ fn take_in(
         false => Content::Here(DigestWriter::new(alg)),
     });
     let mut from = Read::take(FromStart { file: &file, at: 0 }, size + 1);
-    if let Some(verity) = super::commit::measure(&file, alg) {
+    if let Some(verity) =
+        to.no_verity()
+            .measure(&file, std::os::unix::fs::MetadataExt::dev(&meta), alg)
+    {
         let path = to.link_temp(&file)?;
         let size = match &mut hash {
             Some(h) => io::copy(&mut from, h)?,

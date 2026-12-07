@@ -95,6 +95,8 @@ pub struct Session {
     /// was read): the commit stores a file only with that content, once the
     /// job is gone (a file no replay read is read for its hash)
     by_content: Mutex<HashMap<String, Option<String>>>,
+    /// The file systems of the files taken in that have no fs-verity
+    no_verity: super::commit::NoVerity,
 }
 
 /// Copy what `from` knows of `key` to `to`.
@@ -169,7 +171,13 @@ impl Session {
             parent: std::sync::OnceLock::new(),
             by_verity: Mutex::new(HashMap::new()),
             by_content: Mutex::new(HashMap::new()),
+            no_verity: Default::default(),
         }))
+    }
+
+    /// The file systems that answered that they have no fs-verity.
+    pub(crate) fn no_verity(&self) -> &super::commit::NoVerity {
+        &self.no_verity
     }
 
     /// The directories the temporary files of the session are in.

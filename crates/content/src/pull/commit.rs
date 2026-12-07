@@ -79,6 +79,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 use tracing::{debug, warn};
+use velarx_base::sync::Locked;
 use velarx_commit_core::{
     keep, plan, verdict, Claim, Dig, Facts, Held, Named, Plan, Proof, Seen, Verdict, Why,
 };
@@ -588,10 +589,49 @@ fn present(held: &dyn StoreHas, verity: &str, size: u64) -> io::Result<Held> {
 pub(super) fn measure(file: &File, alg: Algorithm) -> Option<String> {
     measure_file(file)
         .ok()
+        .and_then(|m| canonical_measure(file, alg, m))
+}
+
+fn canonical_measure(
+    file: &File,
+    alg: Algorithm,
+    m: velarx_storage::FsVerityMeasurement,
+) -> Option<String> {
+    Some(m)
         .filter(|m| m.algorithm == FsVerityHashAlgorithm::of(alg))
         .filter(|_| velarx_storage::canonical_digest(file, alg))
         .and_then(|m| m.object())
         .map(|o| o.to_string())
+}
+
+/// The file systems (by device) that answered, to the measure of a file, that
+/// they have no fs-verity: they are not asked again for each file of a pull
+/// (a call that fails for all of them is one of the dozens of system calls
+/// a file costs).
+#[derive(Default)]
+pub struct NoVerity(std::sync::Mutex<Vec<u64>>);
+
+impl NoVerity {
+    /// Whether the file system `dev` said it has no fs-verity.
+    pub fn lacks(&self, dev: u64) -> bool {
+        self.0.locked().contains(&dev)
+    }
+
+    /// `measure` for a file of the device `dev`: no call for a file system
+    /// that has none, and the first answer that says so is remembered.
+    pub fn measure(&self, file: &File, dev: u64, alg: Algorithm) -> Option<String> {
+        if self.lacks(dev) {
+            return None;
+        }
+        match measure_file(file) {
+            Ok(m) => canonical_measure(file, alg, m),
+            Err(velarx_storage::FsVerityError::NotSupported) => {
+                self.0.locked().push(dev);
+                None
+            }
+            Err(_) => None,
+        }
+    }
 }
 
 /// How many copies of files this process holds open at once, for all its
@@ -714,9 +754,18 @@ fn prepare_files(
     let same_fs = rustix::fs::fstat(dir)
         .map(|st| st.st_dev == store_dev)
         .unwrap_or(false);
+    let no_verity = NoVerity::default();
     wants
         .par_iter()
-        .map(|want| prepare_one(dir, want, (store, held), verity, (same_fs, copies)))
+        .map(|want| {
+            prepare_one(
+                dir,
+                want,
+                (store, held),
+                verity,
+                (same_fs, copies, &no_verity),
+            )
+        })
         .collect()
 }
 
@@ -939,7 +988,7 @@ fn prepare_one(
     want: &Want,
     (store, held): (&FileStore, &dyn StoreHas),
     verity: Option<&FsVerityManager>,
-    (same_fs, copies): (bool, &CopyBudget),
+    (same_fs, copies, no_verity): (bool, &CopyBudget, &NoVerity),
 ) -> io::Result<Prepared> {
     let rel = want.rel.as_str();
     let alg = want.alg;
@@ -1028,11 +1077,15 @@ fn prepare_one(
     // what a producer wrote is not believed: the kernel measures its
     // fs-verity digest (enabled here where the producer did not, on a file
     // with no other name)
-    let mut measured = measure(&file, alg);
-    if measured.is_none() {
+    let dev = meta.dev();
+    let mut measured = no_verity.measure(&file, dev, alg);
+    // (a file system that has none is not asked to enable it, unless the
+    // store requires it: that is an error to say)
+    if measured.is_none() && !(no_verity.lacks(dev) && !required) {
         if let Some(m) = &manager {
-            match m.enable_file(&file, Path::new(rel)) {
-                Ok(()) => measured = measure(&file, alg),
+            // (the mode is made read-only below, once)
+            match m.enable_file_keeping_mode(&file, Path::new(rel)) {
+                Ok(()) => measured = no_verity.measure(&file, dev, alg),
                 Err(e @ velarx_storage::FsVerityError::AlgorithmUnavailable(_)) => {
                     return Err(storage_error(store, e.to_string()));
                 }
