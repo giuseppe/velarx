@@ -113,6 +113,10 @@ pub struct Unnamed {
     /// digest (none: the writer names the file by what it wrote), and the
     /// hash of what was written in order so far
     content: Option<(Option<Digest>, std::sync::Mutex<InOrder>)>,
+    /// Where the data written ends (a file is as long as that, or longer
+    /// when `set_len` made it): its length is asked for only when this is
+    /// not its size.
+    reach: std::sync::atomic::AtomicU64,
 }
 
 /// The hash of the bytes of a file written from its start, while the
@@ -154,6 +158,7 @@ impl Unnamed {
             file,
             size,
             content: None,
+            reach: Default::default(),
         })
     }
 
@@ -175,6 +180,7 @@ impl Unnamed {
             file: File::from(fd).into(),
             size,
             content: None,
+            reach: Default::default(),
         })
     }
 
@@ -213,7 +219,9 @@ impl Unnamed {
                 return Err(StageError::BadChunk { offset });
             }
         }
-        write_holes(&self.file, offset, data)?;
+        let end = write_holes(&self.file, offset, data)?;
+        self.reach
+            .fetch_max(end, std::sync::atomic::Ordering::Relaxed);
         if let Some((_, order)) = &self.content {
             let mut order = order.locked();
             if !order.broken && order.next == offset {
@@ -275,7 +283,7 @@ impl Unnamed {
         // (the length is made only where the writes left it short, a file
         // that ends in a hole: a `ftruncate` is a transaction of the file
         // system, the most a file costs to stage)
-        if self.file.metadata()?.len() != self.size {
+        if self.length_is_not_size()? {
             self.file.set_len(self.size)?;
         }
         let hashed = self.content.take().map(|(want, order)| {
@@ -334,12 +342,18 @@ impl Unnamed {
         Ok(file)
     }
 
+    /// Whether the file is not as long as it is to be.
+    fn length_is_not_size(&self) -> io::Result<bool> {
+        let reach = self.reach.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(reach != self.size && self.file.metadata()?.len() != self.size)
+    }
+
     /// The file is complete and is handed over as it is: the engine that
     /// is given it reads it and knows it by what it read.  The content
     /// digest the table gives ([`Unnamed::expect_content`]) is checked here,
     /// as [`Unnamed::sealed`] does: the engine checks the name.
     pub fn handed(mut self) -> Result<File, StageError> {
-        if self.file.metadata()?.len() != self.size {
+        if self.length_is_not_size()? {
             self.file.set_len(self.size)?;
         }
         if let Some((Some(want), order)) = self.content.take() {
@@ -391,7 +405,9 @@ const HOLE: u64 = 4096;
 
 /// Write `data` at `offset` of the new file `file`, but its blocks of zeros:
 /// a hole costs no disk and reads as zeros.
-fn write_holes(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
+/// The end of the last data it wrote.
+fn write_holes(file: &File, offset: u64, data: &[u8]) -> io::Result<u64> {
+    let mut end_of_data = 0;
     let mut at = 0usize;
     // (the start of the run of blocks with data being gathered)
     let mut run: Option<usize> = None;
@@ -402,6 +418,7 @@ fn write_holes(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
         match (zeros, run) {
             (true, Some(start)) => {
                 file.write_all_at(&data[start..at], offset + start as u64)?;
+                end_of_data = end_of_data.max(offset + at as u64);
                 run = None;
             }
             (false, None) => run = Some(at),
@@ -411,8 +428,9 @@ fn write_holes(file: &File, offset: u64, data: &[u8]) -> io::Result<()> {
     }
     if let Some(start) = run {
         file.write_all_at(&data[start..], offset + start as u64)?;
+        end_of_data = end_of_data.max(offset + data.len() as u64);
     }
-    Ok(())
+    Ok(end_of_data)
 }
 
 /// Give the file `file` the name `name` in `dir` with `linkat`, never
