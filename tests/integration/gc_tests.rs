@@ -8,7 +8,7 @@ use std::sync::Arc;
 use velarx_config::StorePaths;
 use velarx_content::pull::holds;
 use velarx_core::services::{GcOptions, GcService};
-use velarx_db::{Database, RecordState};
+use velarx_db::Database;
 use velarx_storage::StorageLock;
 
 fn gc(e: &Env) -> GcService {
@@ -510,7 +510,6 @@ async fn the_layers_of_a_container_are_never_released() {
         name: Some("kept".into()),
         image_id: pulled.id.clone(),
         config: "{}".into(),
-        state: RecordState::Created,
         created_at: "now".into(),
         ..Default::default()
     })

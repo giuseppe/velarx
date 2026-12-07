@@ -1000,10 +1000,8 @@ mod tests {
             id: "img".into(),
             manifest_digest: Digest::of(Algorithm::Sha256, b"manifest"),
             config_digest: Digest::of(Algorithm::Sha256, b"config"),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: String::new(),
-            is_lazy: false,
+            ..Default::default()
         }
     }
 

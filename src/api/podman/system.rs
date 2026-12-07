@@ -1300,7 +1300,7 @@ mod df_tests {
             manifest: String::new(),
             config: String::new(),
             created_at: String::new(),
-            is_lazy: false,
+            ..Default::default()
         };
         let mut d = Df {
             containers: Vec::new(),

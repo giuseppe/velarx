@@ -305,7 +305,7 @@ mod tests {
     use super::*;
     use crate::daemon::{build_services, Role};
     use velarx_config::Config;
-    use velarx_db::{ContainerRecord, RecordState};
+    use velarx_db::RecordState;
     use WaitCondition as W;
 
     async fn state_in(dir: &std::path::Path) -> Arc<AppState> {
@@ -338,43 +338,19 @@ mod tests {
         exit: Option<(i32, &str)>,
         config: &str,
     ) {
-        if state.db.get_image("i").await.is_err() {
-            state
-                .db
-                .insert_image(&velarx_db::ImageRecord {
-                    id: "i".into(),
-                    manifest_digest: velarx_types::digest::Digest::of(
-                        velarx_types::digest::Algorithm::Sha256,
-                        b"m",
-                    ),
-                    config_digest: velarx_types::digest::Digest::of(
-                        velarx_types::digest::Algorithm::Sha256,
-                        b"c",
-                    ),
-                    manifest: "{}".into(),
-                    config: "{}".into(),
-                    created_at: "2026-01-01T00:00:00Z".into(),
-                    is_lazy: false,
-                })
-                .await
-                .unwrap();
-        }
-        state
-            .db
-            .insert_container(&ContainerRecord {
-                id: id.into(),
+        velarx_db::testing::insert_container(
+            &state.db,
+            &velarx_db::ContainerRecord {
                 name: Some(format!("n-{id}")),
-                image_id: "i".into(),
                 config: config.into(),
                 state: st,
-                pid: None,
-                created_at: "2026-01-01T00:00:00Z".into(),
                 started_at: exit.map(|_| "2026-01-01T00:00:01Z".into()),
                 finished_at: exit.map(|(_, at)| at.into()),
                 exit_code: exit.map(|(code, _)| code),
-            })
-            .await
-            .unwrap();
+                ..velarx_db::testing::container(id, "i")
+            },
+        )
+        .await;
     }
 
     /// The wait of `conditions` started; `then` runs once it is armed.

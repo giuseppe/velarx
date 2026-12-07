@@ -862,9 +862,8 @@ mod tests {
             manifest_digest: digest_of(1),
             config_digest: digest_of(2),
             manifest: r#"{"layers":[{"digest":"sha256:0303030303030303030303030303030303030303030303030303030303030303"}]}"#.into(),
-            config: "{}".into(),
             created_at: "2024-01-01T00:00:00Z".into(),
-            is_lazy: false,
+..Default::default()
         };
         db.insert_image(&rec).await.unwrap();
         let key = velarx_db::LayerKey::Whole(digest_of(3));
@@ -1155,7 +1154,7 @@ mod tests {
             manifest: String::new(),
             config: String::new(),
             created_at: created.into(),
-            is_lazy: false,
+            ..Default::default()
         };
         let l = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let images = vec![

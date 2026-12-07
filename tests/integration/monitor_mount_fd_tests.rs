@@ -1001,10 +1001,8 @@ fn a_container_starts_from_what_the_engine_asked_of_the_driver() {
                 velarx_types::digest::Algorithm::Sha256,
                 b"config",
             ),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: String::new(),
-            is_lazy: false,
+            ..Default::default()
         };
         fn mount_ask<'a>(
             image: &'a velarx_db::ImageRecord,

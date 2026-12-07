@@ -87,6 +87,16 @@ pub(super) struct PlanGroup {
     pub(super) bytes: u64,
 }
 
+/// The record of a lazy pull as the store keeps it once complete: made now,
+/// and no longer lazy.
+fn committed(image: ImageRecord) -> ImageRecord {
+    ImageRecord {
+        created_at: chrono::Utc::now().to_rfc3339(),
+        is_lazy: false,
+        ..image
+    }
+}
+
 impl ImageService {
     /// The startup profile of the image of the pull `id` from the sources
     /// that have one: at most `max` digests of files, empty when nobody has
@@ -729,12 +739,7 @@ impl ImageService {
         let Some(pull) = area.pull(&read.id)? else {
             return Ok(());
         };
-        let image = pull.image_record();
-        let image = ImageRecord {
-            created_at: chrono::Utc::now().to_rfc3339(),
-            is_lazy: false,
-            ..image
-        };
+        let image = committed(pull.image_record());
         let tags: Vec<ImageTag> = pull
             .tags
             .iter()
@@ -1086,6 +1091,21 @@ impl LazyFileFetcher for ImageService {
 
 #[cfg(test)]
 mod tests {
+    /// A pull that completes is not lazy any more, whatever the staged
+    /// record said.
+    #[test]
+    fn a_committed_lazy_pull_is_no_longer_lazy() {
+        let staged = ImageRecord {
+            is_lazy: true,
+            created_at: "then".into(),
+            ..velarx_db::testing::image("i")
+        };
+        let image = committed(staged.clone());
+        assert!(!image.is_lazy);
+        assert_ne!(image.created_at, "then");
+        assert_eq!(image.manifest_digest, staged.manifest_digest);
+    }
+
     use super::*;
     use velarx_content::fetcher::fetch::Urgency;
 

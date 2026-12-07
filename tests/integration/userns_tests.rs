@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use tempfile::TempDir;
 use velarx_config::UserNamespaceConfig;
-use velarx_db::{ContainerRecord, Database, ImageRecord, RecordState};
+use velarx_db::{ContainerRecord, Database, ImageRecord};
 use velarx_runtime::container::ContainerConfig;
 use velarx_runtime::userns::{DaemonIds, UserNamespaceManager, UsernsRequest};
 use velarx_types::digest::{Algorithm, Digest};
@@ -90,20 +90,16 @@ impl Fixture {
                 id: image.clone(),
                 manifest_digest: Digest::of(Algorithm::Sha256, id.as_bytes()),
                 config_digest: Digest::of(Algorithm::Sha256, b"cfg"),
-                manifest: "{}".into(),
-                config: "{}".into(),
                 created_at: "2024-01-01T00:00:00Z".into(),
-                is_lazy: false,
+                ..Default::default()
             })
             .await
             .unwrap();
         self.db
             .insert_container(&ContainerRecord {
                 id: id.into(),
-                name: None,
                 image_id: image,
                 config,
-                state: RecordState::Created,
                 created_at: "2024-01-01T00:00:00Z".into(),
                 ..Default::default()
             })

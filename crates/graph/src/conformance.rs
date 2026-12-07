@@ -652,7 +652,7 @@ fn image(id: &str, layers: &[&Stored]) -> ImageRecord {
         manifest,
         config,
         created_at: String::new(),
-        is_lazy: false,
+        ..Default::default()
     }
 }
 

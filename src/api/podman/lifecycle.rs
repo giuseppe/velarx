@@ -1060,10 +1060,8 @@ mod tests {
     fn a_corrupt_configuration_is_an_error() {
         let rec = ContainerRecord {
             id: "c1".into(),
-            name: None,
             image_id: String::new(),
             config: "{not json".into(),
-            state: RecordState::Created,
             ..Default::default()
         };
         let e = config_of(&rec).unwrap_err();
@@ -1098,7 +1096,6 @@ mod tests {
             id: "c1".into(),
             name: Some("web".into()),
             image_id: String::new(),
-            config: String::new(),
             state: RecordState::Running,
             ..Default::default()
         };

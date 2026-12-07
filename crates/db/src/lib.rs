@@ -14,6 +14,8 @@ mod schema;
 mod staged;
 mod stores;
 pub mod sync;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 pub mod volatile;
 pub mod volumes;
 
@@ -3280,6 +3282,7 @@ pub fn image_tags(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::image;
     use velarx_types::digest::Algorithm;
 
     /// The files of a table are checked against the store many at a time:
@@ -3632,18 +3635,6 @@ mod tests {
             .unwrap()
     }
 
-    fn image(id: &str) -> ImageRecord {
-        ImageRecord {
-            id: id.into(),
-            manifest_digest: Digest::of(Algorithm::Sha256, id.as_bytes()),
-            config_digest: Digest::of(Algorithm::Sha256, b"c"),
-            manifest: "{}".into(),
-            config: "{}".into(),
-            created_at: "now".into(),
-            is_lazy: false,
-        }
-    }
-
     /// Wait for the next change, a failure when none comes (the bound is
     /// for a hung test, not a measure).
     async fn next_commit(watch: &mut ChangeWatch) {
@@ -3806,10 +3797,8 @@ mod tests {
             id: "img".into(),
             manifest_digest: m_digest(),
             config_digest: Digest::of(Algorithm::Sha256, b"c"),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3842,10 +3831,8 @@ mod tests {
             id: sha512.hex(),
             manifest_digest: sha512,
             config_digest: Digest::of(Algorithm::Sha512, b"config"),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3880,10 +3867,8 @@ mod tests {
             id: "img".into(),
             manifest_digest: m_digest(),
             config_digest: Digest::of(Algorithm::Sha256, b"c"),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3895,7 +3880,6 @@ mod tests {
             name: Some("c1".into()),
             image_id: "img".into(),
             config: "{}".into(),
-            state: RecordState::Created,
             created_at: "now".into(),
             ..Default::default()
         })
@@ -3925,10 +3909,8 @@ mod tests {
             id: "img".into(),
             manifest_digest: m_digest(),
             config_digest: Digest::of(Algorithm::Sha256, b"c"),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -3937,7 +3919,6 @@ mod tests {
             name: Some(id.into()),
             image_id: "img".into(),
             config: r#"{"selinux":{"level":"s0:c1,c2"}}"#.into(),
-            state: RecordState::Created,
             created_at: "now".into(),
             ..Default::default()
         };
@@ -3970,10 +3951,9 @@ mod tests {
             id: "img".into(),
             manifest_digest: m,
             config_digest: Digest::of(Algorithm::Sha256, b"c"),
-            manifest: "{}".into(),
             config: r#"{"os": "linux", "architecture": "arm64"}"#.into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4034,10 +4014,8 @@ mod tests {
                 id: id.into(),
                 manifest_digest: Digest::of(Algorithm::Sha256, format!("m{id}").as_bytes()),
                 config_digest: Digest::of(Algorithm::Sha256, format!("c{id}").as_bytes()),
-                manifest: "{}".into(),
-                config: "{}".into(),
                 created_at: "now".into(),
-                is_lazy: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4107,10 +4085,8 @@ mod tests {
                 id: id.into(),
                 manifest_digest: Digest::of(Algorithm::Sha256, format!("m{id}").as_bytes()),
                 config_digest: Digest::of(Algorithm::Sha256, format!("c{id}").as_bytes()),
-                manifest: "{}".into(),
-                config: "{}".into(),
                 created_at: "now".into(),
-                is_lazy: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4160,10 +4136,8 @@ mod tests {
             id: "img".into(),
             manifest_digest: m_digest(),
             config_digest: Digest::of(Algorithm::Sha256, b"c"),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4221,7 +4195,7 @@ mod tests {
     #[tokio::test]
     async fn the_indexes_that_list_no_image_are_forgotten() {
         let db = Database::open_in_memory().await.unwrap();
-        let image = record("a");
+        let image = image("a");
         db.insert_image(&image).await.unwrap();
         let sha = |s: &str| Digest::of(Algorithm::Sha256, s.as_bytes());
         let lists = |d: &Digest| format!(r#"{{"manifests":[{{"digest":"{d}"}}]}}"#);
@@ -4248,7 +4222,7 @@ mod tests {
     async fn the_metadata_of_an_image_is_found_by_its_digests() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(&dir.path().join("db.sqlite")).await.unwrap();
-        let image = record("s");
+        let image = image("s");
         db.insert_image(&ImageRecord {
             manifest: "manifest s".into(),
             config: "config s".into(),
@@ -4427,18 +4401,6 @@ mod tests {
         assert!(!db.layers_sealed(&[key]).await.unwrap());
     }
 
-    fn record(id: &str) -> ImageRecord {
-        ImageRecord {
-            id: id.into(),
-            manifest_digest: Digest::of(Algorithm::Sha256, format!("m{id}").as_bytes()),
-            config_digest: Digest::of(Algorithm::Sha256, format!("c{id}").as_bytes()),
-            manifest: "{}".into(),
-            config: "{}".into(),
-            created_at: "2026-01-01T00:00:00Z".into(),
-            is_lazy: false,
-        }
-    }
-
     /// The files of the database in `dir` (the notice file of the changes
     /// is not SQLite's).
     fn files(dir: &Path) -> Vec<String> {
@@ -4476,7 +4438,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db.sqlite");
         let db = Database::open(&path).await.unwrap();
-        db.insert_image(&record("aaa")).await.unwrap();
+        db.insert_image(&image("aaa")).await.unwrap();
         assert!(db.wal_size() > 0);
         let clone = db.clone();
         db.close().await.unwrap();
@@ -4500,7 +4462,7 @@ mod tests {
         let path = dir.path().join("db.sqlite");
         let first = Database::open(&path).await.unwrap();
         let second = Database::open(&path).await.unwrap();
-        first.insert_image(&record("aaa")).await.unwrap();
+        first.insert_image(&image("aaa")).await.unwrap();
         first.close().await.unwrap();
         assert!(first.wal_size() > 0);
         assert!(files(dir.path()).contains(&"db.sqlite-shm".to_string()));
@@ -4517,7 +4479,7 @@ mod tests {
             return;
         };
         let db = Database::open(&path).await.unwrap();
-        db.insert_image(&record("bbb")).await.unwrap();
+        db.insert_image(&image("bbb")).await.unwrap();
         println!("held");
         std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new()).unwrap();
         // (this one ends as a command does: through `exit`)
@@ -4552,7 +4514,7 @@ mod tests {
         let path = dir.path().join("db.sqlite");
         let db = Database::open(&path).await.unwrap();
         let mut holder = hold(&path);
-        db.insert_image(&record("aaa")).await.unwrap();
+        db.insert_image(&image("aaa")).await.unwrap();
         // this one closes first: the other holds the store, so the files stay
         // (and the close does not wait for it)
         db.close().await.unwrap();

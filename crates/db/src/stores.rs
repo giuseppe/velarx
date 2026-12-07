@@ -606,26 +606,9 @@ fn columns_of(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<Vec<
 mod tests {
     use super::*;
     use crate::layer_files;
+    use crate::testing::image;
     use crate::ImageTag;
     use crate::InlinedFile;
-
-    fn image(id: &str) -> ImageRecord {
-        ImageRecord {
-            id: id.into(),
-            manifest_digest: Digest::of(
-                velarx_types::digest::Algorithm::Sha256,
-                format!("m{id}").as_bytes(),
-            ),
-            config_digest: Digest::of(
-                velarx_types::digest::Algorithm::Sha256,
-                format!("c{id}").as_bytes(),
-            ),
-            manifest: "{}".into(),
-            config: "{}".into(),
-            created_at: "2026-01-01T00:00:00Z".into(),
-            is_lazy: false,
-        }
-    }
 
     /// What the layer rows say of themselves, asked in batches that do not
     /// read the table of contents: only the layers of this store, with

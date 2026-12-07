@@ -834,10 +834,8 @@ mod tests {
             config_digest: velarx_types::digest::Digest::empty(
                 velarx_types::digest::Algorithm::Sha256,
             ),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: String::new(),
-            is_lazy: false,
+            ..Default::default()
         };
         db.insert_image(&image).await.unwrap();
         drop(create);

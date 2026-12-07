@@ -1636,10 +1636,8 @@ mod driver_tests {
                 velarx_types::digest::Algorithm::Sha256,
                 b"c",
             ),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1648,7 +1646,6 @@ mod driver_tests {
             name: Some("c1".into()),
             image_id: "img".into(),
             config: "{}".into(),
-            state: velarx_db::RecordState::Created,
             created_at: "now".into(),
             ..Default::default()
         })

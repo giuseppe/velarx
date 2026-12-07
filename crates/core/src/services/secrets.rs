@@ -641,7 +641,6 @@ impl SecretStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use velarx_db::RecordState;
 
     async fn store() -> (SecretStore, tempfile::TempDir) {
         let d = tempfile::tempdir().unwrap();
@@ -774,34 +773,8 @@ mod tests {
             .create("sec", CreateSecretOptions::default(), b"x")
             .await
             .unwrap();
-        s.db.insert_image(&velarx_db::ImageRecord {
-            id: "i".into(),
-            manifest_digest: velarx_types::digest::Digest::of(
-                velarx_types::digest::Algorithm::Sha256,
-                b"m",
-            ),
-            config_digest: velarx_types::digest::Digest::of(
-                velarx_types::digest::Algorithm::Sha256,
-                b"c",
-            ),
-            manifest: "{}".into(),
-            config: "{}".into(),
-            created_at: "2026-01-01T00:00:00Z".into(),
-            is_lazy: false,
-        })
-        .await
-        .unwrap();
-        s.db.insert_container(&velarx_db::ContainerRecord {
-            id: "c1".into(),
-            name: None,
-            image_id: "i".into(),
-            config: "{}".into(),
-            state: RecordState::Created,
-            created_at: "2026-01-01T00:00:00Z".into(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        velarx_db::testing::insert_container(&s.db, &velarx_db::testing::container("c1", "i"))
+            .await;
         s.mark_use(&id, "c1").await.unwrap();
         assert!(matches!(
             s.remove("sec").await,

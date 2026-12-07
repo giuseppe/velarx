@@ -763,35 +763,16 @@ mod tests {
         let db = velarx_db::Database::open(dir.path().join("db.sqlite"))
             .await
             .unwrap();
-        db.insert_image(&velarx_db::ImageRecord {
-            id: "i".into(),
-            manifest_digest: velarx_types::digest::Digest::of(
-                velarx_types::digest::Algorithm::Sha256,
-                b"m",
-            ),
-            config_digest: velarx_types::digest::Digest::of(
-                velarx_types::digest::Algorithm::Sha256,
-                b"c",
-            ),
-            manifest: "{}".into(),
-            config: "{}".into(),
-            created_at: "now".into(),
-            is_lazy: false,
-        })
-        .await
-        .unwrap();
-        db.insert_container(&ContainerRecord {
-            id: "c1".into(),
-            name: Some("c1".into()),
-            image_id: "i".into(),
-            config: "{}".into(),
-            state: RecordState::Stopped,
-            created_at: "now".into(),
-            exit_code: Some(1),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+        velarx_db::testing::insert_container(
+            &db,
+            &velarx_db::ContainerRecord {
+                name: Some("c1".into()),
+                state: RecordState::Stopped,
+                exit_code: Some(1),
+                ..velarx_db::testing::container("c1", "i")
+            },
+        )
+        .await;
         (dir, db)
     }
 

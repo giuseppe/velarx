@@ -880,9 +880,8 @@ mod tests {
             manifest_digest: digest,
             config_digest: digest,
             manifest,
-            config: "{}".into(),
             created_at: String::new(),
-            is_lazy: false,
+            ..Default::default()
         };
         let tags: Vec<ImageTag> = names
             .iter()
@@ -1246,9 +1245,8 @@ mod tests {
             manifest_digest: digest,
             config_digest: digest,
             manifest,
-            config: "{}".into(),
             created_at: String::new(),
-            is_lazy: false,
+            ..Default::default()
         }
     }
 

@@ -381,7 +381,7 @@ CREATE INDEX IF NOT EXISTS idx_containers_image ON containers(image_id);
 "#;
 
 use serde::{Deserialize, Serialize};
-use velarx_types::digest::Digest;
+use velarx_types::digest::{Algorithm, Digest};
 pub use velarx_types::LayerKey;
 
 /// The pulls of one manifest, as `Database::signed_pulls` gives them.
@@ -405,6 +405,23 @@ pub struct ImageRecord {
     /// The image is one that is being pulled (`staging/lazy`), not an image of
     /// the store: never read from the database, whose images are complete.
     pub is_lazy: bool,
+}
+
+/// An image with empty objects for a manifest and a configuration: the
+/// record of a test, which names the fields it is about.
+impl Default for ImageRecord {
+    fn default() -> Self {
+        let empty = Digest::of(Algorithm::Sha256, b"");
+        Self {
+            id: String::new(),
+            manifest_digest: empty,
+            config_digest: empty,
+            manifest: "{}".into(),
+            config: "{}".into(),
+            created_at: String::new(),
+            is_lazy: false,
+        }
+    }
 }
 
 impl ImageRecord {
@@ -893,7 +910,6 @@ mod tests {
         let db = Database::open_in_memory().await.unwrap();
         db.insert_container(&ContainerRecord {
             id: "c1".into(),
-            name: None,
             image_id: "img".into(),
             config: "{}".into(),
             state: Created,

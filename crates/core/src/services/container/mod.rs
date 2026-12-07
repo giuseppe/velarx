@@ -1509,7 +1509,6 @@ mod tests {
     fn a_stored_configuration_that_does_not_parse_is_an_error() {
         let rec = |config: &str| ContainerRecord {
             id: "c".into(),
-            name: None,
             image_id: "i".into(),
             config: config.into(),
             state: RecordState::Running,

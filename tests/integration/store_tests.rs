@@ -53,10 +53,8 @@ async fn an_id_taken_by_another_manifest_does_not_block_a_pull() {
         id: bare[..12].to_string(),
         manifest_digest: sha(b"squatter"),
         config_digest: sha(b"squatter-config"),
-        manifest: "{}".into(),
-        config: "{}".into(),
         created_at: "2026-01-01T00:00:00Z".into(),
-        is_lazy: false,
+        ..Default::default()
     };
     e.db.insert_image(&squatter).await.unwrap();
 
@@ -185,10 +183,8 @@ fn record(id: &str, manifest: &str, config: &str) -> velarx_db::ImageRecord {
         id: id.to_string(),
         manifest_digest: format!("sha256:{manifest}").parse().unwrap(),
         config_digest: format!("sha256:{config}").parse().unwrap(),
-        manifest: "{}".into(),
-        config: "{}".into(),
         created_at: "2026-01-01T00:00:00Z".into(),
-        is_lazy: false,
+        ..Default::default()
     }
 }
 

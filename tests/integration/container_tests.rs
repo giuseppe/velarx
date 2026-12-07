@@ -224,10 +224,8 @@ impl WithRuntime {
             id: "img".into(),
             manifest_digest: digest(1),
             config_digest: digest(2),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "2024-01-01T00:00:00Z".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -710,8 +708,7 @@ async fn test_a_create_without_its_image_follows_the_store_program() {
         manifest: manifest.into(),
         config: r#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]},"config":{"Cmd":["/bin/true"]}}"#.into(),
         created_at: "2024-01-01T00:00:00Z".into(),
-        is_lazy: false,
-    })
+..Default::default()})
     .await
     .unwrap();
     start_record();

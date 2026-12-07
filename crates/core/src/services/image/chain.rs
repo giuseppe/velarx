@@ -778,7 +778,7 @@ mod tests {
                 manifest,
                 config,
                 created_at: String::new(),
-                is_lazy: false,
+                ..Default::default()
             },
             layers: vec![LayerRecord {
                 stream_size: Some(0),
@@ -1222,7 +1222,7 @@ mod tests {
                 manifest,
                 config,
                 created_at: String::new(),
-                is_lazy: false,
+                ..Default::default()
             },
             layers: vec![LayerRecord {
                 stream_size: Some(0),

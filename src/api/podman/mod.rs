@@ -234,8 +234,7 @@ async fn notice_to_events(
 pub(crate) mod test_store {
     use crate::api::AppState;
     use std::sync::Arc;
-    use velarx_db::{ContainerRecord, ImageRecord, RecordState};
-    use velarx_types::digest::{Algorithm, Digest};
+    use velarx_db::{ContainerRecord, ImageRecord};
 
     /// The state of a daemon on a store in `dir` (no daemon runs).
     pub(crate) async fn state_in(dir: &std::path::Path) -> Arc<AppState> {
@@ -257,13 +256,8 @@ pub(crate) mod test_store {
     /// The image `id`, of no layers, named `localhost/<id>:latest`.
     pub(crate) async fn image(state: &AppState, id: &str) -> ImageRecord {
         let rec = ImageRecord {
-            id: id.into(),
-            manifest_digest: Digest::of(Algorithm::Sha256, format!("m{id}").as_bytes()),
-            config_digest: Digest::of(Algorithm::Sha256, format!("c{id}").as_bytes()),
             manifest: r#"{"layers":[]}"#.into(),
-            config: "{}".into(),
-            created_at: "2026-01-01T00:00:00Z".into(),
-            is_lazy: false,
+            ..velarx_db::testing::image(id)
         };
         state.db.insert_image(&rec).await.unwrap();
         state
@@ -287,7 +281,6 @@ pub(crate) mod test_store {
                 name: Some(format!("n-{id}")),
                 image_id: image.into(),
                 config: config.into(),
-                state: RecordState::Created,
                 created_at: "2026-01-01T00:00:00Z".into(),
                 ..Default::default()
             })

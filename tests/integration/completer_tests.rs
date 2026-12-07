@@ -562,7 +562,6 @@ async fn the_cancel_of_a_pull_is_asked_and_marked_under_the_store_lock() {
         name: Some("c1".into()),
         image_id: pulled.id.clone(),
         config: "{}".into(),
-        state: velarx_db::RecordState::Created,
         created_at: "now".into(),
         ..Default::default()
     })

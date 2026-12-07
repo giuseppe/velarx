@@ -28,10 +28,8 @@ async fn create_test_image(db: &Database) -> String {
         id: image_id.clone(),
         manifest_digest: digest_of(0xa),
         config_digest: digest_of(0xb),
-        manifest: "{}".to_string(),
-        config: "{}".to_string(),
         created_at: "2024-01-01T00:00:00Z".to_string(),
-        is_lazy: false,
+        ..Default::default()
     };
     db.insert_image(&record).await.unwrap();
     image_id
@@ -49,7 +47,6 @@ async fn test_container_crud() {
         name: Some("test-container".to_string()),
         image_id,
         config: "{}".to_string(),
-        state: RecordState::Created,
         created_at: "2024-01-01T00:00:00Z".to_string(),
         ..Default::default()
     };
@@ -100,7 +97,6 @@ async fn the_dependents_and_the_levels_are_recorded_with_the_containers() {
         name: Some(name.to_string()),
         image_id: image_id.clone(),
         config: config.to_string(),
-        state: RecordState::Created,
         created_at: "2024-01-01T00:00:00Z".to_string(),
         ..Default::default()
     };
@@ -221,10 +217,8 @@ async fn the_pulls_of_an_image_are_recorded_with_it() {
             id: "i".into(),
             manifest_digest: manifest,
             config_digest: digest_of(8),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         },
         image_layers: Vec::new(),
         tags: vec![ImageTag {
@@ -298,7 +292,6 @@ async fn test_container_rename() {
         name: Some("old-name".to_string()),
         image_id,
         config: "{}".to_string(),
-        state: RecordState::Created,
         created_at: "2024-01-01T00:00:00Z".to_string(),
         ..Default::default()
     };
@@ -325,10 +318,8 @@ async fn test_image_crud() {
         id: "img123".to_string(),
         manifest_digest: digest_of(0xa),
         config_digest: digest_of(0xb),
-        manifest: "{}".to_string(),
-        config: "{}".to_string(),
         created_at: "2024-01-01T00:00:00Z".to_string(),
-        is_lazy: false,
+        ..Default::default()
     };
 
     db.insert_image(&record).await.unwrap();
@@ -353,10 +344,8 @@ async fn test_layer_operations() {
         id: "img-for-layer".to_string(),
         manifest_digest: digest_of(0xc),
         config_digest: digest_of(0xb),
-        manifest: "{}".to_string(),
-        config: "{}".to_string(),
         created_at: "2024-01-01T00:00:00Z".to_string(),
-        is_lazy: false,
+        ..Default::default()
     };
     db.insert_image(&image).await.unwrap();
 
@@ -663,7 +652,6 @@ async fn test_a_change_of_a_container_wakes_the_watcher_of_another_connection() 
         name: Some("one".to_string()),
         image_id,
         config: "{}".to_string(),
-        state: RecordState::Created,
         created_at: "2024-01-01T00:00:00Z".to_string(),
         ..Default::default()
     };
@@ -707,10 +695,8 @@ async fn test_a_watch_made_before_a_change_sees_it_whenever_it_is_read() {
     let mut watch = db.watch_changes().unwrap();
     let record = ContainerRecord {
         id: "c2".to_string(),
-        name: None,
         image_id,
         config: "{}".to_string(),
-        state: RecordState::Created,
         created_at: "2024-01-01T00:00:00Z".to_string(),
         ..Default::default()
     };
@@ -775,10 +761,8 @@ async fn test_a_layer_is_found_by_its_key_only() {
             id: "i".into(),
             manifest_digest: digest_of(9),
             config_digest: digest_of(8),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         },
         image_layers: Vec::new(),
         tags: Vec::new(),
@@ -910,10 +894,8 @@ async fn the_container_counts_of_all_images_are_those_of_each() {
             id: id.to_string(),
             manifest_digest: digest_of(1 + n as u8),
             config_digest: digest_of(5 + n as u8),
-            manifest: "{}".to_string(),
-            config: "{}".to_string(),
             created_at: "2024-01-01T00:00:00Z".to_string(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1000,7 +982,6 @@ fn named_record(id: &str, name: &str, image_id: &str) -> ContainerRecord {
         name: Some(name.into()),
         image_id: image_id.into(),
         config: "{}".into(),
-        state: RecordState::Created,
         created_at: "2024-01-01T00:00:00Z".into(),
         ..Default::default()
     }

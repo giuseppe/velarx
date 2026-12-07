@@ -5422,45 +5422,19 @@ mod tests {
 
     /// A container record "c1" named `leased` (of an image "i").
     async fn insert_leased(state: &AppState) {
-        state
-            .db
-            .insert_image(&velarx_db::ImageRecord {
-                id: "i".into(),
-                manifest_digest: velarx_types::digest::Digest::of(
-                    velarx_types::digest::Algorithm::Sha256,
-                    b"m",
-                ),
-                config_digest: velarx_types::digest::Digest::of(
-                    velarx_types::digest::Algorithm::Sha256,
-                    b"c",
-                ),
-                manifest: "{}".into(),
-                config: "{}".into(),
-                created_at: "2026-01-01T00:00:00Z".into(),
-                is_lazy: false,
-            })
-            .await
-            .unwrap();
-        state
-            .db
-            .insert_container(&velarx_db::ContainerRecord {
-                id: "c1".into(),
+        velarx_db::testing::insert_container(
+            &state.db,
+            &velarx_db::ContainerRecord {
                 name: Some("leased".into()),
-                image_id: "i".into(),
                 config: serde_json::to_string(&velarx_runtime::container::ContainerConfig {
                     id: "c1".into(),
                     ..Default::default()
                 })
                 .unwrap(),
-                state: RecordState::Created,
-                pid: None,
-                created_at: "2026-01-01T00:00:00Z".into(),
-                started_at: None,
-                finished_at: None,
-                exit_code: None,
-            })
-            .await
-            .unwrap();
+                ..velarx_db::testing::container("c1", "i")
+            },
+        )
+        .await;
     }
 
     /// The leases of the pauses survive a database that cannot be read: at
@@ -6870,45 +6844,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_in(dir.path()).await;
         let state = engine.state.clone();
-        state
-            .db
-            .insert_image(&velarx_db::ImageRecord {
-                id: "i".into(),
-                manifest_digest: velarx_types::digest::Digest::of(
-                    velarx_types::digest::Algorithm::Sha256,
-                    b"m",
-                ),
-                config_digest: velarx_types::digest::Digest::of(
-                    velarx_types::digest::Algorithm::Sha256,
-                    b"c",
-                ),
-                manifest: "{}".into(),
-                config: "{}".into(),
-                created_at: "2026-01-01T00:00:00Z".into(),
-                is_lazy: false,
-            })
-            .await
-            .unwrap();
-        state
-            .db
-            .insert_container(&velarx_db::ContainerRecord {
-                id: "c1".into(),
+        velarx_db::testing::insert_container(
+            &state.db,
+            &velarx_db::ContainerRecord {
                 name: Some("waited".into()),
-                image_id: "i".into(),
                 config: serde_json::to_string(&velarx_runtime::container::ContainerConfig {
                     id: "c1".into(),
                     ..Default::default()
                 })
                 .unwrap(),
-                state: RecordState::Created,
-                pid: None,
-                created_at: "2026-01-01T00:00:00Z".into(),
-                started_at: None,
-                finished_at: None,
-                exit_code: None,
-            })
-            .await
-            .unwrap();
+                ..velarx_db::testing::container("c1", "i")
+            },
+        )
+        .await;
         #[derive(serde::Serialize, Debug)]
         struct Parameters {
             name: &'static str,

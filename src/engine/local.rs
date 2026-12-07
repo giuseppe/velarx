@@ -266,37 +266,17 @@ mod tests {
     fn container_of(local: &Local, id: &str, state: RecordState, config: String) {
         let db = &local.state.db;
         local.rt.block_on(async {
-            if db.get_image("i").await.is_err() {
-                db.insert_image(&velarx_db::ImageRecord {
-                    id: "i".into(),
-                    manifest_digest: velarx_types::digest::Digest::of(
-                        velarx_types::digest::Algorithm::Sha256,
-                        b"m",
-                    ),
-                    config_digest: velarx_types::digest::Digest::of(
-                        velarx_types::digest::Algorithm::Sha256,
-                        b"c",
-                    ),
-                    manifest: "{}".into(),
-                    config: "{}".into(),
-                    created_at: "2026-01-01T00:00:00Z".into(),
-                    is_lazy: false,
-                })
-                .await
-                .unwrap();
-            }
-            db.insert_container(&velarx_db::ContainerRecord {
-                id: id.into(),
-                name: Some(id.into()),
-                image_id: "i".into(),
-                config,
-                state,
-                created_at: "2026-01-01T00:00:00Z".into(),
-                started_at: Some("2026-01-01T00:00:01Z".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
+            velarx_db::testing::insert_container(
+                db,
+                &velarx_db::ContainerRecord {
+                    name: Some(id.into()),
+                    config,
+                    state,
+                    started_at: Some("2026-01-01T00:00:01Z".into()),
+                    ..velarx_db::testing::container(id, "i")
+                },
+            )
+            .await;
         });
     }
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use velarx_core::services::{CheckService, ImageService};
 use velarx_core::storage_driver::Pool;
-use velarx_db::{ContainerRecord, RecordState};
+use velarx_db::ContainerRecord;
 use velarx_fuse::composefs as cfs;
 use velarx_proto::system::{CheckAction, CheckReport, CheckSpec};
 use velarx_storage::StorageLock;
@@ -124,7 +124,6 @@ async fn add_container(e: &Env, image: &str) {
         name: Some("user".into()),
         image_id: image.into(),
         config: "{}".into(),
-        state: RecordState::Created,
         created_at: "2024-01-01T00:00:00Z".into(),
         ..Default::default()
     })

@@ -2555,10 +2555,8 @@ mod stored_tests {
                 id: id.clone(),
                 manifest_digest: digest("m"),
                 config_digest: digest("c"),
-                manifest: "{}".into(),
-                config: "{}".into(),
                 created_at: "2024-01-01T00:00:00Z".into(),
-                is_lazy: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2589,10 +2587,8 @@ mod stored_tests {
                 id: id.into(),
                 manifest_digest: digest(id),
                 config_digest: digest("c"),
-                manifest: "{}".into(),
-                config: "{}".into(),
                 created_at: "2024-01-01T00:00:00Z".into(),
-                is_lazy: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2679,7 +2675,6 @@ mod stored_tests {
                 name: Some("c1".into()),
                 image_id: id.clone(),
                 config: "{}".into(),
-                state: velarx_db::RecordState::Created,
                 created_at: "now".into(),
                 ..Default::default()
             })
@@ -2728,10 +2723,9 @@ mod stored_tests {
                 id: id.clone(),
                 manifest_digest: digest("m"),
                 config_digest: digest("c"),
-                manifest: "{}".into(),
                 config,
                 created_at: "2024-01-01T00:00:00Z".into(),
-                is_lazy: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -2790,10 +2784,8 @@ mod stored_tests {
                 id: id.clone(),
                 manifest_digest: digest("m"),
                 config_digest: digest("c"),
-                manifest: "{}".into(),
-                config: "{}".into(),
                 created_at: "2024-01-01T00:00:00Z".into(),
-                is_lazy: false,
+                ..Default::default()
             })
             .await
             .unwrap();

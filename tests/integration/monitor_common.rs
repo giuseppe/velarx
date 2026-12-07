@@ -264,10 +264,8 @@ impl StoreFx {
                 id: id.into(),
                 manifest_digest: digest('a'),
                 config_digest: digest('b'),
-                manifest: "{}".into(),
-                config: "{}".into(),
                 created_at: "2026-01-01T00:00:00Z".into(),
-                is_lazy: false,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -622,8 +620,7 @@ impl Fixture {
                 pid: Some(1),
                 created_at: "2026-01-01T00:00:00Z".into(),
                 started_at: Some("2026-01-01T00:00:01Z".into()),
-                finished_at: None,
-                exit_code: None,
+                ..Default::default()
             })
             .await
             .unwrap();

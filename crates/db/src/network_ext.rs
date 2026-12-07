@@ -707,7 +707,7 @@ pub fn netns_pool_slots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ContainerRecord, RecordState};
+    use crate::ContainerRecord;
 
     async fn db_with(ids: &[&str]) -> Database {
         let db = Database::open_in_memory().await.unwrap();
@@ -721,10 +721,8 @@ mod tests {
                 velarx_types::digest::Algorithm::Sha256,
                 b"c",
             ),
-            manifest: "{}".into(),
-            config: "{}".into(),
             created_at: "now".into(),
-            is_lazy: false,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -734,7 +732,6 @@ mod tests {
                 name: Some(format!("n{id}")),
                 image_id: "img".into(),
                 config: "{}".into(),
-                state: RecordState::Created,
                 created_at: "now".into(),
                 ..Default::default()
             })

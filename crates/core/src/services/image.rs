@@ -1672,10 +1672,9 @@ mod tests {
             id: "a".repeat(64),
             manifest_digest: sha_of("m"),
             config_digest: sha_of("c"),
-            manifest: "{}".into(),
             config: format!(r#"{{"config":{{"Labels":{labels}}}}}"#),
             created_at: created.into(),
-            is_lazy: false,
+            ..Default::default()
         }
     }
 
