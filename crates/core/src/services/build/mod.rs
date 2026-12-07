@@ -4282,32 +4282,6 @@ async fn judge(
 /// none for an artifact, an unknown OS or an architecture Go does not
 /// know; arm64/v8 is arm64, arm is arm/v7.
 fn index_platform(instance: &Value) -> Option<velarx_registry::target::Platform> {
-    const ARCHES: [&str; 24] = [
-        "386",
-        "amd64",
-        "amd64p32",
-        "arm",
-        "armbe",
-        "arm64",
-        "arm64be",
-        "loong64",
-        "mips",
-        "mipsle",
-        "mips64",
-        "mips64le",
-        "mips64p32",
-        "mips64p32le",
-        "ppc",
-        "ppc64",
-        "ppc64le",
-        "riscv",
-        "riscv64",
-        "s390",
-        "s390x",
-        "sparc",
-        "sparc64",
-        "wasm",
-    ];
     if instance["artifactType"]
         .as_str()
         .is_some_and(|a| !a.is_empty())
@@ -4320,7 +4294,7 @@ fn index_platform(instance: &Value) -> Option<velarx_registry::target::Platform>
         .filter(|o| !o.is_empty() && *o != "unknown")?;
     let arch = p["architecture"].as_str().filter(|a| !a.is_empty())?;
     let mut platform = velarx_registry::target::Platform::parse(&format!("{os}/{arch}")).ok()?;
-    if !ARCHES.contains(&platform.arch.as_str()) {
+    if !velarx_types::oci::GO_ARCH.contains(&platform.arch.as_str()) {
         return None;
     }
     platform.variant = p["variant"]

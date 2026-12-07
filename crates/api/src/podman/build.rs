@@ -86,76 +86,31 @@ fn not_preprocessed(path: &str) -> ApiResult<()> {
     Ok(())
 }
 
-/// The operating systems and architectures a platform may name (those of
-/// containerd's platforms package, which podman parses them with).
-const KNOWN_OS: &[&str] = &[
-    "aix",
-    "android",
-    "darwin",
-    "dragonfly",
-    "freebsd",
-    "hurd",
-    "illumos",
-    "ios",
-    "js",
-    "linux",
-    "nacl",
-    "netbsd",
-    "openbsd",
-    "plan9",
-    "solaris",
-    "wasip1",
-    "windows",
-    "zos",
+/// What containerd's platforms package accepts for an architecture besides
+/// Go's own names.
+const ARCH_ALIASES: &[&str] = &[
+    "x86_64", "x86-64", "aarch64", "armhf", "armel", "i386", "i486", "i586", "i686",
 ];
-const KNOWN_ARCH: &[&str] = &[
-    "386",
-    "amd64",
-    "amd64p32",
-    "arm",
-    "armbe",
-    "arm64",
-    "arm64be",
-    "loong64",
-    "mips",
-    "mipsle",
-    "mips64",
-    "mips64le",
-    "mips64p32",
-    "mips64p32le",
-    "ppc",
-    "ppc64",
-    "ppc64le",
-    "riscv",
-    "riscv64",
-    "s390",
-    "s390x",
-    "sparc",
-    "sparc64",
-    "wasm",
-    "x86_64",
-    "x86-64",
-    "aarch64",
-    "armhf",
-    "armel",
-    "i386",
-    "i486",
-    "i586",
-    "i686",
-];
+
+fn known_os(os: &str) -> bool {
+    velarx_types::oci::GO_OS.contains(&os)
+}
+
+fn known_arch(arch: &str) -> bool {
+    velarx_types::oci::GO_ARCH.contains(&arch) || ARCH_ALIASES.contains(&arch)
+}
 
 /// A platform of `platform`, checked as podman checks it: an error in
 /// podman's words.
 fn check_platform(p: &str) -> Result<(), String> {
     let parts: Vec<&str> = p.split('/').collect();
     let known = |os: &str, arch: &str| {
-        KNOWN_OS.contains(&os.to_ascii_lowercase().as_str())
-            && KNOWN_ARCH.contains(&arch.to_ascii_lowercase().as_str())
+        known_os(&os.to_ascii_lowercase()) && known_arch(&arch.to_ascii_lowercase())
     };
     let ok = match parts.as_slice() {
         [one] => {
             let one = one.to_ascii_lowercase();
-            KNOWN_OS.contains(&one.as_str()) || KNOWN_ARCH.contains(&one.as_str())
+            known_os(&one) || known_arch(&one)
         }
         [os, arch] | [os, arch, _] => known(os, arch),
         _ => false,
