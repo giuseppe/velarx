@@ -55,19 +55,18 @@ impl Read for ChannelReader {
     }
 }
 
-fn read_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> io::Result<()> {
-    buf.clear();
-    buf.resize(FRAME_SIZE, 0);
+/// Fill `buf` (of [`FRAME_SIZE`] bytes, which one frame after another
+/// reuses) from `r`; the bytes it holds.
+fn read_frame<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
-    while filled < FRAME_SIZE {
+    while filled < buf.len() {
         let n = r.read(&mut buf[filled..])?;
         if n == 0 {
             break;
         }
         filled += n;
     }
-    buf.truncate(filled);
-    Ok(())
+    Ok(filled)
 }
 
 /// Decompress the blob and hand out the frames of the tar stream; its size
@@ -92,13 +91,14 @@ pub fn decompress(
     let mut reader = velarx_tarsplit::decompress::Decoder::new(kind, io::BufReader::new(input))?;
 
     let mut size = 0u64;
-    let mut buf = Vec::new();
+    // (zeroed once: a frame is a copy of what was read into it)
+    let mut buf = vec![0u8; FRAME_SIZE];
     loop {
-        read_frame(&mut reader, &mut buf)?;
-        if buf.is_empty() {
+        let filled = read_frame(&mut reader, &mut buf)?;
+        if filled == 0 {
             break;
         }
-        size += buf.len() as u64;
+        size += filled as u64;
         if size > max_size {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -106,7 +106,7 @@ pub fn decompress(
             ));
         }
         if frames
-            .blocking_send(Ok(Bytes::copy_from_slice(&buf)))
+            .blocking_send(Ok(Bytes::copy_from_slice(&buf[..filled])))
             .is_err()
         {
             // The parser stopped; its error is the one to report.
