@@ -1472,37 +1472,35 @@ impl StagedFetch {
                                             (layer.to_string(), batch[i].clone()),
                                             fetcher.name.clone(),
                                         );
+                                        mark(&mut given, i);
                                     }
-                                    Some((sink, layer, _)) => {
+                                    // (taken in beside the call, as many at once
+                                    // as the files handed over are: the replies
+                                    // of the fetcher are read meanwhile)
+                                    Some((sink, layer, taking)) => {
                                         let key = batch[i].clone();
                                         let (layer, sink) = (layer.clone(), sink.clone());
                                         let name = names.get(&key).cloned();
                                         let verity = self.verity;
-                                        let placed = (layer.clone(), key.clone());
-                                        let gave = tokio::task::spawn_blocking(move || {
-                                            give(&layer, &key, name.as_deref(), &sink, verity)
-                                        })
-                                        .await
-                                        .map_err(|e| {
-                                            ImageError::Layer(format!("a staged file: {e}"))
-                                        })
-                                        .and_then(|r| r);
-                                        match gave {
-                                            Ok(()) => placed.0.placed_by(&placed.1, &fetcher.name),
-                                            Err(
-                                                e @ (ImageError::Contradicted(_)
-                                                | ImageError::Layer(_)),
-                                            ) => {
-                                                return Ok(Said::Lied(format!(
-                                                    "{}: {e}",
-                                                    batch[i]
-                                                )));
-                                            }
-                                            Err(e) => return Ok(Said::Failed(e)),
-                                        }
+                                        let permit =
+                                            taking.clone().acquire_owned().await.map_err(|e| {
+                                                CallError::Protocol(format!(
+                                                    "the files taken in: {e}"
+                                                ))
+                                            })?;
+                                        taken.spawn_blocking(move || {
+                                            let gave =
+                                                give(&layer, &key, name.as_deref(), &sink, verity);
+                                            drop(permit);
+                                            (i, gave)
+                                        });
                                     }
                                 }
-                                mark(&mut given, i);
+                            }
+                            while let Some(done) = taken.try_join_next() {
+                                if let Some(said) = landed(done, &mut given) {
+                                    return Ok(said);
+                                }
                             }
                         }
                         // (what the registry fetcher fetched, and what the
