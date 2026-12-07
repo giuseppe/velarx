@@ -2118,7 +2118,7 @@ impl Monitor {
         for e in &self.execs {
             want(e.deadline);
             want(e.kill_runtime_at());
-            want(e.drain_until);
+            want(e.drain_until());
         }
         for c in &self.clients {
             if self.idle_limited(c) {
@@ -2208,7 +2208,7 @@ impl Monitor {
             set.add(Src::Settle, self.settler.fd(), PollFlags::IN);
         }
         for e in &self.execs {
-            let blocked = e.status.is_none()
+            let blocked = e.status().is_none()
                 && self
                     .clients
                     .iter()
@@ -4160,7 +4160,7 @@ impl Monitor {
         }
         for e in &mut self.execs {
             e.kill_runtime_if_late(t);
-            if e.status.is_none() && e.deadline.is_some_and(|d| t >= d) {
+            if e.status().is_none() && e.deadline.is_some_and(|d| t >= d) {
                 e.deadline = None;
                 e.kill_group(Reason::TimedOut);
             }

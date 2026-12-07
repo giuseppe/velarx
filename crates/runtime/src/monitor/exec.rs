@@ -50,6 +50,40 @@ const KILL_RUNTIME_AFTER: Duration = Duration::from_secs(5);
 /// may be one of them.
 const START_LIMIT: Duration = Duration::from_secs(120);
 
+/// Where a session is.
+enum Phase {
+    /// The runtime has not said it started the command: `pid` is the
+    /// runtime's.
+    Starting {
+        /// A kill asked for before the runtime started the command: since
+        /// when.  Killing the runtime then could leave the command running;
+        /// it is killed when the runtime exits having started it.
+        kill_pending: Option<Instant>,
+        /// Signals the client sent before the runtime said it started the
+        /// command (which may run already): sent once it did.
+        signals: Vec<i32>,
+        /// When the runtime is killed if it has not started the command.
+        by: Instant,
+        /// The runtime was killed: its exit is awaited, not killed again.
+        runtime_killed: bool,
+    },
+    /// The runtime started the command, which `pid` and `pidfd` are now.
+    Started,
+    /// The process followed exited.
+    Ended(Ended),
+}
+
+struct Ended {
+    /// The code of the command (or of the runtime that did not start it).
+    status: i32,
+    /// Why the status of the command is not known although it ran: the
+    /// code in `status` is then not the command's.
+    lost: Option<String>,
+    /// The runtime started the command.
+    started: bool,
+    drain_until: Option<Instant>,
+}
+
 pub struct ExecSession {
     /// The connection that asked for it.
     pub client: u64,
@@ -68,33 +102,16 @@ pub struct ExecSession {
     process: PathBuf,
     /// The name of the runtime in what the client is told (`crun`, `runc`).
     runtime_name: String,
-    /// The runtime started the command, which `pid` and `pidfd` are now.
-    started: bool,
+    phase: Phase,
     pub deadline: Option<Instant>,
     stdin_buf: VecDeque<u8>,
     stdin_close: bool,
     stderr_tail: Vec<u8>,
-    pub status: Option<i32>,
-    /// Why the status of the command is not known although it ran: the
-    /// code in `status` is then not the command's.
-    lost: Option<String>,
-    pub drain_until: Option<Instant>,
     reason: Reason,
     /// A size asked for before the terminal arrived.
     pending_size: Option<(u16, u16)>,
     /// The client detached: the command goes on when it goes away.
     pub detached: bool,
-    /// A kill asked for before the runtime started the command: since when.
-    /// Killing the runtime then could leave the command running; it is
-    /// killed when the runtime exits having started it.
-    kill_pending: Option<Instant>,
-    /// Signals the client sent before the runtime said it started the
-    /// command (which may run already): sent once it did.
-    signals_pending: Vec<i32>,
-    /// When the runtime is killed if it has not started the command.
-    start_by: Instant,
-    /// The runtime was killed: its exit is awaited, not killed again.
-    runtime_killed: bool,
     /// The start of the output, kept for the monitor (a health check): there
     /// is no client to send it to.
     pub capture: Option<Vec<u8>>,
@@ -433,22 +450,20 @@ impl ExecSession {
             pid_file,
             process: file,
             runtime_name: crate::container::runtime_name_of(&cfg.runtime),
-            started: false,
+            phase: Phase::Starting {
+                kill_pending: None,
+                signals: Vec::new(),
+                by: Instant::now() + START_LIMIT,
+                runtime_killed: false,
+            },
             deadline: req
                 .timeout_ms
                 .map(|ms| Instant::now() + Duration::from_millis(ms)),
             stdin_buf: VecDeque::new(),
             stdin_close: false,
             stderr_tail: Vec::new(),
-            status: None,
-            lost: None,
-            drain_until: None,
             reason: Reason::Exited,
             pending_size: None,
-            kill_pending: None,
-            signals_pending: Vec::new(),
-            start_by: Instant::now() + START_LIMIT,
-            runtime_killed: false,
             detached: req.detach,
             capture: None,
             start_seen: false,
@@ -465,12 +480,12 @@ impl ExecSession {
     /// runtime that started the command (which is followed from then on),
     /// or that could not; the command.
     pub fn reap(&mut self, drain: Duration) {
-        if self.status.is_some() {
+        if matches!(self.phase, Phase::Ended(_)) {
             return;
         }
         match velarx_sys::pidfd::reap(&self.pidfd) {
-            Ok(Some(0)) if !self.started => self.runtime_started_it(drain),
-            Ok(Some(code)) => self.set_status(code, drain),
+            Ok(Some(0)) if self.starting() => self.runtime_started_it(drain),
+            Ok(Some(code)) => self.end(code, None, drain),
             Ok(None) => {}
             Err(e) => self.lose_status(format!("waiting for it: {e}"), drain),
         }
@@ -479,13 +494,31 @@ impl ExecSession {
     /// The command ran but its status cannot be had: said so, never a code.
     fn lose_status(&mut self, why: String, drain: Duration) {
         super::server::diag(&format!("the status of an exec is lost: {why}"));
-        self.lost = Some(why);
-        self.set_status(255, drain);
+        self.end(255, Some(why), drain);
     }
 
     /// Why the status of the command is unknown, if it is.
     pub fn status_lost(&self) -> Option<&str> {
-        self.lost.as_deref()
+        match &self.phase {
+            Phase::Ended(e) => e.lost.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The code of the process followed, once it exited.
+    pub fn status(&self) -> Option<i32> {
+        match &self.phase {
+            Phase::Ended(e) => Some(e.status),
+            _ => None,
+        }
+    }
+
+    /// When the time to read the output that is left is over.
+    pub fn drain_until(&self) -> Option<Instant> {
+        match &self.phase {
+            Phase::Ended(e) => e.drain_until,
+            _ => None,
+        }
     }
 
     /// The runtime exited with success: the command runs (or ran), a child
@@ -495,20 +528,26 @@ impl ExecSession {
         let Some(pid) = self.host_pid() else {
             return self.lose_status("the runtime did not write its pid".into(), drain);
         };
-        match velarx_sys::pidfd::open_child(pid) {
-            Ok(fd) => {
-                self.pid = pid;
-                self.pidfd = fd;
-                self.started = true;
-            }
+        let fd = match velarx_sys::pidfd::open_child(pid) {
+            Ok(fd) => fd,
             Err(e) => {
                 return self.lose_status(format!("the command {pid} is not a child: {e}"), drain);
             }
-        }
-        for sig in std::mem::take(&mut self.signals_pending) {
+        };
+        self.pid = pid;
+        self.pidfd = fd;
+        let Phase::Starting {
+            kill_pending,
+            signals,
+            ..
+        } = std::mem::replace(&mut self.phase, Phase::Started)
+        else {
+            return;
+        };
+        for sig in signals {
             let _ = sys::pidfd_send_signal(&self.pidfd, sig);
         }
-        if self.kill_pending.is_some() {
+        if kill_pending.is_some() {
             self.kill_known();
         }
     }
@@ -518,7 +557,7 @@ impl ExecSession {
     /// before its pid is known: its zombie is not a stray, the session
     /// takes it over through its pidfd once the runtime exited.
     pub fn starting(&self) -> bool {
-        !self.started && self.status.is_none()
+        matches!(self.phase, Phase::Starting { .. })
     }
 
     /// The pid of the command, once the runtime wrote it.
@@ -533,13 +572,15 @@ impl ExecSession {
 
     /// Kill the command and everything it started.
     pub fn kill_group(&mut self, reason: Reason) {
-        if self.status.is_some() {
+        if matches!(self.phase, Phase::Ended(_)) {
             return;
         }
         self.reason = reason;
         if !self.kill_known() {
             // (the runtime has not started it yet)
-            self.kill_pending.get_or_insert_with(Instant::now);
+            if let Phase::Starting { kill_pending, .. } = &mut self.phase {
+                kill_pending.get_or_insert_with(Instant::now);
+            }
         }
     }
 
@@ -548,10 +589,9 @@ impl ExecSession {
     /// monitor, so the number is nobody else's (not reaped: the session has
     /// no status yet).  The command itself goes through its pidfd.
     fn kill_known(&mut self) -> bool {
-        if !self.started {
+        if !matches!(self.phase, Phase::Started) {
             return false;
         }
-        self.kill_pending = None;
         if let Some(p) = Pid::from_raw(self.pid) {
             let _ = rustix::process::kill_process_group(p, rustix::process::Signal::KILL);
         }
@@ -562,47 +602,62 @@ impl ExecSession {
     /// When the runtime is killed: a pending kill gives up on the command,
     /// or the runtime takes too long to start it.
     pub fn kill_runtime_at(&self) -> Option<Instant> {
-        if self.status.is_some() || self.started || self.runtime_killed {
+        let Phase::Starting {
+            kill_pending,
+            by,
+            runtime_killed: false,
+            ..
+        } = &self.phase
+        else {
             return None;
-        }
-        let late = self.kill_pending.map(|since| since + KILL_RUNTIME_AFTER);
-        Some(late.map_or(self.start_by, |l| l.min(self.start_by)))
+        };
+        let late = kill_pending.map(|since| since + KILL_RUNTIME_AFTER);
+        Some(late.map_or(*by, |l| l.min(*by)))
     }
 
     /// Kill the runtime that has not started the command: after
     /// [`KILL_RUNTIME_AFTER`] for a pending kill, after [`START_LIMIT`]
     /// in any case.
     pub fn kill_runtime_if_late(&mut self, t: Instant) {
-        if self.status.is_some() || self.started {
-            self.kill_pending = None;
+        if !self.kill_runtime_at().is_some_and(|at| t >= at) {
             return;
         }
-        if self.kill_runtime_at().is_some_and(|at| t >= at) {
-            if self.kill_pending.is_none() {
-                super::server::diag(&format!(
-                    "the runtime did not start a command in {} s: killing it",
-                    START_LIMIT.as_secs()
-                ));
-            }
-            let _ = rustix::process::pidfd_send_signal(&self.pidfd, rustix::process::Signal::KILL);
-            self.kill_pending = None;
-            self.runtime_killed = true;
+        let Phase::Starting {
+            kill_pending,
+            runtime_killed,
+            ..
+        } = &mut self.phase
+        else {
+            return;
+        };
+        if kill_pending.is_none() {
+            super::server::diag(&format!(
+                "the runtime did not start a command in {} s: killing it",
+                START_LIMIT.as_secs()
+            ));
         }
+        let _ = rustix::process::pidfd_send_signal(&self.pidfd, rustix::process::Signal::KILL);
+        *kill_pending = None;
+        *runtime_killed = true;
     }
 
     /// Send a signal to the command.
     pub fn signal(&mut self, sig: i32) {
-        if self.status.is_some() || !sys::valid_signal(sig) {
+        if !sys::valid_signal(sig) {
             return;
         }
-        if !self.started {
-            // (each once: there are 64 of them)
-            if !self.signals_pending.contains(&sig) {
-                self.signals_pending.push(sig);
+        match &mut self.phase {
+            Phase::Ended(_) => {}
+            Phase::Starting { signals, .. } => {
+                // (each once: there are 64 of them)
+                if !signals.contains(&sig) {
+                    signals.push(sig);
+                }
             }
-            return;
+            Phase::Started => {
+                let _ = sys::pidfd_send_signal(&self.pidfd, sig);
+            }
         }
-        let _ = sys::pidfd_send_signal(&self.pidfd, sig);
     }
 
     pub fn reason(&self) -> Reason {
@@ -728,18 +783,26 @@ impl ExecSession {
     }
 
     /// The command (runtime process) exited with `code`.
-    pub fn set_status(&mut self, code: i32, drain: Duration) {
-        self.status = Some(code);
+    fn end(&mut self, status: i32, lost: Option<String>, drain: Duration) {
+        self.phase = Phase::Ended(Ended {
+            status,
+            lost,
+            started: self.command_started(),
+            drain_until: Some(Instant::now() + drain),
+        });
         self.stdin_w = None;
         self.stdin_buf.clear();
-        self.drain_until = Some(Instant::now() + drain);
     }
 
     /// The runtime started the command (it exited with success).  What a
     /// session that ends without it says is the runtime's, not the
     /// command's.
     pub fn command_started(&self) -> bool {
-        self.started
+        match &self.phase {
+            Phase::Starting { .. } => false,
+            Phase::Started => true,
+            Phase::Ended(e) => e.started,
+        }
     }
 
     /// Standard error of the session: kept while the command has not
@@ -797,16 +860,19 @@ impl ExecSession {
     /// started it, and says why on its standard error, which can still be
     /// unread when it exits: ask once the session is drained.
     pub fn exit_code(&self) -> Option<i32> {
-        let code = self.status?;
+        let Phase::Ended(Ended {
+            status: code, lost, ..
+        }) = &self.phase
+        else {
+            return None;
+        };
+        let code = *code;
         // (a runtime that failed exits with an error, not a signal: crun with
         // 1, runc with 255; a session ended by a kill or its time limit, or
         // whose status is lost, keeps its status)
         let failed = (1..128).contains(&code) || code == 255;
         Some(
-            if failed
-                && self.reason == Reason::Exited
-                && self.lost.is_none()
-                && !self.command_started()
+            if failed && self.reason == Reason::Exited && lost.is_none() && !self.command_started()
             {
                 failure_code(&String::from_utf8_lossy(&self.stderr_tail))
             } else {
@@ -817,9 +883,9 @@ impl ExecSession {
 
     /// All the output was read, or the time for it is over.
     pub fn drained(&self) -> bool {
-        self.status.is_some()
+        matches!(self.phase, Phase::Ended(_))
             && ((self.out_r.is_none() && self.err_r.is_none() && self.pty.is_none())
-                || self.drain_until.is_some_and(|d| Instant::now() >= d))
+                || self.drain_until().is_some_and(|d| Instant::now() >= d))
     }
 }
 
