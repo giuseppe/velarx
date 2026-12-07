@@ -18,6 +18,7 @@ use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, Mutex};
+use velarx_base::sync::Locked;
 use velarx_content::pull::net::origin::UrlTrailer;
 use velarx_content::pull::ranges::{Piece, RangesError};
 use velarx_content::pull::stream::{self, Frame, CHANNEL_DEPTH, FRAME_SIZE};
@@ -585,6 +586,12 @@ impl State {
         );
         let out = self.out.clone();
         let members = &members;
+        // (one decompression context for all the chunks of the call: a
+        // context for each costs 3 us, more than the chunk of a small file)
+        let unzip = Arc::new(std::sync::Mutex::new(
+            zstd::bulk::Decompressor::new()
+                .map_err(|e| failed(format!("the zstd decompressor: {e}")))?,
+        ));
         let mut sink = |piece: Piece| {
             let specs = &members[piece.range];
             let assembled = assembler.push(piece.range, piece.data);
@@ -597,11 +604,15 @@ impl State {
                 Err(other) => Err(ImageError::Layer(format!("rejected: {other:?}"))),
             };
             let out = out.clone();
+            let unzip = unzip.clone();
             Box::pin(async move {
                 for (spec, comp) in ready? {
-                    let data = zstd::bulk::decompress(&comp, spec.size as usize).map_err(|e| {
-                        ImageError::Contradicted(format!("a chunk cannot be decompressed: {e}"))
-                    })?;
+                    let data = unzip
+                        .locked()
+                        .decompress(&comp, spec.size as usize)
+                        .map_err(|e| {
+                            ImageError::Contradicted(format!("a chunk cannot be decompressed: {e}"))
+                        })?;
                     if data.len() as u64 != spec.size {
                         return Err(ImageError::Contradicted(format!(
                             "a chunk has {} bytes, {} were expected",
