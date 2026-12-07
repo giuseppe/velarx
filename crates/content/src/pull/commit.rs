@@ -755,6 +755,7 @@ fn prepare_files(
         .map(|st| st.st_dev == store_dev)
         .unwrap_or(false);
     let no_verity = NoVerity::default();
+    let euid = rustix::process::geteuid().as_raw();
     wants
         .par_iter()
         .map(|want| {
@@ -763,7 +764,7 @@ fn prepare_files(
                 want,
                 (store, held),
                 verity,
-                (same_fs, copies, &no_verity),
+                (same_fs, copies, &no_verity, euid),
             )
         })
         .collect()
@@ -988,7 +989,7 @@ fn prepare_one(
     want: &Want,
     (store, held): (&FileStore, &dyn StoreHas),
     verity: Option<&FsVerityManager>,
-    (same_fs, copies, no_verity): (bool, &CopyBudget, &NoVerity),
+    (same_fs, copies, no_verity, euid): (bool, &CopyBudget, &NoVerity, u32),
 ) -> io::Result<Prepared> {
     let rel = want.rel.as_str();
     let alg = want.alg;
@@ -1060,7 +1061,7 @@ fn prepare_one(
     }
     // (the fetcher runs as the engine's user: a file of another user is not
     // what it made)
-    if meta.uid() != rustix::process::geteuid().as_raw() {
+    if meta.uid() != euid {
         return wrong("not owned by the engine's user");
     }
     if want.size.is_some_and(|size| meta.len() != size) {

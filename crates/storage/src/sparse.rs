@@ -21,6 +21,9 @@ pub struct SparseWriter<F: Borrow<File>> {
     pos: u64,
     /// The block in progress.
     block: Vec<u8>,
+    /// Where the last write ended: a file whose size is that is not asked
+    /// for its length.
+    end: u64,
 }
 
 impl<F: Borrow<File>> SparseWriter<F> {
@@ -35,6 +38,7 @@ impl<F: Borrow<File>> SparseWriter<F> {
             file,
             pos: base,
             block: Vec::with_capacity(HOLE_BLOCK),
+            end: 0,
         }
     }
 
@@ -76,6 +80,7 @@ impl<F: Borrow<File>> SparseWriter<F> {
     fn put(&mut self, data: &[u8]) -> io::Result<()> {
         if !data.is_empty() {
             self.file.borrow().write_all_at(data, self.pos)?;
+            self.end = self.pos + data.len() as u64;
         }
         self.pos += data.len() as u64;
         Ok(())
@@ -88,7 +93,9 @@ impl<F: Borrow<File>> SparseWriter<F> {
         if !is_zeros(&last) {
             self.put(&last)?;
         }
-        if self.file.borrow().metadata()?.len() < size {
+        // (a file that ends where the last data did is that long: only a
+        // trailing hole, or a file with data of its own, is asked)
+        if self.end != size && self.file.borrow().metadata()?.len() < size {
             self.file.borrow().set_len(size)?;
         }
         Ok(size)
