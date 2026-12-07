@@ -479,14 +479,11 @@ impl Database {
 
     /// The store that has the layer: this one first.
     async fn layer_owner(&self, digest: &LayerKey) -> DbResult<&Database> {
-        let first = self.get_own_layer(digest).await;
-        match first {
-            Ok(_) => return Ok(self),
-            Err(DbError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        if self.has_own_layer(digest).await? {
+            return Ok(self);
         }
         for db in self.more.iter() {
-            if db.get_own_layer(digest).await.is_ok() {
+            if db.has_own_layer(digest).await.unwrap_or(false) {
                 return Ok(db);
             }
         }
@@ -504,7 +501,16 @@ impl Database {
     }
 
     pub async fn get_layer(&self, digest: &LayerKey) -> DbResult<LayerRecord> {
-        self.layer_owner(digest).await?.get_own_layer(digest).await
+        match self.get_own_layer(digest).await {
+            Err(DbError::NotFound(_)) => {}
+            found => return found,
+        }
+        for db in self.more.iter() {
+            if let Ok(layer) = db.get_own_layer(digest).await {
+                return Ok(layer);
+            }
+        }
+        self.get_own_layer(digest).await
     }
 
     /// The compressed table of contents of the layer, checked against its

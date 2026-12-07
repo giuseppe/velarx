@@ -917,6 +917,20 @@ impl Database {
         Ok(())
     }
 
+    /// Whether this store itself has the layer: one probe of the primary
+    /// key, not the row.
+    pub(crate) async fn has_own_layer(&self, key: &LayerKey) -> DbResult<bool> {
+        let key = *key;
+        Ok(self
+            .conn
+            .call(move |conn| {
+                conn.prepare_cached("SELECT EXISTS (SELECT 1 FROM layers WHERE id = ?1)")?
+                    .query_row([&key], |r| r.get(0))
+                    .map_err(Into::into)
+            })
+            .await?)
+    }
+
     /// The layer, of this store only (not of the read-only stores).
     pub async fn get_own_layer(&self, key: &LayerKey) -> DbResult<LayerRecord> {
         let key = *key;
@@ -4369,6 +4383,26 @@ mod tests {
             .await
             .unwrap();
         assert!(!db.has_inlined_files().await.unwrap());
+    }
+
+    /// The rows of one layer are found by an index: a commit and the
+    /// deletion of a layer do not scan the table of every layer's files.
+    #[tokio::test]
+    async fn the_inlined_files_of_a_layer_are_found_by_an_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db.sqlite")).await.unwrap();
+        for sql in [
+            "DELETE FROM inlined_files WHERE layer_id = ?1",
+            "SELECT file_digest, offset, size FROM inlined_files WHERE layer_id = ?1",
+        ] {
+            let plan: String = db
+                .call(move |c| {
+                    Ok(c.query_row(&format!("EXPLAIN QUERY PLAN {sql}"), ["x"], |r| r.get(3))?)
+                })
+                .await
+                .unwrap();
+            assert!(plan.contains("idx_inlined_files_layer"), "{sql}: {plan}");
+        }
     }
 
     /// An EROFS image made again says whether it has fs-verity: one without

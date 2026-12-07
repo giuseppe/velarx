@@ -28,18 +28,25 @@ pub enum SchemaError {
     Sqlite(#[from] rusqlite::Error),
 }
 
+/// The index of the rows of one layer of `inlined_files` (what the image of
+/// a layer replaces, and what its deletion takes away, are found by it).
+/// Made for a database that has the tables too: the version is the same.
+const INLINED_FILES_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS idx_inlined_files_layer ON inlined_files(layer_id);";
+
 /// The tables of the database.  `PRAGMA user_version` is 0 for a file with
 /// no table of ours; it is then made, in one transaction that the processes
 /// opening it together wait for.
 pub(super) fn init(conn: &mut Connection) -> Result<(), SchemaError> {
     let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found == SCHEMA_VERSION {
-        return Ok(());
+        return Ok(conn.execute_batch(INLINED_FILES_INDEX)?);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found == SCHEMA_VERSION {
-        return Ok(());
+        tx.execute_batch(INLINED_FILES_INDEX)?;
+        return Ok(tx.commit()?);
     }
     let tables: i64 = tx.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
@@ -52,6 +59,7 @@ pub(super) fn init(conn: &mut Connection) -> Result<(), SchemaError> {
     for sql in SCHEMAS {
         tx.execute_batch(sql)?;
     }
+    tx.execute_batch(INLINED_FILES_INDEX)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     tx.commit()?;
     // (no row was counted: the tables are a write that must survive)
@@ -969,6 +977,34 @@ mod tests {
         let other = format!("schema version {}", SCHEMA_VERSION + 1);
         let e = Database::open(&path).await.err().unwrap().to_string();
         assert!(e.contains(&other), "{e}");
+    }
+
+    /// A database made without the index of `inlined_files` by layer (the
+    /// version is the same) gets it when it is opened.
+    #[tokio::test]
+    async fn a_database_without_the_inlined_files_index_gets_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        Database::open(&path).await.unwrap().close().await.unwrap();
+        let has = |path: &std::path::Path| -> bool {
+            rusqlite::Connection::open(path)
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name = 'idx_inlined_files_layer'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                == 1
+        };
+        assert!(has(&path));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP INDEX idx_inlined_files_layer;")
+            .unwrap();
+        assert!(!has(&path));
+        Database::open(&path).await.unwrap().close().await.unwrap();
+        assert!(has(&path));
     }
 
     /// A file with tables and `user_version` 0 is refused with its version,
