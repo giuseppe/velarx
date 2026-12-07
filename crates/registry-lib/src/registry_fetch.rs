@@ -398,6 +398,72 @@ impl RegistryFetch {
         Ok(if swapped { (b, a) } else { (a, b) })
     }
 
+    /// The reply for the layer `at` of a probe.
+    async fn probe_layer(
+        &self,
+        scope: &Scope,
+        (pool, host): (&Arc<Pool>, &str),
+        (at, blob): (u32, &Blob),
+        parts: Parts,
+        out: &Out<Probed>,
+    ) -> Result<(), FetcherError> {
+        let reply = |toc, not_lazy| Probed {
+            layer: at,
+            toc,
+            not_lazy,
+            toc_file: None,
+            tarsplit_file: None,
+        };
+        let layer = descriptor_of(blob)?;
+        let layer = &layer;
+        let info = match chunked::parse_info(layer) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                let unpack = reply(TocSource::Unpack, Some(NotLazy::NoToc));
+                return out.send(unpack).await.map_err(|_| failed("gone"));
+            }
+            Err(_) => {
+                let none = reply(TocSource::None, Some(NotLazy::Unsupported));
+                return out.send(none).await.map_err(|_| failed("gone"));
+            }
+        };
+        // (a layer with a table is pulled by it or not at all: no table
+        // is an error of the layer, which no fetcher after this one
+        // makes right)
+        let (toc_z, ts_z) = self
+            .metadata(scope, (pool, host), layer, (&info, parts))
+            .await
+            .map_err(|e| {
+                bad(format!(
+                    "layer {}: its table of contents: {e}",
+                    layer.digest
+                ))
+            })?;
+        // (the engine checks what it keeps against the descriptor, and
+        // gives the error of a table it cannot use)
+        let mut fds = Vec::new();
+        let mut carry = |bytes: Vec<u8>| -> Result<Option<u32>, FetcherError> {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(velarx_sys::fd::position(
+                &mut fds,
+                sealed(&bytes)?.into(),
+            )))
+        };
+        let (toc_file, tarsplit_file) = (carry(toc_z)?, carry(ts_z)?);
+        out.send_with(
+            Probed {
+                toc_file,
+                tarsplit_file,
+                ..reply(TocSource::Carried, None)
+            },
+            fds,
+        )
+        .await
+        .map_err(|_| failed("gone"))
+    }
+
     /// The bytes of the range `r` of the blob of `layer`: the table of
     /// contents or the tar-split, on its own.
     async fn metadata_range(
@@ -1058,68 +1124,20 @@ impl StagingFetcher for RegistryFetch {
         (_, parts): (bool, Parts),
         out: &Out<Probed>,
     ) -> Result<(), FetcherError> {
+        use futures::{StreamExt, TryStreamExt};
         let (pool, host) = self.pool(scope)?;
-        for (at, blob) in layers.iter().enumerate() {
-            let at = at as u32;
-            let reply = |toc, not_lazy| Probed {
-                layer: at,
-                toc,
-                not_lazy,
-                toc_file: None,
-                tarsplit_file: None,
-            };
-            let layer = descriptor_of(blob)?;
-            let layer = &layer;
-            let info = match chunked::parse_info(layer) {
-                Ok(Some(info)) => info,
-                Ok(None) => {
-                    let unpack = reply(TocSource::Unpack, Some(NotLazy::NoToc));
-                    out.send(unpack).await.map_err(|_| failed("gone"))?;
-                    continue;
-                }
-                Err(_) => {
-                    let none = reply(TocSource::None, Some(NotLazy::Unsupported));
-                    out.send(none).await.map_err(|_| failed("gone"))?;
-                    continue;
-                }
-            };
-            // (a layer with a table is pulled by it or not at all: no table
-            // is an error of the layer, which no fetcher after this one
-            // makes right)
-            let (toc_z, ts_z) = self
-                .metadata(scope, (&pool, &host), layer, (&info, parts))
-                .await
-                .map_err(|e| {
-                    bad(format!(
-                        "layer {}: its table of contents: {e}",
-                        layer.digest
-                    ))
-                })?;
-            // (the engine checks what it keeps against the descriptor, and
-            // gives the error of a table it cannot use)
-            let mut fds = Vec::new();
-            let mut carry = |bytes: Vec<u8>| -> Result<Option<u32>, FetcherError> {
-                if bytes.is_empty() {
-                    return Ok(None);
-                }
-                Ok(Some(velarx_sys::fd::position(
-                    &mut fds,
-                    sealed(&bytes)?.into(),
-                )))
-            };
-            let (toc_file, tarsplit_file) = (carry(toc_z)?, carry(ts_z)?);
-            out.send_with(
-                Probed {
-                    toc_file,
-                    tarsplit_file,
-                    ..reply(TocSource::Carried, None)
-                },
-                fds,
-            )
+        // (a reply names its layer: they come in the order they are ready,
+        // a round trip each for the layers that are asked together, not
+        // one after the other)
+        let (pool, host) = (&pool, &host);
+        futures::stream::iter(layers.into_iter().enumerate())
+            .map(|(at, blob)| async move {
+                self.probe_layer(scope, (pool, host), (at as u32, &blob), parts, out)
+                    .await
+            })
+            .buffer_unordered(self.service.limits.range_concurrency.max(1))
+            .try_collect::<()>()
             .await
-            .map_err(|_| failed("gone"))?;
-        }
-        Ok(())
     }
 
     async fn unpack(
