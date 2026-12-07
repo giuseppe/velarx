@@ -753,7 +753,7 @@ mod tests {
         let confine = |programs: &[Program]| {
             let mut rules = Rules::execute_only()?;
             for p in programs {
-                rules.program(p.exe.as_fd(), AccessFs::Execute.into())?;
+                rules = rules.program(p.exe.as_fd(), AccessFs::Execute.into())?;
             }
             rules.restrict().map(|_| ())
         };

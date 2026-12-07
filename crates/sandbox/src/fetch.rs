@@ -216,16 +216,16 @@ fn landlock(access: &Reach, role: Role) -> Result<Enforced, String> {
     ] {
         for path in paths {
             // (what the system does not have cannot be used)
-            rules.beneath_if_present(path, allowed)?;
+            rules = rules.beneath_if_present(path, allowed)?;
         }
     }
     if let Some(staging) = access.staging.as_ref().filter(|_| role != Role::Spawner) {
-        rules
+        rules = rules
             .beneath_dir(staging.as_fd(), ruleset::stager_rights_with_removal())
             .map_err(|e| format!("the staging: {e}"))?;
     }
     if let Some(origin) = access.origin.as_ref().filter(|_| role == Role::Dir) {
-        rules
+        rules = rules
             .beneath_dir(origin.as_fd(), read)
             .map_err(|e| format!("the origin: {e}"))?;
     }

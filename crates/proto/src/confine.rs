@@ -103,14 +103,14 @@ fn landlock(reach: &Reach) -> Result<Enforced, String> {
     for (paths, rights) in lists {
         for path in paths {
             // (what the system does not have cannot be used)
-            rules.beneath_if_present(path, rights)?;
+            rules = rules.beneath_if_present(path, rights)?;
         }
     }
     for port in &reach.connect_tcp {
-        rules.port(*port, AccessNet::ConnectTcp)?;
+        rules = rules.port(*port, AccessNet::ConnectTcp)?;
     }
     for port in &reach.bind_tcp {
-        rules.port(*port, AccessNet::BindTcp)?;
+        rules = rules.port(*port, AccessNet::BindTcp)?;
     }
     let restricted = rules.restrict()?;
     Ok(Enforced {

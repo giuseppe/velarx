@@ -105,12 +105,12 @@ fn landlock(paths: &Paths, staging: Option<std::os::fd::BorrowedFd<'_>>) -> Resu
     })?;
     for path in &paths.readable {
         // (what the system does not have cannot be used)
-        rules.beneath_if_present(path, AccessFs::from_read(NEWEST))?;
+        rules = rules.beneath_if_present(path, AccessFs::from_read(NEWEST))?;
     }
     // (the object contract: files with no name in `incoming/`, named with
     // `linkat` in `files/ab/`, the directories made; nothing removed)
     if let Some(staging) = staging {
-        rules
+        rules = rules
             .beneath_dir(staging, ruleset::stager_rights())
             .map_err(|e| format!("the staging: {e}"))?;
     }

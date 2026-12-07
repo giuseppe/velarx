@@ -101,10 +101,10 @@ fn handle(mut ruleset: Ruleset, rights: Rights) -> Result<Ruleset, String> {
     Ok(ruleset)
 }
 
-/// A ruleset being made.
+/// A ruleset being made: every rule consumes it and gives it back, so a
+/// rule that fails ends the ruleset.
 pub struct Rules {
-    /// (taken while a rule is added, which consumes it)
-    ruleset: Option<RulesetCreated>,
+    ruleset: RulesetCreated,
     abi: ABI,
 }
 
@@ -129,7 +129,7 @@ impl Rules {
         )?;
         let soft = handle(hard.set_compatibility(CompatLevel::BestEffort), soft)?;
         Ok(Self {
-            ruleset: Some(soft.create().map_err(|e| err(&e))?),
+            ruleset: soft.create().map_err(|e| err(&e))?,
             abi,
         })
     }
@@ -147,7 +147,7 @@ impl Rules {
             .create()
             .map_err(|e| err(&e))?;
         Ok(Self {
-            ruleset: Some(ruleset),
+            ruleset,
             abi: ABI::V1,
         })
     }
@@ -155,24 +155,26 @@ impl Rules {
     /// `rights` on the program `exe` (open) and on the dynamic loader it
     /// asks for, which the kernel executes too.
     pub fn program(
-        &mut self,
+        mut self,
         exe: BorrowedFd<'_>,
         rights: BitFlags<AccessFs>,
-    ) -> Result<(), String> {
+    ) -> Result<Self, String> {
         let rights = rights & AccessFs::from_file(self.abi);
-        self.add_fs(PathBeneath::new(exe, rights))
+        self = self
+            .add_fs(PathBeneath::new(exe, rights))
             .map_err(|e| err(&e))?;
         if let Some(loader) = interpreter(exe) {
             let fd = PathFd::new(&loader).map_err(|e| err(&e))?;
-            self.add_fs(PathBeneath::new(fd, rights))
+            self = self
+                .add_fs(PathBeneath::new(fd, rights))
                 .map_err(|e| err(&e))?;
         }
-        Ok(())
+        Ok(self)
     }
 
     /// `rights` beneath `path`, which must exist; a file takes the rights
     /// of files only.
-    pub fn beneath(&mut self, path: &Path, rights: BitFlags<AccessFs>) -> Result<(), String> {
+    pub fn beneath(self, path: &Path, rights: BitFlags<AccessFs>) -> Result<Self, String> {
         let named = |e: &dyn std::fmt::Display| format!("landlock: {}: {e}", path.display());
         let fd = PathFd::new(path).map_err(|e| named(&e))?;
         let rights = if path.is_dir() {
@@ -188,60 +190,55 @@ impl Rules {
     /// directory of another layout, a configuration file never made): what
     /// is not there cannot be used, and no rule is made for it.
     pub fn beneath_if_present(
-        &mut self,
+        self,
         path: &Path,
         rights: BitFlags<AccessFs>,
-    ) -> Result<(), String> {
+    ) -> Result<Self, String> {
         match path.try_exists() {
             Ok(true) => self.beneath(path, rights),
-            _ => Ok(()),
+            _ => Ok(self),
         }
     }
 
     /// `rights` beneath the directory `dir`, open (the rule is the
     /// descriptor's: what it names now, whatever the path does later).
     pub fn beneath_dir(
-        &mut self,
+        self,
         dir: BorrowedFd<'_>,
         rights: BitFlags<AccessFs>,
-    ) -> Result<(), String> {
+    ) -> Result<Self, String> {
         self.add_fs(PathBeneath::new(dir, rights))
             .map_err(|e| err(&e))
     }
 
     /// `access` to the TCP port `port`.
-    pub fn port(&mut self, port: u16, access: AccessNet) -> Result<(), String> {
+    pub fn port(self, port: u16, access: AccessNet) -> Result<Self, String> {
         self.add_net(NetPort::new(port, access))
             .map_err(|e| format!("landlock: tcp port {port}: {e}"))
     }
 
     fn add_fs<F: std::os::fd::AsFd>(
-        &mut self,
+        self,
         rule: PathBeneath<F>,
-    ) -> Result<(), landlock::RulesetError> {
-        let ruleset = self
-            .ruleset
-            .take()
-            .expect("the ruleset is there between calls");
-        self.ruleset = Some(ruleset.add_rule(rule)?);
-        Ok(())
+    ) -> Result<Self, landlock::RulesetError> {
+        Ok(Self {
+            ruleset: self.ruleset.add_rule(rule)?,
+            abi: self.abi,
+        })
     }
 
-    fn add_net(&mut self, rule: NetPort) -> Result<(), landlock::RulesetError> {
-        let ruleset = self
-            .ruleset
-            .take()
-            .expect("the ruleset is there between calls");
-        self.ruleset = Some(ruleset.add_rule(rule)?);
-        Ok(())
+    fn add_net(self, rule: NetPort) -> Result<Self, landlock::RulesetError> {
+        Ok(Self {
+            ruleset: self.ruleset.add_rule(rule)?,
+            abi: self.abi,
+        })
     }
 
     /// Apply it to the calling thread and those it makes afterwards.  A
     /// kernel without Landlock, or that enforces none of it, is an error;
     /// whether all of it is enforced is [`Restricted::full`].
     pub fn restrict(self) -> Result<Restricted, String> {
-        let ruleset = self.ruleset.expect("the ruleset is there between calls");
-        let status = ruleset.restrict_self().map_err(|e| err(&e))?;
+        let status = self.ruleset.restrict_self().map_err(|e| err(&e))?;
         let (abi, kernel_abi) = match status.landlock {
             LandlockStatus::Available {
                 effective_abi,

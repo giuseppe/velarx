@@ -213,11 +213,11 @@ fn confine(
         must: Must::Files,
     })?;
     for dir in READ_DIRS.iter().copied().chain([LOADER_CACHE]) {
-        rules.beneath_if_present(Path::new(dir), AccessFs::ReadFile | AccessFs::ReadDir)?;
+        rules = rules.beneath_if_present(Path::new(dir), AccessFs::ReadFile | AccessFs::ReadDir)?;
     }
     let rights = AccessFs::ReadFile | AccessFs::Execute;
     for p in programs {
-        rules.program(p.exe.as_fd(), rights)?;
+        rules = rules.program(p.exe.as_fd(), rights)?;
     }
     for p in extra_exec {
         let fd = rustix::fs::open(
@@ -226,7 +226,7 @@ fn confine(
             rustix::fs::Mode::empty(),
         )
         .map_err(|e| format!("{}: {e}", p.display()))?;
-        rules.program(fd.as_fd(), rights)?;
+        rules = rules.program(fd.as_fd(), rights)?;
     }
     rules.restrict().map(|_| ())
 }

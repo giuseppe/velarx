@@ -175,6 +175,159 @@ impl Ruleset {
 /// some values of one argument.
 pub use velarx_bpf_core::{OnlyIf, CLONE_NEW_FLAGS};
 
+/// `fchmodat2`, the same number on every architecture (the libc crate
+/// lacks it on some).
+pub const SYS_FCHMODAT2: i64 = 452;
+/// The calls that came after the libc crate's lists, the same number on
+/// every architecture: `quotactl_fd`, the `*xattrat` twins of `setxattr`
+/// and `removexattr`, `open_tree_attr` (the new mount API),
+/// `file_setattr` (the flags of a file: immutable, append only),
+/// `lsm_set_self_attr` (the security attributes of the caller) and
+/// `fchroot` (`chroot` by a descriptor).
+pub const SYS_QUOTACTL_FD: i64 = 443;
+pub const SYS_LSM_SET_SELF_ATTR: i64 = 460;
+pub const SYS_SETXATTRAT: i64 = 463;
+pub const SYS_REMOVEXATTRAT: i64 = 466;
+pub const SYS_OPEN_TREE_ATTR: i64 = 467;
+pub const SYS_FILE_SETATTR: i64 = 469;
+pub const SYS_FCHROOT: i64 = 472;
+
+/// The system calls a confined thread of the monitor never makes; `EPERM`.
+/// The name-resolver process makes all of them but [`SOCKET_CALLS`] (a
+/// resolver needs sockets: [`denied_without_sockets`]), so that the two
+/// filters cannot drift apart.
+pub const DENIED: &[i64] = &[
+    libc::SYS_execve,
+    libc::SYS_execveat,
+    libc::SYS_socket,
+    libc::SYS_socketpair,
+    libc::SYS_connect,
+    libc::SYS_bind,
+    libc::SYS_listen,
+    libc::SYS_accept,
+    libc::SYS_accept4,
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    libc::SYS_chroot,
+    SYS_FCHROOT,
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_bpf,
+    libc::SYS_keyctl,
+    SYS_LSM_SET_SELF_ATTR,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_kexec_load,
+    libc::SYS_kexec_file_load,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_mknodat,
+    libc::SYS_setuid,
+    libc::SYS_setgid,
+    libc::SYS_setreuid,
+    libc::SYS_setregid,
+    libc::SYS_setresuid,
+    libc::SYS_setresgid,
+    libc::SYS_setfsuid,
+    libc::SYS_setfsgid,
+    libc::SYS_setgroups,
+    libc::SYS_unshare,
+    libc::SYS_setns,
+    libc::SYS_perf_event_open,
+    libc::SYS_userfaultfd,
+    libc::SYS_reboot,
+    libc::SYS_swapon,
+    libc::SYS_swapoff,
+    libc::SYS_acct,
+    libc::SYS_settimeofday,
+    libc::SYS_clock_settime,
+    libc::SYS_clock_adjtime,
+    libc::SYS_adjtimex,
+    libc::SYS_sethostname,
+    libc::SYS_setdomainname,
+    libc::SYS_quotactl,
+    SYS_QUOTACTL_FD,
+    libc::SYS_pidfd_getfd,
+    libc::SYS_pidfd_send_signal,
+    libc::SYS_pidfd_open,
+    libc::SYS_kill,
+    // io_uring, whose operations never go through the filter
+    libc::SYS_io_uring_setup,
+    libc::SYS_io_uring_enter,
+    libc::SYS_io_uring_register,
+    // the new mount API
+    libc::SYS_open_tree,
+    libc::SYS_move_mount,
+    libc::SYS_fsopen,
+    libc::SYS_fsconfig,
+    libc::SYS_fsmount,
+    libc::SYS_fspick,
+    libc::SYS_mount_setattr,
+    SYS_OPEN_TREE_ATTR,
+    // what Landlock does not handle, and a root monitor's capabilities
+    // would allow: the owner, mode and attributes of any file, a file by
+    // its handle, the events of a whole mount
+    libc::SYS_fchmod,
+    libc::SYS_fchmodat,
+    SYS_FCHMODAT2,
+    libc::SYS_fchown,
+    libc::SYS_fchownat,
+    libc::SYS_setxattr,
+    libc::SYS_lsetxattr,
+    libc::SYS_fsetxattr,
+    libc::SYS_removexattr,
+    libc::SYS_lremovexattr,
+    libc::SYS_fremovexattr,
+    SYS_SETXATTRAT,
+    SYS_REMOVEXATTRAT,
+    SYS_FILE_SETATTR,
+    libc::SYS_name_to_handle_at,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_fanotify_init,
+    libc::SYS_syslog,
+    libc::SYS_vhangup,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_fork,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_vfork,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_mknod,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_chmod,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_chown,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_lchown,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_iopl,
+    #[cfg(target_arch = "x86_64")]
+    libc::SYS_ioperm,
+];
+
+/// The calls that make or use a socket: the sockets of a name resolver
+/// are the one thing it needs of [`DENIED`].
+pub const SOCKET_CALLS: &[i64] = &[
+    libc::SYS_socket,
+    libc::SYS_socketpair,
+    libc::SYS_connect,
+    libc::SYS_bind,
+    libc::SYS_listen,
+    libc::SYS_accept,
+    libc::SYS_accept4,
+];
+
+/// [`DENIED`] without [`SOCKET_CALLS`].
+pub fn denied_without_sockets() -> Vec<i64> {
+    DENIED
+        .iter()
+        .copied()
+        .filter(|nr| !SOCKET_CALLS.contains(nr))
+        .collect()
+}
+
 /// The architecture of the system calls of this build (`AUDIT_ARCH_*`).
 #[cfg(target_arch = "x86_64")]
 pub const ARCH: u32 = 0xc000_003e;
@@ -727,6 +880,20 @@ mod tests {
                 libc::SECCOMP_RET_KILL_PROCESS
             );
         }
+    }
+
+    /// Each call is in the list once, and the sockets are in it.
+    #[test]
+    fn the_denied_calls_are_each_listed_once() {
+        let mut all = DENIED.to_vec();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all.len(), DENIED.len());
+        assert!(SOCKET_CALLS.iter().all(|nr| DENIED.contains(nr)));
+        assert_eq!(
+            denied_without_sockets().len(),
+            DENIED.len() - SOCKET_CALLS.len()
+        );
     }
 
     /// The numbers the filter sets of the confined workers write as digits

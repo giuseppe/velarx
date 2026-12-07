@@ -19,7 +19,7 @@
 //!   measure what the engine staged), makes files beneath the directory of
 //!   the startup profile only, looks up no unix socket by name (the
 //!   connections to the engine come through a process forked before; Landlock
-//!   ABI 9 and later; no TCP at all), and makes none of [`DENIED`], sockets
+//!   ABI 9 and later; no TCP at all), and makes none of [`sys::DENIED`], sockets
 //!   included.
 //!
 //! They are a must: on a kernel without Landlock the threads do not run
@@ -31,140 +31,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use velarx_sys::confine::{self as sys, Ruleset};
 
-/// `fchmodat2`, the same number on every architecture (the libc crate
-/// lacks it on some).
-const SYS_FCHMODAT2: i64 = 452;
-/// The calls that came after the libc crate's lists, the same number on
-/// every architecture: `quotactl_fd`, the `*xattrat` twins of `setxattr`
-/// and `removexattr`, `open_tree_attr` (the new mount API),
-/// `file_setattr` (the flags of a file: immutable, append only),
-/// `lsm_set_self_attr` (the security attributes of the caller) and
-/// `fchroot` (`chroot` by a descriptor).
-const SYS_QUOTACTL_FD: i64 = 443;
-const SYS_LSM_SET_SELF_ATTR: i64 = 460;
-const SYS_SETXATTRAT: i64 = 463;
-const SYS_REMOVEXATTRAT: i64 = 466;
-const SYS_OPEN_TREE_ATTR: i64 = 467;
-const SYS_FILE_SETATTR: i64 = 469;
-const SYS_FCHROOT: i64 = 472;
-
-/// The system calls a confined thread never makes; `EPERM`.
-const DENIED: &[i64] = &[
-    libc::SYS_execve,
-    libc::SYS_execveat,
-    libc::SYS_socket,
-    libc::SYS_socketpair,
-    libc::SYS_connect,
-    libc::SYS_bind,
-    libc::SYS_listen,
-    libc::SYS_accept,
-    libc::SYS_accept4,
-    libc::SYS_mount,
-    libc::SYS_umount2,
-    libc::SYS_pivot_root,
-    libc::SYS_chroot,
-    SYS_FCHROOT,
-    libc::SYS_ptrace,
-    libc::SYS_process_vm_readv,
-    libc::SYS_process_vm_writev,
-    libc::SYS_bpf,
-    libc::SYS_keyctl,
-    SYS_LSM_SET_SELF_ATTR,
-    libc::SYS_add_key,
-    libc::SYS_request_key,
-    libc::SYS_kexec_load,
-    libc::SYS_kexec_file_load,
-    libc::SYS_init_module,
-    libc::SYS_finit_module,
-    libc::SYS_delete_module,
-    libc::SYS_mknodat,
-    libc::SYS_setuid,
-    libc::SYS_setgid,
-    libc::SYS_setreuid,
-    libc::SYS_setregid,
-    libc::SYS_setresuid,
-    libc::SYS_setresgid,
-    libc::SYS_setfsuid,
-    libc::SYS_setfsgid,
-    libc::SYS_setgroups,
-    libc::SYS_unshare,
-    libc::SYS_setns,
-    libc::SYS_perf_event_open,
-    libc::SYS_userfaultfd,
-    libc::SYS_reboot,
-    libc::SYS_swapon,
-    libc::SYS_swapoff,
-    libc::SYS_acct,
-    libc::SYS_settimeofday,
-    libc::SYS_clock_settime,
-    libc::SYS_clock_adjtime,
-    libc::SYS_adjtimex,
-    libc::SYS_sethostname,
-    libc::SYS_setdomainname,
-    libc::SYS_quotactl,
-    SYS_QUOTACTL_FD,
-    libc::SYS_pidfd_getfd,
-    libc::SYS_pidfd_send_signal,
-    libc::SYS_pidfd_open,
-    libc::SYS_kill,
-    // io_uring, whose operations never go through the filter
-    libc::SYS_io_uring_setup,
-    libc::SYS_io_uring_enter,
-    libc::SYS_io_uring_register,
-    // the new mount API
-    libc::SYS_open_tree,
-    libc::SYS_move_mount,
-    libc::SYS_fsopen,
-    libc::SYS_fsconfig,
-    libc::SYS_fsmount,
-    libc::SYS_fspick,
-    libc::SYS_mount_setattr,
-    SYS_OPEN_TREE_ATTR,
-    // what Landlock does not handle, and a root monitor's capabilities
-    // would allow: the owner, mode and attributes of any file, a file by
-    // its handle, the events of a whole mount
-    libc::SYS_fchmod,
-    libc::SYS_fchmodat,
-    SYS_FCHMODAT2,
-    libc::SYS_fchown,
-    libc::SYS_fchownat,
-    libc::SYS_setxattr,
-    libc::SYS_lsetxattr,
-    libc::SYS_fsetxattr,
-    libc::SYS_removexattr,
-    libc::SYS_lremovexattr,
-    libc::SYS_fremovexattr,
-    SYS_SETXATTRAT,
-    SYS_REMOVEXATTRAT,
-    SYS_FILE_SETATTR,
-    libc::SYS_name_to_handle_at,
-    libc::SYS_open_by_handle_at,
-    libc::SYS_fanotify_init,
-    libc::SYS_syslog,
-    libc::SYS_vhangup,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_fork,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_vfork,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_mknod,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_chmod,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_chown,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_lchown,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_iopl,
-    #[cfg(target_arch = "x86_64")]
-    libc::SYS_ioperm,
-];
-
 #[cfg(any(test, feature = "fuse"))]
 fn filter() -> &'static [libc::sock_filter] {
     static FILTER: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
     FILTER.get_or_init(|| {
-        sys::deny_filter(DENIED, libc::EPERM as u32)
+        sys::deny_filter(sys::DENIED, libc::EPERM as u32)
             .expect("the table of the filter makes a program")
     })
 }
@@ -237,7 +108,7 @@ pub struct Fetching {
 
 /// Confine the calling thread (and those it makes) for the requests for the
 /// files of an image that is being pulled: the file system of `reach` only,
-/// no TCP, no process, no mount, none of `DENIED` (it opens no socket: its
+/// no TCP, no process, no mount, none of `sys::DENIED` (it opens no socket: its
 /// connections are made by another process).
 #[cfg(any(test, feature = "fuse"))]
 pub fn fetch_thread(reach: &Fetching) -> io::Result<()> {
@@ -294,10 +165,10 @@ fn recording_rules(r: &Recording) -> Vec<(&Path, u64, bool)> {
     rules
 }
 
-/// The calls of [`DENIED`] that remain for a thread that makes `allowed`
+/// The calls of [`sys::DENIED`] that remain for a thread that makes `allowed`
 /// (with `keep_chmod`, the modes of files are not among them).
 fn limited_denied(allowed: &[i64], keep_chmod: bool) -> Vec<i64> {
-    DENIED
+    sys::DENIED
         .iter()
         .copied()
         .filter(|nr| !allowed.contains(nr))
@@ -305,7 +176,7 @@ fn limited_denied(allowed: &[i64], keep_chmod: bool) -> Vec<i64> {
             !keep_chmod
                 || !(*nr == libc::SYS_fchmod
                     || *nr == libc::SYS_fchmodat
-                    || *nr == SYS_FCHMODAT2
+                    || *nr == sys::SYS_FCHMODAT2
                     || {
                         #[cfg(target_arch = "x86_64")]
                         {
@@ -320,7 +191,7 @@ fn limited_denied(allowed: &[i64], keep_chmod: bool) -> Vec<i64> {
         .collect()
 }
 
-/// The filter of a thread that makes the calls of `allowed` (of [`DENIED`])
+/// The filter of a thread that makes the calls of `allowed` (of [`sys::DENIED`])
 /// only with the arguments `only` says.
 fn limited_filter(
     allowed: &[i64],
@@ -363,7 +234,7 @@ pub fn record_thread(r: &Recording) -> io::Result<()> {
     sys::seccomp_thread(record_filter())
 }
 
-/// What the threads of unix sockets only make of [`DENIED`].
+/// What the threads of unix sockets only make of [`sys::DENIED`].
 const UNIX_CALLS: &[i64] = &[libc::SYS_socket, libc::SYS_connect];
 
 /// The filter of the record thread: unix sockets only.
@@ -422,7 +293,7 @@ pub fn exit_thread(reach: &Releasing) -> io::Result<()> {
     sys::seccomp_thread(exit_filter())
 }
 
-/// What the exit thread makes of [`DENIED`].
+/// What the exit thread makes of [`sys::DENIED`].
 const EXIT_CALLS: &[i64] = &[
     libc::SYS_socket,
     libc::SYS_connect,
@@ -485,11 +356,11 @@ fn remove_filter(root: bool) -> &'static [libc::sock_filter] {
     cell.get_or_init(|| limited_filter(UNIX_CALLS, AF_UNIX, keep))
 }
 
-/// What the thread of the seccomp notifier makes of [`DENIED`]: it accepts
+/// What the thread of the seccomp notifier makes of [`sys::DENIED`]: it accepts
 /// the connections of the OCI runtime.
 const ACCEPT_CALLS: &[i64] = &[libc::SYS_accept, libc::SYS_accept4];
 
-/// The filter of the notifier thread: the calls of [`DENIED`] but `accept`.
+/// The filter of the notifier thread: the calls of [`sys::DENIED`] but `accept`.
 fn notifier_filter() -> &'static [libc::sock_filter] {
     static FILTER: OnceLock<Vec<libc::sock_filter>> = OnceLock::new();
     FILTER.get_or_init(|| limited_filter(ACCEPT_CALLS, &[], false))
@@ -572,14 +443,14 @@ mod tests {
         let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
         for nr in [
             libc::SYS_setxattr,
-            SYS_SETXATTRAT,
-            SYS_REMOVEXATTRAT,
-            SYS_FILE_SETATTR,
-            SYS_FCHROOT,
-            SYS_LSM_SET_SELF_ATTR,
+            sys::SYS_SETXATTRAT,
+            sys::SYS_REMOVEXATTRAT,
+            sys::SYS_FILE_SETATTR,
+            sys::SYS_FCHROOT,
+            sys::SYS_LSM_SET_SELF_ATTR,
             libc::SYS_open_tree,
-            SYS_OPEN_TREE_ATTR,
-            SYS_QUOTACTL_FD,
+            sys::SYS_OPEN_TREE_ATTR,
+            sys::SYS_QUOTACTL_FD,
         ] {
             assert_eq!(
                 sys::seccomp_answer(&program, nr as u32, sys::ARCH, [0; 6]),
@@ -647,7 +518,7 @@ mod tests {
         };
         let none: &[sys::OnlyIf] = &[];
         let tables = [
-            ("fuse", filter(), DENIED.to_vec(), none),
+            ("fuse", filter(), sys::DENIED.to_vec(), none),
             (
                 "record",
                 record_filter(),

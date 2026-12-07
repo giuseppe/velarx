@@ -412,10 +412,10 @@ fn landlock(ports: &[u16]) -> Result<(), String> {
     })?;
     let read = AccessFs::from_read(NEWEST);
     for path in &readable {
-        rules.beneath_if_present(path, read)?;
+        rules = rules.beneath_if_present(path, read)?;
     }
     for port in ports {
-        rules.port(*port, AccessNet::ConnectTcp)?;
+        rules = rules.port(*port, AccessNet::ConnectTcp)?;
     }
     rules.restrict().map(drop)
 }
