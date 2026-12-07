@@ -443,8 +443,12 @@ impl ImageBudget {
 /// A layer that was pulled with its table of contents: the one of the
 /// descriptor (`key` is its TOC), or a peer's index (`key` is the blob).
 fn layer_done(layer: &OciDescriptor, key: LayerKey, p: chunked::Pulled) -> LayerDone {
+    // (the file of a layer that is not pulled by its table holds the JSON of
+    // its table as the commit leaves it: made by `settle`, not here and
+    // again there)
     let toc_z = match p.toc_z {
         Some(toc_z) => toc_z,
+        None if !key.is_toc() => bytes::Bytes::new(),
         None => stored::json_z(&p.toc),
     };
     LayerDone {
@@ -525,7 +529,8 @@ pub fn whole_done(layer: &OciDescriptor, ingested: stream::Ingested) -> LayerDon
         checked: Default::default(),
         report: ingested.report,
         tarsplit: ingested.tarsplit,
-        toc_z: stored::json_z(&ingested.toc),
+        // (made by `settle` of the pull, once its files have their ids)
+        toc_z: bytes::Bytes::new(),
         lazy: false,
     }
 }
