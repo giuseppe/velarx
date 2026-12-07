@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The commands of the `velarx` command line, as the client runs them.
 
-use crate::cli::progress::{self, format_bytes, Renderer, Transfer};
+use crate::cli::progress::{self, Renderer, Transfer};
 use crate::cli::run::{
     attach_session, parse_memory_size, parse_port_mapping, run_container, AttachRequest,
     RunContainerArgs,
@@ -520,26 +520,6 @@ fn run(cli: cli::Cli, startup: &velarx_sys::fd::Startup) -> anyhow::Result<()> {
     }
 
     Ok(())
-}
-
-/// Format a byte size into human-readable form (e.g., "1.5 GB", "256 MB")
-fn format_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-    const TB: u64 = GB * 1024;
-
-    if bytes >= TB {
-        format!("{:.2} TB", bytes as f64 / TB as f64)
-    } else if bytes >= GB {
-        format!("{:.2} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.2} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.2} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} B", bytes)
-    }
 }
 
 fn get_socket_path(global: &cli::GlobalArgs) -> anyhow::Result<std::path::PathBuf> {

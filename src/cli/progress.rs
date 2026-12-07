@@ -10,24 +10,8 @@
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use std::collections::HashMap;
 use std::io::Write;
+use velarx_proto::size::binary_size;
 use velarx_proto::workload::{TransferProgress, TransferStatus};
-
-/// Format bytes as human-readable string for progress bars
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{} B", bytes)
-    }
-}
 
 /// Whether the progress goes to a terminal.
 pub fn on_terminal() -> bool {
@@ -287,7 +271,7 @@ impl Lines {
         } else {
             let size = |total: u64| match total {
                 0 => String::new(),
-                n => format!(" {}", format_bytes(n)),
+                n => format!(" {}", binary_size(n, 1)),
             };
             match p.status.as_str() {
                 // (the start of a stage that has a bar next)
@@ -392,7 +376,7 @@ impl Bars {
                 bar.set_message(label);
             } else {
                 bar.set_style(styles.spinner.clone());
-                bar.set_message(format!("{label} {}", format_bytes(progress.current)));
+                bar.set_message(format!("{label} {}", binary_size(progress.current, 1)));
             }
         } else if status == "waiting" || status == "checking" {
             bar.set_style(styles.spinner.clone());
@@ -410,7 +394,7 @@ impl Bars {
                 bar.set_position(progress.total);
             }
             let size_msg = if progress.total > 0 {
-                format!("Complete ({})", format_bytes(progress.total))
+                format!("Complete ({})", binary_size(progress.total, 1))
             } else {
                 "Complete".to_string()
             };

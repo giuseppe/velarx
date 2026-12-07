@@ -243,7 +243,10 @@ pub(super) fn run_system_command(cmd: SystemCommands, inv: &Invocation<'_>) -> a
                     }
                 }
             }
-            println!("Total reclaimed space: {}", format_bytes(report.reclaimed));
+            println!(
+                "Total reclaimed space: {}",
+                velarx_proto::size::binary_size(report.reclaimed, 1)
+            );
         }
         SystemCommands::Reset { force } => {
             if !force {
@@ -279,7 +282,10 @@ pub(super) fn run_system_command(cmd: SystemCommands, inv: &Invocation<'_>) -> a
             println!("Garbage collection complete:");
             println!("  Files removed:  {}", report.files_removed);
             println!("  Layers removed: {}", report.layers_removed);
-            println!("  Bytes freed:    {}", format_bytes(report.bytes_freed));
+            println!(
+                "  Bytes freed:    {}",
+                velarx_proto::size::binary_size(report.bytes_freed, 1)
+            );
 
             if !report.errors.is_empty() {
                 println!("\nErrors encountered:");

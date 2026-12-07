@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Sizes as Go's go-units reads them: the grammar is `velarx_limit_core::parse_size`.
+//! Sizes as Go's go-units reads them (the grammar is `velarx_limit_core::parse_size`),
+//! and the size the command line says of a transfer.
 
 /// go-units' `RAMInBytes`, the size grammar of podman's flags (memory, device
 /// rates, shm size): a decimal number, an optional space, an optional unit
@@ -21,9 +22,37 @@ pub fn ram_in_bytes(size: &str) -> Result<i64, String> {
     })
 }
 
+/// `bytes` as the command line says a transfer: powers of 1024 with the
+/// units `KB`, `MB`, `GB` and `TB`, `decimals` digits after the point
+/// (`1.5 MB`), and `B` below a kilobyte.
+pub fn binary_size(bytes: u64, decimals: usize) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.decimals$} {}", UNITS[unit])
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ram_in_bytes;
+    use super::{binary_size, ram_in_bytes};
+
+    #[test]
+    fn a_transfer_is_said_in_powers_of_1024() {
+        assert_eq!(binary_size(0, 1), "0 B");
+        assert_eq!(binary_size(1023, 2), "1023 B");
+        assert_eq!(binary_size(1024, 1), "1.0 KB");
+        assert_eq!(binary_size(1536, 2), "1.50 KB");
+        assert_eq!(binary_size(8 << 20, 1), "8.0 MB");
+        assert_eq!(binary_size(3 << 29, 2), "1.50 GB");
+        assert_eq!(binary_size(5 << 40, 2), "5.00 TB");
+    }
 
     #[test]
     fn sizes_are_ram_in_bytes() {

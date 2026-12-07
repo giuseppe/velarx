@@ -86,7 +86,7 @@ pub(super) fn print_pull_stats(stats: Option<velarx_proto::workload::TransferSta
             "  {:<27} {} files, {}",
             format!("{label}:"),
             source.files,
-            format_size(source.bytes)
+            velarx_proto::size::binary_size(source.bytes, 2)
         );
     }
     if total_bytes > 0 {
@@ -108,7 +108,7 @@ pub(super) fn print_pull_stats(stats: Option<velarx_proto::workload::TransferSta
         eprintln!();
         eprintln!(
             "  Total: {} ({})",
-            format_size(total_bytes),
+            velarx_proto::size::binary_size(total_bytes, 2),
             percents.join(", ")
         );
     }
@@ -1236,7 +1236,10 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
             if build_cache {
                 space = space.saturating_add(client.prune_build_cache()?);
             }
-            println!("Total reclaimed space: {}", format_bytes(space));
+            println!(
+                "Total reclaimed space: {}",
+                velarx_proto::size::binary_size(space, 1)
+            );
         }
         ImageCommands::Build {
             tag,

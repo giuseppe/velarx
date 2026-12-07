@@ -1975,8 +1975,8 @@ impl ImageService {
         velarx_base::trace::point("pull end");
         info!(
             "Pull complete: {} fetched, {} deduplicated in {} ms",
-            format_bytes(stats.from(origin).0),
-            format_bytes(stats.from(SOURCE_STORE).0),
+            velarx_proto::size::binary_size(stats.from(origin).0, 2),
+            velarx_proto::size::binary_size(stats.from(SOURCE_STORE).0, 2),
             stats.duration_ms
         );
         progress_tx.report(TransferProgress {
