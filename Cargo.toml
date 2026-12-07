@@ -317,8 +317,10 @@ opt-level = 3
 opt-level = 3
 
 # Size first: the crates on the hot paths of a pull (hashing, inflate, the
-# QUIC transport of the peers and its runtime) keep opt-level 3.  zstd,
-# sqlite and openssl are system libraries.
+# QUIC transport of the peers and its runtime, the unpacking of a layer, its
+# files and its tar-split) keep opt-level 3: at "z" a `Vec::resize` of bytes
+# is a loop (192 us for a megabyte, 6 us as a memset) and the CRC-64 of the
+# tar-split does not unroll.  zstd, sqlite and openssl are system libraries.
 [profile.release]
 lto = "fat"
 codegen-units = 1
@@ -346,6 +348,18 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.bytes]
+opt-level = 3
+
+[profile.release.package.velarx-storage]
+opt-level = 3
+
+[profile.release.package.velarx-tarsplit-header]
+opt-level = 3
+
+[profile.release.package.velarx-tarsplit]
+opt-level = 3
+
+[profile.release.package.velarx-content]
 opt-level = 3
 
 [lints]
