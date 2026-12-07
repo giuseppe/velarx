@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Volumes: podman's VolumeConfigResponse and Docker's Volume.
 
-use super::call::{label_matches, Filters};
+use super::call::{check_prune_until, label_matches, Filters};
 use super::convert::record_time_ns;
 use super::error::{ApiError, ApiResult};
 use super::events::Event;
@@ -302,7 +302,7 @@ pub(crate) async fn prune_of(
     filters: &Filters,
     dry_run: bool,
 ) -> ApiResult<Vec<(String, i64)>> {
-    filters.check_prune_until()?;
+    check_prune_until(filters)?;
     let svc = &state.volume_service;
     let mut unused = Vec::new();
     for v in select(svc, filters, svc.list().await?, true).await? {

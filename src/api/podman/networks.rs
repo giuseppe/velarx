@@ -9,7 +9,7 @@
 //! reads (`label.NAME`, `dns`, `ip_range`, `internal`, `disable_dns`,
 //! `interface_name`, `ipam_driver`).
 
-use super::call::{label_matches, Filters};
+use super::call::{check_prune_until, label_matches, Filters};
 use super::convert::record_time_ns;
 use super::error::{ApiError, ApiResult};
 use super::events::Event;
@@ -608,7 +608,7 @@ pub(crate) async fn remove_of(
 /// pooled network namespaces): their names.
 pub(crate) async fn prune_of(state: &Arc<AppState>, filters: &Filters) -> ApiResult<Vec<String>> {
     check_filters(filters, true)?;
-    filters.check_prune_until()?;
+    check_prune_until(filters)?;
     // the pooled namespaces are unused too
     state.network_service.pool_drain(None).await?;
     let mut deleted = Vec::new();

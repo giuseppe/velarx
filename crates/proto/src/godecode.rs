@@ -28,6 +28,56 @@ pub fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
+/// Query filters: key to values.
+#[derive(Debug, Default, Clone)]
+pub struct Filters(pub Vec<(String, Vec<String>)>);
+
+/// Why the `filters` of a query do not parse: the error of Go's JSON decoder.
+#[derive(Debug)]
+pub struct FiltersError(pub String);
+
+impl Filters {
+    /// The `filters` of a query; podman's handlers fail with a 500 and the
+    /// error of Go's JSON decoder as the cause (the pods' with a 400).
+    pub fn parse(s: &str) -> Result<Self, FiltersError> {
+        let v: Value =
+            serde_json::from_str(s).map_err(|e| FiltersError(go_error(s.as_bytes(), &e)))?;
+        let obj = v.as_object().ok_or_else(|| {
+            FiltersError("json: cannot unmarshal into Go value of type map[string][]string".into())
+        })?;
+        let mut out = Vec::new();
+        for (k, v) in obj {
+            let values = match v {
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+                Value::Object(o) => o
+                    .iter()
+                    .filter(|(_, v)| v.as_bool().unwrap_or(true))
+                    .map(|(k, _)| k.clone())
+                    .collect(),
+                Value::String(s) => vec![s.clone()],
+                _ => Vec::new(),
+            };
+            out.push((k.clone(), values));
+        }
+        Ok(Self(out))
+    }
+
+    pub fn get(&self, key: &str) -> &[String] {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(k, _)| k.as_str())
+    }
+}
+
 /// The first JSON value of `b` as a `T`.
 pub fn from_slice<T: DeserializeOwned>(b: &[u8]) -> Result<T, serde_json::Error> {
     T::deserialize(GoValue(first_value(b)?))
@@ -225,6 +275,16 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    #[test]
+    fn filters_shapes() {
+        let f = Filters::parse(r#"{"a":["x","y"],"b":{"z":true,"w":false},"c":"s"}"#).unwrap();
+        assert_eq!(f.get("a"), ["x", "y"]);
+        assert_eq!(f.get("b"), ["z"]);
+        assert_eq!(f.get("c"), ["s"]);
+        assert!(f.get("none").is_empty());
+        assert!(Filters::parse("[1]").is_err());
+    }
 
     /// Go's ParseBool: three spellings of each case, not any mix of case
     /// (the build route lower-cased the value before).

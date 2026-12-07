@@ -3,7 +3,7 @@
 //! store uses, the prune of what is not in use, the check and the
 //! collection of the store, the login to a registry.
 
-use super::call::Filters;
+use super::call::{check_prune_until, image_prune_filters, Filters};
 use super::convert;
 use super::error::{ApiError, ApiResult};
 use super::images::image_id;
@@ -966,7 +966,7 @@ async fn prune_unused(
     {
         return Err(ApiError::bad_request(format!("invalid filter {k:?}")));
     }
-    filters.check_prune_until()?;
+    check_prune_until(filters)?;
     // the pods none of whose containers runs, as `pod prune` removes them:
     // by what their containers are, under the operation lock of the pod
     // (not by the state a start recorded, which a start or stop running
@@ -1007,7 +1007,7 @@ async fn prune_unused(
         }
     }
 
-    let image_filters = filters.image_prune()?;
+    let image_filters = image_prune_filters(filters)?;
     // (what each removal freed: its record and the layers it released)
     for (id, freed) in state.image_service.prune(all, &image_filters).await? {
         let freed = i64::try_from(freed).unwrap_or(i64::MAX);

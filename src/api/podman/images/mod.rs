@@ -844,6 +844,7 @@ pub(crate) async fn search_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::podman::call::filters_of_args;
 
     fn digest_of(n: u8) -> velarx_types::digest::Digest {
         format!("sha256:{}", format!("{n:02x}").repeat(32))
@@ -1191,7 +1192,7 @@ mod tests {
 
     fn image_filters(args: &[&str]) -> Filters {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-        Filters::of_args(&args).unwrap_or_else(|_| panic!("filters"))
+        filters_of_args(&args).unwrap_or_else(|_| panic!("filters"))
     }
 
     #[test]

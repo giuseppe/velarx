@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The images.
 
-use super::call::Call;
+use super::call::{image_prune_filters, Call};
 use super::error::{ApiError, ApiResult, Kind};
 use super::reply;
 use super::{route, Route};
@@ -167,7 +167,7 @@ async fn prune(call: Call) -> ApiResult {
             .map_err(|e| e.with_status(axum::http::StatusCode::INTERNAL_SERVER_ERROR))?;
     let pruned = call
         .engine
-        .image_prune(all, &filters.image_prune()?)
+        .image_prune(all, &image_prune_filters(&filters)?)
         .await?;
     // podman's --build-cache: the cache of the builds goes too (the
     // directories of RUN --mount=type=cache with it)

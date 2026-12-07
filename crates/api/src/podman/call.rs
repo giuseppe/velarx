@@ -260,7 +260,7 @@ impl Call {
     pub fn filters(&self) -> ApiResult<Filters> {
         match self.q("filters") {
             None | Some("") => Ok(Filters::default()),
-            Some(s) => Filters::parse(s),
+            Some(s) => Ok(Filters::parse(s)?),
         }
     }
 
@@ -390,72 +390,32 @@ pub fn annotations<'a>(
 
 pub use velarx_proto::godecode::parse_bool;
 
-/// Query filters: key to values.
-#[derive(Debug, Default, Clone)]
-pub struct Filters(pub Vec<(String, Vec<String>)>);
+pub use velarx_proto::godecode::{Filters, FiltersError};
 
-impl Filters {
-    /// The `filters` of a query; podman's handlers fail with a 500 and the
-    /// error of Go's JSON decoder as the cause (the pods' with a 400).
-    pub fn parse(s: &str) -> ApiResult<Self> {
-        let invalid = |cause: String| {
-            ApiError::internal(format!("failed to parse filters: {cause}")).with_cause(cause)
-        };
-        let v: serde_json::Value =
-            serde_json::from_str(s).map_err(|e| invalid(godecode::go_error(s.as_bytes(), &e)))?;
-        let obj = v.as_object().ok_or_else(|| {
-            invalid("json: cannot unmarshal into Go value of type map[string][]string".into())
-        })?;
-        let mut out = Vec::new();
-        for (k, v) in obj {
-            let values = match v {
-                serde_json::Value::Array(a) => a
-                    .iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect(),
-                serde_json::Value::Object(o) => o
-                    .iter()
-                    .filter(|(_, v)| v.as_bool().unwrap_or(true))
-                    .map(|(k, _)| k.clone())
-                    .collect(),
-                serde_json::Value::String(s) => vec![s.clone()],
-                _ => Vec::new(),
-            };
-            out.push((k.clone(), values));
-        }
-        Ok(Self(out))
+impl From<FiltersError> for ApiError {
+    fn from(FiltersError(cause): FiltersError) -> Self {
+        ApiError::internal(format!("failed to parse filters: {cause}")).with_cause(cause)
     }
+}
 
-    /// The filters an image prune takes (`label`, `label!`, `until`; Docker's
-    /// `dangling` is read by the handler); any other is an error, whether
-    /// or not there is an image.
-    pub fn image_prune(&self) -> ApiResult<Filters> {
-        if let Some(k) = self
-            .keys()
-            .find(|k| !matches!(*k, "label" | "label!" | "until" | "dangling"))
-        {
-            return Err(ApiError::internal(format!("invalid filter {k:?}")));
-        }
-        Ok(Filters(
-            self.0
-                .iter()
-                .filter(|(k, _)| matches!(k.as_str(), "label" | "label!" | "until"))
-                .cloned()
-                .collect(),
-        ))
+/// The filters an image prune takes (`label`, `label!`, `until`; Docker's
+/// `dangling` is read by the handler); any other is an error, whether
+/// or not there is an image.
+pub fn image_prune_filters(filters: &Filters) -> ApiResult<Filters> {
+    if let Some(k) = filters
+        .keys()
+        .find(|k| !matches!(*k, "label" | "label!" | "until" | "dangling"))
+    {
+        return Err(ApiError::internal(format!("invalid filter {k:?}")));
     }
-
-    pub fn get(&self, key: &str) -> &[String] {
-        self.0
+    Ok(Filters(
+        filters
+            .0
             .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_slice())
-            .unwrap_or(&[])
-    }
-
-    pub fn keys(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(|(k, _)| k.as_str())
-    }
+            .filter(|(k, _)| matches!(k.as_str(), "label" | "label!" | "until"))
+            .cloned()
+            .collect(),
+    ))
 }
 
 /// Query string to decoded pairs.
@@ -567,15 +527,5 @@ mod tests {
         assert_eq!(parse_bool("True"), Some(true));
         assert_eq!(parse_bool("0"), Some(false));
         assert_eq!(parse_bool("yes"), None);
-    }
-
-    #[test]
-    fn filters_shapes() {
-        let f = Filters::parse(r#"{"a":["x","y"],"b":{"z":true,"w":false},"c":"s"}"#).unwrap();
-        assert_eq!(f.get("a"), ["x", "y"]);
-        assert_eq!(f.get("b"), ["z"]);
-        assert_eq!(f.get("c"), ["s"]);
-        assert!(f.get("none").is_empty());
-        assert!(Filters::parse("[1]").is_err());
     }
 }

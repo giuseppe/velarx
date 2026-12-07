@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Containers: libpod's and Docker's routes.
 
-use super::call::{id_matches, Filters};
+use super::call::{check_prune_until, id_matches, Filters};
 use super::cinfo::{self, Info};
 use super::error::{ApiError, ApiResult};
 use super::lifecycle::{self, Started};
@@ -967,7 +967,7 @@ pub(crate) async fn prune_of(
     filters: &Filters,
 ) -> ApiResult<(Vec<String>, u64)> {
     check_filters(filters, true)?;
-    filters.check_prune_until()?;
+    check_prune_until(filters)?;
     let mut removed = Vec::new();
     let mut space = 0u64;
     // (all are read before any is removed: one that cannot be read stops the
