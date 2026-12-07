@@ -29,6 +29,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
+use velarx_base::sync::Locked;
 use velarx_proto::transfer::{next, Failure, FailureClass, Step};
 use velarx_storage::Toc;
 use velarx_types::digest::Digest;
@@ -190,10 +191,7 @@ impl Breaker {
             fetcher.name
         );
         self.broken[at].store(true, std::sync::atomic::Ordering::Relaxed);
-        self.why[at]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| why.to_string());
+        self.why[at].locked().get_or_insert_with(|| why.to_string());
     }
 }
 
@@ -216,7 +214,7 @@ impl Fetcher {
 
     /// The scope still to open (registry fetcher only).
     fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+        self.pending.locked()
     }
 
     /// The control connection, with its scope open: the registry fetcher is
@@ -575,14 +573,11 @@ impl StagedFetch {
     /// these layers keeps its lease until it is removed, whatever thread
     /// drops it last.
     pub fn leased(&self, leases: &[Arc<LayerLease>]) {
-        self.leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(
-                leases
-                    .iter()
-                    .map(|l| (l.key().file_stem(), Arc::downgrade(l))),
-            );
+        self.leases.locked().extend(
+            leases
+                .iter()
+                .map(|l| (l.key().file_stem(), Arc::downgrade(l))),
+        );
     }
 
     /// Whether the fetcher at `at` is left out of the pull: a `Layer` of it
@@ -645,14 +640,11 @@ impl StagedFetch {
         again: bool,
         parts: Parts,
     ) -> ImageResult<Vec<(Probed, Option<Table>)>> {
-        self.probed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(
-                at.iter()
-                    .filter_map(|i| self.layers.get(*i as usize))
-                    .map(Digest::to_string),
-            );
+        self.probed.locked().extend(
+            at.iter()
+                .filter_map(|i| self.layers.get(*i as usize))
+                .map(Digest::to_string),
+        );
         let mut found: Vec<(Probed, Option<Table>)> = Vec::new();
         let mut left: Vec<u32> = at.to_vec();
         // (the layers the origin said it has no table of contents for)
@@ -830,14 +822,13 @@ impl StagedFetch {
         let open = self.open.clone();
         let lease = self
             .leases
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .get(&stem)
             .and_then(std::sync::Weak::upgrade);
         tokio::task::spawn_blocking(move || {
             // (looked up and made under one lock: a staging that is made
             // twice would be removed by the drop of the second)
-            let mut open = open.lock().unwrap_or_else(|e| e.into_inner());
+            let mut open = open.locked();
             open.retain(|_, w| w.strong_count() > 0);
             if let Some(there) = open.get(&stem).and_then(std::sync::Weak::upgrade) {
                 return Ok(there);
@@ -1064,8 +1055,7 @@ impl StagedFetch {
     /// `layer`, when this process's walk did.
     pub fn staged_by(&self, layer: &str, key: &str) -> Option<String> {
         self.placed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .get(&(layer.to_string(), key.to_string()))
             .cloned()
     }
@@ -1074,25 +1064,10 @@ impl StagedFetch {
     /// removed): its fetchers forget it (`Cancel`), and it is told again
     /// when it is fetched anew.  What a fetcher answers is of no matter.
     pub async fn forget(&self, layer: &str) {
-        self.placed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(l, _), _| l != layer);
-        self.telling
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(layer);
-        let told = self
-            .told
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(layer)
-            .is_some();
-        let probed = self
-            .probed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(layer);
+        self.placed.locked().retain(|(l, _), _| l != layer);
+        self.telling.locked().remove(layer);
+        let told = self.told.locked().remove(layer).is_some();
+        let probed = self.probed.locked().remove(layer);
         if !told && !probed {
             return;
         }
@@ -1120,8 +1095,7 @@ impl StagedFetch {
         }
         if let Some(slot) = self
             .told
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .get_mut(layer)
             .and_then(|known| known.get_mut(at))
         {
@@ -1140,7 +1114,7 @@ impl StagedFetch {
         with_origin: bool,
     ) -> ImageResult<()> {
         let name = layer.digest.to_string();
-        let telling = (self.telling.lock().unwrap_or_else(|e| e.into_inner()))
+        let telling = (self.telling.locked())
             .entry(name.clone())
             .or_default()
             .clone();
@@ -1152,7 +1126,7 @@ impl StagedFetch {
         }
         let staging = dir.metadata().map(|m| (m.dev(), m.ino()))?;
         let missed: Vec<bool> = {
-            let told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+            let told = self.told.locked();
             let known = told.get(&name);
             (0..self.fetchers.len())
                 .map(|i| known.and_then(|k| k.get(i).copied().flatten()) != Some(staging))
@@ -1196,7 +1170,7 @@ impl StagedFetch {
                 .await;
                 match said {
                     Ok(()) => {
-                        let mut told = self.told.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut told = self.told.locked();
                         let known = told.entry(name.clone()).or_default();
                         known.resize(self.fetchers.len(), None);
                         known[i] = Some(staging);
@@ -1494,13 +1468,10 @@ impl StagedFetch {
                                         if let Err(e) = checked {
                                             return Ok(Said::Lied(format!("{}: {e}", batch[i])));
                                         }
-                                        self.placed
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .insert(
-                                                (layer.to_string(), batch[i].clone()),
-                                                fetcher.name.clone(),
-                                            );
+                                        self.placed.locked().insert(
+                                            (layer.to_string(), batch[i].clone()),
+                                            fetcher.name.clone(),
+                                        );
                                     }
                                     Some((sink, layer, _)) => {
                                         let key = batch[i].clone();
@@ -1634,7 +1605,7 @@ impl StagedFetch {
                     .iter()
                     .zip(&breaker.why)
                     .filter_map(|(f, why)| {
-                        let why = why.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+                        let why = why.locked().clone()?;
                         Some(format!("{}: {why}", f.name))
                     })
                     .collect();
@@ -1814,18 +1785,13 @@ impl LayerStaging {
     /// The fetcher `name` staged the file `key`.
     pub fn placed_by(&self, key: &str, name: &str) {
         self.placed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .insert(key.to_string(), name.to_string());
     }
 
     /// The fetcher that staged the file `key` (the commit's failure names it).
     pub fn staged_by(&self, key: &str) -> Option<String> {
-        self.placed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
+        self.placed.locked().get(key).cloned()
     }
 
     /// The path of the staging directory of the layer.

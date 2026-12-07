@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::start::PolicyRestart;
 use super::*;
+use velarx_base::sync::Locked;
 use velarx_db::RecordState;
 use velarx_runtime::settle::remove::remove_tree;
 
@@ -15,8 +16,7 @@ impl ContainerService {
                 let (name, (image, labels)) = self.names_of(id).await?;
                 self.lifecycle
                     .exit_codes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .locked()
                     .insert(id.to_string(), (info.code, name.clone(), image.clone()));
                 ContainerNotice::Exited {
                     id: id.to_string(),
@@ -54,12 +54,7 @@ impl ContainerService {
             } => ContainerNotice::Restarted { id: id.to_string() },
             Event::Started { .. } => return Ok(()),
             Event::Settled(settled) => {
-                let exited = self
-                    .lifecycle
-                    .exit_codes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(id);
+                let exited = self.lifecycle.exit_codes.locked().remove(id);
                 if settled.removed {
                     self.lifecycle.unwatch(id);
                     // (a container that never ran has no exit: whoever asked
@@ -538,25 +533,14 @@ impl ContainerService {
     /// (followed by this process): what needs the monitor (exec, attach,
     /// health checks, following its log) cannot be done.
     pub fn check_monitor(&self, id: &str) -> ContainerResult<()> {
-        let foreign = self
-            .lifecycle
-            .foreign
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(id)
-            .cloned();
+        let foreign = self.lifecycle.foreign.locked().get(id).cloned();
         if let Some(reason) = foreign {
             return Err(ContainerError::MonitorVersion {
                 id: id.to_string(),
                 reason,
             });
         }
-        let lost = self
-            .lifecycle
-            .orphans
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(id);
+        let lost = self.lifecycle.orphans.locked().contains(id);
         if lost {
             return Err(ContainerError::MonitorLost(id.to_string()));
         }

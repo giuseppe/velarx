@@ -35,6 +35,7 @@ use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
+use velarx_base::sync::Locked;
 use velarx_proto::transfer::Failure;
 use velarx_proto::transfer::{next, FailureClass, Step};
 use velarx_types::{ImageError, ImageResult};
@@ -433,10 +434,7 @@ impl StagedPush {
                     ));
                 }
                 if how == How::Placed {
-                    self.placed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(objects[k].digest.clone(), sink);
+                    self.placed.locked().insert(objects[k].digest.clone(), sink);
                 }
             }
         }
@@ -583,7 +581,7 @@ impl StagedPush {
     /// The error of a commit that lacks the blobs `digests`: it names the
     /// pusher that placed the first (the origin, if none other did).
     fn blob_unknown(&self, digests: &[String]) -> ImageError {
-        let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+        let placed = self.placed.locked();
         let digest = digests.first().cloned().unwrap_or_default();
         let sink = placed.get(&digest).copied().unwrap_or(self.sinks.len() - 1);
         ImageError::transfer_of(

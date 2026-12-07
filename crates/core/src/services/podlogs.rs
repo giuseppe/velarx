@@ -26,6 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Notify};
 use tracing::warn;
+use velarx_base::sync::Locked;
 use velarx_wire::monitor::logfmt::{self, ReadOptions, Record, Stream};
 
 /// The longest line given as one: a longer one is cut in pieces, each a line
@@ -337,7 +338,7 @@ struct Inner {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner.locked()
     }
 
     /// Queue a line; false when nobody takes the lines any more.
@@ -381,12 +382,12 @@ pub struct Watchers {
 
 impl Watchers {
     pub fn count(&self) -> usize {
-        *self.count.lock().unwrap_or_else(|p| p.into_inner())
+        *self.count.locked()
     }
 
     /// Wait until no reader is left; false at the timeout.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
-        let g = self.count.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.count.locked();
         let (g, _) = self
             .idle
             .wait_timeout_while(g, timeout, |c| *c > 0)
@@ -395,7 +396,7 @@ impl Watchers {
     }
 
     fn enter(self: &Arc<Self>) -> WatcherGuard {
-        *self.count.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        *self.count.locked() += 1;
         WatcherGuard(self.clone())
     }
 }
@@ -404,7 +405,7 @@ struct WatcherGuard(Arc<Watchers>);
 
 impl Drop for WatcherGuard {
     fn drop(&mut self) {
-        let mut c = self.0.count.lock().unwrap_or_else(|p| p.into_inner());
+        let mut c = self.0.count.locked();
         *c -= 1;
         if *c == 0 {
             self.0.idle.notify_all();

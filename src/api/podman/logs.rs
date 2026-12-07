@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use velarx_base::sync::Locked;
 use velarx_wire::monitor::logfmt::Follower;
 use velarx_wire::monitor::logsel::{Class, Pos, Snapshot};
 
@@ -557,7 +558,7 @@ pub async fn watch_exit(dir: &Path) -> io::Result<ExitWatch> {
     static EXITS: std::sync::LazyLock<std::sync::Mutex<Exits>> =
         std::sync::LazyLock::new(Default::default);
     let known = |dir: &Path| {
-        let map = EXITS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = EXITS.locked();
         map.get(dir)
             .and_then(std::sync::Weak::upgrade)
             .filter(|e| e.running())
@@ -584,7 +585,7 @@ pub async fn watch_exit(dir: &Path) -> io::Result<ExitWatch> {
     let (done, stop) = (exit.done.clone(), exit.stop.clone());
     {
         // (one watcher: a follower that came meanwhile has made its own)
-        let mut map = EXITS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = EXITS.locked();
         map.retain(|_, w| w.strong_count() > 0);
         if let Some(other) = map
             .get(dir)

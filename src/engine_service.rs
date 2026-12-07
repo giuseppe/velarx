@@ -32,6 +32,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use tracing::{debug, warn};
+use velarx_base::sync::Locked;
 use velarx_content::activation::{self, Activity, IdleExit};
 use velarx_proto::build::MAX_FRAME;
 use velarx_proto::buildspec::{
@@ -170,11 +171,7 @@ struct Hold {
 impl Drop for Hold {
     fn drop(&mut self) {
         let id = self.id;
-        self.holds
-            .kept
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(i, _)| *i != id);
+        self.holds.kept.locked().retain(|(i, _)| *i != id);
         self.holds.state.send_modify(|(n, _)| *n -= 1);
     }
 }
@@ -218,10 +215,7 @@ impl Holds {
             Some(why) => Err(why),
             None => {
                 let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.kept
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((id, keep));
+                self.kept.locked().push((id, keep));
                 Ok(Hold {
                     holds: self.clone(),
                     id,
@@ -235,8 +229,7 @@ impl Holds {
     /// this program again.
     pub fn fds(&self) -> io::Result<Vec<OwnedFd>> {
         self.kept
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .iter()
             .map(|(_, fd)| Ok(rustix::io::fcntl_dupfd_cloexec(fd, 10)?))
             .collect()
@@ -261,11 +254,7 @@ impl Holds {
         let hold = match self.add(keep) {
             Ok(hold) => hold,
             Err(NoHold::Stopping) => {
-                keep_late(
-                    &mut LATE.lock().unwrap_or_else(|e| e.into_inner()),
-                    stream,
-                    MAX_LATE,
-                );
+                keep_late(&mut LATE.locked(), stream, MAX_LATE);
                 return Err(NoHold::Stopping);
             }
             Err(why) => return Err(why),
@@ -523,7 +512,7 @@ impl PauseLeases {
         replace: bool,
         end: impl Future<Output = ()> + Send + 'static,
     ) {
-        let mut armed = self.armed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut armed = self.armed.locked();
         if !replace && armed.contains_key(name) {
             return;
         }
@@ -532,7 +521,7 @@ impl PauseLeases {
         let task = tokio::spawn(async move {
             tokio::time::sleep(after).await;
             let mine = {
-                let mut armed = leases.armed.lock().unwrap_or_else(|e| e.into_inner());
+                let mut armed = leases.armed.locked();
                 armed.get(&key).is_some_and(|(t, _)| *t == token) && armed.remove(&key).is_some()
             };
             if mine {
@@ -546,12 +535,7 @@ impl PauseLeases {
 
     /// The pause of `name` was ended by someone: no timer is left.
     fn cancel(&self, name: &str) {
-        if let Some((_, task)) = self
-            .armed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(name)
-        {
+        if let Some((_, task)) = self.armed.locked().remove(name) {
             task.abort();
         }
     }

@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use thiserror::Error;
 use tracing::{debug, info};
 use velarx_base::spawn::DAEMON_CGROUP;
+use velarx_base::sync::Locked;
 use velarx_limit_core::{
     cpu_max, io_weight_of_blkio, limit_of, swap_max, weight_of_shares, CpuMax, Limit, Swap,
 };
@@ -382,7 +383,7 @@ impl CgroupManager {
     pub fn prepare_container(&self, cgroups_path: &str) -> io::Result<PathBuf> {
         let dir = Self::container_dir(cgroups_path)
             .ok_or_else(|| io::Error::other(format!("not a container cgroup: {cgroups_path}")))?;
-        let _starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+        let _starts = self.starts.locked();
         let cur = self.make_dirs(dir)?;
         // the cgroup of a pod made again keeps the limits of the pod
         if let Some(pod) = Path::new(dir)
@@ -391,7 +392,7 @@ impl CgroupManager {
             .and_then(|n| n.to_str())
             .filter(|n| valid_container_id(n))
         {
-            let pods = self.pods.lock().unwrap_or_else(|e| e.into_inner());
+            let pods = self.pods.locked();
             if let (Some(limits), Some(pod_dir)) = (pods.get(pod), cur.parent()) {
                 // (a member does not start outside the limits of its pod)
                 write_pod_limits(pod_dir, limits).map_err(|e| {
@@ -467,8 +468,8 @@ impl CgroupManager {
         }
         // (the starts' lock first, as a start and the end of a monitor take
         // it: the cgroup of the pod is not removed while its limits change)
-        let _starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
-        let mut pods = self.pods.lock().unwrap_or_else(|e| e.into_inner());
+        let _starts = self.starts.locked();
+        let mut pods = self.pods.locked();
         if limits.is_empty() {
             // (an empty cgroup of the pod is not worth making; the pod is
             // forgotten when its limits are gone, not before)
@@ -492,11 +493,8 @@ impl CgroupManager {
     pub fn remove_pod(&self, parent: Option<&str>, pod: &str) {
         // (a start that is making the cgroups of its container below the
         // one of the pod holds this: the removal waits for it)
-        let _starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
-        self.pods
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(pod);
+        let _starts = self.starts.locked();
+        self.pods.locked().remove(pod);
         if let Some(dir) = self.pod_cgroup_dir(parent, pod) {
             let _ = fs::remove_dir(dir);
         }
@@ -530,10 +528,7 @@ impl CgroupManager {
     /// cgroup is made with them when a container starts.
     pub fn remember_pod(&self, pod: &str, limits: &PodResources) {
         if valid_container_id(pod) && !limits.is_empty() {
-            self.pods
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(pod.to_string(), limits.clone());
+            self.pods.locked().insert(pod.to_string(), limits.clone());
         }
     }
 
@@ -567,7 +562,7 @@ impl CgroupManager {
     /// Remove the empty cgroups of a container (and of its pod, if it was
     /// the last one in it): what is not empty stays.
     pub fn remove_container(&self, cgroups_path: &str) {
-        let _starts = self.starts.lock().unwrap_or_else(|e| e.into_inner());
+        let _starts = self.starts.locked();
         if let Some(plan) = self.plan_of(cgroups_path) {
             velarx_runtime::settle::cgroup::remove_dirs(&plan.dir, plan.pod_dir.as_deref());
         }

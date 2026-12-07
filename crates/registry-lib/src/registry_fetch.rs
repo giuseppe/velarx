@@ -29,6 +29,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::{
     sealed, Blob, EventKind, Failure, FetchEvent as Event, FetcherError, FileKind, NotLazy, Parts,
     Probed, SignedRecord, TocSource, CAPABILITIES, MAX_FDS,
@@ -164,7 +165,7 @@ impl Handing {
     /// wait for it when they are as many as an event carries.
     async fn give(&self, position: u32, file: File, out: &Out<Event>) -> Result<(), Gone> {
         let full = {
-            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            let mut waiting = self.waiting.locked();
             waiting.0.push(position);
             waiting.1.push(file.into());
             (waiting.1.len() == MAX_FDS).then(|| std::mem::take(&mut *waiting))
@@ -177,7 +178,7 @@ impl Handing {
 
     /// Send the files that wait.
     async fn flush(&self, out: &Out<Event>) -> Result<(), Gone> {
-        let waiting = std::mem::take(&mut *self.waiting.lock().unwrap_or_else(|e| e.into_inner()));
+        let waiting = std::mem::take(&mut *self.waiting.locked());
         Self::send(waiting, out).await
     }
 
@@ -224,8 +225,7 @@ impl RegistryFetch {
     ) -> Result<Arc<File>, ImageError> {
         let once: Arc<tokio::sync::OnceCell<Arc<File>>> = scope
             .kept
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .entry(digest.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::OnceCell::<Arc<File>>::new()))
             .clone()
@@ -277,7 +277,7 @@ impl RegistryFetch {
             .source
             .as_deref()
             .ok_or_else(|| bad("this scope names no repository"))?;
-        let mut kept = scope.kept.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = scope.kept.locked();
         if let Some(w) = kept
             .get(WORKERS)
             .and_then(|w| w.clone().downcast::<Workers>().ok())
@@ -518,10 +518,7 @@ impl RegistryFetch {
                 |file| async move {
                     let mut sink = |p: Piece| {
                         let i = only.unwrap_or(p.range);
-                        taken_ref
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((i, p.data.to_vec()));
+                        taken_ref.locked().push((i, p.data.to_vec()));
                         Box::pin(async { Ok(()) })
                             as futures::future::BoxFuture<'_, Result<(), ImageError>>
                     };
@@ -587,7 +584,7 @@ impl RegistryFetch {
         out: &Out<Event>,
     ) -> Result<(), ()> {
         let positions = {
-            let mut w = files[job].lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = files[job].locked();
             w.done = true;
             w.positions.clone()
         };
@@ -610,14 +607,14 @@ impl RegistryFetch {
         out: &Out<Event>,
     ) -> Result<(), ()> {
         let (path, size, in_memory) = {
-            let mut w = files[job].lock().unwrap_or_else(|e| e.into_inner());
+            let mut w = files[job].locked();
             (w.path.clone(), w.size, w.in_memory.take())
         };
         // (a file in memory, with one place in the call, is not named: the
         // engine is given it, and knows it by what it reads)
         if let (Some(hand), [position], Some(_)) = (hand, &positions[..], in_memory) {
             let handed = file.handed();
-            files[job].lock().unwrap_or_else(|e| e.into_inner()).done = true;
+            files[job].locked().done = true;
             return match handed {
                 Ok(file) => {
                     let _ = out.send(Event::progress(Some(*position), size)).await;
@@ -639,7 +636,7 @@ impl RegistryFetch {
                 .and_then(|r| r.map_err(|e| stage_error(&path, e))),
             Err(e) => Err(ImageError::Io(e)),
         };
-        files[job].lock().unwrap_or_else(|e| e.into_inner()).done = true;
+        files[job].locked().done = true;
         let event = match named {
             Ok(_) => {
                 // (the bytes of the object: the call's own, so far)
@@ -863,7 +860,7 @@ enum Written {
 /// the file, which is taken to see and to count.
 fn write_chunk(plan: &Planned, files: &Files, staging: &File, idx: usize, data: &[u8]) -> Written {
     let (job, offset, sha) = &plan.owner[idx];
-    let lock = || files[*job].lock().unwrap_or_else(|e| e.into_inner());
+    let lock = || files[*job].locked();
     let (file, path) = {
         let mut w = lock();
         if w.failed {
@@ -1234,12 +1231,12 @@ impl StagingFetcher for RegistryFetch {
         let empty: Vec<usize> = files
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.lock().unwrap_or_else(|e| e.into_inner()).left == 0)
+            .filter(|(_, w)| w.locked().left == 0)
             .map(|(i, _)| i)
             .collect();
         for job in empty {
             let (name, size, positions, content) = {
-                let f = files[job].lock().unwrap_or_else(|e| e.into_inner());
+                let f = files[job].locked();
                 (f.name.clone(), f.size, f.positions.clone(), f.content)
             };
             let file = Unnamed::begin(layer.staging.as_fd(), size).map_err(failed)?;
@@ -1361,7 +1358,7 @@ impl StagingFetcher for RegistryFetch {
             // every file is answered once: those that were not named failed
             let left: Vec<u32> = files
                 .iter()
-                .map(|w| w.lock().unwrap_or_else(|e| e.into_inner()))
+                .map(|w| w.locked())
                 .filter(|w| !w.done)
                 .flat_map(|w| w.positions.clone())
                 .collect();

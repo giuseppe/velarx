@@ -17,6 +17,7 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use velarx_base::sync::Locked;
 use velarx_base::testing::find_nft;
 use velarx_netkernel::bridge::{
     self, Attachment, Bridge, BridgeContainer, BridgeOptions, NetDef, NetnsFate,
@@ -55,7 +56,7 @@ fn usable() -> Option<std::sync::MutexGuard<'static, ()>> {
         .args(["link", "set", "lo", "up"])
         .status();
     find_nft()?;
-    Some(NAMESPACE.lock().unwrap_or_else(|e| e.into_inner()))
+    Some(NAMESPACE.locked())
 }
 
 /// Run a script with the nft binary, which the test uses as another view of

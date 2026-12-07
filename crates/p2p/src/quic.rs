@@ -95,6 +95,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::{oneshot, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
+use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::Urgency;
 use velarx_recv_core::{self as recv_core, Reading, Status, Turn, ABSENT, FAILED, HERE, NO_ROOM};
 use velarx_request_core as request_core;
@@ -424,14 +425,14 @@ pub struct Lane(Extra);
 
 impl Lane {
     fn on(extra: &Extra) -> Self {
-        extra.used.lock().unwrap_or_else(|e| e.into_inner()).0 += 1;
+        extra.used.locked().0 += 1;
         Lane(extra.clone())
     }
 }
 
 impl Drop for Lane {
     fn drop(&mut self) {
-        let mut used = self.0.used.lock().unwrap_or_else(|e| e.into_inner());
+        let mut used = self.0.used.locked();
         *used = (used.0 - 1, tokio::time::Instant::now());
     }
 }
@@ -889,16 +890,12 @@ impl Quic {
         // so that the peers do not hold them for a node that has gone)
         let extras: Vec<_> = self
             .extras
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .drain()
             .map(|(_, extras)| extras)
             .collect();
         for extras in extras {
-            extras
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .close(b"shutdown");
+            extras.locked().close(b"shutdown");
         }
     }
 
@@ -1219,15 +1216,8 @@ impl Quic {
 
     /// Close the connection to the peer at `addr`, if there is one.
     pub fn forget(&self, addr: SocketAddr) {
-        self.expected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&addr);
-        let slot = self
-            .connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&addr);
+        self.expected.locked().remove(&addr);
+        let slot = self.connections.locked().remove(&addr);
         if let Some(slot) = slot {
             if let Ok(connection) = slot.try_lock() {
                 if let Some(c) = connection.as_ref() {
@@ -1235,16 +1225,9 @@ impl Quic {
                 }
             }
         }
-        let extras = self
-            .extras
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&addr);
+        let extras = self.extras.locked().remove(&addr);
         if let Some(extras) = extras {
-            extras
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .close(b"gone");
+            extras.locked().close(b"gone");
         }
     }
 
@@ -1266,14 +1249,8 @@ impl Quic {
         if wanted == 0 {
             return (0..lanes).map(|_| Via::Primary).collect();
         }
-        let of_peer = self
-            .extras
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(addr)
-            .or_default()
-            .clone();
-        let mut extras = of_peer.lock().unwrap_or_else(|e| e.into_inner());
+        let of_peer = self.extras.locked().entry(addr).or_default().clone();
+        let mut extras = of_peer.locked();
         // (a server that had no place for one closes it at once, also when
         // no proof is exchanged: not tried again for a while either)
         if extras.open.iter().any(|e| refused(&e.connection)) {
@@ -1330,12 +1307,11 @@ impl Quic {
                 }
             }))
             .await;
-            let mut of_peer = extras.lock().unwrap_or_else(|e| e.into_inner());
+            let mut of_peer = extras.locked();
             of_peer.making = false;
             let kept = quic
                 .extras
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .locked()
                 .get(&addr)
                 .is_some_and(|e| Arc::ptr_eq(e, &extras));
             for extra in made {
@@ -1366,7 +1342,7 @@ impl Quic {
         let idle = self.extra_idle;
         tokio::spawn(async move {
             loop {
-                let (lanes, last) = *extra.used.lock().unwrap_or_else(|e| e.into_inner());
+                let (lanes, last) = *extra.used.locked();
                 let due = last + idle;
                 let closed = extra.connection.close_reason().is_some();
                 if !closed && (lanes > 0 || due > tokio::time::Instant::now()) {
@@ -1379,17 +1355,12 @@ impl Quic {
                 let Some(quic) = quic.upgrade() else {
                     return;
                 };
-                let extras = quic
-                    .extras
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&addr)
-                    .cloned();
+                let extras = quic.extras.locked().get(&addr).cloned();
                 if let Some(extras) = extras {
                     // (a lane is put on it under this lock: it is idle or
                     // closed here, or taken again)
-                    let mut extras = extras.lock().unwrap_or_else(|e| e.into_inner());
-                    let (lanes, last) = *extra.used.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut extras = extras.locked();
+                    let (lanes, last) = *extra.used.locked();
                     if !closed && (lanes > 0 || last + idle > tokio::time::Instant::now()) {
                         continue;
                     }
@@ -1405,13 +1376,7 @@ impl Quic {
     /// The connection to `addr`, made (and both proofs exchanged) if there
     /// is none alive.
     async fn connection(self: &Arc<Self>, addr: SocketAddr) -> io::Result<quinn::Connection> {
-        let slot = self
-            .connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(addr)
-            .or_default()
-            .clone();
+        let slot = self.connections.locked().entry(addr).or_default().clone();
         let entry = slot.clone();
         let mut slot = slot.lock_owned().await;
         if let Some(c) = slot.as_ref().filter(|c| c.close_reason().is_none()) {
@@ -1433,7 +1398,7 @@ impl Quic {
                     // (kept, and the slot let go, under the lock of the map:
                     // a `forget` before finds the slot out of the map, one
                     // after finds the connection in the slot to close)
-                    let connections = this.connections.lock().unwrap_or_else(|e| e.into_inner());
+                    let connections = this.connections.locked();
                     if !connections
                         .get(&addr)
                         .is_some_and(|s| Arc::ptr_eq(s, &entry))
@@ -1448,10 +1413,7 @@ impl Quic {
                     *slot = Some(connection.clone());
                     drop(slot);
                     drop(connections);
-                    this.unreachable
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&addr);
+                    this.unreachable.locked().remove(&addr);
                     Ok(connection)
                 }
                 Err(e) => {
@@ -1464,8 +1426,7 @@ impl Quic {
                     // (what is past its time is forgotten, so the map holds
                     // only the addresses tried lately)
                     {
-                        let mut unreachable =
-                            this.unreachable.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut unreachable = this.unreachable.locked();
                         unreachable.retain(|_, (at, _)| at.elapsed() < RETRY_AFTER);
                         unreachable.insert(addr, (tokio::time::Instant::now(), why.clone()));
                     }
@@ -1480,7 +1441,7 @@ impl Quic {
     /// Why no connection is made to `addr` now, when one failed lately, and
     /// when it is tried again.
     pub fn avoided(&self, addr: SocketAddr) -> Option<String> {
-        let unreachable = self.unreachable.lock().unwrap_or_else(|e| e.into_inner());
+        let unreachable = self.unreachable.locked();
         let (at, why) = unreachable.get(&addr)?;
         let left = RETRY_AFTER
             .checked_sub(at.elapsed())
@@ -1503,12 +1464,7 @@ impl Quic {
         let who = authority
             .admitted_quic(connection)
             .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
-        let expected = self
-            .expected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&addr)
-            .copied();
+        let expected = self.expected.locked().get(&addr).copied();
         match expected {
             Some(peer) if peer != who.peer_id => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -1521,10 +1477,7 @@ impl Quic {
     /// The peer that is at `addr`, as the libp2p connection says: a QUIC
     /// connection there is made only to a node with its certificate.
     pub fn expect(&self, addr: SocketAddr, peer: libp2p::PeerId) {
-        self.expected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(addr, peer);
+        self.expected.locked().insert(addr, peer);
     }
 
     /// An extra connection to `addr`, from an endpoint of its own: one task
@@ -1781,14 +1734,14 @@ impl Slots {
 
     /// The places taken, and all of them.
     fn taken(&self) -> (usize, usize) {
-        let free = self.state.lock().unwrap_or_else(|e| e.into_inner()).free;
+        let free = self.state.locked().free;
         (self.total - free, self.total)
     }
 
     /// A place, when it is the turn of a request of this `urgency`.
     async fn acquire(self: &Arc<Self>, urgency: Urgency) -> Place {
         let (key, turn) = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.locked();
             if state.free > 0 {
                 state.free -= 1;
                 return Place(self.clone());
@@ -1810,7 +1763,7 @@ struct Leaving<'a>(&'a Slots, (std::cmp::Reverse<Urgency>, u64));
 
 impl Drop for Leaving<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.0.state.locked();
         state.queue.remove(&self.1);
     }
 }
@@ -1818,7 +1771,7 @@ impl Drop for Leaving<'_> {
 impl Drop for Place {
     fn drop(&mut self) {
         let next = {
-            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.0.state.locked();
             match state.queue.pop_first() {
                 Some((_, give)) => give,
                 None => {
@@ -1839,7 +1792,7 @@ struct ExtraPlace(Arc<Mutex<HashMap<IpAddr, usize>>>, IpAddr);
 
 impl Drop for ExtraPlace {
     fn drop(&mut self) {
-        let mut extras = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut extras = self.0.locked();
         if let Some(n) = extras.get_mut(&self.1) {
             *n -= 1;
             if *n == 0 {
@@ -1885,7 +1838,7 @@ impl Server {
     /// and fewer than [`EXTRAS_PER_PEER`] extra ones of `ip`.
     fn admit_extra(&self, ip: IpAddr) -> Option<ExtraPlace> {
         let held = self.limits.connections - self.connections.available_permits();
-        let mut extras = self.extras.lock().unwrap_or_else(|e| e.into_inner());
+        let mut extras = self.extras.locked();
         let of_ip = extras.get(&ip).copied().unwrap_or(0);
         if held > self.limits.connections / 2 || of_ip >= EXTRAS_PER_PEER {
             return None;

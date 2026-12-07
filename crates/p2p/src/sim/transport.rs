@@ -11,6 +11,7 @@ use std::io;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::Urgency;
 
 /// How long a probe, and a dial, wait: those of the node.
@@ -178,13 +179,12 @@ impl SimTransport {
         let live = me.live();
         let lately = live
             .quic_failed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .get(&peer)
             .is_some_and(|at| at.elapsed() < RETRY_AFTER);
         if !lately {
             tokio::time::sleep(CONNECT).await;
-            let mut failed = live.quic_failed.lock().unwrap_or_else(|e| e.into_inner());
+            let mut failed = live.quic_failed.locked();
             failed.retain(|_, at| at.elapsed() < RETRY_AFTER);
             failed.insert(peer, Instant::now());
         }

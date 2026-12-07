@@ -25,7 +25,6 @@
 //! connected.  The call that makes the container stop does not go through the
 //! queue, so it is never lost.
 
-use crate::Locked;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -36,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
+use velarx_base::sync::Locked;
 use velarx_wire::monitor::proto::SeccompCall;
 
 /// What the notifier does with a call.

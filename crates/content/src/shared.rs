@@ -24,10 +24,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
+use velarx_base::sync::Locked;
 
 /// A connection to the socket at `path`, whatever the length of the path
 /// (through an `O_PATH` descriptor of it).
@@ -82,7 +79,7 @@ impl SharedRegistry {
 
     /// The process of the fetcher this process started last, if any.
     pub fn started(&self) -> Option<u32> {
-        *lock(&self.started)
+        *self.started.locked()
     }
 
     /// A connection to the fetcher that serves the socket, or to one
@@ -142,7 +139,7 @@ impl SharedRegistry {
             let extra = self.extra.iter().map(|f| f.as_raw_fd()).collect();
             velarx_sys::spawn::pass_fds(&mut cmd, listener.as_raw_fd(), extra);
             let mut child = cmd.spawn()?;
-            *lock(&self.started) = Some(child.id());
+            *self.started.locked() = Some(child.id());
             // (reaped when it leaves, while this process lives; after, by
             // whoever reaps the orphans)
             std::thread::Builder::new()

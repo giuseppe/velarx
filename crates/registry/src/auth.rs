@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tracing::debug;
+use velarx_base::sync::Locked;
 
 /// Largest auth file read.
 const MAX_AUTH_FILE: u64 = 16 << 20;
@@ -92,7 +93,7 @@ impl HelperAnswers {
         let key = (helper.to_string(), server.to_string());
         let now = Instant::now();
         {
-            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = self.kept.locked();
             match kept.get(&key) {
                 Some((until, c)) if *until > now => return Ok(c.clone()),
                 Some(_) => {
@@ -110,7 +111,7 @@ impl HelperAnswers {
         };
         if !ttl.is_zero() {
             let now = Instant::now();
-            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = self.kept.locked();
             kept.retain(|_, (until, _)| *until > now);
             kept.insert(key, (now + ttl, answer.credentials.clone()));
         }

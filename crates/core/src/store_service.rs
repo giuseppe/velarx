@@ -53,6 +53,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
+use velarx_base::sync::Locked;
 use velarx_config::Config;
 use velarx_content::activation::{self, IdleExit};
 use velarx_content::fetcher::fetch::SignedRecord;
@@ -539,7 +540,7 @@ impl StoreService {
         let now = Shared::of(announcement(&self.inner.db, self.inner.checkpoints.as_ref()).await?);
         // (sent under the lock: a subscriber takes its snapshot and joins
         // under it too, so it misses no change and gets none twice)
-        let mut shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut shared = self.inner.shared.locked();
         let (added, removed) = now.diff(&shared);
         *shared = now;
         let changed = added.is_some() || removed.is_some();
@@ -630,7 +631,7 @@ impl StoreService {
     /// process committed is in them).
     pub async fn images_now(&self) -> Result<Vec<ImageInfo>, StoreError> {
         self.refresh().await.map_err(unavailable)?;
-        let shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = self.inner.shared.locked();
         Ok(shared.images.clone())
     }
 
@@ -676,7 +677,7 @@ impl StoreService {
 
     /// What may be announced now, and the changes that follow it.
     fn join(&self) -> (Change, broadcast::Receiver<Change>) {
-        let shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let shared = self.inner.shared.locked();
         (shared.snapshot(), self.inner.changes.subscribe())
     }
 

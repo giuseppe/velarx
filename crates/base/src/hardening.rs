@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Limits a process puts on itself.
 
+use crate::sync::Locked;
 use std::io;
 
 /// No privileges to gain, no core dumps: for the processes that handle what
@@ -113,7 +114,7 @@ pub fn check_open_files(needed: u64) -> Result<(), NoOpenFiles> {
 /// back ([`restore_open_files`]).
 pub fn ensure_open_files(needed: u64) -> Result<(), NoOpenFiles> {
     use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
-    let _one_at_a_time = RAISING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one_at_a_time = RAISING.locked();
     let limit = getrlimit(Resource::Nofile);
     let refused = NoOpenFiles {
         needed,
@@ -150,7 +151,7 @@ pub fn raise_open_files() -> io::Result<()> {
 
 fn raise_open_files_to(ceiling: u64) -> io::Result<()> {
     use rustix::process::{getrlimit, setrlimit, Resource, Rlimit};
-    let _one_at_a_time = RAISING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one_at_a_time = RAISING.locked();
     let limit = getrlimit(Resource::Nofile);
     if let Some(soft) = limit.current {
         let _ = ORIGINAL_OPEN_FILES.set(soft);
@@ -171,7 +172,7 @@ fn raise_open_files_to(ceiling: u64) -> io::Result<()> {
 /// The soft limit of open files this process had before anything raised it:
 /// what it has now if nothing did (the limit that what it starts gets).
 pub fn original_open_files() -> Option<u64> {
-    let _one_at_a_time = RAISING.lock().unwrap_or_else(|e| e.into_inner());
+    let _one_at_a_time = RAISING.locked();
     rustix::process::getrlimit(rustix::process::Resource::Nofile)
         .current
         .map(|now| *ORIGINAL_OPEN_FILES.get_or_init(|| now))

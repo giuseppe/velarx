@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use velarx_base::sync::Locked;
 
 /// The records kept.
 pub const KEEP: usize = 256;
@@ -174,7 +175,7 @@ impl Decisions {
             events: Vec::new(),
             dropped: 0,
         }));
-        let mut ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ring = self.ring.locked();
         if ring.len() >= KEEP {
             ring.pop_front();
         }
@@ -200,10 +201,10 @@ impl Decisions {
                 .iter()
                 .any(|t| !t.is_empty() && (d == *t || (t.len() >= 8 && d.contains(t.as_str()))))
         };
-        let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = self.ring.locked();
         ring.iter()
             .rev()
-            .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            .map(|r| r.locked().clone())
             .filter(|r| {
                 target.is_empty() || matches(&r.first) || r.layer.as_deref().is_some_and(matches)
             })
@@ -211,7 +212,7 @@ impl Decisions {
     }
 
     pub fn len(&self) -> usize {
-        self.ring.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.ring.locked().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -222,13 +223,13 @@ impl Decisions {
 impl Log {
     /// The number of the record.
     pub fn id(&self) -> u64 {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).id
+        self.0.locked().id
     }
 
     /// Why what the peers did not give was not given, from what the record
     /// says of the peers that were asked.
     pub fn reason(&self) -> &'static str {
-        let r = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let r = self.0.locked();
         if r.events.iter().any(|e| matches!(e, Event::Slow { .. })) {
             return "the peers are much slower than they were";
         }
@@ -266,7 +267,7 @@ impl Log {
     }
 
     pub(crate) fn add(&self, event: Event) {
-        let mut r = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = self.0.locked();
         if r.events.len() >= MAX_EVENTS {
             r.dropped += 1;
         } else {

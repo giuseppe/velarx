@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
+use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::Urgency;
 use velarx_group_core::{Do, Group};
 
@@ -586,7 +587,7 @@ impl RateState {
 
 impl Rate {
     fn add(&self, n: u64) {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state.locked();
         s.bytes += n;
         s.roll();
     }
@@ -594,14 +595,14 @@ impl Rate {
     /// The rate of the last seconds and the most it was, with `received`
     /// bytes of chunks read so far.
     fn sample(&self, received: u64) -> Option<(f64, f64)> {
-        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = self.state.locked();
         s.received = s.received.max(received);
         s.roll()
     }
 
     /// The bytes given so far.
     fn total(&self) -> u64 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).given()
+        self.state.locked().given()
     }
 }
 

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::Locked;
 use oci_spec::runtime::{
     LinuxBuilder, LinuxCpuBuilder, LinuxIdMappingBuilder, LinuxMemoryBuilder,
     LinuxNamespaceBuilder, LinuxNamespaceType, LinuxPidsBuilder, LinuxResourcesBuilder, Mount,
@@ -11,6 +10,7 @@ use std::fs::{self};
 use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
+use velarx_base::sync::Locked;
 use velarx_confine_core as confine_core;
 use velarx_proto::health::Healthcheck;
 use velarx_wire::monitor::proto::RestartSettings;

@@ -24,6 +24,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use velarx_base::sync::Locked;
 use velarx_types::digest::{Algorithm, Digest, DigestWriter};
 
 /// The algorithm of the digests of a checkpoint a node shares.
@@ -256,7 +257,7 @@ impl SharedCheckpoints {
             cache
                 .generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            *cache.live.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *cache.live.locked() = None;
         }
     }
 
@@ -266,14 +267,14 @@ impl SharedCheckpoints {
         let Some(cache) = &self.cache else {
             return Arc::new(self.read_live());
         };
-        if let Some(live) = cache.live.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(live) = cache.live.locked().clone() {
             return live;
         }
         let generation = cache.generation.load(Ordering::SeqCst);
         let live = Arc::new(self.read_live());
         #[cfg(test)]
         cache.reads.fetch_add(1, Ordering::SeqCst);
-        let mut kept = cache.live.lock().unwrap_or_else(|e| e.into_inner());
+        let mut kept = cache.live.locked();
         // (not if the shares changed while they were read)
         if cache.generation.load(Ordering::SeqCst) == generation {
             *kept = Some(live.clone());
@@ -287,7 +288,7 @@ impl SharedCheckpoints {
     /// shares may be in progress.
     pub fn open_at_start(storage_root: &Path) -> io::Result<Self> {
         let this = Self::new(storage_root)?;
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = LOCK.locked();
         for d in [&this.root, &this.content, &this.shares] {
             private_dir(d)?;
         }
@@ -416,7 +417,7 @@ impl SharedCheckpoints {
             manifest: manifest.clone(),
         })?;
 
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = LOCK.locked();
         let mut digests = vec![reference.manifest];
         digests.extend(manifest.pieces.iter().map(|p| p.digest));
         for d in &digests {
@@ -493,7 +494,7 @@ impl SharedCheckpoints {
         let Ok(manifest) = manifest.parse::<Digest>() else {
             return Ok(false);
         };
-        let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = LOCK.locked();
         let record = self.shares.join(manifest.file_name());
         let Ok(data) = std::fs::read(&record) else {
             return Ok(false);

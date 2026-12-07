@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use velarx_base::sync::Locked;
 use velarx_runtime::monitor::config::{LogConfig, LogDriver, MonitorConfig};
 use velarx_wire::monitor::client;
 use velarx_wire::monitor::iface::{self, Subscribed};
@@ -665,10 +666,7 @@ impl Fixture {
             rustix::process::pidfd_open(p, rustix::process::PidfdFlags::empty()).ok()
         });
         if let Some(fd) = fd {
-            self.monitors
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(fd);
+            self.monitors.locked().push(fd);
         }
     }
 

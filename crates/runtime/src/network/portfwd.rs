@@ -13,7 +13,6 @@
 //! rootful dual-stack container publishes, on `::1` (IPv6 has no
 //! `route_localnet`: the firewall cannot send the loopback to a bridge).
 
-use crate::Locked;
 use std::collections::HashMap;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -22,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use velarx_base::ipc::{accept_failure, AcceptFailure, ACCEPT_WAIT};
+use velarx_base::sync::Locked;
 use velarx_wire::addr::{PortSpec, Proto};
 
 const MAX_CONNECTIONS: usize = 1024;

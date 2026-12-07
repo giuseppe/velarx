@@ -10,6 +10,7 @@
 
 use super::meter::{Meter, Subject};
 use super::*;
+use velarx_base::sync::Locked;
 pub(super) mod signing;
 use std::io::BufWriter;
 use tokio::task::JoinSet;
@@ -1249,7 +1250,7 @@ impl PushWorker {
         };
         let found = staged
             .put(std::slice::from_ref(object), &[&file], &|_, sent| {
-                meter.lock().unwrap_or_else(|e| e.into_inner()).set(sent)
+                meter.locked().set(sent)
             })
             .await?
             .remove(0);

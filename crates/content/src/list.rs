@@ -9,6 +9,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use velarx_base::sync::Locked;
 use velarx_config::Config;
 
 /// The environment the fetcher and its workers keep: how to find certificates and proxies.
@@ -397,7 +398,7 @@ pub fn shared_registry(config: &Config) -> io::Result<Arc<SharedRegistry>> {
     let socket = services
         .join(format!("registry-{key}"))
         .join("registry.sock");
-    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut shared = SHARED.locked();
     if let Some(found) = shared.iter().find(|s| s.socket() == socket) {
         return Ok(found.clone());
     }

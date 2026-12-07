@@ -7,6 +7,7 @@ use crate::entropy::Entropy;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 
 /// One way, and a random part of it up to the jitter.
 const LATENCY: Duration = Duration::from_millis(1);
@@ -79,7 +80,7 @@ impl Net {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.locked()
     }
 
     /// A node: its index is that of the nodes before it plus one; the first

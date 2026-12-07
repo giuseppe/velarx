@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::container::IdMapping;
-use crate::Locked;
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::Path;
@@ -8,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use velarx_base::idmap::{self, IdSet, Kind, UsernsSpec};
+use velarx_base::sync::Locked;
 use velarx_config::UserNamespaceConfig;
 use velarx_db::{Database, UsernsAllocation as DbUsernsAllocation};
 use velarx_wire::request::UsernsChoice;

@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 
 /// How a node behaves toward the others.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -194,7 +195,7 @@ impl Node {
     }
 
     pub fn live(&self) -> Arc<Live> {
-        self.live.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.live.locked().clone()
     }
 
     /// The node as the transport of its own requests: what a scenario calls
@@ -230,7 +231,7 @@ impl Node {
             epoch,
             identity,
         );
-        *self.live.lock().unwrap_or_else(|e| e.into_inner()) = live;
+        *self.live.locked() = live;
         self.spawn();
     }
 
@@ -242,7 +243,7 @@ impl Node {
         // follows the store service, whose snapshot says it)
         live.advertisement.add(&self.store.layers());
         let task = tokio::spawn(async move { me.run(live.clone()).await });
-        *self.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+        *self.task.locked() = Some(task);
         let (me, live) = (Arc::downgrade(self), self.live());
         let never = std::future::pending::<()>();
         let sender = tokio::spawn(crate::filter::run(
@@ -262,12 +263,7 @@ impl Node {
                 }
             },
         ));
-        if let Some(old) = self
-            .filter_task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(sender)
-        {
+        if let Some(old) = self.filter_task.locked().replace(sender) {
             old.abort();
         }
     }
@@ -276,25 +272,14 @@ impl Node {
     pub fn stop(self: &Arc<Self>) {
         let world = self.world();
         world.net.set_alive(self.index, false);
-        if let Some(task) = self.task.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(task) = self.task.locked().take() {
             task.abort();
         }
-        if let Some(task) = self
-            .filter_task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(task) = self.filter_task.locked().take() {
             task.abort();
         }
         let live = self.live();
-        let peers: Vec<PeerId> = live
-            .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect();
+        let peers: Vec<PeerId> = live.conns.locked().keys().copied().collect();
         world.trace(self.index, || {
             format!("stops, {} connections close", peers.len())
         });
@@ -305,18 +290,13 @@ impl Node {
 
     pub fn is_up(&self) -> bool {
         self.task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .as_ref()
             .is_some_and(|t| !t.is_finished())
     }
 
     pub fn set_behavior(&self, behavior: Behavior) {
-        *self
-            .live()
-            .behavior
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = behavior;
+        *self.live().behavior.locked() = behavior;
     }
 
     /// The dials this node refused, by reason.
@@ -325,19 +305,14 @@ impl Node {
     }
 
     pub fn behavior(&self) -> Behavior {
-        *self
-            .live()
-            .behavior
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        *self.live().behavior.locked()
     }
 
     /// The peers it is connected to (not those it only lent a place to).
     pub fn connected(&self) -> Vec<PeerId> {
         self.live()
             .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .iter()
             .filter(|(_, c)| !c.passing)
             .map(|(p, _)| *p)
@@ -346,13 +321,7 @@ impl Node {
 
     /// Everything it is connected to, those lent included.
     pub(super) fn connected_all(&self) -> Vec<PeerId> {
-        self.live()
-            .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .copied()
-            .collect()
+        self.live().conns.locked().keys().copied().collect()
     }
 
     /// The QUIC slots that are free now.
@@ -362,11 +331,7 @@ impl Node {
 
     /// How many connections it has, those lent included.
     pub fn connections(&self) -> usize {
-        self.live()
-            .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.live().conns.locked().len()
     }
 
     /// The node holds `layer` now: its chunks are served, the DHT has a
@@ -433,12 +398,7 @@ impl Node {
     async fn run(self: Arc<Self>, live: Arc<Live>) {
         let world = self.world();
         // (the first dial, then again while it has too few peers)
-        let first = live
-            .bootstrap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .addresses()
-            .to_vec();
+        let first = live.bootstrap.locked().addresses().to_vec();
         self.dial_all(&first);
         let mut kad_at = Instant::now() + KAD_INTERVAL;
         loop {
@@ -446,24 +406,17 @@ impl Node {
             tokio::pin!(wake);
             wake.as_mut().enable();
             let (boot, lent) = (
-                live.bootstrap
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .deadline(),
-                live.exchange
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .deadline(),
+                live.bootstrap.locked().deadline(),
+                live.exchange.locked().deadline(),
             );
             tokio::select! {
                 biased;
                 _ = &mut wake => {}
                 _ = sleep_until(boot) => {
-                    let connected = live.conns.lock().unwrap_or_else(|e| e.into_inner()).len();
+                    let connected = live.conns.locked().len();
                     let due: Vec<_> = live
                         .bootstrap
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .locked()
                         .fired(connected, Instant::now())
                         .to_vec();
                     world.trace(self.index, || format!("{connected} peers: the bootstrap peers again"));
@@ -484,8 +437,7 @@ impl Node {
                 _ = sleep_until(lent) => {
                     let over = live
                         .exchange
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
+                        .locked()
                         .expired(Instant::now());
                     for peer in over {
                         world.trace(self.index, || format!("the exchange with {} is over", world.label(peer)));
@@ -516,11 +468,7 @@ impl Node {
         let Some(other) = world.node(index) else {
             return false;
         };
-        self.live()
-            .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&other.id())
+        self.live().conns.locked().contains_key(&other.id())
     }
 
     /// Ask a few of the peers it is connected to, at random, which others they
@@ -545,17 +493,9 @@ impl Node {
     /// dialing for an answer (`Exchanging::wants_peers` of the node).
     pub(super) fn wants_peers(&self) -> bool {
         let live = self.live();
-        let connected = live.conns.lock().unwrap_or_else(|e| e.into_inner()).len();
-        let dialing = live
-            .exchange_dialing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len();
-        let wants = live
-            .bootstrap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wants_peers(connected + dialing);
+        let connected = live.conns.locked().len();
+        let dialing = live.exchange_dialing.locked().len();
+        let wants = live.bootstrap.locked().wants_peers(connected + dialing);
         wants
     }
 
@@ -568,13 +508,7 @@ impl Node {
             let world = me.world();
             let (mine, theirs) = (me.live(), other.live());
             let now = Instant::now();
-            if !mine
-                .peers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .1
-                .may_ask(theirs.id, now)
-            {
+            if !mine.peers.locked().1.may_ask(theirs.id, now) {
                 return;
             }
             if world.net.send(me.index, other.index, 60).await.is_err() {
@@ -582,16 +516,12 @@ impl Node {
             }
             let behavior = other.behavior();
             // (a newcomer that was answered has what it came for)
-            theirs
-                .exchange
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .served(mine.id, now);
+            theirs.exchange.locked().served(mine.id, now);
             theirs.wake.notify_one();
             let told = match behavior {
                 Behavior::Silent => super::net::Net::lost().await,
                 _ => {
-                    let theirs_state = theirs.peers.lock().unwrap_or_else(|e| e.into_inner());
+                    let theirs_state = theirs.peers.locked();
                     let members: BTreeSet<PeerId> = other.connected().into_iter().collect();
                     theirs_state.0.answer(
                         &mine.id,
@@ -630,10 +560,7 @@ impl Node {
                 .map(|(peer, addresses)| {
                     let me = me.clone();
                     let dialing = &mine.exchange_dialing;
-                    dialing
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(peer);
+                    dialing.locked().insert(peer);
                     async move {
                         for address in addresses {
                             if me.world().dial_named(&me, peer, &address).await {
@@ -641,10 +568,7 @@ impl Node {
                             }
                         }
                         // (connected, it was no longer counted: see `World::dial`)
-                        dialing
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&peer);
+                        dialing.locked().remove(&peer);
                     }
                 })
                 .collect();
@@ -665,17 +589,10 @@ impl Node {
             let entropy = live.entropy.clone();
             // (the peers it is connected to first: a lent connection is for
             // this, and what is kept of the others is a table of addresses)
-            let mut peers: Vec<PeerId> = live
-                .conns
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .keys()
-                .copied()
-                .collect();
+            let mut peers: Vec<PeerId> = live.conns.locked().keys().copied().collect();
             let mut known: Vec<PeerId> = live
                 .known
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .locked()
                 .iter()
                 .copied()
                 .filter(|p| !peers.contains(p))
@@ -691,17 +608,11 @@ impl Node {
                     break;
                 }
                 let Some(other) = world.node_of(peer) else {
-                    live.known
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&peer);
+                    live.known.locked().remove(&peer);
                     continue;
                 };
                 if !world.dial(&me, &other).await {
-                    live.known
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&peer);
+                    live.known.locked().remove(&peer);
                     continue;
                 }
                 asked += 1;
@@ -712,8 +623,7 @@ impl Node {
                 let mut theirs: Vec<PeerId> = other
                     .live()
                     .known
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .locked()
                     .iter()
                     .copied()
                     .filter(|p| *p != live.id)
@@ -732,10 +642,7 @@ impl Node {
             }
             learned.sort();
             learned.dedup();
-            live.known
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend(learned.iter().copied());
+            live.known.locked().extend(learned.iter().copied());
             let dials = learned
                 .into_iter()
                 .filter_map(|p| world.node_of(p))

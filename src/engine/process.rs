@@ -8,6 +8,7 @@ use crate::client::EngineClient;
 use crate::daemon::Role;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+use velarx_base::sync::Locked;
 use velarx_config::Config;
 
 /// The engine of the command.
@@ -69,7 +70,7 @@ fn end() {
             // service drops it there, its RUN container left running.
             engine.stop_builds();
             let activity = {
-                let mut server = s.server.lock().unwrap_or_else(|e| e.into_inner());
+                let mut server = s.server.locked();
                 server.stop();
                 server.activity.clone()
             };

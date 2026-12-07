@@ -22,6 +22,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use velarx_base::sync::Locked;
 
 use serde::{Deserialize, Serialize};
 
@@ -73,7 +74,7 @@ pub struct Handoff {
 impl std::fmt::Debug for Handoff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Handoff")
-            .field("pending", &lock(&self.daemon_end).is_some())
+            .field("pending", &self.daemon_end.locked().is_some())
             .finish()
     }
 }
@@ -83,7 +84,7 @@ impl Handoff {
     /// engine's end of its first connection.
     /// Once only: `None` after.
     pub fn monitor(&self, dir: &Path, opts: &SpawnOptions) -> io::Result<Option<UnixStream>> {
-        let Some(conn) = lock(&self.daemon_end).take() else {
+        let Some(conn) = self.daemon_end.locked().take() else {
             return Ok(None);
         };
         let text = |s: &std::ffi::OsStr| {
@@ -108,7 +109,7 @@ impl Handoff {
         };
         let mut line = serde_json::to_vec(&msg).map_err(io::Error::other)?;
         line.push(b'\n');
-        let mut ctl = lock(&self.ctl);
+        let mut ctl = self.ctl.locked();
         let stream = ctl
             .as_mut()
             .ok_or_else(|| io::Error::other("the parent is gone"))?;
@@ -127,7 +128,7 @@ impl Handoff {
 
     /// The container waits for its client: the parent attaches.
     pub fn attach(&self) {
-        if let Some(mut stream) = lock(&self.ctl).take() {
+        if let Some(mut stream) = self.ctl.locked().take() {
             let _ = stream.write_all(b"attach\n");
         }
     }
@@ -180,13 +181,6 @@ fn read_line_with_fds(stream: &UnixStream) -> io::Result<(String, Vec<OwnedFd>)>
             return Ok((String::from_utf8_lossy(&line).into_owned(), fds));
         }
         line.push(byte[0]);
-    }
-}
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match m.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
     }
 }
 

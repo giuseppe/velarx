@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 use velarx_base::ipc::{accept_failure, AcceptFailure, ACCEPT_WAIT};
+use velarx_base::sync::Locked;
 
 /// The limits of a service (`[services]` of config.toml; the defaults
 /// are its).  A connection over a limit is answered `Unavailable` to its
@@ -250,7 +251,7 @@ impl Activity {
         if self.active() > 0 || self.kept.load(Ordering::SeqCst) > 0 {
             return None;
         }
-        Some(*self.last.lock().unwrap_or_else(|e| e.into_inner()))
+        Some(*self.last.locked())
     }
 
     pub fn active(&self) -> usize {
@@ -302,7 +303,7 @@ impl Drop for Keep {
     fn drop(&mut self) {
         // (the time first: the serve loop that sees nothing kept any more
         // reads it to know when to leave)
-        *self.activity.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *self.activity.last.locked() = Instant::now();
         if self.activity.kept.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.activity.ended.notify_one();
         }
@@ -338,7 +339,7 @@ impl Busy {
     /// A connection of `client`, unless the service or that client has as
     /// many as it may: then why not.
     pub fn for_client(activity: &Arc<Activity>, client: Client) -> Result<Self, String> {
-        let mut clients = activity.clients.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clients = activity.clients.locked();
         let Limits {
             connections,
             per_client,
@@ -366,11 +367,7 @@ impl Busy {
 impl Drop for Busy {
     fn drop(&mut self) {
         if let Some(client) = self.client {
-            let mut clients = self
-                .activity
-                .clients
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut clients = self.activity.clients.locked();
             if let Some(n) = clients.get_mut(&client) {
                 *n -= 1;
                 if *n == 0 {
@@ -378,7 +375,7 @@ impl Drop for Busy {
                 }
             }
         }
-        *self.activity.last.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        *self.activity.last.locked() = Instant::now();
         self.activity.active.send_modify(|n| *n -= 1);
         self.activity.ended.notify_one();
     }
@@ -999,8 +996,7 @@ pub fn checked(
 /// trusted user.
 pub async fn connect(socket: &Path) -> io::Result<zlink::Connection<zlink::tokio::unix::Stream>> {
     let connector = CONNECTORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .locked()
         .iter()
         .find(|(path, _)| path == socket)
         .map(|(_, c)| c.clone());
@@ -1023,10 +1019,7 @@ static CONNECTORS: Mutex<Vec<(PathBuf, Arc<velarx_sys::connector::Connector>)>> 
 
 /// From now on [`connect`] to `socket` goes through `connector`.
 pub fn connect_through(socket: PathBuf, connector: velarx_sys::connector::Connector) {
-    CONNECTORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((socket, Arc::new(connector)));
+    CONNECTORS.locked().push((socket, Arc::new(connector)));
 }
 
 #[cfg(test)]

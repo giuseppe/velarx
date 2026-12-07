@@ -11,18 +11,8 @@
 //! Nothing is formatted when the log is not at debug level.
 
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
-
-/// A mutex whose holder panicked still has its data: what was there is used.
-trait Locked<T> {
-    fn locked(&self) -> MutexGuard<'_, T>;
-}
-
-impl<T> Locked<T> for Mutex<T> {
-    fn locked(&self) -> MutexGuard<'_, T> {
-        self.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
+use std::sync::Mutex;
+use velarx_base::sync::Locked;
 
 const RUNNING: u8 = 0;
 const BROKEN: u8 = 1;

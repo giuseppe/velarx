@@ -38,6 +38,7 @@ pub mod stored;
 pub mod tarsplit;
 pub mod unnamed;
 
+use velarx_base::sync::Locked;
 pub use velarx_tarsplit::tar;
 pub use velarx_tarsplit::{zstd_decoder, ZSTD_WINDOW_LOG_MAX};
 
@@ -179,7 +180,7 @@ impl Fetching {
         keys: Vec<String>,
     ) -> (Claim, Vec<(String, tokio::sync::watch::Receiver<bool>)>) {
         let (done, rx) = tokio::sync::watch::channel(false);
-        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.0.locked();
         let (mut mine, mut theirs) = (Vec::new(), Vec::new());
         for k in keys {
             match table.get(&k) {
@@ -213,7 +214,7 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        let mut table = self.table.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut table = self.table.0.locked();
         for k in &self.keys {
             table.remove(k);
         }

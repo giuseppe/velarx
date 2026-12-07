@@ -24,7 +24,8 @@
 use super::*;
 use futures::future::{BoxFuture, FutureExt, RemoteHandle, Shared};
 use std::collections::HashMap;
-use std::sync::{Mutex as StdMutex, MutexGuard, Weak};
+use std::sync::{Mutex as StdMutex, Weak};
+use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::{Parts, Urgency};
 use velarx_content::pull::staged_fetch::StagedFetch;
 use velarx_content::pull::start_set;
@@ -32,17 +33,6 @@ use velarx_registry::auth::RegistryAccess;
 
 type Outcome = Result<Walked, Arc<ImageError>>;
 use velarx_content::pull::staged_fetch::Walked;
-/// A mutex whose holder panicked still has its data: what was there is used.
-trait Locked<T> {
-    fn locked(&self) -> MutexGuard<'_, T>;
-}
-
-impl<T> Locked<T> for StdMutex<T> {
-    fn locked(&self) -> MutexGuard<'_, T> {
-        self.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
 /// What a list of fetchers was opened for: the repository, its TLS
 /// verification, whether its pull had credentials, and certificates.
 type WalkKey = (String, bool, bool, bool);

@@ -4,17 +4,6 @@
 //! networks, the user namespaces and the CDI devices.  `velarx-core` (the
 //! services) is above it and re-exports these modules under its own name.
 
-/// A mutex whose holder panicked still has its data: what was there is used.
-pub(crate) trait Locked<T> {
-    fn locked(&self) -> std::sync::MutexGuard<'_, T>;
-}
-
-impl<T> Locked<T> for std::sync::Mutex<T> {
-    fn locked(&self) -> std::sync::MutexGuard<'_, T> {
-        self.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
 pub mod cdi;
 pub mod container;
 pub mod fsdir;

@@ -56,6 +56,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use velarx_base::sync::Locked;
 use velarx_netkernel::netlink::Netlink;
 use velarx_sys::allow::{self, Allow};
 
@@ -645,7 +646,7 @@ impl Client {
         req: &Request,
         fd: Option<BorrowedFd<'_>>,
     ) -> io::Result<(Reply, Option<OwnedFd>)> {
-        let sock = self.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let sock = self.sock.locked();
         send(sock.as_fd(), req, fd)?;
         match recv::<Reply>(sock.as_fd())? {
             Some((Reply::Error { message }, _)) => Err(io::Error::other(format!(

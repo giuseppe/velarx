@@ -9,7 +9,6 @@
 use super::idtranslate::IdTranslate;
 use super::tree::{unix_parts, Attr, Tree};
 use super::{FuseError, FuseResult, LazyFileFetcher};
-use crate::Locked;
 use fuser::{
     consts, FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyData, ReplyDirectory,
     ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyXattr, Request,
@@ -26,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tracing::{debug, error, warn};
+use velarx_base::sync::Locked;
 use velarx_storage::FileStore;
 
 /// Attributes never change: the kernel can keep them for good.

@@ -26,6 +26,7 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::AsFd;
+use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::{
     sealed, Blob, EventKind, Failure, FailureClass, FetchEvent as Event, FetcherError, FileKind,
     Parts, SignedRecord, Urgency,
@@ -423,7 +424,7 @@ struct IndexGivers {
 /// The [`IndexGivers`] of the layer `digest` in `scope`, kept with the
 /// layer.
 fn index_givers(scope: &Scope, digest: &str) -> std::sync::Arc<std::sync::Mutex<IndexGivers>> {
-    let mut kept = scope.kept.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = scope.kept.locked();
     kept.entry(digest.to_string())
         .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(IndexGivers::default())))
         .clone()
@@ -552,15 +553,14 @@ impl StagingFetcher for PeerSource {
                     (None, Ok(digest)) => {
                         let givers = index_givers(scope, &blob.digest);
                         let not = {
-                            let mut g = givers.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut g = givers.locked();
                             if let Some(liar) = g.last.take().filter(|_| again) {
                                 g.refused.push(liar);
                             }
                             g.refused.clone()
                         };
                         let found = self.index_of(&digest, false, cap, &not).await;
-                        givers.lock().unwrap_or_else(|e| e.into_inner()).last =
-                            found.as_ref().map(|(_, giver)| *giver);
+                        givers.locked().last = found.as_ref().map(|(_, giver)| *giver);
                         found
                     }
                     (None, Err(_)) => None,

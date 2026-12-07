@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 
 /// How long a peer that served a layer is believed to have it.
 pub const HAS_TTL: Duration = Duration::from_secs(600);
@@ -214,7 +215,7 @@ impl Knowledge {
     }
 
     fn filters(&self) -> std::sync::MutexGuard<'_, Filters> {
-        self.filters.lock().unwrap_or_else(|e| e.into_inner())
+        self.filters.locked()
     }
 
     /// A filter message of `peer`: what it holds replaces or grows what was
@@ -326,7 +327,7 @@ impl Knowledge {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.locked()
     }
 
     /// `peer` answered a request with chunks of `layer`, in `took`.
@@ -529,7 +530,7 @@ impl Knowledge {
     /// `peer` sent `chunks` chunks whose bytes did not match their digests
     /// (counted apart from the request, which [`Self::count`] counts).
     pub fn wrong(&self, peer: PeerId, chunks: u64) {
-        let mut traffic = self.traffic.lock().unwrap_or_else(|e| e.into_inner());
+        let mut traffic = self.traffic.locked();
         traffic.entry(peer).or_default().wrong += chunks;
     }
 
@@ -542,7 +543,7 @@ impl Knowledge {
     /// A request to `peer` was made, and `update` tells how it came out.
     fn traffic_of(&self, peer: PeerId, update: impl FnOnce(&mut Traffic)) {
         let now = Instant::now();
-        let mut traffic = self.traffic.lock().unwrap_or_else(|e| e.into_inner());
+        let mut traffic = self.traffic.locked();
         if traffic.len() >= MAX_PEERS && !traffic.contains_key(&peer) {
             if let Some(oldest) = traffic.iter().min_by_key(|(_, t)| t.last).map(|(p, _)| *p) {
                 traffic.remove(&oldest);
@@ -558,8 +559,7 @@ impl Knowledge {
     pub fn traffic(&self) -> Vec<(PeerId, Traffic)> {
         let mut all: Vec<(PeerId, Traffic)> = self
             .traffic
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .iter()
             .map(|(p, t)| (*p, *t))
             .collect();

@@ -12,9 +12,9 @@
 //! attributes of the highest.
 
 use super::erofs_tree::Layer;
-use crate::Locked;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use velarx_base::sync::Locked;
 use velarx_storage::{TocEntry, TocEntryType};
 
 /// A node of the image: its entry (`name` is its path, `fsverity` the digest

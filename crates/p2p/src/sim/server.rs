@@ -9,6 +9,7 @@ use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 
 /// A question whether the node has a chunk, while it is answered.
 struct Probing<'a>(&'a super::node::Counters);
@@ -35,7 +36,7 @@ impl Node {
     pub(super) async fn answer_probe(&self, digest: &str) -> io::Result<Presence> {
         let live = self.live();
         let _probing = Probing::new(&live.counters);
-        let behavior = *live.behavior.lock().unwrap_or_else(|e| e.into_inner());
+        let behavior = *live.behavior.locked();
         match behavior {
             Behavior::Silent => super::net::Net::lost().await,
             Behavior::Busy => return Ok(Presence::Busy),
@@ -74,7 +75,7 @@ impl Node {
         profile: bool,
     ) -> io::Result<Option<Vec<u8>>> {
         let live = self.live();
-        let behavior = *live.behavior.lock().unwrap_or_else(|e| e.into_inner());
+        let behavior = *live.behavior.locked();
         match behavior {
             Behavior::Silent => super::net::Net::lost().await,
             Behavior::Busy => return Err(io::Error::other(crate::quic::NoRoom)),
@@ -139,7 +140,7 @@ impl Node {
         digests: &[String],
     ) -> io::Result<Vec<(String, Vec<u8>)>> {
         let live = self.live();
-        let behavior = *live.behavior.lock().unwrap_or_else(|e| e.into_inner());
+        let behavior = *live.behavior.locked();
         match behavior {
             Behavior::Silent => super::net::Net::lost().await,
             Behavior::Busy => return Err(io::Error::other(crate::quic::NoRoom)),

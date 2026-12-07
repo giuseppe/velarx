@@ -18,6 +18,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use tracing::{debug, info, warn};
 use velarx_base::idmap::UsernsSpec;
+use velarx_base::sync::Locked;
 use velarx_db::{ContainerRecord, Database, LayerRecord, RecordState};
 use velarx_wire::request::NetworkMode;
 use velarx_wire::request::*;
@@ -488,10 +489,7 @@ impl ContainerService {
     /// The OCI runtime at `path` asked for by `name`: another than the
     /// default one, kept.
     pub(crate) fn runtime_at(&self, path: &Path, name: Option<&str>) -> Arc<OciRuntime> {
-        let mut others = self
-            .other_runtimes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut others = self.other_runtimes.locked();
         Arc::clone(
             others
                 .entry((path.to_path_buf(), name.map(str::to_string)))

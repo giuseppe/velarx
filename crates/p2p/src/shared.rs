@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 
 pub const TTL: Duration = Duration::from_secs(30);
 pub const EMPTY_TTL: Duration = Duration::from_secs(5);
@@ -72,7 +73,7 @@ impl<V> Drop for Leave<'_, V> {
         // (the callers take and let go of the entry under the lock: two
         // counts, the map's and this one, and no other caller waits for it;
         // an answer that is in is kept by the cache, not here)
-        let mut asking = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+        let mut asking = self.asking.locked();
         if asking.get(self.key).is_some_and(|c| {
             Arc::ptr_eq(c, &cell) && (cell.initialized() || Arc::strong_count(&cell) <= 2)
         }) {
@@ -93,8 +94,7 @@ impl<V: Keep> Shared<V> {
         }
         let cell = self
             .asking
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .entry(key.to_string())
             .or_default()
             .clone();
@@ -126,7 +126,7 @@ impl<V: Keep> Shared<V> {
     }
 
     fn get_at(&self, key: &str, now: Instant) -> Option<V> {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.locked();
         let (until, answer) = entries.get(key)?;
         if now < *until {
             return Some(answer.clone());
@@ -143,7 +143,7 @@ impl<V: Keep> Shared<V> {
         let Some((answer, ttl)) = answer.keep() else {
             return;
         };
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut entries = self.entries.locked();
         if entries.len() >= MAX_KEYS && !entries.contains_key(key) {
             entries.retain(|_, (until, _)| now < *until);
             if entries.len() >= MAX_KEYS {

@@ -33,11 +33,11 @@
 //! started again gets a new descriptor from the engine or none, which is an
 //! error that says so.
 
-use crate::Locked;
 use std::io;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use velarx_base::sync::Locked;
 use velarx_sys::statmount;
 
 fn io_err(e: impl std::fmt::Display) -> io::Error {

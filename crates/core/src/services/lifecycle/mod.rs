@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
+use velarx_base::sync::Locked;
 use velarx_db::{ContainerRecord, RecordState};
 use velarx_runtime::settle::{record::event_details, rfc3339};
 use velarx_wire::monitor::client;
@@ -160,7 +161,7 @@ impl Default for Lifecycle {
 
 impl Lifecycle {
     fn set_orphan(&self, id: &str, orphan: bool) {
-        let mut o = self.orphans.lock().unwrap_or_else(|p| p.into_inner());
+        let mut o = self.orphans.locked();
         if orphan {
             o.insert(id.to_string());
         } else {
@@ -169,7 +170,7 @@ impl Lifecycle {
     }
 
     fn set_foreign(&self, id: &str, why: Option<String>) {
-        let mut f = self.foreign.lock().unwrap_or_else(|p| p.into_inner());
+        let mut f = self.foreign.locked();
         match why {
             Some(w) => {
                 f.insert(id.to_string(), w);

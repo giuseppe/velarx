@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 
 /// The most a piece of credit is, at any rate (the size the files are read
 /// in).
@@ -92,7 +93,7 @@ impl Pacer {
 
     /// The limit and who waits for credit now.
     pub fn state(&self) -> PacerState {
-        let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let q = self.queue.locked();
         PacerState {
             bytes_per_sec: self.bytes_per_sec,
             waiting_callers: q.shares.len(),
@@ -114,7 +115,7 @@ impl Pacer {
     /// of `who`.  Must be called within the runtime, with a limit and bytes.
     fn ask(&self, who: Who, bytes: u64) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
-        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queue = self.queue.locked();
         let share = queue.shares.entry(who).or_default();
         let first = share.waiters.is_empty();
         share.waiters.push_back(Waiter {
@@ -187,7 +188,7 @@ impl Drop for Granting {
         if self.ended {
             return;
         }
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.queue.locked();
         q.granting = false;
         q.shares.clear();
         q.turns.clear();
@@ -201,7 +202,7 @@ impl Granting {
     async fn run(mut self, bytes_per_sec: u64, quantum: u64) {
         loop {
             let wait = {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = self.queue.locked();
                 let now = Instant::now();
                 match q.free_at.filter(|t| *t > now) {
                     Some(free) if !q.turns.is_empty() => Some(free),

@@ -25,6 +25,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
+use velarx_base::sync::Locked;
 use velarx_overlay_route_core as route_core;
 
 use crate::dns_server::DnsHandler;
@@ -291,7 +292,7 @@ impl IdLocks {
     /// The lock of `id`, waited for.
     async fn lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
-            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut locks = self.locks.locked();
             // (a name nobody holds or waits for is forgotten: the map
             // does not grow with the containers that came and went)
             locks.retain(|_, l| Arc::strong_count(l) > 1);

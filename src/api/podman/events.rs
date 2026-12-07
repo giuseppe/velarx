@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use tokio::sync::broadcast;
+use velarx_base::sync::Locked;
 use velarx_proto::workload::EventKind;
 pub use velarx_wire::events::{now_nanos, Event};
 
@@ -85,10 +86,7 @@ impl EventHub {
     /// monitor of its container wrote it.
     pub fn emit_live(&self, mut ev: Event) {
         let ev = {
-            let mut g = match self.inner.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut g = self.inner.locked();
             ev.seq = g.next;
             g.next += 1;
             let ev = Arc::new(ev);
@@ -105,10 +103,7 @@ impl EventHub {
 
     /// The history and a receiver of what follows it.
     fn subscribe(&self) -> (Vec<Arc<Event>>, broadcast::Receiver<Arc<Event>>) {
-        let g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
+        let g = self.inner.locked();
         (g.history.iter().cloned().collect(), self.tx.subscribe())
     }
 

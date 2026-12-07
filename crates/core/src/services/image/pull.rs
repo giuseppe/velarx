@@ -5,6 +5,7 @@ use super::seal;
 use super::*;
 use async_trait::async_trait;
 use std::collections::HashSet;
+use velarx_base::sync::Locked;
 use velarx_content::pull::holds::{self, Hold};
 use velarx_content::pull::net::Net;
 use velarx_content::pull::{self, layer_commit, LayerDone, Limits};
@@ -61,10 +62,10 @@ impl PullFeed for EngineFeed {
         }
         let hold = Hold::join_or_create(&self.staging_dir, &name)?;
         hold.pin(holds::LAYER, &self.expected)?;
-        *self.hold.lock().unwrap_or_else(|e| e.into_inner()) = Some(hold);
+        *self.hold.locked() = Some(hold);
         // (a removal of another image, or a collection, would wait for every
         // pull in progress if the lock were held through the download)
-        drop(self.store.lock().unwrap_or_else(|e| e.into_inner()).take());
+        drop(self.store.locked().take());
         Ok(())
     }
 
@@ -88,7 +89,7 @@ impl PullFeed for EngineFeed {
         )
         .await
         .map_err(|e| ImageError::Storage(format!("cannot lock the store: {e}")))?;
-        *self.commit_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock);
+        *self.commit_lock.locked() = Some(lock);
         Ok(())
     }
 
@@ -104,14 +105,9 @@ struct LetGo<'a>(&'a EngineFeed);
 impl Drop for LetGo<'_> {
     fn drop(&mut self) {
         let f = self.0;
-        drop(f.hold.lock().unwrap_or_else(|e| e.into_inner()).take());
-        drop(f.store.lock().unwrap_or_else(|e| e.into_inner()).take());
-        drop(
-            f.commit_lock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take(),
-        );
+        drop(f.hold.locked().take());
+        drop(f.store.locked().take());
+        drop(f.commit_lock.locked().take());
     }
 }
 
@@ -177,7 +173,7 @@ impl Drop for LayerLocks {
         for (key, guard) in self.held.drain(..) {
             drop(guard);
             // Nobody else waits for it: forget the lock.
-            let mut all = self.all.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = self.all.locked();
             if all.get(&key).is_some_and(|m| Arc::strong_count(m) == 1) {
                 all.remove(&key);
             }
@@ -344,13 +340,7 @@ impl ImageService {
         digests.dedup();
         let mut held = Vec::with_capacity(digests.len());
         for digest in digests {
-            let lock = self
-                .pulling
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(digest)
-                .or_default()
-                .clone();
+            let lock = self.pulling.locked().entry(digest).or_default().clone();
             held.push((digest, lock.lock_owned().await));
         }
         let mut locks = LayerLocks {
@@ -1719,8 +1709,7 @@ impl ImageService {
         drop(driver_feed);
         let hold = feed
             .hold
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .take()
             .ok_or_else(|| ImageError::Storage("the pull took no hold".into()))?;
         let Pulled {

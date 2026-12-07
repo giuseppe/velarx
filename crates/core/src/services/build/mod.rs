@@ -45,6 +45,7 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
+use velarx_base::sync::Locked;
 use velarx_content::layer::dirtar;
 use velarx_fuse::MergedTree;
 use velarx_storage::{Toc, TocEntryType};
@@ -1259,7 +1260,7 @@ impl BuildService {
     }
 
     fn steps(&self) -> std::sync::MutexGuard<'_, std::collections::HashSet<String>> {
-        self.steps.lock().unwrap_or_else(|e| e.into_inner())
+        self.steps.locked()
     }
 
     fn step_running(&self, id: &str) -> bool {

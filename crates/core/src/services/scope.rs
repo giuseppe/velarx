@@ -25,6 +25,7 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tracing::warn;
+use velarx_base::sync::Locked;
 
 /// How long the manager has to put the holder in its scope.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -62,23 +63,19 @@ static EARLY: Mutex<Option<Pending>> = Mutex::new(None);
 /// the holder is a fork.
 pub fn begin_early() {
     if let Ok(p) = begin(&super::container::new_id()) {
-        *EARLY.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+        *EARLY.locked() = Some(p);
     }
 }
 
 /// The id a command that asked in advance made the scope for: the container
 /// it creates gets it (once).
 pub fn early_id() -> Option<String> {
-    EARLY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|p| p.id.clone())
+    EARLY.locked().as_ref().map(|p| p.id.clone())
 }
 
 /// The scope asked for in advance for `id`, if there is one.
 pub fn take(id: &str) -> Option<Pending> {
-    let mut early = EARLY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut early = EARLY.locked();
     if early.as_ref().is_some_and(|p| p.id == id) {
         return early.take();
     }
@@ -184,7 +181,7 @@ impl Drop for Pending {
 /// At the end of a command: the scope it asked for in advance and no
 /// container took (the command failed before the start) ends.
 pub fn end_early() {
-    let early = EARLY.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let early = EARLY.locked().take();
     drop(early);
 }
 

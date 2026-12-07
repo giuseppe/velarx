@@ -9,6 +9,7 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex};
+use velarx_base::sync::Locked;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -363,7 +364,7 @@ impl Session {
     /// session is read too ([`Input`]); none when the session has no input
     /// or it ended.
     pub fn input(&self) -> Input {
-        let pipe = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let pipe = self.stdin.locked().clone();
         Input {
             pipe,
             buf: Vec::new(),
@@ -374,7 +375,7 @@ impl Session {
 
     /// The input ends.
     pub async fn eof(&self) -> io::Result<()> {
-        let had = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let had = self.stdin.locked().take();
         if had.is_none() {
             return Ok(());
         }

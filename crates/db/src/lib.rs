@@ -5,6 +5,7 @@ extern crate zlink_core as zlink;
 mod build_cache;
 mod changes;
 pub use changes::ChangeWatch;
+use velarx_base::sync::Locked;
 mod checks;
 pub mod layer_files;
 mod manifests;
@@ -129,7 +130,7 @@ fn trace_open() {
 /// the process (`exit` skips the `Drop`s that would close them, and SQLite
 /// leaves the log of a connection that does not close).
 pub fn close_all() {
-    let open: Vec<_> = std::mem::take(&mut *OPEN.lock().unwrap_or_else(|e| e.into_inner()))
+    let open: Vec<_> = std::mem::take(&mut *OPEN.locked())
         .into_iter()
         .filter_map(|c| c.upgrade())
         .collect();
@@ -369,7 +370,7 @@ impl Database {
         KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let conn = Arc::new(Conn::new(conn, true, Some(changes::Changes::new(changes))));
         {
-            let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+            let mut open = OPEN.locked();
             open.retain(|c| c.strong_count() > 0);
             open.push(Arc::downgrade(&conn));
         }

@@ -3,6 +3,7 @@
 
 mod convert;
 pub use convert::host_name;
+use velarx_base::sync::Locked;
 mod image;
 mod runtime;
 
@@ -289,10 +290,7 @@ impl<E: Engine> Cri<E> {
     }
 
     pub(crate) fn pod_cidr(&self) -> Vec<String> {
-        self.pod_cidr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.pod_cidr.locked().clone()
     }
 
     /// Whether the network of the pods can be used: a CNI network needs a

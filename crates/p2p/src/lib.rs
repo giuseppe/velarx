@@ -46,6 +46,7 @@ mod serve;
 mod shared;
 pub use pacer::PacerState;
 pub use serve::{AdmissionState, Serving, ServingState, PROBE_SLOTS};
+use velarx_base::sync::Locked;
 pub mod service;
 pub mod settings;
 #[cfg(feature = "sim")]
@@ -1154,11 +1155,7 @@ impl P2PNode {
             .await
             .map_err(|_| P2PError::NotConnected)?;
         // (the swarm and what it owns are gone when this returns)
-        let task = self
-            .swarm_task
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let task = self.swarm_task.locked().take();
         if let Some(task) = task {
             let _ = task.await;
         }

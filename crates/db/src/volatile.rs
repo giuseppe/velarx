@@ -58,6 +58,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use velarx_base::sync::Locked;
 use velarx_types::{DbError, DbResult};
 
 /// The log a process that wrote nothing durable leaves for the next one,
@@ -329,15 +330,14 @@ static KEPT: Mutex<Option<(u32, PathBuf, Connection)>> = Mutex::new(None);
 pub fn keep(path: &Path, conn: Connection) {
     static AT_EXIT: std::sync::Once = std::sync::Once::new();
     AT_EXIT.call_once(|| velarx_sys::process::at_exit(release_at_exit));
-    *KEPT.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((std::process::id(), path.to_path_buf(), conn));
+    *KEPT.locked() = Some((std::process::id(), path.to_path_buf(), conn));
 }
 
 /// Close the connection [`keep`] kept for the store at `path` (`None`: of
 /// any store).  Only in the process that kept it: a child that forked from
 /// it leaves it to its parent.
 pub(crate) fn release(path: Option<&Path>) {
-    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = KEPT.locked();
     if kept
         .as_ref()
         .is_some_and(|(_, p, _)| path.is_none_or(|path| path == p))

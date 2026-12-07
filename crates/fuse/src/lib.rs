@@ -31,21 +31,8 @@ pub use merged_view::MergedView;
 pub use mounted::MountedImage;
 pub use tree::Tree;
 
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 use thiserror::Error;
-
-/// The guard of a mutex whose holder panicked: what it protects is still
-/// there to use.
-trait Locked<T> {
-    fn locked(&self) -> MutexGuard<'_, T>;
-}
-
-impl<T> Locked<T> for Mutex<T> {
-    fn locked(&self) -> MutexGuard<'_, T> {
-        self.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
 
 /// Callback trait for fetching files on demand during lazy pull.
 /// This is implemented by ImageService to connect FUSE to actual data sources.

@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 
 /// How long a dial to a node that cannot be reached takes to fail.
 const DIAL_FAILS: Duration = Duration::from_secs(5);
@@ -41,9 +42,8 @@ impl Dht {
     }
 
     pub fn publish(&self, key: &str, peer: PeerId) {
-        let visible =
-            Instant::now() + *self.publish_delay.lock().unwrap_or_else(|e| e.into_inner());
-        let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        let visible = Instant::now() + *self.publish_delay.locked();
+        let mut records = self.records.locked();
         let providers = records.entry(key.to_string()).or_default();
         if !providers.iter().any(|(p, _)| *p == peer) {
             providers.push((peer, visible));
@@ -54,7 +54,7 @@ impl Dht {
     /// a key), after the lookup.
     pub async fn lookup(&self, from: &Arc<Node>, key: &str) -> Vec<PeerId> {
         self.lookups.fetch_add(1, Relaxed);
-        let trips = *self.lookup_trips.lock().unwrap_or_else(|e| e.into_inner());
+        let trips = *self.lookup_trips.locked();
         // (each trip is to a peer some way off; a walk goes round the peers
         // that do not answer, so a trip is to one that is there)
         let world = from.world();
@@ -73,8 +73,7 @@ impl Dht {
         }
         let now = Instant::now();
         self.records
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .get(key)
             .map(|p| {
                 p.iter()
@@ -117,7 +116,7 @@ impl Trace {
 
     pub fn push(&self, node: usize, what: String) {
         let at = self.start.elapsed();
-        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut events = self.events.locked();
         if events.len() >= Self::KEEP {
             events.pop_front();
         }
@@ -129,7 +128,7 @@ impl Trace {
 
     /// The last `n` events.
     pub fn tail(&self, n: usize) -> Vec<String> {
-        let events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let events = self.events.locked();
         events
             .iter()
             .skip(events.len().saturating_sub(n))
@@ -189,21 +188,18 @@ impl World {
     /// A new node: it starts at once.
     pub fn add_node(self: &Arc<Self>, cfg: NodeConfig) -> Arc<Node> {
         let index = {
-            let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+            let nodes = self.nodes.locked();
             nodes.len()
         };
         let line = self.net.add(cfg.up, cfg.down);
         debug_assert_eq!(line, index);
         let node = Node::new(self, index, cfg);
-        self.nodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(node.clone());
+        self.nodes.locked().push(node.clone());
         node
     }
 
     pub fn len(&self) -> usize {
-        self.nodes.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.nodes.locked().len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -211,25 +207,16 @@ impl World {
     }
 
     pub fn node(&self, index: usize) -> Option<Arc<Node>> {
-        self.nodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(index)
-            .cloned()
+        self.nodes.locked().get(index).cloned()
     }
 
     pub fn nodes(&self) -> Vec<Arc<Node>> {
-        self.nodes.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.nodes.locked().clone()
     }
 
     /// The node that has `peer` as its identity now.
     pub fn node_of(&self, peer: PeerId) -> Option<Arc<Node>> {
-        self.nodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|n| n.id() == peer)
-            .cloned()
+        self.nodes.locked().iter().find(|n| n.id() == peer).cloned()
     }
 
     /// The address the node `index` is dialed at: its own (`NodeConfig::ip`).
@@ -247,12 +234,7 @@ impl World {
             libp2p::multiaddr::Protocol::Ip4(ip) => Some(IpAddr::V4(ip)),
             _ => None,
         })?;
-        self.nodes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find(|n| n.ip == ip)
-            .cloned()
+        self.nodes.locked().iter().find(|n| n.ip == ip).cloned()
     }
 
     /// A short name of a peer for the trace.
@@ -272,18 +254,12 @@ impl World {
             return false;
         }
         let (la, lb) = (a.live(), b.live());
-        if la
-            .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&lb.id)
-        {
+        if la.conns.locked().contains_key(&lb.id) {
             return true;
         }
         let outgoing = la
             .conns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .values()
             .filter(|c| c.dir == Dir::Out)
             .count();
@@ -304,7 +280,7 @@ impl World {
         let now = Instant::now();
         let passing = {
             // (a node is dialed twice at once: the second is the first)
-            let mut theirs = lb.conns.lock().unwrap_or_else(|e| e.into_inner());
+            let mut theirs = lb.conns.locked();
             if theirs.contains_key(&la.id) {
                 return true;
             }
@@ -314,11 +290,7 @@ impl World {
                 self.trace(a.index, || format!("n{} is full: refused", b.index));
                 return false;
             }
-            let place = lb
-                .exchange
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .incoming(la.id, now);
+            let place = lb.exchange.locked().incoming(la.id, now);
             let passing = match place {
                 Place::Refused => {
                     drop(theirs);
@@ -340,12 +312,9 @@ impl World {
             passing
         };
         // (a peer being dialed for an answer is a peer now)
-        la.exchange_dialing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&lb.id);
+        la.exchange_dialing.locked().remove(&lb.id);
         let count_a = {
-            let mut ours = la.conns.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ours = la.conns.locked();
             ours.insert(
                 lb.id,
                 Conn {
@@ -355,14 +324,8 @@ impl World {
             );
             ours.len()
         };
-        la.known
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(lb.id);
-        lb.known
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(la.id);
+        la.known.locked().insert(lb.id);
+        lb.known.locked().insert(la.id);
         self.trace(a.index, || {
             format!(
                 "connected to n{}{}",
@@ -379,8 +342,7 @@ impl World {
         // (what each can tell of the other: where it is connected to)
         for (mine, other) in [(&la, b), (&lb, a)] {
             mine.peers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .locked()
                 .0
                 .learn(other.id(), &[other.ip], &[self.address_of(other.index)]);
         }
@@ -393,12 +355,7 @@ impl World {
                 }
             }
         }
-        if la
-            .bootstrap
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .wants_peers(count_a)
-        {
+        if la.bootstrap.locked().wants_peers(count_a) {
             if a.cfg.kad {
                 a.kad_bootstrap();
             }
@@ -444,30 +401,16 @@ impl World {
         };
         let theirs = other.live();
         for (mine, remote_id, local) in [(&live, peer, &theirs), (&theirs, live.id, &live)] {
-            let removed = mine
-                .conns
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&remote_id);
+            let removed = mine.conns.locked().remove(&remote_id);
             if removed.is_none() {
                 continue;
             }
-            mine.peers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .0
-                .forget(&remote_id);
-            mine.exchange
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .closed(remote_id);
+            mine.peers.locked().0.forget(&remote_id);
+            mine.exchange.locked().closed(remote_id);
             let gossip = mine.gossip.clone();
             tokio::spawn(async move { gossip.remove_peer(&remote_id).await });
-            let count = mine.conns.lock().unwrap_or_else(|e| e.into_inner()).len();
-            mine.bootstrap
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .connections(count, Instant::now());
+            let count = mine.conns.locked().len();
+            mine.bootstrap.locked().connections(count, Instant::now());
             mine.wake.notify_one();
             let _ = local;
         }

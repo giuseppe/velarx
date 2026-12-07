@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::warn;
+use velarx_base::sync::Locked;
 use velarx_storage::{FileStore, FsVerityManager, Object};
 
 /// What the store the pull is for has, asked by plain calls.
@@ -98,15 +99,9 @@ pub struct Session {
 
 /// Copy what `from` knows of `key` to `to`.
 fn carry<V: Clone>(from: &Mutex<HashMap<String, V>>, to: &Mutex<HashMap<String, V>>, key: &str) {
-    let value = from
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(key)
-        .cloned();
+    let value = from.locked().get(key).cloned();
     if let Some(value) = value {
-        to.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string(), value);
+        to.locked().insert(key.to_string(), value);
     }
 }
 
@@ -217,7 +212,7 @@ impl Session {
         keep: &std::collections::HashSet<&str>,
     ) -> io::Result<Vec<String>> {
         let staged: Vec<(String, Staged)> = {
-            let mut s = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.staged.locked();
             let kept: Vec<String> = s
                 .keys()
                 .filter(|d| keep.contains(d.as_str()))
@@ -259,8 +254,7 @@ impl Session {
     /// if its content has another.
     pub fn known_by_verity(&self, key: &str, name: &str) {
         self.by_verity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .insert(key.to_string(), name.to_string());
     }
 
@@ -390,11 +384,7 @@ impl Session {
 
     /// The name `digest` waits under, if this session staged it.
     fn staged_path(&self, digest: &str) -> Option<PathBuf> {
-        self.staged
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(digest)
-            .map(|s| s.path.clone())
+        self.staged.locked().get(digest).map(|s| s.path.clone())
     }
 
     /// A name for a file of this session: it is made of a counter, never of
@@ -504,8 +494,7 @@ impl Session {
             // (the commit's measure of the file must be the digest it was
             // written with: its tree is not made a third time to know it)
             self.by_content
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .locked()
                 .insert(key.to_string(), Some(verity.to_string()));
         }
         Ok((key.to_string(), added))
@@ -547,10 +536,7 @@ impl Session {
         match verity_keyed {
             Some(name) => self.known_by_verity(digest, name),
             None => {
-                self.by_content
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(digest.to_string(), None);
+                self.by_content.locked().insert(digest.to_string(), None);
             }
         }
         staged.insert(
@@ -607,10 +593,7 @@ impl Session {
         match known {
             Some(Some(name)) => self.known_by_verity(digest, name),
             Some(None) => {
-                self.by_content
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(digest.to_string(), None);
+                self.by_content.locked().insert(digest.to_string(), None);
             }
             None => {}
         }
@@ -689,16 +672,8 @@ impl Session {
         if staged.is_empty() {
             return Ok(Verification(None));
         }
-        let by_verity = self
-            .by_verity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let by_content = self
-            .by_content
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let by_verity = self.by_verity.locked().clone();
+        let by_content = self.by_content.locked().clone();
         // One staging for the session's own directory and one for each layer
         // staging its files wait in: one commit, one barrier before the
         // links and one after, whatever the number of layers.

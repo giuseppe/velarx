@@ -43,6 +43,7 @@ pub fn watch_dir(dir: &impl AsFd) -> io::Result<Watch> {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use velarx_base::sync::Locked;
 
     fn readable(w: &Watch, ms: u16) -> bool {
         let mut fds = [rustix::event::PollFd::from_borrowed_fd(
@@ -85,7 +86,7 @@ mod tests {
 
     #[test]
     fn the_readers_of_a_process_share_one_instance() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.locked();
         let dirs: Vec<_> = (0..20).map(|_| tempfile::tempdir().unwrap()).collect();
         let first = watch(dirs[0].path());
         let before = instances();
@@ -101,7 +102,7 @@ mod tests {
 
     #[test]
     fn a_reader_is_woken_by_what_happens_after_it_cleared() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.locked();
         let dir = tempfile::tempdir().unwrap();
         let w = watch(dir.path());
         assert!(!readable(&w, 0));
@@ -115,7 +116,7 @@ mod tests {
 
     #[test]
     fn rotation_and_truncation_wake_the_readers() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.locked();
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("log");
         std::fs::write(&log, b"abc").unwrap();
@@ -140,7 +141,7 @@ mod tests {
     /// readers left is watched.
     #[test]
     fn readers_join_and_leave_while_events_come() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.locked();
         let dir = tempfile::tempdir().unwrap();
         let stay = watch(dir.path());
         let writer = {
@@ -167,7 +168,7 @@ mod tests {
     /// A directory that goes ends its watch and wakes its readers.
     #[test]
     fn a_removed_directory_wakes_its_readers() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.locked();
         let parent = tempfile::tempdir().unwrap();
         let sub = parent.path().join("d");
         std::fs::create_dir(&sub).unwrap();
@@ -183,7 +184,7 @@ mod tests {
     #[test]
     fn readers_need_no_instance_of_their_own() {
         const CHILD: &str = "LOGWATCH_TEST_NO_INSTANCES";
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.locked();
         if std::env::var_os(CHILD).is_some() {
             let dirs: Vec<_> = (0..50).map(|_| tempfile::tempdir().unwrap()).collect();
             // (the instance of the process, made first)

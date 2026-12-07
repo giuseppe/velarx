@@ -3,7 +3,7 @@
 //! set up, joined (`container:`, `ns:`), recorded with their holders.
 
 use super::*;
-use crate::Locked;
+use velarx_base::sync::Locked;
 
 /// What a container joins, from the database: its own file, or the namespace
 /// of another container (a descriptor).

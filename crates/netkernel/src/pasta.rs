@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, warn};
 use velarx_base::features;
+use velarx_base::sync::Locked;
 use velarx_wire::addr::{PortSpec, Proto};
 
 /// The address of the DNS forwarder of pasta in the container.
@@ -108,7 +109,7 @@ fn version_of(path: &Path) -> Arc<str> {
     );
     let known =
         |all: &Vec<(Key, Arc<str>)>| all.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
-    if let Some(v) = known(&KNOWN.lock().unwrap_or_else(|e| e.into_inner())) {
+    if let Some(v) = known(&KNOWN.locked()) {
         return v;
     }
     // (not under the lock: a slow pasta holds up no other)
@@ -118,7 +119,7 @@ fn version_of(path: &Path) -> Arc<str> {
         return "".into();
     };
     let line: Arc<str> = out.lines().next().unwrap_or("").trim().into();
-    let mut all = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = KNOWN.locked();
     if known(&all).is_none() {
         all.push((key, line.clone()));
     }
@@ -473,18 +474,14 @@ impl Supervisor {
             .spawn(move || supervise(&name, w));
         match spawned {
             Ok(thread) => {
-                let old = self
-                    .watched
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(
-                        id.to_string(),
-                        Watch {
-                            stop,
-                            ended,
-                            thread: Some(thread),
-                        },
-                    );
+                let old = self.watched.locked().insert(
+                    id.to_string(),
+                    Watch {
+                        stop,
+                        ended,
+                        thread: Some(thread),
+                    },
+                );
                 // (one that a concurrent watch put in meanwhile)
                 if let Some(old) = old {
                     old.end();
@@ -497,20 +494,13 @@ impl Supervisor {
     /// Whether the pasta of the container ID is watched.
     #[cfg(test)]
     fn is_watched(&self, id: &str) -> bool {
-        self.watched
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(id)
+        self.watched.locked().contains_key(id)
     }
 
     /// Stop watching: the teardown stops pasta.  Returns once the thread
     /// that restarts it has ended.
     pub fn unwatch(&self, id: &str) {
-        let watch = self
-            .watched
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+        let watch = self.watched.locked().remove(id);
         if let Some(watch) = watch {
             watch.end();
         }

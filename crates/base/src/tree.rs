@@ -377,6 +377,7 @@ pub(crate) static FDS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::Locked;
     use std::os::unix::fs::PermissionsExt;
 
     /// A chain of `depth` directories `d` below `root`, made by descriptors.
@@ -398,7 +399,7 @@ mod tests {
     /// do it), on a small stack.
     #[test]
     fn test_a_deep_tree_is_removed_with_a_few_descriptors_on_a_small_stack() {
-        let _fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+        let _fds = FDS.locked();
         if let Some(t) = std::env::var_os("VELARX_TREE_TEST_DIR") {
             let t = std::path::PathBuf::from(t);
             deep(&t, 3000);
@@ -438,7 +439,7 @@ mod tests {
 
     #[test]
     fn test_removal_makes_directories_accessible_on_request() {
-        let _fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+        let _fds = FDS.locked();
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path().join("t");
         std::fs::create_dir_all(t.join("a/b")).unwrap();
@@ -470,7 +471,7 @@ mod tests {
     /// it points to keeps its mode.
     #[test]
     fn test_making_accessible_follows_no_link() {
-        let _fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+        let _fds = FDS.locked();
         let tmp = tempfile::tempdir().unwrap();
         let out = tmp.path().join("out");
         std::fs::create_dir(&out).unwrap();
@@ -496,7 +497,7 @@ mod tests {
     /// user and mount namespace of its own; skipped without one).
     #[test]
     fn test_a_bind_mount_in_the_tree_is_refused_with_one_fs() {
-        let _fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+        let _fds = FDS.locked();
         if let Some(t) = std::env::var_os("VELARX_TREE_MOUNT_DIR") {
             let t = std::path::PathBuf::from(t);
             let (tree, out) = (t.join("tree"), t.join("out"));
@@ -557,7 +558,7 @@ mod tests {
 
     #[test]
     fn test_remove_dir_all_is_the_one_of_std() {
-        let _fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+        let _fds = FDS.locked();
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
         std::fs::create_dir_all(t.join("a/b")).unwrap();
@@ -585,7 +586,7 @@ mod tests {
 
     #[test]
     fn test_emptying_keeps_the_directory_and_a_file_is_unlinked() {
-        let _fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+        let _fds = FDS.locked();
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
         std::fs::create_dir_all(t.join("x/y")).unwrap();
@@ -601,7 +602,7 @@ mod tests {
 
     #[test]
     fn test_usage_counts_what_is_below_the_root_and_follows_nothing() {
-        let _fds = FDS.lock().unwrap_or_else(|e| e.into_inner());
+        let _fds = FDS.locked();
         let tmp = tempfile::tempdir().unwrap();
         let t = tmp.path();
         std::fs::create_dir_all(t.join("a/b")).unwrap();

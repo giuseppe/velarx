@@ -13,16 +13,14 @@ use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
+use velarx_base::sync::Locked;
 
 #[derive(Clone, Default)]
 struct Sink(Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Sink {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend_from_slice(b);
+        self.0.locked().extend_from_slice(b);
         Ok(b.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -123,14 +121,7 @@ impl Drop for Captured {
 impl Captured {
     /// Everything logged so far.
     pub fn text(&self) -> String {
-        String::from_utf8(
-            self.sink
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-        )
-        .unwrap()
+        String::from_utf8(self.sink.0.locked().clone()).unwrap()
     }
 
     /// The lines logged so far.

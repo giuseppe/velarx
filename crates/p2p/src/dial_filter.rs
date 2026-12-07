@@ -43,6 +43,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::debug;
+use velarx_base::sync::Locked;
 
 /// Why a dial was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -218,7 +219,7 @@ impl DialFilter {
     }
 
     fn is_own(&self, ip: IpAddr) -> bool {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self.seen.locked();
         let now = Instant::now();
         if seen
             .as_ref()

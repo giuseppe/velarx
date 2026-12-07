@@ -14,6 +14,7 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use velarx_base::sync::Locked;
 
 pub(super) fn path_of(db: &Path) -> PathBuf {
     let mut p = db.as_os_str().to_owned();
@@ -103,7 +104,7 @@ impl ChangeWatch {
         let Some((db, changes)) = db else {
             return Ok(Self(None));
         };
-        let mut hub = changes.hub.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hub = changes.hub.locked();
         if let Some(tx) = hub.upgrade().filter(|tx| !tx.is_closed()) {
             return Ok(Self(Some(tx.subscribe())));
         }
@@ -129,7 +130,7 @@ impl ChangeWatch {
                     () = tx.closed() => {
                         // nobody watches: the watch is ended, unless a
                         // watch joined meanwhile (they join under the lock)
-                        let _hub = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let _hub = shared.locked();
                         if tx.is_closed() {
                             return;
                         }

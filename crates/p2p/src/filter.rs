@@ -57,6 +57,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
+use velarx_base::sync::Locked;
 pub use velarx_recv_core::Said;
 use velarx_recv_core::{delta_ok, full_ok, full_text_ok, OnDelta, OnFull, Seen, MAX_FILTER_BYTES};
 
@@ -504,7 +505,7 @@ impl Advertisement {
     }
 
     pub fn with<T>(&self, f: impl FnOnce(&mut Advertiser) -> T) -> T {
-        f(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()))
+        f(&mut self.state.locked())
     }
 
     /// `layers` are held: the update is sent within the interval.  The ones

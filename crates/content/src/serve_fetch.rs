@@ -36,6 +36,7 @@ use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use velarx_base::sync::Locked;
 use velarx_proto::descriptors::Descriptors;
 use velarx_proto::info::Info;
 use zlink::Reply;
@@ -454,8 +455,7 @@ impl FetchEndpoint {
 
     fn told(&self, layer: &str) -> Result<Arc<LayerScope>, FetcherError> {
         self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .layers
             .get(layer)
             .cloned()
@@ -930,10 +930,7 @@ impl<'a, S: ScopeKind> Scoped<'a, S> {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.endpoint
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.endpoint.state.locked()
     }
 
     /// The scope `Open` gave, or a refusal of the call.
@@ -1134,7 +1131,7 @@ mod service {
                 cancel: Cancel::default(),
                 kept: std::sync::OnceLock::new(),
             };
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.state.locked();
             if state.layers.len() >= MAX_LAYERS && !state.layers.contains_key(&layer) {
                 return Err(FetcherError::Busy {
                     reason: format!("at most {MAX_LAYERS} layers a scope: forget one"),
@@ -1159,19 +1156,8 @@ mod service {
         /// probed too).
         pub async fn forget(&self, layer: String) -> Result<Ack, FetcherError> {
             let scope = self.scope()?;
-            let kept = scope
-                .kept
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&layer)
-                .is_some();
-            match self
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .layers
-                .remove(&layer)
-            {
+            let kept = scope.kept.locked().remove(&layer).is_some();
+            match self.state.locked().layers.remove(&layer) {
                 Some(scope) => {
                     scope.cancel.cancel();
                     Ok(Ack {})

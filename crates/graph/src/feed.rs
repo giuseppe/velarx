@@ -52,6 +52,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{info, warn};
+use velarx_base::sync::Locked;
 use velarx_content::pull::net::Net;
 use velarx_content::pull::session::{Held, Session};
 pub use velarx_content::pull::LayerDone;
@@ -380,10 +381,7 @@ impl ContentFeed {
     /// metadata of each, verified), by the digest of the blob: not fetched
     /// again.
     pub fn with_lazy_found(self, found: HashMap<String, pull::lazy::Found>) -> Self {
-        self.lazy_found
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend(found);
+        self.lazy_found.locked().extend(found);
         self
     }
 
@@ -468,8 +466,7 @@ impl ContentFeed {
 
     fn context(&self) -> ImageResult<PullCtx> {
         self.ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .clone()
             .ok_or_else(|| ImageError::Storage("the pull was not begun".into()))
     }
@@ -483,7 +480,7 @@ impl PullFeed for ContentFeed {
         if let Some(staged) = &self.staged {
             ctx = ctx.with_staged(staged.clone());
         }
-        *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+        *self.ctx.locked() = Some(ctx);
         Ok(())
     }
 
@@ -500,8 +497,7 @@ impl PullFeed for ContentFeed {
         let report = self.reporter(layer);
         let held = self
             .spooled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .get(&layer.descriptor.digest.to_string())
             .cloned();
         let done = if let Some(held) = held {
@@ -509,8 +505,7 @@ impl PullFeed for ContentFeed {
         } else if self.lazy {
             let found = self
                 .lazy_found
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .locked()
                 .remove(&layer.descriptor.digest.to_string());
             pull::pull_layer_lazy(&ctx, &layer.descriptor, &layer.diff_id, found).await?
         } else {
@@ -525,20 +520,14 @@ impl PullFeed for ContentFeed {
     async fn finish(&self) -> ImageResult<()> {
         // (the pull has every file of the layers read whole: their spools
         // go before the layers are read back)
-        self.spooled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        self.spooled.locked().clear();
         Ok(())
     }
 
     fn end(&self) {
         // (the session of the pull goes with its last holder)
-        *self.ctx.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.spooled
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        *self.ctx.locked() = None;
+        self.spooled.locked().clear();
     }
 }
 

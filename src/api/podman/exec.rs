@@ -9,6 +9,7 @@ use super::lifecycle;
 use crate::api::AppState;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use velarx_base::sync::Locked;
 use velarx_core::services::ExecEvent;
 use velarx_proto::engine::Condition;
 use velarx_proto::stream::{Event, Out};
@@ -85,10 +86,7 @@ impl Session {
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, ExecState> {
-        match self.state.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
+        self.state.locked()
     }
 }
 

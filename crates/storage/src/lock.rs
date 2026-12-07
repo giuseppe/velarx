@@ -16,6 +16,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use velarx_base::sync::Locked;
 use velarx_lock_core::store::{store_mode, Role};
 use velarx_lock_core::Mode;
 use velarx_sys::flock::{flock_retrying, Held};
@@ -285,7 +286,7 @@ pub mod users {
     /// already.
     fn take(store: &Path, exclusive: bool, again: bool) -> io::Result<()> {
         let path = path(store);
-        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = HELD.locked();
         let files = held.get_or_insert_with(HashMap::new);
         let file = match files.entry(path) {
             std::collections::hash_map::Entry::Occupied(_) if !again => return Ok(()),

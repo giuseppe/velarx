@@ -17,7 +17,6 @@
 //! keeps are bounded as an image's entries are ([`MAX_NODES`]).
 
 use crate::view::{ImageTree, ViewNode};
-use crate::Locked;
 use rustix::fs::FileType;
 use std::collections::HashMap;
 use std::fs::File;
@@ -25,6 +24,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use velarx_base::sync::Locked;
 use velarx_storage::TocEntryType;
 use velarx_sys::fs::{open_beneath_with, Beneath, BeneathError};
 

@@ -14,6 +14,7 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Mutex;
+use velarx_base::sync::Locked;
 use velarx_types::digest::Algorithm;
 use velarx_wire::varlink::{CallError, Conn};
 
@@ -258,7 +259,7 @@ impl Remote {
 
     /// A connection no call uses.
     fn take(&self) -> Result<Conn, String> {
-        if let Some(c) = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        if let Some(c) = self.idle.locked().pop() {
             return Ok(c);
         }
         match &self.dial {
@@ -280,7 +281,7 @@ impl Remote {
                 Ok(c)
             }
             Dial::Connect(control) => {
-                let mut control = control.lock().unwrap_or_else(|e| e.into_inner());
+                let mut control = control.locked();
                 let (_, mut fds): (Opened, _) =
                     exchange(&mut control, self.name(), "Connect", &No {}, &[])
                         .map_err(|e| e.to_string())?;
@@ -302,11 +303,11 @@ impl Remote {
         let mut c = self.take().map_err(lost)?;
         match exchange(&mut c, name, method, parameters, fds) {
             Ok(r) => {
-                self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+                self.idle.locked().push(c);
                 Ok(r)
             }
             Err(Failed::Answer(e)) => {
-                self.idle.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+                self.idle.locked().push(c);
                 Err(e)
             }
             // (a connection that broke is not used again)

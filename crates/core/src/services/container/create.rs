@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::container::PinnedImage;
+use velarx_base::sync::Locked;
 use velarx_lazy_policy_core as lazy_core;
 use velarx_lock_core::store::{create_verdict, Create};
 use velarx_proto::health::{Healthcheck, OnFailure};
@@ -1834,7 +1835,7 @@ impl ContainerService {
             .collect::<Vec<_>>()
             .join(",");
         {
-            let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut views = VIEWS.locked();
             views.retain(|(_, v)| v.strong_count() > 0);
             if let Some(view) = views
                 .iter()
@@ -1845,10 +1846,7 @@ impl ContainerService {
             }
         }
         let view = self.image_service.image_view("", layers)?;
-        VIEWS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((key, Arc::downgrade(&view)));
+        VIEWS.locked().push((key, Arc::downgrade(&view)));
         Ok(view)
     }
 

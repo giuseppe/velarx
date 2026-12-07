@@ -18,6 +18,7 @@
 //! image configuration vouches for.
 
 use super::entry::{self, MAX_ENTRIES};
+use velarx_base::sync::Locked;
 
 use super::ranges::{Learnt, MAX_RANGES_PER_REQUEST, MAX_RANGE_HEADER};
 use super::stream::FileUse;
@@ -1232,7 +1233,7 @@ impl Intake {
         let (to, alg, taken) = (self.to.clone(), self.alg, self.taken.clone());
         tokio::task::spawn_blocking(move || {
             let made = take_in(file, alg, &to, true);
-            let mut taken = taken.lock().unwrap_or_else(|e| e.into_inner());
+            let mut taken = taken.locked();
             match made {
                 Ok((Some(key), copy)) => match taken.files.entry(key) {
                     std::collections::hash_map::Entry::Vacant(v) => {
@@ -1269,7 +1270,7 @@ impl Intake {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Taken> {
-        self.taken.lock().unwrap_or_else(|e| e.into_inner())
+        self.taken.locked()
     }
 }
 

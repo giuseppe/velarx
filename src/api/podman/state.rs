@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
+use velarx_base::sync::Locked;
 
 /// How long the exit code of a removed container is kept: a client waits
 /// for the exit after the start, possibly once the container is gone.
@@ -52,13 +53,6 @@ impl Default for Changes {
 /// The bytes a container wrote to its upper directory, and the files.
 type UpperUsage = (i64, i64);
 
-fn lock<T>(m: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match m.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    }
-}
-
 type Attachers = Arc<StdMutex<HashMap<String, Vec<Arc<AttachWait>>>>>;
 
 /// A client that attached to a container that waits to be started.
@@ -74,7 +68,7 @@ pub struct AttachWait {
 impl AttachWait {
     /// The size of the terminal the client asked for, if it did.
     pub fn size(&self) -> Option<(u16, u16)> {
-        *lock(&self.size)
+        *self.size.locked()
     }
 
     /// The monitor of the container waits for this client to attach.
@@ -97,7 +91,7 @@ pub struct AttachWaiter {
 
 impl Drop for AttachWaiter {
     fn drop(&mut self) {
-        let mut all = lock(&self.all);
+        let mut all = self.all.locked();
         if let Some(list) = all.get_mut(&self.id) {
             list.retain(|w| !Arc::ptr_eq(w, &self.wait));
             if list.is_empty() {
@@ -112,7 +106,8 @@ impl PodmanState {
     /// its start gives the monitor the time to wait for the client.
     pub fn attach_waiter(&self, id: &str) -> AttachWaiter {
         let wait = Arc::new(AttachWait::default());
-        lock(&self.attachers)
+        self.attachers
+            .locked()
             .entry(id.to_string())
             .or_default()
             .push(wait.clone());
@@ -125,21 +120,21 @@ impl PodmanState {
 
     /// Whether a client waits to attach to the container `id` when it starts.
     pub fn has_attach_waiter(&self, id: &str) -> bool {
-        lock(&self.attachers).contains_key(id)
+        self.attachers.locked().contains_key(id)
     }
 
     /// The terminal of the container `id`, which is not started, gets this
     /// size when the clients that wait for it attach.
     pub fn set_attach_size(&self, id: &str, rows: u16, cols: u16) {
-        for w in lock(&self.attachers).get(id).into_iter().flatten() {
-            *lock(&w.size) = Some((rows, cols));
+        for w in self.attachers.locked().get(id).into_iter().flatten() {
+            *w.size.locked() = Some((rows, cols));
         }
     }
 
     /// The monitor of the container `id` waits for the clients that wait for
     /// its start.
     pub fn ready_attach_waiters(&self, id: &str) {
-        for w in lock(&self.attachers).get(id).into_iter().flatten() {
+        for w in self.attachers.locked().get(id).into_iter().flatten() {
             w.ready.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.notify_changed();
@@ -148,13 +143,13 @@ impl PodmanState {
     /// The start of the container `id` failed: the clients that wait for it
     /// are done.
     pub fn cancel_attach_waiters(&self, id: &str) {
-        for w in lock(&self.attachers).get(id).into_iter().flatten() {
+        for w in self.attachers.locked().get(id).into_iter().flatten() {
             w.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         self.notify_changed();
     }
     pub fn record_exit(&self, id: &str, code: i32) {
-        let mut exits = lock(&self.exits);
+        let mut exits = self.exits.locked();
         let now = Instant::now();
         exits.retain(|_, (_, t)| now.duration_since(*t) < EXIT_KEEP);
         exits.insert(id.to_string(), (code, now));
@@ -165,7 +160,7 @@ impl PodmanState {
         if id.is_empty() {
             return None;
         }
-        let mut exits = lock(&self.exits);
+        let mut exits = self.exits.locked();
         let now = Instant::now();
         exits.retain(|_, (_, t)| now.duration_since(*t) < EXIT_KEEP);
         exits
@@ -175,7 +170,7 @@ impl PodmanState {
     }
 
     pub fn exec_session(&self, id: &str) -> Option<Arc<super::exec::Session>> {
-        lock(&self.execs).get(id).cloned()
+        self.execs.locked().get(id).cloned()
     }
 
     /// Keep a new session; those whose command ended more than
@@ -183,18 +178,19 @@ impl PodmanState {
     /// not remove its session does not keep it forever).
     pub fn add_exec_session(&self, s: Arc<super::exec::Session>) {
         let id = s.id().to_string();
-        let mut execs = lock(&self.execs);
+        let mut execs = self.execs.locked();
         execs.retain(|_, s| !s.ended_before(EXEC_KEEP));
         execs.insert(id, s);
     }
 
     pub fn remove_exec_session(&self, id: &str) {
-        lock(&self.execs).remove(id);
+        self.execs.locked().remove(id);
     }
 
     /// The walk of the files a container wrote, when it is younger than `ttl`.
     pub fn upper_usage(&self, id: &str, ttl: Duration) -> Option<(i64, i64)> {
-        lock(&self.upper_usage)
+        self.upper_usage
+            .locked()
             .get(id)
             .filter(|(at, _)| at.elapsed() < ttl)
             .map(|(_, v)| *v)
@@ -203,7 +199,7 @@ impl PodmanState {
     /// Keep a walk; the walks older than `ttl` (of containers that are gone
     /// too) are dropped.
     pub fn set_upper_usage(&self, id: &str, v: (i64, i64), ttl: Duration) {
-        let mut cache = lock(&self.upper_usage);
+        let mut cache = self.upper_usage.locked();
         cache.retain(|_, (at, _)| at.elapsed() < ttl);
         cache.insert(id.to_string(), (Instant::now(), v));
     }

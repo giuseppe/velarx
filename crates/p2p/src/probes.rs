@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use velarx_base::sync::Locked;
 
 /// How long the answer of a round is used by groups that come later.  What
 /// the peers said is also in what the node knows of them (`Knowledge`, for
@@ -97,7 +98,7 @@ impl Drop for Place<'_> {
         // (the places of a peer are handed out and counted under the lock:
         // the map's and this one are the only two when nobody else holds
         // or waits for one)
-        let mut places = self.places.lock().unwrap_or_else(|e| e.into_inner());
+        let mut places = self.places.locked();
         if places
             .get(&self.peer)
             .is_some_and(|p| Arc::ptr_eq(p, &of) && Arc::strong_count(&of) <= 2)
@@ -125,8 +126,7 @@ impl InFlight {
     pub async fn places(&self, peer: PeerId, n: usize) -> Place<'_> {
         let of = self
             .places
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .entry(peer)
             .or_insert_with(|| Arc::new(Semaphore::new(self.per_peer)))
             .clone();
@@ -146,8 +146,7 @@ impl InFlight {
     /// this node.
     pub fn load(&self, peer: &PeerId) -> usize {
         self.places
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .get(peer)
             .map_or(0, |p| self.per_peer.saturating_sub(p.available_permits()))
     }

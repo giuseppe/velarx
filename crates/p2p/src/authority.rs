@@ -48,6 +48,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::SemaphorePermit;
 use tracing::{debug, info, warn};
+use velarx_base::sync::Locked;
 use velarx_revoke_core::{Held, Part};
 
 const MAX_CERT_WIRE: usize = 8 << 10;
@@ -911,11 +912,7 @@ impl Authority {
 
     /// What the certificate of `peer` said, while it is connected.
     pub fn who(&self, peer: &PeerId) -> Option<Admitted> {
-        self.book
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(peer)
-            .map(|e| e.who.clone())
+        self.book.locked().get(peer).map(|e| e.who.clone())
     }
 
     fn own_key(&self) -> Arc<CertifiedKey> {
@@ -992,7 +989,7 @@ impl Authority {
 
     /// Remember a peer admitted on libp2p.
     fn remember(&self, who: Admitted, cert: CertificateDer<'static>, libp2p: bool) {
-        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book = self.book.locked();
         let entry = book.entry(who.peer_id).or_insert_with(|| Entry {
             cert: cert.clone(),
             who: who.clone(),
@@ -1007,12 +1004,7 @@ impl Authority {
     /// A libp2p connection of `peer` is established: false when its
     /// certificate is not known (any more), and it must be closed.
     pub fn established(&self, peer: &PeerId) -> bool {
-        match self
-            .book
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(peer)
-        {
+        match self.book.locked().get_mut(peer) {
             Some(e) => {
                 e.libp2p = true;
                 true
@@ -1023,12 +1015,7 @@ impl Authority {
 
     /// The libp2p connections of `peer` are all closed.
     pub fn disconnected(&self, peer: &PeerId) {
-        if let Some(e) = self
-            .book
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(peer)
-        {
+        if let Some(e) = self.book.locked().get_mut(peer) {
             e.libp2p = false;
         }
     }
@@ -1045,7 +1032,7 @@ impl Authority {
         let parsed =
             ParsedCertificate::try_from(end).map_err(|e| Error::Malformed(e.to_string()))?;
         let who = describe(parsed.subject_public_key_info().as_ref(), end.as_ref())?;
-        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book = self.book.locked();
         let entry = book.entry(who.peer_id).or_insert_with(|| Entry {
             cert: end.clone(),
             who: who.clone(),
@@ -1065,7 +1052,7 @@ impl Authority {
         self.reload();
         let state = self.state.read().unwrap_or_else(|e| e.into_inner());
         let now = UnixTime::now();
-        let mut book = self.book.lock().unwrap_or_else(|e| e.into_inner());
+        let mut book = self.book.locked();
         let mut failing = Vec::new();
         for (peer, entry) in book.iter_mut() {
             entry.quic.retain(|c| c.close_reason().is_none());
@@ -1096,7 +1083,7 @@ impl Authority {
     /// Read again what changed: the authorities, the certificate of this
     /// node, the lists.  A file that cannot be read keeps what was loaded.
     fn reload(&self) {
-        let mut files = self.files.lock().unwrap_or_else(|e| e.into_inner());
+        let mut files = self.files.locked();
         let ca = files.ca.changed();
         // (a list that no authority could sign when it was read is read
         // again when the authorities change)

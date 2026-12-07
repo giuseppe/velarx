@@ -8,6 +8,7 @@
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
 use std::process::{Child, Command, Stdio};
+use velarx_base::sync::Locked;
 use velarx_p2p::overlay_helper::{self, Client, DnsRouting, Reply, Request};
 
 const CHILD: &str = "VELARX_OVERLAY_HELPER_CHILD";
@@ -33,7 +34,7 @@ fn usable() -> Option<std::sync::MutexGuard<'static, ()>> {
         eprintln!("skipped: run in a network namespace of its own (unshare -n)");
         return None;
     }
-    Some(NAMESPACE.lock().unwrap_or_else(|e| e.into_inner()))
+    Some(NAMESPACE.locked())
 }
 
 fn sh(cmd: &str) -> String {

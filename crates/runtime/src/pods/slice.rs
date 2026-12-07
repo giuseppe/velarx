@@ -10,9 +10,9 @@
 //! private socket; the engine writes no cgroup of the manager's slices by
 //! hand.
 
-use crate::Locked;
 use std::io;
 use std::path::PathBuf;
+use velarx_base::sync::Locked;
 use velarx_limit_core::{
     cpu_max, cpuset_mask, limit_of, quota_per_sec, swap_max, weight_of_shares, CpuMax, Limit, Swap,
     MASK_BYTES,

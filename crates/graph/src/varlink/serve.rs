@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Mutex;
 use tracing::debug;
+use velarx_base::sync::Locked;
 
 mod retention;
 mod tenants;
@@ -161,16 +162,12 @@ impl Served {
     /// The tenant this connection works for: every call but `GetInfo` and
     /// `Claim` is about one.
     fn claimed(&self) -> Result<String, StorageError> {
-        self.tenant
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-            .ok_or_else(|| {
-                refusal(
-                    FailureKind::Unclaimed,
-                    "no tenant: the first call of a connection after GetInfo is Claim".into(),
-                )
-            })
+        self.tenant.locked().clone().ok_or_else(|| {
+            refusal(
+                FailureKind::Unclaimed,
+                "no tenant: the first call of a connection after GetInfo is Claim".into(),
+            )
+        })
     }
 
     /// `f` of the driver on the blocking pool.
@@ -313,7 +310,7 @@ mod service {
                     Refusal::BadName(why) => bad(why),
                     Refusal::Io(e) => failed(format!("the state of the store: {e}")),
                 })?;
-            let mut mine = self.tenant.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mine = self.tenant.locked();
             match mine.as_deref() {
                 Some(was) if was != tenant => {
                     return Err(refusal(

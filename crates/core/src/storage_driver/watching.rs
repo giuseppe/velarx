@@ -6,6 +6,7 @@
 
 use super::*;
 use std::sync::{Arc, Mutex};
+use velarx_base::sync::Locked;
 use velarx_graph::forward_storage_driver;
 
 pub(crate) struct Watching {
@@ -34,8 +35,7 @@ forward_storage_driver! {
         }
         fn collect(&self, keep: &Keep) -> DriverResult<Collected> {
             self.collected
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .locked()
                 .push(keep.clone());
             self.inner.collect(keep)
         }

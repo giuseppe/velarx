@@ -29,11 +29,11 @@
 //! after the check (THREAT-MODEL, the staging of a store without
 //! fs-verity).
 
-use crate::Locked;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::sync::Mutex;
 use tracing::{debug, error};
+use velarx_base::sync::Locked;
 use velarx_storage::VerityMode;
 
 /// The fs-verity digest of an open file: Some when it has fs-verity, None

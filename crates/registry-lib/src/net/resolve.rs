@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::UnixStream;
 use tokio::sync::{oneshot, Semaphore};
+use velarx_base::sync::Locked;
 use velarx_registry::netpolicy::Resolver;
 
 /// Longest name of DNS.
@@ -194,7 +195,7 @@ struct Entry<'a>(&'a Waiting, u32);
 
 impl Drop for Entry<'_> {
     fn drop(&mut self) {
-        if let Some(waiting) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(waiting) = self.0.locked().as_mut() {
             waiting.remove(&self.1);
         }
     }
@@ -218,15 +219,14 @@ impl Client {
                     break;
                 };
                 let asker = answers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .locked()
                     .as_mut()
                     .and_then(|waiting| waiting.remove(&answer.id));
                 if let Some(asker) = asker {
                     let _ = asker.send(answer);
                 }
             }
-            *answers.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *answers.locked() = None;
         });
         Self {
             out: tokio::sync::Mutex::new(writer),
@@ -256,8 +256,7 @@ impl Client {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tell, told) = oneshot::channel();
         self.waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .locked()
             .as_mut()
             .ok_or_else(gone)?
             .insert(id, tell);

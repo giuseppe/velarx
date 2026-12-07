@@ -11,6 +11,7 @@
 
 use bytes::Bytes;
 use std::ops::Range;
+use velarx_base::sync::Locked;
 use velarx_proto::transfer::FailureClass;
 use velarx_range_core::{self as core, Block, Part, Preamble, Tail};
 use velarx_types::ImageError;
@@ -60,7 +61,7 @@ static LEARNT: std::sync::Mutex<Option<std::collections::HashMap<String, Learnt>
 const MAX_LEARNT: usize = 256;
 
 fn learn(host: &str, f: impl FnOnce(&mut Learnt)) {
-    let mut m = LEARNT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = LEARNT.locked();
     let m = m.get_or_insert_with(Default::default);
     if m.len() >= MAX_LEARNT && !m.contains_key(host) {
         m.clear();
@@ -71,8 +72,7 @@ fn learn(host: &str, f: impl FnOnce(&mut Learnt)) {
 /// What is known of the range requests of the registry `host`.
 pub fn learnt(host: &str) -> Learnt {
     LEARNT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .locked()
         .as_ref()
         .and_then(|m| m.get(host).copied())
         .unwrap_or_default()

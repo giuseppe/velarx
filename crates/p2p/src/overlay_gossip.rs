@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, RwLock};
 use tracing::{debug, info, warn};
+use velarx_base::sync::Locked;
 
 /// TUN overlay peer information (received via gossip); the packets travel
 /// over libp2p streams
@@ -66,7 +67,7 @@ impl OverlayEvents {
     }
 
     fn take(&self, peer: &PeerId) -> Option<OverlayEvent> {
-        let mut latest = self.queue.latest.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest = self.queue.latest.locked();
         latest.remove(peer)
     }
 }
@@ -80,13 +81,7 @@ struct OverlaySender {
 impl OverlaySender {
     /// `event` of `peer`, which replaces the one of it that was not taken.
     fn send(&self, peer: PeerId, event: OverlayEvent) {
-        let new = self
-            .queue
-            .latest
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(peer, event)
-            .is_none();
+        let new = self.queue.latest.locked().insert(peer, event).is_none();
         if new {
             let _ = self.wake.send(peer);
         }
@@ -355,7 +350,7 @@ impl OverlayGossip {
     /// The subnet of this node's containers, for the peers: told again to
     /// each peer that connects later ([`Self::hello`]).
     pub fn set_subnet(&self, subnet: ipnet::Ipv4Net) -> GossipMessage {
-        *self.subnet.lock().unwrap_or_else(|e| e.into_inner()) = Some(subnet);
+        *self.subnet.locked() = Some(subnet);
         GossipMessage::TunOverlayAnnounce {
             node_subnet: subnet,
         }
@@ -364,7 +359,7 @@ impl OverlayGossip {
     /// What a peer that connects is told: the subnet and the names of this
     /// node's containers.
     pub async fn hello(&self) -> Vec<GossipMessage> {
-        let subnet = *self.subnet.lock().unwrap_or_else(|e| e.into_inner());
+        let subnet = *self.subnet.locked();
         let mut told = Vec::new();
         if let Some(node_subnet) = subnet {
             told.push(GossipMessage::TunOverlayAnnounce { node_subnet });

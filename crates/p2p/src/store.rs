@@ -17,6 +17,7 @@ use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info, warn};
+use velarx_base::sync::Locked;
 use velarx_core::store_service::Announcement;
 use velarx_core::store_service::{
     self, Change, ChangeKind, ImageInfo, StoreProxy, Want, MAX_LOOKUP,
@@ -48,7 +49,7 @@ impl StoreContent {
     }
 
     async fn connection(&self) -> io::Result<Conn> {
-        let kept = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let kept = self.idle.locked().pop();
         match kept {
             Some(conn) => Ok(conn),
             None => store_service::connect(&self.socket).await,
@@ -56,7 +57,7 @@ impl StoreContent {
     }
 
     fn keep(&self, conn: Conn) {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = self.idle.locked();
         if idle.len() < KEPT {
             idle.push(conn);
         }
@@ -65,7 +66,7 @@ impl StoreContent {
     /// A call failed on its connection: the store service may have been
     /// restarted, and the connections kept are gone with it.
     fn failed(&self, e: impl std::fmt::Display) -> io::Error {
-        self.idle.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.idle.locked().clear();
         io::Error::other(e.to_string())
     }
 

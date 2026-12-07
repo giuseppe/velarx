@@ -20,6 +20,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
+use velarx_base::sync::Locked;
 use velarx_storage::{measure_file, FsVerityManager};
 use velarx_types::digest::Digest;
 
@@ -214,7 +215,7 @@ impl Unnamed {
         }
         write_holes(&self.file, offset, data)?;
         if let Some((_, order)) = &self.content {
-            let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
+            let mut order = order.locked();
             if !order.broken && order.next == offset {
                 order.hasher.update(data);
                 order.next += data.len() as u64;
@@ -365,7 +366,7 @@ impl Unnamed {
             let Some((None, order)) = &self.content else {
                 return Err(StageError::Wrong("a file written in order".into()));
             };
-            let order = order.lock().unwrap_or_else(|e| e.into_inner());
+            let order = order.locked();
             if order.broken || order.next != self.size {
                 return Err(StageError::Wrong("a file written in order".into()));
             }

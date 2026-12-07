@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
+use velarx_base::sync::Locked;
 use velarx_core::services::build::CredentialSource;
 use velarx_registry::Credentials;
 
@@ -23,17 +24,13 @@ pub struct Asks {
 impl Asks {
     /// Give `answer` to the build that asked `ask`: whether one waited.
     pub fn answer(&self, ask: &str, answer: Answer) -> bool {
-        let waiting = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(ask);
+        let waiting = self.pending.locked().remove(ask);
         waiting.is_some_and(|tx| tx.send(answer).is_ok())
     }
 
     #[cfg(test)]
     fn waiting(&self) -> usize {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+        self.pending.locked().len()
     }
 }
 
@@ -43,11 +40,7 @@ struct Forget<'a>(&'a Asks, &'a str);
 
 impl Drop for Forget<'_> {
     fn drop(&mut self) {
-        self.0
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(self.1);
+        self.0.pending.locked().remove(self.1);
     }
 }
 
@@ -76,11 +69,7 @@ impl CredentialSource for StreamAsker {
     async fn credentials(&self, scopes: &[String]) -> Result<Answer, String> {
         let ask = velarx_core::services::new_id();
         let (tx, rx) = oneshot::channel();
-        self.asks
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(ask.clone(), tx);
+        self.asks.pending.locked().insert(ask.clone(), tx);
         let _forget = Forget(&self.asks, &ask);
         let event = super::podman::build::event_line(&velarx_proto::buildspec::BuildEvent {
             kind: velarx_proto::buildspec::BuildEventKind::Credentials,

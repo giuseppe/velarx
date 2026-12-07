@@ -19,6 +19,7 @@ use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use velarx_base::sync::Locked;
 use velarx_content::activation;
 use velarx_content::imagefetch::{Ack, FetchReply, Fetched, ImageFetchError, ProfileReply, PROTO};
 use velarx_db::LayerKey;
@@ -159,11 +160,7 @@ impl ProxyEndpoint {
     /// call: the token goes with the layer, and a connection opened before
     /// is refused from then on.
     fn opened(&self) -> Result<LayerKey, ImageFetchError> {
-        let opened = self
-            .opened
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let opened = self.opened.locked().clone();
         let (layer, token) = opened.ok_or_else(|| ImageFetchError::NotScoped {
             reason: "a call before OpenLayer".into(),
         })?;
@@ -322,7 +319,7 @@ mod service {
             token: String,
         ) -> Result<Ack, ImageFetchError> {
             self.check(&layer, &token)?;
-            let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+            let mut opened = self.opened.locked();
             if opened.is_some() {
                 return Err(ImageFetchError::NotScoped {
                     reason: "OpenLayer twice".into(),

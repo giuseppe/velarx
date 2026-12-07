@@ -9,6 +9,7 @@ use crate::client::EngineClient;
 use crate::daemon::{build_services, Role};
 use std::path::Path;
 use std::sync::Arc;
+use velarx_base::sync::Locked;
 use velarx_config::Config;
 
 /// The engine of a command.
@@ -81,11 +82,7 @@ impl Local {
     /// are their monitors' (they record what happens to them).
     pub fn finish(&self) {
         self.rt.block_on(self.state.container_service.settle());
-        let follower = self
-            .follower
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let follower = self.follower.locked().take();
         if let Some(f) = follower {
             f.finish(&self.rt);
         }

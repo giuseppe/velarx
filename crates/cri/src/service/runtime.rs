@@ -10,6 +10,7 @@ use crate::meta;
 use crate::stream::Session;
 use std::collections::HashMap;
 use tonic::{Request, Response, Status};
+use velarx_base::sync::Locked;
 use velarx_proto::engine::UpdateSpec;
 use velarx_proto::workload::RunState;
 
@@ -1435,10 +1436,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
                 "velarx: the pod CIDR {cidr} cannot be used: the pods are on the engine's network, which has subnets of its own (start velarx-cri with --pod-network cni: to give the CNI plugins the range)"
             )));
         }
-        *self
-            .pod_cidr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = ranges;
+        *self.pod_cidr.locked() = ranges;
         Ok(Response::new(UpdateRuntimeConfigResponse {}))
     }
 

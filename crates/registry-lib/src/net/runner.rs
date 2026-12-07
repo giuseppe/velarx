@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdStream;
 use std::sync::Mutex;
+use velarx_base::sync::Locked;
 use velarx_registry::netpolicy::Resolver;
 
 /// The questions the runner resolves at once: those of several workers, so
@@ -95,8 +96,7 @@ impl Runner {
             .get_or_try_init(|| async {
                 let socket = self
                     .socket
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .locked()
                     .take()
                     .ok_or_else(|| io::Error::other("the resolver runner has no socket"))?;
                 Ok(Client::new(tokio::net::UnixStream::from_std(socket)?))

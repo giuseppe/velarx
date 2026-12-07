@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use velarx_base::sync::Locked;
 
 use super::Adaptation;
 use crate::engine::Engine;
@@ -54,7 +55,7 @@ impl Nri {
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        self.state.locked()
     }
 
     /// The pod `id` is not shown until the guard is dropped.

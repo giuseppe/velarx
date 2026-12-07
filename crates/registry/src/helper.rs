@@ -41,6 +41,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
+use velarx_base::sync::Locked;
 
 /// Largest request: a path and a registry.
 const MAX_REQUEST: usize = 64 << 10;
@@ -168,7 +169,7 @@ impl HelperRunner {
     /// The credentials the helper that `file` (one of the auth files)
     /// names for `registry` gives; none when it has none.
     pub(crate) fn get(&self, file: &Path, registry: &str) -> Result<HelperAnswer, String> {
-        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.stream.locked();
         let (stream, last) = &mut *guard;
         *last += 1;
         let id = *last;

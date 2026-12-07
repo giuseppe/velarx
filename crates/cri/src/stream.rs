@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
+use velarx_base::sync::Locked;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SESSION_TTL: Duration = Duration::from_secs(60);
@@ -68,7 +69,7 @@ impl Sessions {
         rustix::rand::getrandom(&mut raw, rustix::rand::GetRandomFlags::empty())
             .expect("getrandom");
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.map.locked();
         let now = Instant::now();
         map.retain(|_, (t, _)| now.duration_since(*t) < SESSION_TTL);
         if map.len() >= MAX_SESSIONS {
@@ -85,7 +86,7 @@ impl Sessions {
     }
 
     pub fn take(&self, token: &str) -> Option<Session> {
-        let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = self.map.locked();
         let (t, s) = map.remove(token)?;
         (Instant::now().duration_since(t) < SESSION_TTL).then_some(s)
     }

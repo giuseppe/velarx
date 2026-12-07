@@ -16,6 +16,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
+use velarx_base::sync::Locked;
 use velarx_storage::ChunkFile;
 
 /// The files kept, at most (a descriptor each).
@@ -68,7 +69,7 @@ pub struct Staged(Mutex<Inner>);
 
 impl Staged {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.locked()
     }
 
     /// `file` of `layer` is staged and holds the chunks `held` (digest,

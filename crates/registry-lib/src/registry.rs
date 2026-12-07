@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing::debug;
+use velarx_base::sync::Locked;
 use velarx_config::{Config, PullConfig, PushConfig};
 use velarx_content::activation::{self, IdleExit};
 use velarx_content::fetcher::proto::{Downloaded, Hit, RegistryError, Remote};
@@ -233,14 +234,14 @@ impl RegistryService {
     /// that file only) leave the credentials as they were.
     fn client(&self) -> RegistryClient {
         let now = velarx_registry::auth::auth_files_stamp(&self.auth_files);
-        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+        let mut client = self.client.locked();
         if client.0 != now {
             client.0 = now;
             match client.1.with_reloaded_credentials(&self.auth_files) {
                 Ok(reloaded) => {
                     debug!("the auth files changed: they were read again");
                     client.1 = reloaded;
-                    self.pools.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    self.pools.locked().clear();
                 }
                 Err(e) => debug!("the auth files changed but cannot be read again: {e}"),
             }
@@ -294,7 +295,7 @@ impl RegistryService {
                 Reach::Push => "push",
             }
         );
-        let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pools = self.pools.locked();
         if access.is_none() {
             if let Some(at) = pools.iter().position(|(k, _)| *k == key) {
                 let used = pools.remove(at);
@@ -323,12 +324,7 @@ impl RegistryService {
         }
         pool.set_hints(client.hint_store().cloned());
         let warnings = self.warnings.clone();
-        pool.on_warning(Arc::new(move |line| {
-            warnings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(line)
-        }));
+        pool.on_warning(Arc::new(move |line| warnings.locked().push(line)));
         if access.is_none() {
             if pools.len() >= POOLS_KEPT {
                 pools.remove(0);
@@ -360,7 +356,7 @@ impl RegistryService {
     /// The lines the workers have for the person who asks, for a call that
     /// has no way to tell them: in the log of the fetcher.
     fn log_warnings(&self) {
-        let lines = std::mem::take(&mut *self.warnings.lock().unwrap_or_else(|e| e.into_inner()));
+        let lines = std::mem::take(&mut *self.warnings.locked());
         for line in lines {
             tracing::warn!("{line}");
         }

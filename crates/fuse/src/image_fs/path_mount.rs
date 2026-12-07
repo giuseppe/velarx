@@ -4,7 +4,7 @@
 //! the detached mounts of the image server need.
 
 use super::*;
-use crate::Locked;
+use velarx_base::sync::Locked;
 
 pub(super) struct Mounted {
     path: PathBuf,

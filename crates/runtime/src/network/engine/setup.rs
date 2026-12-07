@@ -3,7 +3,7 @@
 //! release: the attachments, each by its driver.
 
 use super::*;
-use crate::Locked;
+use velarx_base::sync::Locked;
 
 /// Whether the CNI attachment of the container ID may be in use: its
 /// container runs, or its namespace is pinned in PINS (it is being made or

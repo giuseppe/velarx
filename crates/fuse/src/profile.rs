@@ -21,7 +21,6 @@
 //! only for a run that looked up [`MIN_SAMPLE`] files or more, so that two
 //! kinds of runs of one image do not keep replacing each other's.
 
-use crate::Locked;
 use std::collections::HashSet;
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -30,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tracing::debug;
+use velarx_base::sync::Locked;
 
 /// The most a profile file may weigh when it is read.
 const MAX_BYTES: u64 = 2 * 1024 * 1024;

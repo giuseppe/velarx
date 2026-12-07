@@ -9,6 +9,7 @@
 use super::*;
 use std::io::{BufRead, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use velarx_base::sync::Locked;
 use velarx_proto::build::MAX_FRAME;
 use velarx_proto::buildspec::{BuildEvent as BuildEventRecord, BuildEventKind, BuildStream};
 use velarx_proto::engine::{
@@ -349,11 +350,7 @@ impl EngineClient {
     /// upgrade the old one runs) and connected to again, as the frontends
     /// do (`velarx_proto::connect::connect_checked`).
     fn connect(&self) -> ClientResult<Link> {
-        let kept = self
-            .kept
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let kept = self.kept.locked().take();
         if let Some(link) = kept.filter(Link::still_open) {
             return Ok(link);
         }
@@ -409,10 +406,7 @@ impl EngineClient {
     /// Keep the connection of a call the engine answered in full for the
     /// next call.
     fn keep(&self, link: Link) {
-        *self
-            .kept
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(link);
+        *self.kept.locked() = Some(link);
     }
 
     /// A connection to the engine, not checked: the typed proxy on its

@@ -36,6 +36,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
+use velarx_base::sync::Locked;
 pub use velarx_proto::transfer::{Failure, FailureClass};
 use velarx_wire::varlink::{CallError, Conn, Method};
 use zlink::introspect;
@@ -283,11 +284,7 @@ impl Client {
         m: &M,
         deadline: Option<Instant>,
     ) -> Result<(M::Reply, Vec<std::os::fd::OwnedFd>), CallError> {
-        let kept = self
-            .idle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(layer);
+        let kept = self.idle.locked().remove(layer);
         let fresh = kept.is_none();
         let mut conn = match kept {
             Some(c) => c,
@@ -321,7 +318,7 @@ impl Client {
     }
 
     fn keep(&self, layer: &str, conn: Conn) {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = self.idle.locked();
         if idle.len() < KEEP {
             idle.insert(layer.to_string(), conn);
         }

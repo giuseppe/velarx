@@ -19,3 +19,15 @@ impl std::fmt::Display for SyncMode {
         })
     }
 }
+
+/// A mutex whose holder panicked still has its data: what was there is
+/// used, as the guard of `lock` would give it.
+pub trait Locked<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T>;
+}
+
+impl<T> Locked<T> for std::sync::Mutex<T> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, T> {
+        self.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
