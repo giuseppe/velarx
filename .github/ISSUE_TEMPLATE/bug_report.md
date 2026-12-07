@@ -25,6 +25,18 @@ labels: ["kind/bug"]
 - OCI runtime and version (`crun --version`):
 - the settings of your `config.toml` (`/etc/velarx/config.toml` as root,
   `~/.config/velarx/config.toml` rootless) that are not the defaults:
+- how you use velarx: the podman-compatible command line or API, or as the
+  container runtime of Kubernetes (`velarx-cri`):
+
+**Kubernetes** (leave this out if you do not use it)
+
+- Kubernetes version and distribution, and the kubelet's
+  `--container-runtime-endpoint`:
+- the `velarx-cri` command line or unit, and the output of `crictl version`
+  and `crictl info`:
+- the pod and container spec (the YAML, or the `crictl` JSON) that shows it,
+  with the kubelet and `velarx-cri` logs of the time:
+- if it works with CRI-O or containerd, which one and which version:
 
 **Steps to reproduce**
 
