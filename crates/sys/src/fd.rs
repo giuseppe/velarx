@@ -4,6 +4,13 @@
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 
+/// Append `fd` to the descriptors a request passes and say its position
+/// among them: how the request names it.
+pub fn position<T>(fds: &mut Vec<T>, fd: T) -> u32 {
+    fds.push(fd);
+    fds.len() as u32 - 1
+}
+
 /// Whether the number `raw` is an open descriptor of this process.  Nothing
 /// is borrowed: the answer is about the number, and is stale when another
 /// thread opens or closes descriptors.
@@ -171,6 +178,14 @@ pub(crate) fn close_range(first: u32, last: u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_descriptor_is_named_by_its_position() {
+        let mut fds = Vec::new();
+        assert_eq!(super::position(&mut fds, "a"), 0);
+        assert_eq!(super::position(&mut fds, "b"), 1);
+        assert_eq!(fds, ["a", "b"]);
+    }
+
     use super::Startup;
     use std::os::fd::{AsRawFd, IntoRawFd};
 

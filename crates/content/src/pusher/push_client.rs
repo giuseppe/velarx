@@ -78,12 +78,8 @@ impl FetchConn {
             idle,
         } = scope;
         let mut fds = Vec::new();
-        let mut position = |fd: Option<OwnedFd>| {
-            fd.map(|fd| {
-                fds.push(fd);
-                fds.len() as u32 - 1
-            })
-        };
+        let mut position =
+            |fd: Option<OwnedFd>| fd.map(|fd| velarx_sys::fd::position(&mut fds, fd));
         let (target, access) = (position(target), position(access));
         let (conn, busy) = self.begin().await?;
         let got = PusherProxy::open(

@@ -1102,8 +1102,10 @@ impl StagingFetcher for RegistryFetch {
                 if bytes.is_empty() {
                     return Ok(None);
                 }
-                fds.push(sealed(&bytes)?.into());
-                Ok(Some(fds.len() as u32 - 1))
+                Ok(Some(velarx_sys::fd::position(
+                    &mut fds,
+                    sealed(&bytes)?.into(),
+                )))
             };
             let (toc_file, tarsplit_file) = (carry(toc_z)?, carry(ts_z)?);
             out.send_with(

@@ -220,15 +220,12 @@ impl ProxyEndpoint {
         let (mut items, mut fds) = (Vec::new(), Vec::new());
         for (digest, got) in digests.into_iter().zip(got) {
             items.push(match got {
-                Ok(file) => {
-                    fds.push(OwnedFd::from(file));
-                    Fetched {
-                        digest,
-                        fd: Some(fds.len() as u32 - 1),
-                        failure: None,
-                        party: None,
-                    }
-                }
+                Ok(file) => Fetched {
+                    digest,
+                    fd: Some(velarx_sys::fd::position(&mut fds, OwnedFd::from(file))),
+                    failure: None,
+                    party: None,
+                },
                 Err((failure, party)) => Fetched {
                     digest,
                     fd: None,

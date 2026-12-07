@@ -2429,8 +2429,10 @@ mod tests {
                 let mut fds = Vec::new();
                 let mut file = |yes: bool, bytes: &[u8]| {
                     yes.then(|| {
-                        fds.push(velarx_base::sealed::sealed_memory(bytes).unwrap());
-                        fds.len() as u32 - 1
+                        velarx_sys::fd::position(
+                            &mut fds,
+                            velarx_base::sealed::sealed_memory(bytes).unwrap(),
+                        )
                     })
                 };
                 let reply = Probed {

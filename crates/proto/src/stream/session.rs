@@ -124,12 +124,7 @@ impl Out {
         stderr: Option<OwnedFd>,
     ) -> io::Result<()> {
         let mut fds = Vec::new();
-        let mut at = |fd: Option<OwnedFd>| {
-            fd.map(|fd| {
-                fds.push(fd);
-                fds.len() as u32 - 1
-            })
-        };
+        let mut at = |fd: Option<OwnedFd>| fd.map(|fd| velarx_sys::fd::position(&mut fds, fd));
         let streams = SessionStreams {
             stdin: at(stdin),
             stdout: at(stdout),

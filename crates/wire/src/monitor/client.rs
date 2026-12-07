@@ -287,13 +287,9 @@ pub fn update(
 ) -> io::Result<()> {
     let mut u = u.clone();
     let mut fds: Vec<BorrowedFd<'_>> = Vec::new();
-    u.resources = resources.map(|fd| {
-        fds.push(fd);
-        fds.len() as u32 - 1
-    });
+    u.resources = resources.map(|fd| velarx_sys::fd::position(&mut fds, fd));
     if let (Some(h), Some(fd)) = (u.health.as_mut(), log_dir) {
-        fds.push(fd);
-        h.log_dir = Some(fds.len() as u32 - 1);
+        h.log_dir = Some(velarx_sys::fd::position(&mut fds, fd));
     }
     call_fds(dir, &u, &fds).map(|_| ())
 }
