@@ -56,7 +56,17 @@ enum Phase {
     /// It reads what the log held when the following started.
     History,
     Live,
-    Done,
+    /// It has no more lines, for the reason it ended.
+    Done(End),
+}
+
+impl Phase {
+    fn end(self) -> Option<End> {
+        match self {
+            Self::Done(end) => Some(end),
+            _ => None,
+        }
+    }
 }
 
 /// How the reading of a log ended.
@@ -85,7 +95,6 @@ struct Lane {
     id: String,
     index: usize,
     phase: Phase,
-    end: Option<End>,
     queue: VecDeque<Queued>,
     bytes: usize,
     history_queued: usize,
@@ -117,7 +126,6 @@ impl Merger {
             id: id.to_string(),
             index,
             phase: if history { Phase::History } else { Phase::Live },
-            end: None,
             queue: VecDeque::new(),
             bytes: 0,
             history_queued: 0,
@@ -162,16 +170,15 @@ impl Merger {
     /// The container has no more lines.
     pub fn finish(&mut self, lane: usize, end: End) {
         let l = &mut self.lanes[lane];
-        l.phase = Phase::Done;
-        l.end = Some(end);
+        l.phase = Phase::Done(end);
     }
 
     pub fn end_of(&self, lane: usize) -> Option<End> {
-        self.lanes[lane].end
+        self.lanes[lane].phase.end()
     }
 
     pub fn is_done(&self, lane: usize) -> bool {
-        self.lanes[lane].phase == Phase::Done
+        self.lanes[lane].phase.end().is_some()
     }
 
     /// The bytes queued for the container.
@@ -183,7 +190,7 @@ impl Merger {
     pub fn finished(&self) -> bool {
         self.lanes
             .iter()
-            .all(|l| l.phase == Phase::Done && l.queue.is_empty())
+            .all(|l| l.phase.end().is_some() && l.queue.is_empty())
     }
 
     /// The containers still reading what their logs held.

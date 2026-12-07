@@ -147,15 +147,31 @@ pub(in crate::services) enum Told {
     },
 }
 
+/// What a session is: it decides how its replies are read.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::services) enum Kind {
+    Attach,
+    Exec,
+}
+
+/// How far the replies of the monitor have come.
+enum Replies {
+    /// More may come.
+    Open,
+    /// The last reply came; it is told once the pipes are read to their end.
+    Last(Told),
+    /// The monitor hung up, or the last reply was told: nothing is left.
+    Over,
+}
+
 /// An attach or exec session: its connection and its pipes.
 pub(in crate::services) struct Session {
     conn: MonitorConn,
-    exec: bool,
+    kind: Kind,
     stdout: Option<OneWay>,
     stderr: Option<OneWay>,
     stdin: Mutex<Option<Arc<OneWay>>>,
-    /// The last reply came (or the monitor hung up: none).
-    ended: Option<Option<Told>>,
+    replies: Replies,
 }
 
 /// A stream of a session, one way: a socket the monitor made, or the pipe
@@ -277,18 +293,18 @@ impl Session {
     pub fn new(
         conn: velarx_wire::varlink::Conn,
         streams: Streams,
-        exec: bool,
+        kind: Kind,
         exit: Option<i32>,
     ) -> io::Result<Self> {
         let (stream, rest) = conn.into_parts();
         Ok(Self {
             conn: MonitorConn::new(stream, rest)?,
-            exec,
+            kind,
             stdout: one_way(streams.stdout)?,
             stderr: one_way(streams.stderr)?,
             stdin: Mutex::new(one_way(streams.stdin)?.map(Arc::new)),
-            ended: exit.map(|code| {
-                Some(Told::End {
+            replies: exit.map_or(Replies::Open, |code| {
+                Replies::Last(Told::End {
                     code,
                     reason: ExecReason::Exited,
                     started: true,
@@ -302,7 +318,7 @@ impl Session {
     fn end_of(&self, bytes: Reply<serde_json::Value>) -> io::Result<Option<Told>> {
         let bad =
             |e: serde_json::Error| io::Error::other(client::MonitorError::Protocol(e.to_string()));
-        if self.exec {
+        if matches!(self.kind, Kind::Exec) {
             let r: iface::ExecReply = serde_json::from_value(bytes.parameters).map_err(bad)?;
             if let Some(e) = r.exit {
                 return Ok(Some(Told::End {
@@ -329,12 +345,16 @@ impl Session {
     /// is all told before it.
     pub async fn next(&mut self) -> io::Result<Option<Told>> {
         loop {
-            if let Some(end) = &mut self.ended {
-                if self.stdout.is_none() && self.stderr.is_none() {
-                    return Ok(end.take());
-                }
+            if !matches!(self.replies, Replies::Open)
+                && self.stdout.is_none()
+                && self.stderr.is_none()
+            {
+                return Ok(match std::mem::replace(&mut self.replies, Replies::Over) {
+                    Replies::Last(end) => Some(end),
+                    _ => None,
+                });
             }
-            let open = self.ended.is_none();
+            let open = matches!(self.replies, Replies::Open);
             tokio::select! {
                 d = read_pipe(&mut self.stdout) => {
                     if let Some(d) = d? {
@@ -348,10 +368,10 @@ impl Session {
                 }
                 r = self.conn.next::<serde_json::Value>(), if open => {
                     match r? {
-                        None => self.ended = Some(None),
+                        None => self.replies = Replies::Over,
                         Some(r) => match self.end_of(r)? {
                             Some(Told::Started) => return Ok(Some(Told::Started)),
-                            Some(end) => self.ended = Some(Some(end)),
+                            Some(end) => self.replies = Replies::Last(end),
                             None => {}
                         },
                     }

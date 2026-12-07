@@ -22,7 +22,12 @@ impl AttachStream {
     /// `dir` is the directory of the monitor.
     pub fn new(opened: client::AttachSession, dir: PathBuf) -> io::Result<Self> {
         Ok(Self {
-            session: conn::Session::new(opened.conn, opened.streams, false, opened.exit)?,
+            session: conn::Session::new(
+                opened.conn,
+                opened.streams,
+                conn::Kind::Attach,
+                opened.exit,
+            )?,
             dir,
         })
     }

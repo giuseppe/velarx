@@ -4,7 +4,7 @@
 //! of a command whose client goes away or whose time is over.
 
 use super::container::{ContainerError, ContainerResult, ContainerService};
-use super::lifecycle::conn::{Input, Session, Told};
+use super::lifecycle::conn::{Input, Kind, Session, Told};
 use std::io;
 use std::os::fd::OwnedFd;
 use velarx_db::RecordState;
@@ -138,7 +138,7 @@ impl ContainerService {
     pub async fn exec_stream(&self, id: &str, req: &ExecRequest) -> ContainerResult<ExecStream> {
         let opened = self.exec_session(id, req, Vec::new()).await?;
         Ok(ExecStream {
-            session: Session::new(opened.conn, opened.streams, true, None)
+            session: Session::new(opened.conn, opened.streams, Kind::Exec, None)
                 .map_err(ContainerError::Io)?,
             container: id.to_string(),
         })
@@ -157,7 +157,7 @@ impl ContainerService {
     ) -> ContainerResult<(ExecStream, client::Streams)> {
         let opened = self.exec_session(id, req, fds).await?;
         let stream = ExecStream {
-            session: Session::new(opened.conn, client::Streams::default(), true, None)
+            session: Session::new(opened.conn, client::Streams::default(), Kind::Exec, None)
                 .map_err(ContainerError::Io)?,
             container: id.to_string(),
         };
