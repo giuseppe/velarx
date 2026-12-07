@@ -416,18 +416,22 @@ fn link_put(dir: BorrowedFd<'_>, store: &velarx_storage::FileStore) -> std::io::
         let named = velarx_storage::Object::from_rel(&rel).ok_or_else(|| {
             std::io::Error::other(format!("{} is no name of an object", from.display()))
         })?;
-        let measured = std::fs::File::open(from)
-            .ok()
-            .and_then(|f| velarx_storage::measure_file(&f).ok())
-            .and_then(|m| m.object())
-            .is_some_and(|o| o.to_string() == named.verity);
-        let object = velarx_storage::Object::new(&named.verity, measured)
-            .ok_or_else(|| std::io::Error::other("an object of no digest"))?;
-        let target = store.object_path(&object);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        match velarx_content::pull::commit::link_object(&from.to_string_lossy(), &target, &object) {
+        let target = store.object_path(&named);
+        // (measured only for an object that is there: a file that is new is
+        // linked, and nothing reads it)
+        let measured = || {
+            std::fs::File::open(from)
+                .ok()
+                .and_then(|f| velarx_storage::measure_file(&f).ok())
+                .and_then(|m| m.object())
+                .is_some_and(|o| o.to_string() == named.verity)
+        };
+        match velarx_content::pull::commit::link_object_checked(
+            &from.to_string_lossy(),
+            &target,
+            &named,
+            measured,
+        ) {
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
                 let (copy, object) = copy_object(from, &named, store)?;
                 velarx_content::pull::commit::link_object(

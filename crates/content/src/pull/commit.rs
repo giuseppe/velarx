@@ -1213,9 +1213,6 @@ fn link_copy(
 /// reflink.  An object that is there is kept.
 fn place(store: &FileStore, file: &File, object: &Object) -> io::Result<()> {
     let target = store.object_path(object);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     link_object(&velarx_sys::fd::proc_str(file), &target, object)
 }
 
@@ -1247,12 +1244,36 @@ fn place_one(dir: BorrowedFd<'_>, prepared: Prepared, store: &FileStore) -> io::
         }
     }
 }
+
 /// Give the file at `from` (a name of its own or `/proc/self/fd/N`) the place
 /// of `object`: never over an object that is there, unless that one is not
 /// as long as `from`, or is checked and does not have the fs-verity digest
 /// it is named by.
 pub fn link_object(from: &str, target: &std::path::Path, object: &Object) -> io::Result<()> {
-    match linkat(CWD, from, CWD, target, AtFlags::SYMLINK_FOLLOW) {
+    link_object_checked(from, target, object, || object.checked)
+}
+
+/// [`link_object`] for an object whose `checked` is asked for only when an
+/// object is there already: the rest of the files do not pay for it.  The
+/// directory of the object is made when the link finds none (a link into a
+/// directory that is there is one call, not a `mkdir` and a `stat` first).
+pub fn link_object_checked(
+    from: &str,
+    target: &std::path::Path,
+    object: &Object,
+    checked: impl FnOnce() -> bool,
+) -> io::Result<()> {
+    let link = || linkat(CWD, from, CWD, target, AtFlags::SYMLINK_FOLLOW);
+    let linked = match link() {
+        Err(Errno::NOENT) => {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            link()
+        }
+        r => r,
+    };
+    match linked {
         Ok(()) => Ok(()),
         Err(Errno::EXIST) => {
             let measures = |p: &std::path::Path| {
@@ -1264,7 +1285,7 @@ pub fn link_object(from: &str, target: &std::path::Path, object: &Object) -> io:
             };
             let length = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).ok();
             if length(target) == length(std::path::Path::new(from))
-                && (!object.checked || measures(target))
+                && (!checked() || measures(target))
             {
                 return Ok(());
             }
