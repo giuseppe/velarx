@@ -59,7 +59,7 @@ velarx image list --lazy
 
 `--lazy=full` is the default (the whole image), `--lazy=on-demand` fetches
 only the files a container reads and never completes the image in the
-background (see `docs/STORAGE.md`).
+background (see [docs/STORAGE.md](docs/STORAGE.md)).
 
 `image list --lazy` lists the images still being pulled too, with a `LAZY`
 column (`{{.Lazy}}` of `--format`, the filter `lazy=true` lists those
@@ -112,11 +112,12 @@ systemctl daemon-reload
 ## Building and installing
 
 You need Rust 1.99 (pinned in `rust-toolchain.toml`; use rustup where the
-distribution has an older one), `pkg-config`, and the development packages of
-sqlite, zstd and openssl, plus `protoc` for `velarx-cri`. On Fedora:
+distribution has an older one), `pkg-config`, `python3` (for
+`make licenses-binary`), and the development packages of sqlite, zstd and
+openssl, plus `protoc` for `velarx-cri`. On Fedora:
 
 ```sh
-sudo dnf install git make gcc pkgconf-pkg-config sqlite-devel \
+sudo dnf install git make gcc python3 pkgconf-pkg-config sqlite-devel \
     libzstd-devel openssl-devel protobuf-compiler rust cargo
 make
 make man licenses-binary
@@ -132,7 +133,7 @@ only when `protoc` is installed):
 | `velarx-client` | the command line as a thin client of the engine service |
 | `velarx-monitor` | the process that owns one container |
 | `velarx-registry` | the confined process that talks to registries, started by the engine |
-| `velarx-dir` | the fetcher of a directory content source, started by the engine |
+| `velarx-dir` | the confined helper for directory content sources and path or archive pulls and pushes, started by the engine |
 | `velarx-api` | the REST API as a frontend of the engine |
 | `velarx-p2p` | the peer-to-peer service |
 | `velarx-kube` | `play`, `down`, `generate` and `apply` of Kubernetes YAML |
@@ -153,7 +154,8 @@ only when `protoc` is installed):
 * Rootless containers: Linux 6.16 or later (data-only layers in the overlay
   of a user namespace).
 * Linux 7.1 or later (Landlock ABI 9) to confine the connections to UNIX
-  sockets by path; earlier kernels run without that rule (THREAT-MODEL.md).
+  sockets by path; earlier kernels run without that rule
+  ([docs/THREAT-MODEL.md](docs/THREAT-MODEL.md)).
 * glibc 2.36 or later: the binaries are linked with packed relative
   relocations (`DT_RELR`).
 * crun 1.30 or later on `PATH`.
@@ -161,8 +163,9 @@ only when `protoc` is installed):
   recommends it).
 * Rootless: `pasta` 2026_10_02 or later (package `passt`), `newuidmap` and
   `newgidmap` with sub ids, and `/dev/fuse`.
-* systemd is optional; without it containers run without scopes and resource
-  limits are refused.
+* systemd is optional; without it standalone commands run containers without
+  scopes and refuse resource limits (as root, `velarx varlink` still manages
+  cgroups and limits through cgroupfs).
 * Checkpoint and restore: CRIU 4.3 or later (the version tested).
 * Optional: a file system with fs-verity (ext4, btrfs, f2fs).
 
@@ -177,8 +180,9 @@ accepted and no signature is verified.
 reading of it was a risk.  A prefix ends at a component: `example.com` does
 not govern `example.com:5000` (a prefix that names the port does).  A
 mirror is insecure by its own entry only; it may reach private addresses
-(`allow-private-addresses`; THREAT-MODEL.md lists the addresses, and
-what the check does not cover) if the block of its own location says so,
+(`allow-private-addresses`; [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md) lists
+the addresses, and what the check does not cover) if the block of its own
+location says so,
 or the block that lists it, and the block of a registry that does not
 list it gives it nothing.  A mirror for digests only is asked by the digest, never
 by a tag, and bytes that do not match it skip that mirror only.  A mirror
