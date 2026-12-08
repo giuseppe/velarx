@@ -380,6 +380,7 @@ teardown_file () {
     start_daemon st || { echo "the daemon does not start"; cat "$WORKDIR/st.log"; exit 1; }
     sh_ image pull --tls-verify=false "$IMAGE" > /dev/null 2>&1
     check "an image of one layer needs no answer" none "$(stubs_answer "$WORKDIR/st/state")"
+    need_stubs_probe
     upper_image "$MNT/st" > /dev/null
     out=$(sh_ container run --rm --network none localhost/verity-upper sh -c 'cat /etc/alpine-release; head -1 /upper.txt' 2>&1)
     check_match "the files of the lowest layer are served" "^[0-9]+\.[0-9]+" "$out"

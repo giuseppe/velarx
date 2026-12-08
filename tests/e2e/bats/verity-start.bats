@@ -309,6 +309,7 @@ fcntl.ioctl(fd, 0x40806685, struct.pack("=IIIIQIIQ88x", 1, 1, 4096, 0, 0, 0, 0, 
 @test "rootless: an enforced start of several layers runs, the chain says who checks the files" {
     skip_if_root
     need_verity
+    need_stubs_probe
     store=$VS/probe
     shs "$store" image pull --tls-verify=false "$SEALED" > /dev/null || exit 1
     shs "$store" run --name mk --network none "$SEALED" sh -c 'echo second > /second' > /dev/null 2>&1 || exit 1
@@ -337,6 +338,7 @@ fcntl.ioctl(fd, 0x40806685, struct.pack("=IIIIQIIQ88x", 1, 1, 4096, 0, 0, 0, 0, 
     skip_if_root
     need_verity
     command -v fsverity > /dev/null || skip "no fsverity"
+    need_stubs_probe
     [ "$(expected_stubs "$WORKDIR")" = lowest ] || skip "the overlay follows the stubs of every layer: no FUSE check"
     store=$VS/serverlog
     shs "$store" image pull --tls-verify=false "$SEALED" > /dev/null || exit 1
@@ -411,6 +413,7 @@ fuse_threads () { # pid of the process that serves the files (the image server):
     skip_if_root
     need_verity
     command -v fsverity > /dev/null || skip "no fsverity"
+    need_stubs_probe
     [ "$(expected_stubs "$WORKDIR")" = lowest ] || skip "the kernel's overlay follows the stubs of every layer: no file is served by FUSE"
     store=$VS/fusechk
     shs "$store" image pull --tls-verify=false "$SEALED" > /dev/null || exit 1
@@ -452,6 +455,7 @@ rc=0' "$(cat_second)"
     skip_if_root
     need_verity
     command -v fsverity > /dev/null || skip "no fsverity"
+    need_stubs_probe
     [ "$(expected_stubs "$WORKDIR")" = lowest ] || skip "the kernel's overlay follows the stubs of every layer: no file is served by FUSE"
     store=$VS/fuseopen
     shs "$store" image pull --tls-verify=false "$SEALED" > /dev/null || exit 1
