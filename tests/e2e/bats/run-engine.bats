@@ -893,6 +893,22 @@ monitors_gone () {
     sh_ rm -f -t 0 kms > /dev/null
 }
 
+@test "no server: a container holds more files of its image open than the shell of the command may" {
+    stop_daemon
+    # (a file of a layer above the lowest one: where the kernel follows the
+    # stubs of the lowest layer only, the image server opens it for each open)
+    mkdir -p "$WORKDIR/held"
+    head -c 65536 /dev/urandom > "$WORKDIR/held/held"
+    printf 'FROM %s\nCOPY held /held\n' "$IMAGE" > "$WORKDIR/held/Containerfile"
+    sh_ image build -q -t localhost/held:1 "$WORKDIR/held" > "$WORKDIR/held.out" 2>&1 || e2e_die "build: $(tail -5 "$WORKDIR/held.out")"
+    # shellcheck disable=SC2016  # the shell of the container expands it
+    out=$( (ulimit -Sn 1024 && sh_ container run --rm --network none --ulimit nofile=4096:4096 localhost/held:1 sh -c '
+        hold () { if [ "$1" -gt 0 ]; then hold $(($1 - 1)) < /held; else ls /proc/$$/fd | wc -l; fi; }
+        hold 2000') 2>&1 | tail -1)
+    check "2000 opens of a file are held at once" 1 "$([ "$out" -ge 2000 ] 2> /dev/null && echo 1 || echo "$out")"
+    sh_ image rm localhost/held:1 > /dev/null 2>&1
+}
+
 # two starts of one container at once: the second waits for the first and
 # finds it running
 @test "no server: concurrent starts of one container are serialised" {
