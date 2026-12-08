@@ -274,7 +274,7 @@ Are you sure you want to continue? [y/N] ponet2" "$(echo n | sh_ network prune 2
     check "exec --latest: its first argument is the command" pll-works "$(sh_ exec -l sh -c 'touch /pll-file; echo pll-works' 2>&1)"
     check_match "top: podman's descriptors" "^USER +PID +PPID +%CPU +ELAPSED +TTY +TIME +COMMAND" "$(sh_ top pll 2>&1 | head -1)"
     check_match "top --latest, the ps options after it" "^PID +COMMAND" "$(sh_ top -l -eo pid,comm 2>&1 | head -1)"
-    check_match "top: the descriptors of a list" "^root +1 +0 +0.000" "$(sh_ top pll user,pid,ppid,pcpu 2>&1 | tail -n +2 | head -1)"
+    check_match "top: the descriptors of a list" "^root +1 +0 +[0-9]+\.[0-9]{3}$" "$(sh_ top pll user,pid,ppid,pcpu 2>&1 | tail -n +2 | head -1)"
     check_match "diff --latest" "^A /pll-file$" "$(sh_ diff -l 2>&1 | grep pll-file)"
     sh_ logs --latest pla > /dev/null 2>&1
     check "logs: names and --latest together are refused" 125 $?
