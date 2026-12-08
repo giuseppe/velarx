@@ -139,7 +139,11 @@ make e2e-root                                      # as root (through sudo)
 
 Rootless needs sub ids in `/etc/subuid` and `/etc/subgid`, `newuidmap` and
 `newgidmap`, a systemd user session for the files that test the units, and
-`/dev/fuse`.  `make e2e-root` also runs the files that need root (mounts,
+`/dev/fuse`; the processes of the sub ids run the binaries of the checkout,
+so the directories above it are searchable by others (a home directory of
+mode 0700 fails `kubeadm-script` and a test of `velarx-content`).  As root
+`--userns auto` takes the sub ids of the user `containers` (`composefs`,
+`userns/rootfs`).  `make e2e-root` also runs the files that need root (mounts,
 fs-verity, cgroups of the system manager); `SUDO=` changes how root is
 reached, and it is empty when you already are root.  Without `T` it runs
 the files with root tests (`tools/run-bats root`; `tools/run-bats list
@@ -157,6 +161,38 @@ The files that pull images need the registries of the tests ([below](#registries
 Every file has a work directory, a daemon and a store of its
 own under `E2E_TMPDIR` (default `/var/tmp`), so `E2E_JOBS` of them run side
 by side; `E2E_LOGDIR` keeps the output of each.
+
+`E2E_TMPDIR` is a directory of a file system without fs-verity, xfs for
+one: the stores of the work directories are those where nothing holds the
+verity chain, and a file that needs fs-verity makes a store with it itself
+(as root on a loop device, rootless in `VELARX_VERITY_DIR`).  On btrfs,
+where every file can have fs-verity, the tests of those stores fail
+(`system-check`, `sha512-digests`, `signing`, `inline-threshold`,
+`verity-digest`, `verity-rootless`); on ext4 `podman diff`, which
+`composefs.bats` compares with as root, leaves out the directories above a
+changed file.  Where SELinux enforces, a file system made for it is
+mounted under `/var/tmp` (`/var/tmp/e2e`) with the label of `/var/tmp` on
+its root (`chcon --reference=/var/tmp /var/tmp/e2e`): pasta may not use an
+unlabeled directory, so every rootless container with a network fails with
+`pasta failed:` and no reason, and elsewhere systemd labels the
+directories it makes for the sockets of the units as the policy says of
+that path, where it may not make the sockets (`units`, `engine`,
+`engine-api`).  Run the files from a cgroup of the user's manager (a terminal
+of a desktop session, tmux, `systemd-run --user --scope`), not from a login
+session over ssh (`session-N.scope`): a file has a runtime directory of its
+own, where the engine finds no manager to ask for a cgroup, and next to a
+session scope it may not make one, so its containers get no limits (`spec`,
+`api/build-features`); and a root engine started there has the system
+manager delegate every controller in the slice of the user, after which the
+rootless tests of a refused block IO weight fail until the next boot
+(`spec`, `run-podman`).  `tests/e2e/run-all.sh` needs `bc`, `kube.bats`
+the PyYAML module of `python3`, and the fs-verity files `setfattr` (the
+tests that ask which stubs the overlay follows skip without it).  The files
+that drive another tool need a
+recent one:
+they pass with crun 1.31, the podman remote client 6.2 and crictl 1.37, and
+fail with crun 1.30 (`crun-contract`, `run-config`), podman 5.8
+(`api/build-features`) and crictl 1.29 (`cri`, `cri-checkpoint`).
 
 `make e2e` runs the debug binaries of `VELARX_BINDIR` (default
 `target/debug`) through `tests/e2e/run-all.sh`, which runs the files several at
