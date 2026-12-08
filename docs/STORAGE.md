@@ -52,7 +52,7 @@ image of which a few files are read and that nothing needs afterwards.  An
 `on-demand` pull is a pull in progress that is never complete: `image pulls`
 lists it as `on-demand` (and `image list` with the `LAZY` column `yes`, for
 as long as it stays), the engine service neither queues nor resumes it, and
-`velarx check` has nothing to say of it (it is not stalled).  The fetchers
+`velarx system check` has nothing to say of it (it is not stalled).  The fetchers
 of the pull (`[pull] sources`, the registry) must stay reachable for the life
 of the image: a read of a file that cannot be fetched fails with an I/O error
 in the container, as for any lazy pull.  `image rm` cancels it as any pull in
