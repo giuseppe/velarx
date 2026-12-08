@@ -813,15 +813,16 @@ mod tests {
             })
             .unwrap();
             // (an overlay uses its layers up: new mounts of them)
-            let (lowers, datas) = (mounts(&[p("lower1"), p("lower2")]), mounts(&[p("data")]));
-            readonly_overlay(
-                &layers(&lowers),
-                &layers(&datas),
-                "off",
-                true,
-                Stubs::Every,
-                None,
-            )
+            let readonly = |stubs| {
+                let (lowers, datas) = (mounts(&[p("lower1"), p("lower2")]), mounts(&[p("data")]));
+                readonly_overlay(&layers(&lowers), &layers(&datas), "off", true, stubs, None)
+            };
+            // (a kernel without `FOLLOWDATA` follows the stubs of the
+            // lowest layer only)
+            match readonly(Stubs::Every) {
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => readonly(Stubs::Lowest),
+                mounted => mounted,
+            }
             .unwrap();
         });
     }
