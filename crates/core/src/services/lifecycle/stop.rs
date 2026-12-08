@@ -700,6 +700,12 @@ impl ContainerService {
             Ok(()) | Err(velarx_types::DbError::NotFound(_)) => {}
             Err(e) => return Err(e.into()),
         }
+        if let Err(e) = self.remove_lock_files(&container.id, &lock).await {
+            warn!(
+                "Cannot remove the lock files of container {}: {e}",
+                container.id
+            );
+        }
         if let Some(config) = &config {
             if volumes || config.auto_remove {
                 super::super::container::remove_anonymous_volumes(&self.volume_service, config)

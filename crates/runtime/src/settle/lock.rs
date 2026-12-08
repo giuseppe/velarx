@@ -28,6 +28,39 @@ pub fn exclusive(path: &Path) -> io::Result<std::fs::File> {
     }
 }
 
+/// [`exclusive`] on the file `path` as it is, never made: none when it is
+/// not there (the container is removed, the removal took its file away).
+pub fn exclusive_existing(path: &Path) -> io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    loop {
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        velarx_sys::flock::flock_retrying(&file, rustix::fs::FlockOperation::LockExclusive)?;
+        if is_file_at(&file, path)? {
+            return Ok(Some(file));
+        }
+    }
+}
+
+/// Remove the file `path` of the lock `held`, taken for a container whose
+/// row is gone: taking it made the file again, which nothing else removes.
+pub fn remove_held(path: &Path, held: &std::fs::File) -> io::Result<()> {
+    if !is_file_at(held, path)? {
+        return Ok(());
+    }
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Whether `file` is the file at `path` (not one unlinked, or replaced).
 fn is_file_at(file: &std::fs::File, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
@@ -41,6 +74,33 @@ fn is_file_at(file: &std::fs::File, path: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The holder of a lock for a container that is gone removes the file
+    /// it made again; a file that replaced it is not its to remove.
+    #[test]
+    fn the_holder_removes_the_file_it_holds_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.lock");
+        let held = exclusive(&path).unwrap();
+        remove_held(&path, &held).unwrap();
+        assert!(!path.exists());
+        let other = exclusive(&path).unwrap();
+        remove_held(&path, &held).unwrap();
+        assert!(is_file_at(&other, &path).unwrap());
+    }
+
+    /// A lock on a file that is not there is none, and makes no file.
+    #[test]
+    fn a_lock_on_a_file_that_is_not_there_makes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.lock");
+        assert!(exclusive_existing(&path).unwrap().is_none());
+        assert!(!path.exists());
+        let held = exclusive(&path).unwrap();
+        drop(held);
+        let held = exclusive_existing(&path).unwrap().unwrap();
+        assert!(is_file_at(&held, &path).unwrap());
+    }
 
     /// A lock on a file that was unlinked while it was waited for is none:
     /// the one that holds it is not at the path any more, and the next

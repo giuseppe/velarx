@@ -241,6 +241,26 @@ fn remove_file(path: &Path) -> io::Result<()> {
 /// files.  All of it is tried; the first error is given back.  Also what
 /// removes the files of a container no row names.
 pub fn files(r: &super::RemovalPlan, volumes: &[PathBuf]) -> io::Result<()> {
+    let first = files_but_locks(r, volumes).err();
+    let locks = lock_files(r).err();
+    first.or(locks).map_or(Ok(()), Err)
+}
+
+/// The lock files of the container.  They go after its row:
+/// a process that takes the lock of its start meanwhile makes the file
+/// again, and leaves it only while the row is there.
+fn lock_files(r: &super::RemovalPlan) -> io::Result<()> {
+    let mut first = None;
+    for f in &r.lock_files {
+        if let Err(e) = remove_file(f) {
+            first.get_or_insert(e);
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+/// [`files`] but the lock files.
+fn files_but_locks(r: &super::RemovalPlan, volumes: &[PathBuf]) -> io::Result<()> {
     let mut first = None;
     let mut note = |res: io::Result<()>| {
         if let Err(e) = res {
@@ -266,9 +286,6 @@ pub fn files(r: &super::RemovalPlan, volumes: &[PathBuf]) -> io::Result<()> {
     }
     // (the monitor directory last: the monitor's own files are in it)
     note(remove_tree(&r.mon_dir));
-    for f in &r.lock_files {
-        note(remove_file(f));
-    }
     if first.is_none() {
         velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::RemoveDir));
     }
@@ -287,8 +304,8 @@ pub struct Removal {
 }
 
 /// The removal after [`prepare`]: the files, then the volumes' rows and the
-/// container's with its `remove` event.  A file that cannot be removed keeps
-/// the container listed.
+/// container's with its `remove` event, then its lock files.  A file that
+/// cannot be removed keeps the container listed.
 pub fn finish(
     a: &impl Access,
     plan: &SettlePlan,
@@ -300,7 +317,7 @@ pub fn finish(
         volumes,
         storage,
     } = prepared;
-    if let Err(e) = files(&plan.removal, &volumes) {
+    if let Err(e) = files_but_locks(&plan.removal, &volumes) {
         tracing::warn!("Cannot remove the files of container {}: {e}", plan.id);
         // (reported once; it stays listed for the `rm` that finishes it, and
         // no command that opens the store tries it again)
@@ -354,6 +371,11 @@ pub fn finish(
             rmi.as_ref().and_then(|i| remove_image(c, &id, i))
         })
     });
+    if matches!(deleted, Ok(_) | Err(DbError::NotFound(_))) {
+        if let Err(e) = lock_files(&plan.removal) {
+            tracing::warn!("Cannot remove the lock files of container {}: {e}", plan.id);
+        }
+    }
     match deleted {
         Ok(image) => {
             write_event(&plan.events, &event);
