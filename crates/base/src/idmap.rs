@@ -416,17 +416,15 @@ pub fn auto_map(
 }
 
 /// The number of ids to give to an automatic namespace: the request, else
-/// at least `minimum` and enough for the ids the image uses.
+/// at least `minimum` and enough for the ids the image uses; never more
+/// than `maximum` (0: no limit).
 pub fn auto_size(
     requested: Option<u32>,
     image_max_id: u32,
     minimum: u32,
     maximum: u32,
 ) -> IdMapResult<u32> {
-    if let Some(s) = requested {
-        return Ok(s);
-    }
-    let size = minimum.max(image_max_id);
+    let size = requested.unwrap_or_else(|| minimum.max(image_max_id));
     if maximum > 0 && size > maximum {
         return invalid(format!(
             "the container needs a user namespace of {size} ids, more than the maximum of {maximum} of --userns=auto"
@@ -889,6 +887,9 @@ mod tests {
         assert_eq!(auto_size(None, 2000, 1024, 65536), Ok(2000));
         assert!(auto_size(None, 70000, 1024, 65536).is_err());
         assert_eq!(auto_size(None, 70000, 1024, 0), Ok(70000));
+        assert!(auto_size(Some(70000), 0, 1024, 65536).is_err());
+        assert_eq!(auto_size(Some(65536), 0, 1024, 65536), Ok(65536));
+        assert_eq!(auto_size(Some(70000), 0, 1024, 0), Ok(70000));
     }
 
     #[test]

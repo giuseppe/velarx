@@ -38,7 +38,7 @@ image-server inline-nfs inline-threshold inotify keyring kube kubeadm-script
 lazy-fixtures metrics network nfs-stores pidfile pod-parity quadlet reboot run-config
 run-engine run-health run-lifecycle run-parity run-podman runtimes
 sha512-digests sha512-produce signature spec store-kinds stores unit units
-userns/rootfs userns/rootfsdir userns/unshare verity verity-default
+userns/rootfs userns/rootfsdir userns/uidmap userns/unshare verity verity-default
 verity-digest verity-start)
 
 usage () {
