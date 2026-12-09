@@ -4875,6 +4875,7 @@ dependencies = [
  "velarx-commit-core",
  "velarx-config",
  "velarx-db",
+ "velarx-fetchwalk-core",
  "velarx-fuse",
  "velarx-lazy-policy-core",
  "velarx-lock-core",
@@ -5080,6 +5081,10 @@ version = "0.1.0"
 
 [[package]]
 name = "velarx-erofs-core"
+version = "0.1.0"
+
+[[package]]
+name = "velarx-fetchwalk-core"
 version = "0.1.0"
 
 [[package]]

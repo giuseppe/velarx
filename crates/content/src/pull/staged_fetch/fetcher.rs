@@ -6,6 +6,7 @@ use crate::fetcher::fetch_client::{CallError, FetchConn, Scoping};
 use std::sync::{Arc, Mutex};
 use tracing::debug;
 use velarx_base::sync::Locked;
+use velarx_fetchwalk_core as fw;
 use velarx_proto::transfer::{next, Failure, FailureClass, Step};
 use velarx_types::ImageError;
 
@@ -130,20 +131,27 @@ impl Breaker {
         !self.broken[at].load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The call to `fetcher` failed with `e`: it is not asked again by this
+    /// call, and if its connection failed, its scope is gone, unless
+    /// `tripped` says that no connection for now is not a fetcher that
+    /// failed.
     pub(super) fn trip(&self, at: usize, fetcher: &Fetcher, e: &CallError) {
-        // (no connection for now is not a fetcher that failed)
-        if matches!(
-            e,
-            CallError::Fetcher(crate::fetcher::fetch::FetcherError::Busy { .. })
-        ) {
-            return;
-        }
-        if matches!(e, CallError::Io(_)) {
+        let tripped = fw::tripped(fault(e));
+        if tripped.loses {
             fetcher
                 .lost
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        self.distrust(at, fetcher, &e.to_string());
+        if tripped.trips {
+            self.distrust(at, fetcher, &e.to_string());
+        }
+    }
+
+    /// Some fetcher of the list is not asked again by this call.
+    pub(super) fn any_tripped(&self) -> bool {
+        self.broken
+            .iter()
+            .any(|b| b.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// `fetcher` said what is not so (a file staged that is not): it is
@@ -217,11 +225,19 @@ impl Fetcher {
     }
 }
 
-/// Whether the error of a call ends the walk: the fetcher refused the
+/// What the walk makes of the error of a call.
+pub(super) fn fault(e: &CallError) -> fw::Fault {
+    use crate::fetcher::fetch::FetcherError;
+    match e {
+        CallError::Fetcher(FetcherError::Busy { .. }) => fw::Fault::Busy,
+        CallError::Io(_) => fw::Fault::Io,
+        CallError::Fetcher(FetcherError::InvalidArgument { .. }) => fw::Fault::Refused,
+        _ => fw::Fault::Other,
+    }
+}
+
+/// Whether the error of a call is a refusal: the fetcher refused the
 /// request itself (it is wrong for every fetcher), not what it lacks.
 pub(super) fn refused(e: &CallError) -> bool {
-    matches!(
-        e,
-        CallError::Fetcher(crate::fetcher::fetch::FetcherError::InvalidArgument { .. })
-    )
+    matches!(fault(e), fw::Fault::Refused)
 }

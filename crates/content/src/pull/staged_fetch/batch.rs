@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The walk of the list for the files of a layer, in batches.
 
-use super::fetcher::{failed_event, fetcher_error, refused, Breaker};
+use super::fetcher::{failed_event, fault, fetcher_error, Breaker};
 use super::reuse::Reuses;
 use super::staged_file::{check_staged, give, lazy_read_only};
 use super::staging::LayerStaging;
@@ -10,10 +10,10 @@ use crate::fetcher::fetch::{EventKind, Urgency};
 use crate::fetcher::fetch_client::{files_at, CallError};
 use crate::pull::chunked;
 use crate::pull::session::Session;
-use std::collections::HashMap;
 use std::fs::File;
 use std::sync::Arc;
 use velarx_base::sync::Locked;
+use velarx_fetchwalk_core as fw;
 use velarx_proto::transfer::{FailureClass, Step};
 use velarx_storage::Toc;
 use velarx_types::{ImageError, ImageResult, OciDescriptor};
@@ -296,27 +296,26 @@ impl StagedFetch {
         let mut given = vec![false; batch.len()];
         let mut failure: Option<ImageError> = None;
         let mut fatal: Option<ImageError> = None;
-        for (at, fetcher) in self
-            .fetchers
-            .iter()
-            .enumerate()
-            .filter(|(at, _)| breaker.usable(*at) && (with_origin || Some(*at) != self.origin))
+        for (at, fetcher) in
+            self.fetchers.iter().enumerate().filter(|(at, _)| {
+                fw::asks(breaker.usable(*at), with_origin, Some(*at) == self.origin)
+            })
         {
-            let left: Vec<usize> = (0..batch.len()).filter(|i| !given[*i]).collect();
+            let left = fw::wanted(&given);
             if left.is_empty() {
                 break;
             }
             let asked: Vec<String> = left.iter().map(|i| batch[*i].clone()).collect();
-            // (the bytes of each object so far, by its place in `asked`)
-            let mut moved: HashMap<u32, u64> = HashMap::new();
+            // (the highest total of bytes told for each object, by its
+            // place in `asked`, and the files this call has taken in)
+            let mut seen = vec![0u64; left.len()];
+            let mut queued = vec![false; batch.len()];
             // (the bytes of `object` are `so_far`: what is new since the
             // last time is counted, as moved by this fetcher; the highest
             // count told is what it moved, a lower one adds nothing)
-            let count = |moved: &mut HashMap<u32, u64>, object: u32, so_far: u64| {
+            let count = |seen: &mut [u64], object: u32, so_far: u64| {
                 use std::sync::atomic::Ordering::Relaxed;
-                let seen = moved.entry(object).or_default();
-                let n = so_far.saturating_sub(*seen);
-                *seen = (*seen).max(so_far);
+                let n = fw::count(seen, object as usize, so_far);
                 let counter = if Some(at) == self.origin {
                     bytes
                 } else {
@@ -401,14 +400,15 @@ impl StagedFetch {
                                 Err(e) => return Ok(Said::Lied(e.to_string())),
                             };
                             for (j, file) in event.objects.iter().zip(files) {
-                                let Some(&i) = left.get(*j as usize) else {
-                                    return Ok(Said::Lied(
-                                        "an event for a file that was not asked".into(),
-                                    ));
+                                let i = match fw::offer(&left, &given, &mut queued, *j as usize) {
+                                    fw::Offer::Outside => {
+                                        return Ok(Said::Lied(
+                                            "an event for a file that was not asked".into(),
+                                        ))
+                                    }
+                                    fw::Offer::Skip => continue,
+                                    fw::Offer::Take(i) => i,
                                 };
-                                if given[i] {
-                                    continue;
-                                }
                                 let key = batch[i].clone();
                                 let name = names.get(&key).cloned();
                                 let sink = sink.clone();
@@ -434,17 +434,18 @@ impl StagedFetch {
                             if let (Some(&first), Some(so_far)) =
                                 (event.objects.first(), event.bytes)
                             {
-                                count(&mut moved, first, so_far);
+                                count(&mut seen, first, so_far);
                             }
                             for j in event.objects {
-                                let Some(&i) = left.get(j as usize) else {
-                                    return Ok(Said::Lied(
-                                        "an event for a file that was not asked".into(),
-                                    ));
+                                let i = match fw::offer(&left, &given, &mut queued, j as usize) {
+                                    fw::Offer::Outside => {
+                                        return Ok(Said::Lied(
+                                            "an event for a file that was not asked".into(),
+                                        ))
+                                    }
+                                    fw::Offer::Skip => continue,
+                                    fw::Offer::Take(i) => i,
                                 };
-                                if given[i] {
-                                    continue;
-                                }
                                 // (what a fetcher says is staged is not
                                 // believed: the file is there, a plain file
                                 // of the staging, and what the sink makes of
@@ -511,7 +512,7 @@ impl StagedFetch {
                             let [object] = event.objects[..] else {
                                 continue;
                             };
-                            count(&mut moved, object, event.bytes.unwrap_or(0));
+                            count(&mut seen, object, event.bytes.unwrap_or(0));
                         }
                         // (the next fetcher is asked for them)
                         EventKind::Failed => {
@@ -537,51 +538,96 @@ impl StagedFetch {
                 Ok::<_, CallError>(Said::Fine)
             };
             let walked = walked.await;
-            // (a call that failed leaves no file being taken in)
-            while taken.join_next().await.is_some() {}
+            // (a call that failed leaves no file being taken in; those
+            // that were taken in are given, and not asked of the next
+            // fetcher)
+            let mut drained = None;
+            while let Some(done) = taken.join_next().await {
+                if let Some(said) = landed(done, &mut given) {
+                    drained.get_or_insert(said);
+                }
+            }
+            // (a file taken in meanwhile that is not what was said, or that
+            // the engine could not take in, ends the pull as in the call)
+            let walked = match (walked, drained) {
+                (Err(_), Some(said)) => Ok(said),
+                (walked, _) => walked,
+            };
             // (what a fetcher other than the registry fetcher sent of a file
             // it did not stage is thrown away: not counted as brought by it)
             if Some(at) != self.origin {
-                let lost: u64 = moved
-                    .iter()
-                    .filter(|(j, _)| left.get(**j as usize).is_none_or(|i| !given[*i]))
-                    .map(|(_, n)| *n)
-                    .fold(0, u64::saturating_add);
+                let lost = fw::lost(&seen, &left, &given);
                 let _ = sourced.each[at].0.try_update(
                     std::sync::atomic::Ordering::Relaxed,
                     std::sync::atomic::Ordering::Relaxed,
                     |c| Some(c.saturating_sub(lost)),
                 );
             }
-            if let Some(e) = fatal.take() {
-                return Err(e);
-            }
-            match walked {
-                Ok(Said::Fine) => {}
-                Ok(Said::Failed(e)) => return Err(e),
-                // (the transfer was complete and the file is not: the pull
-                // fails, no other fetcher is asked)
+            let mut said = None;
+            let mut call = None;
+            let ended = match walked {
+                Ok(Said::Fine) => fw::Ended::Fine,
+                Ok(Said::Failed(e)) => {
+                    said = Some(e);
+                    fw::Ended::Failed
+                }
+                // (the transfer was complete and the file is not)
                 Ok(Said::Lied(why)) => {
-                    return Err(ImageError::transfer(
+                    said = Some(ImageError::transfer(
                         &fetcher.name,
                         FailureClass::Invalid,
                         format!("it staged {why}"),
-                    ))
-                }
-                Err(e) if refused(&e) && Some(at) == self.origin => {
-                    return Err(fetcher_error(&fetcher.name, e))
+                    ));
+                    fw::Ended::Lied
                 }
                 Err(e) => {
-                    self.untell(layer, at, &e);
-                    breaker.trip(at, fetcher, &e);
-                    // (the cause, when no other fetcher brings the files)
-                    failure.get_or_insert_with(|| fetcher_error(&fetcher.name, e));
+                    let fault = fault(&e);
+                    call = Some(e);
+                    fw::Ended::Fault(fault)
+                }
+            };
+            match fw::after_call(fatal.is_some(), ended, Some(at) == self.origin) {
+                fw::Outcome::Fatal => {
+                    if let Some(e) = fatal.take() {
+                        return Err(e);
+                    }
+                }
+                // (the pull fails, and no other fetcher is asked)
+                fw::Outcome::Failed | fw::Outcome::Lied => {
+                    if let Some(e) = said {
+                        return Err(e);
+                    }
+                }
+                fw::Outcome::Refused => {
+                    if let Some(e) = call {
+                        return Err(fetcher_error(&fetcher.name, e));
+                    }
+                }
+                fw::Outcome::Next(_) => {
+                    if let Some(e) = call {
+                        self.untell(layer, at, &e);
+                        breaker.trip(at, fetcher, &e);
+                        // (the cause, when no other fetcher brings the files)
+                        failure.get_or_insert_with(|| fetcher_error(&fetcher.name, e));
+                    }
                 }
             }
         }
-        match given.iter().position(|g| !g) {
-            None => Ok(()),
-            Some(i) => Err(failure.unwrap_or_else(|| {
+        match (
+            fw::finish(&given, failure.is_some(), breaker.any_tripped()),
+            failure,
+        ) {
+            (fw::Finish::Whole, _) => Ok(()),
+            (fw::Finish::Cause(_), Some(e)) => Err(e),
+            // (every fetcher answered: it has not; only the origin's own
+            // `not_found`, a failed event, says it does not exist)
+            (fw::Finish::Cause(i) | fw::Finish::Nobody(i), _) => Err(ImageError::transfer_of(
+                self.last_name(),
+                batch[i].clone(),
+                FailureClass::Unavailable,
+                "no fetcher has it",
+            )),
+            (fw::Finish::Unasked(i), _) => {
                 let broken: Vec<String> = self
                     .fetchers
                     .iter()
@@ -591,23 +637,13 @@ impl StagedFetch {
                         Some(format!("{}: {why}", f.name))
                     })
                     .collect();
-                match broken.is_empty() {
-                    // (every fetcher answered: it has not; only the origin's
-                    // own `not_found`, a failed event, says it does not exist)
-                    true => ImageError::transfer_of(
-                        self.last_name(),
-                        batch[i].clone(),
-                        FailureClass::Unavailable,
-                        "no fetcher has it",
-                    ),
-                    false => ImageError::transfer_of(
-                        self.last_name(),
-                        batch[i].clone(),
-                        FailureClass::Transient,
-                        format!("no fetcher has it (not asked: {})", broken.join("; ")),
-                    ),
-                }
-            })),
+                Err(ImageError::transfer_of(
+                    self.last_name(),
+                    batch[i].clone(),
+                    FailureClass::Transient,
+                    format!("no fetcher has it (not asked: {})", broken.join("; ")),
+                ))
+            }
         }
     }
 }

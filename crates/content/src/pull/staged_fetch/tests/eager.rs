@@ -64,7 +64,24 @@ async fn eager_walk(
     String,
     Vec<LocalFetcher>,
 ) {
-    let (staged, keep) = walk_of(vec![("first", before)], Arc::new(Stages), root).await;
+    eager_walk_to(before, Arc::new(Stages), n, root, TEST_IDLE).await
+}
+
+/// [`eager_walk`] with the fetcher `end` last, and the first one silent
+/// for `idle` at most.
+async fn eager_walk_to(
+    before: Arc<dyn StagingFetcher>,
+    end: Arc<dyn StagingFetcher>,
+    n: u8,
+    root: &Path,
+    idle: std::time::Duration,
+) -> (
+    ImageResult<Walked>,
+    Arc<crate::pull::session::Session>,
+    String,
+    Vec<LocalFetcher>,
+) {
+    let (staged, keep) = walk_idle(vec![("first", before)], end, root, idle).await;
     let (desc, toc) = layer_and_toc();
     let name = key_of(n);
     let (session, sink) = eager(root);
@@ -136,6 +153,8 @@ struct HandsOver {
     short: bool,
     extra: usize,
     silent: bool,
+    /// It says nothing after the files, for longer than it may
+    stalls: bool,
     asked: AtomicBool,
 }
 
@@ -184,8 +203,105 @@ impl StagingFetcher for HandsOver {
         };
         out.send_with(event, files)
             .await
+            .map_err(|_| FetcherError::failed("gone"))?;
+        if self.stalls {
+            // (the thread of this call does not return to the runtime)
+            std::thread::sleep(STALL);
+        }
+        Ok(())
+    }
+}
+
+/// How long a fetcher may be silent in the tests of a call that fails, and
+/// how long the stalling fetcher is (the first event has the whole of
+/// `IDLE` to arrive in).
+const IDLE: std::time::Duration = std::time::Duration::from_millis(1000);
+const STALL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// A fetcher that names each file it stages twice in one event.
+struct NamesTwice;
+
+#[async_trait]
+impl StagingFetcher for NamesTwice {
+    fn described(&self) -> Described {
+        described_for_tests()
+    }
+
+    async fn fetch(
+        &self,
+        _scope: &Scope,
+        layer: &crate::serve_fetch::LayerScope,
+        call: crate::serve_fetch::FetchCall,
+        out: &Out<Event>,
+    ) -> Result<(), FetcherError> {
+        stage_names(layer, &call, false)?;
+        let each = 0..call.objects.len() as u32;
+        let event = Event {
+            objects: each.clone().chain(each).collect(),
+            ..Event::of(EventKind::Staged)
+        };
+        out.send(event)
+            .await
             .map_err(|_| FetcherError::failed("gone"))
     }
+}
+
+/// A fetcher that stages as `Stages` and counts the calls it is given.
+#[derive(Default)]
+struct Counted(std::sync::atomic::AtomicUsize);
+
+#[async_trait]
+impl StagingFetcher for Counted {
+    fn described(&self) -> Described {
+        described_for_tests()
+    }
+
+    async fn fetch(
+        &self,
+        _scope: &Scope,
+        layer: &crate::serve_fetch::LayerScope,
+        call: crate::serve_fetch::FetchCall,
+        out: &Out<Event>,
+    ) -> Result<(), FetcherError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        stage_all(layer, &call, out, false).await
+    }
+}
+
+/// A file a fetcher names twice in one event is taken in once: the second
+/// name is not a file that is gone, and the pull does not fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_named_twice_in_one_event_is_taken_in_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (walked, session, name, _keep) = eager_walk(Arc::new(NamesTwice), 10, root.path()).await;
+    let walked = walked.unwrap();
+    assert!(session.has_staged(&name));
+    let first = walked.sources.iter().find(|s| s.name == "first").unwrap();
+    assert_eq!(first.files, 1, "{walked:?}");
+}
+
+/// A file taken in beside a call that then fails (here: the fetcher goes
+/// silent) is given: the next fetcher is not asked for it again, and the
+/// fetcher that brought it is credited with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_taken_in_before_the_call_failed_is_not_asked_again() {
+    let root = tempfile::tempdir().unwrap();
+    let handing = Arc::new(HandsOver {
+        stalls: true,
+        ..Default::default()
+    });
+    let end = Arc::new(Counted::default());
+    let (walked, session, name, _keep) =
+        eager_walk_to(handing, end.clone(), 11, root.path(), IDLE).await;
+    let walked = walked.unwrap();
+    assert!(session.has_staged(&name));
+    assert_eq!(
+        end.0.load(Ordering::SeqCst),
+        0,
+        "the next fetcher was asked"
+    );
+    let first = walked.sources.iter().find(|s| s.name == "first").unwrap();
+    assert_eq!(first.files, 1, "{walked:?}");
 }
 
 /// The files a fetcher hands over are copied by the engine, known by
@@ -288,4 +404,28 @@ async fn a_fetcher_that_fails_leaves_the_file_to_the_next_fetcher() {
         eager_walk(Arc::new(Flaky::default()), 2, root.path()).await;
     walked.unwrap();
     assert!(session.has_staged(&name));
+}
+
+/// A file taken in beside a call that then fails, and that is not what
+/// its name says, ends the pull naming the fetcher: the next fetcher is not
+/// asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_taken_in_wrong_before_the_call_failed_fails_the_pull() {
+    let root = tempfile::tempdir().unwrap();
+    let handing = Arc::new(HandsOver {
+        stalls: true,
+        wrong: true,
+        ..Default::default()
+    });
+    let end = Arc::new(Counted::default());
+    let (walked, session, name, _keep) =
+        eager_walk_to(handing, end.clone(), 12, root.path(), IDLE).await;
+    let e = walked.unwrap_err().to_string();
+    assert!(e.contains("first") && e.contains(&name), "{e}");
+    assert_eq!(
+        end.0.load(Ordering::SeqCst),
+        0,
+        "the next fetcher was asked"
+    );
+    assert!(!session.has_staged(&name));
 }

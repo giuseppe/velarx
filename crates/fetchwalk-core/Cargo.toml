@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-fetchwalk-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The decisions of the walk of a staged fetch: which fetcher is asked, which file is taken once, the bytes counted, what the end of a call means, and the merge of the answers to a probe"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Functions of integers, booleans and slices: no dependency, no I/O.  The
+# shell that calls the fetchers, hands the files over and counts in atomics
+# is `velarx-content` (pull/staged_fetch).
+
+[lib]
+name = "velarx_fetchwalk_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

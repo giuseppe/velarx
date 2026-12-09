@@ -8,6 +8,7 @@ use crate::fetcher::fetch::{Blob, Parts, Probed, TocSource};
 use crate::fetcher::fetch_client::CallError;
 use std::fs::File;
 use velarx_base::sync::Locked;
+use velarx_fetchwalk_core as fw;
 use velarx_proto::transfer::FailureClass;
 use velarx_types::digest::Digest;
 use velarx_types::{ImageError, ImageResult, OciDescriptor};
@@ -82,6 +83,9 @@ impl StagedFetch {
                 .map(Digest::to_string),
         );
         let mut found: Found = Vec::new();
+        // (the layer of each place of `found`)
+        let mut heard: Vec<u32> = Vec::new();
+        let has_table: Vec<bool> = self.blobs.iter().map(Blob::has_table).collect();
         let mut left: Vec<u32> = at.to_vec();
         // (the layers the origin said it has no table of contents for)
         let mut told_by_origin: Vec<u32> = Vec::new();
@@ -94,13 +98,7 @@ impl StagedFetch {
                 break;
             }
             // (a layer with a binary table only of one that reads it)
-            let asked: Vec<u32> = left
-                .iter()
-                .copied()
-                .filter(|i| {
-                    fetcher.table || !self.blobs.get(*i as usize).is_some_and(Blob::has_table)
-                })
-                .collect();
+            let asked = fw::asked(&left, &has_table, fetcher.table);
             if asked.is_empty() {
                 continue;
             }
@@ -124,26 +122,34 @@ impl StagedFetch {
                 // (the last word on a layer is the best one heard: a
                 // fetcher that cannot reach it leaves it to the next; the
                 // reason the origin gives, who knows the blob, stays)
-                if reply.toc == TocSource::None {
-                    if told_by_origin.contains(&reply.layer) {
-                        continue;
+                let is_origin = self.origin == Some(fetcher_at);
+                let entry = match fw::merge(
+                    reply.toc != TocSource::None,
+                    told_by_origin.contains(&reply.layer),
+                    is_origin,
+                ) {
+                    fw::Merge::Ignore => continue,
+                    fw::Merge::Reason { origin } => {
+                        if origin {
+                            told_by_origin.push(reply.layer);
+                        }
+                        (reply, None)
                     }
-                    if self.origin == Some(fetcher_at) {
-                        told_by_origin.push(reply.layer);
+                    fw::Merge::Table => {
+                        left = fw::without(&left, reply.layer);
+                        let by = (!is_origin).then(|| fetcher.name.clone());
+                        let table = metadata.map(|(toc_z, ts_z)| Table { toc_z, ts_z, by });
+                        (reply, table)
                     }
-                    found.retain(|(r, _)| r.layer != reply.layer);
-                    found.push((reply, None));
-                    continue;
+                };
+                match fw::put(&mut heard, entry.0.layer) {
+                    Some(place) => found[place] = entry,
+                    None => found.push(entry),
                 }
-                left.retain(|l| *l != reply.layer);
-                found.retain(|(r, _)| r.layer != reply.layer);
-                let by = (self.origin != Some(fetcher_at)).then(|| fetcher.name.clone());
-                let table = metadata.map(|(toc_z, ts_z)| Table { toc_z, ts_z, by });
-                found.push((reply, table));
             }
         }
         for layer in at {
-            if !found.iter().any(|(r, _)| r.layer == *layer) {
+            if fw::put(&mut heard, *layer).is_none() {
                 let reply = Probed {
                     layer: *layer,
                     toc: TocSource::None,
@@ -175,16 +181,15 @@ impl StagedFetch {
         let mut replies =
             crate::idle::within(fetcher.idle, conn.probe(&asked, again, parts)).await?;
         let mut found: Replies = Vec::new();
+        // (the layers replied to)
+        let mut replied: Vec<u32> = Vec::new();
         while let Some((mut reply, fds)) =
             crate::idle::within(fetcher.idle, replies.probed()).await?
         {
-            let Some(&position) = at.get(reply.layer as usize) else {
+            let Some(position) = fw::reply_place(at, &mut replied, reply.layer) else {
                 continue;
             };
             reply.layer = position;
-            if found.iter().any(|(r, _)| r.layer == reply.layer) {
-                continue;
-            }
             if reply.toc != TocSource::Carried {
                 found.push((reply, None));
                 continue;

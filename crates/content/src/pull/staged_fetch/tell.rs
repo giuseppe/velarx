@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Telling the fetchers of a layer and of its staging directory.
 
-use super::fetcher::{refused, Breaker};
+use super::fetcher::{fault, Breaker};
 use super::{StagedFetch, LAYERS};
 use crate::fetcher::fetch::Blob;
 use crate::fetcher::fetch_client::CallError;
@@ -10,6 +10,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use tracing::debug;
 use velarx_base::sync::Locked;
+use velarx_fetchwalk_core as fw;
 use velarx_types::{ImageError, ImageResult, OciDescriptor};
 
 impl StagedFetch {
@@ -74,7 +75,7 @@ impl StagedFetch {
     /// is the engine's state, not the request's fault.  It is not asked
     /// again by this call and told again by the next, and the walk goes on.
     pub(super) fn untell(&self, layer: &str, at: usize, e: &CallError) {
-        if !refused(e) {
+        if !fw::tripped(fault(e)).untells {
             return;
         }
         if let Some(slot) = self
@@ -135,10 +136,8 @@ impl StagedFetch {
             };
             // (every fetcher is told, by the engine)
             for (i, fetcher) in self.fetchers.iter().enumerate() {
-                if !missed[i] || !breaker.usable(i) || (!with_origin && Some(i) == self.origin) {
-                    continue;
-                }
-                if described.has_table() && !fetcher.table {
+                let asked = fw::asks(breaker.usable(i), with_origin, Some(i) == self.origin);
+                if !fw::tells(missed[i], asked, described.has_table(), fetcher.table) {
                     continue;
                 }
                 let toc = toc_fd
