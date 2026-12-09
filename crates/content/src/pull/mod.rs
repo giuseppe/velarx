@@ -663,7 +663,7 @@ pub fn layer_commit(done: &LayerDone, registry_ref: Option<&str>) -> ImageResult
             diff_id: proven.then_some(done.diff_id),
             other_diff_id: None,
             size: done.size,
-            status: "ready".to_string(),
+            status: velarx_db::LayerStatus::Ready,
             created_at: now,
             registry_ref: registry_ref.map(str::to_string),
             erofs: None,

@@ -16,8 +16,10 @@ pub const MAX_DATAGRAM: usize = 8192;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SdNotify {
-    /// The container's messages are dropped.
+    /// The container's messages are dropped (`ignore`, or the empty text
+    /// of a config stored before the mode was typed).
     #[default]
+    #[serde(alias = "")]
     Ignore,
     /// The container sends them; the monitor forwards what is allowed.
     Container,

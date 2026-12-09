@@ -440,7 +440,7 @@ pub struct PodLogEntry {
     /// Timestamp of the log entry
     pub timestamp: String,
     /// Stream (stdout or stderr)
-    pub stream: String,
+    pub stream: velarx_proto::workload::LogStream,
     /// Log message content
     pub message: String,
 }
@@ -448,3 +448,25 @@ pub struct PodLogEntry {
 pub use velarx_proto::workload::{
     ContainerMetrics, MetricDescriptor as Descriptor, MetricSample as Sample, PodMetrics,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use velarx_proto::workload::LogStream;
+
+    /// The stream of a pod log line is the text `stdout` or `stderr`; any
+    /// other text is an error.
+    #[test]
+    fn the_stream_of_a_pod_log_entry_keeps_its_text() {
+        let json = |stream: &str| {
+            format!(r#"{{"container_name":"c","timestamp":"t","stream":"{stream}","message":"m"}}"#)
+        };
+        for (text, stream) in [("stdout", LogStream::Stdout), ("stderr", LogStream::Stderr)] {
+            let e: PodLogEntry = serde_json::from_str(&json(text)).unwrap();
+            assert_eq!(e.stream, stream);
+            let back = serde_json::to_value(&e).unwrap();
+            assert_eq!(back["stream"], text);
+        }
+        assert!(serde_json::from_str::<PodLogEntry>(&json("stdin")).is_err());
+    }
+}

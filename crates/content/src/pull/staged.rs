@@ -355,7 +355,7 @@ impl StagedLayer {
             diff_id: None,
             other_diff_id: None,
             size: self.meta.size,
-            status: "lazy".to_string(),
+            status: velarx_db::LayerStatus::Lazy,
             created_at: self.meta.created_at.clone(),
             registry_ref: self.meta.registry_ref.clone(),
             erofs: Some(self.meta.erofs.clone()),
@@ -1553,7 +1553,7 @@ mod tests {
         let got = area.layer(&key).unwrap().unwrap();
         assert_eq!(got.meta, meta);
         assert_eq!(got.tarsplit().unwrap(), b"ts");
-        assert_eq!(got.record().status, "lazy");
+        assert_eq!(got.record().status, velarx_db::LayerStatus::Lazy);
         let p = pull(1, "latest");
         area.publish_pull(&p).unwrap();
         assert_eq!(area.pull(&p.id).unwrap().unwrap(), p);

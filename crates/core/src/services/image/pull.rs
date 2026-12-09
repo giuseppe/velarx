@@ -2420,7 +2420,7 @@ mod stored_tests {
                 diff_id: Some(digest(&format!("diff{n}"))),
                 other_diff_id: None,
                 size: 1,
-                status: "ready".into(),
+                status: velarx_db::LayerStatus::Ready,
                 created_at: "2026-01-01T00:00:00Z".into(),
                 registry_ref: Some("example.com/image:1".into()),
                 erofs: None,

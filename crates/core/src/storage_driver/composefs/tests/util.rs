@@ -107,7 +107,7 @@ pub(crate) fn a_layer(d: &ComposefsDriver, bytes: &str) -> (LayerKey, LayerRecor
         diff_id: None,
         other_diff_id: None,
         size: 1,
-        status: "ready".into(),
+        status: velarx_db::LayerStatus::Ready,
         created_at: String::new(),
         registry_ref: None,
         erofs: Some("sha256:ee".into()),

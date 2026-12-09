@@ -960,8 +960,8 @@ pub struct StorageConfig {
     /// The EROFS images of the layers of root containers mounted by the
     /// kernel: "auto" where it can (root, a kernel that mounts them; FUSE
     /// serves them otherwise), or "off"
-    #[serde(default = "default_composefs")]
-    pub composefs: String,
+    #[serde(default)]
+    pub composefs: ComposefsMode,
     /// `system check` takes a file of the store that nothing accounts for
     /// (a temporary file, an object no row names, the staging directory of a
     /// container that is gone) for a leftover once it has been unchanged for
@@ -1253,6 +1253,17 @@ impl Config {
     }
 }
 
+/// The `[storage] composefs` setting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ComposefsMode {
+    /// The kernel mounts the images where it can
+    #[default]
+    Auto,
+    /// The image server serves every layer
+    Off,
+}
+
 /// The `[storage] composefs_digests` setting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1464,10 +1475,6 @@ fn default_fsverity() -> bool {
     true
 }
 
-fn default_composefs() -> String {
-    "auto".into()
-}
-
 fn default_check_leftover_age() -> u64 {
     86400
 }
@@ -1497,7 +1504,7 @@ impl Default for StorageConfig {
             gc_interval_secs: default_gc_interval(),
             fsverity: default_fsverity(),
             fsverity_require: false,
-            composefs: default_composefs(),
+            composefs: ComposefsMode::default(),
             check_leftover_age_secs: default_check_leftover_age(),
             sync: SyncMode::default(),
             composefs_digests: ComposefsDigests::default(),
@@ -2520,6 +2527,20 @@ mode = "ro"
             let err = parse(text).unwrap_err().to_string();
             assert!(err.contains("verity_chain") && err.contains(key), "{err}");
             assert!(parse(&text.replace("off", "auto")).is_ok());
+        }
+    }
+
+    #[test]
+    fn composefs_is_auto_unless_the_storage_says_off() {
+        assert_eq!(parse("").unwrap().storage.composefs, ComposefsMode::Auto);
+        let get = |v: &str| parse(&format!("[storage]\ncomposefs = \"{v}\"\n"));
+        assert_eq!(get("auto").unwrap().storage.composefs, ComposefsMode::Auto);
+        assert_eq!(get("off").unwrap().storage.composefs, ComposefsMode::Off);
+        // (an unknown mode used to start the engine with composefs off)
+        for bad in ["maybe", "Auto", "false", "no"] {
+            let err = get(bad).unwrap_err().to_string();
+            assert!(err.contains("composefs = "), "{err}");
+            assert!(err.contains("expected `auto` or `off`"), "{err}");
         }
     }
 

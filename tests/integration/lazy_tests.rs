@@ -59,7 +59,7 @@ async fn test_lazy_pull_stages_metadata_and_fetches_files_on_demand() {
     assert_eq!(pulls[0].id, result.id);
     assert!(pulls[0].names[0].ends_with("/test:latest"));
     let record = staged(&e, &layer_digest).record();
-    assert_eq!(record.status, "lazy");
+    assert_eq!(record.status, velarx_db::LayerStatus::Lazy);
     assert_eq!(record.diff_id, None);
     // (the tar-split is the completion's)
     assert!(staged(&e, &layer_digest).tarsplit().unwrap().is_empty());
@@ -147,7 +147,10 @@ async fn test_completion_proves_the_layer_and_commits_it() {
     let stats = e.service.complete_image(&image_ref).await.unwrap();
     assert!(stats.from("registry").1 >= 2);
     assert!(e.service.get(&result.id).await.is_ok());
-    assert_eq!(e.db.get_layer(&layer_digest).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&layer_digest).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     for name in ["usr/big", "usr/holes"] {
         assert!(e.store.contains(&vid(&data_of(name))));
     }
@@ -329,7 +332,10 @@ async fn test_a_full_pull_completes_a_lazy_image_and_a_lazy_pull_of_a_full_one_d
     assert_eq!(lazy.id, full.id);
     assert!(e.service.get(&full.id).await.is_ok());
     assert!(e.area().pulls().is_empty());
-    assert_eq!(e.db.get_layer(&layer_digest).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&layer_digest).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     let before = lazy_requests(&e);
     e.pull_lazy().await.unwrap();
     assert_eq!(lazy_requests(&e), before, "no blob is requested");
@@ -420,7 +426,10 @@ async fn test_completion_retrieves_what_the_pool_lacks() {
     e.service.complete_image(&image_ref).await.unwrap();
     assert!(e.reg.ranged.load(Ordering::SeqCst) > before);
     assert!(e.service.get(&result.id).await.is_ok());
-    assert_eq!(e.db.get_layer(&layer_digest).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&layer_digest).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     assert_eq!(linked(&e), ALL);
     // (what was retrieved was in the pool, linked into the store: no copy)
     assert!(e.pooled().is_empty());
@@ -509,7 +518,10 @@ async fn test_a_complete_pool_is_committed_as_it_is() {
     e.service.complete_image(&image_ref).await.unwrap();
     assert_eq!(lazy_requests(&e), before + 1, "only the tar-split");
     assert!(e.service.get(&result.id).await.is_ok());
-    assert_eq!(e.db.get_layer(&layer_digest).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&layer_digest).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     assert_eq!(linked(&e), ALL);
     assert!(e.pooled().is_empty());
 }
@@ -741,7 +753,10 @@ async fn test_an_image_with_one_shared_and_one_own_lazy_layer_is_completed() {
         .complete_image(&format!("{}/test:first", e.host))
         .await
         .unwrap();
-    assert_eq!(e.db.get_layer(&digests[0]).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&digests[0]).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     assert!(e.db.get_layer(&digests[1]).await.is_err());
     assert!(e.service.get(&second.id).await.is_err());
     e.service
@@ -749,7 +764,10 @@ async fn test_an_image_with_one_shared_and_one_own_lazy_layer_is_completed() {
         .await
         .unwrap();
     assert!(e.service.get(&second.id).await.is_ok());
-    assert_eq!(e.db.get_layer(&digests[1]).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&digests[1]).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     assert_eq!(e.staged_leftovers(), 0);
 }
 
@@ -925,7 +943,10 @@ async fn test_a_layer_pulled_without_tls_verification_is_completed_the_same_way(
     assert!(!reach.tls_verify && !reach.creds && !reach.certs);
     service.complete_image(&reference).await.unwrap();
     assert!(service.get(&pulled.id).await.is_ok());
-    assert_eq!(e.db.get_layer(&digest).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&digest).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
 }
 
 /// A layer that is not marked as pulled without verification is verified:

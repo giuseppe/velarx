@@ -207,7 +207,7 @@ type LayerRecord (
 	size: int,
 	# `ready` for a layer of the store, `lazy` for one that is being pulled
 	# (`staging/lazy`): not kept in the database, whose layers are complete.
-	status: string,
+	status: LayerStatus,
 	created_at: string,
 	# Registry reference for on-demand fetching (e.g., "docker.io/library/nginx:latest")
 	registry_ref: ?string,
@@ -222,6 +222,14 @@ type LayerRecord (
 	# The threshold the EROFS image was made with: see
 	# `layers.inline` (0: none of its files is in the image).
 	inline: int
+)
+
+# Whether a layer is in the store or is being pulled.
+type LayerStatus (
+	# A layer of the store
+	ready,
+	# A layer that is being pulled (`staging/lazy`)
+	lazy
 )
 
 # A problem a check found with what a driver made of an image.

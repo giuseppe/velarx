@@ -308,7 +308,7 @@ async fn test_a_pull_gets_everything_from_the_registry_fetcher() {
         );
         assert!(e.reg.requests.load(Ordering::SeqCst) > 0);
         let layer = e.db.get_layer(&built.key()).await.unwrap();
-        assert_eq!(layer.status, "ready");
+        assert_eq!(layer.status, velarx_db::LayerStatus::Ready);
         // (a layer of a table of contents has no diff id of its own)
         assert_eq!(
             layer.diff_id.as_ref(),

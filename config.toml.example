@@ -173,7 +173,7 @@ fsverity_require = false
 # The EROFS images of the layers of the containers of root mounted by the
 # kernel: "auto" where it can (root, a kernel that mounts them, a complete
 # image whose owners the user namespace maps), or "off": the monitor serves
-# the same images by FUSE (as it does rootless)
+# the same images by FUSE (as it does rootless); any other text is an error
 composefs = "auto"
 # Garbage collection interval in seconds; skipped while a pull runs.  It
 # also removes the staging directories of pulls whose process is gone

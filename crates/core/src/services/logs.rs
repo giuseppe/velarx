@@ -23,12 +23,7 @@ pub struct LogEntry {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum LogStream {
-    Stdout,
-    Stderr,
-}
+pub use velarx_proto::workload::LogStream;
 
 /// What `logs` shows.
 #[derive(Debug, Clone, Default)]

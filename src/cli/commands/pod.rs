@@ -547,7 +547,7 @@ pub(super) fn run_pod_command(cmd: PodCommands, inv: &Invocation<'_>) -> anyhow:
             // stderr lines go to stderr, as podman's
             let mut show = |entry: &client::PodLogEntry| {
                 let line = cli::podlogs::line(&format, entry);
-                if entry.stream == "stderr" {
+                if entry.stream == velarx_proto::workload::LogStream::Stderr {
                     out.flush()?;
                     writeln!(err, "{line}")?;
                     err.flush()

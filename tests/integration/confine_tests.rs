@@ -42,7 +42,7 @@ async fn test_chunked_and_gzip_layers_through_workers() {
     assert!(!image.is_lazy);
     for l in [&gzip, &chunked] {
         let rec = e.db.get_layer(&l.key()).await.unwrap();
-        assert_eq!(rec.status, "ready");
+        assert_eq!(rec.status, velarx_db::LayerStatus::Ready);
         // (a layer of a table of contents has no diff id of its own)
         assert_eq!(
             rec.diff_id.as_ref(),

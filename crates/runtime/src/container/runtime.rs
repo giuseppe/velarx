@@ -170,9 +170,6 @@ pub struct ContainerConfig {
     #[serde(default)]
     pub groups_image_first: bool,
     pub userns_mode: UsernsMode,
-    /// The user namespace as requested (`auto`, `keep-id`, `container:web`...)
-    #[serde(default)]
-    pub userns: String,
     /// The namespace to join, for `container:ID` and `ns:PATH`
     #[serde(default)]
     pub userns_path: Option<String>,
@@ -235,7 +232,7 @@ pub struct ContainerConfig {
     /// `NOTIFY_SOCKET` of the monitor's own environment, never a path that a
     /// request names.
     #[serde(default)]
-    pub sdnotify: String,
+    pub sdnotify: crate::monitor::notify::SdNotify,
     /// `--cgroups`: enabled (or empty), disabled, no-conmon or split
     #[serde(default)]
     pub cgroups: CgroupsMode,
@@ -1861,6 +1858,44 @@ fn masked_and_readonly_paths(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A config stored before `userns` (the text as requested, which
+    /// `userns_mode` says in full) went still loads.
+    #[test]
+    fn a_stored_config_with_the_old_userns_text_loads() {
+        let mut v = serde_json::to_value(ContainerConfig::default()).unwrap();
+        assert!(v.get("userns").is_none());
+        v["userns"] = "keep-id".into();
+        let c: ContainerConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(c.userns_mode, UsernsMode::Host);
+    }
+
+    /// The text of the mode is what it was; the empty text of a config
+    /// stored with the default is `ignore`; an unknown one is an error.
+    #[test]
+    fn the_sdnotify_mode_keeps_its_text() {
+        use crate::monitor::notify::SdNotify;
+        for (text, mode) in [
+            ("ignore", SdNotify::Ignore),
+            ("container", SdNotify::Container),
+            ("conmon", SdNotify::Conmon),
+            ("healthy", SdNotify::Healthy),
+        ] {
+            let mut v = serde_json::to_value(ContainerConfig::default()).unwrap();
+            v["sdnotify"] = text.into();
+            let c: ContainerConfig = serde_json::from_value(v).unwrap();
+            assert_eq!(c.sdnotify, mode);
+            assert_eq!(serde_json::to_value(c.sdnotify).unwrap(), text);
+        }
+        let mut v = serde_json::to_value(ContainerConfig::default()).unwrap();
+        v["sdnotify"] = "".into();
+        let c: ContainerConfig = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(c.sdnotify, SdNotify::Ignore);
+        v["sdnotify"] = "always".into();
+        assert!(serde_json::from_value::<ContainerConfig>(v).is_err());
+    }
+
     #[test]
     fn the_user_of_a_spec_is_read_from_the_spec() {
         let spec = serde_json::json!({"process": {"user":
@@ -1877,8 +1912,6 @@ mod tests {
         assert_eq!(SpecUser::of_spec(&plain).unwrap().additional_gids.len(), 0);
         assert_eq!(SpecUser::of_spec(&serde_json::json!({})), None);
     }
-
-    use super::*;
 
     /// A container needs those it requires and those whose namespaces it
     /// joins, not those whose it only shares by path or host.

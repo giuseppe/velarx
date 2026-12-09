@@ -32,7 +32,7 @@ async fn pulled_in(base: &std::path::Path) -> (Env, String) {
         Default::default(),
         Default::default(),
         None,
-        |service| service.with_composefs("auto"),
+        |service| service.with_composefs(velarx_config::ComposefsMode::Auto),
     )
     .await;
     let layer = build_chunked(&sample());
@@ -43,7 +43,9 @@ async fn pulled_in(base: &std::path::Path) -> (Env, String) {
 
 pub(crate) async fn composefs_env() -> Env {
     let mut e = env().await;
-    let service: ImageService = (*e.service).clone().with_composefs("auto");
+    let service: ImageService = (*e.service)
+        .clone()
+        .with_composefs(velarx_config::ComposefsMode::Auto);
     e.service = std::mem::ManuallyDrop::new(service);
     e
 }
@@ -71,7 +73,7 @@ fn requiring(e: &Env) -> CheckService {
         velarx_storage::VerityMode::Require,
     )
     .unwrap()
-    .with_composefs("auto");
+    .with_composefs(velarx_config::ComposefsMode::Auto);
     CheckService::new(e.db.clone(), Arc::new(images), e.staging.clone()).with_grace(Duration::ZERO)
 }
 

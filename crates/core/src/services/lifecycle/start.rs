@@ -491,14 +491,7 @@ impl ContainerService {
                 policy: config.restart_policy.clone(),
                 count: 0,
             },
-            sdnotify: crate::monitor::notify::SdNotify::parse(&config.sdnotify).ok_or_else(
-                || {
-                    ContainerError::InvalidArgument(format!(
-                        "the container has an invalid sdnotify mode `{}`",
-                        config.sdnotify
-                    ))
-                },
-            )?,
+            sdnotify: config.sdnotify,
             image,
             hold_ports: Vec::new(),
             settle: None,

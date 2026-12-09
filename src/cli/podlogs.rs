@@ -112,7 +112,7 @@ mod tests {
             container_index: index,
             containers,
             timestamp: "2026-10-18T10:27:43.517021Z".into(),
-            stream: "stdout".into(),
+            stream: velarx_proto::workload::LogStream::Stdout,
             message: "hello".into(),
         }
     }

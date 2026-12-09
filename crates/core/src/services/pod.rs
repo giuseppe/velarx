@@ -1561,7 +1561,7 @@ impl PodService {
                     container_index: index,
                     containers,
                     timestamp: entry.timestamp.clone().unwrap_or_default(),
-                    stream: format!("{:?}", entry.stream).to_lowercase(),
+                    stream: entry.stream,
                     message: entry.message.clone(),
                 });
             }

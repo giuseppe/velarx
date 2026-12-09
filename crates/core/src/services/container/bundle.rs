@@ -687,7 +687,7 @@ impl ContainerService {
         config: &ContainerConfig,
     ) -> ContainerResult<()> {
         use crate::container::selinux;
-        if config.sdnotify != "container" {
+        if config.sdnotify != crate::monitor::notify::SdNotify::Container {
             return Ok(());
         }
         let dir = self

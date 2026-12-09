@@ -358,7 +358,7 @@ async fn test_layer_operations() {
         diff_id: Some(digest_of(0xd)),
         other_diff_id: None,
         size: 512,
-        status: "complete".to_string(),
+        status: velarx_db::LayerStatus::Ready,
         created_at: "2024-01-01T00:00:00Z".to_string(),
         registry_ref: None,
         erofs: None,
@@ -465,7 +465,7 @@ async fn test_a_stored_layer_is_not_replaced() {
         diff_id: Some(digest_of(0xd)),
         other_diff_id: None,
         size,
-        status: "ready".to_string(),
+        status: velarx_db::LayerStatus::Ready,
         created_at: "2024-01-01T00:00:00Z".to_string(),
         registry_ref: None,
         erofs: None,
@@ -731,20 +731,21 @@ fn digest_of(n: u8) -> Digest {
 async fn test_a_layer_is_found_by_its_key_only() {
     let db = Database::open_in_memory().await.unwrap();
     let blob = digest_of(1);
-    let record = |key: LayerKey, status: &str, diff_id: Option<Digest>| LayerRecord {
-        stream_size: Some(0),
-        inline: 0,
-        key,
-        blob: Some(blob),
-        diff_id,
-        other_diff_id: None,
-        size: 1,
-        status: status.into(),
-        created_at: "now".into(),
-        registry_ref: None,
-        erofs: None,
-        owners: None,
-    };
+    let record =
+        |key: LayerKey, status: velarx_db::LayerStatus, diff_id: Option<Digest>| LayerRecord {
+            stream_size: Some(0),
+            inline: 0,
+            key,
+            blob: Some(blob),
+            diff_id,
+            other_diff_id: None,
+            size: 1,
+            status,
+            created_at: "now".into(),
+            registry_ref: None,
+            erofs: None,
+            owners: None,
+        };
     let checked = |r: LayerRecord, blob_checked: bool| velarx_db::PullCommit {
         layers: vec![velarx_db::LayerCommit {
             record: r,
@@ -776,25 +777,33 @@ async fn test_a_layer_is_found_by_its_key_only() {
     // a layer of a table of contents is verified by its table: no diff id is
     // fine for it, and it is refused for a layer of a blob (nothing proved it)
     assert!(db
-        .commit_pull(commit(record(toc, "ready", None)))
+        .commit_pull(commit(record(toc, velarx_db::LayerStatus::Ready, None)))
         .await
         .is_ok());
     assert!(db
-        .commit_pull(commit(record(whole, "ready", None)))
+        .commit_pull(commit(record(whole, velarx_db::LayerStatus::Ready, None)))
         .await
         .is_err());
-    db.commit_pull(commit(record(toc, "ready", Some(digest_of(0xd)))))
-        .await
-        .unwrap();
+    db.commit_pull(commit(record(
+        toc,
+        velarx_db::LayerStatus::Ready,
+        Some(digest_of(0xd)),
+    )))
+    .await
+    .unwrap();
     assert_eq!(db.get_layer(&toc).await.unwrap().blob, Some(blob));
     // the blob is not the layer of its TOC, nor the TOC digest a blob
     assert!(db.get_layer(&whole).await.is_err());
     assert!(db.get_layer(&LayerKey::Whole(digest_of(2))).await.is_err());
     assert!(db.get_layer(&LayerKey::Toc(blob)).await.is_err());
     // both views of one blob are two layers
-    db.commit_pull(commit(record(whole, "ready", Some(digest_of(0xd)))))
-        .await
-        .unwrap();
+    db.commit_pull(commit(record(
+        whole,
+        velarx_db::LayerStatus::Ready,
+        Some(digest_of(0xd)),
+    )))
+    .await
+    .unwrap();
     let mut keys = db.layer_digests().await.unwrap();
     keys.sort();
     assert_eq!(keys, [whole, toc]);
@@ -803,12 +812,19 @@ async fn test_a_layer_is_found_by_its_key_only() {
     // have for a diff id) is not proof against another diff id, and gives
     // way to the layer of the blob hashed; that one does not
     assert!(db
-        .commit_pull(commit(record(whole, "ready", Some(digest_of(0xe)))))
+        .commit_pull(commit(record(
+            whole,
+            velarx_db::LayerStatus::Ready,
+            Some(digest_of(0xe))
+        )))
         .await
         .is_err());
-    db.commit_pull(checked(record(whole, "ready", Some(digest_of(0xe))), true))
-        .await
-        .unwrap();
+    db.commit_pull(checked(
+        record(whole, velarx_db::LayerStatus::Ready, Some(digest_of(0xe))),
+        true,
+    ))
+    .await
+    .unwrap();
     assert_eq!(
         db.get_layer(&whole).await.unwrap().diff_id.as_ref(),
         Some(&digest_of(0xe))
@@ -816,7 +832,7 @@ async fn test_a_layer_is_found_by_its_key_only() {
     for blob_checked in [false, true] {
         assert!(db
             .commit_pull(checked(
-                record(whole, "ready", Some(digest_of(0xd))),
+                record(whole, velarx_db::LayerStatus::Ready, Some(digest_of(0xd))),
                 blob_checked
             ))
             .await
@@ -829,14 +845,21 @@ async fn test_a_layer_is_found_by_its_key_only() {
     // that did not hash it proves nothing of the row's tar
     let sha512 = velarx_types::digest::Digest::of(velarx_types::digest::Algorithm::Sha512, b"tar");
     let e = db
-        .commit_pull(commit(record(whole, "ready", Some(sha512))))
+        .commit_pull(commit(record(
+            whole,
+            velarx_db::LayerStatus::Ready,
+            Some(sha512),
+        )))
         .await
         .unwrap_err()
         .to_string();
     assert!(e.contains("nothing proves that the tar of"), "{e}");
-    db.commit_pull(checked(record(whole, "ready", Some(sha512)), true))
-        .await
-        .unwrap();
+    db.commit_pull(checked(
+        record(whole, velarx_db::LayerStatus::Ready, Some(sha512)),
+        true,
+    ))
+    .await
+    .unwrap();
     let l = db.get_layer(&whole).await.unwrap();
     assert_eq!(
         (l.diff_id, l.other_diff_id),
@@ -849,13 +872,19 @@ async fn test_a_layer_is_found_by_its_key_only() {
     );
     // both stay; another sha512 is another tar
     for d in [digest_of(0xe), sha512] {
-        db.commit_pull(checked(record(whole, "ready", Some(d)), true))
-            .await
-            .unwrap();
+        db.commit_pull(checked(
+            record(whole, velarx_db::LayerStatus::Ready, Some(d)),
+            true,
+        ))
+        .await
+        .unwrap();
     }
     let other512 = velarx_types::digest::Digest::of(velarx_types::digest::Algorithm::Sha512, b"x");
     assert!(db
-        .commit_pull(checked(record(whole, "ready", Some(other512)), true))
+        .commit_pull(checked(
+            record(whole, velarx_db::LayerStatus::Ready, Some(other512)),
+            true
+        ))
         .await
         .is_err());
     let l = db.get_layer(&whole).await.unwrap();
@@ -866,7 +895,7 @@ async fn test_a_layer_is_found_by_its_key_only() {
 
     // the layer of a TOC that another blob names, pulled from another
     // registry: the lazy fetches ask that registry for that blob
-    let mut other = record(toc, "ready", Some(digest_of(0xd)));
+    let mut other = record(toc, velarx_db::LayerStatus::Ready, Some(digest_of(0xd)));
     (other.blob, other.size, other.registry_ref) =
         (Some(digest_of(7)), 2, Some("example.com/other:1".into()));
     db.commit_pull(commit(other)).await.unwrap();
@@ -876,9 +905,13 @@ async fn test_a_layer_is_found_by_its_key_only() {
         (Some(digest_of(7)), 2, Some("example.com/other:1"))
     );
     // (a layer recorded without its registry keeps the one it had)
-    db.commit_pull(commit(record(toc, "ready", Some(digest_of(0xd)))))
-        .await
-        .unwrap();
+    db.commit_pull(commit(record(
+        toc,
+        velarx_db::LayerStatus::Ready,
+        Some(digest_of(0xd)),
+    )))
+    .await
+    .unwrap();
     assert_eq!(db.get_layer(&toc).await.unwrap().blob, Some(digest_of(7)));
 }
 

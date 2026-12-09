@@ -124,7 +124,7 @@ async fn stream_of(
 
 async fn assert_stored_without_tar_split(e: &Env, key: &velarx_db::LayerKey, lazy: bool) {
     let record = e.db.get_layer(key).await.unwrap();
-    assert_eq!(record.status, "ready", "lazy: {lazy}");
+    assert_eq!(record.status, velarx_db::LayerStatus::Ready, "lazy: {lazy}");
     let toc = stored_toc(&e.db, key).await;
     assert!(toc.is_canonical() && toc.tar_split_digest.is_none());
     assert_eq!(

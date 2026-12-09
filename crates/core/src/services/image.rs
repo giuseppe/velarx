@@ -185,7 +185,7 @@ struct ComposefsKind {
     options: ComposefsOptions,
     /// `[storage] composefs`, once read: the options are found out for it
     /// (`ComposefsOptions::for_mode`) when it or the image server is set.
-    mode: Option<String>,
+    mode: Option<velarx_config::ComposefsMode>,
 }
 
 #[derive(Clone)]
@@ -505,9 +505,9 @@ impl ImageService {
 
     /// Make the root file systems of root containers composefs images
     /// where this process can (`[storage] composefs`: "auto" or "off").
-    pub fn with_composefs(mut self, mode: &str) -> Self {
+    pub fn with_composefs(mut self, mode: velarx_config::ComposefsMode) -> Self {
         if let Some(composefs) = self.composefs.as_mut() {
-            composefs.mode = Some(mode.to_string());
+            composefs.mode = Some(mode);
         }
         self.remake_composefs();
         self
@@ -539,7 +539,7 @@ impl ImageService {
             mode: Some(mode),
         }) = self.composefs.as_mut()
         {
-            *options = ComposefsOptions::for_mode(mode, options.server.clone(), pool.root());
+            *options = ComposefsOptions::for_mode(*mode, options.server.clone(), pool.root());
         }
         self.remake_storage();
     }

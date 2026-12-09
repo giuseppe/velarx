@@ -71,7 +71,7 @@ fn factory() -> Factory {
                 // the driver as configured (`[storage] composefs = auto`):
                 // the kernel mounts where this process may
                 kernel: Some(make(ComposefsOptions::for_mode(
-                    "auto",
+                    velarx_config::ComposefsMode::Auto,
                     server(&dir),
                     cfs::root_of(store.root()),
                 ))),

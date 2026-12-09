@@ -7,7 +7,7 @@ use crate::storage_driver::DriverResult;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::info;
-use velarx_config::ComposefsDigests;
+use velarx_config::{ComposefsDigests, ComposefsMode};
 use velarx_fuse::composefs::{self as cfs};
 
 /// What the configuration says of the driver (`[storage] composefs` and
@@ -72,12 +72,12 @@ impl ComposefsOptions {
         }
     }
 
-    /// The options of `[storage] composefs = mode` ("auto" or "off"), with
+    /// The options of `[storage] composefs = mode` (auto or off), with
     /// what the host allows; says in the log what the root file systems of
     /// containers will be.  `root` is the directory of the store: whether the
     /// kernel mounts an EROFS image from a file depends on the file system
     /// the images are on (`file_backed_erofs`).
-    pub fn for_mode(mode: &str, server: ImageServer, root: &Path) -> Self {
+    pub fn for_mode(mode: ComposefsMode, server: ImageServer, root: &Path) -> Self {
         let enabled = availability(mode);
         let native = enabled
             .clone()
@@ -143,7 +143,11 @@ mod tests {
         let off = ComposefsDriver {
             options: ComposefsOptions {
                 digests: ComposefsDigests::Require,
-                ..ComposefsOptions::for_mode("off", server.clone(), cfs::root_of(d.store.root()))
+                ..ComposefsOptions::for_mode(
+                    ComposefsMode::Off,
+                    server.clone(),
+                    cfs::root_of(d.store.root()),
+                )
             },
             ..d
         };
@@ -159,15 +163,14 @@ mod tests {
         );
         assert_eq!(status[2], ("composefs digests".into(), "require".into()));
         assert_eq!(
-            ComposefsOptions::for_mode("auto", server.clone(), cfs::root_of(off.store.root()))
-                .enabled,
+            ComposefsOptions::for_mode(
+                ComposefsMode::Auto,
+                server.clone(),
+                cfs::root_of(off.store.root())
+            )
+            .enabled,
             Ok(()),
             "auto is available"
-        );
-        assert!(
-            ComposefsOptions::for_mode("maybe", server, cfs::root_of(off.store.root()))
-                .enabled
-                .is_err()
         );
     }
 }

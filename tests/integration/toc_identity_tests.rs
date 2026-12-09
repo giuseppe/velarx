@@ -91,14 +91,14 @@ async fn test_a_lazy_chunked_layer_is_its_toc_until_and_after_its_completion() {
     // (staged: the store has no layer of it)
     assert!(e.db.get_layer(&toc).await.is_err());
     let record = e.area().layer(&toc).unwrap().unwrap().record();
-    assert_eq!(record.status, "lazy");
+    assert_eq!(record.status, velarx_db::LayerStatus::Lazy);
     assert_eq!(record.diff_id, None, "a claim is recorded as proven");
     assert_eq!(record.blob, Some(sha(&layer.blob)));
     assert!(e.db.get_layer(&layer.whole()).await.is_err());
 
     e.service.complete_image(&pulled.id).await.unwrap();
     let record = e.db.get_layer(&toc).await.unwrap();
-    assert_eq!(record.status, "ready");
+    assert_eq!(record.status, velarx_db::LayerStatus::Ready);
     // (verified by its table of contents: no diff id claimed)
     assert_eq!(record.diff_id.as_ref(), None);
     assert_eq!(keys_of(&e, &pulled.id).await, [toc]);
@@ -126,7 +126,7 @@ async fn test_a_chunked_layer_that_cannot_be_ranged_is_still_the_layer_of_its_ta
             }
             assert_eq!(keys_of(&e, &pulled.id).await, [layer.key()]);
             let record = e.db.get_layer(&layer.key()).await.unwrap();
-            assert_eq!(record.status, "ready");
+            assert_eq!(record.status, velarx_db::LayerStatus::Ready);
             assert!(e.db.get_layer(&layer.whole()).await.is_err());
             assert!(e.store.contains(&vid(b"hello\n")));
         }
@@ -220,7 +220,10 @@ async fn test_the_layer_of_a_toc_and_the_layer_of_a_blob_are_never_one_for_the_o
     // two layers for one diff id, each of the route that verified it
     assert!(e.db.get_layer(&chunked.key()).await.is_err());
     assert!(e.area().layer(&chunked.key()).unwrap().is_some());
-    assert_eq!(e.db.get_layer(&gzip.whole()).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&gzip.whole()).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     assert!(e.service.get(&second.id).await.is_err(), "being pulled");
 }
 
@@ -617,7 +620,7 @@ async fn test_lazy_and_eager_pulls_of_one_image_make_one_layer() {
     // whatever came last, a completion proves it
     e.service.complete_image(&lazy.id).await.unwrap();
     let record = e.db.get_layer(&layer.key()).await.unwrap();
-    assert_eq!(record.status, "ready");
+    assert_eq!(record.status, velarx_db::LayerStatus::Ready);
     assert_eq!(
         record.diff_id, None,
         "verified by its table, like a lazy layer"

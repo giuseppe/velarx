@@ -32,6 +32,27 @@ impl DbError {
             _ => false,
         }
     }
+
+    /// Whether the shape of the database is not the one this build reads: a
+    /// statement names a column or a table that the file lacks, because
+    /// another build made it (the schema is edited in place, with no version
+    /// to tell).  SQLite gives these the generic code of a failed statement
+    /// and says which one only in its message, so the message is what is
+    /// read, here and nowhere else.
+    pub fn is_other_build(&self) -> bool {
+        #[cfg(feature = "sqlite")]
+        if let Self::Sqlite(tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(
+            _,
+            Some(message),
+        ))) = self
+        {
+            // (an INSERT or UPDATE says it as "table t has no column named c")
+            return message.starts_with("no such column")
+                || message.starts_with("no such table")
+                || message.contains(" has no column named ");
+        }
+        false
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -72,5 +93,28 @@ mod tests {
         let text = DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(busy)).to_string();
         assert!(!text.contains("database is locked"), "{text}");
         assert!(text.contains("locked by another command"), "{text}");
+    }
+
+    /// A statement that names what the file lacks is of another build;
+    /// the other failures are not.
+    #[test]
+    fn a_missing_column_or_table_is_another_build() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute("CREATE TABLE t (a INTEGER)", []).unwrap();
+        let err = |sql: &str| {
+            DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(
+                db.execute(sql, []).unwrap_err(),
+            ))
+        };
+        assert!(err("SELECT b FROM t").is_other_build());
+        assert!(err("SELECT a FROM u").is_other_build());
+        assert!(err("INSERT INTO t (zz) VALUES (1)").is_other_build());
+        assert!(!err("SELECT FROM").is_other_build());
+        assert!(!DbError::NotFound("x".into()).is_other_build());
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("database is locked".into()),
+        );
+        assert!(!DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(busy)).is_other_build());
     }
 }

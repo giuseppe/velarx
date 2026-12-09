@@ -1056,7 +1056,6 @@ impl ContainerService {
             groups_strict: req.groups_strict,
             groups_image_first: req.groups_image_first,
             userns_mode,
-            userns: userns.mode.clone(),
             userns_path,
             uid_mappings: uid_mappings.clone(),
             gid_mappings: gid_mappings.clone(),
@@ -1093,7 +1092,7 @@ impl ContainerService {
                     max_retries: r.maximum_retry_count,
                 }
             }),
-            sdnotify: req.sdnotify.clone(),
+            sdnotify,
             cgroups: req.cgroups,
             cgroup_mode: req.cgroup_mode,
             no_monitor: req.no_monitor,

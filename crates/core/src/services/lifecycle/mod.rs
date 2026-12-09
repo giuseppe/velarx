@@ -337,7 +337,7 @@ pub fn stop_settings(config: &ContainerConfig) -> (i32, u32) {
 /// mode sends to: its own process label.
 fn notify_label(config: &ContainerConfig) -> Option<String> {
     use crate::container::selinux;
-    if config.sdnotify != "container" {
+    if config.sdnotify != crate::monitor::notify::SdNotify::Container {
         return None;
     }
     let s = config.selinux.as_ref().filter(|_| selinux::enabled())?;

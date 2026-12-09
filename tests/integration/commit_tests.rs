@@ -180,7 +180,7 @@ async fn test_commit_adds_a_verified_layer_on_top_of_the_parent() {
         e.db.get_layer(&stored_key(&e.db, &top.digest).await)
             .await
             .unwrap();
-    assert_eq!(rec.status, "ready");
+    assert_eq!(rec.status, velarx_db::LayerStatus::Ready);
     let tar = layer_tar(&e, &top.digest).await;
     assert_eq!(
         rec.diff_id.as_ref(),
@@ -1037,7 +1037,7 @@ async fn test_a_layer_built_here_is_a_version_2_layer_to_every_reader() {
         }
         let key = velarx_db::LayerKey::expected(layer);
         let record = other.db.get_layer(&key).await.unwrap();
-        assert_eq!(record.status, "ready", "lazy: {lazy}");
+        assert_eq!(record.status, velarx_db::LayerStatus::Ready, "lazy: {lazy}");
         let stored = stored_toc(&other.db, &key).await;
         assert!(stored.is_canonical());
         let rows = other.db.get_layer_tarsplit(&key).await.unwrap();

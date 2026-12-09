@@ -92,7 +92,7 @@ pub(super) async fn resolve_image(state: &AppState, name: &str) -> ApiResult<Ima
 /// of its layers so), as recorded at the pull: every row of a layer has it.
 /// A layer of a pull in progress has no tar yet: the size of its blob.
 pub(super) fn layer_size(layer: &velarx_db::LayerRecord) -> ApiResult<i64> {
-    if layer.status == "lazy" {
+    if layer.status == velarx_db::LayerStatus::Lazy {
         return Ok(layer.size);
     }
     layer
@@ -883,7 +883,7 @@ mod tests {
             diff_id: Some(digest_of(4)),
             other_diff_id: None,
             size: 8_000_000,
-            status: "ready".into(),
+            status: velarx_db::LayerStatus::Ready,
             created_at: "2024-01-01T00:00:00Z".into(),
             registry_ref: None,
             erofs: None,
@@ -918,7 +918,7 @@ mod tests {
         assert!(db.insert_layer(&layer).await.is_err());
         assert!(layer_size(&layer).is_err());
         // (a layer of a pull in progress: the size of its blob)
-        layer.status = "lazy".into();
+        layer.status = velarx_db::LayerStatus::Lazy;
         assert_eq!(layer_size(&layer).unwrap(), layer.size);
     }
 

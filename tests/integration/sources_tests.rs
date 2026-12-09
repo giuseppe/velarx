@@ -49,7 +49,10 @@ async fn test_chunks_come_from_a_source() {
     assert!(source.fetched.load(Ordering::SeqCst) > 0);
     assert!(result.stats.from("source0").0 > 0);
     assert_eq!(e.reg.ranged.load(Ordering::SeqCst), 1);
-    assert_eq!(e.db.get_layer(&layer.key()).await.unwrap().status, "ready");
+    assert_eq!(
+        e.db.get_layer(&layer.key()).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     assert!(e.store.contains(&vid(b"hello\n")));
 }
 
@@ -125,7 +128,7 @@ async fn test_the_registry_is_a_source_only_when_it_is_listed() {
             .await
             .unwrap()
             .status,
-        "ready"
+        velarx_db::LayerStatus::Ready
     );
 }
 
@@ -314,7 +317,7 @@ async fn test_a_file_the_store_gets_during_a_completion_is_taken() {
         let key = stored_key(&e.db, &sha(&layer.blob)).await;
         assert_eq!(
             e.db.get_layer(&key).await.unwrap().status,
-            "ready",
+            velarx_db::LayerStatus::Ready,
             "meanwhile {meanwhile}"
         );
         assert!(e.store.contains(&vid(&sample_big())));
@@ -405,7 +408,10 @@ mod dir_source {
         let stats = e.service.complete_image(&result.id).await.unwrap();
         assert!(stats.from("cache").0 > 0, "{stats:?}");
         let key = stored_key(&e.db, &sha(&layer.blob)).await;
-        assert_eq!(e.db.get_layer(&key).await.unwrap().status, "ready");
+        assert_eq!(
+            e.db.get_layer(&key).await.unwrap().status,
+            velarx_db::LayerStatus::Ready
+        );
     }
 }
 
@@ -466,7 +472,7 @@ async fn test_a_gzip_layer_comes_from_its_index_and_its_files() {
         "the registry was not asked for the layer"
     );
     let rec = e.db.get_layer(&layer.key()).await.unwrap();
-    assert_eq!(rec.status, "ready");
+    assert_eq!(rec.status, velarx_db::LayerStatus::Ready);
     assert_eq!(rec.diff_id.as_ref(), Some(&layer.diff_id));
     assert!(e.store.contains(&vid(&sample_big())));
     assert!(e
@@ -729,7 +735,7 @@ async fn test_a_pull_uses_the_files_of_a_read_only_store() {
             e.db.get_layer(&stored_key(&e.db, &sha(&layer.blob)).await)
                 .await
                 .unwrap();
-        assert_eq!(record.status, "ready", "{media}");
+        assert_eq!(record.status, velarx_db::LayerStatus::Ready, "{media}");
         if media == GZIP {
             assert_eq!(record.diff_id.as_ref(), Some(&layer.diff_id));
         }

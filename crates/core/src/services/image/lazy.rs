@@ -1719,7 +1719,7 @@ mod tests {
                     diff_id: Some(sha("diff")),
                     other_diff_id: None,
                     size: 1,
-                    status: "ready".into(),
+                    status: velarx_db::LayerStatus::Ready,
                     created_at: "2026-01-01T00:00:00Z".into(),
                     registry_ref: None,
                     erofs: None,

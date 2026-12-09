@@ -1218,7 +1218,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             config.server.state_dir.clone(),
             config.clone(),
         )
-        .with_composefs(&config.storage.composefs)
+        .with_composefs(config.storage.composefs)
         .with_store_options(config.composefs_options()?),
     };
     let mut image_service = image_service

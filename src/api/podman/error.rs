@@ -181,13 +181,12 @@ impl ApiError {
         if e.is_not_found() {
             return Self::not_found(format!("{op}: {e}"));
         }
-        let text = e.to_string();
-        if text.contains("no such column") || text.contains("no such table") {
+        if e.is_other_build() {
             Self::internal(format!(
-                "{op}: {text}: the store was made by another build: remove it"
+                "{op}: {e}: the store was made by another build: remove it"
             ))
         } else {
-            Self::internal(format!("{op}: {text}"))
+            Self::internal(format!("{op}: {e}"))
         }
     }
 

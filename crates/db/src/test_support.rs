@@ -28,7 +28,7 @@ pub(crate) fn layer_commit(key: LayerKey, toc: Digest, tarsplit: Option<Digest>)
             diff_id: Some(Digest::of(Algorithm::Sha256, b"diff")),
             other_diff_id: None,
             size: 1,
-            status: "ready".into(),
+            status: crate::LayerStatus::Ready,
             created_at: "2026-01-01T00:00:00Z".into(),
             registry_ref: Some("example.com/image:1".into()),
             erofs: None,

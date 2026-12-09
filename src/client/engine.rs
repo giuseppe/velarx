@@ -22,9 +22,9 @@ use velarx_proto::lazy::LazyPolicy;
 use velarx_proto::pod::{PodAction, PodSpec};
 use velarx_proto::workload::{
     ArtifactListed, ArtifactRecord, Committed, ContainerListed, ContainerRecord, ExecSpec,
-    ImageHistoryEntry, ImageRecord, ImageRemoved, ImagesRemoved, LogStream, ManifestRemoved,
-    NetworkRecord, NetworkSpec, PodListed, PodLogLine, PodLogListed, PodRecord, PrunedImage,
-    PushedImage, SecretRecord, StatsListed, TransferStats, VolumeRecord, VolumeSpec,
+    ImageHistoryEntry, ImageRecord, ImageRemoved, ImagesRemoved, ManifestRemoved, NetworkRecord,
+    NetworkSpec, PodListed, PodLogLine, PodLogListed, PodRecord, PrunedImage, PushedImage,
+    SecretRecord, StatsListed, TransferStats, VolumeRecord, VolumeSpec,
 };
 use velarx_proto::workload::{
     EventListed, ImageHistoryListed, ImageListed, ImagePruneListed, NetworkListed, Pulled,
@@ -682,11 +682,7 @@ fn pod_log_entry(l: PodLogLine) -> PodLogEntry {
         container_index: usize::try_from(l.container_index).unwrap_or(0),
         containers: usize::try_from(l.containers).unwrap_or(0),
         timestamp: velarx_wire::monitor::logfmt::format_rfc3339_ns(l.time_ns),
-        stream: match l.stream {
-            LogStream::Stdout => "stdout",
-            LogStream::Stderr => "stderr",
-        }
-        .to_string(),
+        stream: l.stream,
         message: l.message,
     }
 }

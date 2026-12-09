@@ -480,7 +480,10 @@ async fn test_a_partial_pull_takes_its_chunks_from_a_peer() {
     assert!(result.stats.from("source0").0 > 0, "{:?}", result.stats);
     // (the table of contents came from A too: no range of the registry)
     assert_eq!(b.reg.ranged.load(Ordering::SeqCst), 0);
-    assert_eq!(b.db.get_layer(&layer.key()).await.unwrap().status, "ready");
+    assert_eq!(
+        b.db.get_layer(&layer.key()).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     assert!(b.store.contains(&vid(b"hello\n")));
     let stats = s.node_a.get_stats().await;
     assert!(stats.chunks_sent > 0);
@@ -561,7 +564,10 @@ async fn pulled_from_a(s: &Swarm, layer: &Built, size: usize) {
         result.stats
     );
     assert_eq!(b.reg.ranged.load(Ordering::SeqCst), 0);
-    assert_eq!(b.db.get_layer(&layer.key()).await.unwrap().status, "ready");
+    assert_eq!(
+        b.db.get_layer(&layer.key()).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
 }
 
 /// A has the file, but not by the chunks B's layer names (it cut the file
@@ -750,7 +756,7 @@ async fn test_a_gzip_layer_comes_from_a_peer() {
     );
     assert!(result.stats.from("source0").0 > 0, "{:?}", result.stats);
     let rec = b.db.get_layer(&layer.key()).await.unwrap();
-    assert_eq!(rec.status, "ready");
+    assert_eq!(rec.status, velarx_db::LayerStatus::Ready);
     assert_eq!(rec.diff_id.as_ref(), Some(&layer.diff_id));
     assert!(b.store.contains(&vid(b"hello\n")));
     drop(s);
@@ -865,7 +871,10 @@ async fn test_a_new_version_of_a_gzip_layer_takes_only_the_files_it_lacks() {
     );
     // (the file of v2 that v1 does not have)
     assert_eq!(result.stats.from("source0").1, 1, "{:?}", result.stats);
-    assert_eq!(b.db.get_layer(&v2.key()).await.unwrap().status, "ready");
+    assert_eq!(
+        b.db.get_layer(&v2.key()).await.unwrap().status,
+        velarx_db::LayerStatus::Ready
+    );
     drop(s);
 }
 

@@ -86,7 +86,7 @@ async fn a_file_an_image_holds_is_read_as_an_object_and_not_fetched() {
                 diff_id: Some(sha(b"diff")),
                 other_diff_id: None,
                 size: 1,
-                status: "ready".into(),
+                status: velarx_db::LayerStatus::Ready,
                 created_at: "2026-01-01T00:00:00Z".into(),
                 registry_ref: None,
                 erofs: Some("sha256:a".into()),

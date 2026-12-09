@@ -5,6 +5,7 @@ use super::{Error, Result};
 use crate::api::status::StatusCode;
 use crate::api::AppState;
 use velarx_core::services::PodError;
+use velarx_proto::workload::LogStream;
 use velarx_types::DbError;
 use velarx_wire::wire::PodLogEntry;
 
@@ -86,8 +87,8 @@ fn entry(e: &velarx_core::services::podlogs::Entry, containers: usize) -> PodLog
         containers,
         timestamp: velarx_wire::monitor::logfmt::format_rfc3339_ns(e.ts_ns),
         stream: match e.stream {
-            velarx_wire::monitor::logfmt::Stream::Stdout => "stdout".to_string(),
-            velarx_wire::monitor::logfmt::Stream::Stderr => "stderr".to_string(),
+            velarx_wire::monitor::logfmt::Stream::Stdout => LogStream::Stdout,
+            velarx_wire::monitor::logfmt::Stream::Stderr => LogStream::Stderr,
         },
         message: e.message.clone(),
     }

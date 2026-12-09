@@ -143,7 +143,7 @@ impl StoredLayer {
             velarx_types::DbError::NotFound(_) => lacks(&"the store has no such layer"),
             e => other(&e),
         })?;
-        if record.status != "ready" {
+        if record.status != velarx_db::LayerStatus::Ready {
             return Err(lacks(&format!("it is {}, not ready", record.status)));
         }
         let diff_id = alg

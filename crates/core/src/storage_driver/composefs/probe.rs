@@ -4,15 +4,15 @@
 
 use std::path::Path;
 use tracing::debug;
+use velarx_config::ComposefsMode;
 use velarx_fuse::composefs::{self as cfs};
 
 /// Whether the kernel may mount the images (`[storage] composefs`): else
 /// why not, and the image server serves them.
-pub(super) fn availability(mode: &str) -> Result<(), String> {
+pub(super) fn availability(mode: ComposefsMode) -> Result<(), String> {
     match mode {
-        "off" => Err("[storage] composefs is off".into()),
-        "auto" => Ok(()),
-        other => Err(format!("[storage] composefs is {other:?}, not auto or off")),
+        ComposefsMode::Off => Err("[storage] composefs is off".into()),
+        ComposefsMode::Auto => Ok(()),
     }
 }
 

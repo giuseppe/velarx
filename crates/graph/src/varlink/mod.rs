@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use velarx_db::{ImageRecord, LayerKey, LayerRecord};
+use velarx_db::{ImageRecord, LayerKey, LayerRecord, LayerStatus};
 use velarx_fuse::erofs_tree::Stubs;
 use velarx_fuse::plan::{MountFd, RootfsPlan, VerityDone};
 use velarx_proto::descriptors::Descriptors;

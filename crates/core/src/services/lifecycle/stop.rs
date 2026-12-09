@@ -29,11 +29,10 @@ pub enum MonitorStop {
 /// What a call of the core of a monitor found.
 enum Core<T> {
     Answered(T),
-    /// A monitor from before the core (its container is followed, and
-    /// stopped by the signal that stops its unit).
-    Old,
-    /// No monitor answers.
-    Gone,
+    /// No monitor answers: none runs, or the one that runs is of another
+    /// build (it kept running across a restart of the engine; its core
+    /// protocol is not ours).
+    Unreachable,
     /// The monitor refused (an error of the interface).
     Refused(io::Error),
 }
@@ -279,16 +278,17 @@ impl ContainerService {
             .map_err(|e| io_error(io::Error::other(e)))?
         {
             Ok(v) => Ok(Core::Answered(v)),
+            // (a monitor of another build, or one that ended as it was
+            // asked: its connection closes)
             Err(e)
-                if matches!(
-                    client::monitor_error(&e),
-                    Some(client::MonitorError::Version { .. })
-                ) =>
+                if no_monitor(&e)
+                    || matches!(
+                        client::monitor_error(&e),
+                        Some(client::MonitorError::Version { .. })
+                    ) =>
             {
-                Ok(Core::Old)
+                Ok(Core::Unreachable)
             }
-            // (a monitor that ended as it was asked: its connection closes)
-            Err(e) if no_monitor(&e) => Ok(Core::Gone),
             Err(e) if client::monitor_error(&e).is_some() => Ok(Core::Refused(e)),
             Err(e) => Err(io_error(e)),
         }
@@ -354,12 +354,12 @@ impl ContainerService {
                 Ok(MonitorStop::Nothing)
             }
             Core::Refused(e) => Err(io_error(io::Error::other(e))),
-            // A monitor from before the core, or none while the container
-            // runs (it was killed): the dead-or-old-monitor path.  The
-            // container is signalled through its runtime and followed to its
-            // end (a monitor from before the core ends with it, as it
-            // always did; one that is gone left its exit for `reconcile`).
-            Core::Old | Core::Gone if container.state == RecordState::Running => {
+            // A monitor of another build, or none while the container runs
+            // (it was killed): the container is signalled through its
+            // runtime and followed to its end (a monitor of another build
+            // ends with it; one that is gone left its exit for
+            // `reconcile`).
+            Core::Unreachable if container.state == RecordState::Running => {
                 // A monitor of another version: what stops its unit stops
                 // the container on purpose (no restart).
                 let pid_dir = dir.clone();
@@ -391,7 +391,7 @@ impl ContainerService {
                 Ok(MonitorStop::Ended { killed: !stopped })
             }
             // (nothing runs: the exit was recorded by what the monitor left)
-            Core::Old | Core::Gone => Ok(MonitorStop::Nothing),
+            Core::Unreachable => Ok(MonitorStop::Nothing),
         }
     }
 
@@ -448,9 +448,8 @@ impl ContainerService {
                 Err(ContainerError::NotRunning(container.id.clone()))
             }
             Core::Refused(e) => Err(io_error(e)),
-            // A monitor from before the core, or none: through the runtime
-            // (the dead-or-old-monitor path).
-            Core::Old | Core::Gone => {
+            // A monitor of another build, or none: through the runtime.
+            Core::Unreachable => {
                 self.runtime_for_record(container)?
                     .kill_signal(&container.id, sig)
                     .await?;

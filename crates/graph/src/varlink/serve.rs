@@ -278,7 +278,7 @@ mod service {
         /// connects.
         #[zlink(
             interface = "org.velarx.Storage",
-            types = [Capabilities, MountCaps, VerityEnforcement, IdmapWay, LayerArtifact, NewLayer, Artifact, LayerRef, ImageRecord, LayerRecord, Problem, ProblemKind, Leftover, Gone, FileSize, FileCheck, FileFinding, Enabled, Mountable, Keep, Amount, Container, Owner, Ids, IdMapping, WritableOptions, MountAsk, Plan, Planning, IdmapDone, LabelDone, Enforced, Followed, Layer, Layers, Tree, Pair, FailureKind, Refused, Failure, Remedy]
+            types = [Capabilities, MountCaps, VerityEnforcement, IdmapWay, LayerArtifact, NewLayer, Artifact, LayerRef, ImageRecord, LayerRecord, LayerStatus, Problem, ProblemKind, Leftover, Gone, FileSize, FileCheck, FileFinding, Enabled, Mountable, Keep, Amount, Container, Owner, Ids, IdMapping, WritableOptions, MountAsk, Plan, Planning, IdmapDone, LabelDone, Enforced, Followed, Layer, Layers, Tree, Pair, FailureKind, Refused, Failure, Remedy]
         )]
         pub async fn get_info(&self) -> Info {
             let driver = &self.shared.driver;

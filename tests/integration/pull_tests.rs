@@ -19,7 +19,7 @@ async fn test_chunked_layer_is_pulled_by_ranges_and_bound_to_the_diff_id() {
     assert_eq!(result.stats.layers.len(), 1);
 
     let rec = e.db.get_layer(&layer.key()).await.unwrap();
-    assert_eq!(rec.status, "ready");
+    assert_eq!(rec.status, velarx_db::LayerStatus::Ready);
     // (a layer of a table of contents is verified by its table: no diff id
     // until a recreation of its stream checks one)
     assert_eq!(rec.diff_id, None);
@@ -757,7 +757,7 @@ async fn test_the_metadata_of_a_lazy_layer_is_not_fetched_again() {
     e.reg.range_log.lock().unwrap().clear();
     e.pull().await.unwrap();
     let rec = e.db.get_layer(&layer.key()).await.unwrap();
-    assert_eq!(rec.status, "ready");
+    assert_eq!(rec.status, velarx_db::LayerStatus::Ready);
     for r in e.reg.range_log.lock().unwrap().iter() {
         for (a, b) in parse_ranges(r, usize::MAX).unwrap() {
             assert!(
@@ -1999,7 +1999,7 @@ async fn test_a_layer_of_a_table_with_another_diff_id_is_recorded_with_none() {
     e.publish(&[&layer], &[ZSTD]);
     e.pull().await.unwrap();
     let rec = e.db.get_layer(&layer.key()).await.unwrap();
-    assert_eq!(rec.status, "ready");
+    assert_eq!(rec.status, velarx_db::LayerStatus::Ready);
     assert_eq!(rec.diff_id, None);
     assert!(e.store.contains(&vid(b"hello\n")));
 }

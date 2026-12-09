@@ -479,6 +479,35 @@ pub struct ImageTag {
     pub image_id: String,
 }
 
+/// Whether a layer is in the store or is being pulled.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, zlink::introspect::CustomType,
+)]
+#[serde(rename_all = "snake_case")]
+#[zlink(rename_all = "snake_case")]
+pub enum LayerStatus {
+    /// A layer of the store
+    Ready,
+    /// A layer that is being pulled (`staging/lazy`)
+    Lazy,
+}
+
+impl LayerStatus {
+    /// The text it has on the interface.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Lazy => "lazy",
+        }
+    }
+}
+
+impl std::fmt::Display for LayerStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, zlink::introspect::CustomType)]
 pub struct LayerRecord {
     /// What the layer is known by: what verified it.
@@ -495,7 +524,7 @@ pub struct LayerRecord {
     pub size: i64,
     /// `ready` for a layer of the store, `lazy` for one that is being pulled
     /// (`staging/lazy`): not kept in the database, whose layers are complete.
-    pub status: String,
+    pub status: LayerStatus,
     pub created_at: String,
     /// Registry reference for on-demand fetching (e.g., "docker.io/library/nginx:latest")
     pub registry_ref: Option<String>,
@@ -546,7 +575,7 @@ impl LayerRecord {
             key: row.get(0)?,
             diff_id: row.get(1)?,
             size: row.get(2)?,
-            status: "ready".to_string(),
+            status: LayerStatus::Ready,
             created_at: row.get(3)?,
             registry_ref: row.get(4)?,
             erofs: row.get(5)?,
@@ -901,8 +930,23 @@ pub struct ChunkLocation {
 
 #[cfg(test)]
 mod tests {
-    use super::{RecordState, SCHEMA_VERSION};
+    use super::{LayerStatus, RecordState, SCHEMA_VERSION};
     use crate::{ContainerRecord, Database};
+
+    /// The status of a layer is the text `ready` or `lazy` on the
+    /// interface; any other text is an error.
+    #[test]
+    fn a_layer_status_keeps_its_text() {
+        for (status, text) in [(LayerStatus::Ready, "ready"), (LayerStatus::Lazy, "lazy")] {
+            assert_eq!(serde_json::to_value(status).unwrap(), text);
+            assert_eq!(
+                serde_json::from_value::<LayerStatus>(text.into()).unwrap(),
+                status
+            );
+            assert_eq!(status.to_string(), text);
+        }
+        assert!(serde_json::from_value::<LayerStatus>("complete".into()).is_err());
+    }
 
     /// The stored words are libpod's, the same as before the type: every
     /// state reads and writes its word, both of `stopped` and `exited`
