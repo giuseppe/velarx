@@ -250,6 +250,16 @@ async fn stage_all(
     out: &Out<Event>,
     wrong: bool,
 ) -> Result<(), FetcherError> {
+    stage_names(layer, call, wrong)?;
+    say_staged(call, out).await
+}
+
+/// [`stage_all`] without saying so.
+fn stage_names(
+    layer: &crate::serve_fetch::LayerScope,
+    call: &crate::serve_fetch::FetchCall,
+    wrong: bool,
+) -> Result<(), FetcherError> {
     use std::io::Write;
     let failed = |e: rustix::io::Errno| FetcherError::failed(e.to_string());
     for name in &call.objects {
@@ -278,7 +288,7 @@ async fn stage_all(
             .write_all(&body)
             .map_err(|e| FetcherError::failed(e.to_string()))?;
     }
-    say_staged(call, out).await
+    Ok(())
 }
 
 /// The bytes of the test file `n`, and its key: the hash of them.

@@ -121,7 +121,9 @@
 # connection is closed sends nothing more.  `progress` carries `objects`
 # (exactly one) and `bytes`, the cumulative bytes of that object moved by this
 # call; with no object, the cumulative bytes of the blob of the layer; one with
-# no object and no bytes is a beat.  Every other method has one reply.
+# no object and no bytes is a beat.  `staged` may carry `bytes` too (with no
+# `files`): the same for the first of its `objects`.  Every other method has
+# one reply.
 #
 # LIVENESS.  `Open` carries `idle_ms`.  Every call that can last (GetBlob,
 # Probe, Unpack, Fetch) is made with more and says something at least every
@@ -254,7 +256,9 @@ type Failure (class: FailureClass, reason: string)
 # What an event of a `Fetch` tells.
 type EventKind (
 	# `objects` have their names in `files/` of the layer's staging, or,
-	# with `files`, are the descriptors of the reply
+	# with `files`, are the descriptors of the reply; with `bytes` (and
+	# no `files`), the file is `bytes` long: the progress of its first
+	# object, as `progress` tells it
 	staged,
 	# This fetcher does not have `objects`
 	unavailable,

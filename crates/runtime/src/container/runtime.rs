@@ -1567,6 +1567,29 @@ fn said(text: &str) -> String {
         .join("\n")
 }
 
+/// The class of a failure of the OCI runtime (the cause podman's clients
+/// match, and whether the command of the container was not there: exit 127,
+/// where 126 is a command that could not run).  The runtime is another
+/// program, crun or runc, and its only word is the text its errno made on
+/// stderr (podman reads it the same way), so the text is read here and
+/// nowhere else.
+fn oci_cause(text: &str) -> (&'static str, bool) {
+    let lower = text.to_lowercase();
+    if lower.contains("permission denied") || lower.contains("operation not permitted") {
+        ("OCI permission denied", false)
+    } else if lower.contains("no such file or directory") || lower.contains("not found") {
+        (
+            "OCI runtime attempted to invoke a command that was not found",
+            true,
+        )
+    } else {
+        (
+            "OCI runtime error",
+            lower.contains("executable path is empty"),
+        )
+    }
+}
+
 fn oci_failure(name: &str, message: &str) -> (String, bool) {
     // what the monitor failed to set up before it ran the runtime is not the
     // runtime's word, and no command was missing
@@ -1580,21 +1603,7 @@ fn oci_failure(name: &str, message: &str) -> (String, bool) {
         &logged.join("\n")
     };
     let m = m.strip_prefix(&format!("{name}: ")).unwrap_or(m);
-    let lower = m.to_lowercase();
-    let (cause, command_missing) =
-        if lower.contains("permission denied") || lower.contains("operation not permitted") {
-            ("OCI permission denied", false)
-        } else if lower.contains("no such file or directory") || lower.contains("not found") {
-            (
-                "OCI runtime attempted to invoke a command that was not found",
-                true,
-            )
-        } else {
-            (
-                "OCI runtime error",
-                lower.contains("executable path is empty"),
-            )
-        };
+    let (cause, command_missing) = oci_cause(m);
     (format!("{name}: {}: {cause}", said(m)), command_missing)
 }
 
@@ -1894,6 +1903,36 @@ mod tests {
         assert_eq!(c.sdnotify, SdNotify::Ignore);
         v["sdnotify"] = "always".into();
         assert!(serde_json::from_value::<ContainerConfig>(v).is_err());
+    }
+
+    /// The words of crun and runc by the class they make (exit 127 is the
+    /// command that is missing, 126 the one that cannot run).
+    #[test]
+    fn the_words_of_the_runtime_make_the_class() {
+        const NOT_FOUND: &str = "OCI runtime attempted to invoke a command that was not found";
+        for (text, cause, missing) in [
+            (
+                "open executable: Permission denied",
+                "OCI permission denied",
+                false,
+            ),
+            (
+                "mount: Operation not permitted",
+                "OCI permission denied",
+                false,
+            ),
+            (
+                "exec: \"x\": executable file not found in $PATH",
+                NOT_FOUND,
+                true,
+            ),
+            ("open `/bin/x`: No such file or directory", NOT_FOUND, true),
+            ("the executable path is empty", "OCI runtime error", true),
+            ("cannot join the cgroup", "OCI runtime error", false),
+            ("", "OCI runtime error", false),
+        ] {
+            assert_eq!(oci_cause(text), (cause, missing), "{text}");
+        }
     }
 
     #[test]

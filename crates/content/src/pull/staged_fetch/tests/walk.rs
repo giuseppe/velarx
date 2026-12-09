@@ -749,3 +749,58 @@ async fn a_count_that_goes_down_is_not_counted_twice() {
     let peers = walked.sources.iter().find(|s| s.name == "peers").unwrap();
     assert_eq!((peers.bytes, peers.files), (0, 0), "{walked:?}");
 }
+
+/// A fetcher that stages the file it is asked for and tells its bytes with
+/// the name (no `progress` event of its own).
+struct StagesWithBytes;
+
+#[async_trait]
+impl StagingFetcher for StagesWithBytes {
+    fn described(&self) -> Described {
+        described_for_tests()
+    }
+
+    async fn fetch(
+        &self,
+        _scope: &Scope,
+        layer: &crate::serve_fetch::LayerScope,
+        call: crate::serve_fetch::FetchCall,
+        out: &Out<Event>,
+    ) -> Result<(), FetcherError> {
+        stage_names(layer, &call, false)?;
+        let staged = Event {
+            objects: (0..call.objects.len() as u32).collect(),
+            bytes: Some(body_of(1).len() as u64),
+            ..Event::of(EventKind::Staged)
+        };
+        out.send(staged)
+            .await
+            .map_err(|_| FetcherError::failed("gone"))
+    }
+}
+
+/// The bytes that come with the name of a staged file are counted as the
+/// bytes of a `progress` event are: once, for the fetcher that staged it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bytes_that_come_with_the_name_of_a_staged_file_are_counted() {
+    let root = tempfile::tempdir().unwrap();
+    let (staged, _keep) = walk_of(
+        vec![("peers", Arc::new(StagesWithBytes))],
+        Arc::new(Stages),
+        root.path(),
+    )
+    .await;
+    let (desc, toc) = layer_and_toc();
+    let walked = staged
+        .stage_files(
+            "stem",
+            &desc,
+            (&toc, &toc_z(&toc)),
+            vec![key_of(1)],
+            (Urgency::OnDemand, &|_| {}),
+        )
+        .await
+        .unwrap();
+    let peers = walked.sources.iter().find(|s| s.name == "peers").unwrap();
+    assert_eq!((peers.bytes, peers.files), (5, 1), "{walked:?}");
+}

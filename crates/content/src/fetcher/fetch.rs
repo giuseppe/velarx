@@ -181,7 +181,9 @@ pub const TARSPLIT: &str = "tarsplit";
 #[zlink(rename_all = "snake_case")]
 pub enum EventKind {
     /// `objects` have their names in `files/` of the layer's staging, or,
-    /// with `files`, are the descriptors of the reply
+    /// with `files`, are the descriptors of the reply; with `bytes` (and
+    /// no `files`), the file is `bytes` long: the progress of its first
+    /// object, as `progress` tells it
     Staged,
     /// This fetcher does not have `objects`
     Unavailable,

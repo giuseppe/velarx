@@ -160,29 +160,36 @@ enum Refusing {
 /// A call that changes something, counted while it lives (and the engine
 /// busy: it does not leave idle while the work of a call whose client went
 /// away goes on).
-pub struct Mutation(Arc<Mutating>, #[allow(dead_code)] Option<activation::Busy>);
+pub struct Mutation {
+    state: Arc<Mutating>,
+    /// Held for the life of the call, never read.
+    _busy: Option<activation::Busy>,
+}
 
 impl Mutation {
     /// The call counted once more, for the part of it that sends the reply:
     /// the engine does not stop before the reply is written (the service
     /// thread ends the poll that writes it first).
     fn also(&self) -> Mutation {
-        self.0
+        self.state
             .count
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Mutation(self.0.clone(), None)
+        Mutation {
+            state: self.state.clone(),
+            _busy: None,
+        }
     }
 }
 
 impl Drop for Mutation {
     fn drop(&mut self) {
         if self
-            .0
+            .state
             .count
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
             == 1
         {
-            self.0.done.notify_waiters();
+            self.state.done.notify_waiters();
         }
     }
 }
@@ -194,7 +201,10 @@ impl Mutating {
     fn enter(self: &Arc<Self>, busy: Option<activation::Busy>) -> Result<Mutation, EngineError> {
         use std::sync::atomic::Ordering::SeqCst;
         self.count.fetch_add(1, SeqCst);
-        let mutation = Mutation(self.clone(), busy);
+        let mutation = Mutation {
+            state: self.clone(),
+            _busy: busy,
+        };
         match self.refusing.load(SeqCst) {
             0 => Ok(mutation),
             n => Err(EngineError::unavailable(
@@ -212,7 +222,10 @@ impl Mutating {
     /// that makes the engine refuse the others): a drain waits for it.
     fn count_always(self: &Arc<Self>) -> Mutation {
         self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Mutation(self.clone(), None)
+        Mutation {
+            state: self.clone(),
+            _busy: None,
+        }
     }
 
     /// Refuse new calls that change something (they are told why): the

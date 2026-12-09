@@ -602,9 +602,10 @@ impl RegistryFetch {
     }
 
     /// Check and write a chunk (blocking: on a thread of its own), and
-    /// give its file its name when it was the last one; a chunk that is
-    /// refused fails its file only, which is told so ([`Self::fail`]).  An
-    /// error when the asker is gone.
+    /// give its file its name when it was the last one (on that thread:
+    /// one hand-off, not two); a chunk that is refused fails its file
+    /// only, which is told so ([`Self::fail`]).  An error when the asker is
+    /// gone.
     #[allow(clippy::too_many_arguments)]
     async fn put(
         &self,
@@ -618,26 +619,28 @@ impl RegistryFetch {
     ) -> Result<(), ()> {
         let job = plan.owner[idx].0;
         let (p, f, s) = (plan.clone(), files.clone(), staging.clone());
-        let written = tokio::task::spawn_blocking(move || write_chunk(&p, &f, &s, idx, &data))
-            .await
-            .unwrap_or_else(|e| Written::Refused(job, ImageError::Layer(format!("a write: {e}"))));
-        match written {
-            Written::Part => Ok(()),
-            Written::Complete(done) => {
-                let (file, name, positions, job) = *done;
-                let hand = plan.hand.as_ref();
-                self.finish(
-                    staging,
-                    file,
-                    (name, verity, hand),
-                    positions,
-                    files,
-                    job,
-                    out,
-                )
+        // (a `put` that is dropped while this runs leaves the file named in
+        // the staging with no `staged` event: the name is checked before
+        // it is used, and goes with the staging)
+        let written =
+            tokio::task::spawn_blocking(move || write_and_name(&p, &f, &s, (idx, &data), verity))
                 .await
+                .unwrap_or_else(|e| {
+                    Wrote::Refused(job, ImageError::Layer(format!("a write: {e}")))
+                });
+        match written {
+            Wrote::Part => Ok(()),
+            Wrote::Named(named) => {
+                let (named, positions, job) = *named;
+                self.said(files, job, named, positions, out).await
             }
-            Written::Refused(job, e) => self.fail(files, job, &e, out).await,
+            Wrote::Handed(done) => {
+                let (file, _, positions, job) = *done;
+                let hand = plan.hand.as_ref().expect("a file is handed over by a hand");
+                self.hand_over(hand, file, positions, (files, job), out)
+                    .await
+            }
+            Wrote::Refused(job, e) => self.fail(files, job, &e, out).await,
         }
     }
 
@@ -659,59 +662,61 @@ impl RegistryFetch {
             .map_err(|_| ())
     }
 
-    /// Give a complete file its name (blocking: fs-verity reads it) and say
-    /// so, or say why not; an error when the asker is gone.
-    #[allow(clippy::too_many_arguments)]
-    async fn finish(
+    /// Hand the complete file, which is in memory, to the engine with
+    /// the others that wait for an event (it is not named: the engine
+    /// knows it by what it reads), or say why not; an error when the asker
+    /// is gone.
+    async fn hand_over(
         &self,
-        staging: &StagingDirs,
+        hand: &Handing,
         file: Unnamed,
-        (name, verity, hand): (Name, bool, Option<&Handing>),
         positions: Vec<u32>,
-        files: &Files,
-        job: usize,
+        (files, job): (&Files, usize),
         out: &Out<Event>,
     ) -> Result<(), ()> {
-        let (path, size, in_memory) = {
+        let (path, size, _share) = {
             let mut w = files[job].locked();
             (w.path.clone(), w.size, w.in_memory.take())
         };
-        // (a file in memory, with one place in the call, is not named: the
-        // engine is given it, and knows it by what it reads)
-        if let (Some(hand), [position], Some(_)) = (hand, &positions[..], in_memory) {
-            let handed = file.handed();
-            files[job].locked().done = true;
-            return match handed {
-                Ok(file) => {
-                    let _ = out.send(Event::progress(Some(*position), size)).await;
-                    hand.give(*position, file, out).await.map_err(|_| ())
-                }
-                Err(e) => out
-                    .send(Event::failed(
-                        positions,
-                        registry_failure(&stage_error(&path, e)),
-                    ))
-                    .await
-                    .map_err(|_| ()),
-            };
-        }
-        let dirs = staging.clone();
-        let named = tokio::task::spawn_blocking(move || file.finish(&dirs, &name, verity))
-            .await
-            .map_err(|e| ImageError::Layer(format!("a write: {e}")))
-            .and_then(|r| r.map_err(|e| stage_error(&path, e)));
+        let handed = file.handed();
         files[job].locked().done = true;
-        let event = match named {
-            Ok(_) => {
-                // (the bytes of the object: the call's own, so far)
-                if let Some(&first) = positions.first() {
-                    let _ = out.send(Event::progress(Some(first), size)).await;
-                }
-                Event {
-                    objects: positions,
-                    ..Event::of(EventKind::Staged)
-                }
+        match handed {
+            Ok(file) => {
+                let _ = out.send(Event::progress(Some(positions[0]), size)).await;
+                hand.give(positions[0], file, out).await.map_err(|_| ())
             }
+            Err(e) => out
+                .send(Event::failed(
+                    positions,
+                    registry_failure(&stage_error(&path, e)),
+                ))
+                .await
+                .map_err(|_| ()),
+        }
+    }
+
+    /// Say that the file `job` was named, or why not.
+    async fn said(
+        &self,
+        files: &Files,
+        job: usize,
+        named: Result<bool, StageError>,
+        positions: Vec<u32>,
+        out: &Out<Event>,
+    ) -> Result<(), ()> {
+        let (path, size) = {
+            let mut w = files[job].locked();
+            w.done = true;
+            (w.path.clone(), w.size)
+        };
+        let event = match named.map_err(|e| stage_error(&path, e)) {
+            // (the bytes of the object, which are the call's own so far, come
+            // with the name: one event for the file, not two)
+            Ok(_) => Event {
+                objects: positions,
+                bytes: Some(size),
+                ..Event::of(EventKind::Staged)
+            },
             Err(e) => Event::failed(positions, registry_failure(&e)),
         };
         out.send(event).await.map_err(|_| ())
@@ -910,6 +915,13 @@ fn ranges_failed(e: RangesError) -> ImageError {
 /// call and place in the files of the call.
 type Finished = (Unnamed, Name, Vec<u32>, usize);
 
+/// Whether the complete file `done` is handed to the engine in memory (it is
+/// not named: see `hand_over`).
+fn is_handed(hand: Option<&Handing>, files: &Files, done: &Finished) -> bool {
+    let (_, _, positions, job) = done;
+    hand.is_some() && positions.len() == 1 && files[*job].locked().in_memory.is_some()
+}
+
 /// What writing a chunk came to.
 enum Written {
     /// Not the last of its file (or its file failed already)
@@ -918,6 +930,43 @@ enum Written {
     Complete(Box<Finished>),
     /// The chunk was refused: its file, and why
     Refused(usize, ImageError),
+}
+
+/// What writing a chunk and naming its file came to.
+enum Wrote {
+    /// Not the last of its file (or its file failed already)
+    Part,
+    /// The last chunk of its file, which it named: the result, the places
+    /// of the file in the call and its job
+    Named(Box<(Result<bool, StageError>, Vec<u32>, usize)>),
+    /// The last chunk of its file, which is in memory and is not named: it
+    /// is handed over to the engine
+    Handed(Box<Finished>),
+    /// The chunk was refused: its file, and why
+    Refused(usize, ImageError),
+}
+
+/// [`write_chunk`], and the name of the file when the chunk was its last and
+/// the file is not handed over: one thread does both.
+fn write_and_name(
+    plan: &Planned,
+    files: &Files,
+    staging: &StagingDirs,
+    (idx, data): (usize, &[u8]),
+    verity: bool,
+) -> Wrote {
+    match write_chunk(plan, files, staging, idx, data) {
+        Written::Part => Wrote::Part,
+        Written::Refused(job, e) => Wrote::Refused(job, e),
+        Written::Complete(done) if is_handed(plan.hand.as_ref(), files, &done) => {
+            Wrote::Handed(done)
+        }
+        Written::Complete(done) => {
+            let (file, name, positions, job) = *done;
+            let named = file.finish(staging, &name, verity);
+            Wrote::Named(Box::new((named, positions, job)))
+        }
+    }
 }
 
 /// Write the claimed chunk `idx` of `plan` into its file (begun with its
@@ -1283,17 +1332,13 @@ impl StagingFetcher for RegistryFetch {
                 Some(d) => file.expect_content(d),
                 None => file,
             };
-            self.finish(
-                &layer.dirs,
-                file,
-                (name, scope.verity, None),
-                positions,
-                &files,
-                job,
-                out,
-            )
-            .await
-            .map_err(|()| failed("the asker is gone"))?;
+            let (dirs, verity) = (layer.dirs.clone(), scope.verity);
+            let named = tokio::task::spawn_blocking(move || file.finish(&dirs, &name, verity))
+                .await
+                .unwrap_or_else(|e| Err(StageError::Io(std::io::Error::other(e))));
+            self.said(&files, job, named, positions, out)
+                .await
+                .map_err(|()| failed("the asker is gone"))?;
         }
         let plan = Arc::new(plan);
         let staging = layer.dirs.clone();
@@ -1993,5 +2038,54 @@ mod tests {
                 Written::Complete(_)
             ));
         }
+    }
+
+    /// A file that is written whole by one chunk is named by the thread that
+    /// wrote it; one that is handed over to the engine in memory is not.
+    #[test]
+    fn the_last_chunk_of_a_file_names_it_unless_it_is_handed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = StagingDirs::new(&File::open(dir.path()).unwrap()).unwrap();
+        let bytes = b"one chunk";
+        let digest = Digest::of(velarx_types::digest::Algorithm::Sha256, bytes);
+        let writing = || -> Files {
+            vec![Mutex::new(Writing {
+                positions: vec![0],
+                content: None,
+                path: "f".into(),
+                name: Name::Content(digest),
+                size: bytes.len() as u64,
+                file: None,
+                in_memory: None,
+                left: 1,
+                failed: false,
+                done: false,
+            })]
+        };
+        let plan = |hand| Planned {
+            comps: Vec::new(),
+            sizes: Vec::new(),
+            owner: vec![(0, 0, None)],
+            got: Vec::new(),
+            hand,
+        };
+        let files = writing();
+        let Wrote::Named(named) = write_and_name(&plan(None), &files, &staging, (0, bytes), false)
+        else {
+            panic!("a file written whole is named");
+        };
+        assert!(matches!(named.0, Ok(true)));
+        let hex = digest.hex();
+        let named_as = dir.path().join("files").join(&hex[..2]).join(&hex[2..]);
+        assert_eq!(std::fs::read(named_as).unwrap(), bytes);
+        let handing = Handing {
+            waiting: Default::default(),
+            memory: Arc::new(Semaphore::new(16)),
+        };
+        let files = writing();
+        assert!(matches!(
+            write_and_name(&plan(Some(handing)), &files, &staging, (0, bytes), false),
+            Wrote::Handed(_)
+        ));
     }
 }

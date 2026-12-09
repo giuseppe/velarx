@@ -2223,7 +2223,9 @@ pub fn definition() -> String {
          # connection is closed sends nothing more.  `progress` carries `objects`\n\
          # (exactly one) and `bytes`, the cumulative bytes of that object moved by this\n\
          # call; with no object, the cumulative bytes of the blob of the layer; one with\n\
-         # no object and no bytes is a beat.  Every other method has one reply.\n\
+         # no object and no bytes is a beat.  `staged` may carry `bytes` too (with no\n\
+         # `files`): the same for the first of its `objects`.  Every other method has\n\
+         # one reply.\n\
          #\n\
          # LIVENESS.  `Open` carries `idle_ms`.  Every call that can last (GetBlob,\n\
          # Probe, Unpack, Fetch) is made with more and says something at least every\n\

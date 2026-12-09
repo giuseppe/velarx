@@ -309,6 +309,26 @@ impl StagedFetch {
             let asked: Vec<String> = left.iter().map(|i| batch[*i].clone()).collect();
             // (the bytes of each object so far, by its place in `asked`)
             let mut moved: HashMap<u32, u64> = HashMap::new();
+            // (the bytes of `object` are `so_far`: what is new since the
+            // last time is counted, as moved by this fetcher; the highest
+            // count told is what it moved, a lower one adds nothing)
+            let count = |moved: &mut HashMap<u32, u64>, object: u32, so_far: u64| {
+                use std::sync::atomic::Ordering::Relaxed;
+                let seen = moved.entry(object).or_default();
+                let n = so_far.saturating_sub(*seen);
+                *seen = (*seen).max(so_far);
+                let counter = if Some(at) == self.origin {
+                    bytes
+                } else {
+                    &sourced.each[at].0
+                };
+                // (the number is the fetcher's: no wrap)
+                let _ = counter.try_update(Relaxed, Relaxed, |c| Some(c.saturating_add(n)));
+                progress(
+                    bytes.load(Relaxed)
+                        + sourced.each.iter().map(|e| e.0.load(Relaxed)).sum::<u64>(),
+                );
+            };
             // (a file is given: the pull knows it, and what a fetcher other
             // than the registry fetcher brought is counted)
             let mark = |given: &mut [bool], i: usize| {
@@ -409,6 +429,13 @@ impl StagedFetch {
                             }
                         }
                         EventKind::Staged => {
+                            // (a file that was staged says its bytes with
+                            // its name, for its first place)
+                            if let (Some(&first), Some(so_far)) =
+                                (event.objects.first(), event.bytes)
+                            {
+                                count(&mut moved, first, so_far);
+                            }
                             for j in event.objects {
                                 let Some(&i) = left.get(j as usize) else {
                                     return Ok(Said::Lied(
@@ -479,31 +506,12 @@ impl StagedFetch {
                         // (what the registry fetcher fetched, and what the
                         // fetchers before it brought)
                         EventKind::Progress => {
-                            use std::sync::atomic::Ordering::Relaxed;
-                            // (the bytes of one object so far: what is new
-                            // since the last event of it; a beat with no
-                            // object adds none)
+                            // (the bytes of one object so far, or of
+                            // none: a beat adds none)
                             let [object] = event.objects[..] else {
                                 continue;
                             };
-                            // (the highest count told is what it moved: a
-                            // lower one adds nothing)
-                            let so_far = event.bytes.unwrap_or(0);
-                            let seen = moved.entry(object).or_default();
-                            let n = so_far.saturating_sub(*seen);
-                            *seen = (*seen).max(so_far);
-                            let counter = if Some(at) == self.origin {
-                                bytes
-                            } else {
-                                &sourced.each[at].0
-                            };
-                            // (the number is the fetcher's: no wrap)
-                            let _ =
-                                counter.try_update(Relaxed, Relaxed, |c| Some(c.saturating_add(n)));
-                            progress(
-                                bytes.load(Relaxed)
-                                    + sourced.each.iter().map(|e| e.0.load(Relaxed)).sum::<u64>(),
-                            );
+                            count(&mut moved, object, event.bytes.unwrap_or(0));
                         }
                         // (the next fetcher is asked for them)
                         EventKind::Failed => {
