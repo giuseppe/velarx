@@ -32,8 +32,6 @@ import TarsplitHeader.Checksum
 example : TarsplitHeader.CstrIsThePrefixToTheFirstNul :=
   TarsplitHeader.cstr_is_the_prefix
 example : TarsplitHeader.NumberOfBlanksIsZero := TarsplitHeader.number_of_blanks_is_zero
-example : TarsplitHeader.NumberOfOctalDigitsIsTheirValue :=
-  TarsplitHeader.number_of_octal_digits_is_their_value
 example : TarsplitHeader.NumberNeverFails := TarsplitHeader.number_never_fails
 example : TarsplitHeader.PaddingFillsTheBlock := TarsplitHeader.padding_fills_the_block
 example : TarsplitHeader.Crc64NeverFails := TarsplitHeader.crc64_never_fails
@@ -52,16 +50,13 @@ example : TarsplitHeader.ComponentOrderIsStrictTotal :=
   TarsplitHeader.component_order_is_strict_total
 example : TarsplitHeader.DecimalRefusesWhatIsNotDigits :=
   TarsplitHeader.decimal_refuses_what_is_not_digits
-example : TarsplitHeader.NumberRefusesWhatIsNotOctal :=
-  TarsplitHeader.number_refuses_what_is_not_octal
-example : TarsplitHeader.NumberReadsSpacePaddedOctal :=
-  TarsplitHeader.number_reads_space_padded_octal
+example : TarsplitHeader.NumberIsExactlyPaddedOctal :=
+  TarsplitHeader.number_is_exactly_padded_octal
 example : TarsplitHeader.NumberReadsBase256 := TarsplitHeader.number_reads_base256
 example : TarsplitHeader.ChecksumIsTheSumOfTheBytes := TarsplitHeader.checksum_ok_is_the_sum
 
 #proved TarsplitHeader.cstr_is_the_prefix
 #proved TarsplitHeader.number_of_blanks_is_zero
-#proved TarsplitHeader.number_of_octal_digits_is_their_value
 #proved TarsplitHeader.number_never_fails
 #proved TarsplitHeader.padding_fills_the_block
 #proved TarsplitHeader.crc64_never_fails
@@ -77,7 +72,6 @@ example : TarsplitHeader.ChecksumIsTheSumOfTheBytes := TarsplitHeader.checksum_o
 #proved TarsplitHeader.path_order_is_by_components
 #proved TarsplitHeader.component_order_is_strict_total
 #proved TarsplitHeader.decimal_refuses_what_is_not_digits
-#proved TarsplitHeader.number_refuses_what_is_not_octal
-#proved TarsplitHeader.number_reads_space_padded_octal
+#proved TarsplitHeader.number_is_exactly_padded_octal
 #proved TarsplitHeader.number_reads_base256
 #proved TarsplitHeader.checksum_ok_is_the_sum

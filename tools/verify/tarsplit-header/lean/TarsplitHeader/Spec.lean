@@ -12,7 +12,7 @@
 -- statement here is a `def ... : Prop`: a claim, which `Theorems.lean`
 -- asks Lean to prove.  Each has a comment of what it claims and of what it
 -- does NOT.  The few definitions before the claims (`octalValue`,
--- `decimalValue`, `numDigits`, `compareComponents` and what it is made of) are
+-- `PaddedOctal`, `decimalValue`, `numDigits`, `compareComponents` and what it is made of) are
 -- their only vocabulary.  This code reads archives that are not trusted, so the
 -- first claim of each function is that it NEVER panics and never overflows,
 -- whatever bytes it is given: the Rust arithmetic Aeneas translates stops
@@ -27,10 +27,8 @@
 --   Claimed (each says: the function returns, whatever the bytes, and ...):
 --     CstrIsThePrefixToTheFirstNul      cstr
 --     NumberOfBlanksIsZero              number
---     NumberOfOctalDigitsIsTheirValue   number
 --     NumberNeverFails                  number
---     NumberRefusesWhatIsNotOctal       number
---     NumberReadsSpacePaddedOctal       number
+--     NumberIsExactlyPaddedOctal        number
 --     NumberReadsBase256                number
 --     ChecksumIsTheSumOfTheBytes        checksum_ok, number
 --     PaddingFillsTheBlock              padding
@@ -57,9 +55,16 @@
 --       `i64::try_from(u64)` and `Result::is_ok_and`;
 --     - no function of std is left without a model: `run` prints none.
 --
---   Not claimed:
+--   Not claimed (the main gap first):
+--     - what `tar.rs` (crates/tarsplit) does with the numbers: it calls `number` on the whole field
+--       (its wrapper only turns the refusal into an error message) and takes the size of an entry
+--       from the field, from a PAX record (`decimal`) or as 0 by the type (`tar-core`), then
+--       `padding` and the counting of the bytes of the entry; the size is a `u64` and `padding`
+--       refuses the sizes that do not fit, but that the loop of the reader uses them right is
+--       tested, not proved;
+--     - that `number` is Go's `parseOctal` in every case: it reads `12 \0junk` as 12, Go refuses it;
 --     - that `pax_time` and `pax_record` read the number or the record that the bytes spell
---       (the claims about `decimal` are on its digits and on what is not one);
+--       (the claims about `decimal` are exact: its digits and what is not one);
 --     - that `crc64::update` is the CRC-64 of the ISO polynomial (the unit tests check it);
 --     - anything of a header as a whole (the other fields, the type, the name);
 --     - of `emit.rs`, the checksum `seal` and the PAX time `put_time` (the unit tests check
@@ -82,6 +87,10 @@
 --     result `r` satisfies `P r`.
 --   - `∀ x, P` is "for every x, P"; `∃ x, P` is "there is an x such that
 --     P"; `∧` is "and", `→` is "if ... then"; `∈` is "is an element of".
+--   - `r = core.result.Result.Ok n` and `r = core.result.Result.Err e` are the two answers of a
+--     number reader (`Result` of Rust): the number, or the refusal `e` (`NumError.Invalid`,
+--     `Overflow`, `Negative`); `octalValue ds` is the number the octal digits `ds` spell;
+--     `PaddedOctal text ds` is "`text` is spaces, the digits `ds`, spaces".
 --   - `field.val` is the list of the bytes of a slice; `l ++ m` joins two
 --     lists; `l.takeWhile p` is the longest beginning of `l` whose elements
 --     all satisfy `p`; `0#u8` is the byte 0, `n#u64` the 64-bit number `n`;
@@ -131,6 +140,13 @@ def signedByte (block : List Std.U8) (i : Nat) : Int :=
 /-- The sum of the bytes of a header as old tars counted them, each as a signed number. -/
 def signedSum (block : List Std.U8) : Int :=
   ((List.range block.length).map (signedByte block)).sum
+
+/-- The text is spaces, then the octal digits `ds` (bytes `'0'` to `'7'`, none at all too), then
+spaces: the one grammar of a number field without the marker bit.  `ds` is unique (a space is no
+digit), so `octalValue ds` is the number the text spells. -/
+def PaddedOctal (text ds : List Std.U8) : Prop :=
+  ∃ sp sp' : List Std.U8, text = sp ++ ds ++ sp' ∧ (∀ x ∈ sp, x = 32#u8) ∧
+    (∀ d ∈ ds, 48 ≤ d.val ∧ d.val ≤ 55) ∧ (∀ x ∈ sp', x = 32#u8)
 
 /-- The number of decimal digits of `n`: 0 and 7 have one, 10 has two. -/
 def numDigits (n : Nat) : Nat := Nat.log 10 n + 1
@@ -182,22 +198,6 @@ def NumberOfBlanksIsZero : Prop :=
   ∀ field : Slice Std.U8, (∀ b ∈ field.val, b = 0#u8 ∨ b = 32#u8) →
     number field ⦃ r => r = core.result.Result.Ok 0#u64 ⦄
 
-/-- **Octal digits are their value.**  A field of octal digits (bytes `'0'`
-to `'7'`) followed by a NUL, whatever follows the NUL, is read by `number` as
-the number the digits spell if it fits in 64 bits, and refused as an overflow
-if it does not.  Never as a wrong number: no bit is lost.
-
-Not said: digits that fill the field with no NUL after them (the claim
-`NumberReadsSpacePaddedOctal` says them), a byte that is no digit
-(`NumberRefusesWhatIsNotOctal`), or base 256 (`NumberReadsBase256`). -/
-def NumberOfOctalDigitsIsTheirValue : Prop :=
-  ∀ (field : Slice Std.U8) (ds rest : List Std.U8),
-    field.val = ds ++ 0#u8 :: rest → (∀ d ∈ ds, 48 ≤ d.val ∧ d.val ≤ 55) →
-    number field ⦃ r =>
-      if octalValue ds < 2 ^ 64 then
-        ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = octalValue ds
-      else r = core.result.Result.Err NumError.Overflow ⦄
-
 /-- **`number` never panics.**  For any field, of any length (empty too)
 and with any bytes in it (an octal field with anything in it, or a base-256
 field of any length), `number` returns a value or an error (`NumError`), and
@@ -208,38 +208,37 @@ the fields they name). -/
 def NumberNeverFails : Prop :=
   ∀ field : Slice Std.U8, number field ⦃ _ => True ⦄
 
-/-- **A number field with a byte that is no octal digit is refused.**  A field that has no marker
-bit (its first byte is below 128) and has, before its first NUL, a byte that is neither a space nor
-an octal digit (a letter, `8`, a `-`, a `.`), is refused by `number` with `Invalid`: whatever is
-around it (a space in the middle of the digits is refused too: it is a byte that is no digit, and
-only the spaces at the ends are dropped).  So a reader that took such a byte for a digit would not
-satisfy it.
+/-- **The octal grammar of `number`, exactly.**  Take a field with no marker bit (its first byte is
+below 128, or it is empty) and split it as `lead ++ rest`, where `lead` is NULs and spaces (as many
+as there are: `rest` does not begin with one; they are the unused part of the field, which Go's
+`parseOctal` trims).  The text is what is before the first NUL of `rest`.  `number` returns,
+whatever the bytes:
+- for every `ds` the text is `PaddedOctal` of: the number `ds` spells (`octalValue`) if it is below
+  2^64, the refusal `Overflow` if it is not (so a field of NULs and spaces is 0, and so is an empty
+  one);
+- if the text is `PaddedOctal` of no `ds`: the refusal `Invalid`.  That is a sign (`-1`, `+1`, also
+  after NULs: `\0+644`), a letter, an `8` or a `9`, a byte of 128 or more after the first, a space
+  between two digits (`06 44`), anything after the digits and their spaces but a NUL: all of what is
+  not spaces, digits, spaces.
+A reader that took one more byte for a digit, or dropped the test of the digits, or read the
+digits in another radix, or gave 0 to a field that starts with a NUL, does not satisfy it.  The
+`Invalid` is chosen before the `Overflow` (`PaddedOctal` has no length in it, so a text that is no
+digits is `Invalid` however long).
 
-Not said: the fields that have the marker bit (the base-256 claim below), nor which refusal a field
-of octal digits only gets (the claim `NumberOfOctalDigitsIsTheirValue`). -/
-def NumberRefusesWhatIsNotOctal : Prop :=
-  ∀ (field : Slice Std.U8) (pre post : List Std.U8) (b : Std.U8),
-    field.val = pre ++ b :: post → (∀ x ∈ pre, x ≠ 0#u8) → b ≠ 0#u8 → b ≠ 32#u8 →
-    ¬(48 ≤ b.val ∧ b.val ≤ 55) → (∀ f ∈ field.val.head?, f.val < 128) →
-    number field ⦃ r => r = core.result.Result.Err NumError.Invalid ⦄
-
-/-- **Spaces around octal digits are dropped.**  A field that is spaces, octal digits, spaces,
-and then either nothing or a NUL and anything after it, is read by `number` as the number the
-digits spell (0 if there are none), or refused as an overflow if it does not fit in 64 bits.  It
-holds for the fields of the old tars, that end the digits with a space and a NUL.
-
-Not said: that the digits and the spaces are the whole field with no NUL in it (a field that
-holds a NUL before the end is read up to it, and what follows is not looked at, which is the
-claim: `tail`). -/
-def NumberReadsSpacePaddedOctal : Prop :=
-  ∀ (field : Slice Std.U8) (sp ds sp' tail : List Std.U8),
-    field.val = sp ++ ds ++ sp' ++ tail → (∀ x ∈ sp, x = 32#u8) →
-    (∀ d ∈ ds, 48 ≤ d.val ∧ d.val ≤ 55) → (∀ x ∈ sp', x = 32#u8) →
-    (tail = [] ∨ ∃ rest, tail = 0#u8 :: rest) →
+Not said: the fields with the marker bit (the claim below); the bytes after the first NUL of
+`rest` (they are not looked at: that is the claim, and Go also reads `12\0junk` as 12, but
+refuses `12 \0junk`, which `number` reads as 12). -/
+def NumberIsExactlyPaddedOctal : Prop :=
+  ∀ (field : Slice Std.U8) (lead rest : List Std.U8), field.val = lead ++ rest →
+    (∀ x ∈ lead, x = 0#u8 ∨ x = 32#u8) → (∀ f ∈ rest.head?, f ≠ 0#u8 ∧ f ≠ 32#u8) →
+    (∀ f ∈ field.val.head?, f.val < 128) →
     number field ⦃ r =>
-      if octalValue ds < 2 ^ 64 then
-        ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = octalValue ds
-      else r = core.result.Result.Err NumError.Overflow ⦄
+      (∀ ds, PaddedOctal (rest.takeWhile (· != 0#u8)) ds →
+        if octalValue ds < 2 ^ 64 then
+          ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = octalValue ds
+        else r = core.result.Result.Err NumError.Overflow) ∧
+      ((¬∃ ds, PaddedOctal (rest.takeWhile (· != 0#u8)) ds) →
+        r = core.result.Result.Err NumError.Invalid) ⦄
 
 /-- **A base-256 field is its value, a negative one or an overflow is refused.**  A field whose
 first byte has the marker bit (128 or more) is read by `number` as base 256: when the sign bit

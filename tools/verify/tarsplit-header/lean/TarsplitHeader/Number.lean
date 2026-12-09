@@ -1,6 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
--- What this file shows: the proofs of `NumberOfBlanksIsZero`,
--- `NumberOfOctalDigitsIsTheirValue` and `NumberNeverFails` (Spec.lean):
+-- What this file shows: the proofs of `NumberOfBlanksIsZero` and `NumberNeverFails` (Spec.lean):
 -- what `number` of crates/tarsplit-header does with an octal field, and
 -- that it cannot panic on a base-256 one.
 --
@@ -8,15 +7,15 @@
 --   1. `number` reads the first byte, if there is one; with the marker
 --      bit it calls `base256` (here only shown not to panic, `base256_total`; Base256.lean
 --      proves `NumberReadsBase256`),
---      without it, or for an empty field, `cstr` then `octal` of what it
---      returns (`octal_of_cstr_spec`).
+--      without it, or for an empty field, `blanks` skips the NULs and spaces in front
+--      (`blanks_spec`), then `cstr` and `octal` of what is left (`octalBranch`).
 --   2. `octal` skips the spaces in front (`octal_loop0_spec`), drops those at
 --      the end (`octal_loop1_spec`), and reads what is between with a loop
 --      over the bytes (`octal_loop2_spec`): the value is shifted by 3 and
 --      the low 3 bits of each digit put in (`shift_in_digit`).  Up to 21
 --      digits the value stays below 2^63, so no shift loses a bit.
---   3. `octal_spec` puts these together, `number_spec` adds `cstr`; the
---      three claims are read off `number_spec`.
+--   3. `octal_spec` puts these together, `number_spec` adds `blanks` and `cstr`; the
+--      two claims are read off `number_spec`.
 --
 -- Read before this file: Cstr.lean and the statements in Spec.lean.
 --
@@ -149,6 +148,27 @@ theorem octal_loop2_spec (s : Slice Std.U8) :
       rw [List.take_of_length_le this] at hexact hover
       exact ⟨hvalid, hexact, hover⟩
   · simp [octalValue]
+
+/-- The loop of `blanks` stops at the first byte that is no NUL and no space, or at the end. -/
+theorem blanks_loop_spec (field : Slice Std.U8) :
+    blanks_loop field 0#usize ⦃ r => r.val ≤ field.length ∧
+      field.val.take r.val =
+        field.val.takeWhile (fun b => decide (b = 0#u8 ∨ b = 32#u8)) ⦄ :=
+  scan_spec _ field _ fun x => by
+    simp only [blanks_loop.body]
+    split
+    · congr 1
+      funext b
+      by_cases h0 : b = 0#u8 <;> by_cases h1 : b = 32#u8 <;> simp [h0, h1]
+    · rfl
+
+/-- `blanks`: how many NULs and spaces there are in front of the field. -/
+@[step]
+theorem blanks_spec (field : Slice Std.U8) :
+    blanks field ⦃ r => r.val ≤ field.length ∧
+      field.val.take r.val =
+        field.val.takeWhile (fun b => decide (b = 0#u8 ∨ b = 32#u8)) ⦄ :=
+  blanks_loop_spec field
 
 /-- The loop of `octal` that skips the spaces in front of the number ends at
 the first byte that is not a space. -/
@@ -336,46 +356,55 @@ theorem no_marker_bit (first : Std.U8) (low : first.val < 128) : (first &&& 128#
     simp [Nat.testBit_eq_false_of_lt (show first.val < 2 ^ 7 by omega)]
   · simp [hi]
 
-/-- What `number` returns for a field, the two claims of Spec.lean: a field
-of spaces and NULs is 0; octal digits followed by a NUL are their value, or
-an overflow when it does not fit in 64 bits. -/
-def NumberClaims (field : Slice Std.U8) (r : core.result.Result Std.U64 NumError) : Prop :=
-  ((∀ b ∈ field.val, b = 0#u8 ∨ b = 32#u8) → r = core.result.Result.Ok 0#u64) ∧
-  (∀ ds rest, field.val = ds ++ 0#u8 :: rest → (∀ d ∈ ds, 48 ≤ d.val ∧ d.val ≤ 55) →
-    if octalValue ds < 2 ^ 64 then
-      ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = octalValue ds
-    else r = core.result.Result.Err NumError.Overflow)
+/-- The octal branch of `number`: the NULs and spaces in front are skipped, the rest is read up to
+its first NUL by `octal`. -/
+def octalBranch (field : Slice Std.U8) : Result (core.result.Result Std.U64 NumError) := do
+  let start ← blanks field
+  let s ← core.slice.index.Slice.index
+    (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) field
+    { start := start, «end» := Slice.len field }
+  let t ← cstr s
+  octal t
 
-/-- The octal branch of `number`, `octal` of what `cstr` returns, makes the
-claims for any field. -/
-theorem octal_of_cstr_spec (field : Slice Std.U8) :
-    (do let s ← cstr field; octal s) ⦃ r => NumberClaims field r ⦄ := by
-  step with cstr_is_the_prefix field as ⟨ text, htext ⟩
-  refine Std.WP.spec_mono (octal_spec text)
-    fun r hr => ⟨fun blanks => ?_, fun ds rest hfield digits => ?_⟩
-  · -- the text is spaces: the NULs end it
-    apply hr.1
-    intro b hb
-    rw [htext] at hb
-    have ⟨hmem, hnonzero⟩ := mem_takeWhile _ _ _ hb
-    rcases blanks b hmem with rfl | rfl
-    · simp at hnonzero
-    · rfl
-  · -- the text is the digits: they are not NUL and a NUL follows
-    have same : text.val = ds := by
-      rw [htext, hfield]
-      refine (take_is_takeWhile _ _ ds.length ?_ ?_).symm.trans (List.take_left' rfl)
-      · intro b hb
-        rw [List.take_left' rfl] at hb
-        have := (digits b hb).1
-        simp only [bne_iff_ne, ne_eq]
-        intro hz
-        rw [hz] at this
-        exact absurd this (by decide)
-      · intro b hb
-        simp at hb
-        simp [← hb]
-    simpa [same] using hr.2 (by simpa [same] using digits)
+/-- Bytes that all satisfy `p` are all of `takeWhile p`. -/
+theorem takeWhile_all (p : Std.U8 → Bool) (l : List Std.U8) (h : ∀ x ∈ l, p x = true) :
+    l.takeWhile p = l := by
+  induction l with
+  | nil => rfl
+  | cons a t ih =>
+    rw [List.takeWhile_cons_of_pos (h a (by simp)), ih (fun x hx => h x (by simp [hx]))]
+
+/-- The octal branch reads a field of NULs and spaces as 0. -/
+theorem octal_branch_blanks (field : Slice Std.U8) :
+    octalBranch field ⦃ r => (∀ b ∈ field.val, b = 0#u8 ∨ b = 32#u8) →
+      r = core.result.Result.Ok 0#u64 ⦄ := by
+  unfold octalBranch
+  step as ⟨ start, hstart, htake ⟩
+  step as ⟨ s, hs_val, hs_len ⟩
+  step with cstr_is_the_prefix s as ⟨ text, htext ⟩
+  refine Std.WP.spec_mono (octal_spec text) fun r hr blanks => ?_
+  apply hr.1
+  have hall : field.val.takeWhile (fun b => decide (b = 0#u8 ∨ b = 32#u8)) = field.val :=
+    takeWhile_all _ _ (fun x hx => by simpa using blanks x hx)
+  rw [hall] at htake
+  have hl : (Slice.len field).val = field.val.length := by simp [Slice.len]
+  have hstart_len : start.val = field.val.length := by
+    have := congrArg List.length htake
+    simp only [List.length_take] at this
+    have : start.val ≤ field.length := hstart
+    simp only [Slice.length] at this
+    omega
+  have hs : s.val = [] := by
+    rw [hs_val, hl, hstart_len]
+    simp [List.slice]
+  intro b hb
+  rw [htext, hs] at hb
+  simp at hb
+
+/-- What `number` returns for a field, the claim of Spec.lean: a field of spaces and NULs is
+0. -/
+def NumberClaims (field : Slice Std.U8) (r : core.result.Result Std.U64 NumError) : Prop :=
+  (∀ b ∈ field.val, b = 0#u8 ∨ b = 32#u8) → r = core.result.Result.Ok 0#u64
 
 /-- `number` makes the claims for any field: an empty one or one without the
 marker bit is read by the octal branch; with the marker bit, base 256, the
@@ -385,7 +414,7 @@ theorem number_spec (field : Slice Std.U8) : number field ⦃ r => NumberClaims 
   step as ⟨ empty, hempty ⟩
   split
   · -- an empty field: octal
-    exact octal_of_cstr_spec field
+    exact octal_branch_blanks field
   rename_i nonempty
   step as ⟨ first, hfirst ⟩
   step as ⟨ marker, hmarker ⟩
@@ -394,30 +423,18 @@ theorem number_spec (field : Slice Std.U8) : number field ⦃ r => NumberClaims 
     -- is neither blank nor digits, whose first byte is below 128
     rename_i marked
     refine Std.WP.spec_mono (base256_total field (by simp only [hempty] at nonempty; scalar_tac))
-      fun r _ => ⟨fun blanks => ?_, fun ds rest hfield digits => ?_⟩
-    all_goals
-      apply absurd marked
-      suffices low : first.val < 128 by
-        have : marker = 0#u8 := UScalar.eq_of_val_eq (by rw [hmarker]; exact no_marker_bit first low)
-        simp [this]
-    · rcases blanks first (by simp [hfirst]) with rfl | rfl <;> simp
-    · cases ds with
-      | nil => simp [hfirst, hfield]
-      | cons d t =>
-        have := digits d (by simp)
-        simp [hfirst, hfield]
-        omega
+      fun r _ blanks => ?_
+    apply absurd marked
+    suffices low : first.val < 128 by
+      have : marker = 0#u8 := UScalar.eq_of_val_eq (by rw [hmarker]; exact no_marker_bit first low)
+      simp [this]
+    rcases blanks first (by simp [hfirst]) with rfl | rfl <;> simp
   · -- no marker bit: octal
-    exact octal_of_cstr_spec field
+    exact octal_branch_blanks field
 
 /-- A field of spaces and NULs is read as 0, as Spec.lean says. -/
 theorem number_of_blanks_is_zero : NumberOfBlanksIsZero :=
-  fun field blanks => Std.WP.spec_mono (number_spec field) fun _ h => h.1 blanks
-
-/-- Octal digits are read as their value, as Spec.lean says. -/
-theorem number_of_octal_digits_is_their_value : NumberOfOctalDigitsIsTheirValue :=
-  fun field ds rest hfield digits =>
-    Std.WP.spec_mono (number_spec field) fun _ h => h.2 ds rest hfield digits
+  fun field blanks => Std.WP.spec_mono (number_spec field) fun _ h => h blanks
 
 /-- `number` returns for any field, as Spec.lean says. -/
 theorem number_never_fails : NumberNeverFails :=

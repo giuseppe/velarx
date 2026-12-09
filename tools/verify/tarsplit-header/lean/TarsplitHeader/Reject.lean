@@ -1,8 +1,8 @@
 -- SPDX-License-Identifier: Apache-2.0
--- What this file shows: the proofs of `DecimalRefusesWhatIsNotDigits`,
--- `NumberRefusesWhatIsNotOctal` and `NumberReadsSpacePaddedOctal` (Spec.lean): `decimal` and
--- `number` of crates/tarsplit-header refuse a byte that is no digit, and `number` drops the spaces
--- around the digits and no other byte.
+-- What this file shows: the proofs of `DecimalRefusesWhatIsNotDigits` and
+-- `NumberIsExactlyPaddedOctal` (Spec.lean): `decimal` of crates/tarsplit-header refuses a byte
+-- that is no digit, and `number` of a field without the marker bit accepts exactly the octal
+-- digits between spaces (before the first NUL) and refuses everything else.
 --
 -- Why it is needed: the sizes of the entries of a layer come from these two functions, read from
 -- an archive that is not trusted; a reader that took a letter for a digit, or dropped the test,
@@ -12,8 +12,9 @@
 -- a byte is no digit (`decimal_loop_invalid`, `octal_loop2_invalid`: the flag is set exactly
 -- when there is one); `octal_trimmed` finds in `octal` the spaces that are dropped (the loops
 -- before and after the digits stop at the first and the last byte that is no space) and what
--- is left is read; `number_of_low` says a field without the marker bit is read by `octal` of what
--- `cstr` returns, and the claims are read off it.
+-- is left is read; `number_of_low` says a field without the marker bit is read by `octalBranch`
+-- (Number.lean: the NULs and spaces in front skipped, `cstr`, `octal`), and the claim is read off it: a text that is not spaces, digits, spaces has,
+-- in the split of `trim_decomp`, a byte that is no digit (`padded_value` and the end).
 --
 -- Read before this file: Number.lean and Cstr.lean, and the statements in Spec.lean.
 --
@@ -318,20 +319,27 @@ theorem octal_trimmed (s : Slice Std.U8) :
     simp only [fits, ↓reduceIte]
     exact ⟨value, rfl, this⟩
 
-/-- The bytes that are not NUL in front of `rest` stay in front of what `takeWhile` takes of `rest`. -/
-theorem takeWhile_ne_zero (pre rest : List Std.U8) (nonzero : ∀ x ∈ pre, x ≠ 0#u8) :
-    (pre ++ rest).takeWhile (· != 0#u8) = pre ++ rest.takeWhile (· != 0#u8) := by
-  induction pre with
-  | nil => simp
+/-- The longest beginning of blanks (NULs and spaces) of `lead ++ rest` is `lead` when `rest` does
+not begin with a blank. -/
+theorem takeWhile_blanks (lead rest : List Std.U8) (hlead : ∀ x ∈ lead, x = 0#u8 ∨ x = 32#u8)
+    (hrest : ∀ f ∈ rest.head?, f ≠ 0#u8 ∧ f ≠ 32#u8) :
+    (lead ++ rest).takeWhile (fun b => decide (b = 0#u8 ∨ b = 32#u8)) = lead := by
+  induction lead with
+  | nil =>
+    cases rest with
+    | nil => simp
+    | cons a t =>
+      rw [List.nil_append, List.takeWhile_cons_of_neg]
+      have := hrest a (by simp)
+      simpa using this
   | cons x t ih =>
-    rw [List.cons_append, List.takeWhile_cons_of_pos (by simpa using nonzero x (by simp)),
-      ih (fun y hy => nonzero y (by simp [hy]))]
-    rfl
+    rw [List.cons_append, List.takeWhile_cons_of_pos (by simpa using hlead x (by simp)),
+      ih (fun y hy => hlead y (by simp [hy]))]
 
-/-- `number` of a field whose first byte has no marker bit is `octal` of what `cstr` returns. -/
+/-- `number` of a field whose first byte has no marker bit is `octalBranch`. -/
 theorem number_of_low (field : Slice Std.U8) (low : ∀ f ∈ field.val.head?, f.val < 128)
     (P : WP.Post (core.result.Result Std.U64 NumError))
-    (h : (do let s ← cstr field; octal s) ⦃ P ⦄) : number field ⦃ P ⦄ := by
+    (h : octalBranch field ⦃ P ⦄) : number field ⦃ P ⦄ := by
   unfold number
   step as ⟨ empty, hempty ⟩
   split
@@ -355,70 +363,21 @@ theorem number_of_low (field : Slice Std.U8) (low : ∀ f ∈ field.val.head?, f
     simp [this] at marked
   · exact h
 
-/-- `number` refuses a byte that is no octal digit, as Spec.lean says. -/
-theorem number_refuses_what_is_not_octal : NumberRefusesWhatIsNotOctal := by
-  intro field pre post b hf hpre hb0 hb32 hbad low
-  apply number_of_low field low
-  step with cstr_is_the_prefix field as ⟨ text, htext ⟩
-  have htv : text.val = pre ++ b :: post.takeWhile (· != 0#u8) := by
-    rw [htext, hf, takeWhile_ne_zero pre _ hpre, List.takeWhile_cons_of_pos (by simpa using hb0)]
-  obtain ⟨sp, m, sp', hdec, hsp, hsp', hm⟩ := trim_decomp text.val
-  refine Std.WP.spec_mono (octal_trimmed text) fun r hr => ?_
-  have hbm : b ∈ m := by
-    have : b ∈ text.val := by rw [htv]; simp
-    rw [hdec] at this
-    simp only [List.mem_append] at this
-    rcases this with (h | h) | h
-    · exact absurd (hsp b h) hb32
-    · exact h
-    · exact absurd (hsp' b h) hb32
-  exact (hr sp m sp' hdec hsp hsp' hm).1 ⟨b, hbm, hbad⟩
-
-/-- The first byte of a list of bytes below 128 followed by a NUL or nothing is below 128. -/
-theorem head_low (l tail : List Std.U8) (low : ∀ x ∈ l, x.val < 128)
-    (tail_ok : tail = [] ∨ ∃ rest, tail = 0#u8 :: rest) : ∀ f ∈ (l ++ tail).head?, f.val < 128 := by
-  intro f hf
-  cases l with
-  | nil =>
-    rcases tail_ok with rfl | ⟨rest, rfl⟩
-    · simp at hf
-    · simp at hf
-      subst hf
-      decide
-  | cons a t =>
-    simp at hf
-    subst hf
-    exact low _ (by simp)
-
-/-- `number` reads spaces, octal digits, spaces, as Spec.lean says. -/
-theorem number_reads_space_padded_octal : NumberReadsSpacePaddedOctal := by
-  intro field sp ds sp' tail hf hsp hds hsp' tail_ok
-  have all_low : ∀ x ∈ sp ++ ds ++ sp', x.val < 128 := by
-    intro x hx
-    simp only [List.mem_append] at hx
-    rcases hx with (h | h) | h
-    · rw [hsp x h]; decide
-    · have := hds x h; omega
-    · rw [hsp' x h]; decide
-  have low : ∀ f ∈ field.val.head?, f.val < 128 := by
-    rw [hf]
-    exact head_low _ _ all_low tail_ok
-  apply number_of_low field low
-  step with cstr_is_the_prefix field as ⟨ text, htext ⟩
-  have nonzero : ∀ x ∈ sp ++ ds ++ sp', x ≠ 0#u8 := by
-    intro x hx h
-    have := all_low x hx
-    simp only [List.mem_append] at hx
-    rcases hx with (hx | hx) | hx
-    · have := hsp x hx; rw [h] at this; exact absurd this (by decide)
-    · have := hds x hx; rw [h] at this; exact absurd this.1 (by decide)
-    · have := hsp' x hx; rw [h] at this; exact absurd this (by decide)
-  have htv : text.val = sp ++ ds ++ sp' := by
-    rw [htext, hf, takeWhile_ne_zero _ _ nonzero]
-    rcases tail_ok with rfl | ⟨rest, rfl⟩
-    · simp
-    · simp [List.takeWhile_cons_of_neg]
-  refine Std.WP.spec_mono (octal_trimmed text) fun r hr => ?_
+/-- What `octal_trimmed` says of `text`, for a field that is spaces `sp`, the octal digits `ds`,
+spaces `sp'`: the value of `ds` (0 if there are none), or the refusal `Overflow`. -/
+theorem padded_value (text : Slice Std.U8) (r : core.result.Result Std.U64 NumError)
+    (sp ds sp' : List Std.U8) (htv : text.val = sp ++ ds ++ sp') (hsp : ∀ x ∈ sp, x = 32#u8)
+    (hds : ∀ d ∈ ds, 48 ≤ d.val ∧ d.val ≤ 55) (hsp' : ∀ x ∈ sp', x = 32#u8)
+    (hr : ∀ sp m sp', text.val = sp ++ m ++ sp' → (∀ x ∈ sp, x = 32#u8) →
+      (∀ x ∈ sp', x = 32#u8) → (m = [] ∨ (m.head? ≠ some 32#u8 ∧ m.getLast? ≠ some 32#u8)) →
+      ((∃ b ∈ m, ¬(48 ≤ b.val ∧ b.val ≤ 55)) → r = core.result.Result.Err NumError.Invalid) ∧
+      ((∀ b ∈ m, 48 ≤ b.val ∧ b.val ≤ 55) →
+        if octalValue m < 2 ^ 64 then
+          ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = octalValue m
+        else r = core.result.Result.Err NumError.Overflow)) :
+    if octalValue ds < 2 ^ 64 then
+      ∃ n : Std.U64, r = core.result.Result.Ok n ∧ n.val = octalValue ds
+    else r = core.result.Result.Err NumError.Overflow := by
   by_cases hnil : ds = []
   · subst hnil
     have := (hr (sp ++ sp') [] [] (by simp [htv]) (by
@@ -435,9 +394,94 @@ theorem number_reads_space_padded_octal : NumberReadsSpacePaddedOctal := by
       exact absurd this.1 (by decide)
     have hlast : ds.getLast? ≠ some 32#u8 := by
       intro h
-      have := hds _ (List.mem_of_getLast? h)
       have h2 := hds 32#u8 (List.mem_of_getLast? h)
       exact absurd h2.1 (by decide)
     exact (hr sp ds sp' (by simp [htv]) hsp hsp' (Or.inr ⟨hhead, hlast⟩)).2 hds
+
+/-- `number` of a field without the marker bit is exactly the padded octal of what is before the
+first NUL once the NULs and spaces in front are skipped, as Spec.lean says. -/
+theorem number_is_exactly_padded_octal : NumberIsExactlyPaddedOctal := by
+  intro field lead rest hf hlead hrest low
+  apply number_of_low field low
+  unfold octalBranch
+  step as ⟨ start, hstart, htake ⟩
+  step as ⟨ s, hs_val, hs_len ⟩
+  step with cstr_is_the_prefix s as ⟨ text, htext ⟩
+  have hl : (Slice.len field).val = field.val.length := by simp [Slice.len]
+  have hlead_len : start.val = lead.length := by
+    rw [hf, takeWhile_blanks lead rest hlead hrest] at htake
+    have h1 := congrArg List.length htake
+    simp only [List.length_take, List.length_append] at h1
+    have h2 : start.val ≤ field.length := hstart
+    simp only [Slice.length, hf, List.length_append] at h2
+    omega
+  have hs : s.val = rest := by
+    rw [hs_val, hl, hlead_len, hf]
+    simp [List.slice]
+  have htv0 : text.val = rest.takeWhile (· != 0#u8) := by rw [htext, hs]
+  refine Std.WP.spec_mono (octal_trimmed text) fun r hr => ?_
+  refine ⟨?_, ?_⟩
+  · rintro ds ⟨sp, sp', heq, hsp, hds, hsp'⟩
+    have htv : text.val = sp ++ ds ++ sp' := htv0.trans heq
+    exact padded_value text r sp ds sp' htv hsp hds hsp' hr
+  · intro no
+    obtain ⟨sp, m, sp', hdec, hsp, hsp', hm⟩ := trim_decomp text.val
+    by_cases good : ∀ b ∈ m, 48 ≤ b.val ∧ b.val ≤ 55
+    · exact absurd ⟨m, sp, sp', htv0.symm.trans hdec, hsp, good, hsp'⟩ no
+    · have bad : ∃ b ∈ m, ¬(48 ≤ b.val ∧ b.val ≤ 55) := by
+        by_contra h
+        exact good (fun b hb => by
+          by_contra hb'
+          exact h ⟨b, hb, hb'⟩)
+      exact (hr sp m sp' hdec hsp hsp' hm).1 bad
+
+/-- The bytes in front of a NUL are all of `takeWhile (· != 0)` when none of them is a NUL. -/
+theorem takeWhile_before_nul (ds tail : List Std.U8) (nonzero : ∀ x ∈ ds, x ≠ 0#u8) :
+    (ds ++ 0#u8 :: tail).takeWhile (· != 0#u8) = ds := by
+  induction ds with
+  | nil => simp
+  | cons x t ih =>
+    rw [List.cons_append, List.takeWhile_cons_of_pos (by simpa using nonzero x (by simp)),
+      ih (fun y hy => nonzero y (by simp [hy]))]
+
+/-- What `put_octal` writes is read back by `number`, as Spec.lean says. -/
+theorem put_octal_is_read_back : PutOctalIsReadBack := by
+  intro field value
+  refine Std.WP.spec_mono (put_octal_spec field value) (fun r h fits => ?_)
+  obtain ⟨ds, hfield, hdigits, hvalue⟩ := h.2.2 fits
+  have small : octalValue ds < 2 ^ 64 := by rw [hvalue]; exact value.hBounds
+  cases ds with
+  | nil =>
+    -- a field of one NUL: 0, and the number written is 0
+    have zero : value.val = 0 := by simp [octalValue] at hvalue; omega
+    refine Std.WP.spec_mono (number_of_blanks_is_zero r.2 (by simp [hfield])) (fun n hn => ?_)
+    rw [hn, UScalar.eq_of_val_eq (show value.val = (0#u64).val from zero)]
+  | cons d t =>
+    have hd := hdigits d (by simp)
+    have nonzero : ∀ x ∈ d :: t, x ≠ 0#u8 := by
+      intro x hx h
+      have := (hdigits x hx).1
+      rw [h] at this
+      exact absurd this (by decide)
+    have low : ∀ f ∈ r.2.val.head?, f.val < 128 := by
+      intro f hf
+      rw [hfield] at hf
+      simp at hf
+      subst hf
+      omega
+    refine Std.WP.spec_mono (number_is_exactly_padded_octal r.2 [] (d :: t ++ [0#u8]) (by simpa using hfield)
+      (by simp) (by
+        intro f hf
+        simp at hf
+        subst hf
+        exact ⟨fun h => by rw [h] at hd; exact absurd hd.1 (by decide),
+          fun h => by rw [h] at hd; exact absurd hd.1 (by decide)⟩) low) (fun n hn => ?_)
+    have hpad : PaddedOctal ((d :: t ++ [0#u8]).takeWhile (· != 0#u8)) (d :: t) :=
+      ⟨[], [], by simpa using takeWhile_before_nul (d :: t) [] nonzero, by simp, hdigits, by simp⟩
+    have := hn.1 _ hpad
+    simp only [small, ite_true] at this
+    obtain ⟨m, rfl, hm⟩ := this
+    rw [hvalue] at hm
+    rw [UScalar.eq_of_val_eq hm]
 
 end TarsplitHeader

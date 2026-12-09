@@ -618,20 +618,6 @@ theorem put_octal_writes_the_digits : PutOctalWritesTheDigits := by
   intro field value
   refine Std.WP.spec_mono (put_octal_spec field value) (fun r h fits => h.2.2 fits)
 
-/-- What `put_octal` writes is read back by `number`, as Spec.lean says. -/
-theorem put_octal_is_read_back : PutOctalIsReadBack := by
-  intro field value
-  have := put_octal_spec field value
-  refine Std.WP.spec_mono this (fun r h fits => ?_)
-  obtain ⟨ds, hfield, hdigits, hvalue⟩ := h.2.2 fits
-  have read := number_of_octal_digits_is_their_value r.2 ds [] (by simpa using hfield) hdigits
-  refine Std.WP.spec_mono read (fun n hn => ?_)
-  have small : octalValue ds < 2 ^ 64 := by rw [hvalue]; exact value.hBounds
-  simp only [small, ite_true] at hn
-  obtain ⟨m, rfl, hm⟩ := hn
-  rw [hvalue] at hm
-  rw [UScalar.eq_of_val_eq hm]
-
 /-- `put_decimal` writes the digits of the number, as Spec.lean says. -/
 theorem put_decimal_writes_the_digits : PutDecimalWritesTheDigits :=
   fun out value room => put_decimal_spec out value room
