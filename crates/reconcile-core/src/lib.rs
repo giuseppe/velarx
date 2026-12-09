@@ -156,10 +156,41 @@ pub fn retained_by_any(tenants: &[Tenant]) -> Vec<Key> {
     all
 }
 
+/// Whether the three lists of `tenant` are sets.
+fn tenant_is_sets(tenant: &Tenant) -> bool {
+    if !is_set(&tenant.keep) {
+        return false;
+    }
+    if !is_set(&tenant.live) {
+        return false;
+    }
+    is_set(&tenant.journal)
+}
+
+/// Whether `held` and the three lists of every tenant are sets.
+pub fn are_sets(held: &[Key], tenants: &[Tenant]) -> bool {
+    if !is_set(held) {
+        return false;
+    }
+    let mut t = 0;
+    while t < tenants.len() {
+        if !tenant_is_sets(&tenants[t]) {
+            return false;
+        }
+        t += 1;
+    }
+    true
+}
+
 /// The keys of `held` the store may remove: those no tenant retains.  Each
 /// set of each tenant is taken away from `held` in turn, as the sets are, so
-/// that the union of what all tenants retain is not made.
+/// that the union of what all tenants retain is not made.  A list that is
+/// not a set (see [`are_sets`]) cannot be merged: nothing is removable then,
+/// so that no key a tenant retains is ever answered, whatever the lists.
 pub fn removable(held: &[Key], tenants: &[Tenant]) -> Vec<Key> {
+    if !are_sets(held, tenants) {
+        return Vec::new();
+    }
     let mut left = difference(held, &[]);
     let mut t = 0;
     while t < tenants.len() {
@@ -222,6 +253,36 @@ pub fn replace(tenants: &[Tenant], at: usize, tenant: Tenant) -> Vec<Tenant> {
         t += 1;
     }
     out
+}
+
+/// The collection of the tenant at `at` (a place of `tenants`), which
+/// declares `keep`: the tenant as it is after, and the keys the store hands
+/// its driver to keep, which are what some tenant retains, the declaring one
+/// as declared.
+pub fn collection(tenants: &[Tenant], at: usize, keep: Vec<Key>) -> (Tenant, Vec<Key>) {
+    let declared = declare_keep(&tenants[at], keep);
+    let kept = retained_by_any(&replace(tenants, at, declared.clone()));
+    (declared, kept)
+}
+
+/// The sweep of the tenant at `at`, which declares `live`: as `collection`.
+pub fn sweeping(tenants: &[Tenant], at: usize, live: Vec<Key>) -> (Tenant, Vec<Key>) {
+    let declared = declare_live(&tenants[at], live);
+    let kept = retained_by_any(&replace(tenants, at, declared.clone()));
+    (declared, kept)
+}
+
+/// The tenant at `at` asked to remove the files `asked`: the tenant as it
+/// is after, and those of `asked` that no tenant retains then, the ones the
+/// store may remove.  None when `asked` or a list of a tenant is not a set
+/// (see [`are_sets`]): nothing is freed then.
+pub fn forgetting(tenants: &[Tenant], at: usize, asked: &[Key]) -> Option<(Tenant, Vec<Key>)> {
+    if !are_sets(asked, tenants) {
+        return None;
+    }
+    let declared = forget(&tenants[at], asked);
+    let free = removable(asked, &replace(tenants, at, declared.clone()));
+    Some((declared, free))
 }
 
 /// What an engine recorded of the store it writes to: the id the store has

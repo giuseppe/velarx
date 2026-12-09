@@ -170,11 +170,9 @@ impl Shared {
     pub(super) fn collect(&self, tenant: &str, keep: &Keep) -> DriverResult<Collected> {
         let _removing = self.lock_removing()?;
         let (at, tenants) = self.tenants_with(tenant)?;
-        let declared = core::declare_keep(&tenants[at], keep_keys(keep).map_err(|e| self.bad(e))?);
-        let tenants = core::replace(&tenants, at, declared.clone());
-        let removed = self
-            .driver
-            .collect(&keep_of(&core::retained_by_any(&tenants)))?;
+        let (declared, kept) =
+            core::collection(&tenants, at, keep_keys(keep).map_err(|e| self.bad(e))?);
+        let removed = self.driver.collect(&keep_of(&kept))?;
         self.tenants
             .declare(tenant, &declared)
             .map_err(|e| self.state(e))?;
@@ -193,11 +191,8 @@ impl Shared {
         let _removing = self.lock_removing()?;
         let (at, tenants) = self.tenants_with(tenant)?;
         let live = keys_of(FILE, live.iter().map(String::as_str)).map_err(|e| self.bad(e))?;
-        let declared = core::declare_live(&tenants[at], live);
-        let tenants = core::replace(&tenants, at, declared.clone());
-        let swept = self
-            .driver
-            .sweep(&files_of(&core::retained_by_any(&tenants)), dry_run)?;
+        let (declared, kept) = core::sweeping(&tenants, at, live);
+        let swept = self.driver.sweep(&files_of(&kept), dry_run)?;
         if !dry_run {
             self.tenants
                 .declare(tenant, &declared)
@@ -212,9 +207,13 @@ impl Shared {
         let _removing = self.lock_removing()?;
         let (at, tenants) = self.tenants_with(tenant)?;
         let asked = keys_of(FILE, keys.iter().map(String::as_str)).map_err(|e| self.bad(e))?;
-        let declared = core::forget(&tenants[at], &asked);
-        let tenants = core::replace(&tenants, at, declared.clone());
-        let removable = files_of(&core::removable(&asked, &tenants));
+        let Some((declared, free)) = core::forgetting(&tenants, at, &asked) else {
+            return Err(DriverError::storage(
+                self.driver.name(),
+                "the keys of a tenant are not a sorted set: nothing was removed".to_string(),
+            ));
+        };
+        let removable = files_of(&free);
         let names: Vec<String> = keys
             .iter()
             .filter(|k| removable.contains(*k))

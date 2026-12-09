@@ -233,6 +233,87 @@ fn the_sets_of_ten_thousand_histories_are_those_of_the_model() {
     }
 }
 
+/// A list that is not a set is never merged: nothing is freed, not even a
+/// key no tenant names, and a key a tenant names is never freed.
+#[test]
+fn a_list_that_is_no_set_frees_nothing() {
+    let unsorted = Tenant {
+        live: vec![b"z".to_vec(), b"x".to_vec()],
+        ..Tenant::default()
+    };
+    assert!(!are_sets(&keys(&["x"]), std::slice::from_ref(&unsorted)));
+    assert!(removable(&keys(&["x"]), std::slice::from_ref(&unsorted)).is_empty());
+    assert!(removable(&keys(&["y"]), std::slice::from_ref(&unsorted)).is_empty());
+    let other = tenant(&["a"], &["b"], &[]);
+    let two = [other.clone(), unsorted];
+    assert!(removable(&keys(&["x", "y"]), &two).is_empty());
+    assert!(forgetting(&two, 0, &keys(&["x", "a"])).is_none());
+    assert!(forgetting(
+        std::slice::from_ref(&other),
+        0,
+        &[b"b".to_vec(), b"a".to_vec()]
+    )
+    .is_none());
+    // (and a held list that is no set)
+    let held = vec![b"b".to_vec(), b"a".to_vec()];
+    assert!(removable(&held, std::slice::from_ref(&other)).is_empty());
+    assert_eq!(removable(&keys(&["x"]), &[other]), keys(&["x"]));
+}
+
+/// What the store hands its driver after a collection, a sweep or a removal
+/// is decided over every tenant, the first and the last included, and the
+/// declaring tenant counts as it declared.
+#[test]
+fn a_collection_a_sweep_and_a_removal_look_at_every_tenant() {
+    let tenants = vec![
+        tenant(&["a"], &["f0"], &["j0"]),
+        tenant(&["b"], &["f1", "x"], &["j1"]),
+        tenant(&["c"], &["f2", "x"], &["j2"]),
+    ];
+    for at in 0..3 {
+        let (declared, kept) = collection(&tenants, at, keys(&["n"]));
+        assert_eq!(declared.keep, keys(&["n"]));
+        assert!(declared.journal.is_empty());
+        let mut expected = BTreeSet::from([b"n".to_vec()]);
+        for (u, t) in tenants.iter().enumerate() {
+            if u != at {
+                expected.extend(retained(t));
+            } else {
+                expected.extend(t.live.iter().cloned());
+            }
+        }
+        assert_eq!(kept, of(&expected), "collection at {at}");
+
+        let (declared, kept) = sweeping(&tenants, at, keys(&["n"]));
+        assert_eq!(declared.live, keys(&["n"]));
+        let mut expected = BTreeSet::from([b"n".to_vec()]);
+        for (u, t) in tenants.iter().enumerate() {
+            if u != at {
+                expected.extend(retained(t));
+            } else {
+                expected.extend(t.keep.iter().cloned());
+            }
+        }
+        assert_eq!(kept, of(&expected), "sweep at {at}");
+
+        // (x is named by tenants 1 and 2: the one that forgets it frees it
+        // only when the other does not name it)
+        let (declared, free) =
+            forgetting(&tenants, at, &keys(&["x", "f0", "f1", "f2", "j0"])).unwrap();
+        assert_eq!(declared.keep, tenants[at].keep);
+        let expected: Vec<Key> = keys(&["x", "f0", "f1", "f2", "j0"])
+            .into_iter()
+            .filter(|k| {
+                let others = (0..3)
+                    .filter(|u| *u != at)
+                    .all(|u| !retained(&tenants[u]).contains(k));
+                others && !tenants[at].keep.contains(k)
+            })
+            .collect();
+        assert_eq!(free, expected, "removal at {at}");
+    }
+}
+
 /// An engine and a store that only moves forward are never behind; a
 /// store that went back, with the same id, always is; another id never is.
 #[test]
