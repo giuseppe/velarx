@@ -1345,20 +1345,6 @@ impl PushWorker {
             level,
         } = job;
         let (compression, level) = (*compression, *level);
-        let stored = velarx_graph::objects::open_layer_expecting(
-            self.storage.name(),
-            &self.db,
-            &record.key,
-            diff_id,
-        )
-        .await
-        .map_err(|e| ImageError::Layer(e.to_string()))?;
-        if stored.diff_id != *diff_id {
-            return Err(ImageError::Layer(format!(
-                "layer {}: its diff id is {}, the image says {diff_id}",
-                desc.digest, stored.diff_id
-            )));
-        }
         let mount = self
             .mount_sources(&desc.digest, Some(record), destination.as_ref())
             .await;
@@ -1405,6 +1391,22 @@ impl PushWorker {
                 ))
             })?,
         };
+        // (the table and the tar-split are read only for a layer that is
+        // made again)
+        let stored = velarx_graph::objects::open_layer_expecting(
+            self.storage.name(),
+            &self.db,
+            &record.key,
+            diff_id,
+        )
+        .await
+        .map_err(|e| ImageError::Layer(e.to_string()))?;
+        if stored.diff_id != *diff_id {
+            return Err(ImageError::Layer(format!(
+                "layer {}: its diff id is {}, the image says {diff_id}",
+                desc.digest, stored.diff_id
+            )));
+        }
         let (file, written) = self
             .regenerate(&desc.digest, stored, compression, level)
             .await?;

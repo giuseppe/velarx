@@ -103,20 +103,15 @@ pub(crate) fn open_beneath(dir: BorrowedFd<'_>, rel: &str, make: bool) -> io::Re
     }
 }
 
-/// How many of the directories `files/xx/` a layer keeps open: the names of
-/// the files are digests, so the next one is in another directory more often
-/// than not, and a layer with a thousand layers beside it would hold too
-/// many descriptors.  The directories `incoming/` and `files/` are kept
-/// whatever the number.
-const PREFIXES_KEPT: usize = 8;
-
 /// The directories of a layer's staging directory that every file passes
-/// through (`incoming/`, `files/`, and the last `PREFIXES_KEPT` of
-/// `files/xx/`), opened when they are first needed, and the fs-verity manager
-/// of its files: one file system, since each is opened beneath the staging
+/// through (`incoming/` and `files/`, opened when they are first needed), the
+/// prefixes `files/xx/` made and checked, and the fs-verity manager of its
+/// files: one file system, since each is opened beneath the staging
 /// directory without crossing a mount.  Cheap to clone: the clones share
-/// what is opened.  At most `2 + PREFIXES_KEPT` descriptors, and the one of
-/// the staging directory.
+/// what is opened.  Two descriptors, and the one of the staging directory,
+/// whatever the number of files: the names of the files are digests, so the
+/// next one is in another `xx/` more often than not, and a descriptor for
+/// each of them is 256 per layer.
 #[derive(Clone)]
 pub struct StagingDirs(Arc<DirsInner>);
 
@@ -124,8 +119,10 @@ struct DirsInner {
     root: OwnedFd,
     incoming: std::sync::Mutex<Option<Arc<OwnedFd>>>,
     files: std::sync::Mutex<Option<Arc<OwnedFd>>>,
-    /// The last used directories of `files/xx/`, the least recent first
-    prefixes: std::sync::Mutex<std::collections::VecDeque<(String, Arc<OwnedFd>)>>,
+    /// The prefixes `files/xx/` that were opened beneath `files/` (made when
+    /// they were not there): a file is named in one of those by one call,
+    /// with no open and close of the directory
+    prefixes: [std::sync::atomic::AtomicBool; 256],
     verity: FsVerityManager,
 }
 
@@ -136,7 +133,7 @@ impl StagingDirs {
             root: root.as_fd().try_clone_to_owned()?,
             incoming: Default::default(),
             files: Default::default(),
-            prefixes: Default::default(),
+            prefixes: std::array::from_fn(|_| Default::default()),
             verity: FsVerityManager::new().for_one_file_system(),
         })))
     }
@@ -160,34 +157,27 @@ impl StagingDirs {
         Self::kept(&self.0.incoming, self.0.root.as_fd(), "incoming")
     }
 
-    /// `files/xx/`, made when it is not there.
-    fn prefix(&self, xx: &str) -> io::Result<Arc<OwnedFd>> {
-        let mut kept = self.0.prefixes.locked();
-        if let Some(at) = kept.iter().position(|(name, _)| name == xx) {
-            let used = kept
-                .remove(at)
-                .expect("the position of a name that is there");
-            let dir = used.1.clone();
-            kept.push_back(used);
-            return Ok(dir);
-        }
-        drop(kept);
+    /// `files/`, and the path `xx/rest` beneath it of the file `hex` (the
+    /// hexadecimal digest), with `files/xx/` made and checked the first time.
+    fn named(&self, hex: &str) -> io::Result<(Arc<OwnedFd>, String)> {
         let files = Self::kept(&self.0.files, self.0.root.as_fd(), "files")?;
-        let dir = Arc::new(open_beneath(files.as_fd(), xx, true)?);
-        let mut kept = self.0.prefixes.locked();
-        if kept.len() >= PREFIXES_KEPT {
-            kept.pop_front();
+        let xx = &hex[..2];
+        let at = usize::from(u8::from_str_radix(xx, 16).map_err(io::Error::other)?);
+        // (checked once: a prefix that is swapped for a link afterwards is not
+        // guarded against, which takes write access to the staging, which no
+        // fetcher has)
+        if !self.0.prefixes[at].load(std::sync::atomic::Ordering::Acquire) {
+            open_beneath(files.as_fd(), xx, true)?;
+            self.0.prefixes[at].store(true, std::sync::atomic::Ordering::Release);
         }
-        kept.push_back((xx.to_string(), dir.clone()));
-        Ok(dir)
+        Ok((files, format!("{xx}/{}", &hex[2..])))
     }
 
-    /// How many directories are open.
+    /// How many directories are kept open.
     #[cfg(test)]
     fn open(&self) -> usize {
         usize::from(self.0.incoming.locked().is_some())
             + usize::from(self.0.files.locked().is_some())
-            + self.0.prefixes.locked().len()
     }
 }
 
@@ -345,8 +335,8 @@ impl Unnamed {
     ) -> Result<(bool, File), StageError> {
         let ro = self.seal(dirs, name, verity)?;
         let hex = name.digest().hex();
-        let prefix = dirs.prefix(&hex[..2])?;
-        let made = link_new(&ro, prefix.as_fd(), &hex[2..])?;
+        let (files, rel) = dirs.named(&hex)?;
+        let made = link_new(&ro, files.as_fd(), &rel)?;
         Ok((made, ro.into_file()))
     }
 
@@ -867,26 +857,25 @@ mod tests {
     }
 
     /// The files of a layer are named as they are with no directories kept,
-    /// and the directories kept are few: `incoming/`, `files/` and the last
-    /// of the prefixes, whatever the number of files.
+    /// and the directories kept are few: `incoming/` and `files/`, whatever
+    /// the number of files.
     #[test]
     fn the_directories_of_the_staging_kept_open_are_few() {
         let (tmp, dir) = staging();
         let dirs = StagingDirs::new(&dir).unwrap();
-        let names: Vec<_> = (0..200u8)
-            .map(|i| Name::Content(Digest::of(Algorithm::Sha256, &[i])))
+        let names: Vec<_> = (0..1000u16)
+            .map(|i| Name::Content(Digest::of(Algorithm::Sha256, &i.to_le_bytes())))
             .collect();
         for (i, name) in names.iter().enumerate() {
-            let w = Unnamed::begin(&dirs, 1).unwrap();
-            w.write_chunk(0, &[i as u8], None).unwrap();
+            let w = Unnamed::begin(&dirs, 2).unwrap();
+            w.write_chunk(0, &(i as u16).to_le_bytes(), None).unwrap();
             assert!(w.finish(&dirs, name, false).unwrap());
             assert_eq!(
                 std::fs::read(tmp.path().join(rel(name.digest()))).unwrap(),
-                [i as u8]
+                (i as u16).to_le_bytes()
             );
         }
-        // (incoming, files, and the last of the prefixes: no more)
-        assert_eq!(dirs.open(), 2 + PREFIXES_KEPT);
+        assert_eq!(dirs.open(), 2);
     }
 
     #[test]
@@ -915,6 +904,19 @@ mod tests {
         assert!(w
             .finish(&StagingDirs::new(&st).unwrap(), &name, false)
             .is_err());
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        let (dir, st) = staging();
+        let name = Name::Content(Digest::of(Algorithm::Sha256, b"x"));
+        std::fs::create_dir(dir.path().join("files")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path(),
+            dir.path().join("files").join(&name.digest().hex()[..2]),
+        )
+        .unwrap();
+        let dirs = StagingDirs::new(&st).unwrap();
+        let w = Unnamed::begin(&dirs, 1).unwrap();
+        w.write_chunk(0, b"x", None).unwrap();
+        assert!(w.finish(&dirs, &name, false).is_err());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         let (dir, st) = staging();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("incoming")).unwrap();

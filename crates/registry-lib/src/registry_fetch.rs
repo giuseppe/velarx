@@ -1178,6 +1178,20 @@ impl StagingFetcher for RegistryFetch {
         let mut by_key: HashMap<&str, usize> = HashMap::new();
         let mut present: Vec<u32> = Vec::new();
         let mut chunks_of: Vec<Vec<velarx_content::fetcher::ChunkRef>> = Vec::new();
+        // (each is a look at the staging, up to thousands of them: not on
+        // the threads that run the requests)
+        let there: Vec<bool> = {
+            let (staging, keys) = (
+                layer
+                    .staging
+                    .try_clone()
+                    .map_err(|e| failed(e.to_string()))?,
+                call.objects.clone(),
+            );
+            tokio::task::spawn_blocking(move || keys.iter().map(|k| staged(&staging, k)).collect())
+                .await
+                .map_err(|e| failed(e.to_string()))?
+        };
         for (i, key) in call.objects.iter().enumerate() {
             if let Some(&w) = by_key.get(key.as_str()) {
                 files[w].positions.push(i as u32);
@@ -1189,7 +1203,7 @@ impl StagingFetcher for RegistryFetch {
                 ))
             })?;
             let (_, name) = name_of(&indexed.toc.entries[at]).expect("indexed by its name");
-            if staged(&layer.staging, key) {
+            if there[i] {
                 present.push(i as u32);
                 continue;
             }

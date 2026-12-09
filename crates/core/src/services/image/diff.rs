@@ -37,6 +37,23 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
+/// Remove from `map` the paths that begin with `prefix`: they are together
+/// in the order of the paths.
+fn remove_below<V>(map: &mut std::collections::BTreeMap<String, V>, prefix: &str) {
+    let below: Vec<String> = map
+        .range::<str, _>((
+            std::ops::Bound::Included(prefix),
+            std::ops::Bound::Unbounded,
+        ))
+        .map(|(k, _)| k)
+        .take_while(|k| k.starts_with(prefix))
+        .cloned()
+        .collect();
+    for k in below {
+        map.remove(&k);
+    }
+}
+
 /// The paths of the image made of these layers with their last entry
 /// (None for a directory the layers only imply).
 fn merged_entries(tocs: &[Toc]) -> std::collections::BTreeMap<String, Option<&TocEntry>> {
@@ -57,13 +74,12 @@ fn merged_entries(tocs: &[Toc]) -> std::collections::BTreeMap<String, Option<&To
                     } else {
                         format!("{dir}/")
                     };
-                    map.retain(|k: &String, _| !k.starts_with(&prefix));
+                    remove_below(&mut map, &prefix);
                 }
                 Some((dir, Some(hidden))) => {
                     let path = join(dir, hidden);
-                    let prefix = format!("{path}/");
                     map.remove(&path);
-                    map.retain(|k: &String, _| !k.starts_with(&prefix));
+                    remove_below(&mut map, &format!("{path}/"));
                 }
                 None => added.push((name.to_string(), e)),
             }
@@ -215,6 +231,18 @@ mod tests {
                 .collect(),
             tar_split_digest: None,
         }
+    }
+
+    /// A whiteout hides the path and what is below it, nothing that only
+    /// begins with the same letters.
+    #[test]
+    fn test_a_whiteout_hides_only_what_is_below_its_path() {
+        let tocs = [
+            toc(&["a/", "a/x", "ab", "a.d", "b/", "b/y", "c/", "c/z"]),
+            toc(&[".wh.a", "b/.wh..wh..opq", "c/.wh.z"]),
+        ];
+        let names: Vec<_> = merged_entries(&tocs).into_keys().collect();
+        assert_eq!(names, ["a.d", "ab", "b", "c"]);
     }
 
     #[test]

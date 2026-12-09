@@ -595,6 +595,8 @@ pub(crate) struct Df {
     /// The layers of each image (by its id): digest and size, and the
     /// size of its own metadata (manifest, configuration).
     layers: HashMap<String, (i64, Vec<(String, i64)>)>,
+    /// How many images have each layer (by its digest)
+    layer_users: HashMap<String, usize>,
     /// What each container wrote (its upper directory), by its id.
     rw: HashMap<String, i64>,
     /// The ids of the images of read-only stores, which no removal frees.
@@ -607,6 +609,24 @@ pub(crate) struct Df {
     states: HashMap<String, velarx_proto::workload::RunState>,
 }
 
+/// An image's metadata size and its layers: digest and size.
+type ImageLayers = (i64, Vec<(String, i64)>);
+
+/// How many images have each layer of `layers` (each image counts once).
+fn count_layer_users(layers: &HashMap<String, ImageLayers>) -> HashMap<String, usize> {
+    let mut users = HashMap::new();
+    for (_, l) in layers.values() {
+        for d in l
+            .iter()
+            .map(|(d, _)| d)
+            .collect::<std::collections::HashSet<_>>()
+        {
+            *users.entry(d.clone()).or_insert(0) += 1;
+        }
+    }
+    users
+}
+
 impl Df {
     /// The size of an image that no other image shares (podman's
     /// UniqueSize): its metadata and the layers only it has.
@@ -614,11 +634,7 @@ impl Df {
         let Some((meta, layers)) = self.layers.get(id) else {
             return 0;
         };
-        let shared = |digest: &str| {
-            self.layers
-                .iter()
-                .any(|(other, (_, l))| other != id && l.iter().any(|(d, _)| d == digest))
-        };
+        let shared = |digest: &str| self.layer_users.get(digest).is_some_and(|n| *n > 1);
         meta + layers
             .iter()
             .filter(|(d, _)| !shared(d))
@@ -715,6 +731,7 @@ async fn df_collect(state: &AppState) -> ApiResult<Df> {
         containers,
         images,
         volumes,
+        layer_users: count_layer_users(&by_image),
         layers: by_image,
         rw,
         read_only,
@@ -1265,14 +1282,18 @@ mod df_tests {
     #[test]
     fn shared_layers_count_once() {
         let l = |d: &str, n: i64| (d.to_string(), n);
+        let layers = HashMap::from([
+            ("base".to_string(), (10, vec![l("a", 1000)])),
+            ("child".to_string(), (20, vec![l("a", 1000), l("b", 300)])),
+            // (a layer twice in an image is not shared with another image)
+            ("twice".to_string(), (1, vec![l("c", 5), l("c", 5)])),
+        ]);
         let d = Df {
             containers: Vec::new(),
             images: Vec::new(),
             volumes: Vec::new(),
-            layers: HashMap::from([
-                ("base".to_string(), (10, vec![l("a", 1000)])),
-                ("child".to_string(), (20, vec![l("a", 1000), l("b", 300)])),
-            ]),
+            layer_users: count_layer_users(&layers),
+            layers,
             rw: HashMap::from([("c1".to_string(), 7)]),
             read_only: Default::default(),
             elsewhere: Default::default(),
@@ -1282,7 +1303,8 @@ mod df_tests {
         assert_eq!(d.unique_size("base"), 10);
         assert_eq!(d.unique_size("child"), 320);
         assert_eq!(d.unique_size("nosuch"), 0);
-        assert_eq!(d.images_size(), 10 + 20 + 1000 + 300);
+        assert_eq!(d.unique_size("twice"), 11);
+        assert_eq!(d.images_size(), 10 + 20 + 1000 + 300 + 1 + 5);
         assert_eq!((d.rw_size("c1"), d.rw_size("c2")), (7, 0));
     }
 
@@ -1302,6 +1324,10 @@ mod df_tests {
             created_at: String::new(),
             ..Default::default()
         };
+        let layers = HashMap::from([
+            ("ro".to_string(), (10, vec![l("a", 1000)])),
+            ("own".to_string(), (20, vec![l("a", 1000), l("b", 300)])),
+        ]);
         let mut d = Df {
             containers: Vec::new(),
             images: vec![
@@ -1309,10 +1335,8 @@ mod df_tests {
                 (image("own"), 1320, Vec::new()),
             ],
             volumes: Vec::new(),
-            layers: HashMap::from([
-                ("ro".to_string(), (10, vec![l("a", 1000)])),
-                ("own".to_string(), (20, vec![l("a", 1000), l("b", 300)])),
-            ]),
+            layer_users: count_layer_users(&layers),
+            layers,
             rw: HashMap::new(),
             read_only: Default::default(),
             elsewhere: Default::default(),

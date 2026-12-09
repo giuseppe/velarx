@@ -89,6 +89,7 @@ fn add(
                     size: e.size,
                     shown: path,
                     seen: None,
+                    known: Some(digest.as_str()),
                 },
             )
         }

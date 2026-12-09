@@ -1101,19 +1101,10 @@ impl ImageService {
         if !is_lower_hex(bare) {
             return Ok(None);
         }
-        let images = self.db.list_images().await?;
-        if let Some(image) = images.iter().find(|i| i.id == bare) {
-            return Ok(Some(image.clone()));
+        if let Ok(image) = self.db.get_image(bare).await {
+            return Ok(Some(image));
         }
-        let mut hits: Vec<&ImageRecord> = Vec::new();
-        for i in &images {
-            let matches = i.id.starts_with(bare)
-                || i.config_digest.hex().starts_with(bare)
-                || i.manifest_digest.hex().starts_with(bare);
-            if matches && !hits.iter().any(|h| h.id == i.id) {
-                hits.push(i);
-            }
-        }
+        let mut hits = self.db.images_by_prefix(bare).await?;
         // The records of one configuration (pulled through several
         // manifests) are one image to podman, of that id.
         if hits.len() > 1
@@ -1134,7 +1125,7 @@ impl ImageService {
             );
         }
         Ok(match hits.as_slice() {
-            [image] => Some((*image).clone()),
+            [image] => Some(image.clone()),
             _ => None,
         })
     }

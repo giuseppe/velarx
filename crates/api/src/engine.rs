@@ -432,12 +432,7 @@ impl Engine {
 
     /// The engine answers.
     pub async fn ping(&self) -> ApiResult<()> {
-        let mut conn = self.conn().await?;
-        conn.ping()
-            .await
-            .map_err(protocol)?
-            .map(|_| ())
-            .map_err(failed)
+        raw_call!(self, ping()).map(|_| ())
     }
 
     /// Start the container: whether it was started (it was not running).
@@ -555,12 +550,9 @@ impl Engine {
         let filters = filters_of(filters);
         check_args("network_prune", &filters)?;
         let mut conn = self.conn().await?;
-        Ok(conn
-            .network_prune(filters)
-            .await
-            .map_err(protocol)?
-            .map_err(filter_failed)?
-            .removed)
+        let reply = conn.network_prune(filters).await.map_err(protocol)?;
+        conn.answered();
+        Ok(reply.map_err(filter_failed)?.removed)
     }
 
     /// The logs of a container: Docker's multiplexed frames.
@@ -590,11 +582,12 @@ impl Engine {
         let filters = filters_of(filters);
         check_args("system_prune", &(&all, &volumes, &build, &filters))?;
         let mut conn = self.conn().await?;
-        conn.system_prune(all, volumes, build, filters)
+        let reply = conn
+            .system_prune(all, volumes, build, filters)
             .await
-            .map_err(protocol)?
-            .map_err(filter_failed)
-            .map(|r| r.report)
+            .map_err(protocol)?;
+        conn.answered();
+        reply.map_err(filter_failed).map(|r| r.report)
     }
 
     /// Log in to the registry at `host`: what it said when it refused, and

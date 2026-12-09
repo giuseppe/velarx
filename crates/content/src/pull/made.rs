@@ -9,7 +9,7 @@
 
 use super::entry::{self, FileUse, MAX_ENTRIES};
 use super::session::Session;
-use super::stream::{stage_file, Ingested};
+use super::stream::{stage_file, Ingested, StagedFile};
 use super::tar::{Header, Kind};
 use super::LayerReport;
 use crate::layer::dirtar::{self, check_after, open_content, Content, Out};
@@ -186,7 +186,30 @@ impl Out for MadeOut<'_> {
                 file,
                 stream: &mut self.stream,
             };
-            let staged = stage_file(self.session, self.alg, &mut tee, size)?;
+            // (the store has the file, known by its fs-verity digest: what
+            // goes by is the stream's and is hashed here, once, for the
+            // digest of its content; nothing is written or measured twice)
+            let known = match &content {
+                Content::Opened {
+                    known: Some(verity),
+                    ..
+                } if self.session.holds_object(verity, size)? => Some(*verity),
+                _ => None,
+            };
+            let staged = match known {
+                Some(verity) => {
+                    let mut hasher = DigestWriter::new(self.alg);
+                    if io::copy(&mut (&mut tee).take(size), &mut hasher)? != size {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    StagedFile {
+                        key: verity.to_string(),
+                        content: hasher.finalize().to_string(),
+                        added: false,
+                    }
+                }
+                None => stage_file(self.session, self.alg, &mut tee, size)?,
+            };
             if staged.added {
                 self.report.fetched_files += 1;
             } else {
@@ -582,6 +605,74 @@ mod tests {
         assert_eq!(
             names(0o700, dirtar::Root::Changed, Some(0o755)),
             ["./!x", "./a"]
+        );
+    }
+
+    /// A file the store has, known by its fs-verity digest, goes into the
+    /// stream and is hashed once, for the digest of its content that the
+    /// layer says (a table that says another is not believed): it is not
+    /// staged, and the layer is the one of a file that is measured.
+    #[test]
+    fn a_file_of_the_store_is_hashed_once_and_not_staged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let alg = Algorithm::Sha256;
+        let data = vec![9u8; 600_000];
+        let store = Arc::new(FileStore::new(tmp.path().join("files")).unwrap());
+        let key = store.put(alg, &data).unwrap();
+        let session = Session::create(&tmp.path().join("staging"), store.clone()).unwrap();
+        std::fs::write(tmp.path().join("data"), &data).unwrap();
+        let walk = |known: Option<&str>| {
+            from_walk(&session, alg, u64::MAX, Box::new(|_| Ok(())), |out| {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_mode(0o644);
+                h.set_uid(0);
+                h.set_gid(0);
+                h.set_mtime(0);
+                h.set_entry_type(tar::EntryType::Regular);
+                out.entry(
+                    &mut h,
+                    "f",
+                    Content::Opened {
+                        file: std::fs::File::open(tmp.path().join("data")).unwrap(),
+                        size: data.len() as u64,
+                        shown: "f",
+                        seen: None,
+                        known,
+                    },
+                )
+            })
+            .unwrap()
+            .0
+        };
+        // (a file that is measured is written to a temporary file of the
+        // staging first: the names that appear show which way it went)
+        let dir = session.dir().to_path_buf();
+        let shards: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        let shards: Vec<&std::path::Path> = shards.iter().map(|p| p.as_path()).collect();
+        let watch = crate::pull::testnames::Names::watching(&shards);
+        let measured = walk(None);
+        let (written, _) = watch.finish();
+        assert!(!written.is_empty(), "a measured file is written");
+        let watch = crate::pull::testnames::Names::watching(&shards);
+        let known = walk(Some(&key));
+        let (written, _) = watch.finish();
+        assert!(written.is_empty(), "written: {written:?}");
+        assert_eq!(known.diff_id, measured.diff_id);
+        assert_eq!(known.files[0].digest, measured.files[0].digest);
+        assert_eq!(known.files[0].digest, key);
+        assert_eq!(known.report.reused_files, 1);
+        // the digest of the content is of what went by, whatever a table said
+        let content = Digest::of(alg, &data).to_string();
+        assert_eq!(known.toc.entries[0].digest.as_deref(), Some(&*content));
+        assert_eq!(known.toc.entries[0].digest, measured.toc.entries[0].digest);
+        assert_eq!(
+            known.toc.entries[0].fsverity,
+            measured.toc.entries[0].fsverity
         );
     }
 }

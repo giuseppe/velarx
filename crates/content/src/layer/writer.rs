@@ -24,8 +24,9 @@ use zstd::stream::raw::{Encoder as RawEncoder, InBuffer, Operation, OutBuffer};
 
 const ZSTD_LEVEL: i32 = 3;
 /// The level of the TOC and the tar-split: compressed once at push, fetched
-/// before every lazy start.
-const METADATA_LEVEL: i32 = 19;
+/// before every lazy start.  Level 19 saves 13-30% of them for 100 to 350
+/// times the time of level 3.
+const METADATA_LEVEL: i32 = 3;
 const GZIP_LEVEL: u32 = 6;
 const OUT_BUFFER: usize = 128 * 1024;
 

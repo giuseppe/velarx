@@ -34,8 +34,10 @@ pub struct StoreContent {
     idle: Mutex<Vec<Conn>>,
 }
 
-/// Connections kept for the next call.
-const KEPT: usize = 4;
+/// Connections kept for the next call: as many as the peers served at once
+/// (`serving.quic_slots`, 64 by default), or the calls past the first few
+/// connect again each time.
+const KEPT: usize = 64;
 
 impl StoreContent {
     /// Must be created inside the runtime of the service; its methods are

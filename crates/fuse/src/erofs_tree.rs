@@ -696,6 +696,13 @@ impl Layers {
         (i < index.count()).then_some((layer, i))
     }
 
+    /// Whether a layer has a digest that starts with `b`.
+    fn has_data_files(&self, b: u8) -> bool {
+        self.indexes
+            .as_ref()
+            .is_some_and(|indexes| indexes.iter().any(|index| !index.prefix(b).is_empty()))
+    }
+
     /// The digests that start with `b`, in order, each with the first layer
     /// that has it and its position in that index.
     fn data_files(&self, b: u8) -> Vec<(Digest, usize, usize)> {
@@ -736,7 +743,8 @@ impl Tree for Layers {
                 let b = u8::from_str_radix(name, 16)
                     .ok()
                     .filter(|_| name.len() == 2)?;
-                (!self.data_files(b).is_empty()).then_some(DATA_DIR_BASE + u64::from(b))
+                self.has_data_files(b)
+                    .then_some(DATA_DIR_BASE + u64::from(b))
             }
             d if (DATA_DIR_BASE..DATA_FILE_BASE).contains(&d) => {
                 let b = (d - DATA_DIR_BASE) as u8;
@@ -1237,6 +1245,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(files, [62]);
+        assert!(tree.lookup(DATA, "02").is_none());
         let ff = tree.lookup(DATA, "ff").unwrap();
         let i = tree.lookup(ff, &"ff".repeat(31)).unwrap();
         assert_eq!(tree.file(i).unwrap().layer, 1);

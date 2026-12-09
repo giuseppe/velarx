@@ -1592,7 +1592,7 @@ impl VolumeService {
             // container, and none finds the name again before the row is
             // gone: whoever creates it next makes a new one)
             let _lock = self.volumes_lock(Role::Take).await?;
-            self.take_away(name, force).await?
+            self.take_away(name, force, None).await?
         };
         // Its data is deleted off the async threads, with no lock held.
         crate::off_thread(move || {
@@ -1610,7 +1610,12 @@ impl VolumeService {
     /// Take the volume away from its name (the lock is held exclusive): its
     /// row is deleted and its directory is moved to a name no volume has.
     /// Returns what is left to delete.
-    async fn take_away(&self, name: &str, force: bool) -> VolumeResult<Vec<PathBuf>> {
+    async fn take_away(
+        &self,
+        name: &str,
+        force: bool,
+        mounts: Option<&[(String, Option<crate::container::ContainerConfig>)]>,
+    ) -> VolumeResult<Vec<PathBuf>> {
         let volume = match self.get(name).await {
             Err(VolumeError::NotFound(gone)) => {
                 velarx_lock_core::traced!(saw_volume(|s| s.row = Some(false)));
@@ -1621,7 +1626,12 @@ impl VolumeService {
         velarx_lock_core::traced!(saw_volume(|s| s.row = Some(true)));
 
         // (`rm -f` does not look at the users: the user asked)
-        let users = !force && self.is_volume_in_use(name).await?;
+        let users = !force
+            && !match mounts {
+                Some(mounts) => self.users_among(name, mounts).await?,
+                None => self.users(name).await?,
+            }
+            .is_empty();
         if !force {
             velarx_lock_core::traced!(saw_volume(|s| {
                 s.row = Some(true);
@@ -1800,12 +1810,15 @@ impl VolumeService {
         {
             let _lock = self.volumes_lock(Role::Take).await?;
             let mut asked = false;
+            // (no container is made while the lock is held exclusive: what
+            // they mount is read once for all the volumes)
+            let mounts = self.container_mounts().await?;
             for vol in self.list().await? {
                 if asked {
                     velarx_lock_core::traced!(next_volume());
                 }
                 asked = true;
-                match self.take_away(&vol.name, false).await {
+                match self.take_away(&vol.name, false, Some(&mounts)).await {
                     Ok(dead) => {
                         pruned.push(vol.name);
                         doomed.extend(dead);
@@ -1835,6 +1848,41 @@ impl VolumeService {
 
     /// The ids of the containers that mount the volume.
     pub async fn users(&self, name: &str) -> VolumeResult<Vec<String>> {
+        let mounts = self.container_mounts().await?;
+        self.users_among(name, &mounts).await
+    }
+
+    /// The configuration of every container, read once: what `users`
+    /// looks at for a volume, for the callers that ask it for many.
+    async fn container_mounts(
+        &self,
+    ) -> VolumeResult<Vec<(String, Option<crate::container::ContainerConfig>)>> {
+        let containers = self
+            .db
+            .list_containers(true)
+            .await
+            .map_err(|e| VolumeError::Database(e.to_string()))?;
+        Ok(containers
+            .into_iter()
+            .map(|c| {
+                // (a container whose configuration cannot be read may use
+                // the volume: it is counted, the volume is not removed
+                // under it)
+                let config = serde_json::from_str(&c.config)
+                    .map_err(|e| warn!("Cannot read the configuration of container {}: {e}", c.id))
+                    .ok();
+                (c.id, config)
+            })
+            .collect())
+    }
+
+    /// [`Self::users`], among the containers `mounts` made
+    /// ([`Self::container_mounts`]).
+    async fn users_among(
+        &self,
+        name: &str,
+        mounts: &[(String, Option<crate::container::ContainerConfig>)],
+    ) -> VolumeResult<Vec<String>> {
         let mountpoint = match self.get(name).await {
             Ok(v) => v.mountpoint.to_string_lossy().to_string(),
             Err(VolumeError::NotFound(_)) => self
@@ -1845,38 +1893,19 @@ impl VolumeService {
                 .to_string(),
             Err(e) => return Err(e),
         };
-        let containers = self
-            .db
-            .list_containers(true)
-            .await
-            .map_err(|e| VolumeError::Database(e.to_string()))?;
-        Ok(containers
-            .into_iter()
-            .filter(|c| {
-                // (a container whose configuration cannot be read may use
-                // the volume: it is counted, the volume is not removed
-                // under it)
-                serde_json::from_str::<crate::container::ContainerConfig>(&c.config).map_or_else(
-                    |e| {
-                        warn!("Cannot read the configuration of container {}: {e}", c.id);
-                        true
-                    },
-                    |cfg| {
-                        cfg.mounts.iter().any(|m| {
-                            m.volume.as_deref() == Some(name)
-                                || m.source == mountpoint
-                                || (m.mount_type.as_deref() == Some("volume") && m.source == name)
-                        })
-                    },
-                )
+        Ok(mounts
+            .iter()
+            .filter(|(_, config)| {
+                config.as_ref().is_none_or(|cfg| {
+                    cfg.mounts.iter().any(|m| {
+                        m.volume.as_deref() == Some(name)
+                            || m.source == mountpoint
+                            || (m.mount_type.as_deref() == Some("volume") && m.source == name)
+                    })
+                })
             })
-            .map(|c| c.id)
+            .map(|(id, _)| id.clone())
             .collect())
-    }
-
-    /// Check if a volume is in use by any container
-    async fn is_volume_in_use(&self, name: &str) -> VolumeResult<bool> {
-        Ok(!self.users(name).await?.is_empty())
     }
 
     /// Store a volume in the database

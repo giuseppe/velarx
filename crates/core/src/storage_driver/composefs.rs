@@ -685,11 +685,12 @@ fn held_problems(
             && velarx_types::holds_inline(threshold, e.size)
     });
     let mut seen = std::collections::HashSet::new();
+    let places: std::collections::HashMap<_, _> = extents.iter().map(|x| (&x.digest, x)).collect();
     for (name, digest) in held.filter_map(|e| Some((&e.name, e.verity()?))) {
         if !seen.insert(digest.clone()) {
             continue;
         }
-        let Some(extent) = extents.iter().find(|x| x.digest == digest) else {
+        let Some(extent) = places.get(&digest) else {
             bad(
                 ProblemKind::ObjectMissing,
                 format!(

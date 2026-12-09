@@ -319,6 +319,21 @@ impl Database {
         Ok(images)
     }
 
+    /// The images of this store, then those of the read-only stores it has
+    /// not got, whose id, or the hexadecimal part of whose manifest or
+    /// configuration digest, begins with `prefix`.
+    pub async fn images_by_prefix(&self, prefix: &str) -> DbResult<Vec<ImageRecord>> {
+        let mut images = self.images_by_prefix_here(prefix).await?;
+        let mut seen: HashSet<String> = images.iter().map(|i| i.id.clone()).collect();
+        for db in self.more.iter() {
+            match db.images_by_prefix_here(prefix).await {
+                Ok(list) => images.extend(list.into_iter().filter(|i| seen.insert(i.id.clone()))),
+                Err(e) => tracing::warn!("A read-only store: {e}"),
+            }
+        }
+        Ok(images)
+    }
+
     /// The tags of an image: this store's, and those the read-only stores
     /// give it that this store does not give another image.
     pub async fn get_tags_for_image(&self, image_id: &str) -> DbResult<Vec<ImageTag>> {

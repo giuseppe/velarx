@@ -380,11 +380,14 @@ pub enum Content<'a> {
     /// A file the caller opened (the object of a tree a squash walks, a
     /// file of the changes it recorded); `seen`, when the file must be
     /// the one that was seen and not have changed while it was read.
+    /// `known`: its fs-verity digest, when its table gives one: if the store
+    /// has the object it is not staged, only read for the stream.
     Opened {
         file: std::fs::File,
         size: u64,
         shown: &'a str,
         seen: Option<&'a Stat>,
+        known: Option<&'a str>,
     },
 }
 
@@ -1330,6 +1333,7 @@ pub fn replay(e: &Recorded, root: BorrowedFd<'_>, out: &mut dyn Out) -> io::Resu
                     size: seen.st_size.max(0) as u64,
                     shown: path,
                     seen: Some(seen),
+                    known: None,
                 },
             )
         }

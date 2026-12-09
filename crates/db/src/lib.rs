@@ -348,6 +348,20 @@ const AUTOCHECKPOINT: u32 = 1000;
 /// The page cache of the connections of the engine, in KiB.
 const CACHE_KIB: u32 = 64000;
 
+/// The images whose id, or manifest or configuration digest (with its
+/// algorithm, `?3`/`?4` and `?5`/`?6` the ranges of both), is in a range
+/// of its index.
+const IMAGES_BY_PREFIX: &str =
+    "SELECT id, manifest_digest, config_digest, manifest, config, created_at
+                 FROM images
+                 WHERE id != '-rootfs-' AND (
+                    (id >= ?1 AND id < ?2)
+                    OR (manifest_digest >= ?3 AND manifest_digest < ?4)
+                    OR (manifest_digest >= ?5 AND manifest_digest < ?6)
+                    OR (config_digest >= ?3 AND config_digest < ?4)
+                    OR (config_digest >= ?5 AND config_digest < ?6))
+                 ORDER BY created_at DESC";
+
 impl Database {
     /// Watch the commits to the database, made by this process or another
     /// one (a container, an image, a layer, a manifest: whatever changed
@@ -658,6 +672,35 @@ impl Database {
             )?;
             let images = stmt
                 .query_map([], ImageRecord::from_row)?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(images)
+        })
+        .await
+    }
+
+    /// The images of this store whose id, or the hexadecimal part of whose
+    /// manifest or configuration digest, begins with `prefix` (lowercase
+    /// hexadecimal), the newest first: each by a range of an index.
+    async fn images_by_prefix_here(&self, prefix: &str) -> DbResult<Vec<ImageRecord>> {
+        // (hexadecimal digits are all below `g`)
+        let ranges: Vec<(String, String)> = ["", "sha256:", "sha512:"]
+            .iter()
+            .map(|alg| (format!("{alg}{prefix}"), format!("{alg}{prefix}g")))
+            .collect();
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(IMAGES_BY_PREFIX)?;
+            let images = stmt
+                .query_map(
+                    rusqlite::params![
+                        ranges[0].0,
+                        ranges[0].1,
+                        ranges[1].0,
+                        ranges[1].1,
+                        ranges[2].0,
+                        ranges[2].1
+                    ],
+                    ImageRecord::from_row,
+                )?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(images)
         })
@@ -3908,6 +3951,113 @@ mod tests {
             key.file_stem(),
             velarx_types::LayerKey::Toc(sha256).file_stem()
         );
+    }
+
+    /// The images an id begins are found by their id, or the hexadecimal part
+    /// of their manifest or configuration digest, whatever the algorithm,
+    /// and by ranges of indexes: the scan of the table is not in the plan.
+    #[tokio::test]
+    async fn images_are_found_by_the_prefix_of_their_id_or_digests() {
+        let db = Database::open_in_memory().await.unwrap();
+        let a = image("abc123");
+        let b = image("abd456");
+        let sha512 = Digest::of(Algorithm::Sha512, b"m");
+        let c = ImageRecord {
+            id: sha512.hex(),
+            manifest_digest: sha512,
+            config_digest: Digest::of(Algorithm::Sha512, b"c"),
+            created_at: "now".into(),
+            ..Default::default()
+        };
+        for i in [&a, &b, &c] {
+            db.insert_image(i).await.unwrap();
+        }
+        let ids = |v: Vec<ImageRecord>| v.into_iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(db.images_by_prefix("abc").await.unwrap()), ["abc123"]);
+        assert_eq!(db.images_by_prefix("ab").await.unwrap().len(), 2);
+        assert_eq!(db.images_by_prefix("abc1234").await.unwrap().len(), 0);
+        for hex in [a.manifest_digest.hex(), a.config_digest.hex()] {
+            assert_eq!(
+                ids(db.images_by_prefix(&hex[..12]).await.unwrap()),
+                ["abc123"]
+            );
+        }
+        let cfg = c.config_digest.hex();
+        assert_eq!(ids(db.images_by_prefix(&cfg[..20]).await.unwrap()), [c.id]);
+    }
+
+    /// The indexes of the queries are made at every open, also of a database
+    /// of the current version that lacks them, and the repeated ones go: the
+    /// real statements are searched, never scanned.
+    #[tokio::test]
+    async fn the_indexes_are_made_for_a_database_of_the_current_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.sqlite");
+        let db = Database::open(&path).await.unwrap();
+        db.call(|c| {
+            c.execute_batch(
+                "DROP INDEX idx_images_config_digest;
+                 DROP INDEX idx_layers_blob;
+                 DROP INDEX idx_secret_users_container;
+                 CREATE INDEX idx_images_manifest_digest ON images(manifest_digest);
+                 CREATE INDEX idx_containers_name ON containers(name);
+                 CREATE INDEX idx_networks_name ON networks(name);",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+        let db = Database::open(&path).await.unwrap();
+        let plans = db
+            .call(|c| {
+                let mut out = Vec::new();
+                for (sql, n) in [
+                    (IMAGES_BY_PREFIX, 6),
+                    ("DELETE FROM secret_users WHERE container_id = ?1", 1),
+                    (
+                        "SELECT 1 FROM blob_sources WHERE NOT EXISTS
+                         (SELECT 1 FROM layers WHERE blob = blob_sources.digest AND id != ?1)",
+                        1,
+                    ),
+                ] {
+                    let params = vec!["x"; n];
+                    let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let details = stmt
+                        .query_map(rusqlite::params_from_iter(params), |r| {
+                            r.get::<_, String>(3)
+                        })?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    out.push(details.join("\n"));
+                }
+                let names: Vec<String> = c
+                    .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                out.push(names.join(" "));
+                Ok(out)
+            })
+            .await
+            .unwrap();
+        for (plan, index) in plans
+            .iter()
+            .zip(["idx_images_config_digest", "", "idx_layers_blob"])
+        {
+            assert!(!plan.contains("SCAN images"), "{plan}");
+            assert!(plan.contains(index), "{index}: {plan}");
+        }
+        assert!(
+            plans[1].contains("idx_secret_users_container"),
+            "{}",
+            plans[1]
+        );
+        for gone in [
+            "idx_images_manifest_digest",
+            "idx_containers_name",
+            "idx_networks_name",
+        ] {
+            assert!(!plans[3].contains(gone), "{gone}");
+        }
     }
 
     /// An image a container uses is not removed, nor anything of it.

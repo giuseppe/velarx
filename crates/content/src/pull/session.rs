@@ -473,7 +473,7 @@ impl Session {
     /// itself (not in a read-only one: what only that has is staged from
     /// there by [`Session::have`]) or staged here: nothing needs to be
     /// written for it.
-    fn holds_object(&self, verity: &str, size: u64) -> io::Result<bool> {
+    pub(super) fn holds_object(&self, verity: &str, size: u64) -> io::Result<bool> {
         Ok(self.has_staged(verity)
             || self.parent.get().is_some_and(|p| p.has_staged(verity))
             || self.held.holds(verity, size)?)
@@ -594,8 +594,14 @@ impl Session {
         size: u64,
         known: Option<Option<&str>>,
     ) -> io::Result<bool> {
+        // (what the store has is asked before the lock of the staged files
+        // is taken: a look at the disk that the threads would wait for in
+        // turn; it only becomes true)
+        if self.staged.locked().contains_key(digest) || self.held.holds(digest, size)? {
+            return Ok(false);
+        }
         let mut staged = self.staged.locked();
-        if staged.contains_key(digest) || self.held.holds(digest, size)? {
+        if staged.contains_key(digest) {
             return Ok(false);
         }
         match known {
@@ -947,7 +953,7 @@ impl Session {
     /// Whether the content is staged or the store has it (what only a
     /// read-only store has is staged from there).
     pub(crate) fn have(&self, digest: &str) -> bool {
-        self.staged.lock().unwrap().contains_key(digest)
+        self.staged.locked().contains_key(digest)
             || self.parent.get().is_some_and(|p| p.has_staged(digest))
             || self
                 .held
@@ -975,7 +981,7 @@ impl Session {
 
     /// Number of files and bytes staged.
     pub fn staged_totals(&self) -> (usize, u64) {
-        let staged = self.staged.lock().unwrap();
+        let staged = self.staged.locked();
         (staged.len(), staged.values().map(|s| s.size).sum())
     }
 

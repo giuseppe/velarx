@@ -113,14 +113,15 @@ fn header_bytes(h: &Header) -> io::Result<[u8; HEADER]> {
     Ok(b)
 }
 
-/// Write `parts` in as few calls as the socket takes.
+/// Write `parts` (three at most) in as few calls as the socket takes.
 async fn write_all_parts<W: AsyncWrite + Unpin>(w: &mut W, parts: &[&[u8]]) -> io::Result<()> {
-    let mut slices: Vec<io::IoSlice<'_>> = parts
-        .iter()
-        .filter(|p| !p.is_empty())
-        .map(|p| io::IoSlice::new(p))
-        .collect();
-    let mut rest = &mut slices[..];
+    let mut slices = [io::IoSlice::new(&[]); 3];
+    let mut count = 0;
+    for p in parts.iter().filter(|p| !p.is_empty()) {
+        slices[count] = io::IoSlice::new(p);
+        count += 1;
+    }
+    let mut rest = &mut slices[..count];
     while !rest.is_empty() {
         let n = w.write_vectored(rest).await?;
         if n == 0 {

@@ -1933,6 +1933,46 @@ async fn many_requests_at_once_wait_for_the_engine() {
         .await;
 }
 
+/// A call that is answered leaves its connection for the next one: the
+/// engine is dialed once for the calls that follow each other.
+#[tokio::test]
+async fn answered_calls_share_one_connection() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("engine.sock");
+            let (m, _) = mock(0);
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counted = accepted.clone();
+            tokio::task::spawn_local(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let stream = zlink::tokio::unix::Stream::try_from(stream).unwrap();
+                    let server = zlink::Server::new(zlink::ReadyListener::new(stream), m.clone());
+                    tokio::task::spawn_local(async move {
+                        let _ = server.run().await;
+                    });
+                }
+            });
+            let engine = Engine::new(&socket);
+            for _ in 0..5 {
+                engine.ping().await.unwrap();
+                engine
+                    .system_prune(
+                        false,
+                        false,
+                        false,
+                        &velarx_api::podman::call::Filters::default(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+        })
+        .await;
+}
+
 /// Waits take their connections from a budget of their own: with 100 of them
 /// in progress a start and a ping are answered, the waits up to the budget
 /// are armed, and the next one is answered 429 at once.

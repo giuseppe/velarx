@@ -693,11 +693,6 @@ fn do_setup(opts: &BridgeOptions, netns: &Path, c: &BridgeContainer) -> io::Resu
         .map_err(|e| io::Error::new(e.kind(), format!("remove the stale firewall rules: {e}")))?;
     for a in &c.attachments {
         let bridge = setup_bridge(&mut nl, &a.net)?;
-        // (asked at every start: a restart of firewalld forgot it while
-        // the bridge stayed; added only when it is not there)
-        if opts.netns.is_none() {
-            firewalld::trust(&a.net.subnet);
-        }
         nl.veth_add(bridge, &a.ifname, a.mac, a.net.mtu, ns.as_fd())?;
     }
     let inside = c.clone();
@@ -954,6 +949,15 @@ impl NetDriver for Bridge {
                 NetworkError::Netlink(e.to_string())
             })
         })?;
+        // (asked at every start, as a restart of firewalld forgot it while
+        // the bridge stayed; added only when it is not there: after the
+        // locks of the networks are let go, since a call of the bus waits up
+        // to seconds, and before the container runs)
+        if opts.netns.is_none() {
+            for a in &c.attachments {
+                firewalld::trust(&a.net.subnet);
+            }
+        }
         let forwarded = Self::forward_ports(&opts, a);
         // (the undo may give the rootless namespace up: not while kept)
         drop(keep);

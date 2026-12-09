@@ -28,11 +28,21 @@ pub enum SchemaError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-/// The index of the rows of one layer of `inlined_files` (what the image of
-/// a layer replaces, and what its deletion takes away, are found by it).
-/// Made for a database that has the tables too: the version is the same.
-const INLINED_FILES_INDEX: &str =
-    "CREATE INDEX IF NOT EXISTS idx_inlined_files_layer ON inlined_files(layer_id);";
+/// The indexes made at every open, for a database that has the tables
+/// too (the version is the same): the rows of one layer of `inlined_files`
+/// (what the image of a layer replaces, and what its deletion takes away),
+/// the images by the digest of their configuration, the layers by their
+/// blob and the secrets by their container; and the indexes that repeat the
+/// one of a UNIQUE column, which every write of a row kept up for nothing.
+const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_inlined_files_layer ON inlined_files(layer_id);
+CREATE INDEX IF NOT EXISTS idx_images_config_digest ON images(config_digest);
+CREATE INDEX IF NOT EXISTS idx_layers_blob ON layers(blob);
+CREATE INDEX IF NOT EXISTS idx_secret_users_container ON secret_users(container_id);
+DROP INDEX IF EXISTS idx_images_manifest_digest;
+DROP INDEX IF EXISTS idx_containers_name;
+DROP INDEX IF EXISTS idx_networks_name;
+";
 
 /// The tables of the database.  `PRAGMA user_version` is 0 for a file with
 /// no table of ours; it is then made, in one transaction that the processes
@@ -40,12 +50,12 @@ const INLINED_FILES_INDEX: &str =
 pub(super) fn init(conn: &mut Connection) -> Result<(), SchemaError> {
     let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found == SCHEMA_VERSION {
-        return Ok(conn.execute_batch(INLINED_FILES_INDEX)?);
+        return Ok(conn.execute_batch(INDEXES)?);
     }
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let found: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if found == SCHEMA_VERSION {
-        tx.execute_batch(INLINED_FILES_INDEX)?;
+        tx.execute_batch(INDEXES)?;
         return Ok(tx.commit()?);
     }
     let tables: i64 = tx.query_row(
@@ -59,7 +69,7 @@ pub(super) fn init(conn: &mut Connection) -> Result<(), SchemaError> {
     for sql in SCHEMAS {
         tx.execute_batch(sql)?;
     }
-    tx.execute_batch(INLINED_FILES_INDEX)?;
+    tx.execute_batch(INDEXES)?;
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     tx.commit()?;
     // (no row was counted: the tables are a write that must survive)
@@ -110,7 +120,6 @@ CREATE TABLE IF NOT EXISTS images (
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_images_manifest_digest ON images(manifest_digest);
 
 CREATE TABLE IF NOT EXISTS image_tags (
     repository TEXT NOT NULL,
@@ -315,7 +324,6 @@ CREATE TABLE IF NOT EXISTS containers (
     config TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_containers_name ON containers(name);
 CREATE INDEX IF NOT EXISTS idx_containers_state ON containers(state);
 -- (the levels in use are read from the index alone: a scan of the table
 -- reads a page per container)
@@ -347,7 +355,6 @@ CREATE TABLE IF NOT EXISTS networks (
     gateway6 TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_networks_name ON networks(name);
 
 CREATE TABLE IF NOT EXISTS userns_allocations (
     id TEXT PRIMARY KEY,

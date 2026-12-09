@@ -863,12 +863,15 @@ pub fn write_layer_image(
     // the size of each record (inode, attributes, inline data), and where
     // it goes: a record that fits in a block is not cut by its end
     let mut placed: Vec<Option<Placed>> = (0..tree.nodes.len()).map(|_| None).collect();
+    // (made once: the layout needs their sizes, the records their bytes)
+    let mut attributes: Vec<Vec<u8>> = vec![Vec::new(); tree.nodes.len()];
     let mut cursor = SUPERBLOCK_OFFSET + SUPERBLOCK_SIZE;
     let mut chunked = false;
     let too_big = || "the image is too big".to_string();
     for &n in &order {
         let node = &tree.nodes[n];
-        let xattrs = xattrs_of(node)?.len();
+        attributes[n] = xattrs_of(node)?;
+        let xattrs = attributes[n].len();
         let (layout, size, tail, blocks) = match &node.kind {
             Kind::Dir(_) => {
                 let split = dir_blocks(&dir_names(node))?;
@@ -977,7 +980,7 @@ pub fn write_layer_image(
             } => CHUNK_FORMAT_SINGLE,
             _ => p.blkaddr,
         };
-        let xattrs = xattrs_of(node)?;
+        let xattrs = std::mem::take(&mut attributes[n]);
         let icount: u16 = if xattrs.is_empty() {
             0
         } else {
