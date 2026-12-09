@@ -28,10 +28,14 @@
 -- exactly the packets `WellFormedSignature` describes (`WellFormedSignaturesAreAccepted` and
 -- `AcceptedSignaturesAreWellFormed`), and the two simplest cases
 -- (`ASignatureWithNoSubpacketsIsAccepted`, `ASignatureWithOneCreationTimeIsAccepted`) also say what
--- the answer is.  `packets`: it accepts the empty data (`EmptyDataIsAccepted`) and every list of
--- packets in the new format with one-byte lengths (`SimplePacketsAreAccepted`); the two functions
--- that read the lengths accept and refuse exactly as the RFC says, with the code's partial-length
--- rule (`OldLengthIsTheRfcLength`, `PieceLengthIsTheRfcLength`).  See "Not claimed" for what is not shown accepted.
+-- the answer is.  `packets`: it accepts exactly the data `PacketsRun` reads (`PacketsRun`,
+-- `PacketAt`, `OldLengthAt` and `PieceLengthAt` are the RFC 4880 4.2 on lists of bytes: old and
+-- new headers, the four old length forms, one-, two- and five-octet and partial lengths, the tag
+-- bits), with at most `MAX_PACKETS` pieces: `WellFormedPacketsAreAccepted` and
+-- `RefusedDataIsNotWellFormed` one way, `AcceptedPacketsAreDecodedByTheirHeaders` and
+-- `AcceptedPacketsAreNoMoreThanTheLimit` the other; the two functions that read the lengths
+-- accept and refuse exactly as the RFC says (`OldLengthIsTheRfcLength`,
+-- `PieceLengthIsTheRfcLength`).
 --
 -- Read before this file: the header of src/lib.rs (the 11 rules).
 --
@@ -71,9 +75,14 @@
 --                                        accepted: each packet is what its header byte says: the
 --                                        format, the tag (the bits of the byte) and the pieces
 --                                        (each length read as above)
+--     WellFormedPacketsAreAccepted       every data `PacketsRun` reads (any header and length
+--                                        form), with at most MAX_PACKETS pieces, is accepted, and
+--                                        the answer is its tags and pieces
+--     RefusedDataIsNotWellFormed         the converse: a refusal of data that `PacketsRun` reads
+--                                        means more than MAX_PACKETS pieces
 --     EmptyDataIsAccepted                the empty data is accepted, with no packet
---     SimplePacketsAreAccepted           any packets in the new format with one-byte lengths are
---                                        accepted, with exactly those tags and bodies
+--     SimplePacketsAreAccepted           the special case of any packets in the new format with
+--                                        one-byte lengths, with exactly those tags and bodies
 --   The signature packet (`signature`):
 --     SignatureAlwaysReturns             `signature` returns, always
 --     AcceptedSignatureIsLaidOutLikeVersion4
@@ -117,24 +126,25 @@
 --   has.  Nothing is written by hand (Models.lean is empty).
 --
 --   Not claimed (the biggest gap first):
---     - that `packets` accepts every well-formed data: only the empty data and the new format
---       with one-octet lengths are shown accepted (`SimplePacketsAreAccepted`), so a reader that
---       refused every packet but the new format with one-octet lengths would satisfy the claims
---       about `packets`; the claims about the lengths (`OldLengthIsTheRfcLength`,
---       `PieceLengthIsTheRfcLength`) say each length is read and refused as the RFC says, and
---       `AcceptedPacketsAreDecodedByTheirHeaders` what an accepted packet is;
---     - that the partial-length rule is the RFC's: RFC 4880 4.2.2 allows a partial length for the
---       tags 8, 9, 11 and 18 and wants the first partial piece to be at least 512 octets; the code
---       (and so the claims) allows it for the tags 8 and 11 only, with no minimum;
+--     - that the partial-length rule is the RFC's: RFC 4880 4.2.2.4 and RFC 9580 4.2.1.4 allow a
+--       partial length for every data packet (the tags 8, 9, 11 and 18) and want the first
+--       partial piece to be at least 512 octets; the code, and so the claims, allow it for the
+--       tags 8 and 11 only (a signed message is a literal or a compressed packet and a
+--       signature), with no minimum: a valid packet of tag 9 or 18 with a partial length is
+--       refused, a first piece of fewer than 512 octets is accepted;
 --     - which signatures are valid (that is the cryptography of `velarx-signature`), and that a
 --       key may make a signature;
---     - what a refusal says (the kind of error is not claimed: only that there is one, and that
---       an accepted answer is as stated);
+--     - what a refusal says: the kind of error is not claimed, only that there is one (for
+--       `packets`, that data `PacketsRun` reads is refused only for more than MAX_PACKETS
+--       pieces), and that an accepted answer is as stated;
+--     - the bodies of the packets (they are spans, not read) and the contents of the subpackets
+--       that are not read;
 --     - that the issuer key ID is anything but a hint (it only decides which key is tried first;
 --       every key is tried);
 --     - that the unhashed area has no critical subpacket (it may: the bit means nothing there);
 --     - the armor layer; the signature type and the hash algorithm (they are not checked here);
---     - the contents of the subpackets that are not read, and of the bodies of the packets.
+--     - the tag 0 (either format), which RFC 9580 reserves, and the tags the engine does
+--       not use: they are read like any other (the engine dispatches on `p.tag` and ignores them).
 --
 -- Notation:
 --   - `f x ⦃ r => P r ⦄` reads: the Rust function `f`, given `x`, returns (it does not panic and
@@ -278,6 +288,14 @@ def PacketsRun (bytes : List Std.U8) : Nat → List (Nat × List (Nat × Nat)) �
 def PacketParts (packet : packet.Packet) : Nat × List (Nat × Nat) :=
   (packet.tag.val, (packet.body.off.val, packet.body.len.val) ::
     packet.more.val.map (fun span => (span.off.val, span.len.val)))
+
+/-- How many pieces of bodies a list of packets (tag and pieces of each, as `PacketsRun` reads
+them) has in all: `packets` accepts no more than `MAX_PACKETS` of them.  For the packets
+`packets` returns it is the number of their pieces, `(Pieces packets).length`
+(`total_pieces_of_packets`, PacketAccepts.lean), which is what ties
+`AcceptedPacketsAreNoMoreThanTheLimit` to the limit used here. -/
+def TotalPieces (parts : List (Nat × List (Nat × Nat))) : Nat :=
+  (parts.map (fun part => part.2.length)).sum
 
 /-- A subpacket of a signature, as the bytes say it: where its length octets begin (`start`), where
 its kind byte is (`body`, just after the length octets), and its length (`len`: the kind byte and
@@ -618,12 +636,41 @@ one after the other from the byte after the header (`PieceChain`: each as `Piece
 the data, a partial length after each but the last).  So the tag the engine dispatches on (`p.tag`),
 and where each body is, are read from the header as the RFC says, whatever else is in the data.
 
-Not said: that every well-formed data is accepted (only the claims above about the lengths say that
-each length is read; `SimplePacketsAreAccepted` shows a family accepted); what is in the bodies. -/
+Not said: that every well-formed data is accepted (`WellFormedPacketsAreAccepted` says it); what is
+in the bodies. -/
 def AcceptedPacketsAreDecodedByTheirHeaders : Prop :=
   ∀ data : Slice Std.U8, packet.packets data ⦃ r =>
     ∀ packets, r = core.result.Result.Ok packets →
       PacketsRun data.val 0 (packets.val.map PacketParts) data.val.length ⦄
+
+/-- **Well-formed data is accepted.**  For every list of packets that `PacketsRun` reads from the
+data, from its first byte to its last (each packet as its header byte says, RFC 4880 4.2: the old
+format with its four length forms, the new format with one-, two- and five-octet lengths and
+partial lengths for the tags 8 and 11), with no more than `MAX_PACKETS` pieces in all
+(`TotalPieces`), `packets` returns, accepts, and its packets are those of the list (the tags and the
+pieces).  With `AcceptedPacketsAreDecodedByTheirHeaders` and `AcceptedPacketsAreNoMoreThanTheLimit`
+it says that `packets` accepts exactly the data `PacketsRun` reads, and that its answer is the one
+and only reading.  A reader that refuses a form of header, takes a length of a form for another
+(`+191` for `+192`), or reads a tag from other bits, does not satisfy it.
+
+Not said: which error a refusal is. -/
+def WellFormedPacketsAreAccepted : Prop :=
+  ∀ (data : Slice Std.U8) (parts : List (Nat × List (Nat × Nat))),
+    PacketsRun data.val 0 parts data.val.length → TotalPieces parts ≤ packet.MAX_PACKETS.val →
+    packet.packets data ⦃ r => ∃ packets, r = core.result.Result.Ok packets ∧
+      packets.val.map PacketParts = parts ⦄
+
+/-- **Refused data is not well formed.**  For data that `PacketsRun` reads as some packets,
+`packets` refuses it only when it has more than `MAX_PACKETS` pieces: it never refuses a packet
+of the RFC for another reason.  It follows from the previous claim, since the answer is
+deterministic; it is kept so that "exactly" is stated in both directions.
+
+Not said: which error a refusal is. -/
+def RefusedDataIsNotWellFormed : Prop :=
+  ∀ (data : Slice Std.U8) (parts : List (Nat × List (Nat × Nat))),
+    PacketsRun data.val 0 parts data.val.length →
+    packet.packets data ⦃ r => ∀ e, r = core.result.Result.Err e →
+      packet.MAX_PACKETS.val < TotalPieces parts ⦄
 
 /-- **Empty data is accepted, with no packet.**  `packets` of the empty byte string returns, and
 accepts, with no packet.  It shows that the claims above are not satisfied by a reader that refuses
@@ -901,8 +948,8 @@ are the tags, the bodies (the bytes of their spans) are the bodies, and none has
 It shows that `packets` does not refuse everything: with `AcceptedPacketsCoverTheInput` it says that
 for these inputs the answer is the one and only reading.
 
-Not said: anything of the other formats (the old format, two-byte and five-byte lengths, partial
-lengths); that the data of any other shape is accepted or refused. -/
+Not said: anything of the other formats (`WellFormedPacketsAreAccepted` says them all: this is its
+special case, which was proved first). -/
 def SimplePacketsAreAccepted : Prop :=
   ∀ (data : Slice Std.U8) (parts : List (Nat × List Std.U8)), SimplePackets data.val parts →
     parts.length ≤ packet.MAX_PACKETS.val →

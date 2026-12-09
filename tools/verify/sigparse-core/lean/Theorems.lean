@@ -42,6 +42,10 @@ example : SigparseCore.AcceptedPacketsAreDecodedByTheirHeaders :=
   SigparseCore.accepted_packets_are_decoded_by_their_headers
 example : SigparseCore.EmptyDataIsAccepted :=
   SigparseCore.empty_data_is_accepted
+example : SigparseCore.WellFormedPacketsAreAccepted :=
+  SigparseCore.well_formed_packets_are_accepted
+example : SigparseCore.RefusedDataIsNotWellFormed :=
+  SigparseCore.refused_data_is_not_well_formed
 example : SigparseCore.SignatureAlwaysReturns :=
   SigparseCore.signature_always_returns
 example : SigparseCore.AcceptedSignatureIsLaidOutLikeVersion4 :=
@@ -88,6 +92,8 @@ example : SigparseCore.SimplePacketsAreAccepted :=
 #proved SigparseCore.old_length_is_the_rfc_length
 #proved SigparseCore.piece_length_is_the_rfc_length
 #proved SigparseCore.accepted_packets_are_decoded_by_their_headers
+#proved SigparseCore.well_formed_packets_are_accepted
+#proved SigparseCore.refused_data_is_not_well_formed
 #proved SigparseCore.empty_data_is_accepted
 #proved SigparseCore.signature_always_returns
 #proved SigparseCore.accepted_signature_is_laid_out_like_version_4

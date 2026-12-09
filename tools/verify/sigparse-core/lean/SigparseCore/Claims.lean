@@ -16,6 +16,7 @@
 import SigparseCore.Der
 import SigparseCore.DerSequence
 import SigparseCore.Packet
+import SigparseCore.PacketAccepts
 import SigparseCore.PacketHeader
 import SigparseCore.Signature
 import SigparseCore.AreaUnique
@@ -296,6 +297,24 @@ theorem simple_packets_are_accepted : SimplePacketsAreAccepted := by
   step with loop_accepts as ⟨ out, fail1, no_fail, one_piece, mapped ⟩
   subst no_fail
   exact (WP.spec_ok _).mpr ⟨out, rfl, one_piece, mapped⟩
+
+/-- Well-formed data is accepted. -/
+theorem well_formed_packets_are_accepted : WellFormedPacketsAreAccepted := by
+  intro data parts run few
+  rw [max_packets_is] at few
+  exact packets_accepts data parts run few
+
+/-- Refused data is not well formed. -/
+theorem refused_data_is_not_well_formed : RefusedDataIsNotWellFormed := by
+  intro data parts run
+  by_cases few : TotalPieces parts ≤ 100000
+  · refine WP.spec_mono (packets_accepts data parts run few) ?_
+    rintro r ⟨packets, rfl, _⟩ e refused
+    cases refused
+  · refine WP.spec_mono (packets_reads data) ?_
+    intro r _ e _
+    rw [max_packets_is]
+    omega
 
 /-- An accepted signature packet is well formed. -/
 theorem accepted_signatures_are_well_formed : AcceptedSignaturesAreWellFormed := by
