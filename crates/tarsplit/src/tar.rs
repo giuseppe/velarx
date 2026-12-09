@@ -96,16 +96,8 @@ fn chosen<T>(gnu: Option<T>, pax: Option<T>) -> Option<T> {
     }
 }
 
-/// An octal or base-256 number field.  NULs and spaces in front of octal
-/// digits are skipped, as Go's `archive/tar` does (`strconv.go`
-/// `parseOctal`): a field that starts with a NUL is not 0 then.
+/// An octal or base-256 number field, as `header::number` reads it.
 fn number(field: &[u8], what: &str) -> io::Result<u64> {
-    let blank = field.iter().take_while(|&&b| b == 0 || b == b' ').count();
-    let field = if field.get(blank).is_some_and(u8::is_ascii_digit) {
-        &field[blank..]
-    } else {
-        field
-    };
     header::number(field).map_err(|e| num_error(e, what))
 }
 
@@ -874,6 +866,23 @@ mod tests {
         assert_eq!(entries[0].0.size, 10);
         assert_eq!(entries[0].1, vec![b'D'; 10]);
         assert_eq!(entries[1].0.mode, 0o4755);
+    }
+
+    /// NULs in front of what is not a number are no 0: Go's `parseOctal`
+    /// refuses them, as it refuses the same field with no NULs.
+    #[test]
+    fn test_nuls_in_front_of_what_is_no_number() {
+        for (at, field) in [
+            (124, &b"\0+644\0\0\0\0\0\0\0"[..]),
+            (124, b"\0-1\0\0\0\0\0\0\0\0"),
+            (124, b"\0\x80\0\0\0\0\0\0\0\0\0\0"),
+            (100, b" \0 x\0\0\0"),
+            (108, b"\0\0-1\0\0\0"),
+            (136, b"\0+644\0\0\0\0\0\0\0"),
+        ] {
+            let stream = patched(raw("f", b'0', 0), at, field);
+            assert!(read_all(finished(stream)).is_err(), "{field:?} at {at}");
+        }
     }
 
     #[test]

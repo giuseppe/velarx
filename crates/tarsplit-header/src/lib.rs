@@ -34,18 +34,32 @@ pub fn cstr(field: &[u8]) -> &[u8] {
     &field[..end]
 }
 
+/// The number of NULs and spaces at the start of `field`.
+fn blanks(field: &[u8]) -> usize {
+    let mut at = 0;
+    while at < field.len() && (field[at] == 0 || field[at] == b' ') {
+        at += 1;
+    }
+    at
+}
+
 /// An octal or base-256 number field.  An empty one has no digit and is 0,
-/// as Go's archive/tar reads it.
+/// as Go's archive/tar reads it.  A field whose first byte has the marker
+/// bit is base 256.  Any other has its leading NULs and spaces skipped (the
+/// unused fields are filled with NULs; Go trims them as `parseOctal` does,
+/// so a field that starts with a NUL is not 0 then: `\0+644` is refused as
+/// ` +644` is), and is read as octal up to its first NUL.
 pub fn number(field: &[u8]) -> Result<u64, NumError> {
     if !field.is_empty() && field[0] & 0x80 != 0 {
         base256(field)
     } else {
-        octal(cstr(field))
+        octal(cstr(&field[blanks(field)..field.len()]))
     }
 }
 
-/// Big endian, the first byte without the marker bit.  A negative value
-/// (0xff first byte) is not valid for any field here.
+/// Big endian, the first byte without the marker bit.  A negative value (the
+/// sign bit, 0x40, of the first byte is set: 0xff for a small one) is not
+/// valid for any field here.
 fn base256(field: &[u8]) -> Result<u64, NumError> {
     let mut value = u64::from(field[0] & 0x3f);
     let mut overflow = false;
@@ -295,6 +309,68 @@ mod tests {
         assert_eq!(number(&field), Ok(u64::MAX));
     }
 
+    /// What is not spaces, octal digits, spaces before the first NUL is
+    /// refused; what follows the NUL is not read.
+    #[test]
+    fn test_octal_grammar() {
+        assert_eq!(number(b"12\0 junk\xff"), Ok(0o12));
+        assert_eq!(number(b" 1 2\0"), Err(NumError::Invalid));
+        assert_eq!(number(b"1\x002 3"), Ok(1));
+        assert_eq!(number(b"\0 12"), Ok(0o12));
+        assert_eq!(number(b"12.5\0"), Err(NumError::Invalid));
+        assert_eq!(number(b"89"), Err(NumError::Invalid));
+        // `Invalid` before `Overflow`, whatever the length
+        assert_eq!(number(b"17777777777777777777777 8"), Err(NumError::Invalid));
+    }
+
+    /// The NULs and spaces in front of a field are skipped as Go's
+    /// `parseOctal` does, and what follows is read as for any field.
+    #[test]
+    fn test_leading_blanks() {
+        assert_eq!(number(b"\0\x00644\0\0"), Ok(0o644));
+        assert_eq!(number(b" \0 644 \0"), Ok(0o644));
+        assert_eq!(number(b"\0\0\0\0"), Ok(0));
+        assert_eq!(number(b"\0 \0 "), Ok(0));
+        for bad in [
+            &b"\0+644\0\0"[..],
+            b"\0-1\0\0\0",
+            b"\0x\0\0",
+            b"\0\x80\0\0",
+            b" \0 8",
+            b"\0 1 2\0",
+            b"\0\xff\xff\xff",
+        ] {
+            assert_eq!(number(bad), Err(NumError::Invalid), "{bad:?}");
+        }
+        // the marker bit is that of the first byte, not of the first
+        // byte after the blanks
+        assert_eq!(number(b"\0\x80\x01"), Err(NumError::Invalid));
+        assert_eq!(number(b"\x80\0\x01"), Ok(1));
+    }
+
+    /// The sign bit of the first byte is what makes a base-256 value
+    /// negative, not only 0xff; leading zero bytes may be any number.
+    #[test]
+    fn test_base256_sign_and_size() {
+        let mut field = [0u8; 12];
+        field[0] = 0xc0;
+        assert_eq!(number(&field), Err(NumError::Negative));
+        field[0] = 0xff;
+        field[1] = 0xff;
+        assert_eq!(number(&field), Err(NumError::Negative));
+        // eleven bytes of value: a one past 64 bits overflows, whatever the
+        // zeros in front
+        field[0] = 0x80;
+        field[1..].fill(0);
+        field[3] = 1;
+        assert_eq!(number(&field), Err(NumError::Overflow));
+        field[3] = 0;
+        field[4..].fill(0xff);
+        assert_eq!(number(&field), Ok(u64::MAX));
+        assert_eq!(number(&[0x80]), Ok(0));
+        assert_eq!(number(&[0xbf]), Ok(0x3f));
+    }
+
     #[test]
     fn test_cstr() {
         assert_eq!(cstr(b"ab\0cd"), b"ab");
@@ -313,6 +389,37 @@ mod tests {
         assert_eq!(checksum_ok(&block), Ok(false));
         block[148] = b'9';
         assert_eq!(checksum_ok(&block), Err(NumError::Invalid));
+    }
+
+    /// Old tars summed the bytes as signed: a byte of 128 or more counts
+    /// 256 less.  Only the checksum field itself counts as spaces.
+    #[test]
+    fn test_checksum_signed() {
+        let mut block = [0u8; BLOCK];
+        block[0] = 0xff;
+        block[1] = 0x80;
+        let unsigned = 255 + 128 + 8 * u64::from(b' ');
+        let signed = unsigned - 2 * 256;
+        for (sum, ok) in [(unsigned, true), (signed, true), (unsigned + 1, false)] {
+            block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            assert_eq!(checksum_ok(&block), Ok(ok), "{sum}");
+        }
+        // a checksum field that starts with a NUL is read as Go does
+        let mut block = [0u8; BLOCK];
+        block[0] = b'a';
+        let sum = u64::from(b'a') + 8 * u64::from(b' ');
+        block[148..156].copy_from_slice(format!("\0{sum:06o} ").as_bytes());
+        assert_eq!(checksum_ok(&block), Ok(true));
+        block[148..156].copy_from_slice(format!("\0+{sum:05o} ").as_bytes());
+        assert_eq!(checksum_ok(&block), Err(NumError::Invalid));
+        // a byte next to the field is not a space
+        let mut block = [0u8; BLOCK];
+        block[0] = 0xff;
+        block[1] = 0x80;
+        let unsigned = 255 + 128 + 8 * u64::from(b' ');
+        block[156] = 1;
+        block[148..156].copy_from_slice(format!("{unsigned:06o}\0 ").as_bytes());
+        assert_eq!(checksum_ok(&block), Ok(false));
     }
 
     #[test]
