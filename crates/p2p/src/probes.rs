@@ -153,7 +153,7 @@ impl InFlight {
 
     #[cfg(test)]
     fn peers(&self) -> usize {
-        self.places.lock().unwrap().len()
+        self.places.locked().len()
     }
 }
 

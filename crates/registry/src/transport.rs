@@ -25,6 +25,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, warn};
+use velarx_base::sync::Locked;
 use velarx_types::{ImageError, ImageResult};
 
 use super::certs::RawCerts;
@@ -86,7 +87,7 @@ pub struct Pin {
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        let mut names = self.pinned.names.lock().unwrap();
+        let mut names = self.pinned.names.locked();
         if let Some(entry) = names.get_mut(&self.name) {
             entry.1 -= 1;
             if entry.1 == 0 {
@@ -106,8 +107,7 @@ impl reqwest::dns::Resolve for PinResolver {
         let pinned = self
             .0
             .names
-            .lock()
-            .unwrap()
+            .locked()
             .get(&name)
             .map(|(addrs, _)| addrs.clone());
         Box::pin(async move {
@@ -203,7 +203,7 @@ impl HostTransport {
     /// the pin is dropped.
     pub fn pin(&self, name: &str, addrs: Vec<std::net::SocketAddr>) -> Pin {
         let name = name.to_ascii_lowercase();
-        let mut names = self.pinned.names.lock().unwrap();
+        let mut names = self.pinned.names.locked();
         let entry = names.entry(name.clone()).or_insert((Vec::new(), 0));
         entry.0 = addrs;
         entry.1 += 1;
@@ -228,7 +228,7 @@ impl HostTransport {
     /// How many names are pinned.
     #[cfg(test)]
     pub fn pinned_names(&self) -> usize {
-        self.pinned.names.lock().unwrap().len()
+        self.pinned.names.locked().len()
     }
 
     /// The scheme to use.  A secure registry is reached over HTTPS only; an
@@ -296,7 +296,7 @@ pub struct RedirectCache {
 
 impl RedirectCache {
     pub fn get(&self, key: &str) -> Option<String> {
-        let entries = self.entries.lock().unwrap();
+        let entries = self.entries.locked();
         entries
             .iter()
             .find(|(k, _)| k == key)
@@ -304,7 +304,7 @@ impl RedirectCache {
     }
 
     pub fn put(&self, key: &str, url: &str) {
-        let mut entries = self.entries.lock().unwrap();
+        let mut entries = self.entries.locked();
         entries.retain(|(k, _)| k != key);
         if entries.len() >= REDIRECT_CACHE_SIZE {
             entries.pop_front();
@@ -313,7 +313,7 @@ impl RedirectCache {
     }
 
     pub fn drop_key(&self, key: &str) {
-        self.entries.lock().unwrap().retain(|(k, _)| k != key);
+        self.entries.locked().retain(|(k, _)| k != key);
     }
 }
 
@@ -330,7 +330,7 @@ impl Transport {
         let (host, insecure, allow_private) =
             (&endpoint.host, endpoint.insecure, endpoint.allow_private);
         let key = format!("{host}#{}{}", insecure as u8, allow_private as u8);
-        let mut hosts = self.hosts.lock().unwrap();
+        let mut hosts = self.hosts.locked();
         if let Some(h) = hosts.get(&key) {
             return Ok(h.clone());
         }
@@ -347,8 +347,7 @@ impl Transport {
     /// call.
     pub fn untold_schemes(&self) -> Vec<(String, Scheme)> {
         self.hosts
-            .lock()
-            .unwrap()
+            .locked()
             .values()
             .filter_map(|h| Some((h.host.clone(), h.untold_scheme()?)))
             .collect()

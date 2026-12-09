@@ -1139,9 +1139,11 @@ impl P2PNode {
 
     /// Get aggregate P2P network statistics
     pub async fn get_stats(&self) -> P2PStats {
+        // (an overlay node has no QUIC endpoint: it served nothing)
+        let served = self.quic.as_ref();
         P2PStats {
-            chunks_sent: self.quic().served(),
-            bytes_sent: self.quic().served_bytes(),
+            chunks_sent: served.map_or(0, |q| q.served()),
+            bytes_sent: served.map_or(0, |q| q.served_bytes()),
         }
     }
 
@@ -1190,13 +1192,6 @@ impl P2PNode {
                     .is_none_or(|w| w.zone.as_ref() != Some(&own))
             })
             .collect()
-    }
-
-    /// The QUIC endpoint of the chunks: a node of the content role has one.
-    fn quic(&self) -> &Arc<quic::Quic> {
-        self.quic
-            .as_ref()
-            .expect("a content node has a QUIC endpoint")
     }
 
     /// The QUIC endpoint to ask `peer` at, or why there is no path to it:
@@ -1269,7 +1264,7 @@ impl P2PNode {
     /// credit.
     pub fn serving_state(&self) -> serve::ServingState {
         serve::ServingState {
-            quic_slots: self.quic().slots(),
+            quic_slots: self.quic.as_ref().map_or((0, 0), |q| q.slots()),
             admission: self.admission.state(),
         }
     }
@@ -2662,8 +2657,25 @@ mod tests {
         let node = P2PNode::with_config(local_config(Some(&path)))
             .await
             .unwrap();
-        let addr = node.quic().local_addr();
+        let addr = node.quic.as_ref().unwrap().local_addr();
         assert!(addr.ip().is_loopback(), "{addr}");
+        node.shutdown().await.unwrap();
+    }
+
+    /// An overlay node has no QUIC endpoint: what it serves is none.
+    #[tokio::test]
+    async fn an_overlay_node_has_stats_and_a_serving_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("swarm.key");
+        crate::control::generate_swarm_key(&path).unwrap();
+        let node = P2PNode::with_config(P2PConfig {
+            role: Role::Overlay,
+            ..local_config(Some(&path))
+        })
+        .await
+        .unwrap();
+        assert_eq!(node.get_stats().await.chunks_sent, 0);
+        assert_eq!(node.serving_state().quic_slots, (0, 0));
         node.shutdown().await.unwrap();
     }
 

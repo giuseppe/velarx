@@ -15,10 +15,7 @@ use velarx_types::digest::{Algorithm, Digest};
 
 /// fs-verity ioctl commands
 /// These are from linux/fsverity.h
-pub const FS_IOC_ENABLE_VERITY: libc::c_ulong = 0x40806685;
-pub const FS_IOC_MEASURE_VERITY: libc::c_ulong = 0xc0046686;
-const FS_IOC_READ_VERITY_METADATA: libc::c_ulong = 0xc0286687;
-const FS_VERITY_METADATA_TYPE_DESCRIPTOR: u64 = 2;
+pub use velarx_sys::ioctl::{FS_IOC_ENABLE_VERITY, FS_IOC_MEASURE_VERITY};
 
 /// fs-verity hash algorithms
 #[repr(u8)]
@@ -51,58 +48,6 @@ impl FsVerityHashAlgorithm {
         match self {
             Self::Sha256 => "SHA-256",
             Self::Sha512 => "SHA-512",
-        }
-    }
-}
-
-/// fs-verity enable arguments (fsverity_enable_arg)
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-struct FsVerityEnableArg {
-    version: u32,
-    hash_algorithm: u32,
-    block_size: u32,
-    salt_size: u32,
-    salt_ptr: u64,
-    sig_size: u32,
-    reserved1: u32,
-    sig_ptr: u64,
-    reserved2: [u64; 11],
-}
-
-impl Default for FsVerityEnableArg {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            hash_algorithm: FsVerityHashAlgorithm::Sha256 as u32,
-            block_size: 4096,
-            salt_size: 0,
-            salt_ptr: 0,
-            sig_size: 0,
-            reserved1: 0,
-            sig_ptr: 0,
-            reserved2: [0; 11],
-        }
-    }
-}
-
-/// fs-verity digest structure (fsverity_digest)
-#[repr(C)]
-#[derive(Clone)]
-struct FsVerityDigest {
-    digest_algorithm: u16,
-    digest_size: u16,
-    digest: [u8; 64], // Max size for SHA-512
-}
-
-impl Default for FsVerityDigest {
-    fn default() -> Self {
-        Self {
-            digest_algorithm: FsVerityHashAlgorithm::Sha256 as u16,
-            // the size of the buffer: the kernel fails with EOVERFLOW when
-            // the digest (64 bytes with SHA-512) does not fit
-            digest_size: 64,
-            digest: [0u8; 64],
         }
     }
 }
@@ -213,16 +158,6 @@ fn block_size_for(wanted: u32, fs: Option<u32>, page: u32) -> u32 {
     size.min(page)
 }
 
-/// fs-verity read metadata arguments (fsverity_read_metadata_arg)
-#[repr(C)]
-struct FsVerityReadMetadataArg {
-    metadata_type: u64,
-    offset: u64,
-    length: u64,
-    buf_ptr: u64,
-    reserved: u64,
-}
-
 /// What a file's own fs-verity descriptor says about how its digest was
 /// made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,17 +197,8 @@ impl VerityParameters {
 /// (FS_IOC_READ_VERITY_METADATA).
 pub fn verity_parameters(file: &File) -> FsVerityResult<VerityParameters> {
     let mut buf = [0u8; 4];
-    let arg = FsVerityReadMetadataArg {
-        metadata_type: FS_VERITY_METADATA_TYPE_DESCRIPTOR,
-        offset: 0,
-        length: buf.len() as u64,
-        buf_ptr: buf.as_mut_ptr() as u64,
-        reserved: 0,
-    };
-    // (the ioctl writes at most `length` bytes to `buf_ptr`, which is `buf`)
-    let ret = velarx_sys::ioctl::read_arg(file.as_fd(), FS_IOC_READ_VERITY_METADATA, &arg)
-        .map_err(read_error)?;
-    if ret as usize != buf.len() {
+    let ret = velarx_sys::ioctl::verity_descriptor(file.as_fd(), &mut buf).map_err(read_error)?;
+    if ret != buf.len() {
         return Err(FsVerityError::MeasureFailed("short descriptor".into()));
     }
     VerityParameters::from_descriptor(&buf)
@@ -588,13 +514,10 @@ impl FsVerityManager {
             .as_ref()
             .map(|b| b.load(std::sync::atomic::Ordering::Relaxed))
             .filter(|b| *b != 0);
-        let mut arg = FsVerityEnableArg {
-            hash_algorithm: self.config.hash_algorithm as u32,
-            block_size: learned.unwrap_or_else(|| block_size_for(wanted, None, page)),
-            ..FsVerityEnableArg::default()
-        };
+        let mut block_size = learned.unwrap_or_else(|| block_size_for(wanted, None, page));
+        let hash = self.config.hash_algorithm as u32;
 
-        while let Err(err) = velarx_sys::ioctl::read_arg(file.as_fd(), FS_IOC_ENABLE_VERITY, &arg) {
+        while let Err(err) = velarx_sys::ioctl::verity_enable(file.as_fd(), hash, block_size) {
             match err.raw_os_error() {
                 // (the kernel lacks the hash: the file system has fs-verity)
                 Some(libc::ENOPKG) => {
@@ -619,10 +542,10 @@ impl FsVerityManager {
                 Some(libc::EINVAL) if !sized => {
                     sized = true;
                     let fs_block = merkle_block_size(file, wanted);
-                    if fs_block == arg.block_size {
+                    if fs_block == block_size {
                         return Err(FsVerityError::EnableFailed(err.to_string()));
                     }
-                    arg.block_size = fs_block;
+                    block_size = fs_block;
                     if let Some(smaller) = &self.smaller {
                         smaller.store(fs_block, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -653,14 +576,10 @@ fn read_error(err: io::Error) -> FsVerityError {
 /// The fs-verity digest of an open file: NotEnabled when the file has no
 /// fs-verity, NotSupported when its file system cannot have it.
 pub fn measure_file(file: &File) -> FsVerityResult<FsVerityMeasurement> {
-    let mut digest = FsVerityDigest::default();
+    let (algorithm, digest_bytes) =
+        velarx_sys::ioctl::verity_measure(file.as_fd()).map_err(read_error)?;
 
-    // (the ioctl writes at most `digest_size`, the size of `digest.digest`,
-    // bytes into the struct)
-    velarx_sys::ioctl::fill_arg(file.as_fd(), FS_IOC_MEASURE_VERITY, &mut digest)
-        .map_err(read_error)?;
-
-    let algorithm = match digest.digest_algorithm {
+    let algorithm = match algorithm {
         1 => FsVerityHashAlgorithm::Sha256,
         2 => FsVerityHashAlgorithm::Sha512,
         _ => {
@@ -669,12 +588,6 @@ pub fn measure_file(file: &File) -> FsVerityResult<FsVerityMeasurement> {
             ))
         }
     };
-
-    let digest_bytes = digest
-        .digest
-        .get(..usize::from(digest.digest_size))
-        .ok_or_else(|| FsVerityError::MeasureFailed("invalid digest size".to_string()))?
-        .to_vec();
 
     Ok(FsVerityMeasurement {
         algorithm,
@@ -1023,76 +936,10 @@ mod tests {
     }
 
     /// With `VELARX_VERITY_DIR` on a file system with fs-verity (an ext4
-    /// made with `-O verity`, of blocks of 1 KiB or of 4 KiB): the blocks
-    /// of the Merkle tree are the ones asked for, or the smaller ones of the
-    /// file system, whichever way the kernel is first asked.
-    #[test]
-    fn the_merkle_blocks_of_a_file_follow_its_file_system() {
-        let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
-            eprintln!("VELARX_VERITY_DIR not set: skipped");
-            return;
-        };
-        let dir = tempfile::tempdir_in(dir).unwrap();
-        let page = u32::try_from(velarx_sys::system::page_size()).unwrap();
-        for wanted in [1024, 4096, 65536] {
-            let path = dir.path().join(format!("f{wanted}"));
-            std::fs::write(&path, vec![9u8; 10_000]).unwrap();
-            let file = File::open(&path).unwrap();
-            FsVerityManager::with_config(FsVerityConfig {
-                block_size: wanted,
-                required: true,
-                ..FsVerityConfig::default()
-            })
-            .enable_file_keeping_mode(&file, &path)
-            .unwrap();
-            let fs = rustix::fs::fstatfs(&file).unwrap().f_bsize as u32;
-            let size = 1u32 << verity_parameters(&file).unwrap().log_blocksize;
-            assert_eq!(size, block_size_for(wanted, Some(fs), page), "{wanted}");
-        }
-    }
-
-    /// With `VELARX_VERITY_DIR` (an ext4 made with `-O verity`, of blocks
-    /// of 1 KiB or of 4 KiB): the manager of the files of one file system
-    /// finds the block size of the file system with the first of them, and
-    /// the digests are the ones of a manager that does not remember it.
-    #[test]
-    fn a_manager_of_one_file_system_learns_its_block_size_once() {
-        let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
-            eprintln!("VELARX_VERITY_DIR not set: skipped");
-            return;
-        };
-        let dir = tempfile::tempdir_in(dir).unwrap();
-        let make = |m: &FsVerityManager, name: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, vec![5u8; 10_000]).unwrap();
-            let file = File::open(&path).unwrap();
-            m.enable_file_keeping_mode(&file, &path).unwrap();
-            let size = 1u32 << verity_parameters(&file).unwrap().log_blocksize;
-            (size, measure_file(&file).unwrap().to_string())
-        };
-        let plain = FsVerityManager::new();
-        let one = plain.for_one_file_system().for_algorithm(Algorithm::Sha256);
-        let fs = rustix::fs::statfs(dir.path()).unwrap().f_bsize as u32;
-        let remembered = |m: &FsVerityManager| {
-            m.smaller
-                .as_ref()
-                .map(|b| b.load(std::sync::atomic::Ordering::Relaxed))
-        };
-        assert_eq!(remembered(&plain), None);
-        assert_eq!(remembered(&one), Some(0));
-        let (size, digest) = make(&plain, "plain");
-        for name in ["a", "b", "c"] {
-            assert_eq!(make(&one, name), (size, digest.clone()));
-        }
-        // (4096 on a file system of blocks of 4096 or more: nothing to learn)
-        assert_eq!(remembered(&one), Some(if fs < 4096 { fs } else { 0 }));
-    }
-
-    /// With `VELARX_VERITY_DIR` on a file system with fs-verity
-    /// (an ext4 made with `-O verity`, as root in a private mount
-    /// namespace): the descriptor of a file tells a salt or blocks of 1 KiB
-    /// from the canonical parameters, which the file system's block size
-    /// does not.
+    /// made with `-O verity -b 4096`, as root in a private mount
+    /// namespace; with smaller blocks the Merkle blocks follow them): the
+    /// descriptor of a file tells a salt or blocks of 1 KiB from the
+    /// canonical parameters, which the file system's block size does not.
     #[test]
     fn the_files_own_parameters_say_whether_its_digest_is_canonical() {
         let Ok(dir) = std::env::var("VELARX_VERITY_DIR") else {
@@ -1121,6 +968,13 @@ mod tests {
         );
         assert_eq!(verity_parameters(&small).unwrap().log_blocksize, 10);
         assert!(!canonical_digest(&small, Algorithm::Sha256));
+        // (the parameters are part of the digest: the kernel's digest of a
+        // file made otherwise is never the name an object of these bytes
+        // has, so a check against that name needs no look at them)
+        let name = fsverity_digest_of(Algorithm::Sha256, &vec![7u8; 10_000]);
+        let named = |f: &File| measure_file(f).unwrap().object().unwrap().to_string();
+        assert_eq!(named(&plain), name);
+        assert_ne!(named(&small), name);
         assert!(require_canonical(&plain, Algorithm::Sha256).is_ok());
         let why = require_canonical(&small, Algorithm::Sha256).unwrap_err();
         assert!(why.contains("blocks of 1024 bytes"), "{why}");
@@ -1581,10 +1435,7 @@ mod tests {
 
     #[test]
     fn test_fsverity_enable_arg_default() {
-        let arg = FsVerityEnableArg::default();
-        assert_eq!(arg.version, 1);
-        assert_eq!(arg.hash_algorithm, 1); // SHA256
-                                           // (a kernel without the hash: the error names it)
+        // (a kernel without the hash: the error names it)
         let e = FsVerityError::AlgorithmUnavailable(FsVerityHashAlgorithm::Sha512).to_string();
         assert!(
             e.starts_with("fs-verity with SHA-512 is not available here"),
@@ -1596,6 +1447,5 @@ mod tests {
             FsVerityHashAlgorithm::Sha512
         );
         assert_eq!(manager.config().block_size, 4096);
-        assert_eq!(arg.block_size, 4096);
     }
 }

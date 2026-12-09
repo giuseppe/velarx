@@ -41,9 +41,20 @@ pub fn of_peer<Fd: AsFd>(sock: Fd) -> io::Result<OwnedFd> {
     if r < 0 {
         return Err(io::Error::last_os_error());
     }
+    let fd = descriptor_answered(fd, len)?;
     // SAFETY: on success the kernel installed a new descriptor for the
-    // caller, which nothing else owns.
+    // caller, which nothing else owns (checked: it is one).
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// The descriptor `fd` that `getsockopt` answered with `len` bytes: an
+/// error for a kernel that answered something else (-1 is not a
+/// descriptor, and there would be nothing to own).
+fn descriptor_answered(fd: libc::c_int, len: libc::socklen_t) -> io::Result<libc::c_int> {
+    if fd < 0 || len as usize != std::mem::size_of::<libc::c_int>() {
+        return Err(io::Error::from(io::ErrorKind::InvalidData));
+    }
+    Ok(fd)
 }
 
 /// A pidfd of the child `pid` of the caller.  The pid of a child that was

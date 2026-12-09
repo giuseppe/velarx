@@ -147,7 +147,7 @@ impl StagingDirs {
         parent: BorrowedFd<'_>,
         name: &str,
     ) -> io::Result<Arc<OwnedFd>> {
-        let mut slot = slot.lock().unwrap();
+        let mut slot = slot.locked();
         if let Some(dir) = &*slot {
             return Ok(dir.clone());
         }
@@ -162,7 +162,7 @@ impl StagingDirs {
 
     /// `files/xx/`, made when it is not there.
     fn prefix(&self, xx: &str) -> io::Result<Arc<OwnedFd>> {
-        let mut kept = self.0.prefixes.lock().unwrap();
+        let mut kept = self.0.prefixes.locked();
         if let Some(at) = kept.iter().position(|(name, _)| name == xx) {
             let used = kept
                 .remove(at)
@@ -174,7 +174,7 @@ impl StagingDirs {
         drop(kept);
         let files = Self::kept(&self.0.files, self.0.root.as_fd(), "files")?;
         let dir = Arc::new(open_beneath(files.as_fd(), xx, true)?);
-        let mut kept = self.0.prefixes.lock().unwrap();
+        let mut kept = self.0.prefixes.locked();
         if kept.len() >= PREFIXES_KEPT {
             kept.pop_front();
         }
@@ -185,9 +185,9 @@ impl StagingDirs {
     /// How many directories are open.
     #[cfg(test)]
     fn open(&self) -> usize {
-        usize::from(self.0.incoming.lock().unwrap().is_some())
-            + usize::from(self.0.files.lock().unwrap().is_some())
-            + self.0.prefixes.lock().unwrap().len()
+        usize::from(self.0.incoming.locked().is_some())
+            + usize::from(self.0.files.locked().is_some())
+            + self.0.prefixes.locked().len()
     }
 }
 

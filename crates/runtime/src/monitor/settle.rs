@@ -475,22 +475,16 @@ impl Settler {
 
 /// Make this thread run in the mount namespace `outer`, where what the engine
 /// mounted is: its own fs struct first, as `setns` of a mount namespace needs.
-fn join_mounts(outer: Option<&OwnedFd>) {
+fn join_mounts(outer: Option<&OwnedFd>) -> std::io::Result<()> {
     let Some(outer) = outer else {
-        return;
+        return Ok(());
     };
-    let joined = velarx_sys::ns::unshare(rustix::thread::UnshareFlags::FS).and_then(|()| {
-        rustix::thread::move_into_link_name_space(
-            outer.as_fd(),
-            Some(rustix::thread::LinkNameSpaceType::Mount),
-        )
-        .map_err(std::io::Error::from)
-    });
-    if let Err(e) = joined {
-        super::server::diag(&format!(
-            "cannot join the mount namespace of the engine: {e}"
-        ));
-    }
+    velarx_sys::ns::unshare(rustix::thread::UnshareFlags::FS)?;
+    rustix::thread::move_into_link_name_space(
+        outer.as_fd(),
+        Some(rustix::thread::LinkNameSpaceType::Mount),
+    )
+    .map_err(std::io::Error::from)
 }
 
 fn start_record(plan: Arc<SettlePlan>) -> Option<mpsc::SyncSender<RecordJob>> {
@@ -654,7 +648,6 @@ fn exit_job(
             let _ = wait.recv_timeout(LIMIT);
         }
     }
-    join_mounts(outer);
     let failed = |what: &str, e: &dyn std::fmt::Display| {
         let why = format!("{what}: {e}");
         super::server::diag(&why);
@@ -664,6 +657,11 @@ fn exit_job(
             failure: Some(why),
         }
     };
+    // (in the mount namespace of the engine, or not at all: the mounts are
+    // not there to be undone from another one)
+    if let Err(e) = join_mounts(outer) {
+        return failed("cannot join the mount namespace of the engine", &e);
+    }
     // What a start writes comes first: under the lock of the container's
     // start, as the engine's.
     let lock = match settle::lock::exclusive(&plan.start_lock) {
@@ -758,7 +756,11 @@ fn remove_job(
             image: None,
         }
     };
-    join_mounts(outer);
+    if let Err(e) = join_mounts(outer) {
+        return failed(format!(
+            "cannot join the mount namespace of the engine: {e}"
+        ));
+    }
     let store = match Store::open(&plan.db) {
         Ok(s) => s,
         Err(e) => return failed(format!("cannot open the store: {e}")),
@@ -849,5 +851,34 @@ mod tests {
         settler.reap();
         assert!(settler.exit_settled());
         assert!(!settler.spawning());
+    }
+
+    /// A job that cannot join the mount namespace of the engine fails: it
+    /// does not undo the mounts from the one it is in.
+    #[test]
+    fn a_job_that_cannot_join_the_mounts_of_the_engine_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = plan(dir.path());
+        // (not a namespace)
+        let outer = OwnedFd::from(std::fs::File::open("/dev/null").unwrap());
+        // (its own thread: the file system attributes of the thread are
+        // unshared)
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut keep = None;
+                let Done::Exit { failure, .. } =
+                    exit_job(&plan, None, None, Some(&outer), None, &mut keep)
+                else {
+                    panic!("an exit job answers an exit");
+                };
+                let why = failure.unwrap();
+                assert!(why.contains("mount namespace of the engine"), "{why}");
+                let removal = remove_job(&plan, None, false, Some(&outer), &mut keep);
+                assert!(!removal.removed);
+                let why = removal.failure.unwrap();
+                assert!(why.contains("mount namespace of the engine"), "{why}");
+                assert!(keep.is_none());
+            });
+        });
     }
 }

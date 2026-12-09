@@ -617,15 +617,18 @@ impl GcService {
                 .db
                 .conn()
                 .call(move |conn| {
-                    let tx =
-                        conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                    for (d, _) in &layers {
-                        for sql in FORGET_LAYER {
-                            tx.execute(sql, [d])?;
+                    // (the sweep that follows unlinks their files)
+                    durably(conn, |conn| {
+                        let tx = conn
+                            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                        for (d, _) in &layers {
+                            for sql in FORGET_LAYER {
+                                tx.execute(sql, [d])?;
+                            }
                         }
-                    }
-                    tx.commit()?;
-                    Ok(())
+                        tx.commit()?;
+                        Ok(())
+                    })
                 })
                 .await;
             if let Err(e) = removed {
@@ -895,6 +898,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(free, 0, "free pages stay in the file");
+    }
+
+    /// The rows of the layers a collection forgets are synced to the log
+    /// before the sweep unlinks their files: a power loss would bring the
+    /// rows back with the files gone.  (a trigger records the setting of
+    /// the connection while the rows are deleted)
+    #[tokio::test]
+    async fn the_rows_of_unreferenced_layers_are_forgotten_durably() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("db")).await.unwrap();
+        let staging = dir.path().join("staging");
+        let driver: Arc<dyn StorageDriver> = Arc::new(ComposefsDriver::new(
+            db.clone(),
+            Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap()),
+            staging.clone(),
+            velarx_storage::VerityMode::Off,
+            crate::storage_driver::composefs::options_for_tests(&staging),
+        ));
+        let gc = GcService::of_store(driver, db.clone(), dir.path(), &staging);
+        let digest: velarx_types::digest::Digest =
+            format!("sha256:{}", "cd".repeat(32)).parse().unwrap();
+        db.insert_layer_with_toc(
+            dir.path(),
+            &velarx_db::LayerRecord {
+                stream_size: Some(0),
+                inline: 0,
+                key: velarx_types::LayerKey::Whole(digest),
+                blob: Some(digest),
+                diff_id: Some(digest),
+                other_diff_id: None,
+                size: 1,
+                status: "ready".into(),
+                created_at: String::new(),
+                registry_ref: None,
+                erofs: None,
+                owners: None,
+            },
+            &[7u8; 16],
+        )
+        .await
+        .unwrap();
+        db.conn()
+            .call(|conn| {
+                conn.execute_batch(
+                    "CREATE TEMP TABLE probe (synchronous INTEGER);
+                     CREATE TEMP TRIGGER probe_delete AFTER DELETE ON main.layers
+                     BEGIN INSERT INTO probe SELECT synchronous FROM pragma_synchronous; END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut report = GcReport::default();
+        gc.collect_unreferenced_layers(&GcOptions::default(), &mut report)
+            .await
+            .unwrap();
+        assert_eq!(report.layers_removed, 1);
+        let seen: Vec<i64> = db
+            .conn()
+            .call(|conn| {
+                let mut stmt = conn.prepare("SELECT synchronous FROM probe")?;
+                let rows = stmt
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        // 2 is FULL
+        assert_eq!(seen, [2], "the rows were deleted without syncing the log");
     }
 
     /// A collection removes the directories of the layers no row names (a

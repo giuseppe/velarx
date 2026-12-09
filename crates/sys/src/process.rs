@@ -11,15 +11,58 @@ pub fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-/// Drop the whole environment of the process (`clearenv`).  Call it in a
+/// Drop the whole environment of the process (`clearenv`).  Called in a
 /// process with one thread, as no other thread may read the environment
 /// meanwhile.
-pub fn clear_environment() {
+fn clear_environment() {
     // SAFETY: clearenv has no arguments; the single thread of the caller is
-    // the only one that reads the environment, by the contract above.
+    // the only one that reads the environment (`set_cmdline` checked).
     unsafe {
         libc::clearenv();
     }
+}
+
+/// The address range of the arguments and of the environment strings of
+/// this process, from fields 48 to 51 of `/proc/self/stat`.
+fn argument_area() -> Option<(usize, usize, usize, usize)> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let mut f = stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .skip(45)
+        .map(|v| v.parse::<usize>().ok());
+    Some((f.next()??, f.next()??, f.next()??, f.next()??))
+}
+
+/// Make `/proc/PID/cmdline`, and so `ps` and `pgrep -f`, say `title`: the
+/// argument strings are written over in place and, when the title is longer
+/// than they are, so is the environment that follows them (the kernel reads
+/// on into it when the last argument byte is not NUL, which is how sshd and
+/// postgres do it).  The environment is copied to the heap first.  A title
+/// that does not fit is cut.  Called first thing, before any thread starts:
+/// no thread may read the environment meanwhile, so a process with another
+/// thread is left as it is.
+pub fn set_cmdline(title: &str) {
+    if !matches!(thread_count(), Ok(1)) {
+        return;
+    }
+    let Some((arg_start, arg_end, env_start, env_end)) = argument_area() else {
+        return;
+    };
+    // the area is the arguments and, right after them, the environment
+    let end = if arg_end == env_start {
+        env_end
+    } else {
+        arg_end
+    };
+    if end <= arg_start {
+        return;
+    }
+    let vars: Vec<_> = std::env::vars_os().collect();
+    clear_environment();
+    for (k, v) in vars {
+        std::env::set_var(k, v);
+    }
+    overwrite_memory(arg_start, end, title.as_bytes());
 }
 
 /// Write `title` over the memory `[start, end)` of this process, padded
@@ -27,7 +70,7 @@ pub fn clear_environment() {
 /// and environment as `/proc/self/stat` reports it.  A range that is not
 /// inside one writable mapping of the process (`/proc/self/maps`) is left
 /// alone.
-pub fn overwrite_memory(start: usize, end: usize, title: &[u8]) {
+fn overwrite_memory(start: usize, end: usize, title: &[u8]) {
     if end <= start || !mapped_writable(start, end) {
         return;
     }

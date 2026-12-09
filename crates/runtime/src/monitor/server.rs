@@ -86,11 +86,44 @@ static CONTAINER_PIDFD: AtomicI32 = AtomicI32::new(-1);
 /// When the next health check of an interval runs: none for 0 (podman's
 /// `--health-interval=disable`: only `healthcheck run` checks).
 fn after_interval(interval: Option<Duration>) -> Option<Instant> {
-    interval.map(|d| now() + d)
+    interval.map(after)
 }
 
 fn now() -> Instant {
     Instant::now()
+}
+
+/// `d` from now; a `d` too large for an `Instant` (a limit of u64 seconds)
+/// is some thirty years, as it is for tokio: no limit that is reached.
+pub(super) fn after(d: Duration) -> Instant {
+    plus(now(), d)
+}
+
+/// `at` and `d`, with the limit of [`after`].
+fn plus(at: Instant, d: Duration) -> Instant {
+    at.checked_add(d)
+        .unwrap_or_else(|| at + Duration::from_secs(86400 * 365 * 30))
+}
+
+/// The timeout of `poll(2)` for the `deadline` (none: wait without end) seen
+/// at `at`: a millisecond more than what is left, so that the deadline has
+/// passed when it returns.
+fn timeout_until(deadline: Option<Instant>, at: Instant) -> i32 {
+    match deadline {
+        None => -1,
+        Some(d) => poll_ms(d.saturating_duration_since(at)).saturating_add(1),
+    }
+}
+
+/// The first 12 characters of an id (a corrupted one need not be ASCII).
+fn short_id(id: &str) -> String {
+    id.chars().take(12).collect()
+}
+
+/// `left` as the timeout of `poll(2)`: milliseconds, at most `i32::MAX`
+/// (a negative one would wait without end).
+fn poll_ms(left: Duration) -> i32 {
+    left.as_millis().min(i32::MAX as u128) as i32
 }
 
 /// An error reply of the interface.
@@ -656,7 +689,7 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
             velarx_wire::proctitle::set_cmdline(
                 format!(
                     "velarx-monitor: {} {} {}",
-                    &cfg.id[..cfg.id.len().min(12)],
+                    short_id(&cfg.id),
                     cfg.log.name,
                     cfg.log.image
                 )
@@ -753,6 +786,7 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
             .with_ansi(false);
         let _ = if cfg.log.driver == LogDriver::Passthrough {
             open_monitor_log(dir_path)
+                .map_err(|e| diag(&format!("cannot open the log of the monitor: {e}")))
                 .ok()
                 .map(|log| logger.with_writer(std::sync::Mutex::new(log)).try_init())
         } else {
@@ -1142,6 +1176,11 @@ fn redirect_stdio(dir: &Path) -> io::Result<()> {
 /// Delete what the runtime holds of a container that failed to start.
 fn forget_failed(cfg: &MonitorConfig) {
     crate::resctrl::remove_groups_of(&cfg.id);
+    runtime_delete(cfg);
+}
+
+/// `delete --force` of the container in the runtime; a failure is told.
+fn runtime_delete(cfg: &MonitorConfig) {
     match run_runtime(cfg, &["delete", "--force", &cfg.id]) {
         Ok((true, _)) => {}
         Ok((false, text)) => diag(&format!("delete of {} failed: {}", cfg.id, text.trim())),
@@ -1224,7 +1263,7 @@ fn run_runtime(cfg: &MonitorConfig, args: &[&str]) -> io::Result<(bool, String)>
     drop(cmd);
     let pidfd = velarx_sys::pidfd::open_child(child.id() as i32)?;
     let mut text = Vec::new();
-    let deadline = now() + RUNTIME_TIMEOUT;
+    let deadline = after(RUNTIME_TIMEOUT);
     // (a closed standard error is not polled again, and a runtime that was
     // killed is waited for without a time: its end is the event)
     let (mut err_open, mut killed) = (true, false);
@@ -1232,10 +1271,7 @@ fn run_runtime(cfg: &MonitorConfig, args: &[&str]) -> io::Result<(bool, String)>
         let left = if killed {
             -1
         } else {
-            deadline
-                .saturating_duration_since(now())
-                .as_millis()
-                .min(i32::MAX as u128) as i32
+            poll_ms(deadline.saturating_duration_since(now()))
         };
         let mut fds = [
             PollFd::new(&pidfd, PollFlags::IN),
@@ -1676,7 +1712,7 @@ impl Monitor {
 
         let mut pty = None;
         let mut crun_text = Vec::new();
-        let deadline = now() + RUNTIME_TIMEOUT;
+        let deadline = after(RUNTIME_TIMEOUT);
         // (a closed standard error, as with `passthrough`, is not polled
         // again, and a runtime that was killed is waited for without a
         // time: its end is the event)
@@ -1685,10 +1721,7 @@ impl Monitor {
             let left = if killed {
                 -1
             } else {
-                deadline
-                    .saturating_duration_since(now())
-                    .as_millis()
-                    .min(i32::MAX as u128) as i32
+                poll_ms(deadline.saturating_duration_since(now()))
             };
             let mut fds = vec![PollFd::new(&cpidfd, PollFlags::IN)];
             if err_open {
@@ -1951,10 +1984,7 @@ impl Monitor {
             // (a restore: its processes ran before they were watched)
             self.oom_watch = OomWatch::open(pid);
         }
-        self.run_deadline = self
-            .cfg
-            .timeout_secs
-            .map(|s| now() + Duration::from_secs(s));
+        self.run_deadline = self.cfg.timeout_secs.map(|s| after(Duration::from_secs(s)));
         if let Some(h) = self.cfg.health.as_ref().filter(|h| h.command().is_some()) {
             let tracker = Tracker::for_config(h, started_ns);
             // The startup check first, at its own interval.
@@ -2124,18 +2154,10 @@ impl Monitor {
             if self.idle_limited(c) {
                 want(Some(c.since + HELLO_LIMIT));
             }
-            want(c.stalled.map(|s| s + self.stall_limit));
+            want(c.stalled.map(|s| plus(s, self.stall_limit)));
             want(c.closing.map(|s| s + CLOSE_LINGER));
         }
-        match deadline {
-            None => -1,
-            Some(d) => {
-                d.saturating_duration_since(now())
-                    .as_millis()
-                    .min(i32::MAX as u128) as i32
-                    + 1
-            }
-        }
+        timeout_until(deadline, now())
     }
 
     fn backpressure(&self) -> bool {
@@ -2434,7 +2456,7 @@ impl Monitor {
         if self.paused {
             self.freeze(false);
         }
-        let deadline = now() + timeout;
+        let deadline = after(timeout);
         self.stop_kill_at = Some(self.stop_kill_at.map_or(deadline, |d| d.min(deadline)));
         if let Some(init) = &self.init {
             if timeout.is_zero() {
@@ -2843,7 +2865,7 @@ impl Monitor {
         self.run_deadline = None;
         self.exited = Some(Exited {
             code,
-            drain_until: Some(now() + Duration::from_millis(self.cfg.drain_ms)),
+            drain_until: Some(after(Duration::from_millis(self.cfg.drain_ms))),
         });
         CONTAINER_PIDFD.store(-1, Ordering::Relaxed);
         // Nothing reads the input any more.
@@ -2899,7 +2921,7 @@ impl Monitor {
             if idle.contains(&c.id) {
                 c.gone = true;
             }
-            if c.stalled.is_some_and(|s| t >= s + self.stall_limit) && !c.drop_output(t) {
+            if c.stalled.is_some_and(|s| t >= plus(s, self.stall_limit)) && !c.drop_output(t) {
                 c.gone = true;
             }
             if c.closing.is_some_and(|s| t >= s + CLOSE_LINGER) {
@@ -3000,7 +3022,7 @@ impl Monitor {
         ));
         self.restart = Some(PendingRestart {
             exit: info.clone(),
-            at: now() + delay,
+            at: after(delay),
         });
         self.state = RunState::Exited;
         self.broadcast_event(&Event::Restarting {
@@ -3019,12 +3041,7 @@ impl Monitor {
         let Some(PendingRestart { exit: last, .. }) = self.restart.take() else {
             return;
         };
-        let id = self.cfg.id.clone();
-        match run_runtime(&self.cfg, &["delete", "--force", &id]) {
-            Ok((true, _)) => {}
-            Ok((false, text)) => diag(&format!("delete: {text}")),
-            Err(e) => diag(&format!("delete: {e}")),
-        }
+        runtime_delete(&self.cfg);
         CONTAINER_PIDFD.store(-1, Ordering::Relaxed);
         self.init = None;
         self.exited = None;
@@ -3124,11 +3141,7 @@ impl Monitor {
             return;
         }
         let id = self.cfg.id.clone();
-        match run_runtime(&self.cfg, &["delete", "--force", &id]) {
-            Ok((true, _)) => {}
-            Ok((false, text)) => diag(&format!("delete: {text}")),
-            Err(e) => diag(&format!("delete: {e}")),
-        }
+        runtime_delete(&self.cfg);
         // (the groups of resctrl that the engine made for it)
         crate::resctrl::remove_groups_of(&id);
     }
@@ -3286,18 +3299,36 @@ impl Monitor {
     }
 
     fn cleanup_files(&mut self) {
+        let gone = |what: &str, r: io::Result<()>| {
+            // (not there: what was to go has gone)
+            if let Err(e) = r {
+                if e.kind() != io::ErrorKind::NotFound {
+                    diag(&format!("cannot remove {what}: {e}"));
+                }
+            }
+        };
         if self.notify_sock.is_some() {
-            let _ = velarx_base::tree::remove_dir_all(self.dir_path.join(proto::NOTIFY_DIR));
+            gone(
+                proto::NOTIFY_DIR,
+                velarx_base::tree::remove_dir_all(self.dir_path.join(proto::NOTIFY_DIR)),
+            );
         }
-        let _ = rustix::fs::unlinkat(&self.dir, proto::SOCKET, rustix::fs::AtFlags::empty());
-        let _ = rustix::fs::unlinkat(&self.dir, proto::PID_FILE, rustix::fs::AtFlags::empty());
-        let _ = rustix::fs::unlinkat(&self.dir, RESTART_SPEC, rustix::fs::AtFlags::empty());
-        let _ = velarx_base::tree::remove_dir_all(self.dir_path.join(RESTART_BUNDLE));
+        for name in [proto::SOCKET, proto::PID_FILE, RESTART_SPEC] {
+            gone(
+                name,
+                rustix::fs::unlinkat(&self.dir, name, rustix::fs::AtFlags::empty())
+                    .map_err(io::Error::from),
+            );
+        }
+        gone(
+            RESTART_BUNDLE,
+            velarx_base::tree::remove_dir_all(self.dir_path.join(RESTART_BUNDLE)),
+        );
     }
 
     /// Give the clients a moment to take what is queued for them.
     fn flush_all(&mut self, limit: Duration) {
-        let deadline = now() + limit;
+        let deadline = after(limit);
         loop {
             let t = now();
             for c in &mut self.clients {
@@ -3317,7 +3348,7 @@ impl Monitor {
                 .flat_map(|c| c.write_fds())
                 .map(|fd| PollFd::from_borrowed_fd(fd, PollFlags::OUT))
                 .collect();
-            if proto::poll(&mut fds, left.as_millis().min(i32::MAX as u128) as i32).is_err() {
+            if proto::poll(&mut fds, poll_ms(left)).is_err() {
                 return;
             }
         }
@@ -3647,9 +3678,8 @@ impl Monitor {
                         ),
                     ));
                 }
-                let cid = self.cfg.id.clone();
-                let _ = run_runtime(&self.cfg, &["delete", "--force", &cid]);
-                crate::resctrl::remove_groups_of(&cid);
+                runtime_delete(&self.cfg);
+                crate::resctrl::remove_groups_of(&self.cfg.id);
                 self.done = true;
                 Some(empty())
             }
@@ -3868,7 +3898,7 @@ impl Monitor {
             );
         }
         if attach_wait_ms > 0 {
-            self.pending_start = Some(now() + Duration::from_millis(attach_wait_ms));
+            self.pending_start = Some(after(Duration::from_millis(attach_wait_ms)));
             return encode_reply(&StartReply { status: None }, false);
         }
         match self.start() {
@@ -4313,15 +4343,63 @@ impl Monitor {
 /// The first descriptor received on `conn`.
 pub(super) fn receive_fd(conn: &OwnedFd) -> Option<OwnedFd> {
     let mut data = [0u8; 64];
-    velarx_sys::scm::recv(conn, &mut data, 1, rustix::net::RecvFlags::empty())
-        .ok()?
-        .fds
-        .into_iter()
-        .next()
+    match velarx_sys::scm::recv(conn, &mut data, 1, rustix::net::RecvFlags::empty()) {
+        Ok(got) => got.fds.into_iter().next(),
+        // (nothing queued: the runtime sent no terminal)
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+        Err(e) => {
+            diag(&format!("cannot receive the terminal of a session: {e}"));
+            None
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_id_is_cut_at_a_character() {
+        assert_eq!(super::short_id("0123456789abcdef"), "0123456789ab");
+        assert_eq!(super::short_id("abc"), "abc");
+        // (a byte index of 12 is inside a character here)
+        assert_eq!(super::short_id("ééééééééé").chars().count(), 9);
+        assert_eq!(super::short_id("éééééééééééééé").chars().count(), 12);
+    }
+
+    #[test]
+    fn a_huge_limit_is_no_overflow() {
+        use super::{after, poll_ms, Duration};
+        // (Instant + Duration panics for these; poll(2) waits without end
+        // for a negative timeout)
+        for d in [Duration::MAX, Duration::from_secs(u64::MAX / 2)] {
+            assert!(after(d) > super::now());
+        }
+        assert_eq!(poll_ms(Duration::MAX), i32::MAX);
+        assert_eq!(poll_ms(Duration::from_millis(7)), 7);
+        // (a limit of the config, as a stalled client's: the milliseconds
+        // of a u64, and the seconds of one)
+        let at = super::now();
+        for d in [Duration::from_millis(u64::MAX), Duration::MAX] {
+            assert!(super::plus(at, d) > at);
+        }
+    }
+
+    /// The timeout of the poll is one more than what is left, and the
+    /// farthest deadline is not one more than `i32::MAX`: that would be a
+    /// negative number, which waits without end.
+    #[test]
+    fn the_timeout_of_the_poll_does_not_wrap() {
+        use super::{after, timeout_until};
+        let at = super::now();
+        assert_eq!(timeout_until(None, at), -1);
+        assert_eq!(timeout_until(Some(at), at), 1);
+        assert_eq!(timeout_until(Some(at + Duration::from_millis(9)), at), 10);
+        assert_eq!(timeout_until(Some(after(Duration::MAX)), at), i32::MAX);
+        assert_eq!(
+            timeout_until(Some(at + Duration::from_millis(i32::MAX as u64)), at),
+            i32::MAX
+        );
+    }
+
     #[test]
     fn a_directory_is_named_from_another_one() {
         use super::relative_path;

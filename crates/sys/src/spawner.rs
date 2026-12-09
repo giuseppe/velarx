@@ -334,14 +334,6 @@ fn run(
     // listeners, its credentials...)
     let mut keep: Vec<i32> = vec![requests.as_raw_fd()];
     keep.extend(programs.iter().map(|p| p.exe.as_raw_fd()));
-    if keep.len() > crate::spawn::MAX_KEPT_FDS {
-        let _ = crate::scm::send(
-            &requests,
-            &[&[FAILED][..], b"too many programs"].concat(),
-            &[],
-        );
-        return 1;
-    }
     child.close_all_but(&keep);
     if let Err(why) = confine(&programs) {
         let _ = crate::scm::send(

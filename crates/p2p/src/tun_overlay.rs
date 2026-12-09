@@ -463,9 +463,16 @@ impl TunOverlayManager {
         // delivery in a queue of a size, and past it they are dropped)
         let (inbound_tx, mut inbound_rx) =
             mpsc::channel::<(PeerId, crate::tun_tunnel::TunPacket)>(INBOUND_PACKETS);
+        let dropped = std::sync::atomic::AtomicU64::new(0);
         self.p2p_node
             .set_tun_packet_handler(move |peer, packet| {
-                let _ = inbound_tx.try_send((peer, packet));
+                if inbound_tx.try_send((peer, packet)).is_err() {
+                    // (told at each doubling: a flood does not flood the log)
+                    let n = dropped.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        tracing::debug!("{n} inbound overlay packets dropped: the queue is full");
+                    }
+                }
             })
             .await
             .map_err(std::io::Error::other)?;

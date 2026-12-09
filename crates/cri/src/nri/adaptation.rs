@@ -41,6 +41,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use velarx_base::sync::Locked;
 
 use prost::Message;
 use tokio::sync::oneshot;
@@ -294,7 +295,7 @@ impl Adaptation {
 
     /// The plugins that are registered, in the order they are called.
     pub fn plugins(&self) -> Vec<Arc<Plugin>> {
-        self.inner.plugins.lock().expect("the plugins").clone()
+        self.inner.plugins.locked().clone()
     }
 
     /// Change the containers as plugins asked in answer to a call of the
@@ -306,7 +307,7 @@ impl Adaptation {
     /// Whether any plugin is connected: when none is, there is nobody to
     /// tell and the pods and containers need not be read for them.
     pub fn has_plugins(&self) -> bool {
-        !self.inner.plugins.lock().expect("the plugins").is_empty()
+        !self.inner.plugins.locked().is_empty()
     }
 
     /// Hold the gate that keeps plugins from being synchronized: every CRI
@@ -326,7 +327,7 @@ impl Adaptation {
             .get(&cfg.tolerate_missing_annotation)
             .filter(|_| !cfg.tolerate_missing_annotation.is_empty())
             .map_or("", String::as_str);
-        let plugins = self.inner.plugins.lock().expect("the plugins");
+        let plugins = self.inner.plugins.locked();
         cfg.required_plugins
             .iter()
             .find(|r| {
@@ -457,11 +458,11 @@ impl Adaptation {
             .map_err(|_| RegisterError::Synchronize("the registration timeout passed".to_string()))?
             .map_err(RegisterError::Synchronize)?;
         {
-            let mut table = self.inner.plugins.lock().expect("the plugins");
+            let mut table = self.inner.plugins.locked();
             table.push(plugin.clone());
             table.sort_by_key(|p| p.id());
         }
-        *service.plugin.lock().expect("the plugin") = Some(plugin.clone());
+        *service.plugin.locked() = Some(plugin.clone());
         info!("NRI plugin {} is connected", plugin.id());
         self.watch(&plugin);
         drop(gate);
@@ -494,11 +495,7 @@ impl Adaptation {
             if !plugin.dropped.swap(true, Ordering::SeqCst) {
                 info!("NRI plugin {} is gone: {why}", plugin.id());
             }
-            inner
-                .plugins
-                .lock()
-                .expect("the plugins")
-                .retain(|p| !Arc::ptr_eq(p, &plugin));
+            inner.plugins.locked().retain(|p| !Arc::ptr_eq(p, &plugin));
         });
     }
 
@@ -510,8 +507,7 @@ impl Adaptation {
         }
         self.inner
             .plugins
-            .lock()
-            .expect("the plugins")
+            .locked()
             .retain(|p| !Arc::ptr_eq(p, plugin));
         plugin.mux.close();
     }
@@ -1035,8 +1031,8 @@ struct Claim<'a> {
 
 impl<'a> Claim<'a> {
     fn new(inner: &'a Inner, id: &str) -> Result<Claim<'a>, RegisterError> {
-        let table = inner.plugins.lock().expect("the plugins");
-        let mut registering = inner.registering.lock().expect("the registrations");
+        let table = inner.plugins.locked();
+        let mut registering = inner.registering.locked();
         if table.iter().any(|p| p.id() == id) || registering.iter().any(|r| r == id) {
             return Err(RegisterError::Duplicate(id.to_string()));
         }
@@ -1050,11 +1046,7 @@ impl<'a> Claim<'a> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.inner
-            .registering
-            .lock()
-            .expect("the registrations")
-            .retain(|r| *r != self.id);
+        self.inner.registering.locked().retain(|r| *r != self.id);
     }
 }
 
@@ -1095,7 +1087,7 @@ impl Runtime {
     fn register_plugin(&self, payload: &[u8]) -> Answer {
         let r = p::RegisterPluginRequest::decode(payload)
             .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
-        let mut sender = self.registered.lock().expect("the registration");
+        let mut sender = self.registered.locked();
         let Some(tx) = sender.take() else {
             return Err(Status::new(
                 Code::AlreadyExists,
@@ -1133,7 +1125,7 @@ impl Runtime {
         }
         let r = p::UpdateContainersRequest::decode(payload)
             .map_err(|e| Status::new(Code::InvalidArgument, e.to_string()))?;
-        let plugin = self.plugin.lock().expect("the plugin").clone();
+        let plugin = self.plugin.locked().clone();
         let (Some(plugin), Some(inner)) = (plugin, self.adaptation.upgrade()) else {
             return Err(Status::new(
                 Code::FailedPrecondition,

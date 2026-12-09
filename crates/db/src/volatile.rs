@@ -144,7 +144,11 @@ pub(crate) fn call_begins() {
 pub(crate) fn call_ends(conn: &Sqlite, changed: i64) {
     if writes_durably(changed, SCOPED.with(Cell::get)) && !DURABLE.swap(true, Ordering::AcqRel) {
         velarx_base::trace::point("db durable write");
-        let _ = mark(conn);
+        // (the write stays durable: the close of this process syncs it;
+        // only a crash before would find no mark)
+        if let Err(e) = mark(conn) {
+            tracing::warn!("cannot mark the log of the store as unsynced: {e}");
+        }
     }
 }
 

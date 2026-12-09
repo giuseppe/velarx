@@ -208,7 +208,7 @@ impl Session {
 
     /// Whether this session staged `digest` (not the store).
     pub fn has_staged(&self, digest: &str) -> bool {
-        self.staged.lock().unwrap().contains_key(digest)
+        self.staged.locked().contains_key(digest)
     }
 
     /// Move what this session staged and `keep` names into `other`
@@ -330,7 +330,7 @@ impl Session {
 
     /// The size of what this session, or the one it is next to, staged.
     fn staged_size(&self, digest: &str) -> Option<u64> {
-        let own = self.staged.lock().unwrap().get(digest).map(|s| s.size);
+        let own = self.staged.locked().get(digest).map(|s| s.size);
         own.or_else(|| self.parent.get()?.staged_size(digest))
     }
 
@@ -438,7 +438,7 @@ impl Session {
 
     /// [`Session::adopt_as`] of a file that `own`s its inode or not.
     fn adopt_path(&self, temp: &Path, digest: &str, size: u64, own: bool) -> io::Result<bool> {
-        if self.staged.lock().unwrap().contains_key(digest) || self.held.holds(digest, size)? {
+        if self.staged.locked().contains_key(digest) || self.held.holds(digest, size)? {
             fs::remove_file(temp)?;
             return Ok(false);
         }
@@ -451,7 +451,7 @@ impl Session {
             velarx_sys::unnamed::rename_noreplace_path(temp, &to)?;
             to
         };
-        let mut staged = self.staged.lock().unwrap();
+        let mut staged = self.staged.locked();
         if staged.contains_key(digest) {
             drop(staged);
             fs::remove_file(&path)?;
@@ -531,11 +531,11 @@ impl Session {
         verity_keyed: Option<&str>,
     ) -> io::Result<bool> {
         let size = file.metadata()?.len();
-        if self.staged.lock().unwrap().contains_key(digest) || self.held.holds(digest, size)? {
+        if self.staged.locked().contains_key(digest) || self.held.holds(digest, size)? {
             return Ok(false);
         }
         let to = self.link_temp(file)?;
-        let mut staged = self.staged.lock().unwrap();
+        let mut staged = self.staged.locked();
         if staged.contains_key(digest) {
             drop(staged);
             fs::remove_file(&to)?;
@@ -594,7 +594,7 @@ impl Session {
         size: u64,
         known: Option<Option<&str>>,
     ) -> io::Result<bool> {
-        let mut staged = self.staged.lock().unwrap();
+        let mut staged = self.staged.locked();
         if staged.contains_key(digest) || self.held.holds(digest, size)? {
             return Ok(false);
         }
@@ -662,8 +662,7 @@ impl Session {
         use super::commit::{verify_layers, Check, Staging, Want};
         let staged: Vec<(String, Staged)> = self
             .staged
-            .lock()
-            .unwrap()
+            .locked()
             .iter()
             .map(|(d, s)| {
                 (
@@ -794,7 +793,7 @@ impl Session {
                 object: object.clone(),
             }));
         }
-        self.staged.lock().unwrap().clear();
+        self.staged.locked().clear();
         Ok(committed)
     }
 }

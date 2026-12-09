@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The calls the self-tests of the sandboxes make to see them refused.
 
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 
 /// A system call with integer arguments: `Err(errno)`, or what it
 /// returned.  Not public: a call by number with any integers can close or
@@ -37,12 +37,28 @@ pub fn setuid(uid: u32) -> Result<(), i32> {
     syscall_ints(libc::SYS_setuid, [uid as usize, 0, 0, 0, 0, 0]).map(drop)
 }
 
-/// `fcntl(fd, cmd, arg)` for a command whose argument is an integer: `Ok`
-/// when it worked, else the errno.
-pub fn fcntl(fd: i32, cmd: i32, arg: i32) -> Result<(), i32> {
-    // SAFETY: fcntl takes integers (the commands used are those whose
-    // argument is one).
-    if unsafe { libc::fcntl(fd, cmd, arg) } < 0 {
+/// The commands of `fcntl` that [`fcntl`] makes: those whose argument is
+/// an integer (none that takes a pointer).
+#[derive(Clone, Copy, Debug)]
+pub enum IntCommand {
+    /// `F_SETOWN`: the process to signal
+    SetOwn,
+    /// `F_SETSIG`: the signal of asynchronous I/O
+    SetSig,
+    /// `F_SETFL`: the status flags
+    SetFl,
+}
+
+/// `fcntl(fd, cmd, arg)`: `Ok` when it worked, else the errno.
+pub fn fcntl(fd: BorrowedFd<'_>, cmd: IntCommand, arg: i32) -> Result<(), i32> {
+    let cmd = match cmd {
+        IntCommand::SetOwn => libc::F_SETOWN,
+        IntCommand::SetSig => 10, // F_SETSIG (not in libc for glibc)
+        IntCommand::SetFl => libc::F_SETFL,
+    };
+    // SAFETY: fcntl takes integers (the commands are those whose argument
+    // is one); `fd` is open while borrowed.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), cmd, arg) } < 0 {
         Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
     } else {
         Ok(())
@@ -172,8 +188,10 @@ mod tests {
     }
 
     #[test]
-    fn fcntl_of_a_closed_descriptor_is_an_error() {
-        assert!(fcntl(i32::MAX, libc::F_SETFL, 0).is_err());
+    fn fcntl_with_an_integer_argument() {
+        use std::os::fd::AsFd;
+        let f = std::fs::File::open("/dev/null").unwrap();
+        assert!(fcntl(f.as_fd(), IntCommand::SetFl, libc::O_NONBLOCK).is_ok());
     }
 
     #[test]

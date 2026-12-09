@@ -182,15 +182,14 @@ impl Lifecycle {
     }
 
     fn watch(&self, id: &str, handle: AbortHandle) {
-        if let Some(old) = self.watchers.lock().unwrap().insert(id.to_string(), handle) {
+        if let Some(old) = self.watchers.locked().insert(id.to_string(), handle) {
             old.abort();
         }
     }
 
     pub(super) fn is_watched(&self, id: &str) -> bool {
         self.watchers
-            .lock()
-            .unwrap()
+            .locked()
             .get(id)
             .is_some_and(|h| !h.is_finished())
     }
@@ -218,7 +217,7 @@ impl Lifecycle {
     }
 
     pub(super) fn unwatch(&self, id: &str) {
-        if let Some(h) = self.watchers.lock().unwrap().remove(id) {
+        if let Some(h) = self.watchers.locked().remove(id) {
             h.abort();
         }
     }

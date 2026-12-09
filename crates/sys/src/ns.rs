@@ -50,16 +50,26 @@ pub fn pidfd_net_namespace(pidfd: std::os::fd::BorrowedFd<'_>) -> io::Result<std
     new_fd_by_ioctl(pidfd, PIDFD_GET_NET_NAMESPACE)
 }
 
+/// Whether the parent of this process is the process `parent`.
+fn is_child_of(parent: usize) -> bool {
+    rustix::process::getppid().map(|p| p.as_raw_nonzero().get() as usize) == Some(parent)
+}
+
 /// Start a child in a new user namespace that does nothing and dies with
 /// this process (`PDEATHSIG` SIGKILL): its pid.  The caller writes the id
 /// maps of the namespace through `/proc/<pid>/` and kills and waits for
 /// the child when it is done.
 pub fn start_user_namespace_holder() -> io::Result<i32> {
-    extern "C" fn child_fn(_arg: *mut libc::c_void) -> libc::c_int {
+    extern "C" fn child_fn(parent: *mut libc::c_void) -> libc::c_int {
         // The child runs on its own copy of the stack and only calls
-        // prctl and pause, which are async-signal-safe.
+        // prctl, getppid and pause, which are async-signal-safe.
         let _ =
             rustix::process::set_parent_process_death_signal(Some(rustix::process::Signal::KILL));
+        // (a parent that ended before the signal was asked for: it would
+        // not come)
+        if !is_child_of(parent as usize) {
+            return 1;
+        }
         crate::process::pause_forever()
     }
 
@@ -76,7 +86,7 @@ pub fn start_user_namespace_holder() -> io::Result<i32> {
             child_fn,
             stack_top as *mut libc::c_void,
             libc::CLONE_NEWUSER | libc::SIGCHLD,
-            std::ptr::null_mut(),
+            std::process::id() as usize as *mut libc::c_void,
         )
     };
     if pid < 0 {
@@ -88,6 +98,16 @@ pub fn start_user_namespace_holder() -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The holder ends at once when its parent is not the one that started
+    /// it (one that ended before the death signal was asked for).
+    #[test]
+    fn a_parent_that_is_gone_is_told() {
+        let parent = rustix::process::getppid().unwrap().as_raw_nonzero().get() as usize;
+        assert!(is_child_of(parent));
+        assert!(!is_child_of(parent + 1));
+        assert!(!is_child_of(0));
+    }
 
     /// The namespace of this process through its pidfd is its own (on a
     /// kernel that has the request).

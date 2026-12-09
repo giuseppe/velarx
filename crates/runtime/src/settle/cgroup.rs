@@ -29,11 +29,24 @@ pub struct CgroupPlan {
 /// one in it: what is not empty stays.
 pub fn remove_dirs(dir: &Path, pod_dir: Option<&Path>) {
     for leaf in LEAVES {
-        let _ = std::fs::remove_dir(dir.join(leaf));
+        remove_empty(&dir.join(leaf));
     }
-    let _ = std::fs::remove_dir(dir);
+    remove_empty(dir);
     if let Some(pod) = pod_dir {
-        let _ = std::fs::remove_dir(pod);
+        remove_empty(pod);
+    }
+}
+
+/// Remove the cgroup `dir` if nothing is in it.  One that is gone, or
+/// that has processes or children (`EBUSY`, `ENOTEMPTY`) is as it should
+/// be; another refusal leaks the cgroup, and is told.
+fn remove_empty(dir: &Path) {
+    match std::fs::remove_dir(dir) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || matches!(e.raw_os_error(), Some(libc::EBUSY | libc::ENOTEMPTY)) => {}
+        Err(e) => tracing::warn!("cannot remove the cgroup {}: {e}", dir.display()),
     }
 }
 

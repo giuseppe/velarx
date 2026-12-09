@@ -239,16 +239,6 @@ pub struct StableId {
     pub fsid: Option<[i32; 2]>,
 }
 
-/// `struct fsuuid` of `FS_IOC_GETFSUUID`.
-#[repr(C)]
-struct FsUuid {
-    len: u8,
-    uuid: [u8; 16],
-}
-
-/// `_IOR(0x15, 0, struct fsuuid)`.
-const FS_IOC_GETFSUUID: libc::c_ulong = 0x8011_1500;
-
 /// `BTRFS_SUPER_MAGIC`.
 const BTRFS_SUPER_MAGIC: i64 = 0x9123_683e;
 
@@ -264,13 +254,7 @@ impl StableId {
                 Mode::empty(),
             )
             .ok()?;
-            let mut arg = FsUuid {
-                len: 0,
-                uuid: [0; 16],
-            };
-            velarx_sys::ioctl::fill_arg(std::os::fd::AsFd::as_fd(&dir), FS_IOC_GETFSUUID, &mut arg)
-                .ok()?;
-            (arg.len == 16).then_some(arg.uuid)
+            velarx_sys::ioctl::fs_uuid(std::os::fd::AsFd::as_fd(&dir)).ok()?
         };
         let (fs_type, fsid) = velarx_sys::fs::statfs_ids(std::os::fd::AsFd::as_fd(fd))
             .map(|(t, id)| (t, Some(id)))

@@ -229,26 +229,35 @@ fn spawn_connection<S>(
             .serve_connection(io, service)
             .with_upgrades();
         tokio::pin!(conn);
-        let result = loop {
-            let stop = async {
-                if *stopping.borrow() {
-                    true
-                } else {
-                    stopping.changed().await.is_ok()
-                }
-            };
-            tokio::select! {
-                r = conn.as_mut() => break r,
-                // the frontend stops: the request in progress is answered,
-                // then the connection ends
-                true = stop => conn.as_mut().graceful_shutdown(),
-            }
-        };
+        let result = until_stopped(conn, &mut stopping, |c| c.graceful_shutdown()).await;
         if let Err(e) = result {
             debug!("error serving a connection: {e}");
         }
         drop(active);
     });
+}
+
+/// `conn` until it ends; when the frontend stops, the request in progress
+/// is answered (`shutdown` asks that), then the connection ends.
+async fn until_stopped<C: std::future::Future>(
+    mut conn: std::pin::Pin<&mut C>,
+    stopping: &mut tokio::sync::watch::Receiver<bool>,
+    shutdown: impl FnOnce(std::pin::Pin<&mut C>),
+) -> C::Output {
+    let stop = async {
+        if *stopping.borrow() {
+            true
+        } else {
+            stopping.changed().await.is_ok()
+        }
+    };
+    tokio::select! {
+        r = conn.as_mut() => r,
+        true = stop => {
+            shutdown(conn.as_mut());
+            conn.await
+        }
+    }
 }
 
 /// How the frontend is asked to stop.
@@ -332,4 +341,30 @@ pub async fn serve(
         warn!("{} connections still open: ended", activity.connections());
     }
     why
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::pin::pin;
+    use std::time::Duration;
+
+    /// A frontend that stopped asks its connection to end once, and the
+    /// task waits for it: no loop that asks again without yielding.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_stopped_frontend_asks_once() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tx.send(true).unwrap();
+        let asked = Cell::new(0);
+        let conn = pin!(async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            7
+        });
+        // (asked again: fails there, not by hanging in the loop)
+        let out = super::until_stopped(conn, &mut rx, |_| {
+            assert_eq!(asked.replace(asked.get() + 1), 0, "asked twice");
+        })
+        .await;
+        assert_eq!((out, asked.get()), (7, 1));
+    }
 }

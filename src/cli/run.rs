@@ -6,6 +6,7 @@
 
 use crate::cli::{ContainerCommands, PullPolicy};
 use crate::client::{self, EngineClient};
+use velarx_base::sync::Locked;
 use velarx_proto::engine::Condition;
 use velarx_proto::health::{Healthcheck, OnFailure, StartupHealthcheck};
 use velarx_proto::workload::RunState;
@@ -246,7 +247,7 @@ pub fn each_named_parallel(
                 if matches!(&result, Err(e) if e.is_interrupted()) {
                     interrupted.store(true, Ordering::Relaxed);
                 }
-                *slots[i].lock().unwrap() = Some(result);
+                *slots[i].locked() = Some(result);
             });
         }
     });

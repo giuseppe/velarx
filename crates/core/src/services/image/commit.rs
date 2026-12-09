@@ -552,10 +552,11 @@ impl ImageService {
             let lineage = self.db.build_lineage().await?;
             let parents: std::collections::HashSet<&String> = lineage.values().collect();
             let pinned = velarx_content::pull::holds::pinned(&self.staging_dir)?.images;
+            let users = self.db.container_counts_by_image().await?;
             let mut removed = false;
             for id in lineage.keys().filter(|id| !parents.contains(id)) {
                 if self.db.image_is_named(id).await?
-                    || self.db.image_has_containers(id).await?
+                    || users.contains_key(id)
                     || pinned.contains(id.as_str())
                 {
                     continue;

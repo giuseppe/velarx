@@ -50,7 +50,9 @@ struct Response {
 /// read, and `EBADF`-like errors when every process of the filter is gone.
 pub fn receive(listener: BorrowedFd<'_>) -> io::Result<Notification> {
     let mut n = Notification::default();
-    fill_arg(listener, NOTIF_RECV, &mut n)?;
+    // SAFETY: NOTIF_RECV fills a `struct seccomp_notif`, the layout of
+    // `Notification` (plain integers: any bytes are valid).
+    unsafe { fill_arg(listener, NOTIF_RECV, &mut n) }?;
     Ok(n)
 }
 
@@ -63,13 +65,16 @@ pub fn deny(listener: BorrowedFd<'_>, id: u64, errno: i32) -> io::Result<()> {
         error: -errno,
         flags: 0,
     };
-    read_arg(listener, NOTIF_SEND, &r).map(|_| ())
+    // SAFETY: NOTIF_SEND reads a `struct seccomp_notif_resp`, the layout of
+    // `Response`.
+    unsafe { read_arg(listener, NOTIF_SEND, &r) }.map(|_| ())
 }
 
 /// Whether the call `id` still waits (its thread did not die or get a
 /// signal).
 pub fn is_waiting(listener: BorrowedFd<'_>, id: u64) -> bool {
-    read_arg(listener, NOTIF_ID_VALID, &id).is_ok()
+    // SAFETY: NOTIF_ID_VALID reads a `__u64`.
+    unsafe { read_arg(listener, NOTIF_ID_VALID, &id) }.is_ok()
 }
 
 /// Whether the descriptor is a listener of seccomp (the file the kernel makes
@@ -78,7 +83,8 @@ pub fn is_waiting(listener: BorrowedFd<'_>, id: u64) -> bool {
 /// with `ENOENT`, any other file refuses the request (`ENOTTY`).
 pub fn is_listener(fd: BorrowedFd<'_>) -> bool {
     matches!(
-        read_arg(fd, NOTIF_ID_VALID, &0u64),
+        // SAFETY: NOTIF_ID_VALID reads a `__u64`.
+        unsafe { read_arg(fd, NOTIF_ID_VALID, &0u64) },
         Err(e) if e.raw_os_error() == Some(libc::ENOENT)
     )
 }

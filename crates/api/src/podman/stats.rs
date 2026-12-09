@@ -45,6 +45,12 @@ where
     axum::body::Body::from_stream(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)))
 }
 
+/// The milliseconds of a stats `interval` of seconds: five without a
+/// positive one, and no overflow for a client's huge one.
+fn interval_ms(interval: i64) -> u64 {
+    if interval <= 0 { 5 } else { interval as u64 }.saturating_mul(1000)
+}
+
 /// libpod's `GET /containers/stats`: a report of the containers each
 /// `interval` seconds (one without `stream`).  The errors before the
 /// first are error responses: podman's clients cannot decode the `Error`
@@ -59,7 +65,7 @@ pub(super) async fn containers(call: Call) -> ApiResult {
         .collect();
     let all = call.q_bool("all", false)?;
     let size = call.q_bool("size", false)?;
-    let interval_ms = if interval <= 0 { 5 } else { interval as u64 } * 1000;
+    let interval_ms = interval_ms(interval);
     let mut samples = call
         .engine
         .container_stats(&names, all, size, stream, Some(interval_ms))
@@ -189,4 +195,16 @@ pub(super) async fn pods(call: Call) -> ApiResult {
             async move { pods_report(&engine, &names).await.ok() }
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_huge_interval_is_no_overflow() {
+        assert_eq!(super::interval_ms(0), 5000);
+        assert_eq!(super::interval_ms(-3), 5000);
+        assert_eq!(super::interval_ms(2), 2000);
+        assert_eq!(super::interval_ms(i64::MAX), u64::MAX);
+        assert_eq!(super::interval_ms(1 << 61), u64::MAX);
+    }
 }

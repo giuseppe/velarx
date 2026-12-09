@@ -761,10 +761,16 @@ pub fn main(
         .and_then(|f| f.parent().map(std::path::Path::to_path_buf))
     {
         use std::os::unix::fs::DirBuilderExt;
-        let _ = std::fs::DirBuilder::new()
+        if let Err(e) = std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir);
+            .create(&dir)
+        {
+            tracing::warn!(
+                "cannot make {}, a login made later is not read: {e}",
+                dir.display()
+            );
+        }
     }
     let mut reach = crate::confine::reach(&config, &worker, services.as_deref())?;
     // (where the cgroups of the pools go, decided now: the confined front

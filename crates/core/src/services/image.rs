@@ -1531,6 +1531,9 @@ impl ImageService {
         } else {
             self.intermediate_images().await?
         };
+        // (one read for the pass, not one for each image: the removal
+        // checks again, in its transaction)
+        let users = self.db.container_counts_by_image().await?;
         for image in images {
             if intermediate.contains(&image.id) || !filters.select(&image) {
                 continue;
@@ -1541,7 +1544,7 @@ impl ImageService {
             }
             // (a failed query fails the prune: it does not remove an image that
             // containers may use)
-            let has_containers = self.db.image_has_containers(&image.id).await?;
+            let has_containers = users.contains_key(&image.id);
             // The intermediate images of a build in progress.
             if has_containers || pinned.contains(&image.id) {
                 debug!(

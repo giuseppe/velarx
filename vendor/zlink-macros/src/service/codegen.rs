@@ -1278,6 +1278,8 @@ fn generate_handle_body(
     } = ctx;
 
     let mut user_match_arms: Vec<TokenStream> = Vec::new();
+    // The same arms for a build with debug assertions, see `user_methods_match`.
+    let mut boxed_match_arms: Vec<TokenStream> = Vec::new();
     let type_to_variant = build_return_type_variant_map(methods_info);
 
     for method in methods_info {
@@ -1596,6 +1598,13 @@ fn generate_handle_body(
                 #return_expr
             }
         });
+        boxed_match_arms.push(quote! {
+            #pattern => {
+                (move || ::std::boxed::Box::pin(async move {
+                    ::std::boxed::Box::new({ #return_expr })
+                }))().await
+            }
+        });
     }
 
     let unused_variant = format_ident!("__{}Unused", user_methods_name);
@@ -1604,14 +1613,13 @@ fn generate_handle_body(
     let varlink_reply_variant = format_ident!("__{}VarlinkService", reply_params_name);
 
     // Add the unused variant arm first (to match enum order).
-    user_match_arms.insert(
-        0,
-        quote! {
-            #user_methods_name::#unused_variant(_) => {
-                unreachable!("unused variant should never be matched")
-            }
-        },
-    );
+    let unused_arm = quote! {
+        #user_methods_name::#unused_variant(_) => {
+            unreachable!("unused variant should never be matched")
+        }
+    };
+    user_match_arms.insert(0, unused_arm.clone());
+    boxed_match_arms.insert(0, unused_arm);
 
     // Add a catch-all arm for unknown methods (returns MethodNotFound error).
     let unknown_method_reply = wrap_handle_result_no_fds(quote! {
@@ -1628,13 +1636,36 @@ fn generate_handle_body(
             #unknown_method_reply
         }
     });
+    boxed_match_arms.push(quote! {
+        #user_methods_name::#unknown_variant => {
+            ::std::boxed::Box::new({ #unknown_method_reply })
+        }
+    });
 
     // Generate the user methods match.
+    //
+    // With debug assertions (an unoptimized build) every arm keeps its own
+    // stack slots for the future of its method, the value it returns and the
+    // result of its `.await`, and the frame of `handle` is their sum: more
+    // than 1 MiB for 145 methods.  There, each arm runs in a closure that
+    // builds and boxes the future (the closure's frame is gone when it
+    // returns) and gives the reply boxed, so the arm holds a pointer, and
+    // the reply is read from its box once, after the match.  An optimized
+    // build overlaps the slots and has none of the allocations.
     let user_methods_match = quote! {
         #method_call_name::__UserMethods(__user_method) => {
-            match __user_method {
+            #[cfg(debug_assertions)]
+            let __reply = {
+                let __boxed = match __user_method {
+                    #(#boxed_match_arms)*
+                };
+                *__boxed
+            };
+            #[cfg(not(debug_assertions))]
+            let __reply = match __user_method {
                 #(#user_match_arms)*
-            }
+            };
+            __reply
         }
     };
 

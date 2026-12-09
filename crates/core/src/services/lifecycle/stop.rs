@@ -330,7 +330,13 @@ impl ContainerService {
             // monitor deletes it and the container is as created.
             Core::Refused(e) if client::is_error(&e, iface::error::INVALID_STATE) => {
                 let quit_dir = dir.clone();
-                let _ = tokio::task::spawn_blocking(move || client::quit(&quit_dir)).await;
+                if let Ok(Err(e)) =
+                    tokio::task::spawn_blocking(move || client::quit(&quit_dir)).await
+                {
+                    if !monitor_is_gone(&e) {
+                        tracing::warn!("cannot tell the monitor of {} to quit: {e}", container.id);
+                    }
+                }
                 self.wait_monitor_gone(&dir).await?;
                 if container.state == RecordState::Initialized {
                     self.release_network(container).await;
@@ -357,9 +363,14 @@ impl ContainerService {
                 // A monitor of another version: what stops its unit stops
                 // the container on purpose (no restart).
                 let pid_dir = dir.clone();
-                let _ =
+                if let Ok(Err(e)) =
                     tokio::task::spawn_blocking(move || signal_monitor(&pid_dir, libc::SIGTERM))
-                        .await;
+                        .await
+                {
+                    if !monitor_is_gone(&e) {
+                        tracing::warn!("cannot signal the monitor of {}: {e}", container.id);
+                    }
+                }
                 let runtime = self.runtime_for_record(container)?;
                 let stopped = !timeout.is_zero() && {
                     runtime.kill_signal(&container.id, signal).await?;
@@ -604,7 +615,13 @@ impl ContainerService {
             Err(e) if client::is_error(&e, iface::error::FAILED) => {
                 Err(io_error(io::Error::other(e)))
             }
-            Err(_) => Ok(false),
+            // (no monitor to answer: the engine removes it)
+            Err(e) => {
+                if !monitor_is_gone(&e) {
+                    tracing::debug!("the monitor of {} does not remove it: {e}", container.id);
+                }
+                Ok(false)
+            }
         }
     }
 
@@ -737,8 +754,46 @@ pub(in crate::services) fn remove_named_files(config: &ContainerConfig) -> io::R
     Ok(())
 }
 
+/// Whether `e` says that there is no monitor to talk to (it was killed or
+/// ended: no socket, nobody listens, no process): the state a stop meets
+/// after a monitor was killed, which is no news.
+fn monitor_is_gone(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::BrokenPipe
+    ) || e.raw_os_error() == Some(libc::ESRCH)
+}
+
 /// Send `sig` to the monitor that serves the socket of `dir`, whatever its
 /// version.
 fn signal_monitor(dir: &Path, sig: i32) -> io::Result<()> {
     velarx_sys::signal::pidfd_send_signal(&client::monitor_pidfd(dir)?, sig)
+}
+
+#[cfg(test)]
+mod monitor_gone_tests {
+    use super::monitor_is_gone;
+    use std::io::{Error, ErrorKind};
+
+    /// What a stop meets after a monitor was killed is no news; a refusal
+    /// or a failure of the system is.
+    #[test]
+    fn a_monitor_that_was_killed_is_not_a_failure() {
+        for e in [
+            Error::from(ErrorKind::NotFound),
+            Error::from(ErrorKind::ConnectionRefused),
+            Error::from_raw_os_error(libc::ESRCH),
+        ] {
+            assert!(monitor_is_gone(&e), "{e}");
+        }
+        for e in [
+            Error::from(ErrorKind::PermissionDenied),
+            Error::from_raw_os_error(libc::EIO),
+        ] {
+            assert!(!monitor_is_gone(&e), "{e}");
+        }
+    }
 }

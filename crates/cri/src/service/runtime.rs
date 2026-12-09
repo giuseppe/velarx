@@ -336,8 +336,7 @@ impl<E: Engine> Cri<E> {
     /// a restart) does not make the node NotReady.
     fn network_within_grace(&self) -> bool {
         self.network_ready_at
-            .lock()
-            .expect("the network time")
+            .locked()
             .is_some_and(|t| t.elapsed() < self.cni_grace)
     }
 
@@ -1455,8 +1454,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         let ok = v.is_ok();
         let network = self.network_ready().await;
         if network.is_ok() {
-            *self.network_ready_at.lock().expect("the network time") =
-                Some(std::time::Instant::now());
+            *self.network_ready_at.locked() = Some(std::time::Instant::now());
         }
         let mut info = HashMap::new();
         if req.get_ref().verbose {

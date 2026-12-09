@@ -808,19 +808,22 @@ fn probes(dest: BorrowedFd<'_>) -> Vec<(&'static str, bool)> {
         velarx_sys::process::kill(pid, 0).is_err_and(|e| e.raw_os_error() == Some(libc::EPERM))
     };
     out.push(("signal every process", signal_refused(-1)));
-    let fcntl = |cmd, arg| probe::fcntl(dest.as_raw_fd(), cmd, arg);
-    out.push(("F_SETOWN", fcntl(libc::F_SETOWN, 1) == Err(libc::EPERM)));
+    let fcntl = |cmd, arg| probe::fcntl(dest, cmd, arg);
+    out.push((
+        "F_SETOWN",
+        fcntl(probe::IntCommand::SetOwn, 1) == Err(libc::EPERM),
+    ));
     out.push((
         "F_SETSIG",
-        fcntl(10 /* F_SETSIG */, libc::SIGKILL) == Err(libc::EPERM),
+        fcntl(probe::IntCommand::SetSig, libc::SIGKILL) == Err(libc::EPERM),
     ));
     out.push((
         "O_ASYNC",
-        fcntl(libc::F_SETFL, libc::O_ASYNC | libc::O_NONBLOCK) == Err(libc::EPERM),
+        fcntl(probe::IntCommand::SetFl, libc::O_ASYNC | libc::O_NONBLOCK) == Err(libc::EPERM),
     ));
     out.push((
         "F_SETFL without O_ASYNC",
-        fcntl(libc::F_SETFL, libc::O_NONBLOCK).is_ok(),
+        fcntl(probe::IntCommand::SetFl, libc::O_NONBLOCK).is_ok(),
     ));
     // (the filter refuses getppid: the C library answers what the kernel did)
     let ppid = std::os::unix::process::parent_id() as i32;

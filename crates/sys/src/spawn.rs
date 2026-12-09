@@ -25,9 +25,6 @@ pub struct InChild {
     _one_thread: std::marker::PhantomData<*const ()>,
 }
 
-/// The most descriptors [`InChild::close_all_but`] keeps.
-pub const MAX_KEPT_FDS: usize = 8;
-
 /// The most descriptors [`InChild::place_fds`] moves.
 pub const MAX_PLACED_FDS: usize = 80;
 
@@ -52,21 +49,21 @@ impl InChild {
     }
 
     /// Close every descriptor above the standard streams but those of
-    /// `keep` (at most [`MAX_KEPT_FDS`]; no allocation).
+    /// `keep` (any number of them, in any order; a negative one keeps
+    /// nothing; no allocation).
     pub fn close_all_but(&self, keep: &[i32]) {
-        let mut sorted = [i32::MAX; MAX_KEPT_FDS];
-        let n = keep.len().min(MAX_KEPT_FDS);
-        sorted[..n].copy_from_slice(&keep[..n]);
-        sorted[..n].sort_unstable();
         let mut first = 3u32;
-        for &fd in &sorted[..n] {
-            let fd = fd as u32;
-            if fd >= first {
-                if fd > first {
-                    crate::fd::close_range(first, fd - 1);
-                }
-                first = fd + 1;
+        // (the least kept descriptor from `first` on, each time)
+        while let Some(fd) = keep
+            .iter()
+            .filter_map(|&fd| u32::try_from(fd).ok())
+            .filter(|&fd| fd >= first)
+            .min()
+        {
+            if fd > first {
+                crate::fd::close_range(first, fd - 1);
             }
+            first = fd + 1;
         }
         crate::fd::close_range(first, u32::MAX);
     }
@@ -382,6 +379,31 @@ mod tests {
                 keep.iter().any(|&fd| !crate::fd::is_open(fd))
                     || gone.iter().any(|&fd| crate::fd::is_open(fd)),
             )
+        })
+        .unwrap();
+        let status = rustix::process::waitpid(
+            rustix::process::Pid::from_raw(pid),
+            rustix::process::WaitOptions::empty(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(status.1.exit_status(), Some(0));
+    }
+
+    /// More descriptors than any small limit are all kept, and a negative
+    /// number among them is no descriptor.
+    #[test]
+    fn a_child_keeps_any_number_of_descriptors() {
+        use std::os::fd::AsRawFd;
+        let files: Vec<_> = (0..20)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect();
+        let mut keep: Vec<i32> = files.iter().map(|f| f.as_raw_fd()).collect();
+        keep.reverse();
+        keep.push(-1);
+        let pid = crate::process::fork_beside_idle_threads(|child| {
+            child.close_all_but(&keep);
+            i32::from(keep[..20].iter().any(|&fd| !crate::fd::is_open(fd)))
         })
         .unwrap();
         let status = rustix::process::waitpid(

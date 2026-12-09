@@ -428,7 +428,11 @@ workspace = true
 #   binaries do not carry the descriptors of every type and method with their
 #   comments (zlink-core has `InterfaceDescription::from_text` for it);
 #   the comment of a doc attribute loses the space of its `///` (utils.rs),
-#   which was written twice (`#  text`).
+#   which was written twice (`#  text`);
+#   with debug assertions the dispatch of `handle` runs each method in a
+#   boxed future built by a closure, and reads its reply from a box, so that
+#   the frame of an unoptimized build is the pointers of the arms, not the
+#   sum of their futures and replies (codegen.rs, `user_methods_match`).
 #
 # zlink-idl 0.7.1 with this change (vendor/zlink-idl/src): a record, an error
 #   and the parameters of a method with comments are written one field a

@@ -35,6 +35,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::sync::{Arc, Mutex};
+use velarx_base::sync::Locked;
 use velarx_types::digest::{Algorithm, Digest, DigestWriter};
 use velarx_types::ImageReference;
 
@@ -222,7 +223,7 @@ impl DirOrigin {
     /// What the origin holds, read at the first call (after the process
     /// confined itself).
     fn read(&self, scope: &Scope) -> Result<Arc<Read_>, FetcherError> {
-        let mut read = self.read.lock().unwrap();
+        let mut read = self.read.locked();
         if let Some(read) = &*read {
             return Ok(read.clone());
         }

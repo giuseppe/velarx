@@ -307,11 +307,25 @@ fn rlimit_resource(name: &str) -> Option<rustix::process::Resource> {
 /// The rlimits of the process of the container's spec (unknown ones and
 /// a spec that cannot be read give none).
 fn container_rlimits(spec: &Path) -> Vec<(rustix::process::Resource, u64, u64)> {
-    let Ok(text) = std::fs::read_to_string(spec) else {
-        return Vec::new();
+    let text = match std::fs::read_to_string(spec) {
+        Ok(t) => t,
+        Err(e) => {
+            super::server::diag(&format!(
+                "cannot read {} for the rlimits: {e}",
+                spec.display()
+            ));
+            return Vec::new();
+        }
     };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return Vec::new();
+    let v = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            super::server::diag(&format!(
+                "cannot parse {} for the rlimits: {e}",
+                spec.display()
+            ));
+            return Vec::new();
+        }
     };
     v["process"]["rlimits"]
         .as_array()
@@ -458,7 +472,7 @@ impl ExecSession {
             },
             deadline: req
                 .timeout_ms
-                .map(|ms| Instant::now() + Duration::from_millis(ms)),
+                .map(|ms| super::server::after(Duration::from_millis(ms))),
             stdin_buf: VecDeque::new(),
             stdin_close: false,
             stderr_tail: Vec::new(),
@@ -669,17 +683,34 @@ impl ExecSession {
         let Some((l, path)) = self.console.take() else {
             return;
         };
-        if let Ok(conn) = net::accept_with(&l, SocketFlags::CLOEXEC) {
-            if let Some(fd) = super::server::receive_fd(&conn) {
-                if set_nonblocking(&fd).is_ok() {
-                    self.pty = Some(fd);
-                    if let Some((rows, cols)) = self.pending_size.take() {
-                        self.resize(rows, cols);
+        match net::accept_with(&l, SocketFlags::CLOEXEC) {
+            Ok(conn) => {
+                if let Some(fd) = super::server::receive_fd(&conn) {
+                    match set_nonblocking(&fd) {
+                        Ok(()) => {
+                            self.pty = Some(fd);
+                            if let Some((rows, cols)) = self.pending_size.take() {
+                                self.resize(rows, cols);
+                            }
+                        }
+                        Err(e) => super::server::diag(&format!(
+                            "cannot make the terminal of an exec non-blocking: {e}"
+                        )),
                     }
                 }
             }
+            Err(e) => super::server::diag(&format!("cannot accept the terminal of an exec: {e}")),
         }
-        let _ = std::fs::remove_file(path);
+        if let Err(e) = std::fs::remove_file(&path).or_else(|e| {
+            // (gone already: nothing to remove)
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }) {
+            super::server::diag(&format!("cannot remove {}: {e}", path.display()));
+        }
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -788,7 +819,7 @@ impl ExecSession {
             status,
             lost,
             started: self.command_started(),
-            drain_until: Some(Instant::now() + drain),
+            drain_until: Some(super::server::after(drain)),
         });
         self.stdin_w = None;
         self.stdin_buf.clear();

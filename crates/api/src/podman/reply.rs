@@ -98,3 +98,25 @@ where
     let body = Body::from_stream(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)));
     with_type(200, "application/json", body)
 }
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+
+    /// A `delay` of u64 seconds is a wait, not a panic of the task that
+    /// would end the report: the second line still comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_report_with_a_huge_delay_waits() {
+        let mut lines = super::reports(
+            serde_json::json!({"n": 1}),
+            true,
+            std::time::Duration::from_secs(i64::MAX as u64),
+            || async { Some(serde_json::json!({"n": 2})) },
+        )
+        .into_body()
+        .into_data_stream();
+        assert_eq!(&lines.next().await.unwrap().unwrap()[..], b"{\"n\":1}\n");
+        tokio::time::advance(std::time::Duration::from_secs(86400 * 365 * 31)).await;
+        assert_eq!(&lines.next().await.unwrap().unwrap()[..], b"{\"n\":2}\n");
+    }
+}

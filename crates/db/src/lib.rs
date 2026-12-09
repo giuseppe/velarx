@@ -1438,20 +1438,6 @@ impl Database {
             .await
     }
 
-    /// Check if any containers reference the given image ID
-    pub async fn image_has_containers(&self, image_id: &str) -> DbResult<bool> {
-        let image_id = image_id.to_string();
-        self.call(move |conn| {
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM containers WHERE image_id = ?1",
-                [&image_id],
-                |row| row.get(0),
-            )?;
-            Ok(count > 0)
-        })
-        .await
-    }
-
     /// Get container IDs that reference the given image ID
     pub async fn containers_using_image(&self, image_id: &str) -> DbResult<Vec<String>> {
         let image_id = image_id.to_string();
@@ -2819,6 +2805,21 @@ pub fn containers_using_image(
     Ok(ids)
 }
 
+/// Whether a container uses the image: it is the image of the container,
+/// or one of its `--mount type=image` mounts is of it.
+pub fn image_in_use(
+    conn: &rusqlite::Connection,
+    image_id: &str,
+) -> Result<bool, tokio_rusqlite::Error> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM containers WHERE image_id = ?1)
+                 OR EXISTS (SELECT 1 FROM containers c, json_each(c.config, '$.mounts') m
+                            WHERE json_extract(m.value, '$.image.image') = ?1)",
+        )?
+        .query_row([image_id], |row| row.get(0))?)
+}
+
 /// The SQL of `Database::update_container_state`, for a connection of any kind.
 pub fn update_container_state(
     conn: &mut rusqlite::Connection,
@@ -2992,12 +2993,10 @@ pub fn delete_image_rows(
     tx: &rusqlite::Connection,
     owned: &str,
 ) -> Result<(), tokio_rusqlite::Error> {
-    // a container needs its image (it has no foreign key: the
-    // image of a container may be one that is being pulled)
-    if tx
-        .prepare_cached("SELECT 1 FROM containers WHERE image_id = ?1 LIMIT 1")?
-        .exists([&owned])?
-    {
+    // a container needs its image, and the image it mounts (it has no
+    // foreign key: the image of a container may be one that is being
+    // pulled)
+    if image_in_use(tx, owned)? {
         return Err(already_exists(format!(
             "image {owned} is used by a container"
         )));
@@ -3324,6 +3323,44 @@ mod tests {
             db.file_size_conflict(files[..700].to_vec()).await.unwrap(),
             None
         );
+    }
+
+    /// An image that a container mounts (`--mount type=image`) is in use as
+    /// the image of the container is: neither `rmi` nor a prune removes it.
+    #[tokio::test]
+    async fn an_image_a_container_mounts_is_in_use() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.insert_image(&image("mounted")).await.unwrap();
+        let mut container = crate::testing::container("c", "base");
+        container.config =
+            serde_json::json!({"mounts": [{"image": {"image": "mounted"}}]}).to_string();
+        crate::testing::insert_container(&db, &container).await;
+        assert_eq!(db.container_counts_by_image().await.unwrap()["mounted"], 1);
+        assert_eq!(db.containers_using_image("mounted").await.unwrap(), ["c"]);
+        assert!(db.delete_image("mounted").await.is_err());
+        db.delete_container("c").await.unwrap();
+        assert!(!db
+            .container_counts_by_image()
+            .await
+            .unwrap()
+            .contains_key("mounted"));
+        db.delete_image("mounted").await.unwrap();
+    }
+
+    /// A container whose config cannot be read may mount any image: the
+    /// queries about the users of an image and the removal of an image
+    /// fail, none of them answers "not in use" (the image stays).
+    #[tokio::test]
+    async fn a_config_that_is_not_json_makes_the_image_queries_fail() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.insert_image(&image("other")).await.unwrap();
+        let mut container = crate::testing::container("c", "base");
+        container.config = "not json".into();
+        crate::testing::insert_container(&db, &container).await;
+        assert!(db.container_counts_by_image().await.is_err());
+        assert!(db.containers_using_image("other").await.is_err());
+        assert!(db.delete_image("other").await.is_err());
+        assert!(db.get_image("other").await.is_ok());
     }
 
     fn m_digest() -> Digest {

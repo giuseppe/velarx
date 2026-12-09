@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
+use velarx_base::sync::Locked;
 use velarx_http_core as http_core;
 use velarx_send_core as send_core;
 use velarx_send_core::{Action, Answer, Event, Request, Why};
@@ -372,7 +373,7 @@ impl RegistryClient {
         // are no credentials to send to the token service it names)
         let told = match &ask.bearer {
             Some(b) if matches!(self.credentials_blocking(t).await, Ok(None)) => {
-                self.challenges.lock().unwrap().insert(
+                self.challenges.locked().insert(
                     t.endpoint.host.clone(),
                     Challenge::Bearer {
                         realm: b.realm.clone(),
@@ -500,11 +501,7 @@ impl RegistryClient {
         actions == "pull"
             && !self.credentialed()
             && t.mount_from.is_none()
-            && !self
-                .challenges
-                .lock()
-                .unwrap()
-                .contains_key(&t.endpoint.host)
+            && !self.challenges.locked().contains_key(&t.endpoint.host)
             && matches!(self.credentials_blocking(t).await, Ok(None))
     }
 
@@ -512,7 +509,7 @@ impl RegistryClient {
         let key = t.endpoint.host.clone();
         if refresh {
             self.drop_hint(&key, "the registry refused the token");
-        } else if let Some(c) = self.challenges.lock().unwrap().get(&key) {
+        } else if let Some(c) = self.challenges.locked().get(&key) {
             return Ok(c.clone());
         }
         let url = format!("{}/v2/", self.host(t)?.base_url().await?);
@@ -535,19 +532,11 @@ impl RegistryClient {
                 )))
             }
         };
-        self.challenges
-            .lock()
-            .unwrap()
-            .insert(key, challenge.clone());
+        self.challenges.locked().insert(key, challenge.clone());
         // (what `/v2/` says is not what a pull without credentials gets: a
         // registry may serve public content without a token whatever it
         // says there, which the first request finds out)
-        let relearn = self
-            .hinting
-            .relearn
-            .lock()
-            .unwrap()
-            .remove(&t.endpoint.host);
+        let relearn = self.hinting.relearn.locked().remove(&t.endpoint.host);
         if relearn || matches!(self.credentials_blocking(t).await, Ok(Some(_))) {
             self.learned(t, &challenge).await;
         }
@@ -613,29 +602,26 @@ impl RegistryClient {
         );
         self.hinting
             .known
-            .lock()
-            .unwrap()
+            .locked()
             .insert(spec.host.clone(), hint.auth.clone());
         self.hinting
             .seeded
-            .lock()
-            .unwrap()
+            .locked()
             .insert(spec.host.clone(), false);
         self.challenges
-            .lock()
-            .unwrap()
+            .locked()
             .insert(spec.host.clone(), challenge);
     }
 
     /// Whether the challenge of `host` came from a hint that no request
     /// has been served with yet.
     fn on_trial(&self, host: &str) -> bool {
-        self.hinting.seeded.lock().unwrap().get(host) == Some(&false)
+        self.hinting.seeded.locked().get(host) == Some(&false)
     }
 
     /// A request that carried what the hint led to was served.
     fn hint_served(&self, host: &str) {
-        if let Some(served) = self.hinting.seeded.lock().unwrap().get_mut(host) {
+        if let Some(served) = self.hinting.seeded.locked().get_mut(host) {
             *served = true;
         }
     }
@@ -647,20 +633,13 @@ impl RegistryClient {
         if !self.on_trial(host) {
             return false;
         }
-        self.hinting.seeded.lock().unwrap().remove(host);
-        self.challenges.lock().unwrap().remove(host);
+        self.hinting.seeded.locked().remove(host);
+        self.challenges.locked().remove(host);
         let prefix = format!("{host}|");
-        self.tokens
-            .lock()
-            .unwrap()
-            .retain(|k, _| !k.starts_with(&prefix));
-        self.hinting.known.lock().unwrap().remove(host);
-        self.hinting
-            .relearn
-            .lock()
-            .unwrap()
-            .insert(host.to_string());
-        let mut notices = self.hinting.notices.lock().unwrap();
+        self.tokens.locked().retain(|k, _| !k.starts_with(&prefix));
+        self.hinting.known.locked().remove(host);
+        self.hinting.relearn.locked().insert(host.to_string());
+        let mut notices = self.hinting.notices.locked();
         notices.warnings.push(format!(
             "{host}: the cached authentication hint did not work ({}); asked the registry again",
             brief(why)
@@ -695,14 +674,13 @@ impl RegistryClient {
         if self
             .hinting
             .known
-            .lock()
-            .unwrap()
+            .locked()
             .insert(host.clone(), auth.clone())
             == Some(auth.clone())
         {
             return;
         }
-        self.hinting.notices.lock().unwrap().hints.push(Note::Auth {
+        self.hinting.notices.locked().hints.push(Note::Auth {
             registry: host.clone(),
             transport: scheme.as_str().to_string(),
             auth,
@@ -711,7 +689,7 @@ impl RegistryClient {
 
     /// What the requests found out since the last call.
     pub fn take_notices(&self) -> Notices {
-        let mut notices = std::mem::take(&mut *self.hinting.notices.lock().unwrap());
+        let mut notices = std::mem::take(&mut *self.hinting.notices.locked());
         notices.schemes = self.transport.untold_schemes();
         notices
     }
@@ -939,20 +917,14 @@ impl RegistryClient {
                 let key = format!("brokered|{i}|{actions}");
                 let header = |v: &str| (!v.is_empty()).then(|| bearer_or_raw(v)).transpose();
                 if !refresh {
-                    if let Some(tok) = self.tokens.lock().unwrap().get(&key) {
+                    if let Some(tok) = self.tokens.locked().get(&key) {
                         if tok.expires > Instant::now() {
                             return header(&tok.value);
                         }
                     }
                 }
                 let refused = refresh
-                    .then(|| {
-                        self.tokens
-                            .lock()
-                            .unwrap()
-                            .get(&key)
-                            .map(|t| t.value.clone())
-                    })
+                    .then(|| self.tokens.locked().get(&key).map(|t| t.value.clone()))
                     .flatten();
                 let ask = AuthAsk {
                     actions: actions.to_string(),
@@ -963,7 +935,7 @@ impl RegistryClient {
                 let value = b.broker.authorization(i, &ask).await?;
                 let value = value.unwrap_or_default();
                 let answer = header(&value)?;
-                self.tokens.lock().unwrap().insert(
+                self.tokens.locked().insert(
                     key,
                     CachedToken {
                         value,
@@ -977,7 +949,7 @@ impl RegistryClient {
         // refusal, whoever made it: the registry is not asked for the
         // challenge again for it)
         {
-            let tokens = self.tokens.lock().unwrap();
+            let tokens = self.tokens.locked();
             if let Some(tok) = tokens.get(&token_key(t, actions)) {
                 let newer =
                     !refresh || refused.is_some_and(|r| r != format!("Bearer {}", tok.value));
@@ -1038,7 +1010,7 @@ impl RegistryClient {
                             refresh,
                             refused: refresh
                                 .then(|| {
-                                    let tokens = self.tokens.lock().unwrap();
+                                    let tokens = self.tokens.locked();
                                     tokens.get(&key).map(|t| format!("Bearer {}", t.value))
                                 })
                                 .flatten(),
@@ -1074,7 +1046,7 @@ impl RegistryClient {
                     }
                 };
                 let header = bearer_header(&token.value)?;
-                self.tokens.lock().unwrap().insert(key, token);
+                self.tokens.locked().insert(key, token);
                 return Ok(Some(header));
             }
         };
@@ -1331,8 +1303,7 @@ impl RegistryClient {
                         // (the next requests do not look up credentials
                         // again; a 401 later asks `/v2/` for the challenge)
                         self.challenges
-                            .lock()
-                            .unwrap()
+                            .locked()
                             .entry(t.endpoint.host.clone())
                             .or_insert(Challenge::None);
                     }
@@ -1427,8 +1398,7 @@ impl RegistryClient {
             return false;
         };
         self.challenges
-            .lock()
-            .unwrap()
+            .locked()
             .insert(t.endpoint.host.clone(), c.clone());
         self.learned(t, &c).await;
         true

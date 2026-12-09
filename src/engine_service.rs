@@ -723,10 +723,7 @@ impl Engine {
 
     /// Run `work` on the runtime of the engine, off the thread that serves
     /// the sockets.  It is spawned here, not when the answer is awaited: the
-    /// future of a call then holds a handle, not `work` (the dispatch of the
-    /// service has the futures of all the calls in its frame, on the stack
-    /// of the service thread: holding `work` made it 83 kB and the frames
-    /// of a call more than 1 MiB in a debug build).
+    /// future of a call then holds a handle, not `work`.
     fn run<T, Fut>(
         &self,
         work: impl FnOnce(Arc<AppState>) -> Fut,
@@ -963,7 +960,7 @@ struct Listed(Arc<Sessions>, String);
 
 impl Drop for Listed {
     fn drop(&mut self) {
-        self.0.open.lock().expect("sessions").remove(&self.1);
+        self.0.open.locked().remove(&self.1);
     }
 }
 
@@ -976,7 +973,7 @@ impl Sessions {
         name: &str,
         what: velarx_proto::stream::Control,
     ) -> Result<(), EngineError> {
-        let controls = self.open.lock().expect("sessions").get(name).cloned();
+        let controls = self.open.locked().get(name).cloned();
         match controls {
             Some(c) => {
                 velarx_proto::stream::call(&c, what).await;
@@ -1357,11 +1354,7 @@ impl Engine {
             }
         }
         let (out, replies, controls) = velarx_proto::stream::out(opened, theirs);
-        self.sessions
-            .open
-            .lock()
-            .expect("sessions")
-            .insert(name.clone(), controls);
+        self.sessions.open.locked().insert(name.clone(), controls);
         let listed = Listed(self.sessions.clone(), name);
         let running = drive(out, log, self.holds.busy());
         self.runtime.spawn(async move {
@@ -5158,12 +5151,6 @@ impl Server {
     }
 }
 
-/// The stack of the thread that serves the connections: the dispatch of the
-/// methods (the macro's match of all of them) takes 1.5 MiB of a debug
-/// build's stack, near the 2 MiB of a thread by default; a call that spawns
-/// its work then overflowed it.
-const SERVICE_STACK: usize = 8 << 20;
-
 /// Serve `engine` on `listener` from a thread of its own, until the
 /// service leaves (`idle`: after that long with no connection and nothing
 /// held) or [`Server::stop`].
@@ -5209,7 +5196,6 @@ fn spawn_on(
     let served = activity.clone();
     std::thread::Builder::new()
         .name("engine-service".into())
-        .stack_size(SERVICE_STACK)
         .spawn(move || {
             let result = (|| -> io::Result<()> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5355,6 +5341,22 @@ mod tests {
         assert!(matches!(e, EngineError::InvalidArgument { .. }), "{e:?}");
     }
 
+    /// A session list a panicking thread poisoned is still the list: the
+    /// end of a session does not panic in its drop.
+    #[test]
+    fn a_poisoned_session_list_is_still_used() {
+        let sessions = Arc::new(Sessions::default());
+        let held = sessions.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = held.open.lock().unwrap();
+            panic!("poison");
+        })
+        .join();
+        assert!(sessions.open.is_poisoned());
+        drop(Listed(sessions.clone(), "abc".into()));
+        assert!(sessions.open.locked().is_empty());
+    }
+
     /// A lease ends the pause by itself, unless the pause was ended or the
     /// lease replaced before.
     #[tokio::test]
@@ -5486,12 +5488,8 @@ mod tests {
 
     /// The removal of a container cancels the lease of its pause (its
     /// timer, and the engine's hold for it).
-    #[test]
-    fn a_removed_container_takes_its_lease_with_it() {
-        on_service_stack(a_removed_container_takes_its_lease_with_it_here);
-    }
-
-    async fn a_removed_container_takes_its_lease_with_it_here() {
+    #[tokio::test]
+    async fn a_removed_container_takes_its_lease_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_in(dir.path()).await;
         let state = engine.state.clone();
@@ -6352,80 +6350,53 @@ mod tests {
             .await;
     }
 
-    /// Run `test` on a thread with the stack of the service thread, as the
-    /// connections of the engine are served (a test thread has 2 MiB).
-    fn on_service_stack<F: Future<Output = ()> + 'static>(
-        test: impl FnOnce() -> F + Send + 'static,
-    ) {
-        let joined = std::thread::Builder::new()
-            .stack_size(SERVICE_STACK)
-            .spawn(move || {
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(test())
-            })
-            .unwrap()
-            .join();
-        if let Err(panic) = joined {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
     /// The engine tries a pull that fails on the way again as the spec says
     /// (no client does): a fetcher that drops every connection
     /// is asked the same number of times at each try, and `count` more
     /// times with `retry`.
-    #[test]
-    fn a_pull_that_fails_on_the_way_is_tried_again_by_the_engine() {
-        on_service_stack(|| async {
-            let dir = tempfile::tempdir().unwrap();
-            // (a fetcher that notes it was started and leaves: every
-            // connection to it is dropped)
-            let (fetcher, started) = (dir.path().join("fetcher"), dir.path().join("started"));
-            velarx_base::testing::write_script(
-                &fetcher,
-                &format!("echo >> {}\nexit 0", started.display()),
-            );
-            let engine = engine_with(dir.path(), |c| c.pull.registry_path = Some(fetcher)).await;
-            let local = tokio::task::LocalSet::new();
-            local
-                .run_until(async {
-                    let socket = dir.path().join("engine.sock");
-                    serve(&socket, engine);
-                    let connections =
-                        || std::fs::read_to_string(&started).map_or(0, |text| text.lines().count());
-                    let mut conn = connect_checked(&socket).await.expect("the version matches");
-                    let mut asked = Vec::new();
-                    for count in [0, 2] {
-                        let before = connections();
-                        let spec = PullSpec {
-                            source: "registry.invalid/app:v1".into(),
-                            tls_verify: false,
-                            retry: Retry {
-                                count,
-                                delay_ms: Some(0),
-                            },
-                            ..Default::default()
-                        };
-                        let reply = conn.image_pull(spec, None, Vec::new()).await.unwrap();
-                        assert!(reply.is_err(), "{reply:?}");
-                        asked.push(connections() - before);
-                    }
-                    assert!(asked[0] > 0, "{asked:?}");
-                    assert_eq!(asked[1], 3 * asked[0], "tries: {asked:?}");
-                })
-                .await;
-        });
+    #[tokio::test]
+    async fn a_pull_that_fails_on_the_way_is_tried_again_by_the_engine() {
+        let dir = tempfile::tempdir().unwrap();
+        // (a fetcher that notes it was started and leaves: every
+        // connection to it is dropped)
+        let (fetcher, started) = (dir.path().join("fetcher"), dir.path().join("started"));
+        velarx_base::testing::write_script(
+            &fetcher,
+            &format!("echo >> {}\nexit 0", started.display()),
+        );
+        let engine = engine_with(dir.path(), |c| c.pull.registry_path = Some(fetcher)).await;
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let socket = dir.path().join("engine.sock");
+                serve(&socket, engine);
+                let connections =
+                    || std::fs::read_to_string(&started).map_or(0, |text| text.lines().count());
+                let mut conn = connect_checked(&socket).await.expect("the version matches");
+                let mut asked = Vec::new();
+                for count in [0, 2] {
+                    let before = connections();
+                    let spec = PullSpec {
+                        source: "registry.invalid/app:v1".into(),
+                        tls_verify: false,
+                        retry: Retry {
+                            count,
+                            delay_ms: Some(0),
+                        },
+                        ..Default::default()
+                    };
+                    let reply = conn.image_pull(spec, None, Vec::new()).await.unwrap();
+                    assert!(reply.is_err(), "{reply:?}");
+                    asked.push(connections() - before);
+                }
+                assert!(asked[0] > 0, "{asked:?}");
+                assert_eq!(asked[1], 3 * asked[0], "tries: {asked:?}");
+            })
+            .await;
     }
 
-    #[test]
-    fn the_service_answers_a_frontend_over_a_socket() {
-        on_service_stack(the_service_answers_a_frontend_over_a_socket_here);
-    }
-
-    async fn the_service_answers_a_frontend_over_a_socket_here() {
+    #[tokio::test]
+    async fn the_service_answers_a_frontend_over_a_socket() {
         let dir = tempfile::tempdir().unwrap();
         let engine = engine_in(dir.path()).await;
         let local = tokio::task::LocalSet::new();
@@ -7272,15 +7243,8 @@ mod tests {
     /// upload (an image, a volume), a download (a volume), documents,
     /// errors as the API's, arguments too large for the message, the
     /// progress of an operation that fails.
-    // (on the stack of the service thread, which serves the calls here
-    // as in the engine: the dispatch outgrows a test thread's 2 MiB in a
-    // debug build)
-    #[test]
-    fn the_blocking_client_uses_the_engine() {
-        on_service_stack(the_blocking_client_uses_the_engine_here);
-    }
-
-    async fn the_blocking_client_uses_the_engine_here() {
+    #[tokio::test]
+    async fn the_blocking_client_uses_the_engine() {
         use crate::client::EngineClient;
         // (the import below reads its tar through velarx-dir, which
         // `cargo test -p velarx` alone does not build)
@@ -7491,15 +7455,8 @@ mod tests {
     }
 
     /// A client of another version is refused before anything runs.
-    // (on the stack of the service thread, which serves the calls here
-    // as in the engine: the dispatch outgrows a test thread's 2 MiB in a
-    // debug build)
-    #[test]
-    fn the_blocking_client_refuses_an_engine_of_another_build() {
-        on_service_stack(the_blocking_client_refuses_an_engine_of_another_build_here);
-    }
-
-    async fn the_blocking_client_refuses_an_engine_of_another_build_here() {
+    #[tokio::test]
+    async fn the_blocking_client_refuses_an_engine_of_another_build() {
         use velarx_wire::varlink::Conn;
         let dir = tempfile::tempdir().unwrap();
         with_client(dir.path(), |socket| {

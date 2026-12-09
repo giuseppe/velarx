@@ -15,43 +15,11 @@ pub fn set(name: &str) {
     }
 }
 
-/// The address range of the arguments and of the environment strings of
-/// this process, from fields 48 to 51 of `/proc/self/stat`.
-fn argument_area() -> Option<(usize, usize, usize, usize)> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let mut f = stat[stat.rfind(')')? + 1..]
-        .split_whitespace()
-        .skip(45)
-        .map(|v| v.parse::<usize>().ok());
-    Some((f.next()??, f.next()??, f.next()??, f.next()??))
-}
-
-/// Make `/proc/PID/cmdline`, and so `ps` and `pgrep -f`, say `title`: the
-/// argument strings are written over in place and, when the title is longer
-/// than they are, so is the environment that follows them (the kernel reads
-/// on into it when the last argument byte is not NUL, which is how sshd and
-/// postgres do it).  The environment is copied to the heap first.  A title
-/// that does not fit is cut.  Called first thing, before any thread starts:
-/// no thread must read the environment meanwhile.
+/// Make `/proc/PID/cmdline`, and so `ps` and `pgrep -f`, say `title` (cut
+/// when it does not fit the arguments and the environment, which is kept).
+/// Called first thing, before any thread starts.
 pub fn set_cmdline(title: &str) {
-    let Some((arg_start, arg_end, env_start, env_end)) = argument_area() else {
-        return;
-    };
-    // the area is the arguments and, right after them, the environment
-    let end = if arg_end == env_start {
-        env_end
-    } else {
-        arg_end
-    };
-    if end <= arg_start {
-        return;
-    }
-    let vars: Vec<_> = std::env::vars_os().collect();
-    velarx_sys::process::clear_environment();
-    for (k, v) in vars {
-        std::env::set_var(k, v);
-    }
-    velarx_sys::process::overwrite_memory(arg_start, end, title.as_bytes());
+    velarx_sys::process::set_cmdline(title);
 }
 
 /// The name of the calling thread.
@@ -89,6 +57,23 @@ mod tests {
                 now.len()
             );
             assert_eq!(std::env::var_os("PATH"), path, "the environment is kept");
+        });
+    }
+
+    /// A process with another thread keeps its command line and its
+    /// environment: the other thread may read the environment meanwhile.
+    #[test]
+    fn a_process_with_threads_is_left_alone() {
+        velarx_base::testing::in_child(|| {
+            let before = std::fs::read("/proc/self/cmdline").unwrap();
+            let (stop, parked) = std::sync::mpsc::channel::<()>();
+            let t = std::thread::spawn(move || {
+                let _ = parked.recv();
+            });
+            set_cmdline("velarx-monitor: other");
+            assert_eq!(std::fs::read("/proc/self/cmdline").unwrap(), before);
+            drop(stop);
+            t.join().unwrap();
         });
     }
 

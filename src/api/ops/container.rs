@@ -140,7 +140,9 @@ pub(crate) async fn create(state: &AppState, mut req: CreateContainerRequest) ->
             crate::api::podman::keep_native_request(state, &id, kept, asked).await;
             if let Some(pod) = pod {
                 if let Err(e) = state.pod_service.add_container(pod.id(), &id).await {
-                    let _ = state.container_service.delete(&id, true).await;
+                    if let Err(d) = state.container_service.delete(&id, true).await {
+                        tracing::warn!("cannot remove the container {id} that has no pod: {d}");
+                    }
                     return Err(Error::new(super::pod::pod_status(&e), e.to_string()));
                 }
             }

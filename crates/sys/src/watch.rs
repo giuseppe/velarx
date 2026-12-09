@@ -269,11 +269,10 @@ impl Watch {
     /// came.  What came is one wake: it is cleared.
     pub fn wait_at_most(&self, limit: Option<Duration>) -> io::Result<bool> {
         use rustix::event::{poll, PollFd, PollFlags};
-        let timeout = limit.map(|l| rustix::event::Timespec {
-            tv_sec: l.as_secs().min(i64::MAX as u64) as i64,
-            tv_nsec: i64::from(l.subsec_nanos()),
-        });
+        // (a signal that interrupts the wait does not give it a new limit)
+        let end = limit.and_then(|l| std::time::Instant::now().checked_add(l));
         let came = loop {
+            let timeout = time_left(end, std::time::Instant::now());
             let mut fds = [PollFd::new(&*self.wake, PollFlags::IN)];
             match poll(&mut fds, timeout.as_ref()) {
                 Err(rustix::io::Errno::INTR) => continue,
@@ -284,6 +283,20 @@ impl Watch {
         self.clear();
         Ok(came)
     }
+}
+
+/// The timeout of a `poll` that waits until `end` (none: for ever, or a
+/// limit too large for an `Instant`): what is left of it at `at`.
+fn time_left(
+    end: Option<std::time::Instant>,
+    at: std::time::Instant,
+) -> Option<rustix::event::Timespec> {
+    let end = end?;
+    let left = end.saturating_duration_since(at);
+    Some(rustix::event::Timespec {
+        tv_sec: left.as_secs().min(i64::MAX as u64) as i64,
+        tv_nsec: i64::from(left.subsec_nanos()),
+    })
 }
 
 impl Drop for Watch {
@@ -529,5 +542,24 @@ mod limit_tests {
             "watch::limit_tests::the_error_names_the_limit_of_watches",
             "max_inotify_watches",
         );
+    }
+}
+
+#[cfg(test)]
+mod left_tests {
+    use super::time_left;
+    use std::time::{Duration, Instant};
+
+    /// A wait that a signal interrupted goes on for what is left of its
+    /// limit, not for the whole of it again.
+    #[test]
+    fn a_wait_that_is_retried_has_the_time_that_is_left() {
+        let start = Instant::now();
+        let end = Some(start + Duration::from_secs(10));
+        let secs = |at| time_left(end, at).unwrap().tv_sec;
+        assert_eq!(secs(start), 10);
+        assert_eq!(secs(start + Duration::from_secs(4)), 6);
+        assert_eq!(secs(start + Duration::from_secs(11)), 0);
+        assert!(time_left(None, start).is_none());
     }
 }

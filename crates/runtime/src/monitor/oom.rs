@@ -28,9 +28,36 @@ pub fn parse_oom_kills(text: &str) -> u64 {
 
 /// The cgroup v2 directory of a process, from `/proc`.
 fn cgroup_of(proc_dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(proc_dir.join("cgroup")).ok()?;
+    let text = std::fs::read_to_string(proc_dir.join("cgroup"))
+        .map_err(|e| {
+            told(
+                &format!("cannot read {}", proc_dir.join("cgroup").display()),
+                &e,
+            )
+        })
+        .ok()?;
     velarx_base::cgroup::path_in(&text).map(str::to_string)
 }
+
+/// Whether the error is a state that is to be expected: the process or its
+/// cgroup is gone already, or the file is not there or not for this user (a
+/// controller that is not delegated, as in a rootless user's tree).  Those
+/// say nothing; another error is told.
+fn expected(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::ENODEV | libc::ESRCH | libc::EACCES | libc::EPERM)
+    )
+}
+
+/// Say that the OOM detection fails for `e`, unless that is expected.
+fn told(what: &str, e: &io::Error) {
+    if !expected(e) {
+        diag(&format!("no OOM detection, {what}: {e}"));
+    }
+}
+
+use super::server::diag;
 
 impl OomWatch {
     /// Watch the cgroup of the process `pid`, if it has one of its own: a
@@ -49,14 +76,19 @@ impl OomWatch {
 
     /// Watch the `memory.events` file at `path`.
     fn watching(path: &Path) -> Option<Self> {
-        let events = File::open(path).ok()?;
+        let events = File::open(path)
+            .map_err(|e| told(&format!("cannot open {}", path.display()), &e))
+            .ok()?;
         let mut w = Self {
             events,
             kills: 0,
             gone: false,
         };
         // What happened before the watch does not count.
-        w.kills = w.read_kills().ok()?;
+        w.kills = w
+            .read_kills()
+            .map_err(|e| told(&format!("cannot read {}", path.display()), &e))
+            .ok()?;
         Some(w)
     }
 
@@ -81,7 +113,9 @@ impl OomWatch {
             }
             // (reading the file is what arms the next notification)
             Ok(_) => false,
-            Err(_) => {
+            Err(e) => {
+                // (the cgroup is removed with the container: not an event)
+                told("cannot read memory.events", &e);
                 self.gone = true;
                 false
             }
@@ -92,6 +126,14 @@ impl OomWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_to_be_expected_is_not_told() {
+        for errno in [libc::ENOENT, libc::ENODEV, libc::ESRCH, libc::EACCES] {
+            assert!(expected(&io::Error::from_raw_os_error(errno)));
+        }
+        assert!(!expected(&io::Error::from_raw_os_error(libc::EIO)));
+    }
 
     /// The kills of the cgroup before the watch are not its kills: only a
     /// kill after it is.

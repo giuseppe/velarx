@@ -542,7 +542,8 @@ impl Firewall {
             let proto = match p.proto {
                 Proto::Tcp => "tcp",
                 Proto::Udp => "udp",
-                Proto::Sctp => "sctp",
+                // (refused before, with the other checks of the ports)
+                Proto::Sctp => continue,
             };
             for k in 0..u32::from(p.range.max(1)) {
                 let hp = (u32::from(p.host_port) + k) as u16;
@@ -1126,6 +1127,23 @@ mod tests {
         assert_eq!(elements(Fam::V4, "dnat_udp").len(), 5001);
         fw().teardown(&c, &[true]).unwrap();
         assert_eq!(elements(Fam::V4, "dnat_udp").len(), 0);
+    }
+
+    /// An SCTP port has no element: it is refused before the firewall, which
+    /// has no sets for it, and the table is set up for the others.
+    #[test]
+    fn an_sctp_port_makes_no_element() {
+        if !in_netns("an_sctp_port_makes_no_element") {
+            return;
+        }
+        let mut c = container(false);
+        c.ports = vec![
+            PortSpec::parse("7000:70/sctp").unwrap(),
+            PortSpec::parse("7001:71").unwrap(),
+        ];
+        fw().setup(&c).unwrap();
+        assert_eq!(elements(Fam::V4, "dnat_tcp").len(), 1);
+        fw().teardown(&c, &[true]).unwrap();
     }
 
     /// The kernel that refuses the batch itself (no privilege over the

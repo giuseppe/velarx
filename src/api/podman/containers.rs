@@ -144,7 +144,9 @@ async fn finish_create(
     }
     if let Some(pod) = pod {
         if let Err(e) = state.pod_service.add_container(pod.id(), &id).await {
-            let _ = state.container_service.delete(&id, true).await;
+            if let Err(d) = state.container_service.delete(&id, true).await {
+                tracing::warn!("cannot remove the container {id} that has no pod: {d}");
+            }
             return Err(e.into());
         }
     }
@@ -630,7 +632,12 @@ pub(crate) async fn start_of(
         Err(e) => {
             // as Docker: an auto-remove container that cannot start is removed
             if lifecycle::config_of(&rec)?.auto_remove {
-                let _ = lifecycle::remove_now(state, &rec.id).await;
+                if let Err(d) = lifecycle::remove_now(state, &rec.id).await {
+                    tracing::warn!(
+                        "cannot remove the container {} that did not start: {d}",
+                        rec.id
+                    );
+                }
             }
             Err(e)
         }
@@ -665,7 +672,12 @@ pub(crate) async fn start_attached_of(
         Err(e) => {
             // as Docker: an auto-remove container that cannot start is removed
             if lifecycle::config_of(&rec)?.auto_remove {
-                let _ = lifecycle::remove_now(state, &rec.id).await;
+                if let Err(d) = lifecycle::remove_now(state, &rec.id).await {
+                    tracing::warn!(
+                        "cannot remove the container {} that did not start: {d}",
+                        rec.id
+                    );
+                }
             }
             Err(e.into())
         }

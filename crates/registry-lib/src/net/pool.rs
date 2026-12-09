@@ -19,8 +19,9 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::UnixStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 use tracing::debug;
+use velarx_base::sync::Locked;
 use velarx_content::pull::net::origin::{UrlError, UrlTrailer};
 use velarx_content::pull::ranges::{Piece, RangesError};
 use velarx_registry::netpolicy::Resolver;
@@ -151,6 +152,26 @@ struct Conn {
     tail: Arc<Mutex<Vec<u8>>>,
     /// The kills for memory of the cgroup before the worker was put in it
     kills_before: u64,
+}
+
+/// A worker being made ready: counted in [`Pool::warm`] until this is
+/// dropped, by the end of its task or the task being dropped.
+struct Warming(Arc<Pool>);
+
+impl Warming {
+    fn new(pool: &Arc<Pool>) -> Self {
+        pool.warming
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(pool.clone())
+    }
+}
+
+impl Drop for Warming {
+    fn drop(&mut self) {
+        self.0
+            .warming
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The referrers of a manifest as the registry has them.
@@ -293,7 +314,7 @@ pub(crate) async fn keep_tail(
     use tokio::io::AsyncReadExt;
     let mut buf = [0u8; 1024];
     while let Ok(n @ 1..) = stderr.read(&mut buf).await {
-        let mut t = tail.lock().unwrap();
+        let mut t = tail.locked();
         t.extend_from_slice(&buf[..n]);
         let excess = t.len().saturating_sub(MAX_MESSAGE);
         t.drain(..excess);
@@ -332,7 +353,7 @@ pub(crate) fn describe_stop(
         Ok(Err(err)) => format!("could not be waited for: {err}"),
         Err(_) => "did not end".to_string(),
     };
-    let said = printable(String::from_utf8_lossy(&tail.lock().unwrap()).trim());
+    let said = printable(String::from_utf8_lossy(&tail.locked()).trim());
     let ImageError::Registry(msg) = e else {
         return e;
     };
@@ -447,13 +468,13 @@ impl Pool {
         }
         for (host, scheme) in notices.schemes {
             if self.endpoints.iter().any(|e| e.insecure && e.host == host) {
-                self.schemes.lock().unwrap().insert(host, scheme);
+                self.schemes.locked().insert(host, scheme);
             }
         }
         for line in notices.warnings {
             let line = printable(line.trim());
             {
-                let mut warned = self.warned.lock().unwrap();
+                let mut warned = self.warned.locked();
                 if warned.len() >= WARNINGS_SHOWN || warned.contains(&line) {
                     continue;
                 }
@@ -631,15 +652,16 @@ impl Pool {
     /// that the requests that follow find workers that have.
     pub fn warm(self: &Arc<Self>, n: usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let have = self.idle.lock().unwrap().len() + self.warming.load(Relaxed);
+        let have = self.idle.locked().len() + self.warming.load(Relaxed);
         for _ in have..n.min(self.max_workers) {
-            self.warming.fetch_add(1, Relaxed);
+            // (it counts until the task ends or is dropped, even unpolled)
+            let warming = Warming::new(self);
             let pool = self.clone();
             tokio::spawn(async move {
+                let _warming = warming;
                 if let Err(e) = pool.warm_one().await {
                     debug!("Cannot warm a pull worker: {e}");
                 }
-                pool.warming.fetch_sub(1, Relaxed);
             });
         }
     }
@@ -651,8 +673,7 @@ impl Pool {
         let registry = self.endpoints.first().filter(|e| e.hints)?;
         let told = self
             .redirects
-            .lock()
-            .unwrap()
+            .locked()
             .values()
             .filter(|(_, at)| at.elapsed() < REDIRECT_KEPT)
             .max_by_key(|(_, at)| *at)
@@ -671,7 +692,7 @@ impl Pool {
     /// CDN this pool knows, the insecure ones the scheme a worker found.
     fn endpoints_for_a_worker(&self) -> Vec<EndpointSpec> {
         let mut endpoints = self.endpoints.clone();
-        let schemes = self.schemes.lock().unwrap();
+        let schemes = self.schemes.locked();
         for e in &mut endpoints {
             e.scheme = schemes.get(&e.host).copied();
         }
@@ -697,17 +718,24 @@ impl Pool {
     /// while it still holds its slot, so that a request waiting for a slot
     /// finds it.
     async fn warm_one(self: &Arc<Self>) -> ImageResult<()> {
-        let slot = self
-            .slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| worker_failed("shut down"))?;
-        // a worker that went idle while this one waited for its slot is
-        // ready already: no more processes than slots
-        if !self.idle.lock().unwrap().is_empty() {
-            return Ok(());
-        }
+        let slot = match self.slots.clone().try_acquire_owned() {
+            Ok(slot) => slot,
+            Err(TryAcquireError::Closed) => return Err(worker_failed("shut down")),
+            Err(TryAcquireError::NoPermits) => {
+                let slot = self
+                    .slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| worker_failed("shut down"))?;
+                // a worker that went idle while this one waited for its
+                // slot is ready already: no more processes than slots
+                if !self.idle.locked().is_empty() {
+                    return Ok(());
+                }
+                slot
+            }
+        };
         let conn = self.spawn().await?;
         let mut x = self.start(conn, slot, (&Request::Warm, None), 0, 0).await?;
         match x.next().await {
@@ -813,7 +841,7 @@ impl Pool {
             .acquire_owned()
             .await
             .map_err(|_| worker_failed("shut down"))?;
-        let idle = self.idle.lock().unwrap().pop();
+        let idle = self.idle.locked().pop();
         let conn = match idle {
             Some(c) => c,
             None => self.spawn().await?,
@@ -824,7 +852,7 @@ impl Pool {
 
     /// Where a worker was sent for the blob `digest` not long ago.
     fn redirect_for(&self, digest: &Digest) -> Option<String> {
-        let redirects = self.redirects.lock().unwrap();
+        let redirects = self.redirects.locked();
         let (url, at) = redirects.get(digest)?;
         (at.elapsed() < REDIRECT_KEPT).then(|| url.clone())
     }
@@ -846,7 +874,7 @@ impl Pool {
         if cdn == registry.host {
             return;
         }
-        let mut told = self.cdn_told.lock().unwrap();
+        let mut told = self.cdn_told.locked();
         if told.get(&endpoint) == Some(&cdn) {
             return;
         }
@@ -868,7 +896,7 @@ impl Pool {
             return;
         }
         {
-            let mut redirects = self.redirects.lock().unwrap();
+            let mut redirects = self.redirects.locked();
             if redirects.len() >= REDIRECTS_KEPT && !redirects.contains_key(digest) {
                 redirects.retain(|_, (_, at)| at.elapsed() < REDIRECT_KEPT);
                 if redirects.len() >= REDIRECTS_KEPT {
@@ -1021,7 +1049,7 @@ impl Drop for Exchange {
     fn drop(&mut self) {
         if self.clean {
             if let Some(conn) = self.conn.take() {
-                self.pool.idle.lock().unwrap().push(conn);
+                self.pool.idle.locked().push(conn);
             }
         }
     }
@@ -1099,11 +1127,15 @@ impl Exchange {
                 Ok(Event::Reply(body))
             }
             Kind::Error => {
-                self.clean = true;
-                if let Ok(e) = parse::<ErrorMsg>(&body) {
-                    self.pool.absorb(e.notices);
+                if header.payload_len != 0 {
+                    return Err(worker_failed("an error with data").into());
                 }
-                match parse::<ErrorMsg>(&body) {
+                self.clean = true;
+                let mut error = parse::<ErrorMsg>(&body);
+                if let Ok(e) = &mut error {
+                    self.pool.absorb(std::mem::take(&mut e.notices));
+                }
+                match error {
                     Ok(ErrorMsg {
                         kind: ErrorKind::Rejected,
                         status: Some(s),
@@ -2127,6 +2159,71 @@ pub(crate) mod tests {
         .await;
         let listing = pool.referrers(&crate::sha256(b"m"), "t", 10).await.unwrap();
         assert!(listing.index.is_none());
+    }
+
+    /// An error with data is not a frame the worker's stream survives: the
+    /// worker is not kept for the next request, whose frames would be the
+    /// data's.
+    #[tokio::test]
+    async fn a_worker_whose_error_has_data_is_not_kept() {
+        let (pool, _) = pool_answering(|_| {
+            vec![(
+                Kind::Error,
+                br#"{"kind":"missing","status":404,"message":"no"}"#.to_vec(),
+                b"left over".to_vec(),
+            )]
+        })
+        .await;
+        assert!(pool.tags(10).await.is_err());
+        assert!(pool.idle.lock().unwrap().is_empty());
+    }
+
+    /// The workers a pool warms are counted until their task ends: a task
+    /// that is dropped (the runtime ends) does not leave the pool thinking
+    /// that workers are on their way.
+    #[test]
+    fn a_dropped_warm_up_is_not_counted_any_more() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let pool = Pool::new(spawner(), Vec::new(), 1);
+        // (no slot is free: the task waits for one)
+        let slot = pool.slots.clone().try_acquire_owned().unwrap();
+        // (the task is spawned, never polled)
+        rt.block_on(async { pool.warm(1) });
+        let warming = || pool.warming.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(warming(), 1);
+        drop(rt);
+        assert_eq!(warming(), 0);
+        drop(slot);
+    }
+
+    /// A warm-up takes the idle worker that was there when it waited for its
+    /// slot, and only then: with a slot free it makes its own worker (here
+    /// there is none to make: the spawner starts nothing).
+    #[tokio::test]
+    async fn a_warm_up_that_waited_finds_the_worker_that_went_idle() {
+        let idle = || {
+            let (mine, _theirs) = UnixStream::pair().unwrap();
+            Conn {
+                stream: mine,
+                worker: None,
+                tail: Arc::default(),
+                kills_before: 0,
+            }
+        };
+        let pool = Pool::new(spawner(), Vec::new(), 1);
+        pool.idle.lock().unwrap().push(idle());
+        assert!(pool.warm_one().await.is_err(), "a slot was free");
+        let slot = pool.slots.clone().try_acquire_owned().unwrap();
+        let waiting = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.warm_one().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        drop(slot);
+        waiting.await.unwrap().unwrap();
     }
 
     /// A worker whose reply does not fit its data, or an endpoint that fails

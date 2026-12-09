@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
+use velarx_base::sync::Locked;
 
 /// The upper bounds of the buckets of the duration of a call, in seconds.
 const BOUNDS: [f64; 12] = [
@@ -33,11 +34,10 @@ impl Metrics {
     pub fn record(&self, operation: &str, code: tonic::Code, seconds: f64) {
         *self
             .calls
-            .lock()
-            .expect("the metrics")
+            .locked()
             .entry((operation.to_string(), format!("{code:?}")))
             .or_default() += 1;
-        let mut durations = self.durations.lock().expect("the metrics");
+        let mut durations = self.durations.locked();
         let d = durations.entry(operation.to_string()).or_default();
         let slot = BOUNDS
             .iter()
@@ -53,7 +53,7 @@ impl Metrics {
         let mut out = String::new();
         out.push_str("# HELP velarx_cri_calls_total Calls of the CRI by RPC and gRPC code.\n");
         out.push_str("# TYPE velarx_cri_calls_total counter\n");
-        for ((operation, code), n) in self.calls.lock().expect("the metrics").iter() {
+        for ((operation, code), n) in self.calls.locked().iter() {
             let _ = writeln!(
                 out,
                 "velarx_cri_calls_total{{operation=\"{operation}\",code=\"{code}\"}} {n}"
@@ -63,7 +63,7 @@ impl Metrics {
             "# HELP velarx_cri_call_duration_seconds Time from a call to the start of its answer.\n",
         );
         out.push_str("# TYPE velarx_cri_call_duration_seconds histogram\n");
-        for (operation, d) in self.durations.lock().expect("the metrics").iter() {
+        for (operation, d) in self.durations.locked().iter() {
             let mut seen = 0;
             for (bound, n) in BOUNDS.iter().zip(&d.buckets) {
                 seen += n;
