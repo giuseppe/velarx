@@ -1,0 +1,185 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Micro-benchmarks of the root file system of a container, and the cost of
+# the copy-up of a large file of the image.
+#
+#   tools/bench-fs [-f FILES] [-v VELARX] [-r ROOT] image IMAGE
+#   tools/bench-fs [-f FILES] [-v VELARX] rootfs DIR
+#   tools/bench-fs [-f FILES] [-v VELARX] overlay DIR
+#   tools/bench-fs [-s MB] [-v VELARX] [-r ROOT] [-u DIR] copyup IMAGE
+#
+# VELARX is the command line of the engine, with its global options
+# (default `velarx`; e.g. "velarx --root /var/tmp/r --runroot /var/tmp/rr"
+# for a private store).  The mode is what the container's root is:
+#
+#   image    the image: a store of EROFS layers under an overlay;
+#   rootfs   a plain directory (--rootfs DIR);
+#   overlay  a directory under a writable overlay (--rootfs DIR:O).
+#
+# Under SELinux the directory of `rootfs` has to be labelled
+# (`chcon -R -t container_file_t DIR`), or the dynamic linker of the image
+# cannot map its libraries (the overlay mounts have the label).
+#
+# Inside one container (the commands of BusyBox are enough, so any image
+# will do; the image of `image` and the directory of the other modes need
+# `sh`, `find`, `du`, `chown`, `cp`, `grep`, `seq`, `awk`, `xargs`, `touch`
+# and `mkdir`) it times: a
+# `stat` of every entry of the root (the tree of the image), the creation of
+# a tree of FILES files (default 100000) in /bench, a `stat` of all of it
+# (twice: the second is warm), `chown -R`, a tree of hard links (`cp -al`),
+# `cp -R`, and `grep -r` of the tree.  With root, the page cache is dropped
+# and the root is read once more in a second container (the cold read: the
+# time of `true` and of `cat` of every file of /usr /lib /bin /etc, each in
+# a container started after the caches were dropped).  When `speedtest1`
+# of SQLite is in the image it runs too.
+# Times are in milliseconds, one line each: `NAME MS`, after a line with
+# the commit, the kernel and the user, and the file system of the DIR (of
+# the ROOT, given with -r, for `image`).
+#
+# `copyup` makes an image of IMAGE with a file of MB megabytes (default
+# 1024) of random data, writes one byte into it in a container and prints
+# the time and the space the file system of ROOT (the store) lost.  -r ROOT
+# is required, the same as the --root of VELARX.  With -u DIR the directory
+# `bundles` of ROOT (the upper of a container is in it) is a link to DIR
+# during the run, so that the upper is on another file system than the
+# store: a full copy where a reflink could have been is the difference
+# between the two runs.  ROOT must have no container then (an empty
+# `bundles` is replaced, an empty one is put back at the end).
+#
+# The numbers go to the tracker with the commit and the date, not into the
+# repository.
+
+set -eu
+
+usage() {
+	echo "usage: tools/bench-fs [-f FILES] [-v VELARX] [-r ROOT] image IMAGE | rootfs DIR | overlay DIR" >&2
+	echo "       tools/bench-fs [-s MB] [-v VELARX] [-r ROOT] [-u DIR] copyup IMAGE" >&2
+}
+
+files=100000
+mb=1024
+velarx=velarx
+root=
+upper=
+while getopts f:s:v:r:u:h opt; do
+	case $opt in
+	f) files=$OPTARG ;;
+	s) mb=$OPTARG ;;
+	v) velarx=$OPTARG ;;
+	r) root=$OPTARG ;;
+	u) upper=$OPTARG ;;
+	*) usage; exit 2 ;;
+	esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 2 ] || { usage; exit 2; }
+mode=$1
+target=$2
+
+now() { date +%s%N; }
+header() {
+	echo "# $(git describe --always 2>/dev/null || echo unknown), $(date +%Y-%m-%d), kernel $(uname -r), uid $(id -u)"
+}
+
+# What runs in the container: every step prints `NAME MS` (/proc/uptime has
+# a resolution of 10 ms, which is a fraction of a percent of a step).
+inner='
+t() { read -r up _ < /proc/uptime; echo "${up%.*}${up#*.}"; }
+step() {
+	name=$1; shift
+	a=$(t); "$@" > /dev/null 2>&1; b=$(t)
+	echo "$name $(( (b - a) * 10 ))"
+}
+mkfiles() {
+	for d in $(seq 0 $(( FILES / 100 ))); do mkdir -p /bench/t/d$d; done
+	seq 1 "$FILES" | awk "{ print \"/bench/t/d\" int(\$1 / 100) \"/f\" \$1 }" | xargs touch
+}
+mkdir -p /bench
+step stat-root du -s /usr /lib /bin /etc
+step create mkfiles
+step stat-tree du -s /bench/t
+step stat-tree-warm du -s /bench/t
+step chown chown -R 1:1 /bench/t
+step hardlinks cp -al /bench/t /bench/l
+step cp-r cp -R /bench/t /bench/c
+step grep-warm grep -r needle /bench/t
+if command -v speedtest1 > /dev/null; then step speedtest1 speedtest1 --size 20 /bench/db; fi
+rm -rf /bench
+'
+
+drop_caches() {
+	[ "$(id -u)" = 0 ] && { sync; echo 3 > /proc/sys/vm/drop_caches; }
+	return 0
+}
+
+case $mode in
+image | rootfs | overlay)
+	case $mode in
+	image) flags= ;;
+	rootfs) flags="--rootfs" ;;
+	overlay) flags="--rootfs"; target=$target:O ;;
+	esac
+	fsdir=${target%:O}
+	[ -d "$fsdir" ] || fsdir=${root:-.}
+	header
+	echo "# $mode $target, $files files, fs: $(df --output=fstype "$fsdir" | tail -1 | tr -d ' ')"
+	# shellcheck disable=SC2086
+	$velarx container run --rm --network none $flags "$target" \
+		env FILES="$files" sh -c "$inner"
+	if [ "$(id -u)" = 0 ]; then
+		# the start of a container with a cold cache, then the same with
+		# the read of the root: the difference is the cold read
+		for what in "true" "find /usr /lib /bin /etc -type f -exec cat {} + | wc -c"; do
+			drop_caches
+			a=$(now)
+			# shellcheck disable=SC2086
+			$velarx container run --rm --network none $flags "$target" \
+				sh -c "$what" > /dev/null 2>&1 || true
+			b=$(now)
+			echo "cold-run '$what' $(( (b - a) / 1000000 ))"
+		done
+	fi
+	;;
+copyup)
+	header
+	used() { df --output=used -B1M "$1" | tail -1 | tr -d ' '; }
+	[ -n "$root" ] || { echo "bench-fs: copyup needs -r ROOT, the --root of VELARX" >&2; exit 2; }
+	mkdir -p "$root"
+	if [ -n "$upper" ]; then
+		# only a store with no container: the link replaces `bundles`, and
+		# the end of the run puts an empty directory back
+		if [ -e "$root/bundles" ] && [ -n "$(ls -A "$root/bundles")" ]; then
+			echo "bench-fs: $root/bundles is not empty: -u needs a store with no container" >&2
+			exit 2
+		fi
+		mkdir -p "$upper"
+		rm -rf "$root/bundles"
+		ln -s "$upper" "$root/bundles"
+		trap 'rm -f "$root/bundles"; mkdir -p "$root/bundles"' EXIT
+	fi
+	name=bench-fs-$$
+	$velarx container run --name "$name" --network none "$target" \
+		sh -c "dd if=/dev/urandom of=/big bs=1M count=$mb 2>/dev/null"
+	$velarx image commit "$name" localhost/bench-fs-big > /dev/null 2>&1
+	$velarx container rm "$name" > /dev/null
+	echo "# store $(df --output=fstype "$root" | tail -1 | tr -d ' ') at $root, bundles on $(df --output=fstype "$root/bundles" | tail -1 | tr -d ' ') ($(readlink -f "$root/bundles"))"
+	sync
+	before=$(used "$root")
+	ubefore=$(used "$root/bundles")
+	a=$(now)
+	# the container is not removed: its upper holds the copy
+	$velarx container run --name "$name" --network none localhost/bench-fs-big \
+		sh -c "printf x | dd of=/big bs=1 count=1 conv=notrunc 2>/dev/null; sync"
+	b=$(now)
+	sync
+	echo "copyup-1-byte-of-${mb}MB $(( (b - a) / 1000000 )) ms (with the start of the container)"
+	echo "store-used-MB $(( $(used "$root") - before ))"
+	echo "bundles-used-MB $(( $(used "$root/bundles") - ubefore ))"
+	$velarx container rm "$name" > /dev/null
+	$velarx image rm localhost/bench-fs-big > /dev/null
+	;;
+*)
+	usage
+	exit 2
+	;;
+esac
