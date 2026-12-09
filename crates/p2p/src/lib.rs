@@ -37,6 +37,7 @@ pub mod overlay_router;
 pub mod overlay_service;
 mod pacer;
 pub mod peer_exchange;
+pub mod peers_service;
 pub mod probes;
 mod protocol;
 pub mod provider;

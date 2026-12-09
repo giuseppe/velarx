@@ -817,8 +817,8 @@ idle_timeout_secs = 30
 
 # Control socket of the service, which `velarx-p2p status` asks (default:
 # p2p.sock in the services directory of the engine).  The sockets of the
-# fetcher (p2p-fetcher.sock) and of the overlay network (p2p-network.sock)
-# are next to it.
+# fetcher (p2p-fetcher.sock), of the bootstrap peers (p2p-peers.sock) and of
+# the overlay network (p2p-network.sock) are next to it.
 # socket = "/run/velarx/services/p2p.sock"
 # Listen addresses (multiaddr format).  The default is the loopback address, so
 # that starting the service opens nothing to the network until this is edited:
@@ -828,7 +828,10 @@ idle_timeout_secs = 30
 # `quic_port`): UDP and TCP must be reachable between the nodes.
 listen_addresses = ["/ip4/127.0.0.1/tcp/4001"]
 # Bootstrap peer addresses: "/ip4/192.0.2.7/tcp/4001", or with the peer id
-# (".../p2p/12D3KooW...") to take only that node at the address
+# (".../p2p/12D3KooW...") to take only that node at the address.  More are
+# added while the service runs, and removed, with `org.velarx.Peers` on
+# p2p-peers.sock (AddPeer, RemovePeer: what discovers the nodes of a cluster);
+# they are dialed again like these, and forgotten when the service stops
 bootstrap_peers = []
 # The connections the node keeps up.  With fewer the bootstrap peers are dialed
 # again (a peer that is full refuses a node, one that is down comes back): the
@@ -848,8 +851,9 @@ bootstrap_retry_max_secs = 60
 # Always refused: an address that is not an IP address and a TCP port (a name
 # such as /dns4/...; an address in an address; port 0).  Private ranges are
 # allowed (10/8, 172.16/12, 192.168/16, fd00::/8: clusters live there).  The
-# bootstrap peers named above are exempt.  What was refused is counted by reason
-# in `velarx-p2p status` (lookups, dials_refused) and logged at debug level.
+# bootstrap peers named above are exempt (not those added with AddPeer).  What
+# was refused is counted by reason in `velarx-p2p status` (lookups,
+# dials_refused) and logged at debug level.
 # `dial_allow` lets networks through those refusals (a swarm of nodes on one
 # host needs 127.0.0.0/8).
 # dial_allow = ["127.0.0.0/8"]

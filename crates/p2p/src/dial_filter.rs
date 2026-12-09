@@ -280,7 +280,7 @@ pub fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
 /// IP address, a TCP port and at most the peer's id (`/p2p/ID`) is one,
 /// so that what is judged is what is dialed (libp2p's TCP transport reads
 /// the last IP address and port of an address, whatever comes before).
-fn tcp_target(addr: &Multiaddr) -> Result<(IpAddr, u16), Refusal> {
+pub(crate) fn tcp_target(addr: &Multiaddr) -> Result<(IpAddr, u16), Refusal> {
     let mut parts = addr.iter();
     let ip = match parts.next() {
         Some(Protocol::Ip4(ip)) => IpAddr::V4(ip),

@@ -231,6 +231,17 @@ velarx-p2p status
 The data goes over QUIC on the UDP port of the same number: open TCP and
 UDP 4001 between the nodes.
 
+What discovers the nodes of a cluster adds and removes bootstrap peers while
+the service runs, with `org.velarx.Peers` on `p2p-peers.sock` next to the
+control socket.  An added peer is dialed again like the others while the node
+has fewer than `min_peers` peers, is forgotten when the service stops, and is
+not exempt from the dial filter (`dial_allow`):
+
+```sh
+varlinkctl call unix:/run/velarx/services/p2p-peers.sock \
+    org.velarx.Peers.AddPeer '{"address": "/ip4/192.0.2.7/tcp/4001"}'
+```
+
 The sources are asked in the order written (the default is
 `["registry"]`): with `["p2p"]` alone the registry is never asked, and
 images are pulled by digest only, unless `names = ["p2p"]` says that the

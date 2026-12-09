@@ -9,9 +9,10 @@
 //! content and what may be announced come from the store service
 //! (`velarx_core::store_service`).  It is a fetcher (`org.velarx.Fetcher`, on
 //! its own socket) for the pulls.  Its commands (`velarx-p2p status`, ...)
-//! ask it on its control socket (a line of text, [`crate::control`]).
-//! The overlay network of the containers is another process
-//! ([`crate::overlay_service`]).
+//! ask it on its control socket (a line of text, [`crate::control`]); the
+//! bootstrap peers are added and removed on another (`org.velarx.Peers`,
+//! [`crate::peers_service`]).  The overlay network of the containers is
+//! another process ([`crate::overlay_service`]).
 
 use super::provider::{PeerSource, Policy};
 use super::staged::{Given, Staged};
@@ -478,6 +479,7 @@ pub fn start_store_service(
 pub struct Sockets {
     control: std::os::unix::net::UnixListener,
     fetcher: std::os::unix::net::UnixListener,
+    peers: std::os::unix::net::UnixListener,
     /// Their paths
     pub paths: Vec<PathBuf>,
 }
@@ -495,9 +497,12 @@ pub fn bind_sockets(config: &Config, settings: &Settings) -> anyhow::Result<Sock
     let control = bind(settings.control_socket(config))?;
     // And the socket on which the pulls ask for chunks
     let fetcher = bind(settings.fetcher_socket(config))?;
+    // And the one on which the bootstrap peers are added and removed
+    let peers = bind(settings.peers_socket(config))?;
     Ok(Sockets {
         control,
         fetcher,
+        peers,
         paths,
     })
 }
@@ -589,6 +594,7 @@ pub async fn run_with(
     let Sockets {
         control: listener,
         fetcher: fetcher_listener,
+        peers: peers_listener,
         ..
     } = sockets;
 
@@ -644,6 +650,12 @@ pub async fn run_with(
     let decisions = peer_source.decisions().clone();
     let _fetcher =
         velarx_content::serve_fetch::serve_in_thread(fetcher_listener, peer_source, limits)?;
+    let _peers = serve_on_thread(
+        peers_listener,
+        "p2p-peers",
+        limits,
+        crate::peers_service::Peers(Arc::clone(&node)),
+    )?;
 
     let svc = Arc::new(Service {
         node: Arc::clone(&node),
