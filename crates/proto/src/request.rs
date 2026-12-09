@@ -1139,20 +1139,52 @@ impl Ulimit {
 }
 
 impl DeviceMapping {
-    /// `HOST[:CONTAINER[:PERMISSIONS]]`, or a CDI device name.
-    pub fn parse(s: &str) -> Self {
+    /// `HOST[:CONTAINER][:PERMISSIONS]`, or a CDI device name, as podman's
+    /// `ParseDevice` reads it: the permissions are some of `r`, `w` and `m`
+    /// (each once); a second part is the permissions when it is some, else
+    /// it must be the absolute path in the container, and when it is the
+    /// permissions they are those of a third part too (the second wins); a
+    /// fourth part is refused.  The words of an error are podman's.
+    pub fn parse(s: &str) -> Result<Self, String> {
         // not a path: a CDI device, whose name may hold a `:`
         if !s.starts_with('/') {
-            return Self::cdi(s);
+            return Ok(Self::cdi(s));
         }
-        let parts: Vec<&str> = s.split(':').collect();
-        Self {
-            path_on_host: parts[0].to_string(),
-            path_in_container: parts.get(1).unwrap_or(&parts[0]).to_string(),
-            cgroup_permissions: parts.get(2).unwrap_or(&"rwm").to_string(),
+        let mode_ok = |m: &str| {
+            !m.is_empty()
+                && m.bytes()
+                    .enumerate()
+                    .all(|(i, c)| b"rwm".contains(&c) && !m.as_bytes()[..i].contains(&c))
+        };
+        let mut parts = s.split(':');
+        let host = parts.next().unwrap_or_default();
+        let (second, third, fourth) = (parts.next(), parts.next(), parts.next());
+        if fourth.is_some() {
+            return Err(format!("invalid device specification: {s}"));
+        }
+        let (mut container, mut mode) = (host, "rwm");
+        if let Some(m) = third {
+            if !mode_ok(m) {
+                return Err(format!("invalid device mode: {m}"));
+            }
+            mode = m;
+        }
+        if let Some(c) = second {
+            if mode_ok(c) {
+                mode = c;
+            } else if c.starts_with('/') {
+                container = c;
+            } else {
+                return Err(format!("invalid device mode: {c}"));
+            }
+        }
+        Ok(Self {
+            path_on_host: host.to_string(),
+            path_in_container: container.to_string(),
+            cgroup_permissions: mode.to_string(),
             uid: None,
             gid: None,
-        }
+        })
     }
 
     /// A CDI device (`vendor.com/class=name`): the name alone, where a path
@@ -1648,5 +1680,70 @@ mod namespace_tests {
         let back: CreateContainerRequest =
             serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back.nri, r.nri);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::DeviceMapping;
+
+    /// Every form, as podman's `ParseDevice` answers it (its error words
+    /// where it refuses).
+    #[test]
+    fn a_device_is_read_as_podman_reads_it() {
+        for (spec, want) in [
+            ("/dev/null", Ok(("/dev/null", "/dev/null", "rwm"))),
+            ("/dev/null:/dev/x", Ok(("/dev/null", "/dev/x", "rwm"))),
+            ("/dev/fuse:rw", Ok(("/dev/fuse", "/dev/fuse", "rw"))),
+            ("/dev/fuse:mrw", Ok(("/dev/fuse", "/dev/fuse", "mrw"))),
+            ("/dev/fuse:m", Ok(("/dev/fuse", "/dev/fuse", "m"))),
+            ("/dev/a:/dev/b:r", Ok(("/dev/a", "/dev/b", "r"))),
+            ("/dev/a:/dev/b:rwm", Ok(("/dev/a", "/dev/b", "rwm"))),
+            // a directory as the source, and as the destination
+            (
+                "/dev/bus/usb:/dev/usb",
+                Ok(("/dev/bus/usb", "/dev/usb", "rwm")),
+            ),
+            (
+                "/dev/dri/:/dev/dri/:rw",
+                Ok(("/dev/dri/", "/dev/dri/", "rw")),
+            ),
+            // a mode in the middle wins over the third part
+            ("/dev/a:r:w", Ok(("/dev/a", "/dev/a", "r"))),
+            ("/dev/a:r:rw", Ok(("/dev/a", "/dev/a", "r"))),
+            // a destination is a path, and a mode is some of r, w, m once each
+            ("/dev/a:b", Err("invalid device mode: b")),
+            ("/dev/a:b:r", Err("invalid device mode: b")),
+            ("/dev/a:", Err("invalid device mode: ")),
+            ("/dev/a:rr", Err("invalid device mode: rr")),
+            ("/dev/a:x", Err("invalid device mode: x")),
+            ("/dev/a:rwmr", Err("invalid device mode: rwmr")),
+            ("/dev/a:/dev/b:", Err("invalid device mode: ")),
+            ("/dev/a:/dev/b:rr", Err("invalid device mode: rr")),
+            ("/dev/a:/dev/b:x", Err("invalid device mode: x")),
+            ("/dev/a::r", Err("invalid device mode: ")),
+            (
+                "/dev/a:/dev/b:r:x",
+                Err("invalid device specification: /dev/a:/dev/b:r:x"),
+            ),
+            (
+                "/dev/a:/dev/b:rwm:",
+                Err("invalid device specification: /dev/a:/dev/b:rwm:"),
+            ),
+        ] {
+            let got = DeviceMapping::parse(spec)
+                .map(|d| (d.path_on_host, d.path_in_container, d.cgroup_permissions));
+            let want = want
+                .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+                .map_err(str::to_string);
+            assert_eq!(got, want, "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_cdi_device_is_its_name() {
+        let d = DeviceMapping::parse("vendor.com/class=a:b").unwrap();
+        assert_eq!(d.path_on_host, "vendor.com/class=a:b");
+        assert_eq!(d.path_in_container, "");
     }
 }

@@ -263,6 +263,72 @@ fn every_short_size() {
     }
 }
 
+/// The decimal reader refuses a text for the reason the binary one does,
+/// is the binary one where the unit is one byte, and reads a unit as the
+/// exponent of ten it stands for (`5m` is `5e6`, the same arithmetic).
+#[test]
+fn every_short_decimal_size() {
+    for s in strings("019.e-+ kbiG", 5)
+        .into_iter()
+        .chain(strings("19.mgtpPKi B", 5))
+    {
+        let (bin, dec) = (parse_size(s.as_bytes()), parse_size_decimal(s.as_bytes()));
+        for (a, b) in [(bin, dec), (dec, bin)] {
+            if let Err(e @ (SizeError::Number(_) | SizeError::Suffix(_))) = a {
+                assert_eq!(b, Err(e), "{s:?}");
+            }
+        }
+        if let Ok(n) = dec {
+            assert!((0..i64::MAX).contains(&n), "{s:?}");
+        }
+    }
+    for num in strings("19.", 5) {
+        for (unit, exp) in [
+            ("b", 0),
+            ("k", 3),
+            ("KB", 3),
+            ("MiB", 6),
+            ("g", 9),
+            ("t", 12),
+            ("P", 15),
+        ] {
+            let want = parse_size_decimal(format!("{num}e{exp}").as_bytes());
+            let got = parse_size_decimal(format!("{num}{unit}").as_bytes());
+            match want {
+                Ok(_) | Err(SizeError::Invalid) => assert_eq!(got, want, "{num}{unit}"),
+                // (the text with the exponent is a number that is not one)
+                Err(_) => assert!(got.is_err(), "{num}{unit}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn decimal_sizes_at_the_edges() {
+    for (s, want) in [
+        ("512", Ok(512)),
+        ("10m", Ok(10_000_000)),
+        ("10M", Ok(10_000_000)),
+        ("1 KB", Ok(1000)),
+        ("2gib", Ok(2_000_000_000)),
+        ("7.069m", Ok(7_069_000)),
+        ("1.5g", Ok(1_500_000_000)),
+        ("1.085m", Ok(1_085_000)),
+        ("1p", Ok(1_000_000_000_000_000)),
+        ("9223372036854775806", Ok(i64::MAX - 1)),
+        ("9223p", Ok(9_223_000_000_000_000_000)),
+        ("9224p", Err(SizeError::Invalid)),
+        ("99999999999999999999t", Err(SizeError::Invalid)),
+        ("-1k", Err(SizeError::Invalid)),
+        ("-0k", Ok(0)),
+        ("", Err(SizeError::Invalid)),
+        ("5x", Err(SizeError::Suffix(1))),
+        ("1.2.3m", Err(SizeError::Number(5))),
+    ] {
+        assert_eq!(parse_size_decimal(s.as_bytes()), want, "{s:?}");
+    }
+}
+
 /// Sizes as podman writes them, and the numbers go-units' float cannot
 /// hold, and the exponent that is a million.
 #[test]

@@ -4,61 +4,15 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// A size with an optional suffix: `4096`, `10k`, `10m`, `1g` (also `kb`,
-/// `mb`, `gb`, `kib`, `mib`, `gib`; powers of 1024).
-pub fn parse_size(s: &str) -> Option<u64> {
-    let s = s.trim().to_ascii_lowercase();
-    let digits = s
-        .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b'.')
-        .count();
-    let mult: u64 = match s[digits..].trim() {
-        "" | "b" => 1,
-        "k" | "kb" | "kib" => 1 << 10,
-        "m" | "mb" | "mib" => 1 << 20,
-        "g" | "gb" | "gib" => 1 << 30,
-        _ => return None,
-    };
-    let num = &s[..digits];
-    if num.contains('.') {
-        // a fraction, as podman's (go-units) take it: 1.5m
-        let f: f64 = num
-            .parse()
-            .ok()
-            .filter(|f: &f64| f.is_finite() && *f >= 0.0)?;
-        let v = f * mult as f64;
-        return (v < u64::MAX as f64).then_some(v as u64);
-    }
-    num.parse::<u64>().ok()?.checked_mul(mult)
-}
-
-/// The size of the log option `max-size` as podman reads it (go-units
-/// `FromHumanSize`): a number, decimals allowed, and an optional unit
-/// (`k`, `m`, `g`, `t`, `p`, with an optional `i` and `b`) in powers of 1000.
-pub fn log_opt_size(v: &str) -> Option<u64> {
-    let t = v.trim().to_ascii_lowercase();
-    let digits = t
-        .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(t.len());
-    let (num, unit) = t.split_at(digits);
-    if num.is_empty() || num.starts_with('.') || num.ends_with('.') || num.matches('.').count() > 1
-    {
-        return None;
-    }
-    let unit = unit.strip_prefix(' ').unwrap_or(unit);
-    let unit = unit.strip_suffix('b').unwrap_or(unit);
-    let unit = unit.strip_suffix('i').unwrap_or(unit);
-    let power = match unit {
-        "" => 0,
-        "k" => 1,
-        "m" => 2,
-        "g" => 3,
-        "t" => 4,
-        "p" => 5,
-        _ => return None,
-    };
-    let bytes = num.parse::<f64>().ok()? * 1000f64.powi(power);
-    (bytes.is_finite() && bytes < u64::MAX as f64).then_some(bytes as u64)
+/// A size of the log: `--log-opt max-size` and `global-size-max`, the
+/// `[containers]` defaults of both and `[server] events_logfile_max_size`.
+/// Podman reads them with go-units `FromHumanSize`: a number, decimals
+/// allowed, and an optional unit (`k`, `m`, `g`, `t`, `p`, with an optional
+/// `i` and `b`) in powers of 1000, so `10m` is 10000000 bytes (the sizes of
+/// flags such as `--memory` are in powers of 1024, `velarx_proto::size`).
+pub fn log_size(s: &str) -> Option<u64> {
+    let n = velarx_limit_core::parse_size_decimal(s.trim().as_bytes()).ok()?;
+    u64::try_from(n).ok()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,37 +183,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_size_of_a_log_option_is_in_powers_of_1000() {
-        assert_eq!(log_opt_size("7.069m"), Some(7_069_000));
-        assert_eq!(log_opt_size("10"), Some(10));
-        assert_eq!(log_opt_size("1 KB"), Some(1000));
-        assert_eq!(log_opt_size("2gib"), Some(2_000_000_000));
-        assert_eq!(log_opt_size("1.2.3m"), None);
-        assert_eq!(log_opt_size("5x"), None);
-        assert_eq!(log_opt_size(""), None);
-    }
-
-    #[test]
-    fn sizes() {
-        assert_eq!(parse_size("4096"), Some(4096));
-        assert_eq!(parse_size("10k"), Some(10 * 1024));
-        assert_eq!(parse_size("10KB"), Some(10 * 1024));
-        assert_eq!(parse_size(" 2m "), Some(2 << 20));
-        assert_eq!(parse_size("1g"), Some(1 << 30));
-        assert_eq!(parse_size("1.5m"), Some(3 << 19));
-        assert_eq!(parse_size("1.085m"), Some(1_137_704));
-        assert_eq!(parse_size("1.2.3m"), None);
-        assert_eq!(parse_size(".m"), None);
-        assert_eq!(parse_size("0"), Some(0));
+    fn a_log_size_is_in_powers_of_1000() {
+        assert_eq!(log_size("7.069m"), Some(7_069_000));
+        assert_eq!(log_size("10"), Some(10));
+        assert_eq!(log_size("10m"), Some(10_000_000));
+        assert_eq!(log_size("1 KB"), Some(1000));
+        assert_eq!(log_size("2gib"), Some(2_000_000_000));
+        assert_eq!(log_size(" 2m "), Some(2_000_000));
+        assert_eq!(log_size("0"), Some(0));
         for bad in [
             "",
             "m",
+            ".m",
             "1x",
             "-1",
+            "1.2.3m",
             "99999999999999999999",
             "18446744073709551615g",
         ] {
-            assert_eq!(parse_size(bad), None, "{bad}");
+            assert_eq!(log_size(bad), None, "{bad}");
         }
     }
 
@@ -274,7 +216,8 @@ mod tests {
         assert_eq!(c.log_max_files, 1);
         let c: ContainersConfig =
             toml::from_str("log_max_size = \"10m\"\nlog_max_files = 3").unwrap();
-        assert_eq!(parse_size(&c.log_max_size), Some(10 << 20));
+        // the default of `--log-opt max-size=10m`, which is decimal
+        assert_eq!(log_size(&c.log_max_size), Some(10_000_000));
         assert_eq!(c.log_max_files, 3);
         assert!(!c.log_compress);
         let c: ContainersConfig = toml::from_str("log_compress = true").unwrap();

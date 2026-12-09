@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{Mode, OFlags};
 pub use velarx_proto::time::Toward;
-use velarx_proto::time::{format_rfc3339, parse_input_time, Fraction};
+use velarx_proto::time::{format_rfc3339, parse_input_time, parse_rfc3339, Fraction};
 
 /// The longest content of one record: a longer line is split in partial
 /// records.
@@ -86,8 +86,6 @@ pub fn format_local_rfc3339_ns(ns: i64) -> String {
         off % 3600 / 60
     )
 }
-
-pub use velarx_proto::time::parse_rfc3339 as parse_rfc3339_ns;
 
 /// The time of `--since` (a duration is how long ago) or `--until` (how
 /// long from now, as podman's) of the logs: podman's `ParseInputTime`, and
@@ -555,7 +553,7 @@ pub struct Record {
 /// Parse a line of a log (without its newline).
 pub fn parse_record(line: &[u8]) -> Option<Record> {
     let sp1 = line.iter().position(|&c| c == b' ')?;
-    let ts_ns = parse_rfc3339_ns(std::str::from_utf8(&line[..sp1]).ok()?)?;
+    let ts_ns = parse_rfc3339(std::str::from_utf8(&line[..sp1]).ok()?)?;
     let rest = &line[sp1 + 1..];
     let sp2 = rest.iter().position(|&c| c == b' ')?;
     let stream = match &rest[..sp2] {
@@ -1088,21 +1086,21 @@ mod tests {
             4_102_444_800_000_000_000,
         ] {
             let s = format_rfc3339_ns(ns);
-            assert_eq!(parse_rfc3339_ns(&s), Some(ns), "{s}");
+            assert_eq!(parse_rfc3339(&s), Some(ns), "{s}");
         }
         assert_eq!(format_rfc3339_ns(0), "1970-01-01T00:00:00.000000000Z");
         for ns in [0i64, 1_760_106_000_123_456_789, 4_102_444_800_000_000_001] {
             let s = format_local_rfc3339_ns(ns);
-            assert_eq!(parse_rfc3339_ns(&s), Some(ns), "{s}");
+            assert_eq!(parse_rfc3339(&s), Some(ns), "{s}");
             assert!(matches!(s.as_bytes()[29], b'+' | b'-'), "{s}");
         }
         assert_eq!(
-            parse_rfc3339_ns("2026-10-10T16:36:53+02:00"),
-            parse_rfc3339_ns("2026-10-10T14:36:53Z")
+            parse_rfc3339("2026-10-10T16:36:53+02:00"),
+            parse_rfc3339("2026-10-10T14:36:53Z")
         );
         assert_eq!(
-            parse_rfc3339_ns("2026-10-10T14:36:53.5Z"),
-            parse_rfc3339_ns("2026-10-10T14:36:53.500000000Z")
+            parse_rfc3339("2026-10-10T14:36:53.5Z"),
+            parse_rfc3339("2026-10-10T14:36:53.500000000Z")
         );
         for bad in [
             "",
@@ -1111,7 +1109,7 @@ mod tests {
             "2026-10-10T14:36:53",
             "2026-10-10T14:36:53.Z",
         ] {
-            assert_eq!(parse_rfc3339_ns(bad), None, "{bad}");
+            assert_eq!(parse_rfc3339(bad), None, "{bad}");
         }
     }
 
@@ -1159,7 +1157,7 @@ mod tests {
         );
         assert_eq!(
             parse_log_time("2026-01-01T00:00:00Z", now, Toward::Past),
-            parse_rfc3339_ns("2026-01-01T00:00:00Z")
+            parse_rfc3339("2026-01-01T00:00:00Z")
         );
         assert_eq!(
             parse_log_time("0.1s", now, Toward::Past),
@@ -1179,30 +1177,30 @@ mod tests {
         );
         assert_eq!(
             parse_log_time("2026-10-12T00:46:56,644543720+02:00", now, Toward::Past),
-            parse_rfc3339_ns("2026-10-12T00:46:56.644543720+02:00")
+            parse_rfc3339("2026-10-12T00:46:56.644543720+02:00")
         );
-        assert!(parse_rfc3339_ns("2026-10-12T00:46:56.644543720+02:00").is_some());
+        assert!(parse_rfc3339("2026-10-12T00:46:56.644543720+02:00").is_some());
         // podman's other forms: no zone is UTC, a date alone is its midnight
-        let utc = parse_rfc3339_ns("2026-11-01T10:00:00Z");
+        let utc = parse_rfc3339("2026-11-01T10:00:00Z");
         assert_eq!(
             parse_log_time("2026-11-01T10:00:00", now, Toward::Past),
             utc
         );
         assert_eq!(
             parse_log_time("2026-11-01T10:00:00.5", now, Toward::Past),
-            parse_rfc3339_ns("2026-11-01T10:00:00.5Z")
+            parse_rfc3339("2026-11-01T10:00:00.5Z")
         );
         assert_eq!(
             parse_log_time("2026-11-01", now, Toward::Past),
-            parse_rfc3339_ns("2026-11-01T00:00:00Z")
+            parse_rfc3339("2026-11-01T00:00:00Z")
         );
         assert_eq!(
             parse_log_time("2026-11-01Z", now, Toward::Past),
-            parse_rfc3339_ns("2026-11-01T00:00:00Z")
+            parse_rfc3339("2026-11-01T00:00:00Z")
         );
         assert_eq!(
             parse_log_time("2026-11-01+01:00", now, Toward::Past),
-            parse_rfc3339_ns("2026-11-01T00:00:00+01:00")
+            parse_rfc3339("2026-11-01T00:00:00+01:00")
         );
         for bad in [
             "2026-11-01T",
@@ -1446,8 +1444,8 @@ mod tests {
         )
         .unwrap();
         let opts = ReadOptions {
-            since_ns: parse_rfc3339_ns("2026-01-01T00:00:02Z"),
-            until_ns: parse_rfc3339_ns("2026-01-01T00:00:02Z"),
+            since_ns: parse_rfc3339("2026-01-01T00:00:02Z"),
+            until_ns: parse_rfc3339("2026-01-01T00:00:02Z"),
             ..Default::default()
         };
         let got: Vec<String> = records(&path, &opts).into_iter().map(|r| r.2).collect();

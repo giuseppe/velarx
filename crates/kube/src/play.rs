@@ -703,14 +703,11 @@ fn refuse(v: &Value, what: &str, table: Refused) -> Result<(), String> {
 }
 
 fn default_pull_policy(image: &str) -> &'static str {
-    let last = image.rsplit('/').next().unwrap_or(image);
-    if image.contains('@') {
-        "IfNotPresent"
-    } else {
-        match last.rsplit_once(':') {
-            Some((_, "latest")) | None => "Always",
-            Some(_) => "IfNotPresent",
-        }
+    let parts = velarx_base::reference::split(image);
+    match (parts.digest, parts.tag) {
+        (Some(_), _) => "IfNotPresent",
+        (None, Some("latest") | None) => "Always",
+        (None, Some(_)) => "IfNotPresent",
     }
 }
 

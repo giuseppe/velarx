@@ -5,9 +5,8 @@
 /// go-units' `RAMInBytes`, the size grammar of podman's flags (memory, device
 /// rates, shm size): a decimal number, an optional space, an optional unit
 /// `b`, `k`, `m`, `g`, `t` or `p` (any case, with an optional `i` and `b`) in
-/// powers of 1024.  `Err` is Go's message for what it refuses.  (The size
-/// options of `containers.conf` and of the log driver have grammars of their
-/// own: `velarx_config::{parse_size, log_opt_size}`.)
+/// powers of 1024.  `Err` is Go's message for what it refuses.  (The sizes of
+/// the logs are read in powers of 1000, `velarx_config::log_size`.)
 pub fn ram_in_bytes(size: &str) -> Result<i64, String> {
     use velarx_limit_core::{parse_size, SizeError};
     parse_size(size.as_bytes()).map_err(|e| match e {

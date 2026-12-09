@@ -927,11 +927,11 @@ fn image_rows(
             tags.push("<none>:<none>".into());
         }
         for t in tags {
-            // the tag is after the last colon that is not in a port
-            let (repo, tag) = match t.rsplit_once(':') {
-                Some((r, tg)) if !tg.contains('/') => (r.to_string(), tg.to_string()),
-                _ => (t.clone(), "latest".to_string()),
-            };
+            let parts = velarx_base::reference::split(&t);
+            let (repo, tag) = (
+                parts.repository.to_string(),
+                parts.tag.unwrap_or("latest").to_string(),
+            );
             let mut v = img.as_object().cloned().unwrap_or_default();
             // podman sends it only when it is (an additional image store)
             v.entry("ReadOnly").or_insert(json!(false));

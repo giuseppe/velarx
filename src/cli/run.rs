@@ -677,12 +677,6 @@ fn throttles(
         .collect()
 }
 
-/// Parse device mapping string (e.g., "/dev/sda:/dev/sda:rwm", or a CDI
-/// device, "vendor.com/class=name")
-pub fn parse_device(s: &str) -> velarx_wire::request::DeviceMapping {
-    velarx_wire::request::DeviceMapping::parse(s)
-}
-
 /// Parse key=value string into tuple
 pub fn parse_key_value(s: &str) -> (String, String) {
     if let Some((k, v)) = s.split_once('=') {
@@ -997,8 +991,9 @@ pub fn run_container(
         .iter()
         .cloned()
         .chain(args.gpus.iter().map(|g| format!("nvidia.com/gpu={g}")))
-        .map(|d| parse_device(&d))
-        .collect();
+        .map(|d| velarx_wire::request::DeviceMapping::parse(&d))
+        .collect::<Result<_, _>>()
+        .map_err(|e: String| anyhow::anyhow!(e))?;
 
     let security_opts = security_opts(args.security_opt)?;
 

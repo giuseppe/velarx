@@ -163,7 +163,7 @@ impl Follow {
             let Some(l) = lines.push(entry) else {
                 return true;
             };
-            if let (Some(u), Some(t)) = (until, logfmt::parse_rfc3339_ns(&l.timestamp)) {
+            if let (Some(u), Some(t)) = (until, velarx_proto::time::parse_rfc3339(&l.timestamp)) {
                 if t > u {
                     return false;
                 }

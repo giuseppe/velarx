@@ -1068,11 +1068,7 @@ pub fn pushed_by_digest_name(target: &str, digest: &str) -> Option<String> {
     if target.contains('@') {
         return None;
     }
-    let slash = target.rfind('/').map_or(0, |i| i + 1);
-    let repo = match target[slash..].rfind(':') {
-        Some(i) => &target[..slash + i],
-        None => target,
-    };
+    let repo = velarx_base::reference::split(target).repository;
     Some(format!("{repo}@{digest}"))
 }
 

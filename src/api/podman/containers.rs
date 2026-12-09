@@ -58,22 +58,16 @@ fn resolved_name(name: &str, names: &[String]) -> String {
     if name.contains('@') || names.is_empty() {
         return name.to_string();
     }
-    let slash = name.rfind('/').map_or(0, |i| i + 1);
-    let (repo, tag) = match name[slash..].find(':') {
-        Some(i) => (&name[..slash + i], &name[slash + i + 1..]),
-        None => (name, "latest"),
-    };
+    let asked = velarx_base::reference::split(name);
+    let tag = asked.tag.unwrap_or("latest");
     names
         .iter()
         .find(|n| {
-            let ns = n.rfind('/').map_or(0, |i| i + 1);
-            let Some((nrepo, ntag)) = n[ns..].find(':').map(|i| (&n[..ns + i], &n[ns + i + 1..]))
-            else {
-                return false;
-            };
-            ntag == tag
-                && nrepo
-                    .strip_suffix(repo)
+            let have = velarx_base::reference::split(n);
+            have.tag == Some(tag)
+                && have
+                    .repository
+                    .strip_suffix(asked.repository)
                     .is_some_and(|rest| rest.is_empty() || rest.ends_with('/'))
         })
         .cloned()

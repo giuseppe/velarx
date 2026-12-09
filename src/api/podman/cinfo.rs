@@ -730,7 +730,7 @@ fn host_of(info: &Info) -> typed::HostSettings {
         log_max_size: cfg
             .log_opts
             .get("max-size")
-            .and_then(|v| velarx_config::log_opt_size(v))
+            .and_then(|v| velarx_config::log_size(v))
             .map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX)),
         restart_policy: restart.map(|p| p.name.clone()).unwrap_or_default(),
         restart_retries: restart.map_or(0, |p| i64::from(p.maximum_retry_count)),

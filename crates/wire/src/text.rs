@@ -67,7 +67,7 @@ impl RunText {
                 .devices
                 .iter()
                 .map(|d| DeviceMapping::parse(d))
-                .collect(),
+                .collect::<Result<_, _>>()?,
             shm_size: self.shm_size,
             ..self.more.clone()
         };

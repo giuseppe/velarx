@@ -24,6 +24,7 @@ engine = ["dep:velarx-storage"]
 
 [dependencies]
 velarx-base = { path = "../base" }
+velarx-limit-core = { path = "../limit-core" }
 velarx-types = { path = "../types", default-features = false }
 velarx-storage = { path = "../storage", optional = true }
 serde = { workspace = true, features = ["derive"] }

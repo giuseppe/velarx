@@ -104,7 +104,7 @@ line3" "$out"
     sh_ container wait rot3 > /dev/null
     id=$(sh_ container inspect rot3 | sed -n 's/.*"id": "\([0-9a-f]*\)".*/\1/p' | head -1)
     total=$(cat "$XDG_DATA_HOME/velarx/logs/$id"/container.log* | wc -c)
-    test "$total" -le 5120
+    test "$total" -le 5000
     check "the global limit is honoured ($total bytes)" 0 $?
     sh_ container rm rot3 > /dev/null
 }

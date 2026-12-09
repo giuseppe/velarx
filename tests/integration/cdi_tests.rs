@@ -175,13 +175,13 @@ fn the_specs_are_read_again_at_each_use() {
 
 #[test]
 fn a_device_on_the_command_line_is_a_cdi_device_unless_it_is_a_path() {
-    use velarx::cli::run::parse_device;
-    let d = parse_device("vendor.com/class=a:b");
+    use velarx_wire::request::DeviceMapping;
+    let d = DeviceMapping::parse("vendor.com/class=a:b").unwrap();
     assert_eq!(
         (d.path_on_host.as_str(), d.path_in_container.as_str()),
         ("vendor.com/class=a:b", "")
     );
-    let d = parse_device("/dev/fuse:/dev/f:r");
+    let d = DeviceMapping::parse("/dev/fuse:/dev/f:r").unwrap();
     assert_eq!(
         (
             d.path_on_host.as_str(),

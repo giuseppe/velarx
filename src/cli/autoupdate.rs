@@ -297,14 +297,6 @@ pub fn print(rows: &[Row], format: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `repo:tag` of an image name (the tag is `latest` without one).
-fn split_name(name: &str) -> (&str, &str) {
-    match name.rsplit_once(':') {
-        Some((repo, tag)) if !tag.contains('/') => (repo, tag),
-        _ => (name, "latest"),
-    }
-}
-
 /// The daemon and `systemctl`.
 struct System<'a> {
     client: &'a EngineClient,
@@ -377,7 +369,7 @@ impl Updater for System<'_> {
     }
 
     fn tag(&self, image_id: &str, name: &str) -> Result<(), String> {
-        let (repo, tag) = split_name(name);
+        let (repo, tag) = crate::client::split_tag(name);
         self.client
             .tag_image(image_id, &format!("{repo}:{tag}"))
             .map_err(|e| e.to_string())
@@ -616,19 +608,6 @@ mod tests {
         }
         assert!(valid_unit_name("app@1.service"));
         assert!(valid_unit_name("container-a\\x2db.service"));
-    }
-
-    #[test]
-    fn image_names() {
-        assert_eq!(
-            split_name("localhost:5000/app:1"),
-            ("localhost:5000/app", "1")
-        );
-        assert_eq!(
-            split_name("localhost:5000/app"),
-            ("localhost:5000/app", "latest")
-        );
-        assert_eq!(split_name("app"), ("app", "latest"));
     }
 
     #[test]

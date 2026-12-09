@@ -55,10 +55,10 @@ pub(crate) async fn untag_of(state: &AppState, name: &str, names: &[String]) -> 
         let shown = match n.split_once('@') {
             Some((repository, digest)) => super::display_digest_name(repository, digest),
             None => {
-                let (repository, tag) = n.rsplit_once(':').unwrap_or((n.as_str(), "latest"));
+                let parts = velarx_base::reference::split(&n);
                 display_name(&ImageTag {
-                    repository: repository.to_string(),
-                    tag: tag.to_string(),
+                    repository: parts.repository.to_string(),
+                    tag: parts.tag.unwrap_or("latest").to_string(),
                     image_id: String::new(),
                 })
             }

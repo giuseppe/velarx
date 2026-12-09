@@ -434,11 +434,7 @@ fn pull_all_tags(cmd: ImageCommands, inv: &Invocation<'_>) -> anyhow::Result<()>
     if image.contains('@') {
         anyhow::bail!("tag can't be used with --all-tags/-a");
     }
-    // (a colon after the last slash is a tag, else a port)
-    let repo = match image.rsplit_once(':') {
-        Some((repo, tag)) if !tag.contains('/') => repo,
-        _ => image.as_str(),
-    };
+    let repo = velarx_base::reference::split(image).repository;
     let tags = {
         let client = get_client(inv)?;
         let access = registry_access(&client, access, repo, false)?;

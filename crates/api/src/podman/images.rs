@@ -877,14 +877,8 @@ async fn push(call: Call) -> ApiResult {
                     // podman's lookup before the push: its error document,
                     // of the image of the tag asked (NAME:TAG)
                     let named = match tag.as_deref() {
-                        Some(t) if !image.contains('@') => {
-                            let slash = image.rfind('/').map_or(0, |i| i + 1);
-                            let repo = image[slash..]
-                                .rfind(':')
-                                .map_or(&image[..], |c| &image[..slash + c]);
-                            format!("{repo}:{t}")
-                        }
-                        _ => image.clone(),
+                        Some(t) => velarx_base::reference::retag(&image, t),
+                        None => image.clone(),
                     };
                     e.message = format!("failed to find image {named}: {named}: image not known");
                     return Err(e.with_cause("image not known"));

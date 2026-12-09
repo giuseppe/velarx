@@ -294,10 +294,8 @@ fn list(client: &EngineClient, out: &ListOutput) -> anyhow::Result<()> {
         .flatten()
         .map(|a| {
             let name = a["Name"].as_str().unwrap_or_default();
-            let (repo, tag) = match name.rsplit_once(':') {
-                Some((r, t)) if !t.contains('/') => (r, t),
-                _ => (name, ""),
-            };
+            let parts = velarx_base::reference::split(name);
+            let (repo, tag) = (parts.repository, parts.tag.unwrap_or_default());
             let digest = a["Digest"].as_str().unwrap_or_default();
             let hex = velarx_shape::without_algorithm(digest);
             let size: u64 = a["Manifest"]["layers"]

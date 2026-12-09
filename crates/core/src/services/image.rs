@@ -20,11 +20,7 @@ use velarx_types::{
 /// Whether the repository of `reference` (not its registry, tag or digest)
 /// has a capital letter, which no repository name may.
 fn repository_has_capitals(reference: &str) -> bool {
-    let name = reference.split('@').next().unwrap_or("");
-    let name = match name.rsplit_once(':') {
-        Some((n, tag)) if !tag.contains('/') => n,
-        _ => name,
-    };
+    let name = velarx_base::reference::split(reference).repository;
     let path = match name.split_once('/') {
         Some((first, rest)) if velarx_base::reference::is_registry_domain(first) => rest,
         _ => name,
@@ -1029,11 +1025,7 @@ impl ImageService {
             if let Ok(image) = self.db.get_image_by_digest(d).await {
                 let tags = self.db.get_tags_for_image(&image.id).await?;
                 let name = parsed.name();
-                let short = reference.split('@').next().unwrap_or("");
-                let short = short
-                    .rsplit_once(':')
-                    .filter(|(_, t)| !t.contains('/'))
-                    .map_or(short, |(n, _)| n);
+                let short = velarx_base::reference::split(reference).repository;
                 // (named: by a tag, which `tags` has, or by a digest name,
                 // the digest of an index pulled by that name: its manifest
                 // has the name of the index)
@@ -1961,14 +1953,11 @@ fn without_registry(reference: &str) -> bool {
 /// The repository and the tag (`latest` by default) of a short name: a
 /// reference without a registry and without a digest.
 fn short_name_and_tag(reference: &str) -> Option<(&str, &str)> {
-    if reference.contains('@') {
+    let parts = velarx_base::reference::split(reference);
+    if parts.digest.is_some() {
         return None;
     }
-    let component = reference.rfind('/').map_or(0, |i| i + 1);
-    let (name, tag) = match reference[component..].find(':') {
-        Some(i) => (&reference[..component + i], &reference[component + i + 1..]),
-        None => (reference, "latest"),
-    };
+    let (name, tag) = (parts.repository, parts.tag.unwrap_or("latest"));
     let qualified = name
         .split_once('/')
         .is_some_and(|(first, _)| velarx_base::reference::is_registry_domain(first));

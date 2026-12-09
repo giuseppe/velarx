@@ -1013,11 +1013,7 @@ fn image_spec(name: &str) -> Option<cri::ImageSpec> {
 /// one), else its repository at the digest of its manifest, as containerd
 /// and CRI-O give it, else (an image with no name or no digest) its ID.
 pub fn image_ref_of(c: &ContainerRecord) -> String {
-    // (the tag is after the last `/`: a port of the registry is not one)
-    let repository = |name: &str| match name.rfind(':') {
-        Some(i) if !name[i..].contains('/') => name[..i].to_string(),
-        _ => name.to_string(),
-    };
+    let repository = |name: &str| velarx_base::reference::split(name).repository.to_string();
     match c.image.split_once('@') {
         Some((name, digest)) => format!("{}@{digest}", repository(name)),
         None if c.image_digest.is_empty() || c.image.is_empty() || c.image == c.image_id => {
@@ -1579,8 +1575,9 @@ pub enum Lookup {
 /// of it.
 pub fn artifact_lookup(all: &[ArtifactRecord], want: &str) -> Lookup {
     // (`repository:tag@digest` is of the repository, as Docker's tools write it)
-    let (repository, key) = match want.rsplit_once('@') {
-        Some((r, d)) => (Some(repository_of(r)), d),
+    let parts = velarx_base::reference::split(want);
+    let (repository, key) = match parts.digest {
+        Some(d) => (Some(parts.repository), d),
         None => (None, want),
     };
     let names_of = |digest: &str| -> Vec<ArtifactRecord> {
@@ -1628,10 +1625,7 @@ pub fn artifact_lookup(all: &[ArtifactRecord], want: &str) -> Lookup {
 
 /// `registry/repository` of a name `registry/repository:tag`.
 fn repository_of(name: &str) -> &str {
-    match name.rsplit_once(':') {
-        Some((repository, tag)) if !tag.contains('/') => repository,
-        _ => name,
-    }
+    velarx_base::reference::split(name).repository
 }
 
 /// The images of the CRI that `artifacts` are: those of one digest are one.

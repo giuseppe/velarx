@@ -812,7 +812,7 @@ fn read_journal_lane(
         tail: read.tail,
     };
     let mut give = |l: logfmt::JournalLine| {
-        let ts = logfmt::parse_rfc3339_ns(&l.timestamp);
+        let ts = velarx_proto::time::parse_rfc3339(&l.timestamp);
         let stream = if l.stderr {
             Stream::Stderr
         } else {

@@ -209,12 +209,43 @@ pub fn filter_map(filter: &[String]) -> std::collections::BTreeMap<String, Vec<S
 }
 
 /// The repository and the tag of an image name (`latest` when it has
-/// none; a port of the registry is no tag).
+/// none; a port of the registry is no tag).  A name with a digest is not
+/// split, and has no tag: the engine names it as it was given when it
+/// refuses it.
 pub fn split_tag(name: &str) -> (&str, &str) {
-    let slash = name.rfind('/').map_or(0, |i| i + 1);
-    match name[slash..].rfind(':') {
-        Some(c) => (&name[..slash + c], &name[slash + c + 1..]),
-        None => (name, "latest"),
+    let parts = velarx_base::reference::split(name);
+    match parts.digest {
+        Some(_) => (name, ""),
+        None => (parts.repository, parts.tag.unwrap_or("latest")),
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::split_tag;
+
+    #[test]
+    fn a_name_is_a_repository_and_a_tag() {
+        let d = "sha256:abababababababababababababababababababababababababababababababab";
+        for (name, want) in [
+            ("alpine", ("alpine", "latest")),
+            ("alpine:3", ("alpine", "3")),
+            ("host:5000/repo", ("host:5000/repo", "latest")),
+            ("host:5000/repo:tag", ("host:5000/repo", "tag")),
+            ("localhost/a/b:1", ("localhost/a/b", "1")),
+            ("Alpine:Latest", ("Alpine", "Latest")),
+            ("", ("", "latest")),
+        ] {
+            assert_eq!(split_tag(name), want, "{name}");
+        }
+        // a name with a digest is not split (the engine names it as given)
+        for name in [
+            format!("repo@{d}"),
+            format!("repo:tag@{d}"),
+            format!("host:5000/repo:tag@{d}"),
+        ] {
+            assert_eq!(split_tag(&name), (name.as_str(), ""), "{name}");
+        }
     }
 }
 

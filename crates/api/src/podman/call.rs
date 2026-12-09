@@ -347,23 +347,9 @@ impl Call {
     }
 }
 
-/// Whether a JSON value sets anything (the clients send empty objects and
-/// zero values for what they do not use).
-pub fn has_value(v: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => a.iter().any(has_value),
-        Value::Object(o) => o.values().any(has_value),
-    }
-}
-
 /// An option of a body that velarx does not have, given: 501 naming it.
 pub fn refuse_field(name: &str, value: &serde_json::Value) -> ApiResult<()> {
-    if has_value(value) {
+    if velarx_shape::value::is_set(value) {
         return Err(ApiError::not_implemented(format!(
             "`{name}` is not supported"
         )));

@@ -29,6 +29,8 @@ example : LimitCore.TheCpusetMask := LimitCore.cpuset_mask_spec
 example : LimitCore.TheCpusetAnswers := LimitCore.cpuset_answers
 example : LimitCore.TheSizeIsBelowTheTop := LimitCore.size_is_below_the_top
 example : LimitCore.TheSizeOfWholeNumbers := LimitCore.size_of_whole_numbers
+example : LimitCore.TheDecimalSizeIsBelowTheTop := LimitCore.decimal_size_is_below_the_top
+example : LimitCore.TheDecimalSizeOfWholeNumbers := LimitCore.decimal_size_of_whole_numbers
 
 #proved LimitCore.every_function_returns
 #proved LimitCore.weight_of_shares_spec
@@ -47,3 +49,5 @@ example : LimitCore.TheSizeOfWholeNumbers := LimitCore.size_of_whole_numbers
 #proved LimitCore.cpuset_answers
 #proved LimitCore.size_is_below_the_top
 #proved LimitCore.size_of_whole_numbers
+#proved LimitCore.decimal_size_is_below_the_top
+#proved LimitCore.decimal_size_of_whole_numbers

@@ -47,9 +47,20 @@ theorem cpuset_answers : TheCpusetAnswers := fun list mask short fine =>
 /-- Proof of `TheSizeIsBelowTheTop`. -/
 theorem size_is_below_the_top : TheSizeIsBelowTheTop := parse_size_post
 
-/-- Proof of `TheSizeOfWholeNumbers`. -/
+/-- Proof of `TheSizeOfWholeNumbers`: the reader of both bases, with the unit of powers of 1024. -/
 theorem size_of_whole_numbers : TheSizeOfWholeNumbers :=
-  fun s neg d u shift hs hd h19 hu => parse_size_whole s neg d u shift hs hd h19 hu
+  fun s neg d u shift hs hd h19 hu => by
+    unfold parse_size
+    exact parse_size_in_whole s false neg d u shift (2 ^ shift) (by simp) hs hd h19 hu
+
+/-- Proof of `TheDecimalSizeIsBelowTheTop`. -/
+theorem decimal_size_is_below_the_top : TheDecimalSizeIsBelowTheTop := parse_size_decimal_post
+
+/-- Proof of `TheDecimalSizeOfWholeNumbers`: the same reader, with the unit of powers of 1000. -/
+theorem decimal_size_of_whole_numbers : TheDecimalSizeOfWholeNumbers :=
+  fun s neg d u shift hs hd h19 hu => by
+    unfold parse_size_decimal
+    exact parse_size_in_whole s true neg d u shift (1000 ^ (shift / 10)) (by simp) hs hd h19 hu
 
 /-- Each function returns: the claim about its answer says so. -/
 theorem every_function_returns : EveryFunctionReturns := by

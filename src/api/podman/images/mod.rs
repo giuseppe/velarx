@@ -474,14 +474,10 @@ fn history_entries(config: &Value) -> Vec<velarx_proto::workload::ImageHistoryEn
 
 /// `registry/repo:tag` to `registry/repo@digest`.
 pub(super) fn repo_digest(name: &str, digest: &str) -> String {
-    let after_slash = name.rfind('/').map_or(0, |i| i + 1);
-    let end = match name.find('@') {
-        Some(at) => at,
-        None => name[after_slash..]
-            .rfind(':')
-            .map_or(name.len(), |c| after_slash + c),
-    };
-    format!("{}@{}", &name[..end], digest)
+    format!(
+        "{}@{digest}",
+        velarx_base::reference::split(name).repository
+    )
 }
 
 /// A manifest list in the list of images (no platform of its own).
@@ -649,6 +645,16 @@ pub(crate) async fn inspect_of(
     })
 }
 
+/// `repo:tag` as it was written: the name alone when it has no tag (a name
+/// with a digest is asked as it is).
+fn name_of(repo: &str, tag: &str) -> String {
+    if tag.is_empty() {
+        repo.to_string()
+    } else {
+        format!("{repo}:{tag}")
+    }
+}
+
 /// Tag the image `name` (or the manifest list of that name) `repo:tag`.
 pub(crate) async fn tag_of(
     state: &Arc<AppState>,
@@ -659,7 +665,8 @@ pub(crate) async fn tag_of(
 ) -> ApiResult<()> {
     if repo.contains('@') || tag.contains('@') || repo == "sha256" {
         return Err(ApiError::bad_request(format!(
-            "{repo}:{tag}: tag by digest not supported"
+            "{}: tag by digest not supported",
+            name_of(repo, tag)
         )));
     }
     let target = format!("{}:{tag}", qualify_name(state, libpod, repo));
@@ -1338,6 +1345,27 @@ mod tests {
             "localhost:5000/a@sha256:1"
         );
         assert_eq!(repo_digest("a:b", "sha256:1"), "a@sha256:1");
+        // (a name with a tag and a digest: the digest of the manifest replaces both)
+        assert_eq!(
+            repo_digest("localhost:5000/a:b@sha256:0", "sha256:1"),
+            "localhost:5000/a@sha256:1"
+        );
+    }
+
+    #[test]
+    fn a_digest_is_not_a_tag_of_a_reference_filter() {
+        assert!(reference_match("localhost:5000/a:v1", "localhost:5000/a"));
+        assert!(!reference_match("localhost:5000/a:v1", "localhost"));
+        assert!(!reference_match(
+            "localhost/a@sha256:1",
+            "localhost/a@sha256"
+        ));
+    }
+
+    #[test]
+    fn the_refusal_of_a_tag_by_digest_names_what_was_asked() {
+        assert_eq!(name_of("localhost/z@sha256:0", ""), "localhost/z@sha256:0");
+        assert_eq!(name_of("localhost/z", "1"), "localhost/z:1");
     }
 
     #[test]

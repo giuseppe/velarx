@@ -438,14 +438,8 @@ pub(crate) async fn push_prepare(
     let svc = state.image_service.clone();
     // A manifest list: one instance (the platform asked) or all of it.
     let named = match tag.as_deref() {
-        Some(t) if !image.contains('@') => {
-            let slash = image.rfind('/').map_or(0, |i| i + 1);
-            let repo = image[slash..]
-                .rfind(':')
-                .map_or(&image[..], |c| &image[..slash + c]);
-            format!("{repo}:{t}")
-        }
-        _ => image.clone(),
+        Some(t) => velarx_base::reference::retag(&image, t),
+        None => image.clone(),
     };
     let list = match svc.manifest_lookup(&named).await? {
         Some(l) => Some(l),
@@ -467,17 +461,7 @@ pub(crate) async fn push_prepare(
         // the image of the tag asked, as podman looks up NAME:TAG
         None => (Some(resolve_image(&state, &named).await?), None),
     };
-    let destination = match (destination, tag.as_deref()) {
-        (Some(d), _) => d,
-        (None, Some(t)) if !image.contains('@') => {
-            let slash = image.rfind('/').map_or(0, |i| i + 1);
-            let repo = image[slash..]
-                .rfind(':')
-                .map_or(&image[..], |c| &image[..slash + c]);
-            format!("{repo}:{t}")
-        }
-        _ => named.clone(),
-    };
+    let destination = destination.unwrap_or_else(|| named.clone());
     parse_name(&destination)?;
     let mut list_options = super::super::manifests::list_push_options(
         all,
@@ -583,14 +567,9 @@ pub(in crate::api::podman) fn push_error(
 /// The repository of an image reference without its registry, its tag
 /// or its digest (`a/B` of `reg.io:5000/a/B:t`).
 pub(super) fn repository_path(name: &str) -> &str {
-    let name = name.split('@').next().unwrap_or(name);
-    let name = match name.split_once('/') {
+    let name = velarx_base::reference::split(name).repository;
+    match name.split_once('/') {
         Some((first, rest)) if velarx_base::reference::is_registry_domain(first) => rest,
         _ => name,
-    };
-    let last = name.rfind('/').map_or(0, |i| i + 1);
-    match name[last..].find(':') {
-        Some(c) => &name[..last + c],
-        None => name,
     }
 }

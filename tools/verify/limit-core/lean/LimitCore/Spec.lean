@@ -41,6 +41,8 @@
 --     TheCpusetAnswers            `cpuset_mask`: a good list is always answered, so with the claim above it answers exactly the good lists
 --     TheSizeIsBelowTheTop        `parse_size`: an answer is not negative and below `i64::MAX`
 --     TheSizeOfWholeNumbers       `parse_size` of `[-]digits unit`: exact value, `-5g` refused, too large refused
+--     TheDecimalSizeIsBelowTheTop       `parse_size_decimal` (the log sizes): an answer is not negative and below `i64::MAX`
+--     TheDecimalSizeOfWholeNumbers      `parse_size_decimal` of `[-]digits unit`: exact value in powers of 1000, `-5g` refused, too large refused
 --
 --   Trusted (not checked here):
 --     Charon and Aeneas (the versions in ../../pins) and the models Aeneas has of the library;
@@ -55,10 +57,12 @@
 --                             Only `TheSharesOfWeightIsTheFirst` uses it.
 --
 --   Not claimed (the biggest gap first):
---   - `parse_size` of anything but `[-]digits unit` with at most 19 digits (`TheSizeOfWholeNumbers`):
+--   - `parse_size` and `parse_size_decimal` (one function, `parse_size_in`, with the base as an argument)
+--     of anything but `[-]digits unit` with at most 19 digits (`TheSizeOfWholeNumbers`,
+--     `TheDecimalSizeOfWholeNumbers`):
 --     fractions, exponents, a space before the unit, a `+` sign, and that a unit outside the table
 --     (`5kix`, `5bb`) is refused and which error a refused text gets (only that an answer is below
---     `i64::MAX`, `TheSizeIsBelowTheTop`); that it reads these as go-units does is checked by the tests
+--     `i64::MAX`, `TheSizeIsBelowTheTop`, `TheDecimalSizeIsBelowTheTop`); that it reads these as go-units does is checked by the tests
 --     against a model of the code the crate replaced;
 --   - the weight `float::weight` gives for a count of shares between the ends, and that
 --     `shares_of_weight` is the first count that reaches a weight (only under `WeightGrowsWithShares`);
@@ -385,5 +389,27 @@ def TheSizeOfWholeNumbers : Prop :=
         (NumberOf d * 2 ^ shift < 2 ^ 63 - 1 →
           ∃ n, r = core.result.Result.Ok n ∧ n.val = ((NumberOf d * 2 ^ shift : Nat) : Int)) ∧
         (2 ^ 63 - 1 ≤ NumberOf d * 2 ^ shift → r = core.result.Result.Err SizeError.Invalid)) ⦄
+
+/-- The same of `parse_size_decimal`, the size of the log options (go-units' `FromHumanSize`): an
+answer is not negative and below `i64::MAX`. -/
+def TheDecimalSizeIsBelowTheTop : Prop :=
+  ∀ s : Slice Std.U8, Short s.val → parse_size_decimal s ⦃ r =>
+    ∀ n, r = core.result.Result.Ok n → 0 ≤ n.val ∧ n.val < MaxI64 ⦄
+
+/-- **A decimal size that is a whole number and a unit is exact.**  The text is as in
+`TheSizeOfWholeNumbers` and the unit is the same (`UnitShiftIs`, whose power of two `shift` is a
+multiple of 10 that names the unit: 10 for `k`, 20 for `m`), but the answer is the number times 1000
+raised to `shift / 10`: `10m` is 10000000.  The same function reads both, so the number and the unit
+are read as there.  NOT said: what `TheSizeOfWholeNumbers` does not say. -/
+def TheDecimalSizeOfWholeNumbers : Prop :=
+  ∀ (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (shift : Nat),
+    s.val = (if neg then [45#u8] else []) ++ d ++ u → Digits d → d.length ≤ 19 →
+    UnitShiftIs u shift →
+    parse_size_decimal s ⦃ r =>
+      (neg = true → NumberOf d ≠ 0 → r = core.result.Result.Err SizeError.Invalid) ∧
+      ((neg = false ∨ NumberOf d = 0) →
+        (NumberOf d * 1000 ^ (shift / 10) < 2 ^ 63 - 1 →
+          ∃ n, r = core.result.Result.Ok n ∧ n.val = ((NumberOf d * 1000 ^ (shift / 10) : Nat) : Int)) ∧
+        (2 ^ 63 - 1 ≤ NumberOf d * 1000 ^ (shift / 10) → r = core.result.Result.Err SizeError.Invalid)) ⦄
 
 end LimitCore

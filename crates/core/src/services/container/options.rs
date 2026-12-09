@@ -863,7 +863,7 @@ mod owner_tests {
     /// says so.
     #[test]
     fn the_owner_of_a_device_is_honoured_only_when_configured() {
-        let mut asked = velarx_wire::request::DeviceMapping::parse("/dev/null");
+        let mut asked = velarx_wire::request::DeviceMapping::parse("/dev/null").unwrap();
         (asked.uid, asked.gid) = (Some(1000), Some(2000));
         let devices = || velarx_wire::options::resolve_device("/dev/null", "/dev/n", "rw").unwrap();
         let host = devices();

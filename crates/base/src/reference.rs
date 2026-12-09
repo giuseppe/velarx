@@ -11,6 +11,56 @@ pub fn is_registry_domain(first: &str) -> bool {
     velarx_ref_core::looks_like_host(first.as_bytes())
 }
 
+/// The parts of a name as written, `repository[:tag][@digest]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Split<'a> {
+    /// The registry and the path, as written: no tag, no digest.
+    pub repository: &'a str,
+    /// What follows the `:` of the last component of the name.
+    pub tag: Option<&'a str>,
+    /// What follows the `@`.
+    pub digest: Option<&'a str>,
+}
+
+/// The parts of any string as the grammar of `velarx-ref-core` (rule 3)
+/// places them: the digest is after the first `@`, the tag after the first
+/// `:` of the last component before it, so the port of a registry
+/// (`localhost:5000/alpine`) is never a tag.  Nothing is checked or
+/// changed: a string that is not a reference (an upper case name, a name a
+/// user is typing) is split the same way, which `velarx_ref_core::parse`,
+/// that refuses it, cannot do; for every string it accepts, the parts are
+/// the ones of its `Spans` (a test below).  The ref-core is verified and
+/// this one is not: it only looks for two bytes.
+pub fn split(s: &str) -> Split<'_> {
+    let (name, digest) = match s.split_once('@') {
+        Some((name, digest)) => (name, Some(digest)),
+        None => (s, None),
+    };
+    let last = name.rfind('/').map_or(0, |i| i + 1);
+    match name[last..].find(':') {
+        Some(colon) => Split {
+            repository: &name[..last + colon],
+            tag: Some(&name[last + colon + 1..]),
+            digest,
+        },
+        None => Split {
+            repository: name,
+            tag: None,
+            digest,
+        },
+    }
+}
+
+/// `name` with the tag `tag`, whatever tag it had (`host:5000/a:1` is
+/// `host:5000/a:2` for `2`); a name with a digest is as it is.
+pub fn retag(name: &str, tag: &str) -> String {
+    let parts = split(name);
+    match parts.digest {
+        Some(_) => name.to_string(),
+        None => format!("{}:{tag}", parts.repository),
+    }
+}
+
 /// An IPv6 host between brackets is written as the address prints, so that
 /// an address has one spelling: `[::1]`, not `[0::1]` (which the grammar of
 /// `velarx-ref-core` reads as a host as well).  Another host is as it is.
@@ -97,6 +147,90 @@ fn describe(e: &velarx_ref_core::Error, s: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_split_at_the_tag_and_the_digest() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        for (name, repository, tag, digest) in [
+            ("alpine", "alpine", None, None),
+            ("alpine:3", "alpine", Some("3"), None),
+            ("host:5000/repo", "host:5000/repo", None, None),
+            ("host:5000/repo:tag", "host:5000/repo", Some("tag"), None),
+            (
+                "localhost:5000/a/b:t",
+                "localhost:5000/a/b",
+                Some("t"),
+                None,
+            ),
+            ("[::1]:5000/a", "[::1]:5000/a", None, None),
+            ("repo@DIGEST", "repo", None, Some("DIGEST")),
+            ("repo:tag@DIGEST", "repo", Some("tag"), Some("DIGEST")),
+            ("Alpine:Latest", "Alpine", Some("Latest"), None),
+            ("a/b:", "a/b", Some(""), None),
+            ("", "", None, None),
+            (":", "", Some(""), None),
+            ("@", "", None, Some("")),
+        ] {
+            let got = split(name);
+            assert_eq!(
+                (got.repository, got.tag, got.digest),
+                (repository, tag, digest),
+                "{name}"
+            );
+        }
+        let name = format!("host:5000/repo:tag@{d}");
+        let got = split(&name);
+        assert_eq!(
+            (got.repository, got.tag, got.digest),
+            ("host:5000/repo", Some("tag"), Some(d.as_str()))
+        );
+    }
+
+    #[test]
+    fn a_name_is_given_another_tag() {
+        assert_eq!(retag("a", "2"), "a:2");
+        assert_eq!(retag("a:1", "2"), "a:2");
+        assert_eq!(retag("host:5000/a", "2"), "host:5000/a:2");
+        assert_eq!(retag("host:5000/a:1", "2"), "host:5000/a:2");
+        assert_eq!(retag("a@sha256:0", "2"), "a@sha256:0");
+        assert_eq!(retag("a:1@sha256:0", "2"), "a:1@sha256:0");
+    }
+
+    /// Every string the grammar accepts is split where it says.
+    #[test]
+    fn a_reference_is_split_where_the_grammar_says() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        let mut names: Vec<String> = ["a", "a:1", "a/b", "a/b:1", "h.io/a", "h:5/a", "h:5/a:1"]
+            .iter()
+            .flat_map(|n| [n.to_string(), format!("{n}@{d}")])
+            .collect();
+        // every short string of an alphabet of the places the parts change
+        let mut all = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..6 {
+            let to = all.len();
+            for i in from..to {
+                for c in ['a', '1', ':', '/', '.', '-'] {
+                    all.push(format!("{}{c}", all[i]));
+                }
+            }
+            from = to;
+        }
+        names.extend(all);
+        let mut accepted = 0;
+        for name in names {
+            let Ok(spans) = velarx_ref_core::parse(name.as_bytes()) else {
+                continue;
+            };
+            accepted += 1;
+            let got = split(&name);
+            let text = |r: Option<(usize, usize)>| r.map(|(a, b)| &name[a..b]);
+            assert_eq!(got.repository, &name[..spans.name_end], "{name}");
+            assert_eq!(got.tag, text(spans.tag), "{name}");
+            assert_eq!(got.digest, text(spans.digest), "{name}");
+        }
+        assert!(accepted > 100);
+    }
 
     #[test]
     fn a_first_component_is_a_registry_with_a_dot_a_port_or_localhost() {

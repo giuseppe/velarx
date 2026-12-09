@@ -20,6 +20,7 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
+velarx-base = { path = "../base" }
 velarx-limit-core = { path = "../limit-core" }
 velarx-proto = { path = "../proto", default-features = false }
 serde.workspace = true

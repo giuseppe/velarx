@@ -21,7 +21,7 @@ const COLORS: [&str; 7] = ["37", "31", "33", "34", "35", "36", "32"];
 /// A time as podman prints it in a log: RFC 3339 with nine digits, in the
 /// time zone of the caller (`Z` for UTC).
 pub fn local_time(rfc3339: &str) -> String {
-    let ns = velarx_wire::monitor::logfmt::parse_rfc3339_ns(rfc3339);
+    let ns = velarx_proto::time::parse_rfc3339(rfc3339);
     let time = ns.and_then(|ns| {
         chrono::DateTime::from_timestamp(
             ns.div_euclid(1_000_000_000),

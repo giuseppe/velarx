@@ -349,11 +349,11 @@ fn split_name(name: Option<&String>) -> (String, String) {
     match name {
         None => ("<none>".into(), "<none>".into()),
         Some(n) => {
-            let slash = n.rfind('/').map_or(0, |i| i + 1);
-            match n[slash..].rfind(':') {
-                Some(c) => (n[..slash + c].to_string(), n[slash + c + 1..].to_string()),
-                None => (n.clone(), "<none>".into()),
-            }
+            let parts = velarx_base::reference::split(n);
+            (
+                parts.repository.to_string(),
+                parts.tag.unwrap_or("<none>").to_string(),
+            )
         }
     }
 }
@@ -897,6 +897,11 @@ mod tests {
         assert_eq!(
             split_name(Some(&"localhost:5000/x".to_string())).1,
             "<none>"
+        );
+        let with_digest = format!("localhost:5000/x:1@sha256:{}", "ab".repeat(32));
+        assert_eq!(
+            split_name(Some(&with_digest)),
+            ("localhost:5000/x".to_string(), "1".to_string())
         );
     }
 

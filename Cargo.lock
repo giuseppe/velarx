@@ -4837,6 +4837,7 @@ dependencies = [
  "thiserror 2.0.21",
  "toml",
  "velarx-base",
+ "velarx-limit-core",
  "velarx-storage",
  "velarx-types",
 ]
@@ -5676,6 +5677,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "velarx-base",
  "velarx-limit-core",
  "velarx-proto",
 ]

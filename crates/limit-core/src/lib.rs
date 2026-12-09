@@ -67,6 +67,9 @@
 //!     in integers; go-units reads a `float64`, which is one
 //!     byte more for a number within 1e-16 of an integer below it, never
 //!     less.  Hex floats, which go-units reads, are refused.)
+//!     `parse_size_decimal` is go-units' `FromHumanSize`, the size of
+//!     podman's log options: the same function (`parse_size_in`), the unit
+//!     in powers of 1000.
 //!
 //! Written to be translated (tools/verify): bytes and numbers, loops with a
 //! flag, no closure, no iterator adapter, no `String`.  The one float, the
@@ -535,8 +538,22 @@ fn unit_shift(u: &[u8]) -> Option<u32> {
     }
 }
 
-/// The bytes of a size `s`, as go-units reads it (rule 11).
-pub fn parse_size(s: &[u8]) -> Result<i64, SizeError> {
+/// The size of one unit above the byte: `base` to the power of the tens in
+/// `shift` (a unit's power of two, so 10 for `k`).
+fn unit_factor(shift: u32, base: u128) -> u128 {
+    let mut factor: u128 = 1;
+    let mut left = shift / 10;
+    while left > 0 {
+        factor *= base;
+        left -= 1;
+    }
+    factor
+}
+
+/// The bytes of a size `s`, as go-units reads it (rule 11) with the units
+/// in powers of 1024, or of 1000 when `si`: one reader, so that what
+/// is proved of the number and the unit is proved of both.
+fn parse_size_in(s: &[u8], si: bool) -> Result<i64, SizeError> {
     // the number ends at the last digit, dot or space
     let mut sep = s.len();
     let mut i = s.len();
@@ -566,7 +583,8 @@ pub fn parse_size(s: &[u8]) -> Result<i64, SizeError> {
         Some(n) => n,
         None => return Err(SizeError::Suffix(unit)),
     };
-    let mut v: u128 = (m as u128) << shift;
+    let base: u128 = if si { 1000 } else { 1024 };
+    let mut v: u128 = (m as u128) * unit_factor(shift, base);
     let mut k = if exp < 0 { -exp } else { exp };
     while k > 0 && v > 0 && (exp < 0 || v < i64::MAX as u128) {
         if exp < 0 {
@@ -581,6 +599,19 @@ pub fn parse_size(s: &[u8]) -> Result<i64, SizeError> {
     } else {
         Ok(v as i64)
     }
+}
+
+/// The bytes of a size `s`, as go-units' `RAMInBytes` reads it (rule 11).
+pub fn parse_size(s: &[u8]) -> Result<i64, SizeError> {
+    parse_size_in(s, false)
+}
+
+/// The bytes of a size `s` as go-units' `FromHumanSize` reads it, the size
+/// of podman's log options (`--log-opt max-size`, the events log): the
+/// grammar of `parse_size` with the units in powers of 1000, so `10m` is
+/// 10000000 and `1KiB` is 1000.
+pub fn parse_size_decimal(s: &[u8]) -> Result<i64, SizeError> {
+    parse_size_in(s, true)
 }
 
 #[cfg(test)]

@@ -94,10 +94,7 @@ fn index_entry(manifest: &Object, name: Option<&str>) -> Value {
         "size": manifest.size,
     });
     if let Some(name) = name {
-        let tag = name
-            .rsplit_once(':')
-            .filter(|(_, t)| !t.contains('/'))
-            .map(|(_, t)| t);
+        let tag = velarx_base::reference::split(name).tag;
         let mut annotations = serde_json::Map::new();
         if name.contains('/') || tag.is_some() {
             annotations.insert(IMAGE_NAME.into(), name.into());

@@ -86,7 +86,8 @@ shutdown_timeout_secs = 30
 # events_logger = "journald"
 # The file of the "file" backend (default: <root_dir>/events/events.log)
 # events_logfile_path = "/var/lib/velarx/events/events.log"
-# The size past which the events file is rotated (one older file is kept)
+# The size past which the events file is rotated (one older file is kept);
+# the units are in powers of 1000
 # events_logfile_max_size = "1m"
 
 [engine]
@@ -617,7 +618,8 @@ image_signature = "policy"
 # a machine in /run/log/journal or /var/log/journal), else "k8s-file".  The driver is kept with the container when it is created.
 log_driver = ""
 # Rotate the log of a container when it grows past this size (0: never);
-# --log-opt max-size=SIZE sets it for one container
+# --log-opt max-size=SIZE sets it for one container.  A size of a log has
+# units in powers of 1000 (10m is 10000000 bytes), as podman reads it
 log_max_size = "0"
 # Log files kept for a container, the current one included (--log-opt max-file=N)
 # A `logs --follow` that falls further behind than the files kept loses the

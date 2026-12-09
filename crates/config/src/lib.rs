@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 mod containers;
-pub use containers::{log_opt_size, parse_size, ContainersConfig, CGROUPS_MODES};
+pub use containers::{log_size, ContainersConfig, CGROUPS_MODES};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -1721,7 +1721,7 @@ impl Config {
             )));
         }
         let m = &self.server.events_logfile_max_size;
-        if !m.is_empty() && parse_size(m).is_none() {
+        if !m.is_empty() && log_size(m).is_none() {
             return Err(ConfigError::Invalid(format!(
                 "[server] events_logfile_max_size = {m:?}: a size (4096, 1m...)"
             )));

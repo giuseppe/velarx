@@ -62,24 +62,11 @@ pub fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
         .unwrap_or(&[])
 }
 
-/// Whether a setting has a value: null, false, zero, an empty string, list
-/// or object is none.
-pub fn is_set(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(o) => o.values().any(is_set),
-    }
-}
-
 /// Refuses, naming it, a member of the object `v` (`scope` is where it is,
 /// empty at the top) that velarx has no support for when it has a value.
 pub fn refuse_members(v: &Value, scope: &str, names: &[&str]) -> ApiResult<()> {
     for name in names {
-        if field(v, name).is_some_and(is_set) {
+        if field(v, name).is_some_and(velarx_shape::value::is_set) {
             let at = if scope.is_empty() {
                 name.to_string()
             } else {
@@ -246,31 +233,6 @@ fn add_tmpfs(req: &mut CreateContainerRequest, dest: &str, opts: &[String]) -> A
         ..Default::default()
     });
     Ok(())
-}
-
-fn parse_device(path: &str) -> DeviceMapping {
-    if !path.starts_with('/') {
-        return DeviceMapping::cdi(path);
-    }
-    let mut p = path.splitn(3, ':');
-    let host = p.next().unwrap_or("").to_string();
-    let (ctr, perm) = match (p.next(), p.next()) {
-        (Some(c), Some(m)) => (c.to_string(), m.to_string()),
-        (Some(c), None)
-            if c.chars().all(|x| "rwm".contains(x)) && !c.is_empty() && !c.starts_with('/') =>
-        {
-            (host.clone(), c.to_string())
-        }
-        (Some(c), None) => (c.to_string(), "rwm".into()),
-        _ => (host.clone(), "rwm".into()),
-    };
-    DeviceMapping {
-        path_on_host: host,
-        path_in_container: ctr,
-        cgroup_permissions: perm,
-        uid: None,
-        gid: None,
-    }
 }
 
 /// A resource limit: a negative one is no limit.
@@ -1075,7 +1037,8 @@ pub async fn from_spec(
         if p.is_empty() {
             return Err(ApiError::bad_request("a device without path"));
         }
-        req.devices.push(parse_device(p));
+        req.devices
+            .push(DeviceMapping::parse(p).map_err(ApiError::bad_request)?);
     }
     req.sysctls = kv_map(get(spec, "sysctl"));
     req.stop_signal = sig_name(get(spec, "stop_signal"));
@@ -1273,7 +1236,10 @@ fn other_fields(spec: &Value, req: &mut CreateContainerRequest) -> ApiResult<()>
     }
     let rdt = get(spec, "intelRdt");
     if let Some(o) = rdt.as_object() {
-        if let Some((k, _)) = o.iter().find(|(k, v)| k.as_str() != "closID" && is_set(v)) {
+        if let Some((k, _)) = o
+            .iter()
+            .find(|(k, v)| k.as_str() != "closID" && velarx_shape::value::is_set(v))
+        {
             return refuse(&format!("Intel RDT `{k}` is not supported: closID is"));
         }
         req.rdt_class = nonempty(s(rdt, "closID"));
@@ -2651,25 +2617,6 @@ mod tests {
         assert_eq!((p[0].host_ip.as_str(), p[0].host_port), ("::1", Some(8080)));
         assert_eq!(one("::", "8080")[0].host_ip, "");
         assert_eq!(one("[::1]", "")[0].host_ip, "::1");
-    }
-
-    #[test]
-    fn devices() {
-        let d = parse_device("/dev/null:/dev/mynull");
-        assert_eq!(
-            (d.path_on_host.as_str(), d.path_in_container.as_str()),
-            ("/dev/null", "/dev/mynull")
-        );
-        assert_eq!(d.cgroup_permissions, "rwm");
-        let d = parse_device("/dev/fuse:rw");
-        assert_eq!(d.path_in_container, "/dev/fuse");
-        assert_eq!(d.cgroup_permissions, "rw");
-        let d = parse_device("/dev/null:/dev/x:r");
-        assert_eq!(d.cgroup_permissions, "r");
-        // a CDI device is its name, whatever it holds
-        let d = parse_device("vendor.com/class=a:b");
-        assert_eq!(d.path_on_host, "vendor.com/class=a:b");
-        assert_eq!(d.path_in_container, "");
     }
 
     #[test]

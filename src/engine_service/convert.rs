@@ -28,7 +28,7 @@ pub(super) fn pod_log_line(e: velarx_wire::wire::PodLogEntry) -> PodLogLine {
         container_id: e.container_id,
         container_index: i64::try_from(e.container_index).unwrap_or(i64::MAX),
         containers: i64::try_from(e.containers).unwrap_or(i64::MAX),
-        time_ns: velarx_wire::monitor::logfmt::parse_rfc3339_ns(&e.timestamp).unwrap_or(0),
+        time_ns: velarx_proto::time::parse_rfc3339(&e.timestamp).unwrap_or(0),
         stream: if e.stream == "stderr" {
             LogStream::Stderr
         } else {

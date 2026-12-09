@@ -753,9 +753,9 @@ v2" "$out"
     for _ in $(seq 40); do sh_ healthcheck run hev > /dev/null; done
     log=$XDG_DATA_HOME/velarx/events/events.log
     check "the file is rotated" 0 "$(test -e "$log.1"; echo $?)"
-    [ "$(stat -c %s "$log")" -le 4096 ]
+    [ "$(stat -c %s "$log")" -le 4000 ]
     check "the file is within its limit" 0 $?
-    [ "$(stat -c %s "$log.1")" -le 4096 ]
+    [ "$(stat -c %s "$log.1")" -le 4000 ]
     check "so is the rotated one" 0 $?
     n=$(cat "$log" "$log.1" | grep -c '"health_status"')
     [ "$n" -ge 8 ]

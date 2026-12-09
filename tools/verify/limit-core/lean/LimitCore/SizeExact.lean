@@ -82,12 +82,12 @@ theorem sep_loop_exact (s : Slice Std.U8) (sep i : Std.Usize)
       (sep.val < s.length → (∃ c, s.val[sep.val]? = some c ∧ EndsNumber c) ∧
         ∀ k, sep.val < k → k < s.length → ∃ c, s.val[k]? = some c ∧ ¬ EndsNumber c) ∧
       sep.val ≤ s.length) :
-    parse_size_loop0 s sep i ⦃ r =>
+    parse_size_in_loop0 s sep i ⦃ r =>
       r.val ≤ s.length ∧
       (r.val = s.length → ∀ k, k < s.length → ∃ c, s.val[k]? = some c ∧ ¬ EndsNumber c) ∧
       (r.val < s.length → (∃ c, s.val[r.val]? = some c ∧ EndsNumber c) ∧
         ∀ k, r.val < k → k < s.length → ∃ c, s.val[k]? = some c ∧ ¬ EndsNumber c) ⦄ := by
-  unfold parse_size_loop0
+  unfold parse_size_in_loop0
   apply loop.spec_decr_nat (fun (q : Std.Usize × Std.Usize) => q.2.val)
     (fun (q : Std.Usize × Std.Usize) => q.2.val ≤ s.length ∧
       (q.1.val = s.length → ∀ k, q.2.val ≤ k → k < s.length → ∃ c, s.val[k]? = some c ∧ ¬ EndsNumber c) ∧
@@ -101,7 +101,7 @@ theorem sep_loop_exact (s : Slice Std.U8) (sep i : Std.Usize)
         ∀ k, r.val < k → k < s.length → ∃ c, s.val[k]? = some c ∧ ¬ EndsNumber c))
   · rintro ⟨sep1, i1⟩ ⟨h1, h2, h3, h4⟩
     simp only at h1 h2 h3 h4 ⊢
-    unfold parse_size_loop0.body
+    unfold parse_size_in_loop0.body
     split
     · rename_i pos
       dsimp only
@@ -307,13 +307,13 @@ theorem unit_does_not_end_a_number (u : List Std.U8) (shift : Nat) (h : UnitShif
 
 
 /-- The loop that scales by the power of ten does nothing for an exponent of 0. -/
-theorem scale_zero (exp : Std.I64) (v : Std.U128) : parse_size_loop1 exp v 0#i64 ⦃ r => r = v ⦄ := by
-  unfold parse_size_loop1
+theorem scale_zero (exp : Std.I64) (v : Std.U128) : parse_size_in_loop1 exp v 0#i64 ⦃ r => r = v ⦄ := by
+  unfold parse_size_in_loop1
   apply loop.spec_decr_nat (fun (q : Std.U128 × Std.I64) => q.2.val.toNat)
     (fun (q : Std.U128 × Std.I64) => q.1 = v ∧ q.2.val = 0) (fun (r : Std.U128) => r = v)
   · rintro ⟨v1, k1⟩ ⟨h1, h2⟩
     simp only at h1 h2 ⊢
-    unfold parse_size_loop1.body
+    unfold parse_size_in_loop1.body
     have : ¬ k1 > 0#i64 := by scalar_tac
     simp only [this, ↓reduceIte, WP.spec_ok]
     exact h1
@@ -324,15 +324,24 @@ theorem unit_shift_le (u : List Std.U8) (shift : Nat) (h : UnitShiftIs u shift) 
   rcases h with ⟨_, hs⟩ | ⟨c, _, _, hs⟩ | ⟨c, _, hl⟩ | ⟨c, d, _, hl, _⟩ | ⟨c, d, e, _, hl, _, _⟩ <;>
     first | omega | (simp only [LetterShift] at hl; omega)
 
-theorem parse_size_whole (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (shift : Nat)
+/-- The tens of the power of two of a unit: it is a multiple of 10. -/
+theorem unit_shift_tens (u : List Std.U8) (shift : Nat) (h : UnitShiftIs u shift) : shift % 10 = 0 := by
+  rcases h with ⟨_, hs⟩ | ⟨c, _, _, hs⟩ | ⟨c, _, hl⟩ | ⟨c, d, _, hl, _⟩ | ⟨c, d, e, _, hl, _, _⟩ <;>
+    first | omega | (simp only [LetterShift] at hl; omega)
+
+/-- One reader for both bases: a text of the shape `[-]digits unit` is the number times `F`, the
+size of the unit, which is 2 to the power of the unit's shift for the powers of 1024 and 1000 to the
+power of its tens for the powers of 1000. -/
+theorem parse_size_in_whole (s : Slice Std.U8) (si : Bool) (neg : Bool) (d u : List Std.U8) (shift : Nat)
+    (F : Nat) (hF : F = if si then 1000 ^ (shift / 10) else 2 ^ shift)
     (hs : s.val = (if neg then [45#u8] else []) ++ d ++ u)
     (hd : Digits d) (h19 : d.length ≤ 19) (hu : UnitShiftIs u shift) :
-    parse_size s ⦃ r =>
+    parse_size_in s si ⦃ r =>
       (neg = true → NumberOf d ≠ 0 → r = core.result.Result.Err SizeError.Invalid) ∧
       ((neg = false ∨ NumberOf d = 0) →
-        (NumberOf d * 2 ^ shift < 2 ^ 63 - 1 →
-          ∃ n, r = core.result.Result.Ok n ∧ n.val = ((NumberOf d * 2 ^ shift : Nat) : Int)) ∧
-        (2 ^ 63 - 1 ≤ NumberOf d * 2 ^ shift → r = core.result.Result.Err SizeError.Invalid)) ⦄ := by
+        (NumberOf d * F < 2 ^ 63 - 1 →
+          ∃ n, r = core.result.Result.Ok n ∧ n.val = ((NumberOf d * F : Nat) : Int)) ∧
+        (2 ^ 63 - 1 ≤ NumberOf d * F → r = core.result.Result.Err SizeError.Invalid)) ⦄ := by
   have hdl : 0 < d.length := List.length_pos_iff.mpr hd.1
   have hno := unit_does_not_end_a_number u shift hu
   set pre : List Std.U8 := if neg then [45#u8] else [] with hpre
@@ -351,7 +360,7 @@ theorem parse_size_whole (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (sh
     refine ⟨u[k - (pre.length + d.length)], ?_, hno _ (List.getElem_mem hk3)⟩
     rw [hs, List.getElem?_append_right (by simp only [List.length_append]; omega), List.length_append]
     exact List.getElem?_eq_getElem hk3
-  unfold parse_size
+  unfold parse_size_in
   step with sep_loop_exact s s.len s.len (by
       refine ⟨by scalar_tac, fun _ k hk1 hk2 => ?_, fun hh => absurd hh (by scalar_tac), by scalar_tac⟩
       exact absurd hk2 (by scalar_tac)) as ⟨sep1, hs1, hs2, hs3⟩
@@ -419,32 +428,47 @@ theorem parse_size_whole (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (sh
     step with unit_shift_is s2 shift (by rw [hs2']; exact hu) as ⟨o1, n, ho1, hn⟩
     subst ho1
     simp only []
+    obtain ⟨base, hbase1, hbase2⟩ : ∃ base : Std.U128,
+        (if si then ok 1000#u128 else ok 1024#u128 : Result Std.U128) = ok base ∧
+        base.val = (if si then 1000 else 1024) := by
+      cases si <;> exact ⟨_, rfl, rfl⟩
+    rw [hbase1]
+    simp only [bind_tc_ok]
     step as ⟨i3', hi3'⟩
     have hi3v' : i3'.val = m.val := by
       rw [hi3']; simp only [UScalar.cast_val_eq, UScalarTy.numBits]
       have := m.hBounds
       simp only [UScalarTy.numBits] at this
       exact Nat.mod_eq_of_lt (by omega)
+    have hbb : base.val ≤ 1024 := by rw [hbase2]; split <;> omega
+    have hn50 : n.val ≤ 50 := by rw [hn]; exact hsh
+    step with unit_factor_spec n base hn50 hbb as ⟨fac, hfac, hfacb⟩
+    have hbF : base.val ^ (shift / 10) = F := by
+      rw [hF, hbase2]
+      split
+      · rfl
+      · have h10 := unit_shift_tens u shift hu
+        have : shift = 10 * (shift / 10) := by omega
+        calc 1024 ^ (shift / 10) = (2 ^ 10) ^ (shift / 10) := by norm_num
+          _ = 2 ^ (10 * (shift / 10)) := (Nat.pow_mul 2 10 (shift / 10)).symm
+          _ = 2 ^ shift := by rw [← this]
+    have hmb := m.hBounds
+    simp only [UScalarTy.numBits] at hmb
+    have hprod : i3'.val * fac.val ≤ 2 ^ 64 * 2 ^ 50 := by
+      rw [hi3v']
+      exact Nat.mul_le_mul (by omega) hfacb
+    have hs128 : U128.size = 2 ^ 128 := by rw [U128.size]; simp [U128.numBits]
     step as ⟨v, hv⟩
-    have hvv : v.val = NumberOf d * 2 ^ shift := by
-      have hs128 : U128.size = 2 ^ 128 := by rw [U128.size]; simp [U128.numBits]
-      have hmb := m.hBounds
-      simp only [UScalarTy.numBits] at hmb
-      have hp : 2 ^ shift ≤ 2 ^ 50 := Nat.pow_le_pow_right (by norm_num) hsh
-      rw [hv, hi3v', hn, hm, Nat.shiftLeft_eq, hs128]
-      apply Nat.mod_eq_of_lt
-      rw [hm] at hmb
-      calc NumberOf d * 2 ^ shift ≤ NumberOf d * 2 ^ 50 := Nat.mul_le_mul_left _ hp
-        _ < 2 ^ 64 * 2 ^ 50 := Nat.mul_lt_mul_of_pos_right hmb (by positivity)
-        _ ≤ 2 ^ 128 := by norm_num
+    have hvv : v.val = NumberOf d * F := by
+      rw [hv, hi3v', hm, hfac, hn, hbF]
     have hex0 : ex = 0#i64 := IScalar.eq_of_val_eq (by rw [hex]; rfl)
     subst hex0
     have hnl : ¬ (0#i64 < 0#i64) := by scalar_tac
     simp only [hnl, ↓reduceIte, bind_tc_ok]
     step with scale_zero 0#i64 v as ⟨v1, hv1⟩
     subst hv1
-    step as ⟨i4, hi4⟩
-    have hi4v : i4.val = 2 ^ 63 - 1 := by rw [hi4]; exact hcast_max_u128
+    step as ⟨imax, himax⟩
+    have himaxv : imax.val = 2 ^ 63 - 1 := by rw [himax]; exact hcast_max_u128
     split
     · rename_i big
       refine (WP.spec_ok _).mpr ?_
@@ -453,13 +477,13 @@ theorem parse_size_whole (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8) (sh
       rw [ge_iff_le, UScalar.le_equiv] at big
       omega
     · rename_i small
-      step as ⟨i5, hi5⟩
+      step as ⟨i6, hi6⟩
       rw [ge_iff_le, UScalar.le_equiv, not_le] at small
       have hlt : v1.val < 2 ^ 63 - 1 := by omega
-      refine ⟨fun hneg hne => ?_, fun _ => ⟨fun _ => ⟨i5, rfl, ?_⟩, fun ge => ?_⟩⟩
+      refine ⟨fun hneg hne => ?_, fun _ => ⟨fun _ => ⟨i6, rfl, ?_⟩, fun ge => ?_⟩⟩
       · exfalso
         have : m = 0#u64 := by by_contra h; exact hz ⟨hneg, h⟩
         apply hne; rw [← hm, this]; rfl
-      · rw [hi5, hcast_u128_i64 v1 (by omega), hvv]
+      · rw [hi6, hcast_u128_i64 v1 (by omega), hvv]
       · exfalso; omega
 end LimitCore

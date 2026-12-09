@@ -260,8 +260,8 @@ fn run_of(call: &Call, ns: &NsOptions) -> ApiResult<(BuildRun, Vec<(String, Stri
         security_opts,
         devices: list_param(call, "devices")?
             .iter()
-            .map(|d| DeviceMapping::parse(d))
-            .collect(),
+            .map(|d| DeviceMapping::parse(d).map_err(ApiError::bad_request))
+            .collect::<Result<_, _>>()?,
         shm_size: match call.q("shmsize").filter(|s| !s.is_empty()) {
             Some(s) => Some(
                 s.parse::<u64>()

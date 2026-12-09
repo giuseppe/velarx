@@ -143,9 +143,8 @@ fn secret_refs(v: &Value, out: &mut Vec<String>) {
 /// not a link out of it).
 pub fn build_dir(context: &Path, image: &str) -> Option<OwnedFd> {
     use rustix::fs::{statat, AtFlags};
-    let last = image.rsplit('/').next().unwrap_or(image);
-    let last = last.split('@').next().unwrap_or(last);
-    let name = last.split(':').next().unwrap_or(last);
+    let repository = velarx_base::reference::split(image).repository;
+    let name = repository.rsplit('/').next().unwrap_or(repository);
     if name.is_empty() || name == "." || name == ".." || name.contains('\0') {
         return None;
     }

@@ -304,7 +304,10 @@ pub fn stored_pod_cgroups(dir: &Path, id_or_name: &str) -> Option<CgroupsMode> {
 
 /// What a member of a pod of `spec` takes from the pod: its volumes, and
 /// the restart policy, cgroup parent and /dev/shm size it sets none of.
-fn apply_pod_defaults(req: &mut crate::services::CreateContainerRequest, spec: &PodSpec) {
+fn apply_pod_defaults(
+    req: &mut crate::services::CreateContainerRequest,
+    spec: &PodSpec,
+) -> PodResult<()> {
     for v in &spec.volumes {
         if !req.volumes.contains(v) {
             req.volumes.push(v.clone());
@@ -330,7 +333,7 @@ fn apply_pod_defaults(req: &mut crate::services::CreateContainerRequest, spec: &
         req.shm_size_systemd = spec.shm_size_systemd;
     }
     for d in &spec.devices {
-        let device = velarx_wire::request::DeviceMapping::parse(d);
+        let device = velarx_wire::request::DeviceMapping::parse(d).map_err(invalid)?;
         if !req
             .devices
             .iter()
@@ -344,6 +347,7 @@ fn apply_pod_defaults(req: &mut crate::services::CreateContainerRequest, spec: &
     if req.hosts_file.is_none() {
         req.hosts_file = spec.hosts_file.clone();
     }
+    Ok(())
 }
 
 /// The infra container of a pod on the host network is in the host's network
@@ -1047,8 +1051,8 @@ impl PodService {
         req.devices = spec
             .devices
             .iter()
-            .map(|d| velarx_wire::request::DeviceMapping::parse(d))
-            .collect();
+            .map(|d| velarx_wire::request::DeviceMapping::parse(d).map_err(invalid))
+            .collect::<Result<_, _>>()?;
         req.hosts_file = spec.hosts_file.clone();
         req.no_hosts = spec.no_hosts;
         req.no_hostname = spec.no_hostname;
@@ -1449,7 +1453,7 @@ impl PodService {
             ));
         }
         member_cgroups(req, &pod.spec, self.container_service.default_cgroups())?;
-        apply_pod_defaults(req, &pod.spec);
+        apply_pod_defaults(req, &pod.spec)?;
         // (in the slice of the pod when it has one)
         if req.cgroup_parent.is_some() && req.cgroup_parent == pod.spec.cgroup_parent {
             if let Some(slice) = self.slice_of(&pod.id, &pod.spec)? {
@@ -1794,7 +1798,7 @@ mod tests {
         };
         let mut req = crate::services::CreateContainerRequest::default();
         super::member_cgroups(&mut req, &spec, CgroupsMode::Disabled).unwrap();
-        super::apply_pod_defaults(&mut req, &spec);
+        super::apply_pod_defaults(&mut req, &spec).unwrap();
         assert_eq!(req.cgroup_parent, None);
     }
 
@@ -1848,7 +1852,7 @@ mod tests {
                 cgroups: self::mode(mode),
                 ..Default::default()
             };
-            super::apply_pod_defaults(&mut req, &spec);
+            super::apply_pod_defaults(&mut req, &spec).unwrap();
             assert_eq!(req.cgroup_parent.as_deref(), parent, "{mode}");
         }
     }

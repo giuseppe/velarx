@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use velarx_config::{log_opt_size, parse_size};
+use velarx_config::log_size;
 use velarx_db::{ContainerRecord, RecordState};
 use velarx_wire::monitor::journal;
 use velarx_wire::monitor::logfmt::{self, LineAssembler, ReadOptions, Stream};
@@ -78,12 +78,7 @@ pub fn validate_log_config(driver: &str, opts: &HashMap<String, String>) -> Cont
     for (k, v) in opts {
         match k.as_str() {
             "max-size" | "global-size-max" => {
-                let size = if k == "max-size" {
-                    log_opt_size(v)
-                } else {
-                    parse_size(v)
-                };
-                if size.is_none() {
+                if log_size(v).is_none() {
                     return Err(invalid(format!(
                         "invalid size `{v}` for the log option {k}"
                     )));
@@ -205,11 +200,8 @@ impl ContainerService {
         let opts = &config.log_opts;
         let size = |key: &str, default: &str| {
             opts.get(key)
-                .and_then(|v| match key {
-                    "max-size" => log_opt_size(v),
-                    _ => parse_size(v),
-                })
-                .or_else(|| parse_size(default))
+                .and_then(|v| log_size(v))
+                .or_else(|| log_size(default))
                 .unwrap_or(0)
         };
         // (validated at create: a list that does not parse is the default)

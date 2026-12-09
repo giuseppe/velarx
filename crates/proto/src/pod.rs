@@ -690,6 +690,11 @@ impl PodSpec {
 
     /// The values of the spec are ones a pod can have.
     pub fn check(&self) -> Result<(), String> {
+        // (the members take them; a pod without infra container reads
+        // them only then)
+        for d in &self.devices {
+            crate::request::DeviceMapping::parse(d)?;
+        }
         if let Some(p) = &self.restart_policy {
             if !matches!(
                 p.name.as_str(),
@@ -801,6 +806,23 @@ fn unknown_field(input: &serde_json::Value, known: &serde_json::Value, at: &str)
 
 #[cfg(all(test, feature = "service"))]
 mod tests {
+    #[test]
+    fn a_device_of_a_pod_is_checked_with_or_without_infra() {
+        for no_infra in [false, true] {
+            let spec = |d: &str| PodSpec {
+                no_infra,
+                devices: vec![d.to_string()],
+                ..Default::default()
+            };
+            assert!(spec("/dev/fuse:rw").check().is_ok());
+            assert!(spec("vendor.com/class=a").check().is_ok());
+            assert_eq!(
+                spec("/dev/a:b").check(),
+                Err("invalid device mode: b".to_string())
+            );
+        }
+    }
+
     #[test]
     fn a_pod_without_infra_takes_none_of_its_options() {
         let spec = PodSpec {

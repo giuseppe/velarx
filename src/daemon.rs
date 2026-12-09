@@ -1075,7 +1075,7 @@ fn event_log(config: &Config) -> velarx_wire::events::log::EventLog {
     velarx_wire::events::log::EventLog::from_config(
         &conf.events_logger,
         &conf.events_logfile_path,
-        velarx_config::parse_size(&conf.events_logfile_max_size).unwrap_or(0),
+        velarx_config::log_size(&conf.events_logfile_max_size).unwrap_or(0),
         &config.server.root_dir,
     )
 }

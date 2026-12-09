@@ -19,6 +19,7 @@ pub mod system;
 pub mod time;
 pub mod transfer;
 pub mod units;
+pub mod value;
 pub mod volume;
 
 use serde_json::{json, Map, Value};

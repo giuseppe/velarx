@@ -44,8 +44,8 @@ pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
 /// The reference filter: `pattern` (with or without tag) against a name.
 pub(super) fn reference_match(name: &str, pattern: &str) -> bool {
     [name, familiar_name(name)].iter().any(|cand| {
-        let slash = cand.rfind('/').map_or(0, |i| i + 1);
-        let repo = cand[slash..].rfind(':').map(|c| &cand[..slash + c]);
+        let parts = velarx_base::reference::split(cand);
+        let repo = parts.tag.map(|_| parts.repository);
         glob_match(pattern, cand) || repo.is_some_and(|r| glob_match(pattern, r))
     })
 }
@@ -78,15 +78,11 @@ pub(super) fn digest_reference_match<'a>(
     repo_digests: impl Iterator<Item = &'a str>,
     want: &str,
 ) -> bool {
-    let Some((name, digest)) = want.split_once('@') else {
+    let parts = velarx_base::reference::split(want);
+    let Some(digest) = parts.digest else {
         return false;
     };
-    let slash = name.rfind('/').map_or(0, |i| i + 1);
-    let name = match name[slash..].rfind(':') {
-        Some(c) => &name[..slash + c],
-        None => name,
-    };
-    let want = format!("{name}@{digest}");
+    let want = format!("{}@{digest}", parts.repository);
     repo_digests
         .into_iter()
         .any(|d| d == want || familiar_name(d) == want)
@@ -203,21 +199,13 @@ pub(super) fn fully_qualified(r: &str) -> Option<(&str, bool)> {
     if r.contains(['*', '?', '[']) {
         return None;
     }
-    let (repo, digest) = match r.split_once('@') {
-        // (a tag before the digest is not the repository's)
-        Some((repo, _)) => {
-            let slash = repo.rfind('/').map_or(0, |i| i + 1);
-            match repo[slash..].rfind(':') {
-                Some(c) => (&repo[..slash + c], true),
-                None => (repo, true),
-            }
-        }
-        None => {
-            let slash = r.rfind('/')?;
-            let colon = r[slash..].rfind(':')? + slash;
-            (&r[..colon], false)
-        }
-    };
+    // (a tag before the digest is not the repository's)
+    let parts = velarx_base::reference::split(r);
+    let digest = parts.digest.is_some();
+    if !digest {
+        parts.tag?;
+    }
+    let repo = parts.repository;
     let (domain, path) = repo.split_once('/')?;
     let domain_ok = velarx_base::reference::is_registry_domain(domain);
     // docker.io/alpine is not canonical (docker.io/library/alpine is)

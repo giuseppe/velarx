@@ -162,7 +162,9 @@ fn device_nodes(devices: &[String]) -> Vec<velarx_proto::workload::DeviceNode> {
     devices
         .iter()
         .map(|d| {
-            let device = velarx_wire::request::DeviceMapping::parse(d);
+            // (the devices of a pod are checked when it is created)
+            let device = velarx_wire::request::DeviceMapping::parse(d)
+                .unwrap_or_else(|_| velarx_wire::request::DeviceMapping::cdi(d));
             let mut node = velarx_proto::workload::DeviceNode {
                 path: device.path_in_container,
                 ..Default::default()
