@@ -15,5 +15,8 @@ lean_lib Extracted where
 -- `#proved` (../../Proved.lean)
 @[default_target] lean_lib Proved
 
+-- `spec_ok_eq` (../../Steps.lean)
+@[default_target] lean_lib Steps
+
 @[default_target] lean_lib MountCore where
   globs := #[.submodules `MountCore]
