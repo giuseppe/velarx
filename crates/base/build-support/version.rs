@@ -97,19 +97,104 @@ fn watched(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
+/// The directory in parentheses after a path package of a line of
+/// `cargo tree`.
+fn tree_dir(line: &str) -> Option<PathBuf> {
+    line.split(" (")
+        .find(|s| s.starts_with('/'))
+        .map(|s| PathBuf::from(s.trim_end_matches(')')))
+}
+
+/// What `cargo tree --workspace --prefix depth` printed, as the path
+/// packages that the one at `manifest_dir` is built from, itself
+/// included.  The graph is the one of the workspace, whose features the
+/// packages share: a build of the workspace links what the package alone
+/// does not.  A package that is printed once has its dependencies below
+/// it, a repeat has `(*)` and none.
+fn closure(text: &str, manifest_dir: &Path) -> Option<Vec<PathBuf>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    // (a blank line ends each tree of the workspace)
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let digits = line.find(|c: char| !c.is_ascii_digit())?;
+        let depth: usize = line[..digits].parse().ok()?;
+        let key = line[digits..].trim_end_matches(" (*)").to_string();
+        stack.truncate(depth);
+        children.entry(key.clone()).or_default();
+        if let Some(parent) = stack.last() {
+            children
+                .entry(parent.clone())
+                .or_default()
+                .insert(key.clone());
+        }
+        stack.push(key);
+    }
+    let mut todo: Vec<&String> = children
+        .keys()
+        .filter(|k| tree_dir(k).is_some_and(|d| d == manifest_dir))
+        .collect();
+    if todo.is_empty() {
+        return None;
+    }
+    let mut seen: BTreeSet<&String> = BTreeSet::new();
+    while let Some(k) = todo.pop() {
+        if seen.insert(k) {
+            todo.extend(children.get(k).into_iter().flatten());
+        }
+    }
+    Some(seen.into_iter().filter_map(|k| tree_dir(k)).collect())
+}
+
+/// The directories of the packages (of this source tree) that the package
+/// at `manifest_dir` is built from, itself included.  None when `cargo
+/// tree` fails, does not end in a minute or says nothing of the package.
+fn package_dirs(root: &Path, manifest_dir: &Path, cargo: &str) -> Option<Vec<PathBuf>> {
+    let mut child = Command::new(cargo)
+        .args(["tree", "--offline", "--workspace", "-e", "normal,build"])
+        .args(["--target", "all", "--prefix", "depth", "--format", "{p}"])
+        .arg("--manifest-path")
+        .arg(root.join("Cargo.toml"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut text);
+        let _ = tx.send(text);
+    });
+    let Ok(text) = rx.recv_timeout(std::time::Duration::from_secs(60)) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    child.wait().ok()?.success().then_some(())?;
+    closure(&text, manifest_dir)
+}
+
 /// What the `-dirty` of `git describe` is about, as far as a binary is: the
-/// sources and the manifests.  Cargo scans a directory it is told to watch
-/// for newer files, so an edit after a clean build reruns the script (the
-/// cost is a `git describe` and the link of the binaries) and a revert of
-/// it makes the commit clean again.  Not the index (an edit does not touch
-/// it) and not the whole tree (`target`, the documents).  A path that does
-/// not exist would rerun the script on every build.
-fn watched_sources(root: &Path) -> Vec<PathBuf> {
-    ["src", "crates", "Cargo.toml", "Cargo.lock"]
-        .iter()
-        .map(|p| root.join(p))
-        .filter(|p| p.exists())
-        .collect()
+/// sources and the manifests of the packages it is built from (an edit in
+/// another package does not rerun the script, nor relink the binary) and
+/// the lock file.  Cargo scans a directory it is told to watch for newer
+/// files, so an edit after a clean build reruns the script (the cost is a
+/// `git describe` and the link of the binary) and a revert of it makes
+/// the commit clean again.  Not the index (an edit does not touch it) and
+/// not the whole tree (`target`, the documents): the package at the source
+/// root gives its `src`.  A path that does not exist would rerun the
+/// script on every build.  Without an answer of `cargo tree`, every package.
+fn watched_sources(root: &Path, manifest_dir: &Path, cargo: &str) -> Vec<PathBuf> {
+    let dirs = package_dirs(root, manifest_dir, cargo)
+        .unwrap_or_else(|| vec![root.join("src"), root.join("crates")]);
+    let mut paths = vec![root.join("Cargo.toml"), root.join("Cargo.lock")];
+    paths.extend(
+        dirs.into_iter()
+            .map(|d| if d == root { d.join("src") } else { d }),
+    );
+    paths.retain(|p| p.exists());
+    paths
 }
 
 /// The two lines of `.git-commit`: the commit and the time in seconds.
@@ -157,9 +242,13 @@ fn directives(manifest_dir: &Path, var: &dyn Fn(&str) -> Option<String>) -> Vec<
         }
         Err(_) => (None, None),
     };
+    let cargo = var("CARGO").unwrap_or_else(|| "cargo".to_string());
     let in_git = file_commit.is_none() && own_repository(&root);
     if in_git {
-        for p in watched(&root).into_iter().chain(watched_sources(&root)) {
+        for p in watched(&root)
+            .into_iter()
+            .chain(watched_sources(&root, manifest_dir, &cargo))
+        {
             out.push(format!("cargo:rerun-if-changed={}", p.display()));
         }
     }
@@ -306,6 +395,66 @@ mod tests {
             value(&lines, "VELARX_GIT_COMMIT"),
             format!("{commit}-dirty")
         );
+    }
+
+    #[test]
+    fn only_the_packages_a_binary_is_built_from_are_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |name: &str, manifest: &str| {
+            let d = root.join("crates").join(name);
+            std::fs::create_dir_all(d.join("src")).unwrap();
+            std::fs::write(d.join("src/lib.rs"), "").unwrap();
+            std::fs::write(
+                d.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{manifest}"),
+            )
+            .unwrap();
+        };
+        // `a` uses `b`; `c` uses `b` with its feature, which links `d`: a
+        // build of the workspace links `d` into `a` too (the features are
+        // the same for all), `a` alone would not
+        write("a", "[dependencies]\nb = { path = \"../b\" }\n");
+        write(
+            "b",
+            "[dependencies]\nd = { path = \"../d\", optional = true }\n[features]\nx = [\"dep:d\"]\n",
+        );
+        write(
+            "c",
+            "[dependencies]\nb = { path = \"../b\", features = [\"x\"] }\n",
+        );
+        write("d", "");
+        write("e", "");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("Cargo.lock"), "").unwrap();
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+        let watched = watched_sources(&root, &root.join("crates/a"), &cargo);
+        let rel = |p: &PathBuf| p.strip_prefix(&root).unwrap().to_path_buf();
+        let mut names: Vec<_> = watched.iter().map(rel).collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Cargo.lock",
+                "Cargo.toml",
+                "crates/a",
+                "crates/b",
+                "crates/d"
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn what_cargo_tree_does_not_say_is_every_package() {
+        let dir = tree();
+        std::fs::create_dir(dir.path().join("crates")).unwrap();
+        let watched = watched_sources(dir.path(), &dir.path().join("crates/a"), "false");
+        assert!(watched.iter().any(|p| p.ends_with("crates")));
     }
 
     #[test]
