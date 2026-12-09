@@ -12,6 +12,7 @@
 --
 -- Notation: as in Difference.lean; `tenants.take t` are the first `t` tenants.
 import ReconcileCore.Difference
+import ReconcileCore.Sorted
 open Aeneas Aeneas.Std Result velarx_reconcile_core
 namespace ReconcileCore
 
@@ -96,21 +97,37 @@ theorem removable_loop_answers (held : Slice (alloc.vec.Vec Std.U8)) (tenants : 
       rw [answered, at_end, List.take_of_length_le (by omega)]
   · exact start
 
-/-- **`removable` answers exactly the keys held that no tenant retains** (`NothingRetainedIsRemoved`
-of Spec.lean). -/
-theorem nothing_retained_is_removed : NothingRetainedIsRemoved := by
-  intro held tenants set_held set_t
+/-- What `removable` answers, whatever lists it is given: every key it answers is held and
+retained by no tenant; and, for sets, it answers all the keys that are. -/
+theorem removable_answers (held : Slice (alloc.vec.Vec Std.U8)) (tenants : Slice Tenant) :
+    removable held tenants ⦃ r =>
+      (∀ k, Has r.val k → Has held.val k ∧ ∀ t ∈ tenants.val, ¬ Retains t k) ∧
+      (IsSet held.val → (∀ t ∈ tenants.val, Sets t) →
+        ∀ k, Has r.val k ↔ Has held.val k ∧ ∀ t ∈ tenants.val, ¬ Retains t k) ⦄ := by
   unfold removable
-  step as ⟨ nothing, is_nothing ⟩
-  have no_keys : nothing.val = [] := by simp [is_nothing, Array.to_slice, Std.Array.empty]
-  step as ⟨ left, ordered, answered ⟩
-  · rw [no_keys]; exact List.Pairwise.nil
-  refine WP.spec_mono (removable_loop_answers held tenants set_t left 0#usize ?_) ?_
-  · refine ⟨by simp, ordered, ?_⟩
-    intro k
-    rw [answered k, no_keys]
-    simp [Has]
-  · intro r answer k
-    exact answer.2 k
+  step as ⟨ b, is_b ⟩
+  split_ifs with hb
+  · obtain ⟨set_held, set_t⟩ := is_b.mp hb
+    step as ⟨ nothing, is_nothing ⟩
+    have no_keys : nothing.val = [] := by simp [is_nothing, Array.to_slice, Std.Array.empty]
+    step as ⟨ left, ordered, answered ⟩
+    · rw [no_keys]; exact List.Pairwise.nil
+    refine WP.spec_mono (removable_loop_answers held tenants set_t left 0#usize ?_) ?_
+    · refine ⟨by simp, ordered, ?_⟩
+      intro k
+      rw [answered k, no_keys]
+      simp [Has]
+    · intro r answer
+      exact ⟨fun k hk => (answer.2 k).mp hk, fun _ _ k => answer.2 k⟩
+  · refine (WP.spec_ok _).mpr ⟨fun k hk => by simp [Has, alloc.vec.Vec.new] at hk, ?_⟩
+    intro sh st
+    exact absurd (is_b.mpr ⟨sh, st⟩) hb
+
+/-- **`removable` answers no key a tenant retains, and for sets all the keys held that none does**
+(`NothingRetainedIsRemoved` of Spec.lean). -/
+theorem nothing_retained_is_removed : NothingRetainedIsRemoved := by
+  refine ⟨fun held tenants => ?_, fun held tenants sh st => ?_⟩
+  · exact WP.spec_mono (removable_answers held tenants) (fun _ h => h.1)
+  · exact WP.spec_mono (removable_answers held tenants) (fun _ h => h.2 sh st)
 
 end ReconcileCore

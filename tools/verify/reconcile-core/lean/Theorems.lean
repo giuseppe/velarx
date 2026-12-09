@@ -17,6 +17,7 @@ import ReconcileCore.Removable
 import ReconcileCore.Tenants
 import ReconcileCore.Retained
 import ReconcileCore.Sets
+import ReconcileCore.Decisions
 import ReconcileCore.Verdict
 import ReconcileCore.Missing
 
@@ -32,6 +33,12 @@ example : ReconcileCore.RetainedByAnyIsExact :=
   ReconcileCore.retained_by_any_is_exact
 example : ReconcileCore.ForgetLetsGoOfExactlyWhatIsAsked :=
   ReconcileCore.forget_lets_go_of_exactly_what_is_asked
+example : ReconcileCore.ACollectionKeepsWhatEveryOtherTenantRetains :=
+  ReconcileCore.a_collection_keeps_what_every_other_tenant_retains
+example : ReconcileCore.ASweepKeepsWhatEveryOtherTenantRetains :=
+  ReconcileCore.a_sweep_keeps_what_every_other_tenant_retains
+example : ReconcileCore.ARemovalFreesWhatNoTenantRetains :=
+  ReconcileCore.a_removal_frees_what_no_tenant_retains
 example : ReconcileCore.SetsStaySets :=
   ReconcileCore.sets_stay_sets
 example : ReconcileCore.NoFalseAlarm :=
@@ -46,6 +53,9 @@ example : ReconcileCore.MissingIsExact :=
 #proved ReconcileCore.a_put_is_kept_until_its_tenant_declares
 #proved ReconcileCore.retained_by_any_is_exact
 #proved ReconcileCore.forget_lets_go_of_exactly_what_is_asked
+#proved ReconcileCore.a_collection_keeps_what_every_other_tenant_retains
+#proved ReconcileCore.a_sweep_keeps_what_every_other_tenant_retains
+#proved ReconcileCore.a_removal_frees_what_no_tenant_retains
 #proved ReconcileCore.sets_stay_sets
 #proved ReconcileCore.no_false_alarm
 #proved ReconcileCore.behind_is_exact
