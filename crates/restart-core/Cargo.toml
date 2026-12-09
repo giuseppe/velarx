@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-restart-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The restart decisions of the monitor: whether an exit is followed by a restart, and the wait before it"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Two pure functions of integers, no dependency, no I/O.  The shell that
+# reads the policy and the exit and counts the restarts is
+# `velarx-runtime` (monitor/restart).
+
+[lib]
+name = "velarx_restart_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
+use velarx_restart_core::Policy;
 use velarx_wire::monitor::proto::ExitInfo;
 use velarx_wire::monitor::proto::{RestartPolicy, RestartSettings};
 
@@ -81,31 +82,28 @@ impl RestartConfig {
 /// Whether the restart policy starts the container again after this exit,
 /// `restarts` restarts made so far.
 pub fn should_restart(cfg: &RestartConfig, info: &ExitInfo, restarts: u32) -> bool {
-    if info.stop_requested {
-        return false;
-    }
-    if info.health_restart {
-        return true;
-    }
-    let Some(p) = &cfg.policy else {
-        return false;
-    };
-    match p.policy {
-        RestartPolicy::Always | RestartPolicy::UnlessStopped => true,
-        RestartPolicy::OnFailure => {
-            info.code != 0 && (p.max_retries == 0 || restarts < p.max_retries)
-        }
-        RestartPolicy::No => false,
-    }
+    let (policy, max_retries) = cfg.policy.as_ref().map_or((Policy::No, 0), |p| {
+        let policy = match p.policy {
+            RestartPolicy::No => Policy::No,
+            RestartPolicy::OnFailure => Policy::OnFailure,
+            RestartPolicy::Always => Policy::Always,
+            RestartPolicy::UnlessStopped => Policy::UnlessStopped,
+        };
+        (policy, p.max_retries)
+    });
+    velarx_restart_core::should_restart(
+        policy,
+        max_retries,
+        info.code,
+        info.stop_requested,
+        info.health_restart,
+        restarts,
+    )
 }
 
 /// The wait before the next restart: it doubles from 100 ms up to 5 s.
 pub fn delay(restarts: u32) -> Duration {
-    Duration::from_millis(if restarts < 6 {
-        100u64 << restarts
-    } else {
-        5000
-    })
+    Duration::from_millis(velarx_restart_core::delay_ms(restarts))
 }
 
 /// The namespaces of the first run that the next runs join: the network

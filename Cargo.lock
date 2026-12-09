@@ -5592,6 +5592,10 @@ name = "velarx-request-core"
 version = "0.1.0"
 
 [[package]]
+name = "velarx-restart-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-revoke-core"
 version = "0.1.0"
 
@@ -5636,6 +5640,7 @@ dependencies = [
  "velarx-nsid",
  "velarx-path",
  "velarx-proto",
+ "velarx-restart-core",
  "velarx-storage",
  "velarx-sys",
  "velarx-tree-core",
