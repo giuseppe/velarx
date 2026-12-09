@@ -3,7 +3,7 @@
 # The interface org.velarx.Engine: the engine of velarx as a varlink service,
 # for its frontends (the REST API, the CRI, the command line)
 # and for programs in other languages.  Generated
-# from the Rust types of the engine (crates/proto, src/engine_service.rs) by the
+# from the Rust types of the engine (crates/proto, src/engine_service/service.rs) by the
 # test `engine_service::tests::the_interface_file_is_current`:
 # VELARX_WRITE_INTERFACES=1 cargo test --lib engine_service writes it.
 #

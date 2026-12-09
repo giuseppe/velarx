@@ -343,7 +343,7 @@ pub struct MonitorConfig {
     pub settle: Option<crate::settle::SettlePlan>,
     /// Go on in a child and let the process that started the monitor exit
     /// at once: under a service manager, the monitor is then the manager's
-    /// child (see `server::leave_parent`).
+    /// child (see `server::entry::leave_parent`).
     #[serde(default)]
     pub leave_parent: bool,
     /// The descriptors the monitor was passed besides its first connection

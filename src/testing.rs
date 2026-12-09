@@ -103,6 +103,14 @@ mod tests {
             "crates/content/src/pull/stream.rs",
             "crates/content/src/pull/chunked/mod.rs",
             "crates/content/src/pull/staged_fetch.rs",
+            "crates/content/src/pull/staged_fetch/fetcher.rs",
+            "crates/content/src/pull/staged_fetch/reuse.rs",
+            "crates/content/src/pull/staged_fetch/probe.rs",
+            "crates/content/src/pull/staged_fetch/tell.rs",
+            "crates/content/src/pull/staged_fetch/staged_file.rs",
+            "crates/content/src/pull/staged_fetch/staging.rs",
+            "crates/content/src/pull/staged_fetch/whole.rs",
+            "crates/content/src/pull/staged_fetch/batch.rs",
             "crates/content/src/pull/staged.rs",
             "crates/content/src/stager.rs",
             "crates/registry-lib/src/registry_fetch.rs",
@@ -158,7 +166,9 @@ mod tests {
         for f in files {
             let text = std::fs::read_to_string(&f).unwrap();
             let stem = f.file_stem().unwrap_or_default().to_string_lossy();
-            let test_file = stem == "tests" || stem.ends_with("_tests");
+            let test_file = stem == "tests"
+                || stem.ends_with("_tests")
+                || f.parent().is_some_and(|d| d.ends_with("tests"));
             let library = packages.iter().any(|p| f.starts_with(p.join("src")));
             let from = if library && !test_file {
                 match text.lines().position(|l| l.trim() == "#[cfg(test)]") {
@@ -1327,10 +1337,10 @@ mod tests {
                     body.push_str(l);
                     body.push('\n');
                     let f = l.trim();
-                    let f = f
-                        .strip_prefix("pub(crate) ")
-                        .or_else(|| f.strip_prefix("pub "))
-                        .unwrap_or(f);
+                    let f = match f.strip_prefix("pub(") {
+                        Some(rest) => rest.split_once(") ").map_or(f, |(_, field)| field),
+                        None => f.strip_prefix("pub ").unwrap_or(f),
+                    };
                     if let Some((field, ty)) = f.split_once(':') {
                         if !field.is_empty()
                             && field.chars().all(|c| c.is_alphanumeric() || c == '_')

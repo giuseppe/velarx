@@ -1,0 +1,602 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The walk of the list for the files of a layer, in batches.
+
+use super::fetcher::{failed_event, fetcher_error, refused, Breaker};
+use super::reuse::Reuses;
+use super::staged_file::{check_staged, give, lazy_read_only};
+use super::staging::LayerStaging;
+use super::StagedFetch;
+use crate::fetcher::fetch::{EventKind, Urgency};
+use crate::fetcher::fetch_client::{files_at, CallError};
+use crate::pull::chunked;
+use crate::pull::session::Session;
+use std::collections::HashMap;
+use std::fs::File;
+use std::sync::Arc;
+use velarx_base::sync::Locked;
+use velarx_proto::transfer::{FailureClass, Step};
+use velarx_storage::Toc;
+use velarx_types::{ImageError, ImageResult, OciDescriptor};
+
+/// Calls of `Fetch` a layer has in flight at once.
+pub(super) const FETCHES_AT_ONCE: usize = 4;
+
+/// Where the files of an eager pull go: its sink, the staging of the layer,
+/// and the permits for the files taken in at once.
+pub(super) type Eager<'a> = (
+    &'a Arc<Session>,
+    &'a Arc<LayerStaging>,
+    &'a Arc<tokio::sync::Semaphore>,
+);
+
+/// Told the compressed bytes fetched so far.
+type Progress<'a> = &'a (dyn Fn(u64) + Send + Sync);
+
+/// Told the key of each file as soon as it is staged.
+type Staged<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+/// How a fetcher's reply to a request for files ended.
+pub(super) enum Said {
+    Fine,
+    /// What it said is not so (a file staged that is not there, not a plain
+    /// file, or that the sink refuses as wrong): the pull fails, naming the
+    /// fetcher and the file
+    Lied(String),
+    /// What the engine could not do with it: the pull fails
+    Failed(ImageError),
+}
+
+/// What a walk of the list for the files of a layer brought.
+#[derive(Debug, Default, Clone)]
+pub struct Walked {
+    /// The compressed bytes the registry fetcher said it fetched
+    pub bytes: u64,
+    /// What the other fetchers brought (the compressed bytes they said
+    /// they fetched, the files they staged), by name, in the order of the
+    /// walk
+    pub sources: Vec<velarx_proto::workload::BySource>,
+}
+
+impl Walked {
+    /// `bytes` brought by the fetcher `by` (the origin: none).
+    pub fn of(by: Option<&str>, bytes: u64) -> Walked {
+        match by {
+            None => Walked {
+                bytes,
+                ..Walked::default()
+            },
+            Some(name) => Walked {
+                bytes: 0,
+                sources: vec![velarx_proto::workload::BySource {
+                    name: name.to_string(),
+                    bytes,
+                    files: 0,
+                }],
+            },
+        }
+    }
+
+    /// What another walk brought, counted in.
+    pub fn add(&mut self, other: Walked) {
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        for s in other.sources {
+            match self.sources.iter_mut().find(|m| m.name == s.name) {
+                Some(m) => {
+                    m.bytes = m.bytes.saturating_add(s.bytes);
+                    m.files += s.files;
+                }
+                None => self.sources.push(s),
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Sourced {
+    /// The bytes and files of each fetcher but the registry fetcher, by its
+    /// place in the list
+    each: Vec<(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64)>,
+}
+
+/// What the batches of a walk count in.
+#[derive(Clone, Copy)]
+pub(super) struct Counts<'a> {
+    bytes: &'a std::sync::atomic::AtomicU64,
+    progress: Progress<'a>,
+    sourced: &'a Sourced,
+    /// Told the key of each file as soon as it is staged
+    staged: Staged<'a>,
+    breaker: &'a Breaker,
+    /// The origin is asked too
+    with_origin: bool,
+}
+
+impl StagedFetch {
+    /// Bring the files `keys` of `layer` (whose verified table of contents
+    /// is `toc`, and `toc_z` as the layer has it) into its staging directory
+    /// `staging` and give each to
+    /// `sink`.  `progress` gets the compressed bytes fetched so far.  The
+    /// staging of the layer is removed with `staging` once every file is
+    /// given (unless a lazy pull staged the layer: then it is that pull's
+    /// and stays); a failure leaves nothing of this call.
+    pub async fn fetch_files(
+        &self,
+        staging: &Arc<LayerStaging>,
+        layer: &OciDescriptor,
+        toc: (&Toc, &[u8]),
+        (keys, reuse): (Vec<String>, &Reuses),
+        (sink, taking): (&Arc<Session>, &Arc<tokio::sync::Semaphore>),
+        progress: Progress<'_>,
+    ) -> ImageResult<Walked> {
+        self.walk(
+            layer,
+            toc,
+            (keys, reuse),
+            &staging.dir,
+            Some((sink, staging, taking)),
+            (Urgency::Wait, true),
+            (progress, &|_| {}),
+        )
+        .await
+    }
+
+    /// [`StagedFetch::fetch_files`] of the fetchers before the origin
+    /// only: the origin is not told of the layer, and what no other
+    /// fetcher has is an error.  `toc` is a claim of one of them (the
+    /// origin could not read ranges of the blob at its offsets).
+    pub async fn fetch_from_sources(
+        &self,
+        staging: &Arc<LayerStaging>,
+        layer: &OciDescriptor,
+        toc: (&Toc, &[u8]),
+        keys: Vec<String>,
+        (sink, taking): (&Arc<Session>, &Arc<tokio::sync::Semaphore>),
+        progress: Progress<'_>,
+    ) -> ImageResult<Walked> {
+        self.walk(
+            layer,
+            toc,
+            (keys, &Reuses::default()),
+            &staging.dir,
+            Some((sink, staging, taking)),
+            (Urgency::Wait, false),
+            (progress, &|_| {}),
+        )
+        .await
+    }
+
+    /// Bring the files `keys` of `layer` (whose verified table of contents
+    /// is `toc`, and `toc_z` as the layer has it) into the staging directory
+    /// of the layer of `stem` and leave
+    /// them there, named as the object contract says: the staging of a lazy
+    /// pull.  The caller holds the lease of the layer.  `staged` is told
+    /// the key of each file as soon as it is staged (a miss waits for its
+    /// file, not for the batch).  Returns the compressed bytes fetched.
+    pub async fn stage_files(
+        &self,
+        stem: &str,
+        layer: &OciDescriptor,
+        toc: (&Toc, &[u8]),
+        keys: Vec<String>,
+        (urgency, staged): (Urgency, Staged<'_>),
+    ) -> ImageResult<Walked> {
+        let dir = self.lazy_staging(stem).await?;
+        self.walk(
+            layer,
+            toc,
+            (keys, &Reuses::default()),
+            &dir,
+            None,
+            (urgency, true),
+            (&|_| {}, staged),
+        )
+        .await
+    }
+
+    /// Tell the fetchers of `layer` once, then walk the list for the files
+    /// `keys` in batches: each staged file is given to the sink (and its
+    /// name taken away from the staging unless it is `kept`), or left where
+    /// it is staged.  The origin only `with_origin`.
+    #[allow(clippy::too_many_arguments)]
+    async fn walk(
+        &self,
+        layer: &OciDescriptor,
+        (toc, toc_z): (&Toc, &[u8]),
+        (keys, reuse): (Vec<String>, &Reuses),
+        dir: &File,
+        sink: Option<Eager<'_>>,
+        (urgency, with_origin): (Urgency, bool),
+        (progress, staged): (Progress<'_>, Staged<'_>),
+    ) -> ImageResult<Walked> {
+        let name = layer.digest.to_string();
+        let breaker = Breaker::new(self.fetchers.len());
+        self.tell(layer, (dir, Some(toc_z)), &breaker, with_origin)
+            .await?;
+        // (the names the files of a session are staged by: a lazy pull's
+        // files stay where they are staged, and a table of 120,000 entries
+        // is not walked for each group of files it asks for)
+        let names: std::collections::HashMap<String, String> = match sink {
+            Some(_) => toc
+                .entries
+                .iter()
+                .filter(|e| e.has_content() && e.verity().is_some())
+                .filter_map(|e| Some((e.content_key()?, e.name.clone())))
+                .collect(),
+            None => Default::default(),
+        };
+        let bytes = std::sync::atomic::AtomicU64::new(0);
+        let sourced = Sourced {
+            each: self.fetchers.iter().map(|_| Default::default()).collect(),
+        };
+        {
+            use futures::{StreamExt, TryStreamExt};
+            let (names, bytes, name) = (&names, &bytes, name.as_str());
+            let (sourced, breaker) = (&sourced, &breaker);
+            let batches: Vec<Vec<String>> = keys
+                .chunks(self.max_objects)
+                .map(<[String]>::to_vec)
+                .collect();
+            futures::stream::iter(batches)
+                .map(|batch: Vec<String>| async move {
+                    let counts = Counts {
+                        bytes,
+                        progress,
+                        sourced,
+                        staged,
+                        breaker,
+                        with_origin,
+                    };
+                    self.fetch_batch(name, (&batch, reuse), dir, names, sink, urgency, counts)
+                        .await
+                })
+                .buffer_unordered(FETCHES_AT_ONCE)
+                .try_collect::<Vec<()>>()
+                .await?;
+        }
+        Ok(Walked {
+            bytes: bytes.into_inner(),
+            sources: self
+                .fetchers
+                .iter()
+                .zip(sourced.each)
+                .enumerate()
+                .filter(|(at, _)| Some(*at) != self.origin)
+                .map(
+                    |(_, (f, (bytes, files)))| velarx_proto::workload::BySource {
+                        name: f.name.clone(),
+                        bytes: bytes.into_inner(),
+                        files: files.into_inner(),
+                    },
+                )
+                .collect(),
+        })
+    }
+
+    /// One batch of files of `layer`: the list walked, each fetcher asked
+    /// for what the ones before it did not stage; every file is given once.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_batch(
+        &self,
+        layer: &str,
+        (batch, reuse): (&[String], &Reuses),
+        dir: &File,
+        names: &std::collections::HashMap<String, String>,
+        sink: Option<Eager<'_>>,
+        urgency: Urgency,
+        counts: Counts<'_>,
+    ) -> ImageResult<()> {
+        let Counts {
+            bytes,
+            progress,
+            sourced,
+            staged,
+            breaker,
+            with_origin,
+        } = counts;
+        let mut given = vec![false; batch.len()];
+        let mut failure: Option<ImageError> = None;
+        let mut fatal: Option<ImageError> = None;
+        for (at, fetcher) in self
+            .fetchers
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| breaker.usable(*at) && (with_origin || Some(*at) != self.origin))
+        {
+            let left: Vec<usize> = (0..batch.len()).filter(|i| !given[*i]).collect();
+            if left.is_empty() {
+                break;
+            }
+            let asked: Vec<String> = left.iter().map(|i| batch[*i].clone()).collect();
+            // (the bytes of each object so far, by its place in `asked`)
+            let mut moved: HashMap<u32, u64> = HashMap::new();
+            // (a file is given: the pull knows it, and what a fetcher other
+            // than the registry fetcher brought is counted)
+            let mark = |given: &mut [bool], i: usize| {
+                given[i] = true;
+                staged(&batch[i]);
+                if Some(at) != self.origin {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    sourced.each[at].1.fetch_add(1, Relaxed);
+                }
+            };
+            // (a file handed over was taken in, or not)
+            let landed = |done: Result<(usize, ImageResult<()>), tokio::task::JoinError>,
+                          given: &mut [bool]| {
+                let (i, taken) = match done {
+                    Ok(done) => done,
+                    Err(e) => {
+                        return Some(Said::Failed(ImageError::Layer(format!(
+                            "a handed over file: {e}"
+                        ))))
+                    }
+                };
+                match taken {
+                    Ok(()) => {
+                        if let Some((_, layer, _)) = sink {
+                            layer.placed_by(&batch[i], &fetcher.name);
+                        }
+                        mark(given, i);
+                        None
+                    }
+                    Err(e @ (ImageError::Contradicted(_) | ImageError::Layer(_))) => {
+                        Some(Said::Lied(format!("{}: {e}", batch[i])))
+                    }
+                    Err(e) => Some(Said::Failed(e)),
+                }
+            };
+            let handover = fetcher.handover && sink.is_some();
+            // (the files handed over are taken in beside the call)
+            let mut taken = tokio::task::JoinSet::new();
+            let walked = async {
+                let (mut conn, _connected) = fetcher.connection().await?;
+                let (hints, sources) = if fetcher.reuse {
+                    reuse.of(&asked)?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let mut replies = crate::idle::within(
+                    fetcher.idle,
+                    conn.fetch(layer, &asked, urgency, (&hints, sources), handover),
+                )
+                .await?;
+                while let Some((event, fds)) =
+                    crate::idle::within(fetcher.idle, replies.event()).await?
+                {
+                    match event.kind {
+                        EventKind::Staged if event.files.is_some() => {
+                            let (Some((sink, _, taking)), Some(places), true) =
+                                (sink, &event.files, handover)
+                            else {
+                                return Ok(Said::Lied(
+                                    "a file handed over to a call that did not ask".into(),
+                                ));
+                            };
+                            let files = match files_at(places, fds) {
+                                Ok(files) if files.len() == event.objects.len() => files,
+                                Ok(_) => {
+                                    return Ok(Said::Lied(
+                                        "a file for each object is not what it handed over".into(),
+                                    ))
+                                }
+                                Err(e) => return Ok(Said::Lied(e.to_string())),
+                            };
+                            for (j, file) in event.objects.iter().zip(files) {
+                                let Some(&i) = left.get(*j as usize) else {
+                                    return Ok(Said::Lied(
+                                        "an event for a file that was not asked".into(),
+                                    ));
+                                };
+                                if given[i] {
+                                    continue;
+                                }
+                                let key = batch[i].clone();
+                                let name = names.get(&key).cloned();
+                                let sink = sink.clone();
+                                let permit = taking.clone().acquire_owned().await.map_err(|e| {
+                                    CallError::Protocol(format!("the files taken in: {e}"))
+                                })?;
+                                taken.spawn_blocking(move || {
+                                    let taken =
+                                        chunked::take_handed(file, (&key, name.as_deref()), &sink);
+                                    drop(permit);
+                                    (i, taken)
+                                });
+                            }
+                            while let Some(done) = taken.try_join_next() {
+                                if let Some(said) = landed(done, &mut given) {
+                                    return Ok(said);
+                                }
+                            }
+                        }
+                        EventKind::Staged => {
+                            for j in event.objects {
+                                let Some(&i) = left.get(j as usize) else {
+                                    return Ok(Said::Lied(
+                                        "an event for a file that was not asked".into(),
+                                    ));
+                                };
+                                if given[i] {
+                                    continue;
+                                }
+                                // (what a fetcher says is staged is not
+                                // believed: the file is there, a plain file
+                                // of the staging, and what the sink makes of
+                                // it is its own to say; a fetcher that is
+                                // wrong fails the pull)
+                                match sink {
+                                    // (a lazy pull's file stays where it is
+                                    // staged, named as the contract says)
+                                    None => {
+                                        let (dir, key) = (dir.try_clone()?, batch[i].clone());
+                                        let (verity, euid) = (self.verity, self.euid);
+                                        let checked = tokio::task::spawn_blocking(move || {
+                                            check_staged(&dir, &key, (verity, euid))
+                                                .and_then(|file| lazy_read_only(&file))
+                                        })
+                                        .await
+                                        .map_err(|e| {
+                                            ImageError::Layer(format!("a staged file: {e}"))
+                                        })
+                                        .and_then(|r| r);
+                                        if let Err(e) = checked {
+                                            return Ok(Said::Lied(format!("{}: {e}", batch[i])));
+                                        }
+                                        self.placed.locked().insert(
+                                            (layer.to_string(), batch[i].clone()),
+                                            fetcher.name.clone(),
+                                        );
+                                        mark(&mut given, i);
+                                    }
+                                    // (taken in beside the call, as many at once
+                                    // as the files handed over are: the replies
+                                    // of the fetcher are read meanwhile)
+                                    Some((sink, layer, taking)) => {
+                                        let key = batch[i].clone();
+                                        let (layer, sink) = (layer.clone(), sink.clone());
+                                        let name = names.get(&key).cloned();
+                                        let owner = (self.verity, self.euid);
+                                        let permit =
+                                            taking.clone().acquire_owned().await.map_err(|e| {
+                                                CallError::Protocol(format!(
+                                                    "the files taken in: {e}"
+                                                ))
+                                            })?;
+                                        taken.spawn_blocking(move || {
+                                            let gave =
+                                                give(&layer, &key, name.as_deref(), &sink, owner);
+                                            drop(permit);
+                                            (i, gave)
+                                        });
+                                    }
+                                }
+                            }
+                            while let Some(done) = taken.try_join_next() {
+                                if let Some(said) = landed(done, &mut given) {
+                                    return Ok(said);
+                                }
+                            }
+                        }
+                        // (what the registry fetcher fetched, and what the
+                        // fetchers before it brought)
+                        EventKind::Progress => {
+                            use std::sync::atomic::Ordering::Relaxed;
+                            // (the bytes of one object so far: what is new
+                            // since the last event of it; a beat with no
+                            // object adds none)
+                            let [object] = event.objects[..] else {
+                                continue;
+                            };
+                            let so_far = event.bytes.unwrap_or(0);
+                            let n =
+                                so_far.saturating_sub(moved.insert(object, so_far).unwrap_or(0));
+                            let counter = if Some(at) == self.origin {
+                                bytes
+                            } else {
+                                &sourced.each[at].0
+                            };
+                            // (the number is the fetcher's: no wrap)
+                            let _ =
+                                counter.try_update(Relaxed, Relaxed, |c| Some(c.saturating_add(n)));
+                            progress(
+                                bytes.load(Relaxed)
+                                    + sourced.each.iter().map(|e| e.0.load(Relaxed)).sum::<u64>(),
+                            );
+                        }
+                        // (the next fetcher is asked for them)
+                        EventKind::Failed => {
+                            let (err, step) =
+                                failed_event(&fetcher.name, Some(at) == self.origin, &event);
+                            match step {
+                                Step::Next => failure = Some(err),
+                                // (the call is read to its end: the fetcher
+                                // has stopped writing when the pull fails)
+                                Step::Fail => {
+                                    fatal.get_or_insert(err);
+                                }
+                            }
+                        }
+                        EventKind::Unavailable | EventKind::Unknown => {}
+                    }
+                }
+                while let Some(done) = taken.join_next().await {
+                    if let Some(said) = landed(done, &mut given) {
+                        return Ok(said);
+                    }
+                }
+                Ok::<_, CallError>(Said::Fine)
+            };
+            let walked = walked.await;
+            // (a call that failed leaves no file being taken in)
+            while taken.join_next().await.is_some() {}
+            // (what a fetcher other than the registry fetcher sent of a file
+            // it did not stage is thrown away: not counted as brought by it)
+            if Some(at) != self.origin {
+                let lost: u64 = moved
+                    .iter()
+                    .filter(|(j, _)| left.get(**j as usize).is_none_or(|i| !given[*i]))
+                    .map(|(_, n)| *n)
+                    .fold(0, u64::saturating_add);
+                let _ = sourced.each[at].0.try_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |c| Some(c.saturating_sub(lost)),
+                );
+            }
+            if let Some(e) = fatal.take() {
+                return Err(e);
+            }
+            match walked {
+                Ok(Said::Fine) => {}
+                Ok(Said::Failed(e)) => return Err(e),
+                // (the transfer was complete and the file is not: the pull
+                // fails, no other fetcher is asked)
+                Ok(Said::Lied(why)) => {
+                    return Err(ImageError::transfer(
+                        &fetcher.name,
+                        FailureClass::Invalid,
+                        format!("it staged {why}"),
+                    ))
+                }
+                Err(e) if refused(&e) && Some(at) == self.origin => {
+                    return Err(fetcher_error(&fetcher.name, e))
+                }
+                Err(e) => {
+                    self.untell(layer, at, &e);
+                    breaker.trip(at, fetcher, &e);
+                    // (the cause, when no other fetcher brings the files)
+                    failure.get_or_insert_with(|| fetcher_error(&fetcher.name, e));
+                }
+            }
+        }
+        match given.iter().position(|g| !g) {
+            None => Ok(()),
+            Some(i) => Err(failure.unwrap_or_else(|| {
+                let broken: Vec<String> = self
+                    .fetchers
+                    .iter()
+                    .zip(&breaker.why)
+                    .filter_map(|(f, why)| {
+                        let why = why.locked().clone()?;
+                        Some(format!("{}: {why}", f.name))
+                    })
+                    .collect();
+                match broken.is_empty() {
+                    // (every fetcher answered: it has not; only the origin's
+                    // own `not_found`, a failed event, says it does not exist)
+                    true => ImageError::transfer_of(
+                        self.last_name(),
+                        batch[i].clone(),
+                        FailureClass::Unavailable,
+                        "no fetcher has it",
+                    ),
+                    false => ImageError::transfer_of(
+                        self.last_name(),
+                        batch[i].clone(),
+                        FailureClass::Transient,
+                        format!("no fetcher has it (not asked: {})", broken.join("; ")),
+                    ),
+                }
+            })),
+        }
+    }
+}
