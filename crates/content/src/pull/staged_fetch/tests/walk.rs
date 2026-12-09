@@ -691,3 +691,61 @@ async fn the_bytes_of_a_file_a_fetcher_did_not_stage_are_not_counted() {
     let peers = walked.sources.iter().find(|s| s.name == "peers").unwrap();
     assert_eq!((peers.bytes, peers.files), (0, 0), "{walked:?}");
 }
+
+/// A fetcher whose count of the bytes of the first file it is asked for
+/// goes down (a range sent again) before it fails.
+struct CountsDownAndDies;
+
+#[async_trait]
+impl StagingFetcher for CountsDownAndDies {
+    fn described(&self) -> Described {
+        described_for_tests()
+    }
+
+    async fn fetch(
+        &self,
+        _scope: &Scope,
+        _layer: &crate::serve_fetch::LayerScope,
+        _call: crate::serve_fetch::FetchCall,
+        out: &Out<Event>,
+    ) -> Result<(), FetcherError> {
+        for bytes in [1000, 400, 1000] {
+            let sent = Event {
+                objects: vec![0],
+                bytes: Some(bytes),
+                ..Event::of(EventKind::Progress)
+            };
+            out.send(sent)
+                .await
+                .map_err(|_| FetcherError::failed("gone"))?;
+        }
+        Err(FetcherError::failed("died"))
+    }
+}
+
+/// The bytes of a file are the highest count its fetcher told: a count
+/// that goes down and up again is not counted twice, and all of it is
+/// thrown away when the file is not staged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_that_goes_down_is_not_counted_twice() {
+    let root = tempfile::tempdir().unwrap();
+    let (staged, _keep) = walk_of(
+        vec![("peers", Arc::new(CountsDownAndDies))],
+        Arc::new(Stages),
+        root.path(),
+    )
+    .await;
+    let (desc, toc) = layer_and_toc();
+    let walked = staged
+        .stage_files(
+            "stem",
+            &desc,
+            (&toc, &toc_z(&toc)),
+            vec![key_of(1)],
+            (Urgency::OnDemand, &|_| {}),
+        )
+        .await
+        .unwrap();
+    let peers = walked.sources.iter().find(|s| s.name == "peers").unwrap();
+    assert_eq!((peers.bytes, peers.files), (0, 0), "{walked:?}");
+}

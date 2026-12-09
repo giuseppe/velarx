@@ -486,9 +486,12 @@ impl StagedFetch {
                             let [object] = event.objects[..] else {
                                 continue;
                             };
+                            // (the highest count told is what it moved: a
+                            // lower one adds nothing)
                             let so_far = event.bytes.unwrap_or(0);
-                            let n =
-                                so_far.saturating_sub(moved.insert(object, so_far).unwrap_or(0));
+                            let seen = moved.entry(object).or_default();
+                            let n = so_far.saturating_sub(*seen);
+                            *seen = (*seen).max(so_far);
                             let counter = if Some(at) == self.origin {
                                 bytes
                             } else {

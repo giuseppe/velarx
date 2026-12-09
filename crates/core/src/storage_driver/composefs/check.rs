@@ -286,10 +286,11 @@ impl ComposefsDriver {
             .iter()
             .map(|l| (l.key.file_stem(), l.erofs.clone()))
             .collect();
+        let manifest = serde_json::from_str::<OciManifest>(&image.manifest).ok();
         // the digests the manifest states for the layers, against the
         // images the records have (lazy or not: the image needs no file)
         let mut stated = Vec::new();
-        if let Ok(m) = serde_json::from_str::<OciManifest>(&image.manifest) {
+        if let Some(m) = &manifest {
             let dirs: Vec<&Path> = self_dirs.iter().map(PathBuf::as_path).collect();
             let total = m.layers.len();
             for ((i, d), (stem, _)) in m.layers.iter().enumerate().zip(&layers) {
@@ -337,9 +338,9 @@ impl ComposefsDriver {
                 }
             }
         }
-        let sealed = serde_json::from_str::<OciManifest>(&image.manifest)
-            .ok()
-            .and_then(|m| seal::expected(&m).ok())
+        let sealed = manifest
+            .as_ref()
+            .and_then(|m| seal::expected(m).ok())
             .and_then(|stated| {
                 // (the digest of the algorithm of the layers, as the pull
                 // checked it; a mixed image has none to check)
