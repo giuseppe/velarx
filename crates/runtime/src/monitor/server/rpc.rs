@@ -113,15 +113,14 @@ impl Monitor {
 
     /// Where the container is in its life, as clients are told.
     pub(super) fn run_state(&self) -> RunState {
-        match self.state {
-            RunState::Created if self.removing_created => RunState::Removing,
-            RunState::Exited if self.settler.removing() => RunState::Removing,
-            RunState::Running if self.running() && self.paused => RunState::Paused,
-            RunState::Running if self.running() && (self.stop_requested || self.asked_to_stop) => {
-                RunState::Stopping
-            }
-            other => other,
-        }
+        run_state_of(velarx_monitor_core::run_state(
+            phase(self.state),
+            self.removing_created,
+            self.settler.removing(),
+            self.running(),
+            self.paused,
+            self.stop_requested || self.asked_to_stop,
+        ))
     }
 
     pub(super) fn status(&self) -> Status {
@@ -223,7 +222,8 @@ impl Monitor {
         let empty = || encode_reply(&Empty {}, false);
         // (the boot connection is served alone until it creates the
         // container: anything else it asks first is refused, and it ends)
-        if self.created == Created::Waiting && !matches!(request, Request::Create(_)) {
+        let is_create = matches!(request, Request::Create(_));
+        if !velarx_monitor_core::boot_admits(self.created == Created::Waiting, is_create) {
             self.created = Created::Failed;
             return Some(error_reply(
                 error::INVALID_STATE,
@@ -291,7 +291,7 @@ impl Monitor {
             Request::Status => Some(status(self)),
             Request::Start(p) => Some(self.start_call(p.attach_wait_ms)),
             Request::Stop(p) => {
-                if self.state == RunState::Created {
+                if !velarx_monitor_core::stop_admits(phase(self.state)) {
                     return Some(error_reply(
                         error::INVALID_STATE,
                         "the container was not started: quit the monitor instead",
@@ -323,8 +323,13 @@ impl Monitor {
                         format!("invalid signal {}", p.signal),
                     ));
                 }
-                match (&self.init, self.exited) {
-                    (Some(init), None) if self.state != RunState::Created => {
+                let admitted = velarx_monitor_core::kill_admits(
+                    self.init.is_some(),
+                    self.exited.is_some(),
+                    phase(self.state),
+                );
+                match &self.init {
+                    Some(init) if admitted => {
                         // a kill of a user is a stop: no restart follows
                         self.stop_requested = true;
                         self.asked_to_stop = true;
@@ -349,7 +354,7 @@ impl Monitor {
                 false,
             )),
             Request::Quit => {
-                if self.state != RunState::Created {
+                if !velarx_monitor_core::quit_admits(phase(self.state)) {
                     return Some(error_reply(
                         error::INVALID_STATE,
                         format!(
@@ -382,7 +387,7 @@ impl Monitor {
             }
             Request::Pause | Request::Resume => {
                 let pause = matches!(request, Request::Pause);
-                if pause != !self.paused || !self.running() {
+                if !velarx_monitor_core::pause_admits(pause, self.paused, self.running()) {
                     return Some(error_reply(
                         error::INVALID_STATE,
                         if pause {
@@ -405,10 +410,11 @@ impl Monitor {
                 Some(status(self))
             }
             Request::RunHealthCheck => {
-                if self.tracker.is_none()
-                    || self.state != RunState::Running
-                    || self.exited.is_some()
-                {
+                if !velarx_monitor_core::health_check_admits(
+                    self.tracker.is_some(),
+                    phase(self.state),
+                    self.exited.is_some(),
+                ) {
                     return Some(error_reply(
                         error::NO_HEALTH_CHECK,
                         "the container has no health check running",

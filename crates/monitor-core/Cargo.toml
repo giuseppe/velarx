@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-monitor-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The decisions of the monitor on numbers and flags: back pressure, idle clients, the poll timeout, which calls are served and how a container exits"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Pure functions of integers and flags, no dependency, no I/O.  The shell
+# that holds the clients, the clocks and the container is `velarx-runtime`
+# (monitor/server).
+
+[lib]
+name = "velarx_monitor_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

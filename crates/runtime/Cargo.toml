@@ -48,6 +48,7 @@ velarx-fuse = { path = "../fuse" }
 velarx-answer-core = { path = "../answer-core" }
 velarx-lock-core = { path = "../lock-core" }
 velarx-restart-core = { path = "../restart-core" }
+velarx-monitor-core = { path = "../monitor-core" }
 velarx-path = { path = "../path" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "process", "net", "signal", "fs", "io-util", "io-std"] }
 serde = { workspace = true, features = ["derive"] }

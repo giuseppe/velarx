@@ -5249,6 +5249,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "velarx-monitor-core"
+version = "0.1.0"
+
+[[package]]
 name = "velarx-mount-core"
 version = "0.1.0"
 
@@ -5641,6 +5645,7 @@ dependencies = [
  "velarx-limit-core",
  "velarx-lock-core",
  "velarx-mcs-core",
+ "velarx-monitor-core",
  "velarx-net-addr-core",
  "velarx-netdetach",
  "velarx-netkernel",

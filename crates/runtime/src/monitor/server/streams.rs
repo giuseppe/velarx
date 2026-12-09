@@ -61,7 +61,7 @@ impl Monitor {
             // (a peer the kernel does not name is refused too)
             let trusted = net::sockopt::socket_peercred(&fd)
                 .is_ok_and(|c| c.uid.as_raw() == ours || c.uid.as_raw() == 0);
-            if self.clients.len() >= MAX_CLIENTS || !trusted {
+            if !velarx_monitor_core::accepts_client(self.clients.len(), MAX_CLIENTS, trusted) {
                 continue;
             }
             self.add_client(fd);

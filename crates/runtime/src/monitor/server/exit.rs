@@ -9,14 +9,18 @@ impl Monitor {
     /// `Remove`: the container goes with its exit, now.  The answer comes
     /// once it is removed, or the removal failed.
     pub(super) fn remove_call(&mut self, id: u64, p: iface::RemoveParams) -> Option<Vec<u8>> {
-        if self.settler.plan_absent() {
-            return Some(error_reply(
-                error::INVALID_STATE,
-                "the monitor does not remove the container",
-            ));
-        }
-        match self.run_state() {
-            RunState::Removed => {
+        match velarx_monitor_core::remove_verdict(
+            self.settler.plan_absent(),
+            phase(self.run_state()),
+            p.force,
+        ) {
+            Removal::Refused => {
+                return Some(error_reply(
+                    error::INVALID_STATE,
+                    "the monitor does not remove the container",
+                ));
+            }
+            Removal::AlreadyRemoved => {
                 return Some(encode_reply(
                     &StatusReply {
                         status: self.status(),
@@ -24,11 +28,11 @@ impl Monitor {
                     false,
                 ))
             }
-            RunState::Removing => {
+            Removal::Wait => {
                 self.remove_waiters.push(id);
                 return None;
             }
-            RunState::Created => {
+            Removal::RemoveCreated => {
                 // (never started: its network, then its files and rows)
                 self.plan = proto::ExitPlan {
                     remove: true,
@@ -39,13 +43,13 @@ impl Monitor {
                 self.remove_waiters.push(id);
                 return None;
             }
-            RunState::Running | RunState::Paused | RunState::Stopping if !p.force => {
+            Removal::NeedsForce => {
                 return Some(error_reply(
                     error::INVALID_STATE,
                     "the container is running: stop it first, or remove it with force",
                 ));
             }
-            _ => {}
+            Removal::Remove => {}
         }
         self.plan = proto::ExitPlan {
             remove: true,
@@ -93,16 +97,13 @@ impl Monitor {
     /// What the container exited with.
     fn exit_info(&self) -> ExitInfo {
         ExitInfo {
-            // (CRIU killed it: a checkpoint is no failure)
-            code: if self.checkpointed {
-                0
-            } else if self.timed_out {
-                // (podman's: the end of --timeout is no exit of the
-                // container, -1, a run's 255)
-                -1
-            } else {
-                self.exited.map_or(255, |e| e.code)
-            },
+            // (CRIU killed it: a checkpoint is no failure; podman's: the end
+            // of --timeout is no exit of the container, -1, a run's 255)
+            code: velarx_monitor_core::exit_code(
+                self.checkpointed,
+                self.timed_out,
+                self.exited.map(|e| e.code),
+            ),
             finished_ns: logfmt::now_ns(),
             oom: self.oom,
             health_restart: self.health_restart,

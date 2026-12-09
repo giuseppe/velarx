@@ -376,7 +376,7 @@ impl Client {
             return;
         }
         self.mark_queued(now);
-        if self.queued() > max_queue {
+        if velarx_monitor_core::over_limit(self.queued(), max_queue) {
             self.drop_output(now);
         }
     }

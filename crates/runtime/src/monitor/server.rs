@@ -38,6 +38,7 @@ pub use entry::{main, run_in_process, ImageServer, Launch, IMAGE_SERVER_FLAG};
 use fds::*;
 use logger::{open_logger, Logger};
 use oci::*;
+use velarx_monitor_core::{Phase, Removal};
 use velarx_proto::health::OnFailure;
 use velarx_wire::monitor::health::{StartupOutcome, Tracker};
 use velarx_wire::monitor::iface::{
@@ -120,13 +121,44 @@ fn plus(at: Instant, d: Duration) -> Instant {
         .unwrap_or_else(|| at + Duration::from_secs(86400 * 365 * 30))
 }
 
-/// The timeout of `poll(2)` for the `deadline` (none: wait without end) seen
-/// at `at`: a millisecond more than what is left, so that the deadline has
-/// passed when it returns.
-fn timeout_until(deadline: Option<Instant>, at: Instant) -> i32 {
-    match deadline {
-        None => -1,
-        Some(d) => poll_ms(d.saturating_duration_since(at)).saturating_add(1),
+/// Milliseconds from `at` to `deadline` (none: no deadline).
+fn until(deadline: Option<Instant>, at: Instant) -> Option<i64> {
+    deadline.map(|d| millis(d.saturating_duration_since(at)))
+}
+
+/// Milliseconds from `since` to `at`.
+fn elapsed_ms(since: Instant, at: Instant) -> i64 {
+    millis(at.saturating_duration_since(since))
+}
+
+/// `d` in milliseconds, for monitor-core.
+fn millis(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The state of the container as monitor-core knows it.
+fn phase(state: RunState) -> Phase {
+    match state {
+        RunState::Created => Phase::Created,
+        RunState::Running => Phase::Running,
+        RunState::Paused => Phase::Paused,
+        RunState::Stopping => Phase::Stopping,
+        RunState::Exited => Phase::Exited,
+        RunState::Removing => Phase::Removing,
+        RunState::Removed => Phase::Removed,
+    }
+}
+
+/// The inverse of `phase`.
+fn run_state_of(phase: Phase) -> RunState {
+    match phase {
+        Phase::Created => RunState::Created,
+        Phase::Running => RunState::Running,
+        Phase::Paused => RunState::Paused,
+        Phase::Stopping => RunState::Stopping,
+        Phase::Exited => RunState::Exited,
+        Phase::Removing => RunState::Removing,
+        Phase::Removed => RunState::Removed,
     }
 }
 
@@ -138,7 +170,7 @@ fn short_id(id: &str) -> String {
 /// `left` as the timeout of `poll(2)`: milliseconds, at most `i32::MAX`
 /// (a negative one would wait without end).
 fn poll_ms(left: Duration) -> i32 {
-    left.as_millis().min(i32::MAX as u128) as i32
+    velarx_monitor_core::poll_ms(millis(left)) as i32
 }
 
 /// An error reply of the interface.
@@ -475,52 +507,63 @@ impl Monitor {
     }
 
     fn next_timeout(&self) -> i32 {
-        let mut deadline: Option<Instant> = None;
-        let mut want = |t: Option<Instant>| {
-            if let Some(t) = t {
-                deadline = Some(deadline.map_or(t, |d| d.min(t)));
-            }
-        };
-        want(self.pending_start);
-        want(self.exited.and_then(|e| e.drain_until));
-        want(self.run_deadline);
-        want(self.health_next);
-        want(self.extend_next);
-        want(self.stop_kill_at);
-        want(self.restart.as_ref().map(|r| r.at));
-        want(self.settler.exit_deadline());
+        let at = now();
+        let mut soonest = None;
+        let mut want = |left: Option<i64>| soonest = velarx_monitor_core::soonest(soonest, left);
+        want(until(self.pending_start, at));
+        want(until(self.exited.and_then(|e| e.drain_until), at));
+        want(until(self.run_deadline, at));
+        want(until(self.health_next, at));
+        want(until(self.extend_next, at));
+        want(until(self.stop_kill_at, at));
+        want(until(self.restart.as_ref().map(|r| r.at), at));
+        want(until(self.settler.exit_deadline(), at));
         for e in &self.execs {
-            want(e.deadline);
-            want(e.kill_runtime_at());
-            want(e.drain_until());
+            want(until(e.deadline, at));
+            want(until(e.kill_runtime_at(), at));
+            want(until(e.drain_until(), at));
         }
         for c in &self.clients {
+            let left = |since: Instant, limit: Duration| {
+                Some(velarx_monitor_core::time_left(
+                    elapsed_ms(since, at),
+                    millis(limit),
+                ))
+            };
             if self.idle_limited(c) {
-                want(Some(c.since + HELLO_LIMIT));
+                want(left(c.since, HELLO_LIMIT));
             }
-            want(c.stalled.map(|s| plus(s, self.stall_limit)));
-            want(c.closing.map(|s| s + CLOSE_LINGER));
+            want(c.stalled.and_then(|s| left(s, self.stall_limit)));
+            want(c.closing.and_then(|s| left(s, CLOSE_LINGER)));
         }
-        timeout_until(deadline, now())
+        // (at most i32::MAX, proved in monitor-core)
+        velarx_monitor_core::poll_timeout(soonest) as i32
     }
 
     fn backpressure(&self) -> bool {
-        self.clients
-            .iter()
-            .any(|c| matches!(c.kind, Kind::Attach(_)) && c.data_queued() > HIGH_WATER)
+        self.clients.iter().any(|c| {
+            velarx_monitor_core::holds_output(
+                matches!(c.kind, Kind::Attach(_)),
+                c.data_queued(),
+                HIGH_WATER,
+            )
+        })
     }
 
     /// A connection that has nothing going on: it goes after
     /// [`HELLO_LIMIT`] without a call.
     fn idle_limited(&self, c: &Client) -> bool {
-        matches!(c.kind, Kind::Fresh)
-            && !c.stream
-            && !c.replies_pending()
-            && c.closing.is_none()
-            && !self.health_waiters.contains(&c.id)
-            && !self.stop_waiters.contains(&c.id)
-            && !self.wait_waiters.contains(&c.id)
-            && !self.remove_waiters.contains(&c.id)
+        let waiting = self.health_waiters.contains(&c.id)
+            || self.stop_waiters.contains(&c.id)
+            || self.wait_waiters.contains(&c.id)
+            || self.remove_waiters.contains(&c.id);
+        velarx_monitor_core::idle_limited(
+            matches!(c.kind, Kind::Fresh),
+            c.stream,
+            c.replies_pending(),
+            c.closing.is_some(),
+            waiting,
+        )
     }
 
     fn poll(&mut self, timeout: i32) -> io::Result<Vec<(Src, PollFlags)>> {
@@ -535,7 +578,8 @@ impl Monitor {
         // (the output of a container that exited is read whatever its
         // clients hold: what its pipes have left is all there is, and the
         // drain's time runs)
-        let blocked = self.backpressure() && self.exited.is_none();
+        let blocked =
+            !velarx_monitor_core::reads_output(self.backpressure(), self.exited.is_some());
         if !blocked {
             if let Some(fd) = &self.out_r {
                 set.add(Src::Out, fd.as_fd(), PollFlags::IN);
@@ -574,11 +618,14 @@ impl Monitor {
             set.add(Src::Settle, self.settler.fd(), PollFlags::IN);
         }
         for e in &self.execs {
-            let blocked = e.status().is_none()
-                && self
-                    .clients
-                    .iter()
-                    .any(|c| c.id == e.client && c.data_queued() > HIGH_WATER);
+            let blocked = self.clients.iter().any(|c| {
+                c.id == e.client
+                    && velarx_monitor_core::holds_output(
+                        e.status().is_none(),
+                        c.data_queued(),
+                        HIGH_WATER,
+                    )
+            });
             set.add(Src::ExecChild(e.client), e.pidfd(), PollFlags::IN);
             if let Some((l, _)) = &e.console {
                 set.add(Src::ExecConsole(e.client), l.as_fd(), PollFlags::IN);
@@ -790,17 +837,24 @@ impl Monitor {
         let idle: Vec<u64> = self
             .clients
             .iter()
-            .filter(|c| self.idle_limited(c) && t >= c.since + HELLO_LIMIT)
+            .filter(|c| {
+                self.idle_limited(c)
+                    && velarx_monitor_core::expired(elapsed_ms(c.since, t), millis(HELLO_LIMIT))
+            })
             .map(|c| c.id)
             .collect();
+        let stall_limit = self.stall_limit;
         for c in &mut self.clients {
             if idle.contains(&c.id) {
                 c.gone = true;
             }
-            if c.stalled.is_some_and(|s| t >= plus(s, self.stall_limit)) && !c.drop_output(t) {
+            let reached = |since: Instant, limit: Duration| {
+                velarx_monitor_core::expired(elapsed_ms(since, t), millis(limit))
+            };
+            if c.stalled.is_some_and(|s| reached(s, stall_limit)) && !c.drop_output(t) {
                 c.gone = true;
             }
-            if c.closing.is_some_and(|s| t >= s + CLOSE_LINGER) {
+            if c.closing.is_some_and(|s| reached(s, CLOSE_LINGER)) {
                 c.gone = true;
             }
         }
@@ -890,14 +944,16 @@ mod tests {
     /// negative number, which waits without end.
     #[test]
     fn the_timeout_of_the_poll_does_not_wrap() {
-        use super::{after, timeout_until};
+        use super::{after, until};
+        use velarx_monitor_core::poll_timeout;
+        let timeout = |d, at| poll_timeout(until(d, at)) as i32;
         let at = super::now();
-        assert_eq!(timeout_until(None, at), -1);
-        assert_eq!(timeout_until(Some(at), at), 1);
-        assert_eq!(timeout_until(Some(at + Duration::from_millis(9)), at), 10);
-        assert_eq!(timeout_until(Some(after(Duration::MAX)), at), i32::MAX);
+        assert_eq!(timeout(None, at), -1);
+        assert_eq!(timeout(Some(at), at), 1);
+        assert_eq!(timeout(Some(at + Duration::from_millis(9)), at), 10);
+        assert_eq!(timeout(Some(after(Duration::MAX)), at), i32::MAX);
         assert_eq!(
-            timeout_until(Some(at + Duration::from_millis(i32::MAX as u64)), at),
+            timeout(Some(at + Duration::from_millis(i32::MAX as u64)), at),
             i32::MAX
         );
     }
