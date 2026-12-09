@@ -280,7 +280,8 @@ spare_cleanup () {
     SPARE_DIR=
     return 0
 }
-spare_keys () { awk -v u="$SPARE_UID:" '$1 == u { split($4, a, "/"); print a[1] }' /proc/key-users; }
+# (a user that had no key since the boot has no line)
+spare_keys () { awk -v u="$SPARE_UID:" '$1 == u { split($4, a, "/"); n = a[1] } END { print n + 0 }' /proc/key-users; }
 
 @test "as root: with keyring = false more containers run than the key quota of a user leaves" {
     skip_unless_root
@@ -288,7 +289,7 @@ spare_keys () { awk -v u="$SPARE_UID:" '$1 == u { split($4, a, "/"); print a[1] 
     # never a real user: no account, no process, no key but the kernel's two keyrings
     ! getent passwd "$SPARE_UID" > /dev/null || skip "uid $SPARE_UID has an account: set E2E_SPARE_UID to a spare one"
     [ -z "$(ps -u "$SPARE_UID" -o pid= 2> /dev/null)" ] || skip "uid $SPARE_UID runs processes: set E2E_SPARE_UID"
-    [ "$(spare_keys)" -le 2 ] 2> /dev/null || [ -z "$(spare_keys)" ] || skip "uid $SPARE_UID owns keys: set E2E_SPARE_UID"
+    [ "$(spare_keys)" -le 2 ] || skip "uid $SPARE_UID owns keys: set E2E_SPARE_UID"
     SPARE_DIR=$(mktemp -d /var/tmp/velarx-e2e-keyring-spare.XXXXXX)
     echo "$SPARE_DIR" > "$WORKDIR/$SPARE_DIR_FILE_NAME"
     w=$SPARE_DIR

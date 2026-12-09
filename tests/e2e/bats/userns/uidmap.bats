@@ -7,10 +7,13 @@ load ../userns
 setup_file () { userns_setup_file; }
 teardown_file () { userns_teardown_file; }
 
-# What the daemon gives a container that has no user namespace of its own.
-host_map () {
+# What the daemon gives a container that has no user namespace of its own,
+# for the id ID of the user and its sub ids FILE (its uid and /etc/subuid in
+# the uid_map, its gid and /etc/subgid in the gid_map).
+host_map () { # ID FILE
     if test "$ROOTLESS" = 1; then
-        printf '0 %s 1\n1 %s %s' "$ME" "$SUBSTART" "$SUBSIZE"
+        awk -F: -v u="$(id -un)" -v i="$ME" -v id="$1" \
+            '$1 == u || $1 == i { printf "0 %s 1\n1 %s %s", id, $2, $3; exit }' "$2"
     else
         printf '0 0 4294967295'
     fi
@@ -18,10 +21,10 @@ host_map () {
 
 @test "no user namespace and --userns host" {
     out=$(runo "" cat /proc/self/uid_map | squeeze)
-    check "no user namespace" "$(host_map)" "$out"
+    check "no user namespace" "$(host_map "$ME" /etc/subuid)" "$out"
 
     out=$(runo "--userns host" cat /proc/self/gid_map | squeeze)
-    check "userns host" "$(host_map)" "$out"
+    check "userns host" "$(host_map "$(id -g)" /etc/subgid)" "$out"
 }
 
 @test "explicit uidmap and gidmap" {
@@ -41,7 +44,8 @@ host_map () {
 200 300 5" "$out"
 
     if test "$ROOTLESS" = 1; then
-        out=$(runo "--uidmap +0:@$ME:1" cat /proc/self/uid_map | squeeze)
+        # (the gidmap a uidmap implies would name the gid $ME of the host)
+        out=$(runo "--uidmap +0:@$ME:1 --gidmap +0:@$(id -g):1" cat /proc/self/uid_map | squeeze)
         check "uidmap with + and @ fills the sub ids" "0 0 1
 1 1 $SUBSIZE" "$out"
         runo "--uidmap 0:1:99999999" true > /dev/null 2>&1

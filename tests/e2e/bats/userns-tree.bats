@@ -443,7 +443,10 @@ teardown_file () {
     check "a holder of the network namespace" 1 "$([ -n "$H3" ] && echo 1)"
     sh_ container run -d --name m1 --network none "$IMAGE" sleep 300 > /dev/null 2>&1
     PASTA3=$(cat "$NETNS_PASTA" 2> /dev/null)
+    # (the gateway is not the host for pasta: the one of a cloud network
+    # answers no ping, from the host either)
     GW=$(ip route show default 2> /dev/null | awk '{ print $3; exit }')
+    [ -z "$GW" ] || ping -c1 -W3 "$GW" > /dev/null 2>&1 || GW=
     check "no file and no mount holds the namespace" "" "$(ls "$NETNS_DIR" 2> /dev/null)"
     check "no mount of the namespace is in the mount namespace of the tree" 0 \
         "$(sh_ unshare sh -c "grep -c ' $NETNS_DIR' /proc/self/mountinfo")"

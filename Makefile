@@ -115,6 +115,10 @@ DEVENV_MK ?= .velarx-dev.mk
 -include $(DEVENV_MK)
 CARGOFLAGS ?=
 TESTARGS ?=
+# Before a cargo test that runs the integration binary: it keeps the service
+# of every test, with its descriptors, until it ends, which is more open
+# files than the soft limit of a shell (1024).
+OPEN_FILES = ulimit -Sn "$$(ulimit -Hn)" &&
 PKG ?=
 TARGETBASE = $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
 TARGETDIR ?= $(TARGETBASE)/$(PROFILE)
@@ -378,7 +382,7 @@ test: ## quick tier, once per series: fmt-check, clippy, check-fuzzing, debug bu
 	$(MAKE) -O -j2 test-unit e2e-rootless VELARX_BINDIR=$(E2E_BINDIR)
 
 test-unit: ## the unit tests and the integration binary (cargo test of the default members) and velarx-api's (TESTARGS=filter)
-	$(CARGO) test $(CARGOFLAGS) $(TESTARGS)
+	$(OPEN_FILES) $(CARGO) test $(CARGOFLAGS) $(TESTARGS)
 	$(CARGO) test -p velarx-api $(CARGOFLAGS) $(TESTARGS)
 
 # Phases: the lint tools (no build); clippy, check and one build (the
@@ -406,7 +410,7 @@ test-full: ## everything, before a push to GitHub or nightly (LEAN=0 leaves out 
 
 test-full-cargo: # the cargo tests of test-full: every package, the waiting tests too, fs-verity in VELARX_VERITY_DIR; the fuzz corpora
 	@test -d "$(VELARX_VERITY_DIR)" || { echo "make test-full-cargo: VELARX_VERITY_DIR must name a directory on a file system with fs-verity" >&2; exit 2; }
-	VELARX_SLOW_TESTS=1 RUST_TEST_THREADS=$(or $(RUST_TEST_THREADS),8) VELARX_VERITY_DIR=$(abspath $(VELARX_VERITY_DIR)) \
+	$(OPEN_FILES) VELARX_SLOW_TESTS=1 RUST_TEST_THREADS=$(or $(RUST_TEST_THREADS),8) VELARX_VERITY_DIR=$(abspath $(VELARX_VERITY_DIR)) \
 		$(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
 	$(MAKE) test-fuzz-corpus
 
@@ -420,7 +424,7 @@ test-leaks: ## fail when the library tests of a package leave a .tmp* directory 
 	CARGO="$(CARGO)" CARGOFLAGS="$(CARGOFLAGS)" tools/check-test-leaks $(PKG)
 
 test-slow: ## the tests that wait (VELARX_SLOW_TESTS=1) of the whole workspace
-	VELARX_SLOW_TESTS=1 $(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
+	$(OPEN_FILES) VELARX_SLOW_TESTS=1 $(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
 
 test-lint: reuse issue-refs features-check patches-check deps-check docs-check rustdoc-check ## the lint tests of the sources (licenses, issue numbers, features kept by hand, stale statements in the documents, forbidden calls: src/testing.rs)
 	$(CARGO) test --lib testing:: $(CARGOFLAGS)
@@ -477,11 +481,11 @@ test-diff: ## the tests of the change since BASE (default origin/main): what too
 	done
 
 test-workspace: ## cargo test --workspace: every package, p2p, api and cri included
-	$(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
+	$(OPEN_FILES) $(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
 
 test-pkg: ## one package: make test-pkg PKG=velarx-core
 	@test -n "$(PKG)" || { echo "usage: make test-pkg PKG=<package>" >&2; exit 2; }
-	$(CARGO) test -p $(PKG) $(CARGOFLAGS) $(TESTARGS)
+	$(OPEN_FILES) $(CARGO) test -p $(PKG) $(CARGOFLAGS) $(TESTARGS)
 
 test-p2p: ## the p2p service (crates/p2p)
 	$(CARGO) test -p velarx-p2p -p velarx-p2p-bin $(CARGOFLAGS) $(TESTARGS)
@@ -547,7 +551,7 @@ e2e: e2e-man ## bats suites side by side: make e2e [T="run-lifecycle kube"] [BAT
 
 e2e-root: e2e-man ## as root (SUDO=... to change how): T's files, else the files with root tests side by side (tools/run-bats root)
 	$(SUDO) env VELARX_BINDIR=$(abspath $(VELARX_BINDIR)) $(if $(E2E_JOBS),E2E_JOBS=$(E2E_JOBS)) $(if $(E2E_TIMEOUT),E2E_TIMEOUT=$(E2E_TIMEOUT)) $(if $(E2E_LOGDIR),E2E_LOGDIR=$(E2E_LOGDIR)) \
-		$(foreach v,E2E_REGISTRY E2E_TLS_REGISTRY E2E_TLS_CA,$(if $($(v)),$(v)=$($(v)))) \
+		$(foreach v,E2E_TMPDIR E2E_REGISTRY E2E_TLS_REGISTRY E2E_TLS_CA,$(if $($(v)),$(v)=$($(v)))) \
 		$(if $(T),$(RUNALL),tools/run-bats root $(if $(BATS_ARGS),-- $(BATS_ARGS)))
 
 e2e-rootless: ## every bats file but the p2p ones, as your user, 10 at a time (tools/run-bats rootless)

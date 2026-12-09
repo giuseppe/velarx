@@ -805,7 +805,9 @@ mod tests {
         .unwrap();
         assert!(
             serving,
-            "no server of another user (a user namespace with the ids of /etc/subuid)"
+            "no server of another user (a user namespace with the ids of /etc/subuid, \
+             which can search the directories above {})",
+            me.display()
         );
         let err = FetchConn::connect_checked(&socket).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);

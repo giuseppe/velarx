@@ -816,6 +816,7 @@ EOT
 
 @test "debug shows the chain of digests of an enforced run of two layers, from the digest to each EROFS image" {
     need_verity
+    [ "$(id -u)" = 0 ] || need_stubs_probe
     store=$VS/dbg2
     shs "$store" image pull --tls-verify=false "$REPO@$T2" > /dev/null || exit 1
     out=$(dbg "$store" run --rm --network none --security-opt verity=enforce "$REPO@$T2" cat /etc/alpine-release)

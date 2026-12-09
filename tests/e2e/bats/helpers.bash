@@ -485,11 +485,17 @@ expected_stubs () {
     rm -rf "$d"
     [ "${out:-}" = content ] && echo every || echo lowest
 }
+# need_stubs_probe: skip a test that asks expected_stubs, which cannot tell
+# without setfattr (it would answer lowest).
+need_stubs_probe () {
+    command -v setfattr > /dev/null || skip "no setfattr"
+}
 # skip_unless_followdata DIR: skip a test of an image of several layers in a
 # user namespace served by the kernel's overlay, which needs the mount option
 # `redirect_dir=followdata` (a kernel without it serves those files by FUSE).
 # Probed with a scratch overlay under DIR, never a path of the user.
 skip_unless_followdata () {
+    need_stubs_probe
     [ "$(expected_stubs "$1")" = every ] \
         || skip "this kernel lacks the overlay mount option redirect_dir=followdata"
 }

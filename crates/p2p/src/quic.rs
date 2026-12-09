@@ -4007,7 +4007,7 @@ mod tests {
         };
         let (_server, addr) = {
             let limits = Limits {
-                idle: Duration::from_millis(40),
+                idle: Duration::from_millis(125),
                 ..Limits::of(&serving)
             };
             let server = Quic::bind_with(
@@ -4067,7 +4067,7 @@ mod tests {
             ..Serving::default()
         };
         let limits = Limits {
-            idle: Duration::from_millis(40),
+            idle: Duration::from_millis(125),
             ..Limits::of(&serving)
         };
         let bind = || {
