@@ -41,6 +41,8 @@
 --     TheCpusetAnswers            `cpuset_mask`: a good list is always answered, so with the claim above it answers exactly the good lists
 --     TheSizeIsBelowTheTop        `parse_size`: an answer is not negative and below `i64::MAX`
 --     TheSizeOfWholeNumbers       `parse_size` of `[-]digits unit`: exact value, `-5g` refused, too large refused
+--     TheUnitOutsideTheTableIsRefused   `parse_size`, `parse_size_decimal` of `[-]digits unit` with a unit outside the table (`5bb`, `5x`, `5kix`): an error, never a size
+--     TheSizeWithNoNumberIsRefused      `parse_size`, `parse_size_decimal` of a text with no digit, dot or space (empty, `kb`, `-`): `Invalid`
 --     TheDecimalSizeIsBelowTheTop       `parse_size_decimal` (the log sizes): an answer is not negative and below `i64::MAX`
 --     TheDecimalSizeOfWholeNumbers      `parse_size_decimal` of `[-]digits unit`: exact value in powers of 1000, `-5g` refused, too large refused
 --
@@ -57,15 +59,18 @@
 --                             Only `TheSharesOfWeightIsTheFirst` uses it.
 --
 --   Not claimed (the biggest gap first):
+--   - the weight `float::weight` gives for a count of shares between the ends, and that
+--     `shares_of_weight` is the first count that reaches a weight (only under `WeightGrowsWithShares`);
+--     the crun formula itself is trusted, the tests of the crate check it at every count of shares;
 --   - `parse_size` and `parse_size_decimal` (one function, `parse_size_in`, with the base as an argument)
 --     of anything but `[-]digits unit` with at most 19 digits (`TheSizeOfWholeNumbers`,
 --     `TheDecimalSizeOfWholeNumbers`):
---     fractions, exponents, a space before the unit, a `+` sign, and that a unit outside the table
---     (`5kix`, `5bb`) is refused and which error a refused text gets (only that an answer is below
---     `i64::MAX`, `TheSizeIsBelowTheTop`, `TheDecimalSizeIsBelowTheTop`); that it reads these as go-units does is checked by the tests
+--     fractions, exponents, a space before the unit, a `+` sign; and the refusal of any other text
+--     (it is claimed only for a text with no number, `TheSizeWithNoNumberIsRefused`, and for a whole
+--     number with a unit outside the table, `TheUnitOutsideTheTableIsRefused`), and which error such
+--     a text gets (the errors are named only where those claims say; for the rest only that an answer
+--     is below `i64::MAX`, `TheSizeIsBelowTheTop`, `TheDecimalSizeIsBelowTheTop`); that it reads these as go-units does is checked by the tests
 --     against a model of the code the crate replaced;
---   - the weight `float::weight` gives for a count of shares between the ends, and that
---     `shares_of_weight` is the first count that reaches a weight (only under `WeightGrowsWithShares`);
 --   - the mask `cpuset_mask` leaves when it answers `None` (it may be half written; the shell
 --     drops it), which the tests of the crate check;
 --   - the time and the memory used.
@@ -96,23 +101,26 @@ and moved linearly onto 1 to 10000. -/
 def IoWeightOf (w : Nat) : Nat :=
   if w = 0 then 0 else 1 + (min 1000 (max 10 w) - 10) * 9999 / 990
 
-/-- The answer `r` is the limit that the signed number `v` of a request is: 0 is not set, -1 is no
-limit, a positive number is that many bytes, any other number is invalid. -/
+/-- The answer `r` is the limit that the signed number `v` of a request is, said by what each kind
+of answer means and not by a table of `v`: `Unset` exactly for 0, `Unlimited` exactly for -1,
+`Invalid` exactly below -1, and `Bytes b` only for a positive `v` with `b` equal to `v` (not its
+absolute value, not wrapped), and for every positive `v` the answer is some `Bytes b`. -/
 def LimitIs (v : Int) (r : Limit) : Prop :=
-  if v = 0 then r = Limit.Unset
-  else if v = -1 then r = Limit.Unlimited
-  else if 0 < v then ∃ b : Std.U64, r = Limit.Bytes b ∧ ↑b = v
-  else r = Limit.Invalid
+  (r = Limit.Unset ↔ v = 0) ∧ (r = Limit.Unlimited ↔ v = -1) ∧ (r = Limit.Invalid ↔ v < -1) ∧
+  (∀ b : Std.U64, r = Limit.Bytes b → 0 < v ∧ ↑b = v) ∧
+  (0 < v → ∃ b : Std.U64, r = Limit.Bytes b)
 
-/-- The answer `r` is the swap of the cgroup for a memory limit `m` and a memory and swap limit
-`s` of a request: no swap limit (0 or -1) is `Unlimited` unless the memory limit is no limit
-either, a swap limit below the memory limit or with no memory limit to bound is `Invalid`, else the
-swap is the difference. -/
+/-- The answer `r` is the swap of the cgroup for a memory limit `m` and a memory and swap limit `s`
+of a request, said by what each kind of answer means: `Unlimited` exactly when `s` is 0 or -1 and
+`m` is not below -1; `Invalid` exactly when `s` is below -1, or `s` is 0 or -1 with `m` below -1, or
+`s` is positive and `m` is not a positive number up to `s`; `Max x` only for a positive `m` up to
+`s`, and then `x` is `s - m` (never a wrapped difference), and for every such pair the answer is some
+`Max x`. -/
 def SwapIs (m s : Int) (r : Swap) : Prop :=
-  if s < -1 ∨ (s ≤ 0 ∧ m < -1) then r = Swap.Invalid
-  else if s ≤ 0 then r = Swap.Unlimited
-  else if 0 < m ∧ m ≤ s then ∃ x : Std.U64, r = Swap.Max x ∧ ↑x = s - m
-  else r = Swap.Invalid
+  (r = Swap.Unlimited ↔ (s = 0 ∨ s = -1) ∧ -1 ≤ m) ∧
+  (r = Swap.Invalid ↔ s < -1 ∨ (s ≤ 0 ∧ m < -1) ∨ (0 < s ∧ (m ≤ 0 ∨ s < m))) ∧
+  (∀ x : Std.U64, r = Swap.Max x → 0 < m ∧ m ≤ s ∧ ↑x = s - m) ∧
+  (0 < m → m ≤ s → ∃ x : Std.U64, r = Swap.Max x)
 
 /-- The answer `r` is the `cpu.max` of a quota and a period: a period that is out of range is
 invalid, even with no quota; no quota (0 or -1) is `Unlimited`; a quota that is not 1000 to 2^44 - 1
@@ -350,6 +358,17 @@ def TheSizeIsBelowTheTop : Prop :=
   ∀ s : Slice Std.U8, Short s.val → parse_size s ⦃ r =>
     ∀ n, r = core.result.Result.Ok n → 0 ≤ n.val ∧ n.val < MaxI64 ⦄
 
+/-- The byte is a digit, a dot or a space: what a number can end with. -/
+def EndsNumber (c : Std.U8) : Prop := (48 ≤ c.val ∧ c.val ≤ 57) ∨ c.val = 46 ∨ c.val = 32
+
+/-- **A text with no number in it is refused.**  When no byte of the text is a digit, a dot or a
+space (the empty text, `kb`, `-`, `g`), `parse_size` and `parse_size_decimal` answer `Invalid`, never
+a size (not 0).  NOT said: the refusals of texts that have a number (which error, and where). -/
+def TheSizeWithNoNumberIsRefused : Prop :=
+  ∀ s : Slice Std.U8, (∀ c ∈ s.val, ¬ EndsNumber c) →
+    parse_size s ⦃ r => r = core.result.Result.Err SizeError.Invalid ⦄ ∧
+    parse_size_decimal s ⦃ r => r = core.result.Result.Err SizeError.Invalid ⦄
+
 /-- A byte as a lower case letter: `A` to `Z` become `a` to `z`, any other byte is itself. -/
 def Lower (c : Std.U8) : Nat := if 65 ≤ c.val ∧ c.val ≤ 90 then c.val + 32 else c.val
 
@@ -389,6 +408,26 @@ def TheSizeOfWholeNumbers : Prop :=
         (NumberOf d * 2 ^ shift < 2 ^ 63 - 1 →
           ∃ n, r = core.result.Result.Ok n ∧ n.val = ((NumberOf d * 2 ^ shift : Nat) : Int)) ∧
         (2 ^ 63 - 1 ≤ NumberOf d * 2 ^ shift → r = core.result.Result.Err SizeError.Invalid)) ⦄
+
+/-- **A whole number followed by a unit outside the table is refused.**  For a text that is an
+optional minus sign, 1 to 19 digits `d` and bytes `u` that have no digit, dot or space and are none
+of the units of the table (`UnitShiftIs`: `5bb`, `5x`, `5kix`, `5kb2`... without the `2`), both
+sizes answer an error, never a size: `Invalid` for a negative number that is not 0, else `Suffix k`
+with `k` the place the unit starts (the length of the sign and the digits).  NOT said: units that
+contain a digit, a dot or a space (the number then ends later), numbers of more than 19 digits,
+fractions and exponents before the unit. -/
+def TheUnitOutsideTheTableIsRefused : Prop :=
+  ∀ (s : Slice Std.U8) (neg : Bool) (d u : List Std.U8),
+    s.val = (if neg then [45#u8] else []) ++ d ++ u → Digits d → d.length ≤ 19 →
+    (∀ c ∈ u, ¬ EndsNumber c) → (∀ shift, ¬ UnitShiftIs u shift) →
+    (parse_size s ⦃ r =>
+      (neg = true → NumberOf d ≠ 0 → r = core.result.Result.Err SizeError.Invalid) ∧
+      ((neg = false ∨ NumberOf d = 0) → ∃ k : Std.Usize, k.val = (if neg then 1 else 0) + d.length ∧
+        r = core.result.Result.Err (SizeError.Suffix k)) ⦄) ∧
+    (parse_size_decimal s ⦃ r =>
+      (neg = true → NumberOf d ≠ 0 → r = core.result.Result.Err SizeError.Invalid) ∧
+      ((neg = false ∨ NumberOf d = 0) → ∃ k : Std.Usize, k.val = (if neg then 1 else 0) + d.length ∧
+        r = core.result.Result.Err (SizeError.Suffix k)) ⦄)
 
 /-- The same of `parse_size_decimal`, the size of the log options (go-units' `FromHumanSize`): an
 answer is not negative and below `i64::MAX`. -/

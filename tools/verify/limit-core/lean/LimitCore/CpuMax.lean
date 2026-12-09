@@ -27,7 +27,7 @@ theorem if_no {α : Type _} {c : Prop} [Decidable c] (h : ¬ c) (a b : α) :
     (if c then a else b) = b := by simp [h]
 
 /-- `limit_of` for the other proofs: the claim, as a fact about the call. -/
-theorem limit_of_spec' (v : Std.I64) : limit_of v ⦃ r => LimitIs v.val r ⦄ := limit_of_spec v
+theorem limit_of_spec' (v : Std.I64) : limit_of v ⦃ r => LimitCases v.val r ⦄ := limit_of_cases v
 
 /-- The derived `==` of `Limit` answers true exactly for two equal limits, here for `Invalid`. -/
 theorem limit_eq_spec (m : Limit) :
@@ -61,21 +61,43 @@ theorem io_weight_spec : TheBlockIoWeight := by
   rw [hx]; simp only [WP.spec_ok]; rw [hy]; simp only [WP.spec_ok]
   rw [px.1, py.1]; unfold IoWeightOf; split_ifs <;> scalar_tac
 
-/-- Proof of `TheSwapOfTheCgroup`: the two limits are read by `limit_of`, and each of the sixteen pairs of kinds is a line of `SwapIs`; the difference of two positive numbers with the second not above the first does not wrap. -/
-theorem swap_max_spec : TheSwapOfTheCgroup := by
-  intro m s
+/-- The swap as a table of the kinds of the two limits, the shape of the Rust (`SwapIs` of
+Spec.lean says the same by what each kind of answer means; `swap_is_of_cases` is the step between). -/
+def SwapCases (m s : Int) (r : Swap) : Prop :=
+  if s < -1 ∨ (s ≤ 0 ∧ m < -1) then r = Swap.Invalid
+  else if s ≤ 0 then r = Swap.Unlimited
+  else if 0 < m ∧ m ≤ s then ∃ x : Std.U64, r = Swap.Max x ∧ ↑x = s - m
+  else r = Swap.Invalid
+
+/-- The table is the meaning of each kind of answer. -/
+theorem swap_is_of_cases {m s : Int} {r : Swap} (h : SwapCases m s r) : SwapIs m s r := by
+  unfold SwapCases at h
+  unfold SwapIs
+  split_ifs at h
+  · subst h; refine ⟨?_, ?_, ?_, ?_⟩ <;> simp <;> omega
+  · subst h; refine ⟨?_, ?_, ?_, ?_⟩ <;> simp <;> omega
+  · obtain ⟨x, rfl, hx⟩ := h
+    refine ⟨?_, ?_, ?_, ?_⟩ <;> simp <;> omega
+  · subst h; refine ⟨?_, ?_, ?_, ?_⟩ <;> simp <;> omega
+
+/-- The two limits are read by `limit_of`, and each of the sixteen pairs of kinds is a line of `SwapCases`; the difference of two positive numbers with the second not above the first does not wrap. -/
+theorem swap_max_cases (m s : Std.I64) : swap_max m s ⦃ r => SwapCases m.val s.val r ⦄ := by
   unfold swap_max
   -- the two limits are read by `limit_of`
   step with limit_of_spec' as ⟨lm, hlm⟩
   step with limit_of_spec' as ⟨ls, hls⟩
-  unfold LimitIs at hlm hls
-  unfold SwapIs
+  unfold LimitCases at hlm hls
+  unfold SwapCases
   -- one case for each kind of the memory limit and of the swap limit; in each, the `match` of
-  -- the Rust function is a line of `SwapIs`
+  -- the Rust function is a line of `SwapCases`
   split_ifs at hlm <;> split_ifs at hls <;>
     obtain ⟨b, rfl, hb⟩ := hlm <;> obtain ⟨c, rfl, hc⟩ := hls <;>
     simp [Limit.Insts.CoreCmpPartialEqLimit.eq, Limit.read_discriminant, WP.spec_ok] <;>
     (try step*) <;> scalar_tac
+
+/-- Proof of `TheSwapOfTheCgroup`. -/
+theorem swap_max_spec : TheSwapOfTheCgroup :=
+  fun m s => WP.spec_mono (swap_max_cases m s) (fun _ h => swap_is_of_cases h)
 
 attribute [local step] max_quota_is
 

@@ -35,11 +35,33 @@ theorem shares_ok_spec : TheSharesAreChecked := by
   simp only [MIN_SHARES, MAX_SHARES]
   step*
 
-/-- Proof of `TheLimitOfARequest`: each branch of `limit_of` is a line of `LimitIs`; a positive number keeps its value as a `u64`. -/
-theorem limit_of_spec : TheLimitOfARequest := by
-  intro v
+/-- The limit of a number as a table of its values, the shape of the Rust (`LimitIs` of Spec.lean
+says the same by what each kind of answer means; `limit_is_of_cases` is the step between). -/
+def LimitCases (v : Int) (r : Limit) : Prop :=
+  if v = 0 then r = Limit.Unset
+  else if v = -1 then r = Limit.Unlimited
+  else if 0 < v then ∃ b : Std.U64, r = Limit.Bytes b ∧ ↑b = v
+  else r = Limit.Invalid
+
+/-- The table is the meaning of each kind of answer. -/
+theorem limit_is_of_cases {v : Int} {r : Limit} (h : LimitCases v r) : LimitIs v r := by
+  unfold LimitCases at h
+  unfold LimitIs
+  split_ifs at h
+  · subst h; refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> simp <;> omega
+  · subst h; refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> simp <;> omega
+  · obtain ⟨b, rfl, hb⟩ := h
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> simp <;> omega
+  · subst h; refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> simp <;> omega
+
+/-- Each branch of `limit_of` is a line of `LimitCases`; a positive number keeps its value as a `u64`. -/
+theorem limit_of_cases (v : Std.I64) : limit_of v ⦃ r => LimitCases v.val r ⦄ := by
   unfold limit_of
   step*
-  all_goals (unfold LimitIs; split_ifs <;> try scalar_tac)
+  all_goals (unfold LimitCases; split_ifs <;> try scalar_tac)
   exact ⟨i, rfl, by simp only [i_post]; scalar_tac⟩
+
+/-- Proof of `TheLimitOfARequest`. -/
+theorem limit_of_spec : TheLimitOfARequest :=
+  fun v => WP.spec_mono (limit_of_cases v) (fun _ h => limit_is_of_cases h)
 end LimitCore

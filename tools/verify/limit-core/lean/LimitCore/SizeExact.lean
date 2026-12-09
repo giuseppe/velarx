@@ -62,6 +62,59 @@ theorem unit_shift_nil (u : Slice Std.U8) (hu : u.val = []) :
   unfold unit_shift
   step*
 
+/-- A unit that `unit_shift` takes is one of the table. -/
+theorem unit_shift_sound (u : Slice Std.U8) :
+    unit_shift u ⦃ r => ∀ n, r = some n → UnitShiftIs u.val n.val ⦄ := by
+  rcases hu : u.val with _ | ⟨c0, _ | ⟨d0, _ | ⟨e0, _ | ⟨f0, rest⟩⟩⟩⟩
+  · have hlen : u.length = 0 := by simp [Slice.length, hu]
+    unfold unit_shift
+    step*
+    intro n hn
+    simp only [Option.some.injEq] at hn
+    subst hn
+    simp [UnitShiftIs]
+  · have hlen : u.length = 1 := by simp [Slice.length, hu]
+    unfold unit_shift
+    step*
+    all_goals (intro n hn)
+    all_goals (simp only [Option.some.injEq] at hn)
+    all_goals (subst hn)
+    all_goals (have hi1 : i1 = c0 := by simpa [hu] using i1_post)
+    all_goals (rw [hi1] at c_post)
+    all_goals (simp [UnitShiftIs, LetterShift])
+    all_goals scalar_tac
+  · have hlen : u.length = 2 := by simp [Slice.length, hu]
+    unfold unit_shift
+    step*
+    all_goals (intro n hn)
+    all_goals (simp only [Option.some.injEq] at hn)
+    all_goals (subst hn)
+    all_goals (simp only [hu, List.getElem_cons_zero, List.getElem_cons_succ] at *)
+    all_goals (subst_vars)
+    all_goals (simp [UnitShiftIs, LetterShift])
+    all_goals scalar_tac
+  · have hlen : u.length = 3 := by simp [Slice.length, hu]
+    unfold unit_shift
+    step*
+    all_goals (intro n hn)
+    all_goals (simp only [Option.some.injEq] at hn)
+    all_goals (subst hn)
+    all_goals (simp only [hu, List.getElem_cons_zero, List.getElem_cons_succ] at *)
+    all_goals (subst_vars)
+    all_goals (simp [UnitShiftIs, LetterShift])
+    all_goals scalar_tac
+  · have hlen : 4 ≤ u.length := by simp [Slice.length, hu]
+    unfold unit_shift
+    step*
+
+/-- A text that is not a unit of the table is not taken by `unit_shift`. -/
+theorem unit_shift_refuses (u : Slice Std.U8) (h : ∀ shift, ¬ UnitShiftIs u.val shift) :
+    unit_shift u ⦃ r => r = none ⦄ :=
+  WP.spec_mono (unit_shift_sound u) (fun r hr => by
+    cases r with
+    | none => rfl
+    | some n => exact absurd (hr n rfl) (h _))
+
 /-- `unit_shift` of a unit of the table is its power of two. -/
 theorem unit_shift_is (u : Slice Std.U8) (shift : Nat) (h : UnitShiftIs u.val shift) :
     unit_shift u ⦃ r => ∃ n, r = some n ∧ n.val = shift ⦄ := by
@@ -72,9 +125,6 @@ theorem unit_shift_is (u : Slice Std.U8) (shift : Nat) (h : UnitShiftIs u.val sh
   · exact WP.spec_mono (unit_shift_two u c d hc) (fun r hr => hr shift ⟨hl, hd⟩)
   · exact WP.spec_mono (unit_shift_three u c d e hc) (fun r hr => hr shift ⟨hl, hd, he⟩)
 
-
-/-- The byte is a digit, a dot or a space: what ends the number from the end. -/
-def EndsNumber (c : Std.U8) : Prop := (48 ≤ c.val ∧ c.val ≤ 57) ∨ c.val = 46 ∨ c.val = 32
 
 theorem sep_loop_exact (s : Slice Std.U8) (sep i : Std.Usize)
     (h : i.val ≤ s.length ∧
@@ -486,4 +536,120 @@ theorem parse_size_in_whole (s : Slice Std.U8) (si : Bool) (neg : Bool) (d u : L
         apply hne; rw [← hm, this]; rfl
       · rw [hi6, hcast_u128_i64 v1 (by omega), hvv]
       · exfalso; omega
+
+/-- A text `[-]digits unit` whose unit is not one of the table (and has no digit, dot or space) is
+refused: `Invalid` when the number is negative and not 0, else `Suffix` at the place the unit starts. -/
+theorem parse_size_in_bad_unit (s : Slice Std.U8) (si : Bool) (neg : Bool) (d u : List Std.U8)
+    (hs : s.val = (if neg then [45#u8] else []) ++ d ++ u)
+    (hd : Digits d) (h19 : d.length ≤ 19) (hno : ∀ c ∈ u, ¬ EndsNumber c)
+    (hu : ∀ shift, ¬ UnitShiftIs u shift) :
+    parse_size_in s si ⦃ r =>
+      (neg = true → NumberOf d ≠ 0 → r = core.result.Result.Err SizeError.Invalid) ∧
+      ((neg = false ∨ NumberOf d = 0) →
+        ∃ k : Std.Usize, k.val = (if neg then 1 else 0) + d.length ∧
+          r = core.result.Result.Err (SizeError.Suffix k)) ⦄ := by
+  have hdl : 0 < d.length := List.length_pos_iff.mpr hd.1
+  set pre : List Std.U8 := if neg then [45#u8] else [] with hpre
+  have hprel : pre.length ≤ 1 := by rw [hpre]; split <;> simp
+  have hlen : s.length = pre.length + d.length + u.length := by simp [Slice.length, hs]; omega
+  have hsd : ∀ k, pre.length ≤ k → k < pre.length + d.length → ∃ c, s.val[k]? = some c ∧ IsDigit c := by
+    intro k hk1 hk2
+    have := digits_of_append pre d hd k hk1 (by simp; omega)
+    obtain ⟨c, hc, hdc⟩ := this
+    refine ⟨c, ?_, hdc⟩
+    rw [hs, List.getElem?_append_left (by simp; omega)]
+    exact hc
+  have hsu : ∀ k, pre.length + d.length ≤ k → k < s.length → ∃ c, s.val[k]? = some c ∧ ¬ EndsNumber c := by
+    intro k hk1 hk2
+    have hk3 : k - (pre.length + d.length) < u.length := by omega
+    refine ⟨u[k - (pre.length + d.length)], ?_, hno _ (List.getElem_mem hk3)⟩
+    rw [hs, List.getElem?_append_right (by simp only [List.length_append]; omega), List.length_append]
+    exact List.getElem?_eq_getElem hk3
+  unfold parse_size_in
+  step with sep_loop_exact s s.len s.len (by
+      refine ⟨by scalar_tac, fun _ k hk1 hk2 => ?_, fun hh => absurd hh (by scalar_tac), by scalar_tac⟩
+      exact absurd hk2 (by scalar_tac)) as ⟨sep1, hs1, hs2, hs3⟩
+  have hL : sep1.val = pre.length + d.length - 1 := by
+    have hLd := hsd (pre.length + d.length - 1) (by omega) (by omega)
+    obtain ⟨cL, hcL, hdL⟩ := hLd
+    have hEL : EndsNumber cL := Or.inl hdL
+    by_cases hlt : sep1.val < s.length
+    · obtain ⟨⟨c1, hc1, he1⟩, hall⟩ := hs3 hlt
+      by_contra hne
+      rcases Nat.lt_or_gt_of_ne hne with lt | gt
+      · obtain ⟨c2, hc2, hn2⟩ := hall (pre.length + d.length - 1) lt (by omega)
+        rw [hcL] at hc2; cases hc2; exact hn2 hEL
+      · obtain ⟨c2, hc2, hn2⟩ := hsu sep1.val (by omega) hlt
+        rw [hc1] at hc2; cases hc2; exact hn2 he1
+    · have hlen' : sep1.val = s.length := by scalar_tac
+      obtain ⟨c2, hc2, hn2⟩ := hs2 hlen' (pre.length + d.length - 1) (by omega)
+      rw [hcL] at hc2; cases hc2; exact absurd hEL hn2
+  have hsl : ¬ sep1 = s.len := by scalar_tac
+  simp only [hsl, ↓reduceIte]
+  step as ⟨i2, hi2⟩
+  have hL1 : pre.length + d.length - 1 < s.length := by omega
+  have hdL := hsd (pre.length + d.length - 1) (by omega) (by omega)
+  obtain ⟨cL, hcL, hdcL⟩ := hdL
+  have hi2' : i2 = cL := by
+    have : s.val[sep1.val]? = some i2 := by rw [hi2]; exact List.getElem?_eq_getElem (by scalar_tac)
+    rw [hL, hcL] at this; exact (Option.some.inj this).symm
+  have h32 : ¬ i2 = 32#u8 := by
+    rw [hi2']; intro e; have := hdcL.1; rw [e] at this; simp at this
+  simp only [h32, ↓reduceIte]
+  step as ⟨i3, hi3⟩
+  step as ⟨s1, hs1v⟩
+  have hi3v : i3.val = pre.length + d.length := by scalar_tac
+  have hs1' : s1.val = pre ++ d := by
+    rw [hs1v]; simp only [List.slice, hs, hi3v, List.drop_zero, Nat.sub_zero]
+    exact List.take_left' (by simp)
+  step with decimal_whole s1 neg d hd h19 (by rw [hs1']) as ⟨o, m, ex, ho, hm, hex⟩
+  subst ho
+  dsimp only
+  by_cases hz : neg = true ∧ ¬ m = 0#u64
+  · obtain ⟨hneg, hm0⟩ := hz
+    subst hneg
+    have hbz : (m != 0#u64) = true := by simp [hm0]
+    show WP.spec (Std.bind _ _) _
+    simp only [← bind_tc_eq, bind_tc_ok, hbz, ↓reduceIte]
+    refine (WP.spec_ok _).mpr ?_
+    refine ⟨fun _ _ => rfl, fun h => ?_⟩
+    exfalso
+    rcases h with h | h
+    · simp at h
+    · apply hm0; exact UScalar.eq_of_val_eq (by rw [hm, h]; rfl)
+  · have hbz' : (if neg = true then ok (m != 0#u64) else ok false : Result Bool) = ok false := by
+      by_cases hn : neg = true
+      · have : m = 0#u64 := by by_contra h; exact hz ⟨hn, h⟩
+        simp [hn, this]
+      · simp [hn]
+    show WP.spec (Std.bind _ _) _
+    rw [hbz']
+    simp only [← bind_tc_eq, bind_tc_ok, Bool.false_eq_true, ↓reduceIte]
+    step as ⟨s2, hs2v⟩
+    have hs2' : s2.val = u := by
+      rw [hs2v, hi3v, hs]
+      exact List.drop_left' (by simp)
+    step with unit_shift_refuses s2 (by rw [hs2']; exact hu) as ⟨o1, ho1⟩
+    subst ho1
+    simp only []
+    refine (WP.spec_ok _).mpr ⟨fun hneg hne => ?_, fun _ => ⟨i3, ?_, rfl⟩⟩
+    · exfalso
+      have : m = 0#u64 := by by_contra h; exact hz ⟨hneg, h⟩
+      apply hne; rw [← hm, this]; rfl
+    · rw [hi3v]; simp only [hpre]; split <;> simp
+
+/-- A text with no byte that ends a number finds no end for it: the answer is `Invalid`. -/
+theorem parse_size_in_no_number (s : Slice Std.U8) (si : Bool) (h : ∀ c ∈ s.val, ¬ EndsNumber c) :
+    parse_size_in s si ⦃ r => r = core.result.Result.Err SizeError.Invalid ⦄ := by
+  unfold parse_size_in
+  step with sep_loop_exact s s.len s.len (by
+      refine ⟨by scalar_tac, fun _ k hk1 hk2 => ?_, fun hh => absurd hh (by scalar_tac), by scalar_tac⟩
+      exact absurd hk2 (by scalar_tac)) as ⟨sep1, hs1, hs2, hs3⟩
+  have hsl : sep1 = s.len := by
+    by_contra hne
+    have hlt : sep1.val < s.length := by scalar_tac
+    obtain ⟨⟨c, hc, he⟩, _⟩ := hs3 hlt
+    exact h c (List.mem_of_getElem? hc) he
+  simp only [hsl, ↓reduceIte, WP.spec_ok]
+
 end LimitCore

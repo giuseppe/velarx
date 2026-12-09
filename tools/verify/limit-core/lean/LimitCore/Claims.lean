@@ -53,6 +53,17 @@ theorem size_of_whole_numbers : TheSizeOfWholeNumbers :=
     unfold parse_size
     exact parse_size_in_whole s false neg d u shift (2 ^ shift) (by simp) hs hd h19 hu
 
+/-- Proof of `TheSizeWithNoNumberIsRefused`: both sizes are `parse_size_in`. -/
+theorem size_with_no_number_is_refused : TheSizeWithNoNumberIsRefused := fun s h =>
+  ⟨by unfold parse_size; exact parse_size_in_no_number s false h,
+   by unfold parse_size_decimal; exact parse_size_in_no_number s true h⟩
+
+/-- Proof of `TheUnitOutsideTheTableIsRefused`: both sizes are `parse_size_in`. -/
+theorem unit_outside_the_table_is_refused : TheUnitOutsideTheTableIsRefused :=
+  fun s neg d u hs hd h19 hno hu =>
+  ⟨by unfold parse_size; exact parse_size_in_bad_unit s false neg d u hs hd h19 hno hu,
+   by unfold parse_size_decimal; exact parse_size_in_bad_unit s true neg d u hs hd h19 hno hu⟩
+
 /-- Proof of `TheDecimalSizeIsBelowTheTop`. -/
 theorem decimal_size_is_below_the_top : TheDecimalSizeIsBelowTheTop := parse_size_decimal_post
 
