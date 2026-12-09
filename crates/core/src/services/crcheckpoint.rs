@@ -1313,7 +1313,12 @@ pub(crate) fn import_request(
         working_dir: a.working_dir,
         user: a.user,
         group_add: a.group_add,
-        labels: a.labels,
+        // (the archive is not trusted: the labels of the engine are its own)
+        labels: a
+            .labels
+            .into_iter()
+            .filter(|(k, _)| !super::container::bundle::is_engine_label(k))
+            .collect(),
         hostname: a.hostname,
         ports: a.ports,
         expose: a.expose,
@@ -1531,6 +1536,23 @@ mod tests {
         assert!(r.auto_remove);
         let r = import_request(dumped(|_| {}), &opts).unwrap();
         assert!(!r.auto_remove);
+    }
+
+    /// An archive is not trusted: it cannot make the container a CRI object.
+    #[test]
+    fn an_import_takes_no_label_of_the_engine() {
+        let r = import_request(
+            dumped(|r| {
+                r.labels = [
+                    ("io.velarx.cri.kind".to_string(), "sandbox".to_string()),
+                    ("app".to_string(), "x".to_string()),
+                ]
+                .into();
+            }),
+            &RestoreOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(r.labels.keys().collect::<Vec<_>>(), ["app"]);
     }
 
     #[test]

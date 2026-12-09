@@ -336,6 +336,7 @@ fn check_filters(filters: &Filters, prune: bool) -> ApiResult<()> {
         "command",
         "should-start-on-boot",
         "is-task",
+        "is-build",
     ];
     const PRUNE: &[&str] = &["label", "label!", "annotation", "annotation!", "until"];
     const STATUSES: &[&str] = &[
@@ -437,6 +438,11 @@ fn filter_match(filters: &Filters, info: &Info, bounds: &Bounds) -> bool {
                 "since" => info.created_ns() > bounds.since,
                 "until" => super::events::parse_since(want).is_some_and(|t| info.created_ns() < t),
                 "is-task" => want != "true",
+                // (velarx's: a container a build made, as `system prune
+                // --build` takes it)
+                "is-build" => want
+                    .parse::<bool>()
+                    .is_ok_and(|w| w == info.cfg.build_owner.is_some()),
                 "should-start-on-boot" => {
                     let policy = info.cfg.restart_policy.as_ref().map(|p| p.policy.word());
                     let on_boot = velarx_core::services::boot::should_start_on_boot(

@@ -60,7 +60,7 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 use schedule::*;
 use serde_json::{json, Map, Value};
 pub use service::*;
-pub use state::*;
+pub(crate) use state::*;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};

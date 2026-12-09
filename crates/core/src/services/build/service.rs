@@ -235,10 +235,10 @@ impl BuildService {
             else {
                 continue;
             };
-            let Some(owner) = cfg.labels.get(BUILD_LABEL) else {
+            let Some(owner) = cfg.build_owner else {
                 continue;
             };
-            let pid = owner.parse::<i32>().unwrap_or(0);
+            let pid = i32::try_from(owner).unwrap_or(0);
             let used = if pid == me {
                 self.step_running(&c.id)
             } else {

@@ -662,6 +662,10 @@ pub fn libpod_inspect(c: &ContainerRecord) -> Value {
     put("NetworkSettings", network_settings(c));
     put("Namespace", json!(""));
     put("IsInfra", json!(c.is_infra));
+    if c.build_owner != 0 {
+        // (velarx's: the pid of the build that made the container)
+        put("BuildOwner", json!(c.build_owner));
+    }
     put("IsService", json!(false));
     put("KubeExitCodePropagation", json!("invalid"));
     put("lockNumber", json!(0));

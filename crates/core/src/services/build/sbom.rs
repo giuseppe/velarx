@@ -131,7 +131,7 @@ impl Build<'_> {
                 entrypoint: vec![entry.clone()],
                 command: args.to_vec(),
                 id: Some(step.id().to_string()),
-                labels: [(BUILD_LABEL.to_string(), std::process::id().to_string())].into(),
+                build_owner: Some(std::process::id()),
                 mounts: mounts.clone(),
                 mount: vec![format!("type=image,src={image},dst={ROOTFS}")],
                 network_mode: build_network(self.opts.network.as_deref())?.unwrap_or_default(),

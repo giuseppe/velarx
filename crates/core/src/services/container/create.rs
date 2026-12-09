@@ -142,7 +142,7 @@ impl ContainerService {
         }
         // (`[containers] cgroups` of the configuration; an explicit mode wins,
         // and the RUN containers of a build do not take it: buildah does not)
-        if req.cgroups.is_unset() && !req.labels.contains_key(crate::services::build::BUILD_LABEL) {
+        if req.cgroups.is_unset() && req.build_owner.is_none() {
             req.cgroups = self.default_cgroups;
         }
         self.resolve_cgroups(
@@ -1035,6 +1035,7 @@ impl ContainerService {
             working_dir,
             env,
             labels: super::bundle::container_labels(&image_config.config.labels, &req.labels),
+            build_owner: req.build_owner,
             hostname,
             user: req.user.clone(),
             group_add: req.group_add.clone(),
@@ -1069,7 +1070,7 @@ impl ContainerService {
             pids_limit: req.pids_limit.or_else(|| {
                 (cgroups_path.is_some()
                     && self.containers_config.pids_limit > 0
-                    && !req.labels.contains_key(crate::services::build::BUILD_LABEL))
+                    && req.build_owner.is_none())
                 .then_some(self.containers_config.pids_limit)
             }),
             oom_score_adj: req.oom_score_adj,

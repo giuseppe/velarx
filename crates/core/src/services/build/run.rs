@@ -1065,7 +1065,7 @@ impl Build<'_> {
             // the upper layer is read through the page cache at the end of
             // the step, and a crashed build is over)
             volatile: true,
-            labels: [(BUILD_LABEL.to_string(), std::process::id().to_string())].into(),
+            build_owner: Some(std::process::id()),
             mounts: std::mem::take(&mut mounts.configs),
             volumes,
             volume_mounts,

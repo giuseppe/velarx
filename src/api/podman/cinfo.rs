@@ -1031,6 +1031,7 @@ pub fn record(info: &Info, state: &AppState) -> ApiResult<typed::ContainerRecord
             String::new()
         },
         is_infra,
+        build_owner: cfg.build_owner.map_or(0, i64::from),
         monitor_pid,
         health: info.health.clone(),
         checkpoint: checkpoint_of(&info.checkpoint),

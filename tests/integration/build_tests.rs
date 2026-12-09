@@ -591,6 +591,51 @@ fn build_service_with(
     .unwrap()
 }
 
+/// An image's labels are copied onto the containers made from it, and an
+/// image is not trusted: one that carries the build marker label with a pid
+/// that is gone makes no container of a build, and `system prune --build`
+/// leaves what a user made from it.
+#[tokio::test]
+async fn test_prune_build_leaves_a_container_of_an_image_with_the_marker_label() {
+    use velarx_core::services::build::BuildSettings;
+    use velarx_runtime::container::ContainerConfig;
+    let e = common::env().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let svc = build_service_with(&e, tmp.path(), BuildSettings::default());
+    let dead = i32::MAX - 1;
+    let user = ContainerConfig {
+        id: "user".into(),
+        image: "img".into(),
+        labels: [("io.velarx.build".to_string(), dead.to_string())].into(),
+        ..Default::default()
+    };
+    let build = ContainerConfig {
+        id: "build".into(),
+        image: "img".into(),
+        build_owner: Some(dead as u32),
+        ..Default::default()
+    };
+    for config in [&user, &build] {
+        e.db.insert_container(&velarx_db::ContainerRecord {
+            id: config.id.clone(),
+            name: Some(config.id.clone()),
+            image_id: "img".into(),
+            config: serde_json::to_string(config).unwrap(),
+            state: velarx_db::RecordState::Created,
+            pid: None,
+            created_at: "2024-01-01T00:00:00Z".into(),
+            started_at: None,
+            finished_at: None,
+            exit_code: None,
+        })
+        .await
+        .unwrap();
+    }
+    // (the container of a build whose process is gone is the control)
+    assert_eq!(svc.prune_containers().await.unwrap(), ["build"]);
+    e.db.get_container("user").await.unwrap();
+}
+
 /// A Containerfile whose target stage needs entitlements is refused at
 /// planning: no step starts, its base is not pulled (the registry does not
 /// exist), the error names what is missing, and a stage the target does

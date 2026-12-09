@@ -9,7 +9,7 @@
 # times of reproducible builds, --omit-history, --inherit-labels, the
 # resources and groups of the RUN containers, the annotations of the
 # manifest, --http-proxy, build --runtime-flag, a Containerfile outside of
-# the context (podman), system prune --build.
+# the context (podman), system prune --build (a label marks no build).
 # Rootless.
 
 load ../helpers
@@ -745,24 +745,22 @@ EOT
     pm rmi -f localhost/bm:sbom > /dev/null 2>&1
 }
 
-@test "system prune --build: the containers of builds that are gone" {
-    # (the label names the process of the build: one that ended, this one)
+@test "system prune --build: a label of an image or a user marks no build" {
+    # (the containers of builds that are gone: build-stop.bats; a label is no
+    # marker, whatever process it names)
     local gone
     sh -c 'exit 0' &
     gone=$!
     wait "$gone"
-    "$CLI" run -d --name bm-left --label io.velarx.build="$gone" "$IMG" sleep 600 > /dev/null 2>&1
-    "$CLI" run -d --name bm-live --label io.velarx.build=$$ "$IMG" sleep 600 > /dev/null 2>&1
-    "$CLI" system prune -f > /dev/null 2>&1
-    check "system prune leaves a running build container" "bm-left bm-live" \
-        "$(echo $("$CLI" ps -a --format '{{.Names}}' --filter name=bm- 2>&1 | sort))"
+    "$CLI" run -d --name bm-label --label io.velarx.build="$gone" "$IMG" sleep 600 > /dev/null 2>&1
+    check "a container with the label is no container of a build" "" \
+        "$("$CLI" ps -a -q --filter is-build=true 2>&1)"
     out=$("$CLI" system prune -f --build 2>&1)
     check "system prune --build" 0 $?
-    check "the container of a build that is gone goes, running or not" "bm-live" \
-        "$(echo $("$CLI" ps -a --format '{{.Names}}' --filter name=bm- 2>&1 | sort))"
-    "$CLI" run -d --name bm-left2 --label io.velarx.build="$gone" "$IMG" sleep 600 > /dev/null 2>&1
+    check "it leaves a container with the label" "bm-label" \
+        "$("$CLI" ps -a --format '{{.Names}}' --filter name=bm- 2>&1)"
     pm system prune -f --build > /dev/null 2>&1
-    check "podman system prune --build" "bm-live" \
-        "$(echo $("$CLI" ps -a --format '{{.Names}}' --filter name=bm- 2>&1 | sort))"
-    "$CLI" rm -f -t 0 bm-live > /dev/null 2>&1
+    check "podman system prune --build leaves it" "bm-label" \
+        "$("$CLI" ps -a --format '{{.Names}}' --filter name=bm- 2>&1)"
+    "$CLI" rm -f -t 0 bm-label > /dev/null 2>&1
 }

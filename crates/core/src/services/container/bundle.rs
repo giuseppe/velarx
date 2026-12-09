@@ -35,16 +35,23 @@ pub(super) fn effective_user(requested: &str, image: &str) -> String {
     }
 }
 
+/// Whether a label of an image or of an archive is the engine's own: the
+/// `io.velarx.` ones (the CRI's kind of an object), but the version a build
+/// stamps, which podman's `io.buildah.version` is the like of.
+pub(crate) fn is_engine_label(key: &str) -> bool {
+    key.starts_with("io.velarx.") && key != crate::services::build::IDENTITY_LABEL
+}
+
 /// The labels of a container: the image's under the user's, as podman's
-/// containers carry them; the unit `auto-update` restarts is never an
-/// image's.
+/// containers carry them; the unit `auto-update` restarts and the engine's
+/// labels are never an image's.
 pub(super) fn container_labels(
     image: &HashMap<String, String>,
     requested: &std::collections::BTreeMap<String, String>,
 ) -> HashMap<String, String> {
     image
         .iter()
-        .filter(|(k, _)| k.as_str() != "PODMAN_SYSTEMD_UNIT")
+        .filter(|(k, _)| k.as_str() != "PODMAN_SYSTEMD_UNIT" && !is_engine_label(k))
         .chain(requested)
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()
@@ -1132,6 +1139,21 @@ mod label_tests {
         );
         std::fs::write(&file, vec![b'#'; (1 << 20) + 1]).unwrap();
         assert_eq!(donor_resolv(dir.path()), None);
+    }
+
+    #[test]
+    fn an_image_cannot_set_a_label_of_the_engine() {
+        let image: HashMap<_, _> = [
+            ("io.velarx.cri.kind".to_string(), "sandbox".to_string()),
+            ("io.velarx.version".to_string(), "1".to_string()),
+            ("a".to_string(), "image".to_string()),
+        ]
+        .into();
+        let got = container_labels(&image, &Default::default());
+        let mut keys: Vec<_> = got.keys().map(String::as_str).collect();
+        keys.sort();
+        // (the version of the build that made the image stays)
+        assert_eq!(keys, ["a", "io.velarx.version"]);
     }
 
     #[test]

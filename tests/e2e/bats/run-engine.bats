@@ -380,7 +380,7 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
     wait "$BG"
     check "no server: Ctrl-C ends the build with the status of SIGINT" 130 $?
     check "no server: Ctrl-C leaves no container of the build" "" \
-        "$(sh_ ps -a -q --filter label=io.velarx.build=1 2>&1)"
+        "$(sh_ ps -a -q --filter is-build=true 2>&1)"
     run_root=$(sh_ info --format '{{.Store.RunRoot}}')
     graph_root=$(sh_ info --format '{{.Store.GraphRoot}}')
     wait_for 30 monitors_gone "$run_root"
@@ -404,7 +404,7 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
     check "no server: Ctrl-C during a COPY ends the build with the status of SIGINT" 130 $?
     rm -f "$ctx/big"
     check "no server: Ctrl-C during a COPY leaves no container" "" \
-        "$(sh_ ps -a -q --filter label=io.velarx.build=1 2>&1)"
+        "$(sh_ ps -a -q --filter is-build=true 2>&1)"
     check "no server: Ctrl-C during a COPY leaves no monitor" "" "$(e2e_monitors "$run_root")"
     check "no server: Ctrl-C during a COPY leaves nothing of the build" "" \
         "$(ls "$graph_root/build/contexts" 2> /dev/null; ls -d "$graph_root"/build/build-* 2> /dev/null)"

@@ -24,7 +24,7 @@ use velarx_wire::request::NetworkMode;
 use velarx_wire::request::*;
 pub use velarx_wire::wire::{ContainerStats, TopResult};
 
-mod bundle;
+pub(crate) mod bundle;
 mod commit;
 mod create;
 mod mounts;

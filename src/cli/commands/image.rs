@@ -2155,11 +2155,7 @@ fn export_image(
         command: vec!["true".into()],
         // (a container of this build: `system prune --build` leaves it
         // while this process lives)
-        labels: [(
-            "io.velarx.build".to_string(),
-            std::process::id().to_string(),
-        )]
-        .into(),
+        build_owner: Some(std::process::id()),
         ..Default::default()
     })?;
     let exported = (|| -> anyhow::Result<()> {

@@ -943,11 +943,7 @@ async fn write_output(
         .create(velarx_core::services::CreateContainerRequest {
             image: image.to_string(),
             command: vec!["true".into()],
-            labels: [(
-                velarx_core::services::build::BUILD_LABEL.to_string(),
-                std::process::id().to_string(),
-            )]
-            .into(),
+            build_owner: Some(std::process::id()),
             ..Default::default()
         })
         .await

@@ -1126,6 +1126,9 @@ type ContainerRecord (
 	should_start_on_boot: bool,
 	error: string,
 	is_infra: bool,
+	# The pid of the build process that made it (a RUN step, the export of
+	# `--output`), 0 for a container that is not of a build
+	build_owner: int,
 	# Of its monitor, while it runs
 	monitor_pid: int,
 	health: ?HealthState,
@@ -2722,6 +2725,11 @@ type CreateContainerRequest (
 	env: []string,
 	labels: [string]string,
 	annotations: [string]string,
+	# The pid of the build process that makes this container (a RUN step,
+	# the export of `--output`).  Only the engine's build code and the
+	# clients of a build set it: a label or an image cannot, so `system
+	# prune --build` takes no other container for one of a build.
+	build_owner: ?int,
 	hostname: string,
 	user: string,
 	group_add: []string,

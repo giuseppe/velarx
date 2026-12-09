@@ -599,6 +599,9 @@ pub struct ContainerRecord {
     pub should_start_on_boot: bool,
     pub error: String,
     pub is_infra: bool,
+    /// The pid of the build process that made it (a RUN step, the export of
+    /// `--output`), 0 for a container that is not of a build
+    pub build_owner: i64,
     /// Of its monitor, while it runs
     pub monitor_pid: i64,
     pub health: Option<Health>,

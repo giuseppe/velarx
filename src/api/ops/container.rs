@@ -176,6 +176,28 @@ pub(crate) async fn preview(
     state.container_service.preview(req).await.map_err(failure)
 }
 
+/// What of the request of a container stays its own, not its clone's.
+fn forget_the_original(req: &mut CreateContainerRequest) {
+    req.id = None;
+    // As podman: the clone has a hostname of its own (podman's default,
+    // its ID), and none of the published ports and the addresses that the
+    // original holds (podman keeps those of a bridge network, and the clone
+    // then cannot run beside the original).
+    req.hostname.clear();
+    req.ports.clear();
+    req.ip_address = None;
+    req.ip6_address = None;
+    req.mac_address = None;
+    // (the files of the original stay its own)
+    req.cidfile = None;
+    req.pidfile = None;
+    req.conmon_pidfile = None;
+    req.replace = false;
+    // (a clone of the container of a build is no container of it: `system
+    // prune --build` would remove it)
+    req.build_owner = None;
+}
+
 /// A container made as CONTAINER was asked for, as podman's `container
 /// clone`: with a new name (podman's `NAME-clone`, `NAME-clone1`... by
 /// default), and the image and the pod given.  Its id.
@@ -199,21 +221,7 @@ pub(crate) async fn clone(
                 rec.id
             ))
         })?;
-    req.id = None;
-    // As podman: the clone has a hostname of its own (podman's default,
-    // its ID), and none of the published ports and the addresses that the
-    // original holds (podman keeps those of a bridge network, and the clone
-    // then cannot run beside the original).
-    req.hostname.clear();
-    req.ports.clear();
-    req.ip_address = None;
-    req.ip6_address = None;
-    req.mac_address = None;
-    // (the files of the original stay its own)
-    req.cidfile = None;
-    req.pidfile = None;
-    req.conmon_pidfile = None;
-    req.replace = false;
+    forget_the_original(&mut req);
     // As podman: the anonymous volumes are the original's, as the named ones.
     let config: velarx_runtime::container::ContainerConfig =
         serde_json::from_str(&rec.config).unwrap_or_default();
@@ -430,5 +438,24 @@ pub(crate) async fn unshare_checkpoint(state: &AppState, reference: &str) -> Res
             format!("the checkpoint {manifest} is not shared"),
         )),
         Err(e) => Err(share_error(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clone_of_the_container_of_a_build_is_not_one() {
+        let mut req = CreateContainerRequest {
+            id: Some("x".into()),
+            build_owner: Some(42),
+            replace: true,
+            ..Default::default()
+        };
+        forget_the_original(&mut req);
+        assert_eq!(req.build_owner, None);
+        assert_eq!(req.id, None);
+        assert!(!req.replace);
     }
 }

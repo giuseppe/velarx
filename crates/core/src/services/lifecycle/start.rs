@@ -392,10 +392,7 @@ impl ContainerService {
     /// runtime has the option (a default, not something asked for: a
     /// runtime without it makes them one), as root ones always have.
     fn no_new_keyring(&self, runtime: &Path, config: &ContainerConfig) -> ContainerResult<bool> {
-        if config
-            .labels
-            .contains_key(crate::services::build::BUILD_LABEL)
-        {
+        if config.build_owner.is_some() {
             return Ok(
                 velarx_base::conf::rootless()? && crate::container::has_no_new_keyring(runtime)
             );

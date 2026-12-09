@@ -28,10 +28,6 @@ pub(super) fn base_name(from: &str, id: &str) -> Option<String> {
     })
 }
 
-/// The label of the containers a build makes (its RUN steps, the export
-/// of `--output`): the pid of the process that makes them.
-pub const BUILD_LABEL: &str = "io.velarx.build";
-
 /// The name of the image of the step `key` on `parent` in the repository
 /// of `--cache-from` and `--cache-to`: the tag is made of both.
 pub(super) fn cache_reference(repository: &str, parent: &str, key: &str) -> BuildResult<String> {
@@ -47,7 +43,7 @@ pub(super) fn cache_reference(repository: &str, parent: &str, key: &str) -> Buil
 }
 
 /// The label of the images a build makes that names the builder.
-pub(super) const IDENTITY_LABEL: &str = "io.velarx.version";
+pub(crate) const IDENTITY_LABEL: &str = "io.velarx.version";
 
 /// Where the build is: the steps, the images.
 pub(super) struct Build<'a> {
