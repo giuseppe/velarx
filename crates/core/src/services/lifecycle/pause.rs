@@ -16,7 +16,7 @@ impl ContainerService {
     /// ended, in the same step as the pause it belongs to.  A lock file next
     /// to the one of the start, taken with `flock`.
     pub async fn pause_lock(&self, id: &str) -> ContainerResult<PauseLock> {
-        let _file = self.mon_lock(self.pause_lock_file(id)).await?;
+        let _file = self.mon_lock(self.pause_lock_file(id), id).await?;
         Ok(PauseLock { _file })
     }
 

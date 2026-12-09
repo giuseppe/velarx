@@ -119,7 +119,7 @@ impl ContainerService {
     /// kill of the container takes it first.  A lock file next to the
     /// one of the start, taken with `flock`.
     pub async fn restart_lock(&self, id: &str) -> ContainerResult<RestartLock> {
-        let _file = self.mon_lock(self.restart_lock_file(id)).await?;
+        let _file = self.mon_lock(self.restart_lock_file(id), id).await?;
         Ok(RestartLock { _file })
     }
 

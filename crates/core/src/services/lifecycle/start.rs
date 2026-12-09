@@ -2528,17 +2528,7 @@ impl ContainerService {
     /// while what the monitor says is recorded: a file of the monitors'
     /// directory, locked with `flock` (released when the process ends).
     pub(in crate::services) async fn start_lock(&self, id: &str) -> ContainerResult<StartLock> {
-        let path = self.start_lock_file(id);
-        let _file = self.mon_lock(path.clone()).await?;
-        // (a container that was removed while this waited, or that a command
-        // names after its removal: the file of the lock made again is not left
-        // behind)
-        if matches!(
-            self.db.get_container(id).await,
-            Err(velarx_types::DbError::NotFound(_))
-        ) {
-            let _ = std::fs::remove_file(&path);
-        }
+        let _file = self.mon_lock(self.start_lock_file(id), id).await?;
         Ok(StartLock { _file })
     }
 
@@ -2553,11 +2543,24 @@ impl ContainerService {
         Ok(StartHeld { _lock: lock })
     }
 
-    /// The lock file `path` of the monitors' directory, taken with `flock`.
-    pub(super) async fn mon_lock(&self, path: PathBuf) -> ContainerResult<std::fs::File> {
-        crate::off_thread(move || velarx_runtime::settle::lock::exclusive(&path))
-            .await
-            .map_err(io_error)
+    /// The lock file `path` of the monitors' directory for the container
+    /// `id`, taken with `flock`.  A container that was removed while this
+    /// waited, or that a command names after its removal: the file of the
+    /// lock made again is not left behind.
+    pub(super) async fn mon_lock(&self, path: PathBuf, id: &str) -> ContainerResult<std::fs::File> {
+        let file = {
+            let path = path.clone();
+            crate::off_thread(move || velarx_runtime::settle::lock::exclusive(&path))
+                .await
+                .map_err(io_error)?
+        };
+        if matches!(
+            self.db.get_container(id).await,
+            Err(velarx_types::DbError::NotFound(_))
+        ) {
+            let _ = velarx_runtime::settle::lock::remove_held(&path, &file);
+        }
+        Ok(file)
     }
 
     /// The lock file of the container `id` with the extension `ext`.

@@ -1235,7 +1235,7 @@ deep_kept () {
         sh_ container stop -t 0 "$n" > /dev/null 2>&1
         sleep 1
     done
-    check "no lock file in the directory of the monitors" 0 "$(find "$XDG_RUNTIME_DIR/velarx/mon" -name '*.lock' 2> /dev/null | wc -l)"
+    check "no lock file (start, restart, pause) in the directory of the monitors" 0 "$(find "$XDG_RUNTIME_DIR/velarx/mon" \( -name '*.lock' -o -name '*.restart' -o -name '*.pause' \) 2> /dev/null | wc -l)"
     umount "$WORKDIR/lsub"
 }
 
