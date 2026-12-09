@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-stage-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The order the stages of a Containerfile are built in: which the target needs, which may start, in which order their output is flushed"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Functions of integers, booleans and bytes: no dependency, no I/O.  The
+# shell that parses the Containerfile and runs the stages is `velarx-core`
+# (services/build/schedule.rs).
+
+[lib]
+name = "velarx_stage_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

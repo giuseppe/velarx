@@ -4954,6 +4954,7 @@ dependencies = [
  "velarx-runtime",
  "velarx-sandbox",
  "velarx-signature",
+ "velarx-stage-core",
  "velarx-storage",
  "velarx-sys",
  "velarx-types",
@@ -5719,6 +5720,10 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
 ]
+
+[[package]]
+name = "velarx-stage-core"
+version = "0.1.0"
 
 [[package]]
 name = "velarx-storage"

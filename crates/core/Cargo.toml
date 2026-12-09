@@ -33,6 +33,7 @@ velarx-nsid = { path = "../nsid" }
 velarx-lazy-core = { path = "../lazy-core" }
 velarx-lazy-policy-core = { path = "../lazy-policy-core" }
 velarx-plan-core = { path = "../plan-core" }
+velarx-stage-core = { path = "../stage-core" }
 velarx-manifest-core = { path = "../manifest-core" }
 velarx-mount-core = { path = "../mount-core" }
 velarx-answer-core = { path = "../answer-core" }
