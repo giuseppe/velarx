@@ -64,7 +64,15 @@ impl ContainerService {
                         "Removing stopped container {} (its bundle is gone)",
                         container.id
                     );
-                    self.db.delete_container(&container.id).await?;
+                    // (under the lock of the start, as `rm`: its lock files
+                    // go after the row)
+                    let lock = self.start_lock(&container.id).await?;
+                    match self.db.delete_container(&container.id).await {
+                        Ok(()) | Err(velarx_types::DbError::NotFound(_)) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    self.remove_lock_files(&container.id, &lock).await?;
+                    drop(lock);
                     let dirs = [dir, self.log_dir(&container.id)];
                     crate::off_thread(move || {
                         dirs.iter()
