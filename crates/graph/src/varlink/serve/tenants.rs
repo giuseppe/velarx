@@ -10,7 +10,8 @@
 //! tenants/<tenant>/owner      the uid that claimed the tenant
 //! tenants/<tenant>/claimed    when it last claimed, in seconds
 //! tenants/<tenant>/generation how many syncs made its layers durable
-//! tenants/<tenant>/lock       flock: one sync of its journal at a time
+//! tenants/<tenant>/lock       flock: one use of its journal at a time (a
+//!                             sync, its end, its replacement)
 //! tenants/<tenant>/keep       what its last collection kept, a key a line
 //! tenants/<tenant>/live       what its last sweep named, a key a line
 //! tenants/<tenant>/put-ID     what a put took, before it linked anything
@@ -290,6 +291,7 @@ impl Tenants {
     /// The journal of `tenant` ended: its files removed.
     fn end_journal(&self, tenant: &str) -> io::Result<()> {
         let dir = self.tenant_dir(tenant);
+        let _serial = self.serial(tenant)?;
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -306,6 +308,7 @@ impl Tenants {
     pub(super) fn replace(&self, tenant: &str, declared: &Tenant) -> io::Result<()> {
         let dir = self.tenant_dir(tenant);
         write_keys(&dir.join("live"), &declared.live)?;
+        let _serial = self.serial(tenant)?;
         let old = self.journal_files(tenant)?;
         if !declared.journal.is_empty() {
             let kept = dir.join(format!("synced-{}", velarx_base::random::token()));
@@ -315,6 +318,20 @@ impl Tenants {
             std::fs::remove_file(file)?;
         }
         sync_dir(&dir)
+    }
+
+    /// The lock of the journal of `tenant`, held while the guard lives: what
+    /// lists the journal files and renames or removes them takes turns, so
+    /// none finds a file another one just moved.
+    fn serial(&self, tenant: &str) -> io::Result<velarx_sys::flock::Held> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(self.tenant_dir(tenant).join("lock"))?;
+        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+        Ok(velarx_sys::flock::Held::new(lock))
     }
 
     fn journal_files(&self, tenant: &str) -> io::Result<Vec<PathBuf>> {
@@ -348,15 +365,9 @@ impl Tenants {
     /// too; its generation.
     pub(super) fn sync_journal(&self, tenant: &str) -> io::Result<u64> {
         let dir = self.tenant_dir(tenant);
-        // (one sync of a tenant at a time: two pulls of an engine end
+        // (one use of the journal at a time: two pulls of an engine end
         // together, and each would rename the files the other listed)
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(dir.join("lock"))?;
-        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
+        let _serial = self.serial(tenant)?;
         let mut dirty = false;
         for file in self.journal_files(tenant)? {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -595,6 +606,49 @@ mod tests {
             (one.join().unwrap(), two.join().unwrap())
         });
         assert_eq!((one.unwrap(), two.unwrap()), (1, 1));
+    }
+
+    /// A sync and the end of the journal of a tenant at the same time (a
+    /// pull while the engine prunes) take turns: the sync fails on no file
+    /// the end removed, and no `synced-` file is left behind.
+    #[test]
+    fn a_sync_and_the_end_of_the_journal_take_turns() {
+        overlap(|tenants| tenants.end_journal("a").unwrap(), 0);
+    }
+
+    /// The same for the replacement of the journal: one file is left.
+    #[test]
+    fn a_sync_and_the_replacement_of_the_journal_take_turns() {
+        let kept = Tenant {
+            journal: keys(&["x"]),
+            ..Tenant::default()
+        };
+        overlap(|tenants| tenants.replace("a", &kept).unwrap(), 1);
+    }
+
+    /// `other` runs against `sync_journal` of a tenant with 200 files in its
+    /// journal, many times; `left` files of the journal remain.
+    fn overlap(other: impl Fn(&Tenants) + Sync, left: usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let tenants = open(dir.path());
+        tenants.claim("a", 1).unwrap();
+        for _ in 0..20 {
+            for i in 0..200 {
+                tenants.journal("a", &keys(&[&format!("k{i}")])).unwrap();
+            }
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    tenants.sync_journal("a").unwrap();
+                });
+                s.spawn(|| {
+                    start.wait();
+                    other(&tenants);
+                });
+            });
+            assert_eq!(tenants.journal_files("a").unwrap().len(), left);
+        }
     }
 
     #[test]
