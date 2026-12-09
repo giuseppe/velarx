@@ -3,7 +3,7 @@
 # Translates a crate to Lean (Charon, then Aeneas) and checks its proofs
 # in a container.  On demand only: no build, test or CI job runs it.
 # Needs velarx (or podman, see RUNTIME) and the network (the first run
-# builds the image and downloads Mathlib, ~7 GB of cache per crate).
+# builds the image and downloads Mathlib, ~8 GB of cache in all).
 #
 #   tools/verify/run CRATE
 #
@@ -32,11 +32,7 @@
 # The versions of the tools are in
 # pins.
 #
-# A passing run of a crate on a clean tree records its key (./key: the git
-# trees of the crate, of its Lean and of the shared files) in ./passed;
-# ./stale lists the crates that changed since.  VERIFY_RECORD=1 makes a pass
-# that cannot be recorded an error.  The last line of a model says so: no
-# Rust is checked.
+# The last line of a model says so: no Rust is checked.
 #
 # The source is mounted read-only.  What is generated (the Lean of the
 # crate, the axioms, the versions lake locks) is in
@@ -44,7 +40,22 @@
 # (Extracted/Funs.lean has the functions as Lean sees them, Types.lean the types).
 #
 # VERIFY_CACHE: Mathlib, cargo and the generated files
-#               (default: $XDG_CACHE_HOME/velarx-verify)
+#               (default: $XDG_CACHE_HOME/velarx-verify), laid out as
+#                 packages-H/  the lake packages (Mathlib, Aeneas' Lean
+#                              library, ...) with their built oleans,
+#                              ~8 GB, built by the first run and shared
+#                              by every crate (H: a hash of AENEAS and
+#                              LEAN of pins, so a bump of either builds
+#                              a new one; delete the old by hand)
+#                 packages-H.lock  held by the run that uses packages-H
+#                 CRATE/       work (the Lean of the crate and its own
+#                              .lake/build), xdg (Mathlib's cache for the
+#                              crate, 458 MB), cargo, target (Charon's
+#                              cache, 112 MB): about 650 MB in all
+#               CRATE/work/.lake/packages of an older version (~8 GB for
+#               each crate) is not used any more: delete it.  A cold start
+#               that was interrupted leaves packages-H half built: delete
+#               it and run again.
 # RUNTIME: the engine that builds the image and runs the container,
 #          with its options: velarx (the default) or a command that
 #          takes the same arguments (e.g. "podman --root DIR")
@@ -96,23 +107,26 @@ if ! $runtime image exists "$image"; then
         --build-arg CHARON=$CHARON --build-arg AENEAS=$AENEAS \
         --build-arg RUST=$RUST --build-arg LEAN=$LEAN "$here"
 fi
+# (the lake packages, Mathlib above all, are built once for all the crates:
+# they depend on the Lean of the crate only through AENEAS and LEAN)
+packages=$cache/packages-$(echo "$AENEAS $LEAN" | sha256sum | cut -c1-12)
 cache=$cache/$crate
 mkdir -p "$cache"/{work,xdg,cargo,target}
-
-# (what a pass rests on, before the container starts)
-before= why=
+mountpackages=()
 if [ -z "$MODEL_ONLY" ]; then
-    before=$("$here/key" --clean "$crate" 2>&1) || { why=$before; before=; }
-    if [ -z "$before" ] && [ -n "${VERIFY_RECORD:-}" ]; then
-        echo "verify: VERIFY_RECORD is set and the pass cannot be recorded: $why" >&2
-        exit 1
-    fi
+    # (made here, or the engine makes the mountpoint with another owner)
+    mkdir -p "$packages" "$cache/work/.lake/packages"
+    mountpackages=(-v "$packages:/work/.lake/packages")
+    # (one run writes the packages at a time, whatever else locks)
+    exec 8> "$packages.lock"
+    flock 8
 fi
 
 status=0
 $runtime container run --rm --userns=keep-id --security-opt label=disable \
     -v "$top:/src:ro" -v "$cache/work:/work" -v "$cache/xdg:/xdg" \
     -v "$cache/cargo:/cargo" -v "$cache/target:/target" \
+    "${mountpackages[@]}" \
     -e XDG_CACHE_HOME=/xdg -e CHARON_CACHE_DIR=/xdg/charon \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
     -e CRATE=$crate -e SPEC=$spec -e AENEAS=$AENEAS -e LEAN=$LEAN \
@@ -180,24 +194,4 @@ if [ $status = 0 ]; then
 fi
 # where to read what Lean sees of the crate (Funs.lean has `step`)
 [ -n "$MODEL_ONLY" ] || echo "verify: the Lean of $crate is in $cache/work/Extracted" >&2
-# the pass of a crate is recorded when nothing it rests on (./key) changed
-# since before the container started: not recorded is said, and is an error
-# when VERIFY_RECORD is set
-if [ -z "$MODEL_ONLY" ] && [ $status = 0 ]; then
-    after=$("$here/key" --clean "$crate" 2> /dev/null) || after=
-    if [ -n "$before" ] && [ "$before" = "$after" ]; then
-        {
-            flock 9
-            tmp=$(mktemp)
-            { head -n 2 "$here/passed"
-              { grep -v -e '^#' -e "^$crate " "$here/passed" || true; echo "$crate $after"; } | sort
-            } > "$tmp"
-            cp "$tmp" "$here/passed"
-            rm -f "$tmp"
-        } 9< "$here/passed"
-    else
-        echo "verify: the pass of $crate is not recorded: ${why:-it changed during the run}" >&2
-        [ -z "${VERIFY_RECORD:-}" ] || status=1
-    fi
-fi
 exit $status

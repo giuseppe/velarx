@@ -36,18 +36,22 @@ every file shares are here.
 
     tools/verify/run CRATE            # one crate, in a container (RUNTIME, VERIFY_CACHE)
     make test-lean                    # every crate (VERIFY_CRATES="a b" for some)
-    tools/verify/stale                # the crates changed since their last passing run
-    make test-lean-stale              # run those only (meant for a nightly job)
 
-The first run builds the image and downloads Mathlib (about 7 GB of cache
-per crate); a model needs no Mathlib.  A passing run of a crate on a clean
-tree records its key in `passed`: one hash of the committed trees of
-the crate, of its Lean and of the files every crate shares
-(`key` lists them).  `stale` lists the crates whose key is another, that
-have uncommitted changes or that are not committed yet.  A pass that cannot
-be recorded (no git, a dirty tree, a change during the run) says so;
-`VERIFY_RECORD=1` makes that an error.  Crate-to-crate dependencies are not
-tracked (there is none today; `key` is the one place to add them).
+The first run builds the image and downloads and builds Mathlib (about
+8 GB of cache, once: `$VERIFY_CACHE/packages-H` holds the lake packages
+and is mounted in every run, so a crate builds only its own files; H
+hashes `AENEAS` and `LEAN` of `pins`, a bump of either builds a new one,
+and the old one can be deleted).  A run holds the lock `packages-H.lock`
+of it, so two runs wait for each other.  What a crate needs besides
+(`$VERIFY_CACHE/CRATE`) is about 650 MB: the Mathlib cache of the crate
+in `xdg` (458 MB), Charon's in `target` (112 MB) and its own Lean.  A
+model needs no Mathlib.
+
+Older versions of `run` built the packages in every crate, in
+`$VERIFY_CACHE/CRATE/work/.lake/packages` (about 8 GB each): they are not
+used any more and can be deleted.  When the first run was interrupted,
+`packages-H` is half built: delete it and run again.
+
 `tools/tests-for-diff` names the crates whose Lean to run for a change.
 
 ## Shared Lean files
@@ -57,8 +61,7 @@ elements of a list that loops keep true) and `Steps.lean` (facts about what
 Aeneas gives: a call that returns, a `Vec`, a saturating sum) are copied by
 `run` next to a crate's proofs.  A crate that uses one lists it as a
 `lean_lib` in its `lakefile.lean.in` and writes `import Lists` (or `Steps`).
-A lemma that two crates need goes there, once; the files are inputs of every
-crate's key.
+A lemma that two crates need goes there, once.
 
 ## What each directory proves
 
