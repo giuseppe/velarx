@@ -1,0 +1,25 @@
+-- SPDX-License-Identifier: Apache-2.0
+import Lake
+open Lake DSL
+
+-- (AENEAS of ../pins)
+require aeneas from git
+  "https://github.com/AeneasVerif/aeneas" @ "@AENEAS@" / "backends/lean"
+
+package «fetchwalk-core»
+
+-- What Aeneas made of crates/fetchwalk-core (../../run puts it there)
+lean_lib Extracted where
+  globs := #[.submodules `Extracted]
+
+-- `#proved` (../../Proved.lean)
+@[default_target] lean_lib Proved
+
+-- `spec_ok_eq` (../../Steps.lean)
+@[default_target] lean_lib Steps
+
+-- facts about the first elements of a list (../../Lists.lean)
+@[default_target] lean_lib Lists
+
+@[default_target] lean_lib FetchwalkCore where
+  globs := #[.submodules `FetchwalkCore]
