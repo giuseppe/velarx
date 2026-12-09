@@ -34,18 +34,65 @@ every file shares are here.
 
 ## Run
 
-    tools/verify/run CRATE            # one crate, in a container (RUNTIME, VERIFY_CACHE)
-    make test-lean                    # every crate (VERIFY_CRATES="a b" for some)
+    tools/verify/run                  # every crate, in a container (RUNTIME, VERIFY_CACHE)
+    tools/verify/run a b              # these crates only, side by side
+    tools/verify/run 'a|b'            # the same (one argument joined with | or ,)
+    tools/verify/run -j 4 a b c       # at most 4 at a time (--jobs N, VERIFY_JOBS); -j 1: in turn
+    make test-lean                    # the same (VERIFY_CRATES="a b" for some, VERIFY_JOBS=N)
+
+Crates run side by side, `-j N` at a time; the default is the number of
+processors, whatever the memory.  A container of a warm crate peaks at 0.3
+to 0.6 GB (page cache of the mapped oleans included; six side by side took
+1.5 to 2.4 GB of the machine), so 24 of them take about 12 GB, and one with
+an empty cache (Charon building the crate, the Mathlib download) 1.9 GB.  On
+a smaller machine give `-j N` (or `VERIFY_JOBS=N`), or `VERIFY_MEMORY=4g`,
+which gives each container `--memory 4g`.  The output of a crate is kept in
+a log and printed when the crate finishes, so two crates never mix their
+lines (with `-j 1` it is printed as it comes).  INT or TERM stops the
+containers and the run.  `run` needs bash 5.1 or later.
+
+After the first crate that fails no other is started; those that run
+finish.  The run ends with one line per crate: the seconds of the whole
+crate, those of each phase (waiting for the locks, starting the
+container, Charon, Aeneas, `lake build`, the proofs), the most memory the
+container held in MB, and the line "all N claims of M.Spec are proved" of a
+crate that passed, `FAILED`, or `not run`.  A name that is not a crate is
+refused before anything runs, and so is an argument with no name in it.  A
+name given twice runs once, and a crate is never run twice at the same time
+(`$VERIFY_CACHE/CRATE.lock`).
+
+Six warm crates (fetchwalk, imgpath, mount, stage, volspec, xchg-core) took
+14.5 s with the default `-j` and 52 s with `-j 1` (24 cores).  Where the
+time of a crate goes, in seconds, `-j 1`: container start under 0.1,
+Charon 0.2, Aeneas 0.6 to 0.8 (2.3 for volspec-core), `lake build` 3.3,
+the proofs 3.8.  A crate with an empty `$VERIFY_CACHE/CRATE` (first run of
+it) took 33 s: Charon 16 s (it builds the crate), `lake build` 10 s.  Older
+versions of `run` downloaded Mathlib's build (9117 files, 458 MB) into
+every crate, and that crate took 40 s (`lake build` 19 s); now only the run
+that builds `packages-H` does.  That saves about 9 to 16 s per crate,
+depending on the network.
 
 The first run builds the image and downloads and builds Mathlib (about
 8 GB of cache, once: `$VERIFY_CACHE/packages-H` holds the lake packages
 and is mounted in every run, so a crate builds only its own files; H
 hashes `AENEAS` and `LEAN` of `pins`, a bump of either builds a new one,
 and the old one can be deleted).  A run holds the lock `packages-H.lock`
-of it, so two runs wait for each other.  What a crate needs besides
-(`$VERIFY_CACHE/CRATE`) is about 650 MB: the Mathlib cache of the crate
-in `xdg` (458 MB), Charon's in `target` (112 MB) and its own Lean.  A
-model needs no Mathlib.
+of it: shared, with the packages mounted read-only, once the file
+`packages-H/.built` says a run passed (a run writes nothing of
+`packages-H` then: a crate runs the same on a read-only mount, even one
+whose own cache is empty, and no file of it changes its mtime or ctime),
+alone before, so the first run waits for no other and the others wait for
+it.  Mathlib's build (the 9117 files, 458 MB) is downloaded once, by the run
+that holds the lock alone (the post-update hook of Mathlib, which lake
+runs when it makes the manifest of a crate; the files go to
+`$VERIFY_CACHE/packages-H.dl`, deleted when the run passes and `.built`
+is written, so a failed first run does not download them again); a run that finds `.built` sets
+`MATHLIB_NO_CACHE_ON_UPDATE=1`, so no crate downloads it and two runs side
+by side never do.  What the directory of a crate, `$VERIFY_CACHE/CRATE`,
+holds is about 180 MB: Charon's cache in `xdg` (`CHARON_CACHE_DIR`, 112 MB,
+and the times of the phases), the registry in `cargo` (49 MB), its own Lean
+in `work` (19 MB) and `target` (2 MB).
+A model needs no Mathlib.
 
 Older versions of `run` built the packages in every crate, in
 `$VERIFY_CACHE/CRATE/work/.lake/packages` (about 8 GB each): they are not

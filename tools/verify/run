@@ -1,13 +1,56 @@
 #!/bin/bash
 # SPDX-License-Identifier: Apache-2.0
 # Translates a crate to Lean (Charon, then Aeneas) and checks its proofs
-# in a container.  On demand only: no build, test or CI job runs it.
+# in a container.  Opt-in: no build, test or CI job runs it by itself;
+# `make test-lean` does, and `make test-full LEAN=1` adds it.
 # Needs velarx (or podman, see RUNTIME) and the network (the first run
 # builds the image and downloads Mathlib, ~8 GB of cache in all).
 #
-#   tools/verify/run CRATE
+#   tools/verify/run [-j N] [CRATE...]
 #
-# The crates it supports are the directories of tools/verify/.  Each
+# Runs the crates named (the names may also be one argument joined with |
+# or ,), and all of them when it is given none, side by side: at most N at
+# a time, N being -j N, --jobs N, $VERIFY_JOBS or else the number of
+# processors (nproc).  -j 1 is one after the other.  The output of each
+# crate is kept in a log in a directory of the run and printed when the
+# crate has finished (with -j 1, as it comes), so the lines of two crates
+# never mix; the log ends with the time of each phase of the crate (waiting
+# for the lock, starting the container, Charon, Aeneas, `lake build`, the
+# check of the proofs).  After the first crate that fails no other is
+# started and those that run finish; the run ends with a table: for each
+# crate whether it passed (with its line "all N claims ... are proved"),
+# failed or was not run, and the seconds of each phase.  The exit status is
+# 0 when every crate passed.  INT or TERM stops the containers (podman
+# forwards the signal and removes them) and the run.  A name that is not a
+# crate, or no name at all in an argument (`''`, `|`), is an error before
+# anything runs.  A name given twice runs once, and one crate is never run
+# twice at the same time, by this run or by another (a lock of the crate,
+# $VERIFY_CACHE/CRATE.lock).  Needs bash 5.1 or later.
+#
+# LOCK of the packages: what a run writes into $VERIFY_CACHE/packages-H is
+# only the first time (it downloads Mathlib's build, 9117 files, 458 MB, and
+# builds the library of Aeneas).  Measured: with packages-H mounted
+# read-only a crate runs the same, even one whose own cache is empty, and no
+# file of packages-H had another mtime or ctime after a parallel run.  So a
+# run that finds packages-H/.built mounts it read-only, takes
+# packages-H.lock shared, side by side with the others, and does not
+# download Mathlib's build (MATHLIB_NO_CACHE_ON_UPDATE: the post-update hook
+# of Mathlib is what downloads it, whenever lake makes a manifest, which
+# every crate does); a run that does not find it takes the lock alone,
+# downloads it (once for all the crates, to packages-H.dl, which it keeps
+# until `.built` is written, so a run that failed does not download it
+# again) and writes `.built` when it passed.  A run of an older `run`
+# holds the lock alone: that still excludes the others.
+#
+# MEMORY: a container of a warm crate peaked at 0.3 to 0.6 GB (the cgroup
+# peak, the page cache of the mapped oleans included; six side by side took
+# 1.5 to 2.4 GB of the machine), so the 24 of -j 24 take about 12 GB; a crate
+# with an empty cache peaked at 1.9 GB (Charon building the crate and the
+# Mathlib download).  The default -j is nproc whatever the memory: on a
+# small machine give -j N, VERIFY_JOBS=N, or VERIFY_MEMORY (e.g. 4g), which
+# is given to each container as --memory.
+#
+# The crates are the directories of tools/verify/ with a lean/.  Each
 # has its Lean proofs in lean/, with lean/Models.lean (if it needs any),
 # the functions of the standard library written by hand (every other one
 # Aeneas has no model of is an axiom nothing is known of), and, optionally, the
@@ -24,7 +67,7 @@
 # "declaration uses `sorry`" is an error anywhere in the Lean of the crate.
 # A directory with MODEL_ONLY=1 in its options is a model written by hand
 # of a design, with no crate: no Charon, no Aeneas, and no Mathlib (only
-# Lean itself), so the run takes a minute, not hours.
+# Lean itself), so the run takes a minute.
 # Ok.lean, the notion "if it returns" that the proofs of the crates that
 # need it are written in, is shared, and so are Lists.lean and Steps.lean (the
 # small facts about lists and about what Aeneas gives that several crates
@@ -48,10 +91,11 @@
 #                              LEAN of pins, so a bump of either builds
 #                              a new one; delete the old by hand)
 #                 packages-H.lock  held by the run that uses packages-H
+#                 packages-H.dl  Mathlib's download (458 MB) of the run that
+#                              builds packages-H, deleted when it passes
 #                 CRATE/       work (the Lean of the crate and its own
-#                              .lake/build), xdg (Mathlib's cache for the
-#                              crate, 458 MB), cargo, target (Charon's
-#                              cache, 112 MB): about 650 MB in all
+#                              .lake/build), xdg (Charon's cache, phases),
+#                              cargo, target: about 180 MB in all
 #               CRATE/work/.lake/packages of an older version (~8 GB for
 #               each crate) is not used any more: delete it.  A cold start
 #               that was interrupted leaves packages-H half built: delete
@@ -65,13 +109,156 @@ here=$(cd "$(dirname "$0")" && pwd)
 top=$(cd "$here/../.." && pwd)
 runtime=${RUNTIME:-velarx}
 cache=${VERIFY_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/velarx-verify}
-crate=${1:-}
-if [ -z "$crate" ] || [ ! -d "$here/$crate/lean" ]; then
-    [ -z "$crate" ] || echo "verify: unsupported crate: $crate" >&2
-    echo "supported crates:" >&2
-    for d in "$here"/*/; do [ ! -d "$d" ] || basename "$d"; done >&2
+
+# (wait -n -p)
+if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
+    echo "verify: needs bash 5.1 or later, not $BASH_VERSION" >&2
     exit 1
 fi
+now() { date +%s%3N; }
+
+jobs=${VERIFY_JOBS-} given=${VERIFY_JOBS:+1}
+args=()
+while [ $# != 0 ]; do
+    case $1 in
+    -j|--jobs) [[ ${2-} =~ ^[0-9]+$ ]] || { echo "verify: $1 needs a number" >&2; exit 1; }
+               jobs=$2 given=1; shift 2 ;;
+    -j*|--jobs=*) jobs=${1#--jobs=}; jobs=${jobs#-j} given=1; shift ;;
+    *) args+=("$1"); shift ;;
+    esac
+done
+set -- ${args[@]+"${args[@]}"}
+if [ -n "$given" ]; then
+    if [[ ! $jobs =~ ^[0-9]+$ ]] || [ $((10#$jobs)) = 0 ]; then
+        echo "verify: the number of jobs is not a positive number: '$jobs'" >&2
+        exit 1
+    fi
+    jobs=$((10#$jobs))
+fi
+
+all=()
+for d in "$here"/*/lean; do all+=("$(basename "$(dirname "$d")")"); done
+if [ $# = 0 ]; then
+    crates=("${all[@]}")
+else
+    case $* in
+    *$'\n'*) echo "verify: a crate name has a new line" >&2; exit 1 ;;
+    esac
+    IFS=' ' read -ra named <<< "${*//[|,]/ }"
+    if [ ${#named[@]} = 0 ]; then
+        echo "verify: no crate named" >&2
+        exit 1
+    fi
+    # (the names are compared as they are with the directories, once each)
+    has() { local x; for x in "${@:2}"; do [ "$x" = "$1" ] && return 0; done; return 1; }
+    crates=() unknown=()
+    for c in "${named[@]}"; do
+        if ! has "$c" "${all[@]}"; then
+            unknown+=("$c")
+        elif ! has "$c" ${crates[@]+"${crates[@]}"}; then
+            crates+=("$c")
+        fi
+    done
+    if [ ${#unknown[@]} != 0 ]; then
+        echo "verify: unsupported crate: ${unknown[*]}" >&2
+        echo "supported crates:" >&2
+        printf '%s\n' "${all[@]}" >&2
+        exit 1
+    fi
+fi
+
+# Several crates: each in a run of its own, at most $jobs at a time.
+if [ ${#crates[@]} != 1 ]; then
+    [ -n "$given" ] || jobs=$(nproc)
+    results=$(mktemp -d)
+    export VERIFY_RESULTS=$results
+    declare -A running status wall
+    # (each crate in a session of its own, so that a Ctrl-C does not reach
+    # its processes but through this script, and its group is signalled: the
+    # script of the crate, what it started (the build of the image, a wait
+    # for a lock, the engine) and the engine, which stops the container.
+    # A second signal waits as the first: the containers are stopped first)
+    # shellcheck disable=SC2329
+    interrupt() {
+        local p
+        trap '' INT TERM
+        for p in "${!running[@]}"; do kill -TERM -- "-$p" 2>/dev/null || true; done
+        wait
+        # (the script of a crate may end before the engine has stopped the
+        # container: wait for the whole group, 30 s at most)
+        for p in "${!running[@]}"; do
+            for _ in $(seq 150); do
+                kill -0 -- "-$p" 2>/dev/null || break
+                sleep 0.2
+            done
+            kill -KILL -- "-$p" 2>/dev/null || true
+        done
+        rm -rf "$results"
+        exit "$1"
+    }
+    trap 'interrupt 130' INT
+    trap 'interrupt 143' TERM
+    trap 'rm -rf "$results"' EXIT
+    failed='' next=0 count=0
+    finish() {
+        local pid=$1 rc=$2 crate=${running[$1]}
+        unset "running[$pid]"
+        count=$((count - 1))
+        wall[$crate]=$(( $(now) - ${wall[$crate]} ))
+        if [ "$jobs" != 1 ]; then
+            echo "verify: $crate" >&2
+            cat "$results/$crate.log"
+        fi
+        if [ "$rc" = 0 ]; then
+            status[$crate]=$(cat "$results/$crate.last")
+        else
+            status[$crate]=FAILED
+            [ -n "$failed" ] || failed=$crate
+        fi
+    }
+    while [ "$next" -lt ${#crates[@]} ] || [ "$count" -gt 0 ]; do
+        if [ "$next" -lt ${#crates[@]} ] && [ "$count" -lt "$jobs" ] && [ -z "$failed" ]; then
+            crate=${crates[next]}
+            next=$((next + 1))
+            wall[$crate]=$(now)
+            if [ "$jobs" = 1 ]; then
+                echo "verify: $crate" >&2
+                VERIFY_LOG=$results/$crate.log setsid "$0" "$crate" &
+            else
+                setsid "$0" "$crate" > "$results/$crate.log" 2>&1 &
+            fi
+            running[$!]=$crate
+            count=$((count + 1))
+        elif [ "$count" -gt 0 ]; then
+            rc=0
+            wait -n -p pid || rc=$?
+            finish "$pid" "$rc"
+        else
+            break
+        fi
+    done
+    # (the table: the seconds of each phase, from the files the runs wrote)
+    printf '%-20s %6s %5s %5s %6s %6s %6s %6s %6s  %s\n' crate total \
+        lock start charon aeneas build proof MB result
+    for crate in "${crates[@]}"; do
+        if [ -z "${status[$crate]-}" ]; then
+            printf '%-20s %6s  %s\n' "$crate" - "not run"
+            continue
+        fi
+        ph=(- - - - - - -)
+        [ ! -f "$results/$crate.phases" ] || read -ra ph < "$results/$crate.phases"
+        printf '%-20s %6s %5s %5s %6s %6s %6s %6s %6s  %s\n' "$crate" \
+            "$(( (${wall[$crate]} + 500) / 1000 ))" "${ph[@]}" "${status[$crate]}"
+    done
+    [ -z "$failed" ] || exit 1
+    exit 0
+fi
+
+crate=${crates[0]}
+t0=$(now)
+# (a run of several crates with -j 1 wants the output in a log as well, as
+# it comes)
+[ -z "${VERIFY_LOG-}" ] || exec > >(tee "$VERIFY_LOG") 2>&1
 lean=$here/$crate/lean
 # one Spec.lean (its module has the claims); nothing of the harness or of
 # what the run generates is shipped by the crate; and none of the ways
@@ -112,29 +299,56 @@ fi
 packages=$cache/packages-$(echo "$AENEAS $LEAN" | sha256sum | cut -c1-12)
 cache=$cache/$crate
 mkdir -p "$cache"/{work,xdg,cargo,target}
+# (one run of a crate at a time: they share its work directory; the
+# crate first, then the packages, in every run)
+exec 9> "$cache.lock"
+flock 9
 mountpackages=()
+# (what lake does when it makes the manifest, see below)
+mathlib=()
 if [ -z "$MODEL_ONLY" ]; then
     # (made here, or the engine makes the mountpoint with another owner)
     mkdir -p "$packages" "$cache/work/.lake/packages"
-    mountpackages=(-v "$packages:/work/.lake/packages")
-    # (one run writes the packages at a time, whatever else locks)
+    # (shared and read-only once the packages are built, for a run writes
+    # none of them then, even the first one of a crate; the first run alone)
     exec 8> "$packages.lock"
-    flock 8
+    # (never waiting for the lock in a queue that a shared one passes: the
+    # first run holds it alone, and the others take it when `.built` is there)
+    until [ -f "$packages/.built" ] || flock -n 8; do sleep 1; done
+    if [ -f "$packages/.built" ]; then
+        mountpackages=(-v "$packages:/work/.lake/packages:ro")
+        mathlib=(-e MATHLIB_NO_CACHE_ON_UPDATE=1)
+        flock -s 8
+    else
+        mountpackages=(-v "$packages:/work/.lake/packages")
+        mkdir -p "$packages.dl"
+        mathlib=(-v "$packages.dl:/dl" -e MATHLIB_CACHE_DIR=/dl)
+    fi
 fi
+t1=$(now)
 
-status=0
+memory=()
+[ -z "${VERIFY_MEMORY-}" ] || memory=(--memory "$VERIFY_MEMORY")
+: > "$cache/xdg/phases"
+# (run in the background, so that INT and TERM reach it at once: the engine
+# stops the container and --rm removes it)
 $runtime container run --rm --userns=keep-id --security-opt label=disable \
+    "${memory[@]}" \
     -v "$top:/src:ro" -v "$cache/work:/work" -v "$cache/xdg:/xdg" \
     -v "$cache/cargo:/cargo" -v "$cache/target:/target" \
-    "${mountpackages[@]}" \
+    "${mountpackages[@]}" "${mathlib[@]}" \
     -e XDG_CACHE_HOME=/xdg -e CHARON_CACHE_DIR=/xdg/charon \
     -e CARGO_HOME=/cargo -e CARGO_TARGET_DIR=/target \
     -e CRATE=$crate -e SPEC=$spec -e AENEAS=$AENEAS -e LEAN=$LEAN \
     -e MODEL_ONLY=$MODEL_ONLY \
     -e CHARON_FLAGS="$CHARON_FLAGS" -e AENEAS_FLAGS="$AENEAS_FLAGS" \
     -w /src/$source "$image" bash -euc '
+        # (the time of each phase, in ms since the epoch, for the host)
+        ph() { echo "$1 $(date +%s%3N)" >> /xdg/phases; }
+        ph begin
         [ -n "$MODEL_ONLY" ] ||
             charon cargo --preset=aeneas $CHARON_FLAGS --dest-file /target/$CRATE.llbc
+        ph charon
         # (.lake, the built Mathlib, stays)
         find /work -mindepth 1 -maxdepth 1 ! -name .lake -exec rm -rf {} +
         # (the files of the harness last)
@@ -165,9 +379,12 @@ $runtime container run --rm --userns=keep-id --security-opt label=disable \
             fi
             cd ..
         fi
+        ph aeneas
         # (with no manifest, lake takes the versions Aeneas locks, and
-        # Mathlib downloads what is built of it)
+        # the post-update hook of Mathlib downloads what is built of it, unless
+        # MATHLIB_NO_CACHE_ON_UPDATE: only the run that builds the packages)
         lake build
+        ph build
         # (Theorems.lean, ProvedTest/*.lean are modules others import)
         lib=.lake/build/lib/lean
         mkdir -p $lib/ProvedTest
@@ -180,18 +397,43 @@ $runtime container run --rm --userns=keep-id --security-opt label=disable \
         printf "import Theorems\n#all_claims_proved %s\n" $SPEC > AllClaims.lean
         lake env lean -E hasSorry AllClaims.lean > allclaims.out ||
             { cat allclaims.out; exit 1; }
-    ' || status=$?
+        ph proof
+        # (the most memory the container held, page cache of the oleans included)
+        { read -r p < /sys/fs/cgroup/memory.peak &&
+            echo "peak $((p / 1048576))" >> /xdg/phases; } 2>/dev/null || true
+    ' &
+engine=$!
+trap 'kill -TERM $engine 2>/dev/null || true' INT TERM
+status=0
+wait $engine || status=$?
+# (a signal ends the first wait, the engine its container later)
+if kill -0 $engine 2>/dev/null; then wait $engine || status=$?; fi
+trap - INT TERM
+t2=$(now)
 # Lean read #all_claims_proved to its end: its line is the last one
 if [ $status = 0 ]; then
     last=$(tail -n 1 "$cache/work/allclaims.out")
-    if [[ $last =~ ^all\ [0-9]+\ claims\ of\ ${spec/./\\.}\ are\ proved$ ]]; then
-        echo "$last${MODEL_ONLY:+ (a MODEL written by hand: no Rust is checked)}"
+    if [[ $last =~ ^all\ [0-9]+\ claims\ of\ ${spec/./\.}\ are\ proved$ ]]; then
+        last="$last${MODEL_ONLY:+ (a MODEL written by hand: no Rust is checked)}"
+        echo "$last"
+        # (the packages are built, and a run writes none of them from now on)
+        [ -n "$MODEL_ONLY" ] || [ -f "$packages/.built" ] ||
+            { touch "$packages/.built"; rm -rf "$packages.dl"; }
+        [ -z "${VERIFY_RESULTS-}" ] || echo "$last" > "$VERIFY_RESULTS/$crate.last"
     else
         cat "$cache/work/allclaims.out" >&2
         echo "verify: the claims of $spec are not all proved" >&2
         status=1
     fi
 fi
+# the seconds of each phase (a phase the container did not reach: 0)
+phase() { awk -v k="$1" '$1 == k { print $2 }' "$cache/xdg/phases"; }
+b=$(phase begin) c=$(phase charon) a=$(phase aeneas) l=$(phase build) p=$(phase proof)
+b=${b:-$t2} c=${c:-$b} a=${a:-$c} l=${l:-$a} p=${p:-$l}
+sec() { printf '%d.%d' $(($1 / 1000)) $(($1 % 1000 / 100)); }
+mem=$(phase peak) mem=${mem:--}
+echo "verify: $crate seconds: lock $(sec $((t1 - t0))), container start $(sec $((b - t1))), charon $(sec $((c - b))), aeneas $(sec $((a - c))), lake build $(sec $((l - a))), proofs $(sec $((p - l))), total $(sec $((t2 - t0))); memory peak $mem MB" >&2
+[ -z "${VERIFY_RESULTS-}" ] || echo "$(sec $((t1 - t0))) $(sec $((b - t1))) $(sec $((c - b))) $(sec $((a - c))) $(sec $((l - a))) $(sec $((p - l))) $mem" > "$VERIFY_RESULTS/$crate.phases"
 # where to read what Lean sees of the crate (Funs.lean has `step`)
 [ -n "$MODEL_ONLY" ] || echo "verify: the Lean of $crate is in $cache/work/Extracted" >&2
 exit $status

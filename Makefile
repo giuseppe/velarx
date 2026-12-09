@@ -25,8 +25,9 @@
 #. E2E_BINDIR   test, test-full: the copy of the debug binaries the bats files run while cargo
 #.              builds again (default $CARGO_TARGET_DIR/e2e-bin, else target/e2e-bin)
 #. P2P_LOCK     e2e-p2p: the lock file held by every peer-to-peer run of the machine (/var/tmp/p2p-rig.lock)
-#. LEAN         test-full: LEAN=0 leaves out the Lean proofs (test-lean)
-#. VERIFY_CRATES  test-lean: the crates of tools/verify to check (default all)
+#. LEAN         test-full: LEAN=1 adds the Lean proofs (test-lean), which are left out by default
+#. VERIFY_CRATES  test-lean: the crates of tools/verify to check, separated by spaces, | or , (default all)
+#. VERIFY_JOBS   test-lean: how many crates at a time (default: the number of processors; 1: one after the other)
 #. BATS_ARGS    e2e: arguments for bats, e.g. BATS_ARGS="--filter pull"
 #. E2E_TIMEOUT  e2e: seconds a file may take (default 1800); E2E_LOGDIR keeps the logs
 #. SUDO         e2e-root: how to become root (default sudo; nothing when already root)
@@ -132,7 +133,6 @@ E2E_BINDIR ?= $(TARGETBASE)/e2e-bin
 P2P_LOCK ?= /var/tmp/p2p-rig.lock
 export P2P_LOCK
 LEAN ?=
-VERIFY_CRATES ?= $(sort $(patsubst tools/verify/%/lean,%,$(wildcard tools/verify/*/lean)))
 # every binary the bats files may run, copied to E2E_BINDIR when built
 E2E_BINARIES = velarx velarx-client velarx-monitor velarx-registry velarx-dir velarx-kube velarx-quadlet velarx-api velarx-cri velarx-p2p store-conformance store-conformance
 SUDO ?= $(if $(filter 0,$(shell id -u)),,sudo)
@@ -392,7 +392,7 @@ test-unit: ## the unit tests and the integration binary (cargo test of the defau
 # before failed (the target fails at the end).  The cargo tests take
 # RUST_TEST_THREADS (default 8) threads: the bats files beside them wait
 # for events with timeouts.
-test-full: ## everything, before a push to GitHub or nightly (LEAN=0 leaves out the Lean proofs; VELARX_VERITY_DIR: a directory with fs-verity)
+test-full: ## everything, before a push to GitHub or nightly (LEAN=1 adds the Lean proofs; VELARX_VERITY_DIR: a directory with fs-verity)
 	$(MAKE) -O -j fmt-check reuse issue-refs features-check patches-check deps-check docs-check
 	$(MAKE) clippy
 	$(MAKE) check-fuzzing
@@ -404,7 +404,7 @@ test-full: ## everything, before a push to GitHub or nightly (LEAN=0 leaves out 
 	$(CARGO) test --workspace --no-run $(CARGOFLAGS)
 	$(CARGO) test --features fuzzing --test integration --no-run $(CARGOFLAGS)
 	@s=0; \
-	$(MAKE) -O -j test-full-cargo e2e-rootless e2e-p2p $(if $(filter 0,$(LEAN)),,test-lean) VELARX_BINDIR=$(E2E_BINDIR) || s=1; \
+	$(MAKE) -O -j test-full-cargo e2e-rootless e2e-p2p $(if $(filter 1,$(LEAN)),test-lean) VELARX_BINDIR=$(E2E_BINDIR) || s=1; \
 	$(MAKE) e2e-root VELARX_BINDIR=$(E2E_BINDIR) || s=1; \
 	exit $$s
 
@@ -414,8 +414,8 @@ test-full-cargo: # the cargo tests of test-full: every package, the waiting test
 		$(CARGO) test --workspace $(CARGOFLAGS) $(TESTARGS)
 	$(MAKE) test-fuzz-corpus
 
-test-lean: ## the Lean proofs of the crates of tools/verify (VERIFY_CRATES), in a container (tools/verify/run: RUNTIME, VERIFY_CACHE)
-	for c in $(VERIFY_CRATES); do tools/verify/run $$c || exit 1; done
+test-lean: ## the Lean proofs of the crates of tools/verify (VERIFY_CRATES, side by side: VERIFY_JOBS), in a container (tools/verify/run: RUNTIME, VERIFY_CACHE)
+	tools/verify/run $(foreach c,$(VERIFY_CRATES),'$(c)')
 
 test-leaks: ## fail when the library tests of a package leave a .tmp* directory in TMPDIR (PKG="velarx-core ..." for some; slow: every package, about 5 min)
 	CARGO="$(CARGO)" CARGOFLAGS="$(CARGOFLAGS)" tools/check-test-leaks $(PKG)
