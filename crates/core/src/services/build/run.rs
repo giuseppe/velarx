@@ -1193,6 +1193,55 @@ mod tests {
         }
     }
 
+    /// Whatever a `VOLUME` holds, the step gets an anonymous volume at the
+    /// cleaned path, the same mount as any other but its target, or the
+    /// step is refused: no host path, type or option comes from the text.
+    #[test]
+    fn no_volume_of_a_stage_makes_a_host_mount_or_an_option() {
+        let mount = |path: &str| {
+            let m = stage_volume(path);
+            MountSpec::volume(&m.name, &m.target, &m.options)
+        };
+        let plain = format!("{:?}", mount("/plain").unwrap());
+        let long = format!("/{}", "a/".repeat(3000));
+        for path in [
+            "/:/host",
+            "/a,suid,dev,exec,size=1g",
+            "/a,O,upperdir=/u,workdir=/w",
+            "/a:/b:Z,U,idmap",
+            "/type=bind,src=/,dst=/h",
+            "/a/../b",
+            "/../../etc",
+            "/\"",
+            "/proc",
+            "/sys",
+            "/etc/passwd",
+            &long,
+        ] {
+            let mut spec = mount(path).unwrap();
+            assert_eq!(
+                spec.target,
+                crate::services::clean_target(path).unwrap(),
+                "{path}"
+            );
+            spec.target = "/plain".into();
+            assert_eq!(format!("{spec:?}"), plain, "{path}");
+        }
+        for path in [
+            "",
+            "relative",
+            "a:/b",
+            "type=bind,src=/,dst=/h",
+            "//",
+            "/..",
+            "\"",
+            "\0",
+            "/a\0b",
+        ] {
+            assert!(mount(path).is_err(), "{path:?}");
+        }
+    }
+
     #[test]
     fn sources_are_resolved_inside_their_root() {
         let d = tempfile::tempdir().unwrap();

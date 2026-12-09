@@ -922,4 +922,53 @@ mod tests {
         );
         assert!(MountSpec::parse_tmpfs_arg("rel").is_err());
     }
+
+    /// `--volumes-from` a container whose image had hostile volume keys:
+    /// the anonymous volume is taken at its path, as values (a container)
+    /// or as the text of `-v` (a pod), and never becomes a host path, a
+    /// type or an option; a path the text cannot say is refused.
+    #[test]
+    fn volumes_from_a_hostile_image_are_its_volumes_only() {
+        use velarx_proto::workload::{ContainerMount, MountKind};
+        use velarx_wire::request::volumes_from_args;
+        let name = "ab".repeat(32);
+        let plain = |dest: &str| {
+            let mut s = MountSpec::volume(&name, dest, &["nosuid".into()]).unwrap();
+            s.target = "/plain".into();
+            format!("{s:?}")
+        };
+        let want = plain("/plain");
+        for dest in [
+            "/:/host",
+            "/a,suid,dev,exec,size=1g",
+            "/a,O,upperdir=/u",
+            "/type=bind,src=/,dst=/h",
+            "/a:/b:Z,U",
+            "/\"",
+            "/proc",
+            "/etc/passwd",
+        ] {
+            let info = [ContainerMount {
+                kind: MountKind::Volume,
+                name: name.clone(),
+                destination: dest.into(),
+                options: ["rbind", "nosuid", "rprivate"].map(String::from).into(),
+                ..Default::default()
+            }];
+            let f = volumes_from_args(&info, "").unwrap().remove(0);
+            let mut by_value = MountSpec::volume(&f.source, &f.dest, &f.options).unwrap();
+            assert_eq!(by_value.target, dest, "{dest}");
+            by_value.target = "/plain".into();
+            assert_eq!(format!("{by_value:?}"), want, "{dest}");
+            match f.text() {
+                Ok(text) => {
+                    let mut by_text = MountSpec::parse_volume_arg(&text).unwrap();
+                    assert_eq!(by_text.target, dest, "{text}");
+                    by_text.target = "/plain".into();
+                    assert_eq!(format!("{by_text:?}"), want, "{text}");
+                }
+                Err(_) => assert!(dest.contains(':'), "{dest}"),
+            }
+        }
+    }
 }

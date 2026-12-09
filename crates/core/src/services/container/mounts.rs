@@ -1380,6 +1380,90 @@ mod image_volume_tests {
             }
         }
     }
+
+    /// What a key of an image becomes, as `gather_mounts` makes it: the
+    /// key cleaned, then the mount resolved.  A key is refused, or it is a
+    /// volume of the engine (or a tmpfs) at that path with the options of
+    /// any image volume: never a host path, another type or an option.
+    #[tokio::test]
+    async fn no_key_of_an_image_makes_a_host_mount_or_an_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let volumes_dir = dir.path().join("volumes");
+        let svc = VolumeService::new(db, volumes_dir.clone()).unwrap();
+        let made = |key: &str, tmpfs: bool| {
+            let svc = &svc;
+            let key = key.to_string();
+            async move {
+                let target = crate::services::clean_target(&key).ok()?;
+                let spec = image_volume_spec(&target, tmpfs).unwrap();
+                let (cfg, _) = svc.resolve_mount_new(spec, Some("c")).await.unwrap();
+                Some((target, cfg))
+            }
+        };
+        let long = format!("/{}", "a/".repeat(3000));
+        let refused = [
+            "",
+            "relative",
+            "a:/b",
+            "type=bind,src=/,dst=/h",
+            "//",
+            "/..",
+            "/./",
+            "\"",
+            "\0",
+            "/a\0b",
+        ];
+        let taken = [
+            "/:/host",
+            "/a,suid,dev,exec,size=1g",
+            "/a,O,upperdir=/u,workdir=/w",
+            "/a:/b:Z,U,idmap",
+            "/type=bind,src=/,dst=/h",
+            "/a/../b",
+            "/../../etc",
+            "/\"",
+            "/proc",
+            "/sys",
+            "/etc/passwd",
+            long.as_str(),
+        ];
+        for tmpfs in [false, true] {
+            let (_, plain) = made("/plain", tmpfs).await.unwrap();
+            for key in refused {
+                assert!(made(key, tmpfs).await.is_none(), "{key:?}");
+            }
+            for key in taken {
+                let (target, cfg) = made(key, tmpfs).await.unwrap();
+                assert_eq!(cfg.target, target, "{key:?}");
+                assert!(!target.contains("/../") && !target.ends_with("/.."));
+                assert_eq!(cfg.mount_type, plain.mount_type, "{key:?}");
+                assert_eq!(cfg.options, plain.options, "{key:?}");
+                assert!(
+                    !cfg.chown
+                        && !cfg.nocopy
+                        && cfg.relabel.is_none()
+                        && cfg.idmap.is_none()
+                        && cfg.subpath.is_none()
+                        && cfg.image.is_none(),
+                    "{key:?}"
+                );
+                if tmpfs {
+                    assert_eq!(cfg.source, plain.source, "{key:?}");
+                    assert_eq!(cfg.volume, None, "{key:?}");
+                } else {
+                    // (an anonymous volume of its own, in the engine's dir)
+                    let name = cfg.volume.clone().unwrap();
+                    assert!(name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()));
+                    assert!(
+                        Path::new(&cfg.source).starts_with(volumes_dir.join(&name)),
+                        "{key:?} {}",
+                        cfg.source
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
