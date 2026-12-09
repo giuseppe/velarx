@@ -18,8 +18,9 @@ use rustix::fs::{linkat, mkdirat, AtFlags, Mode, OFlags, ResolveFlags, CWD};
 use rustix::io::Errno;
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use velarx_base::sync::Locked;
 use velarx_storage::{measure_file, FsVerityManager};
 use velarx_types::digest::Digest;
@@ -102,6 +103,94 @@ pub(crate) fn open_beneath(dir: BorrowedFd<'_>, rel: &str, make: bool) -> io::Re
     }
 }
 
+/// How many of the directories `files/xx/` a layer keeps open: the names of
+/// the files are digests, so the next one is in another directory more often
+/// than not, and a layer with a thousand layers beside it would hold too
+/// many descriptors.  The directories `incoming/` and `files/` are kept
+/// whatever the number.
+const PREFIXES_KEPT: usize = 8;
+
+/// The directories of a layer's staging directory that every file passes
+/// through (`incoming/`, `files/`, and the last `PREFIXES_KEPT` of
+/// `files/xx/`), opened when they are first needed, and the fs-verity manager
+/// of its files: one file system, since each is opened beneath the staging
+/// directory without crossing a mount.  Cheap to clone: the clones share
+/// what is opened.  At most `2 + PREFIXES_KEPT` descriptors, and the one of
+/// the staging directory.
+#[derive(Clone)]
+pub struct StagingDirs(Arc<DirsInner>);
+
+struct DirsInner {
+    root: OwnedFd,
+    incoming: std::sync::Mutex<Option<Arc<OwnedFd>>>,
+    files: std::sync::Mutex<Option<Arc<OwnedFd>>>,
+    /// The last used directories of `files/xx/`, the least recent first
+    prefixes: std::sync::Mutex<std::collections::VecDeque<(String, Arc<OwnedFd>)>>,
+    verity: FsVerityManager,
+}
+
+impl StagingDirs {
+    /// The directories of the staging directory `root`.
+    pub fn new(root: &File) -> io::Result<Self> {
+        Ok(Self(Arc::new(DirsInner {
+            root: root.as_fd().try_clone_to_owned()?,
+            incoming: Default::default(),
+            files: Default::default(),
+            prefixes: Default::default(),
+            verity: FsVerityManager::new().for_one_file_system(),
+        })))
+    }
+
+    /// `name` beneath `parent`, made when it is not there, kept in `slot`.
+    fn kept(
+        slot: &std::sync::Mutex<Option<Arc<OwnedFd>>>,
+        parent: BorrowedFd<'_>,
+        name: &str,
+    ) -> io::Result<Arc<OwnedFd>> {
+        let mut slot = slot.lock().unwrap();
+        if let Some(dir) = &*slot {
+            return Ok(dir.clone());
+        }
+        let dir = Arc::new(open_beneath(parent, name, true)?);
+        *slot = Some(dir.clone());
+        Ok(dir)
+    }
+
+    fn incoming(&self) -> io::Result<Arc<OwnedFd>> {
+        Self::kept(&self.0.incoming, self.0.root.as_fd(), "incoming")
+    }
+
+    /// `files/xx/`, made when it is not there.
+    fn prefix(&self, xx: &str) -> io::Result<Arc<OwnedFd>> {
+        let mut kept = self.0.prefixes.lock().unwrap();
+        if let Some(at) = kept.iter().position(|(name, _)| name == xx) {
+            let used = kept
+                .remove(at)
+                .expect("the position of a name that is there");
+            let dir = used.1.clone();
+            kept.push_back(used);
+            return Ok(dir);
+        }
+        drop(kept);
+        let files = Self::kept(&self.0.files, self.0.root.as_fd(), "files")?;
+        let dir = Arc::new(open_beneath(files.as_fd(), xx, true)?);
+        let mut kept = self.0.prefixes.lock().unwrap();
+        if kept.len() >= PREFIXES_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back((xx.to_string(), dir.clone()));
+        Ok(dir)
+    }
+
+    /// How many directories are open.
+    #[cfg(test)]
+    fn open(&self) -> usize {
+        usize::from(self.0.incoming.lock().unwrap().is_some())
+            + usize::from(self.0.files.lock().unwrap().is_some())
+            + self.0.prefixes.lock().unwrap().len()
+    }
+}
+
 /// A file being written: no name, nobody else can open it (where the file
 /// system has no files with no name, a temporary name in `incoming/`, which
 /// goes when the file is named, and with the staging otherwise: see
@@ -141,10 +230,14 @@ impl InOrder {
 impl Unnamed {
     /// A file with no name in `incoming/` of the staging directory, for a
     /// file of `size` bytes.
-    pub fn begin(staging: BorrowedFd<'_>, size: u64) -> io::Result<Self> {
-        let incoming = open_beneath(staging, "incoming", true)?;
+    pub fn begin(dirs: &StagingDirs, size: u64) -> io::Result<Self> {
+        Self::begin_in(dirs.incoming()?.as_fd(), size)
+    }
+
+    /// [`Unnamed::begin`] in the directory `incoming`.
+    fn begin_in(incoming: BorrowedFd<'_>, size: u64) -> io::Result<Self> {
         let file = velarx_sys::unnamed::open(
-            incoming.as_fd(),
+            incoming,
             ".",
             OFlags::RDWR,
             // (writable by its owner: the kernel wants write access to enable
@@ -167,9 +260,9 @@ impl Unnamed {
     /// fs-verity is written in memory, which costs no inode of the file
     /// system (a layer has tens of thousands of them, and the engine reads
     /// each once).
-    pub fn for_handover(staging: BorrowedFd<'_>, size: u64, verity: bool) -> io::Result<Self> {
+    pub fn for_handover(dirs: &StagingDirs, size: u64, verity: bool) -> io::Result<Self> {
         if !in_memory(size, verity) {
-            return Self::begin(staging, size);
+            return Self::begin(dirs, size);
         }
         // (the flags the filter of the fetchers allows)
         let fd = rustix::fs::memfd_create(
@@ -239,27 +332,20 @@ impl Unnamed {
     /// `verity`: fs-verity is enabled (an error where it cannot be);
     /// otherwise the digest is computed from the content.  Returns whether
     /// this call made the name (false: it was there).
-    pub fn finish(
-        self,
-        staging: BorrowedFd<'_>,
-        name: &Name,
-        verity: bool,
-    ) -> Result<bool, StageError> {
-        self.finish_kept(staging, name, verity)
-            .map(|(made, _)| made)
+    pub fn finish(self, dirs: &StagingDirs, name: &Name, verity: bool) -> Result<bool, StageError> {
+        self.finish_kept(dirs, name, verity).map(|(made, _)| made)
     }
 
     /// [`Self::finish`], and the file as it was named, read-only.
     pub fn finish_kept(
         self,
-        staging: BorrowedFd<'_>,
+        dirs: &StagingDirs,
         name: &Name,
         verity: bool,
     ) -> Result<(bool, File), StageError> {
-        let ro = self.seal(name, verity)?;
+        let ro = self.seal(dirs, name, verity)?;
         let hex = name.digest().hex();
-        let files = open_beneath(staging, "files", true)?;
-        let prefix = open_beneath(files.as_fd(), &hex[..2], true)?;
+        let prefix = dirs.prefix(&hex[..2])?;
         let made = link_new(&ro, prefix.as_fd(), &hex[2..])?;
         Ok((made, ro.into_file()))
     }
@@ -269,13 +355,14 @@ impl Unnamed {
     /// against `name`.  It has no name: what takes it from here gives it one,
     /// or reads it through the descriptor (a temporary name stays with the
     /// staging).
-    pub fn sealed(self, name: &Name, verity: bool) -> Result<File, StageError> {
-        Ok(self.seal(name, verity)?.into_file_keeping_name()?)
+    pub fn sealed(self, dirs: &StagingDirs, name: &Name, verity: bool) -> Result<File, StageError> {
+        Ok(self.seal(dirs, name, verity)?.into_file_keeping_name()?)
     }
 
     /// [`Unnamed::sealed`], with the temporary name.
     fn seal(
         mut self,
+        dirs: &StagingDirs,
         name: &Name,
         verity: bool,
     ) -> Result<velarx_sys::unnamed::Unnamed, StageError> {
@@ -296,9 +383,13 @@ impl Unnamed {
         let file = if verity {
             let file = self.file.reopen_read_only()?;
             // (the mode stays: no fetcher can change one)
-            FsVerityManager::new()
+            dirs.0
+                .verity
                 .for_algorithm(alg)
-                .enable_file_keeping_mode(&file, &velarx_sys::fd::proc_path(&file))
+                .enable_file_keeping_mode(
+                    &file,
+                    &format_args!("/proc/self/fd/{}", file.as_raw_fd()),
+                )
                 .map_err(|e| StageError::Verity(e.to_string()))?;
             file
         } else {
@@ -375,7 +466,11 @@ impl Unnamed {
     /// The file, written in order from its start ([`Unnamed::hashed`]), is
     /// complete: sealed ([`Unnamed::sealed`]) as the digest of what was
     /// written.  Returns that digest and the file.
-    pub fn finish_written(self, verity: bool) -> Result<(Digest, File), StageError> {
+    pub fn finish_written(
+        self,
+        dirs: &StagingDirs,
+        verity: bool,
+    ) -> Result<(Digest, File), StageError> {
         let digest = {
             let Some((None, order)) = &self.content else {
                 return Err(StageError::Wrong("a file written in order".into()));
@@ -386,7 +481,7 @@ impl Unnamed {
             }
             order.hasher.clone().finalize()
         };
-        let file = self.sealed(&Name::Content(digest), verity)?;
+        let file = self.sealed(dirs, &Name::Content(digest), verity)?;
         Ok((digest, file))
     }
 }
@@ -455,7 +550,8 @@ pub(crate) fn link_new(file: &File, dir: BorrowedFd<'_>, name: &str) -> Result<b
 /// then named, never replacing (a name that exists is an error: the layer
 /// was unpacked by somebody else).
 pub fn put_named(staging: BorrowedFd<'_>, name: &str, bytes: &[u8]) -> Result<(), StageError> {
-    let file = Unnamed::begin(staging, bytes.len() as u64)?;
+    let incoming = open_beneath(staging, "incoming", true)?;
+    let file = Unnamed::begin_in(incoming.as_fd(), bytes.len() as u64)?;
     file.file.write_all_at(bytes, 0)?;
     let ro = file.file.reopen_read_only()?;
     match link_new(&ro, staging, name)? {
@@ -615,12 +711,14 @@ mod tests {
     fn a_file_is_named_only_when_it_is_what_the_table_says_here() {
         let (dir, st) = staging();
         let name = Name::Verity(verity_of(b"hello world"));
-        let w = Unnamed::begin(st.as_fd(), 11).unwrap();
+        let w = Unnamed::begin(&StagingDirs::new(&st).unwrap(), 11).unwrap();
         let chunk = |b: &[u8]| Digest::of(Algorithm::Sha256, b);
         w.write_chunk(0, b"hello ", Some(&chunk(b"hello ")))
             .unwrap();
         w.write_chunk(6, b"world", Some(&chunk(b"world"))).unwrap();
-        assert!(w.finish(st.as_fd(), &name, false).unwrap());
+        assert!(w
+            .finish(&StagingDirs::new(&st).unwrap(), &name, false)
+            .unwrap());
         let path = dir.path().join(rel(name.digest()));
         assert_eq!(std::fs::read(&path).unwrap(), b"hello world");
         // (the engine makes it read-only when it takes it)
@@ -634,9 +732,11 @@ mod tests {
         );
         // the same file again is success and replaces nothing
         let ino = std::fs::metadata(&path).unwrap().ino();
-        let w = Unnamed::begin(st.as_fd(), 11).unwrap();
+        let w = Unnamed::begin(&StagingDirs::new(&st).unwrap(), 11).unwrap();
         w.write_chunk(0, b"hello world", None).unwrap();
-        assert!(!w.finish(st.as_fd(), &name, false).unwrap());
+        assert!(!w
+            .finish(&StagingDirs::new(&st).unwrap(), &name, false)
+            .unwrap());
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
     }
 
@@ -651,7 +751,7 @@ mod tests {
 
     fn a_wrong_chunk_is_never_written_and_a_wrong_file_gets_no_name_here() {
         let (dir, st) = staging();
-        let w = Unnamed::begin(st.as_fd(), 5).unwrap();
+        let w = Unnamed::begin(&StagingDirs::new(&st).unwrap(), 5).unwrap();
         let bad = w.write_chunk(0, b"hellx", Some(&Digest::of(Algorithm::Sha256, b"hello")));
         assert!(matches!(bad, Err(StageError::BadChunk { offset: 0 })));
         // (the bytes were not written)
@@ -662,17 +762,19 @@ mod tests {
         ));
         // right chunks, other file than the name says
         let name = Name::Verity(verity_of(b"hello"));
-        let w = Unnamed::begin(st.as_fd(), 5).unwrap();
+        let w = Unnamed::begin(&StagingDirs::new(&st).unwrap(), 5).unwrap();
         w.write_chunk(0, b"hellx", None).unwrap();
         assert!(matches!(
-            w.finish(st.as_fd(), &name, false),
+            w.finish(&StagingDirs::new(&st).unwrap(), &name, false),
             Err(StageError::Wrong(_))
         ));
         assert!(!dir.path().join(rel(name.digest())).exists());
         let content = Name::Content(Digest::of(Algorithm::Sha256, b"hello"));
-        let w = Unnamed::begin(st.as_fd(), 5).unwrap();
+        let w = Unnamed::begin(&StagingDirs::new(&st).unwrap(), 5).unwrap();
         w.write_chunk(0, b"hello", None).unwrap();
-        assert!(w.finish(st.as_fd(), &content, false).unwrap());
+        assert!(w
+            .finish(&StagingDirs::new(&st).unwrap(), &content, false)
+            .unwrap());
         assert!(dir.path().join(rel(content.digest())).exists());
     }
 
@@ -682,30 +784,32 @@ mod tests {
         let name = Name::Verity(verity_of(b"hello"));
         let sha = |b: &[u8]| Digest::of(Algorithm::Sha256, b);
         // in order: hashed as written
-        let w = Unnamed::begin(st.as_fd(), 5)
+        let w = Unnamed::begin(&StagingDirs::new(&st).unwrap(), 5)
             .unwrap()
             .expect_content(sha(b"hellx"));
         w.write_chunk(0, b"hel", None).unwrap();
         w.write_chunk(3, b"lo", None).unwrap();
         assert!(matches!(
-            w.finish(st.as_fd(), &name, false),
+            w.finish(&StagingDirs::new(&st).unwrap(), &name, false),
             Err(StageError::Wrong(_))
         ));
         assert!(!dir.path().join(rel(name.digest())).exists());
         // out of order: read again, and right
-        let w = Unnamed::begin(st.as_fd(), 5)
+        let w = Unnamed::begin(&StagingDirs::new(&st).unwrap(), 5)
             .unwrap()
             .expect_content(sha(b"hello"));
         w.write_chunk(3, b"lo", None).unwrap();
         w.write_chunk(0, b"hel", None).unwrap();
-        assert!(w.finish(st.as_fd(), &name, false).unwrap());
+        assert!(w
+            .finish(&StagingDirs::new(&st).unwrap(), &name, false)
+            .unwrap());
         // handed over in memory: the same check
-        let w = Unnamed::for_handover(st.as_fd(), 5, false)
+        let w = Unnamed::for_handover(&StagingDirs::new(&st).unwrap(), 5, false)
             .unwrap()
             .expect_content(sha(b"hellx"));
         w.write_chunk(0, b"hello", None).unwrap();
         assert!(matches!(w.handed(), Err(StageError::Wrong(_))));
-        let w = Unnamed::for_handover(st.as_fd(), 5, false)
+        let w = Unnamed::for_handover(&StagingDirs::new(&st).unwrap(), 5, false)
             .unwrap()
             .expect_content(sha(b"hello"));
         w.write_chunk(3, b"lo", None).unwrap();
@@ -719,12 +823,14 @@ mod tests {
         let mut bytes = data.clone();
         bytes.extend_from_slice(&[0u8; 8192]);
         let (_tmp, dir) = staging();
-        let file = Unnamed::begin(dir.as_fd(), bytes.len() as u64)
+        let file = Unnamed::begin(&StagingDirs::new(&dir).unwrap(), bytes.len() as u64)
             .unwrap()
             .hashed(Algorithm::Sha256);
         file.write_chunk(0, &bytes[..10], None).unwrap();
         file.write_chunk(10, &bytes[10..], None).unwrap();
-        let (d, file) = file.finish_written(false).unwrap();
+        let (d, file) = file
+            .finish_written(&StagingDirs::new(&dir).unwrap(), false)
+            .unwrap();
         assert_eq!(d, Digest::of(Algorithm::Sha256, &bytes));
         let mut read = Vec::new();
         io::Read::read_to_end(&mut &file, &mut read).unwrap();
@@ -733,27 +839,54 @@ mod tests {
         // the files with none)
         assert_eq!(std::fs::read_dir(_tmp.path()).unwrap().count(), 1);
         // (out of order: no digest it could not prove)
-        let file = Unnamed::begin(dir.as_fd(), 4)
+        let file = Unnamed::begin(&StagingDirs::new(&dir).unwrap(), 4)
             .unwrap()
             .hashed(Algorithm::Sha256);
         file.write_chunk(2, b"cd", None).unwrap();
         file.write_chunk(0, b"ab", None).unwrap();
-        assert!(file.finish_written(false).is_err());
+        assert!(file
+            .finish_written(&StagingDirs::new(&dir).unwrap(), false)
+            .is_err());
     }
 
     #[test]
     fn a_small_file_handed_over_is_in_memory_and_a_big_one_is_on_the_disk() {
         let (tmp, dir) = staging();
         for (size, on_disk) in [(IN_MEMORY, false), (IN_MEMORY + 1, true)] {
-            let file = Unnamed::for_handover(dir.as_fd(), size, false)
+            let file = Unnamed::for_handover(&StagingDirs::new(&dir).unwrap(), size, false)
                 .unwrap()
                 .hashed(Algorithm::Sha256);
             file.write_chunk(0, &vec![7u8; size as usize], None)
                 .unwrap();
-            let (_, file) = file.finish_written(false).unwrap();
+            let (_, file) = file
+                .finish_written(&StagingDirs::new(&dir).unwrap(), false)
+                .unwrap();
             assert_eq!(file.metadata().unwrap().len(), size);
             assert_eq!(tmp.path().join("incoming").exists(), on_disk);
         }
+    }
+
+    /// The files of a layer are named as they are with no directories kept,
+    /// and the directories kept are few: `incoming/`, `files/` and the last
+    /// of the prefixes, whatever the number of files.
+    #[test]
+    fn the_directories_of_the_staging_kept_open_are_few() {
+        let (tmp, dir) = staging();
+        let dirs = StagingDirs::new(&dir).unwrap();
+        let names: Vec<_> = (0..200u8)
+            .map(|i| Name::Content(Digest::of(Algorithm::Sha256, &[i])))
+            .collect();
+        for (i, name) in names.iter().enumerate() {
+            let w = Unnamed::begin(&dirs, 1).unwrap();
+            w.write_chunk(0, &[i as u8], None).unwrap();
+            assert!(w.finish(&dirs, name, false).unwrap());
+            assert_eq!(
+                std::fs::read(tmp.path().join(rel(name.digest()))).unwrap(),
+                [i as u8]
+            );
+        }
+        // (incoming, files, and the last of the prefixes: no more)
+        assert_eq!(dirs.open(), 2 + PREFIXES_KEPT);
     }
 
     #[test]
@@ -777,13 +910,15 @@ mod tests {
         let outside = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("files")).unwrap();
         let name = Name::Verity(verity_of(b"x"));
-        let w = Unnamed::begin(st.as_fd(), 1).unwrap();
+        let w = Unnamed::begin(&StagingDirs::new(&st).unwrap(), 1).unwrap();
         w.write_chunk(0, b"x", None).unwrap();
-        assert!(w.finish(st.as_fd(), &name, false).is_err());
+        assert!(w
+            .finish(&StagingDirs::new(&st).unwrap(), &name, false)
+            .is_err());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         let (dir, st) = staging();
         std::os::unix::fs::symlink(outside.path(), dir.path().join("incoming")).unwrap();
-        assert!(Unnamed::begin(st.as_fd(), 1).is_err());
+        assert!(Unnamed::begin(&StagingDirs::new(&st).unwrap(), 1).is_err());
     }
 
     /// The table of a layer is parsed once, and the layer keeps it.
@@ -794,6 +929,7 @@ mod tests {
         let toc = velarx_base::sealed::sealed_memory(&toc_z).unwrap();
         let layer = crate::serve_fetch::LayerScope {
             layer: "sha256:aa".into(),
+            dirs: StagingDirs::new(&dir).unwrap(),
             staging: dir,
             toc: Some(toc.into()),
             blob: crate::fetcher::fetch::Blob {

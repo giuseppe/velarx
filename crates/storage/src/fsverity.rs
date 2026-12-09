@@ -406,21 +406,25 @@ pub(crate) const WRITERS_WAIT: std::time::Duration = std::time::Duration::from_s
 /// once the release was announced the next tries only yield to the process
 /// that ends it.  The watch is made after the close of the writer of the
 /// caller ([`Writers::new`]), so it can miss a release that started before
-/// it: the wait ends at the deadline then, an error.
+/// it: the wait ends at the deadline then, an error (the deadline is `wait`
+/// from the first refusal: no clock is read for a file with no writer).
 pub(crate) struct Writers {
     watch: Option<velarx_sys::watch::Watch>,
     released: bool,
-    deadline: std::time::Instant,
+    wait: std::time::Duration,
+    deadline: Option<std::time::Instant>,
 }
 
 impl Writers {
     /// The writers of a file whose own writer is closed already: the event
-    /// is watched at the first refusal.
-    pub(crate) fn new(deadline: std::time::Instant) -> Self {
+    /// is watched at the first refusal, and they are waited for `wait` from
+    /// then.
+    pub(crate) fn new(wait: std::time::Duration) -> Self {
         Self {
             watch: None,
             released: false,
-            deadline,
+            wait,
+            deadline: None,
         }
     }
 
@@ -428,7 +432,8 @@ impl Writers {
     /// may be tried again, Err(OpenForWriting) at the deadline.
     fn wait(&mut self, file: &File) -> FsVerityResult<()> {
         let now = std::time::Instant::now();
-        if now >= self.deadline {
+        let deadline = *self.deadline.get_or_insert(now + self.wait);
+        if now >= deadline {
             return Err(FsVerityError::OpenForWriting);
         }
         let Some(watch) = &self.watch else {
@@ -444,7 +449,7 @@ impl Writers {
             std::thread::yield_now();
             return Ok(());
         }
-        if !watch.wait_at_most(Some(self.deadline - now))? {
+        if !watch.wait_at_most(Some(deadline - now))? {
             return Err(FsVerityError::OpenForWriting);
         }
         self.released = true;
@@ -453,21 +458,41 @@ impl Writers {
 }
 
 /// fs-verity manager for the file store
+#[derive(Clone)]
 pub struct FsVerityManager {
     config: FsVerityConfig,
+    /// The Merkle block size the file system of the files was found to need
+    /// (0: not found yet), for a manager made for the files of one file
+    /// system ([`Self::for_one_file_system`]): the files after the first
+    /// are not refused the block size the first was.  None for any other
+    /// manager: files of another file system would get a block size they
+    /// are not asked for, and another digest.
+    smaller: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
 }
 
 impl FsVerityManager {
     /// Create a new fs-verity manager with default configuration
     pub fn new() -> Self {
-        Self {
-            config: FsVerityConfig::default(),
-        }
+        Self::with_config(FsVerityConfig::default())
     }
 
     /// Create a new fs-verity manager with custom configuration
     pub fn with_config(config: FsVerityConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            smaller: None,
+        }
+    }
+
+    /// A manager for files that are all in one file system (the files of
+    /// a staging directory): it asks the kernel for the Merkle block size
+    /// the file system accepts, once, and not for each file.  It is not
+    /// to be used for the files of another file system.
+    pub fn for_one_file_system(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            smaller: Some(Default::default()),
+        }
     }
 
     /// What it was made with.
@@ -483,6 +508,7 @@ impl FsVerityManager {
                 hash_algorithm: FsVerityHashAlgorithm::of(alg),
                 ..self.config.clone()
             },
+            smaller: self.smaller.clone(),
         }
     }
 
@@ -507,8 +533,7 @@ impl FsVerityManager {
     /// [`enable`](Self::enable) on a file that is open read-only (and that
     /// no process has open for writing); `name` is what the logs call it.
     pub fn enable_file(&self, file: &File, name: &Path) -> FsVerityResult<()> {
-        let deadline = std::time::Instant::now() + WRITERS_WAIT;
-        self.enable_file_by(file, name, Writers::new(deadline))
+        self.enable_file_by(file, name, Writers::new(WRITERS_WAIT))
     }
 
     /// [`Self::enable_file`], waiting for the other writers of the file
@@ -533,24 +558,39 @@ impl FsVerityManager {
     /// for a process that cannot change the mode of a file (a fetcher, whose
     /// seccomp filter has no `fchmod`: the engine makes the file read-only
     /// when it takes it).
-    pub fn enable_file_keeping_mode(&self, file: &File, name: &Path) -> FsVerityResult<()> {
-        let deadline = std::time::Instant::now() + WRITERS_WAIT;
-        self.enable_keeping_mode(file, name, Writers::new(deadline))
+    pub fn enable_file_keeping_mode(
+        &self,
+        file: &File,
+        name: &(impl std::fmt::Debug + ?Sized),
+    ) -> FsVerityResult<()> {
+        self.enable_keeping_mode(file, name, Writers::new(WRITERS_WAIT))
     }
 
     /// [`Self::enable_file_by`] without the change of mode that follows it.
     pub(crate) fn enable_keeping_mode(
         &self,
         file: &File,
-        path: &Path,
+        path: &(impl std::fmt::Debug + ?Sized),
         mut writers: Writers,
     ) -> FsVerityResult<()> {
         // The file is made read-only after: the ioctl needs write access to
         // the inode (EACCES without, unless the caller can override it).
 
-        let arg = FsVerityEnableArg {
+        // (the block size asked for, at most the page: the file system is
+        // asked for its own only when the kernel refuses that one, a file
+        // system of smaller blocks, so that the common file costs no
+        // `fstatfs`)
+        let wanted = self.config.block_size;
+        let page = u32::try_from(velarx_sys::system::page_size()).unwrap_or(4096);
+        let mut sized = false;
+        let learned = self
+            .smaller
+            .as_ref()
+            .map(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+            .filter(|b| *b != 0);
+        let mut arg = FsVerityEnableArg {
             hash_algorithm: self.config.hash_algorithm as u32,
-            block_size: merkle_block_size(file, self.config.block_size),
+            block_size: learned.unwrap_or_else(|| block_size_for(wanted, None, page)),
             ..FsVerityEnableArg::default()
         };
 
@@ -575,6 +615,17 @@ impl FsVerityManager {
                 }
                 Some(libc::EACCES) | Some(libc::EPERM) => {
                     return Err(FsVerityError::PermissionDenied);
+                }
+                Some(libc::EINVAL) if !sized => {
+                    sized = true;
+                    let fs_block = merkle_block_size(file, wanted);
+                    if fs_block == arg.block_size {
+                        return Err(FsVerityError::EnableFailed(err.to_string()));
+                    }
+                    arg.block_size = fs_block;
+                    if let Some(smaller) = &self.smaller {
+                        smaller.store(fs_block, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 // (a process has the file open for writing: until it closes it)
                 Some(libc::ETXTBSY) => writers.wait(file)?,
@@ -971,6 +1022,72 @@ mod tests {
         assert_eq!(VerityParameters::from_descriptor(&[1, 1]), None);
     }
 
+    /// With `VELARX_VERITY_DIR` on a file system with fs-verity (an ext4
+    /// made with `-O verity`, of blocks of 1 KiB or of 4 KiB): the blocks
+    /// of the Merkle tree are the ones asked for, or the smaller ones of the
+    /// file system, whichever way the kernel is first asked.
+    #[test]
+    fn the_merkle_blocks_of_a_file_follow_its_file_system() {
+        let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
+            eprintln!("VELARX_VERITY_DIR not set: skipped");
+            return;
+        };
+        let dir = tempfile::tempdir_in(dir).unwrap();
+        let page = u32::try_from(velarx_sys::system::page_size()).unwrap();
+        for wanted in [1024, 4096, 65536] {
+            let path = dir.path().join(format!("f{wanted}"));
+            std::fs::write(&path, vec![9u8; 10_000]).unwrap();
+            let file = File::open(&path).unwrap();
+            FsVerityManager::with_config(FsVerityConfig {
+                block_size: wanted,
+                required: true,
+                ..FsVerityConfig::default()
+            })
+            .enable_file_keeping_mode(&file, &path)
+            .unwrap();
+            let fs = rustix::fs::fstatfs(&file).unwrap().f_bsize as u32;
+            let size = 1u32 << verity_parameters(&file).unwrap().log_blocksize;
+            assert_eq!(size, block_size_for(wanted, Some(fs), page), "{wanted}");
+        }
+    }
+
+    /// With `VELARX_VERITY_DIR` (an ext4 made with `-O verity`, of blocks
+    /// of 1 KiB or of 4 KiB): the manager of the files of one file system
+    /// finds the block size of the file system with the first of them, and
+    /// the digests are the ones of a manager that does not remember it.
+    #[test]
+    fn a_manager_of_one_file_system_learns_its_block_size_once() {
+        let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
+            eprintln!("VELARX_VERITY_DIR not set: skipped");
+            return;
+        };
+        let dir = tempfile::tempdir_in(dir).unwrap();
+        let make = |m: &FsVerityManager, name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, vec![5u8; 10_000]).unwrap();
+            let file = File::open(&path).unwrap();
+            m.enable_file_keeping_mode(&file, &path).unwrap();
+            let size = 1u32 << verity_parameters(&file).unwrap().log_blocksize;
+            (size, measure_file(&file).unwrap().to_string())
+        };
+        let plain = FsVerityManager::new();
+        let one = plain.for_one_file_system().for_algorithm(Algorithm::Sha256);
+        let fs = rustix::fs::statfs(dir.path()).unwrap().f_bsize as u32;
+        let remembered = |m: &FsVerityManager| {
+            m.smaller
+                .as_ref()
+                .map(|b| b.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        assert_eq!(remembered(&plain), None);
+        assert_eq!(remembered(&one), Some(0));
+        let (size, digest) = make(&plain, "plain");
+        for name in ["a", "b", "c"] {
+            assert_eq!(make(&one, name), (size, digest.clone()));
+        }
+        // (4096 on a file system of blocks of 4096 or more: nothing to learn)
+        assert_eq!(remembered(&one), Some(if fs < 4096 { fs } else { 0 }));
+    }
+
     /// With `VELARX_VERITY_DIR` on a file system with fs-verity
     /// (an ext4 made with `-O verity`, as root in a private mount
     /// namespace): the descriptor of a file tells a salt or blocks of 1 KiB
@@ -1295,7 +1412,7 @@ mod tests {
     #[test]
     fn fs_verity_waits_for_the_other_writers_of_the_file() {
         use std::os::fd::OwnedFd;
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         let Some(dir) = std::env::var_os("VELARX_VERITY_DIR") else {
             eprintln!("VELARX_VERITY_DIR not set: skipped");
             return;
@@ -1313,7 +1430,7 @@ mod tests {
                 .unwrap();
             (path, writer, holder)
         };
-        let later = || Instant::now() + Duration::from_secs(120);
+        let later = || Duration::from_secs(120);
         let (path, writer, mut holder) = held("released");
         let writers = Writers::new(later());
         drop(writer);
@@ -1334,7 +1451,7 @@ mod tests {
         let (path, writer, mut holder) = held("kept");
         drop(writer);
         let ro = File::open(&path).unwrap();
-        let e = m.enable_file_by(&ro, &path, Writers::new(Instant::now()));
+        let e = m.enable_file_by(&ro, &path, Writers::new(Duration::ZERO));
         assert!(matches!(e, Err(FsVerityError::OpenForWriting)), "{e:?}");
         holder.kill().unwrap();
         holder.wait().unwrap();

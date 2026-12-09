@@ -24,8 +24,6 @@ use crate::limits::{MAX_ITEM_BYTES, MAX_REQUEST_DIGESTS, MAX_RESPONSE_PAYLOAD};
 use crate::provider::{Item, PeerSource, Sink};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::fs::File;
-use std::os::fd::AsFd;
 use velarx_base::sync::Locked;
 use velarx_content::fetcher::fetch::{
     sealed, Blob, EventKind, Failure, FailureClass, FetchEvent as Event, FetcherError, FileKind,
@@ -110,7 +108,7 @@ type Place = (usize, u64);
 /// Where the chunks the peers send go: written at their places in the
 /// files of the call, each file named once it is complete.
 struct Files<'a> {
-    staging: &'a File,
+    staging: &'a stager::StagingDirs,
     verity: bool,
     files: Vec<Assembling>,
     /// The places (file, offset) of each digest and size asked
@@ -127,7 +125,7 @@ struct Files<'a> {
 }
 
 impl<'a> Files<'a> {
-    fn new(staging: &'a File, verity: bool, out: &'a Out<Event>) -> Self {
+    fn new(staging: &'a stager::StagingDirs, verity: bool, out: &'a Out<Event>) -> Self {
         Files {
             staging,
             verity,
@@ -159,7 +157,7 @@ impl Files<'_> {
         }
         let result = (|| {
             if f.file.is_none() {
-                f.file = Some(Unnamed::begin(self.staging.as_fd(), f.size)?);
+                f.file = Some(Unnamed::begin(self.staging, f.size)?);
             }
             if !data.is_empty() {
                 f.file
@@ -171,7 +169,7 @@ impl Files<'_> {
             if f.left == 0 {
                 f.done = true;
                 let file = f.file.take().expect("begun");
-                let (made, kept) = file.finish_kept(self.staging.as_fd(), &f.name, self.verity)?;
+                let (made, kept) = file.finish_kept(self.staging, &f.name, self.verity)?;
                 // (a file that was there already is not this copy: it is not
                 // kept)
                 if let (Some((staged, layer)), true, false) =
@@ -668,7 +666,7 @@ impl StagingFetcher for PeerSource {
         let run = async {
             let indexed = LayerToc::kept(layer)?;
             let mut files =
-                Files::new(&layer.staging, scope.verity, out).keeping(&self.staged, &layer.layer);
+                Files::new(&layer.dirs, scope.verity, out).keeping(&self.staged, &layer.layer);
             // (for each file of `files`: the key and size it is asked whole
             // by when the peers do not have its chunks, with its name)
             let mut whole_by: Vec<Option<(String, u64, Name)>> = Vec::new();
@@ -758,7 +756,7 @@ impl StagingFetcher for PeerSource {
             // the files whose chunks the peers lack, by their fs-verity
             // digests
             let mut whole_files =
-                Files::new(&layer.staging, scope.verity, out).keeping(&self.staged, &layer.layer);
+                Files::new(&layer.dirs, scope.verity, out).keeping(&self.staged, &layer.layer);
             let mut again = Vec::new();
             for (job, f) in files.files.iter().enumerate() {
                 let Some((key, size, name)) = whole_by[job].take() else {
@@ -1023,7 +1021,7 @@ mod tests {
     #[tokio::test]
     async fn two_groups_are_in_flight_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let staging = File::open(dir.path()).unwrap();
+        let staging = std::fs::File::open(dir.path()).unwrap();
         let contents: Vec<Vec<u8>> = (0..300u16).map(|i| i.to_be_bytes().to_vec()).collect();
         let bytes: HashMap<String, Vec<u8>> = contents
             .iter()
@@ -1041,7 +1039,8 @@ mod tests {
         )));
         let (tx, mut events) = tokio::sync::mpsc::channel(1024);
         let out = Out::new(tx);
-        let mut files = Files::new(&staging, false, &out);
+        let dirs = stager::StagingDirs::new(&staging).unwrap();
+        let mut files = Files::new(&dirs, false, &out);
         for (job, (digest, data)) in bytes.iter().enumerate() {
             files.places.insert((digest.clone(), 2), vec![(job, 0)]);
             files.files.push(Assembling {

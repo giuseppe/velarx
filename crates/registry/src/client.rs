@@ -25,7 +25,7 @@ use reqwest::header::{
     LOCATION, RANGE,
 };
 use reqwest::{Method, Response, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -72,18 +72,53 @@ struct CachedToken {
     expires: Instant,
 }
 
+/// What a client asks of an [`AuthBroker`].
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct AuthAsk {
+    /// `pull` or `pull,push`
+    pub actions: String,
+    /// The last `Authorization` was refused
+    pub refresh: bool,
+    /// With `refresh`, the `Authorization` that was refused: one that was
+    /// made since is the answer, so that the workers that are refused the
+    /// same token make one new one
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// The token service the registry asked the worker to go to, for an
+    /// endpoint with no credentials (one that has some is not told where
+    /// to go by a worker)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer: Option<Bearer>,
+}
+
+/// The `Bearer` challenge of a registry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Bearer {
+    pub realm: String,
+    pub service: Option<String>,
+}
+
+impl std::fmt::Debug for AuthAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthAsk")
+            .field("actions", &self.actions)
+            .field("refresh", &self.refresh)
+            .field("refused", &self.refused.as_ref().map(|_| "<redacted>"))
+            .field("bearer", &self.bearer)
+            .finish()
+    }
+}
+
 /// Where a client that has no credentials gets the `Authorization` of the
 /// requests to an endpoint: a pull worker asks the daemon, which asks a
 /// worker that has the credentials of that endpoint only.
 pub trait AuthBroker: Send + Sync {
     /// The header value for the endpoint `endpoint` (its index in the
-    /// specs) and `actions`; none when it needs none.  `refresh` when the
-    /// last one was refused.
+    /// specs); none when it needs none.
     fn authorization<'a>(
         &'a self,
         endpoint: usize,
-        actions: &'a str,
-        refresh: bool,
+        ask: &'a AuthAsk,
     ) -> futures::future::BoxFuture<'a, ImageResult<Option<String>>>;
 }
 
@@ -92,7 +127,12 @@ pub trait AuthBroker: Send + Sync {
 #[derive(Clone)]
 struct Brokered {
     broker: Arc<dyn AuthBroker>,
+    /// The endpoints with credentials: the broker answers every
+    /// `Authorization`
     endpoints: Arc<HashMap<String, usize>>,
+    /// The endpoints with none: the worker learns what the registry asks
+    /// for, and the broker makes the one token the workers share
+    shared: Arc<HashMap<String, usize>>,
 }
 
 /// Registry client.  Cheap to clone: the connections, the tokens and the
@@ -326,10 +366,24 @@ impl RegistryClient {
     pub async fn authorization_value(
         &self,
         t: &Target,
-        actions: &str,
-        refresh: bool,
+        ask: &AuthAsk,
     ) -> ImageResult<Option<String>> {
-        self.authorization(t, actions, refresh)
+        // (what a worker says the registry asked is taken only where there
+        // are no credentials to send to the token service it names)
+        let told = match &ask.bearer {
+            Some(b) if matches!(self.credentials_blocking(t).await, Ok(None)) => {
+                self.challenges.lock().unwrap().insert(
+                    t.endpoint.host.clone(),
+                    Challenge::Bearer {
+                        realm: b.realm.clone(),
+                        service: b.service.clone(),
+                    },
+                );
+                true
+            }
+            _ => false,
+        };
+        self.authorization_for(t, (&ask.actions, ask.refresh), ask.refused.as_deref(), told)
             .await?
             .map(|v| {
                 v.to_str()
@@ -351,16 +405,20 @@ impl RegistryClient {
     /// Take the `Authorization` of the brokered endpoints of `specs` from
     /// `broker`.
     pub fn set_broker(&mut self, specs: &[EndpointSpec], broker: Arc<dyn AuthBroker>) {
-        let endpoints: HashMap<String, usize> = specs
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.brokered)
-            .map(|(i, s)| (format!("{}/{}", s.host, s.repository), i))
-            .collect();
-        if !endpoints.is_empty() {
+        let named = |brokered: bool| -> HashMap<String, usize> {
+            specs
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.brokered == brokered && (brokered || s.shared_token))
+                .map(|(i, s)| (format!("{}/{}", s.host, s.repository), i))
+                .collect()
+        };
+        let (endpoints, shared) = (named(true), named(false));
+        if !endpoints.is_empty() || !shared.is_empty() {
             self.brokered = Some(Brokered {
                 broker,
                 endpoints: Arc::new(endpoints),
+                shared: Arc::new(shared),
             });
         }
     }
@@ -440,7 +498,7 @@ impl RegistryClient {
     /// credentials for it and whose challenge is not known yet.
     async fn probes(&self, t: &Target, actions: &str) -> bool {
         actions == "pull"
-            && self.brokered.is_none()
+            && !self.credentialed()
             && t.mount_from.is_none()
             && !self
                 .challenges
@@ -699,12 +757,19 @@ impl RegistryClient {
     /// follow find them.
     pub async fn warm(&self, t: &Target) -> ImageResult<()> {
         self.authorization(t, "pull", false).await?;
-        if self.brokered.is_some() {
+        if self.credentialed() {
             // (the token did not come from this connection)
             let url = format!("{}/v2/", self.host(t)?.base_url().await?);
             self.host(t)?.client()?.get(&url).send().await?;
         }
         Ok(())
+    }
+
+    /// Whether the credentials of an endpoint are the broker's.
+    fn credentialed(&self) -> bool {
+        self.brokered
+            .as_ref()
+            .is_some_and(|b| !b.endpoints.is_empty())
     }
 
     /// Whether the registry of `t` takes the credentials of this client
@@ -845,7 +910,23 @@ impl RegistryClient {
         actions: &str,
         refresh: bool,
     ) -> ImageResult<Option<HeaderValue>> {
-        if let Some(b) = &self.brokered {
+        self.authorization_for(t, (actions, refresh), None, false)
+            .await
+    }
+
+    /// [`Self::authorization`]; with `refresh`, `refused` is the
+    /// `Authorization` that was refused (a newer token is the answer), and
+    /// `told` that the challenge kept for the registry is what the
+    /// registry said to a request for the repository, not to be asked of
+    /// `/v2/` again.
+    async fn authorization_for(
+        &self,
+        t: &Target,
+        (actions, refresh): (&str, bool),
+        refused: Option<&str>,
+        told: bool,
+    ) -> ImageResult<Option<HeaderValue>> {
+        if let Some(b) = self.brokered.as_ref().filter(|b| !b.endpoints.is_empty()) {
             let key = format!("{}/{}", t.endpoint.host, t.endpoint.repository);
             if let Some(&i) = b.endpoints.get(&key) {
                 if t.mount_from.is_some() {
@@ -854,31 +935,58 @@ impl RegistryClient {
                     ));
                 }
                 // kept a little: a pull makes many requests, each would ask
+                // (an empty value: the endpoint needs none)
                 let key = format!("brokered|{i}|{actions}");
+                let header = |v: &str| (!v.is_empty()).then(|| bearer_or_raw(v)).transpose();
                 if !refresh {
                     if let Some(tok) = self.tokens.lock().unwrap().get(&key) {
                         if tok.expires > Instant::now() {
-                            return Ok(Some(bearer_or_raw(&tok.value)?));
+                            return header(&tok.value);
                         }
                     }
                 }
-                return match b.broker.authorization(i, actions, refresh).await? {
-                    None => Ok(None),
-                    Some(v) => {
-                        let header = bearer_or_raw(&v)?;
-                        self.tokens.lock().unwrap().insert(
-                            key,
-                            CachedToken {
-                                value: v,
-                                expires: Instant::now() + BROKERED_LIFETIME,
-                            },
-                        );
-                        Ok(Some(header))
-                    }
+                let refused = refresh
+                    .then(|| {
+                        self.tokens
+                            .lock()
+                            .unwrap()
+                            .get(&key)
+                            .map(|t| t.value.clone())
+                    })
+                    .flatten();
+                let ask = AuthAsk {
+                    actions: actions.to_string(),
+                    refresh,
+                    refused,
+                    bearer: None,
                 };
+                let value = b.broker.authorization(i, &ask).await?;
+                let value = value.unwrap_or_default();
+                let answer = header(&value)?;
+                self.tokens.lock().unwrap().insert(
+                    key,
+                    CachedToken {
+                        value,
+                        expires: Instant::now() + BROKERED_LIFETIME,
+                    },
+                );
+                return Ok(answer);
             }
         }
-        let challenge = self.challenge(t, refresh).await?;
+        // (a token made since the one that was refused is the answer to the
+        // refusal, whoever made it: the registry is not asked for the
+        // challenge again for it)
+        {
+            let tokens = self.tokens.lock().unwrap();
+            if let Some(tok) = tokens.get(&token_key(t, actions)) {
+                let newer =
+                    !refresh || refused.is_some_and(|r| r != format!("Bearer {}", tok.value));
+                if newer && tok.expires > Instant::now() {
+                    return Ok(Some(bearer_header(&tok.value)?));
+                }
+            }
+        }
+        let challenge = self.challenge(t, refresh && !told).await?;
         let value = match challenge {
             Challenge::None => return Ok(None),
             Challenge::Basic => {
@@ -904,21 +1012,7 @@ impl RegistryClient {
                 {
                     return Ok(Some(bearer_header(&token)?));
                 }
-                let key = format!(
-                    "{}|{}|{}|{}",
-                    t.endpoint.host,
-                    t.endpoint.repository,
-                    actions,
-                    t.mount_from.as_deref().unwrap_or("")
-                );
-                if !refresh {
-                    let tokens = self.tokens.lock().unwrap();
-                    if let Some(tok) = tokens.get(&key) {
-                        if tok.expires > Instant::now() {
-                            return Ok(Some(bearer_header(&tok.value)?));
-                        }
-                    }
-                }
+                let key = token_key(t, actions);
                 // With the realm from a hint the registry is not spoken to
                 // yet: its connection is made while the token comes, as it
                 // would have been by the request that learns the realm.
@@ -929,10 +1023,38 @@ impl RegistryClient {
                     let (client, target) = (self.clone(), t.clone());
                     tokio::spawn(async move { client.connect(&target).await });
                 }
-                let token = match self
-                    .fetch_token(t, &realm, service.as_deref(), actions)
-                    .await
-                {
+                let shared = self
+                    .brokered
+                    .as_ref()
+                    .filter(|_| t.mount_from.is_none())
+                    .and_then(|b| {
+                        let at = format!("{}/{}", t.endpoint.host, t.endpoint.repository);
+                        Some((b, *b.shared.get(&at)?))
+                    });
+                let made = match shared {
+                    Some((b, i)) => {
+                        let ask = AuthAsk {
+                            actions: actions.to_string(),
+                            refresh,
+                            refused: refresh
+                                .then(|| {
+                                    let tokens = self.tokens.lock().unwrap();
+                                    tokens.get(&key).map(|t| format!("Bearer {}", t.value))
+                                })
+                                .flatten(),
+                            bearer: Some(Bearer {
+                                realm: realm.clone(),
+                                service: service.clone(),
+                            }),
+                        };
+                        self.shared_token(b, i, &ask).await
+                    }
+                    None => {
+                        self.fetch_token(t, &realm, service.as_deref(), actions)
+                            .await
+                    }
+                };
+                let token = match made {
                     Ok(token) => token,
                     Err(e) => {
                         // a realm that came from a hint and does not work:
@@ -962,6 +1084,25 @@ impl RegistryClient {
                 Some(v)
             })
             .map_err(|_| ImageError::Registry("invalid credentials".into()))
+    }
+
+    /// The token the broker made for the workers of an endpoint with no
+    /// credentials, kept a little as the broker's `Authorization` is.
+    async fn shared_token(
+        &self,
+        b: &Brokered,
+        i: usize,
+        ask: &AuthAsk,
+    ) -> ImageResult<CachedToken> {
+        let header = b.broker.authorization(i, ask).await?;
+        let value = header
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .ok_or_else(|| ImageError::Registry("no token from the token service".into()))?;
+        Ok(CachedToken {
+            value: value.to_string(),
+            expires: Instant::now() + BROKERED_LIFETIME,
+        })
     }
 
     async fn fetch_token(
@@ -2262,6 +2403,17 @@ fn upload_location(resp: &Response) -> ImageResult<reqwest::Url> {
 /// How long a pull worker keeps an `Authorization` the daemon gave it:
 /// tokens are valid for 60 s at least, a refused one is asked again.
 const BROKERED_LIFETIME: Duration = Duration::from_secs(30);
+
+/// What the token of a pull of `t` for `actions` is kept under.
+fn token_key(t: &Target, actions: &str) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        t.endpoint.host,
+        t.endpoint.repository,
+        actions,
+        t.mount_from.as_deref().unwrap_or("")
+    )
+}
 
 /// A whole `Authorization` value (`Bearer ...`, `Basic ...`), sensitive.
 fn bearer_or_raw(value: &str) -> ImageResult<HeaderValue> {
@@ -4851,6 +5003,7 @@ mod tests {
             credentials: credentials.then(|| Credentials::basic("user", "hunter2")),
             certs: Default::default(),
             brokered: false,
+            shared_token: false,
             hint: Some(Hint {
                 transport: "http".into(),
                 auth: HintAuth::Bearer {

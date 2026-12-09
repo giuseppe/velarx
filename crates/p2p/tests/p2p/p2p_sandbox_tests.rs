@@ -417,13 +417,11 @@ fn stager_child(dir: &Path) {
     let data = b"the bytes of a file";
     let content = velarx_types::digest::Digest::of(velarx_types::digest::Algorithm::Sha256, data);
     let staged = (|| {
-        let file = velarx_content::stager::Unnamed::begin(
-            std::os::fd::AsFd::as_fd(&layer),
-            data.len() as u64,
-        )?;
+        let dirs = velarx_content::stager::StagingDirs::new(&layer)?;
+        let file = velarx_content::stager::Unnamed::begin(&dirs, data.len() as u64)?;
         file.write_chunk(0, data, None)?;
         file.finish(
-            std::os::fd::AsFd::as_fd(&layer),
+            &dirs,
             &velarx_content::stager::Name::Content(content),
             false,
         )

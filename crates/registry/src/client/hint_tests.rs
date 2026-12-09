@@ -180,6 +180,7 @@ fn spec(host: &str, hint: Option<Hint>) -> EndpointSpec {
         credentials: None,
         certs: Default::default(),
         brokered: false,
+        shared_token: false,
         hint,
         hints: true,
         min_speed: Default::default(),
@@ -1042,4 +1043,117 @@ fn a_hint_that_does_not_work_is_forgotten_with_a_word() {
     let (client, _) = self::client(s);
     assert!(client.drop_hint("registry.example", "token endpoint: 404"));
     assert_eq!(hint_notices(&client).warnings.len(), 1);
+}
+
+/// A worker says where the registry told it to get a token: that is taken
+/// for an endpoint with no credentials, and never for one that has some
+/// (a user and a password, a refresh token or a token), whose credentials
+/// would go to the place it names.
+#[tokio::test]
+async fn a_token_service_a_worker_names_is_taken_only_without_credentials() {
+    let realm = "http://127.0.0.1:1/token".to_string();
+    let ask = |realm: &str| crate::client::AuthAsk {
+        actions: "pull".into(),
+        refresh: false,
+        refused: None,
+        bearer: Some(crate::client::Bearer {
+            realm: realm.to_string(),
+            service: None,
+        }),
+    };
+    let told = Challenge::Bearer {
+        realm: realm.clone(),
+        service: None,
+    };
+    let credentials = [
+        (None, true),
+        (Some(Credentials::basic("alice", "secret")), false),
+        (
+            Some(Credentials {
+                identity_token: Some("refresh".into()),
+                ..Default::default()
+            }),
+            false,
+        ),
+        (
+            Some(Credentials {
+                registry_token: Some("token".into()),
+                ..Default::default()
+            }),
+            false,
+        ),
+    ];
+    for (credentials, taken) in credentials {
+        let mut s = spec("127.0.0.1:1", None);
+        s.credentials = credentials.clone();
+        let (client, target) = RegistryClient::from_specs(&[s]).unwrap();
+        // (the token service is nowhere: what is kept is what counts)
+        let _ = client.authorization_value(&target, &ask(&realm)).await;
+        let kept = client
+            .challenges
+            .lock()
+            .unwrap()
+            .get("127.0.0.1:1")
+            .cloned();
+        assert_eq!(kept.as_ref() == Some(&told), taken, "{credentials:?}");
+    }
+}
+
+/// A worker that is refused a token that another worker has replaced is
+/// given the new one, without the registry being asked for its challenge
+/// again, or for another token.
+#[tokio::test]
+async fn a_token_made_since_the_refused_one_is_the_answer_and_costs_nothing() {
+    let (v2, tokens) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (seen_v2, made) = (v2.clone(), tokens.clone());
+    let app = Router::new()
+        .route("/v2/", get(|| async { AxStatus::OK }))
+        .route(
+            "/token",
+            get(move || async move {
+                let n = made.fetch_add(1, Ordering::SeqCst) + 1;
+                format!(r#"{{"token":"t{n}"}}"#)
+            }),
+        );
+    // (the count of `/v2/` is the one of a layer in front of the routes)
+    let app = app.layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let seen = seen_v2.clone();
+            async move {
+                if req.uri().path() == "/v2/" {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(req).await
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (client, target) = RegistryClient::from_specs(&[spec(&host, None)]).unwrap();
+    let ask = |refresh: bool, refused: Option<&str>, told: bool| crate::client::AuthAsk {
+        actions: "pull".into(),
+        refresh,
+        refused: refused.map(str::to_string),
+        bearer: told.then(|| crate::client::Bearer {
+            realm: format!("http://{host}/token"),
+            service: None,
+        }),
+    };
+    let value = |ask: crate::client::AuthAsk| {
+        let (client, target) = (client.clone(), target.clone());
+        async move { client.authorization_value(&target, &ask).await }
+    };
+    assert_eq!(
+        value(ask(false, None, true)).await.unwrap().unwrap(),
+        "Bearer t1"
+    );
+    // (refused: a new token)
+    let new = value(ask(true, Some("Bearer t1"), true)).await.unwrap();
+    assert_eq!(new.unwrap(), "Bearer t2");
+    // (the same refusal, said by another worker: the one that was made)
+    let again = value(ask(true, Some("Bearer t1"), false)).await.unwrap();
+    assert_eq!(again.unwrap(), "Bearer t2");
+    assert_eq!(tokens.load(Ordering::SeqCst), 2);
+    assert_eq!(v2.load(Ordering::SeqCst), 0);
 }

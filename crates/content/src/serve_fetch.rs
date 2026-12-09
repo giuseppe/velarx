@@ -179,6 +179,8 @@ pub struct LayerScope {
     pub layer: String,
     /// The layer's staging directory
     pub staging: File,
+    /// The directories of the staging directory, opened once for its files
+    pub dirs: crate::stager::StagingDirs,
     /// Its table of contents as the engine verified it (compressed with
     /// zstd)
     pub toc: Option<File>,
@@ -1125,6 +1127,8 @@ mod service {
             }
             let scope = LayerScope {
                 layer: layer.clone(),
+                dirs: crate::stager::StagingDirs::new(&dir)
+                    .map_err(|e| FetcherError::failed(e.to_string()))?,
                 staging: dir,
                 toc,
                 blob,

@@ -307,6 +307,7 @@ impl Registry {
             credentials: None,
             certs: Default::default(),
             brokered: false,
+            shared_token: false,
             hint: None,
             hints: false,
             min_speed: Default::default(),

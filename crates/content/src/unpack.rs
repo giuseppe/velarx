@@ -88,7 +88,7 @@ impl Files {
 /// compressed tar-split are returned.
 pub fn unpack_tar<R: Read>(
     reader: R,
-    staging: &File,
+    dirs: &crate::stager::StagingDirs,
     (alg, verity): (Algorithm, bool),
     files: &mut Files,
 ) -> Result<(Toc, Vec<u8>), ImageError> {
@@ -106,7 +106,7 @@ pub fn unpack_tar<R: Read>(
         let digest = match (h.kind == TarKind::Regular, h.size) {
             (true, 0) => Some(Digest::empty(alg)),
             (true, size) => {
-                let file = Unnamed::for_handover(staging.as_fd(), size, verity)
+                let file = Unnamed::for_handover(dirs, size, verity)
                     .map_err(io_fail)?
                     .hashed(alg);
                 let mut at = 0u64;
@@ -123,7 +123,7 @@ pub fn unpack_tar<R: Read>(
                     at += n as u64;
                 }
                 let (d, file) = file
-                    .finish_written(verity)
+                    .finish_written(dirs, verity)
                     .map_err(|e| stage_error(&h.path, e))?;
                 if seen.insert(d) {
                     files.give(file, size).map_err(io_fail)?;
@@ -182,7 +182,8 @@ mod tests {
         let staging = File::open(staging).unwrap();
         let work = tokio::task::spawn_blocking(move || {
             let mut files = Files::new(Out::new(tx));
-            unpack_tar(&tar[..], &staging, (Algorithm::Sha256, false), &mut files)
+            let dirs = crate::stager::StagingDirs::new(&staging).unwrap();
+            unpack_tar(&tar[..], &dirs, (Algorithm::Sha256, false), &mut files)
         });
         let mut handed = 0;
         while let Some((_, fds)) = rx.recv().await {

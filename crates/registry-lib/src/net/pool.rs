@@ -742,13 +742,9 @@ impl Pool {
     /// worker that has its credentials).
     pub async fn authorize(
         self: &Arc<Self>,
-        actions: &str,
-        refresh: bool,
+        ask: &velarx_registry::client::AuthAsk,
     ) -> ImageResult<super::proto::AuthReply> {
-        let request = Request::Authorize {
-            actions: actions.to_string(),
-            refresh,
-        };
+        let request = Request::Authorize(ask.clone());
         let mut x = self.begin(&request, 0, 0).await?;
         match x.next().await? {
             Event::Reply(body) => parse(&body).map_err(lost),
@@ -774,13 +770,13 @@ impl Pool {
             let Ok(ask) = parse::<super::proto::AuthRequest>(body) else {
                 return refused("invalid authorization request");
             };
-            if ask.actions != "pull" {
+            if ask.ask.actions != "pull" {
                 return refused("only pulls are brokered");
             }
             let Some(Some(auth)) = self.auth.get(ask.endpoint) else {
                 return refused("not a brokered endpoint");
             };
-            match auth.authorize(&ask.actions, ask.refresh).await {
+            match auth.authorize(&ask.ask).await {
                 Ok(mut r) => {
                     // (taken in by the pool of that worker)
                     r.notices = Default::default();
@@ -2340,6 +2336,7 @@ pub(crate) mod tests {
             credentials: None,
             certs: Default::default(),
             brokered: false,
+            shared_token: false,
             hint: None,
             hints: true,
             min_speed: Default::default(),

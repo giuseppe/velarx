@@ -24,8 +24,8 @@ use velarx_types::digest::{Algorithm, Digest};
 pub struct AuthRequest {
     /// The index of the endpoint in the hello.
     pub endpoint: usize,
-    pub actions: String,
-    pub refresh: bool,
+    #[serde(flatten)]
+    pub ask: velarx_registry::client::AuthAsk,
 }
 
 /// The `Authorization` header value (none: the endpoint needs none), or
@@ -315,7 +315,7 @@ pub enum Request {
     /// The `Authorization` of the endpoint of the hello for `actions` (a
     /// worker that has the credentials of that endpoint only); the reply is
     /// an [`AuthReply`].
-    Authorize { actions: String, refresh: bool },
+    Authorize(velarx_registry::client::AuthAsk),
     /// Where the registry sent a blob (a signed URL of its CDN), as another
     /// worker found out: the requests for it that follow go there.  No
     /// reply.

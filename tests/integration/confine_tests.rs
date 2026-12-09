@@ -1032,6 +1032,233 @@ async fn test_credentials_stay_with_the_daemon() {
     assert!(err.contains("not a brokered endpoint"), "{err}");
 }
 
+/// A registry for the pulls of workers that have no credentials, and what
+/// it saw.
+struct Anonymous {
+    host: String,
+    /// The requests to the token service
+    tokens: Arc<AtomicUsize>,
+    /// The requests to the registry: `METHOD path`
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The token the manifests take is `t{accepts}`
+    accepts: Arc<AtomicUsize>,
+}
+
+/// How a registry that has no credentials for the pull asks for a token.
+#[derive(Clone, Copy)]
+struct Asks {
+    /// `/v2/` asks for a token (else it answers 200)
+    v2: bool,
+    /// The repository asks for a token (else it serves the manifests)
+    repository: bool,
+    /// The token service gives a token to anyone (else it answers 401)
+    token_service: bool,
+}
+
+/// The token `t{n}` is the `n`th the service gave.
+async fn anonymous_registry(asks: Asks) -> Anonymous {
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let realm = format!("http://{host}/token");
+    let challenge = move || {
+        (
+            StatusCode::UNAUTHORIZED,
+            [(
+                "www-authenticate",
+                format!(r#"Bearer realm="{realm}",service="t""#),
+            )],
+        )
+            .into_response()
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (tokens, given, accepts) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(1)),
+    );
+    let (c2, seen_v2, seen_m) = (challenge.clone(), seen.clone(), seen.clone());
+    let (asked, made, take) = (tokens.clone(), given, accepts.clone());
+    let app = axum::Router::new()
+        .route(
+            "/v2/",
+            get(move |method: axum::http::Method| async move {
+                seen_v2.lock().unwrap().push(format!("{method} /v2/"));
+                if asks.v2 {
+                    challenge()
+                } else {
+                    StatusCode::OK.into_response()
+                }
+            }),
+        )
+        .route(
+            "/v2/:a/:b/manifests/:r",
+            get(move |headers: HeaderMap| async move {
+                seen_m.lock().unwrap().push("GET manifest".into());
+                let ok = !asks.repository
+                    || headers.get("authorization").and_then(|v| v.to_str().ok())
+                        == Some(format!("Bearer t{}", take.load(Ordering::SeqCst)).as_str());
+                if !ok {
+                    return c2();
+                }
+                (
+                    [("content-type", "application/vnd.oci.image.manifest.v1+json")],
+                    AUTH_MANIFEST,
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/token",
+            get(move |headers: HeaderMap| async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                assert!(headers.get("authorization").is_none());
+                if !asks.token_service {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                let n = made.fetch_add(1, Ordering::SeqCst) + 1;
+                (
+                    [("content-type", "application/json")],
+                    format!(r#"{{"token": "t{n}"}}"#),
+                )
+                    .into_response()
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Anonymous {
+        host,
+        tokens,
+        seen,
+        accepts,
+    }
+}
+
+/// A pool of `workers` workers with no credentials, for the repository of
+/// `registry`.
+fn anonymous_pool(
+    registry: &Anonymous,
+    workers: usize,
+) -> std::sync::Arc<velarx_registry_lib::net::pool::Pool> {
+    use velarx_registry::client::RegistryClient;
+    use velarx_registry::target::TransportConfig;
+    use velarx_registry::{AuthConfig, RegistriesConfig};
+    let host = &registry.host;
+    let client = RegistryClient::with_config(
+        TransportConfig {
+            registries: RegistriesConfig::parse(&format!(
+                "[[registry]]\nlocation = \"{host}\"\ninsecure = true\n"
+            ))
+            .unwrap(),
+            certs_dirs: vec![],
+            tls_verify: true,
+        },
+        AuthConfig::from_credentials([]),
+    );
+    let r = velarx_types::ImageReference::parse(&format!("{host}/team/app:latest")).unwrap();
+    let target = client.target(&r).unwrap();
+    let (mut specs, auth) = client.brokered_specs(&target).unwrap();
+    assert!(specs
+        .iter()
+        .all(|s| s.credentials.is_none() && s.shared_token));
+    // (the scheme is known: no `/v2/` to find it out)
+    for spec in &mut specs {
+        spec.scheme = Some(velarx_registry::target::Scheme::Http);
+    }
+    velarx_registry_lib::net::pool::Pool::new_brokered(spawner(), specs, auth, workers)
+}
+
+/// `n` manifests asked at once.
+async fn manifests(pool: &std::sync::Arc<velarx_registry_lib::net::pool::Pool>, n: usize) {
+    let pulls = (0..n).map(|_| pool.manifest("latest", 1 << 20));
+    for pulled in futures::future::join_all(pulls).await {
+        assert_eq!(&pulled.unwrap().0[..], AUTH_MANIFEST.as_bytes());
+    }
+}
+
+/// The workers of a pull of a registry that has no credentials for the
+/// pull share the one token that the worker of the endpoint gets, as they
+/// do where the endpoint has credentials: not one token for each worker.
+#[tokio::test]
+async fn test_anonymous_tokens_are_shared_by_the_workers() {
+    let registry = anonymous_registry(Asks {
+        v2: true,
+        repository: true,
+        token_service: true,
+    })
+    .await;
+    manifests(&anonymous_pool(&registry, 4), 8).await;
+    assert_eq!(registry.tokens.load(Ordering::SeqCst), 1);
+}
+
+/// A registry whose `/v2/` says no token is needed, and whose repository
+/// asks for one: the answer of the repository is the one that counts.
+#[tokio::test]
+async fn test_the_repository_may_ask_for_a_token_that_v2_does_not() {
+    let registry = anonymous_registry(Asks {
+        v2: false,
+        repository: true,
+        token_service: true,
+    })
+    .await;
+    manifests(&anonymous_pool(&registry, 4), 8).await;
+    assert_eq!(registry.tokens.load(Ordering::SeqCst), 1);
+}
+
+/// A registry whose `/v2/` asks for a token that its service does not give
+/// to anyone, and that serves the repository without one: no token is
+/// asked for, as it is not by a pull with no brokers.
+#[tokio::test]
+async fn test_a_repository_that_needs_no_token_is_pulled_without_one() {
+    let registry = anonymous_registry(Asks {
+        v2: true,
+        repository: false,
+        token_service: false,
+    })
+    .await;
+    manifests(&anonymous_pool(&registry, 4), 8).await;
+    assert_eq!(registry.tokens.load(Ordering::SeqCst), 0);
+}
+
+/// A registry that asks for nothing is asked for the manifest at once:
+/// nothing is asked of the daemon, so nothing is asked of `/v2/` for it
+/// (the one `/v2/` is the worker's, to find the scheme of the insecure
+/// registry).
+#[tokio::test]
+async fn test_a_registry_with_no_authentication_is_asked_for_the_thing_itself() {
+    let registry = anonymous_registry(Asks {
+        v2: false,
+        repository: false,
+        token_service: false,
+    })
+    .await;
+    manifests(&anonymous_pool(&registry, 1), 3).await;
+    assert_eq!(registry.tokens.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *registry.seen.lock().unwrap(),
+        ["GET /v2/", "GET manifest", "GET manifest", "GET manifest"]
+    );
+}
+
+/// The workers that are refused the same token (the registry stopped
+/// taking it) make the endpoint make one new token among them.
+#[tokio::test]
+async fn test_workers_refused_the_same_token_share_the_new_one() {
+    let registry = anonymous_registry(Asks {
+        v2: true,
+        repository: true,
+        token_service: true,
+    })
+    .await;
+    let pool = anonymous_pool(&registry, 4);
+    manifests(&pool, 8).await;
+    assert_eq!(registry.tokens.load(Ordering::SeqCst), 1);
+    registry.accepts.store(2, Ordering::SeqCst);
+    manifests(&pool, 8).await;
+    assert_eq!(registry.tokens.load(Ordering::SeqCst), 2);
+}
+
 /// A registry that answers ranges with the whole blob: the layer comes all
 /// the same (what the fetcher learns of it for its next requests is its
 /// own: `ranges` tests).
@@ -1136,6 +1363,7 @@ async fn test_workers_connect_to_the_cdn_before_the_first_range() {
         credentials: None,
         certs: Default::default(),
         brokered: false,
+        shared_token: false,
         hint: Some(Hint {
             transport: "http".into(),
             auth: Auth::None,

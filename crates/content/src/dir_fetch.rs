@@ -25,7 +25,6 @@ use crate::serve_fetch::{
 use crate::stager::{self, content_of, name_of, LayerToc, Unnamed};
 use async_trait::async_trait;
 use std::io::Read;
-use std::os::fd::AsFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -170,7 +169,7 @@ fn stage_file(
     items: &dyn Items,
     indexed: &LayerToc,
     (key, at): (&str, usize),
-    staging: &std::fs::File,
+    dirs: &stager::StagingDirs,
     verity: bool,
 ) -> Result<bool, stager::StageError> {
     let entry = &indexed.toc.entries[at];
@@ -178,7 +177,7 @@ fn stage_file(
         return Ok(false);
     };
     let begin = |size: u64| -> std::io::Result<Unnamed> {
-        let file = Unnamed::begin(staging.as_fd(), size)?;
+        let file = Unnamed::begin(dirs, size)?;
         Ok(match content_of(entry) {
             Some(d) => file.expect_content(d),
             None => file,
@@ -190,7 +189,7 @@ fn stage_file(
     if let Some(data) = whole {
         let file = begin(entry.size)?;
         file.write_chunk(0, &data, None)?;
-        file.finish(staging.as_fd(), &name, verity)?;
+        file.finish(dirs, &name, verity)?;
         return Ok(true);
     }
     let Ok(fc) = crate::pull::chunked::file_chunks(&indexed.toc, name.alg(), at, None, MAX_ITEM)
@@ -212,7 +211,7 @@ fn stage_file(
     for (offset, digest, data) in pieces {
         file.write_chunk(offset, &data, Some(&digest))?;
     }
-    file.finish(staging.as_fd(), &name, verity)?;
+    file.finish(dirs, &name, verity)?;
     Ok(true)
 }
 
@@ -341,7 +340,7 @@ impl<I: Items + 'static> StagingFetcher for ItemFetch<I> {
             .staging
             .try_clone()
             .map_err(|e| failed(e.to_string()))?;
-        let (items, verity) = (self.items.clone(), scope.verity);
+        let (items, verity, dirs) = (self.items.clone(), scope.verity, layer.dirs.clone());
         let indexed = LayerToc::kept(layer)?;
         let objects = call.objects;
         let events = tokio::task::spawn_blocking(move || {
@@ -359,7 +358,7 @@ impl<I: Items + 'static> StagingFetcher for ItemFetch<I> {
                 }
                 // (the bytes this object took)
                 counted.1.store(0, std::sync::atomic::Ordering::Relaxed);
-                match stage_file(&counted, &indexed, (key, at), &staging, verity) {
+                match stage_file(&counted, &indexed, (key, at), &dirs, verity) {
                     Ok(true) => {
                         staged.push(i as u32);
                         let moved = counted.1.load(std::sync::atomic::Ordering::Relaxed);
@@ -509,7 +508,7 @@ mod tests {
             &Dir(items.path().into()),
             &indexed,
             (&key, 0),
-            &staging,
+            &stager::StagingDirs::new(&staging).unwrap(),
             false,
         );
         assert!(staged.unwrap());

@@ -533,8 +533,9 @@ pub async fn unpack_layer<R: Read + Send + 'static>(
                 .map_err(ImageFailure::Io)?;
         // (what inflates past the cap is cut: a bomb ends the layer)
         let limited = LimitedRead::new(decoder, cap);
+        let dirs = crate::stager::StagingDirs::new(&staging).map_err(ImageFailure::Io)?;
         let (toc, tarsplit) =
-            crate::unpack::unpack_tar(limited, &staging, (digest.alg(), verity), &mut handing)
+            crate::unpack::unpack_tar(limited, &dirs, (digest.alg(), verity), &mut handing)
                 .map_err(ImageFailure::Image)?;
         // (the tar ends before the blob does: the rest is read, for the
         // hash of the blob)

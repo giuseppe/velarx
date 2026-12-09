@@ -756,6 +756,10 @@ fn prepare_files(
         .unwrap_or(false);
     let no_verity = NoVerity::default();
     let euid = rustix::process::geteuid().as_raw();
+    // (the files of the directory are in one file system, and the copies
+    // are made in the store's: each learns the block size of its own)
+    let staged = verity.map(FsVerityManager::for_one_file_system);
+    let stored = verity.map(FsVerityManager::for_one_file_system);
     wants
         .par_iter()
         .map(|want| {
@@ -763,7 +767,7 @@ fn prepare_files(
                 dir,
                 want,
                 (store, held),
-                verity,
+                (stored.as_ref(), staged.as_ref()),
                 (same_fs, copies, &no_verity, euid),
             )
         })
@@ -988,7 +992,7 @@ fn prepare_one(
     dir: BorrowedFd<'_>,
     want: &Want,
     (store, held): (&FileStore, &dyn StoreHas),
-    verity: Option<&FsVerityManager>,
+    (verity, staged_verity): (Option<&FsVerityManager>, Option<&FsVerityManager>),
     (same_fs, copies, no_verity, euid): (bool, &CopyBudget, &NoVerity, u32),
 ) -> io::Result<Prepared> {
     let rel = want.rel.as_str();
@@ -1067,7 +1071,11 @@ fn prepare_one(
     if want.size.is_some_and(|size| meta.len() != size) {
         return wrong("not the size the table of contents gives");
     }
+    // (the manager of the store makes the copies, the one of the staging
+    // directory seals the files that are staged: two file systems may have
+    // two block sizes)
     let manager = verity.map(|m| m.for_algorithm(alg));
+    let staged_manager = staged_verity.map(|m| m.for_algorithm(alg));
     // (a fetcher can neither change the mode of a file nor name it
     // elsewhere: its seccomp filter has no `chmod`, and it writes only
     // beneath its staging.  The one name is checked anyway: a file with
@@ -1083,7 +1091,7 @@ fn prepare_one(
     // (a file system that has none is not asked to enable it, unless the
     // store requires it: that is an error to say)
     if measured.is_none() && !(no_verity.lacks(dev) && !required) {
-        if let Some(m) = &manager {
+        if let Some(m) = &staged_manager {
             // (the mode is made read-only below, once)
             match m.enable_file_keeping_mode(&file, Path::new(rel)) {
                 Ok(()) => measured = no_verity.measure(&file, dev, alg),
@@ -2393,5 +2401,72 @@ mod tests {
         assert!(done.objects.is_empty(), "{:?}", done.objects);
         assert!(matches!(done.refused[0].1, Refusal::Wrong(_)));
         assert!(!l.path.join(&w.rel).exists());
+    }
+
+    /// The staged files and the copies in the store are in two file systems,
+    /// which may have two block sizes: each keeps the Merkle blocks of its
+    /// own file system, and a copy that can be canonical is.  It runs where
+    /// `VELARX_VERITY_DIR` and `VELARX_VERITY_DIR_OTHER` are directories of
+    /// two file systems with fs-verity (ext4 of 4 KiB and of 1 KiB blocks),
+    /// each as the staging and as the store; else not.
+    #[test]
+    fn staged_files_and_copies_keep_the_block_size_of_their_file_system() {
+        let (Some(a), Some(b)) = (
+            std::env::var_os("VELARX_VERITY_DIR"),
+            std::env::var_os("VELARX_VERITY_DIR_OTHER"),
+        ) else {
+            eprintln!("VELARX_VERITY_DIR_OTHER not set: skipped");
+            return;
+        };
+        let page = velarx_sys::system::page_size() as u32;
+        let size_of = |dir: &std::path::Path| {
+            let fs = rustix::fs::statfs(dir).unwrap().f_bsize as u32;
+            fs.min(4096).min(page)
+        };
+        for (staging, store) in [(&a, &b), (&b, &a)] {
+            let (staging, store) = (
+                tempfile::tempdir_in(staging).unwrap(),
+                tempfile::tempdir_in(store).unwrap(),
+            );
+            let store_dir = velarx_fuse::composefs::pool_dir(store.path());
+            let store = FileStore::new(&store_dir).unwrap();
+            let dir = File::open(staging.path()).unwrap();
+            let wants: Vec<_> = (0..8u8)
+                .map(|i| {
+                    let bytes = vec![i; 5000 + usize::from(i)];
+                    std::fs::write(staging.path().join(format!("tmp-{i}")), &bytes).unwrap();
+                    Want {
+                        key: Digest::of(Algorithm::Sha256, &bytes).to_string(),
+                        alg: Algorithm::Sha256,
+                        rel: format!("tmp-{i}"),
+                        size: None,
+                        check: Check::Content(None),
+                        own: false,
+                    }
+                })
+                .collect();
+            let dev = std::fs::metadata(store.root()).unwrap().dev();
+            let prepared = prepare_files(
+                dir.as_fd(),
+                &wants,
+                (&store, &store, dev),
+                VerityMode::On.manager().as_ref(),
+                &CopyBudget::new(),
+            )
+            .unwrap();
+            let done = place_files(dir.as_fd(), prepared, &store).unwrap();
+            // (a store of 4 KiB blocks names the copies by their canonical
+            // digests: all of them)
+            if size_of(store.root()) == 4096 {
+                assert!(done.refused.is_empty(), "{:?}", done.refused);
+                assert_eq!(done.objects.len(), wants.len());
+            }
+            // (and the blocks of a copy are those of the store's file system)
+            for (_, object) in &done.objects {
+                let file = File::open(store.object_path(object)).unwrap();
+                let params = velarx_storage::verity_parameters(&file).unwrap();
+                assert_eq!(1u32 << params.log_blocksize, size_of(store.root()));
+            }
+        }
     }
 }

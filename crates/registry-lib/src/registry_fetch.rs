@@ -25,7 +25,7 @@ use async_trait::async_trait;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::ops::Range;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -40,7 +40,7 @@ use velarx_content::serve_fetch::{
     BlobFile, Described, FetchCall, Gone, LayerScope, Out, Scope, StagingFetcher, UnpackCall,
 };
 use velarx_content::stager::{
-    content_of, in_memory, name_of, staged, LayerToc, Name, StageError, Unnamed,
+    content_of, in_memory, name_of, staged, LayerToc, Name, StageError, StagingDirs, Unnamed,
 };
 use velarx_registry::target::MAX_MANIFEST_SIZE;
 use velarx_storage::Toc;
@@ -501,7 +501,7 @@ impl RegistryFetch {
         blob: &Digest,
         plan: &Arc<Planned>,
         files: &Arc<Files>,
-        staging: &Arc<File>,
+        staging: &StagingDirs,
         verity: bool,
         (batch, file): (&Batch, Option<Arc<File>>),
         out: &Out<Event>,
@@ -610,7 +610,7 @@ impl RegistryFetch {
         &self,
         plan: &Arc<Planned>,
         files: &Arc<Files>,
-        staging: &Arc<File>,
+        staging: &StagingDirs,
         idx: usize,
         data: Vec<u8>,
         verity: bool,
@@ -664,7 +664,7 @@ impl RegistryFetch {
     #[allow(clippy::too_many_arguments)]
     async fn finish(
         &self,
-        staging: &File,
+        staging: &StagingDirs,
         file: Unnamed,
         (name, verity, hand): (Name, bool, Option<&Handing>),
         positions: Vec<u32>,
@@ -695,13 +695,11 @@ impl RegistryFetch {
                     .map_err(|_| ()),
             };
         }
-        let named = match staging.try_clone() {
-            Ok(dir) => tokio::task::spawn_blocking(move || file.finish(dir.as_fd(), &name, verity))
-                .await
-                .map_err(|e| ImageError::Layer(format!("a write: {e}")))
-                .and_then(|r| r.map_err(|e| stage_error(&path, e))),
-            Err(e) => Err(ImageError::Io(e)),
-        };
+        let dirs = staging.clone();
+        let named = tokio::task::spawn_blocking(move || file.finish(&dirs, &name, verity))
+            .await
+            .map_err(|e| ImageError::Layer(format!("a write: {e}")))
+            .and_then(|r| r.map_err(|e| stage_error(&path, e)));
         files[job].locked().done = true;
         let event = match named {
             Ok(_) => {
@@ -748,12 +746,13 @@ impl RegistryFetch {
         let size = i64::try_from(blob.size).map_err(|_| bad("a size"))?;
         let (pool, _) = self.pool(scope)?;
         let staging = layer.staging.try_clone().map_err(failed)?;
+        let dirs = layer.dirs.clone();
         let max = self.service.limits.inflate_cap(size);
         let verity = scope.verity;
         let run = async {
             let mut frames = pool.layer(&digest, size, max).await?;
             let (tx, rx) = tokio::sync::mpsc::channel(velarx_content::pull::stream::CHANNEL_DEPTH);
-            let dir = staging.try_clone()?;
+            let dir = dirs.clone();
             let files = velarx_content::unpack::Files::new(out.clone());
             let unpacking = tokio::task::spawn_blocking(move || {
                 unpack(rx, &dir, (digest.alg(), verity), files)
@@ -844,7 +843,7 @@ fn span_of(r: &Range<u64>) -> Span {
 /// ([`velarx_content::unpack::unpack_tar`]).
 fn unpack(
     frames: tokio::sync::mpsc::Receiver<velarx_content::pull::stream::Frame>,
-    staging: &File,
+    staging: &StagingDirs,
     kind: (velarx_types::digest::Algorithm, bool),
     mut files: velarx_content::unpack::Files,
 ) -> Result<(Toc, Vec<u8>), ImageError> {
@@ -924,7 +923,13 @@ enum Written {
 /// Write the claimed chunk `idx` of `plan` into its file (begun with its
 /// first chunk).  The checking and the writing are done outside the lock of
 /// the file, which is taken to see and to count.
-fn write_chunk(plan: &Planned, files: &Files, staging: &File, idx: usize, data: &[u8]) -> Written {
+fn write_chunk(
+    plan: &Planned,
+    files: &Files,
+    staging: &StagingDirs,
+    idx: usize,
+    data: &[u8],
+) -> Written {
     let (job, offset, sha) = &plan.owner[idx];
     let lock = || files[*job].locked();
     let (file, path) = {
@@ -944,9 +949,9 @@ fn write_chunk(plan: &Planned, files: &Files, staging: &File, idx: usize, data: 
             {
                 Some(held) => {
                     w.in_memory = Some(held);
-                    Unnamed::for_handover(staging.as_fd(), w.size, false)
+                    Unnamed::for_handover(staging, w.size, false)
                 }
-                None => Unnamed::begin(staging.as_fd(), w.size),
+                None => Unnamed::begin(staging, w.size),
             }
             .map_err(StageError::Io)
             .map(|file| {
@@ -1259,13 +1264,13 @@ impl StagingFetcher for RegistryFetch {
                 let f = files[job].locked();
                 (f.name.clone(), f.size, f.positions.clone(), f.content)
             };
-            let file = Unnamed::begin(layer.staging.as_fd(), size).map_err(failed)?;
+            let file = Unnamed::begin(&layer.dirs, size).map_err(failed)?;
             let file = match content {
                 Some(d) => file.expect_content(d),
                 None => file,
             };
             self.finish(
-                &layer.staging,
+                &layer.dirs,
                 file,
                 (name, scope.verity, None),
                 positions,
@@ -1277,7 +1282,7 @@ impl StagingFetcher for RegistryFetch {
             .map_err(|()| failed("the asker is gone"))?;
         }
         let plan = Arc::new(plan);
-        let staging = Arc::new(layer.staging.try_clone().map_err(failed)?);
+        let staging = layer.dirs.clone();
         // the chunks the engine's store holds, as its hints say: taken from
         // the files the call carries once they are checked, the rest fetched
         let hints: HashMap<(&str, u64), (usize, u64)> = call
@@ -1912,7 +1917,7 @@ mod tests {
         const SIZE: u64 = 100 << 10;
         let budget = 10 * SIZE / 1024;
         let staging = tempfile::tempdir().unwrap();
-        let staging = File::open(staging.path()).unwrap();
+        let staging = StagingDirs::new(&File::open(staging.path()).unwrap()).unwrap();
         let files: Files = (0..FILES)
             .map(|i| {
                 Mutex::new(Writing {

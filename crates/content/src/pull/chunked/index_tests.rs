@@ -14,7 +14,6 @@ use crate::serve_fetch::{
 };
 use crate::stager::{name_of, LayerToc, Unnamed};
 use async_trait::async_trait;
-use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -179,11 +178,11 @@ impl StagingFetcher for Source_ {
             };
             let entry = &indexed.toc.entries[indexed.at[key]];
             let (_, name) = name_of(entry).unwrap();
-            let file = Unnamed::begin(layer.staging.as_fd(), body.len() as u64)
+            let file = Unnamed::begin(&layer.dirs, body.len() as u64)
                 .map_err(|e| failed(e.to_string()))?;
             file.write_chunk(0, body, None)
                 .map_err(|e| failed(e.to_string()))?;
-            file.finish(layer.staging.as_fd(), &name, scope.verity)
+            file.finish(&layer.dirs, &name, scope.verity)
                 .map_err(|e| failed(e.to_string()))?;
             staged.push(i as u32);
         }

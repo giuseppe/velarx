@@ -82,16 +82,14 @@ impl velarx_registry::client::AuthBroker for SocketBroker {
     fn authorization<'a>(
         &'a self,
         endpoint: usize,
-        actions: &'a str,
-        refresh: bool,
+        ask: &'a velarx_registry::client::AuthAsk,
     ) -> futures::future::BoxFuture<'a, ImageResult<Option<String>>> {
         Box::pin(async move {
             // the reader is the question's until its answer is read
             let mut reader = self.reader.lock().await;
             let ask = AuthRequest {
                 endpoint,
-                actions: actions.to_string(),
-                refresh,
+                ask: ask.clone(),
             };
             self.out
                 .frame(Kind::AuthRequest, &json(&ask).map_err(ImageError::Io)?, &[])
@@ -788,12 +786,8 @@ async fn serve(socket: tokio::net::UnixStream) -> io::Result<()> {
                 Err(e) => Err(failed(e)),
             },
             (Request::Hello { .. }, Some(_)) => Err(failed("hello twice")),
-            (Request::Authorize { actions, refresh }, Some(s)) => {
-                let reply = match s
-                    .client
-                    .authorization_value(&s.target, &actions, refresh)
-                    .await
-                {
+            (Request::Authorize(ask), Some(s)) => {
+                let reply = match s.client.authorization_value(&s.target, &ask).await {
                     Ok(header) => AuthReply {
                         header,
                         error: None,

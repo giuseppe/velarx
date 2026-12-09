@@ -362,6 +362,11 @@ pub struct EndpointSpec {
     /// fetcher).
     #[serde(default)]
     pub brokered: bool,
+    /// The endpoint has no credentials: the workers of the pull share the
+    /// token the daemon's worker makes for them (the `AuthBroker`), once
+    /// they have learned from the registry where it is made
+    #[serde(default)]
+    pub shared_token: bool,
     /// What the user's cache of hints says of this registry
     /// ([`super::hints`]), if the pull uses them
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,6 +550,7 @@ impl Resolver {
                     credentials: self.credentials(e)?,
                     certs: e.certs.clone(),
                     brokered: false,
+                    shared_token: false,
                     hint: self.hint(&e.endpoint.host),
                     hints: self.store.is_some(),
                     min_speed: self.speed,
@@ -561,30 +567,28 @@ impl Resolver {
     }
 
     /// The endpoints of `t` for fetchers that hold no credentials: an
-    /// endpoint with credentials is `brokered` and has none; the second
-    /// list has, for each endpoint, the spec with its credentials when it
-    /// has some (for the worker that answers for it alone).
+    /// endpoint with credentials is `brokered` and has none; one with none
+    /// has its token shared (`shared_token`).  The second list has, for
+    /// each endpoint, the spec with its credentials when it has some (for
+    /// the worker that answers for it alone).
     pub fn brokered_specs(
         &self,
         t: &Target,
     ) -> ImageResult<(Vec<EndpointSpec>, Vec<Option<EndpointSpec>>)> {
         let full = self.endpoint_specs(t)?;
-        let mut pull = Vec::with_capacity(full.len());
-        let mut auth = Vec::with_capacity(full.len());
-        for spec in full {
-            if spec.credentials.is_some() {
-                pull.push(EndpointSpec {
+        let pull = full
+            .iter()
+            .map(|spec| {
+                let anonymous = spec.credentials.is_none();
+                EndpointSpec {
                     credentials: None,
-                    brokered: true,
+                    brokered: !anonymous,
+                    shared_token: anonymous,
                     ..spec.clone()
-                });
-                auth.push(Some(spec));
-            } else {
-                pull.push(spec);
-                auth.push(None);
-            }
-        }
-        Ok((pull, auth))
+                }
+            })
+            .collect();
+        Ok((pull, full.into_iter().map(Some).collect()))
     }
 
     /// The credentials for the repository of `t`, if any.

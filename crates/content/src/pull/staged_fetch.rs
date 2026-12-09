@@ -359,6 +359,9 @@ pub struct StagedFetch {
     /// The store has fs-verity: every fetcher seals what it stages, so a
     /// file the kernel does not measure is not what it says
     verity: bool,
+    /// The user of the engine: the owner of every file a fetcher stages
+    /// (asked once for the pull, not for each file)
+    euid: u32,
     /// The fetcher that staged each file of a lazy layer, by the digest of
     /// the layer's blob and the key: what the failure of the completion names
     placed: Mutex<HashMap<(String, String), String>>,
@@ -539,6 +542,7 @@ impl StagedFetch {
         let parsed: velarx_types::OciManifest = serde_json::from_slice(manifest)?;
         Ok(Arc::new(Self {
             verity,
+            euid: rustix::process::geteuid().as_raw(),
             placed: Mutex::default(),
             fetchers,
             origin,
@@ -1267,12 +1271,17 @@ impl StagedFetch {
             self.untell(&name, at, &e);
             return Err(fetcher_error(&fetcher.name, e));
         }
-        let (dir, indexer) = (staging.dir.try_clone()?, fetcher.name.clone());
+        let (dir, indexer, euid) = (staging.dir.try_clone()?, fetcher.name.clone(), self.euid);
         tokio::task::spawn_blocking(move || {
-            let claim = read_beneath(&dir, TOC_CLAIM, super::chunked::MAX_TOC_JSON)
+            let claim = read_beneath(&dir, TOC_CLAIM, super::chunked::MAX_TOC_JSON, euid)
                 .map_err(|e| by(&indexer, &name, e))?;
-            let tarsplit = read_beneath(&dir, TARSPLIT, super::chunked::MAX_METADATA_COMPRESSED)
-                .map_err(|e| by(&indexer, &name, e))?;
+            let tarsplit = read_beneath(
+                &dir,
+                TARSPLIT,
+                super::chunked::MAX_METADATA_COMPRESSED,
+                euid,
+            )
+            .map_err(|e| by(&indexer, &name, e))?;
             let toc: Toc = serde_json::from_slice(&claim).map_err(|e| {
                 ImageError::transfer_of(
                     &indexer,
@@ -1455,9 +1464,9 @@ impl StagedFetch {
                                     // staged, named as the contract says)
                                     None => {
                                         let (dir, key) = (dir.try_clone()?, batch[i].clone());
-                                        let verity = self.verity;
+                                        let (verity, euid) = (self.verity, self.euid);
                                         let checked = tokio::task::spawn_blocking(move || {
-                                            check_staged(&dir, &key, verity)
+                                            check_staged(&dir, &key, (verity, euid))
                                                 .and_then(|file| lazy_read_only(&file))
                                         })
                                         .await
@@ -1481,7 +1490,7 @@ impl StagedFetch {
                                         let key = batch[i].clone();
                                         let (layer, sink) = (layer.clone(), sink.clone());
                                         let name = names.get(&key).cloned();
-                                        let verity = self.verity;
+                                        let owner = (self.verity, self.euid);
                                         let permit =
                                             taking.clone().acquire_owned().await.map_err(|e| {
                                                 CallError::Protocol(format!(
@@ -1490,7 +1499,7 @@ impl StagedFetch {
                                             })?;
                                         taken.spawn_blocking(move || {
                                             let gave =
-                                                give(&layer, &key, name.as_deref(), &sink, verity);
+                                                give(&layer, &key, name.as_deref(), &sink, owner);
                                             drop(permit);
                                             (i, gave)
                                         });
@@ -1884,11 +1893,11 @@ fn give(
     key: &str,
     name: Option<&str>,
     sink: &Arc<Session>,
-    verity: bool,
+    owner: (bool, u32),
 ) -> ImageResult<()> {
     // (measured, not believed: what the kernel does not measure is read by
     // the replay or the commit, once)
-    let file = check_staged(&layer.dir, key, verity)?;
+    let file = check_staged(&layer.dir, key, owner)?;
     sink.adopt_staged(layer, &file, key, name)?;
     Ok(())
 }
@@ -1906,12 +1915,14 @@ fn reject_staged(dir: &File, key: &str) {
 /// fs-verity key by the digest the kernel measures, when it measures one.
 /// What the kernel does not measure is not read here: the commit checks it,
 /// in the one pass that copies it (or the replay that read it does), so a
-/// file is never hashed twice.  Where the store has fs-verity (`verity`)
+/// file is never hashed twice.  `owner`: whether the store has fs-verity
+/// and the user of the engine, who owns what a fetcher stages.  Where the
+/// store has fs-verity
 /// every fetcher seals what it stages, so a file of an fs-verity key that the
 /// kernel does not measure is not what the fetcher says.  A file that is not
 /// what its name says loses the name.
-fn check_staged(dir: &File, key: &str, verity: bool) -> ImageResult<File> {
-    let checked = open_staged(dir, key).and_then(|file| {
+fn check_staged(dir: &File, key: &str, (verity, euid): (bool, u32)) -> ImageResult<File> {
+    let checked = open_staged(dir, key, euid).and_then(|file| {
         let want = Digest::parse_key(key)
             .map_err(|_| ImageError::Layer(format!("{key} is not the digest of a file")))?;
         let measured = want
@@ -1956,10 +1967,10 @@ fn is_named_by(want: &Digest, measured: Option<&str>) -> bool {
 /// The staged file of `key`, opened beneath the layer's staging directory:
 /// a regular file of this user with one name, nothing a fetcher could point
 /// elsewhere.
-pub(crate) fn open_staged(dir: &File, key: &str) -> ImageResult<File> {
+pub(crate) fn open_staged(dir: &File, key: &str, euid: u32) -> ImageResult<File> {
     let rel = staged_rel(key)
         .ok_or_else(|| ImageError::Layer(format!("{key} is not the digest of a file")))?;
-    open_beneath(dir, &rel, key)
+    open_beneath(dir, &rel, key, euid)
 }
 
 /// The object of the store a staged file is, as the kernel measures it
@@ -1978,9 +1989,9 @@ fn object_alg(object: &str) -> Option<velarx_types::digest::Algorithm> {
 
 /// The bytes of the file `rel` of the layer's staging directory, at most
 /// `max`.
-fn read_beneath(dir: &File, rel: &str, max: u64) -> ImageResult<Vec<u8>> {
+fn read_beneath(dir: &File, rel: &str, max: u64, euid: u32) -> ImageResult<Vec<u8>> {
     use std::io::Read;
-    let file = open_beneath(dir, rel, rel)?;
+    let file = open_beneath(dir, rel, rel, euid)?;
     let mut bytes = Vec::new();
     file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
@@ -1992,8 +2003,8 @@ fn read_beneath(dir: &File, rel: &str, max: u64) -> ImageResult<Vec<u8>> {
 }
 
 /// The file `rel` beneath the staging directory `dir`, as [`open_staged`]
-/// opens it.
-fn open_beneath(dir: &File, rel: &str, key: &str) -> ImageResult<File> {
+/// opens it (`euid`: the user of the engine).
+fn open_beneath(dir: &File, rel: &str, key: &str, euid: u32) -> ImageResult<File> {
     let fd = velarx_sys::fs::openat2_retry(
         dir.as_fd(),
         rel,
@@ -2007,10 +2018,7 @@ fn open_beneath(dir: &File, rel: &str, key: &str) -> ImageResult<File> {
     .map_err(|e| ImageError::Layer(format!("the staged file {key}: {e}")))?;
     let file = File::from(fd);
     let meta = file.metadata()?;
-    if !meta.file_type().is_file()
-        || meta.nlink() != 1
-        || meta.uid() != rustix::process::geteuid().as_raw()
-    {
+    if !meta.file_type().is_file() || meta.nlink() != 1 || meta.uid() != euid {
         return Err(ImageError::Layer(format!(
             "the staged file {key} is not a plain file of the staging"
         )));
@@ -3600,6 +3608,7 @@ mod tests {
     /// (which reads it once), and a measure of another digest is refused.
     #[test]
     fn a_staged_file_of_an_fsverity_key_is_accepted_only_by_its_measure() {
+        let euid = || rustix::process::geteuid().as_raw();
         let alg = velarx_types::digest::Algorithm::Sha256;
         let object = |body: &[u8]| velarx_storage::fsverity_digest_of(alg, body);
         let key = Digest::parse_key(&object(b"measured bytes")).unwrap();
@@ -3612,7 +3621,7 @@ mod tests {
         let rel = staged_rel(&key.to_string()).unwrap();
         std::fs::create_dir_all(dir.path().join(&rel).parent().unwrap()).unwrap();
         std::fs::write(dir.path().join(&rel), b"other bytes").unwrap();
-        check_staged(&root, &key.to_string(), false).unwrap();
+        check_staged(&root, &key.to_string(), (false, euid())).unwrap();
         assert!(dir.path().join(&rel).exists());
         // (the mode is the commit's to make: it may enable fs-verity first,
         // which needs write permission)
@@ -3624,10 +3633,16 @@ mod tests {
         // stages: an unsealed file is not what the fetcher says, and loses
         // its name)
         assert!(matches!(
-            check_staged(&root, &key.to_string(), true),
+            check_staged(&root, &key.to_string(), (true, euid())),
             Err(ImageError::Contradicted(_))
         ));
         assert!(!dir.path().join(&rel).exists());
+        // (a file of another user is not what a fetcher of the engine made)
+        std::fs::write(dir.path().join(&rel), b"other bytes").unwrap();
+        assert!(matches!(
+            check_staged(&root, &key.to_string(), (false, euid() + 1)),
+            Err(ImageError::Layer(_))
+        ));
     }
 
     /// A fetcher that does not know the layer any more (it was told, and
