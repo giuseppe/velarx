@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-xchg-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The frames a pull worker may send in one exchange: the budget, the order, the ranges and chunks asked for, when the worker may be reused, what it may ask the daemon to authorize"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on integers and slices, no dependency, no I/O.  The shell
+# that reads the frames and builds the errors is `velarx-registry-lib`
+# (net/pool).
+
+[lib]
+name = "velarx_xchg_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
