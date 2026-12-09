@@ -701,29 +701,15 @@ pub(super) fn item_paths(job: &CopyJob) -> Vec<String> {
 /// `COPY --parents`: the number of components of the source before its
 /// first `/./` (the path is kept from there), none when it has no mark.
 pub(super) fn pivot(source: &str) -> usize {
-    let mut n = 0;
-    for (i, c) in source.split('/').enumerate() {
-        match c {
-            "" => {}
-            "." if i > 0 => return n,
-            "." => {}
-            _ => n += 1,
-        }
-    }
-    0
+    velarx_imgpath_core::pivot(source.as_bytes())
 }
 
 /// A source of COPY as a path of its context, never above it.
 pub(super) fn context_relative(s: &str) -> Result<String, String> {
-    let mut rel = Vec::new();
-    for c in s.split('/') {
-        match c {
-            "" | "." => {}
-            ".." => return Err(format!("`{s}` is outside of the build context")),
-            c => rel.push(c),
-        }
+    match velarx_imgpath_core::context_relative(s.as_bytes()) {
+        Some(rel) => Ok(String::from_utf8_lossy(&rel).into_owned()),
+        None => Err(format!("`{s}` is outside of the build context")),
     }
-    Ok(rel.join("/"))
 }
 
 /// A source of ADD to download.

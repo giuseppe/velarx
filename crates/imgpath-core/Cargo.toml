@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-imgpath-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Paths in the tree of an image a build reads: links followed inside the image and never above its root, the destination of a COPY, and the paths of a COPY source"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions and one small state machine on bytes: no dependency, no
+# I/O.  What the tree holds is asked by the shell (velarx-core,
+# services/build/imagetree), which drives the machine.
+
+[lib]
+name = "velarx_imgpath_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

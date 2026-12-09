@@ -186,9 +186,20 @@ fn parts(path: &str) -> impl Iterator<Item = &str> {
     path.split('/').filter(|c| !c.is_empty() && *c != ".")
 }
 
+/// A name that is one component below a directory: not empty, not `.` or
+/// `..`, no `/` (such a name would reach the directory itself or above it).
+fn plain_name(name: &OsStr) -> io::Result<()> {
+    let b = name.as_encoded_bytes();
+    if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') {
+        return Err(invalid(format!("`{}` is not a name", name.display())));
+    }
+    Ok(())
+}
+
 /// Remove `name` from `dir`, a directory with all it has (nothing is an
 /// error when it is not there).
 pub(super) fn remove_tree(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+    plain_name(name)?;
     match velarx_base::tree::remove_at(dir, name, &velarx_base::tree::Remove::default()) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r,
@@ -368,6 +379,7 @@ impl Dest<'_> {
         name: &OsStr,
         mode: u32,
     ) -> io::Result<(OwnedFd, bool)> {
+        plain_name(name)?;
         let mut created = false;
         match mkdirat(dir, name, Mode::from_raw_mode(mode)) {
             Ok(()) => created = true,
@@ -396,6 +408,9 @@ impl Dest<'_> {
         let mut cur = rustix::io::fcntl_dupfd_cloexec(self.root, 0)?;
         let mut so_far = String::new();
         for c in parts(path) {
+            if c == ".." {
+                return Err(invalid(format!("`..` in the destination `{path}`")));
+            }
             so_far.push('/');
             so_far.push_str(c);
             let (next, created) = self.open_dir(cur.as_fd(), OsStr::new(c), 0o755)?;
@@ -1514,6 +1529,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    #[test]
+    fn test_remove_tree_and_open_dir_refuse_names_that_are_not_below() {
+        let d = tempfile::tempdir().unwrap();
+        let inner = d.path().join("in");
+        std::fs::create_dir_all(inner.join("sub")).unwrap();
+        std::fs::write(d.path().join("keep"), "x").unwrap();
+        let fd = open(&inner);
+        for name in ["..", ".", "", "a/b", "../in"] {
+            let e = remove_tree(fd.as_fd(), OsStr::new(name)).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput, "{name:?}");
+        }
+        assert!(d.path().join("keep").exists() && inner.join("sub").exists());
+        remove_tree(fd.as_fd(), OsStr::new("sub")).unwrap();
+        assert!(!inner.join("sub").exists());
+    }
 
     fn open(p: &Path) -> OwnedFd {
         openat(

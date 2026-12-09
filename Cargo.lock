@@ -4936,6 +4936,7 @@ dependencies = [
  "velarx-db",
  "velarx-fuse",
  "velarx-graph",
+ "velarx-imgpath-core",
  "velarx-lazy-core",
  "velarx-lazy-policy-core",
  "velarx-limit-core",
@@ -5155,6 +5156,10 @@ version = "0.1.0"
 
 [[package]]
 name = "velarx-idmap-core"
+version = "0.1.0"
+
+[[package]]
+name = "velarx-imgpath-core"
 version = "0.1.0"
 
 [[package]]

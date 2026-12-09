@@ -67,6 +67,7 @@ AREAS=(
     "crates/restart-core/:run-lifecycle events-lifecycle run-health"
     "crates/stage-core/:build-parity build-stop run-podman"
     "crates/xchg-core/:images fetcher-* sha512-* many-layers referrers"
+    "crates/imgpath-core/:build-*"
     "crates/ws-core/:cri cri-checkpoint"
     "crates/tarsplit/:images layer-digests sha512-*"
     "crates/tar-core/:images layer-digests sha512-*"
@@ -93,6 +94,7 @@ CALLERS=(
     "crates/restart-core/:velarx-runtime velarx-core"
     "crates/stage-core/:velarx-core"
     "crates/xchg-core/:velarx-registry-lib"
+    "crates/imgpath-core/:velarx-core"
     "crates/lock-core/:velarx-content velarx-core velarx-runtime velarx-nsid velarx-storage"
 )
 # prefixes whose code every file runs: the whole tier

@@ -3,6 +3,7 @@
 //! above its root, globs, and the destination of a COPY.
 
 use super::*;
+use velarx_imgpath_core::{dest, Dest, Last, Step, Walk};
 
 /// The paths of the image `pattern` matches, sorted: its glob components
 /// are matched against the names of the directories, resolved in the image
@@ -47,69 +48,39 @@ pub(super) fn glob_in_tree(tree: &MergedTree, pattern: &str) -> Result<Vec<Strin
 /// The node of a clean absolute path in the image, links followed
 /// (absolute ones from the root of the image, `..` stopping there), and
 /// the path it resolves to; `None` for the node of a path that does not
-/// exist (its missing components are kept as they are).
+/// exist (its missing components are kept as they are).  The walk is
+/// `velarx_imgpath_core::Walk`; this asks the tree what it needs.
 pub(super) fn resolve_in_tree(
     tree: &MergedTree,
     path: &str,
 ) -> Result<(String, Option<usize>), String> {
-    const MAX_LINKS: usize = 40;
-    let mut todo: Vec<String> = path
-        .split('/')
-        .filter(|c| !c.is_empty() && *c != ".")
-        .map(str::to_string)
-        .rev()
-        .collect();
-    // The components so far and their nodes (`None` past a missing one).
-    let mut stack: Vec<(String, Option<usize>)> = Vec::new();
-    let mut links = 0;
-    while let Some(c) = todo.pop() {
-        if c == ".." {
-            stack.pop();
-            continue;
-        }
-        let parent = match stack.last() {
-            None => Some(velarx_fuse::ROOT),
-            Some((_, n)) => *n,
-        };
-        let Some(node) = parent.and_then(|p| tree.lookup(p, &c)) else {
-            stack.push((c, None));
-            continue;
-        };
-        let entry = tree.node(node).map(|n| &n.entry);
-        match entry {
-            Some(e) if e.entry_type == TocEntryType::Symlink => {
-                links += 1;
-                if links > MAX_LINKS {
-                    return Err(format!("too many links to resolve `{path}`"));
+    let mut walk = Walk::new(path.as_bytes(), velarx_fuse::ROOT);
+    loop {
+        match walk.step() {
+            Step::Again => {}
+            Step::Done => break,
+            Step::Look { parent, name } => {
+                let name = std::str::from_utf8(&walk.text()[name.start..name.end]).ok();
+                let node = name.and_then(|name| tree.lookup(parent, name));
+                match node {
+                    None => walk.missing(),
+                    Some(node) => match tree.node(node).map(|n| &n.entry) {
+                        Some(e) if e.entry_type == TocEntryType::Symlink => {
+                            let target = e.link_name.as_deref().unwrap_or_default();
+                            if !walk.link(target.as_bytes()) {
+                                return Err(format!("too many links to resolve `{path}`"));
+                            }
+                        }
+                        _ => walk.found(node),
+                    },
                 }
-                let target = e.link_name.clone().unwrap_or_default();
-                if target.starts_with('/') {
-                    stack.clear();
-                }
-                todo.extend(
-                    target
-                        .split('/')
-                        .filter(|c| !c.is_empty() && *c != ".")
-                        .map(str::to_string)
-                        .rev(),
-                );
             }
-            _ => stack.push((c, Some(node))),
         }
     }
-    let resolved = format!(
-        "/{}",
-        stack
-            .iter()
-            .map(|(c, _)| c.as_str())
-            .collect::<Vec<_>>()
-            .join("/")
-    );
-    let node = match stack.last() {
-        None => Some(velarx_fuse::ROOT),
-        Some((_, n)) => *n,
-    };
-    Ok((resolved, node))
+    Ok((
+        String::from_utf8_lossy(&walk.resolved()).into_owned(),
+        walk.node(),
+    ))
 }
 
 /// Whether `path` is in the image and no directory.
@@ -136,21 +107,23 @@ pub(super) fn resolve_dest(tree: &MergedTree, dst: &str) -> Result<(String, bool
     let (parent, parent_node) =
         resolve_in_tree(tree, if parent.is_empty() { "/" } else { parent })?;
     let literal = velarx_wire::cp::clean_path(&format!("{parent}/{name}"));
-    let Some(node) = parent_node.and_then(|p| tree.lookup(p, name)) else {
-        return Ok((literal, false));
+    let node = parent_node.and_then(|p| tree.lookup(p, name));
+    let last = match node.and_then(|n| tree.node(n)).map(|n| n.entry.entry_type) {
+        None => Last::Missing,
+        Some(TocEntryType::Dir) => Last::Dir,
+        Some(TocEntryType::Symlink) => Last::Link,
+        Some(_) => Last::Other,
     };
-    match tree.node(node).map(|n| n.entry.entry_type) {
-        Some(TocEntryType::Dir) => Ok((literal, true)),
-        Some(TocEntryType::Symlink) => {
-            let (target, target_node) = resolve_in_tree(tree, &literal)?;
-            if is_dir(target_node) {
-                Ok((target, true))
-            } else {
-                Ok((literal, false))
-            }
-        }
-        _ => Ok((literal, false)),
-    }
+    let (target, target_dir) = if matches!(last, Last::Link) {
+        let (target, target_node) = resolve_in_tree(tree, &literal)?;
+        (target, is_dir(target_node))
+    } else {
+        (String::new(), false)
+    };
+    Ok(match dest(last, target_dir) {
+        Dest::Literal { dir } => (literal, dir),
+        Dest::Target => (target, true),
+    })
 }
 
 /// `f` with the files of the image of the layers `tocs`, as a stopped
@@ -286,5 +259,106 @@ mod tests {
         assert!(is_file_in_tree(&t, "/tofile"));
         assert!(!is_file_in_tree(&t, "/app"));
         assert!(!is_file_in_tree(&t, "/missing"));
+    }
+
+    /// Every kind of last component (a directory, a regular file, a link
+    /// to a directory, to a file, to nothing, with an empty target, to a
+    /// link, in a loop, or missing) under several parents, over generated
+    /// trees: a link is followed only to a directory.  The expected value
+    /// is rebuilt with the same steps as `resolve_dest` (the same
+    /// `resolve_in_tree`, `clean_path` and lookup), so this checks the
+    /// choice between the literal path and the target for each kind of
+    /// last component, not an independent answer; the hand-written test
+    /// above has the concrete cases.
+    #[test]
+    fn test_a_destination_follows_a_link_only_to_a_directory() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let targets = [
+            "", "/", "a", "a/b", "/a", "../a", "d.txt", "a/d.txt", "l1", "l2", "none", "..",
+        ];
+        let mut seen = [0; 4];
+        for _ in 0..3000 {
+            let mut entries: Vec<(String, Option<String>)> = vec![
+                ("a".into(), None),
+                ("a/b".into(), None),
+                ("d.txt".into(), None),
+                ("a/d.txt".into(), None),
+                ("l1".into(), Some("l2".into())),
+                ("l2".into(), Some("l1".into())),
+            ];
+            for name in ["x", "a/x", "a/b/x", "y"] {
+                match below(3) {
+                    0 => entries.push((name.into(), None)),
+                    1 => entries.push((format!("{name}.txt"), None)),
+                    _ => entries.push((name.into(), Some(targets[below(targets.len())].into()))),
+                }
+            }
+            let refs: Vec<(&str, Option<&str>)> = entries
+                .iter()
+                .map(|(n, l)| (n.as_str(), l.as_deref()))
+                .collect();
+            let t = tree(&refs);
+            for dst in [
+                "/x",
+                "/x.txt",
+                "/y",
+                "/y.txt",
+                "/a/x",
+                "/a/x.txt",
+                "/a/b/x",
+                "/l1",
+                "/d.txt",
+                "/a",
+                "/a/b",
+                "/a/d.txt",
+                "/none",
+                "/a/none",
+                "/l1/x",
+                "/a/../x",
+                "/a/b/../y",
+            ] {
+                let (parent, name) = dst.rsplit_once('/').unwrap();
+                let Ok((rparent, pnode)) =
+                    resolve_in_tree(&t, if parent.is_empty() { "/" } else { parent })
+                else {
+                    assert!(resolve_dest(&t, dst).is_err(), "{dst}");
+                    continue;
+                };
+                let literal = velarx_wire::cp::clean_path(&format!("{rparent}/{name}"));
+                let node = pnode.and_then(|p| t.lookup(p, name));
+                let kind = node.and_then(|n| t.node(n)).map(|n| n.entry.entry_type);
+                let want = match kind {
+                    Some(TocEntryType::Dir) => (literal.clone(), true),
+                    Some(TocEntryType::Symlink) => match resolve_in_tree(&t, &literal) {
+                        Ok((target, Some(n)))
+                            if t.node(n)
+                                .is_some_and(|n| n.entry.entry_type == TocEntryType::Dir) =>
+                        {
+                            (target, true)
+                        }
+                        Ok(_) => (literal.clone(), false),
+                        Err(_) => {
+                            assert!(resolve_dest(&t, dst).is_err(), "{dst} {entries:?}");
+                            continue;
+                        }
+                    },
+                    _ => (literal.clone(), false),
+                };
+                assert_eq!(resolve_dest(&t, dst).unwrap(), want, "{dst} {entries:?}");
+                seen[match kind {
+                    None => 0,
+                    Some(TocEntryType::Dir) => 1,
+                    Some(TocEntryType::Symlink) => 2,
+                    _ => 3,
+                }] += 1;
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 1000), "{seen:?}");
     }
 }

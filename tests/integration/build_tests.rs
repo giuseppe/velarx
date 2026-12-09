@@ -100,6 +100,40 @@ async fn test_copies_through_the_worker() {
         "content"
     );
 
+    // A destination with a `..` is refused, nothing goes above `out`.
+    let err = worker()
+        .run(
+            job(Source::Context, &[("f", "/app/../../escape", false)]),
+            &out,
+            JobSource::Dir(ctx.clone()),
+            &velarx_core::services::Cancel::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("`..` in the destination"), "{err}");
+    assert!(!d.path().join("escape").exists());
+
+    // Nor a `..` or a `.` as the last name: a file would remove what it names.
+    std::fs::create_dir(out.join("keep")).unwrap();
+    std::fs::write(out.join("keep/inner"), "kept").unwrap();
+    for dst in ["/..", "/app/..", "..", "/."] {
+        let _ = worker()
+            .run(
+                job(Source::Context, &[("f", dst, false)]),
+                &out,
+                JobSource::Dir(ctx.clone()),
+                &velarx_core::services::Cancel::default(),
+            )
+            .await;
+        assert_eq!(
+            std::fs::read_to_string(out.join("keep/inner")).unwrap(),
+            "kept",
+            "{dst}"
+        );
+        assert!(out.join("app/f").exists(), "{dst}");
+        assert!(outside.join("secret").exists(), "{dst}");
+    }
+
     // A link out of the context leads nowhere, `..` neither.
     let err = worker()
         .run(
