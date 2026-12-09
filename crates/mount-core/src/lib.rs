@@ -28,6 +28,8 @@
 //! (tools/verify): `while i < n && ok`, no `loop`, no return or `?` in a
 //! loop, no closure, no iterator.
 
+pub mod driver;
+
 /// A layer of the answer of a driver: what the engine reads of it.
 #[derive(Debug, Clone)]
 pub struct Layer {

@@ -99,6 +99,7 @@ CALLERS=(
     "crates/stage-core/:velarx-core"
     "crates/xchg-core/:velarx-registry-lib"
     "crates/imgpath-core/:velarx-core"
+    "crates/mount-core/:velarx-core"
     "crates/lock-core/:velarx-content velarx-core velarx-runtime velarx-nsid velarx-storage"
 )
 # prefixes whose code every file runs: the whole tier

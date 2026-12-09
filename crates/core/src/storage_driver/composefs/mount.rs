@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The mount of the layers of an image: by the kernel, or by the image server.
 
-use crate::storage_driver::composefs::plan::{Enforced, LayerFiles, Layout, Prepared};
+use crate::storage_driver::composefs::plan::{fsverity_of, Enforced, LayerFiles, Layout, Prepared};
 use crate::storage_driver::composefs::{
     missing_image, no_open_files, ComposefsDriver, ImageServer, NAME,
 };
@@ -17,7 +17,7 @@ use velarx_db::{LayerKey, LayerRecord};
 use velarx_fuse::composefs::{self as cfs};
 use velarx_fuse::erofs_tree::Stubs;
 use velarx_graph::objects::open_dir;
-use velarx_storage::VerityMode;
+use velarx_mount_core::driver::{self, Held, HeldRefusal};
 
 /// The descriptors the image server of an image that is being pulled is
 /// passed after the directories of the objects.
@@ -90,35 +90,36 @@ impl ComposefsDriver {
     /// answer is an error with its reason.
     pub(super) fn mount(&self, req: &MountRequest<'_>) -> DriverResult<Root> {
         let prepared = self.mount_plan(req, true)?;
-        let lists = match req.verity {
-            // (the engine enforces the digests where the store says so: a
-            // start that does not would mount images measured against
-            // nothing of the manifest)
-            VerityAsk::Off if self.options.digests == ComposefsDigests::Require => {
-                return Err(DriverError::of(
+        let given = match req.verity {
+            VerityAsk::Off => 0,
+            VerityAsk::Enforce { accepted } => accepted.len(),
+        };
+        let digests_require = self.options.digests == ComposefsDigests::Require;
+        let kind = driver::held(req.verity.enforced(), digests_require, given, req.layers.len())
+            .map_err(|why| match why {
+                // (the engine enforces the digests where the store says so: a
+                // start that does not would mount images measured against
+                // nothing of the manifest)
+                HeldRefusal::NotGiven => DriverError::of(
                     NAME,
                     DriverErrorKind::DigestEnforced,
                     format!(
                         "image {}: [storage] composefs_digests is \"require\" and the start gave no digests of the manifest to measure its layers against",
                         req.image.id
                     ),
-                ))
-            }
-            VerityAsk::Off => None,
-            VerityAsk::Enforce { accepted } if accepted.len() == req.layers.len() => {
-                Some(accepted)
-            }
-            VerityAsk::Enforce { accepted } => {
-                return Err(DriverError::storage(
+                ),
+                HeldRefusal::Count => DriverError::storage(
                     NAME,
                     format!(
-                        "image {}: {} lists of digests for its {} layers",
+                        "image {}: {given} lists of digests for its {} layers",
                         req.image.id,
-                        accepted.len(),
                         req.layers.len()
                     ),
-                ))
-            }
+                ),
+            })?;
+        let lists = match (kind, req.verity) {
+            (Held::OnePerLayer, VerityAsk::Enforce { accepted }) => Some(accepted),
+            _ => None,
         };
         // (the descriptors of the layers: the limit is raised before the first
         // is opened, or the mount is refused with nothing opened)
@@ -183,7 +184,8 @@ impl ComposefsDriver {
                     )
                 })?,
         };
-        lowers.measured = lists.map(|_| digests.into_iter().rev().flatten().collect());
+        lowers.measured =
+            driver::measures(kind).then(|| digests.into_iter().rev().flatten().collect());
         Ok(Root::Lowers(lowers))
     }
 
@@ -204,15 +206,16 @@ impl ComposefsDriver {
         record: &LayerRecord,
         enforced: Option<Enforced<'_>>,
     ) -> DriverResult<(std::fs::File, Option<String>)> {
+        let fsverity = fsverity_of(self.fsverity);
         let recorded;
         let (accepted, strict) = match &enforced {
-            Some(e) => (e.accepted, true),
+            Some(e) => (e.accepted, driver::strict(Held::OnePerLayer, fsverity)),
             None => {
                 recorded = [record
                     .erofs
                     .clone()
                     .ok_or_else(|| missing_image(image_id, &record.key, "is not recorded"))?];
-                (&recorded[..], self.fsverity == VerityMode::Require)
+                (&recorded[..], driver::strict(Held::Recorded, fsverity))
             }
         };
         // (no descriptor or memory left is not the image's fault: the layer

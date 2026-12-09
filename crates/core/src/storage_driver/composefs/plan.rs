@@ -2,9 +2,10 @@
 //! What a mount is made of: the images of the layers, the objects and the owners, and
 //! whether the driver mounts it (`mount_plan`).
 //!
-//! The pure functions of the plan, which read nothing of the host, are `image_owners`,
-//! `overlay_verity` and `no_verity_refusal`.  `layer_images` and `mount_plan` look at the
-//! files of the images, and `unmeasurable` opens the first one.
+//! The decisions of the plan are `velarx_mount_core::driver`'s; the pure functions here, which
+//! read nothing of the host, are `image_owners`, `fsverity_of`, `verity_word` and
+//! `no_verity_refusal`.  `layer_images` and
+//! `mount_plan` look at the files of the images, and `unmeasurable` opens the first one.
 
 use crate::storage_driver::composefs::{missing_image, no_open_files, ComposefsDriver, NAME};
 use crate::storage_driver::{
@@ -15,7 +16,26 @@ use tracing::debug;
 use velarx_config::ComposefsDigests;
 use velarx_db::LayerRecord;
 use velarx_fuse::composefs::{self as cfs};
+use velarx_mount_core::driver::{self, Fsverity, OverlayVerity, Refusal};
 use velarx_storage::VerityMode;
+
+/// What the store does with fs-verity, as the plan reads it.
+pub(super) fn fsverity_of(mode: VerityMode) -> Fsverity {
+    match mode {
+        VerityMode::Off => Fsverity::Off,
+        VerityMode::On => Fsverity::On,
+        VerityMode::Require => Fsverity::Require,
+    }
+}
+
+/// The `verity=` option of the overlay, as the mount says it.
+fn verity_word(verity: OverlayVerity) -> &'static str {
+    match verity {
+        OverlayVerity::Off => "off",
+        OverlayVerity::On => "on",
+        OverlayVerity::Require => "require",
+    }
+}
 
 /// The files of a layer image, as `layer_images` finds them: the image and its
 /// index.
@@ -94,25 +114,6 @@ pub(super) struct Prepared {
 
 /// The files the EROFS images of the layers of the store hold themselves
 /// (`layers.inline`): where each is, found by its digest.
-/// The `verity=` of the overlay: what the store requires, else what its file
-/// system has (`store`), never what an image of a layer happens to have.  The
-/// overlay checks the fs-verity digests of the files where the store has
-/// fs-verity, as the images of its layers and its objects then have it (on a
-/// file system without it, every digest would be one that the file lacks).
-pub(super) fn overlay_verity(
-    mode: VerityMode,
-    enforce: bool,
-    store: impl FnOnce() -> bool,
-) -> &'static str {
-    match mode {
-        _ if enforce => "require",
-        VerityMode::Require => "require",
-        VerityMode::Off => "off",
-        VerityMode::On if store() => "on",
-        VerityMode::On => "off",
-    }
-}
-
 /// Why enforced digests refuse an image whose `first` layer image has no
 /// fs-verity: the store named is the one that holds that image
 /// (`<store>/composefs/layer-*.erofs`), which may be an additional store
@@ -177,47 +178,75 @@ impl ComposefsDriver {
             verity,
             ..
         } = req;
-        let (image, layers, mapping, enforce) = (*image, *layers, *mapping, verity.enforced());
+        let (image, layers) = (*image, *layers);
         let files = self.layer_images(&image.id, layers)?;
         let has_verity = files
             .first()
             .is_some_and(|(image, _)| velarx_fuse::view::layer_image_has_verity(image));
         let first_image = files.first().map(|(image, _)| image.clone());
-        let enforce = enforce || self.options.digests == ComposefsDigests::Require;
-        let verity = overlay_verity(self.fsverity, enforce, || self.store_has_verity()).to_string();
+        let asked = verity.enforced();
+        let digests_require = self.options.digests == ComposefsDigests::Require;
+        let fsverity = fsverity_of(self.fsverity);
         let complete = !image.is_lazy;
-        // (the kernel cannot check the files an image lacks, and nothing
-        // else would: the files of a lazy image come as the container reads
-        // them.  The engine refuses it first, with the reason it enforces
-        // (the node's `require` or `--security-opt verity=enforce`), at the
-        // create and at the start; this is the driver's own word at a start,
-        // for a caller that did not)
-        if at_start && enforce && !complete {
-            return Err(DriverError::of(
-                NAME,
-                DriverErrorKind::DigestEnforced,
-                format!(
-                    "image {}: the digests are enforced and the image is not all in the store (a lazy pull): the overlay cannot check the files it lacks; let it be fetched whole first",
-                    image.id
-                ),
-            ));
-        }
-        if !complete {
-            // (the profile a container of the image records is saved next to
-            // the records of the store: the directory is there before the
-            // first layer is committed)
-            if let Some(dir) = cfs::profile_path(self.store.root(), &image.id).parent() {
-                std::fs::create_dir_all(dir).map_err(|e| DriverError::io(NAME, e))?;
-            }
-        }
         let objects = self.objects_dirs();
         // (the data-only layers: the objects of the stores, and the files
         // fetched for each layer of a lazy image; the pull refused more)
         let limit = Self::capabilities_of()
             .max_image_layers(objects.len(), !complete)
             .unwrap_or(usize::MAX);
-        if layers.len() > limit {
-            return Err(DriverError::storage(
+        // The owners of the files must be shown: the mapping of the container's
+        // user namespace, or else the ids the engine has, covers every owner
+        // of the image or the image does not start (squashed owners are shown
+        // as the root of the container).  The driver says so itself, at the
+        // create of the container and at each start, whoever would mount it.
+        let owners = image_owners(layers);
+        let owners_why = req
+            .mapping
+            .or(req.translate)
+            .and_then(|t| t.unmapped_owners_error(&owners));
+        // (the probes are made only where the plan reads them; the image is
+        // opened only when the plan would refuse for want of fs-verity, as
+        // the answer then depends on it)
+        let mut ask = driver::Ask {
+            at_start,
+            asked,
+            digests_require,
+            complete,
+            layers: layers.len(),
+            limit,
+            native_ok: self.options.enabled.is_ok() && self.options.kernel_mount.is_ok(),
+            mapping: mapping.is_some(),
+            squash: mapping.is_some_and(|t| t.squash),
+            owners_unmapped: owners_why.is_some(),
+            has_verity,
+            unmeasurable: true,
+            fsverity,
+            store_has_verity: driver::reads_store(asked, digests_require, fsverity)
+                && self.store_has_verity(),
+        };
+        let mut answer = driver::plan(&ask);
+        if answer == Err(Refusal::NoVerity)
+            && driver::reads_unmeasurable(at_start, asked, digests_require, has_verity)
+        {
+            ask.unmeasurable = Self::unmeasurable(first_image.as_deref());
+            answer = driver::plan(&ask);
+        }
+        let planned = answer.map_err(|why| match why {
+            // (the kernel cannot check the files an image lacks, and nothing
+            // else would: the files of a lazy image come as the container
+            // reads them.  The engine refuses it first, with the reason it
+            // enforces (the node's `require` or `--security-opt
+            // verity=enforce`), at the create and at the start; this is the
+            // driver's own word at a start, for a caller that did not)
+            Refusal::Lazy => DriverError::of(
+                NAME,
+                DriverErrorKind::DigestEnforced,
+                format!(
+                    "image {}: the digests are enforced and the image is not all in the store (a lazy pull): the overlay cannot check the files it lacks; let it be fetched whole first",
+                    image.id
+                ),
+            ),
+            Refusal::TooManyLayers => DriverError::storage(
                 NAME,
                 format!(
                     "image {}: its {} layers are more than the {limit} the overlay of a container takes with the data-only layers of the {} stores{}",
@@ -226,9 +255,34 @@ impl ComposefsDriver {
                     objects.len(),
                     if complete { "" } else { " and of the files fetched for each layer of an image that is not all in the store" },
                 ),
-            ));
+            ),
+            Refusal::OwnersUnmapped => {
+                DriverError::storage(NAME, owners_why.unwrap_or_default())
+            }
+            // (a start measures every image strictly (`mount`) and says what
+            // is wrong with an image that has none, when the file system
+            // takes fs-verity; the create is refused here, with the store
+            // named)
+            Refusal::NoVerity => DriverError::of(
+                NAME,
+                DriverErrorKind::DigestEnforced,
+                no_verity_refusal(first_image.as_deref(), self.store.root()),
+            ),
+        })?;
+        if !complete {
+            // (the profile a container of the image records is saved next to
+            // the records of the store: the directory is there before the
+            // first layer is committed)
+            if let Some(dir) = cfs::profile_path(self.store.root(), &image.id).parent() {
+                std::fs::create_dir_all(dir).map_err(|e| DriverError::io(NAME, e))?;
+            }
         }
-        let native_ok = self.options.enabled.is_ok() && self.options.kernel_mount.is_ok();
+        if mapping.is_some() && !planned.kernel && ask.native_ok && complete {
+            debug!(
+                "Image {}: FUSE root file system: unmapped owners are squashed",
+                image.id
+            );
+        }
         let m = Layout {
             layers: layers
                 .iter()
@@ -241,56 +295,18 @@ impl ComposefsDriver {
                 .collect(),
             image_id: image.id.clone(),
             profile: cfs::profile_path(self.store.root(), &image.id),
-            owners: image_owners(layers),
+            owners,
             complete,
             objects: objects[0].clone(),
             more_objects: objects[1..].to_vec(),
             staging: (!complete).then(|| self.staging_dir.clone()),
-            verity,
+            verity: verity_word(planned.verity).to_string(),
         };
-        let mut prepared = Prepared {
+        Ok(Prepared {
             m,
-            kernel: native_ok && complete,
-            idmapped: false,
-        };
-        // The owners of the files must be shown: the mapping of the container's
-        // user namespace, or else the ids the engine has, covers every owner
-        // of the image or the image does not start (squashed owners are shown
-        // as the root of the container).  The driver says so itself, at the
-        // create of the container and at each start, whoever would mount it.
-        if let Some(why) = req
-            .mapping
-            .or(req.translate)
-            .and_then(|t| t.unmapped_owners_error(&prepared.m.owners))
-        {
-            return Err(DriverError::storage(NAME, why));
-        }
-        // a container with a user namespace: its mapping on idmapped
-        // mounts of the layers, which map every owner of the image
-        // (FUSE translates those, and squashes what is not mapped)
-        if let (Some(t), true) = (mapping, prepared.kernel) {
-            if t.squash {
-                debug!(
-                    "Image {}: FUSE root file system: unmapped owners are squashed",
-                    image.id
-                );
-                prepared.kernel = false;
-            } else {
-                prepared.idmapped = true;
-            }
-        }
-        // Enforced digests need a store with fs-verity.  A start measures
-        // every image strictly (`mount`) and says what is wrong with an image
-        // that has none, when the file system takes fs-verity.  The create is
-        // refused here, with the store named.
-        if enforce && !has_verity && !(at_start && !Self::unmeasurable(first_image.as_deref())) {
-            return Err(DriverError::of(
-                NAME,
-                DriverErrorKind::DigestEnforced,
-                no_verity_refusal(first_image.as_deref(), self.store.root()),
-            ));
-        }
-        Ok(prepared)
+            kernel: planned.kernel,
+            idmapped: planned.idmapped,
+        })
     }
 
     /// Whether the file system of the first image takes no
@@ -371,8 +387,8 @@ mod tests {
     use std::path::Path;
     use velarx_db::{LayerKey, LayerRecord};
     use velarx_fuse::composefs::{self as cfs};
+    use velarx_storage::Toc;
     use velarx_storage::TocEntryType;
-    use velarx_storage::{Toc, VerityMode};
     use velarx_types::ImageError;
 
     #[test]
@@ -385,16 +401,12 @@ mod tests {
         assert!(why.contains("its store, /var/lib/velarx,"), "{why}");
     }
 
-    /// The `verity=` of the overlay is the store's: what it requires, else
-    /// whether its file system has fs-verity, asked only then.
+    /// The words of the `verity=` option are the kernel's.
     #[test]
-    fn the_verity_of_the_overlay_is_the_stores() {
-        let never = || -> bool { panic!("the store is not asked") };
-        assert_eq!(overlay_verity(VerityMode::Off, true, never), "require");
-        assert_eq!(overlay_verity(VerityMode::Require, false, never), "require");
-        assert_eq!(overlay_verity(VerityMode::Off, false, never), "off");
-        assert_eq!(overlay_verity(VerityMode::On, false, || true), "on");
-        assert_eq!(overlay_verity(VerityMode::On, false, || false), "off");
+    fn the_verity_of_the_overlay_is_said_as_the_kernel_reads_it() {
+        assert_eq!(verity_word(OverlayVerity::Off), "off");
+        assert_eq!(verity_word(OverlayVerity::On), "on");
+        assert_eq!(verity_word(OverlayVerity::Require), "require");
     }
 
     /// An image of a layer that is not recorded, or not there, is said with
