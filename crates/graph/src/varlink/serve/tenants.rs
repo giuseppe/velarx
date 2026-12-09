@@ -651,6 +651,32 @@ mod tests {
         }
     }
 
+    /// What the claims of tools/verify/reconcile-core ask of the lists: every
+    /// list of a tenant that is loaded is a set, in the order of `compare`,
+    /// whatever order and repeats the files and the callers had.
+    #[test]
+    fn the_lists_of_a_tenant_are_sets_whatever_was_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenants = open(dir.path());
+        tenants.claim("a", 1000).unwrap();
+        let at = tenants.tenant_dir("a");
+        let messy: &[u8] = b"Fb\nFa\n\nF\xff\nFab\nFa\nF\n\nF\x80z\nFb\n";
+        std::fs::write(at.join("keep"), messy).unwrap();
+        std::fs::write(at.join("live"), messy).unwrap();
+        let ask: Vec<Key> = [&b"Fz"[..], b"Fa", b"F\xfe", b"Fz", b"F"]
+            .iter()
+            .map(|k| k.to_vec())
+            .collect();
+        tenants.journal("a", &ask).unwrap();
+        tenants.journal("a", &ask[..2]).unwrap();
+        let a = tenants.load("a").unwrap();
+        for list in [&a.keep, &a.live, &a.journal] {
+            assert!(velarx_reconcile_core::is_set(list), "{list:?}");
+        }
+        assert_eq!(a.keep.len(), 6);
+        assert_eq!(a.journal.len(), 4);
+    }
+
     #[test]
     fn what_a_tenant_declared_and_put_is_what_it_retains() {
         let dir = tempfile::tempdir().unwrap();

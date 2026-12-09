@@ -303,6 +303,14 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_of_names_are_a_set_whatever_the_order_and_repeats() {
+        let names = ["b", "a", "ab", "b", "\u{ff}", "a", "B"];
+        let keys = keys_of(FILE, names.into_iter()).unwrap();
+        assert!(core::is_set(&keys));
+        assert_eq!(keys.len(), 5);
+    }
+
+    #[test]
     fn a_name_with_a_line_end_is_no_key_of_a_collection() {
         let keep = Keep {
             images: vec!["a\nb".into()],
