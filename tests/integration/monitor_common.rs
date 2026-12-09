@@ -628,11 +628,14 @@ impl Fixture {
         });
         let events = self.dir.path().join("events/events.log");
         std::fs::create_dir_all(events.parent().unwrap()).unwrap();
-        let mon = self.dir.path().join("mon");
+        // (the engine's start takes the lock of the container's start before
+        // the monitor runs: the file is there, the record thread locks it)
+        let start_lock = self.dir.path().join("mon").join(format!("{id}.lock"));
+        drop(velarx_runtime::settle::lock::exclusive(&start_lock).unwrap());
         self.config.settle = Some(SettlePlan {
             id: id.clone(),
             db: db.clone(),
-            start_lock: mon.join(format!("{id}.lock")),
+            start_lock,
             storage_lock: self.dir.path().join("storage.lock"),
             events: velarx_wire::events::log::EventLog::File {
                 path: events.clone(),
