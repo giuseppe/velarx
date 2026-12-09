@@ -660,10 +660,9 @@ fn record_container_exit_announcing_in(
     let Some(current) = current else {
         return Ok(false);
     };
-    if let (Some(exit_run), Some(run)) = (exit_run, current.as_deref().and_then(time)) {
-        if exit_run < run {
-            return Ok(false);
-        }
+    // (a late exit of an older run must not stop the new one)
+    if velarx_health_core::exit_is_stale(exit_run, current.as_deref().and_then(time)) {
+        return Ok(false);
     }
     let n = tx.execute(
         "UPDATE containers SET state = 'stopped', pid = NULL, finished_at = ?2,

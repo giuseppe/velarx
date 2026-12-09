@@ -5042,6 +5042,7 @@ dependencies = [
  "tracing",
  "velarx-base",
  "velarx-config",
+ "velarx-health-core",
  "velarx-net-addr-core",
  "velarx-reconcile-core",
  "velarx-storage",
@@ -5148,6 +5149,10 @@ dependencies = [
 
 [[package]]
 name = "velarx-group-core"
+version = "0.1.0"
+
+[[package]]
+name = "velarx-health-core"
 version = "0.1.0"
 
 [[package]]
@@ -5882,6 +5887,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "velarx-base",
+ "velarx-health-core",
  "velarx-net-addr-core",
  "velarx-overlay-core",
  "velarx-path",

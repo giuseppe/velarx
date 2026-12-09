@@ -2702,7 +2702,6 @@ mod tests {
         );
         assert!(hc.interval_disabled);
         assert_eq!(hc.interval(), None);
-        assert_eq!(hc.failures_allowed(), 1);
         assert_eq!(hc.timeout(), None);
         assert_eq!((hc.interval_ns, hc.timeout_ns, hc.retries), (0, 0, 0));
         let hc = t(serde_json::json!({"Test": ["CMD-SHELL", "true"]}), false);
@@ -2712,7 +2711,7 @@ mod tests {
             false,
         );
         assert_eq!(hc.interval(), Some(std::time::Duration::from_secs(5)));
-        assert_eq!(hc.failures_allowed(), 2);
+        assert_eq!(hc.retries, 2);
         // libpod, no command: 0 inherits, a negative interval disables
         let hc = t(serde_json::json!({"Test": [], "Interval": -1}), false);
         assert!(hc.interval_disabled && hc.test.is_empty());
@@ -2730,7 +2729,7 @@ mod tests {
         assert!(!hc.interval_disabled);
         assert_eq!(hc.interval(), Some(std::time::Duration::from_secs(30)));
         assert_eq!(hc.timeout(), Some(std::time::Duration::from_secs(30)));
-        assert_eq!(hc.failures_allowed(), 3);
+        assert_eq!(hc.retries, 3);
         let hc = t(
             serde_json::json!({"Test": ["CMD-SHELL", "true"], "Interval": -1}),
             true,

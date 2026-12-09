@@ -20,6 +20,7 @@ doctest = false
 [dependencies]
 velarx-base = { path = "../base" }
 velarx-path = { path = "../path" }
+velarx-health-core = { path = "../health-core" }
 velarx-sys = { path = "../sys" }
 velarx-registry = { path = "../registry" }
 velarx-overlay-core = { path = "../overlay-core" }

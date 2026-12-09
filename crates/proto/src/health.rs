@@ -217,11 +217,6 @@ impl Healthcheck {
         (self.timeout_ns != 0).then(|| Duration::from_nanos(self.timeout_ns))
     }
 
-    /// Failures before the container is unhealthy (at least one).
-    pub fn failures_allowed(&self) -> u32 {
-        self.retries.max(1)
-    }
-
     /// The check of an image with podman's defaults for the times it does
     /// not give (specgen's applyHealthCheckOverrides): a check a container
     /// takes from its image has 30 s for an interval or timeout of 0 and 3
@@ -409,7 +404,6 @@ mod tests {
         let h = Healthcheck::default();
         assert_eq!(h.interval(), Some(Duration::from_secs(30)));
         assert_eq!(h.timeout(), None);
-        assert_eq!(h.failures_allowed(), 1);
         // an image's: podman's defaults
         let h = Healthcheck::default().completed();
         assert_eq!(
@@ -437,7 +431,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(h.interval(), None);
-        assert_eq!(h.failures_allowed(), 7);
         assert_eq!(h.log_count(), 0);
         assert_eq!(h.log_dir(), Some(Path::new("/var/log/h")));
         for local in ["", "local", "events_logger"] {

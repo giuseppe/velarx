@@ -27,6 +27,7 @@ velarx-sys = { path = "../sys", features = ["tokio"] }
 velarx-base = { path = "../base" }
 velarx-net-addr-core = { path = "../net-addr-core" }
 velarx-reconcile-core = { path = "../reconcile-core" }
+velarx-health-core = { path = "../health-core" }
 velarx-types = { path = "../types" }
 velarx-storage = { path = "../storage" }
 velarx-config = { path = "../config", features = ["engine"] }

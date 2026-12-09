@@ -2,13 +2,33 @@
 //! Health checks: a command run in the container at an interval, and what
 //! is made of its results.
 
+use velarx_health_core::{Next, Rules, State, Status};
 use velarx_proto::health::Healthcheck;
 
 use super::proto::{Health, HealthResult, HealthStatus};
 
-/// Results kept when the count is not limited (`--health-max-log-count 0`):
-/// a bound all the same, for the memory of the monitor.
-const UNLIMITED_ENTRIES: usize = 10_000;
+/// A time of the clock for the decisions: one before the epoch is the epoch.
+fn ns(t: i64) -> u64 {
+    u64::try_from(t).unwrap_or(0)
+}
+
+fn status_of(s: HealthStatus) -> Status {
+    match s {
+        HealthStatus::Starting => Status::Starting,
+        HealthStatus::Healthy => Status::Healthy,
+        HealthStatus::Unhealthy => Status::Unhealthy,
+        HealthStatus::Stopped => Status::Stopped,
+    }
+}
+
+fn health_status(s: Status) -> HealthStatus {
+    match s {
+        Status::Starting => HealthStatus::Starting,
+        Status::Healthy => HealthStatus::Healthy,
+        Status::Unhealthy => HealthStatus::Unhealthy,
+        Status::Stopped => HealthStatus::Stopped,
+    }
+}
 
 /// What a result of the startup check leads to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,24 +84,25 @@ impl Tracker {
             self.startup = None;
             return StartupOutcome::Passed;
         };
-        let (mut ok, mut failed) = self.startup.unwrap_or((0, 0));
-        if result.exit_code == 0 {
-            ok += 1;
-        } else {
-            failed += 1;
-        }
+        let (ok, failed) = self.startup.unwrap_or((0, 0));
+        let step = velarx_health_core::startup(
+            ok,
+            failed,
+            startup.successes,
+            startup.retries,
+            result.exit_code == 0,
+        );
         self.keep(cfg, result);
-        if ok >= startup.successes.max(1) {
-            self.startup = None;
-            return StartupOutcome::Passed;
+        // (a pass ends the startup check, a restart begins it again)
+        self.startup = match step.next {
+            Next::Passed => None,
+            Next::Again | Next::Restart => Some((step.passes, step.failures)),
+        };
+        match step.next {
+            Next::Again => StartupOutcome::Again,
+            Next::Passed => StartupOutcome::Passed,
+            Next::Restart => StartupOutcome::Restart,
         }
-        self.startup = Some((ok, failed));
-        if startup.retries > 0 && failed >= startup.retries {
-            // A new run starts with the startup check again.
-            self.startup = Some((0, 0));
-            return StartupOutcome::Restart;
-        }
-        StartupOutcome::Again
     }
 
     /// Keep a result in the log, within its limits.
@@ -91,11 +112,8 @@ impl Tracker {
             result.output = result.output.chars().take(size).collect();
         }
         self.health.log.push(result);
-        let count = match cfg.log_count() {
-            0 => UNLIMITED_ENTRIES,
-            n => (n as usize).min(UNLIMITED_ENTRIES),
-        };
-        let extra = self.health.log.len().saturating_sub(count);
+        let kept = velarx_health_core::kept_results(cfg.log_count());
+        let extra = velarx_health_core::excess_results(self.health.log.len(), kept);
         self.health.log.drain(..extra);
     }
 
@@ -112,24 +130,21 @@ impl Tracker {
     /// Take a result; whether the status changed.
     pub fn record(&mut self, cfg: &Healthcheck, result: HealthResult) -> bool {
         let before = self.health.status;
-        if result.exit_code == 0 {
-            self.health.status = HealthStatus::Healthy;
-            self.health.failing_streak = 0;
-        } else {
-            // Failures in the start period do not count, unless the
-            // container was healthy already.
-            let in_start_period = cfg.start_period_ns > 0
-                && result.end_ns
-                    < self
-                        .started_ns
-                        .saturating_add(i64::try_from(cfg.start_period_ns).unwrap_or(i64::MAX));
-            if !in_start_period || before == HealthStatus::Healthy {
-                self.health.failing_streak += 1;
-            }
-            if self.health.failing_streak >= i64::from(cfg.failures_allowed()) {
-                self.health.status = HealthStatus::Unhealthy;
-            }
-        }
+        let state = velarx_health_core::judge(
+            State {
+                status: status_of(before),
+                streak: ns(self.health.failing_streak),
+            },
+            Rules {
+                retries: cfg.retries,
+                start_period_ns: cfg.start_period_ns,
+                started_ns: ns(self.started_ns),
+            },
+            result.exit_code == 0,
+            ns(result.end_ns),
+        );
+        self.health.status = health_status(state.status);
+        self.health.failing_streak = i64::try_from(state.streak).unwrap_or(i64::MAX);
         self.keep(cfg, result);
         before != self.health.status
     }
