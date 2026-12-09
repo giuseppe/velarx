@@ -568,9 +568,11 @@ fn record_thread(plan: &SettlePlan, rx: &mpsc::Receiver<RecordJob>) {
             continue;
         };
         // (under the lock of the container's start, as the exit: what a start
-        // or a removal of the engine writes is not interleaved)
-        let _lock = match settle::lock::exclusive(&plan.start_lock) {
-            Ok(l) => l,
+        // or a removal of the engine writes is not interleaved; no file of the
+        // lock is a container removed, which has nothing to record)
+        let _lock = match settle::lock::exclusive_existing(&plan.start_lock) {
+            Ok(Some(l)) => l,
+            Ok(None) => continue,
             Err(e) => {
                 super::server::diag(&format!("cannot lock the container: {e}"));
                 continue;
@@ -664,7 +666,7 @@ fn exit_job(
     };
     // What a start writes comes first: under the lock of the container's
     // start, as the engine's.
-    let _lock = match settle::lock::exclusive(&plan.start_lock) {
+    let lock = match settle::lock::exclusive(&plan.start_lock) {
         Ok(l) => l,
         Err(e) => return failed("cannot lock the container", &e),
     };
@@ -677,6 +679,13 @@ fn exit_job(
         Ok(x) => x,
         Err(e) => return failed("the exit is not settled", &e),
     };
+    if !exiting.known() {
+        if let Err(e) = settle::lock::remove_held(&plan.start_lock, &lock) {
+            super::server::diag(&format!(
+                "cannot remove the lock of a container that is gone: {e}"
+            ));
+        }
+    }
     // (what a confined thread may not do is done: the mounts, the pool's
     // bind mount, the CNI plugins)
     if let Err(e) = confine::exit_thread(&releasing_of(plan)) {
@@ -754,7 +763,7 @@ fn remove_job(
         Ok(s) => s,
         Err(e) => return failed(format!("cannot open the store: {e}")),
     };
-    let _lock = match settle::lock::exclusive(&plan.start_lock) {
+    let lock = match settle::lock::exclusive(&plan.start_lock) {
         Ok(l) => l,
         Err(e) => return failed(format!("cannot lock the container: {e}")),
     };
@@ -767,11 +776,18 @@ fn remove_job(
             }
             settle::remove::finish(&store, plan, *prepared, code)
         }
-        Ok(settle::remove::Prepare::Gone) => settle::remove::Removal {
-            removed: true,
-            failure: None,
-            image: None,
-        },
+        Ok(settle::remove::Prepare::Gone) => {
+            if let Err(e) = settle::lock::remove_held(&plan.start_lock, &lock) {
+                super::server::diag(&format!(
+                    "cannot remove the lock of a container that is gone: {e}"
+                ));
+            }
+            settle::remove::Removal {
+                removed: true,
+                failure: None,
+                image: None,
+            }
+        }
         Ok(settle::remove::Prepare::Kept) => settle::remove::Removal {
             removed: false,
             failure: None,

@@ -10,7 +10,7 @@
 //! tenants/<tenant>/owner      the uid that claimed the tenant
 //! tenants/<tenant>/claimed    when it last claimed, in seconds
 //! tenants/<tenant>/generation how many syncs made its layers durable
-//! tenants/<tenant>/lock       flock: one change of its generation at a time
+//! tenants/<tenant>/lock       flock: one sync of its journal at a time
 //! tenants/<tenant>/keep       what its last collection kept, a key a line
 //! tenants/<tenant>/live       what its last sweep named, a key a line
 //! tenants/<tenant>/put-ID     what a put took, before it linked anything
@@ -348,6 +348,15 @@ impl Tenants {
     /// too; its generation.
     pub(super) fn sync_journal(&self, tenant: &str) -> io::Result<u64> {
         let dir = self.tenant_dir(tenant);
+        // (one sync of a tenant at a time: two pulls of an engine end
+        // together, and each would rename the files the other listed)
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("lock"))?;
+        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
         let mut dirty = false;
         for file in self.journal_files(tenant)? {
             let name = file.file_name().unwrap_or_default().to_string_lossy();
@@ -362,13 +371,6 @@ impl Tenants {
             return self.generation(tenant);
         }
         sync_dir(&dir)?;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(dir.join("lock"))?;
-        velarx_sys::flock::flock_retrying(&lock, rustix::fs::FlockOperation::LockExclusive)?;
         let generation = self.generation(tenant)? + 1;
         write_state(&dir.join("generation"), generation.to_string().as_bytes())?;
         Ok(generation)
@@ -570,6 +572,29 @@ mod tests {
         tenants.claim("a", 1).unwrap();
         std::fs::write(ok.path().join("tenants/a/owner"), "someone").unwrap();
         assert!(matches!(tenants.claim("a", 1), Err(Refusal::Io(_))));
+    }
+
+    /// Two syncs of a tenant at the same time (two pulls of an engine that
+    /// end together): neither fails on a file the other made durable, and
+    /// both give the generation after it.
+    #[test]
+    fn two_syncs_of_a_tenant_at_once_both_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenants = open(dir.path());
+        tenants.claim("a", 1).unwrap();
+        for n in 0..64 {
+            tenants.journal("a", &keys(&[&n.to_string()])).unwrap();
+        }
+        let start = std::sync::Barrier::new(2);
+        let sync = || {
+            start.wait();
+            tenants.sync_journal("a")
+        };
+        let (one, two) = std::thread::scope(|s| {
+            let (one, two) = (s.spawn(sync), s.spawn(sync));
+            (one.join().unwrap(), two.join().unwrap())
+        });
+        assert_eq!((one.unwrap(), two.unwrap()), (1, 1));
     }
 
     #[test]

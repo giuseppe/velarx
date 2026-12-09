@@ -32,6 +32,14 @@ impl TempLock {
     }
 }
 
+impl Drop for TempLock {
+    /// Unlocked, not only closed: a process started meanwhile holds a copy
+    /// of the descriptor until its exec, and the lock with it.
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.file, FlockOperation::Unlock);
+    }
+}
+
 /// Open `path` for reading and take the exclusive lock without waiting;
 /// `None` when someone holds it or the file is gone.
 fn try_lock(path: &Path) -> io::Result<Option<File>> {
@@ -188,6 +196,17 @@ mod tests {
             // nothing left to remove
             assert_eq!(remove_abandoned(&path_buf).unwrap(), None);
         });
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_whatever_copy_of_its_descriptor_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (temp, lock) = create_locked(dir.path(), ".tmp", 0o644).unwrap();
+        // (what a process started now has until its exec)
+        let _copy = lock.file().try_clone().unwrap();
+        assert!(!is_abandoned(temp.path()).unwrap());
+        drop(lock);
+        assert!(try_lock(temp.path()).unwrap().is_some());
     }
 
     #[test]

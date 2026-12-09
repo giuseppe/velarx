@@ -392,6 +392,11 @@ fn log_to_stderr(request: &Request) {
 fn run(sock: &OwnedFd) -> io::Result<()> {
     let (request, mut fds) = receive(sock)?;
     log_to_stderr(&request);
+    // (a descriptor for every file of the image that the container holds
+    // open through FUSE: its limit, not the 1024 of the engine's shell)
+    if let Err(e) = velarx_base::hardening::raise_open_files() {
+        tracing::warn!("The limit of open files stays as it is: {e}");
+    }
     velarx_wire::proctitle::set_cmdline(&format!("velarx-monitor: image server {}", request.name));
     let rest = fds.split_off(request.layers.len());
     let images: Vec<(File, PathBuf)> = fds

@@ -23,6 +23,13 @@ pub struct Exiting {
     info: Option<ExitInfo>,
 }
 
+impl Exiting {
+    /// Whether the row of the container was there.
+    pub fn known(&self) -> bool {
+        self.container.is_some()
+    }
+}
+
 enum NetworkBegun {
     Begun(Box<Begun>),
     Failed(velarx_netkernel::error::NetworkError),

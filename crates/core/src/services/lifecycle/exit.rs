@@ -589,9 +589,9 @@ impl ContainerService {
         }
     }
 
-    /// `remove_files`, by the holder of the lock of the start `lock`: the
-    /// file of the lock goes too, with the lock held (a start that waits for
-    /// it finds it gone and takes the lock again on a new file).  All of it
+    /// `remove_files`, by the holder of the lock of the start `lock`, but the
+    /// lock files: they go after the record ([`Self::remove_lock_files`]).
+    /// All of it
     /// is tried and the first error is given back, except with `listed` (the
     /// record of the container is deleted after this returns, `rm`): then a
     /// writable layer the driver cannot remove keeps the rest of the
@@ -691,24 +691,11 @@ impl ContainerService {
             // The files of its secrets
             self.secrets_dir_of(id),
         ];
-        let files = [
-            self.start_lock_file(id),
-            self.pause_lock_file(id),
-            self.restart_lock_file(id),
-        ];
         let removed = crate::off_thread(move || {
             let mut first = None;
             for d in &dirs {
                 if let Err(e) = remove_tree(d) {
                     first.get_or_insert(e);
-                }
-            }
-            for f in &files {
-                match std::fs::remove_file(f) {
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                        first.get_or_insert(e);
-                    }
-                    _ => {}
                 }
             }
             Ok(first)
@@ -718,6 +705,36 @@ impl ContainerService {
         self.lifecycle.unwatch(id);
         velarx_base::trace::point("remove done");
         first.map_or(Ok(()), Err)
+    }
+
+    /// The lock files of the container `id`, by the holder of the lock of
+    /// its start `lock`, once its record is deleted: a process that takes
+    /// the lock meanwhile makes the file again, and leaves it only while the
+    /// record is there.
+    pub(in crate::services) async fn remove_lock_files(
+        &self,
+        id: &str,
+        _lock: &super::start::StartLock,
+    ) -> ContainerResult<()> {
+        let files = [
+            self.start_lock_file(id),
+            self.pause_lock_file(id),
+            self.restart_lock_file(id),
+        ];
+        crate::off_thread(move || {
+            let mut first = None;
+            for f in &files {
+                match std::fs::remove_file(f) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        first.get_or_insert(e);
+                    }
+                    _ => {}
+                }
+            }
+            first.map_or(Ok(()), Err)
+        })
+        .await
+        .map_err(Into::into)
     }
 }
 

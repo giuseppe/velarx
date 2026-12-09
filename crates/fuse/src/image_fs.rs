@@ -326,7 +326,8 @@ impl Shared {
     /// The local file for a digest, if the store has it.  Never remembered
     /// when it is missing: whoever wrote it, it is used as soon as it is
     /// there.  Err(EIO): the store has it, without the fs-verity digest it
-    /// must have, or not of the `size` of the file.
+    /// must have, or not of the `size` of the file; the error of the open
+    /// when it is there and cannot be opened.
     fn local(&self, digest: &str, size: u64) -> Result<Option<File>, i32> {
         if self.verity.is_enforced() {
             return self.enforced_local(digest, size).map(Some);
@@ -336,7 +337,11 @@ impl Shared {
         let (file, stored) = match self.store.get_path(digest) {
             Some(path) => match File::open(path) {
                 Ok(file) => (file, true),
-                Err(_) => return Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    error!("The file {digest} of the store is not served: {e}");
+                    return Err(errno_of(&e));
+                }
             },
             None => match self.staging.get().and_then(|s| s.open_object(digest)) {
                 Some(Ok(file)) => (file, false),
