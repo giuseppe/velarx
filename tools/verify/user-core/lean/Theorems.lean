@@ -28,6 +28,9 @@ example : UserCore.ABadGroupAddIsRefused := UserCore.a_bad_group_add_is_refused
 example : UserCore.TheRefusalsAreOnlyThese := UserCore.the_refusals_are_only_these
 example : UserCore.TheRefusalsOfTheUserString := UserCore.the_refusals_of_the_user_string
 example : UserCore.TheEmptyUserIsZero := UserCore.the_empty_user_is_zero
+example : UserCore.ABadGroupPartIsRefused := UserCore.a_bad_group_part_is_refused
+example : UserCore.AGroupIdIsInTheFileExactly := UserCore.a_group_id_is_in_the_file_exactly
+example : UserCore.HomeIsChosenAsSaid := UserCore.home_is_chosen_as_said
 
 #proved UserCore.resolve_always_returns
 #proved UserCore.parse_id_spec
@@ -43,3 +46,6 @@ example : UserCore.TheEmptyUserIsZero := UserCore.the_empty_user_is_zero
 #proved UserCore.the_refusals_are_only_these
 #proved UserCore.the_refusals_of_the_user_string
 #proved UserCore.the_empty_user_is_zero
+#proved UserCore.a_bad_group_part_is_refused
+#proved UserCore.a_group_id_is_in_the_file_exactly
+#proved UserCore.home_is_chosen_as_said

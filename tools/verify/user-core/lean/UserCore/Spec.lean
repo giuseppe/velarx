@@ -29,7 +29,8 @@
 --
 -- Index.  What each claim is about:
 --
---   Claimed (each for every passwd, group, user string, list of added groups and `strict`):
+--   Claimed (each for every passwd, group, user string, list of added groups and `strict`;
+--   `passwd_find`, `has_gid` and `home` for every file and argument):
 --     ResolveAlwaysReturns             `resolve` and its helpers return on any bytes
 --     AnIdIsTheNumberWritten           `parse_id`: exactly the digits, below 4294967295
 --     PasswdFindIsTheFirstMatch        `passwd_find` answers the first entry with the name or uid,
@@ -43,8 +44,7 @@
 --     TheGroupsAreIdsOnceAndBounded    gid first, no gid twice, at most 65536, ids below the limit
 --     WhereAGroupComesFrom             each group is the gid, a `group_add`, or a group listing the user
 --     TheGroupsAreComplete             and each such group is there: the gid of the group part,
--- every
---                                      `group_add`, every group line that lists the user
+--                                      every `group_add`, every group line that lists the user
 --     ABadGroupAddIsRefused            a `group_add` that names no gid (digits that are no id, a
 --                                      name no group line has) gives a refusal, never an answer
 --     TheRefusalsAreOnlyThese          every refusal has its reason: a number is never `NoUser`,
@@ -52,6 +52,22 @@
 --                                      `BadGroupId` and `NoGroup` only for a group that names none
 --     TheRefusalsOfTheUserString       `Malformed` and `BadUserId` exactly when
 --     TheEmptyUserIsZero               the empty user string is `0`
+--     ABadGroupPartIsRefused           a group part that names no gid gives a refusal, never an answer
+--     AGroupIdIsInTheFileExactly       `has_gid` is true exactly when a group line has that gid
+--     HomeIsChosenAsSaid               `home`: an empty home is `/`, a home is the entry's, none is
+--                                      `/` or the working directory by `workdir_empty`
+--
+--   Mutations the claims catch (each fails the claim named): a `passwd_find` that answers none,
+--   or the last matching entry (`PasswdFindIsTheFirstMatch`, `ANamedUserIsTheFirstEntryOfItsName`);
+--   a numeric user with an entry that gets gid 0 (`ANumericUserTakesTheFirstEntryOfItsUid`); a
+--   `group_gid` that finds nothing (`TheRefusalsAreOnlyThese`) or the last group
+--   (`TheGroupsAreComplete`); a group left out of, or added to, the list of a user
+--   (`TheGroupsAreComplete`, `WhereAGroupComesFrom`); a `has_gid` that tests `!=` for `==`, that
+--   skips a line or stops at the first group line (`AGroupIdIsInTheFileExactly`); a group part
+--   that names no gid and is answered all the same (`ABadGroupPartIsRefused`); `home` with the
+--   empty and the non-empty home, or `/` and the working directory, swapped
+--   (`HomeIsChosenAsSaid`).  No claim about `resolve` is stated through `has_uid`, `has_gid` or
+--   `passwd_find`: they are stated over the lines of the file.
 --
 --   Trusted (not checked here):
 --     Charon and Aeneas (the versions in ../../pins) and the models Aeneas has of the library;
@@ -59,18 +75,15 @@
 --     and `Option::from_residual` (the `?` on an option) and `Option::eq`; Lean itself.
 --
 --   Not claimed (the biggest gap first):
---     - that a bad group PART (digits too big for an id, or a name no group line has) is refused:
---       `TheRefusalsAreOnlyThese` says what a `BadGroupId` or `NoGroup` is for, not that it is
---       answered (a bad group part cannot be answered, it has no gid); a bad `group_add` is
---       refused (`ABadGroupAddIsRefused`);
 --     - which of `BadGroupId` and `NoGroup` is answered when a group is bad, and that
 --       `TooManyGroups` is answered, rather than some other refusal, when more than 65536 gids
 --       are asked for (an answer there is shown impossible, not what the refusal is);
---     - the order of the groups beyond the gid first;
---     - what `has_gid` answers (it is shown to return) and what `home` answers (a three-way choice,
---       tested);
+--     - the order of the groups beyond the gid first (the `group_add` in their order, then the
+--       groups of the file in the order of the file are tested, not proved);
 --     - what the shell does with the answer: reads of the files below the root and their bounds,
---       the words of the errors, `keep-groups`, the entries added for a user the image has not;
+--       the words of the errors, `keep-groups`, the entries added for a user the image has not
+--       (crates/runtime/src/container/userspec.rs:278,285 calls `has_uid` and `has_gid` to decide
+--       which entries to add: only what those two answer is claimed, not that the shell asks);
 --     - the time and the memory used.
 --
 -- Notation: `f x ⦃ r => P r ⦄` is "the Rust `f` returns on `x`, with no panic and no endless loop,
@@ -265,7 +278,8 @@ def Short (passwd group : Slice Std.U8) : Prop :=
 
 /-- `resolve` returns, whatever the bytes of the files, the user string and the groups added (no
 panic, no overflow, no endless loop), and so do the helpers `parse_id`, `split_user`, `passwd_find`,
-`has_uid`, `has_gid` and `home`.  NOT said: what `home` answers, nor the time or memory used. -/
+`has_uid`, `has_gid` and `home`.  NOT said: the time or memory used (what `home` answers is
+`HomeIsChosenAsSaid`). -/
 def ResolveAlwaysReturns : Prop :=
   (∀ passwd group user ga strict, Short passwd group →
     resolve passwd group user ga strict ⦃ _ => True ⦄) ∧
@@ -456,5 +470,32 @@ def ABadGroupAddIsRefused : Prop :=
     (∃ (k : Nat) (s : alloc.vec.Vec Std.U8), ga.val[k]? = some s ∧
       ¬ ∃ x, NamesGroup group.val s.val x) →
     resolve passwd group user ga strict ⦃ r => ∃ ref, r = core.result.Result.Err ref ⦄
+
+/-- **A group part that names no gid is refused**: when the group part of the user string is digits
+that are no id or a name that no group line of the file has, `resolve` answers a refusal (and no
+user).  Which refusal it is (it may be another one that comes first) is not said here.  This is the
+group part's side of `ABadGroupAddIsRefused`. -/
+def ABadGroupPartIsRefused : Prop :=
+  ∀ passwd group user ga strict, Short passwd group →
+    (∃ g, GroupPart (UserString user.val) = some g ∧ ¬ ∃ x, NamesGroup group.val g x) →
+    resolve passwd group user ga strict ⦃ r => ∃ ref, r = core.result.Result.Err ref ⦄
+
+/-- `has_gid` answers true exactly when some line of the group file is a group line with that gid
+(not a comment, with its colons and its gid written as an id), and false when none is.  NOT said:
+how long it takes. -/
+def AGroupIdIsInTheFileExactly : Prop :=
+  ∀ (group : Slice Std.U8) (gid : Std.U32), group.length < Std.Usize.max →
+    has_gid group gid ⦃ b => b = true ↔
+      ∃ start stop g, IsLine group.val start stop ∧ IsGroupEntry group.val start stop g ∧
+        g.gid = gid ⦄
+
+/-- `home` of the home of an entry, if there is one, and of whether the container has no working
+directory: an empty home is `/`, any other is the entry's own; with no entry it is `/` when the
+working directory is empty and the working directory else.  NOT said: what the shell does with it. -/
+def HomeIsChosenAsSaid : Prop :=
+  ∀ (h : Option (Slice Std.U8)) (w : Bool),
+    home h w ⦃ r =>
+      (∀ s, h = some s → (s.val = [] → r = Home.Root) ∧ (s.val ≠ [] → r = Home.Entry)) ∧
+      (h = none → (w = true → r = Home.Root) ∧ (w = false → r = Home.Workdir)) ⦄
 
 end UserCore

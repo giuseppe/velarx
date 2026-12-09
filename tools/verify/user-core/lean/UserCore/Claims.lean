@@ -255,4 +255,39 @@ theorem a_bad_group_add_is_refused : ABadGroupAddIsRefused := by
     exact absurd (hadd k s hk) bad
   | Err ref => exact ⟨ref, rfl⟩
 
+/-- Proof of `ABadGroupPartIsRefused`: when `resolve` answers a user, the group part names a gid. -/
+theorem a_bad_group_part_is_refused : ABadGroupPartIsRefused := by
+  intro passwd group user ga strict ⟨a, b⟩ ⟨g, hg, bad⟩
+  refine WP.spec_mono (resolve_spec passwd group user ga strict a b) ?_
+  intro r post
+  cases r with
+  | Ok res =>
+    obtain ⟨_, _, _, _, _, _, _, _, _, hgp, _, _, _, _⟩ := post.2.2.2.1 res rfl
+    exact absurd ⟨res.gid, hgp g hg⟩ bad
+  | Err ref => exact ⟨ref, rfl⟩
+
+/-- Proof of `AGroupIdIsInTheFileExactly`. -/
+theorem a_group_id_is_in_the_file_exactly : AGroupIdIsInTheFileExactly :=
+  fun group gid short => has_gid_exact group gid short
+
+/-- Proof of `HomeIsChosenAsSaid`. -/
+theorem home_is_chosen_as_said : HomeIsChosenAsSaid := by
+  intro h w
+  unfold home
+  rcases h with _ | s
+  · cases w <;> simp
+  · by_cases hs : s.val = []
+    · have u : s.length = 0 := by simp [Slice.length, hs]
+      have e : core.slice.Slice.is_empty s = ok true := by simp [core.slice.Slice.is_empty, u]
+      simp only [e, bind_ok, ↓reduceIte]
+      refine (WP.spec_ok _).mpr ⟨fun s' hs' => ?_, fun h => by cases h⟩
+      cases hs'
+      exact ⟨fun _ => rfl, fun h => absurd hs h⟩
+    · have u : s.length ≠ 0 := fun h => hs (by simpa [Slice.length] using h)
+      have e : core.slice.Slice.is_empty s = ok false := by simp [core.slice.Slice.is_empty, u]
+      simp only [e, bind_ok, Bool.false_eq_true, ↓reduceIte]
+      refine (WP.spec_ok _).mpr ⟨fun s' hs' => ?_, fun h => by cases h⟩
+      cases hs'
+      exact ⟨fun h => absurd h hs, fun _ => rfl⟩
+
 end UserCore

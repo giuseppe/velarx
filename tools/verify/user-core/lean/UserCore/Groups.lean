@@ -191,4 +191,96 @@ theorem has_gid_spec (group : Slice Std.U8) (gid : Std.U32) (short : group.lengt
   unfold has_gid
   exact has_gid_loop_spec group gid 0#usize false short (by simp) (fun _ => Or.inl rfl)
 
+/-- The loop of `has_gid` answers true exactly when some group line of the file has the gid: `found`
+is true exactly when a line before `pos` has it, and the loop stops at the first. -/
+theorem has_gid_loop_exact (group : Slice Std.U8) (gid : Std.U32) (pos : Std.Usize) (found : Bool)
+    (short : group.length < Std.Usize.max) (hpos : pos.val ≤ group.length + 1)
+    (starts : pos.val < group.length → pos.val = 0 ∨ ByteAt group.val (pos.val - 1) 10)
+    (inv : found = true ↔ ∃ s t g, IsLine group.val s t ∧ s < pos.val ∧
+      IsGroupEntry group.val s t g ∧ g.gid = gid) :
+    has_gid_loop group gid pos found ⦃ r =>
+      r = true ↔ ∃ s t g, IsLine group.val s t ∧ IsGroupEntry group.val s t g ∧ g.gid = gid ⦄ := by
+  unfold has_gid_loop
+  apply loop.spec_decr_nat (fun (q : Std.Usize × Bool) => group.length + 1 - q.1.val)
+    (fun (q : Std.Usize × Bool) => q.1.val ≤ group.length + 1 ∧
+      (q.1.val < group.length → q.1.val = 0 ∨ ByteAt group.val (q.1.val - 1) 10) ∧
+      (q.2 = true ↔ ∃ s t g, IsLine group.val s t ∧ s < q.1.val ∧
+        IsGroupEntry group.val s t g ∧ g.gid = gid))
+  · rintro ⟨pos1, found1⟩ ⟨h1, h2, h3⟩
+    simp only at h1 h2 h3 ⊢
+    unfold has_gid_loop.body
+    by_cases below : pos1 < Slice.len group
+    · simp only [below, ite_true]
+      by_cases hf : found1 = true
+      · simp only [hf, ite_true]
+        refine (WP.spec_ok _).mpr ⟨fun _ => ?_, fun _ => rfl⟩
+        obtain ⟨s, t, g, hl, _, he, hg⟩ := h3.mp hf
+        exact ⟨s, t, g, hl, he, hg⟩
+      · simp only [hf, Bool.false_eq_true, ite_false]
+        have lt : pos1.val < group.length := by scalar_tac
+        step with line_at_spec group pos1 (by omega) (h2 lt) as ⟨ fin, stop, hline, hsf, hfin_le,
+          hfin_nl, hnonl ⟩
+        step with group_line_spec group pos1 stop hline.1 hline.2.1 as ⟨ o, o_post, o_none ⟩
+        have hps : pos1.val ≤ stop.val := hline.1
+        have noovf : fin.val + 1 ≤ Std.Usize.max := by scalar_tac
+        have cover := fun s t (hl : IsLine group.val s t) (hs : s < fin.val + 1) =>
+          line_covered group.val pos1.val fin.val stop.val s t hline hnonl hs hl
+        have before : ∀ s t g, IsLine group.val s t → s < pos1.val →
+            IsGroupEntry group.val s t g → g.gid = gid → False := fun s t g hl hs he hg =>
+          hf (h3.mpr ⟨s, t, g, hl, hs, he, hg⟩)
+        rcases o with _ | g
+        · simp only [bind_ok]
+          step as ⟨ pos2, pos2_post ⟩
+          refine ⟨by omega, ?_, ?_, by omega⟩
+          · intro lt2; right
+            have := hfin_nl (by omega)
+            rw [pos2_post]; simpa using this
+          · constructor
+            · intro h; cases h
+            · rintro ⟨s, t, g', hl, hs, he', hg'⟩
+              rcases cover s t hl (by omega) with early | ⟨same_s, same_t⟩
+              · exact absurd hg' (fun h => before s t g' hl early he' h)
+              · subst same_s same_t
+                exact absurd he' (o_none rfl g')
+        · have entry := o_post g rfl
+          simp only [bind_ok]
+          step as ⟨ pos2, pos2_post ⟩
+          refine ⟨by omega, ?_, ?_, by omega⟩
+          · intro lt2; right
+            have := hfin_nl (by omega)
+            rw [pos2_post]; simpa using this
+          · simp only [decide_eq_true_eq]
+            constructor
+            · intro h
+              exact ⟨pos1.val, stop.val, g, hline, by omega, entry, h⟩
+            · rintro ⟨s, t, g', hl, hs, he', hg'⟩
+              rcases cover s t hl (by omega) with early | ⟨same_s, same_t⟩
+              · exact absurd hg' (fun h => before s t g' hl early he' h)
+              · subst same_s same_t
+                have same := group_entry_unique _ _ _ _ _ entry he'
+                subst same
+                exact hg'
+    · simp only [below, ite_false]
+      refine (WP.spec_ok _).mpr ⟨fun hf2 => ?_, fun ex => ?_⟩
+      · obtain ⟨s, t, g, hl, _, he, hg⟩ := h3.mp hf2
+        exact ⟨s, t, g, hl, he, hg⟩
+      · obtain ⟨s, t, g, hl, he, hg⟩ := ex
+        have := group_entry_start_lt _ _ _ _ he
+        have := hl.2.1
+        have lenp : group.val.length = group.length := rfl
+        exact h3.mpr ⟨s, t, g, hl, by scalar_tac, he, hg⟩
+  · exact ⟨hpos, starts, inv⟩
+
+/-- `has_gid` answers true exactly when some line of the group file is a group line with the gid. -/
+theorem has_gid_exact (group : Slice Std.U8) (gid : Std.U32) (short : group.length < Std.Usize.max) :
+    has_gid group gid ⦃ b => b = true ↔
+      ∃ s t g, IsLine group.val s t ∧ IsGroupEntry group.val s t g ∧ g.gid = gid ⦄ := by
+  unfold has_gid
+  exact has_gid_loop_exact group gid 0#usize false short (by simp) (fun _ => Or.inl rfl)
+    (by
+      constructor
+      · intro h; cases h
+      · rintro ⟨s, t, g, _, hs, _⟩
+        exact absurd hs (by simp))
+
 end UserCore
