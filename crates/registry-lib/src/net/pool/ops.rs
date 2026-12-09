@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What a pool asks of the registry: the operations on top of an exchange.
 
-use super::exchange::{error_of, Event, Exchange, Failure};
+use super::exchange::{error_of, refusal, Event, Exchange, Failure};
 use super::{lost, worker_failed, Pool, MESSAGE_TIMEOUT, PAYLOAD_TIMEOUT};
 use crate::net::proto::{
     parse, read_bytes, read_header, write_data, ChunkSpec, Kind, LayerTrailer, Request,
@@ -17,6 +17,7 @@ use velarx_content::pull::ranges::{Piece, RangesError};
 use velarx_registry::target::MAX_MANIFEST_SIZE;
 use velarx_types::digest::{Algorithm, Digest};
 use velarx_types::{printable, ImageError, ImageResult};
+use velarx_xchg_core as xchg;
 
 /// The referrers of a manifest as the registry has them.
 pub struct Listing {
@@ -27,8 +28,8 @@ pub struct Listing {
 /// The chunks a worker sends.
 pub struct ChunkStream {
     exchange: Exchange,
-    sizes: std::collections::HashMap<usize, u64>,
-    seen: std::collections::HashSet<usize>,
+    /// The chunks asked for, in order of their index
+    chunks: Vec<xchg::Chunk>,
 }
 
 impl ChunkStream {
@@ -36,17 +37,15 @@ impl ChunkStream {
     /// [`payload`](Self::payload); `None` when the worker is done.
     pub async fn next(&mut self) -> Result<Option<(usize, usize)>, RangesError> {
         match self.exchange.next().await? {
-            Event::Data { tag, len, .. } => {
-                let expected = self.sizes.get(&tag).copied().ok_or_else(|| {
-                    RangesError::Other(worker_failed("a chunk that was not asked"))
-                })?;
-                if len as u64 != expected || !self.seen.insert(tag) {
-                    return Err(RangesError::Other(worker_failed(
-                        "a chunk of the wrong size, or twice",
-                    )));
-                }
-                Ok(Some((tag, len)))
-            }
+            Event::Data { tag, len, .. } => match xchg::chunk_frame(&mut self.chunks, tag, len) {
+                xchg::Got::Chunk => Ok(Some((tag, len))),
+                xchg::Got::NotAsked => Err(RangesError::Other(worker_failed(
+                    "a chunk that was not asked",
+                ))),
+                xchg::Got::Wrong => Err(RangesError::Other(worker_failed(
+                    "a chunk of the wrong size, or twice",
+                ))),
+            },
             Event::Reply(_) => Ok(None),
         }
     }
@@ -138,16 +137,16 @@ impl Pool {
             };
             match event {
                 Event::Data { tag, offset, len } => {
-                    if tag != 0 || offset != at {
+                    let Some(next) = xchg::stream_next(at, tag, offset, len) else {
                         return Err(worker_failed("data out of order").into());
-                    }
+                    };
                     let data = x.payload().await?;
                     sink(&data).map_err(ImageError::Io)?;
-                    at += len as u64;
+                    at = next;
                 }
                 Event::Reply(body) => {
                     let t: UrlTrailer = parse(&body).map_err(lost)?;
-                    if t.size != at {
+                    if !xchg::stream_done(at, t.size) {
                         return Err(worker_failed("the size does not match the data").into());
                     }
                     return Ok(Some(t));
@@ -216,9 +215,11 @@ impl Pool {
         let mut index = None;
         loop {
             match x.next().await? {
-                Event::Data {
-                    tag: 0, offset: 0, ..
-                } if index.is_none() => index = Some(x.payload().await?),
+                Event::Data { tag, offset, .. }
+                    if xchg::one_frame(index.is_some(), tag, offset) =>
+                {
+                    index = Some(x.payload().await?)
+                }
                 Event::Data { .. } => return Err(worker_failed("more than one answer")),
                 Event::Reply(r) => {
                     let r: crate::net::proto::ReferrersReply = parse(&r).map_err(lost)?;
@@ -251,9 +252,7 @@ impl Pool {
         let mut body = None;
         loop {
             match x.next().await? {
-                Event::Data {
-                    tag: 0, offset: 0, ..
-                } if body.is_none() => {
+                Event::Data { tag, offset, .. } if xchg::one_frame(body.is_some(), tag, offset) => {
                     body = Some(x.payload().await?);
                 }
                 Event::Data { .. } => return Err(worker_failed("more than one answer")),
@@ -286,16 +285,15 @@ impl Pool {
                 let mut at = 0u64;
                 while at < size {
                     let piece = next(at).await.map_err(ImageError::Io)?;
-                    if piece.is_empty() || piece.len() > max_piece || at + piece.len() as u64 > size
-                    {
+                    let Some(after) = xchg::push_piece(at, size, piece.len(), max_piece) else {
                         return Err(ImageError::Layer(format!(
                             "the data to push is not the {size} bytes announced"
                         )));
-                    }
+                    };
                     write_data(&mut wr, Kind::Data, &[], 0, at, &piece)
                         .await
                         .map_err(lost)?;
-                    at += piece.len() as u64;
+                    at = after;
                 }
                 Ok::<(), ImageError>(())
             };
@@ -306,7 +304,7 @@ impl Pool {
                         .await
                         .map_err(|_| worker_failed("it stopped in the middle of a message"))?
                         .map_err(lost)?;
-                Ok::<_, ImageError>((header.kind, body))
+                Ok::<_, ImageError>((header, body))
             };
             tokio::pin!(send, recv);
             tokio::select! {
@@ -329,14 +327,19 @@ impl Pool {
                 }
             }
         };
-        match answer? {
-            (Kind::Reply, body) if all_sent => {
-                x.clean = true;
+        let (header, body) = answer?;
+        let (state, verdict) = xchg::admit(x.state, header.kind.into(), header.payload_len);
+        match verdict {
+            xchg::Verdict::Reply if all_sent => {
+                x.state = state;
                 Ok(body)
             }
-            (Kind::Reply, _) => Err(worker_failed("it answered before the data ended")),
-            (Kind::Error, body) => Err(error_of(&body)),
-            _ => Err(worker_failed("unexpected answer to a push")),
+            xchg::Verdict::Reply => Err(worker_failed("it answered before the data ended")),
+            xchg::Verdict::Error => Err(error_of(&body)),
+            xchg::Verdict::Data | xchg::Verdict::Auth => {
+                Err(worker_failed("unexpected answer to a push"))
+            }
+            refused => Err(worker_failed(refusal(refused))),
         }
     }
 
@@ -454,14 +457,14 @@ impl Pool {
         loop {
             match x.next().await? {
                 Event::Data { tag, offset, len } => {
-                    if tag != 0 || offset != at {
+                    let Some(next) = xchg::stream_next(at, tag, offset, len) else {
                         return Err(worker_failed("data out of order"));
-                    }
+                    };
                     let data = x.payload().await?;
                     sink(&data).map_err(ImageError::Io)?;
-                    at += len as u64;
+                    at = next;
                 }
-                Event::Reply(_) if at == size => return Ok(()),
+                Event::Reply(_) if xchg::stream_done(at, size) => return Ok(()),
                 Event::Reply(_) => return Err(worker_failed("the blob is short")),
             }
         }
@@ -537,7 +540,9 @@ impl Pool {
                 Err(e) => return Err(e.into()),
             };
             match event {
-                Event::Data { .. } if body.is_some() => {
+                Event::Data { tag, offset, .. }
+                    if !xchg::one_frame(body.is_some(), tag, offset) =>
+                {
                     return Err(worker_failed("more data than expected"))
                 }
                 Event::Data { .. } => body = Some(x.payload().await?),
@@ -557,10 +562,11 @@ impl Pool {
         file: Option<&std::fs::File>,
         sink: &mut PieceSink<'_>,
     ) -> Result<(), RangesError> {
-        let budget: u64 = ranges.iter().map(|r| r.end - r.start).sum();
+        let asked: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+        let budget = xchg::ranges_budget(&asked);
         let request = Request::Ranges {
             digest: *digest,
-            ranges: ranges.iter().map(|r| (r.start, r.end)).collect(),
+            ranges: asked.clone(),
             file: file.is_some(),
         };
         let mut x = self
@@ -575,14 +581,18 @@ impl Pool {
         loop {
             match x.next().await? {
                 Event::Data { tag, offset, len } => {
-                    let range = ranges.get(tag).ok_or_else(|| {
-                        RangesError::Other(worker_failed("data for a range that was not asked"))
-                    })?;
-                    let end = offset.checked_add(len as u64);
-                    if offset < range.start || end.is_none_or(|e| e > range.end) {
-                        return Err(RangesError::Other(worker_failed(
-                            "data out of the range asked",
-                        )));
+                    match xchg::range_place(&asked, tag, offset, len) {
+                        xchg::Place::Inside => {}
+                        xchg::Place::NotAsked => {
+                            return Err(RangesError::Other(worker_failed(
+                                "data for a range that was not asked",
+                            )))
+                        }
+                        xchg::Place::Outside => {
+                            return Err(RangesError::Other(worker_failed(
+                                "data out of the range asked",
+                            )))
+                        }
                     }
                     let data = x.payload().await?;
                     sink(Piece {
@@ -606,7 +616,18 @@ impl Pool {
         max_chunk: usize,
         file: Option<&std::fs::File>,
     ) -> ImageResult<ChunkStream> {
-        let budget: u64 = members.iter().flatten().map(|c| c.size).sum();
+        let mut asked: Vec<xchg::Chunk> = members
+            .iter()
+            .flatten()
+            .map(|c| xchg::Chunk {
+                idx: c.idx,
+                size: c.size,
+                seen: false,
+            })
+            .collect();
+        asked.sort_by_key(|c| c.idx);
+        asked.dedup_by_key(|c| c.idx);
+        let budget = xchg::chunks_budget(&asked);
         let request = Request::Chunks {
             digest: *digest,
             ranges: ranges.iter().map(|r| (r.start, r.end)).collect(),
@@ -617,8 +638,7 @@ impl Pool {
             exchange: self
                 .begin_with(&request, file.map(AsFd::as_fd), max_chunk, budget)
                 .await?,
-            sizes: members.iter().flatten().map(|c| (c.idx, c.size)).collect(),
-            seen: std::collections::HashSet::new(),
+            chunks: asked,
         })
     }
 

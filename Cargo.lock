@@ -5584,6 +5584,7 @@ dependencies = [
  "velarx-toc-core",
  "velarx-types",
  "velarx-wire",
+ "velarx-xchg-core",
  "zeroize",
  "zstd",
 ]

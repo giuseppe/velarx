@@ -7,7 +7,7 @@ use super::{
 };
 use crate::net::proto::{
     json, parse, read_bytes, read_header, write_frame, write_frame_with_fd, Done, ErrorKind,
-    ErrorMsg, Header, Kind, Request,
+    ErrorMsg, Kind, Request,
 };
 use reqwest::StatusCode;
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use velarx_base::sync::Locked;
 use velarx_content::pull::ranges::RangesError;
 use velarx_types::digest::Digest;
 use velarx_types::{printable, ImageError, ImageResult};
+use velarx_xchg_core as xchg;
 
 /// The blob a request asks for.
 pub(super) fn blob_of(request: &Request) -> Option<&Digest> {
@@ -35,6 +36,32 @@ pub(super) fn error_of(body: &[u8]) -> ImageError {
             &e.message.chars().take(MAX_MESSAGE).collect::<String>(),
         )),
         Err(_) => worker_failed("invalid error message"),
+    }
+}
+
+impl From<Kind> for xchg::Kind {
+    fn from(kind: Kind) -> Self {
+        match kind {
+            Kind::Request => xchg::Kind::Request,
+            Kind::Data => xchg::Kind::Data,
+            Kind::Reply => xchg::Kind::Reply,
+            Kind::Error => xchg::Kind::Error,
+            Kind::AuthRequest => xchg::Kind::AuthRequest,
+            Kind::AuthReply => xchg::Kind::AuthReply,
+        }
+    }
+}
+
+/// Why a frame was refused.
+pub(super) fn refusal(verdict: xchg::Verdict) -> &'static str {
+    match verdict {
+        xchg::Verdict::NotRead => "a frame was not read",
+        xchg::Verdict::Over => "the request is over",
+        xchg::Verdict::AuthWithData => "an authorization request with data",
+        xchg::Verdict::TooMuch => "it sent more than was asked",
+        xchg::Verdict::ReplyWithData => "a reply with data",
+        xchg::Verdict::ErrorWithData => "an error with data",
+        _ => "it sent a request",
     }
 }
 
@@ -95,15 +122,16 @@ pub struct Exchange {
     pool: Arc<Pool>,
     _slot: OwnedSemaphorePermit,
     max_frame: usize,
-    budget: u64,
-    pub(super) clean: bool,
-    /// The header of a data frame whose payload was not read.
-    pending: Option<Header>,
+    /// What the daemon accepted so far: the budget, whether a payload is
+    /// waiting to be read, and whether the worker may serve another request
+    pub(super) state: xchg::State,
+    /// The size of the payload that waits to be read
+    payload_len: usize,
 }
 
 impl Drop for Exchange {
     fn drop(&mut self) {
-        if self.clean {
+        if self.state.clean {
             if let Some(conn) = self.conn.take() {
                 self.pool.idle.locked().push(conn);
             }
@@ -120,11 +148,11 @@ impl Exchange {
     }
 
     pub async fn next(&mut self) -> Result<Event, Failure> {
-        if self.pending.is_some() {
-            return Err(worker_failed("a frame was not read").into());
+        if let Some(why) = xchg::unreadable(self.state) {
+            return Err(worker_failed(refusal(why)).into());
         }
         let max_frame = self.max_frame;
-        let (header, body) = loop {
+        let (header, body, verdict) = loop {
             let stream = self.stream()?;
             let header = match tokio::time::timeout(MESSAGE_TIMEOUT, read_header(stream, max_frame))
                 .await
@@ -142,11 +170,13 @@ impl Exchange {
                     Ok(b) => b,
                     Err(e) => return Err(self.died(e).await.into()),
                 };
-            if header.kind != Kind::AuthRequest {
-                break (header, body);
+            let (state, verdict) = xchg::admit(self.state, header.kind.into(), header.payload_len);
+            if verdict.refused() {
+                return Err(worker_failed(refusal(verdict)).into());
             }
-            if header.payload_len != 0 {
-                return Err(worker_failed("an authorization request with data").into());
+            self.state = state;
+            if verdict != xchg::Verdict::Auth {
+                break (header, body, verdict);
             }
             // the worker waits for the answer before it goes on
             let reply = self.pool.answer_auth(&body).await;
@@ -155,38 +185,25 @@ impl Exchange {
                 .await
                 .map_err(lost)?;
         };
-        match header.kind {
-            Kind::Data => {
-                let len = header.payload_len as u64;
-                if len > self.budget {
-                    return Err(worker_failed("it sent more than was asked").into());
-                }
-                self.budget -= len;
-                self.pending = Some(header);
+        match verdict {
+            xchg::Verdict::Data => {
+                self.payload_len = header.payload_len;
                 Ok(Event::Data {
                     tag: header.tag,
                     offset: header.offset,
                     len: header.payload_len,
                 })
             }
-            Kind::Reply => {
-                if header.payload_len != 0 {
-                    return Err(worker_failed("a reply with data").into());
-                }
+            xchg::Verdict::Reply => {
                 if let Ok(done) = parse::<Done>(&body) {
                     self.pool.absorb(done.notices);
                     if let (Some(digest), Some(url)) = (&self.digest, done.redirect) {
                         self.pool.note_redirect(digest, url, done.redirect_endpoint);
                     }
                 }
-                self.clean = true;
                 Ok(Event::Reply(body))
             }
-            Kind::Error => {
-                if header.payload_len != 0 {
-                    return Err(worker_failed("an error with data").into());
-                }
-                self.clean = true;
+            xchg::Verdict::Error => {
                 let mut error = parse::<ErrorMsg>(&body);
                 if let Ok(e) = &mut error {
                     self.pool.absorb(std::mem::take(&mut e.notices));
@@ -251,24 +268,21 @@ impl Exchange {
                     _ => Err(error_of(&body).into()),
                 }
             }
-            Kind::Request | Kind::AuthReply | Kind::AuthRequest => {
-                Err(worker_failed("it sent a request").into())
-            }
+            other => Err(worker_failed(refusal(other)).into()),
         }
     }
 
     /// The payload of the data frame [`next`](Self::next) announced.
     pub async fn payload(&mut self) -> ImageResult<Vec<u8>> {
-        let header = self
-            .pending
-            .take()
-            .ok_or_else(|| worker_failed("no data to read"))?;
-        match tokio::time::timeout(
-            PAYLOAD_TIMEOUT,
-            read_bytes(self.stream()?, header.payload_len),
-        )
-        .await
-        .map_err(|_| worker_failed("it stopped in the middle of a message"))?
+        let (state, waiting) = xchg::read_payload(self.state);
+        if !waiting {
+            return Err(worker_failed("no data to read"));
+        }
+        self.state = state;
+        let len = self.payload_len;
+        match tokio::time::timeout(PAYLOAD_TIMEOUT, read_bytes(self.stream()?, len))
+            .await
+            .map_err(|_| worker_failed("it stopped in the middle of a message"))?
         {
             Ok(data) => Ok(data),
             Err(e) => Err(self.died(e).await),
@@ -306,7 +320,9 @@ impl Exchange {
         let mut body = None;
         loop {
             match self.next().await.map_err(ImageError::from)? {
-                Event::Data { .. } if body.is_some() => {
+                Event::Data { tag, offset, .. }
+                    if !xchg::one_frame(body.is_some(), tag, offset) =>
+                {
                     return Err(worker_failed("more data than expected"))
                 }
                 Event::Data { .. } => body = Some(self.payload().await?),
@@ -393,9 +409,8 @@ impl Pool {
             pool: self.clone(),
             _slot: slot,
             max_frame,
-            budget,
-            clean: false,
-            pending: None,
+            state: xchg::State::new(budget),
+            payload_len: 0,
         })
     }
 }

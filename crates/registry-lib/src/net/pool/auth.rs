@@ -9,6 +9,7 @@ use std::sync::Arc;
 use velarx_registry::target::EndpointSpec;
 use velarx_sys::spawner::Spawner;
 use velarx_types::ImageResult;
+use velarx_xchg_core as xchg;
 
 impl Pool {
     /// A pool whose workers hold no credentials: `endpoints` has the
@@ -64,11 +65,13 @@ impl Pool {
             let Ok(ask) = parse::<crate::net::proto::AuthRequest>(body) else {
                 return refused("invalid authorization request");
             };
-            if ask.ask.actions != "pull" {
-                return refused("only pulls are brokered");
-            }
-            let Some(Some(auth)) = self.auth.get(ask.endpoint) else {
-                return refused("not a brokered endpoint");
+            let auth = self.auth.get(ask.endpoint).and_then(Option::as_ref);
+            let verdict =
+                xchg::auth_verdict(xchg::is_pull(ask.ask.actions.as_bytes()), auth.is_some());
+            let auth = match (verdict, auth) {
+                (xchg::Auth::Ask, Some(auth)) => auth,
+                (xchg::Auth::OnlyPulls, _) => return refused("only pulls are brokered"),
+                _ => return refused("not a brokered endpoint"),
             };
             match auth.authorize(&ask.ask).await {
                 Ok(mut r) => {

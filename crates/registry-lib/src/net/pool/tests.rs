@@ -1011,3 +1011,94 @@ async fn a_worker_that_aborts_is_told_by_its_signal() {
     );
     assert!(!err.contains("memory"), "{err}");
 }
+
+/// The chunks asked for come in any order, and a ranges request that
+/// ends before it starts asks for nothing (it does not wrap the budget).
+#[tokio::test]
+async fn test_chunks_of_any_order_and_an_inverted_range() {
+    let spec = |idx, size| ChunkSpec {
+        idx,
+        compressed: 10,
+        size,
+        skip: 0,
+    };
+    let specs = vec![vec![spec(9, 6), spec(3, 4)], vec![spec(5, 2), spec(3, 4)]];
+    let pool = pool_with(|mut w| async move {
+        for (tag, len) in [(3usize, 4usize), (9, 6), (5, 2)] {
+            write_data(&mut w, Kind::Data, &[], tag, 0, &vec![0u8; len])
+                .await
+                .unwrap();
+        }
+        write_frame(&mut w, Kind::Reply, &reply(), &[])
+            .await
+            .unwrap();
+    })
+    .await;
+    let mut chunks = pool
+        .chunks(&crate::sha256(b"aa"), &[0..20, 30..40], &specs, 100, None)
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while let Some((tag, _)) = chunks.next().await.unwrap() {
+        chunks.payload().await.unwrap();
+        got.push(tag);
+    }
+    assert_eq!(got, [3, 9, 5]);
+
+    let pool = pool_with(|mut w| async move {
+        write_data(&mut w, Kind::Data, &[], 0, 5, &[1u8])
+            .await
+            .unwrap();
+        write_frame(&mut w, Kind::Reply, &reply(), &[])
+            .await
+            .unwrap();
+    })
+    .await;
+    let mut sink = |_p: Piece| {
+        Box::pin(async { Ok(()) })
+            as futures::future::BoxFuture<'static, velarx_types::ImageResult<()>>
+    };
+    #[allow(clippy::reversed_empty_ranges)]
+    let inverted = [10..5];
+    assert!(pool
+        .ranges(&crate::sha256(b"aa"), &inverted, None, &mut sink)
+        .await
+        .is_err());
+}
+
+/// The answer that has one frame has it at tag 0, offset 0, and no frame
+/// of a request comes after its reply.
+#[tokio::test]
+async fn test_a_manifest_is_one_frame_at_the_start() {
+    for (tag, offset) in [(1usize, 0u64), (0, 1)] {
+        let pool = pool_with(move |mut w| async move {
+            write_data(&mut w, Kind::Data, &[], tag, offset, b"{}")
+                .await
+                .unwrap();
+            write_frame(&mut w, Kind::Reply, &reply(), &[])
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(
+            pool.manifest("latest", 100).await.is_err(),
+            "{tag} {offset}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_nothing_is_read_after_the_reply() {
+    let pool = pool_with(|mut w| async move {
+        write_frame(&mut w, Kind::Reply, &reply(), &[])
+            .await
+            .unwrap();
+        write_frame(&mut w, Kind::Reply, &reply(), &[])
+            .await
+            .unwrap();
+    })
+    .await;
+    let mut x = pool.begin(&Request::Warm, 0, 0).await.unwrap();
+    assert!(matches!(x.next().await, Ok(Event::Reply(_))));
+    assert!(x.next().await.is_err());
+}
