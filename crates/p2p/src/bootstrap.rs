@@ -9,6 +9,9 @@
 //! (twice, up to a bound, with jitter so that a thousand nodes refused at
 //! the same moment do not come back at the same moment).  Connections
 //! opening and closing tell the state when to arm it; nothing polls.
+//!
+//! Peers added while the node runs (`P2PNode::add_peer`) are bootstrap peers
+//! too, until they are removed; those of the settings cannot be removed.
 
 use crate::entropy::Entropy;
 use libp2p::Multiaddr;
@@ -63,9 +66,17 @@ impl Backoff {
     }
 }
 
+/// A bootstrap peer of the settings: only the settings remove it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Configured;
+
 /// Whether and when the bootstrap peers are dialed again.
 pub struct Bootstrap {
+    /// Those of the settings, then those added (`add`)
     addresses: Vec<Multiaddr>,
+    /// How many of `addresses`, at the front, are those of the settings:
+    /// `remove` refuses them
+    configured: usize,
     min_peers: usize,
     backoff: Backoff,
     /// When the next attempt is due, while the node has too few peers
@@ -83,6 +94,7 @@ impl Bootstrap {
         now: Instant,
     ) -> Self {
         let mut this = Self {
+            configured: addresses.len(),
             addresses,
             min_peers,
             backoff,
@@ -104,6 +116,35 @@ impl Bootstrap {
     /// The bootstrap peers.
     pub fn addresses(&self) -> &[Multiaddr] {
         &self.addresses
+    }
+
+    /// Add `address` with `connected` peers: whether it is new (the caller
+    /// dials it).  The timer is armed when there are too few.
+    pub fn add(&mut self, address: Multiaddr, connected: usize, now: Instant) -> bool {
+        if self.addresses.contains(&address) {
+            return false;
+        }
+        self.addresses.push(address);
+        self.connections(connected, now);
+        true
+    }
+
+    /// Remove `address`, added with [`Bootstrap::add`]: whether it was
+    /// there; one of the settings is refused.  With no bootstrap peer left
+    /// the timer is disarmed.
+    pub fn remove(&mut self, address: &Multiaddr) -> Result<bool, Configured> {
+        let Some(i) = self.addresses.iter().position(|a| a == address) else {
+            return Ok(false);
+        };
+        if i < self.configured {
+            return Err(Configured);
+        }
+        self.addresses.remove(i);
+        if self.addresses.is_empty() {
+            self.deadline = None;
+            self.backoff.reset();
+        }
+        Ok(true)
     }
 
     /// When the next attempt is due; `None` while there is nothing to do.
@@ -370,5 +411,44 @@ mod tests {
     fn nothing_is_armed_without_bootstrap_peers() {
         let b = Bootstrap::new(Vec::new(), 3, Backoff::new(S, 8 * S), Instant::now());
         assert_eq!(b.deadline(), None);
+    }
+
+    fn other() -> Multiaddr {
+        "/ip4/10.0.0.2/tcp/4001".parse().unwrap()
+    }
+
+    /// A peer added to a node with none is dialed again while the node has
+    /// too few peers, and no longer once it is removed.
+    #[test]
+    fn an_added_peer_is_dialed_again_until_it_is_removed() {
+        let t0 = Instant::now();
+        let mut b = Bootstrap::new(Vec::new(), 2, Backoff::new(S, 8 * S), t0);
+        assert!(b.add(addr(), 0, t0));
+        assert!(!b.add(addr(), 0, t0), "added twice");
+        let at = b.deadline().expect("armed by the addition");
+        assert_eq!(b.fired(1, at), [addr()]);
+        let at = b.deadline().expect("armed again");
+        assert_eq!(b.remove(&addr()), Ok(true));
+        assert_eq!(b.deadline(), None);
+        assert!(b.fired(0, at).is_empty());
+        assert_eq!(b.remove(&addr()), Ok(false));
+    }
+
+    /// A peer of the settings stays when one added next to it goes, and
+    /// cannot be removed itself.
+    #[test]
+    fn a_peer_of_the_settings_is_not_removed() {
+        let t0 = Instant::now();
+        let mut b = Bootstrap::new(vec![addr()], 2, Backoff::new(S, 8 * S), t0);
+        assert!(!b.add(addr(), 0, t0));
+        assert_eq!(b.remove(&addr()), Err(Configured));
+        assert!(b.add(other(), 0, t0));
+        let at = b.deadline().unwrap();
+        assert_eq!(b.fired(0, at), [addr(), other()]);
+        assert_eq!(b.remove(&other()), Ok(true));
+        let at = b
+            .deadline()
+            .expect("still armed for the peer of the settings");
+        assert_eq!(b.fired(0, at), [addr()]);
     }
 }
