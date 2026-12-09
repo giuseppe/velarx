@@ -1135,7 +1135,23 @@ pub struct AttachPlan {
 /// Check the request and prepare what the client is sent: the errors before
 /// the streams are the answer's.
 pub async fn attach_of(state: &Arc<AppState>, name: &str, q: AttachQuery) -> ApiResult<AttachPlan> {
-    let rec = lifecycle::resolve(state, name).await?;
+    // a container started for this attach (`ContainerStartAttached`): its
+    // monitor is there and waits for the attach, and the record says it
+    // runs: the runtime is not asked for it (that is a process to start)
+    let started = if q.start && q.stream {
+        let name = name.strip_prefix('/').unwrap_or(name);
+        let found = state.db.get_container(name).await;
+        found
+            .ok()
+            .filter(|rec| rec.state == velarx_db::RecordState::Running)
+    } else {
+        None
+    };
+    let waiting = started.is_some();
+    let (rec, observed) = match started {
+        Some(rec) => (rec, None),
+        None => lifecycle::resolve_observed(state, name).await?,
+    };
     let (out, err) = (q.stdout, q.stderr);
     let (with_logs, stream, stdin) = (q.logs, q.stream, q.stdin);
     let cfg = lifecycle::config_of(&rec)?;
@@ -1159,14 +1175,10 @@ pub async fn attach_of(state: &Arc<AppState>, name: &str, q: AttachQuery) -> Api
     if !tty && keys == "ctrl-p,ctrl-q" {
         detach_keys.clear();
     }
-    // a container started for this attach (`ContainerStartAttached`): its
-    // monitor is there and waits for the attach, the runtime does not have
-    // the container yet (it is not asked: that is a process to start)
-    let waiting = q.start && stream && rec.state == velarx_db::RecordState::Running;
     let (alive, state_now) = if waiting {
         (false, RunState::Initialized)
     } else {
-        let st = lifecycle::status(state, &rec).await;
+        let st = lifecycle::status_from(state, &rec, observed).await;
         (st.alive(), st.state)
     };
     // its streams go through its monitor
@@ -3022,5 +3034,62 @@ mod tests {
         assert!(labels_match("k=v", &l));
         assert!(!labels_match("k=x", &l));
         assert!(!labels_match("z", &l));
+    }
+
+    /// The attach that follows a start of a container for it
+    /// (`ContainerStartAttached`) does not ask the OCI runtime for the
+    /// state of the container; any other attach asks once.
+    #[tokio::test]
+    async fn the_attach_of_a_start_asks_the_runtime_nothing() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        test_store::image(&state, "img-a").await;
+        let log = dir.path().join("calls");
+        let runtime = dir.path().join("runtime");
+        velarx_base::testing::write_script(
+            &runtime,
+            &format!(
+                "echo \"$*\" >> {}\necho '{{\"ociVersion\":\"1.0.2\",\"id\":\"c1\",\"status\":\"running\",\"pid\":1,\"bundle\":\"/\"}}'",
+                log.display()
+            ),
+        );
+        let config = serde_json::to_string(&velarx_runtime::container::ContainerConfig {
+            id: "c1".into(),
+            runtime: Some(runtime.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        test_store::container(&state, "c1", "img-a", &config).await;
+        state
+            .db
+            .update_container_state(
+                "c1",
+                velarx_db::RecordState::Running,
+                Some(1),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let q = |start| AttachQuery {
+            stdout: true,
+            stderr: true,
+            logs: false,
+            stream: true,
+            stdin: false,
+            detach_keys: None,
+            stdin_once: false,
+            stdin_keep_open: false,
+            start,
+            size: None,
+        };
+        let plan = attach_of(&state, "n-c1", q(true)).await.unwrap();
+        assert!(plan.monitor.is_some() && plan.waiter.is_none());
+        assert!(!log.exists(), "{:?}", std::fs::read_to_string(&log));
+        let _ = attach_of(&state, "n-c1", q(false)).await;
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(calls.lines().count(), 1, "{calls}");
     }
 }

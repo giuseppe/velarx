@@ -606,6 +606,10 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
             # either)
             check "no server: --cgroups=disabled, the monitor records the exit by itself" 0 \
                 "$(grep -c 'execve(.*"cleanup"' "$WORKDIR/dl-strace")"
+            # (the monitor and the record know the container it just started: a
+            # run does not ask the runtime for its state)
+            check "no server: a run asks the runtime for no state" 0 \
+                "$(grep -c 'execve(.*"state"' "$WORKDIR/dl-strace")"
             sh_ create --name dld --cgroups=disabled --network none "$IMAGE" true > /dev/null 2>&1
             rm -f "$WORKDIR"/dl-strace*
             strace -f -o "$WORKDIR/dl-strace" -e trace=connect,mkdir,mkdirat,openat \
