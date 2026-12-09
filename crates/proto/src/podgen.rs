@@ -457,7 +457,7 @@ pub fn spec_of(g: Generator) -> Result<PodSpec, SpecError> {
                 "the mounts of a pod are bind mounts with a source and a destination",
             ));
         }
-        spec.volumes.push(volume_arg(src, dest, m.get("options")));
+        spec.volumes.push(volume_arg(src, dest, m.get("options"))?);
     }
     for v in &g.volumes {
         refuse_members(v, "volumes", &["SubPath"])?;
@@ -470,7 +470,7 @@ pub fn spec_of(g: Generator) -> Result<PodSpec, SpecError> {
         spec.volumes.push(if name.is_empty() || anonymous {
             dest.to_string()
         } else {
-            volume_arg(name, dest, v.get("Options"))
+            volume_arg(name, dest, v.get("Options"))?
         });
     }
     spec.no_hostname = g.no_manage_hostname;
@@ -500,17 +500,24 @@ pub fn spec_of(g: Generator) -> Result<PodSpec, SpecError> {
     Ok(spec)
 }
 
-/// A `--volume` argument: `SOURCE:DEST[:OPTIONS]`.
-fn volume_arg(src: &str, dest: &str, options: Option<&Value>) -> String {
+/// A `--volume` argument: `SOURCE:DEST[:OPTIONS]`.  The text cannot say a
+/// `:` in a path or a `:` or `,` in an option, and such a value would be read
+/// as another mount or option: it is refused.
+fn volume_arg(src: &str, dest: &str, options: Option<&Value>) -> Result<String, SpecError> {
     let opts: Vec<&str> = options
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    if opts.is_empty() {
+    if src.contains(':') || dest.contains(':') || opts.iter().any(|o| o.contains([':', ','])) {
+        return Err(SpecError::invalid(format!(
+            "the volume {dest:?} has a `:` or a `,` that the text of `--volume` cannot say"
+        )));
+    }
+    Ok(if opts.is_empty() {
         format!("{src}:{dest}")
     } else {
         format!("{src}:{dest}:{}", opts.join(","))
-    }
+    })
 }
 
 #[cfg(test)]
@@ -523,6 +530,30 @@ mod tests {
 
     fn not_implemented(body: &str) -> bool {
         matches!(spec_of(gen(body)), Err(SpecError::NotImplemented(_)))
+    }
+
+    /// The volumes of a pod are `-v` text: a path or an option the text
+    /// cannot say (a `:`, a `,`) is refused, and is not read as another
+    /// mount or option.
+    #[test]
+    fn a_volume_of_a_pod_the_text_of_v_cannot_say_is_refused() {
+        for body in [
+            r#"{"mounts":[{"destination":"/d:ro","source":"/s"}]}"#,
+            r#"{"mounts":[{"destination":"/d","source":"/s:/x"}]}"#,
+            r#"{"mounts":[{"destination":"/d","source":"/s","options":["ro,suid"]}]}"#,
+            r#"{"volumes":[{"Name":"v","Dest":"/d:ro"}]}"#,
+            r#"{"volumes":[{"Name":"v","Dest":"/d","Options":["ro:x"]}]}"#,
+        ] {
+            assert!(
+                matches!(spec_of(gen(body)), Err(SpecError::Invalid(_))),
+                "{body}"
+            );
+        }
+        let ok = spec_of(gen(
+            r#"{"mounts":[{"destination":"/d","source":"/s","options":["ro","rslave"]}]}"#,
+        ))
+        .unwrap();
+        assert_eq!(ok.volumes, ["/s:/d:ro,rslave"]);
     }
 
     #[test]

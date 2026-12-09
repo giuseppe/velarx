@@ -1173,8 +1173,8 @@ pub fn run_container(
     let (pidfile, conmon_pidfile) = args.spec.pidfiles.absolute()?;
     // the volumes of --volumes-from first: a mount of the command at the
     // same destination replaces one
-    let volumes = {
-        let mut v = volumes_from(
+    let (volumes, bind_mounts, volume_mounts) = {
+        let from = volumes_from(
             daemon_client,
             &args.storage.volumes_from,
             &taken_destinations(
@@ -1183,9 +1183,30 @@ pub fn run_container(
                 &args.storage.mount,
             ),
         )?;
-        v.extend(absolute_volumes(&args.storage.volume)?);
-        v
+        let (volumes, relative) = absolute_volumes(&args.storage.volume)?;
+        let mut binds = Vec::new();
+        let mut named = Vec::new();
+        // (as values: a path may hold a `:` or a `,`)
+        for f in from {
+            if f.named {
+                named.push(velarx_proto::request::VolumeMountRequest {
+                    name: f.source,
+                    target: f.dest,
+                    options: f.options,
+                });
+            } else {
+                binds.push(velarx_proto::request::BindMountRequest {
+                    source: f.source,
+                    target: f.dest,
+                    options: f.options,
+                    create_absent: false,
+                });
+            }
+        }
+        binds.extend(relative);
+        (volumes, binds, named)
     };
+
     let from_file = pod_from_id_file(args.pod.as_deref(), args.pod_id_file.as_deref())?;
     // `--pod new:NAME`: the pod is made for the container, as podman's
     let new_pod = args
@@ -1268,6 +1289,8 @@ pub fn run_container(
         conmon_pidfile,
         tmpfs: args.storage.tmpfs,
         volumes,
+        bind_mounts,
+        volume_mounts,
         mount: args.storage.mount,
         image_volume: args.storage.image_volume.unwrap_or_default(),
         tty: args.tty,
@@ -1556,8 +1579,8 @@ pub fn volumes_from(
     client: &EngineClient,
     list: &[String],
     taken: &std::collections::HashSet<String>,
-) -> anyhow::Result<Vec<String>> {
-    let mut out: Vec<(String, String)> = Vec::new();
+) -> anyhow::Result<Vec<velarx_wire::request::VolumeFrom>> {
+    let mut out: Vec<velarx_wire::request::VolumeFrom> = Vec::new();
     for entry in list {
         let (name, options) = entry.split_once(':').unwrap_or((entry, ""));
         let info = client.inspect_container(name).map_err(|e| {
@@ -1569,43 +1592,65 @@ pub fn volumes_from(
                     anyhow::anyhow!("{e}")
                 }
             })?;
-        for (dest, arg) in velarx_wire::request::volumes_from_args(&info.mounts, options)
+        for f in velarx_wire::request::volumes_from_args(&info.mounts, options)
             .map_err(anyhow::Error::msg)?
         {
-            if taken.contains(&dest) {
+            if taken.contains(&f.dest) {
                 continue;
             }
-            out.retain(|(d, _)| *d != dest);
-            out.push((dest, arg));
+            out.retain(|o| o.dest != f.dest);
+            out.push(f);
         }
     }
-    Ok(out.into_iter().map(|(_, a)| a).collect())
+    Ok(out)
 }
 
 /// `-v` values with relative host paths made absolute: the daemon does not
 /// know the directory of the command.
-pub fn absolute_volumes(volumes: &[String]) -> anyhow::Result<Vec<String>> {
-    volumes
-        .iter()
-        .map(|v| {
-            let (source, rest) = match v.split_once(':') {
-                Some((s, r)) => (s, Some(r)),
-                None => (v.as_str(), None),
-            };
-            if rest.is_none() || !(source.starts_with('.') || source.starts_with('~')) {
-                return Ok(v.clone());
-            }
-            let path = if let Some(home) = source.strip_prefix('~') {
-                let h = std::env::var_os("HOME")
-                    .ok_or_else(|| anyhow::anyhow!("HOME is not set, cannot expand `{source}`"))?;
-                std::path::Path::new(&h).join(home.trim_start_matches('/'))
-            } else {
-                std::env::current_dir()?.join(source)
-            };
-            let path = path.canonicalize().unwrap_or(path);
-            Ok(format!("{}:{}", path.display(), rest.unwrap_or_default()))
-        })
-        .collect()
+pub fn absolute_volumes(
+    volumes: &[String],
+) -> anyhow::Result<(Vec<String>, Vec<velarx_proto::request::BindMountRequest>)> {
+    absolute_volumes_in(&std::env::current_dir()?, volumes)
+}
+
+/// `absolute_volumes` for the directory `cwd` of the command.
+fn absolute_volumes_in(
+    cwd: &std::path::Path,
+    volumes: &[String],
+) -> anyhow::Result<(Vec<String>, Vec<velarx_proto::request::BindMountRequest>)> {
+    let mut text = Vec::new();
+    let mut binds = Vec::new();
+    for v in volumes {
+        let (source, rest) = match v.split_once(':') {
+            Some((s, r)) => (s, Some(r)),
+            None => (v.as_str(), None),
+        };
+        let Some(rest) = rest.filter(|_| source.starts_with('.') || source.starts_with('~')) else {
+            text.push(v.clone());
+            continue;
+        };
+        let path = if let Some(home) = source.strip_prefix('~') {
+            let h = std::env::var_os("HOME")
+                .ok_or_else(|| anyhow::anyhow!("HOME is not set, cannot expand `{source}`"))?;
+            std::path::Path::new(&h).join(home.trim_start_matches('/'))
+        } else {
+            cwd.join(source)
+        };
+        let path = path.canonicalize().unwrap_or(path);
+        // (a value: the directory of the command may hold a `:` or a `,`)
+        let (target, options) = rest.split_once(':').unwrap_or((rest, ""));
+        binds.push(velarx_proto::request::BindMountRequest {
+            source: path.to_string_lossy().into_owned(),
+            target: target.to_string(),
+            options: options
+                .split(',')
+                .filter(|o| !o.is_empty())
+                .map(str::to_string)
+                .collect(),
+            create_absent: false,
+        });
+    }
+    Ok((text, binds))
 }
 
 impl RunContainerArgs {
@@ -2774,6 +2819,34 @@ mod pod_tests {
 
 #[cfg(test)]
 mod tests {
+    /// A relative source of `-v` is a path joined with the directory of the
+    /// command, as a value: a `:` or a `,` in that directory is a character
+    /// of it, not a part of the text of `-v`.
+    #[test]
+    fn a_relative_volume_in_a_directory_with_a_colon_is_that_directory() {
+        let cwd = std::path::Path::new("/w/a:b,c");
+        let v = |s: &str| s.to_string();
+        let (text, binds) = super::absolute_volumes_in(
+            cwd,
+            &[
+                v("/abs:/x:ro"),
+                v("./src:/y:ro,rslave"),
+                v("../up:/z"),
+                v("name:/n"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(text, ["/abs:/x:ro", "name:/n"]);
+        assert_eq!(binds.len(), 2);
+        assert_eq!(binds[0].source, "/w/a:b,c/./src");
+        assert_eq!(
+            (binds[0].target.as_str(), &binds[0].options),
+            ("/y", &vec![v("ro"), v("rslave")])
+        );
+        assert_eq!(binds[1].source, "/w/a:b,c/../up");
+        assert!(binds[1].options.is_empty());
+    }
+
     /// The health durations of run: whole seconds, or Go's durations (which
     /// the old parser refused when they had two units), never an overflow.
     #[test]

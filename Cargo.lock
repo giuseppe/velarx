@@ -4956,6 +4956,7 @@ dependencies = [
  "velarx-storage",
  "velarx-sys",
  "velarx-types",
+ "velarx-volspec-core",
  "velarx-wire",
  "xattr",
  "zlink",
@@ -5835,6 +5836,10 @@ dependencies = [
 
 [[package]]
 name = "velarx-user-core"
+version = "0.1.0"
+
+[[package]]
+name = "velarx-volspec-core"
 version = "0.1.0"
 
 [[package]]

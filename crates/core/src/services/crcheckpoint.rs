@@ -1142,8 +1142,13 @@ fn import_volume(arg: &str, mount: bool) -> Result<String, String> {
     match (spec.mount_type, spec.source) {
         (MountType::Volume, Some(name)) if crate::services::valid_volume_name(&name) => {
             Ok(if mount {
-                let ro = if o.read_only { ",ro" } else { "" };
-                format!("type=volume,src={name},dst={}{ro}", spec.target)
+                let mut fields = vec![
+                    "type=volume".to_string(),
+                    format!("src={name}"),
+                    format!("dst={}", spec.target),
+                ];
+                fields.extend(o.read_only.then(|| "ro".to_string()));
+                crate::services::mount_arg(&fields)
             } else {
                 let ro = if o.read_only { ":ro" } else { "" };
                 format!("{name}:{}{ro}", spec.target)
@@ -1151,11 +1156,11 @@ fn import_volume(arg: &str, mount: bool) -> Result<String, String> {
         }
         // an anonymous volume: a new one
         (MountType::Volume, None) if !mount => Ok(spec.target),
-        (MountType::Tmpfs, _) if mount => Ok(format!(
-            "type=tmpfs,dst={}{}",
-            spec.target,
-            if o.read_only { ",ro" } else { "" }
-        )),
+        (MountType::Tmpfs, _) if mount => {
+            let mut fields = vec!["type=tmpfs".to_string(), format!("dst={}", spec.target)];
+            fields.extend(o.read_only.then(|| "ro".to_string()));
+            Ok(crate::services::mount_arg(&fields))
+        }
         _ => refused(),
     }
 }
@@ -1271,6 +1276,9 @@ pub(crate) fn import_request(
     }
     if !a.bind_mounts.is_empty() {
         return refuse("bind mounts of host paths");
+    }
+    if !a.volume_mounts.is_empty() {
+        return refuse("volumes given as values");
     }
     if !a.image_mounts.is_empty() {
         return refuse("mounts of images");
@@ -1752,6 +1760,26 @@ mod tests {
         }
     }
 
+    /// A `,` in the target of a mount of the archive is a part of the target
+    /// of the mount made again, not an option of it.
+    #[test]
+    fn an_imported_mount_with_a_comma_in_its_target_is_that_mount() {
+        use crate::services::MountSpec;
+        for arg in [
+            r#"type=volume,source=v,"target=/a,ro""#,
+            r#"type=tmpfs,"destination=/t,ro""#,
+        ] {
+            let made = import_volume(arg, true).unwrap();
+            let spec = MountSpec::parse_mount_arg(&made).unwrap();
+            assert_eq!(
+                spec.target,
+                &arg[arg.find("/").unwrap()..arg.len() - 1],
+                "{made}"
+            );
+            assert!(!spec.options.read_only, "{made}");
+        }
+    }
+
     #[test]
     fn an_import_takes_volumes_and_tmpfs_only_made_again() {
         let opts = RestoreOptions::default();
@@ -1820,6 +1848,16 @@ mod tests {
                         target: "/host".into(),
                         options: vec![],
                         create_absent: false,
+                    }]
+                }),
+            ),
+            (
+                "volume_mounts",
+                Box::new(|r| {
+                    r.volume_mounts = vec![velarx_proto::request::VolumeMountRequest {
+                        name: "v".into(),
+                        target: "/v".into(),
+                        options: vec![],
                     }]
                 }),
             ),

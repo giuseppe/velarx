@@ -6,7 +6,7 @@ use super::error::{ApiError, ApiResult};
 use crate::api::AppState;
 use serde_json::Value;
 use std::collections::HashMap;
-use velarx_core::services::MountSpec;
+use velarx_core::services::{mount_arg, MountSpec, MountType};
 use velarx_proto::health::{Healthcheck, OnFailure, StartupHealthcheck};
 use velarx_wire::addr::PortSpec;
 use velarx_wire::request::MountConfig;
@@ -230,13 +230,19 @@ fn tmpfs_options(opts: &[String]) -> ApiResult<Vec<String>> {
     Ok(out)
 }
 
-fn add_tmpfs(req: &mut CreateContainerRequest, dest: &str, opts: &str) -> ApiResult<()> {
-    let opts: Vec<String> = opts.split(',').map(str::to_string).collect();
+/// A tmpfs at `dest` with the options `opts`, one each: an option is one
+/// option, and a `,` in it (it would be two for the runtime) is refused.
+fn add_tmpfs(req: &mut CreateContainerRequest, dest: &str, opts: &[String]) -> ApiResult<()> {
+    if let Some(o) = opts.iter().find(|o| o.contains(',')) {
+        return Err(invalid_mount_option(format!(
+            "the option `{o}` of a tmpfs holds a `,`"
+        )));
+    }
     req.mounts.push(MountConfig {
         source: "tmpfs".into(),
         target: dest.to_string(),
         mount_type: Some("tmpfs".into()),
-        options: tmpfs_options(&opts)?,
+        options: tmpfs_options(opts)?,
         ..Default::default()
     });
     Ok(())
@@ -396,7 +402,7 @@ async fn volumes_from(
         let first = parts.next().unwrap_or_default();
         taken.insert(clean(parts.next().unwrap_or(first)));
     }
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<velarx_wire::request::VolumeFrom> = Vec::new();
     for entry in list {
         let (name, options) = entry.split_once(':').unwrap_or((entry, ""));
         let info = super::containers::inspect_of(state, name, false)
@@ -410,19 +416,24 @@ async fn volumes_from(
                 }
                 e
             })?;
-        for (dest, arg) in velarx_wire::request::volumes_from_args(&info.mounts, options)
+        for f in velarx_wire::request::volumes_from_args(&info.mounts, options)
             .map_err(ApiError::bad_request)?
         {
-            if taken.contains(&dest) {
+            if taken.contains(&f.dest) {
                 continue;
             }
-            out.retain(|(d, _)| *d != dest);
-            out.push((dest, arg));
+            out.retain(|o| o.dest != f.dest);
+            out.push(f);
         }
     }
     let mut mounts = Vec::new();
-    for (_, arg) in out {
-        let spec = MountSpec::parse_volume_arg(&arg)?;
+    for f in out {
+        // (values: a path may hold a `:`)
+        let spec = if f.named {
+            MountSpec::volume(&f.source, &f.dest, &f.options)?
+        } else {
+            MountSpec::bind(&f.source, &f.dest, &f.options, None)?
+        };
         mounts.push(mount_from_spec(state, spec).await?);
     }
     req.mounts.splice(0..0, mounts);
@@ -823,24 +834,18 @@ pub async fn from_spec(
                 }
                 check_bind_options(&opts)?;
                 let sub = s(m, "subpath");
-                if sub.is_empty() {
-                    let mut arg = format!("{src}:{dest}");
-                    if !opts.is_empty() {
-                        arg = format!("{arg}:{}", opts.join(","));
-                    }
-                    add_volume_arg(state, &mut req, &arg).await?;
-                } else {
-                    let spec = MountSpec::bind(src, dest, &opts)?.in_subpath(sub)?;
-                    req.mounts.push(mount_from_spec(state, spec).await?);
-                }
+                let spec = MountSpec::bind(src, dest, &opts, Some(sub).filter(|s| !s.is_empty()))?;
+                req.mounts.push(mount_from_spec(state, spec).await?);
             }
-            "tmpfs" => add_tmpfs(&mut req, dest, &opts.join(","))?,
+            "tmpfs" => add_tmpfs(&mut req, dest, &opts)?,
             t => {
-                let mut arg = format!("type={t},source={},target={dest}", s(m, "source"));
-                for o in &opts {
-                    arg = format!("{arg},{o}");
-                }
-                let spec = MountSpec::parse_mount_arg(&arg)?;
+                let mut fields = vec![
+                    format!("type={t}"),
+                    format!("source={}", s(m, "source")),
+                    format!("target={dest}"),
+                ];
+                fields.extend(opts.iter().cloned());
+                let spec = MountSpec::parse_mount_arg(&mount_arg(&fields))?;
                 req.mounts.push(mount_from_spec(state, spec).await?);
             }
         }
@@ -858,25 +863,23 @@ pub async fn from_spec(
         };
         if !sub.is_empty() {
             // podman's `--mount type=volume,...,subpath=`
-            if [name, dest, sub].iter().any(|p| p.contains(',')) {
-                return Err(ApiError::bad_request("invalid volume subpath"));
-            }
-            let mut arg = format!("type=volume,source={name},target={dest},subpath={sub}");
-            for o in &opts {
-                arg = format!("{arg},{o}");
-            }
-            let spec = MountSpec::parse_mount_arg(&arg)?;
+            let mut fields = vec![
+                "type=volume".to_string(),
+                format!("source={name}"),
+                format!("target={dest}"),
+                format!("subpath={sub}"),
+            ];
+            fields.extend(opts.iter().cloned());
+            let spec = MountSpec::parse_mount_arg(&mount_arg(&fields))?;
             req.mounts.push(mount_from_spec(state, spec).await?);
             continue;
         }
-        let arg = if name.is_empty() || b(v, "IsAnonymous") {
-            dest.to_string()
-        } else if opts.is_empty() {
-            format!("{name}:{dest}")
+        let spec = if name.is_empty() || b(v, "IsAnonymous") {
+            MountSpec::at(MountType::Volume, dest)?
         } else {
-            format!("{name}:{dest}:{}", opts.join(","))
+            MountSpec::of(name, dest, &opts)?
         };
-        add_volume_arg(state, &mut req, &arg).await?;
+        req.mounts.push(mount_from_spec(state, spec).await?);
     }
     // podman's `-v SRC:DST:O`: {destination, source, options}
     for v in arr(spec, "overlay_volumes") {
@@ -888,7 +891,8 @@ pub async fn from_spec(
         }
         let mut opts = vec!["O".to_string()];
         opts.extend(strs(v, "options").into_iter().filter(|o| o != "O"));
-        add_volume_arg(state, &mut req, &format!("{src}:{dest}:{}", opts.join(","))).await?;
+        let spec = MountSpec::of(src, dest, &opts)?;
+        req.mounts.push(mount_from_spec(state, spec).await?);
     }
     // podman's `--mount type=image`: {Source, Destination, ReadWrite, SubPath}
     for v in arr(spec, "image_volumes") {
@@ -902,17 +906,18 @@ pub async fn from_spec(
             "" => s(v, "SubPath"),
             p => p,
         };
-        if src.contains(',') || dest.contains(',') || sub.contains(',') {
-            return Err(ApiError::bad_request("invalid image volume"));
-        }
-        let mut arg = format!("type=image,source={src},target={dest}");
+        let mut fields = vec![
+            "type=image".to_string(),
+            format!("source={src}"),
+            format!("target={dest}"),
+        ];
         if b(v, "ReadWrite") {
-            arg.push_str(",rw=true");
+            fields.push("rw=true".into());
         }
         if !sub.is_empty() {
-            arg = format!("{arg},subpath={sub}");
+            fields.push(format!("subpath={sub}"));
         }
-        let spec = MountSpec::parse_mount_arg(&arg)?;
+        let spec = MountSpec::parse_mount_arg(&mount_arg(&fields))?;
         req.mounts.push(mount_from_spec(state, spec).await?);
     }
 
@@ -1530,9 +1535,6 @@ fn docker_mount_arg(m: &Value) -> ApiResult<(String, String)> {
         "" => s(get(m, "ImageOptions"), "Subpath"),
         p => p,
     };
-    if sub.contains(',') {
-        return Err(ApiError::bad_request("invalid volume subpath"));
-    }
     if !driver.is_empty() && driver != "local" {
         return Err(ApiError::not_implemented(format!(
             "the volume driver `{driver}` is not supported"
@@ -1543,27 +1545,27 @@ fn docker_mount_arg(m: &Value) -> ApiResult<(String, String)> {
     } else {
         s(m, "Type")
     };
-    let mut arg = format!("type={typ},target={}", s(m, "Target"));
+    let mut fields = vec![format!("type={typ}"), format!("target={}", s(m, "Target"))];
     if !s(m, "Source").is_empty() {
-        arg = format!("{arg},source={}", s(m, "Source"));
+        fields.push(format!("source={}", s(m, "Source")));
     }
     if b(m, "ReadOnly") {
-        arg.push_str(",ro");
+        fields.push("ro".into());
     }
     let bind = get(m, "BindOptions");
     if !s(bind, "Propagation").is_empty() {
-        arg = format!("{arg},bind-propagation={}", s(bind, "Propagation"));
+        fields.push(format!("bind-propagation={}", s(bind, "Propagation")));
     }
     if b(bind, "NonRecursive") {
-        arg.push_str(",bind-nonrecursive");
+        fields.push("bind-nonrecursive".into());
     }
     if b(vol, "NoCopy") {
-        arg.push_str(",nocopy");
+        fields.push("nocopy".into());
     }
     if !sub.is_empty() {
-        arg = format!("{arg},subpath={sub}");
+        fields.push(format!("subpath={sub}"));
     }
-    Ok((typ.to_string(), arg))
+    Ok((typ.to_string(), mount_arg(&fields)))
 }
 
 /// Docker's container config with HostConfig and NetworkingConfig.
@@ -1624,7 +1626,9 @@ pub async fn from_docker(
         }
         for dest in vols.keys() {
             if !taken.contains(&clean(dest)) {
-                add_volume_arg(state, &mut req, dest).await?;
+                // (an anonymous volume at that path, whatever it holds)
+                let spec = MountSpec::at(MountType::Volume, dest)?;
+                req.mounts.push(mount_from_spec(state, spec).await?);
             }
         }
     }
@@ -1687,7 +1691,7 @@ pub async fn from_docker(
             if b(m, "ReadOnly") && !opts.iter().any(|o| o == "ro") {
                 opts.push("ro".into());
             }
-            add_tmpfs(&mut req, s(m, "Target"), &opts.join(","))?;
+            add_tmpfs(&mut req, s(m, "Target"), &opts)?;
             continue;
         }
         let spec = MountSpec::parse_mount_arg(&arg)?;
@@ -1695,7 +1699,14 @@ pub async fn from_docker(
     }
     if let Some(t) = get(host, "Tmpfs").as_object() {
         for (path, opts) in t {
-            add_tmpfs(&mut req, path, opts.as_str().unwrap_or(""))?;
+            // (Docker's `Tmpfs` is the text of `--tmpfs`: its options are cut at the `,`)
+            let opts: Vec<String> = opts
+                .as_str()
+                .unwrap_or("")
+                .split(',')
+                .map(str::to_string)
+                .collect();
+            add_tmpfs(&mut req, path, &opts)?;
         }
     }
     for d in arr(host, "Devices") {
@@ -2121,6 +2132,22 @@ fn docker_other_fields(
 
 #[cfg(test)]
 mod tests {
+    /// An option of a tmpfs in an array is one option: `mode=1777,suid` is
+    /// not two, it is refused (the runtime would take it for two).
+    #[test]
+    fn an_option_of_a_tmpfs_array_is_one_option() {
+        let mut req = CreateContainerRequest::default();
+        let o = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        add_tmpfs(&mut req, "/t", &o(&["noexec", "size=1m"])).unwrap();
+        assert!(req.mounts[0].options.iter().any(|x| x == "size=1m"));
+        let n = req.mounts.len();
+        for bad in ["mode=1777,suid", "size=1m,exec"] {
+            let e = add_tmpfs(&mut req, "/u", &o(&["noexec", bad])).unwrap_err();
+            assert!(e.message.contains("holds a `,`"), "{}", e.message);
+        }
+        assert_eq!(req.mounts.len(), n);
+    }
+
     use super::*;
 
     #[test]
@@ -2433,6 +2460,36 @@ mod tests {
             ]
         );
         assert!(req.ip_address.is_none() && req.mac_address.is_none());
+    }
+
+    /// A `,` or a `"` in the source or the destination of a Docker mount is
+    /// a character of the path: it neither ends the field nor makes
+    /// another option (the arguments of `--mount` are read as CSV).
+    #[test]
+    fn a_comma_in_a_docker_mount_is_part_of_its_path() {
+        use serde_json::json;
+        for (src, dst) in [
+            ("/srv/a,rw", "/t"),
+            ("/srv/a,target=/etc", "/t"),
+            ("/srv/a,bind-propagation=shared,ro", "/t,ro=false"),
+            ("/srv/a\"b,c", "/t\",d"),
+            ("/srv/a\"", "/t"),
+        ] {
+            let m = json!({"Type": "bind", "Source": src, "Target": dst});
+            let (_, arg) = docker_mount_arg(&m).unwrap();
+            let spec = MountSpec::parse_mount_arg(&arg).unwrap();
+            assert_eq!(spec.source.as_deref(), Some(src), "{arg}");
+            assert_eq!(
+                spec.target,
+                velarx_core::services::clean_target(dst).unwrap()
+            );
+            assert!(!spec.options.read_only, "{arg}");
+            assert!(spec.options.extra.is_empty(), "{arg}");
+        }
+        // the options of the body are options, one each
+        let m = json!({"Type": "bind", "Source": "/s", "Target": "/t", "ReadOnly": true});
+        let (_, arg) = docker_mount_arg(&m).unwrap();
+        assert!(MountSpec::parse_mount_arg(&arg).unwrap().options.read_only);
     }
 
     #[test]

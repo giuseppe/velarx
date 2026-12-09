@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+[package]
+name = "velarx-volspec-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "The grammar of the mounts a user asks for (-v, --mount, --tmpfs) and the rules a mount must keep, on bytes"
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Plain functions on bytes: no dependency, no I/O.  The shell is
+# velarx-core (services/volume), which turns the spans into strings and the
+# faults into words, and the REST frontend, which builds `--mount` text
+# with `push_field`.
+
+[lib]
+name = "velarx_volspec_core"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true

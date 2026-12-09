@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
 use crate::services::artifact::{Artifact, ArtifactError, ArtifactStore};
+use crate::services::{mount_arg, mount_fields, MountType, VolumeResult};
 
 pub(super) fn bundle_file_mount(
     bundle_path: &Path,
@@ -147,12 +148,26 @@ fn glob_paths(pattern: &str) -> std::io::Result<Vec<String>> {
     Ok(paths)
 }
 
+/// The mount of a volume of the image config at `target` (a clean path):
+/// an anonymous volume, or a tmpfs.  The path comes from an image nobody
+/// vouched for and is a path whatever characters it has, never the text of
+/// `-v` or `--mount`.
+fn image_volume_spec(target: &str, tmpfs: bool) -> VolumeResult<MountSpec> {
+    let kind = if tmpfs {
+        MountType::Tmpfs
+    } else {
+        MountType::Volume
+    };
+    MountSpec::at(kind, target)
+}
+
 /// The `--mount type=bind` arguments of a `--mount type=glob`: one for each
 /// path the source pattern names, mounted at the destination (the path itself
 /// without one) under its own name, with the other options; `None` for a
 /// mount of another type.
 fn expand_glob_mount(arg: &str) -> ContainerResult<Option<Vec<String>>> {
-    let parts: Vec<&str> = arg.split(',').filter(|p| !p.is_empty()).collect();
+    let fields = mount_fields(arg)?;
+    let parts: Vec<&str> = fields.iter().map(String::as_str).collect();
     if !parts.contains(&"type=glob") {
         return Ok(None);
     }
@@ -179,7 +194,6 @@ fn expand_glob_mount(arg: &str) -> ContainerResult<Option<Vec<String>>> {
             "no file paths matching glob {source:?}"
         )));
     }
-    let options = options.join(",");
     Ok(Some(
         matches
             .iter()
@@ -191,7 +205,13 @@ fn expand_glob_mount(arg: &str) -> ContainerResult<Option<Vec<String>>> {
                         format!("{}/{name}", t.trim_end_matches('/'))
                     }
                 };
-                format!("type=bind,source={path},target={dest},{options}")
+                let mut fields = vec![
+                    "type=bind".to_string(),
+                    format!("source={path}"),
+                    format!("target={dest}"),
+                ];
+                fields.extend(options.iter().map(|o| o.to_string()));
+                mount_arg(&fields)
             })
             .collect(),
     ))
@@ -365,7 +385,10 @@ impl ContainerService {
             if m.create_absent {
                 make_absent_source(Path::new(&m.source))?;
             }
-            specs.push(MountSpec::bind(&m.source, &m.target, &m.options)?);
+            specs.push(MountSpec::bind(&m.source, &m.target, &m.options, None)?);
+        }
+        for m in &req.volume_mounts {
+            specs.push(MountSpec::volume(&m.name, &m.target, &m.options)?);
         }
         for (m, artifact) in req.image_mounts.iter().zip(artifact_volumes) {
             let spec = MountSpec::image(&m.image, &m.target, m.subpath.as_deref())?;
@@ -412,16 +435,7 @@ impl ContainerService {
             if mode == "ignore" || mounts.iter().any(|m| m.target == target) {
                 continue;
             }
-            let arg = if mode == "tmpfs" {
-                format!("type=tmpfs,target={target}")
-            } else {
-                target
-            };
-            let spec = if mode == "tmpfs" {
-                MountSpec::parse_mount_arg(&arg)?
-            } else {
-                MountSpec::parse_volume_arg(&arg)?
-            };
+            let spec = image_volume_spec(&target, mode == "tmpfs")?;
             let (cfg, created) = self
                 .volume_service
                 .resolve_mount_new(spec, Some(container_id))
@@ -1316,7 +1330,7 @@ mod glob_tests {
         let under = expand_glob_mount(&format!("type=glob,source={root}/v2,destination=/d/"))
             .unwrap()
             .unwrap();
-        assert_eq!(under, [format!("type=bind,source={root}/v2,target=/d/v2,")]);
+        assert_eq!(under, [format!("type=bind,source={root}/v2,target=/d/v2")]);
         assert!(expand_glob_mount("type=bind,src=/a,dst=/b")
             .unwrap()
             .is_none());
@@ -1327,6 +1341,91 @@ mod glob_tests {
         );
         let none = expand_glob_mount("type=glob,dst=/d").unwrap_err();
         assert_eq!(none.to_string(), "no file paths matching glob \"\"");
+    }
+}
+
+#[cfg(test)]
+mod image_volume_tests {
+    use super::*;
+
+    /// A volume of the image config is a path: `/:/host` is an anonymous
+    /// volume at that path, not a bind mount of the root of the host, and a
+    /// `,` or a `"` makes no option and no other field.
+    #[test]
+    fn a_volume_of_an_image_is_a_path_whatever_it_holds() {
+        for tmpfs in [false, true] {
+            for path in [
+                "/:/host",
+                "/a:/b:ro",
+                "/a,suid,dev,exec,size=1g",
+                "/a,target=/etc",
+                "/a\"b",
+                "/a\",b",
+                "/a b/é",
+            ] {
+                let spec = image_volume_spec(path, tmpfs).unwrap();
+                assert_eq!(spec.target, path, "{path} {tmpfs}");
+                assert_eq!(spec.source, None, "{path} {tmpfs}");
+                let kind = if tmpfs {
+                    MountType::Tmpfs
+                } else {
+                    MountType::Volume
+                };
+                assert_eq!(spec.mount_type, kind, "{path}");
+                assert!(!spec.options.read_only, "{path}");
+                assert!(
+                    spec.options.extra.is_empty() && spec.options.tmpfs.is_empty(),
+                    "{path}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod glob_name_tests {
+    use super::*;
+
+    /// The argument of a glob mount is read as that of any `--mount`: a
+    /// quoted field holds a `,`.
+    #[test]
+    fn the_source_of_a_glob_mount_may_hold_a_comma() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        fs::write(dir.path().join("a,b1"), "").unwrap();
+        let mounts = expand_glob_mount(&format!(r#"type=glob,"src={root}/a,b*",ro"#))
+            .unwrap()
+            .unwrap();
+        assert_eq!(mounts.len(), 1);
+        let spec = MountSpec::parse_mount_arg(&mounts[0]).unwrap();
+        assert_eq!(spec.source.unwrap(), format!("{root}/a,b1"));
+        assert!(spec.options.read_only);
+    }
+
+    /// A file name is a name: a `,` or a `"` in it makes no option of the
+    /// bind mounts the glob is expanded to.
+    #[test]
+    fn a_comma_in_a_file_name_makes_no_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().display().to_string();
+        let names = ["a,rw", "b,target=etc", "c\"d"];
+        for f in names {
+            fs::write(dir.path().join(f), "").unwrap();
+        }
+        let mounts = expand_glob_mount(&format!("type=glob,src={root}/*"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(mounts.len(), names.len());
+        for arg in &mounts {
+            let spec = MountSpec::parse_mount_arg(arg).unwrap();
+            let name = spec.source.as_deref().unwrap().strip_prefix(&root).unwrap();
+            assert!(names.contains(&name.trim_start_matches('/')), "{arg}");
+            assert_eq!(spec.target, spec.source.clone().unwrap(), "{arg}");
+            assert!(
+                !spec.options.read_only && spec.options.extra.is_empty(),
+                "{arg}"
+            );
+        }
     }
 }
 

@@ -257,6 +257,10 @@ pub struct CreateContainerRequest {
     /// text of `-v` cannot say)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bind_mounts: Vec<BindMountRequest>,
+    /// Volumes as values (a path may hold any character, which the text of
+    /// `-v` cannot say)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volume_mounts: Vec<VolumeMountRequest>,
     /// Mounts of an image as values
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_mounts: Vec<ImageMountRequest>,
@@ -1003,6 +1007,42 @@ pub fn init_container_type(kind: &str, pod: Option<&str>) -> Result<&'static str
     }
 }
 
+/// A volume or a bind mount of another container, as values: a path may
+/// hold any character, a `:` too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeFrom {
+    /// The destination in the container, absolute, without a trailing `/`
+    pub dest: String,
+    /// The name of the volume, or the host path of the bind mount
+    pub source: String,
+    /// `source` is the name of a volume
+    pub named: bool,
+    /// The options, one each, as the options of `-v`
+    pub options: Vec<String>,
+}
+
+impl VolumeFrom {
+    /// The `-v` text of the mount, for the places that have no values (the
+    /// volumes of a pod): a `:` in a path or a `,` in an option is refused,
+    /// the text cannot say it.
+    pub fn text(&self) -> Result<String, String> {
+        if self.source.contains(':')
+            || self.dest.contains(':')
+            || self.options.iter().any(|o| o.contains([':', ',']))
+        {
+            return Err(format!(
+                "the mount of `{}` has a `:` in its path, which the text of `-v` cannot say",
+                self.dest
+            ));
+        }
+        Ok(if self.options.is_empty() {
+            format!("{}:{}", self.source, self.dest)
+        } else {
+            format!("{}:{}:{}", self.source, self.dest, self.options.join(","))
+        })
+    }
+}
+
 /// `--volumes-from CONTAINER[:OPTIONS]`: the destination and the `-v`
 /// value of each volume and bind mount of the user that the inspect of the
 /// container lists (a tmpfs is not a volume).  OPTIONS, as podman's, are `z`, `ro` and `rw`, which
@@ -1010,7 +1050,7 @@ pub fn init_container_type(kind: &str, pod: Option<&str>) -> Result<&'static str
 pub fn volumes_from_args(
     mounts: &[crate::workload::ContainerMount],
     options: &str,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<Vec<VolumeFrom>, String> {
     let (mut ro_rw, mut z) = (false, false);
     if !options.is_empty() {
         for o in options.split(',') {
@@ -1058,12 +1098,12 @@ pub fn volumes_from_args(
             options.split(',').collect()
         };
         let dest = format!("/{}", dest.trim_matches('/'));
-        let arg = if opts.is_empty() {
-            format!("{source}:{dest}")
-        } else {
-            format!("{source}:{dest}:{}", opts.join(","))
-        };
-        out.push((dest, arg));
+        out.push(VolumeFrom {
+            dest,
+            source: source.clone(),
+            named: m.kind == MountKind::Volume,
+            options: opts.iter().map(|o| o.to_string()).collect(),
+        });
     }
     Ok(out)
 }
@@ -1272,6 +1312,20 @@ pub struct BindMountRequest {
     pub create_absent: bool,
 }
 
+/// A volume mounted in a container: a named one, or an anonymous one.
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VolumeMountRequest {
+    /// The name of the volume, empty for an anonymous one
+    #[serde(default)]
+    pub name: String,
+    /// The absolute path in the container
+    pub target: String,
+    /// The options, one each, as the options of `-v`
+    #[serde(default)]
+    pub options: Vec<String>,
+}
+
 /// An image (or a directory of it) to mount, read-only, in a container.
 #[cfg_attr(feature = "proxy", derive(zlink::introspect::CustomType))]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1406,7 +1460,8 @@ mod volumes_from_tests {
     use crate::workload::{ContainerMount, MountKind};
 
     fn args(mounts: &[ContainerMount], options: &str) -> Result<Vec<String>, String> {
-        volumes_from_args(mounts, options).map(|v| v.into_iter().map(|(_, a)| a).collect())
+        volumes_from_args(mounts, options)
+            .map(|v| v.into_iter().map(|f| f.text().unwrap()).collect())
     }
 
     fn mount(kind: MountKind, source: &str, dest: &str, ro: bool, opts: &[&str]) -> ContainerMount {
@@ -1447,7 +1502,11 @@ mod volumes_from_tests {
             mount(MountKind::Bind, "/s/bundles/def/hosts", "/h", false, &[]),
         ];
         assert_eq!(
-            volumes_from_args(&info, "").unwrap(),
+            volumes_from_args(&info, "")
+                .unwrap()
+                .iter()
+                .map(|f| (f.dest.clone(), f.text().unwrap()))
+                .collect::<Vec<_>>(),
             [
                 ("/v".to_string(), "v:/v:noexec".to_string()),
                 ("/b".to_string(), "/host:/b:ro".to_string()),
@@ -1463,6 +1522,22 @@ mod volumes_from_tests {
             args(&info, "rw,z").unwrap(),
             ["v:/v:rw,z", "/host:/b:rw,z", "/s/bundles/def/hosts:/h:rw,z"]
         );
+    }
+
+    /// A path with a `:` is a path: the mounts are values, and only the text
+    /// of `-v` (a pod's volumes) refuses them.
+    #[test]
+    fn a_path_with_a_colon_is_a_path() {
+        for (source, dest) in [("/a:b", "/d"), ("/a", "/d:ro"), ("/:/host", "/x")] {
+            let info = [mount(MountKind::Bind, source, dest, false, &[])];
+            let got = volumes_from_args(&info, "").unwrap();
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].source, source);
+            assert_eq!(got[0].dest, format!("/{}", dest.trim_matches('/')));
+            assert!(!got[0].named && got[0].options.is_empty());
+            let e = got[0].text().unwrap_err();
+            assert!(e.contains('`') && e.contains(':'), "{e}");
+        }
     }
 
     #[test]

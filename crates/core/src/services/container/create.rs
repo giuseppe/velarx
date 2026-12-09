@@ -1512,6 +1512,7 @@ impl ContainerService {
         let has_bind_mounts = !req.volumes.is_empty()
             || !req.mount.is_empty()
             || !req.bind_mounts.is_empty()
+            || !req.volume_mounts.is_empty()
             || !req.image_mounts.is_empty();
         // (what chooses the hooks of hooks.d, and what they see: before the
         // plugins)

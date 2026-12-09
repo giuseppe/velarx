@@ -2790,6 +2790,9 @@ type CreateContainerRequest (
 	# Bind mounts as values (a path may hold any character, which the
 	# text of `-v` cannot say)
 	bind_mounts: []BindMountRequest,
+	# Volumes as values (a path may hold any character, which the text of
+	# `-v` cannot say)
+	volume_mounts: []VolumeMountRequest,
 	# Mounts of an image as values
 	image_mounts: []ImageMountRequest,
 	# `bind` (default), `tmpfs` or `ignore`: what to do with the `VOLUME`s of the image
@@ -3174,6 +3177,16 @@ type BindMountRequest (
 	# A source that is not there is made, as a directory, instead of
 	# refusing the container (what the CRI of containerd and CRI-O do)
 	create_absent: bool
+)
+
+# A volume mounted in a container: a named one, or an anonymous one.
+type VolumeMountRequest (
+	# The name of the volume, empty for an anonymous one
+	name: string,
+	# The absolute path in the container
+	target: string,
+	# The options, one each, as the options of `-v`
+	options: []string
 )
 
 # An image (or a directory of it) to mount, read-only, in a container.

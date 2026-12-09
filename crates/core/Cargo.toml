@@ -36,6 +36,7 @@ velarx-plan-core = { path = "../plan-core" }
 velarx-manifest-core = { path = "../manifest-core" }
 velarx-mount-core = { path = "../mount-core" }
 velarx-answer-core = { path = "../answer-core" }
+velarx-volspec-core = { path = "../volspec-core" }
 velarx-netkernel = { path = "../netkernel" }
 velarx-netdetach = { path = "../netdetach" }
 velarx-base = { path = "../base" }

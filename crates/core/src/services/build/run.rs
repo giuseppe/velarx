@@ -1029,14 +1029,17 @@ impl Build<'_> {
         // (known to the build before the container exists: a prune of the
         // build containers leaves it)
         self.label_sources(&mounts.configs, i)?;
-        let mut volumes = self.opts.run.volumes.clone();
+        let volumes = self.opts.run.volumes.clone();
+        let mut volume_mounts = Vec::new();
         if self.opts.flags.compat_volumes {
             // (the VOLUMEs of the stage that are not committed yet: the
             // image of the step does not have them)
             for e in st.pending() {
                 if let ConfigEdit::Merge(k, paths) = e {
                     if k == "Volumes" {
-                        volumes.extend(paths.keys().cloned());
+                        for path in paths.keys() {
+                            volume_mounts.push(stage_volume(path));
+                        }
                     }
                 }
             }
@@ -1065,6 +1068,7 @@ impl Build<'_> {
             labels: [(BUILD_LABEL.to_string(), std::process::id().to_string())].into(),
             mounts: std::mem::take(&mut mounts.configs),
             volumes,
+            volume_mounts,
             // (buildah's default: the step sees the directory of the
             // image and keeps what it writes there)
             image_volume: if self.opts.flags.compat_volumes {
@@ -1159,9 +1163,35 @@ impl Build<'_> {
     }
 }
 
+/// A `VOLUME` of the stage as the anonymous volume of the step: a value, so a
+/// `:` or a `,` in the path is a character of it (`/:/host` is a directory
+/// of that name, as Docker, podman and buildah make it).
+fn stage_volume(path: &str) -> velarx_proto::request::VolumeMountRequest {
+    velarx_proto::request::VolumeMountRequest {
+        name: String::new(),
+        target: path.to_string(),
+        options: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_volume_of_a_stage_is_a_path_not_a_mount() {
+        for path in [
+            "/:/host", "/a:ro", "/a:/b:ro", "/data", "/a,b", "/a\"b", "/a b/é",
+        ] {
+            let m = stage_volume(path);
+            let spec = MountSpec::volume(&m.name, &m.target, &m.options).unwrap();
+            assert_eq!(
+                (spec.mount_type, spec.source, spec.target.as_str()),
+                (MountType::Volume, None, path)
+            );
+            assert!(!spec.options.read_only);
+        }
+    }
 
     #[test]
     fn sources_are_resolved_inside_their_root() {

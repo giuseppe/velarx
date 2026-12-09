@@ -217,7 +217,7 @@ pub(crate) async fn resolve_volumes_from(state: &AppState, spec: &mut PodSpec) -
             clean(parts.next().unwrap_or(first))
         })
         .collect();
-    let mut found: Vec<(String, String)> = Vec::new();
+    let mut found: Vec<velarx_wire::request::VolumeFrom> = Vec::new();
     for entry in &spec.volumes_from {
         let (name, options) = entry.split_once(':').unwrap_or((entry, ""));
         let info = super::containers::inspect_of(state, name, false)
@@ -231,17 +231,20 @@ pub(crate) async fn resolve_volumes_from(state: &AppState, spec: &mut PodSpec) -
                 }
                 e
             })?;
-        for (dest, arg) in velarx_wire::request::volumes_from_args(&info.mounts, options)
+        for f in velarx_wire::request::volumes_from_args(&info.mounts, options)
             .map_err(ApiError::bad_request)?
         {
-            if taken.contains(&dest) {
+            if taken.contains(&f.dest) {
                 continue;
             }
-            found.retain(|(d, _)| *d != dest);
-            found.push((dest, arg));
+            found.retain(|o| o.dest != f.dest);
+            found.push(f);
         }
     }
-    spec.volumes.extend(found.into_iter().map(|(_, arg)| arg));
+    // (the volumes of a pod are text: a path the text cannot say is refused)
+    for f in found {
+        spec.volumes.push(f.text().map_err(ApiError::bad_request)?);
+    }
     Ok(())
 }
 
