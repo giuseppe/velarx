@@ -612,6 +612,24 @@ impl ContainerService {
         Ok(self.observed(self.db.list_alive_containers().await?).await)
     }
 
+    /// The containers of `ids`, as [`Self::list_observed`] (`all`) or
+    /// [`Self::list_alive_observed`] gives them: only these are refreshed.
+    pub async fn list_observed_in(
+        self: &Arc<Self>,
+        ids: &std::collections::HashSet<&str>,
+        all: bool,
+    ) -> ContainerResult<Vec<(ContainerRecord, Option<crate::container::ContainerStatus>)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut listed = match all {
+            true => self.db.list_containers(true).await?,
+            false => self.db.list_alive_containers().await?,
+        };
+        listed.retain(|c| ids.contains(c.id.as_str()));
+        Ok(self.observed(listed).await)
+    }
+
     /// `listed` with the state each is in refreshed (see [`Self::refresh_state`]).
     async fn observed(
         self: &Arc<Self>,

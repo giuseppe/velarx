@@ -7,7 +7,8 @@ use super::error::{ApiError, ApiResult, Kind};
 use super::events::Event;
 use super::lifecycle;
 use crate::api::AppState;
-use std::collections::HashMap;
+use futures::StreamExt;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use velarx_core::services::StartCheck;
 use velarx_core::services::{Pod, PodError, PodResources, PodSpec, PodState};
@@ -62,34 +63,114 @@ pub(super) async fn records_observed(
     velarx_db::ContainerRecord,
     Option<velarx_runtime::container::ContainerStatus>,
 )> {
-    let mut out = Vec::new();
-    for id in p.infra_container_id.iter().chain(p.container_ids.iter()) {
-        if let Ok(found) = state.container_service.inspect_observed(id).await {
-            out.push(found);
-        }
-    }
-    out
+    let ids: Vec<String> = member_ids(p).cloned().collect();
+    futures::stream::iter(ids)
+        .map(|id| async move { state.container_service.inspect_observed(&id).await.ok() })
+        .buffered(AT_ONCE)
+        .filter_map(std::future::ready)
+        .collect()
+        .await
 }
 
-async fn members(state: &AppState, p: &Pod) -> Vec<PodMember> {
-    let mut out = Vec::new();
-    for (rec, asked) in records_observed(state, p).await {
-        let status = lifecycle::status_from(state, &rec, asked).await;
-        let restart_count = state
-            .container_service
-            .container_ext(&rec.id)
-            .await
-            .map(|e| e.restart_count)
-            .unwrap_or_default();
-        out.push(PodMember {
-            init: velarx_core::services::init_kind(&rec).is_some(),
-            id: rec.id,
-            name: rec.name.unwrap_or_default(),
-            state: status.state,
-            restart_count: i64::from(restart_count),
-        });
+/// How many members are looked at together.
+const AT_ONCE: usize = 16;
+
+/// The IDs of the containers of a pod, the infra container first.
+fn member_ids(p: &Pod) -> impl Iterator<Item = &String> {
+    p.infra_container_id.iter().chain(p.container_ids.iter())
+}
+
+/// Whether the pod `id` named `name` is the one `want` (the `pod` filter of
+/// the container list) names: a prefix of its ID, or its name.
+pub(super) fn pod_selected(id: &str, name: &str, want: &str) -> bool {
+    id.starts_with(want) || name == want
+}
+
+/// The members of the pods one of `wanted` selects (see [`pod_selected`]),
+/// as `list_observed_in` gives them: one that cannot be read is there, with
+/// no state.
+pub(super) async fn members_selected(
+    state: &AppState,
+    wanted: &[String],
+    all: bool,
+) -> ApiResult<
+    Vec<(
+        velarx_db::ContainerRecord,
+        Option<velarx_runtime::container::ContainerStatus>,
+    )>,
+> {
+    let pods = state.pod_service.list().await.map_err(pod_error)?;
+    let ids: HashSet<&str> = pods
+        .iter()
+        .filter(|p| wanted.iter().any(|w| pod_selected(&p.id, &p.name, w)))
+        .flat_map(member_ids)
+        .map(String::as_str)
+        .collect();
+    Ok(state.container_service.list_observed_in(&ids, all).await?)
+}
+
+async fn member_of(
+    state: &AppState,
+    rec: velarx_db::ContainerRecord,
+    asked: Option<velarx_runtime::container::ContainerStatus>,
+    restart_count: u32,
+) -> PodMember {
+    let status = lifecycle::status_from(state, &rec, asked).await;
+    PodMember {
+        init: velarx_core::services::init_kind(&rec).is_some(),
+        id: rec.id,
+        name: rec.name.unwrap_or_default(),
+        state: status.state,
+        restart_count: i64::from(restart_count),
     }
-    out
+}
+
+/// The members of each of `pods`, the infra container first: one listing of
+/// the containers (see `list_observed_in`: one that cannot be read is there,
+/// with no state) and one query of their exts.
+async fn pod_members(state: &AppState, pods: &[Pod]) -> ApiResult<Vec<Vec<PodMember>>> {
+    let ids: HashSet<&str> = pods
+        .iter()
+        .flat_map(member_ids)
+        .map(String::as_str)
+        .collect();
+    let listed = state.container_service.list_observed_in(&ids, true).await?;
+    let refs: Vec<&velarx_db::ContainerRecord> = listed.iter().map(|(rec, _)| rec).collect();
+    let exts = state
+        .container_service
+        .container_exts(&refs)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("Cannot read the restart counts of the pod members: {e}");
+            HashMap::new()
+        });
+    let observed: HashMap<&str, _> = listed.iter().map(|f| (f.0.id.as_str(), f)).collect();
+    let mut found = Vec::new();
+    for (i, p) in pods.iter().enumerate() {
+        for id in member_ids(p) {
+            if let Some((rec, asked)) = observed.get(id.as_str()) {
+                let restart_count = exts.get(&rec.id).map_or(0, |e| e.restart_count);
+                found.push((i, rec.clone(), asked.clone(), restart_count));
+            }
+        }
+    }
+    let mut out: Vec<Vec<PodMember>> = pods.iter().map(|_| Vec::new()).collect();
+    let mut done = futures::stream::iter(found)
+        .map(|(i, rec, asked, restart_count)| async move {
+            (i, member_of(state, rec, asked, restart_count).await)
+        })
+        .buffered(AT_ONCE);
+    while let Some((i, m)) = done.next().await {
+        out[i].push(m);
+    }
+    Ok(out)
+}
+
+async fn members(state: &AppState, p: &Pod) -> ApiResult<Vec<PodMember>> {
+    Ok(pod_members(state, std::slice::from_ref(p))
+        .await?
+        .pop()
+        .unwrap_or_default())
 }
 
 /// podman's pod states, from the states of the containers.
@@ -356,9 +437,11 @@ fn filter_match(filters: &Filters, p: &PodRecord) -> bool {
 /// The pods `filters` (podman's of `pod ps`) selects.
 pub(crate) async fn list_of(state: &AppState, filters: &Filters) -> ApiResult<Vec<PodRecord>> {
     check_filters(filters)?;
+    let pods = state.pod_service.list().await.map_err(pod_error)?;
+    let ms = pod_members(state, &pods).await?;
     let mut out = Vec::new();
-    for p in state.pod_service.list().await.map_err(pod_error)? {
-        let r = record(&p, members(state, &p).await);
+    for (p, ms) in pods.iter().zip(ms) {
+        let r = record(p, ms);
         if filter_match(filters, &r) {
             out.push(r);
         }
@@ -373,7 +456,7 @@ pub(super) async fn get(state: &AppState, key: &str) -> ApiResult<Pod> {
 /// A pod, with what its infra container says of its network.
 pub(crate) async fn inspect_of(state: &Arc<AppState>, name: &str) -> ApiResult<PodRecord> {
     let p = get(state, name).await?;
-    let mut pod = record(&p, members(state, &p).await);
+    let mut pod = record(&p, members(state, &p).await?);
     pod.cgroup_path = state.pod_service.cgroup_path(&p).map_err(pod_error)?;
     if pod.infra_id.is_empty() {
         return Ok(pod);
@@ -625,7 +708,7 @@ async fn run_of(
     let _op = state.pod_service.lock_operation(&id).await.map_err(gone)?;
     let p = state.pod_service.get(&id).await.map_err(gone)?;
     let recs = records(&state, &p).await;
-    let m = members(&state, &p).await;
+    let m = members(&state, &p).await?;
     let status = pod_status(&p, &m);
     let svc = &state.pod_service;
     let (id, name) = (p.id.as_str(), p.name.as_str());
@@ -909,7 +992,7 @@ pub(crate) async fn remove_named(
 pub(crate) async fn prune_of(state: &Arc<AppState>) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for p in state.pod_service.list().await.map_err(pod_error)? {
-        let m = members(state, &p).await;
+        let m = members(state, &p).await?;
         if matches!(
             pod_status(&p, &m),
             PodStatus::Running | PodStatus::Degraded | PodStatus::Paused
@@ -935,7 +1018,7 @@ pub(crate) async fn processes_of(
     let descriptors = velarx_core::services::top_descriptor_list(&ps_args.join(" "));
     let mut titles: Vec<String> = Vec::new();
     let mut processes: Vec<Vec<String>> = Vec::new();
-    let mut ms = members(state, &p).await;
+    let mut ms = members(state, &p).await?;
     ms.sort_by_key(|m| Some(&m.id) != p.infra_container_id.as_ref());
     for m in ms {
         if m.state != RunState::Running {
@@ -1072,5 +1155,47 @@ mod tests {
         ] {
             assert_eq!(filter_match(&f(filter), &r), matches, "{filter}");
         }
+    }
+
+    /// Each pod of the list has its own members, and only them: a container
+    /// of no pod is in none, and a pod of no container lists none.
+    #[tokio::test]
+    async fn each_pod_of_the_list_has_its_own_members() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        test_store::image(&state, "img-a").await;
+        for id in ["c1", "c2", "c3", "c4"] {
+            let config = serde_json::to_string(&velarx_runtime::container::ContainerConfig {
+                id: id.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            test_store::container(&state, id, "img-a", &config).await;
+        }
+        test_store::pod(&state, "aa01", "one", &["c1", "c2"]);
+        test_store::pod(&state, "bb02", "two", &["c3"]);
+        test_store::pod(&state, "cc03", "three", &[]);
+        let mut listed: Vec<(String, Vec<String>)> = list_of(&state, &Filters::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.name, p.members.into_iter().map(|m| m.id).collect()))
+            .collect();
+        listed.sort();
+        let want = |name: &str, ids: &[&str]| {
+            (
+                name.to_string(),
+                ids.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            listed,
+            [
+                want("one", &["c1", "c2"]),
+                want("three", &[]),
+                want("two", &["c3"])
+            ]
+        );
     }
 }
