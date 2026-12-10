@@ -354,18 +354,18 @@ const SIGNED: &str = "the verity chain is held from a signature";
 /// What a check of an image against a digest is about: the image and its
 /// layers, and how the debug log names the check.
 #[derive(Clone, Copy)]
-struct VerifyCtx<'a> {
-    reference: &'a str,
-    why: &'a str,
-    image: &'a velarx_db::ImageRecord,
-    layers: &'a [velarx_db::LayerRecord],
+pub(super) struct VerifyCtx<'a> {
+    pub(super) reference: &'a str,
+    pub(super) why: &'a str,
+    pub(super) image: &'a velarx_db::ImageRecord,
+    pub(super) layers: &'a [velarx_db::LayerRecord],
     /// The label of its lines in the debug log.
-    scope: &'a str,
+    pub(super) scope: &'a str,
     /// The settings of the container the chain of the check counts.
-    settings: usize,
+    pub(super) settings: usize,
     /// An image made from a tag is held to the signature the policy
     /// accepts (the root of the chain).
-    signature: bool,
+    pub(super) signature: bool,
 }
 
 impl ContainerService {
@@ -574,10 +574,16 @@ impl ContainerService {
                 // (held by default where every image of the member can be)
                 None => {
                     let off = self.verity_off(&config)?;
-                    self.held_by_default(record, &config, &targets, &[], typed, off)
-                        .await?
-                        .ok()
-                        .map(|_| Enforcing::Record.reason())
+                    self.held_by_default(
+                        &format!("container {container}"),
+                        &targets,
+                        &[],
+                        typed,
+                        off,
+                    )
+                    .await?
+                    .ok()
+                    .map(|_| Enforcing::Record.reason())
                 }
             };
             let manifest = match config.rootfs {
@@ -898,16 +904,20 @@ impl ContainerService {
             .mount_rootfs
             .then_some((container.image_id.as_str(), config.pinned.is_some()));
         let targets: Vec<_> = root.into_iter().chain(mounted_images(config)).collect();
-        self.held_by_default(container, config, &targets, judged, typed, off)
+        let name = format!(
+            "container {}",
+            config.name.as_deref().unwrap_or(&container.id)
+        );
+        self.held_by_default(&name, &targets, judged, typed, off)
             .await
     }
 
     /// [`Self::default_roots`] for the images `targets` (an image id and
-    /// whether the container was made from a digest of it).
-    async fn held_by_default(
+    /// whether the container was made from a digest of it); `name` says what
+    /// is started in the errors.
+    pub(super) async fn held_by_default(
         &self,
-        container: &ContainerRecord,
-        config: &ContainerConfig,
+        name: &str,
         targets: &[(&str, bool)],
         judged: &[(String, velarx_db::ImageRecord)],
         typed: &[Digest],
@@ -952,12 +962,9 @@ impl ContainerService {
                 facts.signed = match judge(SignatureJudging::Require(SIGNED)).await {
                     Ok(()) => true,
                     Err(_) => {
-                        judge(SignatureJudging::Policy).await.map_err(|e| {
-                            ContainerError::InvalidArgument(format!(
-                                "container {}: {e}",
-                                config.name.as_deref().unwrap_or(&container.id)
-                            ))
-                        })?;
+                        judge(SignatureJudging::Policy)
+                            .await
+                            .map_err(|e| ContainerError::InvalidArgument(format!("{name}: {e}")))?;
                         false
                     }
                 };
@@ -967,8 +974,7 @@ impl ContainerService {
                 Mode::Off(why) => return Ok(Err(why)),
                 Mode::Refuse(why) => {
                     return Err(ContainerError::InvalidArgument(format!(
-                        "container {}: [storage] verity_chain is \"require\": the chain of trust of the image {id} cannot be held: {why}",
-                        config.name.as_deref().unwrap_or(&container.id)
+                        "{name}: [storage] verity_chain is \"require\": the chain of trust of the image {id} cannot be held: {why}"
                     )))
                 }
                 Mode::Manifest(_) => unreachable!("nothing was asked for by name"),
@@ -987,7 +993,7 @@ impl ContainerService {
     /// (none: a start of the engine, which has only the record to go by); if
     /// the container was made from a digest and the command gives none (or
     /// not the right one) the start is refused, whatever the record says.
-    async fn verify_root(
+    pub(super) async fn verify_root(
         &self,
         typed: Option<&[Digest]>,
         recorded: Option<Digest>,

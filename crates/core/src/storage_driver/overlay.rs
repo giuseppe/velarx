@@ -16,6 +16,27 @@ use velarx_runtime::imagemount::{
     mtab_link, readonly_overlay, writable_overlay, Layer, RootOverlay,
 };
 
+/// The writable layer of an overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upper {
+    /// None: the overlay is read only.
+    None,
+    /// The container's own, where the driver keeps it
+    /// ([`velarx_graph::ContainerRoots::writable_paths`]).
+    Container,
+}
+
+impl Upper {
+    /// The writable layer of a mount of a container: the root has the
+    /// container's, an image mounted in it has none.
+    fn of(purpose: Purpose) -> Self {
+        match purpose {
+            Purpose::Root => Upper::Container,
+            Purpose::Volume { .. } => Upper::None,
+        }
+    }
+}
+
 /// The mounts of a start: what the driver answers to `req`, stacked.
 pub fn mounts(driver: &dyn StorageDriver, req: &MountsRequest<'_>) -> DriverResult<Mounts> {
     let roots = driver.roots(req)?;
@@ -24,13 +45,13 @@ pub fn mounts(driver: &dyn StorageDriver, req: &MountsRequest<'_>) -> DriverResu
             .root
             .as_ref()
             .zip(roots.root)
-            .map(|(m, root)| rootfs(driver, m, root))
+            .map(|(m, root)| rootfs(driver, m, root, Upper::of(m.purpose)))
             .transpose()?,
         volumes: req
             .volumes
             .iter()
             .zip(roots.volumes)
-            .map(|(m, root)| rootfs(driver, m, root))
+            .map(|(m, root)| rootfs(driver, m, root, Upper::of(m.purpose)))
             .collect::<DriverResult<_>>()?,
     })
 }
@@ -38,13 +59,18 @@ pub fn mounts(driver: &dyn StorageDriver, req: &MountsRequest<'_>) -> DriverResu
 /// The mount of `root` for the container: a tree as the driver made it, or
 /// the overlay of the lowers, which says from what the lowers claim that the
 /// ids are mapped and what enforces the digests.
-fn rootfs(driver: &dyn StorageDriver, req: &MountRequest<'_>, root: Root) -> DriverResult<Rootfs> {
+fn rootfs(
+    driver: &dyn StorageDriver,
+    req: &MountRequest<'_>,
+    root: Root,
+    upper: Upper,
+) -> DriverResult<Rootfs> {
     let lowers = match root {
         Root::Lowers(lowers) => lowers,
         Root::Tree(rootfs) => return Ok(rootfs),
     };
     let decision = decide(&lowers).map_err(|e| DriverError::storage(driver.name(), e))?;
-    let overlay = overlay(driver, req, &lowers, decision.require)
+    let overlay = overlay(driver, req, &lowers, decision.require, upper)
         .map_err(|e| DriverError::io(driver.name(), e))?;
     // (the overlay checks the digests of the files it opens from the data-only
     // layers; the files of the layers above the lowest, whose stubs it does
@@ -108,24 +134,23 @@ fn layers(of: &[Lower]) -> Vec<Layer<'_>> {
         .collect()
 }
 
-/// The overlay of `lowers`, detached: read only for an image mount, with the
-/// upper layer of the container for a root (and `/etc/mtab` in it).
+/// The overlay of `lowers`, detached: read only without an upper layer, with
+/// the upper layer of the container for a root (and `/etc/mtab` in it).
 fn overlay(
     driver: &dyn StorageDriver,
     req: &MountRequest<'_>,
     lowers: &Lowers,
     require: bool,
+    upper: Upper,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
     // (the digests are enforced: the overlay is mounted with `verity=require`
     // whatever the driver said of its option)
     let verity = if require { "require" } else { &lowers.verity };
     let (stack, datas) = (layers(&lowers.lowers), layers(&lowers.datas));
     let userxattr = velarx_base::ids::in_user_namespace().map_err(std::io::Error::other)?;
-    match req.purpose {
-        Purpose::Volume { .. } => {
-            readonly_overlay(&stack, &datas, verity, userxattr, lowers.stubs, req.label)
-        }
-        Purpose::Root => {
+    match upper {
+        Upper::None => readonly_overlay(&stack, &datas, verity, userxattr, lowers.stubs, req.label),
+        Upper::Container => {
             let paths = driver
                 .writable_paths(req.container)
                 .map_err(DriverError::into_io)?;
