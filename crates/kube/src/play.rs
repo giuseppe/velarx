@@ -235,6 +235,9 @@ impl std::fmt::Debug for Plan {
     }
 }
 
+/// The network of the pods that name none, as podman's.
+pub const DEFAULT_KUBE_NETWORK: &str = "podman-default-kube-network";
+
 /// Options of the play that change the requests.
 #[derive(Debug, Default, Clone)]
 pub struct Options {
@@ -1800,8 +1803,17 @@ fn pod_plan(
     }
     if flag(spec, "hostNetwork") {
         p.insert("netns".into(), json!({"nsmode": "host"}));
-    } else if !opts.networks.is_empty() {
-        match opts.networks.as_slice() {
+    } else {
+        // as podman: a pod that names no network is on the bridge network
+        // of the plays, which has DNS, so that the pods of a YAML reach
+        // each other by name (the play makes the network when it is not
+        // there)
+        let default = [DEFAULT_KUBE_NETWORK.to_string()];
+        let networks = match opts.networks.as_slice() {
+            [] => default.as_slice(),
+            some => some,
+        };
+        match networks {
             [n] if matches!(n.as_str(), "host" | "none" | "slirp4netns" | "pasta") => {
                 p.insert("netns".into(), json!({"nsmode": n}));
             }
@@ -2609,6 +2621,32 @@ spec:
             (&c.spec["use_image_hosts"], &c.spec["use_image_hostname"]),
             (&json!(true), &json!(true))
         );
+    }
+
+    #[test]
+    fn a_pod_that_names_no_network_is_on_the_default_kube_network() {
+        let docs = parse_documents("kind: Pod\nmetadata:\n  name: p\nspec:\n  containers:\n  - name: c\n    image: i:1\n---\nkind: Pod\nmetadata:\n  name: h\nspec:\n  hostNetwork: true\n  containers:\n  - name: c\n    image: i:1\n").unwrap();
+        let p = plan(&docs, &Options::default(), &stored()).unwrap();
+        assert_eq!(p.pods[0].spec["netns"], json!({"nsmode": "bridge"}));
+        assert_eq!(
+            p.pods[0].spec["Networks"],
+            json!({"podman-default-kube-network": {}})
+        );
+        // the host's network is not a bridge
+        assert_eq!(p.pods[1].spec["netns"], json!({"nsmode": "host"}));
+        assert!(p.pods[1].spec.get("Networks").is_none());
+        // --network wins
+        for (given, nsmode) in [("n1", "bridge"), ("none", "none"), ("pasta", "pasta")] {
+            let opts = Options {
+                networks: vec![given.into()],
+                ..Default::default()
+            };
+            let p = plan(&docs, &opts, &stored()).unwrap();
+            assert_eq!(p.pods[0].spec["netns"]["nsmode"], nsmode);
+            assert!(p.pods[0].spec["Networks"]
+                .get("podman-default-kube-network")
+                .is_none());
+        }
     }
 
     #[test]

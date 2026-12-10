@@ -468,7 +468,12 @@ pub(crate) async fn create_of(
         )));
     }
     let existing = all_networks(state).await?;
-    if existing.iter().any(|n| n.name == spec.name) {
+    if let Some(n) = existing.iter().find(|n| n.name == spec.name) {
+        // (made since the first look)
+        if ignore_if_exists {
+            let m = members(state, n).await?;
+            return Ok((false, n.record(m)));
+        }
         return Err(ApiError::conflict(format!(
             "network name {} already used: network already exists",
             spec.name
@@ -499,7 +504,7 @@ pub(crate) async fn create_of(
     if spec.ipv6 {
         options.insert("ipv6".into(), "true".into());
     }
-    let id = state
+    let made = state
         .network_service
         .create(CreateNetworkRequest {
             name: spec.name.clone(),
@@ -522,7 +527,21 @@ pub(crate) async fn create_of(
                 })
                 .collect::<ApiResult<_>>()?,
         })
-        .await?;
+        .await;
+    let id = match made {
+        Ok(id) => id,
+        // another create of the name came first: that network is the answer
+        Err(e) if lost_the_name(&e, ignore_if_exists) => {
+            return match find(state, &spec.name).await {
+                Ok(n) => {
+                    let m = members(state, &n).await?;
+                    Ok((false, n.record(m)))
+                }
+                Err(_) => Err(e.into()),
+            };
+        }
+        Err(e) => return Err(e.into()),
+    };
     state.podman.events.emit(
         Event::new(EventKind::Network, "create", &id, &spec.name)
             .attr("network", &spec.name)
@@ -530,6 +549,12 @@ pub(crate) async fn create_of(
     );
     let n = find(state, &id).await?;
     Ok((true, n.record(Vec::new())))
+}
+
+/// A create with `ignore_if_exists` that found the name taken when it
+/// inserted the network (another create was faster than its first look).
+fn lost_the_name(e: &velarx_netkernel::error::NetworkError, ignore_if_exists: bool) -> bool {
+    ignore_if_exists && matches!(e, velarx_netkernel::error::NetworkError::AlreadyExists(_))
 }
 
 async fn remove_net(
@@ -869,6 +894,15 @@ mod tests {
         // a macvlan network, a driver on a socket: no DNS of the engine
         i.dns = false;
         assert_eq!(dns_of(&i), None);
+    }
+
+    #[test]
+    fn a_create_that_lost_the_name_is_answered_with_the_network_that_won() {
+        use velarx_netkernel::error::NetworkError;
+        let taken = NetworkError::AlreadyExists("network name n already used".into());
+        assert!(lost_the_name(&taken, true));
+        assert!(!lost_the_name(&taken, false));
+        assert!(!lost_the_name(&NetworkError::NotFound("n".into()), true));
     }
 
     #[test]
