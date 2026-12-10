@@ -415,6 +415,22 @@ impl Engine for Mock {
         Ok(s.containers.clone())
     }
 
+    async fn pod_containers(&self, pod_id: &str) -> Result<Vec<ContainerRecord>> {
+        let mut s = self.st.lock().unwrap();
+        s.calls.push(format!("pod_containers {pod_id}"));
+        let named: Vec<&str> = s
+            .pods
+            .iter()
+            .filter(|p| p.name == pod_id)
+            .map(|p| p.id.as_str())
+            .collect();
+        Ok(s.containers
+            .iter()
+            .filter(|c| c.pod_id.starts_with(pod_id) || named.contains(&c.pod_id.as_str()))
+            .cloned()
+            .collect())
+    }
+
     async fn pod_update(&self, id: &str, r: &Resources) -> Result<()> {
         let mut s = self.st.lock().unwrap();
         if !s.pods.iter().any(|p| p.id == id) {

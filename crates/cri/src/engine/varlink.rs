@@ -627,6 +627,22 @@ impl Engine for Varlink {
         )
     }
 
+    async fn pod_containers(&self, pod_id: &str) -> Result<Vec<ContainerRecord>> {
+        list_call!(
+            self.container_list(
+                vec![wire::Filter {
+                    key: "pod".into(),
+                    values: vec![pod_id.into()],
+                }],
+                true,
+                false,
+                false,
+                -1
+            ),
+            |r: records::ContainerListed| r.container
+        )
+    }
+
     async fn container_amend(&self, id: &str, spec: wire::UpdateSpec) -> Result<()> {
         check_args("container_amend", &(id, &spec))?;
         raw_call!(self.container_amend(id, spec)).map(|_| ())

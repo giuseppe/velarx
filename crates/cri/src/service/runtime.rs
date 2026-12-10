@@ -375,7 +375,14 @@ impl<E: Engine> Cri<E> {
         &self,
         f: Option<&ContainerFilter>,
     ) -> Result<Vec<velarx_proto::workload::ContainerRecord>, Status> {
-        let all = self.engine.container_list().await.map_err(status)?;
+        let all = match f {
+            Some(f) if !f.pod_sandbox_id.is_empty() => self
+                .engine
+                .pod_containers(&f.pod_sandbox_id)
+                .await
+                .map_err(status)?,
+            _ => self.engine.container_list().await.map_err(status)?,
+        };
         let mut out = Vec::new();
         for c in all
             .into_iter()

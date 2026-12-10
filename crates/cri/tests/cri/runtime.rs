@@ -649,6 +649,72 @@ async fn container_lifecycle() {
     assert_eq!(e.code(), Code::NotFound);
 }
 
+/// The containers of one sandbox are asked of the engine by its pod, alone
+/// or with an ID: those of the other sandboxes are not listed.
+#[tokio::test]
+async fn the_containers_of_a_sandbox_are_listed_by_its_pod() {
+    let (mock, cri) = Mock::cri();
+    let mut ids = Vec::new();
+    for name in ["web", "db"] {
+        let mut cfg = sandbox_config();
+        cfg.metadata.as_mut().unwrap().name = name.into();
+        let pod = cri
+            .run_pod_sandbox(Request::new(RunPodSandboxRequest {
+                config: Some(cfg.clone()),
+                runtime_handler: String::new(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .pod_sandbox_id;
+        let id = cri
+            .create_container(Request::new(CreateContainerRequest {
+                pod_sandbox_id: pod.clone(),
+                config: Some(container_config()),
+                sandbox_config: Some(cfg),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .container_id;
+        ids.push((pod, id));
+    }
+    let (pod, id) = &ids[0];
+    for with_id in [String::new(), id.clone()] {
+        mock.st.lock().unwrap().calls.clear();
+        let list = cri
+            .list_containers(Request::new(ListContainersRequest {
+                filter: Some(ContainerFilter {
+                    pod_sandbox_id: pod.clone(),
+                    id: with_id,
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let listed: Vec<_> = list.containers.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(listed, [id.as_str()]);
+        assert_eq!(mock.calls(), [format!("pod_containers {pod}")]);
+    }
+    mock.st.lock().unwrap().calls.clear();
+    let st = cri
+        .pod_sandbox_status(Request::new(PodSandboxStatusRequest {
+            pod_sandbox_id: pod.clone(),
+            verbose: false,
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let listed: Vec<_> = st
+        .containers_statuses
+        .iter()
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(listed, [id.as_str()]);
+    assert!(!mock.calls().contains(&"container_list".to_string()));
+}
+
 #[tokio::test]
 async fn oom_killed_reason() {
     let (mock, cri) = Mock::cri();
