@@ -145,6 +145,19 @@ YAML made (volumes too).
 Stay while the pods run, as the main process of a systemd unit: tell systemd
 (\fBNOTIFY_SOCKET\fR) when they run, stop them when the unit stops, and exit
 when all their containers did.
+The annotation \fBio.containers.sdnotify\fR of the pod, or
+\fBio.containers.sdnotify/\fICONTAINER\fR of one container, is \fBconmon\fR,
+\fBcontainer\fR, \fBhealthy\fR or \fBignore\fR.
+With \fBhealthy\fR (the container needs a health check, of its probes or of its
+image) the play waits, with or without \fB\-\-service\-container\fR unless
+\fB\-\-start=false\fR, until the container is healthy, and fails (the pods
+stopped) when it stops first; the unit is told then.
+Otherwise it is told when the containers started (\fBignore\fR is as no
+annotation).
+Init containers are always \fBignore\fR.
+A play without a container tells nothing, and ends.
+Known difference from podman: with \fBcontainer\fR the unit is told when the
+containers started, and \fBNOTIFY_SOCKET\fR is not passed into the container.
 .TP
 .BI "\-\-service\-exit\-code\-propagation " none|all|any
 With \fB\-\-service\-container\fR, the exit status: 0 (\fBnone\fR), that of a

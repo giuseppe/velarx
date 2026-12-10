@@ -18,7 +18,6 @@ build = "../../base/build-support/bin.rs"
 [[bin]]
 name = "velarx-kube"
 path = "src/main.rs"
-test = false
 
 [dependencies]
 velarx-kube = { path = ".." }

@@ -301,6 +301,9 @@ pub struct PlayReport {
 pub struct PlayedPod {
     pub id: String,
     pub containers: Vec<String>,
+    /// How each of the containers notifies the unit
+    /// (`io.containers.sdnotify`), as `containers`
+    pub sdnotify: Vec<Option<String>>,
 }
 
 /// What a down removed.
@@ -545,6 +548,7 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
             Ok(containers) => report.pods.push(PlayedPod {
                 id: pod_id,
                 containers,
+                sdnotify: p.containers.iter().map(|c| c.sdnotify.clone()).collect(),
             }),
             Err(e) => {
                 // what this play made of the pod goes
