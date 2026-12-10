@@ -89,8 +89,9 @@ tree that is sent, and not again for what did not change:
 
 ## The checks before a pull request
 
-There is no CI that builds or tests a pull request yet: run these yourself
-before you push (a GitHub workflow checks only the DCO sign-offs):
+The CI of a pull request (`.github/workflows/ci.yml`) runs the lint tools,
+clippy, the debug build and the unit tests, not the end to end tier; run
+these yourself before you push all the same:
 
 ```sh
 make fmt-check reuse issue-refs docs-check clippy   # format, licenses, bare issue numbers, documents, lints
