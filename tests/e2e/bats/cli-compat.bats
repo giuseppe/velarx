@@ -369,6 +369,21 @@ far" "$out"
     check_match "the refusal" "^Error: podman's command .container runlabel. is not supported by velarx" "$out"
 }
 
+@test "volume rename" {
+    sh_ volume create rnold > /dev/null
+    sh_ volume create rntaken > /dev/null
+    check "volume rename prints nothing, as podman" "" "$(sh_ volume rename rnold rnnew 2>&1)"
+    sh_ volume exists rnnew
+    check "the new name is there" 0 $?
+    sh_ volume exists rnold
+    check "the old name is gone" 1 $?
+    sh_ volume rename rnnew rntaken > /dev/null 2>&1
+    check "a taken name is refused" 125 $?
+    sh_ volume rename nosuchvol other > /dev/null 2>&1
+    check "a missing volume is refused" 125 $?
+    sh_ volume rm rnnew rntaken > /dev/null
+}
+
 @test "volume reload: nothing to do without volume plugins" {
     sh_ volume reload
     check "volume reload" 0 $?

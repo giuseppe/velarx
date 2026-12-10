@@ -838,6 +838,14 @@ pub enum VolumeCommands {
     #[command(about = "Reload all volumes from volume plugins")]
     Reload,
 
+    #[command(about = "Give a volume another name")]
+    Rename {
+        /// The volume
+        old_name: String,
+        /// Its new name
+        new_name: String,
+    },
+
     #[command(about = "Remove unused volumes")]
     Prune {
         /// Do not prompt for confirmation

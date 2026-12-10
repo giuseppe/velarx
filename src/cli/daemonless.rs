@@ -419,6 +419,7 @@ mod daemonless_tests {
         "volume prune",
         "volume reload",
         "volume remove",
+        "volume rename",
         "volume unmount",
     ];
 

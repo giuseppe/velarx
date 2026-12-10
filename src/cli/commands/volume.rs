@@ -134,6 +134,9 @@ pub(super) fn run_volume_command(cmd: VolumeCommands, inv: &Invocation<'_>) -> a
                 client.remove_volume(v, force, time)
             })?
         }
+        VolumeCommands::Rename { old_name, new_name } => {
+            client.rename_volume(&old_name, &new_name)?;
+        }
         VolumeCommands::Prune { force, filter } => {
             if !force {
                 let mut filters = vec!["dangling=true".to_string()];

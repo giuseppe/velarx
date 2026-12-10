@@ -117,6 +117,17 @@ setup () { api_setup; }
     check "the compat volume prune reclaims what the volume had" "sizedvol true" "$out"
 }
 
+@test "volume rename" {
+    pm volume create renvol > /dev/null
+    out=$(api -o /dev/null -w '%{http_code}' -X POST 'http://d/v5.0.0/libpod/volumes/renvol/rename?newName=renvol2')
+    check "volume rename" 204 "$out"
+    pm volume exists renvol2
+    check "volume rename: the new name" 0 $?
+    pm volume exists renvol
+    check "volume rename: the old name is gone" 1 $?
+    pm volume rm renvol2 > /dev/null
+}
+
 @test "volume rm of a volume in use" {
     id=$(pm create --pull never -v usedvol:/d "$IMG" true)
     check "volume rm of a volume in use" \

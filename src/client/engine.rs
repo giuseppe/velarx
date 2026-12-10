@@ -2739,6 +2739,14 @@ impl EngineClient {
         Ok(())
     }
 
+    /// Give a volume another name.
+    pub fn rename_volume(&self, name: &str, new_name: &str) -> ClientResult<()> {
+        self.typed("VolumeRename", |conn| {
+            ask(conn.volume_rename(name, new_name))
+        })
+        .map(|_| ())
+    }
+
     /// Remove the volumes no container uses (of the `--filter`s): their
     /// names.
     pub fn prune_volumes(&self, filters: &[String]) -> ClientResult<Vec<String>> {
