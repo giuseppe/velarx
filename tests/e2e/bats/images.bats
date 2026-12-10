@@ -165,6 +165,10 @@ teardown_file () {
     $SH manifest add --tls-verify=false "localhost/e2e-list:$tag" "$IMG" > /dev/null
     out=$($SH image push --tls-verify=false "localhost/e2e-list:$tag" "$REG/e2e/list:$tag" 2>&1)
     check_match "push of a manifest list" "Digest: sha256:[0-9a-f]{64}" "$out"
+    retried=$($SH manifest push --tls-verify=false --retry 1 --retry-delay 10ms "localhost/e2e-list:$tag" "$REG/e2e/list:retry-$tag" 2>&1)
+    check "manifest push --retry --retry-delay" 0 $?
+    retried=$($SH manifest push --tls-verify=false --retry-delay nonsense "localhost/e2e-list:$tag" "$REG/e2e/list:retry-$tag" 2>&1)
+    check "manifest push with a delay that is no duration" 125 $?
     mt=$(curl -s -H 'Accept: application/vnd.oci.image.index.v1+json' \
         "http://$REG/v2/e2e/list/manifests/$tag" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d.get("mediaType"), len(d["manifests"]))')
     check_match "the registry has the index and its instance" "index.* 1$|list.* 1$" "$mt"

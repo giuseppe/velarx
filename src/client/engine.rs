@@ -3363,6 +3363,7 @@ impl EngineClient {
             compression_level: req.compression_level,
             add_compression: add,
             format: manifest_format,
+            retry: req.retry,
             sinks: req.sinks.clone(),
             ..Default::default()
         };

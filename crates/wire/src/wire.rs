@@ -50,6 +50,8 @@ pub struct ManifestRequest {
     /// push: the pushers, in the order they are asked (`--sinks`); none:
     /// `[push] sinks`.
     pub sinks: Option<Vec<String>>,
+    /// push: how a push that fails on the way is tried again.
+    pub retry: velarx_proto::retry::Retry,
     /// remove: the instance.
     pub digest: Option<String>,
     /// create: `sha256` or `sha512`, the algorithm of the digest of the list
@@ -75,6 +77,7 @@ impl Default for ManifestRequest {
             format: None,
             sign: None,
             sinks: None,
+            retry: velarx_proto::retry::Retry::default(),
             digest: None,
             algorithm: None,
             tls_verify: true,
