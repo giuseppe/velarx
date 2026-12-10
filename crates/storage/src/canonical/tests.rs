@@ -55,7 +55,10 @@ fn canonical(entries: &[TocEntry]) -> Vec<u8> {
 
 /// A header block with the fields as literal bytes: numbers are the digits
 /// (the NUL after them is added), the checksum is made here.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one argument for each field of the tar header, which the test writes as literal bytes"
+)]
 fn header(
     name: &[u8],
     mode: &str,

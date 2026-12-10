@@ -494,14 +494,10 @@ impl RegistryFetch {
     /// One request of ranges: each chunk, as the worker decompresses it, is
     /// checked and written into its file; a file whose last chunk came is
     /// given its name.  With `file` the ranges are read from it.
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_batch(
         &self,
-        pool: &Arc<Pool>,
-        blob: &Digest,
-        plan: &Arc<Planned>,
-        files: &Arc<Files>,
-        staging: &StagingDirs,
+        (pool, blob): (&Arc<Pool>, &Digest),
+        (plan, files, staging): (&Arc<Planned>, &Arc<Files>, &StagingDirs),
         verity: bool,
         (batch, file): (&Batch, Option<Arc<File>>),
         out: &Out<Event>,
@@ -555,7 +551,7 @@ impl RegistryFetch {
             }
             // (the chunk is claimed: it is not asked again, so what keeps
             // it from its file is the failure of that file)
-            self.put(plan, files, staging, idx, data, verity, out)
+            self.put(plan, files, staging, (idx, data), verity, out)
                 .await
                 .map_err(|()| other(ImageError::Layer("the asker is gone".into())))?;
         }
@@ -606,14 +602,12 @@ impl RegistryFetch {
     /// one hand-off, not two); a chunk that is refused fails its file
     /// only, which is told so ([`Self::fail`]).  An error when the asker is
     /// gone.
-    #[allow(clippy::too_many_arguments)]
     async fn put(
         &self,
         plan: &Arc<Planned>,
         files: &Arc<Files>,
         staging: &StagingDirs,
-        idx: usize,
-        data: Vec<u8>,
+        (idx, data): (usize, Vec<u8>),
         verity: bool,
         out: &Out<Event>,
     ) -> Result<(), ()> {
@@ -1368,7 +1362,7 @@ impl StagingFetcher for RegistryFetch {
                 continue;
             };
             plan.got[idx].store(true, Ordering::Release);
-            self.put(&plan, &files, &staging, idx, data, scope.verity, out)
+            self.put(&plan, &files, &staging, (idx, data), scope.verity, out)
                 .await
                 .map_err(|()| failed("the asker is gone"))?;
         }
@@ -1409,11 +1403,8 @@ impl StagingFetcher for RegistryFetch {
                                         (&digest, blob.size),
                                         |file| {
                                             self.fetch_batch(
-                                                &pool,
-                                                &digest,
-                                                &plan,
-                                                &files,
-                                                &staging,
+                                                (&pool, &digest),
+                                                (&plan, &files, &staging),
                                                 scope.verity,
                                                 (&b, file),
                                                 out,

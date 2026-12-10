@@ -244,7 +244,11 @@ impl std::fmt::Display for PusherError {
 impl std::error::Error for PusherError {}
 
 mod proxy {
-    #![allow(clippy::too_many_arguments, missing_docs)]
+    #![allow(
+        clippy::too_many_arguments,
+        missing_docs,
+        reason = "the proxy macro writes a method for each call of the interface, with its parameters"
+    )]
     use super::*;
 
     /// The calls of the interface, as a client makes them.  The descriptors

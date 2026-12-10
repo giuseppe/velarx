@@ -177,9 +177,11 @@ pub fn kill_raw(fd: i32) {
     }
 }
 
-// (the children are reaped through their pidfds, which clippy cannot see)
 #[cfg(test)]
-#[allow(clippy::zombie_processes)]
+#[allow(
+    clippy::zombie_processes,
+    reason = "the children are reaped through their pidfds, which clippy cannot see"
+)]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};

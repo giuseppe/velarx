@@ -156,7 +156,10 @@ fn is_space(b: u8) -> bool {
 }
 
 /// An ASCII capital as the small letter, every other byte as it is.
-#[allow(clippy::manual_range_contains)]
+#[allow(
+    clippy::manual_range_contains,
+    reason = "`contains` is a library call the proofs would model"
+)]
 fn lower(b: u8) -> u8 {
     if b >= b'A' && b <= b'Z' {
         b + 32

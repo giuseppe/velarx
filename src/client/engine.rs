@@ -2223,7 +2223,10 @@ impl EngineClient {
     /// writer that fails ends the call with its error); with `follow` it
     /// goes on until the container exited for good.  Each line begins with
     /// its time with `timestamps`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument for each option of the call"
+    )]
     pub fn stream_logs(
         &self,
         id: &str,

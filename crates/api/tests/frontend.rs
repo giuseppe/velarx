@@ -742,7 +742,11 @@ mod service {
             Ok(Ack {})
         }
 
-        #[allow(clippy::too_many_arguments, unused_variables)]
+        #[allow(
+            clippy::too_many_arguments,
+            unused_variables,
+            reason = "the method has the parameters of the call it stands for; the test does not use them"
+        )]
         async fn manifest_inspect(
             &self,
             name: String,
@@ -769,7 +773,10 @@ mod service {
             })
         }
 
-        #[allow(clippy::too_many_arguments)]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "the method has the parameters of the call it stands for"
+        )]
         async fn manifest_add_images(
             &self,
             name: String,
@@ -829,7 +836,10 @@ mod service {
             Ok(Id { id: "L4".into() })
         }
 
-        #[allow(unused_variables)]
+        #[allow(
+            unused_variables,
+            reason = "the method has the parameters of the call it stands for; the test does not use them"
+        )]
         async fn manifest_add_artifact(
             &self,
             name: String,

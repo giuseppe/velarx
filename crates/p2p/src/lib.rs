@@ -230,10 +230,11 @@ impl Role {
     }
 }
 
-// The code the derive generates trips unreachable_code, a lint that
-// cannot be allowed on the struct, only on the module around it.
 mod behaviour {
-    #![allow(unreachable_code)]
+    #![allow(
+        unreachable_code,
+        reason = "the code the derive generates is unreachable, and the lint cannot be allowed on the struct"
+    )]
     use super::*;
 
     /// Combined network behaviour for Velarx

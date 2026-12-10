@@ -103,8 +103,10 @@ pub fn register_holder(pid: u32, role: &str) {
 /// (the transaction is rolled back with it).  What the commit wrote is what
 /// the decision said, as the caller gives it.
 pub struct TxNotes {
-    // (read only by the notes, which are nothing without the feature)
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "read only by the notes, which are nothing without the feature"
+    )]
     written: Option<Write>,
 }
 

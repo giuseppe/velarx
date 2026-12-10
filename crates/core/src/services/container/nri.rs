@@ -98,8 +98,7 @@ impl ContainerService {
                 &facts,
                 &dirs,
                 bind_devices,
-                &image_id,
-                &id,
+                (&image_id, &id),
                 &mut made,
             );
             Ok(done.map(|()| made))
@@ -257,15 +256,13 @@ fn unique_group(
 /// devices, hooks, an RDT group) is held to the rules of what a plugin adds
 /// itself, which is what [`policy::kept`] checks of the container before
 /// the CDI devices and the one after the adjustment.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn adjust(
     nri: &NriAdjust,
     policy: &Policy,
     facts: &Facts,
     cdi_dirs: &[std::path::PathBuf],
     bind_devices: bool,
-    image_id: &str,
-    container: &str,
+    (image_id, container): (&str, &str),
     spec: &mut serde_json::Value,
 ) -> ContainerResult<()> {
     if draft_of(spec, image_id) != nri.draft {
@@ -405,7 +402,7 @@ mod tests {
             draft: draft_of(spec, "img"),
             answers,
         };
-        adjust(&nri, policy, facts, &[], false, "img", "c1", spec)
+        adjust(&nri, policy, facts, &[], false, ("img", "c1"), spec)
     }
 
     fn refused(adj: Adjustment, policy: &Policy, facts: &Facts) -> String {
@@ -558,8 +555,7 @@ mod tests {
             &facts(),
             &[],
             false,
-            "another",
-            "c1",
+            ("another", "c1"),
             &mut spec,
         )
         .unwrap_err();
@@ -574,8 +570,7 @@ mod tests {
             &facts(),
             &[],
             false,
-            "img",
-            "c1",
+            ("img", "c1"),
             &mut spec,
         )
         .unwrap_err();
@@ -741,8 +736,7 @@ mod tests {
             &facts(),
             &[dir.path().into()],
             false,
-            "img",
-            "c1",
+            ("img", "c1"),
             &mut spec,
         )
         .unwrap();
@@ -769,8 +763,7 @@ mod tests {
             &facts(),
             &[dir.path().into()],
             false,
-            "img",
-            "c1",
+            ("img", "c1"),
             &mut other,
         )
         .unwrap_err();
@@ -819,8 +812,7 @@ mod tests {
             facts,
             &[dir.path().into()],
             false,
-            "img",
-            "c1",
+            ("img", "c1"),
             spec,
         )
     }
@@ -1013,8 +1005,7 @@ mod tests {
                 &facts(),
                 &[],
                 false,
-                "img",
-                container,
+                ("img", container),
                 &mut spec,
             );
             (done, spec)
@@ -1125,8 +1116,7 @@ mod tests {
             &facts(),
             &[dir.path().into()],
             false,
-            "img",
-            "c1",
+            ("img", "c1"),
             &mut spec,
         )
         .unwrap();

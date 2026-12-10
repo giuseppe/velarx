@@ -3,7 +3,10 @@
 //! method keeps its signature and its documentation (the definition file is
 //! generated from them); its body is a call into the module of its subject.
 
-#![allow(missing_docs)]
+#![allow(
+    missing_docs,
+    reason = "the methods are documented where the interface is (the definition file is generated from them)"
+)]
 use super::*;
 
 #[zlink::service(

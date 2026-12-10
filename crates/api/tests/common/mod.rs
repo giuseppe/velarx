@@ -2,7 +2,7 @@
 //! What the drift tests of the API (`parameters.rs`, `fields.rs`) share: the
 //! sources of the handlers read as text, without their comments and unit
 //! tests, and the functions a handler calls.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test file uses some of the helpers")]
 
 use std::collections::BTreeSet;
 use std::fs;
