@@ -2000,6 +2000,16 @@ impl ContainerService {
             written?;
             self.prepare_notify_dir(&container.id, config)?;
 
+            // The caller's cgroup is split just before the monitor starts in it
+            // (after the chain of trust and the mounts): a command that failed
+            // before moves nothing.
+            if let Some(split) = &self.supervision.split_cgroup {
+                split.perform().map_err(|e| {
+                    ContainerError::InvalidArgument(format!(
+                        "--cgroups=split: cannot split the cgroup: {e}"
+                    ))
+                })?;
+            }
             // The monitor takes no service manager from the server, and the
             // output of a container is the caller's only where there is one.
             let opts = velarx_base::spawn::SpawnOptions {

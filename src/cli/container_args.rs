@@ -500,8 +500,12 @@ pub struct CreateArgs {
     /// the command, the OCI runtime is told as well; a resource limit or
     /// --cgroup-parent is an error), no-conmon (the monitor stays
     /// where it is started), split (for a command, the cgroup of the caller,
-    /// a systemd unit's, is split in two: one for the monitor, one for the
-    /// container; for the engine service, the default: the container is
+    /// a systemd unit's or any other it may write, is split in two: every
+    /// process of it moves to `runtime` beside the monitor, and the
+    /// container is in a cgroup of its own; the limits are kept only if the
+    /// cgroup is delegated (Delegate=yes), which a warning says when the
+    /// option was given; an error, with the reason, where the caller may not
+    /// write it; for the engine service, the default: the container is
     /// `[POD-ID/]CTR-ID/container` next to the `engine` cgroup the service
     /// split at its start, its monitor in `runtime` beside it; an error where
     /// the service has no delegated cgroup), scope (enabled, a systemd scope of

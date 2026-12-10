@@ -319,8 +319,8 @@ fn apply_pod_defaults(
     if req.runtime.is_none() {
         req.runtime = spec.runtime.clone();
     }
-    // (a split container is in its unit's cgroup, a disabled one in no
-    // cgroup of its own, not in the pod's)
+    // (a split container is in the cgroup of its caller, a unit's, a disabled
+    // one in no cgroup of its own, not in the pod's)
     if req.cgroup_parent.is_none()
         && !matches!(req.cgroups, CgroupsMode::Split | CgroupsMode::Disabled)
     {
@@ -785,12 +785,13 @@ impl PodService {
             spec.cgroups = self.container_service.default_cgroups();
         }
         check_disabled_pod(&spec)?;
-        // (a command's split is the cgroup of its unit, which a pod does not
+        // (a command's split is the cgroup of its caller, a unit's, which a pod does not
         // share; the server splits its own, where the pods are)
         if spec.cgroups == CgroupsMode::Split && self.container_service.caller_supervised {
             return Err(invalid(
-                "pod create --cgroups=split: a command splits the cgroup of its systemd \
-                 unit for its container, not for a pod (the engine service has pods)"
+                "pod create --cgroups=split: a command splits the cgroup of its caller \
+                 (every process of it moves to its runtime) for its container, not for a \
+                 pod (the engine service has pods)"
                     .to_string(),
             ));
         }

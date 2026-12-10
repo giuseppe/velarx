@@ -39,8 +39,9 @@ pub struct Supervision {
     /// with gaps).
     pub preserve_holes: Vec<u32>,
     /// The cgroup of the caller, split for `--cgroups=split`
-    /// (`cgroups_mode::split_own_cgroup`): its containers go below it.
-    pub split_cgroup: Option<String>,
+    /// (`cgroups_mode::SplitCgroup`, checked, moved when a container starts): its
+    /// containers go below it.
+    pub split_cgroup: Option<Arc<crate::services::cgroups_mode::SplitCgroup>>,
     /// The containers of the server get transient scopes through systemd
     /// (`cgroup_manager = "systemd"`); for the engine of a command, whether
     /// a manager answers, asked the first time a container needs to know
