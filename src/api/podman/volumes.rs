@@ -295,17 +295,53 @@ pub(crate) async fn unmount_of(state: &AppState, name: &str) -> ApiResult<()> {
     Ok(state.volume_service.unmount(name).await?)
 }
 
+/// Whether the `all` filter of a prune asks for the named volumes too
+/// (podman's and Docker's: without it only the anonymous ones are
+/// candidates), and the other filters.
+fn split_all_filter(filters: &Filters) -> ApiResult<(bool, Filters)> {
+    let mut all = false;
+    let mut rest = Vec::new();
+    for (key, values) in &filters.0 {
+        if key == "all" {
+            all |= bool_filter(key, values)?.contains(&true);
+        } else {
+            rest.push((key.clone(), values.clone()));
+        }
+    }
+    Ok((all, Filters(rest)))
+}
+
 /// Remove the volumes no container uses that `filters` selects: their names and
-/// the bytes they had.  With `dry_run`, only say which: nothing is removed.
+/// the bytes they had.  Only the anonymous ones, unless the `all` filter is
+/// true.  With `dry_run`, only say which: nothing is removed.
 pub(crate) async fn prune_of(
     state: &Arc<AppState>,
     filters: &Filters,
     dry_run: bool,
 ) -> ApiResult<Vec<(String, i64)>> {
+    let (all, filters) = split_all_filter(filters)?;
+    prune_volumes(state, &filters, dry_run, all).await
+}
+
+/// [`prune_of`] with the choice of the named volumes made by the caller
+/// (`system prune --volumes` takes all of them).
+pub(crate) async fn prune_volumes(
+    state: &Arc<AppState>,
+    filters: &Filters,
+    dry_run: bool,
+    named_too: bool,
+) -> ApiResult<Vec<(String, i64)>> {
     check_prune_until(filters)?;
     let svc = &state.volume_service;
     let mut unused = Vec::new();
+    // (a volume is listed, then removed by `remove`, which checks that no
+    // container uses it but not the anonymous flag again: a volume that
+    // became a named one in between, by a rename, may go.  Accepted: the
+    // window is that of the list and the volume is unused)
     for v in select(svc, filters, svc.list().await?, true).await? {
+        if !named_too && !v.state.anonymous {
+            continue;
+        }
         if svc.users(&v.name).await?.is_empty() {
             unused.push(v);
         }
@@ -684,6 +720,107 @@ mod tests {
         test_store::alter(&state, "ALTER TABLE containers RENAME TO gone");
         let e = list_of(&state, &dangling).await.unwrap_err();
         assert!(e.message.contains("no such table"), "{}", e.message);
+    }
+
+    /// A prune takes the unused anonymous volumes, and the named ones only
+    /// with `all`; what a prune with `all` would remove is the same list
+    /// as a dry run says.
+    #[tokio::test]
+    async fn a_prune_takes_the_anonymous_volumes_unless_all() {
+        use crate::api::podman::test_store;
+        use velarx_core::services::CreateVolume;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        for (name, anonymous) in [("named", false), ("anon", true)] {
+            state
+                .volume_service
+                .create_with(CreateVolume {
+                    name: Some(name.into()),
+                    anonymous,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let names = |r: Vec<(String, i64)>| r.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        let none = Filters(Vec::new());
+        let all = Filters(vec![("all".into(), vec!["true".into()])]);
+        assert_eq!(
+            names(prune_of(&state, &none, true).await.unwrap()),
+            ["anon"]
+        );
+        let mut both = names(prune_of(&state, &all, true).await.unwrap());
+        both.sort();
+        assert_eq!(both, ["anon", "named"]);
+        // a dry run removed nothing
+        assert_eq!(list_of(&state, &none).await.unwrap().len(), 2);
+        assert_eq!(
+            names(prune_of(&state, &none, false).await.unwrap()),
+            ["anon"]
+        );
+        assert!(exists_of(&state, "named").await.is_ok());
+        assert!(exists_of(&state, "anon").await.is_err());
+        // a filter narrows the candidates of `all`, it does not widen the
+        // default: the named volume matches `label!=nosuch` and stays
+        let label = Filters(vec![("label!".into(), vec!["nosuch".into()])]);
+        assert!(prune_of(&state, &label, false).await.unwrap().is_empty());
+        assert!(exists_of(&state, "named").await.is_ok());
+        assert_eq!(
+            names(prune_of(&state, &all, false).await.unwrap()),
+            ["named"]
+        );
+    }
+
+    /// A volume whose file has no `anonymous` field is a named one: kept
+    /// without `all`.
+    #[tokio::test]
+    async fn a_volume_without_the_anonymous_field_is_kept_without_all() {
+        use crate::api::podman::test_store;
+        use velarx_core::services::CreateVolume;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        let v = state
+            .volume_service
+            .create_with(CreateVolume {
+                name: Some("old".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let file = v.mountpoint.parent().unwrap().join("volume.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        json["state"].as_object_mut().unwrap().remove("anonymous");
+        std::fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+        let none = Filters(Vec::new());
+        assert!(prune_of(&state, &none, false).await.unwrap().is_empty());
+        assert!(exists_of(&state, "old").await.is_ok());
+    }
+
+    #[test]
+    fn the_all_filter_of_a_prune_widens_it_to_the_named_volumes() {
+        let filters = |all: &[&str]| {
+            Filters(vec![
+                ("label".to_string(), vec!["a=b".to_string()]),
+                (
+                    "all".to_string(),
+                    all.iter().map(|s| s.to_string()).collect(),
+                ),
+            ])
+        };
+        for (given, named) in [
+            (vec!["true"], true),
+            (vec!["1"], true),
+            (vec!["false"], false),
+            (vec![], false),
+        ] {
+            let (all, rest) = split_all_filter(&filters(&given)).unwrap();
+            assert_eq!(all, named, "{given:?}");
+            assert_eq!(rest.0.len(), 1);
+            assert_eq!(rest.0[0].0, "label");
+        }
+        assert!(split_all_filter(&filters(&["maybe"])).is_err());
+        assert!(!split_all_filter(&Filters(Vec::new())).unwrap().0);
     }
 
     fn tar_with(f: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {

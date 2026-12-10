@@ -137,22 +137,45 @@ pub(super) fn run_volume_command(cmd: VolumeCommands, inv: &Invocation<'_>) -> a
         VolumeCommands::Rename { old_name, new_name } => {
             client.rename_volume(&old_name, &new_name)?;
         }
-        VolumeCommands::Prune { force, filter } => {
+        VolumeCommands::Prune {
+            all,
+            dry_run,
+            force,
+            mut filter,
+        } => {
+            if dry_run && force {
+                anyhow::bail!("--force and --dry-run cannot be used together");
+            }
+            if all {
+                filter.push("all=true".to_string());
+            }
+            // (`all=true` of a --filter is --all, read as the engine reads
+            // it: 1 or true, in any case)
+            let named_too = filter.iter().any(|f| {
+                f.strip_prefix("all=")
+                    .is_some_and(|v| matches!(v.to_lowercase().as_str(), "true" | "1"))
+            });
+            if dry_run {
+                println!("Volumes that would be pruned:");
+                for name in client.prune_volumes(&filter, true)? {
+                    println!("{name}");
+                }
+                return Ok(());
+            }
             if !force {
-                let mut filters = vec!["dangling=true".to_string()];
-                filters.extend(filter.iter().cloned());
-                let unused = client.list_volumes(&filters)?;
-                let names = unused.iter().map(|v| v.name.as_str());
-                let mut warning = String::from("WARNING! This will remove all volumes not used by at least one container. The following volumes will be removed:");
-                for n in names {
+                let mut warning = format!(
+                    "WARNING! This will remove {} not used by at least one container. The following volumes will be removed:",
+                    if named_too { "all volumes" } else { "anonymous local volumes" }
+                );
+                for name in client.prune_volumes(&filter, true)? {
                     warning.push('\n');
-                    warning.push_str(n);
+                    warning.push_str(&name);
                 }
                 if !confirm_prune(&warning)? {
                     return Ok(());
                 }
             }
-            for name in client.prune_volumes(&filter)? {
+            for name in client.prune_volumes(&filter, false)? {
                 println!("{name}");
             }
         }

@@ -838,22 +838,32 @@ pub enum VolumeCommands {
     #[command(about = "Reload all volumes from volume plugins")]
     Reload,
 
+    #[command(
+        about = "Remove unused volumes",
+        long_about = "Remove unused volumes. By default only anonymous (unnamed) unused volumes are removed: the ones made with a container (`run -v /path`). Use --all (or --filter all=true) to remove all unused volumes, named ones too.\n\nThe filters only narrow what is removed, they never widen it: with a filter but without --all the named volumes are still kept (podman considers every unused volume once a filter other than `all` is given)."
+    )]
+    Prune {
+        /// Remove all unused volumes, both anonymous and named
+        #[arg(long, short)]
+        all: bool,
+        /// Show what would be pruned, and remove nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not prompt for confirmation
+        #[arg(long, short)]
+        force: bool,
+        /// Only the volumes of these filters (all=, anonymous=, label=,
+        /// label!=, until=, after=)
+        #[arg(long)]
+        filter: Vec<String>,
+    },
+
     #[command(about = "Give a volume another name")]
     Rename {
         /// The volume
         old_name: String,
         /// Its new name
         new_name: String,
-    },
-
-    #[command(about = "Remove unused volumes")]
-    Prune {
-        /// Do not prompt for confirmation
-        #[arg(long, short)]
-        force: bool,
-        /// Only the volumes of these filters (label=, label!=, until=)
-        #[arg(long)]
-        filter: Vec<String>,
     },
 }
 

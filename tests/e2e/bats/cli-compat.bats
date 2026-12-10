@@ -88,7 +88,8 @@ teardown () {
     sh_ container rm pn > /dev/null
     sh_ volume create --label prune=yes pv1 > /dev/null
     sh_ volume create pv2 > /dev/null
-    check "volume prune --filter" "pv1" "$(sh_ volume prune -f --filter label=prune=yes 2>&1)"
+    check "volume prune --filter keeps named volumes" "" "$(sh_ volume prune -f --filter label=prune=yes 2>&1)"
+    check "volume prune -a --filter" "pv1" "$(sh_ volume prune -a -f --filter label=prune=yes 2>&1)"
     check "the other volume stays" "pv2" "$(sh_ volume ls -q | grep -x pv2)"
     sh_ volume rm pv2 > /dev/null
     sh_ network create --label prune=yes pnet1 > /dev/null

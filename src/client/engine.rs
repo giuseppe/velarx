@@ -2747,12 +2747,13 @@ impl EngineClient {
         .map(|_| ())
     }
 
-    /// Remove the volumes no container uses (of the `--filter`s): their
-    /// names.
-    pub fn prune_volumes(&self, filters: &[String]) -> ClientResult<Vec<String>> {
+    /// Remove the volumes no container uses (of the `--filter`s; the
+    /// anonymous ones, unless one is `all=true`): their names.  With
+    /// `dry_run`, only say which.
+    pub fn prune_volumes(&self, filters: &[String], dry_run: bool) -> ClientResult<Vec<String>> {
         check_prune_filters(filters)?;
         let pruned = self.typed("VolumePrune", |conn| {
-            ask(conn.volume_prune(filters_of(filters), false))
+            ask(conn.volume_prune(filters_of(filters), dry_run))
         })?;
         Ok(pruned.removed.into_iter().map(|v| v.name).collect())
     }
@@ -3545,7 +3546,7 @@ mod tests {
         let (_dir, client) = mock_engine(|method, _| panic!("{method} asked"));
         for refused in [
             client.prune_containers(&["label".into()]).err(),
-            client.prune_volumes(&["label".into()]).err(),
+            client.prune_volumes(&["label".into()], false).err(),
             client
                 .prune_networks(&["until=1h".into(), "label".into()])
                 .err(),
@@ -3758,7 +3759,10 @@ mod tests {
         failed("build cache", client.prune_build_cache().map(|_| ()));
         failed("volume", client.inspect_volume("a").map(|_| ()));
         failed("mount volume", client.mount_volume("a").map(|_| ()));
-        failed("prune volumes", client.prune_volumes(&[]).map(|_| ()));
+        failed(
+            "prune volumes",
+            client.prune_volumes(&[], false).map(|_| ()),
+        );
         failed("network", client.inspect_network("a").map(|_| ()));
         failed("reload", client.reload_network("a", false).map(|_| ()));
         failed("prune networks", client.prune_networks(&[]).map(|_| ()));

@@ -61,10 +61,12 @@ EOT
 @test "a volume prune with dryrun removes nothing" {
     L=/v5.0.0/libpod
     check "create" 201 "$(req POST $L/volumes/create '{"Name":"unsup-dry"}')"
-    check "dry run" 200 "$(req POST "$L/volumes/prune?dryrun=true")"
+    check "dry run" 200 "$(req POST "$L/volumes/prune?dryrun=true&filters={\"all\":[\"true\"]}")"
     check_match "the volume it would remove" unsup-dry "$(cat "$WORKDIR/out")"
     check "the volume is there" 204 "$(req GET $L/volumes/unsup-dry/exists)"
-    check "prune" 200 "$(req POST $L/volumes/prune)"
+    check "a prune without all keeps the named volume" 200 "$(req POST $L/volumes/prune)"
+    check "the volume is there" 204 "$(req GET $L/volumes/unsup-dry/exists)"
+    check "prune" 200 "$(req POST "$L/volumes/prune?filters={\"all\":[\"true\"]}")"
     check "the volume is gone" 404 "$(req GET $L/volumes/unsup-dry/exists)"
 }
 
