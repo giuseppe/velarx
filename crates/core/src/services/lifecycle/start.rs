@@ -1945,11 +1945,25 @@ impl ContainerService {
 
         // Whatever fails until the container exists gives the network
         // `prepare` set up back.
+        // (a name of the member in the /etc/hosts it shares goes again when
+        // the start fails)
+        let shared = self.shared_hosts(container, config).await;
         let created: ContainerResult<(MonitorConn, i32)> = async {
             std::fs::create_dir_all(dir)?;
             self.wait_monitor_gone(dir).await?;
             let mut mc = self.monitor_config(container, config)?;
-            mc.settle = Some(self.settle_plan(container, config).await);
+            let plan = self.settle_plan(container, config).await;
+            if let Some(shared) = shared.clone() {
+                let id = container.id.clone();
+                // (the lock of the file is waited for a while: not on a
+                // thread of the runtime)
+                match tokio::task::spawn_blocking(move || shared.join()).await {
+                    Ok(Err(e)) => warn!("Cannot add {id} to the shared /etc/hosts: {e}"),
+                    Err(e) => warn!("Cannot add {id} to the shared /etc/hosts: {e}"),
+                    Ok(Ok(())) => {}
+                }
+            }
+            mc.settle = Some(plan);
             mc.seccomp_notifier = notifier;
             // the chain of trust first: a refusal names the image (or the
             // `--mount`) it is about, and nothing is mounted for it
@@ -2341,6 +2355,7 @@ impl ContainerService {
         let (events, pid) = match created {
             Ok(v) => v,
             Err(e) => {
+                self.leave_shared_hosts(container, shared).await;
                 self.release_network(container).await;
                 return Err(e);
             }
@@ -2362,6 +2377,7 @@ impl ContainerService {
                 // monitor deletes the created container and exits.
                 let quit_dir = dir.to_path_buf();
                 let _ = tokio::task::spawn_blocking(move || client::quit(&quit_dir)).await;
+                self.leave_shared_hosts(container, shared).await;
                 self.release_network(container).await;
                 return Err(e);
             }

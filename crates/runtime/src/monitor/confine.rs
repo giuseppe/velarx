@@ -255,6 +255,8 @@ pub struct Releasing {
     pub unix_dirs: Vec<PathBuf>,
     /// The pods' records, for a member of a pod
     pub pods_dir: Option<PathBuf>,
+    /// The /etc/hosts a member of a pod shares, whose names go with it
+    pub hosts: Option<PathBuf>,
 }
 
 /// Confine the calling thread for the release of a container's network and
@@ -288,6 +290,13 @@ pub fn exit_thread(reach: &Releasing) -> io::Result<()> {
     }
     if let Some(d) = &reach.pods_dir {
         rules.push((d.as_path(), FILES, false));
+    }
+    if let Some(f) = &reach.hosts {
+        rules.push((
+            f.as_path(),
+            sys::fs::READ_FILE | sys::fs::WRITE_FILE | sys::fs::TRUNCATE,
+            false,
+        ));
     }
     landlock_scoped(&rules, sys::SCOPE_ABSTRACT_UNIX)?;
     sys::seccomp_thread(exit_filter())
@@ -410,6 +419,7 @@ mod tests {
                 network_lock: dir.path().join("lock"),
                 unix_dirs: Vec::new(),
                 pods_dir: None,
+                hosts: None,
             })
             .is_err());
             assert!(remove_thread(&Removing {
@@ -731,7 +741,9 @@ mod tests {
             network_lock: dir.path().join("networks.lock"),
             unix_dirs: Vec::new(),
             pods_dir: None,
+            hosts: Some(dir.path().join("bundle-hosts")),
         };
+        std::fs::write(dir.path().join("bundle-hosts"), b"h").unwrap();
         let root = dir.path().to_path_buf();
         let abi = sys::landlock_abi();
         let got = std::thread::spawn(move || {
@@ -749,6 +761,8 @@ mod tests {
                     && std::fs::write(p("state/networks/dns/r"), b"r").is_ok()
                     && std::fs::remove_dir_all(p("state/networks/dns")).is_ok(),
                 std::fs::write(p("elsewhere/f"), b"x").is_err(),
+                // (the /etc/hosts of a member of a pod: its names go)
+                std::fs::write(p("bundle-hosts"), b"x").is_ok(),
                 std::fs::read_to_string("/proc/self/status").is_ok(),
                 std::process::Command::new("/bin/true").status().is_err(),
                 std::net::TcpListener::bind("127.0.0.1:0").is_err(),
@@ -756,8 +770,8 @@ mod tests {
         })
         .join()
         .unwrap();
-        let (netlink, state, no_elsewhere, proc, no_exec, no_inet) = got;
-        assert!(netlink && state && proc && no_exec && no_inet);
+        let (netlink, state, no_elsewhere, hosts, proc, no_exec, no_inet) = got;
+        assert!(netlink && state && hosts && proc && no_exec && no_inet);
         if abi > 0 {
             assert!(no_elsewhere);
         }

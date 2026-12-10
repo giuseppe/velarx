@@ -40,6 +40,7 @@ impl ContainerService {
             id: id.clone(),
             image,
             cgroup: None,
+            hosts: self.shared_hosts(container, config).await,
             storage_lock: self
                 .supervision
                 .store_lock

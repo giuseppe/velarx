@@ -518,3 +518,15 @@ cdi_spec_dirs = [\"$WORKDIR/cdi\"]"
     check "pod rm -t 0 -f does not wait for the cgroup" yes "$([ $((SECONDS - start)) -lt 5 ] && echo yes)"
     check "the cgroup of the pod is gone" 1 "$(test -e "/sys/fs/cgroup$cg"; echo $?)"
 }
+
+@test "the members of a pod resolve each other by name: their names are in the shared /etc/hosts while they run" {
+    sh_ pod create --name hp > /dev/null || e2e_die "pod create hp"
+    sh_ container run -d --pod hp --name hm1 "$IMAGE" sleep 300 > /dev/null || e2e_die "run hm1"
+    sh_ container run -d --pod hp --name hm2 "$IMAGE" sleep 300 > /dev/null || e2e_die "run hm2"
+    check "hm2 sees hm1" "127.0.0.1" "$(sh_ container exec hm2 getent hosts hm1 | awk 'NR == 1 {print $1}')"
+    check "hm1 sees hm2" "127.0.0.1" "$(sh_ container exec hm1 getent hosts hm2 | awk 'NR == 1 {print $1}')"
+    sh_ container stop -t 0 hm2 > /dev/null
+    check "a stopped member is not there" "" "$(sh_ container exec hm1 getent hosts hm2)"
+    sh_ container start hm2 > /dev/null
+    check "it is back when it starts" "127.0.0.1" "$(sh_ container exec hm1 getent hosts hm2 | awk 'NR == 1 {print $1}')"
+}

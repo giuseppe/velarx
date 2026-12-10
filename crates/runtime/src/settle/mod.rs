@@ -55,6 +55,39 @@ pub struct SettlePlan {
     /// The cgroups the monitor leaves and removes at its end (none: systemd
     /// removes its scope, or the container has none of the engine's)
     pub cgroup: Option<cgroup::CgroupPlan>,
+    /// The names of the container in the /etc/hosts it shares with the
+    /// container whose network namespace it joined: they go with its exit
+    #[serde(default)]
+    pub hosts: Option<SharedHosts>,
+}
+
+/// The names a member of a pod (or of `--network container:ID`) has in the
+/// /etc/hosts it shares.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SharedHosts {
+    /// The file, in the bundle of the member
+    pub path: PathBuf,
+    pub names: Vec<String>,
+}
+
+impl SharedHosts {
+    /// The names of the member are on a line of the loopback of the file
+    /// (the ones the file has already stay as they are).
+    pub fn join(&self) -> std::io::Result<()> {
+        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        velarx_base::etchosts::edit_path(&self.path, |c| {
+            velarx_base::etchosts::hosts_add_names(c, "127.0.0.1", &names).map(|(text, _)| text)
+        })
+    }
+
+    /// The names go: those of the lines `join` wrote, not the ones the file
+    /// had before (`pod create --add-host m1:127.0.0.1`).
+    pub fn leave(&self) -> std::io::Result<()> {
+        let names: Vec<&str> = self.names.iter().map(String::as_str).collect();
+        velarx_base::etchosts::edit_path(&self.path, |c| {
+            velarx_base::etchosts::hosts_remove_added(c, "127.0.0.1", &names)
+        })
+    }
 }
 
 /// The image `--rmi` removes with the container (a name of it, or all of
@@ -99,11 +132,43 @@ pub fn rfc3339(ns: i64) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::SharedHosts;
     use std::path::Path;
     use velarx_netdetach::teardown::Detach;
     use velarx_netkernel::bridge::BridgeOptions;
     use velarx_netkernel::driver::Drivers;
     use velarx_netkernel::firewall::Firewall;
+
+    #[test]
+    fn a_member_has_its_names_in_the_shared_hosts_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosts");
+        std::fs::write(&path, "127.0.0.1\tlocalhost\n10.0.0.2\tpod1\n").unwrap();
+        let shared = SharedHosts {
+            path: path.clone(),
+            names: vec!["m1".into(), "pod1".into()],
+        };
+        shared.join().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "127.0.0.1\tlocalhost\n10.0.0.2\tpod1\n127.0.0.1\tm1 # velarx\n"
+        );
+        // (a second start finds them there)
+        shared.join().unwrap();
+        shared.leave().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "127.0.0.1\tlocalhost\n10.0.0.2\tpod1\n"
+        );
+        // a name the pod had before the member is not the member's
+        std::fs::write(&path, "127.0.0.1\tm1\n").unwrap();
+        shared.join().unwrap();
+        shared.leave().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "127.0.0.1\tm1\n");
+        // a bundle that is gone is no failure
+        std::fs::remove_file(&path).unwrap();
+        shared.leave().unwrap();
+    }
 
     /// The release of the networks of an engine whose run root is DIR.
     pub(crate) fn detach(dir: &Path) -> Detach {

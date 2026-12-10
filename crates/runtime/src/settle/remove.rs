@@ -590,6 +590,7 @@ mod tests {
             }),
             pod: None,
             cgroup: None,
+            hosts: None,
         };
         let store = Store::open(&db).unwrap();
         Fixture { dir, plan, store }

@@ -92,6 +92,20 @@ pub(super) fn hosts_file(bundle_path: &Path) -> Option<(PathBuf, &'static str)> 
         .then(|| (bundle_path.to_path_buf(), ETC_HOSTS))
 }
 
+/// The mount of the /etc/hosts of the container whose namespace a new one
+/// joins, as a link to its file in the bundle: only when the file is mounted
+/// (`wanted`), else the bundle would hold a name of the shared file that
+/// `--no-hosts` or a mount of the user says the container does not use.
+fn link_shared_hosts(
+    bundle_path: &Path,
+    donor: Option<&Path>,
+    wanted: bool,
+) -> Option<MountConfig> {
+    donor
+        .filter(|_| wanted)
+        .and_then(|donor| linked_file_mount(bundle_path, ETC_HOSTS, donor, "/etc/hosts"))
+}
+
 /// The names of a container in its /etc/hosts: its host name and its name.
 fn own_names(rec: &ContainerRecord) -> Vec<String> {
     let hostname = serde_json::from_str::<ContainerConfig>(&rec.config)
@@ -990,12 +1004,14 @@ impl ContainerService {
             .as_ref()
             .filter(|i| i.share_hosts && req.add_hosts.is_empty())
             .map(|i| i.dir.join(ETC_HOSTS));
-        let linked = shared_hosts
-            .as_ref()
-            .and_then(|donor| linked_file_mount(bundle_path, ETC_HOSTS, donor, "/etc/hosts"));
-        if let (Some(mount), false, false) = (linked, req.no_hosts, user_mounts("/etc/hosts")) {
+        // (linked only when it is mounted: a file of the bundle that is the
+        // shared one, and not mounted, would have the names of the member
+        // written in the file of the others)
+        let wanted = !req.no_hosts && !user_mounts("/etc/hosts");
+        let linked = link_shared_hosts(bundle_path, shared_hosts.as_deref(), wanted);
+        if let Some(mount) = linked {
             mounts.push(mount);
-        } else if !req.no_hosts && !user_mounts("/etc/hosts") {
+        } else if wanted {
             let hosts_content = self.hosts_content(config, req, net, &[])?;
             mounts.push(bundle_file_mount(
                 bundle_path,
@@ -1119,6 +1135,62 @@ impl ContainerService {
         }
     }
 
+    /// The /etc/hosts of the container that is the one of the container whose
+    /// network namespace it joins (`--network container:ID`, a member of a
+    /// pod), with its name when the other has not that one: it is on the file
+    /// while the container runs.
+    pub(in crate::services) async fn shared_hosts(
+        &self,
+        rec: &ContainerRecord,
+        config: &ContainerConfig,
+    ) -> Option<velarx_runtime::settle::SharedHosts> {
+        use std::os::unix::fs::MetadataExt;
+        let NetworkMode::Container(target) = &config.network_mode else {
+            return None;
+        };
+        let donor = self.db.get_container(target).await.ok()?;
+        let own = self.bundle_dir(&rec.id).join(ETC_HOSTS);
+        let theirs = self.bundle_dir(&donor.id).join(ETC_HOSTS);
+        let (a, b) = (
+            fs::symlink_metadata(&own).ok()?,
+            fs::symlink_metadata(&theirs).ok()?,
+        );
+        if !a.is_file() || (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+            return None;
+        }
+        // (its name only, as podman: its host name is the short id, or the
+        // one of the host with `--uts host`)
+        let known = own_names(&donor);
+        let names: Vec<String> = rec
+            .name
+            .iter()
+            .filter(|n| !n.is_empty() && !known.contains(n))
+            .cloned()
+            .collect();
+        (!names.is_empty()).then_some(velarx_runtime::settle::SharedHosts { path: own, names })
+    }
+
+    /// A start that failed: the names of the member go from the /etc/hosts
+    /// it shares.
+    pub(in crate::services) async fn leave_shared_hosts(
+        &self,
+        container: &ContainerRecord,
+        shared: Option<velarx_runtime::settle::SharedHosts>,
+    ) {
+        let Some(shared) = shared else { return };
+        match tokio::task::spawn_blocking(move || shared.leave()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(
+                "Cannot take {} out of the shared /etc/hosts: {e}",
+                container.id
+            ),
+            Err(e) => warn!(
+                "Cannot take {} out of the shared /etc/hosts: {e}",
+                container.id
+            ),
+        }
+    }
+
     /// The container ID, which runs, joined a network: its address there
     /// is added to its /etc/hosts (when the file has an entry of the
     /// container: NAMES, its host name and name) and the name server of the
@@ -1186,6 +1258,27 @@ impl ContainerService {
         .map_err(|e| std::io::Error::other(format!("Failed to update hosts: {e}")))?;
         std::fs::File::from(fd).write_all(content.as_bytes())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shared_hosts_tests {
+    use super::*;
+
+    #[test]
+    fn the_shared_hosts_file_is_linked_only_when_it_is_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (donor, member) = (dir.path().join("donor"), dir.path().join("member"));
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(&donor, "127.0.0.1\tlocalhost\n").unwrap();
+        // --no-hosts or a mount of the user: no file in the bundle, so that
+        // nothing of the member is written to the file of the others
+        assert!(link_shared_hosts(&member, Some(&donor), false).is_none());
+        assert!(hosts_file(&member).is_none());
+        let m = link_shared_hosts(&member, Some(&donor), true).unwrap();
+        assert_eq!(m.target, "/etc/hosts");
+        assert!(hosts_file(&member).is_some());
+        assert!(link_shared_hosts(&member, None, true).is_none());
     }
 }
 

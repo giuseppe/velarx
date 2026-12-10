@@ -49,6 +49,62 @@ pub fn hosts_add_if_exists(content: &str, ips: &[String], names: &[&str]) -> Opt
     changed.then_some(out)
 }
 
+/// The comment of the lines that [`hosts_add_names`] writes: what takes them
+/// out again is only what it put in.
+const ADDED: &str = "# velarx";
+
+/// CONTENT (an /etc/hosts) with a line `IP NAMES` for the NAMES that no line
+/// has yet, as podman adds the members of a pod to the file they share, and
+/// the names that were added.  None when nothing changes.
+pub fn hosts_add_names(content: &str, ip: &str, names: &[&str]) -> Option<(String, Vec<String>)> {
+    let known: Vec<&str> = content
+        .lines()
+        .filter_map(hosts_entry)
+        .flat_map(|(_, n)| n)
+        .collect();
+    let mut free: Vec<&str> = Vec::new();
+    for n in names {
+        if !known.contains(n) && !free.contains(n) {
+            free.push(n);
+        }
+    }
+    if free.is_empty() {
+        return None;
+    }
+    let mut out = content.to_string();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("{ip}\t{} {ADDED}\n", free.join(" ")));
+    Some((out, free.into_iter().map(String::from).collect()))
+}
+
+/// CONTENT (an /etc/hosts) without NAMES on the lines of IP that
+/// [`hosts_add_names`] wrote (the others are the user's or the pod's); a
+/// line left with no name goes.  None when nothing changes.
+pub fn hosts_remove_added(content: &str, ip: &str, names: &[&str]) -> Option<String> {
+    let mut out = String::with_capacity(content.len());
+    let mut changed = false;
+    for line in content.split_inclusive('\n') {
+        let ours = line
+            .split_once('#')
+            .is_some_and(|(_, c)| format!("#{}", c.trim_end()) == ADDED);
+        match hosts_entry(line) {
+            Some((addr, have))
+                if ours && same_address(addr, ip) && have.iter().any(|h| names.contains(h)) =>
+            {
+                changed = true;
+                let left: Vec<&str> = have.into_iter().filter(|h| !names.contains(h)).collect();
+                if !left.is_empty() {
+                    out.push_str(&format!("{addr}\t{} {ADDED}\n", left.join(" ")));
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+    changed.then_some(out)
+}
+
 /// CONTENT (an /etc/hosts) without NAMES on the lines of the address IP, as
 /// podman's `etchosts.Remove` when a container leaves a network: a line
 /// left with no name goes.  None when nothing changes.
@@ -201,6 +257,29 @@ mod tests {
         );
         // (an address written another way is the same)
         assert!(hosts_remove_address("fd00:0::2 web\n", "fd00::2", &["web"]).is_some());
+    }
+
+    #[test]
+    fn the_names_of_a_member_are_added_when_free() {
+        let base = "127.0.0.1\tlocalhost\n10.0.0.5\tpod1\n";
+        let (added, names) = hosts_add_names(base, "127.0.0.1", &["m1", "pod1", "m1"]).unwrap();
+        assert_eq!(added, format!("{base}127.0.0.1\tm1 # velarx\n"));
+        assert_eq!(names, ["m1"]);
+        assert_eq!(hosts_add_names(&added, "127.0.0.1", &["m1", "pod1"]), None);
+        assert_eq!(
+            hosts_remove_added(&added, "127.0.0.1", &["m1"]).unwrap(),
+            base
+        );
+        // a name that was there before is not taken out: not added, not removed
+        let theirs = "127.0.0.1\tlocalhost\n127.0.0.1\tm1\n";
+        assert_eq!(hosts_add_names(theirs, "127.0.0.1", &["m1"]), None);
+        assert_eq!(hosts_remove_added(theirs, "127.0.0.1", &["m1"]), None);
+        // (one that has both: only the line the member wrote goes)
+        let (both, _) = hosts_add_names(theirs, "127.0.0.1", &["m2"]).unwrap();
+        assert_eq!(
+            hosts_remove_added(&both, "127.0.0.1", &["m1", "m2"]).unwrap(),
+            theirs
+        );
     }
 
     #[test]
