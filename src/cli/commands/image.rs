@@ -801,6 +801,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
             image,
             destination,
             all_tags,
+            platform,
             compression_format,
             compression_level,
             force_compression: _,
@@ -882,6 +883,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
             };
             let request = client::PushImageRequest {
                 destination: destination.clone(),
+                platform,
                 compression_format,
                 compression_level,
                 tls_verify,

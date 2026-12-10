@@ -24,6 +24,9 @@ pub struct PullOptions<'a> {
 pub struct PushImageRequest {
     /// Where to push; by default the name of the image
     pub destination: Option<String>,
+    /// The instance of a manifest list to push, `OS[/ARCH[/VARIANT]]`
+    /// (what is not given is this host's): a list is pushed whole by default
+    pub platform: Option<String>,
     /// gzip, zstd:chunked or none; by default the layers keep theirs
     pub compression_format: Option<String>,
     /// The level of the layers compressed in `compression_format`

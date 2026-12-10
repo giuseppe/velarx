@@ -328,6 +328,10 @@ pub enum ImageCommands {
         /// Push all tagged images in the repository
         #[arg(long)]
         all_tags: bool,
+        /// Push only the image of a manifest list that has this platform,
+        /// OS[/ARCH[/VARIANT]] (ARCH is this host's when not given)
+        #[arg(long, value_name = "OS[/ARCH[/VARIANT]]")]
+        platform: Option<String>,
         /// No progress
         #[arg(long, short)]
         quiet: bool,

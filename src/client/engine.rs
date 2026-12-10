@@ -1231,6 +1231,27 @@ impl EngineClient {
     }
 }
 
+/// `OS[/ARCH[/VARIANT]]` as the parts the engine takes (an empty text is no
+/// platform).
+fn push_platform(platform: Option<&str>) -> ClientResult<PlatformSpec> {
+    let Some(text) = platform.filter(|p| !p.is_empty()) else {
+        return Ok(PlatformSpec::default());
+    };
+    if text.split('/').count() > 3 {
+        return Err(ClientError::api(
+            400,
+            format!("invalid platform `{text}`: expected OS[/ARCH[/VARIANT]]"),
+        ));
+    }
+    let mut parts = text.split('/').map(str::to_string);
+    Ok(PlatformSpec {
+        os: parts.next(),
+        arch: parts.next(),
+        variant: parts.next(),
+        ..Default::default()
+    })
+}
+
 impl EngineClient {
     /// Pull `reference` as `lazy` says (`progressive`, `on_demand`: its metadata first), the
     /// progress of its blobs told to `on`: what was pulled.
@@ -1294,6 +1315,7 @@ impl EngineClient {
         let spec = PushSpec {
             images: vec![image.to_string()],
             destination: request.destination.clone(),
+            platform: push_platform(request.platform.as_deref())?,
             all: true,
             all_tags,
             tls_verify: request.tls_verify,
@@ -3391,6 +3413,31 @@ fn instance_spec(i: &velarx_wire::wire::InstanceOptions) -> InstanceSpec {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_push_platform_is_split_into_its_parts() {
+        let of = |p| push_platform(Some(p)).unwrap();
+        let part = |s: &str| Some(s.to_string());
+        assert_eq!(push_platform(None).unwrap(), PlatformSpec::default());
+        assert_eq!(of(""), PlatformSpec::default());
+        assert_eq!(
+            of("linux"),
+            PlatformSpec {
+                os: part("linux"),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            of("linux/arm64/v8"),
+            PlatformSpec {
+                os: part("linux"),
+                arch: part("arm64"),
+                variant: part("v8"),
+                ..Default::default()
+            }
+        );
+        assert!(push_platform(Some("linux/arm64/v8/x")).is_err());
+    }
 
     /// An engine that goes away during a call (it crashed) is said as
     /// such, not as the end of a file.

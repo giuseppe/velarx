@@ -18,7 +18,9 @@ pub(crate) fn push_platform_of(
             os: Some(field("os"))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "linux".into()),
-            arch: field("architecture"),
+            arch: Some(field("architecture"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| velarx_registry::target::Platform::host().arch),
             variant: Some(field("variant")).filter(|s| !s.is_empty()),
         }));
     }
@@ -41,6 +43,48 @@ pub(crate) fn push_platform_of(
         },
         variant: variant.filter(|v| !v.is_empty()).map(str::to_string),
     }))
+}
+
+/// The instance of the list for `platform`, as podman words a miss.
+async fn list_instance(
+    state: &AppState,
+    list: &velarx_core::services::ManifestList,
+    platform: &velarx_registry::target::Platform,
+) -> ApiResult<ImageRecord> {
+    state
+        .image_service
+        .manifest_instance_for(list, platform)
+        .await
+        .map_err(|e| match e {
+            velarx_types::ImageError::Manifest(m) if m.starts_with("no instance for") => {
+                ApiError::bad_request(
+                    format!(
+                        "no image found in image index for architecture \"{}\", variant \"{}\", OS \"{}\": image not known",
+                        platform.arch,
+                        platform.variant.as_deref().unwrap_or(""),
+                        platform.os
+                    ),
+                )
+            }
+            e => ApiError::bad_request(e.to_string()),
+        })
+}
+
+/// An image that is not of the platform asked is not there.
+fn check_platform(
+    rec: &ImageRecord,
+    platform: &velarx_registry::target::Platform,
+    name: &str,
+) -> ApiResult<()> {
+    let config: Value = serde_json::from_str(&rec.config).unwrap_or_default();
+    let field = |k: &str| config.get(k).and_then(Value::as_str).unwrap_or("");
+    let variant = Some(field("variant")).filter(|v| !v.is_empty());
+    if platform.matches(field("os"), field("architecture"), variant) {
+        Ok(())
+    } else {
+        // (podman's REST answers 400 for both misses)
+        Err(ApiError::bad_request(format!("{name}: image not known")))
+    }
 }
 
 /// What a push asks.
@@ -351,6 +395,11 @@ pub(crate) async fn push_prepare(
                 "a path or a transport takes one image: not --all-tags",
             ));
         }
+        if saving && platform.is_some() {
+            return Err(ApiError::bad_request(
+                "a platform selects one image: not a save of several",
+            ));
+        }
         if saving {
             // (a save: every image with its names)
             let mut refs = Vec::new();
@@ -375,7 +424,17 @@ pub(crate) async fn push_prepare(
                 artifact: false,
             });
         }
-        let rec = resolve_image(&state, &image).await?;
+        let rec = match &platform {
+            Some(platform) => match state.image_service.manifest_lookup(&image).await? {
+                Some(list) => list_instance(&state, &list, platform).await?,
+                None => {
+                    let rec = resolve_image(&state, &image).await?;
+                    check_platform(&rec, platform, &image)?;
+                    rec
+                }
+            },
+            None => resolve_image(&state, &image).await?,
+        };
         let image_ref = image_id(&rec);
         let push: PushFuture = {
             let state = state.clone();
@@ -400,6 +459,11 @@ pub(crate) async fn push_prepare(
         });
     }
     if all_tags {
+        if platform.is_some() {
+            return Err(ApiError::bad_request(
+                "a platform selects one image: not --all-tags",
+            ));
+        }
         // (a repository: its tags are the images)
         let shown = destination.clone().unwrap_or_else(|| image.clone());
         let image_ref = image.clone();
@@ -449,17 +513,17 @@ pub(crate) async fn push_prepare(
     // artifacts)
     let (rec, list_push) = match list {
         Some(list) => match platform {
-            Some(platform) => {
-                let rec = svc
-                    .manifest_instance_for(&list, &platform)
-                    .await
-                    .map_err(|e| ApiError::bad_request(e.to_string()))?;
-                (Some(rec), None)
-            }
+            Some(platform) => (Some(list_instance(&state, &list, &platform).await?), None),
             None => (None, Some(list)),
         },
         // the image of the tag asked, as podman looks up NAME:TAG
-        None => (Some(resolve_image(&state, &named).await?), None),
+        None => {
+            let rec = resolve_image(&state, &named).await?;
+            if let Some(platform) = &platform {
+                check_platform(&rec, platform, &named)?;
+            }
+            (Some(rec), None)
+        }
     };
     let destination = destination.unwrap_or_else(|| named.clone());
     parse_name(&destination)?;
