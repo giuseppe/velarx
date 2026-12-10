@@ -29,6 +29,10 @@ pub struct Interface {
     /// and no DNS server on it either (inspect shows no gateway, as
     /// podman).
     pub no_gateway: bool,
+    /// The network has a DNS server of the engine's, at the gateway (a
+    /// macvlan network, one of a driver on a socket, CNI and pasta have none
+    /// of its own)
+    pub dns: bool,
 }
 
 /// Whether the plugins of a CNI network find it ready, and if not why.
@@ -79,6 +83,7 @@ pub(super) fn cni_interface(network: &str, result: &serde_json::Value) -> Option
             _ => None,
         },
         no_gateway: first.gateway.is_none(),
+        dns: false,
     })
 }
 
@@ -186,6 +191,7 @@ impl ContainerNetworks {
                     prefix6: n.subnet6.map_or(0, |s| s.prefix),
                     gateway6: n.gateway6,
                     no_gateway: n.internal && !n.dns,
+                    dns: n.dns,
                 });
             }
             if out.is_empty()
@@ -223,6 +229,7 @@ impl ContainerNetworks {
             prefix6: v6.map_or(0, |(s, _)| s.prefix),
             gateway6: v6.map(|(_, g)| g),
             no_gateway: false,
+            dns: false,
         })
     }
 
@@ -270,6 +277,7 @@ impl ContainerNetworks {
                     prefix6: ip6.map_or(0, |(_, _, p)| p),
                     gateway6,
                     no_gateway: gateway.is_none(),
+                    dns: false,
                 }))
             })
             .ok()

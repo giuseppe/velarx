@@ -92,6 +92,33 @@ pub(super) fn hosts_file(bundle_path: &Path) -> Option<(PathBuf, &'static str)> 
         .then(|| (bundle_path.to_path_buf(), ETC_HOSTS))
 }
 
+/// The names of a container in its /etc/hosts: its host name and its name.
+fn own_names(rec: &ContainerRecord) -> Vec<String> {
+    let hostname = serde_json::from_str::<ContainerConfig>(&rec.config)
+        .map(|c| c.hostname)
+        .unwrap_or_default();
+    let mut names = vec![hostname];
+    names.extend(rec.name.clone());
+    names.retain(|n| !n.is_empty());
+    names.dedup();
+    names
+}
+
+/// The text of FILE of the bundle (an /etc file of the container) as F
+/// changes it, written back in place (`velarx_base::etchosts::edit_file`).
+/// Nothing when there is no such file or F has no change.
+pub(super) fn edit_bundle_file(
+    bundle_path: &Path,
+    file: &str,
+    f: impl FnOnce(&str) -> Option<String>,
+) -> ContainerResult<()> {
+    let Ok(fd) = open_beneath(bundle_path, file, rustix::fs::OFlags::RDWR) else {
+        return Ok(());
+    };
+    velarx_base::etchosts::edit_file(&mut std::fs::File::from(fd), &bundle_path.join(file), f)?;
+    Ok(())
+}
+
 /// `rel` below `base`, without following a link out of it.
 pub(super) fn open_beneath(
     base: &Path,
@@ -1068,41 +1095,79 @@ impl ContainerService {
 
     /// The address of the container changed (it took a pooled network
     /// namespace): the entry of its host name in its /etc/hosts gets IP.
-    /// Nothing when there is no such file (`--no-hosts`) or entry.
-    pub(crate) fn update_hosts_address(
+    /// Nothing when there is no such file (`--no-hosts`) or entry.  A file
+    /// that cannot be changed (a process of the container holds its lock)
+    /// is a warning: the container starts with the old address in it.
+    pub(crate) async fn update_hosts_address(&self, bundle_path: &Path, hostname: &str, ip: &str) {
+        let (bundle, hostname, ip) = (
+            bundle_path.to_path_buf(),
+            hostname.to_string(),
+            ip.to_string(),
+        );
+        let done = tokio::task::spawn_blocking(move || {
+            edit_bundle_file(&bundle, ETC_HOSTS, |content| {
+                crate::services::etc_files::HostsConfig::with_new_address(content, &hostname, &ip)
+            })
+        })
+        .await;
+        match done {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!("Cannot update the address in the /etc/hosts of the container: {e}")
+            }
+            Err(e) => warn!("Cannot update the address in the /etc/hosts of the container: {e}"),
+        }
+    }
+
+    /// The container ID, which runs, joined a network: its address there
+    /// is added to its /etc/hosts (when the file has an entry of the
+    /// container: NAMES, its host name and name) and the name server of the
+    /// network, if it has one, goes in front of those of its resolv.conf, as
+    /// podman's `network connect`.  Both files are changed in place, so that
+    /// the container sees it through its bind mounts.
+    pub fn network_joined(
         &self,
-        bundle_path: &Path,
-        hostname: &str,
-        ip: &str,
+        rec: &ContainerRecord,
+        ips: &[std::net::IpAddr],
+        dns: Option<std::net::IpAddr>,
     ) -> ContainerResult<()> {
-        use std::io::Read;
-        let Some((base, rel)) = hosts_file(bundle_path) else {
-            return Ok(());
-        };
-        let Ok(fd) = open_beneath(&base, rel, rustix::fs::OFlags::RDONLY) else {
-            return Ok(());
-        };
-        // The engine wrote the file, from base_hosts_file (blocklists of
-        // the host are megabytes): the limit only bounds what a container
-        // that grew its own file makes the engine read.
-        const MAX_HOSTS: u64 = 64 << 20;
-        let mut content = String::new();
-        std::fs::File::from(fd)
-            .take(MAX_HOSTS + 1)
-            .read_to_string(&mut content)?;
-        if content.len() as u64 > MAX_HOSTS {
-            return Err(std::io::Error::other(format!(
-                "{}: the /etc/hosts of the container is larger than {} MiB, its address cannot be updated",
-                base.join(rel).display(),
-                MAX_HOSTS >> 20
-            ))
-            .into());
+        use crate::services::etc_files::{hosts_add_if_exists, resolv_add_server};
+        let dir = self.bundle_dir(&rec.id);
+        let names = own_names(rec);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let names = names.as_slice();
+        let ips: Vec<String> = ips.iter().map(ToString::to_string).collect();
+        edit_bundle_file(&dir, ETC_HOSTS, |c| hosts_add_if_exists(c, &ips, names))?;
+        if let Some(dns) = dns {
+            edit_bundle_file(&dir, ETC_RESOLV, |c| resolv_add_server(c, &dns.to_string()))?;
         }
-        use crate::services::etc_files::HostsConfig;
-        match HostsConfig::with_new_address(&content, hostname, ip) {
-            Some(new) => self.rewrite_hosts(bundle_path, &new),
-            None => Ok(()),
+        Ok(())
+    }
+
+    /// The container ID, which runs, left a network: the entries of its
+    /// address there go from its /etc/hosts, and the name server of the
+    /// network from its resolv.conf, as podman's `network disconnect`.
+    pub fn network_left(
+        &self,
+        rec: &ContainerRecord,
+        ips: &[std::net::IpAddr],
+        dns: Option<std::net::IpAddr>,
+    ) -> ContainerResult<()> {
+        use crate::services::etc_files::{hosts_remove_address, resolv_remove_server};
+        let dir = self.bundle_dir(&rec.id);
+        let names = own_names(rec);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for ip in ips {
+            edit_bundle_file(&dir, ETC_HOSTS, |c| {
+                hosts_remove_address(c, &ip.to_string(), &names)
+            })?;
         }
+        if let Some(dns) = dns {
+            edit_bundle_file(&dir, ETC_RESOLV, |c| {
+                resolv_remove_server(c, &dns.to_string())
+            })?;
+        }
+        Ok(())
     }
 
     /// Replace the content of the /etc/hosts of a container in place: a

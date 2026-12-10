@@ -1923,7 +1923,8 @@ impl ContainerService {
             )
             .await?;
             if let Some(ip) = made.address {
-                self.update_hosts_address(&bundle_path, &config.hostname, &ip.to_string())?;
+                self.update_hosts_address(&bundle_path, &config.hostname, &ip.to_string())
+                    .await;
             }
             if let Some(path) = made.path {
                 velarx_runtime::network::spec_netns::set_spec_netns(

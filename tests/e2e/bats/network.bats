@@ -488,8 +488,12 @@ print(s.recv(4096).decode().strip())' 2>&1)
 from-hot1" "$out"
     out=$(run_ctr --network hotnet "$IMG" sh -c 'echo | nc -w 2 hotalias 80')
     check "DNS of a connected container" "from-b2" "$out"
+    check "/etc/hosts has the new address" "1" "$(sh_ container exec b2 grep -c '^10.213.8.40[[:space:]]' /etc/hosts)"
+    check "resolv.conf has the DNS server of the network" "1" "$(sh_ container exec b2 grep -c '^nameserver 10.213.8.1$' /etc/resolv.conf)"
     sh_ network disconnect hotnet b2 > /dev/null
     check "network disconnect of a running container" 0 $?
+    check "/etc/hosts lost the address" "0" "$(sh_ container exec b2 grep -c '^10.213.8.40[[:space:]]' /etc/hosts)"
+    check "resolv.conf lost the DNS server" "0" "$(sh_ container exec b2 grep -c '^nameserver 10.213.8.1$' /etc/resolv.conf)"
     sh_ network disconnect brnet b2 > /dev/null 2>&1
     check_match "the network of the published ports stays while it runs" "[1-9]" "$?"
     out=$(sh_ container exec b2 sh -c 'test -e /sys/class/net/eth1 && echo present || echo gone')
