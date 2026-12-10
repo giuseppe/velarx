@@ -581,7 +581,7 @@ theorem begin_try_keeps_places (c : Core) (at_ : Std.Usize) (out : alloc.vec.Vec
 theorem leave_loop_places (iter : core.ops.range.Range Std.Usize) (c : Core)
     (out : alloc.vec.Vec Action)
     (within : count (fun p => p.slot = true) c.pulls.val ≤ c.cfg.completers.val) :
-    Ok (leave_loop iter c out) (fun r =>
+    Ok (leave_loop iter c out) (fun r => r.1.cfg = c.cfg ∧
       count (fun p => p.slot = true) r.1.pulls.val ≤ c.cfg.completers.val) := by
   unfold leave_loop
   refine Ok.loop (I := fun x : core.ops.range.Range Std.Usize × Core × alloc.vec.Vec Action =>
@@ -592,12 +592,12 @@ theorem leave_loop_places (iter : core.ops.range.Range Std.Usize) (c : Core)
   unfold leave_loop.body
   refine Ok.bind (Ok.any _) ?_; rintro ⟨o, iter1⟩ _
   cases o with
-  | none => exact Ok.ok.mpr within1
+  | none => exact Ok.ok.mpr ⟨same_cfg, within1⟩
   | some at_ =>
     dsimp only
     refine Ok.bind (slots_held_count c1) ?_; intro held hheld
     split
-    · exact Ok.ok.mpr within1
+    · exact Ok.ok.mpr ⟨same_cfg, within1⟩
     · rename_i lt
       have hcom : c.cfg.completers.val ≤ Std.U32.max := by scalar_tac
       have lt' : held.val < c1.cfg.completers.val := by scalar_tac
@@ -622,7 +622,7 @@ theorem leave_loop_places (iter : core.ops.range.Range Std.Usize) (c : Core)
 
 theorem leave_places (c : Core) (at_ : Std.Usize) (out : alloc.vec.Vec Action)
     (within : count (fun p => p.slot = true) c.pulls.val ≤ c.cfg.completers.val) :
-    Ok (leave c at_ out) (fun r =>
+    Ok (leave c at_ out) (fun r => r.1.cfg = c.cfg ∧
       count (fun p => p.slot = true) r.1.pulls.val ≤ c.cfg.completers.val) := by
   unfold leave
   refine Ok.bind (let_go_changes_layers c at_ out) ?_
@@ -647,7 +647,7 @@ theorem leave_places (c : Core) (at_ : Std.Usize) (out : alloc.vec.Vec Action)
     exact le_trans (count_eraseIdx_le _ _ _) (by omega)
   refine (leave_loop_places _ { c1 with pulls := rest } out2 (by simpa [cfg1] using rest_le)).mono ?_
   intro r hr
-  simpa [cfg1] using hr
+  exact ⟨by simpa [cfg1] using hr.1, by simpa [cfg1] using hr.2⟩
 
 /-- What `add` does after it has pushed the new pull and began its try: nothing that changes the number
 of places the pulls hold. -/
@@ -656,11 +656,12 @@ theorem add_begin_places (c : Core) (out : alloc.vec.Vec Action) (v : alloc.vec.
     Ok (do
       let i2 ← v.len - 1#usize
       begin_try { cfg := c.cfg, pulls := v, layers := c.layers, groups := c.groups, starts := c.starts } i2 out)
-      (fun r => count (fun p => p.slot = true) r.1.pulls.val ≤ c.cfg.completers.val) := by
+      (fun r => r.1.cfg = c.cfg ∧
+        count (fun p => p.slot = true) r.1.pulls.val ≤ c.cfg.completers.val) := by
   refine Ok.bind (Ok.any _) ?_; intro i2 _
   refine (begin_try_keeps_places _ _ _).mono ?_
-  rintro r ⟨_, cnt⟩
-  rw [cnt]; exact within
+  rintro r ⟨cfg, cnt⟩
+  exact ⟨cfg, by rw [cnt]; exact within⟩
 
 open Classical in
 theorem count_single_le {α : Type} (P : α → Prop) (x : α) : count P [x] ≤ 1 := by
@@ -673,13 +674,13 @@ theorem count_single_zero {α : Type} (P : α → Prop) (x : α) (h : ¬ P x) : 
 
 theorem add_places (c : Core) (pull : Std.U32) (containers : Bool) (out : alloc.vec.Vec Action)
     (within : count (fun p => p.slot = true) c.pulls.val ≤ c.cfg.completers.val) :
-    Ok (add c pull containers out) (fun r =>
+    Ok (add c pull containers out) (fun r => r.1.cfg = c.cfg ∧
       count (fun p => p.slot = true) r.1.pulls.val ≤ c.cfg.completers.val) := by
   unfold add
   refine Ok.bind (Ok.any _) ?_; intro o _
   dsimp only
   split
-  · exact Ok.ok.mpr within
+  · exact Ok.ok.mpr ⟨rfl, within⟩
   · refine Ok.bind (slots_held_count c) ?_; intro held hheld
     have hcom : c.cfg.completers.val ≤ Std.U32.max := by scalar_tac
     by_cases lt : held < c.cfg.completers
@@ -700,7 +701,7 @@ theorem add_places (c : Core) (pull : Std.U32) (containers : Bool) (out : alloc.
       split
       · exact add_begin_places c out v within'
       · refine Ok.bind (push_appends _ _) ?_; intro out1 _
-        exact Ok.ok.mpr within'
+        exact Ok.ok.mpr ⟨rfl, within'⟩
 
 /-- Proof of `OneCommitForEachWorkingPull`. -/
 theorem one_commit_for_each_working_pull : OneCommitForEachWorkingPull :=
@@ -712,11 +713,5 @@ theorem the_fetch_window_is_kept : TheFetchWindowIsKept := by
   obtain ⟨window_kept, distinct_c'⟩ :=
     ((advance_window c now out q).and (advance_distinct c now out distinct_c)).eq returns
   exact window_kept in_c' distinct_c'
-
-/-- Proof of `TheCompleterPlacesAreNotOverGiven`. -/
-theorem the_completer_places_are_not_over_given : TheCompleterPlacesAreNotOverGiven :=
-  ⟨fun c pull containers out _ _ returns within =>
-      (add_places c pull containers out within).eq returns,
-    fun c at_ out _ _ returns within => (leave_places c at_ out within).eq returns⟩
 
 end LazyCore

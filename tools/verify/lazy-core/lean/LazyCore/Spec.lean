@@ -3,7 +3,7 @@
 -- in words and in statements, all of them, with no proof.  This file and
 -- ../Models.lean are what a reviewer reads; Lean checks the rest (the
 -- proofs are in Step.lean, Cancel.lean, Verdict.lean, Names.lean, Stopping.lean,
--- Sharers.lean, Tables.lean, Image.lean, Commits.lean, Limits.lean, Held.lean and
+-- Sharers.lean, Tables.lean, Image.lean, Commits.lean, Limits.lean, Places.lean, Held.lean and
 -- NothingLeftEvents.lean (on NothingLeft.lean and NothingLeftPrepared.lean); that `step` returns:
 -- Returns.lean, on ReturnsStep.lean and the files `Returns*.lean` it rests on).
 --
@@ -44,8 +44,8 @@
 --                                            Committing) commits
 --     TheFetchWindowIsKept                   advance: no pull gets more groups in flight than its
 --                                            window
---     TheCompleterPlacesAreNotOverGiven      add, leave: no more pulls hold a place than
---                                            `completers`
+--     TheCompleterPlacesAreNotOverGiven      step: no more pulls hold a place than
+--                                            `completers`, if that was so before
 --     PastFetchingStaysDone                  step: a layer past `Fetching` has only `Done` groups
 --     AGroupIsDoneOnlyAfterItsFetch          step: a group is `Done` only on the answer for it
 --     ALayerIsStoredOnlyAfterItsCommit       step: a layer is `Stored` only on the answer for it
@@ -83,9 +83,9 @@
 --   Tested: the walk of crates/lazy-core/src/walk.rs checks every rule at every step of a small
 --   world.  Rules no claim here states (a pull that yields to
 --   a container, a group fetched twice, a layer committed twice, a late answer, the progress of
---   a wait) are only tested, and so are the window of fetches and the places of the completers
---   over a whole step: they are claimed of `advance`, and of `add` and `leave`, only (`let_go`
---   hands the groups in flight of a pull to another, over its window).
+--   a wait) are only tested, and so is the window of fetches over a whole step: it is claimed of
+--   `advance` only (`let_go` hands the groups in flight of a pull to another, over its window, so
+--   the claim would be false of `step`).
 --   Completeness ("a pull is complete only if nothing is left to fetch") is claimed of the whole
 --   `step` by `APullIsCompleteOnlyWhenNothingIsLeftToFetch`: when `CommitImage p` is asked,
 --   every layer `p` lacks is `Stored` and every group of the table that names it is `Done`.  It
@@ -102,8 +102,8 @@
 --   the table only when that layer is `Stored` is argued in the notes of
 --   `APullIsCompleteOnlyWhenNothingIsLeftToFetch`, not proved.  The completion tests of
 --   velarx-core (tests/integration/completer_tests.rs) and of the end to end suite check that
---   the files of a completed pull are those of a full one.  The three claims of `advance`, `add`
---   and `leave` above are not claimed of the whole `step`.
+--   the files of a completed pull are those of a full one.  The two claims of `advance` above
+--   (the commits and the window) are not claimed of the whole `step`.
 --
 --   Not claimed at all: memory exhaustion (an allocation that fails aborts the process); the
 --   counters `next_pull` and `next_group` of the shell (`u32` in the completer, crates/core/src/
@@ -830,26 +830,30 @@ def TheFetchWindowIsKept : Prop :=
       max (count (fun g => g.state = GroupState.Sent q.id) c.groups.val) (window c'.cfg q)
 
 /-- **The places of the completers are not given over.**  A pull that holds one of the `completers`
-places of background completions has its `slot` on.  When the places held do not pass `completers`,
-`add` (a pull is added) and `leave` (a pull ends and its place goes to the first that waits) leave
-them so: the number of pulls of the core they leave that hold a place is again at most `completers`.
-`add` gives a place only when fewer are held; `leave` gives away the one it frees, and others only
-while fewer are held.
+places of background completions has its `slot` on.  For every event, if `step` returns and the
+number of pulls of the core that hold a place is at most `completers`, then the number of pulls of
+the core it leaves that hold a place is at most `completers` too.  The places are written in two
+functions only: `add` gives a place when fewer than `completers` are held (and never to a pull a
+container waits for), and `leave` gives the one it frees, and others, only while fewer are held; the
+other functions `step` calls (`cancel`, `succeeded`, `failed`, `try_failed`, `prepared`, `advance`,
+`begin_try`, `let_go`, `Hurry`, `Tick`, the starts of containers) put each pull back with the place it
+had, or end it through `leave`.  So one more step never records more places than `completers`,
+whatever the events.
 
 Not said:
-- that the places held do not pass `completers` for the other functions of `step`: they do not
-  touch `slot` (`try_failed`, `cancel`, `succeeded` and `failed` end a pull through `leave`), but
-  that is tested, not proved, so the claim is for the two functions, not for `step`;
-- that a place is given to a pull that waits (no liveness);
-- that the first state holds none (`Core::new` has no pull, so it holds none). -/
+- that the shell runs background completions by `slot`, and no more than the places recorded: `slot`
+  is what the core records, not what the shell runs (the shell feeds `lazy_completers as u32` as
+  `completers`, completer.rs); this is the main gap;
+- that a place is given to a pull that waits (no liveness): a core that holds none may never give one;
+- that the pull that is given a place is the first that waits, nor that a pull that has a place uses it;
+- that the condition holds on every state the machine reaches: `Core::new` has no pull, so it holds
+  none, but that is not stated or proved as a base case here (`ANewCoreHasNoPull` says it has no pull);
+- the settings of the core: `completers` is read from the core as it is, and the claim is that no
+  step changes it (it is proved on the way, not stated here). -/
 def TheCompleterPlacesAreNotOverGiven : Prop :=
-  (∀ (c : Core) (pull : PullId) (containers : Bool) (out : Actions) (c' : Core) (out' : Actions),
-    add c pull containers out = ok (c', out') →
+  ∀ (c : Core) (now : Tick) (ev : Event) (out : Actions) (c' : Core) (out' : Actions),
+    step c now ev out = ok (c', out') →
     count (fun p => p.slot = true) c.pulls.val ≤ c.cfg.completers.val →
-    count (fun p => p.slot = true) c'.pulls.val ≤ c.cfg.completers.val) ∧
-  (∀ (c : Core) (at_ : Std.Usize) (out : Actions) (c' : Core) (out' : Actions),
-    leave c at_ out = ok (c', out') →
-    count (fun p => p.slot = true) c.pulls.val ≤ c.cfg.completers.val →
-    count (fun p => p.slot = true) c'.pulls.val ≤ c.cfg.completers.val)
+    count (fun p => p.slot = true) c'.pulls.val ≤ c.cfg.completers.val
 
 end LazyCore

@@ -249,7 +249,7 @@ theorem succeeded_grounded (c : Core) (work : Work) (out : alloc.vec.Vec Action)
         simp only [uncurry_eq]
         refine Ok.bind (Ok.any _) ?_; intro one _
         refine Ok.bind (progress_keeps_pulls _ _) ?_
-        rintro c1 ⟨_, same_layers, same_groups⟩
+        rintro c1 ⟨_, same_layers, same_groups, _⟩
         refine Ok.ok.mpr (Grounded.same_end same_layers same_groups ?_)
         exact Grounded.of_layer_set inv in_range _ (set_val _ _ _) rfl
           (fun _ => by rw [was_committing]; simp)
@@ -276,7 +276,7 @@ theorem succeeded_grounded (c : Core) (work : Work) (out : alloc.vec.Vec Action)
         refine Ok.bind (Ok.any _) ?_; intro g3 _
         refine Ok.bind (Ok.any _) ?_; intro needed_by _
         refine Ok.bind (progress_keeps_pulls _ _) ?_
-        rintro c1 ⟨_, same_layers, same_groups⟩
+        rintro c1 ⟨_, same_layers, same_groups, _⟩
         refine Ok.ok.mpr (Grounded.same_end same_layers same_groups ?_)
         exact Grounded.of_group_set inv in_range _ (set_val _ _ _) rfl rfl
           (Or.inr (by rw [was_sent]; simp)) (fun _ => Or.inr ⟨by rw [named], sender, was_sent⟩)
@@ -449,7 +449,7 @@ theorem step_grounded (c : Core) (now : Std.U64) (ev : Event) (out : alloc.vec.V
         (begin_try_grounded _ _ _ (boosted at_ in_range).1).mono fun _ f =>
           (boosted at_ in_range).then f
       start_of_a_layer := fun layer => (start_at_keeps_pulls c layer now).mono
-        fun _ same cs => Grounded.of_same_tables inv (same cs).2.1 (same cs).2.2
+        fun _ same cs => Grounded.of_same_tables inv (same cs).2.1 (same cs).2.2.1
       wake := fun _ followed _ _ _ => followed
       tick_loop := fun iter =>
         (step_loop_grounded iter c now out inv).mono fun _ f => f.allow } ev rfl
