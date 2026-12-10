@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The interface org.velarx.Peers: the bootstrap peers of velarx-p2p,
+# changed while it runs.  What discovers the nodes adds their addresses
+# and removes those that are gone.  An added peer is dialed at once and
+# again while the node has fewer than `min_peers` peers; none is kept
+# across a restart, so the caller adds them again.  Unlike the bootstrap
+# peers of the settings an added one is not exempt from the dial filter
+# (`dial_allow`).  A client calls GetInfo on each connection and refuses a
+# `proto` other than its own (1).  Generated from the Rust types
+# (crates/p2p/src/peers_service.rs) by the test
+# `peers_service::tests::the_interface_file_is_current`:
+# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-p2p --lib peers_service
+# writes it.
+# The socket is p2p-peers.sock, next to the control socket of the service.
+# Who may call: a peer of the same user or root (SO_PEERCRED); any
+# accepted peer may make every call.
+
+interface org.velarx.Peers
+
+# Who serves the interface and what it can do.
+method GetInfo() -> (
+	name: string,
+	# The version of the package
+	version: string,
+	# The version of the protocol (1): compared for equality, it changes
+	# only for a deliberate break
+	proto: int,
+	# Words; a client ignores those it does not know
+	capabilities: []string,
+	# Named limits (`max_objects`, ...); a client ignores those it does not know
+	limits: [string]int
+)
+
+# Add the bootstrap peer at `address` (a multiaddress), until it is
+# removed or the service stops: it is dialed at once, and again while
+# the node has fewer than `min_peers` peers.  Adding one that is there
+# already does nothing.
+method AddPeer(address: string) -> ()
+
+# Remove the bootstrap peer at `address`, written as AddPeer was given
+# it (with its `/p2p/ID` or without, the same): it is not dialed again,
+# and a connection to it stays.  Removing one that is not there does
+# nothing.
+method RemovePeer(address: string) -> ()
+
+# Not a multiaddress of an IP address, a TCP port and at most the
+# peer's id (`/ip4/192.0.2.7/tcp/4001`, `.../p2p/ID`)
+error InvalidAddress (reason: string)
+
+# An address the dial filter refuses (loopback, link-local...);
+# `dial_allow` of the settings lets it through
+error Refused (reason: string)
+
+# A bootstrap peer of the settings: only the settings remove it
+error Configured (reason: string)
+
+# The node is stopping
+error Failed (reason: string)

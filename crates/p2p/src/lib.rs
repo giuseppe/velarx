@@ -37,6 +37,7 @@ pub mod overlay_router;
 pub mod overlay_service;
 mod pacer;
 pub mod peer_exchange;
+pub mod peers_service;
 pub mod probes;
 mod protocol;
 pub mod provider;
@@ -151,6 +152,15 @@ pub enum P2PError {
          init`) and set `ca_path` and `certificate_path`"
     )]
     MissingSwarmKey,
+    /// The dial filter refuses the address of a peer to add
+    #[error("{addr}: {reason}")]
+    Refused {
+        addr: Multiaddr,
+        reason: dial_filter::Refusal,
+    },
+    /// A bootstrap peer of the settings, which only the settings remove
+    #[error("{0} is a bootstrap peer of the settings")]
+    Configured(Multiaddr),
 }
 
 pub type P2PResult<T> = Result<T, P2PError>;
@@ -366,6 +376,17 @@ enum P2PCommand {
     },
     /// Dial a peer by address
     DialPeer { addr: Multiaddr },
+    /// Add a bootstrap peer, dialed at once and again while the node has
+    /// too few peers
+    AddPeer {
+        addr: Multiaddr,
+        done: oneshot::Sender<P2PResult<()>>,
+    },
+    /// Remove a bootstrap peer that was added
+    RemovePeer {
+        addr: Multiaddr,
+        done: oneshot::Sender<P2PResult<()>>,
+    },
     /// Connect to a peer the DHT named, at the addresses the swarm knows of
     /// it; `done` is told whether it is connected
     DialProvider {
@@ -1012,6 +1033,32 @@ impl P2PNode {
             .await
             .map_err(|_| P2PError::NotConnected)?;
         Ok(())
+    }
+
+    /// Add `addr` to the bootstrap peers until the node stops or it is
+    /// removed: it is dialed at once, and again while the node has fewer
+    /// than `min_peers` peers.  Unlike those of the settings it is not
+    /// exempt from the dial filter: one the filter refuses is not added.
+    /// Adding one that is there already does nothing.
+    pub async fn add_peer(&self, addr: Multiaddr) -> P2PResult<()> {
+        let (done, added) = oneshot::channel();
+        self.cmd_tx
+            .send(P2PCommand::AddPeer { addr, done })
+            .await
+            .map_err(|_| P2PError::NotConnected)?;
+        added.await.map_err(|_| P2PError::NotConnected)?
+    }
+
+    /// Remove `addr`, which [`P2PNode::add_peer`] added, from the bootstrap
+    /// peers: it is not dialed again (a connection to it stays).  Removing
+    /// one that is not there does nothing.
+    pub async fn remove_peer(&self, addr: Multiaddr) -> P2PResult<()> {
+        let (done, removed) = oneshot::channel();
+        self.cmd_tx
+            .send(P2PCommand::RemovePeer { addr, done })
+            .await
+            .map_err(|_| P2PError::NotConnected)?;
+        removed.await.map_err(|_| P2PError::NotConnected)?
     }
 
     /// Ask the connected peer `peer` which peers it knows now (the node does
@@ -2416,6 +2463,31 @@ async fn run_swarm(task: SwarmTask) {
                         if let Err(e) = swarm.dial(addr.clone()) {
                             warn!("Failed to dial {}: {}", addr, e);
                         }
+                    }
+                    Some(P2PCommand::AddPeer { addr, done }) => {
+                        let added = dial.judge_addr(&addr).map_err(|reason| P2PError::Refused {
+                            addr: addr.clone(),
+                            reason,
+                        });
+                        if added.is_ok() {
+                            let connected = swarm.connected_peers().count();
+                            if bootstrap.add(addr.clone(), connected, tokio::time::Instant::now()) {
+                                info!("bootstrap peer {addr} added");
+                                dial_all(&mut swarm, std::slice::from_ref(&addr));
+                            }
+                        }
+                        let _ = done.send(added);
+                    }
+                    Some(P2PCommand::RemovePeer { addr, done }) => {
+                        let removed = bootstrap.remove(&addr);
+                        if removed == Ok(true) {
+                            info!("bootstrap peer {addr} removed");
+                        }
+                        let _ = done.send(
+                            removed
+                                .map(|_| ())
+                                .map_err(|bootstrap::Configured| P2PError::Configured(addr)),
+                        );
                     }
                     Some(P2PCommand::DialProvider { peer, done }) => {
                         dial_provider(&mut swarm, &mut dialing, &counters, peer, Some(done));

@@ -314,7 +314,8 @@ member:
   through one filter that refuses addresses that can
   never be a peer's: loopback, link-local, multicast, reserved addresses and
   the node's own interfaces; private ranges
-  are allowed (`dial_allow` lets through, the bootstrap peers are exempt).  The
+  are allowed (`dial_allow` lets through, the bootstrap peers of the settings
+  are exempt, those added while it runs, `org.velarx.Peers`, are not).  The
   overlay network is a process of its own (`velarx-p2p overlay`), a node of a
   swarm of its own (the same key or authority, its own identity and port, no
   content), and the process that talks to peers about layers has no

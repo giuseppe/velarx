@@ -21,5 +21,6 @@ mod overlay_node_tests;
 mod p2p_node_tests;
 mod p2p_sandbox_tests;
 mod p2p_sources_tests;
+mod peers_tests;
 mod scale_tests;
 mod support;

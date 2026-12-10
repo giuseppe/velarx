@@ -192,17 +192,21 @@ fn test_the_socket_is_private_and_answers_its_owner() {
     let key = node.key(0o600);
     let config = node.config(&format!("private_key_path = \"{}\"\n", key.display()));
     node.start(&config);
+    // (the service answers once it bound all its sockets)
+    let answer = ask(&node, b"status\n");
+    assert!(answer.starts_with("ok\n"), "{answer}");
+    assert!(answer.contains("peer_id"), "{answer}");
     assert_eq!(
         std::fs::metadata(node.services_dir()).unwrap().mode() & 0o777,
         0o700
     );
-    let meta = std::fs::metadata(node.socket()).unwrap();
-    assert_eq!(meta.mode() & 0o777, 0o600);
-    assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+    // (and the one of org.velarx.Peers, which changes whom the node dials)
+    for socket in [node.socket(), node.services_dir().join("p2p-peers.sock")] {
+        let meta = std::fs::metadata(&socket).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600, "{}", socket.display());
+        assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+    }
 
-    let answer = ask(&node, b"status\n");
-    assert!(answer.starts_with("ok\n"), "{answer}");
-    assert!(answer.contains("peer_id"), "{answer}");
     let answer = ask(&node, b"nothing\n");
     assert!(answer.starts_with("error: "), "{answer}");
 }

@@ -14,8 +14,8 @@ use velarx_config::Config;
 #[serde(deny_unknown_fields)]
 #[serde(default)]
 pub struct Settings {
-    /// Control socket; the sockets of the fetcher and of the overlay network
-    /// are next to it
+    /// Control socket; the sockets of the fetcher, of the bootstrap peers
+    /// and of the overlay network are next to it
     pub socket: Option<PathBuf>,
     /// Where the node listens (multiaddr); loopback by default, so that
     /// starting the service opens nothing to the network until the file
@@ -395,6 +395,12 @@ impl Settings {
         self.sibling_socket(config, "p2p-fetcher.sock")
     }
 
+    /// The socket on which the bootstrap peers are added and removed
+    /// (`org.velarx.Peers`).
+    pub fn peers_socket(&self, config: &Config) -> PathBuf {
+        self.sibling_socket(config, "p2p-peers.sock")
+    }
+
     /// The socket of the overlay network (`org.velarx.Network`): a network
     /// provider of the engine names it.
     pub fn network_socket(&self, config: &Config) -> PathBuf {
@@ -555,6 +561,10 @@ mod tests {
         assert_eq!(
             s.fetcher_socket(&config),
             Path::new("/run/x/services/p2p-fetcher.sock")
+        );
+        assert_eq!(
+            s.peers_socket(&config),
+            Path::new("/run/x/services/p2p-peers.sock")
         );
         let s = parse("socket = \"/other/p.sock\"\n").unwrap();
         assert_eq!(

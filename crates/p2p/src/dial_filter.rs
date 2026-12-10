@@ -196,6 +196,13 @@ impl DialFilter {
         self.judge_at(ip, None)
     }
 
+    /// The verdict for the multiaddress of a peer, not counted: it is judged
+    /// before any dial (a bootstrap peer added while the node runs).
+    pub fn judge_addr(&self, addr: &Multiaddr) -> Result<(), Refusal> {
+        let (ip, port) = tcp_target(addr)?;
+        self.judge_at(ip, Some(port))
+    }
+
     fn judge_at(&self, ip: IpAddr, port: Option<u16>) -> Result<(), Refusal> {
         let ip = canonical(ip);
         // (a bootstrap peer is its address and port, not every port of the host)
@@ -273,7 +280,7 @@ pub fn ip_of(addr: &Multiaddr) -> Option<IpAddr> {
 /// IP address, a TCP port and at most the peer's id (`/p2p/ID`) is one,
 /// so that what is judged is what is dialed (libp2p's TCP transport reads
 /// the last IP address and port of an address, whatever comes before).
-fn tcp_target(addr: &Multiaddr) -> Result<(IpAddr, u16), Refusal> {
+pub(crate) fn tcp_target(addr: &Multiaddr) -> Result<(IpAddr, u16), Refusal> {
     let mut parts = addr.iter();
     let ip = match parts.next() {
         Some(Protocol::Ip4(ip)) => IpAddr::V4(ip),
@@ -556,6 +563,26 @@ mod tests {
             Ok(())
         );
         assert_eq!(at("/ip6/2001:db8::1/tcp/4001"), Ok(()));
+    }
+
+    /// A verdict before any dial is not a dial refused.
+    #[test]
+    fn a_judged_address_is_not_counted() {
+        let (f, counters) = filter(Rules::default(), &[], &[]);
+        let addr = |a: &str| -> Multiaddr { a.parse().unwrap() };
+        assert_eq!(
+            f.judge_addr(&addr("/ip4/127.0.0.1/tcp/1")),
+            Err(Refusal::Loopback)
+        );
+        assert_eq!(
+            f.judge_addr(&addr("/dns4/example.org/tcp/1")),
+            Err(Refusal::Unsupported)
+        );
+        assert_eq!(f.judge_addr(&addr("/ip4/10.0.0.1/tcp/1")), Ok(()));
+        assert_eq!(
+            counters.snapshot().dials_refused,
+            crate::control::DialsRefused::default()
+        );
     }
 
     #[test]
