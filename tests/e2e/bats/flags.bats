@@ -488,6 +488,14 @@ options ndots:3" "$(sc run --rm --pod pdns $IMG cat /etc/resolv.conf 2>&1)"
     first=$(sc container inspect au | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])')
     out=$(XDG_RUNTIME_DIR=$REAL_RUNTIME_DIR sc auto-update --format '{{.Unit}} {{.Policy}} {{.Updated}}')
     check "nothing to update" "$UNIT local false" "$out"
+    out=$(XDG_RUNTIME_DIR=$REAL_RUNTIME_DIR sc auto-update --filter name=au --format '{{.Unit}} {{.Policy}} {{.Updated}}')
+    check "--filter: the container that matches" "$UNIT local false" "$out"
+    out=$(XDG_RUNTIME_DIR=$REAL_RUNTIME_DIR sc auto-update --filter name=nomatch --format '{{.Unit}}')
+    check "--filter: a filter that matches nothing updates nothing" "" "$out"
+    out=$(XDG_RUNTIME_DIR=$REAL_RUNTIME_DIR sc auto-update --filter bogus=1 2>&1)
+    check "--filter: an unknown filter" "Error: bogus is an invalid filter" "$out"
+    out=$(XDG_RUNTIME_DIR=$REAL_RUNTIME_DIR sc auto-update --filter label 2>&1)
+    check "--filter: no value" "Error: filter input must be in the form of filter=value: label is invalid" "$out"
 
     mkimage localhost/e2e-au:1 good
     [ -n "${E2E_DEBUG:-}" ] && { sc image list; sc container list -a; XDG_RUNTIME_DIR=$REAL_RUNTIME_DIR sc auto-update --dry-run --format json; }

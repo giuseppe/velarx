@@ -25,6 +25,11 @@ pub struct AutoUpdateArgs {
         default_missing_value = "true"
     )]
     pub rollback: bool,
+    /// Only the containers that match: as `ps --filter`; filters of one
+    /// key are alternatives, of different keys all must match (`label` all
+    /// of them)
+    #[arg(long, short = 'f', value_name = "FILTER")]
+    pub filter: Vec<String>,
     /// Output format: json, or a template with {{.Unit}}, {{.Container}}, {{.Image}}, {{.Policy}}, {{.Updated}}
     #[arg(long)]
     pub format: Option<String>,
@@ -300,6 +305,8 @@ pub fn print(rows: &[Row], format: Option<&str>) -> anyhow::Result<()> {
 /// The daemon and `systemctl`.
 struct System<'a> {
     client: &'a EngineClient,
+    /// `--filter`: what the containers must match besides the policy label
+    filters: &'a [String],
     tls_verify: bool,
     /// `--authfile`, the access of each registry from it.
     authfile: super::RegistryAccessArgs,
@@ -308,9 +315,12 @@ struct System<'a> {
 
 impl Updater for System<'_> {
     fn containers(&self) -> Result<Vec<Ctr>, String> {
+        let filters: Vec<String> = std::iter::once(format!("label={AUTOUPDATE_LABEL}"))
+            .chain(self.filters.iter().cloned())
+            .collect();
         let list = self
             .client
-            .list_containers(true, &[format!("label={AUTOUPDATE_LABEL}")], false, false)
+            .list_containers(true, &filters, false, false)
             .map_err(|e| e.to_string())?;
         Ok(list
             .into_iter()
@@ -397,6 +407,8 @@ pub fn run(
     client: &EngineClient,
     access: &super::manifest::AccessFn,
 ) -> anyhow::Result<()> {
+    // (a filter with no value would select nothing or all)
+    crate::client::check_prune_filters(&args.filter)?;
     let authfile = super::RegistryAccessArgs {
         authfile: args.authfile.clone(),
         ..Default::default()
@@ -407,6 +419,7 @@ pub fn run(
     }
     let system = System {
         client,
+        filters: &args.filter,
         tls_verify: args.tls_verify,
         authfile,
         access,
