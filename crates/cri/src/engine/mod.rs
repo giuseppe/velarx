@@ -236,6 +236,13 @@ pub trait Engine: Send + Sync + 'static {
         id: &str,
     ) -> impl Future<Output = Result<serde_json::Value>> + Send;
     fn container_list(&self) -> impl Future<Output = Result<Vec<ContainerRecord>>> + Send;
+    /// The containers of `container_list` that the engine's `pod` filter
+    /// selects (a prefix of the pod ID, or the pod name): only those are
+    /// looked at.
+    fn pod_containers(
+        &self,
+        pod_id: &str,
+    ) -> impl Future<Output = Result<Vec<ContainerRecord>>> + Send;
     /// Change the limits of a container as `spec` says.
     fn container_amend(
         &self,

@@ -263,7 +263,7 @@ impl Nri {
         if !self.adaptation.has_plugins() {
             return;
         }
-        let Ok(all) = engine.container_list().await else {
+        let Ok(all) = engine.pod_containers(pod).await else {
             return;
         };
         for c in all.iter().filter(|c| c.pod_id == pod) {
