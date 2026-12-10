@@ -835,17 +835,27 @@ impl OciRuntime {
         args
     }
 
-    /// A call of this runtime, its options given, with the soft limit of
-    /// open files the engine's user gave (a `delete` runs the `poststop`
-    /// hooks), as the monitor's calls have it.
+    /// A call of this runtime, its options given, for a command that runs
+    /// no hook (`state`, `kill`, `resume`): nothing runs in the child before
+    /// the exec, so it is spawned without a fork that copies the memory map
+    /// of the engine (`posix_spawn`), which a listing does for every
+    /// container.
     pub fn command(&self) -> io::Result<tokio::process::Command> {
         let mut cmd = tokio::process::Command::new(&self.runtime_path);
+        velarx_base::ids::scrub_runtime_dir(cmd.as_std_mut()).map_err(io::Error::other)?;
+        cmd.args(args_for_runtime(&self.runtime_path, &self.args()));
+        Ok(cmd)
+    }
+
+    /// [`Self::command`] with the soft limit of open files the engine's
+    /// user gave, for a command that runs hooks (a `delete` runs the
+    /// `poststop` ones), as the monitor's calls have it.
+    fn hooks_command(&self) -> io::Result<tokio::process::Command> {
+        let mut cmd = self.command()?;
         velarx_base::hardening::restore_open_files(
             cmd.as_std_mut(),
             velarx_base::hardening::original_open_files(),
         );
-        velarx_base::ids::scrub_runtime_dir(cmd.as_std_mut()).map_err(io::Error::other)?;
-        cmd.args(args_for_runtime(&self.runtime_path, &self.args()));
         Ok(cmd)
     }
 
@@ -1372,7 +1382,7 @@ impl OciRuntime {
         }
         args.push(id);
 
-        let output = match self.command() {
+        let output = match self.hooks_command() {
             Ok(mut command) => command.args(&args).output().await,
             Err(e) => Err(e),
         };
