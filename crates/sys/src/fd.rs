@@ -251,6 +251,9 @@ mod tests {
     #[test]
     fn a_number_is_open_while_its_descriptor_is() {
         let f = std::fs::File::open("/dev/null").unwrap();
+        // (a number no test that runs beside this one gets: not the
+        // lowest free one, nor the first from 1000 of the test above)
+        let f = rustix::io::fcntl_dupfd_cloexec(&f, 1010).unwrap();
         let raw = std::os::fd::AsRawFd::as_raw_fd(&f);
         assert!(super::is_open(raw));
         drop(f);
