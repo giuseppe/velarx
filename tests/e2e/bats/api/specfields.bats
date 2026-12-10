@@ -200,10 +200,7 @@ docker_create_code () { # spec, name
 
 @test "Docker create: BlkioWeightDevice, CpuRealtime*, MemorySwappiness, DeviceRequests" {
     code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"CpuRealtimeRuntime":1000,"CpuRealtimePeriod":10000}}' sf3)
-    check "CpuRealtime* are refused" 501 "$code"
-    check_match "and named" "CpuRealtime(Runtime|Period) is not supported" "$(cat "$WORKDIR/specfields.out")"
-    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"CpuRealtimeRuntime":0,"CpuRealtimePeriod":0}}' sf3)
-    check "CpuRealtime* of 0 are not set" 201 "$code"
+    check "CpuRealtime* are ignored, as podman does" 201 "$code"
     pm rm -t 0 -f sf3 > /dev/null 2>&1
     code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"MemorySwappiness":30}}' sf4)
     check "MemorySwappiness is refused" 501 "$code"
@@ -234,13 +231,63 @@ docker_create_code () { # spec, name
     pm rm -t 0 -f sfep > /dev/null 2>&1
 }
 
-@test "Docker create: the fields refused with the reason" {
-    for f in '"Domainname":"example.com"' \
-             '"HostConfig":{"CpuCount":2}' '"HostConfig":{"MaskedPaths":["/proc/x"]}'; do
-        code=$(docker_create_code '{"Image":"'"$IMG"'",'"$f"'}' "")
-        check "Docker $f is refused" 501 "$code"
-        check_match "and says why ($f)" "not supported" "$(jq -r '.message // empty' "$WORKDIR/specfields.out" 2> /dev/null)"
-    done
+@test "Docker create: the fields podman ignores" {
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"Domainname":"example.com",
+        "HostConfig":{"Cgroup":"x","Isolation":"default","CpuCount":2,"CpuPercent":50,
+        "IOMaximumIOps":5,"IOMaximumBandwidth":5,"KernelMemory":4096,"KernelMemoryTCP":4096,
+        "Mounts":[{"Type":"bind","Source":"/","Target":"/m","ReadOnly":true,
+          "ClusterOptions":{"x":1},"BindOptions":{"ReadOnlyNonRecursive":true}},
+          {"Type":"volume","Source":"sfign","Target":"/v","VolumeOptions":{"Labels":{"a":"b"},
+          "DriverConfig":{"Name":"local","Options":{"a":"b"}}}}]},
+        "NetworkingConfig":{"EndpointsConfig":{"podman":{"IPAMConfig":{"LinkLocalIPs":["169.254.1.1"]}}}}}' sfign)
+    check "the fields podman does not read are accepted" 201 "$code"
+    check "Domainname is not applied: inspect shows none" "" \
+        "$(api http://d/v1.41/containers/sfign/json | jq -r .Config.Domainname)"
+    pm rm -t 0 -f sfign > /dev/null 2>&1
+    pm volume rm -f sfign > /dev/null 2>&1
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"Isolation":"hyperv"}}' sfiso)
+    check "an isolation of Windows is refused" 501 "$code"
+}
+
+@test "Docker create: BindOptions.CreateMountpoint makes a missing source" {
+    src=$WORKDIR/sfmp/made
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"Mounts":[
+        {"Type":"bind","Source":"'"$src"'","Target":"/m","BindOptions":{"CreateMountpoint":true}}]}}' sfmp)
+    check "create with CreateMountpoint" 201 "$code"
+    check "the source was made" yes "$([ -d "$src" ] && echo yes || echo no)"
+    pm rm -t 0 -f sfmp > /dev/null 2>&1
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"Mounts":[
+        {"Type":"bind","Source":"'"$WORKDIR"'/sfmp/none","Target":"/m"}]}}' sfmp2)
+    check "a missing source without the flag is made too, as podman does" "201 yes" \
+        "$code $([ -d "$WORKDIR/sfmp/none" ] && echo yes || echo no)"
+    pm rm -t 0 -f sfmp2 > /dev/null 2>&1
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"Mounts":[
+        {"Type":"bind","Source":"'"$WORKDIR"'/sfmp/rejected","Target":"/m","BindOptions":{"ReadOnlyForceRecursive":true}}]}}' sfmp3)
+    check "a refused create makes no source" "400 no" \
+        "$code $([ -e "$WORKDIR/sfmp/rejected" ] && echo yes || echo no)"
+    code=$(docker_create_code '{"Image":"nosuch.invalid/none:x","Cmd":["true"],"HostConfig":{"Binds":["'"$WORKDIR"'/sfmp/noimage:/m"]}}' sfmp4)
+    check "no image, no source" "404 no" \
+        "$code $([ -e "$WORKDIR/sfmp/noimage" ] && echo yes || echo no)"
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"NetworkingConfig":{"EndpointsConfig":{"podman":{"IPAMConfig":{"LinkLocalIPs":["garbage"]}}}}}' sfll)
+    check "a malformed LinkLocalIPs is a 400" 400 "$code"
+}
+
+@test "Docker create: ReadOnlyForceRecursive makes the mount recursively read-only" {
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"Mounts":[
+        {"Type":"bind","Source":"'"$WORKDIR"'","Target":"/m","ReadOnly":true,"BindOptions":{"ReadOnlyForceRecursive":true}}]}}' sfrro)
+    check "create with ReadOnlyForceRecursive" 201 "$code"
+    check_match "the mount is rro" '"rro"' \
+        "$(jq -c '.mounts[] | select(.destination == "/m") | .options' "$XDG_DATA_HOME/velarx/bundles/$(api http://d/v1.41/containers/sfrro/json | jq -r .Id)/config.json")"
+    pm rm -t 0 -f sfrro > /dev/null 2>&1
+    code=$(docker_create_code '{"Image":"'"$IMG"'","Cmd":["true"],"HostConfig":{"Mounts":[
+        {"Type":"bind","Source":"'"$WORKDIR"'","Target":"/m","BindOptions":{"ReadOnlyForceRecursive":true}}]}}' sfrro2)
+    check "ReadOnlyForceRecursive without ReadOnly is refused" 400 "$code"
+}
+
+@test "Docker create: masked and read-only path lists are refused with the reason" {
+    code=$(docker_create_code '{"Image":"'"$IMG"'","HostConfig":{"MaskedPaths":["/proc/x"]}}' "")
+    check "Docker MaskedPaths is refused" 501 "$code"
+    check_match "and says why" "not supported" "$(jq -r '.message // empty' "$WORKDIR/specfields.out" 2> /dev/null)"
 }
 
 @test "create: a memory limit alone allows as much swap (podman's handlers)" {

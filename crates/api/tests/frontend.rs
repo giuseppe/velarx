@@ -3275,12 +3275,6 @@ async fn the_body_fields_without_support_are_refused_by_name() {
                 ),
                 (
                     "POST",
-                    "/v1.41/networks/n/connect",
-                    r#"{"Container":"c","EndpointConfig":{"IPAMConfig":{"LinkLocalIPs":["169.254.1.1"]}}}"#,
-                    "LinkLocalIPs",
-                ),
-                (
-                    "POST",
                     "/v1.41/networks/create",
                     r#"{"Name":"x","EnableIPv4":false}"#,
                     "EnableIPv4",
@@ -3312,7 +3306,9 @@ async fn the_body_fields_without_support_are_refused_by_name() {
                     .unwrap();
                 let res = app.clone().oneshot(req).await.unwrap();
                 let st = res.status().as_u16();
-                let b = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+                let b = axum::body::to_bytes(res.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
                 let message = json(&b)["message"].as_str().unwrap_or_default().to_string();
                 assert_eq!(st, 501, "{uri} {body}: {message}");
                 assert!(message.contains(name), "{uri} {body}: {message}");

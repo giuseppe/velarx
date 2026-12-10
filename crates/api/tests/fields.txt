@@ -74,7 +74,7 @@ compat POST /containers/create AttachStderr noop what is attached is chosen by t
 compat POST /containers/create AttachStdin noop what is attached is chosen by the attach, not by the create
 compat POST /containers/create AttachStdout noop what is attached is chosen by the attach, not by the create
 compat POST /containers/create Cmd implemented
-compat POST /containers/create Domainname refused
+compat POST /containers/create Domainname noop podman applies none, inspect shows none
 compat POST /containers/create Entrypoint implemented
 compat POST /containers/create Env implemented
 compat POST /containers/create EnvMerge implemented
@@ -108,17 +108,17 @@ compat POST /containers/create HostConfig.BlkioWeightDevice.Path implemented
 compat POST /containers/create HostConfig.BlkioWeightDevice.Weight implemented
 compat POST /containers/create HostConfig.CapAdd implemented
 compat POST /containers/create HostConfig.CapDrop implemented
-compat POST /containers/create HostConfig.Cgroup refused
+compat POST /containers/create HostConfig.Cgroup noop podman does not read it either
 compat POST /containers/create HostConfig.CgroupParent implemented
 compat POST /containers/create HostConfig.CgroupnsMode implemented
 compat POST /containers/create HostConfig.ConsoleSize noop the attach sizes the terminal
 compat POST /containers/create HostConfig.ContainerIDFile noop the client writes the file
-compat POST /containers/create HostConfig.CpuCount refused
-compat POST /containers/create HostConfig.CpuPercent refused
+compat POST /containers/create HostConfig.CpuCount noop Windows only, podman does not read it
+compat POST /containers/create HostConfig.CpuPercent noop Windows only, podman does not read it
 compat POST /containers/create HostConfig.CpuPeriod implemented
 compat POST /containers/create HostConfig.CpuQuota implemented
-compat POST /containers/create HostConfig.CpuRealtimePeriod refused
-compat POST /containers/create HostConfig.CpuRealtimeRuntime refused
+compat POST /containers/create HostConfig.CpuRealtimePeriod noop no cgroup v2 file, podman drops it with a warning
+compat POST /containers/create HostConfig.CpuRealtimeRuntime noop no cgroup v2 file, podman drops it with a warning
 compat POST /containers/create HostConfig.CpuShares implemented
 compat POST /containers/create HostConfig.CpusetCpus implemented
 compat POST /containers/create HostConfig.CpusetMems implemented
@@ -138,13 +138,13 @@ compat POST /containers/create HostConfig.DnsOptions implemented
 compat POST /containers/create HostConfig.DnsSearch implemented
 compat POST /containers/create HostConfig.ExtraHosts implemented
 compat POST /containers/create HostConfig.GroupAdd implemented
-compat POST /containers/create HostConfig.IOMaximumBandwidth refused
-compat POST /containers/create HostConfig.IOMaximumIOps refused
+compat POST /containers/create HostConfig.IOMaximumBandwidth noop Windows only, podman does not read it
+compat POST /containers/create HostConfig.IOMaximumIOps noop Windows only, podman does not read it
 compat POST /containers/create HostConfig.Init implemented
 compat POST /containers/create HostConfig.IpcMode implemented
-compat POST /containers/create HostConfig.Isolation implemented
-compat POST /containers/create HostConfig.KernelMemory refused
-compat POST /containers/create HostConfig.KernelMemoryTCP refused
+compat POST /containers/create HostConfig.Isolation implemented only default is accepted, stricter than podman, which reads none of it
+compat POST /containers/create HostConfig.KernelMemory noop no cgroup v2 file, podman does not read it
+compat POST /containers/create HostConfig.KernelMemoryTCP noop no cgroup v2 file, podman does not read it
 compat POST /containers/create HostConfig.Links refused
 compat POST /containers/create HostConfig.LogConfig implemented
 compat POST /containers/create HostConfig.LogConfig.Config implemented
@@ -156,12 +156,12 @@ compat POST /containers/create HostConfig.MemorySwap implemented
 compat POST /containers/create HostConfig.MemorySwappiness refused
 compat POST /containers/create HostConfig.Mounts implemented
 compat POST /containers/create HostConfig.Mounts.BindOptions implemented
-compat POST /containers/create HostConfig.Mounts.BindOptions.CreateMountpoint refused
+compat POST /containers/create HostConfig.Mounts.BindOptions.CreateMountpoint noop podman reads none of it and always makes a missing source, so do we (Docker only when set)
 compat POST /containers/create HostConfig.Mounts.BindOptions.NonRecursive implemented
 compat POST /containers/create HostConfig.Mounts.BindOptions.Propagation implemented
-compat POST /containers/create HostConfig.Mounts.BindOptions.ReadOnlyForceRecursive refused
-compat POST /containers/create HostConfig.Mounts.BindOptions.ReadOnlyNonRecursive refused
-compat POST /containers/create HostConfig.Mounts.ClusterOptions refused
+compat POST /containers/create HostConfig.Mounts.BindOptions.ReadOnlyForceRecursive implemented podman reads none of it, we follow the meaning of Docker (rro, or a 400 without ReadOnly or with NonRecursive or a propagation but rprivate); of no effect on other mounts than binds
+compat POST /containers/create HostConfig.Mounts.BindOptions.ReadOnlyNonRecursive implemented podman reads none of it, we follow the meaning of Docker (no rro)
+compat POST /containers/create HostConfig.Mounts.ClusterOptions noop swarm only, podman does not read it
 compat POST /containers/create HostConfig.Mounts.Consistency noop no effect on Linux
 compat POST /containers/create HostConfig.Mounts.ImageOptions implemented
 compat POST /containers/create HostConfig.Mounts.ImageOptions.Subpath implemented
@@ -176,8 +176,8 @@ compat POST /containers/create HostConfig.Mounts.Type implemented
 compat POST /containers/create HostConfig.Mounts.VolumeOptions implemented
 compat POST /containers/create HostConfig.Mounts.VolumeOptions.DriverConfig implemented
 compat POST /containers/create HostConfig.Mounts.VolumeOptions.DriverConfig.Name implemented
-compat POST /containers/create HostConfig.Mounts.VolumeOptions.DriverConfig.Options refused
-compat POST /containers/create HostConfig.Mounts.VolumeOptions.Labels refused
+compat POST /containers/create HostConfig.Mounts.VolumeOptions.DriverConfig.Options noop podman does not read it either
+compat POST /containers/create HostConfig.Mounts.VolumeOptions.Labels noop podman does not read it either
 compat POST /containers/create HostConfig.Mounts.VolumeOptions.NoCopy implemented
 compat POST /containers/create HostConfig.Mounts.VolumeOptions.Subpath implemented
 compat POST /containers/create HostConfig.NanoCpus implemented
@@ -229,7 +229,7 @@ compat POST /containers/create NetworkingConfig.EndpointsConfig.GwPriority noop 
 compat POST /containers/create NetworkingConfig.EndpointsConfig.IPAMConfig implemented
 compat POST /containers/create NetworkingConfig.EndpointsConfig.IPAMConfig.IPv4Address implemented
 compat POST /containers/create NetworkingConfig.EndpointsConfig.IPAMConfig.IPv6Address implemented
-compat POST /containers/create NetworkingConfig.EndpointsConfig.IPAMConfig.LinkLocalIPs refused
+compat POST /containers/create NetworkingConfig.EndpointsConfig.IPAMConfig.LinkLocalIPs noop podman does not read it either
 compat POST /containers/create NetworkingConfig.EndpointsConfig.IPAddress implemented
 compat POST /containers/create NetworkingConfig.EndpointsConfig.IPPrefixLen noop state of the endpoint that the engine reports, not a setting (the names of a container are its aliases)
 compat POST /containers/create NetworkingConfig.EndpointsConfig.IPv6Gateway noop state of the endpoint that the engine reports, not a setting (the names of a container are its aliases)
@@ -354,7 +354,7 @@ compat POST /networks/{}/connect EndpointConfig.GwPriority noop the network back
 compat POST /networks/{}/connect EndpointConfig.IPAMConfig implemented
 compat POST /networks/{}/connect EndpointConfig.IPAMConfig.IPv4Address implemented
 compat POST /networks/{}/connect EndpointConfig.IPAMConfig.IPv6Address implemented
-compat POST /networks/{}/connect EndpointConfig.IPAMConfig.LinkLocalIPs refused
+compat POST /networks/{}/connect EndpointConfig.IPAMConfig.LinkLocalIPs noop podman does not read it either
 compat POST /networks/{}/connect EndpointConfig.IPAddress implemented
 compat POST /networks/{}/connect EndpointConfig.IPPrefixLen noop state of the endpoint that the engine reports, not a setting
 compat POST /networks/{}/connect EndpointConfig.IPv6Gateway noop state of the endpoint that the engine reports, not a setting

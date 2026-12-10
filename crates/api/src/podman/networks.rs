@@ -393,8 +393,10 @@ struct EndpointConfig {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct IpamConfig {
+    /// Decoded and dropped: no network backend of podman reads it
     #[serde(rename = "LinkLocalIPs")]
-    link_local_ips: Option<serde_json::Value>,
+    #[serde(deserialize_with = "velarx_proto::godecode::nullable")]
+    link_local_ips: Vec<String>,
     #[serde(rename = "IPv4Address")]
     #[serde(deserialize_with = "velarx_proto::godecode::nullable")]
     ipv4: String,
@@ -568,8 +570,15 @@ async fn connect(mut call: Call) -> ApiResult {
         (body.static_ips, body.static_mac, body.aliases)
     } else {
         let e = body.endpoint.unwrap_or_default();
-        if let Some(l) = e.ipam.as_ref().and_then(|i| i.link_local_ips.as_ref()) {
-            refuse_field("EndpointConfig.IPAMConfig.LinkLocalIPs", l)?;
+        if let Some(bad) = e
+            .ipam
+            .iter()
+            .flat_map(|i| &i.link_local_ips)
+            .find(|a| a.parse::<std::net::IpAddr>().is_err())
+        {
+            return Err(ApiError::bad_request(format!(
+                "invalid LinkLocalIPs address: {bad}"
+            )));
         }
         let mut ips: Vec<String> = std::iter::once(e.ip_address)
             .chain(e.ipam.map(|i| [i.ipv4, i.ipv6]).into_iter().flatten())

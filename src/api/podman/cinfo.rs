@@ -10,7 +10,7 @@ use super::error::{ApiError, ApiResult};
 use super::images;
 use super::lifecycle::{self, Status};
 use super::record::ApiRecord;
-use super::spec::{get, s, strs};
+use super::spec::{get, strs};
 use crate::api::AppState;
 use std::collections::{BTreeMap, HashMap};
 use velarx_db::{ContainerRecord, ImageRecord, RecordState};
@@ -606,11 +606,6 @@ fn network_of(info: &Info) -> Result<typed::ContainerNetwork, velarx_base::ids::
 fn process_of(info: &Info) -> typed::ProcessConfig {
     let cfg = &info.cfg;
     let req = info.req();
-    let body = info
-        .api
-        .as_ref()
-        .map(|a| &a.body)
-        .unwrap_or(&serde_json::Value::Null);
     // what stop sends: the option, the image's, systemd's RTMIN+3
     let stop_signal = if cfg.stop_signal.is_empty() {
         req.map(|r| r.stop_signal.clone()).unwrap_or_default()
@@ -629,7 +624,8 @@ fn process_of(info: &Info) -> typed::ProcessConfig {
             additional_gids: u.additional_gids.iter().copied().map(i64::from).collect(),
         }),
         hostname: cfg.hostname.clone(),
-        domainname: s(body, "Domainname").to_string(),
+        // (no domain name is applied: podman shows none)
+        domainname: String::new(),
         stop_signal_number: i64::from(
             lifecycle::parse_signal(if stop_signal.is_empty() {
                 "SIGTERM"
