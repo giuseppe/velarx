@@ -66,7 +66,7 @@ use crate::wait::WaitCondition;
 use crate::workload::{
     ArtifactInspected, ArtifactListed, BuildPruned, Committed, ContainerInspected, ContainerListed,
     CriuStatistics, EventListed, ExecInspected, ExecSpec, HealthChecked, ImageCompleted,
-    ImageHistoryListed, ImageInspected, ImageListed, ImagePruneListed, ImageRemoved,
+    ImageHistoryListed, ImageInspected, ImageListed, ImageMounted, ImagePruneListed, ImageRemoved,
     ImageTreeInspected, ImagesRemoved, ManifestListRecord, ManifestRemoved, MetricDescriptorListed,
     NetworkCreated, NetworkInspected, NetworkListed, NetworkSpec, PodInspected, PodListed,
     PodLogListed, PodMetricsListed, Pruned, Pulled, PullingAnswer, PullsListed, Pushed, Reclaimed,
@@ -2573,6 +2573,30 @@ pub trait EngineProxy {
         access: Option<u32>,
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<Result<Pulled, EngineError>>;
+
+    /// Mount the local image `reference` (a name or an id; nothing is pulled)
+    /// for the caller: the reply carries one detached mount of its file
+    /// system, which the caller attaches with `move_mount` (the descriptor
+    /// `mount` of the reply names it).  With `writable`, the position of a
+    /// descriptor of a directory of the caller, the mount is writable: the
+    /// changes go to the directories `upper` and `work` of that directory,
+    /// which are made if they are not there, looked up beneath the descriptor
+    /// (a link or a mount point in their place is refused) and never given
+    /// fs-verity; a mount of the same directory again shows them.  Without
+    /// it the mount is read only.  The directory must be in the mount
+    /// namespace of the engine (a mount of another one cannot be used: the
+    /// call says so) and, for the engine of a user, in its user namespace.
+    /// A new `upper` has the mode of the root of the image.  A
+    /// mount of the same directory while another is alive is undefined.  The
+    /// digests of the image are enforced as for a container.  The engine
+    /// opens no path of the caller.
+    #[zlink(return_fds)]
+    async fn image_mount(
+        &mut self,
+        reference: &str,
+        writable: Option<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<(Result<ImageMounted, EngineError>, Vec<OwnedFd>)>;
 
     /// [`EngineProxy::image_pull`] with more: the replies as they come, the
     /// progress and then what was pulled.

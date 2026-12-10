@@ -237,6 +237,28 @@ async fn the_blocking_client_uses_the_engine() {
     .await;
 }
 
+/// `ImageMount` by the typed client: an image that is not in the store is
+/// not found (nothing is pulled), and a descriptor of the writable place
+/// that is not a directory is refused before the image is looked for.
+#[tokio::test]
+async fn an_image_mount_is_refused_for_what_it_cannot_mount() {
+    use crate::client::EngineClient;
+    use std::os::fd::AsFd;
+    let dir = tempfile::tempdir().unwrap();
+    with_client(dir.path(), |socket| {
+        let client = EngineClient::new(&socket).unwrap();
+        let e = client.image_mount("nosuch", None).unwrap_err();
+        assert!(e.is_not_found(), "{e}");
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let e = client
+            .image_mount("nosuch", Some(file.as_fd()))
+            .unwrap_err();
+        assert!(e.to_string().contains("not a directory"), "{e}");
+        assert!(client.list_images(false, &[]).unwrap().is_empty());
+    })
+    .await;
+}
+
 /// A client of another version is refused before anything runs.
 #[tokio::test]
 async fn the_blocking_client_refuses_an_engine_of_another_build() {

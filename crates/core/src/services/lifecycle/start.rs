@@ -1536,10 +1536,10 @@ impl ContainerService {
     /// request that made it, `check` by the request.  A container made
     /// with neither was judged at its create only.
     fn signature_judged(&self, config: &ContainerConfig) -> Option<SignatureJudging> {
-        if self.containers_config.image_signature == "require" {
-            Some(SignatureJudging::Require(
-                "[containers] image_signature is \"require\"",
-            ))
+        if let Some(node) =
+            super::image_mount::signature_policy(&self.containers_config.image_signature)
+        {
+            Some(node)
         } else if config.security_opt.signature_require {
             Some(SignatureJudging::Require(
                 "--security-opt signature=require",

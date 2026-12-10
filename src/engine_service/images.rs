@@ -214,6 +214,33 @@ pub(super) async fn build(
     )
 }
 
+pub(super) async fn mount(
+    engine: &Engine,
+    reference: String,
+    writable: Option<u32>,
+    fds: Vec<OwnedFd>,
+) -> (Result<ImageMounted, EngineError>, Vec<OwnedFd>) {
+    let mut fds = Descriptors::new(fds);
+    let taken = fds
+        .take_opt("the writable directory", writable)
+        .and_then(|dir| fds.finish().map(|()| dir))
+        .map_err(EngineError::invalid);
+    let mounted = async {
+        let dir = taken?;
+        engine
+            .api(ErrorKind::Image, |state| async move {
+                state
+                    .container_service
+                    .mount_image(&reference, dir)
+                    .await
+                    .map_err(Into::into)
+            })
+            .await
+    }
+    .await;
+    with_fds(mounted.map(|(image, mount)| (ImageMounted { image, mount: 0 }, vec![mount])))
+}
+
 pub(super) async fn build_answer(
     engine: &Engine,
     ask: String,

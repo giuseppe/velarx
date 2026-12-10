@@ -3838,6 +3838,19 @@ method ImagePull(spec: PullSpec, access: ?int) -> (
 	present: ?bool
 )
 
+# Mount a local image for the caller: one detached mount, the
+# descriptor `mount` of the reply.  With `writable`, the descriptor of
+# a directory of the caller that holds the `upper` and `work`
+# directories of the mount.  The directory must be in the mount
+# namespace of the engine (a mount of another one cannot be used: the
+# call says so) and, for an engine of a user, in its user namespace.
+# A mount of the same directory while another is alive is undefined.
+method ImageMount(reference: string, writable: ?int) -> (
+	# The id of the image
+	image: string,
+	mount: int
+)
+
 # Samples of what the containers `names` use (none: those that
 # run; with `all` all of them, those that do not run with zeros;
 # a container named that does not run has zeros), a container a

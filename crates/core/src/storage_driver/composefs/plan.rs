@@ -214,7 +214,9 @@ impl ComposefsDriver {
             complete,
             layers: layers.len(),
             limit,
-            native_ok: self.options.enabled.is_ok() && self.options.kernel_mount.is_ok(),
+            native_ok: self.options.enabled.is_ok()
+                && self.options.kernel_mount.is_ok()
+                && !req.container.is_for_caller(),
             mapping: mapping.is_some(),
             squash: mapping.is_some_and(|t| t.squash),
             owners_unmapped: owners_why.is_some(),

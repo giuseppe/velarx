@@ -377,6 +377,10 @@ impl ComposefsDriver {
             run_root: server.run_root.clone(),
             lazy,
             debug: tracing::enabled!(tracing::Level::DEBUG),
+            scope: req
+                .container
+                .is_for_caller()
+                .then(|| format!("velarx-image-{id}")),
         };
         // (the server takes the lowest layer first)
         let lowest_first: Vec<_> = images.iter().rev().map(|f| f.as_fd()).collect();

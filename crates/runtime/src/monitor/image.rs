@@ -615,8 +615,10 @@ mod imp {
         let mount_fd = crate::imagemount::writable_overlay(&crate::imagemount::RootOverlay {
             lowers,
             datas: &[],
-            upper: &upper,
-            work: &work,
+            dirs: crate::imagemount::Dirs::Paths {
+                upper: &upper,
+                work: &work,
+            },
             verity: None,
             userxattr: cfg.userxattr,
             volatile: false,

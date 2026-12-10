@@ -1324,6 +1324,18 @@ pub enum TransferStatus {
     Warning,
 }
 
+/// What `ImageMount` answers: the image and the place of the mount among
+/// the descriptors of the reply (`mount`: one detached mount of the file
+/// system of the image, which the caller attaches where it wants with
+/// `move_mount`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::Type))]
+pub struct ImageMounted {
+    /// The id of the image
+    pub image: String,
+    pub mount: u32,
+}
+
 /// A reply of `ImagePull`: the progress (with more), or in the last reply
 /// what was pulled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

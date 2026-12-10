@@ -1016,6 +1016,23 @@ impl Engine {
         images::pull(self, more, spec, access, fds).await
     }
 
+    /// Mount a local image for the caller: one detached mount, the
+    /// descriptor `mount` of the reply.  With `writable`, the descriptor of
+    /// a directory of the caller that holds the `upper` and `work`
+    /// directories of the mount.  The directory must be in the mount
+    /// namespace of the engine (a mount of another one cannot be used: the
+    /// call says so) and, for an engine of a user, in its user namespace.
+    /// A mount of the same directory while another is alive is undefined.
+    #[zlink(return_fds)]
+    async fn image_mount(
+        &self,
+        reference: String,
+        writable: Option<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> (Result<ImageMounted, EngineError>, Vec<OwnedFd>) {
+        images::mount(self, reference, writable, fds).await
+    }
+
     /// Samples of what the containers `names` use (none: those that
     /// run; with `all` all of them, those that do not run with zeros;
     /// a container named that does not run has zeros), a container a

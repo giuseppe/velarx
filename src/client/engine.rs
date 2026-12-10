@@ -1609,6 +1609,33 @@ impl EngineClient {
         Ok(completed.stats)
     }
 
+    /// The local image `reference` as a detached mount (the descriptor the
+    /// caller attaches with `move_mount`): read only, or with `writable`, a
+    /// directory of the caller, an overlay that writes its `upper` and `work`
+    /// directories there.  The directory must be in the mount namespace of
+    /// the engine (and, for the engine of a user, in its user namespace), and
+    /// a mount of the same directory while another is alive is undefined.
+    pub fn image_mount(
+        &self,
+        reference: &str,
+        writable: Option<std::os::fd::BorrowedFd<'_>>,
+    ) -> ClientResult<OwnedFd> {
+        let (mounted, mut fds) = self.typed("ImageMount", |conn| {
+            let dir = writable
+                .map(|d| d.try_clone_to_owned())
+                .transpose()
+                .map_err(|e| CallError::Protocol(e.to_string()))?;
+            let at = dir.is_some().then_some(0);
+            ask_fds(conn.image_mount(reference, at, dir.into_iter().collect()))
+        })?;
+        if mounted.mount as usize >= fds.len() {
+            return Err(ClientError::Request(
+                "the engine named a mount descriptor it did not send".into(),
+            ));
+        }
+        Ok(fds.swap_remove(mounted.mount as usize))
+    }
+
     /// Write `images` as an archive (`docker-archive`, refused, `oci-archive`
     /// or `oci-dir`) to `destination`, a file or pipe, or the directory of an
     /// `oci-dir`, which the client opened: a push to it, each image with its

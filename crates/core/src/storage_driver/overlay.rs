@@ -13,20 +13,24 @@ use velarx_graph::{
 };
 use velarx_mount_core::{self as mount_core, Decision, Verity};
 use velarx_runtime::imagemount::{
-    mtab_link, readonly_overlay, writable_overlay, Layer, RootOverlay,
+    mtab_link, readonly_overlay, writable_overlay, Dirs, Layer, RootOverlay,
 };
 
 /// The writable layer of an overlay.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Upper {
+#[derive(Debug, Clone, Copy)]
+pub enum Upper<'a> {
     /// None: the overlay is read only.
     None,
     /// The container's own, where the driver keeps it
     /// ([`velarx_graph::ContainerRoots::writable_paths`]).
     Container,
+    /// The directories `upper` and `work` of this directory, which the
+    /// caller of the engine owns: made if they are not there, looked up
+    /// beneath the descriptor.
+    Dir(std::os::fd::BorrowedFd<'a>),
 }
 
-impl Upper {
+impl Upper<'_> {
     /// The writable layer of a mount of a container: the root has the
     /// container's, an image mounted in it has none.
     fn of(purpose: Purpose) -> Self {
@@ -56,6 +60,28 @@ pub fn mounts(driver: &dyn StorageDriver, req: &MountsRequest<'_>) -> DriverResu
     })
 }
 
+/// The mount of an image for a caller (the first volume of a mount that has
+/// no container): what the driver answers for `req`, stacked as the mounts of a start are, with the
+/// writable layer `upper` (read only with none).
+pub fn image_mount(
+    driver: &dyn StorageDriver,
+    req: &MountRequest<'_>,
+    upper: Upper<'_>,
+) -> DriverResult<Rootfs> {
+    let asked = MountsRequest {
+        root: None,
+        volumes: vec![req.clone()],
+    };
+    let mut roots = driver.roots(&asked)?.volumes;
+    match (roots.pop(), roots.is_empty()) {
+        (Some(root), true) => rootfs(driver, req, root, upper),
+        _ => Err(DriverError::storage(
+            driver.name(),
+            "the driver answered other than one mount for the image",
+        )),
+    }
+}
+
 /// The mount of `root` for the container: a tree as the driver made it, or
 /// the overlay of the lowers, which says from what the lowers claim that the
 /// ids are mapped and what enforces the digests.
@@ -63,7 +89,7 @@ fn rootfs(
     driver: &dyn StorageDriver,
     req: &MountRequest<'_>,
     root: Root,
-    upper: Upper,
+    upper: Upper<'_>,
 ) -> DriverResult<Rootfs> {
     let lowers = match root {
         Root::Lowers(lowers) => lowers,
@@ -134,6 +160,27 @@ fn layers(of: &[Lower]) -> Vec<Layer<'_>> {
         .collect()
 }
 
+/// The mode of the root of the layer `top` on the new upper directory `upper`
+/// (a place): the root of an overlay is the upper's.  Its owner stays the
+/// one of the directory of the caller, who can then remove it.
+fn carry_mode(top: &Lower, upper: &std::os::fd::OwnedFd) {
+    use rustix::fs::{Mode, OFlags};
+    let root = rustix::fs::openat(
+        top.mount.as_fd(),
+        if top.sub.is_empty() { "." } else { &top.sub },
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(|dir| rustix::fs::fstat(&dir));
+    let Ok(st) = root else {
+        return;
+    };
+    let _ = rustix::fs::chmod(
+        velarx_sys::fd::proc_path(upper),
+        Mode::from_raw_mode(st.st_mode & 0o7777),
+    );
+}
+
 /// The overlay of `lowers`, detached: read only without an upper layer, with
 /// the upper layer of the container for a root (and `/etc/mtab` in it).
 fn overlay(
@@ -141,7 +188,7 @@ fn overlay(
     req: &MountRequest<'_>,
     lowers: &Lowers,
     require: bool,
-    upper: Upper,
+    upper: Upper<'_>,
 ) -> std::io::Result<std::os::fd::OwnedFd> {
     // (the digests are enforced: the overlay is mounted with `verity=require`
     // whatever the driver said of its option)
@@ -161,8 +208,10 @@ fn overlay(
             let fd = writable_overlay(&RootOverlay {
                 lowers: &stack,
                 datas: &datas,
-                upper: &paths.upper,
-                work,
+                dirs: Dirs::Paths {
+                    upper: &paths.upper,
+                    work,
+                },
                 verity: Some(verity),
                 userxattr,
                 volatile: req.volatile,
@@ -172,6 +221,26 @@ fn overlay(
             mtab_link(fd.as_fd())
                 .map_err(|e| std::io::Error::other(format!("creating /etc/mtab failed: {e}")))?;
             Ok(fd)
+        }
+        Upper::Dir(dir) => {
+            // (a new upper layer is the root of the overlay: it has the mode
+            // of the root of the image)
+            let (upper, made) = velarx_sys::fs::make_dir_beneath(dir, "upper")?;
+            if made {
+                if let Some(top) = lowers.lowers.first() {
+                    carry_mode(top, &upper);
+                }
+            }
+            writable_overlay(&RootOverlay {
+                lowers: &stack,
+                datas: &datas,
+                dirs: Dirs::Beneath(dir),
+                verity: Some(verity),
+                userxattr,
+                volatile: false,
+                stubs: lowers.stubs,
+                label: req.label,
+            })
         }
     }
 }
