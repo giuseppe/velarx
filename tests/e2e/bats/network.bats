@@ -598,6 +598,21 @@ from-hot1" "$out"
     check "network rm -f" 0 $?
 }
 
+@test "network rm -i: a missing network is no error, a used one still is" {
+    out=$(sh_ network rm nonet 2>&1)
+    check "network rm of a missing network" 1 $?
+    out=$(sh_ network rm -i nonet 2>&1)
+    check "network rm -i of a missing network" 0 $?
+    check "network rm -i says nothing" "" "$out"
+    sh_ network create --subnet 10.213.12.0/24 rminet > /dev/null
+    sh_ container run -d --name rmiuser --network rminet "$IMG" sleep 300 > /dev/null
+    sh_ network rm -i rminet > /dev/null 2>&1
+    check_match "network rm -i of a used network fails" "[1-9]" "$?"
+    sh_ network rm -t 0 -f rminet > /dev/null
+    check "network rm -i -f" 0 $?
+    sh_ container rm -t 0 -f rmiuser > /dev/null 2>&1
+}
+
 @test "DNS servers of a network, update" {
     sh_ network create --subnet 10.213.9.0/24 --dns 10.213.9.53 dnssrv > /dev/null
     out=$(sh_ network inspect dnssrv | tr -d ' \n')

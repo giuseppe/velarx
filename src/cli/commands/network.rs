@@ -83,6 +83,7 @@ pub(super) fn run_network_command(
         }
         NetworkCommands::Remove {
             force,
+            ignore,
             time,
             networks,
         } => {
@@ -92,7 +93,7 @@ pub(super) fn run_network_command(
             let ended = cli::run::each_item(
                 networks,
                 |n| match client.remove_network(n, force, time) {
-                    Err(e) if force && e.is_not_found() => Ok(()),
+                    Err(e) if (force || ignore) && e.is_not_found() => Ok(()),
                     Ok(()) => {
                         println!("{n}");
                         Ok(())

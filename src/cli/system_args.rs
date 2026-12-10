@@ -78,6 +78,9 @@ pub enum NetworkCommands {
         /// there is no error
         #[arg(long, short)]
         force: bool,
+        /// Do not fail for a network that does not exist
+        #[arg(long, short)]
+        ignore: bool,
         /// Seconds the containers that use a network removed with --force
         /// have to obey their stop signal before they are killed (default:
         /// their stop timeouts, 0: killed at once, negative: no limit)
