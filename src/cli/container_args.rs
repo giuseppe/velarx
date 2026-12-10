@@ -365,7 +365,7 @@ pub struct CreateArgs {
     pub health_startup_cmd: Option<String>,
 
     /// The interval of the startup check (default 30s)
-    #[arg(long)]
+    #[arg(long, visible_alias = "health-start-interval")]
     pub health_startup_interval: Option<String>,
 
     /// Failures of the startup check after which the container is
@@ -811,7 +811,11 @@ pub struct UpdateArgs {
     pub health_start_period: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     pub health_startup_cmd: Option<String>,
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        visible_alias = "health-start-interval"
+    )]
     pub health_startup_interval: Option<String>,
     #[arg(long, allow_hyphen_values = true)]
     pub health_startup_retries: Option<u64>,

@@ -3621,6 +3621,20 @@ mod tests {
     }
 
     #[test]
+    fn health_start_interval_is_the_startup_interval() {
+        let run = cmd(&[
+            "run",
+            "--health-startup-cmd",
+            "true",
+            "--health-start-interval",
+            "7s",
+            "img",
+        ]);
+        let a = RunContainerArgs::from_command(run).unwrap_or_else(|_| panic!());
+        assert_eq!(a.health_startup_interval.as_deref(), Some("7s"));
+    }
+
+    #[test]
     fn no_monitor_is_for_the_engine_in_the_foreground() {
         let run = cmd(&["run", "--no-monitor", "img"]);
         assert_eq!(route(&run, false, false, false, true), Ok(Route::Engine));
