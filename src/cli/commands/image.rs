@@ -51,6 +51,25 @@ fn build_metadata(image: &velarx_proto::workload::ImageRecord) -> serde_json::Va
     })
 }
 
+/// The digests `image sign --all` signs: the manifests of the list the
+/// registry has for `image` (never a list of the store of that name); an
+/// image that is no list is an error, as podman's.
+fn remote_list_digests(
+    client: &client::EngineClient,
+    image: &str,
+    tls_verify: bool,
+    access: &registry::auth::RegistryAccess,
+) -> anyhow::Result<Vec<String>> {
+    let list = client.manifest_remote(image, tls_verify, access)?;
+    if list.manifests.is_empty() {
+        anyhow::bail!(
+            "{image} is not a multi-architecture image (manifest type {})",
+            list.media_type
+        );
+    }
+    Ok(list.manifests.into_iter().map(|m| m.digest).collect())
+}
+
 pub(super) fn image_id_of(client: &client::EngineClient, name: &str) -> anyhow::Result<String> {
     // (a manifest list is no image: its id is what the build gives)
     match client.inspect_image(name) {
@@ -992,6 +1011,7 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
             );
         }
         ImageCommands::Sign {
+            all,
             sign_by,
             directory,
             passphrase_file,
@@ -1005,11 +1025,19 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                 let target = cli::gpg::Target::new(&image, directory.as_deref())?;
                 let image = target.name();
                 let access = registry_access(&client, &access, &image, false)?;
-                let digest = client
-                    .remote_digest(&image, tls_verify, None, &access)?
-                    .remote;
-                target.sign(&sign_by, passphrase_file.as_deref(), &digest)?;
-                println!("Signed {image} ({digest})");
+                let digests = if all {
+                    remote_list_digests(&client, &image, tls_verify, &access)?
+                } else {
+                    vec![
+                        client
+                            .remote_digest(&image, tls_verify, None, &access)?
+                            .remote,
+                    ]
+                };
+                for digest in digests {
+                    target.sign(&sign_by, passphrase_file.as_deref(), &digest)?;
+                    println!("Signed {image} ({digest})");
+                }
             }
         }
         ImageCommands::Trust(_) => unreachable!("image trust edits files and is run before"),

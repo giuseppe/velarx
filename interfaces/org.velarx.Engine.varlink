@@ -4097,11 +4097,32 @@ method ArtifactExtract(name: string, digest: ?string, title: ?string, by_digest:
 # The credentials are one descriptor, the sealed memory file `access` names.
 method ManifestCreate(name: string, images: []string, amend: bool, all: bool, tls_verify: bool, annotations: [string]string, instance: InstanceSpec, subject: ?string, digest: ?string, access: ?int) -> (id: string)
 
+# The manifest of the registry for a name, never a list of the store.
+# The credentials are one descriptor, the sealed memory file `access` names.
+method ManifestRemote(name: string, tls_verify: bool, access: ?int) -> (
+	# The id of a list of the store; empty: one of a registry
+	id: string,
+	# The digest of the manifest as the registry serves it; empty for a
+	# list of the store
+	digest: string,
+	schema_version: int,
+	media_type: string,
+	artifact_type: string,
+	subject: ?ManifestDescriptor,
+	annotations: [string]string,
+	manifests: []ManifestInstance,
+	config: ?ManifestDescriptor,
+	layers: []ManifestDescriptor
+)
+
 # A manifest list, of the store or of its registry, as OCI's index.
 # The credentials are one descriptor, the sealed memory file `access` names.
 method ManifestInspect(name: string, tls_verify: bool, access: ?int) -> (
 	# The id of a list of the store; empty: one of a registry
 	id: string,
+	# The digest of the manifest as the registry serves it; empty for a
+	# list of the store
+	digest: string,
 	schema_version: int,
 	media_type: string,
 	artifact_type: string,

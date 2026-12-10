@@ -435,6 +435,11 @@ pub enum ImageCommands {
                       is the one the registry has for the name"
     )]
     Sign {
+        /// Sign all the manifests of a multi-architecture image, the ones its
+        /// registry lists (by default one manifest: the one of this host); an
+        /// image that is no list is an error
+        #[arg(long, short)]
+        all: bool,
         /// The key (fingerprint or user id) of the keyring of gpg
         #[arg(long, value_name = "KEY")]
         sign_by: String,

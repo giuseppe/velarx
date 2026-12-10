@@ -2986,6 +2986,17 @@ pub trait EngineProxy {
         #[zlink(fds)] fds: Vec<OwnedFd>,
     ) -> zlink::Result<Result<ManifestListRecord, EngineError>>;
 
+    /// The manifest a registry has for `name` (a list, or an image
+    /// manifest), whatever a list of the store is named: its `digest` is
+    /// the one the registry serves.  The credentials as `ManifestCreate`'s.
+    async fn manifest_remote(
+        &mut self,
+        name: &str,
+        tls_verify: bool,
+        access: Option<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> zlink::Result<Result<ManifestListRecord, EngineError>>;
+
     /// Add images to a list: its id.  The credentials as
     /// `ManifestCreate`'s.
     async fn manifest_add_images(

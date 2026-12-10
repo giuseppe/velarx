@@ -268,7 +268,10 @@ and the name (its tag, or `latest`) of the image.  `image sign` signs the
 manifest the registry has for the name (`docker://` is accepted), so push
 first; with `push --sign-by` it is the manifest just pushed.  GPG verification
 is Velarx's own (the packets are parsed in the process, OpenSSL does the
-mathematics: no gpg program is needed to verify).  `--sign-by` is not
+mathematics: no gpg program is needed to verify).  For a manifest list, `image
+sign` signs the manifest of this host's platform; `image sign --all` signs every
+manifest the registry lists for the name (not the list itself, and whatever a
+list of the store is called), and refuses an image that is no list.  `--sign-by` is not
 supported with `--all-tags`, for a `dir:` destination or for `manifest push`.
 
 ## Publish the public key

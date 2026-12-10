@@ -18,6 +18,10 @@ const EXEMPT: &[(&str, &str)] = &[
         "the command line, not this frontend, calls it",
     ),
     (
+        "ManifestRemote",
+        "the command line, not this frontend, calls it",
+    ),
+    (
         "ContainerClone",
         "the command line, not this frontend, calls it",
     ),

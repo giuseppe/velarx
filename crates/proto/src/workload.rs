@@ -1569,6 +1569,9 @@ pub struct ManifestInstance {
 pub struct ManifestListRecord {
     /// The id of a list of the store; empty: one of a registry
     pub id: String,
+    /// The digest of the manifest as the registry serves it; empty for a
+    /// list of the store
+    pub digest: String,
     pub schema_version: i64,
     pub media_type: String,
     pub artifact_type: String,
@@ -2004,8 +2007,8 @@ deserialize_members! {
     ManifestDescriptor { media_type, digest, size, artifact_type, annotations, data }
     ManifestInstance { media_type, digest, size, artifact_type, annotations, platform }
     ManifestListRecord {
-        id, schema_version, media_type, artifact_type, subject, annotations, manifests, config,
-        layers,
+        id, digest, schema_version, media_type, artifact_type, subject, annotations, manifests,
+        config, layers,
     }
     ArtifactRecord {
         name, digest, schema_version, media_type, artifact_type, config, layers, subject,

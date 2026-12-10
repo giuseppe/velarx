@@ -1478,6 +1478,18 @@ impl Engine {
         .await
     }
 
+    /// The manifest of the registry for a name, never a list of the store.
+    /// The credentials are one descriptor, the sealed memory file `access` names.
+    async fn manifest_remote(
+        &self,
+        name: String,
+        tls_verify: bool,
+        access: Option<u32>,
+        #[zlink(fds)] fds: Vec<OwnedFd>,
+    ) -> Result<ManifestListRecord, EngineError> {
+        manifests::manifest_remote(self, name, tls_verify, access, fds).await
+    }
+
     /// A manifest list, of the store or of its registry, as OCI's index.
     /// The credentials are one descriptor, the sealed memory file `access` names.
     async fn manifest_inspect(

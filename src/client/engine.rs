@@ -3305,10 +3305,33 @@ impl EngineClient {
 
     /// A list, local or of a registry: podman's document of it.
     pub fn manifest_inspect(&self, list: &str, req: &ManifestRequest) -> ClientResult<Value> {
-        let record = self.typed_access("ManifestInspect", &req.access, |conn, access, fds| {
-            ask(conn.manifest_inspect(list, req.tls_verify, access, fds))
-        })?;
+        let record = self.manifest_record(list, req.tls_verify, &req.access)?;
         Ok(velarx_shape::manifest::index_document(&record))
+    }
+
+    /// The record of the manifest a registry has for `name`, a list or an
+    /// image manifest, whatever a list of the store is called (its `digest`
+    /// is the one the registry serves).
+    pub fn manifest_remote(
+        &self,
+        name: &str,
+        tls_verify: bool,
+        access: &RegistryAccess,
+    ) -> ClientResult<velarx_proto::workload::ManifestListRecord> {
+        self.typed_access("ManifestRemote", access, |conn, access, fds| {
+            ask(conn.manifest_remote(name, tls_verify, access, fds))
+        })
+    }
+
+    fn manifest_record(
+        &self,
+        list: &str,
+        tls_verify: bool,
+        access: &RegistryAccess,
+    ) -> ClientResult<velarx_proto::workload::ManifestListRecord> {
+        self.typed_access("ManifestInspect", access, |conn, access, fds| {
+            ask(conn.manifest_inspect(list, tls_verify, access, fds))
+        })
     }
 
     /// Push a list: its digest, and how the destination resolves it.

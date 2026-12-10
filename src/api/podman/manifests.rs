@@ -164,10 +164,11 @@ fn platform(v: &Value) -> ImagePlatform {
 }
 
 /// The record of an index (or an image manifest) of `id`.
-fn list_record(v: &Value, id: String) -> ManifestListRecord {
+fn list_record(v: &Value, id: String, digest: String) -> ManifestListRecord {
     let some = |k: &str| v.get(k).filter(|d| d.is_object()).map(descriptor);
     ManifestListRecord {
         id,
+        digest,
         schema_version: v["schemaVersion"].as_i64().unwrap_or(0),
         media_type: text(v, "mediaType"),
         artifact_type: text(v, "artifactType"),
@@ -206,15 +207,25 @@ pub(crate) async fn inspect_of(
     let svc = &state.image_service;
     let not_found = |e: ImageError| ApiError::not_found(e.to_string());
     match svc.manifest_lookup(name).await.map_err(not_found)? {
-        Some(list) => Ok(list_record(&list.index, list.id)),
-        None => {
-            let index = svc
-                .remote_manifest(name, tls_verify, &access)
-                .await
-                .map_err(not_found)?;
-            Ok(list_record(&index, String::new()))
-        }
+        Some(list) => Ok(list_record(&list.index, list.id, String::new())),
+        None => remote_inspect_of(state, name, tls_verify, access).await,
     }
+}
+
+/// The manifest `name` has in its registry (a list of the store of that
+/// name is not looked at).
+pub(crate) async fn remote_inspect_of(
+    state: &AppState,
+    name: &str,
+    tls_verify: bool,
+    access: velarx_registry::auth::RegistryAccess,
+) -> ApiResult<ManifestListRecord> {
+    let (index, digest) = state
+        .image_service
+        .remote_manifest_digested(name, tls_verify, &access)
+        .await
+        .map_err(|e| ApiError::not_found(e.to_string()))?;
+    Ok(list_record(&index, String::new(), digest.to_string()))
 }
 
 /// Add `images` to the list `name`: its id.

@@ -199,6 +199,28 @@ JSON
     check "...and it is pulled" 0 $?
     out=$(sc image sign --sign-by e2e --tls-verify=false --directory "$WORKDIR/sigs" "$REPO/gpglater:v1" 2>&1)
     check "image sign --directory writes there" "0 1" "$? $(find "$WORKDIR/sigs" -path "*/gpglater@sha256=*/signature-1" | wc -l)"
+    # a manifest list of the registry: --all signs its manifests, not the list
+    out=$(push gpglist:v0)
+    sc manifest create localhost/e2e-gpglist:l > /dev/null
+    sc manifest add --tls-verify=false localhost/e2e-gpglist:l "$REPO/gpglist:v0" > /dev/null
+    sc manifest push --tls-verify=false localhost/e2e-gpglist:l "$REPO/gpglist:v1" > /dev/null 2>&1
+    sc manifest rm localhost/e2e-gpglist:l > /dev/null 2>&1
+    # (a list of the store with the name of the registry's does not hide it)
+    sc manifest create "$REPO/gpglist:v1" > /dev/null
+    inst=$(curl -s -H 'Accept: application/vnd.oci.image.index.v1+json' "http://${REPO%%/*}/v2/${REPO#*/}/gpglist/manifests/v1" |
+        python3 -I -c 'import json, sys; print(" ".join(m["digest"].split(":")[1] for m in json.load(sys.stdin)["manifests"]))')
+    out=$(sc image sign --sign-by e2e --tls-verify=false --directory "$WORKDIR/sigs-one" "$REPO/gpglist:v1" 2>&1)
+    check "image sign of a list signs one manifest" "0 1" "$? $(find "$WORKDIR/sigs-one" -name 'signature-*' | wc -l)"
+    out=$(sc image sign --all --sign-by e2e --tls-verify=false --directory "$WORKDIR/sigs-all" "$REPO/gpglist:v1" 2>&1)
+    check "image sign --all: exactly the manifests of the list" "0 $inst" \
+        "$? $(find "$WORKDIR/sigs-all" -name 'signature-*' | sed 's|.*@sha256=\([0-9a-f]*\)/.*|\1|' | sort | xargs)"
+    sc manifest rm "$REPO/gpglist:v1" > /dev/null 2>&1
+    out=$(push gpgplain:v1)
+    out=$(sc image sign --all --sign-by e2e --tls-verify=false --directory "$WORKDIR/sigs-all1" "$REPO/gpgplain:v1" 2>&1)
+    check "--all of an image that is no list is refused" 125 $?
+    check_match "...as podman does" "is not a multi-architecture image \\(manifest type application/vnd.oci.image.manifest.v1\\+json\\)" "$out"
+    out=$(sc image sign --all --sign-by e2e --tls-verify=false --directory "$WORKDIR/sigs-all2" "$REPO/nosuchlist:v1" 2>&1)
+    check "--all of an image that cannot be read is an error" 125 $?
     out=$(sc image sign --sign-by nobody@example.org --tls-verify=false "$REPO/gpgunsigned:v1" 2>&1)
     check "a key that is not in the keyring is refused" 125 $?
     check_match "...says why" "gpg failed to sign with nobody@example.org" "$out"

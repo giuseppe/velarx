@@ -348,6 +348,7 @@ mod tests {
         };
         round_trip(ManifestListRecord {
             id: "i".into(),
+            digest: "sha256:d".into(),
             schema_version: 2,
             media_type: "idx".into(),
             artifact_type: "t".into(),
