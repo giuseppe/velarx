@@ -1020,6 +1020,10 @@ pub enum HealthcheckCommands {
     Run {
         /// Container name or ID
         container: String,
+        /// Exit with code 0 whatever the result of the healthcheck (other
+        /// errors are not ignored)
+        #[arg(long)]
+        ignore_result: bool,
     },
 
     #[command(about = "List all containers with their healthcheck status")]
