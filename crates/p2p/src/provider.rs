@@ -4206,7 +4206,9 @@ mod tests {
             fake.indexes.lock().unwrap().insert(peer, index.clone());
         }
         let s = source(&fake, None);
-        for (peer, rtt) in [(first, 1), (second, 2)] {
+        // (far apart: the probes' own times are averaged in, and a slow
+        // first one would otherwise rank `second` first in `other`)
+        for (peer, rtt) in [(first, 1), (second, 1000)] {
             s.knowledge()
                 .served(Some(&blob.digest), peer, Duration::from_millis(rtt));
         }
