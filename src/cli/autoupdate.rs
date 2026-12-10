@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `velarx auto-update`: restart the systemd units of the containers whose
-//! image changed (`io.containers.autoupdate=registry|local`).
+//! image changed (`io.containers.autoupdate=registry|local`, and `image`, the
+//! old name of `registry`).
 
 use crate::client::{ClientError, EngineClient};
 use clap::Args;
@@ -100,7 +101,8 @@ enum Policy {
 fn policy_of(c: &Ctr) -> Result<Option<Policy>, String> {
     match c.labels.get(AUTOUPDATE_LABEL).map(String::as_str) {
         None | Some("") | Some("disabled") => Ok(None),
-        Some("registry") => Ok(Some(Policy::Registry)),
+        // (`image` is the old name of `registry`)
+        Some("registry" | "image") => Ok(Some(Policy::Registry)),
         Some("local") => Ok(Some(Policy::Local)),
         Some(p) => Err(format!(
             "container {}: invalid auto-update policy `{p}`",
@@ -523,6 +525,16 @@ mod tests {
         let f = fake(vec![ctr("a", "registry", OLD)], OLD, NEW);
         let (rows, errors) = update(&f, false, true).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(rows[0].updated, "true");
+        assert_eq!(*f.log.borrow(), ["pull reg/app:1", "restart a.service"]);
+    }
+
+    #[test]
+    fn the_policy_image_is_registry() {
+        let f = fake(vec![ctr("a", "image", OLD)], OLD, NEW);
+        let (rows, errors) = update(&f, false, true).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(rows[0].policy, "registry");
         assert_eq!(rows[0].updated, "true");
         assert_eq!(*f.log.borrow(), ["pull reg/app:1", "restart a.service"]);
     }
