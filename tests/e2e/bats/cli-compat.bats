@@ -1173,3 +1173,17 @@ hello gz
     out=$(sh_ image build -q -f "$WORKDIR/Containerfile.short" "$WORKDIR" 2>&1)
     check_match "and by build" 'short-name "nonexistentxyzq" did not resolve to an alias' "$out"
 }
+
+@test "podman's hidden play kube and generate kube are kube play and kube generate" {
+    sh_ container create --name hk --network none "$IMAGE" true > /dev/null
+    out=$(sh_ generate kube hk 2>&1)
+    check "generate kube" 0 $?
+    check_match "writes the YAML of the container" "kind: Pod" "$out"
+    printf '%s\n' "$out" > "$WORKDIR/hk.yaml"
+    sh_ container rm hk > /dev/null
+    out=$(sh_ play kube "$WORKDIR/hk.yaml" 2>&1)
+    check "play kube" 0 $?
+    sh_ kube down "$WORKDIR/hk.yaml" > /dev/null 2>&1
+    out=$(sh_ generate systemd hk 2>&1)
+    check "generate systemd stays refused" 125 $?
+}
