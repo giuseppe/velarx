@@ -288,6 +288,30 @@ pub(crate) mod test_store {
             .unwrap();
     }
 
+    /// The pod `id` named `name` of the containers `members` (no infra
+    /// container), as the pod store keeps it.
+    pub(crate) fn pod(state: &AppState, id: &str, name: &str, members: &[&str]) {
+        let pod = velarx_core::services::Pod {
+            id: id.into(),
+            name: name.into(),
+            state: velarx_core::services::PodState::Created,
+            infra_container_id: None,
+            container_ids: members.iter().map(|m| m.to_string()).collect(),
+            spec: Default::default(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            started_at: None,
+            exit_code: None,
+            removing: false,
+        };
+        let pods = state.container_service.root_dir.join("pods");
+        std::fs::create_dir_all(&pods).unwrap();
+        std::fs::write(
+            pods.join(format!("{id}.json")),
+            serde_json::to_string(&pod).unwrap(),
+        )
+        .unwrap();
+    }
+
     /// Runs `sql` on the database of the store through a connection of its
     /// own (the daemon's sees the change at its next statement).
     pub(crate) fn alter(state: &AppState, sql: &str) {

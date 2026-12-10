@@ -406,7 +406,7 @@ fn filter_match(filters: &Filters, info: &Info, bounds: &Bounds) -> bool {
                 "pod" => info
                     .pod
                     .as_ref()
-                    .is_some_and(|p| p.id.starts_with(want.as_str()) || &p.name == want),
+                    .is_some_and(|p| super::pods::pod_selected(&p.id, &p.name, want)),
                 "exited" => {
                     info.status.state == RunState::Exited
                         && want
@@ -565,9 +565,14 @@ pub(crate) async fn list_of(
             }
         }
     }
-    let recs = match all {
-        true => state.container_service.list_observed(true).await?,
-        false => state.container_service.list_alive_observed().await?,
+    let pods = filters.get("pod");
+    let recs = if !pods.is_empty() {
+        // (only the members of the pods the filter selects are refreshed)
+        super::pods::members_selected(state, pods, all).await?
+    } else if all {
+        state.container_service.list_observed(true).await?
+    } else {
+        state.container_service.list_alive_observed().await?
     };
     let shared = cinfo::Shared::read(state, recs.iter().map(|(rec, _)| rec)).await?;
     let shared = &shared;
@@ -2562,6 +2567,64 @@ mod tests {
         assert!(e.message.starts_with("container c2: "), "{}", e.message);
         // (nothing was pruned before the error)
         assert_eq!(state.db.list_containers(true).await.unwrap().len(), 2);
+    }
+
+    /// The `pod` filter lists the members of every pod it names, by a prefix
+    /// of the ID or by the name (both when the name of one is a prefix of the
+    /// ID of the other); a pod that is not there lists none, and a member
+    /// that cannot be read fails the list.
+    #[tokio::test]
+    async fn the_pod_filter_lists_the_members_of_every_pod_it_names() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        test_store::image(&state, "img-a").await;
+        for id in ["c1", "c2", "c3"] {
+            let config = serde_json::to_string(&velarx_runtime::container::ContainerConfig {
+                id: id.into(),
+                ..Default::default()
+            })
+            .unwrap();
+            test_store::container(&state, id, "img-a", &config).await;
+        }
+        // (the name of the second pod is a prefix of the ID of the first)
+        test_store::pod(&state, "dead01", "web", &["c1"]);
+        test_store::pod(&state, "beef02", "dead", &["c2"]);
+        let query = |pod: &[&str]| ListQuery {
+            all: true,
+            size: false,
+            namespace: false,
+            limit: -1,
+            filters: Filters::parse(&serde_json::json!({ "pod": pod }).to_string()).unwrap(),
+        };
+        let listed = |pod: &'static [&'static str]| {
+            let state = state.clone();
+            async move {
+                let mut ids: Vec<String> = list_of(&state, query(pod))
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect();
+                ids.sort();
+                ids
+            }
+        };
+        assert_eq!(listed(&["dead"]).await, ["c1", "c2"]);
+        assert_eq!(listed(&["web"]).await, ["c1"]);
+        assert_eq!(listed(&["beef02"]).await, ["c2"]);
+        assert_eq!(listed(&["web", "beef"]).await, ["c1", "c2"]);
+        assert_eq!(listed(&[""]).await, ["c1", "c2"]);
+        assert!(listed(&["gone"]).await.is_empty());
+        test_store::alter(
+            &state,
+            "INSERT INTO network_containers (container_id, spec) VALUES ('c2', 'not json')",
+        );
+        let Err(e) = list_of(&state, query(&["dead"])).await else {
+            panic!("a member that cannot be read must not leave the list");
+        };
+        assert!(e.message.starts_with("container c2: "), "{}", e.message);
+        assert_eq!(listed(&["web"]).await, ["c1"]);
     }
 
     /// A limit of an update replaces the `unified` file of it in what is
