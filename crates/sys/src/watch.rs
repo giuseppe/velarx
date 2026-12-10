@@ -446,9 +446,26 @@ mod sync_tests {
         assert!(changes.wait(Duration::from_secs(60)).unwrap());
     }
 
-    /// Events the kernel dropped wake every watch: they look again.
+    /// Events the kernel dropped wake every watch: they look again.  In a
+    /// process of its own: here they would wake the watches of the other
+    /// tests too, and one of them expects no event.
     #[test]
     fn lost_events_wake_every_watch() {
+        const CHILD: &str = "WATCH_TEST_LOST";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "watch::sync_tests::lost_events_wake_every_watch"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
         let a = tempfile::tempdir().unwrap();
         let b = tempfile::tempdir().unwrap();
         let (wa, wb) = (Watch::new().unwrap(), Watch::new().unwrap());
