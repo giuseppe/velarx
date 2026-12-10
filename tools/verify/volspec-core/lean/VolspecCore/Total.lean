@@ -567,6 +567,28 @@ theorem parse_tmpfs_says (text : alloc.vec.Vec Std.U8) (arg : Span)
   unfold source_kind
   step*
 
+/-- Bytes appended to a text do not change a piece that ends inside it. -/
+theorem piece_grown (t app : List Std.U8) (a b : Nat) (ordered : a ≤ b) (inside : b ≤ t.length) :
+    Piece (Bytes (t ++ app)) a b = Piece (Bytes t) a b := by
+  simp only [Piece, Bytes, List.map_append]
+  rw [List.drop_append_of_le_length (by simp; omega), List.take_append_of_le_length (by simp; omega)]
+
+/-- **`source_kind`** answers `Ok` only with the kind of a bind mount or of a volume. -/
+theorem source_kind_says (text : Slice Std.U8) (src : Span) (hs : SpanIn text src) :
+    source_kind text src ⦃ r => ∀ k, r = core.result.Result.Ok k → k = Kind.Bind ∨ k = Kind.Volume ⦄ := by
+  have refused : ∀ f : Fault, (core.result.Result.Err f : core.result.Result Kind Fault) ≠
+      core.result.Result.Ok Kind.Bind := by intro f h; cases h
+  have named : ∀ (r : Result (core.result.Result Kind Fault)),
+      (∀ k, k = Kind.Bind ∨ k = Kind.Volume → True) → True := fun _ _ => trivial
+  obtain ⟨o, i⟩ := hs
+  have tl : text.length = text.val.length := rfl
+  unfold source_kind
+  step*
+  all_goals first
+    | (intro k hk; cases hk; simp)
+    | (intro k hk; cases hk)
+    | skip
+
 theorem blank_volume_rules (text : List Nat) (s : Spec) (k : s.kind = Kind.Volume)
     (e : s.extra.val = []) (d : s.data.val = []) (src : s.source = none) (sub : s.subpath = none)
     (up : s.upperdir = none) (wk : s.workdir = none) (idm : s.idmap = none) (ov : s.overlay = false)
@@ -589,9 +611,10 @@ theorem parse_volume_says (text : alloc.vec.Vec Std.U8) (arg : Span)
     parse_volume text arg ⦃ r => ∀ s, r.1 = core.result.Result.Ok s →
       IsCleanPath (Piece (Bytes r.2.val) s.target.start s.target.end) ∧
       MountRules (Bytes r.2.val) s ∧ OverlayRules (Bytes r.2.val) s ∧
-      ∃ options : List Span, (∀ o ∈ options, arg.start.val ≤ o.start.val ∧ o.start.val ≤ o.end.val ∧
+      (∃ options : List Span, (∀ o ∈ options, arg.start.val ≤ o.start.val ∧ o.start.val ≤ o.end.val ∧
           o.end.val ≤ arg.end.val) ∧
-        AreOptions (Pieces (Bytes r.2.val) options) ∧ NoInjection (Bytes r.2.val) options s ⦄ := by
+        AreOptions (Pieces (Bytes r.2.val) options) ∧ NoInjection (Bytes r.2.val) options s) ∧
+      IsCutAtColons (Bytes r.2.val) arg s ⦄ := by
   unfold parse_volume
   have dv : text.deref.val = text.val := by simp [alloc.vec.Vec.deref]
   have dl : text.deref.length = text.val.length := by simp [alloc.vec.Vec.deref]
@@ -613,7 +636,16 @@ theorem parse_volume_says (text : alloc.vec.Vec Std.U8) (arg : Span)
           non_recursive := s1.non_recursive, nocopy := s1.nocopy, chown := s1.chown, overlay := s1.overlay,
           propagation := s1.propagation, relabel := s1.relabel, extra := s1.extra, data := s1.data }
         s1_kind s1_extra s1_data s1_src s1_sub s1_up s1_wk s1_idmap s1_ov s1_ch s1_rel
-      exact ⟨hcl.2.2, mr, ovr, [], by simp, ao, ni⟩
+      have ⟨app, e, _⟩ := hcp
+      have none_colon : 58 ∉ Piece (Bytes text1.val) arg.start arg.end := by
+        rw [e, piece_grown _ _ _ _ ord inside]
+        have h := c1_none
+        rw [same] at h
+        rw [dv] at h
+        intro hin
+        exact h 58 hin rfl
+      exact ⟨hcl.2.2, mr, ovr, ⟨[], by simp, ao, ni⟩,
+        Or.inr (by simpa using s1_kind), Or.inl ⟨none_colon, s1_src, by simpa using s1_kind⟩⟩
   · rename_i diff
     have c1_lt : c1.val < arg.end.val := by
       have : c1.val ≠ arg.end.val := by simpa [UScalar.eq_equiv] using diff
@@ -622,19 +654,33 @@ theorem parse_volume_says (text : alloc.vec.Vec Std.U8) (arg : Span)
     have ins1 : arg.end.val ≤ text.deref.length := ins
     step as ⟨ c2, c2_after, c2_before, c2_none, c2_found ⟩
     have hc3 : (if c2 = arg.end then ok arg.end else
-        (do let i1 ← c2 + 1#usize; find text.deref i1 arg.end 58#u8) : Result Std.Usize) ⦃ _ => True ⦄ := by
+        (do let i1 ← c2 + 1#usize; find text.deref i1 arg.end 58#u8) : Result Std.Usize) ⦃ c3 =>
+          c3 = arg.end → c2.val < arg.end.val →
+            ∀ x ∈ Piece (Bytes text.deref.val) (c2.val + 1) arg.end.val, x ≠ 58 ⦄ := by
       split
-      · exact (Std.WP.spec_ok _).mpr trivial
+      · rename_i same2
+        exact (Std.WP.spec_ok _).mpr (fun _ lt => by
+          have : c2.val = arg.end.val := by simpa [UScalar.eq_equiv] using same2
+          omega)
       · rename_i neq
         have lt : c2.val < arg.end.val := by
           have : c2.val ≠ arg.end.val := by simpa [UScalar.eq_equiv] using neq
           omega
-        step*
+        step as ⟨ i1, i1_post ⟩
+        step as ⟨ r3, r3_after, r3_before, r3_none, r3_found ⟩
+        rename_i h1 h2 x hx
+        have hv : r3.val = arg.end.val := by rw [h1]
+        have e1 : i1.val = c2.val + 1 := i1_post
+        have none3 := r3_none
+        rw [e1, hv] at none3
+        exact none3 x hx
     refine Std.WP.spec_bind hc3 ?_
-    intro c3 _
+    intro c3 hc3p
     split
     · simp only [fault, Std.bind_ok]; exact (Std.WP.spec_ok _).mpr (fun s h => by cases h)
-    · have hi1 : (if c2 = arg.end then ok arg.end else c2 + 1#usize : Result Std.Usize) ⦃ i1 =>
+    · rename_i same3
+      have c3_end : c3 = arg.end := UScalar.eq_of_val_eq (by simpa using same3)
+      have hi1 : (if c2 = arg.end then ok arg.end else c2 + 1#usize : Result Std.Usize) ⦃ i1 =>
           i1.val ≤ arg.end.val ∧ c2.val ≤ i1.val ⦄ := by
         split
         · exact (Std.WP.spec_ok _).mpr ⟨le_rfl, c2_before⟩
@@ -664,11 +710,12 @@ theorem parse_volume_says (text : alloc.vec.Vec Std.U8) (arg : Span)
         have i_val : i.val = c1.val + 1 := i_post
         have sin : SpanIn text1.deref { arg with «end» := c1 } := by
           refine ⟨by show arg.start.val ≤ c1.val; omega, by show c1.val ≤ text1.deref.length; omega⟩
-        refine Std.WP.spec_bind (source_kind_total text1.deref { arg with «end» := c1 } sin) ?_
-        intro k _
+        refine Std.WP.spec_bind (source_kind_says text1.deref { arg with «end» := c1 } sin) ?_
+        intro k hk
         cases k with
         | Err f => simp
         | Ok kind =>
+          have hkind := hk kind rfl
           simp
           step as ⟨ s3, s3_extra, s3_data, s3_src, s3_sub, s3_up, s3_wk, s3_kind, s3_idmap, _, _, _ ⟩
           have room1 : text1.deref.length < Std.Usize.max := by omega
@@ -689,7 +736,7 @@ theorem parse_volume_says (text : alloc.vec.Vec Std.U8) (arg : Span)
           intro ⟨r2, s7⟩ ⟨hr2, chg⟩
           dsimp only at chg hr2 ⊢
           have chg0 := chg
-          obtain ⟨_, chg_src, chg_tgt, chg_sub, _⟩ := chg
+          obtain ⟨chg_kind, chg_src, chg_tgt, chg_sub, _⟩ := chg
           cases r2 with
           | Err f => simp
           | Ok u =>
@@ -714,7 +761,62 @@ theorem parse_volume_says (text : alloc.vec.Vec Std.U8) (arg : Span)
               rw [dv1] at chg1
               have ni := no_injection_of_only_table chg1 s3_extra s3_data s3_up s3_wk s3_idmap
               have tgt : s7.target = val := chg_tgt
-              refine ⟨by rw [tgt]; exact hcl.2.2, mr, ao.2, items.deref.val, ?_, ?_, ni⟩
+              -- the argument is cut at its colons: before the first, the target, the options
+              have there1 : c1.val < arg.end.val → (Bytes text1.val)[c1.val]? = some 58 := by
+                intro lt
+                have h := c1_found lt
+                rw [dv] at h
+                have same : (Bytes (text.val ++ app))[c1.val]? = (Bytes text.val)[c1.val]? := by
+                  simp only [Bytes, List.map_append]
+                  rw [List.getElem?_append_left (by simp; omega)]
+                rw [e, same]
+                exact h
+              have grown : ∀ a b : Nat, a ≤ b → b ≤ arg.end.val →
+                  Piece (Bytes text1.val) a b = Piece (Bytes text.val) a b := fun a b ab be => by
+                rw [e]; exact piece_grown _ _ _ _ ab (by omega)
+              have cut : IsCutAtColons (Bytes text1.val) arg s7 := by
+                have kind7 : s7.kind = kind := chg_kind.trans s3_kind
+                refine ⟨by rw [kind7]; exact hkind, Or.inr ⟨{ arg with «end» := c1 }, chg_src, rfl, ?_, ?_⟩⟩
+                · show 58 ∉ Piece (Bytes text1.val) arg.start.val c1.val
+                  rw [grown _ _ c1_after (by omega)]
+                  have h := c1_none
+                  rw [dv] at h
+                  intro hin
+                  exact h 58 hin rfl
+                · refine ⟨Piece (Bytes text1.val) (c1.val + 1) arg.end.val, ?_, ?_⟩
+                  · show Piece (Bytes text1.val) arg.start.val arg.end.val =
+                      Piece (Bytes text1.val) arg.start.val c1.val ++ 58 :: _
+                    rw [piece_append _ arg.start.val c1.val arg.end.val c1_after c1_lt.le,
+                      piece_cons _ c1.val arg.end.val 58 c1_lt (there1 c1_lt)]
+                  · rw [grown _ _ (by omega) le_rfl]
+                    have n2 := c2_none
+                    rw [dv] at n2
+                    have i_eq : i.val = c1.val + 1 := i_val
+                    by_cases c2e : c2 = arg.end
+                    · have c2v : c2.val = arg.end.val := by rw [c2e]
+                      have : 58 ∉ Piece (Bytes text.val) (c1.val + 1) arg.end.val := by
+                        intro hin
+                        rw [← c2v, ← i_eq] at hin
+                        exact n2 58 hin rfl
+                      rw [List.count_eq_zero.mpr this]; omega
+                    · have c2lt : c2.val < arg.end.val := by
+                        have : c2.val ≠ arg.end.val := by simpa [UScalar.eq_equiv] using c2e
+                        omega
+                      have n3 := hc3p c3_end c2lt
+                      rw [dv] at n3
+                      have f2 := c2_found c2lt
+                      rw [dv] at f2
+                      have f2' : (Bytes text.val)[c2.val]? = some 58 := f2
+                      rw [piece_append _ (c1.val + 1) c2.val arg.end.val (by omega) c2lt.le,
+                        piece_cons _ c2.val arg.end.val 58 c2lt f2']
+                      have z1 : (Piece (Bytes text.val) (c1.val + 1) c2.val).count 58 = 0 := by
+                        refine List.count_eq_zero.mpr fun hin => ?_
+                        rw [← i_eq] at hin
+                        exact n2 58 hin rfl
+                      have z2 : (Piece (Bytes text.val) (c2.val + 1) arg.end.val).count 58 = 0 :=
+                        List.count_eq_zero.mpr fun hin => n3 58 hin rfl
+                      simp [List.count_append, List.count_cons, z1, z2]
+              refine ⟨by rw [tgt]; exact hcl.2.2, mr, ao.2, ⟨items.deref.val, ?_, ?_, ni⟩, cut⟩
               · intro o ho
                 obtain ⟨⟨a, b⟩, c, d⟩ := items_in o (by simpa [alloc.vec.Vec.deref] using ho)
                 have c' : i1.val ≤ o.start.val := c
@@ -725,8 +827,33 @@ theorem parse_volume_says (text : alloc.vec.Vec Std.U8) (arg : Span)
 
 
 theorem the_parsers_answer_only_allowed_mounts : TheParsersAnswerOnlyAllowedMounts :=
-  ⟨fun text arg ord inside room => parse_volume_says text arg ord inside room,
+  ⟨fun text arg ord inside room => Std.WP.spec_mono (parse_volume_says text arg ord inside room)
+      (fun r h s hs => let x := h s hs; ⟨x.1, x.2.1, x.2.2.1, x.2.2.2.1⟩),
    fun text arg rootless ord inside room => parse_mount_says text arg rootless ord inside room,
    fun text arg ord inside room => parse_tmpfs_says text arg ord inside room⟩
+
+/-- **`-v` is cut at its colons** (the statement of Spec.lean): the cut is part of what `parse_volume_says`
+proves of its walk of the argument; that the source tells the kind comes from `MountRules`. -/
+theorem the_volume_is_cut_at_its_colons : TheVolumeIsCutAtItsColons := by
+  intro text arg ord inside room
+  refine Std.WP.spec_mono (parse_volume_says text arg ord inside room) ?_
+  intro r h s hs
+  obtain ⟨_, mr, _, _, cut⟩ := h s hs
+  refine ⟨cut, fun src hsrc => ?_⟩
+  obtain ⟨mb, mv, _⟩ := mr
+  rcases cut.1 with kb | kv
+  · obtain ⟨src', hs', h47⟩ := mb kb
+    rw [hsrc] at hs'
+    cases hs'
+    exact ⟨⟨fun _ => kb, fun _ => h47⟩, by simp [h47], by simp [h47]⟩
+  · have nm := mv kv src hsrc
+    obtain ⟨_, _, b, rest, eq, alnum, _⟩ := nm
+    have head : (Piece (Bytes r.2.val) src.start.val src.end.val).head? = some b := by rw [eq]; rfl
+    have b47 : b ≠ 47 := by unfold IsAlnum at alnum; omega
+    have b46 : b ≠ 46 := by unfold IsAlnum at alnum; omega
+    have b126 : b ≠ 126 := by unfold IsAlnum at alnum; omega
+    have nb : s.kind ≠ Kind.Bind := by rw [kv]; intro h; cases h
+    refine ⟨⟨fun h => absurd (by rw [head] at h; simpa using h) b47, fun h => absurd h nb⟩, ?_, ?_⟩ <;>
+      rw [head] <;> simp [b46, b126]
 
 end VolspecCore

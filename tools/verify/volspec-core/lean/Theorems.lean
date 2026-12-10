@@ -19,6 +19,7 @@ import VolspecCore.ParseOptions
 import VolspecCore.Clean
 import VolspecCore.FromValues
 import VolspecCore.Total
+import VolspecCore.Propagation
 
 -- Each theorem is a proof of the statement of that name in Spec.lean: Lean checks the type of each
 -- line below, so Theorems.lean and Spec.lean suffice.
@@ -52,6 +53,10 @@ example : VolspecCore.FromValuesKeepsTheValues :=
   VolspecCore.from_values_keeps_the_values
 example : VolspecCore.FromValuesBuildsOnlyAllowedMounts :=
   VolspecCore.from_values_builds_only_allowed_mounts
+example : VolspecCore.ThePropagationWordsAreTheirNames :=
+  VolspecCore.the_propagation_words_are_their_names
+example : VolspecCore.TheVolumeIsCutAtItsColons :=
+  VolspecCore.the_volume_is_cut_at_its_colons
 example : VolspecCore.TheParsersAnswerOnlyAllowedMounts :=
   VolspecCore.the_parsers_answer_only_allowed_mounts
 
@@ -71,3 +76,5 @@ example : VolspecCore.TheParsersAnswerOnlyAllowedMounts :=
 #proved VolspecCore.from_values_keeps_the_values
 #proved VolspecCore.from_values_builds_only_allowed_mounts
 #proved VolspecCore.the_parsers_answer_only_allowed_mounts
+#proved VolspecCore.the_propagation_words_are_their_names
+#proved VolspecCore.the_volume_is_cut_at_its_colons
