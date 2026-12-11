@@ -51,8 +51,80 @@ jobs:
         run: >-
           make reuse issue-refs features-check patches-check deps-check
           docs-check fmt-check
-      - name: Clippy, the documentation and the fuzzing features
-        run: make clippy rustdoc-check check-fuzzing
+
+  # clippy of the workspace and of the thin client; a job of its own, as the
+  # compile of the workspace is what takes the time and the three run side
+  # by side
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The packages of the build (CONTRIBUTING.md)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libsqlite3-dev libzstd-dev libssl-dev \
+            protobuf-compiler python3 git crun
+      # the toolchain of rust-toolchain.toml
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: clippy
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # a lint test reads `cargo metadata --offline`
+      - run: cargo fetch --locked
+      - run: make clippy
+
+  # the documentation, a broken link or a stray tag being an error
+  rustdoc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The packages of the build (CONTRIBUTING.md)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libsqlite3-dev libzstd-dev libssl-dev \
+            protobuf-compiler python3 git crun
+      # the toolchain of rust-toolchain.toml
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: rustdoc
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # a lint test reads `cargo metadata --offline`
+      - run: cargo fetch --locked
+      - run: make rustdoc-check
+
+  # the workspace checked with the fuzzing feature
+  fuzzing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The packages of the build (CONTRIBUTING.md)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libsqlite3-dev libzstd-dev libssl-dev \
+            protobuf-compiler python3 git crun
+      # the toolchain of rust-toolchain.toml
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fuzzing
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # a lint test reads `cargo metadata --offline`
+      - run: cargo fetch --locked
+      - run: make check-fuzzing
 
   # in a Fedora 44 VM, the system the tests run on (README.md): the
   # tests need the pasta and the SELinux of Fedora, which the runner lacks
@@ -160,7 +232,7 @@ jobs:
   total-success:
     name: total-success
     if: ${{ always() }}
-    needs: [lint, test, zizmor, deny, dco, actionlint]
+    needs: [lint, clippy, rustdoc, fuzzing, test, zizmor, deny, dco, actionlint]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
