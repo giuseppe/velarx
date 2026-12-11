@@ -1,4 +1,11 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/velarx-dark.svg">
+    <img src="docs/velarx.svg" alt="Velarx" width="300">
+  </picture>
+</p>
+
 # Velarx
 
 Velarx is a container engine for Linux written in Rust, fast and secure,

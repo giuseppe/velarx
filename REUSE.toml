@@ -89,6 +89,8 @@ path = [
     "fuzz/.gitignore",
     "Cargo.lock",
     "NOTICE",
+    "docs/velarx.svg",
+    "docs/velarx-dark.svg",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "The Velarx Authors"
