@@ -19,7 +19,7 @@
 # Runs as root like the rest of the rig, and takes /var/tmp/p2p-rig.lock
 # first: one rig at a time on the machine.  Needs a build with the flag.
 if [ -z "${INLINE_RIG_LOCKED:-}" ]; then
-    exec env INLINE_RIG_LOCKED=1 flock /var/tmp/p2p-rig.lock "$0" "$@"
+    exec env INLINE_RIG_LOCKED=1 flock "${P2P_LOCK:-/var/tmp/p2p-rig.lock}" "$0" "$@"
 fi
 . "$(dirname "$0")/lib.sh"
 small=200
