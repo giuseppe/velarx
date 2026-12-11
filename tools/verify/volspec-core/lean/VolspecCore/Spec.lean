@@ -79,6 +79,18 @@
 --                                        value; `upperdir`, `workdir`, `idmap` are the old ones or
 --                                        text from an option, with no `,`
 --
+--   The propagations
+--     ThePropagationWordsAreTheirNames   `propagation` and `propagation_word` are inverse on the eight
+--                                        words (`private`, `rprivate`, `shared`, `rshared`, `slave`,
+--                                        `rslave`, `unbindable`, `runbindable`): the word of each is
+--                                        found as it, and what is found is the one whose word it is
+--
+--   The argument of `-v`
+--     TheVolumeIsCutAtItsColons          an accepted `-v` is `SOURCE:TARGET` or `SOURCE:TARGET:OPTIONS` (or a
+--                                        bare target): the source is what is before the first colon, the
+--                                        rest has at most one colon more; the source is a bind mount exactly
+--                                        when it begins with `/`, else a volume name (so never `.` or `~`)
+--
 --   The target of a mount
 --     CleanTargetCleansAsGoDoes          `clean_target` accepts a target exactly when it begins with `/`,
 --                                        has no NUL and does not clean to `/`, and then appends the
@@ -112,11 +124,11 @@
 --   Not claimed:
 --   - what `parse_volume`, `parse_mount` and `parse_tmpfs` answer beyond `TheParsersAnswerOnlyAllowedMounts`:
 --     which word or key sets which field of the mount (that `ro` makes it read-only, `z` the relabel,
---     `O` the overlay, `U` the chown, which propagation `shared` is, what each key of `--mount` gives:
+--     `O` the overlay, `U` the chown, that the word `shared` sets the propagation of the mount, what each key of `--mount` gives:
 --     the claims say what an option may CHANGE, and that the words that give an extra option are the
---     ones of the argument, not that each flag is set by its word), that `parse_volume` cuts
---     `SOURCE:TARGET:OPTIONS` at the right colons, the kind of the mount, that `parse_mount` knows the
---     keys of podman (the table of `key_word`), that `parse_tmpfs` reads `ro`, `rw`, `U` and the rest as
+--     ones of the argument, not that each flag is set by its word), that the target of `-v` is the
+--     second part and the options the third (`TheVolumeIsCutAtItsColons` ties the source and the kind),
+--     the kind of a `--mount`, that `parse_mount` knows the keys of podman (the table of `key_word`), that `parse_tmpfs` reads `ro`, `rw`, `U` and the rest as
 --     it should and gives the mount to `validate` (it does not), and that the extra options of
 --     `--mount` and `--tmpfs` are named by a key or a word of the argument (only `-v` is tied);
 --   - that `from_values` refuses what it should: the claims about it are about the mounts it
@@ -149,7 +161,9 @@
 -- Notation (the logic symbols and `f x ⦃ r => P r ⦄` are in tools/verify/README.md), here the rest:
 --   - `s : Slice Std.U8` is a Rust slice of bytes, `v : alloc.vec.Vec Std.U8` a vector; `.val` is
 --     the list inside it, `.length` its length.  `l ++ l'` is `l` and then `l'`; `x :: l` is `l`
---     with `x` before; `l.map f` applies `f` to each element; `[]` is the empty list.
+--     with `x` before; `l.map f` applies `f` to each element; `[]` is the empty list; `l.head?` is
+--     the first byte of `l` (`some b`, or `none` when `l` is empty); `l.count x` is how many times
+--     `x` is in `l`.  The bytes are numbers: 58 is `:`, 46 is `.`, 126 is `~`, 47 is `/`, 44 is `,`.
 --   - `Joined cs` is the components `cs` written, each after a `/`; `CleanComponents cs` the components
 --     that are left of `cs` (an empty one and `.` change nothing, `..` takes the last off, any other
 --     is kept); `CutsAt p cs` says `cs` are the components of the path `p` cut at its `/`.
@@ -727,5 +741,54 @@ def TheParsersAnswerOnlyAllowedMounts : Prop :=
       IsCleanPath (Piece (Bytes r.2.val) s.target.start s.target.end) ⦄)
 
 end
+
+/-- **The words of the propagations are their names.**  `propagation_word` gives each of the eight
+propagations its word, and `propagation` of that word answers that propagation (not another);
+and whenever `propagation` of any word answers a propagation `p`, the word is the word of `p`, byte
+for byte.  So the two functions are inverse on the eight words, and a word of another spelling answers
+nothing.  (That `propagation` answers nothing for a text that is none of the eight is the first
+half of what `OptionsAreExactlyTheTable` uses.)
+
+Not said: that the words are those of the kernel or of podman (`private` and the rest: a reviewer reads
+`PropagationWords`), which mount flag a propagation gives the runtime, and the case folding of the
+`-v` options (`propagation_fold` lowers the letters before it asks; here the word is exact). -/
+def ThePropagationWordsAreTheirNames : Prop :=
+  (∀ p : Propagation, ∃ w, propagation_word p = ok w ∧ propagation w ⦃ r => r = some p ⦄) ∧
+  (∀ w : Slice Std.U8, propagation w ⦃ r => ∀ p, r = some p →
+    ∃ w', propagation_word p = ok w' ∧ Bytes w'.val = Bytes w.val ⦄)
+
+/-- The mount `s` that `-v` made of the argument `arg` (a range of `text`) is cut at its colons: a
+bind mount or a volume; with no colon in the argument it is a volume with no source (an anonymous volume);
+else its source is what is before the first colon (so it has none), and after that colon there
+is at most one more.  The argument is then `SOURCE:TARGET` or `SOURCE:TARGET:OPTIONS`, and the
+source, the target and the options have no colon. -/
+def IsCutAtColons (text : List Nat) (arg : Span) (s : Spec) : Prop :=
+  (s.kind = Kind.Bind ∨ s.kind = Kind.Volume) ∧
+  ((58 ∉ Piece text arg.start.val arg.end.val ∧ s.source = none ∧ s.kind = Kind.Volume) ∨
+    ∃ src, s.source = some src ∧ src.start = arg.start ∧
+      58 ∉ Piece text src.start.val src.end.val ∧
+      ∃ rest, Piece text arg.start.val arg.end.val =
+        Piece text src.start.val src.end.val ++ 58 :: rest ∧ rest.count 58 ≤ 1)
+
+/-- **`-v` is cut at its colons.**  For an argument of `-v` that `parse_volume` accepts (`Ok s`), the
+mount is cut at the colons of the argument (`IsCutAtColons`): it is a bind mount or a volume; an argument
+with no colon is an anonymous volume with no source; else the source is the bytes before the first
+colon, and the rest has at most one colon more, so an argument with four or more parts is refused.
+And the source tells the kind: it is a bind mount exactly when the source begins with `/`, a volume
+when it is a volume name, and a source that begins with `.` or `~` is neither, so it is refused.
+
+Not said: that the target is the second part (only that it is a clean path, `AcceptedTargetIsClean`),
+and that the options are the third (`TheParsersAnswerOnlyAllowedMounts` says they are spans of the
+argument and of the table); which fault a refusal names; that the answer is podman's. -/
+def TheVolumeIsCutAtItsColons : Prop :=
+  ∀ (text : alloc.vec.Vec Std.U8) (arg : Span), arg.start.val ≤ arg.end.val →
+    arg.end.val ≤ text.val.length →
+    4 * (text.val.length + (arg.end.val - arg.start.val)) + 8 ≤ Std.Usize.max →
+    parse_volume text arg ⦃ r => ∀ s, r.1 = core.result.Result.Ok s →
+      IsCutAtColons (Bytes r.2.val) arg s ∧
+      ∀ src, s.source = some src →
+        ((Piece (Bytes r.2.val) src.start.val src.end.val).head? = some 47 ↔ s.kind = Kind.Bind) ∧
+        (Piece (Bytes r.2.val) src.start.val src.end.val).head? ≠ some 46 ∧
+        (Piece (Bytes r.2.val) src.start.val src.end.val).head? ≠ some 126 ⦄
 
 end VolspecCore

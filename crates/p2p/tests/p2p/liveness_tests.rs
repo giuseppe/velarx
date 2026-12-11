@@ -16,10 +16,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use velarx_p2p::{GossipCodec, GossipMessage, GossipReply, P2PConfig, P2PNode, GOSSIP_PROTOCOL};
 
-// The code the derive generates trips unreachable_code, a lint that
-// cannot be allowed on the struct, only on the module around it.
 mod bare {
-    #![allow(unreachable_code)]
+    #![allow(
+        unreachable_code,
+        reason = "the code the derive generates is unreachable, and the lint cannot be allowed on the struct"
+    )]
     use super::*;
 
     /// A peer that speaks the gossip, and ping as it is asked to (no

@@ -171,14 +171,13 @@ pub struct Claim {
     done: tokio::sync::watch::Sender<bool>,
 }
 
+/// A key another layer of the pull fetches, with what tells the end of its fetch.
+type Theirs = (String, tokio::sync::watch::Receiver<bool>);
+
 impl Fetching {
     /// Claim those of `keys` no other layer of the pull fetches; the others
     /// are returned with what tells the end of their fetch.
-    #[allow(clippy::type_complexity)]
-    pub fn claim(
-        self: &Arc<Self>,
-        keys: Vec<String>,
-    ) -> (Claim, Vec<(String, tokio::sync::watch::Receiver<bool>)>) {
+    pub fn claim(self: &Arc<Self>, keys: Vec<String>) -> (Claim, Vec<Theirs>) {
         let (done, rx) = tokio::sync::watch::channel(false);
         let mut table = self.0.locked();
         let (mut mine, mut theirs) = (Vec::new(), Vec::new());

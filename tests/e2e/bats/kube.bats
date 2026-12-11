@@ -27,6 +27,8 @@ addr_of () { # container: its IPv4 address and MAC on eth0
 }
 
 setup_file () {
+    # (a pod that names no network is on a bridge network)
+    skip_unless_bridges
     e2e_setup_file
     export IMAGE=${IMAGE:-$E2E_REGISTRY/alpine:chunked}
     export P1 P2
@@ -43,8 +45,8 @@ setup_file () {
 teardown () {
     set +e
     [ ! -f "$WORKDIR/addr.yaml" ] || kc down "$WORKDIR/addr.yaml" > /dev/null 2>&1
-    sc pod rm -t 0 -f -i kaddr1 kaddr2 > /dev/null 2>&1
-    sc network rm -t 0 -f kaddrnet > /dev/null 2>&1
+    sc pod rm -t 0 -f -i kaddr1 kaddr2 kdflt1 kdflt2 > /dev/null 2>&1
+    sc network rm -t 0 -f kaddrnet podman-default-kube-network > /dev/null 2>&1
     return 0
 }
 
@@ -455,6 +457,40 @@ YAML
     kc down "$WORKDIR/addr.yaml" > /dev/null
     kc play --ip nope "$WORKDIR/addr.yaml" > /dev/null 2>&1
     check "an invalid address fails" 125 $?
+}
+
+@test "the pods of one YAML are on podman-default-kube-network and reach each other by name; kube down leaves it" {
+    skip_unless_bridges
+    cat > "$WORKDIR/dflt.yaml" <<YAML
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kdflt1
+spec:
+  containers:
+  - name: c
+    image: $IMAGE
+    command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kdflt2
+spec:
+  containers:
+  - name: c
+    image: $IMAGE
+    command: [sh, -c, 'trap "exit 0" TERM; sleep 1000 & wait']
+YAML
+    kc play "$WORKDIR/dflt.yaml" > /dev/null 2>&1
+    check "kube play" 0 $?
+    check "the network is made with DNS" true "$(sc network inspect podman-default-kube-network | jq -r '.[0].dns_enabled')"
+    # (as podman: the name of the other pod, which is the one of its infra container)
+    check_match "a container reaches the other pod by name" "^kdflt2" "$(sc container exec kdflt1-c getent hosts kdflt2 | awk '{print $2}')"
+    check_match "a pod member has its name on the loopback" "^127.0.0.1 kdflt1-c" "$(sc container exec kdflt1-c grep kdflt1-c /etc/hosts | tr -s ' \t' '  ')"
+    kc down "$WORKDIR/dflt.yaml" > /dev/null
+    check "kube down leaves the network" podman-default-kube-network "$(sc network ls --format '{{.Name}}' | grep -x podman-default-kube-network)"
+    sc network rm -t 0 -f podman-default-kube-network > /dev/null 2>&1
 }
 
 @test "the API serves no kube route, velarx kube is the program velarx-kube" {

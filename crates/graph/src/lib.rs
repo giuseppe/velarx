@@ -722,6 +722,7 @@ impl From<RootfsPlan> for Rootfs {
 pub struct Writable {
     id: String,
     bundle: PathBuf,
+    for_caller: bool,
 }
 
 impl Writable {
@@ -730,7 +731,25 @@ impl Writable {
         Self {
             id: id.into(),
             bundle: bundle.into(),
+            for_caller: false,
         }
+    }
+
+    /// The stand-in of a mount made for a caller of the engine, outside any
+    /// container (`ImageMount`): `bundle` is where its server logs.  The
+    /// mount is not tied to a monitor, so a driver serves its layers with a
+    /// process that lives as long as the mount, never with the kernel's
+    /// mounts that only a lease keeps in place.
+    pub fn for_caller(id: impl Into<String>, bundle: impl Into<PathBuf>) -> Self {
+        Self {
+            for_caller: true,
+            ..Self::new(id, bundle)
+        }
+    }
+
+    /// Whether this is [`Writable::for_caller`].
+    pub fn is_for_caller(&self) -> bool {
+        self.for_caller
     }
 
     /// The id of the container.

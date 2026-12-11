@@ -1292,19 +1292,20 @@ mod tests {
         assert!(copy(&mut e, &mut f, MAX_REAL_SIZE).is_err());
     }
 
-    /// The entries of `tar`: name, type, link, size, data, the records of
-    /// its extended header.
-    #[allow(clippy::type_complexity)]
-    fn entries_of(
-        tar: &[u8],
-    ) -> Vec<(
+    /// An entry of a tar: name, type, link, size, data, the records of its
+    /// extended header.
+    type Entry = (
         String,
         tar::EntryType,
         Option<String>,
         u64,
         Vec<u8>,
         Vec<String>,
-    )> {
+    );
+
+    /// The entries of `tar`: name, type, link, size, data, the records of
+    /// its extended header.
+    fn entries_of(tar: &[u8]) -> Vec<Entry> {
         let mut ar = tar::Archive::new(tar);
         let mut out = Vec::new();
         for e in ar.entries().unwrap() {

@@ -345,9 +345,52 @@ pub fn open_beneath_with(
     Ok(fd)
 }
 
+/// The directory `name` of `dir`, made if it is not there, as a place
+/// (`O_PATH`), and whether it was made here: `name` is one component (no `/`,
+/// not `.` or `..`), looked up below `dir` as [`open_beneath_with`] does with
+/// `RESOLVE_NO_XDEV`, so it is on the file system of `dir`, and a link in its
+/// place is refused.  A directory that is made belongs to the owner of `dir`
+/// when the caller may give it (through the descriptor that was opened below
+/// `dir`, never by the name).
+pub fn make_dir_beneath(dir: BorrowedFd<'_>, name: &str) -> std::io::Result<(OwnedFd, bool)> {
+    use rustix::fs::{AtFlags, Gid, Mode, ResolveFlags, Uid};
+    use rustix::io::Errno;
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(std::io::Error::other(format!(
+            "{name:?} is not the name of one directory"
+        )));
+    }
+    let made = match rustix::fs::mkdirat(dir, name, Mode::from_raw_mode(0o755)) {
+        Ok(()) => true,
+        Err(Errno::EXIST) => false,
+        Err(e) => return Err(e.into()),
+    };
+    let opened = open_beneath_with(
+        dir,
+        Path::new(name),
+        Beneath::DirectoryPath,
+        ResolveFlags::NO_XDEV,
+    )
+    .map_err(|e| std::io::Error::other(format!("{name}: {e}")))?;
+    if made {
+        let owner = rustix::fs::fstat(dir)?;
+        match rustix::fs::chownat(
+            &opened,
+            "",
+            Some(Uid::from_raw(owner.st_uid)),
+            Some(Gid::from_raw(owner.st_gid)),
+            AtFlags::EMPTY_PATH,
+        ) {
+            Ok(()) | Err(Errno::PERM) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((opened, made))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{open_beneath, Beneath, BeneathError};
+    use super::{make_dir_beneath, open_beneath, Beneath, BeneathError};
     use rustix::io::Errno;
     use std::os::fd::AsFd;
     use std::path::Path;
@@ -540,5 +583,36 @@ mod tests {
         let f = std::fs::File::open("/proc/self/ns/user").unwrap();
         // (what the kernel says is not ours to test: it must not fail badly)
         let _ = super::handle_of(std::os::fd::AsFd::as_fd(&f));
+    }
+
+    /// A directory is made below the descriptor and opened as a place; one
+    /// that is there is the same; a link or a file in its place, a name of
+    /// more than one component are refused.
+    #[test]
+    fn a_directory_is_made_beneath_a_descriptor_and_no_link_leads_out() {
+        use std::os::unix::fs::MetadataExt;
+        let (tmp, d) = layout();
+        let (made, new) = make_dir_beneath(d.as_fd(), "upper").unwrap();
+        let (again, new_again) = make_dir_beneath(d.as_fd(), "upper").unwrap();
+        assert!(new && !new_again);
+        let ino = |fd: &std::os::fd::OwnedFd| rustix::fs::fstat(fd).unwrap().st_ino;
+        assert_eq!(ino(&made), ino(&again));
+        assert!(tmp.path().join("d/upper").is_dir());
+        assert_eq!(
+            tmp.path().join("d/upper").metadata().unwrap().uid(),
+            d.metadata().unwrap().uid()
+        );
+        // (a link, to a directory inside, or outside)
+        for (name, target) in [("in", "sub"), ("out", "..")] {
+            std::os::unix::fs::symlink(target, tmp.path().join("d").join(name)).unwrap();
+            let e = make_dir_beneath(d.as_fd(), name).unwrap_err().to_string();
+            assert!(e.contains(name), "{e}");
+        }
+        // (a file)
+        assert!(make_dir_beneath(d.as_fd(), "file").is_err());
+        for name in ["", ".", "..", "a/b", "sub/inner", "/etc"] {
+            assert!(make_dir_beneath(d.as_fd(), name).is_err(), "{name}");
+        }
+        assert!(!tmp.path().join("d/sub/inner").exists());
     }
 }

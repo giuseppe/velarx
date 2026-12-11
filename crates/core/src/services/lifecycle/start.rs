@@ -354,18 +354,18 @@ const SIGNED: &str = "the verity chain is held from a signature";
 /// What a check of an image against a digest is about: the image and its
 /// layers, and how the debug log names the check.
 #[derive(Clone, Copy)]
-struct VerifyCtx<'a> {
-    reference: &'a str,
-    why: &'a str,
-    image: &'a velarx_db::ImageRecord,
-    layers: &'a [velarx_db::LayerRecord],
+pub(super) struct VerifyCtx<'a> {
+    pub(super) reference: &'a str,
+    pub(super) why: &'a str,
+    pub(super) image: &'a velarx_db::ImageRecord,
+    pub(super) layers: &'a [velarx_db::LayerRecord],
     /// The label of its lines in the debug log.
-    scope: &'a str,
+    pub(super) scope: &'a str,
     /// The settings of the container the chain of the check counts.
-    settings: usize,
+    pub(super) settings: usize,
     /// An image made from a tag is held to the signature the policy
     /// accepts (the root of the chain).
-    signature: bool,
+    pub(super) signature: bool,
 }
 
 impl ContainerService {
@@ -574,10 +574,16 @@ impl ContainerService {
                 // (held by default where every image of the member can be)
                 None => {
                     let off = self.verity_off(&config)?;
-                    self.held_by_default(record, &config, &targets, &[], typed, off)
-                        .await?
-                        .ok()
-                        .map(|_| Enforcing::Record.reason())
+                    self.held_by_default(
+                        &format!("container {container}"),
+                        &targets,
+                        &[],
+                        typed,
+                        off,
+                    )
+                    .await?
+                    .ok()
+                    .map(|_| Enforcing::Record.reason())
                 }
             };
             let manifest = match config.rootfs {
@@ -898,16 +904,20 @@ impl ContainerService {
             .mount_rootfs
             .then_some((container.image_id.as_str(), config.pinned.is_some()));
         let targets: Vec<_> = root.into_iter().chain(mounted_images(config)).collect();
-        self.held_by_default(container, config, &targets, judged, typed, off)
+        let name = format!(
+            "container {}",
+            config.name.as_deref().unwrap_or(&container.id)
+        );
+        self.held_by_default(&name, &targets, judged, typed, off)
             .await
     }
 
     /// [`Self::default_roots`] for the images `targets` (an image id and
-    /// whether the container was made from a digest of it).
-    async fn held_by_default(
+    /// whether the container was made from a digest of it); `name` says what
+    /// is started in the errors.
+    pub(super) async fn held_by_default(
         &self,
-        container: &ContainerRecord,
-        config: &ContainerConfig,
+        name: &str,
         targets: &[(&str, bool)],
         judged: &[(String, velarx_db::ImageRecord)],
         typed: &[Digest],
@@ -952,12 +962,9 @@ impl ContainerService {
                 facts.signed = match judge(SignatureJudging::Require(SIGNED)).await {
                     Ok(()) => true,
                     Err(_) => {
-                        judge(SignatureJudging::Policy).await.map_err(|e| {
-                            ContainerError::InvalidArgument(format!(
-                                "container {}: {e}",
-                                config.name.as_deref().unwrap_or(&container.id)
-                            ))
-                        })?;
+                        judge(SignatureJudging::Policy)
+                            .await
+                            .map_err(|e| ContainerError::InvalidArgument(format!("{name}: {e}")))?;
                         false
                     }
                 };
@@ -967,8 +974,7 @@ impl ContainerService {
                 Mode::Off(why) => return Ok(Err(why)),
                 Mode::Refuse(why) => {
                     return Err(ContainerError::InvalidArgument(format!(
-                        "container {}: [storage] verity_chain is \"require\": the chain of trust of the image {id} cannot be held: {why}",
-                        config.name.as_deref().unwrap_or(&container.id)
+                        "{name}: [storage] verity_chain is \"require\": the chain of trust of the image {id} cannot be held: {why}"
                     )))
                 }
                 Mode::Manifest(_) => unreachable!("nothing was asked for by name"),
@@ -987,7 +993,7 @@ impl ContainerService {
     /// (none: a start of the engine, which has only the record to go by); if
     /// the container was made from a digest and the command gives none (or
     /// not the right one) the start is refused, whatever the record says.
-    async fn verify_root(
+    pub(super) async fn verify_root(
         &self,
         typed: Option<&[Digest]>,
         recorded: Option<Digest>,
@@ -1530,10 +1536,10 @@ impl ContainerService {
     /// request that made it, `check` by the request.  A container made
     /// with neither was judged at its create only.
     fn signature_judged(&self, config: &ContainerConfig) -> Option<SignatureJudging> {
-        if self.containers_config.image_signature == "require" {
-            Some(SignatureJudging::Require(
-                "[containers] image_signature is \"require\"",
-            ))
+        if let Some(node) =
+            super::image_mount::signature_policy(&self.containers_config.image_signature)
+        {
+            Some(node)
         } else if config.security_opt.signature_require {
             Some(SignatureJudging::Require(
                 "--security-opt signature=require",
@@ -1923,7 +1929,8 @@ impl ContainerService {
             )
             .await?;
             if let Some(ip) = made.address {
-                self.update_hosts_address(&bundle_path, &config.hostname, &ip.to_string())?;
+                self.update_hosts_address(&bundle_path, &config.hostname, &ip.to_string())
+                    .await;
             }
             if let Some(path) = made.path {
                 velarx_runtime::network::spec_netns::set_spec_netns(
@@ -1944,11 +1951,25 @@ impl ContainerService {
 
         // Whatever fails until the container exists gives the network
         // `prepare` set up back.
+        // (a name of the member in the /etc/hosts it shares goes again when
+        // the start fails)
+        let shared = self.shared_hosts(container, config).await;
         let created: ContainerResult<(MonitorConn, i32)> = async {
             std::fs::create_dir_all(dir)?;
             self.wait_monitor_gone(dir).await?;
             let mut mc = self.monitor_config(container, config)?;
-            mc.settle = Some(self.settle_plan(container, config).await);
+            let plan = self.settle_plan(container, config).await;
+            if let Some(shared) = shared.clone() {
+                let id = container.id.clone();
+                // (the lock of the file is waited for a while: not on a
+                // thread of the runtime)
+                match tokio::task::spawn_blocking(move || shared.join()).await {
+                    Ok(Err(e)) => warn!("Cannot add {id} to the shared /etc/hosts: {e}"),
+                    Err(e) => warn!("Cannot add {id} to the shared /etc/hosts: {e}"),
+                    Ok(Ok(())) => {}
+                }
+            }
+            mc.settle = Some(plan);
             mc.seccomp_notifier = notifier;
             // the chain of trust first: a refusal names the image (or the
             // `--mount`) it is about, and nothing is mounted for it
@@ -2000,6 +2021,16 @@ impl ContainerService {
             written?;
             self.prepare_notify_dir(&container.id, config)?;
 
+            // The caller's cgroup is split just before the monitor starts in it
+            // (after the chain of trust and the mounts): a command that failed
+            // before moves nothing.
+            if let Some(split) = &self.supervision.split_cgroup {
+                split.perform().map_err(|e| {
+                    ContainerError::InvalidArgument(format!(
+                        "--cgroups=split: cannot split the cgroup: {e}"
+                    ))
+                })?;
+            }
             // The monitor takes no service manager from the server, and the
             // output of a container is the caller's only where there is one.
             let opts = velarx_base::spawn::SpawnOptions {
@@ -2330,6 +2361,7 @@ impl ContainerService {
         let (events, pid) = match created {
             Ok(v) => v,
             Err(e) => {
+                self.leave_shared_hosts(container, shared).await;
                 self.release_network(container).await;
                 return Err(e);
             }
@@ -2351,6 +2383,7 @@ impl ContainerService {
                 // monitor deletes the created container and exits.
                 let quit_dir = dir.to_path_buf();
                 let _ = tokio::task::spawn_blocking(move || client::quit(&quit_dir)).await;
+                self.leave_shared_hosts(container, shared).await;
                 self.release_network(container).await;
                 return Err(e);
             }

@@ -121,12 +121,31 @@ async fn the_blocking_client_uses_the_engine() {
         assert_eq!(files[0].1, 3 << 20);
         let e = client.inspect_volume("nosuch").unwrap_err();
         assert!(e.is_not_found(), "{e}");
-        // a dry run of `VolumePrune` says what each volume has, and
-        // removes nothing
+        // a prune takes the anonymous volumes only: `v1` was named
+        assert!(client.prune_volumes(&[], false).unwrap().is_empty());
+        assert!(client.prune_volumes(&[], true).unwrap().is_empty());
+        assert_eq!(client.list_volumes(&[]).unwrap().len(), 1);
+        // a renamed one is still there, with the new name, and `all=false`
+        // is the default
+        client.rename_volume("v1", "v2").unwrap();
+        client.rename_volume("v2", "v1").unwrap();
+        assert!(client
+            .prune_volumes(&["all=false".into()], true)
+            .unwrap()
+            .is_empty());
+        // a dry run of `VolumePrune` with `all` says what each volume has,
+        // and removes nothing
         let dry = tokio::runtime::Handle::current()
             .block_on(async {
                 let mut conn = connect_checked(&socket).await.unwrap();
-                conn.volume_prune(Vec::new(), true).await
+                conn.volume_prune(
+                    vec![velarx_proto::engine::Filter {
+                        key: "all".into(),
+                        values: vec!["true".into()],
+                    }],
+                    true,
+                )
+                .await
             })
             .unwrap()
             .unwrap();
@@ -214,6 +233,28 @@ async fn the_blocking_client_uses_the_engine() {
         assert!(!client.secret_exists("s1").unwrap());
         let e = client.secret_remove("s1").unwrap_err();
         assert!(e.is_not_found(), "{e}");
+    })
+    .await;
+}
+
+/// `ImageMount` by the typed client: an image that is not in the store is
+/// not found (nothing is pulled), and a descriptor of the writable place
+/// that is not a directory is refused before the image is looked for.
+#[tokio::test]
+async fn an_image_mount_is_refused_for_what_it_cannot_mount() {
+    use crate::client::EngineClient;
+    use std::os::fd::AsFd;
+    let dir = tempfile::tempdir().unwrap();
+    with_client(dir.path(), |socket| {
+        let client = EngineClient::new(&socket).unwrap();
+        let e = client.image_mount("nosuch", None).unwrap_err();
+        assert!(e.is_not_found(), "{e}");
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let e = client
+            .image_mount("nosuch", Some(file.as_fd()))
+            .unwrap_err();
+        assert!(e.to_string().contains("not a directory"), "{e}");
+        assert!(client.list_images(false, &[]).unwrap().is_empty());
     })
     .await;
 }

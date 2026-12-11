@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `velarx auto-update`: restart the systemd units of the containers whose
-//! image changed (`io.containers.autoupdate=registry|local`).
+//! image changed (`io.containers.autoupdate=registry|local`, and `image`, the
+//! old name of `registry`).
 
 use crate::client::{ClientError, EngineClient};
 use clap::Args;
@@ -25,6 +26,11 @@ pub struct AutoUpdateArgs {
         default_missing_value = "true"
     )]
     pub rollback: bool,
+    /// Only the containers that match: as `ps --filter`; filters of one
+    /// key are alternatives, of different keys all must match (`label` all
+    /// of them)
+    #[arg(long, short = 'f', value_name = "FILTER")]
+    pub filter: Vec<String>,
     /// Output format: json, or a template with {{.Unit}}, {{.Container}}, {{.Image}}, {{.Policy}}, {{.Updated}}
     #[arg(long)]
     pub format: Option<String>,
@@ -95,7 +101,8 @@ enum Policy {
 fn policy_of(c: &Ctr) -> Result<Option<Policy>, String> {
     match c.labels.get(AUTOUPDATE_LABEL).map(String::as_str) {
         None | Some("") | Some("disabled") => Ok(None),
-        Some("registry") => Ok(Some(Policy::Registry)),
+        // (`image` is the old name of `registry`)
+        Some("registry" | "image") => Ok(Some(Policy::Registry)),
         Some("local") => Ok(Some(Policy::Local)),
         Some(p) => Err(format!(
             "container {}: invalid auto-update policy `{p}`",
@@ -300,6 +307,8 @@ pub fn print(rows: &[Row], format: Option<&str>) -> anyhow::Result<()> {
 /// The daemon and `systemctl`.
 struct System<'a> {
     client: &'a EngineClient,
+    /// `--filter`: what the containers must match besides the policy label
+    filters: &'a [String],
     tls_verify: bool,
     /// `--authfile`, the access of each registry from it.
     authfile: super::RegistryAccessArgs,
@@ -308,9 +317,12 @@ struct System<'a> {
 
 impl Updater for System<'_> {
     fn containers(&self) -> Result<Vec<Ctr>, String> {
+        let filters: Vec<String> = std::iter::once(format!("label={AUTOUPDATE_LABEL}"))
+            .chain(self.filters.iter().cloned())
+            .collect();
         let list = self
             .client
-            .list_containers(true, &[format!("label={AUTOUPDATE_LABEL}")], false, false)
+            .list_containers(true, &filters, false, false)
             .map_err(|e| e.to_string())?;
         Ok(list
             .into_iter()
@@ -397,6 +409,8 @@ pub fn run(
     client: &EngineClient,
     access: &super::manifest::AccessFn,
 ) -> anyhow::Result<()> {
+    // (a filter with no value would select nothing or all)
+    crate::client::check_prune_filters(&args.filter)?;
     let authfile = super::RegistryAccessArgs {
         authfile: args.authfile.clone(),
         ..Default::default()
@@ -407,6 +421,7 @@ pub fn run(
     }
     let system = System {
         client,
+        filters: &args.filter,
         tls_verify: args.tls_verify,
         authfile,
         access,
@@ -510,6 +525,16 @@ mod tests {
         let f = fake(vec![ctr("a", "registry", OLD)], OLD, NEW);
         let (rows, errors) = update(&f, false, true).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(rows[0].updated, "true");
+        assert_eq!(*f.log.borrow(), ["pull reg/app:1", "restart a.service"]);
+    }
+
+    #[test]
+    fn the_policy_image_is_registry() {
+        let f = fake(vec![ctr("a", "image", OLD)], OLD, NEW);
+        let (rows, errors) = update(&f, false, true).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(rows[0].policy, "registry");
         assert_eq!(rows[0].updated, "true");
         assert_eq!(*f.log.borrow(), ["pull reg/app:1", "restart a.service"]);
     }

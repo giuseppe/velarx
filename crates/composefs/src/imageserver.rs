@@ -115,6 +115,12 @@ pub struct Request {
     /// too (a file the FUSE file system refuses at an open).
     #[serde(default)]
     pub debug: bool,
+    /// The transient scope the server moves itself to (a mount made for a
+    /// caller has no monitor whose cgroup it could join, and the cgroup of
+    /// the engine ends with the engine).  A manager that does not make it
+    /// leaves the server where it is.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 /// What the server asks for the files an image lacks with
@@ -398,6 +404,33 @@ fn run(sock: &OwnedFd) -> io::Result<()> {
         tracing::warn!("The limit of open files stays as it is: {e}");
     }
     velarx_wire::proctitle::set_cmdline(&format!("velarx-monitor: image server {}", request.name));
+    if let Some(unit) = &request.scope {
+        let moved = velarx_wire::sdbus::system_manager()
+            .map_err(io::Error::other)
+            .and_then(|system| {
+                velarx_wire::sdbus::start_scope(
+                    system,
+                    unit,
+                    "velarx image server",
+                    &[std::process::id()],
+                    false,
+                    None,
+                    true,
+                )
+            });
+        if let Err(e) = moved {
+            // (no manager to ask is a host without one; a manager that
+            // refuses is an error of the host, not a server to leave behind
+            // in a cgroup that ends with the engine)
+            if !velarx_wire::sdbus::scope_manager_answers().unwrap_or(false) {
+                tracing::warn!(
+                    "The image server stays in the cgroup it started in, no scope {unit}: {e}"
+                );
+            } else {
+                return Err(io::Error::other(format!("no scope {unit}: {e}")));
+            }
+        }
+    }
     let rest = fds.split_off(request.layers.len());
     let images: Vec<(File, PathBuf)> = fds
         .into_iter()
@@ -823,7 +856,13 @@ fn open_log(path: &Path) -> std::process::Stdio {
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
     {
-        Ok(file) => file.into(),
+        Ok(file) => {
+            // (the lock goes with the open file the server inherits and
+            // ends with the server: whoever tidies the logs leaves the one
+            // of a server that is there)
+            let _ = rustix::fs::flock(&file, rustix::fs::FlockOperation::LockShared);
+            file.into()
+        }
         Err(e) => {
             tracing::warn!(
                 "cannot open the log of the image server {}: {e}",
@@ -950,6 +989,7 @@ mod tests {
             run_root: "/run".into(),
             lazy: None,
             debug: false,
+            scope: None,
         }
     }
 

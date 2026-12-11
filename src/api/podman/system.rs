@@ -1018,7 +1018,7 @@ async fn prune_unused(
         .await;
 
     if with_volumes {
-        for (name, size) in super::volumes::prune_of(state, filters, false).await? {
+        for (name, size) in super::volumes::prune_volumes(state, filters, false, true).await? {
             out.reclaimed = out.reclaimed.saturating_add(size);
             out.volumes.push((name, size));
         }

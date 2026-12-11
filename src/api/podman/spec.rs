@@ -1475,26 +1475,46 @@ fn docker_env(body: &Value, req: &mut CreateContainerRequest) {
     req.unsetenv_all = b(body, "UnsetEnvAll");
 }
 
+/// Makes the host directories of the bind sources of a Docker create that
+/// do not exist: those of `Binds` and of the bind `Mounts` (podman makes
+/// them whether `CreateMountpoint` is set or not, Docker's `Mounts` make
+/// them only when it is).  The create calls it once its mounts and
+/// image are valid, so that a refused create leaves no directory.
+async fn make_bind_sources(body: &Value) -> ApiResult<()> {
+    let host = get(body, "HostConfig");
+    let sources: Vec<String> = strs(host, "Binds")
+        .iter()
+        .filter_map(|b| b.split_once(':').map(|(src, _)| src.to_string()))
+        .chain(
+            arr(host, "Mounts")
+                .iter()
+                .filter(|m| matches!(s(m, "Type"), "" | "bind"))
+                .map(|m| s(m, "Source").to_string()),
+        )
+        .filter(|src| src.starts_with('/'))
+        .collect();
+    crate::api::off_thread(move || {
+        for src in &sources {
+            if !std::path::Path::new(src).exists() {
+                std::fs::create_dir_all(src).map_err(|e| {
+                    std::io::Error::other(format!("creating the source of the bind `{src}`: {e}"))
+                })?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))
+}
+
 /// The `--mount` argument of an entry of Docker's `HostConfig.Mounts`, and
 /// its type: what has no place in it is refused.
 fn docker_mount_arg(m: &Value) -> ApiResult<(String, String)> {
     let vol = get(m, "VolumeOptions");
-    refuse_members(m, "HostConfig.Mounts", &["ClusterOptions"])?;
-    refuse_members(vol, "HostConfig.Mounts.VolumeOptions", &["Labels"])?;
-    refuse_members(
-        get(vol, "DriverConfig"),
-        "HostConfig.Mounts.VolumeOptions.DriverConfig",
-        &["Options"],
-    )?;
-    refuse_members(
-        get(m, "BindOptions"),
-        "HostConfig.Mounts.BindOptions",
-        &[
-            "CreateMountpoint",
-            "ReadOnlyNonRecursive",
-            "ReadOnlyForceRecursive",
-        ],
-    )?;
+    // (podman reads none of `ClusterOptions` (swarm), `VolumeOptions.Labels`
+    // and `DriverConfig.Options`: they are of no effect here either.
+    // `CreateMountpoint` is applied by the caller; a read-only bind mount
+    // is made recursively read-only on request)
     let driver = s(get(vol, "DriverConfig"), "Name");
     // (a volume's, or an image mount's)
     let sub = match s(vol, "Subpath") {
@@ -1518,9 +1538,33 @@ fn docker_mount_arg(m: &Value) -> ApiResult<(String, String)> {
     if b(m, "ReadOnly") {
         fields.push("ro".into());
     }
-    let bind = get(m, "BindOptions");
+    // (`BindOptions` are those of a bind mount: of no effect on the others)
+    let bind = if typ == "bind" {
+        get(m, "BindOptions")
+    } else {
+        &Value::Null
+    };
     if !s(bind, "Propagation").is_empty() {
         fields.push(format!("bind-propagation={}", s(bind, "Propagation")));
+    }
+    if b(bind, "ReadOnlyForceRecursive") {
+        // (Docker: the mount is recursively read-only or the create fails)
+        if !b(m, "ReadOnly") {
+            return Err(ApiError::bad_request(
+                "BindOptions.ReadOnlyForceRecursive requires ReadOnly",
+            ));
+        }
+        if b(bind, "ReadOnlyNonRecursive") || b(bind, "NonRecursive") {
+            return Err(ApiError::bad_request(
+                "BindOptions.ReadOnlyForceRecursive cannot be set with ReadOnlyNonRecursive or NonRecursive",
+            ));
+        }
+        if !matches!(s(bind, "Propagation"), "" | "rprivate") {
+            return Err(ApiError::bad_request(
+                "BindOptions.ReadOnlyForceRecursive requires the propagation rprivate",
+            ));
+        }
+        fields.push("rro".into());
     }
     if b(bind, "NonRecursive") {
         fields.push("bind-nonrecursive".into());
@@ -1606,26 +1650,17 @@ pub async fn from_docker(
         }
     }
 
-    let binds = strs(host, "Binds");
-    // Docker makes the host directory of a bind that has none
-    let sources: Vec<String> = binds
-        .iter()
-        .filter_map(|b| b.split_once(':').map(|(src, _)| src.to_string()))
-        .filter(|src| src.starts_with('/'))
-        .collect();
-    crate::api::off_thread(move || {
-        for src in &sources {
-            if !std::path::Path::new(src).exists() {
-                std::fs::create_dir_all(src).map_err(|e| {
-                    std::io::Error::other(format!("creating the source of the bind `{src}`: {e}"))
-                })?;
-            }
+    // the mounts are checked, then the image, and only then are the sources
+    // made (podman looks at the image first): a refused create makes none
+    for m in arr(host, "Mounts") {
+        let (typ, arg) = docker_mount_arg(m)?;
+        if typ != "tmpfs" {
+            MountSpec::parse_mount_arg(&arg)?;
         }
-        Ok(())
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-    for bind in binds {
+    }
+    super::images::resolve_image(state, &req.image).await?;
+    make_bind_sources(body).await?;
+    for bind in strs(host, "Binds") {
         add_volume_arg(state, &mut req, &bind).await?;
     }
     for m in arr(host, "Mounts") {
@@ -1740,7 +1775,23 @@ pub async fn from_docker(
     if let Some(net) =
         field(get(body, "NetworkingConfig"), "EndpointsConfig").and_then(Value::as_object)
     {
-        refuse_endpoints(net.values())?;
+        // (`LinkLocalIPs` is read by no network backend of podman: it is
+        // decoded, a list of addresses, and dropped)
+        for cfg in net.values() {
+            match field(get(cfg, "IPAMConfig"), "LinkLocalIPs") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(l))
+                    if l.iter().all(|a| {
+                        a.as_str()
+                            .is_some_and(|a| a.parse::<std::net::IpAddr>().is_ok())
+                    }) => {}
+                Some(_) => {
+                    return Err(ApiError::bad_request(
+                        "invalid LinkLocalIPs: a list of addresses is expected",
+                    ))
+                }
+            }
+        }
         // The networks: those of the endpoints and a network the mode names
         // (`docker run --network a --network b` sends the mode `a` and both
         // endpoints); one named network is the mode, more are attached one
@@ -1919,7 +1970,6 @@ pub async fn from_docker(
             device: None,
         })
         .collect();
-    refuse_members(host, "", &["CpuRealtimeRuntime", "CpuRealtimePeriod"])?;
     refuse_swappiness(host, "MemorySwappiness", "MemorySwappiness")?;
     if let Some(v) = field(host, "OomScoreAdj")
         .and_then(Value::as_i64)
@@ -2003,21 +2053,6 @@ pub async fn from_docker(
     Ok(req)
 }
 
-/// What an endpoint of a Docker create asks that velarx has no support for.
-pub fn refuse_endpoint(cfg: &Value, scope: &str) -> ApiResult<()> {
-    // `DriverOpts`, `GwPriority` and `Links` are read by no network backend
-    // of podman either: they are dropped as it drops them
-    let ipam = format!("{scope}.IPAMConfig");
-    refuse_members(get(cfg, "IPAMConfig"), &ipam, &["LinkLocalIPs"])
-}
-
-fn refuse_endpoints<'a>(cfgs: impl Iterator<Item = &'a Value>) -> ApiResult<()> {
-    for cfg in cfgs {
-        refuse_endpoint(cfg, "NetworkingConfig.EndpointsConfig")?;
-    }
-    Ok(())
-}
-
 /// The fields of a Docker create that the ones above do not read:
 /// applied, refused with the reason, or of no effect here (said so).
 fn docker_other_fields(
@@ -2062,34 +2097,20 @@ fn docker_other_fields(
         }
         _ => return refuse("lists of masked or read-only paths are not supported: use --security-opt mask= or unmask="),
     }
-    // what is refused
-    if !s(body, "Domainname").is_empty() {
-        return refuse("a domain name (Domainname) is not supported");
-    }
-    if !s(host, "Cgroup").is_empty() {
-        return refuse("sharing the cgroup of a container (Cgroup) is not supported");
+    match s(host, "Isolation") {
+        "" | "default" => {}
+        m => return refuse(&format!("the isolation `{m}` is not supported")),
     }
     // (the runtime is checked when the container is made: a name of
     // [runtimes] or the default one's)
     if let Some(r) = nonempty(s(host, "Runtime")) {
         req.runtime = Some(r);
     }
-    match s(host, "Isolation") {
-        "" | "default" => {}
-        m => return refuse(&format!("the isolation `{m}` is not supported")),
-    }
-    for k in [
-        "CpuCount",
-        "CpuPercent",
-        "IOMaximumIOps",
-        "IOMaximumBandwidth",
-    ] {
-        if i(host, k) != 0 {
-            return refuse(&format!("{k} (Windows) is not supported"));
-        }
-    }
-    refuse_members(host, "HostConfig", &["KernelMemory", "KernelMemoryTCP"])?;
-    // of no effect here: AttachStdin, AttachStdout, AttachStderr and
+    // of no effect here, as in podman: Domainname, Cgroup, the
+    // Windows limits (CpuCount, CpuPercent, IOMaximumIOps,
+    // IOMaximumBandwidth), the limits that need cgroup v1 or have no
+    // cgroup v2 file (CpuRealtimeRuntime, CpuRealtimePeriod, KernelMemory,
+    // KernelMemoryTCP), AttachStdin, AttachStdout, AttachStderr and
     // StdinOnce (what is attached is chosen by the attach), ArgsEscaped
     // (Windows), OnBuild and Shell (for builds), ContainerIDFile (the
     // client writes it), ConsoleSize (the attach sizes the terminal)
@@ -2273,23 +2294,32 @@ mod tests {
             Some("none")
         );
         assert_eq!(req.security_opts, ["unmask=ALL"]);
-        for (body, host) in [
-            (
-                serde_json::json!({"Domainname": "x"}),
-                serde_json::json!({}),
-            ),
-            (
-                serde_json::json!({}),
-                serde_json::json!({"MaskedPaths": ["/proc/x"]}),
-            ),
-            (serde_json::json!({}), serde_json::json!({"CpuCount": 2})),
-        ] {
-            let mut req = CreateContainerRequest::default();
-            assert!(
-                docker_other_fields(&body, &host, &mut req).is_err(),
-                "{body} {host}"
-            );
-        }
+        let mut req = CreateContainerRequest::default();
+        assert!(docker_other_fields(
+            &serde_json::json!({}),
+            &serde_json::json!({"MaskedPaths": ["/proc/x"]}),
+            &mut req
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn docker_fields_podman_ignores_are_accepted() {
+        let mut req = CreateContainerRequest::default();
+        let before = format!("{req:?}");
+        docker_other_fields(
+            &serde_json::json!({"Domainname": "example.org"}),
+            &serde_json::json!({
+                "Cgroup": "container:x", "Isolation": "default",
+                "CpuCount": 2, "CpuPercent": 50,
+                "IOMaximumIOps": 5, "IOMaximumBandwidth": 5,
+                "CpuRealtimeRuntime": 1000, "CpuRealtimePeriod": 10000,
+                "KernelMemory": 4096, "KernelMemoryTCP": 4096,
+            }),
+            &mut req,
+        )
+        .unwrap();
+        assert_eq!(format!("{req:?}"), before);
     }
 
     #[test]
@@ -2478,47 +2508,63 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(arg, "type=image,target=/t,source=img,subpath=sub");
-        for (m, name) in [
-            (
-                json!({"Type": "bind", "ClusterOptions": {"x": 1}}),
-                "ClusterOptions",
-            ),
-            (
-                json!({"Type": "volume", "VolumeOptions": {"Labels": {"a": "b"}}}),
-                "VolumeOptions.Labels",
-            ),
-            (
-                json!({"Type": "volume", "VolumeOptions": {"DriverConfig": {"Options": {"a": "b"}}}}),
-                "DriverConfig.Options",
-            ),
-            (
-                json!({"Type": "bind", "BindOptions": {"CreateMountpoint": true}}),
-                "CreateMountpoint",
-            ),
-            (
-                json!({"Type": "bind", "BindOptions": {"ReadOnlyNonRecursive": true}}),
-                "ReadOnlyNonRecursive",
-            ),
-            (
-                json!({"Type": "bind", "BindOptions": {"ReadOnlyForceRecursive": true}}),
-                "ReadOnlyForceRecursive",
-            ),
-        ] {
-            let e = docker_mount_arg(&m).unwrap_err();
-            assert_eq!(e.status.as_u16(), 501, "{m}");
-            assert!(e.message.contains(name), "{}", e.message);
-        }
-        let e = refuse_endpoint(
-            &json!({"IPAMConfig": {"LinkLocalIPs": ["169.254.1.1"]}}),
-            "NetworkingConfig.EndpointsConfig",
-        )
-        .unwrap_err();
-        assert!(e.message.contains("LinkLocalIPs"), "{}", e.message);
-        refuse_endpoint(
-            &json!({"DriverOpts": {"a": "b"}, "GwPriority": 1, "Links": ["c:d"], "Aliases": ["x"]}),
-            "e",
-        )
+        // what podman reads none of is of no effect
+        let (_, arg) = docker_mount_arg(&json!({
+            "Type": "bind", "Source": "/s", "Target": "/t",
+            "ClusterOptions": {"x": 1},
+            "BindOptions": {"CreateMountpoint": true, "ReadOnlyNonRecursive": true},
+        }))
         .unwrap();
+        assert_eq!(arg, "type=bind,target=/t,source=/s");
+        let (_, arg) = docker_mount_arg(&json!({
+            "Type": "volume", "Source": "v", "Target": "/t",
+            "VolumeOptions": {"Labels": {"a": "b"}, "DriverConfig": {"Name": "local", "Options": {"o": "bind"}}},
+        }))
+        .unwrap();
+        assert_eq!(arg, "type=volume,target=/t,source=v");
+        // a recursively read-only mount, when it is asked
+        let force = |ro: bool, extra: Value| {
+            let mut o = json!({"ReadOnlyForceRecursive": true});
+            o.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            docker_mount_arg(&json!({
+                "Type": "bind", "Source": "/s", "Target": "/t", "ReadOnly": ro, "BindOptions": o,
+            }))
+            .unwrap()
+            .1
+        };
+        assert_eq!(
+            force(true, json!({})),
+            "type=bind,target=/t,source=/s,ro,rro"
+        );
+        assert_eq!(
+            force(true, json!({"Propagation": "rprivate"})),
+            "type=bind,target=/t,source=/s,ro,bind-propagation=rprivate,rro"
+        );
+        // contradictions are errors
+        for (ro, extra) in [
+            (false, json!({})),
+            (true, json!({"ReadOnlyNonRecursive": true})),
+            (true, json!({"NonRecursive": true})),
+            (false, json!({"NonRecursive": true})),
+            (true, json!({"Propagation": "rshared"})),
+        ] {
+            let mut o = json!({"ReadOnlyForceRecursive": true});
+            o.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let e = docker_mount_arg(&json!({
+                "Type": "bind", "Source": "/s", "Target": "/t", "ReadOnly": ro, "BindOptions": o,
+            }))
+            .unwrap_err();
+            assert_eq!(e.status.as_u16(), 400, "{}", e.message);
+        }
+        // an isolation of Windows
+        let mut req = CreateContainerRequest::default();
+        assert!(
+            docker_other_fields(&json!({}), &json!({"Isolation": "hyperv"}), &mut req).is_err()
+        );
         // podman's own members of its compat create
         let mut req = CreateContainerRequest::default();
         docker_env(
@@ -2534,13 +2580,6 @@ mod tests {
                 true
             )
         );
-        let e = docker_other_fields(
-            &json!({}),
-            &json!({"KernelMemory": 4096}),
-            &mut CreateContainerRequest::default(),
-        )
-        .unwrap_err();
-        assert!(e.message.contains("KernelMemory"), "{}", e.message);
     }
 
     #[test]

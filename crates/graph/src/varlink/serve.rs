@@ -259,7 +259,10 @@ fn read_whole(fd: OwnedFd) -> std::io::Result<Vec<u8>> {
 }
 
 mod service {
-    #![allow(missing_docs)]
+    #![allow(
+        missing_docs,
+        reason = "the service macro writes the methods of the interface"
+    )]
     use super::*;
     use crate::{
         FileCheck, FileFinding, IdmapWay, MountCaps, Mountable, Problem, ProblemKind,

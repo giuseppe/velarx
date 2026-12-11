@@ -3,7 +3,7 @@
 -- The statements are in LazyCore/Spec.lean, the proofs in LazyCore/Step.lean, LazyCore/Cancel.lean,
 -- LazyCore/Verdict.lean, LazyCore/Names.lean, LazyCore/Stopping.lean,
 -- LazyCore/Sharers.lean, LazyCore/Held.lean, LazyCore/Tables.lean,
--- LazyCore/Image.lean, LazyCore/Commits.lean, LazyCore/Limits.lean, LazyCore/NothingLeftEvents.lean (which
+-- LazyCore/Image.lean, LazyCore/Commits.lean, LazyCore/Limits.lean, LazyCore/Places.lean, LazyCore/NothingLeftEvents.lean (which
 -- rests on LazyCore/NothingLeft.lean and LazyCore/NothingLeftPrepared.lean) and LazyCore/Returns.lean (which rests on
 -- LazyCore/ReturnsStep.lean and the files it rests on).
 -- ../../run ends on this file: it fails unless every line `#proved T` below
@@ -28,6 +28,7 @@ import LazyCore.Image
 import LazyCore.Commits
 import LazyCore.Held
 import LazyCore.Limits
+import LazyCore.Places
 import LazyCore.NothingLeftEvents
 import LazyCore.Returns
 

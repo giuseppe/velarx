@@ -15,7 +15,7 @@
 //! | none given, `enabled` | the server, `cgroup_manager = "systemd"`, `--cgroup-parent=X.slice` | `velarx-<id>.scope` in that slice, made by the runtime through the manager (the only way to be in a slice) | the server's `engine` |
 //! | none given, `enabled` | a command with no manager | with no cgroup to put it below, the cgroup of its monitor (limits are refused) | where it is started |
 //! | `no-conmon` | yes | as `enabled` | stays where it is started |
-//! | `split` | a command in a unit with `Delegate=yes` | `<cgroup>/velarx-payload-<id>` (the unit's cgroup is split in two) | `<cgroup>/runtime` |
+//! | `split` | a command in a cgroup it may write (a unit with `Delegate=yes`, a terminal scope of the user manager) | `<cgroup>/velarx-payload-<id>` (the cgroup of the command is split in two) | `<cgroup>/runtime` |
 //! | `disabled` | any (a command, the server in either manager) | none: no cgroup is made, no manager is asked, nothing of the cgroups is touched; the runtime is told (`--cgroup-manager disabled`) and its spec has no `linux.resources` and no `linux.cgroupsPath`; a resource limit, `--cgroup-parent` or another setting of a cgroup is an error (exit 125, `cgroup_settings`) | where it is started |
 //!
 //! The mode of a container that asks for none is `[containers] cgroups`
@@ -140,8 +140,8 @@ pub fn cgroup_mode_of(
 
 /// Why `--cgroups=split` is refused by a server with no delegated cgroup.
 const NO_SPLIT: &str = "--cgroups=split puts the container next to the engine in the cgroup it \
-     splits at its start, and the engine has no cgroup it owns (it needs Delegate=yes of its \
-     unit, or a manager that makes it a scope)";
+     splits at its start (every process of it moves to its runtime), and the engine has no \
+     cgroup it owns (it needs Delegate=yes of its unit, or a manager that makes it a scope)";
 
 /// Why a slice is refused as the `--cgroup-parent` of the cgroupfs manager
 /// (podman's words).
@@ -203,8 +203,9 @@ pub fn placement(
 pub const NO_CGROUP: &str = "with no API server the container has no cgroup of its own (no \
      systemd manager answers, or the command runs in a systemd unit, whose cgroup it shares): \
      its resource limits, --cgroup-parent and --cgroups=enabled need one; set the limits on \
-     the unit (MemoryMax=, CPUQuota=, TasksMax=), use --cgroups=split in a unit with \
-     Delegate=yes, or run the container through the API server";
+     the unit (MemoryMax=, CPUQuota=, TasksMax=), use --cgroups=split (it moves every \
+     process of the cgroup of the command to its runtime; the limits are kept only in a \
+     cgroup with Delegate=yes), or run the container through the API server";
 
 /// The scope of the monitor of a container, `velarx-monitor-<id>.scope`
 /// (without the suffix).
@@ -407,14 +408,15 @@ impl ContainerService {
                 // pod, not its cgroup, so the limits of the pod do not apply
                 // to it (podman's documented limitation).
                 match &self.supervision.split_cgroup {
-                    Some(parent) => Ok(Some(format!(
+                    Some(split) => Ok(Some(format!(
                         "{}/{}",
-                        parent.trim_end_matches('/'),
+                        split.path().trim_end_matches('/'),
                         payload_name(id)
                     ))),
                     None => Err(
-                        "the cgroup of the caller is not split (--cgroups=split needs \
-                                 a cgroup of its own that it may write: Delegate=yes)"
+                        "--cgroups=split splits the cgroup of the caller, which only `run` \
+                                 does (it moves the processes of the command when the container \
+                                 starts): `create` has no cgroup to split"
                             .into(),
                     ),
                 }
@@ -749,33 +751,89 @@ pub(crate) fn runtime_args_for(
     crate::container::args_for_runtime(runtime, &args)
 }
 
-/// Split the cgroup of this process for `--cgroups=split`: every process of
-/// it moves to `<cgroup>/runtime` (a cgroup that gives controllers to its
-/// children may have no process of its own), and the controllers are
-/// enabled for the children.  The cgroup that was split, relative to the
-/// root of the hierarchy (for `linux.cgroupsPath`).  A process already in
-/// the `runtime` of a split cgroup (a second command of the unit) splits
-/// nothing.
-pub fn split_own_cgroup() -> io::Result<String> {
-    split_cgroup(
-        Path::new(CGROUP_FS),
-        &velarx_base::cgroup::of_process(None)?,
+/// The cgroup of the caller that `--cgroups=split` splits, checked now and
+/// split later: every process of it moves to `<cgroup>/runtime` (a cgroup
+/// that gives controllers to its children may have no process of its own, as
+/// podman does), and the controllers are enabled for the children.  The
+/// check is made before anything is pulled or made ([`SplitCgroup::of_caller`]),
+/// the move once the container is ready to start ([`SplitCgroup::perform`]),
+/// so a command that fails earlier moves nothing.  Any cgroup the caller
+/// may write is split, a unit's or a terminal's scope; the limits of the
+/// containers are kept only where the manager of the services does not
+/// take the controllers away (a delegated cgroup: [`SplitCgroup::delegated`]).
+#[derive(Debug)]
+pub struct SplitCgroup {
+    root: PathBuf,
+    own: String,
+    /// The cgroup that is split, relative to the root of the hierarchy (for
+    /// `linux.cgroupsPath`).
+    path: String,
+    delegated: bool,
+    done: std::sync::OnceLock<Result<(), (io::ErrorKind, String)>>,
+}
+
+impl SplitCgroup {
+    /// The cgroup of this process, if the caller may split it.
+    pub fn of_caller() -> io::Result<Self> {
+        Self::at(
+            Path::new(CGROUP_FS),
+            &velarx_base::cgroup::of_process(None)?,
+        )
+    }
+
+    /// The cgroup `own` of the hierarchy at `root`.
+    fn at(root: &Path, own: &str) -> io::Result<Self> {
+        let path = split_dir(root, own)?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            own: own.to_string(),
+            delegated: is_delegated(root, &path),
+            path,
+            done: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The cgroup that is split, below which the containers go.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether the manager of the services delegated the cgroup (the
+    /// `user.delegate` or `trusted.delegate` mark of `Delegate=yes`): else it
+    /// takes the controllers of a cgroup away when its configuration is
+    /// reloaded, and the limits of the containers stop.
+    pub fn delegated(&self) -> bool {
+        self.delegated
+    }
+
+    /// Move the processes and enable the controllers (once: a second call
+    /// gives the answer of the first).
+    pub fn perform(&self) -> io::Result<()> {
+        self.done
+            .get_or_init(|| {
+                split_cgroup(&self.root, &self.own)
+                    .map(|_| ())
+                    .map_err(|e| (e.kind(), e.to_string()))
+            })
+            .clone()
+            .map_err(|(kind, m)| io::Error::new(kind, m))
+    }
+}
+
+/// The warning of `--cgroups=split` in a cgroup that is not delegated, for
+/// a split that was asked for (not the one of the configuration).
+pub fn split_warning(explicit: bool, delegated: bool) -> Option<&'static str> {
+    (explicit && !delegated).then_some(
+        "--cgroups=split: the cgroup is not delegated (Delegate=yes): the service manager \
+         may take its controllers away, and the limits of the container stop with them",
     )
 }
 
-/// How many times the processes are moved and the controllers enabled.
-const SPLIT_ATTEMPTS: u32 = 5;
-
-fn split_cgroup(root: &Path, own: &str) -> io::Result<String> {
-    split_cgroup_with(root, own, velarx_base::cgroup::enable_controllers)
-}
-
-/// [`split_cgroup`] with the enabling of the controllers (what
-/// `enable_controllers` does) given.
-fn split_cgroup_with<F>(root: &Path, own: &str, mut enable: F) -> io::Result<String>
-where
-    F: FnMut(&Path) -> io::Result<Vec<(&'static str, io::Result<()>)>>,
-{
+/// The cgroup that `own` splits (itself, or the parent of the `runtime` of
+/// one already split), if the caller may write what the split writes: the
+/// processes, and the controllers of the children.  The error is the one of
+/// the open.
+fn split_dir(root: &Path, own: &str) -> io::Result<String> {
     let own = own.trim_end_matches('/');
     let parent = match velarx_base::cgroup::split_parent(own) {
         Some(p)
@@ -791,6 +849,72 @@ where
     if parent.is_empty() || parent == "/" {
         return Err(io::Error::other("the root cgroup is not split"));
     }
+    let dir = root.join(parent.trim_start_matches('/'));
+    // (the child `runtime` is made in it)
+    rustix::fs::access(
+        &dir,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+    )
+    .map_err(|e| {
+        io::Error::new(
+            io::Error::from(e).kind(),
+            format!("cannot write the cgroup {parent}: {}", io::Error::from(e)),
+        )
+    })?;
+    for file in ["cgroup.procs", "cgroup.subtree_control"] {
+        // (opening for writing writes nothing)
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(file))
+            .map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("cannot write {file} of the cgroup {parent}: {e}"),
+                )
+            })?;
+    }
+    Ok(parent)
+}
+
+/// Whether the manager marked the cgroup `rel`, or one above it below the
+/// manager's own (`user@<uid>.service`, which has the mark for its whole
+/// tree), as delegated.
+fn is_delegated(root: &Path, rel: &str) -> bool {
+    let mut cur = rel.trim_end_matches('/');
+    while !cur.is_empty() {
+        let leaf = cur.rsplit('/').next().unwrap_or_default();
+        if leaf.starts_with("user@") && leaf.ends_with(".service") {
+            return false;
+        }
+        let dir = root.join(cur.trim_start_matches('/'));
+        for n in ["user.delegate", "trusted.delegate"] {
+            match xattr::get(&dir, n) {
+                Ok(Some(v)) if v.starts_with(b"1") => return true,
+                // (a file system with no such attributes, or no right to read
+                // them: unknown, which does not warn)
+                Err(_) => return true,
+                _ => {}
+            }
+        }
+        cur = cur.rsplit_once('/').map_or("", |(p, _)| p);
+    }
+    false
+}
+
+/// How many times the processes are moved and the controllers enabled.
+const SPLIT_ATTEMPTS: u32 = 5;
+
+fn split_cgroup(root: &Path, own: &str) -> io::Result<String> {
+    split_cgroup_with(root, own, velarx_base::cgroup::enable_controllers)
+}
+
+/// [`split_cgroup`] with the enabling of the controllers (what
+/// `enable_controllers` does) given.
+fn split_cgroup_with<F>(root: &Path, own: &str, mut enable: F) -> io::Result<String>
+where
+    F: FnMut(&Path) -> io::Result<Vec<(&'static str, io::Result<()>)>>,
+{
+    let parent = split_dir(root, own)?;
     let dir: PathBuf = root.join(parent.trim_start_matches('/'));
     let runtime = dir.join(velarx_base::cgroup::RUNTIME_LEAF);
     match std::fs::create_dir(&runtime) {
@@ -801,7 +925,9 @@ where
     // A process may fork into the cgroup after it was emptied, and then
     // the kernel refuses the controllers with EBUSY: move it and retry.
     for attempt in 1.. {
-        move_processes(&dir, &runtime)?;
+        let stuck = move_processes(&dir, &runtime, |pid| {
+            std::fs::write(runtime.join("cgroup.procs"), pid)
+        })?;
         let mut busy = None;
         for (c, r) in enable(&dir)? {
             match r {
@@ -815,7 +941,18 @@ where
         match busy {
             None => return Ok(parent),
             Some((c, e)) if attempt == SPLIT_ATTEMPTS => {
-                return Err(io::Error::new(e.kind(), format!("enable {c}: {e}")));
+                let why = if stuck.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (the processes {} could not be moved)", stuck.join(" "))
+                };
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "the cgroup {parent} still has processes after {SPLIT_ATTEMPTS} \
+                         moves to its runtime{why}: enable {c}: {e}"
+                    ),
+                ));
             }
             Some(_) => {}
         }
@@ -823,18 +960,28 @@ where
     unreachable!()
 }
 
-/// Move every process of the cgroup `dir` to its child `runtime`.
-fn move_processes(dir: &Path, runtime: &Path) -> io::Result<()> {
+/// Move every process of the cgroup `dir` to its child `runtime` with
+/// `mv`; one that cannot be moved is skipped, as podman does (the kernel
+/// refuses a kernel thread, and a process that went meanwhile is gone), and
+/// returned: what stays blocks the controllers.
+fn move_processes<M>(dir: &Path, runtime: &Path, mut mv: M) -> io::Result<Vec<String>>
+where
+    M: FnMut(&str) -> io::Result<()>,
+{
     let procs = std::fs::read_to_string(dir.join("cgroup.procs"))?;
+    let mut stuck = Vec::new();
     for pid in procs.split_whitespace() {
-        match std::fs::write(runtime.join("cgroup.procs"), pid) {
+        match mv(pid) {
             Ok(()) => {}
             // Gone meanwhile.
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
-            Err(e) => return Err(io::Error::new(e.kind(), format!("move {pid}: {e}"))),
+            Err(e) => {
+                tracing::debug!("Cannot move {pid} to {}: {e}", runtime.display());
+                stuck.push(pid.to_string());
+            }
         }
     }
-    Ok(())
+    Ok(stuck)
 }
 
 #[cfg(test)]
@@ -1225,6 +1372,91 @@ mod tests {
         assert!(split_cgroup(root.path(), "/").is_err());
     }
 
+    #[test]
+    fn a_cgroup_that_cannot_be_written_is_refused_with_the_error() {
+        // A hierarchy with no such cgroup, whatever the user: the error of
+        // the open is the one given, not a permission error.
+        let root = tempfile::tempdir().unwrap();
+        let e = SplitCgroup::at(root.path(), "/session-3.scope").unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(
+            e.to_string()
+                .contains("cannot write the cgroup /session-3.scope"),
+            "{e}"
+        );
+        // The controllers are probed too: a directory in place of the file
+        // fails for every user.
+        let (root, unit) = fake_unit();
+        std::fs::remove_file(unit.join("cgroup.subtree_control")).unwrap();
+        std::fs::create_dir(unit.join("cgroup.subtree_control")).unwrap();
+        let e = SplitCgroup::at(root.path(), "/web.service").unwrap_err();
+        assert!(e.to_string().contains("cgroup.subtree_control"), "{e}");
+        assert!(SplitCgroup::at(root.path(), "/").is_err());
+    }
+
+    #[test]
+    fn a_split_is_checked_first_and_moves_nothing_until_it_is_performed() {
+        let (root, unit) = fake_unit();
+        std::fs::write(unit.join("cgroup.procs"), "17").unwrap();
+        let split = SplitCgroup::at(root.path(), "/web.service/runtime").unwrap();
+        assert_eq!(split.path(), "/web.service");
+        // the check created nothing and moved nothing
+        assert!(!unit.join("runtime").exists());
+        assert_eq!(
+            std::fs::read_to_string(unit.join("cgroup.procs")).unwrap(),
+            "17"
+        );
+        // a refused one (nothing to write) is refused before the move
+        assert!(SplitCgroup::at(root.path(), "/other.service").is_err());
+        assert!(!root.path().join("other.service").exists());
+    }
+
+    #[test]
+    fn the_mark_of_a_delegated_cgroup_is_found_below_the_manager_only() {
+        let root = tempfile::tempdir().unwrap();
+        let mgr = root.path().join("user@1.service");
+        let unit = mgr.join("app.slice/x.service/runtime");
+        std::fs::create_dir_all(&unit).unwrap();
+        let rel = "/user@1.service/app.slice/x.service/runtime";
+        // the manager has the mark for its whole tree: not a delegation
+        if xattr::set(&mgr, "user.delegate", b"1").is_err() {
+            return;
+        }
+        assert!(!is_delegated(root.path(), rel));
+        xattr::set(mgr.join("app.slice/x.service"), "user.delegate", b"1").unwrap();
+        assert!(is_delegated(root.path(), rel));
+        xattr::remove(mgr.join("app.slice/x.service"), "user.delegate").unwrap();
+        assert!(!is_delegated(root.path(), rel));
+    }
+
+    #[test]
+    fn only_an_asked_split_in_a_cgroup_that_is_not_delegated_warns() {
+        assert!(split_warning(true, false).is_some());
+        assert!(split_warning(true, true).is_none());
+        assert!(split_warning(false, false).is_none());
+        assert!(split_warning(false, true).is_none());
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_moved_is_skipped() {
+        let (root, unit) = fake_unit();
+        std::fs::write(unit.join("cgroup.procs"), "1 2 3 4").unwrap();
+        let mut moved = Vec::new();
+        let stuck = move_processes(&unit, &unit.join("runtime"), |pid| match pid {
+            "2" => Err(io::Error::from_raw_os_error(libc::EINVAL)),
+            "3" => Err(io::Error::from_raw_os_error(libc::ESRCH)),
+            _ => {
+                moved.push(pid.to_string());
+                Ok(())
+            }
+        })
+        .unwrap();
+        // the rest is moved; only the one that stays is reported
+        assert_eq!(moved, ["1", "4"]);
+        assert_eq!(stuck, ["2"]);
+        drop(root);
+    }
+
     /// A fake hierarchy with a unit, whose `cgroup.procs` the fake kernel
     /// and the test read and write.
     fn fake_unit() -> (tempfile::TempDir, PathBuf) {
@@ -1232,6 +1464,7 @@ mod tests {
         let unit = root.path().join("web.service");
         std::fs::create_dir_all(&unit).unwrap();
         std::fs::write(unit.join("cgroup.procs"), "").unwrap();
+        std::fs::write(unit.join("cgroup.subtree_control"), "").unwrap();
         (root, unit)
     }
 

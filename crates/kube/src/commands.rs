@@ -301,6 +301,9 @@ pub struct PlayReport {
 pub struct PlayedPod {
     pub id: String,
     pub containers: Vec<String>,
+    /// How each of the containers notifies the unit
+    /// (`io.containers.sdnotify`), as `containers`
+    pub sdnotify: Vec<Option<String>>,
 }
 
 /// What a down removed.
@@ -504,6 +507,15 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
                 .map_err(|e| Error::new(format!("the files of the volume {}: {e}", v.name)))?;
         }
     }
+    // the network of the pods that named none, as podman's play: made when
+    // it is not there, left by `kube down`
+    if plan
+        .pods
+        .iter()
+        .any(|p| p.spec["Networks"].get(play::DEFAULT_KUBE_NETWORK).is_some())
+    {
+        engine.network_ensure(play::DEFAULT_KUBE_NETWORK).await?;
+    }
     for p in &plan.pods {
         // (the digests of the images in the YAML are typed at the play, as
         // those of a `run`)
@@ -545,6 +557,7 @@ pub async fn play(engine: &Engine, prepared: &Prepared, access: &Resolved) -> Re
             Ok(containers) => report.pods.push(PlayedPod {
                 id: pod_id,
                 containers,
+                sdnotify: p.containers.iter().map(|c| c.sdnotify.clone()).collect(),
             }),
             Err(e) => {
                 // what this play made of the pod goes

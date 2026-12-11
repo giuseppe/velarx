@@ -77,10 +77,12 @@ mod tests {
                 PlayedPod {
                     id: "p1".into(),
                     containers: vec!["c1".into(), "c2".into()],
+                    ..Default::default()
                 },
                 PlayedPod {
                     id: "p2".into(),
                     containers: vec![],
+                    ..Default::default()
                 },
             ],
             volumes: vec!["v".into()],

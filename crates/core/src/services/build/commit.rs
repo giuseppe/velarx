@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// What the images of the stage give the final image: the annotations of the
+/// manifest, and the fields of the configuration.
+type FinalManifest = (
+    std::collections::BTreeMap<String, String>,
+    Vec<(String, Value)>,
+);
+
 impl<'a> Build<'a> {
     /// The identity label wins over a LABEL of the Containerfile and over
     /// `--label` (as buildah's): those keep its value.
@@ -51,14 +58,7 @@ impl<'a> Build<'a> {
     /// What the images of the stage of the built image have: the
     /// annotations of their manifest, the time left empty, and the fields
     /// `--os-version` and `--os-feature` of their configuration.
-    #[allow(clippy::type_complexity)]
-    pub(super) fn final_manifest(
-        &self,
-        st: &StageState,
-    ) -> Option<(
-        std::collections::BTreeMap<String, String>,
-        Vec<(String, Value)>,
-    )> {
+    pub(super) fn final_manifest(&self, st: &StageState) -> Option<FinalManifest> {
         if st.index != self.target {
             return None;
         }

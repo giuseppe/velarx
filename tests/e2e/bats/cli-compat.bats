@@ -88,7 +88,8 @@ teardown () {
     sh_ container rm pn > /dev/null
     sh_ volume create --label prune=yes pv1 > /dev/null
     sh_ volume create pv2 > /dev/null
-    check "volume prune --filter" "pv1" "$(sh_ volume prune -f --filter label=prune=yes 2>&1)"
+    check "volume prune --filter keeps named volumes" "" "$(sh_ volume prune -f --filter label=prune=yes 2>&1)"
+    check "volume prune -a --filter" "pv1" "$(sh_ volume prune -a -f --filter label=prune=yes 2>&1)"
     check "the other volume stays" "pv2" "$(sh_ volume ls -q | grep -x pv2)"
     sh_ volume rm pv2 > /dev/null
     sh_ network create --label prune=yes pnet1 > /dev/null
@@ -367,6 +368,21 @@ far" "$out"
     out=$(sh_ container runlabel run "$IMAGE" 2>&1)
     check "exit status" 125 $?
     check_match "the refusal" "^Error: podman's command .container runlabel. is not supported by velarx" "$out"
+}
+
+@test "volume rename" {
+    sh_ volume create rnold > /dev/null
+    sh_ volume create rntaken > /dev/null
+    check "volume rename prints nothing, as podman" "" "$(sh_ volume rename rnold rnnew 2>&1)"
+    sh_ volume exists rnnew
+    check "the new name is there" 0 $?
+    sh_ volume exists rnold
+    check "the old name is gone" 1 $?
+    sh_ volume rename rnnew rntaken > /dev/null 2>&1
+    check "a taken name is refused" 125 $?
+    sh_ volume rename nosuchvol other > /dev/null 2>&1
+    check "a missing volume is refused" 125 $?
+    sh_ volume rm rnnew rntaken > /dev/null
 }
 
 @test "volume reload: nothing to do without volume plugins" {
@@ -1156,4 +1172,18 @@ hello gz
     printf 'FROM nonexistentxyzq\n' > "$WORKDIR/Containerfile.short"
     out=$(sh_ image build -q -f "$WORKDIR/Containerfile.short" "$WORKDIR" 2>&1)
     check_match "and by build" 'short-name "nonexistentxyzq" did not resolve to an alias' "$out"
+}
+
+@test "podman's hidden play kube and generate kube are kube play and kube generate" {
+    sh_ container create --name hk --network none "$IMAGE" true > /dev/null
+    out=$(sh_ generate kube hk 2>&1)
+    check "generate kube" 0 $?
+    check_match "writes the YAML of the container" "kind: Pod" "$out"
+    printf '%s\n' "$out" > "$WORKDIR/hk.yaml"
+    sh_ container rm hk > /dev/null
+    out=$(sh_ play kube "$WORKDIR/hk.yaml" 2>&1)
+    check "play kube" 0 $?
+    sh_ kube down "$WORKDIR/hk.yaml" > /dev/null 2>&1
+    out=$(sh_ generate systemd hk 2>&1)
+    check "generate systemd stays refused" 125 $?
 }

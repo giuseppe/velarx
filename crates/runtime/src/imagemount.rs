@@ -330,14 +330,24 @@ pub fn mtab_link(root: std::os::fd::BorrowedFd<'_>) -> rustix::io::Result<()> {
 pub struct RootOverlay<'a> {
     pub lowers: &'a [Layer<'a>],
     pub datas: &'a [Layer<'a>],
-    pub upper: &'a Path,
-    pub work: &'a Path,
+    pub dirs: Dirs<'a>,
     pub verity: Option<&'a str>,
     pub userxattr: bool,
     pub volatile: bool,
     pub stubs: Stubs,
     /// The SELinux context of every file of the overlay.
     pub label: Option<&'a str>,
+}
+
+/// The upper and the work directory of a [`RootOverlay`].
+pub enum Dirs<'a> {
+    /// The directories at these paths, made if they are not there.
+    Paths { upper: &'a Path, work: &'a Path },
+    /// The directories `upper` and `work` of a directory somebody else
+    /// owns, made if they are not there: they are looked up beneath the
+    /// descriptor (no link is followed and none is a mount point), never by
+    /// a path.
+    Beneath(BorrowedFd<'a>),
 }
 
 /// A directory of an overlay: the directory `sub` of the detached mount
@@ -370,7 +380,7 @@ pub fn clone_fd(dir: BorrowedFd<'_>) -> io::Result<OwnedFd> {
             | OpenTreeFlags::OPEN_TREE_CLOEXEC
             | OpenTreeFlags::AT_EMPTY_PATH,
     )
-    .map_err(|e| io_err(format!("open_tree failed: {e}")))
+    .map_err(|e| failed("open_tree", e))
 }
 
 /// `clone_fd` of the directory `path`.
@@ -409,6 +419,9 @@ pub(crate) enum Writable {
     /// made if it is not there and looked up in the namespace of the stack
     /// as if that was the root of the file system.
     InRoot(PathBuf, String),
+    /// The directory `name` of the mount of the stack that is called
+    /// `mount`, which is there already: looked up beneath it.
+    Beneath { mount: String, name: &'static str },
 }
 
 impl<'a> Stack<'a> {
@@ -449,6 +462,22 @@ impl<'a> Stack<'a> {
         self.writable = Some((Writable::Path(upper.into()), Writable::Path(work.into())));
     }
 
+    /// The upper and the work directory of the overlay are the directories
+    /// `upper` and `work` of `dir`, which is attached with the layers.
+    pub(crate) fn writable_beneath(&mut self, dir: &Layer<'a>) {
+        let mount = self.layer(dir);
+        self.writable = Some((
+            Writable::Beneath {
+                mount: mount.clone(),
+                name: "upper",
+            },
+            Writable::Beneath {
+                mount,
+                name: "work",
+            },
+        ));
+    }
+
     /// [`Stack::writable`] for directories that may be inside a volume.
     pub(crate) fn writable_dirs(&mut self, upper: Writable, work: Writable) {
         self.writable = Some((upper, work));
@@ -487,6 +516,45 @@ impl<'a> Stack<'a> {
                 )
                 .map_err(|e| io_err(format!("open {} failed: {e}", dir.display())))
             };
+            // (what is attached below must not reach the namespace it was
+            // copied from)
+            mount_change(
+                "/",
+                MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+            )
+            .map_err(|e| fail("mount_change", e))?;
+            // a file system of directories to hold the mounts, over the root
+            let tmpfs = fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC)
+                .map_err(|e| fail("fsopen(tmpfs)", e))?;
+            fsconfig_create(tmpfs.as_fd()).map_err(|e| fail("fsconfig_create(tmpfs)", e))?;
+            let top = fsmount(
+                tmpfs.as_fd(),
+                FsMountFlags::FSMOUNT_CLOEXEC,
+                MountAttrFlags::MOUNT_ATTR_NODEV
+                    | MountAttrFlags::MOUNT_ATTR_NOSUID
+                    | MountAttrFlags::MOUNT_ATTR_NOEXEC,
+            )
+            .map_err(|e| fail("fsmount(tmpfs)", e))?;
+            let attach = |mount: BorrowedFd<'_>, at: &str| {
+                move_mount(
+                    mount,
+                    "",
+                    rustix::fs::CWD,
+                    at,
+                    MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
+                )
+                .map_err(|e| fail(&format!("move_mount({at})"), e))
+            };
+            attach(top.as_fd(), "/")?;
+            // (a lookup of `/` stays on the mount that was covered, the root
+            // of the thread, so `/proc` is still where it was: the
+            // descriptor of the new one is the way in)
+            rustix::process::fchdir(&top).map_err(|e| fail("fchdir", e))?;
+            for (mount, name) in &self.mounts {
+                rustix::fs::mkdir(name.as_str(), rustix::fs::Mode::from_raw_mode(0o755))
+                    .map_err(|e| fail(&format!("mkdir({name})"), e))?;
+                attach(*mount, name)?;
+            }
             let writable = match &self.writable {
                 Some((upper, work)) => {
                     let mut dirs = Vec::new();
@@ -497,6 +565,25 @@ impl<'a> Stack<'a> {
                                 Writable::Path(p) => open(p)?,
                                 Writable::InRoot(root, rel) => {
                                     velarx_base::volroot::make_dir_in_root(root, rel)?
+                                }
+                                Writable::Beneath { mount, name } => {
+                                    let dir = rustix::fs::openat(
+                                        &top,
+                                        mount.as_str(),
+                                        rustix::fs::OFlags::PATH
+                                            | rustix::fs::OFlags::DIRECTORY
+                                            | rustix::fs::OFlags::NOFOLLOW
+                                            | rustix::fs::OFlags::CLOEXEC,
+                                        rustix::fs::Mode::empty(),
+                                    )
+                                    .map_err(|e| io_err(format!("open {mount} failed: {e}")))?;
+                                    velarx_sys::fs::open_beneath_with(
+                                        dir.as_fd(),
+                                        Path::new(name),
+                                        velarx_sys::fs::Beneath::DirectoryPath,
+                                        rustix::fs::ResolveFlags::NO_XDEV,
+                                    )
+                                    .map_err(|e| io_err(format!("{name}: {e}")))?
                                 }
                             },
                         ));
@@ -536,45 +623,6 @@ impl<'a> Stack<'a> {
                         "the upperdir and the workdir of an overlay must be on the same mount",
                     ));
                 }
-            }
-            // (what is attached below must not reach the namespace it was
-            // copied from)
-            mount_change(
-                "/",
-                MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
-            )
-            .map_err(|e| fail("mount_change", e))?;
-            // a file system of directories to hold the mounts, over the root
-            let tmpfs = fsopen("tmpfs", FsOpenFlags::FSOPEN_CLOEXEC)
-                .map_err(|e| fail("fsopen(tmpfs)", e))?;
-            fsconfig_create(tmpfs.as_fd()).map_err(|e| fail("fsconfig_create(tmpfs)", e))?;
-            let top = fsmount(
-                tmpfs.as_fd(),
-                FsMountFlags::FSMOUNT_CLOEXEC,
-                MountAttrFlags::MOUNT_ATTR_NODEV
-                    | MountAttrFlags::MOUNT_ATTR_NOSUID
-                    | MountAttrFlags::MOUNT_ATTR_NOEXEC,
-            )
-            .map_err(|e| fail("fsmount(tmpfs)", e))?;
-            let attach = |mount: BorrowedFd<'_>, at: &str| {
-                move_mount(
-                    mount,
-                    "",
-                    rustix::fs::CWD,
-                    at,
-                    MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH,
-                )
-                .map_err(|e| fail(&format!("move_mount({at})"), e))
-            };
-            attach(top.as_fd(), "/")?;
-            // (a lookup of `/` stays on the mount that was covered, the root
-            // of the thread, so `/proc` is still where it was: the
-            // descriptor of the new one is the way in)
-            rustix::process::fchdir(&top).map_err(|e| fail("fchdir", e))?;
-            for (mount, name) in &self.mounts {
-                rustix::fs::mkdir(name.as_str(), rustix::fs::Mode::from_raw_mode(0o755))
-                    .map_err(|e| fail(&format!("mkdir({name})"), e))?;
-                attach(*mount, name)?;
             }
             Ok(writable)
         };
@@ -616,20 +664,43 @@ pub fn writable_overlay(o: &RootOverlay<'_>) -> io::Result<OwnedFd> {
         fsconfig_create, fsconfig_set_flag, fsconfig_set_string, fsmount, fsopen, FsMountFlags,
         FsOpenFlags, MountAttrFlags,
     };
-    std::fs::create_dir_all(o.upper)?;
-    std::fs::create_dir_all(o.work)?;
-    // The kernel marks the work directory of a volatile overlay and
-    // refuses to mount it again, after a clean unmount as well: the mark
-    // goes before each mount, as containers/storage removes it.
-    match velarx_base::tree::remove_dir_all(o.work.join("work/incompat/volatile")) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
+    // (the mount of the directory that holds them, for `Dirs::Beneath`)
+    let mut holder = None;
+    match &o.dirs {
+        Dirs::Paths { upper, work } => {
+            std::fs::create_dir_all(upper)?;
+            std::fs::create_dir_all(work)?;
+            // The kernel marks the work directory of a volatile overlay and
+            // refuses to mount it again, after a clean unmount as well: the
+            // mark goes before each mount, as containers/storage removes it.
+            match velarx_base::tree::remove_dir_all(work.join("work/incompat/volatile")) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Dirs::Beneath(dir) => {
+            velarx_sys::fs::make_dir_beneath(*dir, "upper")?;
+            velarx_sys::fs::make_dir_beneath(*dir, "work")?;
+            // (a mount of another mount namespace is no mount to clone)
+            holder = Some(clone_fd(*dir).map_err(|e| match errno(&e) {
+                Some(rustix::io::Errno::INVAL) => {
+                    io_err(
+                        "the writable directory is not in the engine's mount namespace (or has submounts the engine cannot clone)",
+                    )
+                }
+                _ => e,
+            })?);
+        }
     }
     let mut stack = Stack::default();
     // The layers one by one, the top one first; the data-only layers
     // last.
     let layers = stack.layers(o.lowers, o.datas);
-    stack.writable(o.upper, o.work);
+    match (&o.dirs, &holder) {
+        (Dirs::Paths { upper, work }, _) => stack.writable(upper, work),
+        (Dirs::Beneath(_), Some(holder)) => stack.writable_beneath(&Layer::root(holder.as_fd())),
+        (Dirs::Beneath(_), None) => unreachable!("the holder is made with the directories"),
+    }
     stack.run(|writable| {
         let fail = |what: &str, e: rustix::io::Errno| io_err(format!("{what} failed: {e}"));
         let fs_fd = fsopen("overlay", FsOpenFlags::FSOPEN_CLOEXEC)
@@ -702,8 +773,10 @@ mod tests {
                 writable_overlay(&RootOverlay {
                     lowers: &layers(&lowers),
                     datas: &layers(&datas),
-                    upper: Path::new(&upper),
-                    work: Path::new(&work),
+                    dirs: Dirs::Paths {
+                        upper: Path::new(&upper),
+                        work: Path::new(&work),
+                    },
                     verity: None,
                     userxattr: true,
                     volatile: false,
@@ -757,8 +830,10 @@ mod tests {
                 let m = writable_overlay(&RootOverlay {
                     lowers: &layers(&lowers),
                     datas: &[],
-                    upper: &upper,
-                    work: &work,
+                    dirs: Dirs::Paths {
+                        upper: &upper,
+                        work: &work,
+                    },
                     verity: None,
                     userxattr: true,
                     volatile: false,
@@ -775,6 +850,61 @@ mod tests {
                 .unwrap();
                 assert!(upper.join("new").exists(), "{}", upper.display());
             }
+        });
+    }
+
+    /// The upper and work directories that a descriptor holds are made in
+    /// it and the overlay writes into them; a link in the place of one, to
+    /// a directory outside or inside, is refused and nothing is written
+    /// there.
+    #[test]
+    fn the_directories_beneath_a_descriptor_hold_the_writable_layer() {
+        velarx_base::testing::in_child(|| {
+            if !velarx_base::testing::private_namespace() {
+                return;
+            }
+            let d = tempfile::tempdir().unwrap();
+            let image = d.path().join("image");
+            std::fs::create_dir(&image).unwrap();
+            std::fs::write(image.join("in-image"), b"x").unwrap();
+            let holder = d.path().join("holder");
+            std::fs::create_dir(&holder).unwrap();
+            let held = std::fs::File::open(&holder).unwrap();
+            let mount = || {
+                let lowers = mounts(&[image.to_string_lossy().into_owned()]);
+                writable_overlay(&RootOverlay {
+                    lowers: &layers(&lowers),
+                    datas: &[],
+                    dirs: Dirs::Beneath(held.as_fd()),
+                    verity: None,
+                    userxattr: true,
+                    volatile: false,
+                    stubs: Stubs::Every,
+                    label: None,
+                })
+            };
+            let m = mount().unwrap();
+            assert!(holder.join("upper").is_dir() && holder.join("work").is_dir());
+            rustix::fs::openat(
+                &m,
+                "new",
+                rustix::fs::OFlags::CREATE | rustix::fs::OFlags::WRONLY,
+                rustix::fs::Mode::from_raw_mode(0o644),
+            )
+            .unwrap();
+            assert!(holder.join("upper/new").exists());
+            // (the same directory again: what was written is seen)
+            let m = mount().unwrap();
+            assert!(rustix::fs::statat(&m, "new", rustix::fs::AtFlags::empty()).is_ok());
+            assert!(rustix::fs::statat(&m, "in-image", rustix::fs::AtFlags::empty()).is_ok());
+            drop(m);
+            // a link in place of the upper directory
+            let outside = d.path().join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::remove_dir_all(holder.join("upper")).unwrap();
+            std::os::unix::fs::symlink(&outside, holder.join("upper")).unwrap();
+            assert!(mount().is_err());
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         });
     }
 
@@ -803,8 +933,10 @@ mod tests {
             writable_overlay(&RootOverlay {
                 lowers: &lowers,
                 datas: &datas,
-                upper: &d.path().join("upper"),
-                work: &d.path().join("work"),
+                dirs: Dirs::Paths {
+                    upper: &d.path().join("upper"),
+                    work: &d.path().join("work"),
+                },
                 verity: None,
                 userxattr: true,
                 volatile: false,

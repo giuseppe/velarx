@@ -205,6 +205,12 @@ pub enum ManifestCommands {
         /// Write the digest of the pushed list to this file
         #[arg(long)]
         digestfile: Option<std::path::PathBuf>,
+        /// How many times a failed push is tried again (default 3)
+        #[arg(long, value_name = "N")]
+        retry: Option<u32>,
+        /// The time between the tries of --retry (default: 1s)
+        #[arg(long, value_name = "DURATION")]
+        retry_delay: Option<String>,
         /// Print nothing
         #[arg(long, short)]
         quiet: bool,
@@ -431,6 +437,8 @@ pub fn run(cmd: ManifestCommands, client: &EngineClient, access: &AccessFn) -> a
             signing,
             sinks,
             digestfile,
+            retry,
+            retry_delay,
             quiet,
             rm,
             tls_verify,
@@ -439,6 +447,8 @@ pub fn run(cmd: ManifestCommands, client: &EngineClient, access: &AccessFn) -> a
             destination,
         } => {
             let sign = signing.spec("manifest push")?;
+            let retry = crate::client::policy::retry_of(retry, retry_delay.as_deref())
+                .map_err(anyhow::Error::msg)?;
             let destination = destination
                 .map(|d| match ImageLocation::external(&d)? {
                     // (a scheme of `[[transports]]`: its pusher takes it as written)
@@ -459,6 +469,7 @@ pub fn run(cmd: ManifestCommands, client: &EngineClient, access: &AccessFn) -> a
                 format,
                 sign,
                 sinks,
+                retry,
                 tls_verify,
                 access: access(client, &a, &dest, true)?,
                 ..Default::default()

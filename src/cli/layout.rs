@@ -519,6 +519,9 @@ pub(super) const PODMAN_PATHS: &[(&str, &str, &[&str])] = &[
     ("buildx", "prune", &["image", "prune"]),
     ("builder", "build", &["image", "build"]),
     ("builder", "prune", &["image", "prune"]),
+    // (hidden and deprecated in podman)
+    ("play", "kube", &["kube", "play"]),
+    ("generate", "kube", &["kube", "generate"]),
 ];
 
 /// podman's commands that do not apply to velarx: refused with why, and
@@ -841,6 +844,14 @@ mod podman_layout_tests {
         assert_eq!(
             layout(&["velarx", "history", "i"]).unwrap(),
             ["velarx", "image", "history", "i"]
+        );
+        assert_eq!(
+            layout(&["velarx", "play", "kube", "--down", "f.yaml"]).unwrap(),
+            ["velarx", "kube", "play", "--down", "f.yaml"]
+        );
+        assert_eq!(
+            layout(&["velarx", "generate", "kube", "-s", "c"]).unwrap(),
+            ["velarx", "kube", "generate", "-s", "c"]
         );
         let e = layout(&["velarx", "machine", "init"]).unwrap_err();
         assert!(e.contains("`machine` is not supported"), "{e}");

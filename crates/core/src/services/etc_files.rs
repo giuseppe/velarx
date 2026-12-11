@@ -179,6 +179,59 @@ pub fn parse_extra_host(entry: &str) -> Result<(Vec<String>, String), String> {
 /// host.containers.internal.
 pub const HOST_GATEWAY: &str = "host-gateway";
 
+/// CONTENT (a resolv.conf) with `nameserver SERVER` in front of the other
+/// servers, as podman's `resolvconf.Add`; None when it is there.
+pub fn resolv_add_server(content: &str, server: &str) -> Option<String> {
+    if resolv_servers(content).iter().any(|s| s == server) {
+        return None;
+    }
+    let mut out = String::with_capacity(content.len() + server.len() + 12);
+    let mut done = false;
+    for line in content.split_inclusive('\n') {
+        let first = line
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next();
+        if !done && first == Some("nameserver") {
+            out.push_str(&format!("nameserver {server}\n"));
+            done = true;
+        }
+        out.push_str(line);
+    }
+    if !done {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("nameserver {server}\n"));
+    }
+    Some(out)
+}
+
+/// CONTENT (a resolv.conf) without the lines `nameserver SERVER`, as
+/// podman's `resolvconf.Remove`; None when there are none.
+pub fn resolv_remove_server(content: &str, server: &str) -> Option<String> {
+    let mut changed = false;
+    let out: String = content
+        .split_inclusive('\n')
+        .filter(|line| {
+            let words: Vec<&str> = line
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect();
+            let hit = matches!(words.as_slice(), ["nameserver", s] if velarx_base::etchosts::same_address(s, server));
+            changed |= hit;
+            !hit
+        })
+        .collect();
+    changed.then_some(out)
+}
+
+pub use velarx_base::etchosts::{hosts_add_if_exists, hosts_remove_address};
+
 /// Hosts file generator, in podman's order: the entries the user gives
 /// (`--add-host`, then the base file), then the generated ones for the
 /// names that are not there yet.
@@ -335,6 +388,27 @@ mod tests {
         let lo = lo.generate_hosts();
         assert_eq!(HostsConfig::with_new_address(&lo, "web", "10.0.0.7"), None);
         assert_eq!(HostsConfig::with_new_address("", "web", "10.0.0.7"), None);
+    }
+
+    #[test]
+    fn a_network_server_joined_and_left_in_resolv_conf() {
+        let base = "search dns.podman\nnameserver 10.0.0.1\noptions edns0\n";
+        let added = resolv_add_server(base, "10.1.0.1").unwrap();
+        assert_eq!(
+            added,
+            "search dns.podman\nnameserver 10.1.0.1\nnameserver 10.0.0.1\noptions edns0\n"
+        );
+        assert_eq!(resolv_add_server(&added, "10.1.0.1"), None);
+        assert_eq!(resolv_remove_server(&added, "10.1.0.1").unwrap(), base);
+        assert_eq!(resolv_remove_server(base, "10.1.0.1"), None);
+        assert_eq!(
+            resolv_add_server("search a\n", "10.1.0.1").unwrap(),
+            "search a\nnameserver 10.1.0.1\n"
+        );
+        assert_eq!(
+            resolv_add_server("", "10.1.0.1").unwrap(),
+            "nameserver 10.1.0.1\n"
+        );
     }
 
     #[test]

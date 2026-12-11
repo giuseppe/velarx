@@ -488,8 +488,12 @@ print(s.recv(4096).decode().strip())' 2>&1)
 from-hot1" "$out"
     out=$(run_ctr --network hotnet "$IMG" sh -c 'echo | nc -w 2 hotalias 80')
     check "DNS of a connected container" "from-b2" "$out"
+    check "/etc/hosts has the new address" "1" "$(sh_ container exec b2 grep -c '^10.213.8.40[[:space:]]' /etc/hosts)"
+    check "resolv.conf has the DNS server of the network" "1" "$(sh_ container exec b2 grep -c '^nameserver 10.213.8.1$' /etc/resolv.conf)"
     sh_ network disconnect hotnet b2 > /dev/null
     check "network disconnect of a running container" 0 $?
+    check "/etc/hosts lost the address" "0" "$(sh_ container exec b2 grep -c '^10.213.8.40[[:space:]]' /etc/hosts)"
+    check "resolv.conf lost the DNS server" "0" "$(sh_ container exec b2 grep -c '^nameserver 10.213.8.1$' /etc/resolv.conf)"
     sh_ network disconnect brnet b2 > /dev/null 2>&1
     check_match "the network of the published ports stays while it runs" "[1-9]" "$?"
     out=$(sh_ container exec b2 sh -c 'test -e /sys/class/net/eth1 && echo present || echo gone')
@@ -596,6 +600,21 @@ from-hot1" "$out"
     check_match "network rm of a used network fails" "[1-9]" "$?"
     sh_ network rm -t 0 -f brnet > /dev/null
     check "network rm -f" 0 $?
+}
+
+@test "network rm -i: a missing network is no error, a used one still is" {
+    out=$(sh_ network rm nonet 2>&1)
+    check "network rm of a missing network" 1 $?
+    out=$(sh_ network rm -i nonet 2>&1)
+    check "network rm -i of a missing network" 0 $?
+    check "network rm -i says nothing" "" "$out"
+    sh_ network create --subnet 10.213.12.0/24 rminet > /dev/null
+    sh_ container run -d --name rmiuser --network rminet "$IMG" sleep 300 > /dev/null
+    sh_ network rm -i rminet > /dev/null 2>&1
+    check_match "network rm -i of a used network fails" "[1-9]" "$?"
+    sh_ network rm -t 0 -f rminet > /dev/null
+    check "network rm -i -f" 0 $?
+    sh_ container rm -t 0 -f rmiuser > /dev/null 2>&1
 }
 
 @test "DNS servers of a network, update" {

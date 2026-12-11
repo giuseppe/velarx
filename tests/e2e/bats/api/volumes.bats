@@ -102,19 +102,51 @@ setup () { api_setup; }
 @test "volume prune" {
     pm volume prune -f > /dev/null
     check "volume prune" 0 $?
+    pm volume prune -a -f > /dev/null
     out=$(pm volume ls -q | wc -l)
-    check "volume prune removes the unused volumes" 0 "$out"
+    check "volume prune -a removes the unused volumes" 0 "$out"
+    # without `all` the named volumes stay, with it (the Docker filter of
+    # `volume prune -a`) they go
     pm volume create prunevol > /dev/null
-    out=$(api -X POST http://d/v1.41/volumes/prune | jq -r '.VolumesDeleted[0]')
-    check "compat volume prune" "prunevol" "$out"
+    out=$(api -X POST http://d/v1.41/volumes/prune | jq -c '.VolumesDeleted')
+    check "compat volume prune keeps a named volume" "[]" "$out"
+    out=$(api -X POST 'http://d/v1.41/volumes/prune?filters=%7B%22all%22%3A%5B%22true%22%5D%7D' | jq -r '.VolumesDeleted[0]')
+    check "compat volume prune with all=true" "prunevol" "$out"
     # the bytes the volumes had are reported, by both APIs (libpod's per
     # volume, Docker's in all)
     pm volume create sizedvol > /dev/null
     head -c 1048576 /dev/zero > "$(pm volume inspect sizedvol --format '{{.Mountpoint}}')/f"
-    out=$(api -X POST "http://d/v5.0.0/libpod/volumes/prune?dryrun=true" | jq -r '.[0].Id + " " + (.[0].Size >= 1048576 | tostring)')
+    out=$(api -X POST "http://d/v5.0.0/libpod/volumes/prune?dryrun=true" | jq -c '.')
+    check "a dry run of the libpod prune leaves out a named volume" "[]" "$out"
+    out=$(api -X POST "http://d/v5.0.0/libpod/volumes/prune?dryrun=true&filters=%7B%22all%22%3A%5B%22true%22%5D%7D" | jq -r '.[0].Id + " " + (.[0].Size >= 1048576 | tostring)')
     check "a dry run of the libpod prune says what the volume has" "sizedvol true" "$out"
-    out=$(api -X POST http://d/v1.41/volumes/prune | jq -r '.VolumesDeleted[0] + " " + (.SpaceReclaimed >= 1048576 | tostring)')
+    out=$(api -X POST 'http://d/v1.41/volumes/prune?filters=%7B%22all%22%3A%5B%22true%22%5D%7D' | jq -r '.VolumesDeleted[0] + " " + (.SpaceReclaimed >= 1048576 | tostring)')
     check "the compat volume prune reclaims what the volume had" "sizedvol true" "$out"
+}
+
+@test "volume prune takes the unused anonymous volumes only" {
+    pm volume create keepnamed > /dev/null
+    pm create --name anonctr -v /anon "$IMG" true > /dev/null
+    anon=$(pm volume ls -q --filter anonymous=true)
+    out=$(api -X POST http://d/v1.41/volumes/prune | jq -c '.VolumesDeleted')
+    check "a volume of a container, stopped, is kept" "[]" "$out"
+    pm rm anonctr > /dev/null
+    out=$(api -X POST http://d/v1.41/volumes/prune | jq -r '.VolumesDeleted[]')
+    check "the anonymous volume goes with no container" "$anon" "$out"
+    pm volume exists keepnamed
+    check "the named volume stays" 0 $?
+    pm volume rm keepnamed > /dev/null
+}
+
+@test "volume rename" {
+    pm volume create renvol > /dev/null
+    out=$(api -o /dev/null -w '%{http_code}' -X POST 'http://d/v5.0.0/libpod/volumes/renvol/rename?newName=renvol2')
+    check "volume rename" 204 "$out"
+    pm volume exists renvol2
+    check "volume rename: the new name" 0 $?
+    pm volume exists renvol
+    check "volume rename: the old name is gone" 1 $?
+    pm volume rm renvol2 > /dev/null
 }
 
 @test "volume rm of a volume in use" {

@@ -133,16 +133,17 @@ theorem map_eq_of_forall₂ {α β : Type} (f : α → β) {l l' : List α}
   | nil => rfl
   | cons head _ ih => simp [head, ih]
 
-/-- `Kept a b`: what `advance` leaves of a pull `a` is `b`: the same name, the same layers, and
+/-- `Kept a b`: what `advance` leaves of a pull `a` is `b`: the same name, the same layers, the same place of a completer (`slot`), and
 the same phase unless `a` was working (a working pull may go on to commit its image, and then it
 is still past its preparation). -/
 def Kept (a b : Pull) : Prop :=
   b.id = a.id ∧ (a.phase ≠ Phase.Running Step.Working → b.phase = a.phase) ∧
-  b.layers = a.layers ∧ (a.phase = Phase.Running Step.Working → PastPreparing b.phase)
+  b.layers = a.layers ∧ (a.phase = Phase.Running Step.Working → PastPreparing b.phase) ∧
+  b.slot = a.slot
 
 /-- A pull is kept as it is by itself. -/
 theorem Kept.refl (a : Pull) : Kept a a :=
-  ⟨rfl, fun _ => rfl, rfl, fun working => Or.inl working⟩
+  ⟨rfl, fun _ => rfl, rfl, fun working => Or.inl working, rfl⟩
 
 /-- `Walked R l it back`: the loop over the elements `l` of a vector (`for x in v.iter_mut()`,
 extracted as the iterator `it` and its back function `back`, see the top of this file) has gone
@@ -207,7 +208,7 @@ macro "walk_loop " body:ident : tactic => `(tactic| (
     repeat (first
       | exact Ok.ok.mpr (walked.next more' _ (current ▸ Kept.refl _))
       | exact Ok.ok.mpr (walked.next more' _
-          (current ▸ ⟨rfl, fun _ => rfl, rfl, fun working => Or.inl working⟩))
+          (current ▸ ⟨rfl, fun _ => rfl, rfl, fun working => Or.inl working, rfl⟩))
       | exact Ok.ok.mpr (walked.next more' _ (by simp [current]))
       | exact Ok.ok.mpr (walked.next more' _ (by rw [current]))
       | (refine Ok.bind (working_iff _) ?_; intro _ _)
@@ -273,13 +274,13 @@ theorem advance_loop3_keeps_pulls (l : List Pull) (iter : core.slice.iter.IterMu
       have running_working := is_working.mp (by assumption)
       -- the pull after the round: the same name and layers, past its preparation, and `Image`
       -- if all its layers are stored
-      have kept_if_same_id : ∀ y : Pull, y.id = p.id → y.layers = p.layers →
+      have kept_if_same_id : ∀ y : Pull, y.id = p.id → y.layers = p.layers → y.slot = p.slot →
           PastPreparing y.phase → (AllStored layers.val p → y.phase = Phase.Running Step.Image) →
           KeptImage layers.val (it.slice.val[it.i]) y :=
-        fun y same_id same_layers past image => by
+        fun y same_id same_layers same_slot past image => by
           rw [current]
           exact ⟨⟨same_id, fun not_working => absurd running_working not_working, same_layers,
-            fun _ => past⟩, fun _ stored => image stored⟩
+            fun _ => past, same_slot⟩, fun _ stored => image stored⟩
       -- `p.has_all(layers, |s| s == Stored)` says whether every layer it lacks is stored
       refine Ok.bind (has_all_iff _ p _ () (fun s => s.read_discriminant =
         LayerState.Stored.read_discriminant) stored_test) ?_
@@ -295,7 +296,7 @@ theorem advance_loop3_keeps_pulls (l : List Pull) (iter : core.slice.iter.IterMu
         refine Ok.bind (push_appends _ _) ?_; intro out2 pushed
         refine Ok.ok.mpr ⟨⟨t ++ [Action.CommitImage p.id], by simp [pushed, grown],
           fun b in_b => ?_, fun q in_t => ?_⟩,
-          walked.next more' _ (kept_if_same_id _ rfl rfl (by simp [PastPreparing])
+          walked.next more' _ (kept_if_same_id _ rfl rfl rfl (by simp [PastPreparing])
             (fun _ => rfl))⟩
         · -- what is asked for the pull is `Asks`, added to what was asked
           rcases List.mem_append.mp in_b with old | new
@@ -309,7 +310,7 @@ theorem advance_loop3_keeps_pulls (l : List Pull) (iter : core.slice.iter.IterMu
         have not_stored : ¬ AllStored layers.val p := fun stored =>
           absurd (all_stored_iff.mpr stored) (by assumption)
         exact Ok.ok.mpr ⟨⟨t, grown, asked, commits⟩, walked.next more' _
-          (kept_if_same_id _ rfl rfl (Or.inl running_working)
+          (kept_if_same_id _ rfl rfl rfl (Or.inl running_working)
             (fun stored => absurd stored not_stored))⟩
     · -- not working: nothing is done, the pull is `KeptImage` as it is
       rename_i not_working
@@ -450,7 +451,7 @@ theorem advance_keeps_pulls (c : Core) (now : Std.U64) (out : alloc.vec.Vec Acti
     rcases asked_p with (in_t0 | in_t1) | in_t2
     · exact absurd (none_about0 _ in_t0 p) (by simp [about])
     · obtain ⟨y, in_c, named, working, stored⟩ := commits1 p in_t1
-      obtain ⟨y', in_c', ⟨⟨same_id, _, same_layers, _⟩, image⟩⟩ := forall₂_mem_left kept in_c
+      obtain ⟨y', in_c', ⟨⟨same_id, _, same_layers, _, _⟩, image⟩⟩ := forall₂_mem_left kept in_c
       exact ⟨y', in_c', same_id.trans named, image working stored,
         fun x in_x lacked => stored x in_x (same_layers ▸ lacked)⟩
     · exact absurd (none_about2 _ in_t2 p) (by simp [about])
@@ -592,20 +593,20 @@ theorem progress_loop_keeps_pulls (l : List Pull) (iter : core.slice.iter.IterMu
 the groups are as they were. -/
 theorem progress_keeps_pulls (c : Core) (layers : Slice Std.U32) :
     Ok (progress c layers) (fun r => List.Forall₂ Kept c.pulls.val r.pulls.val ∧
-      r.layers = c.layers ∧ r.groups = c.groups) := by
+      r.layers = c.layers ∧ r.groups = c.groups ∧ r.cfg = c.cfg) := by
   unfold progress
   simp only [lift, bind_ok, alloc.vec.Vec.deref_mut, core.slice.Slice.iter_mut,
     uncurry_eq]
   refine Ok.bind (progress_loop_keeps_pulls c.pulls.val _ _ _
     ⟨rfl, fun it' _ => ⟨[], by simp, by simp⟩⟩) ?_
   intro back kept
-  exact Ok.ok.mpr ⟨kept, rfl, rfl⟩
+  exact Ok.ok.mpr ⟨kept, rfl, rfl, rfl⟩
 
 /-- `start_at` hands out a record of the starts and a way to put it back, which leaves the pulls,
 the layers and the groups as they were. -/
 theorem start_at_keeps_pulls (c : Core) (layer : Std.U32) (now : Std.U64) :
     Ok (start_at c layer now) (fun r => ∀ cs, (r.2 cs).pulls = c.pulls ∧
-      (r.2 cs).layers = c.layers ∧ (r.2 cs).groups = c.groups) := by
+      (r.2 cs).layers = c.layers ∧ (r.2 cs).groups = c.groups ∧ (r.2 cs).cfg = c.cfg) := by
   unfold start_at
   refine Ok.bind (Ok.any _) ?_; intro v _
   refine Ok.bind (Ok.any _) ?_; intro i _
@@ -616,11 +617,11 @@ theorem start_at_keeps_pulls (c : Core) (layer : Std.U32) (now : Std.U64) :
     refine Ok.bind (Ok.any _) ?_; intro v1 _
     refine Ok.bind (Ok.any _) ?_; intro at_ _
     refine Ok.bind (Ok.any _) ?_; rintro ⟨cs, back⟩ _
-    exact Ok.ok.mpr fun _ => ⟨rfl, rfl, rfl⟩
+    exact Ok.ok.mpr fun _ => ⟨rfl, rfl, rfl, rfl⟩
   | some at_ =>
     simp only []
     refine Ok.bind (Ok.any _) ?_; rintro ⟨cs, back⟩ _
-    exact Ok.ok.mpr fun _ => ⟨rfl, rfl, rfl⟩
+    exact Ok.ok.mpr fun _ => ⟨rfl, rfl, rfl, rfl⟩
 
 /-- `saturating_add` of two times is their sum, or the last time there is. -/
 theorem saturating_add_val (x y : Std.U64) :

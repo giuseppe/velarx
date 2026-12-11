@@ -1058,7 +1058,10 @@ async fn test_chunks_of_any_order_and_an_inverted_range() {
         Box::pin(async { Ok(()) })
             as futures::future::BoxFuture<'static, velarx_types::ImageResult<()>>
     };
-    #[allow(clippy::reversed_empty_ranges)]
+    #[allow(
+        clippy::reversed_empty_ranges,
+        reason = "the test asks for a range that ends before it starts"
+    )]
     let inverted = [10..5];
     assert!(pool
         .ranges(&crate::sha256(b"aa"), &inverted, None, &mut sink)

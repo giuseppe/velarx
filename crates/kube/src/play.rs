@@ -111,6 +111,80 @@ pub struct ContainerPlan {
     /// spec names none, must be a number other than 0 (checked by the
     /// caller, who knows the image)
     pub run_as_non_root: bool,
+    /// The mode of the `io.containers.sdnotify` annotations (`container`,
+    /// `conmon`, `healthy`, `ignore`), none when they are not given
+    pub sdnotify: Option<String>,
+}
+
+/// The annotation of how a container tells the unit it is ready (`KEY` for
+/// the pod, `KEY/CONTAINER` for one container).
+pub const SDNOTIFY_ANNOTATION: &str = "io.containers.sdnotify";
+
+/// The modes of the annotation.
+const SDNOTIFY_MODES: [&str; 4] = ["container", "conmon", "healthy", "ignore"];
+
+/// The value of an annotation of the modes must be one.
+fn sdnotify_check(ann: &BTreeMap<String, String>) -> Result<(), String> {
+    for (k, v) in ann {
+        let ours = k == SDNOTIFY_ANNOTATION
+            || k.strip_prefix(SDNOTIFY_ANNOTATION)
+                .is_some_and(|r| r.starts_with('/'));
+        if ours && !v.is_empty() && !SDNOTIFY_MODES.contains(&v.as_str()) {
+            return Err(format!(
+                "the annotation {k}: invalid sdnotify value \"{v}\": must be conmon, container, healthy or ignore"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The mode the annotations give the container `cname`: its own, else the
+/// pod's.
+fn sdnotify_of(
+    ann: &BTreeMap<String, String>,
+    cname: &str,
+    init: bool,
+) -> Result<Option<String>, String> {
+    // an init container is always `ignore` (podman's play makes it so)
+    if init {
+        return Ok(Some("ignore".into()));
+    }
+    let own = format!("{SDNOTIFY_ANNOTATION}/{cname}");
+    // an empty value is no value: the pod's is the one
+    let Some((key, v)) = [own.as_str(), SDNOTIFY_ANNOTATION]
+        .into_iter()
+        .find_map(|k| ann.get(k).filter(|v| !v.is_empty()).map(|v| (k, v)))
+    else {
+        return Ok(None);
+    };
+    if !SDNOTIFY_MODES.contains(&v.as_str()) {
+        return Err(format!(
+            "the annotation {key}: invalid sdnotify value \"{v}\": must be conmon, container, healthy or ignore"
+        ));
+    }
+    Ok(Some(v.clone()))
+}
+
+/// What the modes of the containers of a pod make of the notification of
+/// the unit: the containers it waits to be healthy, and whether it notifies
+/// at all (not when the play has no container).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Readiness {
+    pub notify: bool,
+    pub healthy: Vec<String>,
+}
+
+/// The readiness of the containers `(id, mode)`: `ignore` is no mode (the
+/// unit is told when the containers started), as podman's.
+pub fn readiness<'a>(modes: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Readiness {
+    let mut r = Readiness::default();
+    for (id, mode) in modes {
+        r.notify = true;
+        if mode == Some("healthy") {
+            r.healthy.push(id.to_string());
+        }
+    }
+    r
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -160,6 +234,9 @@ impl std::fmt::Debug for Plan {
             .finish()
     }
 }
+
+/// The network of the pods that name none, as podman's.
+pub const DEFAULT_KUBE_NETWORK: &str = "podman-default-kube-network";
 
 /// Options of the play that change the requests.
 #[derive(Debug, Default, Clone)]
@@ -866,6 +943,11 @@ fn health_config(p: &Value, what: &str, cname: &str, ports: &[Value]) -> Result<
 #[derive(Clone, Copy)]
 struct PodContext<'a> {
     pod: &'a str,
+    /// The container is an init container
+    init: bool,
+    /// The annotations of the object itself, not of its pod template (the
+    /// `io.containers.sdnotify` ones are read from these, as podman's)
+    object_annotations: &'a BTreeMap<String, String>,
     /// The labels of the pod: its containers have them too
     labels: &'a BTreeMap<String, String>,
     /// The annotations of the pod (podman's io.podman.annotations.*)
@@ -1498,6 +1580,7 @@ fn container_plan(
         s.insert("image_volumes".into(), json!(images));
     }
     apply_container_annotations(&mut s, cname, ctx.annotations, root)?;
+    let sdnotify = sdnotify_of(ctx.object_annotations, cname, ctx.init)?;
     let mut labels: Map<String, Value> = ctx
         .labels
         .iter()
@@ -1522,6 +1605,7 @@ fn container_plan(
         name,
         image: image.to_string(),
         pull_policy: pull.to_string(),
+        sdnotify,
         spec: Value::Object(s),
         run_as_non_root,
     })
@@ -1624,6 +1708,13 @@ fn pod_plan(
     // the containers)
     annotations.extend(opts.annotations.clone());
     check_podman_annotations(&annotations)?;
+    let mut object_annotations = strings_of(
+        &doc["metadata"]["annotations"],
+        &format!("the annotations of {what}"),
+    )?;
+    object_annotations.extend(opts.annotations.clone());
+    // (the value of the pod is checked even when each container has its own)
+    sdnotify_check(&object_annotations)?;
     let volumes = pod_volumes(spec, &name, look, plan)?;
     let host_paths = volumes
         .values()
@@ -1641,6 +1732,8 @@ fn pod_plan(
     let pod_labels = strings_of(&meta["labels"], &format!("the labels of {what}"))?;
     let ctx = PodContext {
         pod: &name,
+        init: false,
+        object_annotations: &object_annotations,
         labels: &pod_labels,
         annotations: &annotations,
         volumes: &volumes,
@@ -1662,6 +1755,7 @@ fn pod_plan(
             t => return Err(format!("invalid init container type `{t}` of {cname}")),
         };
         let init_ctx = PodContext {
+            init: true,
             restart: "Never",
             retries: None,
             ..ctx
@@ -1709,8 +1803,17 @@ fn pod_plan(
     }
     if flag(spec, "hostNetwork") {
         p.insert("netns".into(), json!({"nsmode": "host"}));
-    } else if !opts.networks.is_empty() {
-        match opts.networks.as_slice() {
+    } else {
+        // as podman: a pod that names no network is on the bridge network
+        // of the plays, which has DNS, so that the pods of a YAML reach
+        // each other by name (the play makes the network when it is not
+        // there)
+        let default = [DEFAULT_KUBE_NETWORK.to_string()];
+        let networks = match opts.networks.as_slice() {
+            [] => default.as_slice(),
+            some => some,
+        };
+        match networks {
             [n] if matches!(n.as_str(), "host" | "none" | "slirp4netns" | "pasta") => {
                 p.insert("netns".into(), json!({"nsmode": n}));
             }
@@ -2521,6 +2624,32 @@ spec:
     }
 
     #[test]
+    fn a_pod_that_names_no_network_is_on_the_default_kube_network() {
+        let docs = parse_documents("kind: Pod\nmetadata:\n  name: p\nspec:\n  containers:\n  - name: c\n    image: i:1\n---\nkind: Pod\nmetadata:\n  name: h\nspec:\n  hostNetwork: true\n  containers:\n  - name: c\n    image: i:1\n").unwrap();
+        let p = plan(&docs, &Options::default(), &stored()).unwrap();
+        assert_eq!(p.pods[0].spec["netns"], json!({"nsmode": "bridge"}));
+        assert_eq!(
+            p.pods[0].spec["Networks"],
+            json!({"podman-default-kube-network": {}})
+        );
+        // the host's network is not a bridge
+        assert_eq!(p.pods[1].spec["netns"], json!({"nsmode": "host"}));
+        assert!(p.pods[1].spec.get("Networks").is_none());
+        // --network wins
+        for (given, nsmode) in [("n1", "bridge"), ("none", "none"), ("pasta", "pasta")] {
+            let opts = Options {
+                networks: vec![given.into()],
+                ..Default::default()
+            };
+            let p = plan(&docs, &opts, &stored()).unwrap();
+            assert_eq!(p.pods[0].spec["netns"]["nsmode"], nsmode);
+            assert!(p.pods[0].spec["Networks"]
+                .get("podman-default-kube-network")
+                .is_none());
+        }
+    }
+
+    #[test]
     fn quantities_and_options() {
         assert_eq!(memory_bytes("64Mi"), Ok(64 << 20));
         assert_eq!(memory_bytes("1G"), Ok(1_000_000_000));
@@ -2623,6 +2752,111 @@ spec:
         )
         .unwrap();
         assert!(p.pods[0].containers[0].spec.get("labels").is_none());
+    }
+
+    #[test]
+    fn the_sdnotify_annotations_give_the_mode_of_the_containers() {
+        let doc = |ann: &str, probe: &str| {
+            format!("kind: Pod\nmetadata:\n  name: p\n  annotations:\n{ann}spec:\n  containers:\n  - name: a\n    image: i:1\n{probe}  - name: b\n    image: i:1\n")
+        };
+        let p = plan(
+            &parse_documents(&doc(
+                "    io.containers.sdnotify: conmon\n    io.containers.sdnotify/b: ignore\n",
+                "",
+            ))
+            .unwrap(),
+            &Options::default(),
+            &stored(),
+        )
+        .unwrap();
+        let modes: Vec<_> = p.pods[0]
+            .containers
+            .iter()
+            .map(|c| c.sdnotify.as_deref())
+            .collect();
+        assert_eq!(modes, [Some("conmon"), Some("ignore")]);
+        // no annotation, no mode
+        let p = plan(
+            &parse_documents(&doc("    x: y\n", "")).unwrap(),
+            &Options::default(),
+            &stored(),
+        )
+        .unwrap();
+        assert_eq!(p.pods[0].containers[0].sdnotify, None);
+        // healthy is the engine's to refuse at the start (the image may have a check)
+        let p = plan(
+            &parse_documents(&doc("    io.containers.sdnotify: healthy\n", "")).unwrap(),
+            &Options::default(),
+            &stored(),
+        )
+        .unwrap();
+        assert_eq!(p.pods[0].containers[0].sdnotify.as_deref(), Some("healthy"));
+        // the value of the pod is checked even when each container has its own
+        let e = plan(&parse_documents(&doc("    io.containers.sdnotify: bogus\n    io.containers.sdnotify/a: conmon\n    io.containers.sdnotify/b: conmon\n", "")).unwrap(), &Options::default(), &stored()).unwrap_err();
+        assert!(e.contains("invalid sdnotify value \"bogus\""), "{e}");
+        // a Deployment's own annotations count, those of its template do not
+        let y = "kind: Deployment\nmetadata:\n  name: d\nspec:\n  template:\n    metadata:\n      annotations:\n        io.containers.sdnotify: conmon\n    spec:\n      containers:\n      - name: a\n        image: i:1\n";
+        let p = plan(&parse_documents(y).unwrap(), &Options::default(), &stored()).unwrap();
+        assert_eq!(p.pods[0].containers[0].sdnotify, None);
+        let y = y.replace(
+            "name: d\n",
+            "name: d\n  annotations:\n    io.containers.sdnotify: ignore\n",
+        );
+        let p = plan(
+            &parse_documents(&y).unwrap(),
+            &Options::default(),
+            &stored(),
+        )
+        .unwrap();
+        assert_eq!(p.pods[0].containers[0].sdnotify.as_deref(), Some("ignore"));
+        // an unknown mode names the known ones
+        let e = plan(
+            &parse_documents(&doc("    io.containers.sdnotify: always\n", "")).unwrap(),
+            &Options::default(),
+            &stored(),
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("\"always\"") && e.contains("conmon, container, healthy or ignore"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_readiness_of_a_unit_follows_the_modes() {
+        // ignore is as no mode: the unit is told at once
+        let r = readiness([("a", Some("ignore")), ("b", Some("ignore")), ("c", None)]);
+        assert!(r.notify && r.healthy.is_empty());
+        let r = readiness([("a", Some("healthy")), ("b", Some("ignore")), ("c", None)]);
+        assert!(r.notify);
+        assert_eq!(r.healthy, ["a"]);
+        assert!(readiness([("a", Some("conmon"))]).notify);
+        // a play without a container tells nothing
+        assert!(!readiness([]).notify);
+    }
+
+    #[test]
+    fn init_containers_are_ignore_and_an_empty_value_is_none() {
+        let y = "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.containers.sdnotify: healthy\n    io.containers.sdnotify/b: \"\"\n    io.podman.annotations.init.container.type/i2: always\nspec:\n  initContainers:\n  - name: i1\n    image: i:1\n  - name: i2\n    image: i:1\n  containers:\n  - name: a\n    image: i:1\n    livenessProbe:\n      exec: {command: [true]}\n  - name: b\n    image: i:1\n    livenessProbe:\n      exec: {command: [true]}\n";
+        let p = plan(&parse_documents(y).unwrap(), &Options::default(), &stored()).unwrap();
+        let pod = &p.pods[0];
+        assert_eq!(pod.init_containers[0].sdnotify.as_deref(), Some("ignore"));
+        let modes: Vec<_> = pod
+            .containers
+            .iter()
+            .map(|c| c.sdnotify.as_deref())
+            .collect();
+        // (the `always` init container, a, and b: the empty value falls to the pod's)
+        assert_eq!(modes, [Some("ignore"), Some("healthy"), Some("healthy")]);
+        // mixed case is no mode
+        let y = "kind: Pod\nmetadata:\n  name: p\n  annotations:\n    io.containers.sdnotify: Healthy\nspec:\n  containers:\n  - name: a\n    image: i:1\n";
+        let e = plan(&parse_documents(y).unwrap(), &Options::default(), &stored()).unwrap_err();
+        assert!(
+            e.contains(
+                "invalid sdnotify value \"Healthy\": must be conmon, container, healthy or ignore"
+            ),
+            "{e}"
+        );
     }
 
     #[test]

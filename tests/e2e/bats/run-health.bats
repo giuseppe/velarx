@@ -66,6 +66,10 @@ teardown () {
     sh_ container exec hc1 rm /tmp/ok
     out=$(sh_ healthcheck run hc1)
     check "healthcheck run fails: unhealthy, 1" "1 unhealthy" "$? $out"
+    out=$(sh_ healthcheck run --ignore-result hc1)
+    check "--ignore-result: the same words, exit 0" "0 unhealthy" "$? $out"
+    out=$(sh_ healthcheck run --ignore-result nosuchcontainer 2>&1)
+    check "--ignore-result: other errors are not ignored" 125 $?
     sh_ container rm -t 0 -f hc1 > /dev/null
 }
 

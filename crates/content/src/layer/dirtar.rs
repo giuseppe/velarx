@@ -1679,21 +1679,17 @@ mod tests {
         (lower, files)
     }
 
+    /// What a test layer is: the layer, its files, and the objects it reads through.
+    type Built = (Arc<Lower>, Vec<(&'static str, Vec<u8>)>, Arc<Spooled>);
+
     /// [`lower`], and the objects it reads through.
-    #[allow(clippy::type_complexity)]
-    fn lower_with(
-        tmp: &std::path::Path,
-    ) -> (Arc<Lower>, Vec<(&'static str, Vec<u8>)>, Arc<Spooled>) {
+    fn lower_with(tmp: &std::path::Path) -> Built {
         lower_of(tmp, false)
     }
 
     /// [`lower_with`], and with `linked` the file `opt/d/a` is a hard link to
     /// `etc/old`.
-    #[allow(clippy::type_complexity)]
-    fn lower_of(
-        tmp: &std::path::Path,
-        linked: bool,
-    ) -> (Arc<Lower>, Vec<(&'static str, Vec<u8>)>, Arc<Spooled>) {
+    fn lower_of(tmp: &std::path::Path, linked: bool) -> Built {
         use velarx_storage::{Toc, TocEntryType};
         let store = Arc::new(velarx_storage::FileStore::new(tmp.join("files")).unwrap());
         let mut entries = Vec::new();

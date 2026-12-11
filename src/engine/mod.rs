@@ -117,6 +117,11 @@ pub fn container_command(
     // from the pod's file before the checks of the run, the pull and any
     // probe.
     let config = load_config(config_path)?;
+    // (the split of the configuration warns of nothing: only one that was asked for)
+    let split_asked = matches!(
+        &cmd,
+        ContainerCommands::Run { create, .. } if create.cgroups.as_deref() == Some("split")
+    );
     if let ContainerCommands::Run { create, .. } | ContainerCommands::Create { create, .. } =
         &mut cmd
     {
@@ -196,13 +201,18 @@ pub fn container_command(
             )
         }
     };
+    // The cgroup to split is checked now, before anything is pulled, and
+    // split when the container starts (`SplitCgroup::perform`).
     let split_cgroup = match &cmd {
         ContainerCommands::Run { create, .. } if create.cgroups.as_deref() == Some("split") => {
-            Some(
-                velarx_core::services::cgroups_mode::split_own_cgroup().map_err(|e| {
-                    anyhow::anyhow!("--cgroups=split: cannot split the cgroup: {e}")
-                })?,
-            )
+            let split = velarx_core::services::cgroups_mode::SplitCgroup::of_caller()
+                .map_err(|e| anyhow::anyhow!("--cgroups=split: cannot split the cgroup: {e}"))?;
+            if let Some(w) =
+                velarx_core::services::cgroups_mode::split_warning(split_asked, split.delegated())
+            {
+                eprintln!("{w}");
+            }
+            Some(Arc::new(split))
         }
         _ => None,
     };
@@ -380,10 +390,10 @@ fn check_run(cmd: &ContainerCommands) -> anyhow::Result<()> {
         return Ok(());
     }
     if cgroups.as_deref() == Some("split") {
-        // Before the split moves anything: it is for a service's own cgroup
-        // (not a login session's), and for a container of its own.
-        if !in_unit() {
-            anyhow::bail!("--cgroups=split splits the cgroup of a systemd service: run it in one");
+        // Refused before anything is pulled or moved (the cgroup of the
+        // caller is checked when the engine is made).
+        if cgroup_parent.is_some() {
+            anyhow::bail!("--cgroups=split and --cgroup-parent exclude each other");
         }
         // In a split cgroup the container has one of its own.
         return Ok(());

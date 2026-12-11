@@ -165,6 +165,10 @@ teardown_file () {
     $SH manifest add --tls-verify=false "localhost/e2e-list:$tag" "$IMG" > /dev/null
     out=$($SH image push --tls-verify=false "localhost/e2e-list:$tag" "$REG/e2e/list:$tag" 2>&1)
     check_match "push of a manifest list" "Digest: sha256:[0-9a-f]{64}" "$out"
+    retried=$($SH manifest push --tls-verify=false --retry 1 --retry-delay 10ms "localhost/e2e-list:$tag" "$REG/e2e/list:retry-$tag" 2>&1)
+    check "manifest push --retry --retry-delay" 0 $?
+    retried=$($SH manifest push --tls-verify=false --retry-delay nonsense "localhost/e2e-list:$tag" "$REG/e2e/list:retry-$tag" 2>&1)
+    check "manifest push with a delay that is no duration" 125 $?
     mt=$(curl -s -H 'Accept: application/vnd.oci.image.index.v1+json' \
         "http://$REG/v2/e2e/list/manifests/$tag" | python3 -I -c 'import json, sys; d = json.load(sys.stdin); print(d.get("mediaType"), len(d["manifests"]))')
     check_match "the registry has the index and its instance" "index.* 1$|list.* 1$" "$mt"
@@ -178,6 +182,38 @@ teardown_file () {
     $SH image inspect "$REG/e2e/list@$index" > /dev/null
     check "and found by it" 0 $?
     $SH image rm "$REG/e2e/list:$tag" > /dev/null
+}
+
+# --platform: one image of a manifest list, pushed as a single image
+@test "push --platform of a manifest list" {
+    tag=e2e-plat-$$
+    $SH image pull -q --tls-verify=false "$IMG" > /dev/null
+    $SH manifest create "localhost/e2e-plat:$tag" > /dev/null
+    $SH manifest annotate --index --annotation "e2e.run=$tag" "localhost/e2e-plat:$tag" > /dev/null
+    $SH manifest add --tls-verify=false "localhost/e2e-plat:$tag" "$IMG" > /dev/null
+    arch=$($SH image inspect --format '{{.Architecture}}' "$IMG")
+    out=$($SH image push --tls-verify=false --platform "linux/$arch" "localhost/e2e-plat:$tag" "$REG/e2e/plat:$tag" 2>&1)
+    check "push of one platform" 0 $?
+    mt=$(curl -s -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
+        "http://$REG/v2/e2e/plat/manifests/$tag" | python3 -I -c 'import json, sys; print(json.load(sys.stdin).get("mediaType"))')
+    check "the registry has the image, not the list" "application/vnd.oci.image.manifest.v1+json" "$mt"
+    out=$($SH image push --tls-verify=false --platform linux/s390x "localhost/e2e-plat:$tag" "$REG/e2e/plat:other" 2>&1)
+    check "no image of another platform" 125 $?
+    check_match "...and it says so" "no image found in image index for architecture \"s390x\", variant \"\", OS \"linux\"" "$out"
+    # (the same for a path)
+    out=$($SH image push --platform "linux/$arch" "localhost/e2e-plat:$tag" "oci:$WORKDIR/plat-oci:t" 2>&1)
+    check "push of one platform to an oci: layout" 0 $?
+    check "...one image in it" 1 "$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["manifests"]))' "$WORKDIR/plat-oci/index.json")"
+    out=$($SH image push --platform linux/s390x "localhost/e2e-plat:$tag" "oci:$WORKDIR/plat-oci2:t" 2>&1)
+    check "no image of another platform for a path" 125 $?
+    out=$($SH image push --platform linux/s390x "$IMG" "oci:$WORKDIR/plat-oci3:t" 2>&1)
+    check "an image of another platform is not there" 125 $?
+    check_match "...in podman's words" "image not known" "$out"
+    out=$($SH image push --platform linux/a/b/c "$IMG" "oci:$WORKDIR/plat-oci3:t" 2>&1)
+    check "a platform of four parts" 125 $?
+    out=$($SH image push --all-tags --platform "linux/$arch" "$IMG" "$REG/e2e/plat-tags" 2>&1)
+    check "--platform is refused with --all-tags" 125 $?
+    $SH manifest rm "localhost/e2e-plat:$tag" > /dev/null 2>&1
 }
 
 # The manifest digests of an OCI archive or layout, as `index.json` lists

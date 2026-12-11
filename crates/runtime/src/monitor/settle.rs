@@ -614,6 +614,7 @@ fn releasing_of(plan: &SettlePlan) -> confine::Releasing {
         state_dir,
         network_lock: velarx_netkernel::bridge::shared_lock(),
         unix_dirs,
+        hosts: plan.hosts.as_ref().map(|h| h.path.clone()),
     }
 }
 
@@ -833,6 +834,7 @@ mod tests {
             image: None,
             pod: None,
             cgroup: None,
+            hosts: None,
         }
     }
 

@@ -1324,6 +1324,18 @@ pub enum TransferStatus {
     Warning,
 }
 
+/// What `ImageMount` answers: the image and the place of the mount among
+/// the descriptors of the reply (`mount`: one detached mount of the file
+/// system of the image, which the caller attaches where it wants with
+/// `move_mount`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "proxy", derive(zlink::introspect::Type))]
+pub struct ImageMounted {
+    /// The id of the image
+    pub image: String,
+    pub mount: u32,
+}
+
 /// A reply of `ImagePull`: the progress (with more), or in the last reply
 /// what was pulled.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1569,6 +1581,9 @@ pub struct ManifestInstance {
 pub struct ManifestListRecord {
     /// The id of a list of the store; empty: one of a registry
     pub id: String,
+    /// The digest of the manifest as the registry serves it; empty for a
+    /// list of the store
+    pub digest: String,
     pub schema_version: i64,
     pub media_type: String,
     pub artifact_type: String,
@@ -2004,8 +2019,8 @@ deserialize_members! {
     ManifestDescriptor { media_type, digest, size, artifact_type, annotations, data }
     ManifestInstance { media_type, digest, size, artifact_type, annotations, platform }
     ManifestListRecord {
-        id, schema_version, media_type, artifact_type, subject, annotations, manifests, config,
-        layers,
+        id, digest, schema_version, media_type, artifact_type, subject, annotations, manifests,
+        config, layers,
     }
     ArtifactRecord {
         name, digest, schema_version, media_type, artifact_type, config, layers, subject,

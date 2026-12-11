@@ -10,7 +10,7 @@ use velarx_proto::engine::{EngineError, EngineProxy, PullSpec};
 use velarx_proto::pod::PodAction;
 use velarx_proto::wait::WaitCondition;
 use velarx_proto::workload::{
-    ContainerRecord, ImageRecord, PodRecord, SecretRecord, VolumeRecord, VolumeSpec,
+    ContainerRecord, ImageRecord, NetworkSpec, PodRecord, SecretRecord, VolumeRecord, VolumeSpec,
 };
 use velarx_registry::auth::RegistryAccess;
 
@@ -129,6 +129,17 @@ impl Engine {
 
     pub async fn pod(&self, name: &str) -> Result<Option<PodRecord>> {
         found(call!(self, pod_inspect(name)).map(|r| r.pod))
+    }
+
+    /// The network NAME with DNS (a bridge on the next free subnet) when it
+    /// is not there.
+    pub async fn network_ensure(&self, name: &str) -> Result<()> {
+        let spec = NetworkSpec {
+            name: name.to_string(),
+            dns_enabled: true,
+            ..Default::default()
+        };
+        call!(self, network_create(&spec, true)).map(|_| ())
     }
 
     /// Create a pod from its spec (a JSON document): its id.

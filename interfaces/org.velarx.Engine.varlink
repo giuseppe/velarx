@@ -3838,6 +3838,19 @@ method ImagePull(spec: PullSpec, access: ?int) -> (
 	present: ?bool
 )
 
+# Mount a local image for the caller: one detached mount, the
+# descriptor `mount` of the reply.  With `writable`, the descriptor of
+# a directory of the caller that holds the `upper` and `work`
+# directories of the mount.  The directory must be in the mount
+# namespace of the engine (a mount of another one cannot be used: the
+# call says so) and, for an engine of a user, in its user namespace.
+# A mount of the same directory while another is alive is undefined.
+method ImageMount(reference: string, writable: ?int) -> (
+	# The id of the image
+	image: string,
+	mount: int
+)
+
 # Samples of what the containers `names` use (none: those that
 # run; with `all` all of them, those that do not run with zeros;
 # a container named that does not run has zeros), a container a
@@ -4097,11 +4110,32 @@ method ArtifactExtract(name: string, digest: ?string, title: ?string, by_digest:
 # The credentials are one descriptor, the sealed memory file `access` names.
 method ManifestCreate(name: string, images: []string, amend: bool, all: bool, tls_verify: bool, annotations: [string]string, instance: InstanceSpec, subject: ?string, digest: ?string, access: ?int) -> (id: string)
 
+# The manifest of the registry for a name, never a list of the store.
+# The credentials are one descriptor, the sealed memory file `access` names.
+method ManifestRemote(name: string, tls_verify: bool, access: ?int) -> (
+	# The id of a list of the store; empty: one of a registry
+	id: string,
+	# The digest of the manifest as the registry serves it; empty for a
+	# list of the store
+	digest: string,
+	schema_version: int,
+	media_type: string,
+	artifact_type: string,
+	subject: ?ManifestDescriptor,
+	annotations: [string]string,
+	manifests: []ManifestInstance,
+	config: ?ManifestDescriptor,
+	layers: []ManifestDescriptor
+)
+
 # A manifest list, of the store or of its registry, as OCI's index.
 # The credentials are one descriptor, the sealed memory file `access` names.
 method ManifestInspect(name: string, tls_verify: bool, access: ?int) -> (
 	# The id of a list of the store; empty: one of a registry
 	id: string,
+	# The digest of the manifest as the registry serves it; empty for a
+	# list of the store
+	digest: string,
 	schema_version: int,
 	media_type: string,
 	artifact_type: string,

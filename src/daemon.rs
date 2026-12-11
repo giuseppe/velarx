@@ -999,7 +999,7 @@ pub enum Role {
         listen_fds: Vec<Arc<std::os::fd::OwnedFd>>,
         preserve_holes: Vec<u32>,
         /// The caller's cgroup, split for `--cgroups=split`.
-        split_cgroup: Option<String>,
+        split_cgroup: Option<Arc<velarx_core::services::cgroups_mode::SplitCgroup>>,
         /// `run --no-monitor`: the process this one split from monitors the
         /// container.
         in_process: Option<Arc<velarx_runtime::monitor::inproc::Handoff>>,

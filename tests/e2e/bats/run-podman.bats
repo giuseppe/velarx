@@ -149,13 +149,24 @@ teardown_file () {
     check "volume rm -f of a missing volume is silent" "0:" "$?:$out"
     sh_ volume create povp > /dev/null
     out=$(sh_ volume prune < /dev/null 2>&1)
-    check "volume prune asks, and the end of the input is no" "WARNING! This will remove all volumes not used by at least one container. The following volumes will be removed:
+    check "volume prune asks about the anonymous volumes, and the end of the input is no" "WARNING! This will remove anonymous local volumes not used by at least one container. The following volumes will be removed:
+Are you sure you want to continue? [y/N] Error: EOF 125" "$out $?"
+    check "volume prune keeps the named volumes" "pov
+povp" "$(sh_ volume prune -f 2>&1; sh_ volume ls -q --filter name=pov | sort)"
+    out=$(sh_ volume prune --all < /dev/null 2>&1)
+    check "volume prune --all asks about all" "WARNING! This will remove all volumes not used by at least one container. The following volumes will be removed:
 pov
 povp
 Are you sure you want to continue? [y/N] Error: EOF 125" "$out $?"
-    check "volume prune n keeps them" "pov povp" "$(echo n | sh_ volume prune > /dev/null 2>&1; sh_ volume ls -q --filter name=pov | sort | tr '\n' ' ' | sed 's/ $//')"
-    check "volume prune lists the names" "pov
-povp" "$(sh_ volume prune -f 2>&1 | sort)"
+    out=$(sh_ volume prune --all --dry-run 2>&1)
+    check "volume prune --all --dry-run" "Volumes that would be pruned: pov povp" \
+        "$(echo "$out" | head -1) $(echo "$out" | tail -n +2 | sort | tr '\n' ' ' | sed 's/ $//')"
+    check "the dry run removed nothing" "pov povp" "$(sh_ volume ls -q --filter name=pov | sort | tr '\n' ' ' | sed 's/ $//')"
+    sh_ volume prune --dry-run --force > /dev/null 2>&1
+    check "--dry-run and --force are refused" 125 $?
+    check "volume prune n keeps them" "pov povp" "$(echo n | sh_ volume prune -a > /dev/null 2>&1; sh_ volume ls -q --filter name=pov | sort | tr '\n' ' ' | sed 's/ $//')"
+    check "volume prune -a lists the names" "pov
+povp" "$(sh_ volume prune -a -f 2>&1 | sort)"
     sh_ volume create pov > /dev/null
     check "volume rm -t -1 --force" "pov" "$(sh_ volume rm -t -1 --force pov 2>&1)"
     sh_ volume create pov > /dev/null

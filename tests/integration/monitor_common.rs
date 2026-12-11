@@ -644,6 +644,7 @@ impl Fixture {
             network: detach(self.dir.path()),
             image: None,
             cgroup: None,
+            hosts: None,
             pod: None,
             removal: RemovalPlan {
                 bundle: self.bundle.clone(),

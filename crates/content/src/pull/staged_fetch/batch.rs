@@ -132,8 +132,7 @@ impl StagedFetch {
             layer,
             toc,
             (keys, reuse),
-            &staging.dir,
-            Some((sink, staging, taking)),
+            (&staging.dir, Some((sink, staging, taking))),
             (Urgency::Wait, true),
             (progress, &|_| {}),
         )
@@ -157,8 +156,7 @@ impl StagedFetch {
             layer,
             toc,
             (keys, &Reuses::default()),
-            &staging.dir,
-            Some((sink, staging, taking)),
+            (&staging.dir, Some((sink, staging, taking))),
             (Urgency::Wait, false),
             (progress, &|_| {}),
         )
@@ -185,8 +183,7 @@ impl StagedFetch {
             layer,
             toc,
             (keys, &Reuses::default()),
-            &dir,
-            None,
+            (&dir, None),
             (urgency, true),
             (&|_| {}, staged),
         )
@@ -197,14 +194,12 @@ impl StagedFetch {
     /// `keys` in batches: each staged file is given to the sink (and its
     /// name taken away from the staging unless it is `kept`), or left where
     /// it is staged.  The origin only `with_origin`.
-    #[allow(clippy::too_many_arguments)]
     async fn walk(
         &self,
         layer: &OciDescriptor,
         (toc, toc_z): (&Toc, &[u8]),
         (keys, reuse): (Vec<String>, &Reuses),
-        dir: &File,
-        sink: Option<Eager<'_>>,
+        (dir, sink): (&File, Option<Eager<'_>>),
         (urgency, with_origin): (Urgency, bool),
         (progress, staged): (Progress<'_>, Staged<'_>),
     ) -> ImageResult<Walked> {
@@ -246,7 +241,7 @@ impl StagedFetch {
                         breaker,
                         with_origin,
                     };
-                    self.fetch_batch(name, (&batch, reuse), dir, names, sink, urgency, counts)
+                    self.fetch_batch(name, (&batch, reuse), (dir, names), sink, urgency, counts)
                         .await
                 })
                 .buffer_unordered(FETCHES_AT_ONCE)
@@ -274,13 +269,11 @@ impl StagedFetch {
 
     /// One batch of files of `layer`: the list walked, each fetcher asked
     /// for what the ones before it did not stage; every file is given once.
-    #[allow(clippy::too_many_arguments)]
     async fn fetch_batch(
         &self,
         layer: &str,
         (batch, reuse): (&[String], &Reuses),
-        dir: &File,
-        names: &std::collections::HashMap<String, String>,
+        (dir, names): (&File, &std::collections::HashMap<String, String>),
         sink: Option<Eager<'_>>,
         urgency: Urgency,
         counts: Counts<'_>,

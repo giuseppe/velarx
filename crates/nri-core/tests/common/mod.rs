@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Short ways to write the adjustments of the tests.
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test file uses some of the helpers")]
 
 use velarx_nri_core::*;
 

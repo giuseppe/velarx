@@ -112,6 +112,9 @@ pub fn finish(a: &impl Access, plan: &SettlePlan, exiting: Exiting) -> SettleRes
         tracing::warn!("Network cleanup of {}: {e}", plan.id);
     }
     velarx_base::trace::point("exit network released");
+    if let Some(e) = plan.hosts.as_ref().and_then(|h| h.leave().err()) {
+        tracing::warn!("The /etc/hosts shared by {}: {e}", plan.id);
+    }
     // (a container that never ran has no exit to record: its network only)
     let Some(info) = info else {
         return Ok(Exited {

@@ -1120,7 +1120,10 @@ fn short(s: &str) -> String {
 }
 
 mod service {
-    #![allow(missing_docs)]
+    #![allow(
+        missing_docs,
+        reason = "the service macro writes the methods of the interface"
+    )]
     use super::*;
 
     #[zlink::service(

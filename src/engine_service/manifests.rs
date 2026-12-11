@@ -203,6 +203,21 @@ pub(super) async fn manifest_inspect(
         .await
 }
 
+pub(super) async fn manifest_remote(
+    engine: &Engine,
+    name: String,
+    tls_verify: bool,
+    access: Option<u32>,
+    fds: Vec<OwnedFd>,
+) -> Result<ManifestListRecord, EngineError> {
+    let access = registry_access_of(fds, access)?;
+    engine
+        .api_cancelled(ErrorKind::Image, |state| async move {
+            podman::manifests::remote_inspect_of(&state, &name, tls_verify, access).await
+        })
+        .await
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "one parameter for each field of the varlink call"

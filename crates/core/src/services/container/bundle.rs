@@ -92,6 +92,47 @@ pub(super) fn hosts_file(bundle_path: &Path) -> Option<(PathBuf, &'static str)> 
         .then(|| (bundle_path.to_path_buf(), ETC_HOSTS))
 }
 
+/// The mount of the /etc/hosts of the container whose namespace a new one
+/// joins, as a link to its file in the bundle: only when the file is mounted
+/// (`wanted`), else the bundle would hold a name of the shared file that
+/// `--no-hosts` or a mount of the user says the container does not use.
+fn link_shared_hosts(
+    bundle_path: &Path,
+    donor: Option<&Path>,
+    wanted: bool,
+) -> Option<MountConfig> {
+    donor
+        .filter(|_| wanted)
+        .and_then(|donor| linked_file_mount(bundle_path, ETC_HOSTS, donor, "/etc/hosts"))
+}
+
+/// The names of a container in its /etc/hosts: its host name and its name.
+fn own_names(rec: &ContainerRecord) -> Vec<String> {
+    let hostname = serde_json::from_str::<ContainerConfig>(&rec.config)
+        .map(|c| c.hostname)
+        .unwrap_or_default();
+    let mut names = vec![hostname];
+    names.extend(rec.name.clone());
+    names.retain(|n| !n.is_empty());
+    names.dedup();
+    names
+}
+
+/// The text of FILE of the bundle (an /etc file of the container) as F
+/// changes it, written back in place (`velarx_base::etchosts::edit_file`).
+/// Nothing when there is no such file or F has no change.
+pub(super) fn edit_bundle_file(
+    bundle_path: &Path,
+    file: &str,
+    f: impl FnOnce(&str) -> Option<String>,
+) -> ContainerResult<()> {
+    let Ok(fd) = open_beneath(bundle_path, file, rustix::fs::OFlags::RDWR) else {
+        return Ok(());
+    };
+    velarx_base::etchosts::edit_file(&mut std::fs::File::from(fd), &bundle_path.join(file), f)?;
+    Ok(())
+}
+
 /// `rel` below `base`, without following a link out of it.
 pub(super) fn open_beneath(
     base: &Path,
@@ -963,12 +1004,14 @@ impl ContainerService {
             .as_ref()
             .filter(|i| i.share_hosts && req.add_hosts.is_empty())
             .map(|i| i.dir.join(ETC_HOSTS));
-        let linked = shared_hosts
-            .as_ref()
-            .and_then(|donor| linked_file_mount(bundle_path, ETC_HOSTS, donor, "/etc/hosts"));
-        if let (Some(mount), false, false) = (linked, req.no_hosts, user_mounts("/etc/hosts")) {
+        // (linked only when it is mounted: a file of the bundle that is the
+        // shared one, and not mounted, would have the names of the member
+        // written in the file of the others)
+        let wanted = !req.no_hosts && !user_mounts("/etc/hosts");
+        let linked = link_shared_hosts(bundle_path, shared_hosts.as_deref(), wanted);
+        if let Some(mount) = linked {
             mounts.push(mount);
-        } else if !req.no_hosts && !user_mounts("/etc/hosts") {
+        } else if wanted {
             let hosts_content = self.hosts_content(config, req, net, &[])?;
             mounts.push(bundle_file_mount(
                 bundle_path,
@@ -1068,41 +1111,135 @@ impl ContainerService {
 
     /// The address of the container changed (it took a pooled network
     /// namespace): the entry of its host name in its /etc/hosts gets IP.
-    /// Nothing when there is no such file (`--no-hosts`) or entry.
-    pub(crate) fn update_hosts_address(
+    /// Nothing when there is no such file (`--no-hosts`) or entry.  A file
+    /// that cannot be changed (a process of the container holds its lock)
+    /// is a warning: the container starts with the old address in it.
+    pub(crate) async fn update_hosts_address(&self, bundle_path: &Path, hostname: &str, ip: &str) {
+        let (bundle, hostname, ip) = (
+            bundle_path.to_path_buf(),
+            hostname.to_string(),
+            ip.to_string(),
+        );
+        let done = tokio::task::spawn_blocking(move || {
+            edit_bundle_file(&bundle, ETC_HOSTS, |content| {
+                crate::services::etc_files::HostsConfig::with_new_address(content, &hostname, &ip)
+            })
+        })
+        .await;
+        match done {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                warn!("Cannot update the address in the /etc/hosts of the container: {e}")
+            }
+            Err(e) => warn!("Cannot update the address in the /etc/hosts of the container: {e}"),
+        }
+    }
+
+    /// The /etc/hosts of the container that is the one of the container whose
+    /// network namespace it joins (`--network container:ID`, a member of a
+    /// pod), with its name when the other has not that one: it is on the file
+    /// while the container runs.
+    pub(in crate::services) async fn shared_hosts(
         &self,
-        bundle_path: &Path,
-        hostname: &str,
-        ip: &str,
+        rec: &ContainerRecord,
+        config: &ContainerConfig,
+    ) -> Option<velarx_runtime::settle::SharedHosts> {
+        use std::os::unix::fs::MetadataExt;
+        let NetworkMode::Container(target) = &config.network_mode else {
+            return None;
+        };
+        let donor = self.db.get_container(target).await.ok()?;
+        let own = self.bundle_dir(&rec.id).join(ETC_HOSTS);
+        let theirs = self.bundle_dir(&donor.id).join(ETC_HOSTS);
+        let (a, b) = (
+            fs::symlink_metadata(&own).ok()?,
+            fs::symlink_metadata(&theirs).ok()?,
+        );
+        if !a.is_file() || (a.dev(), a.ino()) != (b.dev(), b.ino()) {
+            return None;
+        }
+        // (its name only, as podman: its host name is the short id, or the
+        // one of the host with `--uts host`)
+        let known = own_names(&donor);
+        let names: Vec<String> = rec
+            .name
+            .iter()
+            .filter(|n| !n.is_empty() && !known.contains(n))
+            .cloned()
+            .collect();
+        (!names.is_empty()).then_some(velarx_runtime::settle::SharedHosts { path: own, names })
+    }
+
+    /// A start that failed: the names of the member go from the /etc/hosts
+    /// it shares.
+    pub(in crate::services) async fn leave_shared_hosts(
+        &self,
+        container: &ContainerRecord,
+        shared: Option<velarx_runtime::settle::SharedHosts>,
+    ) {
+        let Some(shared) = shared else { return };
+        match tokio::task::spawn_blocking(move || shared.leave()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => warn!(
+                "Cannot take {} out of the shared /etc/hosts: {e}",
+                container.id
+            ),
+            Err(e) => warn!(
+                "Cannot take {} out of the shared /etc/hosts: {e}",
+                container.id
+            ),
+        }
+    }
+
+    /// The container ID, which runs, joined a network: its address there
+    /// is added to its /etc/hosts (when the file has an entry of the
+    /// container: NAMES, its host name and name) and the name server of the
+    /// network, if it has one, goes in front of those of its resolv.conf, as
+    /// podman's `network connect`.  Both files are changed in place, so that
+    /// the container sees it through its bind mounts.
+    pub fn network_joined(
+        &self,
+        rec: &ContainerRecord,
+        ips: &[std::net::IpAddr],
+        dns: Option<std::net::IpAddr>,
     ) -> ContainerResult<()> {
-        use std::io::Read;
-        let Some((base, rel)) = hosts_file(bundle_path) else {
-            return Ok(());
-        };
-        let Ok(fd) = open_beneath(&base, rel, rustix::fs::OFlags::RDONLY) else {
-            return Ok(());
-        };
-        // The engine wrote the file, from base_hosts_file (blocklists of
-        // the host are megabytes): the limit only bounds what a container
-        // that grew its own file makes the engine read.
-        const MAX_HOSTS: u64 = 64 << 20;
-        let mut content = String::new();
-        std::fs::File::from(fd)
-            .take(MAX_HOSTS + 1)
-            .read_to_string(&mut content)?;
-        if content.len() as u64 > MAX_HOSTS {
-            return Err(std::io::Error::other(format!(
-                "{}: the /etc/hosts of the container is larger than {} MiB, its address cannot be updated",
-                base.join(rel).display(),
-                MAX_HOSTS >> 20
-            ))
-            .into());
+        use crate::services::etc_files::{hosts_add_if_exists, resolv_add_server};
+        let dir = self.bundle_dir(&rec.id);
+        let names = own_names(rec);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let names = names.as_slice();
+        let ips: Vec<String> = ips.iter().map(ToString::to_string).collect();
+        edit_bundle_file(&dir, ETC_HOSTS, |c| hosts_add_if_exists(c, &ips, names))?;
+        if let Some(dns) = dns {
+            edit_bundle_file(&dir, ETC_RESOLV, |c| resolv_add_server(c, &dns.to_string()))?;
         }
-        use crate::services::etc_files::HostsConfig;
-        match HostsConfig::with_new_address(&content, hostname, ip) {
-            Some(new) => self.rewrite_hosts(bundle_path, &new),
-            None => Ok(()),
+        Ok(())
+    }
+
+    /// The container ID, which runs, left a network: the entries of its
+    /// address there go from its /etc/hosts, and the name server of the
+    /// network from its resolv.conf, as podman's `network disconnect`.
+    pub fn network_left(
+        &self,
+        rec: &ContainerRecord,
+        ips: &[std::net::IpAddr],
+        dns: Option<std::net::IpAddr>,
+    ) -> ContainerResult<()> {
+        use crate::services::etc_files::{hosts_remove_address, resolv_remove_server};
+        let dir = self.bundle_dir(&rec.id);
+        let names = own_names(rec);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        for ip in ips {
+            edit_bundle_file(&dir, ETC_HOSTS, |c| {
+                hosts_remove_address(c, &ip.to_string(), &names)
+            })?;
         }
+        if let Some(dns) = dns {
+            edit_bundle_file(&dir, ETC_RESOLV, |c| {
+                resolv_remove_server(c, &dns.to_string())
+            })?;
+        }
+        Ok(())
     }
 
     /// Replace the content of the /etc/hosts of a container in place: a
@@ -1121,6 +1258,27 @@ impl ContainerService {
         .map_err(|e| std::io::Error::other(format!("Failed to update hosts: {e}")))?;
         std::fs::File::from(fd).write_all(content.as_bytes())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod shared_hosts_tests {
+    use super::*;
+
+    #[test]
+    fn the_shared_hosts_file_is_linked_only_when_it_is_mounted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (donor, member) = (dir.path().join("donor"), dir.path().join("member"));
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(&donor, "127.0.0.1\tlocalhost\n").unwrap();
+        // --no-hosts or a mount of the user: no file in the bundle, so that
+        // nothing of the member is written to the file of the others
+        assert!(link_shared_hosts(&member, Some(&donor), false).is_none());
+        assert!(hosts_file(&member).is_none());
+        let m = link_shared_hosts(&member, Some(&donor), true).unwrap();
+        assert_eq!(m.target, "/etc/hosts");
+        assert!(hosts_file(&member).is_some());
+        assert!(link_shared_hosts(&member, None, true).is_none());
     }
 }
 

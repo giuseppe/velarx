@@ -224,6 +224,19 @@ fn check_idmap(
     }))
 }
 
+/// The answer for a mount against what was asked: the id mapping and the
+/// enforcement of the digests.
+pub(in crate::services) fn check_answer(
+    short: &str,
+    driver: &str,
+    what: &str,
+    ask: &Ask,
+    r: &Rootfs,
+) -> ContainerResult<()> {
+    check_idmap(short, driver, what, ask, r)?;
+    check_verity(short, driver, what, ask, r)
+}
+
 /// What enforces the digests of an accepted mount, for the chain of trust and
 /// the monitor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -351,8 +364,7 @@ pub(in crate::services) fn accept_volumes(
     }
     let mut staged = Vec::new();
     for (n, ask, r) in volumes {
-        check_idmap(short, driver, &format!("image mount {n}"), &ask, &r)?;
-        check_verity(short, driver, &format!("image mount {n}"), &ask, &r)?;
+        check_answer(short, driver, &format!("image mount {n}"), &ask, &r)?;
         volume_label(driver, &format!("image mount {n}"), ask.label, r.label)
             .map_err(|e| invalid(format!("container {short}: {e}")))?;
         let plan = plan_of(&r.plan, r.idmap, r.server.is_some(), r.lease.is_some());
@@ -416,8 +428,7 @@ pub(in crate::services) fn accept_root(
     fresh: Rootfs,
 ) -> ContainerResult<Vec<Arc<OwnedFd>>> {
     let short = &container[..container.len().min(12)];
-    check_idmap(short, driver, "root file system", ask, &fresh)?;
-    check_verity(short, driver, "root file system", ask, &fresh)?;
+    check_answer(short, driver, "root file system", ask, &fresh)?;
     let plan = plan_of(
         &fresh.plan,
         fresh.idmap,

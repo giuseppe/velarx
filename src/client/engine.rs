@@ -1231,6 +1231,27 @@ impl EngineClient {
     }
 }
 
+/// `OS[/ARCH[/VARIANT]]` as the parts the engine takes (an empty text is no
+/// platform).
+fn push_platform(platform: Option<&str>) -> ClientResult<PlatformSpec> {
+    let Some(text) = platform.filter(|p| !p.is_empty()) else {
+        return Ok(PlatformSpec::default());
+    };
+    if text.split('/').count() > 3 {
+        return Err(ClientError::api(
+            400,
+            format!("invalid platform `{text}`: expected OS[/ARCH[/VARIANT]]"),
+        ));
+    }
+    let mut parts = text.split('/').map(str::to_string);
+    Ok(PlatformSpec {
+        os: parts.next(),
+        arch: parts.next(),
+        variant: parts.next(),
+        ..Default::default()
+    })
+}
+
 impl EngineClient {
     /// Pull `reference` as `lazy` says (`progressive`, `on_demand`: its metadata first), the
     /// progress of its blobs told to `on`: what was pulled.
@@ -1294,6 +1315,7 @@ impl EngineClient {
         let spec = PushSpec {
             images: vec![image.to_string()],
             destination: request.destination.clone(),
+            platform: push_platform(request.platform.as_deref())?,
             all: true,
             all_tags,
             tls_verify: request.tls_verify,
@@ -1585,6 +1607,33 @@ impl EngineClient {
             ask(conn.image_complete(image, access, fds))
         })?;
         Ok(completed.stats)
+    }
+
+    /// The local image `reference` as a detached mount (the descriptor the
+    /// caller attaches with `move_mount`): read only, or with `writable`, a
+    /// directory of the caller, an overlay that writes its `upper` and `work`
+    /// directories there.  The directory must be in the mount namespace of
+    /// the engine (and, for the engine of a user, in its user namespace), and
+    /// a mount of the same directory while another is alive is undefined.
+    pub fn image_mount(
+        &self,
+        reference: &str,
+        writable: Option<std::os::fd::BorrowedFd<'_>>,
+    ) -> ClientResult<OwnedFd> {
+        let (mounted, mut fds) = self.typed("ImageMount", |conn| {
+            let dir = writable
+                .map(|d| d.try_clone_to_owned())
+                .transpose()
+                .map_err(|e| CallError::Protocol(e.to_string()))?;
+            let at = dir.is_some().then_some(0);
+            ask_fds(conn.image_mount(reference, at, dir.into_iter().collect()))
+        })?;
+        if mounted.mount as usize >= fds.len() {
+            return Err(ClientError::Request(
+                "the engine named a mount descriptor it did not send".into(),
+            ));
+        }
+        Ok(fds.swap_remove(mounted.mount as usize))
     }
 
     /// Write `images` as an archive (`docker-archive`, refused, `oci-archive`
@@ -2223,7 +2272,10 @@ impl EngineClient {
     /// writer that fails ends the call with its error); with `follow` it
     /// goes on until the container exited for good.  Each line begins with
     /// its time with `timestamps`.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one argument for each option of the call"
+    )]
     pub fn stream_logs(
         &self,
         id: &str,
@@ -2736,12 +2788,21 @@ impl EngineClient {
         Ok(())
     }
 
-    /// Remove the volumes no container uses (of the `--filter`s): their
-    /// names.
-    pub fn prune_volumes(&self, filters: &[String]) -> ClientResult<Vec<String>> {
+    /// Give a volume another name.
+    pub fn rename_volume(&self, name: &str, new_name: &str) -> ClientResult<()> {
+        self.typed("VolumeRename", |conn| {
+            ask(conn.volume_rename(name, new_name))
+        })
+        .map(|_| ())
+    }
+
+    /// Remove the volumes no container uses (of the `--filter`s; the
+    /// anonymous ones, unless one is `all=true`): their names.  With
+    /// `dry_run`, only say which.
+    pub fn prune_volumes(&self, filters: &[String], dry_run: bool) -> ClientResult<Vec<String>> {
         check_prune_filters(filters)?;
         let pruned = self.typed("VolumePrune", |conn| {
-            ask(conn.volume_prune(filters_of(filters), false))
+            ask(conn.volume_prune(filters_of(filters), dry_run))
         })?;
         Ok(pruned.removed.into_iter().map(|v| v.name).collect())
     }
@@ -3271,10 +3332,33 @@ impl EngineClient {
 
     /// A list, local or of a registry: podman's document of it.
     pub fn manifest_inspect(&self, list: &str, req: &ManifestRequest) -> ClientResult<Value> {
-        let record = self.typed_access("ManifestInspect", &req.access, |conn, access, fds| {
-            ask(conn.manifest_inspect(list, req.tls_verify, access, fds))
-        })?;
+        let record = self.manifest_record(list, req.tls_verify, &req.access)?;
         Ok(velarx_shape::manifest::index_document(&record))
+    }
+
+    /// The record of the manifest a registry has for `name`, a list or an
+    /// image manifest, whatever a list of the store is called (its `digest`
+    /// is the one the registry serves).
+    pub fn manifest_remote(
+        &self,
+        name: &str,
+        tls_verify: bool,
+        access: &RegistryAccess,
+    ) -> ClientResult<velarx_proto::workload::ManifestListRecord> {
+        self.typed_access("ManifestRemote", access, |conn, access, fds| {
+            ask(conn.manifest_remote(name, tls_verify, access, fds))
+        })
+    }
+
+    fn manifest_record(
+        &self,
+        list: &str,
+        tls_verify: bool,
+        access: &RegistryAccess,
+    ) -> ClientResult<velarx_proto::workload::ManifestListRecord> {
+        self.typed_access("ManifestInspect", access, |conn, access, fds| {
+            ask(conn.manifest_inspect(list, tls_verify, access, fds))
+        })
     }
 
     /// Push a list: its digest, and how the destination resolves it.
@@ -3306,6 +3390,7 @@ impl EngineClient {
             compression_level: req.compression_level,
             add_compression: add,
             format: manifest_format,
+            retry: req.retry,
             sinks: req.sinks.clone(),
             ..Default::default()
         };
@@ -3379,6 +3464,31 @@ fn instance_spec(i: &velarx_wire::wire::InstanceOptions) -> InstanceSpec {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_push_platform_is_split_into_its_parts() {
+        let of = |p| push_platform(Some(p)).unwrap();
+        let part = |s: &str| Some(s.to_string());
+        assert_eq!(push_platform(None).unwrap(), PlatformSpec::default());
+        assert_eq!(of(""), PlatformSpec::default());
+        assert_eq!(
+            of("linux"),
+            PlatformSpec {
+                os: part("linux"),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            of("linux/arm64/v8"),
+            PlatformSpec {
+                os: part("linux"),
+                arch: part("arm64"),
+                variant: part("v8"),
+                ..Default::default()
+            }
+        );
+        assert!(push_platform(Some("linux/arm64/v8/x")).is_err());
+    }
 
     /// An engine that goes away during a call (it crashed) is said as
     /// such, not as the end of a file.
@@ -3534,7 +3644,7 @@ mod tests {
         let (_dir, client) = mock_engine(|method, _| panic!("{method} asked"));
         for refused in [
             client.prune_containers(&["label".into()]).err(),
-            client.prune_volumes(&["label".into()]).err(),
+            client.prune_volumes(&["label".into()], false).err(),
             client
                 .prune_networks(&["until=1h".into(), "label".into()])
                 .err(),
@@ -3747,7 +3857,10 @@ mod tests {
         failed("build cache", client.prune_build_cache().map(|_| ()));
         failed("volume", client.inspect_volume("a").map(|_| ()));
         failed("mount volume", client.mount_volume("a").map(|_| ()));
-        failed("prune volumes", client.prune_volumes(&[]).map(|_| ()));
+        failed(
+            "prune volumes",
+            client.prune_volumes(&[], false).map(|_| ()),
+        );
         failed("network", client.inspect_network("a").map(|_| ()));
         failed("reload", client.reload_network("a", false).map(|_| ()));
         failed("prune networks", client.prune_networks(&[]).map(|_| ()));

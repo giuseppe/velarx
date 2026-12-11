@@ -628,10 +628,23 @@ impl ImageService {
         tls_verify: bool,
         access: &velarx_registry::auth::RegistryAccess,
     ) -> ImageResult<Value> {
-        let (body, _) = self
+        Ok(self
+            .remote_manifest_digested(reference, tls_verify, access)
+            .await?
+            .0)
+    }
+
+    /// [`Self::remote_manifest`] and the digest of its bytes.
+    pub async fn remote_manifest_digested(
+        &self,
+        reference: &str,
+        tls_verify: bool,
+        access: &velarx_registry::auth::RegistryAccess,
+    ) -> ImageResult<(Value, Digest)> {
+        let (body, digest) = self
             .remote_manifest_raw(reference, tls_verify, access)
             .await?;
-        Ok(serde_json::from_slice(&body)?)
+        Ok((serde_json::from_slice(&body)?, digest))
     }
 
     /// The bytes of the manifest a registry has for `reference`, and its

@@ -20,19 +20,29 @@ pub fn is_open(raw: i32) -> bool {
 }
 
 /// Ask the kernel to start writing the dirty pages of `fd` to the disk
-/// (`sync_file_range` with `WRITE`): it does not wait, and the file is the
-/// same afterwards.
+/// (`sync_file_range` with `WRITE`): it does not wait for the disk, and the
+/// file is the same afterwards.  A few threads at most ask at a time: a call
+/// made while that many are in the kernel is skipped.
 pub fn start_writeback(fd: BorrowedFd<'_>) {
-    // SAFETY: sync_file_range on an open descriptor with integers only; it
-    // only asks for the writeback of the dirty pages.
-    unsafe {
-        libc::sync_file_range(
-            std::os::fd::AsRawFd::as_raw_fd(&fd),
-            0,
-            0,
-            libc::SYNC_FILE_RANGE_WRITE,
-        );
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // (more of them only queue on the lock of the journal of the file
+    // system, ext4 above all; the files not written now are written by the
+    // sync of the commit, as when this call is not made)
+    const AT_ONCE: usize = 4;
+    static ASKING: AtomicUsize = AtomicUsize::new(0);
+    if ASKING.fetch_add(1, Ordering::AcqRel) < AT_ONCE {
+        // SAFETY: sync_file_range on an open descriptor with integers only;
+        // it only asks for the writeback of the dirty pages.
+        unsafe {
+            libc::sync_file_range(
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                0,
+                0,
+                libc::SYNC_FILE_RANGE_WRITE,
+            );
+        }
     }
+    ASKING.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// `fd`, an owned descriptor, in the reactor of tokio for `interest`.  The

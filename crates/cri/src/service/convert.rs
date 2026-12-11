@@ -2109,7 +2109,7 @@ mod tests {
     /// privileged x seccomp profile x lists of paths, no context, and the
     /// infra container of a sandbox.
     #[test]
-    #[allow(deprecated)]
+    #[allow(deprecated, reason = "the test is of the deprecated field")]
     fn the_confinement_of_every_security_context() {
         use cri::security_profile::ProfileType;
         let typed = |t: ProfileType, r: &str| {

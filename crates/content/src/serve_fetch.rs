@@ -1003,9 +1003,11 @@ fn info_of(d: Described, proto: u32) -> Info {
 }
 
 mod service {
-    #![allow(missing_docs)]
-    // (the parameters of a method are those of its call: `Fetch` has eight)
-    #![allow(clippy::too_many_arguments)]
+    #![allow(
+        missing_docs,
+        clippy::too_many_arguments,
+        reason = "the service macro writes the methods; the parameters of a method are those of its call (`Fetch` has eight)"
+    )]
     use super::*;
 
     #[zlink::service(

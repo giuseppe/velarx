@@ -98,7 +98,7 @@ theorem StaysPastPreparing.refl (a : Pull) : StaysPastPreparing a a :=
 
 /-- A pull `advance` leaves (`Kept`) stays past its preparation if it was. -/
 theorem Kept.staysPastPreparing {a b : Pull} (kept : Kept a b) : StaysPastPreparing a b := by
-  obtain ⟨same_id, same_phase, same_layers, working⟩ := kept
+  obtain ⟨same_id, same_phase, same_layers, working, _⟩ := kept
   refine ⟨⟨same_id, same_layers⟩, fun _ past => ?_⟩
   by_cases is_working : a.phase = Phase.Running Step.Working
   · exact working is_working
@@ -625,7 +625,7 @@ theorem cancel_well_formed (c : Core) (pull : Std.U32) (out : alloc.vec.Vec Acti
 theorem progress_well_formed (c : Core) (layers : Slice Std.U32) (wf : WellFormed c) :
     Ok (progress c layers) (fun r => WellFormed r) :=
   (progress_keeps_pulls c layers).mono
-    fun _ ⟨kept, same_layers, same_groups⟩ => wellFormed_of_staying wf
+    fun _ ⟨kept, same_layers, same_groups, _⟩ => wellFormed_of_staying wf
       (kept.imp fun _ _ k => k.staysPastPreparing) (by rw [same_layers]) (by rw [same_groups])
 
 /-- `succeeded` keeps the tables well formed: a pull that ended is `leave`d, a layer or a group
@@ -970,7 +970,7 @@ theorem start_at_well_formed (c : Core) (layer : Std.U32) (now : Std.U64) (wf : 
     Ok (start_at c layer now) (fun r => ∀ cs, WellFormed (r.2 cs)) :=
   (start_at_keeps_pulls c layer now).mono fun _ same cs =>
     wellFormed_of_staying wf (by rw [(same cs).1]; exact forall₂_self StaysPastPreparing.refl _)
-      (by rw [(same cs).2.1]) (by rw [(same cs).2.2])
+      (by rw [(same cs).2.1]) (by rw [(same cs).2.2.1])
 
 /-- `Hurry` boosts a pull (not its layers, nor its phase): the tables stay well formed. -/
 theorem hurried_well_formed (c : Core) (wf : WellFormed c) (at_ : Std.Usize)

@@ -468,7 +468,12 @@ pub(crate) async fn create_of(
         )));
     }
     let existing = all_networks(state).await?;
-    if existing.iter().any(|n| n.name == spec.name) {
+    if let Some(n) = existing.iter().find(|n| n.name == spec.name) {
+        // (made since the first look)
+        if ignore_if_exists {
+            let m = members(state, n).await?;
+            return Ok((false, n.record(m)));
+        }
         return Err(ApiError::conflict(format!(
             "network name {} already used: network already exists",
             spec.name
@@ -499,7 +504,7 @@ pub(crate) async fn create_of(
     if spec.ipv6 {
         options.insert("ipv6".into(), "true".into());
     }
-    let id = state
+    let made = state
         .network_service
         .create(CreateNetworkRequest {
             name: spec.name.clone(),
@@ -522,7 +527,21 @@ pub(crate) async fn create_of(
                 })
                 .collect::<ApiResult<_>>()?,
         })
-        .await?;
+        .await;
+    let id = match made {
+        Ok(id) => id,
+        // another create of the name came first: that network is the answer
+        Err(e) if lost_the_name(&e, ignore_if_exists) => {
+            return match find(state, &spec.name).await {
+                Ok(n) => {
+                    let m = members(state, &n).await?;
+                    Ok((false, n.record(m)))
+                }
+                Err(_) => Err(e.into()),
+            };
+        }
+        Err(e) => return Err(e.into()),
+    };
     state.podman.events.emit(
         Event::new(EventKind::Network, "create", &id, &spec.name)
             .attr("network", &spec.name)
@@ -530,6 +549,12 @@ pub(crate) async fn create_of(
     );
     let n = find(state, &id).await?;
     Ok((true, n.record(Vec::new())))
+}
+
+/// A create with `ignore_if_exists` that found the name taken when it
+/// inserted the network (another create was faster than its first look).
+fn lost_the_name(e: &velarx_netkernel::error::NetworkError, ignore_if_exists: bool) -> bool {
+    ignore_if_exists && matches!(e, velarx_netkernel::error::NetworkError::AlreadyExists(_))
 }
 
 async fn remove_net(
@@ -687,12 +712,56 @@ pub(crate) async fn connect_of(
         state.network_service.connect(&n.id, &request),
     )
     .await?;
+    if matches!(c.state, RecordState::Running | RecordState::Paused) {
+        let (ips, dns) = hosts_of(state, &c.id, &n).await;
+        let service = state.container_service.clone();
+        let rec = c.clone();
+        // (the lock of the files is waited for a while: not on a thread of
+        // the runtime)
+        let done = tokio::task::spawn_blocking(move || service.network_joined(&rec, &ips, dns))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+        if let Err(e) = done {
+            tracing::warn!("Cannot update the /etc files of container {}: {e}", c.id);
+        }
+    }
     state.podman.events.emit(
         Event::new(EventKind::Network, "connect", &n.id, &n.name)
             .attr("container", c.id)
             .attr("driver", n.driver.as_str()),
     );
     Ok(())
+}
+
+/// The addresses of the container on the network N and its name
+/// server there, for its /etc/hosts and resolv.conf (none that cannot be
+/// found: the files stay as they are).
+async fn hosts_of(
+    state: &Arc<AppState>,
+    container: &str,
+    n: &Net,
+) -> (Vec<std::net::IpAddr>, Option<std::net::IpAddr>) {
+    let Ok(all) = state.network_service.interfaces(container).await else {
+        return (Vec::new(), None);
+    };
+    let Some(i) = all.iter().find(|i| i.network_id == n.id) else {
+        return (Vec::new(), None);
+    };
+    let ips =
+        i.ip.map(std::net::IpAddr::from)
+            .into_iter()
+            .chain(i.ip6.map(std::net::IpAddr::from))
+            .collect();
+    // (a network with DNS: its gateway answers; an internal one has none)
+    (ips, dns_of(i))
+}
+
+/// The name server the engine runs on the interface's network (its
+/// gateway): none on a macvlan network, one of a driver on a socket (the
+/// overlay network), CNI or pasta, whose resolv.conf stays as it is.
+fn dns_of(i: &velarx_runtime::network::Interface) -> Option<std::net::IpAddr> {
+    i.dns.then(|| std::net::IpAddr::from(i.gateway))
 }
 
 /// Apply the firewall rules of the networks of the container again, as
@@ -738,10 +807,25 @@ pub(crate) async fn disconnect_of(
     let n = find(state, network).await?;
     let c = state.container_service.inspect(container).await?;
     let name = c.name.clone().unwrap_or_default();
+    let before = match c.state {
+        RecordState::Running | RecordState::Paused => Some(hosts_of(state, &c.id, &n).await),
+        _ => None,
+    };
     state
         .network_service
         .disconnect(&n.id, &c.id, &name, force)
         .await?;
+    if let Some((ips, dns)) = before {
+        let service = state.container_service.clone();
+        let rec = c.clone();
+        let done = tokio::task::spawn_blocking(move || service.network_left(&rec, &ips, dns))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+        if let Err(e) = done {
+            tracing::warn!("Cannot update the /etc files of container {}: {e}", c.id);
+        }
+    }
     state.podman.events.emit(
         Event::new(EventKind::Network, "disconnect", &n.id, &n.name)
             .attr("container", c.id)
@@ -787,6 +871,38 @@ mod tests {
         assert_eq!(back.lease, n.lease);
         assert_eq!(back.ipam_driver.as_deref(), Some("host-local"));
         assert!(back.options.is_empty());
+    }
+
+    #[test]
+    fn only_a_network_with_a_dns_server_of_the_engine_gives_one() {
+        let mut i = velarx_runtime::network::Interface {
+            network: "n".into(),
+            network_id: "id".into(),
+            ifname: "eth0".into(),
+            ip: Some("10.1.0.2".parse().unwrap()),
+            prefix: 24,
+            gateway: "10.1.0.1".parse().unwrap(),
+            mac: String::new(),
+            aliases: Vec::new(),
+            ip6: None,
+            prefix6: 0,
+            gateway6: None,
+            no_gateway: false,
+            dns: true,
+        };
+        assert_eq!(dns_of(&i), Some("10.1.0.1".parse().unwrap()));
+        // a macvlan network, a driver on a socket: no DNS of the engine
+        i.dns = false;
+        assert_eq!(dns_of(&i), None);
+    }
+
+    #[test]
+    fn a_create_that_lost_the_name_is_answered_with_the_network_that_won() {
+        use velarx_netkernel::error::NetworkError;
+        let taken = NetworkError::AlreadyExists("network name n already used".into());
+        assert!(lost_the_name(&taken, true));
+        assert!(!lost_the_name(&taken, false));
+        assert!(!lost_the_name(&NetworkError::NotFound("n".into()), true));
     }
 
     #[test]

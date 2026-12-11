@@ -78,6 +78,9 @@ pub enum NetworkCommands {
         /// there is no error
         #[arg(long, short)]
         force: bool,
+        /// Do not fail for a network that does not exist
+        #[arg(long, short)]
+        ignore: bool,
         /// Seconds the containers that use a network removed with --force
         /// have to obey their stop signal before they are killed (default:
         /// their stop timeouts, 0: killed at once, negative: no limit)
@@ -838,14 +841,32 @@ pub enum VolumeCommands {
     #[command(about = "Reload all volumes from volume plugins")]
     Reload,
 
-    #[command(about = "Remove unused volumes")]
+    #[command(
+        about = "Remove unused volumes",
+        long_about = "Remove unused volumes. By default only anonymous (unnamed) unused volumes are removed: the ones made with a container (`run -v /path`). Use --all (or --filter all=true) to remove all unused volumes, named ones too.\n\nThe filters only narrow what is removed, they never widen it: with a filter but without --all the named volumes are still kept (podman considers every unused volume once a filter other than `all` is given)."
+    )]
     Prune {
+        /// Remove all unused volumes, both anonymous and named
+        #[arg(long, short)]
+        all: bool,
+        /// Show what would be pruned, and remove nothing
+        #[arg(long)]
+        dry_run: bool,
         /// Do not prompt for confirmation
         #[arg(long, short)]
         force: bool,
-        /// Only the volumes of these filters (label=, label!=, until=)
+        /// Only the volumes of these filters (all=, anonymous=, label=,
+        /// label!=, until=, after=)
         #[arg(long)]
         filter: Vec<String>,
+    },
+
+    #[command(about = "Give a volume another name")]
+    Rename {
+        /// The volume
+        old_name: String,
+        /// Its new name
+        new_name: String,
     },
 }
 
@@ -999,6 +1020,10 @@ pub enum HealthcheckCommands {
     Run {
         /// Container name or ID
         container: String,
+        /// Exit with code 0 whatever the result of the healthcheck (other
+        /// errors are not ignored)
+        #[arg(long)]
+        ignore_result: bool,
     },
 
     #[command(about = "List all containers with their healthcheck status")]

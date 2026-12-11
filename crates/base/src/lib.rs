@@ -10,6 +10,7 @@ pub mod conf;
 pub mod dirs;
 pub mod docker;
 pub mod entitlement;
+pub mod etchosts;
 pub mod features;
 pub mod hardening;
 pub mod host;
