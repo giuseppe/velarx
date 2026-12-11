@@ -9,12 +9,14 @@
 //! not run the command):
 //!
 //! * the files: nothing is readable but the libraries and the certificate
-//!   stores of a command that makes requests (`apply`), nothing is
-//!   writable and no file or directory is made: the host paths of a play
-//!   (`DirectoryOrCreate`, `FileOrCreate`) are made, and the file
-//!   `generate` writes is opened, before;
+//!   stores of a command that makes requests (`apply`, `peers`, which
+//!   also reads the files of the service account of its pod: the kubelet
+//!   replaces the token), nothing is writable and no file or directory is
+//!   made: the host paths of a play (`DirectoryOrCreate`, `FileOrCreate`)
+//!   are made, and the file `generate` writes is opened, before;
 //! * the network: UNIX sockets to the engine (the directory of its socket,
-//!   and the socket systemd is told `READY` on), and, for `apply` only, TCP
+//!   and the socket systemd is told `READY` on; for `peers`, the service of
+//!   the peers instead), and, for `apply` and `peers` only, TCP
 //!   connections to the port of the API server and to no other; no bind;
 //!   abstract UNIX sockets and signals outside the process are denied;
 //! * seccomp: no `execve`, no process but threads, no mount, no namespace,
@@ -27,10 +29,10 @@ use velarx_proto::confine::{self, Reach};
 /// What the process may reach once it confined itself.
 #[derive(Debug, Default, Clone)]
 pub struct Needs {
-    /// The port of the API server (`apply`)
+    /// The port of the API server (`apply`, `peers`)
     pub api_port: Option<u16>,
     /// What else is readable (the self-test reads the threads of the
-    /// process: `/proc/self`)
+    /// process: `/proc/self`; `peers` the service account of its pod)
     pub read: Vec<PathBuf>,
 }
 

@@ -28,6 +28,9 @@ velarx\-kube \- play, take down, generate and apply Kubernetes YAML
 .B velarx\-kube apply
 .RI [ OPTIONS ]
 .RI [ NAME ...]
+.br
+.B velarx\-kube peers
+.I OPTIONS
 .SH DESCRIPTION
 .B velarx\-kube
 is run by the user, as
@@ -67,6 +70,40 @@ Write the YAML of pods, containers and volumes of the engine.
 Create the YAML of a file, or of containers, pods and volumes (as
 .BR generate ),
 in the Kubernetes cluster of a kubeconfig, through its API server.
+.TP
+.B peers
+Keep the nodes of a Kubernetes cluster as the bootstrap peers of
+.B velarx\-p2p
+on this node, through its interface
+.I org.velarx.Peers
+(the engine is not used, and none is started).  It runs in a pod of a
+DaemonSet, one on each node,
+and watches the pods of that DaemonSet: a pod that is ready says that its
+node has a peer, at the address of the node
+.RI ( status.hostIP ).
+Of those nodes it adds twice the
+.I min_peers
+of the service, chosen so that the nodes do not all take the same ones and
+that no group of nodes is cut off from the others, and
+removes those that are gone or not ready any more.  The peers added to the
+service while it runs are this command's: it removes one that is not a node it
+chose, whoever added it (the bootstrap peers of the settings of the service
+stay).  It stays until it is
+stopped (\fBSIGTERM\fR, \fBSIGINT\fR: status 0) and fails when the service
+ends its connection (it stopped, or started again and forgot the peers it was
+given): the kubelet starts it again, and it then removes what the service
+still has from before and is no longer a node.  An API server that refuses a
+request, cannot be reached or ends a watch early is asked again, after a second the first time and
+then twice as long each time, up to a minute (each wait cut by up to half, by
+the node): the pod stays ready and the service keeps its peers meanwhile.  The
+service tells its
+.I min_peers
+as a limit of its \fIGetInfo\fR.  The pod runs as root in the user namespace of
+the host (the service takes calls of its own user and of root), with the
+SELinux type \fIspc_t\fR (a container of the default type is refused the
+socket of the host), with the
+directory of the socket of the service mounted, and its service account may
+get, list and watch the pods of its namespace.
 .SH GLOBAL OPTIONS
 .TP
 .BI "\-\-config " PATH
@@ -217,6 +254,34 @@ containers, pods or volumes of the engine whose YAML is made first.
 .TP
 .B \-s, \-\-service
 With names: add a Service of the published ports.
+.SH OPTIONS OF PEERS
+.TP
+.BI "\-k, \-\-kubeconfig " FILE
+The kubeconfig of the cluster.  Default: the service account of the pod the
+command runs in (the API server of \fBKUBERNETES_SERVICE_HOST\fR and
+\fBKUBERNETES_SERVICE_PORT\fR, the token, which is read again for each
+request, and the authorities of
+.IR /var/run/secrets/kubernetes.io/serviceaccount ).
+.TP
+.BI "\-\-ns " NAMESPACE
+The namespace of the pods (default: the one of the pod; with
+\fB\-\-kubeconfig\fR, default).
+.TP
+.BI "\-l, \-\-selector " SELECTOR
+The label selector of the pods of the command (the pods of its DaemonSet).
+.TP
+.BI "\-\-address " IP
+The address of this node (the \fIstatus.hostIP\fR of the pod), which is not a
+peer of itself.
+.TP
+.BI "\-\-port " PORT
+The TCP port the peers listen on (the port of the first of
+\fIlisten_addresses\fR), the same on every node (default: 4001).
+.TP
+.BI "\-\-socket " PATH
+The socket of \fIorg.velarx.Peers\fR on this node
+.RI ( p2p\-peers.sock ,
+next to the control socket of the service).
 .SH CONFINEMENT
 Once it has read its inputs the process gives up what it does not need, with
 every right of Landlock ABI 9 a must (a kernel that cannot enforce them does
@@ -226,8 +291,9 @@ Kubernetes creates (\fBDirectoryOrCreate\fR, \fBFileOrCreate\fR) and of the
 file of \fBgenerate \-\-filename\fR; it looks up UNIX sockets only beneath the
 directory of the engine's socket (and of \fBNOTIFY_SOCKET\fR); it connects to
 no TCP port, except, for \fBapply\fR, the port of the API server of the
-kubeconfig; it executes nothing, makes no process, and signals nothing outside
-itself.
+kubeconfig (for \fBpeers\fR, of the cluster, and the files of its service
+account stay readable: the kubelet replaces the token); it executes nothing,
+makes no process, and signals nothing outside itself.
 .SH EXIT STATUS
 0, or 125 for an error (the message is on the standard error).  With
 \fB\-\-service\-container\fR, the status of \fB\-\-service\-exit\-code\-propagation\fR.

@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+//! An API server and a service of the peers (`org.velarx.Peers`) for the
+//! tests of `kube peers`, of the library and of the binary.
+
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::sync::{mpsc, Arc, Mutex};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+/// An answer of the API server of the test.
+pub enum Reply {
+    Whole(u16, String),
+    /// The answer of a watch, each piece sent as it comes, until the
+    /// sender is dropped
+    Lines(mpsc::Receiver<String>),
+}
+
+/// An HTTP server on the loopback: each request (its first line and its
+/// token) is told, then answered with the next reply.
+pub fn api(replies: mpsc::Receiver<Reply>) -> (u16, UnboundedReceiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (told, requests) = unbounded_channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let line = head.lines().next().unwrap_or_default();
+            let token = head
+                .lines()
+                .find_map(|l| l.strip_prefix("authorization: Bearer "))
+                .unwrap_or("-");
+            if told.send(format!("{line} [{token}]")).is_err() {
+                return;
+            }
+            match replies.recv() {
+                Ok(Reply::Whole(status, body)) => {
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                Ok(Reply::Lines(lines)) => {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    );
+                    for piece in lines {
+                        let _ = write!(s, "{:x}\r\n{piece}\r\n", piece.len());
+                        let _ = s.flush();
+                    }
+                    let _ = s.write_all(b"0\r\n\r\n");
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    (port, requests)
+}
+
+/// A service of the peers of the test.
+pub struct Fake {
+    pub socket: PathBuf,
+    /// Each call that changes its peers: its method and its address
+    pub calls: UnboundedReceiver<String>,
+    /// What it has: the peers it was given
+    added: Arc<Mutex<Vec<String>>>,
+    /// Its connection, to end it
+    connection: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
+    pub dir: tempfile::TempDir,
+}
+
+impl Fake {
+    /// A service that was given `added` before, keeps `min_peers`
+    /// connections up, speaks version `proto` of the protocol and refuses
+    /// the addresses `refused`.
+    pub fn start(added: &[&str], min_peers: u64, proto: u32, refused: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("peers.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let (told, calls) = unbounded_channel();
+        let connection = Arc::new(Mutex::new(None));
+        let kept = Arc::clone(&connection);
+        let added: Arc<Mutex<Vec<String>>> =
+            Arc::new(Mutex::new(added.iter().map(|a| a.to_string()).collect()));
+        let has = Arc::clone(&added);
+        let refused: Vec<String> = refused.iter().map(|a| a.to_string()).collect();
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            *kept.lock().unwrap() = Some(s.try_clone().unwrap());
+            loop {
+                let mut message = Vec::new();
+                let mut byte = [0u8; 1];
+                loop {
+                    match s.read(&mut byte) {
+                        Ok(1) if byte[0] != 0 => message.push(byte[0]),
+                        Ok(1) => break,
+                        _ => return,
+                    }
+                }
+                let call: serde_json::Value = serde_json::from_slice(&message).unwrap();
+                let method = call["method"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("org.velarx.Peers.")
+                    .unwrap();
+                let address = call["parameters"]["address"].as_str().unwrap_or_default();
+                let reply = match method {
+                    "GetInfo" => serde_json::json!({"parameters": {
+                        "name": "fake", "version": "0", "proto": proto,
+                        "capabilities": [], "limits": {"min_peers": min_peers},
+                    }}),
+                    "ListPeers" => serde_json::json!({"parameters": {
+                        "addresses": *has.lock().unwrap(),
+                    }}),
+                    "AddPeer" if refused.iter().any(|r| r == address) => serde_json::json!({
+                        "error": "org.velarx.Peers.Refused",
+                        "parameters": {"reason": "an address of this node"},
+                    }),
+                    "AddPeer" => {
+                        has.lock().unwrap().push(address.to_string());
+                        serde_json::json!({"parameters": {}})
+                    }
+                    "RemovePeer" => {
+                        has.lock().unwrap().retain(|a| a != address);
+                        serde_json::json!({"parameters": {}})
+                    }
+                    other => panic!("a call of {other}"),
+                };
+                // (it is asked what it has before each change)
+                if method != "ListPeers" {
+                    let _ = told.send(format!("{method} {address}").trim_end().to_string());
+                }
+                let mut reply = serde_json::to_vec(&reply).unwrap();
+                reply.push(0);
+                if s.write_all(&reply).is_err() {
+                    return;
+                }
+            }
+        });
+        Self {
+            socket,
+            calls,
+            added,
+            connection,
+            dir,
+        }
+    }
+
+    /// Another caller adds the peer at `address`.
+    pub fn give(&self, address: &str) {
+        self.added.lock().unwrap().push(address.to_string());
+    }
+
+    pub fn end(&self) {
+        let connection = self.connection.lock().unwrap().take().unwrap();
+        connection.shutdown(std::net::Shutdown::Both).unwrap();
+    }
+}
+
+/// The pod `pod-N` on the node `10.0.0.N`.
+pub fn pod(last: u8, ready: bool, version: u32) -> String {
+    let ready = if ready { "True" } else { "False" };
+    format!(
+        r#"{{"metadata":{{"uid":"pod-{last}","resourceVersion":"{version}"}},"status":{{"hostIP":"10.0.0.{last}","conditions":[{{"type":"Ready","status":"{ready}"}}]}}}}"#
+    )
+}
+
+/// A page of a list of pods, with what the next one is asked by.
+pub fn list(pods: &[String], version: u32, more: &str) -> Reply {
+    Reply::Whole(
+        200,
+        format!(
+            r#"{{"kind":"PodList","metadata":{{"resourceVersion":"{version}","continue":"{more}"}},"items":[{}]}}"#,
+            pods.join(",")
+        ),
+    )
+}
+
+/// The line of a watch about a pod.
+pub fn changed(kind: &str, pod: &str) -> String {
+    format!("{{\"type\":\"{kind}\",\"object\":{pod}}}\n")
+}

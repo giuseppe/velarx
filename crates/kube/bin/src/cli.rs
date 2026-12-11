@@ -10,8 +10,7 @@ use std::path::PathBuf;
 
 /// The configuration file of the user (of the system, for root).
 fn default_config() -> PathBuf {
-    // (a default of the command line, asked for by the parser: an unreadable
-    // map is reported and ends the command)
+    // (an unreadable map is reported and ends the command)
     velarx_base::dirs::DefaultDirs::current()
         .unwrap_or_else(|e| e.exit())
         .config_file
@@ -26,8 +25,9 @@ fn default_config() -> PathBuf {
 pub struct Cli {
     /// The configuration file: the engine socket is its `[engine] socket`,
     /// and the engine this command starts when none answers reads it
-    #[arg(long, global = true, default_value_os_t = default_config())]
-    pub config: PathBuf,
+    /// (default: the one of the user; of the system, for root)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
     /// The socket of the engine service (default: that of the configuration)
     #[arg(long, global = true, value_name = "PATH")]
     pub engine_socket: Option<PathBuf>,
@@ -47,6 +47,14 @@ pub struct Cli {
     pub version: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    /// The configuration file: `--config`, or the default one, which a
+    /// command that uses no engine (`peers`) never asks for.
+    pub fn config(&self) -> PathBuf {
+        self.config.clone().unwrap_or_else(default_config)
+    }
 }
 
 #[derive(Args, Clone, Default)]
@@ -211,6 +219,35 @@ pub enum Command {
         /// Pods, containers or volumes
         #[arg(required = true)]
         names: Vec<String>,
+    },
+
+    #[command(
+        about = "Keep the nodes of a Kubernetes cluster as the bootstrap peers of the service of the peers of this node"
+    )]
+    Peers {
+        /// The kubeconfig of the cluster (default: the service account of
+        /// the pod this command runs in)
+        #[arg(long, short)]
+        kubeconfig: Option<PathBuf>,
+        /// The namespace of the pods (default: the one of this pod; with
+        /// --kubeconfig, default)
+        #[arg(long)]
+        ns: Option<String>,
+        /// The label selector of the pods of this command, one on each
+        /// node (the pods of its DaemonSet)
+        #[arg(long, short = 'l')]
+        selector: String,
+        /// The address of this node, which is not a peer of itself (the
+        /// status.hostIP of this pod)
+        #[arg(long, value_name = "IP")]
+        address: std::net::IpAddr,
+        /// The TCP port the peers listen on, the same on every node
+        #[arg(long, default_value_t = 4001)]
+        port: u16,
+        /// The socket of the service of the peers of this node, where the
+        /// bootstrap peers are added and removed (org.velarx.Peers)
+        #[arg(long, value_name = "PATH")]
+        socket: PathBuf,
     },
 
     /// Confine the process as a command does, try what it forbids and what it
