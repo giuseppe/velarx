@@ -77,7 +77,8 @@ Keep the nodes of a Kubernetes cluster as the bootstrap peers of
 on this node, through its interface
 .I org.velarx.Peers
 (the engine is not used, and none is started).  It runs in a pod of a
-DaemonSet, one on each node,
+DaemonSet, one on each node
+.RI ( contrib/velarx\-kube\-peers.yaml ),
 and watches the pods of that DaemonSet: a pod that is ready says that its
 node has a peer, at the address of the node
 .RI ( status.hostIP ).
