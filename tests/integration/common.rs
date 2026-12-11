@@ -1324,32 +1324,41 @@ impl Env {
     pub fn staged_leftovers(&self) -> usize {
         use velarx_content::pull::staged_fetch::{LAYERS, META};
         let stand_in = self.area().objects_stand_in();
-        std::fs::read_dir(&self.staging).map_or(0, |d| {
-            d.flatten()
-                .filter(|e| {
-                    use velarx_content::pull::staged::{BOOT, COMPOSEFS, PULLS};
-                    !matches!(e.file_name().to_str(), Some(PULLS | COMPOSEFS | BOOT))
-                        && e.path() != stand_in
-                })
-                .map(|e| match e.file_name().to_str() {
-                    // (the directories of the layers being staged: what is in
-                    // them, but the layers a lazy pull keeps)
-                    Some(LAYERS | META) => std::fs::read_dir(e.path()).map_or(0, |d| {
-                        d.flatten()
-                            .filter(|l| {
-                                !self
-                                    .staging
-                                    .join(META)
-                                    .join(l.file_name())
-                                    .join("layer.json")
-                                    .is_file()
+        let left: Vec<std::path::PathBuf> =
+            std::fs::read_dir(&self.staging).map_or(Vec::new(), |d| {
+                d.flatten()
+                    .filter(|e| {
+                        use velarx_content::pull::staged::{BOOT, COMPOSEFS, PULLS};
+                        !matches!(e.file_name().to_str(), Some(PULLS | COMPOSEFS | BOOT))
+                            && e.path() != stand_in
+                    })
+                    .flat_map(|e| match e.file_name().to_str() {
+                        // (the directories of the layers being staged: what is in
+                        // them, but the layers a lazy pull keeps)
+                        Some(LAYERS | META) => {
+                            std::fs::read_dir(e.path()).map_or(Vec::new(), |d| {
+                                d.flatten()
+                                    .filter(|l| {
+                                        !self
+                                            .staging
+                                            .join(META)
+                                            .join(l.file_name())
+                                            .join("layer.json")
+                                            .is_file()
+                                    })
+                                    .map(|l| l.path())
+                                    .collect()
                             })
-                            .count()
-                    }),
-                    _ => 1,
-                })
-                .sum()
-        })
+                        }
+                        _ => vec![e.path()],
+                    })
+                    .collect()
+            });
+        // (the failed test shows it: a count alone does not say what)
+        for path in &left {
+            eprintln!("left in the staging: {}", path.display());
+        }
+        left.len()
     }
 
     /// What is stored: the objects, the rows of the layers, files, images

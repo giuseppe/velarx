@@ -114,14 +114,18 @@ pub fn verity_descriptor(fd: BorrowedFd<'_>, buf: &mut [u8]) -> io::Result<usize
 }
 
 /// The UUID of the file system of the directory `fd` (`None`: it has
-/// none to tell); the descriptor is one that can be asked (not `O_PATH`).
+/// none to tell, which the kernel answers with `ENOTTY`); the descriptor is
+/// one that can be asked (not `O_PATH`).
 pub fn fs_uuid(fd: BorrowedFd<'_>) -> io::Result<Option<[u8; 16]>> {
     let mut arg = FsUuid {
         len: 0,
         uuid: [0; 16],
     };
     // SAFETY: the request fills a `struct fsuuid`, the layout of `arg`.
-    unsafe { fill_arg(fd, FS_IOC_GETFSUUID, &mut arg) }?;
+    match unsafe { fill_arg(fd, FS_IOC_GETFSUUID, &mut arg) } {
+        Err(e) if e.raw_os_error() == Some(libc::ENOTTY) => return Ok(None),
+        r => r?,
+    };
     Ok((arg.len == 16).then_some(arg.uuid))
 }
 

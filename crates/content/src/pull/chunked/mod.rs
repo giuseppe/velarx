@@ -1249,6 +1249,10 @@ impl Intake {
                     taken.failed.get_or_insert(e);
                 }
             }
+            // (the session before the permit: who waits in `finish` for the
+            // files expects that no file holds the session any more)
+            drop(taken);
+            drop(to);
             drop(permit);
         });
         Ok(())

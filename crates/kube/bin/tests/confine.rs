@@ -40,10 +40,13 @@ fn self_test(connect_port: Option<u16>) -> Vec<(String, bool)> {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
+/// The probes that failed: below Landlock ABI 9 the kernel does not refuse a
+/// UNIX socket looked up by name, and the process runs without that rule.
 fn failed(results: &[(String, bool)]) -> Vec<&str> {
+    let by_name = velarx_sys::confine::landlock_abi() >= 9;
     results
         .iter()
-        .filter(|(_, ok)| !ok)
+        .filter(|(what, ok)| !ok && (by_name || what != "connects to no UNIX socket by name"))
         .map(|(what, _)| what.as_str())
         .collect()
 }
