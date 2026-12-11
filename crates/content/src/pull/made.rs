@@ -652,6 +652,7 @@ mod tests {
             .unwrap()
             .flatten()
             .map(|e| e.path())
+            .filter(|p| p.is_dir())
             .collect();
         let shards: Vec<&std::path::Path> = shards.iter().map(|p| p.as_path()).collect();
         let watch = crate::pull::testnames::Names::watching(&shards);
