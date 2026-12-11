@@ -15,7 +15,9 @@ RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes
 # The identity of the node (identity_path of its settings): its peer id outlives a
 # restart and a boot; and the staging of the layers of the store, which the
-# service opens before any pull made it (the rest of the store stays read-only)
+# service opens before any pull made it (the rest of the store stays read-only,
+# but for the lock of its users, which the service holds while it runs: see
+# ReadWritePaths below)
 StateDirectory=velarx/staging/layers velarx/p2p
 StateDirectoryMode=0700
 
@@ -32,7 +34,8 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
-ReadWritePaths=/run/velarx
+# (users.lock is made by tmpfiles.d/velarx.conf)
+ReadWritePaths=/run/velarx /var/lib/velarx/users.lock
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
