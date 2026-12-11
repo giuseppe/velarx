@@ -3,7 +3,8 @@
 # of `make ci`, clippy, the debug build and the unit tests (CONTRIBUTING.md,
 # "The checks before a pull request").  The bats files, `make test-full` and
 # the Lean proofs need root, fs-verity and a prepared host, and stay with the
-# contributor.
+# contributor.  Every check of a pull request is a job of this workflow, and
+# total-success gathers their results: it is the one check to require.
 name: ci
 on:
   pull_request:
@@ -124,18 +125,49 @@ jobs:
           command: check
           command-arguments: bans licenses sources
 
-  # the check of this workflow to require, beside the dco and actionlint
-  # workflows: it fails when a job above did not succeed
+  # every commit after the base branch has a Signed-off-by line
+  # (tests/check-dco.sh, `make check-dco BASE=origin/main`); a pull request
+  # only, a push has no base
+  dco:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # the whole history: the script walks BASE..HEAD
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Every commit of the pull request is signed off
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: tests/check-dco.sh "$BASE_SHA" "$HEAD_SHA"
+
+  actionlint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: kjanat/actionlint@220b76cfa568e00ed8b3c476898f849a722b88e2 # v1.17.1
+
+  # the one check to require: it gathers the result of every job above and
+  # fails unless each succeeded (a job that did not run, the dco of a push,
+  # is skipped, and does not count against it); a job added above goes in
+  # needs
   total-success:
+    name: total-success
     if: ${{ always() }}
-    needs: [lint, test, zizmor, deny]
+    needs: [lint, test, zizmor, deny, dco, actionlint]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
       - name: Every job succeeded
         env:
-          RESULTS: ${{ toJSON(needs.*.result) }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          echo "$RESULTS"
-          jq -e 'all(. == "success")' <<< "$RESULTS"
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS"
+          jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$RESULTS"

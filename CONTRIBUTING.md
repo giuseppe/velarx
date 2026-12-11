@@ -90,8 +90,10 @@ tree that is sent, and not again for what did not change:
 ## The checks before a pull request
 
 The CI of a pull request (`.github/workflows/ci.yml`) runs the lint tools,
-clippy, the debug build and the unit tests, not the end to end tier; run
-these yourself before you push all the same:
+the DCO check, the lint of the workflows, clippy, the debug build and the
+unit tests, not the end to end tier; run these yourself before you push
+all the same.  The check to require is `total-success`, which gathers the
+result of every job:
 
 ```sh
 make fmt-check reuse issue-refs docs-check clippy   # format, licenses, bare issue numbers, documents, lints
