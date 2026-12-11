@@ -388,6 +388,10 @@ enum P2PCommand {
         addr: Multiaddr,
         done: oneshot::Sender<P2PResult<()>>,
     },
+    /// The bootstrap peers that were added
+    ListPeers {
+        done: oneshot::Sender<Vec<Multiaddr>>,
+    },
     /// Connect to a peer the DHT named, at the addresses the swarm knows of
     /// it; `done` is told whether it is connected
     DialProvider {
@@ -1060,6 +1064,17 @@ impl P2PNode {
             .await
             .map_err(|_| P2PError::NotConnected)?;
         removed.await.map_err(|_| P2PError::NotConnected)?
+    }
+
+    /// The bootstrap peers [`P2PNode::add_peer`] added and nothing removed
+    /// since, in the order they were added.
+    pub async fn added_peers(&self) -> P2PResult<Vec<Multiaddr>> {
+        let (done, listed) = oneshot::channel();
+        self.cmd_tx
+            .send(P2PCommand::ListPeers { done })
+            .await
+            .map_err(|_| P2PError::NotConnected)?;
+        listed.await.map_err(|_| P2PError::NotConnected)
     }
 
     /// Ask the connected peer `peer` which peers it knows now (the node does
@@ -2489,6 +2504,9 @@ async fn run_swarm(task: SwarmTask) {
                                 .map(|_| ())
                                 .map_err(|bootstrap::Configured| P2PError::Configured(addr)),
                         );
+                    }
+                    Some(P2PCommand::ListPeers { done }) => {
+                        let _ = done.send(bootstrap.added().to_vec());
                     }
                     Some(P2PCommand::DialProvider { peer, done }) => {
                         dial_provider(&mut swarm, &mut dialing, &counters, peer, Some(done));

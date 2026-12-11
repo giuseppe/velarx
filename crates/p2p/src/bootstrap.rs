@@ -118,6 +118,12 @@ impl Bootstrap {
         &self.addresses
     }
 
+    /// Those added with [`Bootstrap::add`] and not removed since, in the
+    /// order they were added.
+    pub fn added(&self) -> &[Multiaddr] {
+        &self.addresses[self.configured..]
+    }
+
     /// Add `address` with `connected` peers: whether it is new (the caller
     /// dials it).  The timer is armed when there are too few.
     pub fn add(&mut self, address: Multiaddr, connected: usize, now: Instant) -> bool {
@@ -442,9 +448,11 @@ mod tests {
         let mut b = Bootstrap::new(vec![addr()], 2, Backoff::new(S, 8 * S), t0);
         assert!(!b.add(addr(), 0, t0));
         assert_eq!(b.remove(&addr()), Err(Configured));
+        assert!(b.added().is_empty());
         assert!(b.add(other(), 0, t0));
         let at = b.deadline().unwrap();
         assert_eq!(b.fired(0, at), [addr(), other()]);
+        assert_eq!(b.added(), [other()]);
         assert_eq!(b.remove(&other()), Ok(true));
         let at = b
             .deadline()

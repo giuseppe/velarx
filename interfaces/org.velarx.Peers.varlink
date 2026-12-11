@@ -18,7 +18,9 @@
 
 interface org.velarx.Peers
 
-# Who serves the interface and what it can do.
+# Who serves the interface and what it can do.  The limit `min_peers`
+# is the one of the settings: the connections the node keeps up (what
+# adds the peers of a cluster adds a few times as many, not all).
 method GetInfo() -> (
 	name: string,
 	# The version of the package
@@ -43,6 +45,16 @@ method AddPeer(address: string) -> ()
 # and a connection to it stays.  Removing one that is not there does
 # nothing.
 method RemovePeer(address: string) -> ()
+
+# The bootstrap peers that were added and not removed since (those of
+# the settings are not told: no call removes them).  What adds the
+# peers and started again asks, to remove those it added before and no
+# longer knows.
+method ListPeers() -> (
+	# The bootstrap peers that were added and not removed since, as
+	# AddPeer was given them, in the order they were added
+	addresses: []string
+)
 
 # Not a multiaddress of an IP address, a TCP port and at most the
 # peer's id (`/ip4/192.0.2.7/tcp/4001`, `.../p2p/ID`)
