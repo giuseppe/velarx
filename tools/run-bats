@@ -79,6 +79,13 @@ rootless)
     ;;
 root)
     [ "$(id -u)" = 0 ] || { echo "tools/run-bats root: run it as root" >&2; exit 2; }
+    # (systemd takes the pid file of a forking unit only on a path of root's:
+    # a work directory of the user that runs the tests is used beside it)
+    if [ -n "${E2E_TMPDIR:-}" ] && [ "$(stat -c %u "$E2E_TMPDIR")" != 0 ]; then
+        E2E_TMPDIR=$(dirname "$E2E_TMPDIR")/e2e-root
+        mkdir -p -m 755 "$E2E_TMPDIR" && chown 0:0 "$E2E_TMPDIR"
+        export E2E_TMPDIR
+    fi
     exec "$RUNALL" -j "${jobs:-${E2E_JOBS:-6}}" "${ROOT_FILES[@]}" "$@"
     ;;
 p2p)
