@@ -3589,6 +3589,9 @@ pub async fn an_additional_root_is_read_only_and_may_vanish(f: &Factory) {
     // (a layer the driver's own root never gets)
     let theirs = store_layer(&other, top_layer()).await;
     let nowhere = format!("fsverity-sha256-12:{}", "ab".repeat(32));
+    // (read from the other store's own database before the listing: a read of
+    // a database in WAL mode may write its -shm file)
+    let layers = records(&other, &[&theirs]).await;
     let before = tree_listing(&other.dir);
     assert!(!s.driver.holds(std::slice::from_ref(&key)).unwrap()[0]);
     s.driver
@@ -3614,7 +3617,6 @@ pub async fn an_additional_root_is_read_only_and_may_vanish(f: &Factory) {
         assert!(judged.files.iter().all(|c| c.findings.is_empty()));
     }
     // its layer, read from the root
-    let layers = records(&other, &[&theirs]).await;
     s.driver
         .image_view("img", &layers)
         .expect("a layer of the other root");
