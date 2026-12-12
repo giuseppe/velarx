@@ -104,6 +104,16 @@ shutdown_timeout_secs = 30
 # is stopped (`varlink --time SECONDS` makes it leave too)
 # idle_exit = 30
 
+[kube]
+# `velarx-kube`: what it reads of its own besides the engine's socket above.
+# The sockets of the services that offer the interface org.velarx.Peers
+# (interfaces/org.velarx.Peers.varlink): `velarx-kube peers` gives the
+# nodes of its Kubernetes cluster as the peers of each of them, over one
+# connection of its own to each.  Absolute paths, each listed once.  No
+# default and no search: `velarx-kube peers` with no socket here (and no
+# --peers-socket) is an error.
+# peers = ["/run/velarx/services/p2p-peers.sock"]
+
 [services]
 # The limits of each varlink service of velarx: the engine, the store
 # service, the fetchers and the services of external sources
