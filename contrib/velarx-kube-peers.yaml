@@ -2,9 +2,9 @@
 #
 # The nodes of a Kubernetes cluster as the bootstrap peers of velarx-p2p:
 # `velarx-kube peers` on each node (velarx-kube(1)).  Each pod watches the pods
-# of this DaemonSet and gives the service of its node (org.velarx.Peers, on
-# p2p-peers.sock) the addresses of a few of the other nodes, twice its
-# `min_peers`; a node that joins the cluster joins the swarm, and one that
+# of this DaemonSet and gives each service of its node that offers
+# org.velarx.Peers (p2p-peers.sock of velarx-p2p) the addresses of a few of
+# the other nodes, twice its `min_peers`; a node that joins the cluster joins the swarm, and one that
 # leaves is not dialed again.  The peers added to the service while it runs
 # are the command's (it removes one it did not choose); those of
 # `bootstrap_peers` in the settings stay.  This tells the nodes where the
@@ -19,17 +19,24 @@
 #     the distribution of the nodes with the package, or the binary, in it);
 #   * --port is the TCP port of `listen_addresses`, when it is not 4001, and
 #     the path of the host volume the directory of p2p-peers.sock, when the
-#     socket of the service is not at its default place.
+#     socket of the service is not at its default place;
+#   * the services that are given the peers are named by --peers-socket, once
+#     for each socket (the sockets must be in directories the pod mounts).
+#     Mount a configuration file instead, with the sockets in `[kube] peers`,
+#     and pass --config, when the list is the node's own; no flag, no
+#     `[kube] peers`: the command fails and names the key.  There is no
+#     default and no search.
 #
 # The pod runs as root in the user namespace of the host, with no capability:
 # the service takes the calls of its own user and of root.  Its SELinux type
 # is spc_t: a container of the default type is refused the socket.  It needs
 # no host network: it calls the API server and that socket, nothing else,
 # and confines itself to them (Landlock, seccomp).  It has no probe: it runs
-# only while it holds a connection to the service of its node, and fails, for
-# the kubelet to start it again, when the service ends that connection.  An
-# API server that fails does not end it: the server is asked again after a
-# wait, and the pod stays ready.
+# only while it holds a connection to a service of its node (one that does
+# not answer when it starts is tried again, as long as another does), and
+# fails, for the kubelet to start it again, when a service ends its
+# connection.  An API server that fails does not end it: the server is asked
+# again after a wait, and the pod stays ready.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -90,7 +97,7 @@ spec:
             - --selector=app.kubernetes.io/name=velarx-kube-peers
             - --address=$(HOST_IP)
             - --port=4001
-            - --socket=/run/velarx/services/p2p-peers.sock
+            - --peers-socket=/run/velarx/services/p2p-peers.sock
           env:
             - name: HOST_IP
               valueFrom:
