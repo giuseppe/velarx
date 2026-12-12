@@ -50,7 +50,7 @@ mod pool;
 mod probe;
 mod staged;
 
-pub use options::{ComposefsOptions, ImageServer};
+pub use options::{ComposefsOptions, FsServer};
 
 /// The name of the driver.
 pub const NAME: &str = "composefs";

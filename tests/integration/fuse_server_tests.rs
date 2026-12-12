@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The image server of the composefs storage driver: a process of its own
-//! (`velarx-monitor --image-server`) serves the EROFS images of the layers by
-//! FUSE and hands the overlay over as a mount descriptor.  The tests run in a
+//! The FUSE mounts of the composefs storage driver: the engine mounts the
+//! file system, and a process of its own (`velarx-monitor --fs-server`, for a
+//! mount no monitor of a container serves) serves the EROFS images of the
+//! layers on it.  The tests run in a
 //! user and mount namespace of a child of the test binary, as an unprivileged
 //! engine does, with the monitor binary cargo built as the server.
 
@@ -13,8 +14,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use velarx_core::services::ImageService;
 use velarx_core::storage_driver::{
-    overlay, DriverErrorKind, MountRequest, Mounts, MountsRequest, Purpose, Rootfs, StorageDriver,
-    VerityAsk, Writable, WritableOptions,
+    overlay, DriverErrorKind, MountRequest, Mounts, MountsRequest, Purpose, Rootfs, Server,
+    StorageDriver, VerityAsk, Writable, WritableOptions,
 };
 use velarx_fuse::plan::RootfsPlan;
 use velarx_fuse::view::{ImageTree, VIEW_ROOT};
@@ -47,11 +48,11 @@ fn server_binary() -> PathBuf {
     built_binary("velarx-monitor").expect("no velarx-monitor next to the tests: cargo build --bins")
 }
 
-/// A service whose driver serves the layers with the image server.
+/// A service whose driver serves the layers by FUSE.
 fn with_server(e: &Env, program: PathBuf) -> ImageService {
     let run_root = e._tmp.path().join("run");
     std::fs::create_dir_all(&run_root).unwrap();
-    (*e.service).clone().with_image_server(
+    (*e.service).clone().with_fs_server(
         program,
         run_root,
         std::sync::Arc::new(velarx_config::Config::default()),
@@ -166,9 +167,17 @@ fn read(tree: &dyn ImageTree, path: &str) -> Vec<u8> {
     data
 }
 
+/// The pidfd of the server of an answer.
+fn pidfd(server: Option<&Server>) -> std::os::fd::BorrowedFd<'_> {
+    server
+        .and_then(Server::pidfd)
+        .expect("a process that serves")
+        .as_fd()
+}
+
 /// The server of an answer has not ended.
 fn alive(r: &Rootfs) -> bool {
-    !velarx_sys::pidfd::has_exited(r.server.as_ref().expect("a server").as_fd())
+    !velarx_sys::pidfd::has_exited(pidfd(r.server.as_ref()))
 }
 
 /// The mount of an answer, as the engine reads an image through a mount.
@@ -176,7 +185,7 @@ fn viewed(fd: OwnedFd) -> MountedImage {
     MountedImage::new(fd).unwrap()
 }
 
-/// A volume of an image served by the image server is the image: what the
+/// A volume of an image served by FUSE is the image: what the
 /// engine's own view of the layers lists, the same files with the same
 /// content; its server is a process whose pidfd the driver hands over, and it
 /// ends by itself when the last reference to the mount goes.
@@ -203,7 +212,7 @@ fn a_volume_is_served_by_a_process_that_ends_with_the_mount() {
             assert_eq!(listing(&view), listing(&*reference));
             assert_eq!(read(&view, "etc/small"), b"hello\n");
             assert_eq!(read(&view, "usr/big").len(), 100_000);
-            let server = server.unwrap();
+            let server = server.unwrap().into_pidfd().unwrap();
             assert!(!velarx_sys::pidfd::has_exited(server.as_fd()));
             // nothing tells the server to stop: it ends with its mount
             drop(view);
@@ -230,7 +239,7 @@ fn a_clone_of_the_mount_keeps_the_server_until_it_goes() {
             let a = Ask::new(&e, &id).await;
             let r = mounts(&**service.storage(), None, 1, &a).volumes.remove(0);
             let Rootfs { fd, server, .. } = r;
-            let (fd, server) = (fd.unwrap(), server.unwrap());
+            let (fd, server) = (fd.unwrap(), server.unwrap().into_pidfd().unwrap());
             let clone = rustix::mount::open_tree(
                 &fd,
                 "",
@@ -298,7 +307,7 @@ fn the_root_is_a_writable_overlay_of_the_served_layers() {
                 .unwrap();
             assert_eq!(small.entry.size, 6);
             drop(fd);
-            assert!(velarx_sys::pidfd::wait_exit(server.unwrap().as_fd(), ENDS).unwrap());
+            assert!(velarx_sys::pidfd::wait_exit(pidfd(server.as_ref()), ENDS).unwrap());
         });
         std::mem::forget(rt);
     });
@@ -321,7 +330,7 @@ fn a_server_that_cannot_start_is_a_start_error_with_the_reason() {
             let ends_at_once = PathBuf::from("/bin/true");
             // (a server that ends at once is seen as the end of its stream or
             // as a request nobody reads)
-            for (program, reason) in [(missing, "cannot run"), (ends_at_once, "image server:")] {
+            for (program, reason) in [(missing, "cannot run"), (ends_at_once, "the server")] {
                 let service = with_server(&e, program.clone());
                 let err = overlay::mounts(
                     &**service.storage(),
@@ -334,7 +343,7 @@ fn a_server_that_cannot_start_is_a_start_error_with_the_reason() {
                 .unwrap_or_else(|| panic!("{}: a start without a server", program.display()));
                 let text = err.to_string();
                 assert!(
-                    text.contains("the image server cannot serve the image mount 0")
+                    text.contains("cannot serve the image mount 0 by FUSE")
                         && text.contains(reason),
                     "{}: {text}",
                     program.display()
@@ -346,13 +355,12 @@ fn a_server_that_cannot_start_is_a_start_error_with_the_reason() {
     });
 }
 
-/// An image that is being pulled (a lazy one) is served by the image server
-/// too, with the loader of the files it lacks in the server (the facts, the
+/// An image that is being pulled (a lazy one) is served by FUSE too, with the loader of the files it lacks in the server (the facts, the
 /// fetchers and the startup profile come with the request): the answer is
 /// a mount with a server, the files are read through it, and the server ends
 /// with the mount.  The digests being enforced, the driver refuses it itself.
 #[test]
-fn an_image_being_pulled_is_served_by_the_image_server() {
+fn an_image_being_pulled_is_served_by_fuse() {
     velarx_base::testing::in_child(|| {
         if !namespace() {
             return;
@@ -364,7 +372,7 @@ fn an_image_being_pulled_is_served_by_the_image_server() {
             let driver = service.storage().clone();
             let mut a = Ask::new(&e, &id).await;
             a.image.is_lazy = true;
-            // (an image being pulled has its pull, whose token the image
+            // (an image being pulled has its pull, whose token the
             // server is handed)
             let digest =
                 velarx_types::digest::Digest::of(velarx_types::digest::Algorithm::Sha256, b"{}");
@@ -400,7 +408,7 @@ fn an_image_being_pulled_is_served_by_the_image_server() {
             assert_eq!(read(&view, "etc/small"), b"hello\n");
             // (the profile of the image is kept next to the records)
             drop(view);
-            assert!(velarx_sys::pidfd::wait_exit(server.unwrap().as_fd(), ENDS).unwrap());
+            assert!(velarx_sys::pidfd::wait_exit(pidfd(server.as_ref()), ENDS).unwrap());
             // enforced digests and files the store lacks: refused by the driver
             let accepted = vec![vec!["sha256:".to_string() + &"0".repeat(64)]; a.layers.len()];
             a.verity_accepted = Some(accepted);
@@ -571,7 +579,7 @@ fn an_image_of_many_layers_is_served() {
             assert_eq!(read(&view, "l0"), b"layer 0\n");
             assert_eq!(read(&view, "l129"), b"layer 129\n");
             drop(view);
-            assert!(velarx_sys::pidfd::wait_exit(r.server.unwrap().as_fd(), ENDS).unwrap());
+            assert!(velarx_sys::pidfd::wait_exit(pidfd(r.server.as_ref()), ENDS).unwrap());
         });
         std::mem::forget(rt);
     });

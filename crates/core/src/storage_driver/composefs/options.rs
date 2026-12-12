@@ -33,12 +33,12 @@ pub struct ComposefsOptions {
     pub inline_threshold: i64,
     /// The image server that serves the layers the kernel does not mount
     /// (`velarx-monitor --image-server`).
-    pub server: ImageServer,
+    pub server: FsServer,
 }
 
 /// Where the image server is and what it needs of the host.
 #[derive(Debug, Clone)]
-pub struct ImageServer {
+pub struct FsServer {
     /// The monitor binary, which is the server with `--image-server`.
     pub program: PathBuf,
     /// The run root, where the kernel's answers are kept for the boot.
@@ -48,7 +48,7 @@ pub struct ImageServer {
     pub config: Arc<velarx_config::Config>,
 }
 
-impl ImageServer {
+impl FsServer {
     pub fn new(program: PathBuf, run_root: PathBuf, config: Arc<velarx_config::Config>) -> Self {
         Self {
             program,
@@ -61,7 +61,7 @@ impl ImageServer {
 impl ComposefsOptions {
     /// Options that use nothing of the host yet (`[storage] composefs` not
     /// read): the image server serves every root file system.
-    pub fn new(server: ImageServer) -> Self {
+    pub fn new(server: FsServer) -> Self {
         Self {
             enabled: Err("not configured".into()),
             kernel_mount: Err("not configured".into()),
@@ -77,7 +77,7 @@ impl ComposefsOptions {
     /// containers will be.  `root` is the directory of the store: whether the
     /// kernel mounts an EROFS image from a file depends on the file system
     /// the images are on (`file_backed_erofs`).
-    pub fn for_mode(mode: ComposefsMode, server: ImageServer, root: &Path) -> Self {
+    pub fn for_mode(mode: ComposefsMode, server: FsServer, root: &Path) -> Self {
         let enabled = availability(mode);
         let native = enabled
             .clone()

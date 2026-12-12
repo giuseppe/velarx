@@ -27,8 +27,8 @@ use std::path::Path;
 use std::sync::Arc;
 use velarx_fuse::plan::RootfsPlan;
 use velarx_graph::{
-    IdmapDone, LabelDone, MountRequest, Mounts, MountsRequest, Rootfs, Unaccepted, VerityAsk,
-    VerityDone,
+    IdmapDone, LabelDone, MountRequest, Mounts, MountsRequest, Rootfs, Server, Unaccepted,
+    VerityAsk, VerityDone,
 };
 use velarx_wire::chain::Chain;
 
@@ -400,7 +400,11 @@ pub(in crate::services) fn accept_volumes(
             ..m
         };
         plans.push((n, RootfsPlan::MountFd(mount)));
-        fds.extend(with_followers(fd, server, lease));
+        fds.extend(with_followers(
+            fd,
+            server.and_then(Server::into_pidfd),
+            lease,
+        ));
     }
     let dir = bundle.join("imagevol");
     if !plans.is_empty() {
@@ -445,7 +449,7 @@ pub(in crate::services) fn accept_root(
                     m.fd_index
                 )));
             }
-            with_followers(fd, server, lease)
+            with_followers(fd, server.and_then(Server::into_pidfd), lease)
         }
         (RootfsPlan::MountFd(_), None, _) => {
             return Err(invalid(format!(
@@ -957,14 +961,14 @@ mod tests {
         // a mount with a server takes the place after its own for the pidfd
         let served = |n: usize| {
             let mut r = volume(plain, root.path());
-            r.server = Some(
+            r.server = Some(Server::Process(
                 rustix::fs::open(
                     root.path(),
                     rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
                     rustix::fs::Mode::empty(),
                 )
                 .unwrap(),
-            );
+            ));
             (n, r)
         };
         let fds = accept_volumes_t(b.path(), "c", "test", 1, vec![served(0), served(1)]).unwrap();
@@ -1419,23 +1423,23 @@ mod tests {
         };
         let mut on_open = kernel(&["sha256:a1", "sha256:b1"]);
         on_open.verity = VerityDone::OnOpen;
-        on_open.server = Some(server());
+        on_open.server = Some(Server::Process(server()));
         accept(enforced, on_open).unwrap();
         let mut on_open = kernel(&["sha256:a1", "sha256:zz"]);
         on_open.verity = VerityDone::OnOpen;
-        on_open.server = Some(server());
+        on_open.server = Some(Server::Process(server()));
         let e = accept(enforced, on_open).unwrap_err();
         assert!(e.contains("do not accept"), "{e}");
         // and not when the digests are not enforced
         let mut on_open = kernel(&[]);
         on_open.verity = VerityDone::OnOpen;
-        on_open.server = Some(server());
+        on_open.server = Some(Server::Process(server()));
         let e = accept(PLAIN, on_open).unwrap_err();
         assert!(e.contains("they are not enforced"), "{e}");
         // a process that serves a mount with no descriptor: there is none
         // for the pidfd to follow
         let mut served = Rootfs::from(RootfsPlan::MountFd(plan));
-        served.server = Some(server());
+        served.server = Some(Server::Process(server()));
         let e = check_verity(ID, "test", "root file system", &PLAIN, &served)
             .unwrap_err()
             .to_string();
@@ -1464,7 +1468,7 @@ mod tests {
                 lease: false,
             }));
             let mut r = driver_root(root.path());
-            r.server = server.then(pidfd);
+            r.server = server.then(|| Server::Process(pidfd()));
             let fds = accept_root(b.path(), ID, "test", true, &PLAIN, r).unwrap();
             assert_eq!(fds.len(), 1 + usize::from(server));
             let plan = velarx_fuse::plan::read(b.path(), "").unwrap();

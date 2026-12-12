@@ -970,7 +970,7 @@ fn a_container_starts_from_what_the_engine_asked_of_the_driver() {
     use std::sync::Arc;
     use velarx_core::storage_driver::conformance::VolumeFake;
     use velarx_core::storage_driver::{
-        ComposefsDriver, ComposefsOptions, IdmapWay, ImageServer, MountRequest, Prefs, Purpose,
+        ComposefsDriver, ComposefsOptions, FsServer, IdmapWay, MountRequest, Prefs, Purpose,
         StorageDriver, VerityAsk, Writable, WritableOptions,
     };
     velarx_base::testing::in_child(|| {
@@ -1047,7 +1047,7 @@ fn a_container_starts_from_what_the_engine_asked_of_the_driver() {
                 ),
                 store.join("staging"),
                 velarx_storage::VerityMode::Off,
-                ComposefsOptions::new(ImageServer::new(
+                ComposefsOptions::new(FsServer::new(
                     crate::common::built_binary("velarx-monitor")
                         .expect("no velarx-monitor next to the tests: cargo build --bins"),
                     store.join("run"),

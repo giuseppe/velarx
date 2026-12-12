@@ -91,10 +91,13 @@ fn rootfs(
     root: Root,
     upper: Upper<'_>,
 ) -> DriverResult<Rootfs> {
-    let lowers = match root {
+    let mut lowers = match root {
         Root::Lowers(lowers) => lowers,
         Root::Tree(rootfs) => return Ok(rootfs),
     };
+    // (the overlay reads the file system while it is made: it is served
+    // before)
+    lowers.serve_alone(driver.name())?;
     let decision = decide(&lowers).map_err(|e| DriverError::storage(driver.name(), e))?;
     let overlay = overlay(driver, req, &lowers, decision.require, upper)
         .map_err(|e| DriverError::io(driver.name(), e))?;

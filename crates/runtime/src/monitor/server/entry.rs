@@ -4,51 +4,30 @@
 //! engine), the namespaces it enters and the setup that `run` does
 //! before the poll loop starts.
 
+use super::super::fsserve::FsProvider;
 use super::*;
 
 /// The entry point of `velarx-monitor --varlink-fd N RUNDIR`, and of
-/// `velarx-monitor --image-server NAME` for a `NAME` among `servers`.
-pub fn main(startup: &velarx_sys::fd::Startup, servers: &[ImageServer]) -> i32 {
-    monitor_main(std::env::args_os().skip(1), startup, servers)
-}
-
-/// An image server a storage driver provides: the process that serves the
-/// layers of an image for the driver as `velarx-monitor --image-server
-/// name`.  The binary of the monitor lists the ones it links; the monitor
-/// knows no driver.
-pub struct ImageServer {
-    /// The driver's name, the argument after `--image-server`.
-    pub name: &'static str,
-    /// The process that serves, which returns its exit status.
-    pub main: fn(&velarx_sys::fd::Startup) -> i32,
+/// `velarx-monitor --fs-server` with the providers `providers`.
+pub fn main(startup: &velarx_sys::fd::Startup, providers: &[FsProvider]) -> i32 {
+    monitor_main(std::env::args_os().skip(1), startup, providers)
 }
 
 /// What the command line of `velarx-monitor` asks for.
-pub(super) enum Invocation<'a> {
-    /// `--image-server NAME`: the layers of an image for the driver.
-    ImageServer(&'a ImageServer),
+pub(super) enum Invocation {
+    /// `--fs-server`: serve the file system of the job on the standard input.
+    FsServer,
     /// `--varlink-fd N RUNDIR`: the monitor of the container of `RUNDIR`,
     /// whose first connection is the descriptor `N`.
     Monitor { varlink_fd: i32, dir: PathBuf },
 }
 
-/// The argument that makes the binary an image server.
-pub const IMAGE_SERVER_FLAG: &str = "--image-server";
+const USAGE: &str = "usage: velarx-monitor --varlink-fd N RUNDIR | velarx-monitor --fs-server";
 
-const USAGE: &str =
-    "usage: velarx-monitor --varlink-fd N RUNDIR | velarx-monitor --image-server NAME";
-
-fn parse_command<'a>(
-    args: impl IntoIterator<Item = std::ffi::OsString>,
-    servers: &'a [ImageServer],
-) -> Result<Invocation<'a>, String> {
+fn parse_command(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Invocation, String> {
     let args: Vec<_> = args.into_iter().collect();
     match args.as_slice() {
-        [flag, name] if flag == IMAGE_SERVER_FLAG => servers
-            .iter()
-            .find(|s| name == s.name)
-            .map(Invocation::ImageServer)
-            .ok_or_else(|| format!("velarx-monitor: no image server {name:?}")),
+        [flag] if flag == velarx_wire::fsserve::ALONE_FLAG => Ok(Invocation::FsServer),
         [flag, n, dir] if flag == "--varlink-fd" => {
             let varlink_fd = n
                 .to_str()
@@ -72,12 +51,12 @@ fn parse_command<'a>(
 pub fn monitor_main(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     startup: &velarx_sys::fd::Startup,
-    servers: &[ImageServer],
+    providers: &[FsProvider],
 ) -> i32 {
-    let (varlink_fd, dir) = match parse_command(args, servers) {
+    let (varlink_fd, dir) = match parse_command(args) {
         Ok(Invocation::Monitor { varlink_fd, dir }) => (varlink_fd, dir),
-        // (the same binary serves the layers of an image for the driver)
-        Ok(Invocation::ImageServer(server)) => return (server.main)(startup),
+        // (the same binary serves a mount that has no container)
+        Ok(Invocation::FsServer) => return super::super::fsserve::alone(startup, providers),
         Err(why) => {
             eprintln!("{why}");
             return 2;
@@ -487,25 +466,13 @@ mod tests {
 
     #[test]
     fn the_command_line_names_the_connection() {
-        let args = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
-        let servers = [ImageServer {
-            name: "some",
-            main: |_| 7,
-        }];
-        let parse = |a: &[&str]| parse_command(args(a), &servers);
+        let parse = |a: &[&str]| parse_command(a.iter().map(std::ffi::OsString::from));
         assert!(matches!(
             parse(&["--varlink-fd", "3", "/run/x"]),
             Ok(Invocation::Monitor { varlink_fd: 3, dir }) if dir == Path::new("/run/x")
         ));
-        assert!(matches!(
-            parse(&["--image-server", "some"]),
-            Ok(Invocation::ImageServer(s)) if s.name == "some"
-        ));
-        // (a server is asked for by name: none, or one that is not listed, is no server)
-        assert!(parse(&["--image-server"]).is_err());
-        assert!(parse(&["--image-server", "other"])
-            .err()
-            .is_some_and(|e| e.contains("\"other\"")));
+        assert!(matches!(parse(&["--fs-server"]), Ok(Invocation::FsServer)));
+        assert!(parse(&["--fs-server", "x"]).is_err());
         // (no implicit descriptor, and none of the standard ones)
         assert!(parse(&["/run/x"]).is_err());
         assert!(parse(&["--varlink-fd", "2", "/run/x"]).is_err());

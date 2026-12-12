@@ -332,8 +332,8 @@ impl ImageService {
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
     ) -> std::io::Result<Self> {
-        // (the image server is the engine's own, `with_image_server`)
-        let options = ComposefsOptions::new(storage_driver::ImageServer::new(
+        // (the image server is the engine's own, `with_fs_server`)
+        let options = ComposefsOptions::new(storage_driver::FsServer::new(
             velarx_base::spawn::binary(),
             staging_dir.with_file_name("run"),
             Arc::new(velarx_config::Config::default()),
@@ -517,14 +517,14 @@ impl ImageService {
     /// that is being pulled) with the image server of `program` (the monitor
     /// binary), which keeps what it finds of the kernel in `run_root` and
     /// fetches the files of a lazy image as `config` says.
-    pub fn with_image_server(
+    pub fn with_fs_server(
         mut self,
         program: std::path::PathBuf,
         run_root: std::path::PathBuf,
         config: Arc<velarx_config::Config>,
     ) -> Self {
         if let Some(composefs) = self.composefs.as_mut() {
-            composefs.options.server = storage_driver::ImageServer::new(program, run_root, config);
+            composefs.options.server = storage_driver::FsServer::new(program, run_root, config);
         }
         self.remake_composefs();
         self

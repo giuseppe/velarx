@@ -6,6 +6,7 @@ mod clients;
 pub mod config;
 pub(crate) mod confine;
 mod exec;
+pub mod fsserve;
 pub(crate) mod image;
 pub mod initrec;
 mod journal;
@@ -85,4 +86,4 @@ pub fn live_monitor(dir: &std::path::Path) -> Option<LiveMonitor> {
 pub use confine::{fetch_thread, fuse_thread, Fetching};
 #[cfg(feature = "fuse")]
 pub use image::followed_stubs;
-pub use server::{main, run_in_process, ImageServer, Launch, IMAGE_SERVER_FLAG};
+pub use server::{main, run_in_process, Launch};

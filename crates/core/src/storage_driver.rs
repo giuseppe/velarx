@@ -24,7 +24,7 @@ pub mod marker;
 pub mod overlay;
 #[cfg(test)]
 pub(crate) mod watching;
-pub use composefs::{ComposefsDriver, ComposefsOptions, ImageServer};
+pub use composefs::{ComposefsDriver, ComposefsOptions, FsServer};
 
 /// The files of the composefs driver in a store, as the engine holds them: a
 /// handle it gives the driver and never looks into.
@@ -174,7 +174,7 @@ pub async fn serving(
         Some(reach) => remote(&reach, &marker::id(db).await?)?.0,
         None => {
             let pool = Pool::open(&paths.store, storage.sync, storage.verity_mode())?;
-            let server = ImageServer::new(
+            let server = FsServer::new(
                 velarx_base::spawn::binary(),
                 storage.root.join("run"),
                 Arc::new(velarx_config::Config::default()),

@@ -758,7 +758,8 @@ pub(crate) fn check_server(r: &Rootfs) {
             r.fd.is_some() && matches!(r.plan, RootfsPlan::MountFd(_)),
             "a server of what is no mount descriptor"
         );
-        velarx_sys::pidfd::pid_of(server).expect("a pidfd of a live process");
+        let pidfd = server.pidfd().expect("a server that serves");
+        velarx_sys::pidfd::pid_of(pidfd).expect("a pidfd of a live process");
     }
     assert!(
         r.verity != crate::VerityDone::OnOpen || r.server.is_some(),

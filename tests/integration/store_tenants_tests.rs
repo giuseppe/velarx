@@ -7,7 +7,7 @@
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
-use velarx_core::storage_driver::{ComposefsDriver, ComposefsOptions, ImageServer};
+use velarx_core::storage_driver::{ComposefsDriver, ComposefsOptions, FsServer};
 use velarx_db::Database;
 use velarx_graph::conformance::tenants::{self, Store};
 use velarx_storage::{FileStore, VerityMode};
@@ -18,7 +18,7 @@ fn store(tenants: usize) -> Store {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = rt.block_on(Database::open(dir.path().join("db"))).unwrap();
     let files = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
-    let server = ImageServer::new(
+    let server = FsServer::new(
         "/nonexistent/velarx-monitor".into(),
         dir.path().join("run"),
         Arc::new(velarx_config::Config::default()),
@@ -93,7 +93,7 @@ fn dying(at: u8) -> (Store, Arc<Dying>) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = rt.block_on(Database::open(dir.path().join("db"))).unwrap();
     let files = Arc::new(FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap());
-    let server = ImageServer::new(
+    let server = FsServer::new(
         "/nonexistent/velarx-monitor".into(),
         dir.path().join("run"),
         Arc::new(velarx_config::Config::default()),

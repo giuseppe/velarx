@@ -1213,7 +1213,7 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
             paths.staging(),
             verity,
         )?
-        .with_image_server(
+        .with_fs_server(
             velarx_base::spawn::binary(),
             config.server.state_dir.clone(),
             config.clone(),

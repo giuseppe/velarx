@@ -382,7 +382,7 @@ pub struct Keep {
 #[derive(Default)]
 pub struct UnusedLayers {
     /// The layers something uses (an image mounted by a kernel that holds its
-    /// lock, an image server that serves it): the collection keeps them and
+    /// lock, a FUSE file system that serves it): the collection keeps them and
     /// their files.  A use the driver cannot see (a kernel mount that holds
     /// no lock) is not in it.
     pub in_use: HashSet<LayerKey>,
@@ -560,6 +560,34 @@ pub struct Lower {
     pub mapped: bool,
 }
 
+/// What serves a mount that a process serves (FUSE).
+#[derive(Debug)]
+pub enum Server {
+    /// A process: its pidfd.
+    Process(std::os::fd::OwnedFd),
+    /// Nothing yet: the mount is made, and the engine has it served before it
+    /// uses it ([`Lowers::serve_alone`]).  Never in a [`Rootfs`].
+    Waiting(Box<velarx_wire::fsserve::FsJob>),
+}
+
+impl Server {
+    /// The pidfd of the process that serves; none when nothing does yet.
+    pub fn pidfd(&self) -> Option<&std::os::fd::OwnedFd> {
+        match self {
+            Server::Process(fd) => Some(fd),
+            Server::Waiting(_) => None,
+        }
+    }
+
+    /// [`Server::pidfd`], taken.
+    pub fn into_pidfd(self) -> Option<std::os::fd::OwnedFd> {
+        match self {
+            Server::Process(fd) => Some(fd),
+            Server::Waiting(_) => None,
+        }
+    }
+}
+
 /// What the engine makes the overlay of a root file system or of an image
 /// mount from ([`Root::Lowers`]).  The driver mounts nothing but what it
 /// stores, and gives it as detached mounts; the engine adds the writable
@@ -578,11 +606,29 @@ pub struct Lowers {
     /// For enforced digests: the fs-verity digest the driver measured on the
     /// image of each layer, the lowest first.  None when none are enforced.
     pub measured: Option<Vec<String>>,
-    /// A process that serves the mounts, as a pidfd.
-    pub server: Option<std::os::fd::OwnedFd>,
+    /// What serves the mounts, if a process does.
+    pub server: Option<Server>,
     /// A descriptor that keeps the images of the layers locked while it is
     /// open (the kernel's mounts do not hold their locks).
     pub lease: Option<std::os::fd::OwnedFd>,
+}
+
+impl Lowers {
+    /// Have a mount that nothing serves yet served by a process of its own
+    /// (`velarx-monitor --fs-server`): for a mount that no monitor of a
+    /// container serves.  The error is that of the driver `driver`.
+    pub fn serve_alone(&mut self, driver: &str) -> DriverResult<()> {
+        self.server = match self.server.take() {
+            Some(Server::Waiting(job)) => {
+                let failure = job.failure.clone();
+                let pidfd = velarx_wire::fsserve::start_alone(*job)
+                    .map_err(|e| DriverError::storage(driver, format!("{failure}: {e}")))?;
+                Some(Server::Process(pidfd))
+            }
+            served => served,
+        };
+        Ok(())
+    }
 }
 
 /// What the driver answers for a root file system or an image mount.
@@ -675,10 +721,9 @@ pub struct Rootfs {
     /// layers, each one of the digests the request accepted for it.  The
     /// engine checks that, and says the links of the chain of trust from it.
     pub measured: Vec<String>,
-    /// A process that serves the mount (a file system server), as a pidfd.
-    /// The engine refuses an
+    /// What serves the mount, if a process does.  The engine refuses an
     /// answer that has one until it can place the process with the monitor.
-    pub server: Option<std::os::fd::OwnedFd>,
+    pub server: Option<Server>,
     /// A descriptor that keeps the images of the layers locked while it is
     /// open, for a mount the kernel makes from them (it does not hold the
     /// locks itself); the engine passes it to the monitor after the mount's
@@ -1520,7 +1565,7 @@ pub trait LayerStore: Send + Sync + 'static {
     fn destroy(&self) -> DriverResult<()>;
 
     /// Which of `layers` something uses right now (a kernel mount of the
-    /// image of the layer, an image server that serves it), found without
+    /// image of the layer, a FUSE file system that serves it), found without
     /// waiting and without a race with a mount: for the others it takes
     /// what a new use would have to take first and gives it back in
     /// [`UnusedLayers::hold`], so the caller removes them with no mount made

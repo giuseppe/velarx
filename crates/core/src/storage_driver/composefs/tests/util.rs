@@ -2,7 +2,7 @@
 //! What the tests of the `composefs` driver and of its parts share.
 
 use crate::storage_driver::composefs::plan::LayerFiles;
-use crate::storage_driver::composefs::{ComposefsDriver, ComposefsOptions, ImageServer};
+use crate::storage_driver::composefs::{ComposefsDriver, ComposefsOptions, FsServer};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -126,7 +126,7 @@ pub(crate) fn a_layer(d: &ComposefsDriver, bytes: &str) -> (LayerKey, LayerRecor
 /// of this package do not start it; the integration tests build and use the
 /// real one).
 pub(crate) fn options_for_tests(dir: &Path) -> ComposefsOptions {
-    ComposefsOptions::new(ImageServer::new(
+    ComposefsOptions::new(FsServer::new(
         velarx_base::spawn::binary(),
         dir.join("run"),
         Arc::new(velarx_config::Config::default()),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The files of lazily pulled layers, for the image server that serves the
-//! image (`crate::imageserver`): asked of the engine service of the store,
+//! The files of lazily pulled layers, for the file system that serves the
+//! image (`crate::serve`): asked of the engine service of the store,
 //! which owns the pull (`org.velarx.ImageFetch`, `velarx_content::imagefetch`), the one
 //! connection the server has for them.  It knows no fetcher, writes no
 //! file and takes no lock of the store.
@@ -21,7 +21,7 @@
 //! once, to the same socket name, which the next service binds again; there
 //! is no wait and no retry loop.
 
-use crate::imageserver::LazySpec;
+use crate::serve::LazySpec;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use velarx_content::imagefetch::Client;
@@ -104,7 +104,7 @@ impl LazyFileFetcher for LazyLoader {
             .map(|(digest, _)| digest.clone())
             .collect();
         // (the engine says the class and the party of a failure in its
-        // error: the log of the image server shows them, and the reader of
+        // error: the log of the server shows them, and the reader of
         // the file gets EIO whatever it was)
         let fetched: Vec<_> = match asked.is_empty() {
             true => Vec::new(),

@@ -1059,13 +1059,14 @@ impl ImageMounts {
 
     /// The layers of a tree that is read where it is mapped
     /// (`erofs_tree::Layers`) served as a detached mount, for the kernel
-    /// overlay to read as its lower layers (`owners` are those of the files,
-    /// `layers` the digests of the layers for the fetch of what the store
-    /// lacks): no path names it, the descriptor is the only way to it, and
-    /// its session ends by itself when the last reference to the file system goes (the mount
-    /// descriptors, the mounts cloned from them, the processes in it).  The
-    /// mount is read only, `nodev` and `nosuid`.  Nobody unmounts it:
+    /// overlay to read as its lower layers: no path names it, the descriptor
+    /// is the only way to it, and its session ends by itself when the last
+    /// reference to the file system goes (the mount descriptors, the mounts
+    /// cloned from them, the processes in it).  The mount is read only,
+    /// `nodev` and `nosuid`.  Nobody unmounts it:
     /// [`wait_detached`](Self::wait_detached) returns when it has ended.
+    /// (The engine mounts and [`serve_detached`](Self::serve_detached) serves
+    /// in another process.)
     pub fn mount_tree_detached(
         &self,
         tree: Arc<dyn Tree>,
@@ -1073,10 +1074,26 @@ impl ImageMounts {
         owners: (Vec<u32>, Vec<u32>),
         translate: Option<&IdTranslate>,
     ) -> FuseResult<OwnedFd> {
-        let fs = self.tree_fs(tree, layers, owners, translate)?;
-        let shared = fs.shared.clone();
         let (mount, dev) = crate::detached::fuse_mount("velarx", translate.is_some())
             .map_err(|e| FuseError::Mount(format!("cannot mount the FUSE file system: {e}")))?;
+        self.serve_detached(dev, tree, layers, owners, translate)?;
+        Ok(mount)
+    }
+
+    /// Serve `tree` on `dev`, the `/dev/fuse` of a detached mount made with
+    /// the same `translate` (`detached::fuse_mount`): `owners` are those of
+    /// the files, `layers` the digests of the layers for the fetch of what
+    /// the store lacks.
+    pub fn serve_detached(
+        &self,
+        dev: OwnedFd,
+        tree: Arc<dyn Tree>,
+        layers: Vec<String>,
+        owners: (Vec<u32>, Vec<u32>),
+        translate: Option<&IdTranslate>,
+    ) -> FuseResult<()> {
+        let fs = self.tree_fs(tree, layers, owners, translate)?;
+        let shared = fs.shared.clone();
         let acl = match translate.is_some() {
             true => fuser::SessionACL::All,
             false => fuser::SessionACL::Owner,
@@ -1084,7 +1101,7 @@ impl ImageMounts {
         let session = fuser::Session::from_fd(fs, dev, acl);
         let thread = self.run_session(session, shared, "the image")?;
         self.detached.locked().push(thread);
-        Ok(mount)
+        Ok(())
     }
 
     /// Confine the calling thread as the thread of each session confines

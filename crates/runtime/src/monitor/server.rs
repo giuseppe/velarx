@@ -34,7 +34,7 @@ use super::journal::JournalWriter;
 use super::notify::{self, SdNotify};
 use super::oom::OomWatch;
 use super::settle::Settler;
-pub use entry::{main, run_in_process, ImageServer, Launch, IMAGE_SERVER_FLAG};
+pub use entry::{main, run_in_process, Launch};
 use fds::*;
 use logger::{open_logger, Logger};
 use oci::*;
