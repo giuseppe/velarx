@@ -10,15 +10,25 @@
 //! that dies ends the connection, so that what waits for it fails instead of
 //! hanging.
 //!
-//! [`start_alone`] starts the monitor that serves one job and does nothing
-//! else (`velarx-monitor --fs-server`), for a mount that has no container.
+//! The mounts of a container are served by its monitor: it is started with
+//! such a socket (`velarx-monitor --varlink-fd N --fs-fd M RUNDIR`), the
+//! engine asks it to serve ([`ask_monitor`]) before it makes the overlay over
+//! the mounts, which reads them, and then hands the overlay over
+//! ([`send_go`]).  [`start_alone`] starts the monitor that serves one job and
+//! does nothing else (`velarx-monitor --fs-server`), for a mount that has no
+//! container.
 
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+/// The argument that names the socket of the jobs a monitor serves for its
+/// container.
+pub const MONITOR_FD_FLAG: &str = "--fs-fd";
 
 /// The argument that makes `velarx-monitor` serve the file system of the job
 /// on its standard input, and nothing else.
@@ -95,6 +105,23 @@ pub struct Request {
     #[serde(default)]
     pub debug: bool,
     pub jobs: Vec<Job>,
+    /// A monitor that serves them for its container: one descriptor more
+    /// follows those of the jobs, the log of the server.
+    #[serde(default)]
+    pub monitor: Option<MonitorSetup>,
+}
+
+/// What a monitor must know before it serves, as it has not read its
+/// configuration yet (the engine writes it once it made the mounts).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MonitorSetup {
+    /// `MonitorConfig::leave_parent`.
+    pub leave_parent: bool,
+    /// `MonitorConfig::private_mounts`.
+    pub private_mounts: bool,
+    /// The log driver is passthrough: the standard streams stay the
+    /// caller's.
+    pub passthrough: bool,
 }
 
 /// What the monitor answers once it serves, or why it does not.
@@ -110,12 +137,43 @@ pub struct Failure {
     pub reason: String,
 }
 
+/// The descriptors a job holds beside its own: its mounts and its locks.
+const BESIDE_A_JOB: u64 = 8;
+
+static WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// The descriptors this process holds for the jobs that are not yet with
+/// their server: a container with image mounts has one job for each, and the
+/// limit of open files must hold all of them at once.
+pub fn waiting_descriptors() -> u64 {
+    WAITING.load(Ordering::Relaxed)
+}
+
+/// Counts the descriptors of a job in [`waiting_descriptors`] while it lasts.
+pub struct Waiting(u64);
+
+impl Waiting {
+    pub fn of(fds: &[OwnedFd]) -> Self {
+        let n = fds.len() as u64 + BESIDE_A_JOB;
+        WAITING.fetch_add(n, Ordering::Relaxed);
+        Self(n)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
 /// A file system that the engine mounted and nothing serves yet.
 pub struct FsJob {
     pub provider: String,
     pub spec: serde_json::Value,
     /// `/dev/fuse` of the mount first, then what the provider takes.
     pub fds: Vec<OwnedFd>,
+    /// Those descriptors, counted.
+    pub waiting: Waiting,
     /// The `velarx-monitor` binary.
     pub program: PathBuf,
     /// What the server says is appended here.
@@ -181,18 +239,23 @@ pub fn send_request(sock: impl AsFd, request: &Request, fds: &[BorrowedFd<'_>]) 
     Ok(())
 }
 
-/// Read a request and the descriptors of each of its jobs
-/// ([`send_request`]).  A sequence of
+/// A request as it is read: the descriptors of each of its jobs, and the log
+/// that comes with a monitor's.
+#[derive(Debug)]
+pub struct Received {
+    pub request: Request,
+    pub jobs: Vec<Vec<OwnedFd>>,
+    pub log: Option<OwnedFd>,
+}
+
+/// Read a request and its descriptors ([`send_request`]).  A sequence of
 /// messages that is not the one it says is an error, one that stops is one
 /// after a minute.
-pub fn receive_request(sock: impl AsFd) -> io::Result<(Request, Vec<Vec<OwnedFd>>)> {
+pub fn receive_request(sock: impl AsFd) -> io::Result<Received> {
     receive_request_within(sock.as_fd(), ANSWER_WITHIN)
 }
 
-fn receive_request_within(
-    sock: BorrowedFd<'_>,
-    within: Duration,
-) -> io::Result<(Request, Vec<Vec<OwnedFd>>)> {
+fn receive_request_within(sock: BorrowedFd<'_>, within: Duration) -> io::Result<Received> {
     use rustix::net::sockopt::{set_socket_timeout, Timeout};
     set_socket_timeout(sock, Timeout::Recv, Some(within))?;
     let received = read_request(sock).map_err(|e| match e.kind() {
@@ -202,11 +265,13 @@ fn receive_request_within(
         ),
         _ => e,
     });
+    // (a monitor waits on this socket for as long as the engine takes to
+    // make the mounts)
     set_socket_timeout(sock, Timeout::Recv, None)?;
     received
 }
 
-fn read_request(sock: BorrowedFd<'_>) -> io::Result<(Request, Vec<Vec<OwnedFd>>)> {
+fn read_request(sock: BorrowedFd<'_>) -> io::Result<Received> {
     let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let recv = |buf: &mut [u8], max_fds| {
         velarx_sys::scm::recv(sock, buf, max_fds, rustix::net::RecvFlags::empty())
@@ -252,7 +317,8 @@ fn read_request(sock: BorrowedFd<'_>) -> io::Result<(Request, Vec<Vec<OwnedFd>>)
             job.fds
         )));
     }
-    let wanted: usize = request.jobs.iter().map(|j| j.fds).sum();
+    let logs = usize::from(request.monitor.is_some());
+    let wanted: usize = request.jobs.iter().map(|j| j.fds).sum::<usize>() + logs;
     let mut fds = Vec::new();
     while fds.len() < wanted {
         let next = (wanted - fds.len()).min(FDS_PER_MESSAGE);
@@ -277,7 +343,8 @@ fn read_request(sock: BorrowedFd<'_>) -> io::Result<(Request, Vec<Vec<OwnedFd>>)
         .iter()
         .map(|j| fds.by_ref().take(j.fds).collect())
         .collect();
-    Ok((request, jobs))
+    let log = fds.next();
+    Ok(Received { request, jobs, log })
 }
 
 /// Answer the request: the descriptors `fds` go with it.  A reason longer
@@ -366,6 +433,97 @@ pub fn open_log(path: &Path) -> Option<File> {
     }
 }
 
+/// Ask the monitor at the other end of `sock` ([`sockets`]) to serve `jobs`
+/// for its container, named `title`: returns once it serves them, and this
+/// process keeps none of their `/dev/fuse`.
+pub fn ask_monitor(
+    sock: impl AsFd,
+    title: String,
+    setup: MonitorSetup,
+    jobs: Vec<FsJob>,
+) -> Result<(), String> {
+    let failures: Vec<String> = jobs.iter().map(|j| j.failure.clone()).collect();
+    let (Some(first), debug) = (jobs.first(), jobs.iter().any(|j| j.debug)) else {
+        return Ok(());
+    };
+    // (the one log of the container; a server that cannot write it says
+    // nothing)
+    let log = open_log(&first.log)
+        .or_else(|| File::options().write(true).open("/dev/null").ok())
+        .ok_or_else(|| "cannot open /dev/null".to_string())?;
+    let (jobs, fds): (Vec<_>, Vec<_>) = jobs.into_iter().map(FsJob::split).unzip();
+    let request = Request {
+        title,
+        scope: None,
+        debug,
+        jobs,
+        monitor: Some(setup),
+    };
+    let borrowed: Vec<_> = fds
+        .iter()
+        .flatten()
+        .map(|f| f.as_fd())
+        .chain(std::iter::once(log.as_fd()))
+        .collect();
+    let reason = |job: usize, why: String| match failures.get(job) {
+        Some(failure) => format!("{failure}: {why}"),
+        None => why,
+    };
+    send_request(&sock, &request, &borrowed).map_err(|e| reason(0, send_failed(e)))?;
+    // (the monitor has `/dev/fuse` and this process must not: the connection
+    // ends with the monitor, not with the engine)
+    drop(borrowed);
+    drop(fds);
+    let (reply, _) = receive_reply(&sock, 0).map_err(|why| reason(0, why))?;
+    match reply.error {
+        Some(f) => Err(reason(f.job, f.reason)),
+        None => Ok(()),
+    }
+}
+
+/// The message that follows the request to a monitor: it has its
+/// configuration now, and the mounts of the root file system are these.
+const GO: &[u8] = b"go";
+
+pub fn send_go(sock: impl AsFd, rootfs: &[BorrowedFd<'_>]) -> io::Result<()> {
+    velarx_sys::scm::send(sock, GO, rootfs)
+}
+
+/// The mounts the engine hands over, at most `max`; none when the engine gave
+/// the start up (it closed the socket).
+pub fn receive_go(sock: impl AsFd, max: usize) -> io::Result<Option<Vec<OwnedFd>>> {
+    let mut buf = [0u8; 8];
+    let got = velarx_sys::scm::recv(sock, &mut buf, max, rustix::net::RecvFlags::empty())?;
+    match &buf[..got.bytes] {
+        b"" => Ok(None),
+        GO => Ok(Some(got.fds)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "what the engine sent is no go",
+        )),
+    }
+}
+
+/// Give up the monitor at the other end of `sock` ([`sockets`]), which is
+/// waiting to be told to go or ending, and wait until it ended: its end of
+/// the socket is closed then.
+pub fn give_up(sock: impl AsFd) -> io::Result<()> {
+    let sock = sock.as_fd();
+    match rustix::net::shutdown(sock, rustix::net::Shutdown::Write) {
+        Ok(()) | Err(rustix::io::Errno::NOTCONN) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut buf = [0u8; 64];
+    loop {
+        match velarx_sys::scm::recv(sock, &mut buf, 0, rustix::net::RecvFlags::empty()) {
+            Ok(got) if got.bytes == 0 => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Serve `job` by a process of its own, which ends when the file system does:
 /// its pidfd, once it serves.  The process is nobody's to wait for (it forks
 /// and its parent ends at once).
@@ -401,6 +559,7 @@ fn start_alone_within(job: FsJob, within: Duration) -> Result<OwnedFd, String> {
         scope,
         debug,
         jobs: vec![one],
+        monitor: None,
     };
     let mut child = cmd
         .spawn()
@@ -456,6 +615,7 @@ mod tests {
             scope: None,
             debug: false,
             jobs,
+            monitor: None,
         }
     }
 
@@ -473,14 +633,35 @@ mod tests {
             let files: Vec<File> = (0..jobs.iter().sum()).map(|_| null()).collect();
             let expected = jobs.clone();
             let thread = std::thread::spawn(move || {
-                let (got, fds) = receive_request(&theirs).unwrap();
-                assert_eq!(got.jobs.len(), expected.len());
-                assert_eq!(fds.iter().map(Vec::len).collect::<Vec<_>>(), expected);
+                let got = receive_request(&theirs).unwrap();
+                assert_eq!(got.request.jobs.len(), expected.len());
+                assert_eq!(got.jobs.iter().map(Vec::len).collect::<Vec<_>>(), expected);
+                assert!(got.log.is_none());
             });
             let fds: Vec<_> = files.iter().map(|f| f.as_fd()).collect();
             send_request(&mine, &want, &fds).unwrap();
             thread.join().unwrap();
         }
+    }
+
+    /// A request larger than one message of the socket can be arrives whole:
+    /// a root file system and many images of many layers.
+    #[test]
+    fn a_request_larger_than_a_message_of_the_socket_arrives_whole() {
+        let (mine, theirs) = velarx_sys::scm::seqpacket_pair().unwrap();
+        let mut large = job(1);
+        large.spec = serde_json::json!({"layers": "a".repeat(64 << 10)});
+        let want = request(vec![large; MAX_JOBS]);
+        let spec = want.jobs[0].spec.clone();
+        let thread = std::thread::spawn(move || {
+            let got = receive_request(&theirs).unwrap();
+            assert_eq!(got.request.jobs.len(), MAX_JOBS);
+            assert!(got.request.jobs.iter().all(|j| j.spec == spec));
+        });
+        let file = null();
+        let fds = vec![file.as_fd(); MAX_JOBS];
+        send_request(&mine, &want, &fds).unwrap();
+        thread.join().unwrap();
     }
 
     /// A request that says more descriptors than it brings, or brings more,
@@ -571,6 +752,28 @@ mod tests {
         assert_eq!(got.error.unwrap().reason.len(), MAX_REASON);
     }
 
+    /// The jobs for a monitor bring the log after them, and the go brings
+    /// the mounts; a socket the engine closed is no go.
+    #[test]
+    fn a_monitor_gets_the_log_after_the_jobs_and_the_mounts_with_the_go() {
+        let file = null();
+        let (mine, theirs) = velarx_sys::scm::seqpacket_pair().unwrap();
+        let mut want = request(vec![job(2)]);
+        want.monitor = Some(MonitorSetup {
+            leave_parent: true,
+            ..MonitorSetup::default()
+        });
+        send_request(&mine, &want, &[file.as_fd(), file.as_fd(), file.as_fd()]).unwrap();
+        let got = receive_request(&theirs).unwrap();
+        assert_eq!(got.jobs[0].len(), 2);
+        assert!(got.log.is_some());
+        assert_eq!(got.request.monitor, want.monitor);
+        send_go(&mine, &[file.as_fd()]).unwrap();
+        assert_eq!(receive_go(&theirs, 4).unwrap().unwrap().len(), 1);
+        drop(mine);
+        assert!(receive_go(&theirs, 4).unwrap().is_none());
+    }
+
     /// A server that cannot be run, ends without a word or says nothing is
     /// an error with the reason, and nothing is waited for longer than said.
     #[test]
@@ -588,6 +791,7 @@ mod tests {
                 provider: "some".into(),
                 spec: serde_json::Value::Null,
                 fds: vec![null().into()],
+                waiting: Waiting::of(&[]),
                 program,
                 log: dir.path().join("log"),
                 title: "t".into(),

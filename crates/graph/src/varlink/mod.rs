@@ -489,6 +489,7 @@ impl From<Plan> for RootfsPlan {
             fd_index: p.fd_index,
             idmap: p.idmap,
             server: p.server,
+            served: false,
             lease: p.lease,
         })
     }

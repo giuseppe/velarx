@@ -275,10 +275,6 @@ monitor_log () {
     id=$(sh_ container inspect "$1" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])')
     find "$WORKDIR/$NAME-state" -path "*/${id:0:12}/*" -name monitor.log 2> /dev/null | head -1 | xargs -r cat
 }
-# server_pid: the pid of the image server the monitor log (stdin) names
-server_pid () {
-    sed -n 's/.*image server of the root file system: pid \([0-9]*\),.*/\1/p' | head -1
-}
 
 # registry_requests: how many requests the registry has answered (its
 # access log), to show that a command asked it for nothing

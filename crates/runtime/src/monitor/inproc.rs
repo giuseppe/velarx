@@ -126,6 +126,11 @@ impl Handoff {
         Ok(Some(conn))
     }
 
+    /// Whether the parent is still to be the monitor of a container.
+    pub fn waits(&self) -> bool {
+        self.daemon_end.locked().is_some()
+    }
+
     /// The container waits for its client: the parent attaches.
     pub fn attach(&self) {
         if let Some(mut stream) = self.ctl.locked().take() {

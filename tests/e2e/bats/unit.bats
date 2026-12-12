@@ -583,11 +583,9 @@ else:
     check "T16 --no-monitor: READY of the container activates the unit" active "$(prop "$P-t16" ActiveState)"
     check "T16 the main process is the one the unit started" velarx \
         "$(cat "/proc/$(prop "$P-t16" MainPID)/comm" 2> /dev/null)"
-    # (the image server of a rootless run is a velarx-monitor too, and not the
-    # monitor of the container: its title says which)
     check "T16 no monitor process" 0 \
         "$(for p in $(procs "$P-t16"); do
-            tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | grep -v 'image server' | grep -c '^velarx-monitor'
+            tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | grep -c '^velarx-monitor'
         done | grep -c '^[1-9]')"
     check "T16 the container is recorded" running "$(row t16)"
     "${SCTL[@]}" stop "$P-t16.service"

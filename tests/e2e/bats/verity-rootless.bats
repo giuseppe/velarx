@@ -227,7 +227,7 @@ teardown_file () {
         sh -c 'cat /etc/alpine-release; grep " - overlay " /proc/self/mountinfo | head -1' 2>&1)
     check_match "the files are fetched and served" "^[0-9]+\.[0-9]+" "$out"
     check_match "the overlay checks them" "verity=on" "$(printf '%s\n' "$out" | grep ' - overlay ')"
-    check_match "the image server serves and fetches for the root" "image server of the root file system: pid" "$(monitor_log lazy)"
+    check_match "the monitor serves and fetches for the root" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazy)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
 }
@@ -243,14 +243,14 @@ teardown_file () {
         sh -c 'cat /etc/alpine-release; grep " - overlay " /proc/self/mountinfo | head -1' 2>&1)
     check_match "the files are fetched and served" "^[0-9]+\.[0-9]+" "$out"
     check_match "the overlay checks them" "verity=on" "$(printf '%s\n' "$out" | grep ' - overlay ')"
-    check_match "the image server serves and fetches for the root" "image server of the root file system: pid" "$(monitor_log lazyfs)"
+    check_match "the monitor serves and fetches for the root" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazyfs)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
 }
 
 # a lazy image mounted in a container: the store holds only complete images,
 # so the mount completes the pull first (as root, verity.bats), and the root of
-# the container is the complete image too, served by its image server with the
+# the container is the complete image too, served by its monitor with the
 # `verity` of the store (not a lazy overlay)
 @test "rootless: a lazy image with an image mount of it is complete" {
     lazy=$(lazy_image) || { echo "cannot make the lazy image"; cat "$WORKDIR/seal.log"; exit 1; }
@@ -263,7 +263,7 @@ teardown_file () {
     check_match "the files are served" "^[0-9]+\.[0-9]+" "$out"
     check_match "and those of the image mount" "Alpine" "$out"
     check_match "the overlay checks them" "verity=on" "$(printf '%s\n' "$out" | grep ' - overlay ')"
-    check_match "the image server serves the root" "image server of the root file system: pid" "$(monitor_log lazymnt)"
+    check_match "the monitor serves the root" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazymnt)"
     check_match "the image is in the store" "^${lazy%:*} " "$(sh_ image ls 2>&1)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
@@ -281,7 +281,7 @@ teardown_file () {
         sh -c 'cat /etc/alpine-release; grep " - overlay " /proc/self/mountinfo | head -1' 2>&1)
     check_match "the files are fetched and served" "^[0-9]+\.[0-9]+" "$out"
     check_match "the overlay checks them" "verity=require" "$(printf '%s\n' "$out" | grep ' - overlay ')"
-    check_match "the image server serves and fetches for the root" "image server of the root file system: pid" "$(monitor_log lazyreq)"
+    check_match "the monitor serves and fetches for the root" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazyreq)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     staged=$(grep -rlxF -- "$(printf '%s\n' "$out" | head -1)" "$MNT/lazyreq/store/staging" 2> /dev/null | head -1)
     [ -n "$staged" ] && has_verity "$staged"
@@ -309,7 +309,7 @@ teardown_file () {
     check_match "the files are served" "^[0-9]+\.[0-9]+" "$out"
     check_match "and those of the image mount" "Alpine" "$out"
     check_match "the overlay checks them all" "verity=require" "$(printf '%s\n' "$out" | grep ' - overlay ')"
-    check_match "the image server serves the root" "image server of the root file system: pid" "$(monitor_log lazymntreq)"
+    check_match "the monitor serves the root" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazymntreq)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
 }

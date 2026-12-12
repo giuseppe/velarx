@@ -24,7 +24,7 @@ the reason on standard error.
     velarx --log-level=debug run --rm NAME@sha256:D true 2>&1 | python3 -I verity_chain.py
 
 The `BROKEN fuse object` lines are said at the debug level by the FUSE file
-system that refused the file (the image server, which keeps them in
+system that refused the file (a FUSE server, which keeps them in
 `image-server.log` in the bundle directory of the container: cat it after the
 output of the start, with its timestamps and levels in front).
 """

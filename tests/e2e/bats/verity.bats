@@ -191,7 +191,7 @@ teardown_file () {
         sh -c 'cat /etc/alpine-release; grep " - overlay " /proc/self/mountinfo | head -1' 2>&1)
     check_match "the files are fetched and served" "^[0-9]+\.[0-9]+" "$out"
     check_match "the overlay checks them" "verity=on" "$(printf '%s\n' "$out" | grep ' - overlay ')"
-    check_match "the image server serves and fetches for the root" "image server of the root file system: pid" "$(monitor_log lazy)"
+    check_match "the monitor serves and fetches for the root" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazy)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
 }
@@ -224,7 +224,7 @@ teardown_file () {
     check_match "the files are fetched and served" "^[0-9]+\.[0-9]+" "$out"
     check_match "and those of the image mount" "Alpine" "$out"
     check_match "the overlay checks them" "verity=on" "$(overlay_of "$out")"
-    check_match "the image server serves the complete image" "image server of the root file system: pid" "$(monitor_log lazymnt)"
+    check_match "the monitor serves the complete image" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazymnt)"
     check_match "the image is in the store" "^${lazy%:*} " "$(sh_ image ls 2>&1)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
@@ -241,7 +241,7 @@ teardown_file () {
         sh -c 'cat /etc/alpine-release; grep " - overlay " /proc/self/mountinfo | head -1' 2>&1)
     check_match "the files are fetched and served" "^[0-9]+\.[0-9]+" "$out"
     check_match "the overlay checks them" "verity=require" "$(printf '%s\n' "$out" | grep ' - overlay ')"
-    check_match "the image server serves and fetches for the root" "image server of the root file system: pid" "$(monitor_log lazyreq)"
+    check_match "the monitor serves and fetches for the root" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazyreq)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
 }
@@ -259,7 +259,7 @@ teardown_file () {
     check_match "the files are fetched and served" "^[0-9]+\.[0-9]+" "$out"
     check_match "and those of the image mount" "Alpine" "$out"
     check_match "the overlay checks them all" "verity=require" "$(overlay_of "$out")"
-    check_match "the image server serves the complete image" "image server of the root file system: pid" "$(monitor_log lazymntreq)"
+    check_match "the monitor serves the complete image" "FUSE file system of the root file system: served by the monitor" "$(monitor_log lazymntreq)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
 }
@@ -321,7 +321,7 @@ small_fs () {
     out=$(sh_ container run --name lz --network none "$IMAGE" sh -c "cat /etc/alpine-release; $SHOW_OVERLAY" 2>&1)
     check_match "the files are served" "^[0-9]+\.[0-9]+" "$out"
     check "the overlay does not check them (verity=off is not shown)" "" "$(overlay_of "$out" | grep -o 'verity=[a-z]*')"
-    check_match "the image server serves the image" "image server of the root file system: pid" "$(monitor_log on-small)"
+    check_match "the monitor serves the image" "FUSE file system of the root file system: served by the monitor" "$(monitor_log on-small)"
     sh_ container rm -t 0 -f lz > /dev/null 2>&1
     stop_daemon
 }

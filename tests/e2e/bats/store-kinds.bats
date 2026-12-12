@@ -78,7 +78,7 @@ setup_file () {
     [ -x "$BIN/examples/composefs-store" ] || skip "no $BIN/examples/composefs-store (cargo build --example composefs-store)"
     printf '[[registry]]\nlocation = "%s"\ninsecure = true\n' "$E2E_REGISTRY" > "$WORKDIR/registries.conf"
     export VELARX_REGISTRIES_CONF=$WORKDIR/registries.conf
-    # (the store finds the image server next to itself)
+    # (the store finds velarx-monitor, which serves by FUSE, next to itself)
     mkdir "$WORKDIR/storebin"
     cp "$BIN/examples/composefs-store" "$WORKDIR/storebin/"
     ln -s "$BIN/velarx-monitor" "$WORKDIR/storebin/velarx-monitor"

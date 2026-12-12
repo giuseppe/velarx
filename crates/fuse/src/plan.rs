@@ -64,13 +64,17 @@ pub struct MountFd {
     /// that is not root of the initial user namespace).
     #[serde(default, skip_serializing_if = "is_false")]
     pub idmap: bool,
-    /// A process serves the file system (an image server: FUSE) and the
+    /// A process of the driver serves the file system (FUSE) and the
     /// engine passed its pidfd as the descriptor after the mount's
     /// (`fd_index + 1`).  The monitor puts the process in its own cgroup,
     /// logs when it ends, and, for a mount whose digests the server checks
     /// (`VerityDone::OnOpen`), does not take the mount without it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub server: bool,
+    /// The container's monitor serves the file system itself (FUSE): no
+    /// pidfd follows, and the digests a server checks are checked.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub served: bool,
     /// A descriptor that keeps the images of the mount's layers locked (the
     /// shared locks of `open_layer_image`; the kernel's own open of the
     /// images does not hold them) follows the mount and its server's pidfd,
@@ -201,6 +205,7 @@ mod tests {
     fn a_mount_fd_plan_is_a_kind_and_an_index_and_nothing_else() {
         let plan = RootfsPlan::MountFd(MountFd {
             server: false,
+            served: false,
             lease: false,
             fd_index: 2,
             idmap: false,
@@ -225,6 +230,7 @@ mod tests {
         }
         MountFd {
             server: false,
+            served: false,
             lease: false,
             fd_index: 0,
             idmap: false,
@@ -233,6 +239,7 @@ mod tests {
         .unwrap();
         MountFd {
             server: false,
+            served: false,
             lease: false,
             fd_index: MAX_MOUNT_FDS - 1,
             idmap: false,
@@ -241,6 +248,7 @@ mod tests {
         .unwrap();
         let e = MountFd {
             server: false,
+            served: false,
             lease: false,
             fd_index: MAX_MOUNT_FDS,
             idmap: false,
@@ -258,6 +266,7 @@ mod tests {
                     fd_index,
                     idmap: false,
                     server,
+                    served: false,
                     lease,
                 };
                 let e = plan.validate().unwrap_err();
@@ -269,6 +278,7 @@ mod tests {
             fd_index: MAX_MOUNT_FDS - 1,
             idmap: false,
             server,
+            served: false,
             lease,
         };
         last(false, false).validate().unwrap();
@@ -286,6 +296,7 @@ mod tests {
             fd_index: 1,
             idmap: true,
             server: false,
+            served: false,
             lease: false,
         });
         write(d, "", &plan).unwrap();

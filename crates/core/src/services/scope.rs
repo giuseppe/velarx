@@ -340,6 +340,40 @@ fn in_use(name: &str) -> io::Result<bool> {
         .is_ok_and(|e| e.lines().any(|l| l == "populated 1")))
 }
 
+/// What a monitor whose container ended is named while it serves on the files
+/// something else holds (`ps`).
+const FILE_SERVER: &[u8] = b"velarx-files:";
+
+/// Move such processes of the last run out of the scope `name`, into a scope
+/// of their own: the files they serve stay served, and the name is free.
+fn move_file_servers(system: bool, slice: &str, name: &str) -> io::Result<()> {
+    let Some(dir) = scope_dir_of(name)? else {
+        return Ok(());
+    };
+    // (only where the monitor was: a container names its processes as it
+    // likes, and none of them is to be moved out of its limits)
+    let procs = std::fs::read_to_string(dir.join("monitor").join("cgroup.procs"));
+    let mut pids = Vec::new();
+    for pid in procs.unwrap_or_default().split_whitespace() {
+        let title = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if title.starts_with(FILE_SERVER) {
+            pids.extend(pid.parse::<u32>().ok());
+        }
+    }
+    let Some(first) = pids.first() else {
+        return Ok(());
+    };
+    velarx_wire::sdbus::start_scope(
+        system,
+        &format!("{name}-files-{first}"),
+        "velarx files of a container that ended",
+        &pids,
+        false,
+        Some(slice),
+        true,
+    )
+}
+
 /// The cgroup directory the scope `name` has once the manager made it, when
 /// it is known from the name.
 fn scope_dir_of(name: &str) -> io::Result<Option<PathBuf>> {
@@ -459,6 +493,9 @@ fn make(system: bool, name: &str, holder: i32) -> io::Result<PathBuf> {
                 let left = UNIT_GONE_TIMEOUT.saturating_sub(asked.elapsed());
                 // (a unit with processes is not ours to stop; the limit
                 // only bounds the manager's answer)
+                if in_use(name)? {
+                    move_file_servers(system, slice, name)?;
+                }
                 if !in_use(name)? {
                     stop_stale(&socket, name)?;
                 }

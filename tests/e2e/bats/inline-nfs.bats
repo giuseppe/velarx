@@ -161,7 +161,7 @@ additional = [\"$NFSDIR/mnt\"]"
     check "the container reads the files" "$(cat "$WORKDIR/data.sums")" "$(content_on_b "$A_IP:${REG##*:}/thr/data:chunked")"
 }
 
-@test "rootless on the second machine: the image server reads the held files of the NFS store" {
+@test "rootless on the second machine: the FUSE server reads the held files of the NFS store" {
     [ -n "${E2E_NFS_USER:-}" ] || skip "no user on the second machine: E2E_NFS_USER is not set"
     export_store -1
     local u=$E2E_NFS_USER

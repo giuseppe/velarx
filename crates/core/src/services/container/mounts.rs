@@ -769,7 +769,7 @@ impl ContainerService {
                     let cm = crate::services::lifecycle::root_fd::plan_of(
                         &planned.plan,
                         planned.idmap,
-                        false,
+                        None,
                         false,
                     );
                     m.source = self

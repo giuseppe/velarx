@@ -9,7 +9,7 @@
 # with no command waiting, and leaves when it has nothing to do (no pull to
 # complete, no container to follow).  A service killed under the containers
 # is replaced by the one the next command starts, which binds the same
-# socket, and the image servers ask it.  Rootless.
+# socket, and the monitors ask it.  Rootless.
 #
 #   VELARX_BINDIR=target/debug E2E_IMAGE=image bats tests/e2e/bats/lazy-shared-fetcher.bats
 #
@@ -197,7 +197,7 @@ sockets_of () { ls -l "/proc/$1/fd" 2> /dev/null | grep -c 'socket:'; }
     check_match "lz3 reads files" "^[0-9a-f]{64}" "$(vx container exec lz3 sh -c 'find /bin /lib /usr -type f | head -50 | xargs sha256sum' 2>&1)"
 }
 
-@test "the engine service killed: the next command starts one that binds the same socket, and the image servers ask it" {
+@test "the engine service killed: the next command starts one that binds the same socket, and the monitors ask it" {
     local svc next log served started
     svc=$(service)
     [ -n "$svc" ] || { echo "FAIL no engine service" >&2; exit 1; }

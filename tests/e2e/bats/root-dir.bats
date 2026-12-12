@@ -3,7 +3,7 @@
 # image: the mode, owner, time and attributes of the entry `./` of the top
 # layer, with the owner as the container's user namespace shows it, whatever
 # the storage driver.  As root the composefs driver mounts the root with the
-# kernel, rootless the image server serves it.  The image is imported from a
+# kernel, rootless the monitor serves it by FUSE.  The image is imported from a
 # tar: no registry is needed.
 #
 #   VELARX_BINDIR=target/debug bats tests/e2e/bats/root-dir.bats

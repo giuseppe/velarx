@@ -55,10 +55,6 @@ root_path () {
     grep -rhs --include=monitor.log "root file system:" "$WORKDIR/state" "$WORKDIR/run" "$WORKDIR/root" 2> /dev/null \
         | grep -c "$1"
 }
-# the pid of the image server the monitor log (stdin) names
-server_pid () {
-    sed -n 's/.*image server of the root file system: pid \([0-9]*\),.*/\1/p' | head -1
-}
 monitor_log () { # container
     local id
     id=$(sh_ container inspect "$1" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])')
@@ -137,13 +133,13 @@ teardown_file () {
         check "the probe left no image in the store" 0 "$(ls -A "$MNT/store/composefs" | grep -c '^\.tmp-probe-')"
     else
         check "no answer but no" 1 "$(ls "$features" | grep -c '^erofs-file-no$')"
-        check_match "the image server serves them, and the reason says why" "the kernel cannot mount an EROFS image from a file" "$(cat "$WORKDIR/on.log")"
+        check_match "they are served by FUSE, and the reason says why" "the kernel cannot mount an EROFS image from a file" "$(cat "$WORKDIR/on.log")"
     fi
     check "the marker says which boot and which images" "$key" "$(cat "$features"/erofs-file-* | head -1)"
     check "one marker" 1 "$(ls "$features" | grep -c '^erofs-file-')"
 }
 
-@test "an engine told that the kernel does not mount an EROFS image from a file serves the root by the image server" {
+@test "an engine told that the kernel does not mount an EROFS image from a file serves the root by FUSE" {
     need_daemon
     local features=$WORKDIR/state/features key
     key="$(cat /proc/sys/kernel/random/boot_id) $MNT/store/composefs/objects"
@@ -154,7 +150,7 @@ teardown_file () {
     check_match "the reason is said" "the kernel cannot mount an EROFS image from a file" "$(cat "$WORKDIR/on.log")"
     sh_ container run -d --name c1 --network none "$IMAGE" sleep 300 > /dev/null
     check "run" 0 $?
-    check_match "the image server serves the root" "image server of the root file system" "$(monitor_log c1)"
+    check_match "the monitor serves the root" "FUSE file system of the root file system: served by the monitor" "$(monitor_log c1)"
     check "the container reads its files" 0 "$(sh_ container exec c1 cat /etc/alpine-release > /dev/null 2>&1; echo $?)"
     check "there was no kernel mount to fail" 0 "$(grep -c 'the kernel mount of the root file system failed' "$WORKDIR/on.log")"
     sh_ container rm -t 0 -f c1 > /dev/null
@@ -366,30 +362,29 @@ PY
     stop_daemon
 }
 
-@test "composefs off: the image server" {
-    # composefs off: no kernel mount, the image server serves the layers
+@test "composefs off: the monitor serves the layers" {
+    # composefs off: no kernel mount, the monitor serves the layers
     config off 'composefs = "off"'
     start_daemon off || { echo "the daemon does not start"; cat "$WORKDIR/off.log"; exit 1; }
     check_match "the daemon says composefs is off" "composefs: not used \(\[storage\] composefs is off\)" "$(cat "$WORKDIR/off.log")"
     sh_ container run -d --name c3 --network none "$IMAGE" sleep 300 > /dev/null
     check_match "the monitor attaches the mount of the driver" "root file system: mount descriptor 0 of the storage driver" "$(monitor_log c3)"
-    srv=$(monitor_log c3 | server_pid)
-    test -n "$srv" || e2e_die "the monitor does not name the image server"
-    check_match "the layers are served by the image server" "image server" "$(tr '\0' ' ' < /proc/$srv/cmdline)"
+    check_match "the layers are served by the monitor" "FUSE file system of the root file system: served by the monitor" "$(monitor_log c3)"
+    mon=$(sh_ container inspect --format '{{.State.ConmonPid}}' c3)
     check_match "and the files are read" "Alpine" "$(sh_ container exec c3 cat /etc/os-release 2>&1)"
     sh_ container rm -t 0 -f c3 > /dev/null
-    e2e_wait_exit "$srv" 10
-    check "the server ends with the container: nobody tells it to stop" 1 "$(test -d /proc/$srv && echo 0 || echo 1)"
+    e2e_wait_exit "$mon" 10
+    check "nothing serves after the container: its monitor ended" gone "$(e2e_alive "$mon")"
     # a container made while the driver made the mounts: the driver now leaves
     # its root to the monitor, which serves it by FUSE
     check_match "a root that was a mount of the driver runs on the plan" "Alpine" "$(sh_ container start -a cfd 2>&1)"
-    check_match "served by the image server" "image server of the root file system" "$(monitor_log cfd)"
+    check_match "served by the monitor" "FUSE file system of the root file system: served by the monitor" "$(monitor_log cfd)"
     sh_ container rm -t 0 -f cfd > /dev/null
     stop_daemon
 }
 
-@test "owners squashed in a user namespace: the image server" {
-    # owners squashed in a user namespace: the image server serves the images of the
+@test "owners squashed in a user namespace: served by FUSE" {
+    # owners squashed in a user namespace: the monitor serves the images of the
     # layers, and the container writes the files of its image (the overlay
     # opens their stubs through FUSE at the copy-up, for their inode flags)
     config squash 'fsverity = true
@@ -397,8 +392,8 @@ PY
     squash_unmapped_owners = true'
     start_daemon squash || { echo "the daemon does not start"; cat "$WORKDIR/squash.log"; exit 1; }
     sh_ container run -d --name c4 --userns auto --network none "$IMAGE" sleep 300 > /dev/null
-    check_match "squashed owners: the image server serves the images of the layers" \
-        "image server of the root file system" "$(monitor_log c4)"
+    check_match "squashed owners: the monitor serves the images of the layers" \
+        "FUSE file system of the root file system: served by the monitor" "$(monitor_log c4)"
     out=$(sh_ container exec c4 sh -c 'echo w >> /etc/services && chmod 600 /etc/services && tail -n 1 /etc/services && stat -c %a /etc/services' 2>&1)
     check "and the container writes the files of its image" "w 600" "$(echo $out)"
     sh_ container rm -t 0 -f c4 > /dev/null
@@ -407,7 +402,7 @@ PY
 
 @test "owners outside the mapping: the driver refuses at the create and at the start" {
     # owners outside the mapping: the storage driver refuses, whoever would
-    # mount the image (the kernel as root, the image server), with the reason,
+    # mount the image (the kernel as root, a FUSE server), with the reason,
     # at the create already, and nothing is made
     start_daemon on || { echo "the daemon does not start"; cat "$WORKDIR/on.log"; exit 1; }
     need_daemon
@@ -417,32 +412,32 @@ PY
     check_match "with the owner and the remedy" "image has files owned by (uid|gid) [0-9]+, which is not mapped in the user namespace.*/etc/subuid" "$out"
     out=$(sh_ container run --rm --name cm --uidmap 0:300000:30 --gidmap 0:300000:30 --network none "$IMAGE" true 2>&1)
     check_match "and so is the run" "image has files owned by (uid|gid) [0-9]+, which is not mapped" "$out"
-    # the image server's mounts say the same (composefs off: no kernel mount)
+    # the mounts served by FUSE say the same (composefs off: no kernel mount)
     config off 'composefs = "off"'
     start_daemon off || { echo "the daemon does not start"; cat "$WORKDIR/off.log"; exit 1; }
     out=$(sh_ container run --rm --name cm --uidmap 0:300000:30 --gidmap 0:300000:30 --network none "$IMAGE" true 2>&1)
-    check_match "also when the image server would serve the image" "image has files owned by (uid|gid) [0-9]+, which is not mapped" "$out"
-    check "no image server is left" 0 "$(find "$WORKDIR/state" -name monitor.log 2> /dev/null | xargs -r grep -l 'image server of the root file system: pid' | wc -l)"
+    check_match "also when a FUSE server would serve the image" "image has files owned by (uid|gid) [0-9]+, which is not mapped" "$out"
+    check "nothing was served" 0 "$(find "$WORKDIR/state" -name monitor.log 2> /dev/null | xargs -r grep -l 'FUSE file system of the root file system: served by the monitor' | wc -l)"
     stop_daemon
 }
 
-@test "an image server that cannot start is a start error with its reason" {
-    # a monitor binary that cannot be the image server: the start fails and
-    # says why; the plan is not left to the monitor
+@test "a FUSE server that cannot start is a start error with its reason" {
+    # a monitor binary that cannot serve: the start fails and says why; the
+    # plan is not left to the monitor
     config off 'composefs = "off"'
     local bin=$WORKDIR/bin-no-server
     mkdir -p "$bin"
     cp -f "$BIN/velarx" "$bin/velarx"
     cat > "$bin/velarx-monitor" <<EOT
 #!/bin/sh
-case "\$1" in --image-server) echo "no /dev/fuse here" >&2; exit 3 ;; esac
+case "\$3" in --fs-fd) echo "no /dev/fuse here" >&2; exit 3 ;; esac
 exec "$BIN/velarx-monitor" "\$@"
 EOT
     chmod 755 "$bin/velarx-monitor"
     DAEMON_BIN=$bin/velarx start_daemon off || { echo "the daemon does not start"; cat "$WORKDIR/off.log"; exit 1; }
     local out
     out=$(sh_ container run --rm --name cm --network none "$IMAGE" true 2>&1)
-    check_match "with the reason" "the image server cannot serve the root file system" "$out"
+    check_match "with the reason" "cannot serve the root file system by FUSE: the server ended without an answer" "$out"
     check "and the monitor has mounted nothing" 0 "$(find "$WORKDIR/state" -name monitor.log 2> /dev/null | xargs -r grep -l 'root file system:' | wc -l)"
     stop_daemon
 }

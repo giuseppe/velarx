@@ -65,6 +65,28 @@ pub fn set_cmdline(title: &str) {
     overwrite_memory(arg_start, end, title.as_bytes());
 }
 
+/// Replace `from`, which the title of the process ([`set_cmdline`]) begins
+/// with, by `to`, no longer than it, keeping the rest.  Only the bytes the
+/// title has are written, so other threads may run: they do not read them.
+pub fn rename_cmdline(from: &str, to: &str) {
+    let Ok(now) = std::fs::read("/proc/self/cmdline") else {
+        return;
+    };
+    let len = now.iter().rposition(|&b| b != 0).map_or(0, |n| n + 1);
+    let Some(rest) = now[..len].strip_prefix(from.as_bytes()) else {
+        return;
+    };
+    let Some((start, ..)) = argument_area() else {
+        return;
+    };
+    if to.len() > from.len() {
+        return;
+    }
+    let title = [to.as_bytes(), rest].concat();
+    // (the NUL after the title included)
+    overwrite_memory(start, start + len + 1, &title);
+}
+
 /// Write `title` over the memory `[start, end)` of this process, padded
 /// with NULs and cut to leave the last byte NUL: the area of its arguments
 /// and environment as `/proc/self/stat` reports it.  A range that is not

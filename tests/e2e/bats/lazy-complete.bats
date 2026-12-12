@@ -186,45 +186,41 @@ lease_held () {
     check_match "rmi of a pull a container uses is refused" "in use by a container" "$(sh_ image rm "$IMAGE" 2>&1)"
 }
 
-@test "the files of a lazy container are fetched by the image server of its root, not by the monitor" {
-    local id log srv t name unconfined=
+@test "the files of a lazy container are fetched by the FUSE threads of its monitor" {
+    local id log mon t name unconfined=
     id=$(sh_ container inspect lz | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])')
     log=$(find "$WORKDIR/state" -path "*/${id:0:12}/*" -name monitor.log 2> /dev/null | head -1 | xargs -r cat)
-    check_match "the root is the image server's mount" "image server of the root file system: pid" "$log"
-    check "the monitor serves no file system of its own" 0 "$(printf '%s\n' "$log" | grep -c 'root file system: \(FUSE\|composefs\)')"
-    srv=$(printf '%s\n' "$log" | sed -n 's/.*image server of the root file system: pid \([0-9]*\),.*/\1/p' | head -1)
-    [ -n "$srv" ] || e2e_die "the monitor does not name the image server"
-    check_match "the process is the image server" "image server" "$(tr '\0' ' ' < /proc/$srv/cmdline)"
-    # every thread is confined: those that read what the container or a
-    # fetcher sends, and the workers that fetch (they read the staging of the
-    # staging area and connect to the fetchers), the one that saves the
-    # profile and the one that waits for the notices of the file system
-    # (`watch`), each with a domain of its own (`confine::fetch_thread`)
-    for t in /proc/"$srv"/task/*; do
+    check_match "the monitor serves the root" "FUSE file system of the root file system: served by the monitor" "$log"
+    mon=$(sh_ container inspect --format '{{.State.ConmonPid}}' lz)
+    [ -n "$mon" ] && [ "$mon" != 0 ] || e2e_die "no monitor"
+    # the threads that serve are confined: those that read what the container
+    # or a fetcher sends, and the workers that fetch (they read the staging of
+    # the staging area and connect to the fetchers) and the one that saves the
+    # profile, each with a domain of its own (`confine::fetch_thread`)
+    for t in /proc/"$mon"/task/*; do
         name=$(cat "$t/comm")
+        case $name in fuse* | fetch* | profile | peer-profile) ;; *) continue ;; esac
         grep -q '^Seccomp:[[:space:]]*2$' "$t/status" && grep -q '^NoNewPrivs:[[:space:]]*1$' "$t/status" ||
             unconfined="$unconfined $name"
     done
-    check "no thread is unconfined" "" "$unconfined"
-    check "the main thread is confined" 2 "$(awk '/^Seccomp:/ {print $2}' /proc/$srv/task/$srv/status)"
-    check_match "the server holds the connection to the fetcher" "socket" "$(for f in /proc/$srv/fd/*; do readlink "$f"; done)"
+    check "no thread that serves is unconfined" "" "$unconfined"
+    check_match "the monitor holds the connection to the fetcher" "socket" "$(for f in /proc/$mon/fd/*; do readlink "$f"; done)"
     check_match "and fetched the file into the staging of its layer" "^[1-9][0-9]*$" "$(files_in_pool)"
-    echo "$srv" > "$WORKDIR/lazy-server.pid"
+    echo "$mon" > "$WORKDIR/lazy-server.pid"
 }
 
-@test "a server killed under its lazy container: the next start has a new one that fetches" {
-    local srv new log id
-    srv=$(cat "$WORKDIR/lazy-server.pid" 2> /dev/null)
-    [ -n "$srv" ] || { echo "no server of the earlier test (it failed or did not run)" >&2; exit 1; }
-    kill -KILL "$srv"
-    e2e_wait_exit "$srv" 10
+@test "a monitor killed under its lazy container: the next start fetches again" {
+    local mon new cpid
+    mon=$(cat "$WORKDIR/lazy-server.pid" 2> /dev/null)
+    [ -n "$mon" ] || { echo "no monitor of the earlier test (it failed or did not run)" >&2; exit 1; }
+    cpid=$(sh_ container inspect --format '{{.State.Pid}}' lz)
+    kill -KILL "$mon" "$cpid"
+    e2e_wait_exit "$mon" 10
     sh_ container stop -t 0 lz > /dev/null 2>&1
     sh_ container start lz > /dev/null 2>&1
     check "the container starts again" 0 $?
-    id=$(sh_ container inspect lz | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])')
-    log=$(find "$WORKDIR/state" -path "*/${id:0:12}/*" -name monitor.log 2> /dev/null | head -1 | xargs -r cat)
-    new=$(printf '%s\n' "$log" | sed -n 's/.*image server of the root file system: pid \([0-9]*\),.*/\1/p' | tail -1)
-    check "another server" 1 "$([ -n "$new" ] && [ "$new" != "$srv" ] && echo 1)"
+    new=$(sh_ container inspect --format '{{.State.ConmonPid}}' lz)
+    check "another monitor" 1 "$([ -n "$new" ] && [ "$new" != "$mon" ] && echo 1)"
     check_match "it reads and fetches files" "^[0-9]+\.[0-9]+" "$(sh_ container exec lz cat /etc/os-release /etc/alpine-release 2>&1)"
 }
 

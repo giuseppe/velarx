@@ -21,8 +21,7 @@ switches_of () {
 }
 
 # The pidfds the process $1 holds, of the process $2 when given (the "Pid:"
-# line of their fdinfo): the monitor holds one of the image server of its
-# root file system too, which names that server.
+# line of their fdinfo).
 pidfds_of () {
     local n=0 l f
     for f in /proc/"$1"/fd/*; do
@@ -85,7 +84,7 @@ pidfds_of () {
     wait_log pf4 up
     mon=$(monitor_of pf4)
     pid=$(inspect_of pf4 pid)
-    # (the image server's pidfd stays; the init's is replaced)
+    # (the init's pidfd is replaced)
     all=$(pidfds_of "$mon")
     for i in 1 2 3; do
         kill -9 "$pid"

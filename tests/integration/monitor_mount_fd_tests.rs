@@ -83,6 +83,7 @@ fn is_mounted(pid: u32, at: &Path) -> Option<String> {
 fn plan(index: u32) -> String {
     RootfsPlan::MountFd(MountFd {
         server: false,
+        served: false,
         lease: false,
         fd_index: index,
         idmap: false,
@@ -264,6 +265,7 @@ fn vol(index: u32, idmap: bool) -> Vol {
     Vol {
         plan: RootfsPlan::MountFd(MountFd {
             server: false,
+            served: false,
             lease: false,
             fd_index: index,
             idmap,
@@ -805,6 +807,7 @@ fn the_idmap_of_the_root_maps_the_owners() {
         }
         let root_plan = RootfsPlan::MountFd(MountFd {
             server: false,
+            served: false,
             lease: false,
             fd_index: 0,
             idmap: true,
@@ -1099,6 +1102,7 @@ fn a_container_starts_from_what_the_engine_asked_of_the_driver() {
                     p,
                     Some(RootfsPlan::MountFd(MountFd {
                         server: false,
+                        served: false,
                         lease: false,
                         fd_index: first + n,
                         idmap: false
@@ -1123,6 +1127,7 @@ fn served_plan(index: u32) -> String {
         fd_index: index,
         idmap: false,
         server: true,
+        served: false,
         lease: false,
     })
     .to_vec()
@@ -1156,7 +1161,7 @@ fn the_server_of_a_mount_is_taken_with_it() {
         let info = fx.wait_for_exit(&mut m);
         assert_eq!(info.code, 0);
         let log = std::fs::read_to_string(fx.run_dir.join("monitor.log")).unwrap();
-        let line = format!("image server of the root file system: pid {}", server.id());
+        let line = format!("FUSE server of the root file system: pid {}", server.id());
         assert!(log.contains(&line), "{log}");
         server.kill().unwrap();
         let _ = server.wait();

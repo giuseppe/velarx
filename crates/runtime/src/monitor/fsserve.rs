@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The serving side of the FUSE file systems that the engine mounts
-//! (`velarx_wire::fsserve`): the providers a binary of the monitor links,
-//! and `velarx-monitor --fs-server`, the process that serves one job and
-//! nothing else.
+//! (`velarx_wire::fsserve`): the providers a binary of the monitor links, the
+//! serving of the mounts of its container by a monitor, and `velarx-monitor
+//! --fs-server`, the process that serves one job and nothing else.
 //!
 //! A provider comes in two steps: [`FsProvider::prepare`] runs while the
 //! process has one thread, for what must happen then (a helper that is
@@ -12,7 +12,9 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use velarx_wire::fsserve::{Failure, Job, Reply, Request};
+use std::path::Path;
+use std::sync::Mutex;
+use velarx_wire::fsserve::{Failure, Job, MonitorSetup, Reply, Request};
 
 /// A file system server a storage driver provides.  The binary of the monitor
 /// lists the ones it links; the monitor knows no driver.
@@ -32,7 +34,7 @@ pub trait Prepared {
 }
 
 /// A job that is served.
-pub trait Serving {
+pub trait Serving: Send {
     /// Confine the calling thread as the threads that serve are confined, for
     /// a process whose threads do no more than wait from now on.
     fn confine_caller(&self) -> io::Result<()>;
@@ -40,6 +42,10 @@ pub trait Serving {
     /// Wait until the kernel ends the session: the last reference to the file
     /// system is gone.
     fn wait(self: Box<Self>);
+
+    /// What saves what [`Serving::wait`] saves at the end (the startup
+    /// profile), for a process that ends before the session does.
+    fn saver(&self) -> Box<dyn FnOnce() + Send>;
 }
 
 /// The most the log of a server holds: a server that would make it larger
@@ -140,6 +146,107 @@ fn raise_open_files() {
     }
 }
 
+/// Serve the jobs the engine sends on `sock` for the container of the run
+/// directory `dir`, in a monitor that has one thread: `setup` is what the
+/// monitor does before any other thing of its own, and `before_threads` what
+/// comes after the providers prepared and before their threads.  The
+/// engine is answered once they serve, or why they do not (the error).
+pub(super) fn for_monitor(
+    dir: &Path,
+    sock: &OwnedFd,
+    providers: &[FsProvider],
+    setup: impl FnOnce(&Request, MonitorSetup) -> io::Result<()>,
+    before_threads: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Vec<Box<dyn Serving>>> {
+    let failed = |e: io::Error| Failure {
+        job: 0,
+        reason: e.to_string(),
+    };
+    raise_open_files();
+    let served = (|| {
+        let got = velarx_wire::fsserve::receive_request(sock).map_err(failed)?;
+        let monitor = got
+            .request
+            .monitor
+            .ok_or_else(|| failed(io::Error::other("the request is for no monitor")))?;
+        setup(&got.request, monitor).map_err(failed)?;
+        log_of_monitor(dir, got.request.debug, got.log.map(File::from));
+        serve(providers, got.request.jobs, got.jobs, before_threads)
+    })();
+    match served {
+        Ok(serving) => {
+            velarx_wire::fsserve::send_reply(sock, &Reply::default(), &[])?;
+            Ok(serving)
+        }
+        Err(failure) => {
+            let why = failure.reason.clone();
+            refuse(sock, failure);
+            Err(io::Error::other(why))
+        }
+    }
+}
+
+/// Whether the calling thread is one of a server's (the sessions of the FUSE
+/// file systems and their workers, and what a lazy image starts): what it
+/// says goes to the log of the server.
+fn on_serving_thread() -> bool {
+    std::thread::current().name().is_some_and(|name| {
+        name.starts_with("fuse")
+            || name.starts_with("fetch")
+            || name == "profile"
+            || name == "peer-profile"
+    })
+}
+
+/// Where a monitor that serves says what it says: `monitor.log`, but what its
+/// servers say goes to theirs.
+struct Routed {
+    monitor: Mutex<File>,
+    server: Option<Mutex<Log>>,
+}
+
+/// A writer of one event, the file locked while it is written.
+struct Held<'a, W>(std::sync::MutexGuard<'a, W>);
+
+impl<W: Write> Write for Held<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Routed {
+    type Writer = Box<dyn Write + 'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        match &self.server {
+            Some(log) if on_serving_thread() => {
+                Box::new(Held(log.lock().unwrap_or_else(|e| e.into_inner())))
+            }
+            _ => Box::new(Held(self.monitor.lock().unwrap_or_else(|e| e.into_inner()))),
+        }
+    }
+}
+
+/// The subscriber of a monitor that serves, set before it serves: its own log
+/// (whatever its standard error is) and the log of the server.
+fn log_of_monitor(dir: &Path, debug: bool, server: Option<File>) {
+    let Ok(monitor) = super::server::open_monitor_log(dir) else {
+        return;
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(level(debug))
+        .with_ansi(false)
+        .with_writer(Routed {
+            monitor: Mutex::new(monitor),
+            server: server.and_then(Log::of).map(Mutex::new),
+        })
+        .try_init();
+}
+
 /// Say why the jobs cannot be served.
 fn refuse(sock: impl AsFd, failure: Failure) {
     let reply = Reply {
@@ -222,12 +329,13 @@ fn run_alone(sock: &OwnedFd, providers: &[FsProvider]) -> Result<(), Failure> {
         reason: e.to_string(),
     };
     raise_open_files();
-    let (request, fds) = velarx_wire::fsserve::receive_request(sock).map_err(failed)?;
+    let got = velarx_wire::fsserve::receive_request(sock).map_err(failed)?;
+    let (request, fds) = (got.request, got.jobs);
     log_to_stderr(request.debug);
     let Request {
         title, scope, jobs, ..
     } = request;
-    velarx_wire::proctitle::set_cmdline(&format!("velarx-monitor: {title}"));
+    velarx_wire::proctitle::set_cmdline(&format!("velarx-files: {title}"));
     if let Some(unit) = &scope {
         enter_scope(unit).map_err(failed)?;
     }

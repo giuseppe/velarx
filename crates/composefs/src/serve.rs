@@ -215,6 +215,10 @@ impl Serving for Mounted {
         // the startup profile is saved)
         self.0.wait_detached();
     }
+
+    fn saver(&self) -> Box<dyn FnOnce() + Send> {
+        Box::new(self.0.profile_saver())
+    }
 }
 
 impl Prepared for Job {

@@ -143,13 +143,14 @@ pub(in crate::services) fn require_volume_label(
 pub(in crate::services) fn plan_of(
     plan: &RootfsPlan,
     idmap: IdmapDone,
-    server: bool,
+    server: Option<&Server>,
     lease: bool,
 ) -> RootfsPlan {
     let RootfsPlan::MountFd(m) = plan;
     RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
         idmap: velarx_answer_core::plan_idmap(idmap_of(idmap)),
-        server,
+        server: server.is_some_and(|s| s.pidfd().is_some()),
+        served: matches!(server, Some(Server::Monitor)),
         lease,
         ..*m
     })
@@ -367,7 +368,7 @@ pub(in crate::services) fn accept_volumes(
         check_answer(short, driver, &format!("image mount {n}"), &ask, &r)?;
         volume_label(driver, &format!("image mount {n}"), ask.label, r.label)
             .map_err(|e| invalid(format!("container {short}: {e}")))?;
-        let plan = plan_of(&r.plan, r.idmap, r.server.is_some(), r.lease.is_some());
+        let plan = plan_of(&r.plan, r.idmap, r.server.as_ref(), r.lease.is_some());
         match (plan, r.fd) {
             (RootfsPlan::MountFd(m), Some(fd)) => staged.push((n, m, fd, r.server, r.lease)),
             (RootfsPlan::MountFd(_), None) => {
@@ -380,7 +381,7 @@ pub(in crate::services) fn accept_volumes(
     let shapes: Vec<_> = staged
         .iter()
         .map(|(_, _, _, server, lease)| velarx_answer_core::Shape {
-            server: server.is_some(),
+            server: server.as_ref().is_some_and(|s| s.pidfd().is_some()),
             lease: lease.is_some(),
         })
         .collect();
@@ -436,7 +437,7 @@ pub(in crate::services) fn accept_root(
     let plan = plan_of(
         &fresh.plan,
         fresh.idmap,
-        fresh.server.is_some(),
+        fresh.server.as_ref(),
         fresh.lease.is_some(),
     );
     let (server, lease) = (fresh.server, fresh.lease);
@@ -555,6 +556,38 @@ pub fn start_mounts(
     volumes: Vec<MountRequest<'_>>,
     chains: &[Option<Chain>],
 ) -> ContainerResult<Accepted> {
+    ask_mounts(driver, root, volumes, chains)?.stack(driver, bundle, container, chains)
+}
+
+/// The first half of [`start_mounts`]: the driver answered, nothing is
+/// stacked, so that the caller can serve what waits for a server.
+pub(in crate::services) struct Asking<'r> {
+    req: MountsRequest<'r>,
+    root_ask: Option<(Ask<'r>, bool)>,
+    volume_asks: Vec<(usize, Ask<'r>)>,
+    answer: crate::storage_driver::overlay::Asked,
+}
+
+/// The error of a mount of `req` as the engine says it, with the link of the
+/// chain it broke.
+fn refused(
+    req: &MountsRequest<'_>,
+    chains: &[Option<Chain>],
+    e: velarx_graph::DriverError,
+) -> ContainerError {
+    if let Some(u) = &e.unaccepted {
+        say_unaccepted(req, chains, u);
+    }
+    velarx_types::ImageError::from(e).into()
+}
+
+/// Ask the driver for the mounts of a start ([`start_mounts`]).
+pub(in crate::services) fn ask_mounts<'r>(
+    driver: &dyn velarx_graph::StorageDriver,
+    root: Option<(MountRequest<'r>, bool)>,
+    volumes: Vec<MountRequest<'r>>,
+    chains: &[Option<Chain>],
+) -> ContainerResult<Asking<'r>> {
     let root_ask = root
         .as_ref()
         .map(|(m, expects_fd)| (Ask::from(m), *expects_fd));
@@ -567,22 +600,51 @@ pub fn start_mounts(
         root: root.map(|(m, _)| m),
         volumes,
     };
-    let answer = crate::storage_driver::overlay::mounts(driver, &req).map_err(|e| {
-        if let Some(u) = &e.unaccepted {
-            say_unaccepted(&req, chains, u);
-        }
-        velarx_types::ImageError::from(e)
-    })?;
-    let accepted = accept_mounts(
-        bundle,
-        container.id(),
-        driver.name(),
-        root_ask.as_ref().map(|(a, e)| (a, *e)),
-        &volume_asks,
+    let answer =
+        crate::storage_driver::overlay::ask(driver, &req).map_err(|e| refused(&req, chains, e))?;
+    Ok(Asking {
+        req,
+        root_ask,
+        volume_asks,
         answer,
-    )?;
-    say_measured(&req, chains, &accepted);
-    Ok(accepted)
+    })
+}
+
+impl Asking<'_> {
+    /// See [`crate::storage_driver::overlay::Asked::take_waiting`].
+    pub(in crate::services) fn take_waiting(&mut self) -> Vec<velarx_wire::fsserve::FsJob> {
+        self.answer.take_waiting()
+    }
+
+    /// The second half of [`start_mounts`]: the overlays, checked and written
+    /// in the bundle.
+    pub(in crate::services) fn stack(
+        self,
+        driver: &dyn velarx_graph::StorageDriver,
+        bundle: &Path,
+        container: &velarx_graph::Writable,
+        chains: &[Option<Chain>],
+    ) -> ContainerResult<Accepted> {
+        let Asking {
+            req,
+            root_ask,
+            volume_asks,
+            answer,
+        } = self;
+        let answer = answer
+            .stack(driver, &req)
+            .map_err(|e| refused(&req, chains, e))?;
+        let accepted = accept_mounts(
+            bundle,
+            container.id(),
+            driver.name(),
+            root_ask.as_ref().map(|(a, e)| (a, *e)),
+            &volume_asks,
+            answer,
+        )?;
+        say_measured(&req, chains, &accepted);
+        Ok(accepted)
+    }
 }
 
 /// The mounts of `req`, the root first: the order of the chains of a start.
@@ -644,6 +706,7 @@ mod tests {
     fn mfd(fd_index: u32, idmap: bool) -> MountFd {
         MountFd {
             server: false,
+            served: false,
             lease: false,
             fd_index,
             idmap,
@@ -983,12 +1046,14 @@ mod tests {
                     fd_index: 1,
                     idmap: false,
                     server: true,
+                    served: false,
                     lease: false
                 })),
                 Some(RootfsPlan::MountFd(MountFd {
                     fd_index: 3,
                     idmap: false,
                     server: true,
+                    served: false,
                     lease: false
                 })),
             ],
@@ -1106,19 +1171,15 @@ mod tests {
             )
             .unwrap();
             if let Some(r) = &answer.root {
-                velarx_fuse::plan::write(
-                    &self.bundle,
-                    "",
-                    &plan_of(&r.plan, r.idmap, false, false),
-                )
-                .unwrap();
+                velarx_fuse::plan::write(&self.bundle, "", &plan_of(&r.plan, r.idmap, None, false))
+                    .unwrap();
             }
             std::fs::create_dir_all(self.bundle.join("imagevol")).unwrap();
             for (n, v) in answer.volumes.iter().enumerate() {
                 velarx_fuse::plan::write(
                     &self.bundle.join("imagevol"),
                     &format!("{n}."),
-                    &plan_of(&v.plan, v.idmap, false, false),
+                    &plan_of(&v.plan, v.idmap, None, false),
                 )
                 .unwrap();
             }
@@ -1465,6 +1526,7 @@ mod tests {
                 fd_index: 0,
                 idmap: false,
                 server: false,
+                served: false,
                 lease: false,
             }));
             let mut r = driver_root(root.path());
@@ -1478,6 +1540,7 @@ mod tests {
                     fd_index: 0,
                     idmap: false,
                     server,
+                    served: false,
                     lease: false
                 })),
                 "server {server}"

@@ -35,6 +35,7 @@ use super::notify::{self, SdNotify};
 use super::oom::OomWatch;
 use super::settle::Settler;
 pub use entry::{main, run_in_process, Launch};
+pub(in crate::monitor) use fds::open_monitor_log;
 use fds::*;
 use logger::{open_logger, Logger};
 use oci::*;

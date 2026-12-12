@@ -22,6 +22,13 @@ pub fn set_cmdline(title: &str) {
     velarx_sys::process::set_cmdline(title);
 }
 
+/// Say `to` where the title of the process begins with `from`, which is at
+/// least as long: written over the title that is there, so it may be done with
+/// threads running (unlike [`set_cmdline`]).
+pub fn rename(from: &str, to: &str) {
+    velarx_sys::process::rename_cmdline(from, to);
+}
+
 /// The name of the calling thread.
 #[cfg(test)]
 fn get() -> String {
@@ -47,6 +54,12 @@ mod tests {
             };
             set_cmdline("velarx-monitor: 0123456789ab name image");
             assert_eq!(cmdline(), "velarx-monitor: 0123456789ab name image");
+            // a shorter beginning is written over it, the rest kept
+            rename("velarx-monitor:", "velarx-files:");
+            assert_eq!(cmdline(), "velarx-files: 0123456789ab name image");
+            // another beginning is none of its own
+            rename("velarx-monitor:", "x:");
+            assert_eq!(cmdline(), "velarx-files: 0123456789ab name image");
             // a title longer than the arguments goes on into the environment
             let long = "x".repeat(2000);
             set_cmdline(&long);

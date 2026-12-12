@@ -136,7 +136,9 @@ impl ComposefsDriver {
         };
         // (the descriptors of the layers: the limit is raised before the first
         // is opened, or the mount is refused with nothing opened)
-        let needed = velarx_base::hardening::open_files_needed(req.layers.len());
+        // (with those of the other mounts that wait to be served)
+        let needed = velarx_base::hardening::open_files_needed(req.layers.len())
+            + velarx_wire::fsserve::waiting_descriptors();
         velarx_base::hardening::ensure_open_files(needed)
             .map_err(|_| no_open_files(&req.image.id, needed))?;
         // (the top layer first, as the overlay lists them)
@@ -408,7 +410,7 @@ impl ComposefsDriver {
         };
         // (the server takes `/dev/fuse`, then the images, the lowest first;
         // it opens the files of the stores by their paths)
-        let fds = std::iter::once(device)
+        let fds: Vec<_> = std::iter::once(device)
             .chain(images.into_iter().rev().map(Into::into))
             .chain(lazy_fds.indexes)
             .chain(lazy_fds.profile_dir)
@@ -419,6 +421,7 @@ impl ComposefsDriver {
             Purpose::Volume { index } => format!("mount {index}"),
         };
         let job = velarx_wire::fsserve::FsJob {
+            waiting: velarx_wire::fsserve::Waiting::of(&fds),
             provider: serve::NAME.to_string(),
             spec: serde_json::to_value(&spec).map_err(|e| e.to_string())?,
             fds,

@@ -930,7 +930,7 @@ pub struct ImageMounts {
     /// Where the files fetched for the mapped trees are.
     staging: Mutex<Option<Arc<FileStore>>>,
     /// The startup profile that the mapped trees note their lookups for.
-    recording: Mutex<Option<Arc<super::profile::Recording>>>,
+    recording: Arc<Mutex<Option<Arc<super::profile::Recording>>>>,
     /// What the thread of each session does before it serves
     confine: Mutex<Option<Confine>>,
     /// The sessions of the detached mounts (`mount_tree_detached`), which end
@@ -969,7 +969,7 @@ impl ImageMounts {
             fetcher: Mutex::new(None),
             verity: Mutex::new(Arc::default()),
             staging: Mutex::new(None),
-            recording: Mutex::new(None),
+            recording: Arc::default(),
             confine: Mutex::new(None),
             detached: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1124,9 +1124,18 @@ impl ImageMounts {
         for t in threads {
             drop(t.join());
         }
-        let recording = self.recording.locked().take();
-        if let Some(recording) = recording {
-            recording.finish();
+        (self.profile_saver())();
+    }
+
+    /// What saves the startup profile, if one is noted, without waiting for
+    /// the sessions; it holds nothing of the file systems.
+    pub fn profile_saver(&self) -> impl FnOnce() + Send + 'static {
+        let recording = self.recording.clone();
+        move || {
+            let recording = recording.locked().take();
+            if let Some(recording) = recording {
+                recording.finish();
+            }
         }
     }
 

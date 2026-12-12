@@ -566,8 +566,11 @@ pub enum Server {
     /// A process: its pidfd.
     Process(std::os::fd::OwnedFd),
     /// Nothing yet: the mount is made, and the engine has it served before it
-    /// uses it ([`Lowers::serve_alone`]).  Never in a [`Rootfs`].
+    /// uses it (the monitor of the container, or
+    /// [`Lowers::serve_alone`]).  Never in a [`Rootfs`].
     Waiting(Box<velarx_wire::fsserve::FsJob>),
+    /// The monitor of the container, which the engine asked to serve it.
+    Monitor,
 }
 
 impl Server {
@@ -575,7 +578,7 @@ impl Server {
     pub fn pidfd(&self) -> Option<&std::os::fd::OwnedFd> {
         match self {
             Server::Process(fd) => Some(fd),
-            Server::Waiting(_) => None,
+            Server::Waiting(_) | Server::Monitor => None,
         }
     }
 
@@ -583,7 +586,7 @@ impl Server {
     pub fn into_pidfd(self) -> Option<std::os::fd::OwnedFd> {
         match self {
             Server::Process(fd) => Some(fd),
-            Server::Waiting(_) => None,
+            Server::Waiting(_) | Server::Monitor => None,
         }
     }
 }
@@ -670,6 +673,7 @@ impl Planned {
                 fd_index: 0,
                 idmap: false,
                 server: false,
+                served: false,
                 lease: false,
             }),
             idmap: if mapped {
