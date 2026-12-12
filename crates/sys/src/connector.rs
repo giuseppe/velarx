@@ -12,6 +12,15 @@ use std::os::fd::AsRawFd as _;
 #[derive(Debug)]
 pub struct Connector {
     requests: std::sync::Mutex<std::os::fd::OwnedFd>,
+    /// The requests of [`Connector::connect_async`] that were sent and
+    /// whose replies were not read (the call was dropped meanwhile): they
+    /// are read, and what they carry closed, before the next request, by
+    /// either way of asking.
+    owed: std::sync::atomic::AtomicU32,
+    /// One request at a time waits for its reply in
+    /// [`Connector::connect_async`].
+    #[cfg(feature = "tokio")]
+    turn: tokio::sync::Mutex<()>,
 }
 
 impl Connector {
@@ -28,9 +37,7 @@ impl Connector {
                 serve(&theirs, ours, path);
                 crate::process::exit_now(0)
             }
-            crate::process::Fork::Parent(_) => Ok(Self {
-                requests: std::sync::Mutex::new(ours),
-            }),
+            crate::process::Fork::Parent(_) => Ok(Self::of(ours)),
         }
     }
 
@@ -53,30 +60,140 @@ impl Connector {
             serve(&theirs, copy, &child_path);
             0
         })?;
-        Ok(Self {
-            requests: std::sync::Mutex::new(ours),
-        })
+        Ok(Self::of(ours))
+    }
+
+    fn of(requests: std::os::fd::OwnedFd) -> Self {
+        Self {
+            requests: std::sync::Mutex::new(requests),
+            owed: std::sync::atomic::AtomicU32::new(0),
+            #[cfg(feature = "tokio")]
+            turn: tokio::sync::Mutex::new(()),
+        }
     }
 
     /// A new connection to the socket (blocking until the helper has
     /// connected).
     pub fn connect(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
+        use std::sync::atomic::Ordering::SeqCst;
         let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        // (the replies of requests that were dropped are not ours: read
+        // them, and drop what they carry)
+        while self.owed.load(SeqCst) > 0 {
+            let mut reply = [0u8; 4];
+            let got = crate::scm::recv(&*requests, &mut reply, 1, rustix::net::RecvFlags::empty());
+            self.owed.fetch_sub(1, SeqCst);
+            got?;
+        }
         let fd = crate::scm::ask_for_fd(&*requests, &[0], "the connector")?;
         Ok(std::os::unix::net::UnixStream::from(fd))
     }
 }
 
+#[cfg(feature = "tokio")]
+impl Connector {
+    /// [`Connector::connect`] that waits for the helper without blocking
+    /// the thread: a socket that does not take the connection (its backlog
+    /// is full) holds the helper for five seconds at most, and the
+    /// runtime goes on meanwhile.  A call that is dropped leaves its reply to be
+    /// read by the next one, of either kind; the two are not to run at the
+    /// same time on one connector.
+    pub async fn connect_async(&self) -> std::io::Result<std::os::unix::net::UnixStream> {
+        use std::sync::atomic::Ordering::SeqCst;
+        use tokio::io::Interest;
+        let _turn = self.turn.lock().await;
+        let watch = {
+            let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            crate::fd::register(requests.try_clone()?, Interest::READABLE)?
+        };
+        while self.owed.load(SeqCst) > 0 {
+            // (the reply of a request that was dropped: not ours)
+            let _ = self.reply(&watch).await;
+            self.owed.fetch_sub(1, SeqCst);
+        }
+        {
+            let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+            crate::scm::send(&*requests, &[0], &[])?;
+        }
+        self.owed.fetch_add(1, SeqCst);
+        let fd = self.reply(&watch).await;
+        self.owed.fetch_sub(1, SeqCst);
+        Ok(std::os::unix::net::UnixStream::from(fd?))
+    }
+
+    /// The reply of the helper to a request, when it comes.
+    async fn reply(
+        &self,
+        watch: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    ) -> std::io::Result<std::os::fd::OwnedFd> {
+        loop {
+            let mut ready = watch.readable().await?;
+            let mut reply = [0u8; 4];
+            let got = {
+                let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+                crate::scm::recv(&*requests, &mut reply, 1, rustix::net::RecvFlags::DONTWAIT)
+            };
+            match got {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => ready.clear_ready(),
+                Err(e) => return Err(e),
+                Ok(got) => {
+                    return match got.fds.into_iter().next() {
+                        Some(fd) => Ok(fd),
+                        None if got.bytes == 4 => {
+                            Err(std::io::Error::from_raw_os_error(i32::from_le_bytes(reply)))
+                        }
+                        None => Err(std::io::Error::other("the connector is gone")),
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// How long the helper tries to connect to a socket that does not take the
+/// connection (its backlog is full) before it answers `ETIMEDOUT`.
+#[cfg(not(test))]
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// A connection to the socket at `path`, whatever the length of the path
 /// (through an `O_PATH` descriptor of it, as a socket address holds 107
 /// bytes at most).
 fn connect_long(path: &std::path::Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
     let fd = rustix::fs::open(
         path,
         rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     )?;
-    std::os::unix::net::UnixStream::connect(crate::fd::proc_str(&fd))
+    let address = rustix::net::SocketAddrUnix::new(crate::fd::proc_str(&fd))?;
+    let socket = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    // (a connect that cannot be queued answers EAGAIN at once: the helper
+    // asks again for a while, and then says why it gave up)
+    let until = std::time::Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        match rustix::net::connect(&socket, &address) {
+            Ok(()) => break,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::AGAIN) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(rustix::io::Errno::AGAIN) => {
+                // (an error with an errno: the reply to the process keeps it)
+                return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let stream = std::os::unix::net::UnixStream::from(socket);
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }
 
 /// The helper: connect to `path` for each request on `theirs` (the process
@@ -131,5 +248,43 @@ mod tests {
             missing.connect().unwrap_err().raw_os_error(),
             Some(libc::ENOENT)
         );
+    }
+
+    /// A socket that takes no connection (its queue is full) is answered
+    /// with a timeout, as an error of the system.
+    #[test]
+    fn a_full_queue_is_a_timeout() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.sock");
+        let address = SocketAddrUnix::new(&path).unwrap();
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &address).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        let mut queued = Vec::new();
+        loop {
+            let client = rustix::net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::NONBLOCK,
+                None,
+            )
+            .unwrap();
+            if rustix::net::connect(&client, &address).is_err() {
+                break;
+            }
+            queued.push(client);
+        }
+        let connector = Connector::start_beside_idle_threads(&path).unwrap();
+        let e = connector.connect().unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ETIMEDOUT), "{e}");
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        drop(queued);
     }
 }

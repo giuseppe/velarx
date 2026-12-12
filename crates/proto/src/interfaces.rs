@@ -25,6 +25,12 @@ pub fn fetcher() -> String {
     FETCHER.to_string()
 }
 
+/// The description of `org.velarx.Peers`, as [`engine`] gives the one of
+/// the engine.
+pub fn peers() -> String {
+    PEERS.to_string()
+}
+
 /// The description of `org.velarx.Pusher`, as [`engine`] gives the one
 /// of the engine.
 pub fn pusher() -> String {

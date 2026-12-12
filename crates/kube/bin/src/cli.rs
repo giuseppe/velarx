@@ -24,6 +24,7 @@ fn default_config() -> PathBuf {
 )]
 pub struct Cli {
     /// The configuration file: the engine socket is its `[engine] socket`,
+    /// the services `peers` gives the nodes to are its `[kube] peers`,
     /// and the engine this command starts when none answers reads it
     /// (default: the one of the user; of the system, for root)
     #[arg(long, global = true, value_name = "PATH")]
@@ -222,7 +223,7 @@ pub enum Command {
     },
 
     #[command(
-        about = "Keep the nodes of a Kubernetes cluster as the bootstrap peers of the service of the peers of this node"
+        about = "Keep the nodes of a Kubernetes cluster as the peers of the services of the peers of this node"
     )]
     Peers {
         /// The kubeconfig of the cluster (default: the service account of
@@ -244,10 +245,12 @@ pub enum Command {
         /// The TCP port the peers listen on, the same on every node
         #[arg(long, default_value_t = 4001)]
         port: u16,
-        /// The socket of the service of the peers of this node, where the
-        /// bootstrap peers are added and removed (org.velarx.Peers)
-        #[arg(long, value_name = "PATH")]
-        socket: PathBuf,
+        /// The socket of a service that offers org.velarx.Peers, where the
+        /// bootstrap peers are added and removed; repeat it for each
+        /// service.  They take the place of `[kube] peers` of the
+        /// configuration, the list of them that is used when none is given
+        #[arg(long = "peers-socket", value_name = "PATH")]
+        peers_socket: Vec<PathBuf>,
     },
 
     /// Confine the process as a command does, try what it forbids and what it

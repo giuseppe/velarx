@@ -72,31 +72,44 @@ Create the YAML of a file, or of containers, pods and volumes (as
 in the Kubernetes cluster of a kubeconfig, through its API server.
 .TP
 .B peers
-Keep the nodes of a Kubernetes cluster as the bootstrap peers of
-.B velarx\-p2p
-on this node, through its interface
+Keep the nodes of a Kubernetes cluster as the peers of the services of this
+node that offer the interface
 .I org.velarx.Peers
+(such as
+.BR velarx\-p2p ):
+the sockets are those of
+.B "[kube] peers"
+in the configuration file, or of
+.BR \-\-peers\-socket ;
+there is no default and no search, and with none the command fails and names
+the key
 (the engine is not used, and none is started).  It runs in a pod of a
 DaemonSet, one on each node
 .RI ( contrib/velarx\-kube\-peers.yaml ),
 and watches the pods of that DaemonSet: a pod that is ready says that its
 node has a peer, at the address of the node
 .RI ( status.hostIP ).
-Of those nodes it adds twice the
-.I min_peers
-of the service, chosen so that the nodes do not all take the same ones and
-that no group of nodes is cut off from the others, and
-removes those that are gone or not ready any more.  The peers added to the
+Of those nodes it adds to each service twice its
+.IR min_peers ,
+the same nodes in the same order to each, chosen so that the nodes do not
+all take the same ones and that no group of nodes is cut off from the others,
+and removes those that are gone or not ready any more.  The peers added to a
 service while it runs are this command's: it removes one that is not a node it
 chose, whoever added it (the bootstrap peers of the settings of the service
-stay).  It stays until it is
-stopped (\fBSIGTERM\fR, \fBSIGINT\fR: status 0) and fails when the service
-ends its connection (it stopped, or started again and forgot the peers it was
-given): the kubelet starts it again, and it then removes what the service
-still has from before and is no longer a node.  An API server that refuses a
-request, cannot be reached or ends a watch early is asked again, after a second the first time and
-then twice as long each time, up to a minute (each wait cut by up to half, by
-the node): the pod stays ready and the service keeps its peers meanwhile.  The
+stay).  Each service has a loop of its own, with its own connection, its own
+list of the pods and its own waits, so one that is down does not hold up the
+others: a service that does not answer when the command starts (or in ten seconds
+to \fIGetInfo\fR) is tried again
+after a second, then twice as long each time, up to a minute, as long as
+another one answers; when none does the command fails.  It stays until it is
+stopped (\fBSIGTERM\fR, \fBSIGINT\fR: status 0) and fails when a service
+ends its connection after it was up (it stopped, or started again and forgot
+the peers it was given), or when one is served by another user or speaks
+another version of the protocol: the kubelet starts it again, and it then
+removes what each service still has from before and is no longer a node.
+An API server that refuses a request, cannot be reached or ends a watch early
+is asked again, after a second the first time and then twice as long each
+time, up to a minute (each wait cut by up to half, by the node): the pod stays ready and the service keeps its peers meanwhile.  The
 service tells its
 .I min_peers
 as a limit of its \fIGetInfo\fR.  The pod runs as root in the user namespace of
@@ -108,7 +121,10 @@ get, list and watch the pods of its namespace.
 .SH GLOBAL OPTIONS
 .TP
 .BI "\-\-config " PATH
-The configuration file of the engine this command starts when none answers.
+The configuration file of the engine this command starts when none answers
+and, for \fBpeers\fR, the list \fB[kube] peers\fR of the sockets of the services
+it gives the nodes to (see
+.BR velarx.conf (5)).
 .TP
 .BI "\-\-engine\-socket " PATH
 The socket of the engine service (default:
@@ -279,10 +295,11 @@ peer of itself.
 The TCP port the peers listen on (the port of the first of
 \fIlisten_addresses\fR), the same on every node (default: 4001).
 .TP
-.BI "\-\-socket " PATH
-The socket of \fIorg.velarx.Peers\fR on this node
-.RI ( p2p\-peers.sock ,
-next to the control socket of the service).
+.BI "\-\-peers\-socket " PATH
+The socket of a service that offers \fIorg.velarx.Peers\fR on this node
+(for \fBvelarx\-p2p\fR: \fIp2p\-peers.sock\fR, next to its control socket).  Repeat it for each
+service.  The flags take the place of \fB[kube] peers\fR of the configuration
+file, which is then not read.
 .SH CONFINEMENT
 Once it has read its inputs the process gives up what it does not need, with
 every right of Landlock ABI 9 a must (a kernel that cannot enforce them does
@@ -293,7 +310,9 @@ file of \fBgenerate \-\-filename\fR; it looks up UNIX sockets only beneath the
 directory of the engine's socket (and of \fBNOTIFY_SOCKET\fR); it connects to
 no TCP port, except, for \fBapply\fR, the port of the API server of the
 kubeconfig (for \fBpeers\fR, of the cluster, and the files of its service
-account stay readable: the kubelet replaces the token); it executes nothing,
+account stay readable: the kubelet replaces the token); for \fBpeers\fR it
+reaches the socket of each of its services through a helper process of its
+own, forked before it confines itself, and looks up none by name; it executes nothing,
 makes no process, and signals nothing outside itself.
 .SH EXIT STATUS
 0, or 125 for an error (the message is on the standard error).  With

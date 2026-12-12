@@ -241,11 +241,13 @@ impl Dial {
         match self {
             Self::Path(p) => tokio::net::UnixStream::connect(p).await,
             Self::Connector(c, _) => {
-                // (one `sendmsg` and one `recvmsg` with its connector: done on
-                // this thread, not on a thread of the runtime's blocking
-                // pool, which would outlive the confinement of the process,
-                // unconfined)
-                let stream = c.connect()?;
+                // (one `sendmsg` and one `recvmsg` with its connector, on this
+                // thread and not on a thread of the runtime's blocking pool,
+                // which would outlive the confinement of the process,
+                // unconfined; the wait for the reply does not block the
+                // runtime: a socket that takes no connection holds the
+                // helper, not the process)
+                let stream = c.connect_async().await?;
                 stream.set_nonblocking(true)?;
                 tokio::net::UnixStream::from_std(stream)
             }
@@ -668,6 +670,148 @@ pub fn take_fd(fds: Vec<OwnedFd>, index: u32) -> Option<OwnedFd> {
 
 #[cfg(test)]
 mod tests {
+    /// A socket that takes no connection (its backlog is full) holds the
+    /// helper of the connector for a while: the runtime of the caller goes
+    /// on meanwhile, and a stop that comes is seen.
+    #[test]
+    fn a_socket_that_takes_no_connection_does_not_block_the_runtime() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("full.sock");
+        let address = SocketAddrUnix::new(&path).unwrap();
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &address).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        // (the queue of the listener is full once a connect is told to wait)
+        let mut queued = Vec::new();
+        loop {
+            let client = rustix::net::socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::NONBLOCK,
+                None,
+            )
+            .unwrap();
+            if rustix::net::connect(&client, &address).is_err() {
+                break;
+            }
+            queued.push(client);
+        }
+        let connector = velarx_sys::connector::Connector::start_beside_idle_threads(&path).unwrap();
+        let dial = Dial::Connector(std::sync::Arc::new(connector), path);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let ticks = runtime.block_on(async {
+            let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+            let ticker = tokio::spawn(async move {
+                let mut ticks = 0;
+                for _ in 0..5 {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    ticks += 1;
+                }
+                let _ = stop.send(());
+                ticks
+            });
+            tokio::select! {
+                connected = connect_via(&dial) => panic!("connected: {:?}", connected.map(|_| ())),
+                _ = stopped => {}
+            }
+            ticker.await.unwrap()
+        });
+        assert_eq!(ticks, 5, "the runtime went on");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        drop(queued);
+    }
+
+    /// A request that was dropped leaves its reply: the next call, of either
+    /// kind, reads it and closes what it carries, and gets its own.
+    #[test]
+    fn a_dropped_request_does_not_answer_the_next_call() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("slow.sock");
+        let address = SocketAddrUnix::new(&path).unwrap();
+        let socket = |flags| {
+            rustix::net::socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None).unwrap()
+        };
+        let listener = socket(SocketFlags::NONBLOCK);
+        rustix::net::bind(&listener, &address).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        let mut queued = Vec::new();
+        loop {
+            let client = socket(SocketFlags::NONBLOCK);
+            if rustix::net::connect(&client, &address).is_err() {
+                break;
+            }
+            queued.push(client);
+        }
+        let connector = velarx_sys::connector::Connector::start_beside_idle_threads(&path).unwrap();
+        // the request is asked, and dropped while the helper waits for room
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dropped = runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                connector.connect_async(),
+            )
+            .await
+        });
+        assert!(dropped.is_err(), "the helper has no room yet");
+        // room is made: what was queued is taken, and then the connection of
+        // the dropped request
+        let listener = std::os::unix::net::UnixListener::from(listener);
+        listener.set_nonblocking(true).unwrap();
+        // (the connector gives up on a full queue after five seconds: waiting
+        // for a connection is bound by more than that, whatever the scheduling)
+        let accept = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            loop {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                assert!(!left.is_zero(), "no connection");
+                let mut fds = [rustix::event::PollFd::new(
+                    &listener,
+                    rustix::event::PollFlags::IN,
+                )];
+                let timeout = rustix::event::Timespec {
+                    tv_sec: left.as_secs() as _,
+                    tv_nsec: left.subsec_nanos() as _,
+                };
+                let _ = rustix::event::poll(&mut fds, Some(&timeout));
+                if let Ok((stream, _)) = listener.accept() {
+                    stream.set_nonblocking(false).unwrap();
+                    return stream;
+                }
+            }
+        };
+        let _first: Vec<_> = (0..queued.len()).map(|_| accept()).collect();
+        let mut cancelled = accept();
+        // the call that follows gets its own connection
+        let mut ours = connector.connect().unwrap();
+        let mut theirs = accept();
+        ours.write_all(b"x").unwrap();
+        let mut byte = [0u8; 1];
+        theirs.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x", "the connection of this call");
+        // (the one of the dropped request was closed, not kept or handed over)
+        cancelled
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(cancelled.read(&mut byte).unwrap(), 0);
+        drop(queued);
+    }
+
     /// The refusal of a connection over a limit (written by the services'
     /// accept loop, which knows only the interface the call names) is the
     /// `Unavailable` of the engine for its client.

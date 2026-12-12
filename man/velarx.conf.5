@@ -51,6 +51,16 @@ The engine service
 its socket and how long it stays with no client connected
 .RB ( idle_exit ).
 .TP
+.B kube
+What
+.BR velarx\-kube (1)
+reads of its own: the sockets of the services that offer the interface
+.B org.velarx.Peers
+.RB ( peers ),
+which
+.B "velarx\-kube peers"
+gives the nodes of its cluster as peers.  There is no default and no search.
+.TP
 .B services
 The limits of each varlink service: the engine, the store, the fetchers
 and the services of external sources

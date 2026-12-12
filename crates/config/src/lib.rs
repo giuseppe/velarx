@@ -61,6 +61,9 @@ pub struct Config {
     /// The engine service (`org.velarx.Engine`).
     #[serde(default)]
     pub engine: EngineConfig,
+    /// What `velarx-kube` reads of its own.
+    #[serde(default)]
+    pub kube: KubeConfig,
     /// The limits of the varlink services (the engine, the store service,
     /// the fetchers, the services of external programs).
     #[serde(default)]
@@ -178,6 +181,39 @@ impl Default for EngineConfig {
             socket: None,
             idle_exit: 30,
         }
+    }
+}
+
+/// `[kube]`: what `velarx-kube` reads of its own, besides the socket of the
+/// engine.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[serde(default)]
+pub struct KubeConfig {
+    /// The sockets of the services that offer the interface
+    /// `org.velarx.Peers`, which `velarx-kube peers` gives the nodes of its
+    /// cluster as the peers of each.  No default: none is looked for.
+    pub peers: Vec<PathBuf>,
+}
+
+impl KubeConfig {
+    /// The sockets are absolute paths, each listed once.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (i, socket) in self.peers.iter().enumerate() {
+            if !socket.is_absolute() {
+                return Err(ConfigError::Invalid(format!(
+                    "[kube] peers: `{}` is not an absolute path",
+                    socket.display()
+                )));
+            }
+            if self.peers[..i].contains(socket) {
+                return Err(ConfigError::Invalid(format!(
+                    "[kube] peers: `{}` is listed twice",
+                    socket.display()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1753,6 +1789,7 @@ impl Config {
                 "[pull] idle_timeout_secs must not be 0".into(),
             ));
         }
+        self.kube.validate()?;
         self.validate_network_drivers()?;
         self.validate_cni()?;
         self.validate_sources()?;
@@ -2818,6 +2855,7 @@ mode = "ro"
             ("[sources]\nx = 1\n", "x"),
             ("[push]\nx = 1\n", "x"),
             ("[engine]\nx = 1\n", "x"),
+            ("[kube]\nx = 1\n", "x"),
             ("[services]\nx = 1\n", "x"),
             ("[network]\nx = 1\n", "x"),
         ] {
@@ -2867,6 +2905,30 @@ mode = "ro"
             }
         }
         assert!(missing.is_empty(), "config.toml.example has no {missing:?}");
+    }
+
+    #[test]
+    fn the_peers_services_of_kube_are_a_list_of_absolute_sockets() {
+        assert!(Config::default().kube.peers.is_empty());
+        let c = parse("[kube]\npeers = [\"/run/a/peers.sock\", \"/run/b/peers.sock\"]\n").unwrap();
+        assert_eq!(
+            c.kube.peers,
+            [
+                PathBuf::from("/run/a/peers.sock"),
+                PathBuf::from("/run/b/peers.sock")
+            ]
+        );
+        for (text, what) in [
+            ("[kube]\npeers = [\"peers.sock\"]\n", "not an absolute path"),
+            (
+                "[kube]\npeers = [\"/run/a.sock\", \"/run/a.sock\"]\n",
+                "listed twice",
+            ),
+            ("[kube]\npeers = \"/run/a.sock\"\n", "invalid type"),
+        ] {
+            let e = parse(text).unwrap_err().to_string();
+            assert!(e.contains(what), "{text}: {e}");
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! The command runs in a pod of a DaemonSet, one on each node next to that
 //! service.  It watches the pods of its own DaemonSet (a label selector, in
 //! one namespace): a pod that is ready says that the command runs on its
-//! node, which it does only while it has a connection to the service
+//! node, which it does only while it has a connection to a service
 //! there, so the address of that node (`status.hostIP`) is one a peer
 //! answers on.  Of those nodes it keeps a few as bootstrap peers
 //! ([`chosen`]): twice the `min_peers` of the service, so that every node
@@ -14,12 +14,21 @@
 //! are this command's: it removes one that is not a node it chose, whoever
 //! added it (those of the settings of the service are not its own).
 //!
+//! The command gives the same nodes to each service of a list (each takes
+//! as many as twice its own `min_peers`, in the same order: services that keep
+//! the same number get the same peers).  Each has a
+//! loop of its own (its connection, its list of the pods and its watch, its
+//! waits), so one that does not answer, or that is slow, does not hold up the
+//! others.
+//!
 //! Nothing here asks for the state again and again.  The pods come from a
-//! watch of the API server, and the service is one connection that stays
-//! open: when the service ends it (it stopped, it started again and forgot
+//! watch of the API server, and each service is one connection that stays
+//! open: when a service ends it (it stopped, it started again and forgot
 //! what it was given) the command fails, and the kubelet starts it again;
-//! it then asks the service what it was given before (`ListPeers`) and
-//! removes what is no longer a node.  An API server that fails is another
+//! it then asks each service what it was given before (`ListPeers`) and
+//! removes what is no longer a node.  A service that does not answer when
+//! the command starts is tried again after a wait, as long as another
+//! answers; when none does the command fails.  An API server that fails is another
 //! matter: the pod stays ready, as its node still has its peer, and the
 //! server is asked again after a wait that doubles each time (`Again`).
 
@@ -31,11 +40,10 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use velarx_proto::connect::{self, Conn, Dial};
-use velarx_proto::info::Info;
+use velarx_proto::peers::{PeersError, PeersProxy, INTERFACE, MIN_PEERS, PROTO};
 
-const INTERFACE: &str = "org.velarx.Peers";
-/// The version of the protocol of [`INTERFACE`] this client speaks.
-const PROTO: u32 = 1;
+/// How long a service has to answer `GetInfo` on a new connection.
+pub const ANSWER: Duration = Duration::from_secs(10);
 
 /// The pods of one answer of a list.
 const PAGE: usize = 500;
@@ -59,50 +67,6 @@ const WATCH_AT_LEAST: Duration = Duration::from_secs(WATCH_SECS / 2);
 const RETRY_SECS: u64 = 1;
 const RETRY_MAX_SECS: u64 = 60;
 
-/// What a call that returns nothing answers.
-#[derive(Debug, Deserialize)]
-struct Ack {}
-
-/// What `ListPeers` answers.
-#[derive(Debug, Deserialize)]
-struct Listed {
-    /// The bootstrap peers that were added and not removed since
-    addresses: Vec<String>,
-}
-
-/// Why a call of `org.velarx.Peers` failed.
-#[derive(Debug, zlink::ReplyError)]
-#[zlink(interface = "org.velarx.Peers")]
-enum PeersError {
-    InvalidAddress { reason: String },
-    Refused { reason: String },
-    Configured { reason: String },
-    Failed { reason: String },
-}
-
-impl std::fmt::Display for PeersError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidAddress { reason } => write!(f, "invalid address: {reason}"),
-            Self::Refused { reason } => write!(f, "refused: {reason}"),
-            Self::Configured { reason } => write!(f, "of the settings: {reason}"),
-            Self::Failed { reason } => write!(f, "{reason}"),
-        }
-    }
-}
-
-/// The calls of the interface, as a client makes them.
-#[zlink::proxy("org.velarx.Peers")]
-trait PeersProxy {
-    async fn get_info(&mut self) -> zlink::Result<Result<Info, PeersError>>;
-
-    async fn add_peer(&mut self, address: &str) -> zlink::Result<Result<Ack, PeersError>>;
-
-    async fn remove_peer(&mut self, address: &str) -> zlink::Result<Result<Ack, PeersError>>;
-
-    async fn list_peers(&mut self) -> zlink::Result<Result<Listed, PeersError>>;
-}
-
 /// The answer of a call, or why there is none.
 fn answered<T>(what: &str, reply: zlink::Result<Result<T, PeersError>>) -> Result<T, String> {
     match reply {
@@ -112,9 +76,20 @@ fn answered<T>(what: &str, reply: zlink::Result<Result<T, PeersError>>) -> Resul
     }
 }
 
+/// Why there is no connection to a service of the peers.
+enum Down {
+    /// Nothing answers on its socket (yet): it is tried again after a wait
+    Unreachable(String),
+    /// Something answers that this command does not use: another user,
+    /// another protocol
+    Refused(String),
+}
+
 /// The service of the peers of this node, on one connection that stays
 /// open as long as the service runs.
 struct Service {
+    /// Where it is (its socket), to say which one a message is about
+    label: String,
     conn: Conn,
     /// The connections it keeps up (the limit `min_peers` of its `GetInfo`)
     min_peers: u64,
@@ -124,24 +99,52 @@ struct Service {
 
 impl Service {
     /// Connect to the service by `dial`: its user is checked, and the
-    /// version of its protocol.
-    async fn connect(dial: &Dial) -> Result<Self, String> {
+    /// version of its protocol.  It has `answer` to tell it.  Only a
+    /// service that is not one this command may use (another user, another
+    /// protocol, no `min_peers`) is [`Down::Refused`]: one that does not
+    /// answer, or whose connection fails, is tried again.
+    async fn connect(dial: &Dial, answer: Duration) -> Result<Self, Down> {
         use std::os::fd::AsFd;
+        let socket = dial.socket().display();
+        let unreachable = |why: &dyn std::fmt::Display| {
+            Down::Unreachable(format!(
+                "the service of the peers does not answer on {socket}: {why}"
+            ))
+        };
         let mut conn = connect::connect_via(dial).await.map_err(|e| match e {
-            connect::ConnectError::Unreachable { socket, source } => format!(
-                "the service of the peers does not answer on {}: {source}",
-                socket.display()
-            ),
             connect::ConnectError::Untrusted { uid } => {
-                format!("the service of the peers is served by uid {uid}")
+                Down::Refused(format!("the service of the peers is served by uid {uid}"))
             }
-            e => format!("the service of the peers: {e}"),
+            connect::ConnectError::Unreachable { source, .. } => unreachable(&source),
+            e => unreachable(&e),
         })?;
-        let info = answered("GetInfo", conn.get_info().await)?;
-        velarx_proto::info::check(INTERFACE, &info, PROTO).map_err(|e| e.to_string())?;
-        let min_peers = info
-            .limit("min_peers")
-            .ok_or("the service of the peers does not tell its min_peers")?;
+        let info = match tokio::time::timeout(answer, conn.get_info()).await {
+            Err(_) => return Err(unreachable(&format!("no answer to GetInfo in {answer:?}"))),
+            // (a reply that is not the one of the interface, or the answer of the
+            // varlink service that it has no such interface or method, is a
+            // service this command cannot use; one that fails to come is tried
+            // again, and an error of the interface itself is a failed call)
+            Ok(Err(
+                e @ (zlink::Error::Json(_)
+                | zlink::Error::InvalidUtf8(_)
+                | zlink::Error::MissingParameters
+                | zlink::Error::VarlinkService(_)),
+            )) => {
+                return Err(Down::Refused(format!(
+                    "the service of the peers answers GetInfo with what the interface does not say: {e}"
+                )))
+            }
+            // (a service at its limit of connections answers `Unavailable` to the
+            // first call of a connection it refuses, which is this one: it is
+            // tried again, as is every other error of the interface; a call
+            // of a connection that was taken is never refused that way)
+            Ok(reply) => answered("GetInfo", reply).map_err(|e| unreachable(&e))?,
+        };
+        velarx_proto::info::check(INTERFACE, &info, PROTO)
+            .map_err(|e| Down::Refused(e.to_string()))?;
+        let min_peers = info.limit(MIN_PEERS).ok_or_else(|| {
+            Down::Refused("the service of the peers does not tell its min_peers".into())
+        })?;
         let end = conn
             .read()
             .read_half()
@@ -149,8 +152,9 @@ impl Service {
             .try_clone_to_owned()
             .map(std::os::unix::net::UnixStream::from)
             .and_then(tokio::net::UnixStream::from_std)
-            .map_err(|e| format!("the connection to the service of the peers: {e}"))?;
+            .map_err(|e| unreachable(&e))?;
         Ok(Self {
+            label: dial.socket().display().to_string(),
             conn,
             min_peers,
             end,
@@ -167,7 +171,10 @@ impl Service {
     async fn add(&mut self, address: &str) -> Result<bool, String> {
         match self.conn.add_peer(address).await {
             Ok(Err(PeersError::Refused { reason })) => {
-                eprintln!("Warning: the service of the peers refuses {address}: {reason}");
+                eprintln!(
+                    "Warning: {}: the service of the peers refuses {address}: {reason}",
+                    self.label
+                );
                 Ok(false)
             }
             reply => answered("AddPeer", reply).map(|_| true),
@@ -235,7 +242,7 @@ async fn while_served<T>(
 
 /// The cluster whose nodes are the peers: its API server, who the requests
 /// are, and the namespace of the pods.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Cluster {
     pub server: Server,
     /// The file of the bearer token, read for each request (the kubelet
@@ -643,6 +650,45 @@ fn address(ip: IpAddr, port: u16) -> String {
     }
 }
 
+/// The sockets of the services that offer the interface: `explicit`
+/// (`--peers-socket`, which take the place of the list) or else `[kube]
+/// peers` of the configuration file `config` names (not asked for when
+/// `explicit` is not empty).  There is no default and no search: no socket
+/// is an error that names the key.
+pub fn sockets(
+    explicit: &[PathBuf],
+    config: impl FnOnce() -> PathBuf,
+) -> Result<Vec<PathBuf>, String> {
+    let sockets = if explicit.is_empty() {
+        let file = config();
+        let read = velarx_config::Config::load_or_default(&file)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        read.kube
+            .validate()
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        if read.kube.peers.is_empty() {
+            return Err(format!(
+                "no service of the peers to give the nodes to: list its socket in \
+                 `[kube] peers` of {} or pass --peers-socket",
+                file.display()
+            ));
+        }
+        read.kube.peers
+    } else {
+        explicit.to_vec()
+    };
+    let mut absolute = Vec::new();
+    for socket in sockets {
+        let socket =
+            std::path::absolute(&socket).map_err(|e| format!("{}: {e}", socket.display()))?;
+        if absolute.contains(&socket) {
+            return Err(format!("{}: the socket is listed twice", socket.display()));
+        }
+        absolute.push(socket);
+    }
+    Ok(absolute)
+}
+
 /// What `kube peers` was asked.
 pub struct Options {
     /// The label selector of the pods of this command (its DaemonSet)
@@ -651,6 +697,9 @@ pub struct Options {
     pub own: IpAddr,
     /// The TCP port the peers listen on, the same on every node
     pub port: u16,
+    /// How long a service has to answer `GetInfo` on a new connection
+    /// ([`ANSWER`])
+    pub answer: Duration,
 }
 
 /// The bootstrap peers the service has from this command.
@@ -680,7 +729,7 @@ impl Kept {
                     continue;
                 }
                 if self.service.add(&address).await? {
-                    eprintln!("added the peer {address}");
+                    eprintln!("{}: added the peer {address}", self.service.label);
                 } else {
                     self.refused.insert(*ip);
                     refused = true;
@@ -693,7 +742,7 @@ impl Kept {
             let want: BTreeSet<String> = want.iter().map(|ip| address(*ip, self.port)).collect();
             for address in have.difference(&want) {
                 self.service.remove(address).await?;
-                eprintln!("removed the peer {address}");
+                eprintln!("{}: removed the peer {address}", self.service.label);
             }
             return Ok(());
         }
@@ -736,7 +785,8 @@ impl Again {
     async fn pause(&mut self, service: &Service, why: &str) -> Result<(), Failure> {
         let wait = self.wait();
         eprintln!(
-            "Warning: {why}: the API server is asked again in {} ms",
+            "Warning: {}: {why}: the API server is asked again in {} ms",
+            service.label,
             wait.as_millis()
         );
         while_served(service, async {
@@ -756,7 +806,11 @@ impl Again {
 /// that keeps no watch is not asked without end.
 async fn follow(api: &Api, kept: &mut Kept, again: &mut Again) -> Result<(), Failure> {
     let (mut nodes, mut version) = while_served(&kept.service, api.list()).await?;
-    eprintln!("{} nodes have a peer", nodes.addresses().len());
+    eprintln!(
+        "{}: {} nodes have a peer",
+        kept.service.label,
+        nodes.addresses().len()
+    );
     kept.keep(&nodes).await.map_err(Failure::Service)?;
     loop {
         let started = tokio::time::Instant::now();
@@ -799,19 +853,87 @@ async fn follow(api: &Api, kept: &mut Kept, again: &mut Again) -> Result<(), Fai
     }
 }
 
-/// Keep the bootstrap peers of the service reached by `dial` the nodes of
-/// `cluster`, until the service fails: it ended its connection, or refuses
-/// a call.  An API server that fails is asked again after a while
-/// (`Again`): the service keeps the peers it has meanwhile.
-pub async fn run(cluster: Cluster, dial: &Dial, opts: &Options) -> Result<Infallible, String> {
-    let service = Service::connect(dial).await?;
+/// How the first attempts to connect to the services of the list came out:
+/// the command goes on while one of them is up, or others may still be.
+struct Start {
+    /// The services that have not been tried yet
+    untried: std::cell::Cell<usize>,
+    /// Whether one is connected
+    up: std::cell::Cell<bool>,
+    /// Why each that was tried and does not answer does not
+    unreachable: std::cell::RefCell<Vec<String>>,
+}
+
+impl Start {
+    /// The first attempt to connect to a service came out as `unreachable`
+    /// says (none: it is connected).  The error of the command when that was
+    /// the last attempt and no service is up.
+    fn tried(&self, unreachable: Option<&str>) -> Option<String> {
+        self.untried.set(self.untried.get() - 1);
+        match unreachable {
+            None => self.up.set(true),
+            Some(why) => self.unreachable.borrow_mut().push(why.to_string()),
+        }
+        (self.untried.get() == 0 && !self.up.get()).then(|| self.unreachable.borrow().join("; "))
+    }
+
+    /// A service is connected, on a retry or not: the command goes on
+    /// whatever the attempts still to come say.
+    fn connected(&self) {
+        self.up.set(true);
+    }
+}
+
+/// Keep the bootstrap peers of the one service reached by `dial` the nodes
+/// of `cluster`: it is tried until it answers (`start` says whether the
+/// command goes on without any), and then until it fails.
+async fn serve(
+    cluster: Cluster,
+    dial: &Dial,
+    opts: &Options,
+    start: &Start,
+) -> Result<Infallible, String> {
+    let label = dial.socket().display().to_string();
+    let mut again = Again {
+        own: opts.own,
+        failed: 0,
+    };
+    let mut counted = false;
+    let service = loop {
+        match Service::connect(dial, opts.answer).await {
+            Ok(service) => {
+                if counted {
+                    start.connected();
+                } else {
+                    start.tried(None);
+                }
+                break service;
+            }
+            Err(Down::Refused(why)) => return Err(format!("{label}: {why}")),
+            Err(Down::Unreachable(why)) => {
+                if !counted {
+                    counted = true;
+                    if let Some(all) = start.tried(Some(&why)) {
+                        return Err(all);
+                    }
+                }
+                let wait = again.wait();
+                eprintln!(
+                    "Warning: {why}: it is asked again in {} ms",
+                    wait.as_millis()
+                );
+                tokio::time::sleep(wait).await;
+            }
+        }
+    };
+    again.kept_a_watch();
     // (a service that keeps no connection up is still given one peer to
     // join by)
     let count = usize::try_from(service.min_peers.saturating_mul(2))
         .unwrap_or(usize::MAX)
         .max(1);
     eprintln!(
-        "the service of the peers keeps {} connections up: {count} nodes are its bootstrap peers",
+        "{label}: the service of the peers keeps {} connections up: {count} nodes are its bootstrap peers",
         service.min_peers
     );
     let mut kept = Kept {
@@ -822,20 +944,55 @@ pub async fn run(cluster: Cluster, dial: &Dial, opts: &Options) -> Result<Infall
         port: opts.port,
     };
     let api = Api::new(cluster, &opts.selector, watch_secs(opts.own))?;
-    let mut again = Again {
-        own: opts.own,
-        failed: 0,
-    };
     loop {
         let failed = match follow(&api, &mut kept, &mut again).await {
             Ok(()) => continue,
-            Err(Failure::Service(e)) => return Err(e),
+            Err(Failure::Service(e)) => return Err(format!("{label}: {e}")),
             Err(Failure::Api(e)) => e,
         };
         if let Err(Failure::Service(e)) = again.pause(&kept.service, &failed).await {
-            return Err(e);
+            return Err(format!("{label}: {e}"));
         }
     }
+}
+
+/// The loop of one service.
+type Loop<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Infallible, String>> + 'a>>;
+
+/// Keep the bootstrap peers of each service reached by `dials` the nodes of
+/// `cluster`, the same on all of them, until one fails: it ended its
+/// connection after it was up, or it is not one this command uses (another
+/// user, another version of the protocol), or none answers on the first try.
+/// Each service has a loop of its own, with its own connection, its own
+/// list of the pods and its own waits, so that one that does not answer yet
+/// does not hold up the others: it is tried again after a wait that doubles
+/// each time.  An API server that fails is asked again after a while
+/// (`Again`): the services keep the peers they have meanwhile.
+pub async fn run(cluster: &Cluster, dials: &[Dial], opts: &Options) -> Result<Infallible, String> {
+    if dials.is_empty() {
+        return Err("no service of the peers to give the nodes to".into());
+    }
+    let start = Start {
+        untried: std::cell::Cell::new(dials.len()),
+        up: std::cell::Cell::new(false),
+        unreachable: std::cell::RefCell::new(Vec::new()),
+    };
+    let mut loops: Vec<Loop<'_>> = dials
+        .iter()
+        .map(|dial| Box::pin(serve(cluster.clone(), dial, opts, &start)) as Loop<'_>)
+        .collect();
+    // (the first loop to end ends them all: they are polled by turns on
+    // this task, no loop is a task of its own)
+    std::future::poll_fn(|cx| {
+        for l in &mut loops {
+            if let std::task::Poll::Ready(done) = l.as_mut().poll(cx) {
+                return std::task::Poll::Ready(done);
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -850,33 +1007,6 @@ mod tests {
         format!(
             r#"{{"metadata":{{"uid":"{uid}","resourceVersion":"7","name":"p"}},"spec":{{"nodeName":"n"}},"status":{{"hostIP":"{host}","phase":"Running","conditions":[{{"type":"Initialized","status":"True"}},{{"type":"Ready","status":"{ready}"}}]}}}}"#
         )
-    }
-
-    /// The methods and the types this client has are those of the interface
-    /// file, which is made from the types of the service.
-    #[test]
-    fn the_client_is_the_one_of_the_interface_file() {
-        let text = include_str!("../../../interfaces/org.velarx.Peers.varlink");
-        let flat: String = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join("");
-        for part in [
-            "interface org.velarx.Peers",
-            "method AddPeer(address: string) -> ()",
-            "method RemovePeer(address: string) -> ()",
-            "method ListPeers() -> (addresses: []string)",
-            "limits: [string]int",
-            "error InvalidAddress (reason: string)",
-            "error Refused (reason: string)",
-            "error Configured (reason: string)",
-            "error Failed (reason: string)",
-        ] {
-            assert!(flat.contains(part), "{part}");
-        }
-        assert!(text.contains(&format!("`proto` other than its own ({PROTO})")));
     }
 
     #[test]
@@ -1113,5 +1243,52 @@ mod tests {
         std::fs::remove_file(dir.path().join("ca.crt")).unwrap();
         let missing = Cluster::of_pod(dir.path(), "10.96.0.1", "443", None).unwrap_err();
         assert!(missing.contains("ca.crt"), "{missing}");
+    }
+
+    #[test]
+    fn the_services_are_the_flags_or_else_the_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        std::fs::write(
+            &config,
+            "[kube]\npeers = [\"/run/a/peers.sock\", \"/run/b/peers.sock\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            sockets(&[], || config.clone()).unwrap(),
+            [
+                PathBuf::from("/run/a/peers.sock"),
+                PathBuf::from("/run/b/peers.sock")
+            ]
+        );
+        // the flags take the place of the list, they do not add to it
+        let flags = [PathBuf::from("/run/c/peers.sock")];
+        assert_eq!(sockets(&flags, || config.clone()).unwrap(), flags);
+        // (a flag may be relative, as the other sockets of the command line)
+        let relative = sockets(&[PathBuf::from("peers.sock")], || config.clone()).unwrap();
+        assert!(relative[0].is_absolute());
+        let twice = [flags[0].clone(), flags[0].clone()];
+        let e = sockets(&twice, || config.clone()).unwrap_err();
+        assert!(e.contains("listed twice"), "{e}");
+        // a list that is not valid is the error of the file, whatever else
+        std::fs::write(&config, "[kube]\npeers = [\"peers.sock\"]\n").unwrap();
+        let e = sockets(&[], || config.clone()).unwrap_err();
+        assert!(e.contains("not an absolute path"), "{e}");
+        assert_eq!(sockets(&flags, || config.clone()).unwrap(), flags);
+    }
+
+    #[test]
+    fn no_service_is_an_error_that_names_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        // no file, a file without the key, and an empty list
+        for text in [None, Some(""), Some("[kube]\npeers = []\n")] {
+            if let Some(text) = text {
+                std::fs::write(&config, text).unwrap();
+            }
+            let e = sockets(&[], || config.clone()).unwrap_err();
+            assert!(e.contains("`[kube] peers`"), "{e}");
+            assert!(e.contains("--peers-socket"), "{e}");
+        }
     }
 }
