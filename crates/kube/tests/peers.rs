@@ -54,25 +54,35 @@ fn expired() -> String {
 
 const PODS: &str = "/api/v1/namespaces/peers/pods?labelSelector=app%3Dpeers";
 
+type Command = tokio::task::JoinHandle<Result<std::convert::Infallible, String>>;
+
 /// The command for the node `10.0.0.1`, as a task of the test.
-fn start(
-    cluster: Cluster,
-    socket: &Path,
-) -> tokio::task::JoinHandle<Result<std::convert::Infallible, String>> {
-    let dial = Dial::Path(socket.to_path_buf());
+fn start(cluster: Cluster, socket: &Path) -> Command {
+    start_all(cluster, &[socket])
+}
+
+/// The command for the node `10.0.0.1` with several services.
+fn start_all(cluster: Cluster, sockets: &[&Path]) -> Command {
+    start_within(cluster, sockets, std::time::Duration::from_millis(300))
+}
+
+/// [`start_all`] with `answer` for a service to answer `GetInfo` in.
+fn start_within(cluster: Cluster, sockets: &[&Path], answer: std::time::Duration) -> Command {
+    let dials: Vec<Dial> = sockets
+        .iter()
+        .map(|s| Dial::Path(s.to_path_buf()))
+        .collect();
     let options = Options {
         selector: "app=peers".into(),
         own: ip(1),
         port: 4001,
+        answer,
     };
-    tokio::task::spawn_local(async move { run(cluster, &dial, &options).await })
+    tokio::task::spawn_local(async move { run(&cluster, &dials, &options).await })
 }
 
 /// The next of `events`; the command is not to end before.
-async fn next(
-    events: &mut UnboundedReceiver<String>,
-    command: &mut tokio::task::JoinHandle<Result<std::convert::Infallible, String>>,
-) -> String {
+async fn next(events: &mut UnboundedReceiver<String>, command: &mut Command) -> String {
     tokio::select! {
         event = events.recv() => event.expect("the test server lives"),
         ended = command => panic!("the command ended: {ended:?}"),
@@ -272,7 +282,7 @@ async fn until_the_watch(
     Fake,
     UnboundedReceiver<String>,
     mpsc::Sender<Reply>,
-    tokio::task::JoinHandle<Result<std::convert::Infallible, String>>,
+    Command,
 ) {
     let (replies, to_send) = mpsc::channel();
     let (port, mut requests) = api(to_send);
@@ -326,7 +336,7 @@ async fn a_watch_refused_as_gone_lists_the_pods_again_and_a_pod_moves() {
 async fn listed_again_after_a_while(
     since: std::time::Instant,
     requests: &mut UnboundedReceiver<String>,
-    command: &mut tokio::task::JoinHandle<Result<std::convert::Infallible, String>>,
+    command: &mut Command,
 ) {
     assert_eq!(
         next(requests, command).await,
@@ -463,6 +473,487 @@ async fn a_service_of_another_protocol_or_none_is_refused() {
                 failed.starts_with("the service of the peers does not answer on "),
                 "{failed}"
             );
+        })
+        .await;
+}
+
+/// A service on a socket in `dir`, that the command connects to.
+fn service_in(dir: &Path, name: &str) -> Fake {
+    let socket = dir.join(name);
+    Fake::start_at(tempfile::tempdir().unwrap(), socket, &[], 1, 1, &[])
+}
+
+#[tokio::test]
+async fn each_service_of_the_list_is_given_the_same_peers() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (replies, to_send) = mpsc::channel();
+            let (port, mut requests) = api(to_send);
+            let mut first = Fake::start(&["/ip4/10.9.9.9/tcp/4001"], 1, 1, &[]);
+            let mut second = Fake::start(&[], 1, 1, &[]);
+            let mut command = start_all(cluster(port, None), &[&first.socket, &second.socket]);
+            // (each service has a connection and a list of the pods of its own)
+            assert_eq!(next(&mut first.calls, &mut command).await, "GetInfo");
+            assert_eq!(next(&mut second.calls, &mut command).await, "GetInfo");
+            // (each service asks for its list and then its watch, the one before
+            // the other's whatever: each request is answered as what it is)
+            let mut watches = Vec::new();
+            for _ in 0..4 {
+                let request = next(&mut requests, &mut command).await;
+                if request.contains("&watch=true&") {
+                    let (lines, to_watch) = mpsc::channel();
+                    replies.send(Reply::Lines(to_watch)).unwrap();
+                    watches.push(lines);
+                } else {
+                    assert!(request.contains("&limit=500 "), "{request}");
+                    replies
+                        .send(list(
+                            &[pod(1, true, 1), pod(2, true, 2), pod(3, true, 3)],
+                            4,
+                            "",
+                        ))
+                        .unwrap();
+                }
+            }
+            let want = two_of(&[2, 3]);
+            for fake in [&mut first, &mut second] {
+                for address in &want {
+                    assert_eq!(
+                        next(&mut fake.calls, &mut command).await,
+                        format!("AddPeer {address}")
+                    );
+                }
+            }
+            // (the one given a peer by another caller before is cleaned up)
+            assert_eq!(
+                next(&mut first.calls, &mut command).await,
+                "RemovePeer /ip4/10.9.9.9/tcp/4001"
+            );
+            // a node that goes is removed from both
+            let gone: u8 = want[0]
+                .strip_prefix("/ip4/10.0.0.")
+                .and_then(|a| a.strip_suffix("/tcp/4001"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            for lines in &watches {
+                lines
+                    .send(changed("MODIFIED", &pod(gone, false, 9)))
+                    .unwrap();
+            }
+            for fake in [&mut first, &mut second] {
+                assert_eq!(
+                    next(&mut fake.calls, &mut command).await,
+                    format!("RemovePeer {}", want[0])
+                );
+            }
+            // one service ends its connection: the command fails, naming it
+            second.end();
+            let failed = command.await.unwrap().unwrap_err();
+            assert!(failed.contains("ended the connection"), "{failed}");
+            assert!(
+                failed.starts_with(&second.socket.display().to_string()),
+                "{failed}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_service_that_is_down_does_not_hold_up_the_other() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (replies, to_send) = mpsc::channel();
+            let (port, mut requests) = api(to_send);
+            let dir = tempfile::tempdir().unwrap();
+            let late = dir.path().join("late.sock");
+            let mut up = Fake::start(&[], 1, 1, &[]);
+            let mut command = start_all(cluster(port, None), &[&late, &up.socket]);
+            // the one that answers is served while the other does not exist
+            assert_eq!(next(&mut up.calls, &mut command).await, "GetInfo");
+            next(&mut requests, &mut command).await;
+            replies
+                .send(list(
+                    &[pod(1, true, 1), pod(2, true, 2), pod(3, true, 3)],
+                    4,
+                    "",
+                ))
+                .unwrap();
+            let want = two_of(&[2, 3]);
+            for address in &want {
+                assert_eq!(
+                    next(&mut up.calls, &mut command).await,
+                    format!("AddPeer {address}")
+                );
+            }
+            let watch = next(&mut requests, &mut command).await;
+            assert!(watch.contains("&watch=true&"), "{watch}");
+            let (_lines, to_watch) = mpsc::channel::<String>();
+            replies.send(Reply::Lines(to_watch)).unwrap();
+
+            // the other starts later: it is connected after a wait, reconciled
+            // with the nodes of its own list, and given the same peers
+            let mut late = service_in(dir.path(), "late.sock");
+            assert_eq!(next(&mut late.calls, &mut command).await, "GetInfo");
+            let listed = next(&mut requests, &mut command).await;
+            assert!(listed.contains("&limit=500 "), "{listed}");
+            replies
+                .send(list(
+                    &[pod(1, true, 1), pod(2, true, 2), pod(3, true, 3)],
+                    4,
+                    "",
+                ))
+                .unwrap();
+            for address in &want {
+                assert_eq!(
+                    next(&mut late.calls, &mut command).await,
+                    format!("AddPeer {address}")
+                );
+            }
+            assert!(up.calls.try_recv().is_err());
+            command.abort();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_command_fails_when_no_service_of_the_list_answers() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_replies, to_send) = mpsc::channel();
+            let (port, _requests) = api(to_send);
+            let dir = tempfile::tempdir().unwrap();
+            let (a, b) = (dir.path().join("a.sock"), dir.path().join("b.sock"));
+            let failed = start_all(cluster(port, None), &[&a, &b])
+                .await
+                .unwrap()
+                .unwrap_err();
+            for socket in [&a, &b] {
+                assert!(
+                    failed.contains(&format!("does not answer on {}", socket.display())),
+                    "{failed}"
+                );
+            }
+            let failed = run(
+                &cluster(port, None),
+                &[],
+                &Options {
+                    selector: "app=peers".into(),
+                    own: ip(1),
+                    port: 4001,
+                    answer: std::time::Duration::from_millis(300),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(failed.contains("no service of the peers"), "{failed}");
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_service_of_another_protocol_ends_the_command_whatever_the_others_are() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_replies, to_send) = mpsc::channel();
+            let (port, _requests) = api(to_send);
+            let good = Fake::start(&[], 1, 1, &[]);
+            let odd = Fake::start(&[], 1, 2, &[]);
+            let failed = start_all(cluster(port, None), &[&good.socket, &odd.socket])
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                failed.contains("speaks version 2 of the protocol"),
+                "{failed}"
+            );
+            assert!(
+                failed.starts_with(&odd.socket.display().to_string()),
+                "{failed}"
+            );
+        })
+        .await;
+}
+
+/// A socket whose service takes each connection and says nothing, or (with
+/// `close`) closes it at once.
+fn mute(dir: &Path, name: &str, close: bool) -> std::path::PathBuf {
+    let socket = dir.join(name);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let stream = stream.unwrap();
+            if !close {
+                held.push(stream);
+            }
+        }
+    });
+    socket
+}
+
+#[tokio::test]
+async fn a_service_that_never_answers_is_not_waited_for() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_replies, to_send) = mpsc::channel();
+            let (port, _requests) = api(to_send);
+            let dir = tempfile::tempdir().unwrap();
+            let silent = mute(dir.path(), "silent.sock", false);
+            // alone, it is the same as none: the command fails
+            let failed = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                start(cluster(port, None), &silent),
+            )
+            .await
+            .expect("the command does not wait for GetInfo for ever")
+            .unwrap()
+            .unwrap_err();
+            assert!(failed.contains("no answer to GetInfo"), "{failed}");
+            assert!(
+                failed.contains(&format!("does not answer on {}", silent.display())),
+                "{failed}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_service_that_ends_the_connection_is_tried_again_not_refused() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (replies, to_send) = mpsc::channel();
+            let (port, mut requests) = api(to_send);
+            let dir = tempfile::tempdir().unwrap();
+            let closing = mute(dir.path(), "closing.sock", true);
+            let mut up = Fake::start(&[], 1, 1, &[]);
+            let mut command = start_all(cluster(port, None), &[&closing, &up.socket]);
+            // (a refusal would end the command: the other is served)
+            assert_eq!(next(&mut up.calls, &mut command).await, "GetInfo");
+            next(&mut requests, &mut command).await;
+            replies
+                .send(list(&[pod(1, true, 1), pod(2, true, 2)], 3, ""))
+                .unwrap();
+            assert_eq!(
+                next(&mut up.calls, &mut command).await,
+                format!("AddPeer {}", address(2))
+            );
+            command.abort();
+        })
+        .await;
+}
+
+/// A socket whose service answers every call with `reply`, a message of
+/// the varlink protocol (without its end); with none, it closes each
+/// connection.  Each connection is told on the channel it returns, as it is
+/// made.
+fn scripted(
+    dir: &Path,
+    name: &str,
+    reply: Option<&'static str>,
+) -> (std::path::PathBuf, mpsc::Receiver<()>) {
+    use std::io::{Read, Write};
+    let socket = dir.join(name);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let (told, connections) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut s = stream.unwrap();
+            let _ = told.send(());
+            let Some(reply) = reply else { continue };
+            std::thread::spawn(move || {
+                let mut byte = [0u8; 1];
+                while s.read(&mut byte).unwrap_or(0) == 1 {
+                    if byte[0] == 0 && s.write_all(format!("{reply}\0").as_bytes()).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (socket, connections)
+}
+
+fn odd(dir: &Path, name: &str, reply: &'static str) -> std::path::PathBuf {
+    scripted(dir, name, Some(reply)).0
+}
+
+/// The next connection of a `scripted` socket: the command has tried it.
+async fn tried(connections: &mpsc::Receiver<()>, command: &mut Command) {
+    let wait = async {
+        loop {
+            if connections.try_recv().is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        () = wait => {}
+        ended = command => panic!("the command ended: {ended:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => panic!("not tried"),
+    }
+}
+
+#[tokio::test]
+async fn a_reply_that_is_not_the_one_of_the_interface_is_refused_not_retried() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_replies, to_send) = mpsc::channel();
+            let (port, _requests) = api(to_send);
+            let dir = tempfile::tempdir().unwrap();
+            // (no `proto`)
+            let odd = odd(dir.path(), "odd.sock", r#"{"parameters":{"name":"x"}}"#);
+            let good = Fake::start(&[], 1, 1, &[]);
+            let failed = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                start_all(cluster(port, None), &[&good.socket, &odd]),
+            )
+            .await
+            .expect("it is not tried again")
+            .unwrap()
+            .unwrap_err();
+            assert!(failed.starts_with(&odd.display().to_string()), "{failed}");
+            assert!(
+                failed.contains("what the interface does not say"),
+                "{failed}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_service_that_connects_on_a_retry_keeps_the_command_when_another_fails() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (replies, to_send) = mpsc::channel();
+            let (port, mut requests) = api(to_send);
+            let dir = tempfile::tempdir().unwrap();
+            let silent = mute(dir.path(), "silent.sock", false);
+            // a ends the connections it takes at first, and is tried again after
+            // half a second at least; b says nothing, and its first attempt
+            // fails after two seconds, when a is connected
+            let (late, connections) = scripted(dir.path(), "late.sock", None);
+            let mut command = start_within(
+                cluster(port, None),
+                &[&late, &silent],
+                std::time::Duration::from_secs(2),
+            );
+            // (its first attempt was made and failed: the service comes now)
+            tried(&connections, &mut command).await;
+            std::fs::remove_file(&late).unwrap();
+            let mut late = service_in(dir.path(), "late.sock");
+            assert_eq!(next(&mut late.calls, &mut command).await, "GetInfo");
+            next(&mut requests, &mut command).await;
+            replies
+                .send(list(&[pod(1, true, 1), pod(2, true, 2)], 3, ""))
+                .unwrap();
+            assert_eq!(
+                next(&mut late.calls, &mut command).await,
+                format!("AddPeer {}", address(2))
+            );
+            let watch = next(&mut requests, &mut command).await;
+            assert!(watch.contains("&watch=true&"), "{watch}");
+            let (lines, to_watch) = mpsc::channel();
+            replies.send(Reply::Lines(to_watch)).unwrap();
+            // the command is not ended by the failure of b, and goes on
+            // feeding a
+            let ended =
+                tokio::time::timeout(std::time::Duration::from_millis(3000), &mut command).await;
+            assert!(ended.is_err(), "the command ended: {ended:?}");
+            lines.send(changed("ADDED", &pod(3, true, 4))).unwrap();
+            assert_eq!(
+                next(&mut late.calls, &mut command).await,
+                format!("AddPeer {}", address(3))
+            );
+            command.abort();
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_service_of_another_interface_is_refused_not_retried() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (_replies, to_send) = mpsc::channel();
+            let (port, _requests) = api(to_send);
+            let dir = tempfile::tempdir().unwrap();
+            let good = Fake::start(&[], 1, 1, &[]);
+            for (name, error) in [
+                ("interface.sock", "InterfaceNotFound"),
+                ("method.sock", "MethodNotFound"),
+            ] {
+                let reply: &'static str = Box::leak(
+                    format!(
+                        r#"{{"error":"org.varlink.service.{error}","parameters":{{"interface":"org.velarx.Peers","method":"GetInfo"}}}}"#
+                    )
+                    .into_boxed_str(),
+                );
+                let other = odd(dir.path(), name, reply);
+                let failed = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    start_all(cluster(port, None), &[&good.socket, &other]),
+                )
+                .await
+                .expect("it is not tried again")
+                .unwrap()
+                .unwrap_err();
+                assert!(
+                    failed.starts_with(&other.display().to_string()),
+                    "{failed}"
+                );
+                assert!(failed.contains("what the interface does not say"), "{failed}");
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_service_at_its_limit_is_tried_again_and_served_when_it_recovers() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (replies, to_send) = mpsc::channel();
+            let (port, mut requests) = api(to_send);
+            let dir = tempfile::tempdir().unwrap();
+            let mut good = Fake::start(&[], 1, 1, &[]);
+            // (what a service at its limit of connections answers to the first
+            // call of the connection it refuses)
+            let (busy, connections) = scripted(
+                dir.path(),
+                "busy.sock",
+                Some(r#"{"error":"org.velarx.Peers.Unavailable","parameters":{"reason":"too many connections (64)"}}"#),
+            );
+            let mut command = start_all(cluster(port, None), &[&good.socket, &busy]);
+            // the good one is served, and the command is not ended by the other
+            assert_eq!(next(&mut good.calls, &mut command).await, "GetInfo");
+            next(&mut requests, &mut command).await;
+            replies
+                .send(list(&[pod(1, true, 1), pod(2, true, 2)], 3, ""))
+                .unwrap();
+            assert_eq!(
+                next(&mut good.calls, &mut command).await,
+                format!("AddPeer {}", address(2))
+            );
+            let watch = next(&mut requests, &mut command).await;
+            assert!(watch.contains("&watch=true&"), "{watch}");
+            let (_lines, to_watch) = mpsc::channel::<String>();
+            replies.send(Reply::Lines(to_watch)).unwrap();
+            // it was refused, and is asked again: it recovers
+            tried(&connections, &mut command).await;
+            tried(&connections, &mut command).await;
+            std::fs::remove_file(&busy).unwrap();
+            let mut back = service_in(dir.path(), "busy.sock");
+            assert_eq!(next(&mut back.calls, &mut command).await, "GetInfo");
+            let listed = next(&mut requests, &mut command).await;
+            assert!(listed.contains("&limit=500 "), "{listed}");
+            replies
+                .send(list(&[pod(1, true, 1), pod(2, true, 2)], 3, ""))
+                .unwrap();
+            assert_eq!(
+                next(&mut back.calls, &mut command).await,
+                format!("AddPeer {}", address(2))
+            );
+            command.abort();
         })
         .await;
 }

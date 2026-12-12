@@ -16,48 +16,61 @@ pub enum Reply {
 }
 
 /// An HTTP server on the loopback: each request (its first line and its
-/// token) is told, then answered with the next reply.
+/// token) is told, then answered with the next reply.  Each connection is
+/// served on its own thread (a command with several services asks the pods
+/// once for each), and the replies are given to the requests in the order
+/// they are answered.
 pub fn api(replies: mpsc::Receiver<Reply>) -> (u16, UnboundedReceiver<String>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let (told, requests) = unbounded_channel();
+    let replies = Arc::new(Mutex::new(replies));
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut s = stream.unwrap();
-            let mut head = Vec::new();
-            let mut byte = [0u8; 1];
-            while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap() == 1 {
-                head.push(byte[0]);
-            }
-            let head = String::from_utf8_lossy(&head).into_owned();
-            let line = head.lines().next().unwrap_or_default();
-            let token = head
-                .lines()
-                .find_map(|l| l.strip_prefix("authorization: Bearer "))
-                .unwrap_or("-");
-            if told.send(format!("{line} [{token}]")).is_err() {
-                return;
-            }
-            match replies.recv() {
-                Ok(Reply::Whole(status, body)) => {
-                    let _ = write!(
-                        s,
-                        "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
+            let (told, replies) = (told.clone(), Arc::clone(&replies));
+            std::thread::spawn(move || {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut byte).unwrap() == 1 {
+                    head.push(byte[0]);
                 }
-                Ok(Reply::Lines(lines)) => {
-                    let _ = s.write_all(
-                        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
-                    );
-                    for piece in lines {
-                        let _ = write!(s, "{:x}\r\n{piece}\r\n", piece.len());
-                        let _ = s.flush();
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let line = head.lines().next().unwrap_or_default();
+                let token = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("authorization: Bearer "))
+                    .unwrap_or("-");
+                // (the request is told and its reply taken together: the replies
+                // go to the requests in the order they are told)
+                let reply = {
+                    let replies = replies.lock().unwrap();
+                    if told.send(format!("{line} [{token}]")).is_err() {
+                        return;
                     }
-                    let _ = s.write_all(b"0\r\n\r\n");
+                    replies.recv()
+                };
+                match reply {
+                    Ok(Reply::Whole(status, body)) => {
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                    }
+                    Ok(Reply::Lines(lines)) => {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                        );
+                        for piece in lines {
+                            let _ = write!(s, "{:x}\r\n{piece}\r\n", piece.len());
+                            let _ = s.flush();
+                        }
+                        let _ = s.write_all(b"0\r\n\r\n");
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => return,
-            }
+            });
         }
     });
     (port, requests)
@@ -82,6 +95,18 @@ impl Fake {
     pub fn start(added: &[&str], min_peers: u64, proto: u32, refused: &[&str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("peers.sock");
+        Self::start_at(dir, socket, added, min_peers, proto, refused)
+    }
+
+    /// [`Fake::start`] on `socket`, which is in `dir`.
+    pub fn start_at(
+        dir: tempfile::TempDir,
+        socket: PathBuf,
+        added: &[&str],
+        min_peers: u64,
+        proto: u32,
+        refused: &[&str],
+    ) -> Self {
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let (told, calls) = unbounded_channel();
         let connection = Arc::new(Mutex::new(None));
