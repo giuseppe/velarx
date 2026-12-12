@@ -59,7 +59,7 @@ pub trait LazyFileFetcher: Send + Sync + 'static {
     }
 
     /// A thread that will fetch (a `fetch` worker of a mount) starts: what it
-    /// does first, before any fetch (the image server confines it).  An
+    /// does first, before any fetch (the FUSE server confines it).  An
     /// error ends the thread: it fetches nothing.
     fn thread_started(&self) -> Result<(), String> {
         Ok(())

@@ -50,7 +50,7 @@ static RAISING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub const OPEN_FILES_CEILING: u64 = 1 << 20;
 
 /// What the mount of an image holds for each of its layers, at most: the
-/// image server of a lazy image holds its image, its index and the directory
+/// FUSE server of a lazy image holds its image, its index and the directory
 /// of the files fetched for it (three); the kernel mount of a complete image
 /// holds fewer (the image, and its detached mount while the overlay is made).
 pub const OPEN_FILES_PER_LAYER: u64 = 3;

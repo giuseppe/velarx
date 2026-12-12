@@ -603,7 +603,7 @@ fn img_digest() -> Digest {
 }
 
 /// A lazy image is one being pulled: the pull `id` of `layers`, published
-/// as the engine publishes it (the driver hands its image server the token
+/// as the engine publishes it (the driver hands its FUSE server the token
 /// of the pull).
 fn publish_pull(s: &Subject, id: &str, layers: &[String]) {
     velarx_content::pull::staged::Staging::new(&s.staging)

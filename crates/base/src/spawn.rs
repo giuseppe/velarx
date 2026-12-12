@@ -163,7 +163,7 @@ pub fn binary() -> PathBuf {
 /// The most descriptors that `SpawnOptions::preserve_fds` passes on.
 pub const MAX_PRESERVED_FDS: usize = 64;
 
-/// The most descriptors of the fetchers a container's image server is
+/// The most descriptors of the fetchers a container's FUSE server is
 /// passed (`velarx_content::list::entries`).
 pub const MAX_FETCHER_FDS: usize = 16;
 

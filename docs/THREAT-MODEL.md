@@ -169,6 +169,15 @@ lengths before allocating and verifies every digest.
 * **An imported checkpoint** (`container restore --import`) carries process
   images that `crun restore` restores as root unchecked: importing an archive
   from someone else is running their code as root.
+* **The FUSE file systems of a container** (where the kernel does not mount
+  the EROFS images, and for lazy images) are served by threads of its monitor.
+  The threads that read the requests of the container and those that fetch
+  confine themselves (Landlock and seccomp) before they read one.  The rest
+  of the monitor is not confined, as it forks the OCI runtime and the hooks,
+  and shares its memory with them: the confinement limits what a mistake of a
+  serving thread can do through system calls, and is no boundary against one
+  that corrupts memory.  The server of a mount with no container
+  (`velarx-monitor --fs-server`) confines every thread it has.
 * **The monitor's socket** (`org.velarx.Monitor`, mode 0700 directory) accepts
   only the monitor's user and root (`SO_PEERCRED`), with bounded calls,
   connections and idle time.
@@ -348,7 +357,7 @@ a file from changing after that, the overlay does not check what a container
 reads, and the store's integrity rests on its permissions ("A writer of the
 store").  A file of the staging of a lazy pull, written by a fetcher and not
 yet in the store, is hashed on the descriptor that is served each time it is
-opened (by the engine before it hands the descriptor to an image server, by
+opened (by the engine before it hands the descriptor to a FUSE server, by
 the FUSE file system on that same descriptor, which it serves without
 opening the file again, and when it is copied out of the image) and once
 more when the completion commits it.

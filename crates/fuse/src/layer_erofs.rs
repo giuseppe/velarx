@@ -1947,7 +1947,7 @@ mod corrupt {
         let _ = view.resolve_following("usr/bin/sh/../../etc/x");
     }
 
-    /// The image at `path` opened and checked as the image server does.
+    /// The image at `path` opened and checked as the FUSE server does.
     fn opened(path: &std::path::Path, accepted: &[String]) -> std::io::Result<Layer> {
         let file = crate::composefs::open_checked_layer_image(path, accepted, false)?;
         Layer::of_checked_file(file, path)

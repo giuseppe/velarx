@@ -6,7 +6,7 @@
 //!
 //!     FUSE_BENCH_DIR=/var/tmp/x cargo test --release --test integration -- --ignored --nocapture fuse_bench::
 //!
-//! Each case mounts the image again (a detached mount, as the image server
+//! Each case mounts the image again (a detached mount, as the FUSE server
 //! makes it: as root, or in `unshare -Urm`), so the kernel's cache of the
 //! FUSE files is cold (the store's files are in the page cache).  "translated"
 //! is the mount of a container with a user namespace (its files are always

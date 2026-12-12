@@ -122,7 +122,7 @@ pub(crate) fn a_layer(d: &ComposefsDriver, bytes: &str) -> (LayerKey, LayerRecor
 }
 
 /// The options of a driver on a scratch store in `dir`, for the tests of what
-/// uses one: the image server is the monitor next to the test (the unit tests
+/// uses one: the FUSE server is the monitor next to the test (the unit tests
 /// of this package do not start it; the integration tests build and use the
 /// real one).
 pub(crate) fn options_for_tests(dir: &Path) -> ComposefsOptions {

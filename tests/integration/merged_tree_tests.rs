@@ -1018,7 +1018,7 @@ fn the_image_of_a_layer_is_the_same_mounted_and_served() {
     .unwrap();
     let kernel = PathBuf::from(format!("/proc/self/fd/{}", mnt.as_raw_fd()));
     let want = mounted_listing(&kernel);
-    // FUSE's, as the image server serves it (a detached mount)
+    // FUSE's, as the FUSE server serves it (a detached mount)
     let store = std::sync::Arc::new(
         velarx_storage::FileStore::new(velarx_fuse::composefs::pool_dir(dir.path())).unwrap(),
     );

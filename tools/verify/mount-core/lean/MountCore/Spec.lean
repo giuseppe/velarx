@@ -33,7 +33,7 @@
 --
 -- The plan before the answer: the same decisions are made once more on the way IN.  The composefs
 -- driver (crates/core, storage_driver/composefs) decides, from what it found about a request,
--- whether it refuses, whether the kernel mounts the layers or the image server serves them,
+-- whether it refuses, whether the kernel mounts the layers or the FUSE server serves them,
 -- whether the layers are idmapped, the `verity=` of the overlay, and which digests the images are
 -- held to (`driver::plan`, `held`, `strict` of crates/mount-core/src/driver.rs).  If an enforced
 -- mount were planned with `verity=off`, or against no list of the manifest, a signed image would
@@ -92,7 +92,7 @@
 --   kernel follows what is in it); that `measured` is true exactly when the digests were measured
 --   (the driver says so, and the monitor checks the attached mount's options); that the overlay is
 --   made with these options (storage_driver/overlay.rs passes `require` to the mount call); that
---   the kernel mount the plan chooses succeeds (a failed one is served by the image server, which
+--   the kernel mount the plan chooses succeeds (a failed one is served by the FUSE server, which
 --   enforces its own way: `overlay_verity` of crates/composefs); the arithmetic of the layer limit
 --   (`max_image_layers`: `limit` is an input); that the lists a start gave are the manifest's (only
 --   their number is compared); that the plan of the overlay (`Planned::overlay`) does not ask the
@@ -311,7 +311,7 @@ answers a plan, `kernel` is true exactly when this process can mount an EROFS im
 every file of the image is in the store, and the container's mapping does not squash the owners it
 does not map.
 
-Not said: that the kernel mount succeeds (the driver falls back to the image server if it fails). -/
+Not said: that the kernel mount succeeds (the driver falls back to the FUSE server if it fails). -/
 def TheKernelMountsExactlyAWholeImageThatKeepsItsOwners : Prop :=
   ∀ a : driver.Ask,
     driver.plan a ⦃ r =>
@@ -321,7 +321,7 @@ def TheKernelMountsExactlyAWholeImageThatKeepsItsOwners : Prop :=
 
 /-- **The layers are idmapped for the kernel and a mapping.**  `plan` returns, and when it answers
 a plan, `idmapped` is true exactly when the kernel mounts the layers and the container has a user
-namespace mapping.  So the image server's layers are never idmapped by the driver (its FUSE file
+namespace mapping.  So the FUSE server's layers are never idmapped by the driver (its FUSE file
 system translates the ids), and a container with no mapping has none on its layers.
 
 Not said: that the mapping covers every owner (`OwnersNotShown` refuses a mapping that does not). -/

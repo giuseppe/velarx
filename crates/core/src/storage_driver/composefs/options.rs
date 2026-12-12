@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What the configuration says of the driver: its options and the image server.
+//! What the configuration says of the driver: its options and the FUSE server.
 
 use crate::storage_driver::composefs::probe::{availability, native_availability};
 use crate::storage_driver::composefs::ComposefsDriver;
@@ -15,11 +15,11 @@ use velarx_fuse::composefs::{self as cfs};
 #[derive(Debug, Clone)]
 pub struct ComposefsOptions {
     /// Whether the root file systems of containers are composefs images; else
-    /// the image server serves them, and why.
+    /// the FUSE server serves them, and why.
     pub enabled: Result<(), String>,
     /// Whether the kernel mounts them (this process is root, and the kernel
     /// mounts an EROFS image from a file: `file_backed_erofs`); else the
-    /// image server serves them.
+    /// FUSE server serves them.
     pub kernel_mount: Result<(), String>,
     /// Whether the mounts of the same image share one superblock
     /// (`shared_superblock`): the kernel mounts get the option
@@ -31,15 +31,16 @@ pub struct ComposefsOptions {
     /// holds in its EROFS image instead of as objects of the store: 0 none,
     /// -1 every file (the option `inline_threshold`).
     pub inline_threshold: i64,
-    /// The image server that serves the layers the kernel does not mount
-    /// (`velarx-monitor --image-server`).
+    /// The FUSE server that serves the layers the kernel does not mount
+    /// (the monitor of the container, or
+    /// `velarx-monitor --fs-server`).
     pub server: FsServer,
 }
 
-/// Where the image server is and what it needs of the host.
+/// Where the FUSE server is and what it needs of the host.
 #[derive(Debug, Clone)]
 pub struct FsServer {
-    /// The monitor binary, which is the server with `--image-server`.
+    /// The monitor binary, which is the server with `--fs-server`.
     pub program: PathBuf,
     /// The run root, where the kernel's answers are kept for the boot.
     pub run_root: PathBuf,
@@ -60,7 +61,7 @@ impl FsServer {
 
 impl ComposefsOptions {
     /// Options that use nothing of the host yet (`[storage] composefs` not
-    /// read): the image server serves every root file system.
+    /// read): the FUSE server serves every root file system.
     pub fn new(server: FsServer) -> Self {
         Self {
             enabled: Err("not configured".into()),
@@ -89,11 +90,11 @@ impl ComposefsOptions {
                 info!("composefs: root file systems from the EROFS images of the layers")
             }
             (Ok(()), Err(why)) => {
-                info!("composefs: images of the layers served by the image server ({why})")
+                info!("composefs: images of the layers served by the FUSE server ({why})")
             }
             (Err(why), _) => {
                 info!(
-                    "composefs: not used ({why}): root file systems are served by the image server"
+                    "composefs: not used ({why}): root file systems are served by the FUSE server"
                 )
             }
         }

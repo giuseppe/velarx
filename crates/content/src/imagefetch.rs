@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The interface between the image server of an image that is being pulled
+//! The interface between the FUSE server of an image that is being pulled
 //! lazily and the engine service of its store: `org.velarx.ImageFetch`.
 //!
-//! The image server (the FUSE side, `velarx-monitor --image-server`) has
+//! The FUSE server (the FUSE side, in the monitor of the container) has
 //! exactly one kind of connection for the files its image lacks: to this
 //! interface, served by the engine service of the store (`velarx varlink`),
 //! which owns every lazy pull.  It knows no fetcher.  On the lookup of a file that is in
@@ -10,18 +10,18 @@
 //! the lookup until the engine answers; the engine fetches the files through
 //! its own list of fetchers, measures each one (its fs-verity digest, or the
 //! hash of the same descriptor) and hands it over as a descriptor of the
-//! reply, which the image server serves.  The image server still takes the
+//! reply, which the FUSE server serves.  The FUSE server still takes the
 //! kernel's fs-verity measure of the descriptor it serves: nothing the
 //! engine says is believed beyond a measure.  A miss is always on demand (a
 //! process of the container waits); what to read ahead of it is the
 //! engine's choice.
 //!
 //! The socket is `<services>/image-fetch/engine`: ONE for the store, in a
-//! directory a confined image server may connect beneath, the same path for
+//! directory a confined FUSE server may connect beneath, the same path for
 //! the next engine service (one started after a crash binds it again, and
-//! the image servers reconnect to it by that name).  A connection is scoped
+//! the FUSE servers reconnect to it by that name).  A connection is scoped
 //! to ONE layer by `OpenLayer`, which carries the token of the layer (`token`
-//! in its directory of the staging area, handed to the image server at its
+//! in its directory of the staging area, handed to the FUSE server at its
 //! start): a connection that does not have it asks for nothing.  The server
 //! checks that its client runs as its own user; the client checks the same
 //! of the server.
@@ -205,7 +205,7 @@ impl Method for GetProfile<'_> {
     type Reply = ProfileReply;
 }
 
-/// The blocking client of the image server: one connection per layer and
+/// The blocking client of the FUSE server: one connection per layer and
 /// call at a time, kept for the next (for a few layers, `KEEP`); a
 /// connection that broke (the engine went, a new one bound the socket
 /// again) is replaced once, at once, by a new one.  A connection is scoped

@@ -184,7 +184,7 @@ struct ComposefsKind {
     pool: Pool,
     options: ComposefsOptions,
     /// `[storage] composefs`, once read: the options are found out for it
-    /// (`ComposefsOptions::for_mode`) when it or the image server is set.
+    /// (`ComposefsOptions::for_mode`) when it or the FUSE server is set.
     mode: Option<velarx_config::ComposefsMode>,
 }
 
@@ -332,7 +332,7 @@ impl ImageService {
         staging_dir: PathBuf,
         fsverity: velarx_storage::VerityMode,
     ) -> std::io::Result<Self> {
-        // (the image server is the engine's own, `with_fs_server`)
+        // (the FUSE server is the engine's own, `with_fs_server`)
         let options = ComposefsOptions::new(storage_driver::FsServer::new(
             velarx_base::spawn::binary(),
             staging_dir.with_file_name("run"),
@@ -514,7 +514,7 @@ impl ImageService {
     }
 
     /// Serve the layers the kernel does not mount (rootless, `squash`, an image
-    /// that is being pulled) with the image server of `program` (the monitor
+    /// that is being pulled) with the FUSE server of `program` (the monitor
     /// binary), which keeps what it finds of the kernel in `run_root` and
     /// fetches the files of a lazy image as `config` says.
     pub fn with_fs_server(

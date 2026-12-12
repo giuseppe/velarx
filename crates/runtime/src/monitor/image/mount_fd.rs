@@ -307,7 +307,7 @@ impl Server {
         let Self { pidfd, pid } = self;
         let what = what.to_string();
         std::thread::Builder::new()
-            .name("image-server".into())
+            .name("server-watch".into())
             .spawn(move || {
                 match place(pid) {
                     Some(Ok(dir)) => tracing::info!(

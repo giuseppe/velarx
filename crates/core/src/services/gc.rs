@@ -565,7 +565,7 @@ impl GcService {
 
     /// The layers of `layers` that nothing uses, a batch at a time
     /// ([`velarx_graph::unused::unused_batches`]): a layer whose image a
-    /// mount or an image server holds stays (and so do its files, which the
+    /// mount or a FUSE server holds stays (and so do its files, which the
     /// rows of the layer name), and the others are held until the caller
     /// drops their batch.  Not being able to tell is an error: nothing more
     /// is removed on a guess.

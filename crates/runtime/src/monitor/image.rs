@@ -4,7 +4,7 @@
 //! The mounts of a container's root file system and of its image mounts are
 //! the engine's: it makes the overlay of the layers the storage driver gives
 //! (the kernel's mounts of the EROFS images, or the FUSE file system of its
-//! image server, `velarx_composefs::imageserver`) and hands the monitor the
+//! FUSE server, `velarx_composefs::serve`) and hands the monitor the
 //! detached mounts as descriptors, which the monitor attaches
 //! (`RootfsPlan::MountFd`, `mount_fd`).  The monitor mounts nothing of the
 //! image itself, and reads no path of a store.

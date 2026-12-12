@@ -716,7 +716,7 @@ fn prepared_is_checked(p: &velarx_netkernel::remote::Prepared) {
     }
 }
 
-/// What the engine's image server answers to a fetcher, as the fetcher
+/// What the engine's FUSE server answers to a fetcher, as the fetcher
 /// reads it, and what a fetcher may ask it: messages split at their NULs,
 /// the first byte of each the number of descriptors of the reply.
 fn image_fetch(data: &[u8]) {
@@ -901,7 +901,7 @@ fn walk_tree(tree: &velarx_fuse::erofs_tree::Layers) {
     }
 }
 
-/// The EROFS image of a layer, as the image server maps it and the engine
+/// The EROFS image of a layer, as the FUSE server maps it and the engine
 /// reads it, twice, as two layers of an image (what an overlay of a user
 /// namespace has of a layer above the lowest): served as a tree, with the
 /// stubs of every layer or of the lowest only, and read as the view of the

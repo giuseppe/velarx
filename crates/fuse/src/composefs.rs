@@ -9,7 +9,7 @@
 //! A root engine's storage driver mounts the images with the kernel's EROFS
 //! and hands the overlay over as a mount descriptor; where the kernel does
 //! not (rootless, a lazy image, unmapped owners, a kernel mount that failed)
-//! the image server serves the same images by FUSE, one mount with a
+//! the FUSE server serves the same images by FUSE, one mount with a
 //! directory per layer (`erofs_tree`), and hands its overlay over the same
 //! way.
 //!

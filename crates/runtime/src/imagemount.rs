@@ -7,7 +7,7 @@
 //!
 //! Two callers use the same code: the storage driver of the engine, which
 //! mounts the EROFS images of a root engine's containers and hands the
-//! overlay to the monitor as a mount descriptor, and the image server, for
+//! overlay to the monitor as a mount descriptor, and the FUSE server, for
 //! the overlay over the layers it serves by FUSE.
 
 use crate::container::IdMapping;

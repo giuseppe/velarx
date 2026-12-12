@@ -1002,7 +1002,7 @@ impl Staging {
         Ok(velarx_sys::flock::Held::new(file))
     }
 
-    /// The token of the staged layer `key`: what the image servers of the
+    /// The token of the staged layer `key`: what the FUSE servers of the
     /// containers of its images are handed at their start, and show to the
     /// engine that holds the layer for the files they ask
     /// (`crate::imagefetch`).  Made with the layer, readable by its owner

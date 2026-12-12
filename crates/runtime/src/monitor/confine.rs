@@ -14,7 +14,7 @@
 //!   the directories it is given (the store, the staging), nothing else,
 //!   and the same calls are denied.
 //! * [`fetch_thread`]: the requests for the files of an image that is being
-//!   pulled (the image server's `fetch` workers, `peer-profile`, `profile`):
+//!   pulled (the FUSE server's `fetch` workers, `peer-profile`, `profile`):
 //!   it reads beneath the stores and the files fetched for the image (to
 //!   measure what the engine staged), makes files beneath the directory of
 //!   the startup profile only, looks up no unix socket by name (the

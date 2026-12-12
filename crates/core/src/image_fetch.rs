@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The engine's end of `org.velarx.ImageFetch`
-//! (`velarx_content::imagefetch`): what the image servers of the containers
+//! (`velarx_content::imagefetch`): what the FUSE servers of the containers
 //! of lazily pulled images ask the engine service of the store for.
 //!
 //! The engine service of the store binds ONE socket for every lazy layer of
 //! the store, for as long as it runs; a connection is scoped to one layer by
 //! `OpenLayer`, which carries the token of the layer
 //! (`staging/meta/<stem>/token`).  A fetch goes through the funnel of the
-//! engine (`ImageService::stage_lazy`): the fetches of every image server
+//! engine (`ImageService::stage_lazy`): the fetches of every FUSE server
 //! and the completion of the pull for the same file wait for one fetch,
 //! which the engine's list of fetchers makes, on demand, into the staging
 //! directory of the layer.  The engine measures each file it hands over.  A
@@ -26,7 +26,7 @@ use velarx_db::LayerKey;
 use velarx_proto::info::Info;
 use velarx_proto::transfer::{Failure, FailureClass};
 
-/// What the image servers of the lazy layers of a store reach.  Each
+/// What the FUSE servers of the lazy layers of a store reach.  Each
 /// connection has an endpoint of its own (a clone has no layer yet):
 /// `OpenLayer` gives it its layer and the token it showed.
 pub struct ProxyEndpoint {
@@ -168,7 +168,7 @@ impl ProxyEndpoint {
     }
 
     /// The image `image`, when the layer of this connection is a layer of
-    /// its pull: the profile of an image is asked by its own image servers.
+    /// its pull: the profile of an image is asked by its own FUSE servers.
     fn image_of_layer(&self, image: &str) -> Result<(), ImageFetchError> {
         let key = self.opened()?;
         image_id(image)?;
@@ -310,7 +310,7 @@ mod service {
         }
 
         /// Scope the connection to the layer `layer` (its key), with the
-        /// token of the layer the image server was handed at its start.
+        /// token of the layer the FUSE server was handed at its start.
         /// Once, before any other call but GetInfo; `Refused` for a wrong
         /// token.
         pub async fn open_layer(
@@ -407,28 +407,28 @@ pub fn definition() -> String {
     format!(
         "# SPDX-License-Identifier: Apache-2.0\n\
          #\n\
-         # What the image server of a container of a lazily pulled image asks the\n\
+         # What the FUSE server of a container of a lazily pulled image asks the\n\
          # engine that holds the pull for.  Generated from the Rust types\n\
          # (crates/content/src/imagefetch.rs and crates/core/src/image_fetch.rs) by the\n\
          # test `image_fetch::tests::the_interface_file_is_current`:\n\
          # VELARX_WRITE_INTERFACES=1 cargo test -p velarx-core --lib image_fetch writes it.\n\
          #\n\
-         # ONE CONNECTION PER LAYER.  The image server knows no fetcher.  It scopes\n\
+         # ONE CONNECTION PER LAYER.  The FUSE server knows no fetcher.  It scopes\n\
          # the connection to one layer with OpenLayer (the key and the token of the\n\
          # layer), once.  For files that are in neither the store nor the staging of\n\
          # the layer it asks Fetch, at most 16 of them, and holds the lookup\n\
          # until the reply.  The engine brings the files through its own list of\n\
          # fetchers, measures each one (its fs-verity digest, or the hash of the same\n\
          # descriptor) and hands it over as a descriptor of the reply, one item for\n\
-         # each digest in the order asked.  The image server still takes the\n\
+         # each digest in the order asked.  The FUSE server still takes the\n\
          # kernel's fs-verity measure of what it serves: nothing the engine says is\n\
          # believed beyond a measure.\n\
          #\n\
          # THE SOCKET.  <services>/image-fetch/engine, ONE for the store, bound by the\n\
          # engine service of the store (velarx varlink) while it runs, and bound again\n\
-         # by the next one: the image servers reach it by that name, so they\n\
+         # by the next one: the FUSE servers reach it by that name, so they\n\
          # reconnect after a restart.  Client and server run as the same user.  The\n\
-         # token of a layer is handed to the image server at its start.  A profile is\n\
+         # token of a layer is handed to the FUSE server at its start.  A profile is\n\
          # a sealed memory file of digests, one a line, which carries no length.  A\n\
          # descriptor is a field of type `int` whose value is its position among the\n\
          # descriptors of its message.\n\
@@ -449,12 +449,12 @@ pub struct Proxy {
     socket: PathBuf,
     bound: Option<(u64, u64)>,
     _stop: tokio::sync::oneshot::Sender<()>,
-    /// The engine service that the connections of the image servers keep
+    /// The engine service that the connections of the FUSE servers keep
     /// (given when it serves)
     service: Option<tokio::sync::oneshot::Sender<Arc<activation::Activity>>>,
 }
 
-/// What the proxy serves at once: an image server keeps a connection idle
+/// What the proxy serves at once: a FUSE server keeps a connection idle
 /// for each of a few layers, and one more for each miss it waits for, so a store with many
 /// lazy containers needs more than the frontends of the engine do.
 const LIMITS: activation::Limits = activation::Limits {
@@ -470,7 +470,7 @@ impl Drop for Proxy {
 }
 
 impl Proxy {
-    /// The connections of the image servers keep `service` from leaving:
+    /// The connections of the FUSE servers keep `service` from leaving:
     /// the containers of lazy pulls need the proxy while they run, whatever
     /// the engine does.
     pub fn keep(&mut self, service: Arc<activation::Activity>) {

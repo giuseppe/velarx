@@ -94,7 +94,7 @@ system is made of EROFS images of the metadata.  As root, the
 kernel mounts the image of each layer (idmapped to the user namespace of the
 container, if it has one, together with the objects) and checks the digest of
 every file it opens.  Where the kernel does not mount them (rootless, or the
-image still being fetched) the image server of the mount serves the EROFS images
+image still being fetched) the monitor of the container serves the EROFS images
 of the layers by FUSE, a directory per layer under an overlay in the user namespace, and
 the owners of the files are translated in
 the server: the owner `c` of a file is shown as the

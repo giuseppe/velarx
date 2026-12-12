@@ -83,7 +83,7 @@ fn factory() -> Factory {
                     std::fs::remove_file(cfs::layer_image_path(for_damage.root(), &key.file_stem()))
                         .is_ok()
                 }),
-                // the startup profile the image server records for a
+                // the startup profile the FUSE server records for a
                 // container of the image
                 image_state: Box::new(move |id| {
                     let p = cfs::profile_path(for_state.root(), id);
