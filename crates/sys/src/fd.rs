@@ -353,7 +353,8 @@ mod proc_tests {
 /// Whether nothing came on the idle connection `socket` and its peer did
 /// not close it: a server that says nothing unless asked is still at the
 /// other end (an end of file or a hangup says it is gone, and bytes nobody
-/// asked for make the connection unusable).  Never waits.
+/// asked for make the connection unusable).  Never waits.  A signal that
+/// comes while it looks says nothing of the peer: it looks again.
 pub fn peer_silent(socket: impl AsFd) -> bool {
     use rustix::event::{poll, PollFd, PollFlags, Timespec};
     let mut fds = [PollFd::new(&socket, PollFlags::IN | PollFlags::RDHUP)];
@@ -361,5 +362,10 @@ pub fn peer_silent(socket: impl AsFd) -> bool {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    matches!(poll(&mut fds, Some(&now)), Ok(0))
+    // (the kernel answers EINTR, whatever the timeout, when a signal is
+    // pending and there is nothing to report)
+    matches!(
+        rustix::io::retry_on_intr(|| poll(&mut fds, Some(&now))),
+        Ok(0)
+    )
 }

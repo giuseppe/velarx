@@ -7,8 +7,8 @@
 //! what to do (`velarx_kube::commands::prepare`), confines itself
 //! (`confine.rs`) and does it, all of it through the typed interface of the
 //! engine, and, for `apply`, the requests to the API server of a cluster.
-//! `peers` uses no engine: it gives the service of the peers of the node
-//! the nodes of a cluster (`velarx_kube::peers`).
+//! `peers` uses no engine: it gives the services of the peers of the node
+//! (`[kube] peers`, or `--peers-socket`) the nodes of a cluster (`velarx_kube::peers`).
 
 mod cli;
 mod confine;
@@ -45,27 +45,41 @@ fn main() -> std::process::ExitCode {
         );
         return std::process::ExitCode::from(2);
     };
-    // The connections to the engine (for `peers`, to the service of the
-    // peers) come through a process forked now (one thread): the confined
-    // process looks up no socket by name.
-    let socket = match &command {
-        Command::Peers { socket, .. } => std::path::absolute(socket).map_err(Into::into),
-        _ => engine_socket(&cli),
+    // The connections to the engine (for `peers`, to each of the services
+    // of the peers) come through a process forked now for each socket (one
+    // thread): the confined process looks up no socket by name.
+    let reach = match &command {
+        Command::Peers { peers_socket, .. } => peers::settings(peers_socket, || cli.config())
+            .map(|s| (s.sockets, Some(s.connect), s.answer))
+            .map_err(|e| anyhow::anyhow!(e)),
+        // (the engine's socket is waited for as long as it takes, and there is
+        // no service of the peers to answer)
+        _ => engine_socket(&cli).map(|s| (vec![s], None, std::time::Duration::ZERO)),
     };
-    let socket = match socket {
-        Ok(s) => s,
+    let (sockets, connect, answer) = match reach {
+        Ok(r) => r,
         Err(e) => {
             eprintln!("Error: {e:#}");
             return std::process::ExitCode::from(125);
         }
     };
-    let dial = match velarx_sys::connector::Connector::start(&socket) {
-        Ok(c) => velarx_proto::connect::Dial::Connector(std::sync::Arc::new(c), socket),
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return std::process::ExitCode::from(125);
+    let mut dials = Vec::new();
+    for socket in sockets {
+        let started = match connect {
+            Some(timeout) => velarx_sys::connector::Connector::start_with_timeout(&socket, timeout),
+            None => velarx_sys::connector::Connector::start(&socket),
+        };
+        match started {
+            Ok(c) => dials.push(velarx_proto::connect::Dial::Connector(
+                std::sync::Arc::new(c),
+                socket,
+            )),
+            Err(e) => {
+                eprintln!("Error: {e}");
+                return std::process::ExitCode::from(125);
+            }
         }
-    };
+    }
     // (no thread but this one: Landlock and seccomp apply to the threads
     // made after them)
     let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -78,7 +92,7 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(125);
         }
     };
-    let result = runtime.block_on(run(&cli, command, &startup, dial));
+    let result = runtime.block_on(run(&cli, command, &startup, dials, answer));
     match result {
         Ok(code) => std::process::ExitCode::from(code),
         Err(e) => {
@@ -199,7 +213,8 @@ async fn run(
     cli: &Cli,
     command: Command,
     _startup: &velarx_sys::fd::Startup,
-    dial: velarx_proto::connect::Dial,
+    dials: Vec<velarx_proto::connect::Dial>,
+    answer: std::time::Duration,
 ) -> anyhow::Result<u8> {
     if let Command::SelfTest {
         connect_port,
@@ -214,9 +229,9 @@ async fn run(
         // (a play calls the engine before it confines itself: so does the
         // test, and every thread that call made must be confined too, that
         // is, there is none)
-        drop(velarx_proto::connect::connect_via(&dial).await);
+        drop(velarx_proto::connect::connect_via(&dials[0]).await);
         confine::enter(&needs)?;
-        let results = confine::probes(&needs, &outside, &dial);
+        let results = confine::probes(&needs, &outside, &dials[0]);
         println!("{}", serde_json::to_string(&results)?);
         return Ok(0);
     }
@@ -226,7 +241,7 @@ async fn run(
         selector,
         address,
         port,
-        socket: _,
+        peers_socket: _,
     } = &command
     {
         let cluster = match kubeconfig {
@@ -253,13 +268,14 @@ async fn run(
             selector: selector.clone(),
             own: *address,
             port: *port,
+            answer,
         };
         let mut signals = Signals::new()?;
         confine::enter(&needs)?;
         // (the service keeps the peers it was given: the next start of the
         // command finds them)
         return tokio::select! {
-            failed = peers::run(cluster, &dial, &options) => match failed {
+            failed = peers::run(&cluster, &dials, &options) => match failed {
                 Err(e) => Err(anyhow::anyhow!(e)),
             },
             () = signals.stop() => Ok(0),
@@ -267,7 +283,7 @@ async fn run(
     }
     let socket = engine_socket(cli)?;
     let _kept = keep_engine(cli, &socket).await?;
-    let engine = Engine::dialed(dial);
+    let engine = Engine::dialed(dials.into_iter().next().expect("the engine's"));
     let mut needs = Needs::default();
     match command {
         Command::Play {

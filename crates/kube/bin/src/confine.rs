@@ -15,9 +15,10 @@
 //!   made: the host paths of a play (`DirectoryOrCreate`, `FileOrCreate`)
 //!   are made, and the file `generate` writes is opened, before;
 //! * the network: UNIX sockets to the engine (the directory of its socket,
-//!   and the socket systemd is told `READY` on; for `peers`, the service of
-//!   the peers instead), and, for `apply` and `peers` only, TCP
-//!   connections to the port of the API server and to no other; no bind;
+//!   and the socket systemd is told `READY` on; for `peers`, the services
+//!   of the peers instead, each through a connector of its own), and, for
+//!   `apply` and `peers` only, TCP connections to the port of the API
+//!   server and to no other; no bind;
 //!   abstract UNIX sockets and signals outside the process are denied;
 //! * seccomp: no `execve`, no process but threads, no mount, no namespace,
 //!   no `ptrace`, `bpf` or `io_uring`; sockets of the UNIX, IPv4 and IPv6
