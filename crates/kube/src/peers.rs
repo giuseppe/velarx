@@ -31,11 +31,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use velarx_proto::connect::{self, Conn, Dial};
-use velarx_proto::info::Info;
-
-const INTERFACE: &str = "org.velarx.Peers";
-/// The version of the protocol of [`INTERFACE`] this client speaks.
-const PROTO: u32 = 1;
+use velarx_proto::peers::{PeersError, PeersProxy, INTERFACE, MIN_PEERS, PROTO};
 
 /// The pods of one answer of a list.
 const PAGE: usize = 500;
@@ -58,50 +54,6 @@ const WATCH_AT_LEAST: Duration = Duration::from_secs(WATCH_SECS / 2);
 /// longest, in seconds.
 const RETRY_SECS: u64 = 1;
 const RETRY_MAX_SECS: u64 = 60;
-
-/// What a call that returns nothing answers.
-#[derive(Debug, Deserialize)]
-struct Ack {}
-
-/// What `ListPeers` answers.
-#[derive(Debug, Deserialize)]
-struct Listed {
-    /// The bootstrap peers that were added and not removed since
-    addresses: Vec<String>,
-}
-
-/// Why a call of `org.velarx.Peers` failed.
-#[derive(Debug, zlink::ReplyError)]
-#[zlink(interface = "org.velarx.Peers")]
-enum PeersError {
-    InvalidAddress { reason: String },
-    Refused { reason: String },
-    Configured { reason: String },
-    Failed { reason: String },
-}
-
-impl std::fmt::Display for PeersError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::InvalidAddress { reason } => write!(f, "invalid address: {reason}"),
-            Self::Refused { reason } => write!(f, "refused: {reason}"),
-            Self::Configured { reason } => write!(f, "of the settings: {reason}"),
-            Self::Failed { reason } => write!(f, "{reason}"),
-        }
-    }
-}
-
-/// The calls of the interface, as a client makes them.
-#[zlink::proxy("org.velarx.Peers")]
-trait PeersProxy {
-    async fn get_info(&mut self) -> zlink::Result<Result<Info, PeersError>>;
-
-    async fn add_peer(&mut self, address: &str) -> zlink::Result<Result<Ack, PeersError>>;
-
-    async fn remove_peer(&mut self, address: &str) -> zlink::Result<Result<Ack, PeersError>>;
-
-    async fn list_peers(&mut self) -> zlink::Result<Result<Listed, PeersError>>;
-}
 
 /// The answer of a call, or why there is none.
 fn answered<T>(what: &str, reply: zlink::Result<Result<T, PeersError>>) -> Result<T, String> {
@@ -140,7 +92,7 @@ impl Service {
         let info = answered("GetInfo", conn.get_info().await)?;
         velarx_proto::info::check(INTERFACE, &info, PROTO).map_err(|e| e.to_string())?;
         let min_peers = info
-            .limit("min_peers")
+            .limit(MIN_PEERS)
             .ok_or("the service of the peers does not tell its min_peers")?;
         let end = conn
             .read()
@@ -850,33 +802,6 @@ mod tests {
         format!(
             r#"{{"metadata":{{"uid":"{uid}","resourceVersion":"7","name":"p"}},"spec":{{"nodeName":"n"}},"status":{{"hostIP":"{host}","phase":"Running","conditions":[{{"type":"Initialized","status":"True"}},{{"type":"Ready","status":"{ready}"}}]}}}}"#
         )
-    }
-
-    /// The methods and the types this client has are those of the interface
-    /// file, which is made from the types of the service.
-    #[test]
-    fn the_client_is_the_one_of_the_interface_file() {
-        let text = include_str!("../../../interfaces/org.velarx.Peers.varlink");
-        let flat: String = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join("");
-        for part in [
-            "interface org.velarx.Peers",
-            "method AddPeer(address: string) -> ()",
-            "method RemovePeer(address: string) -> ()",
-            "method ListPeers() -> (addresses: []string)",
-            "limits: [string]int",
-            "error InvalidAddress (reason: string)",
-            "error Refused (reason: string)",
-            "error Configured (reason: string)",
-            "error Failed (reason: string)",
-        ] {
-            assert!(flat.contains(part), "{part}");
-        }
-        assert!(text.contains(&format!("`proto` other than its own ({PROTO})")));
     }
 
     #[test]

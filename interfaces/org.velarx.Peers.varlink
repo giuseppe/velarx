@@ -1,26 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# The interface org.velarx.Peers: the bootstrap peers of velarx-p2p,
-# changed while it runs.  What discovers the nodes adds their addresses
-# and removes those that are gone.  An added peer is dialed at once and
-# again while the node has fewer than `min_peers` peers; none is kept
-# across a restart, so the caller adds them again.  Unlike the bootstrap
-# peers of the settings an added one is not exempt from the dial filter
-# (`dial_allow`).  A client calls GetInfo on each connection and refuses a
-# `proto` other than its own (1).  Generated from the Rust types
-# (crates/p2p/src/peers_service.rs) by the test
-# `peers_service::tests::the_interface_file_is_current`:
-# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-p2p --lib peers_service
+# The interface org.velarx.Peers: the peers of a node, changed while the
+# service that keeps them runs.  What discovers the nodes adds their
+# addresses and removes those that are gone.  An added peer is connected
+# to at once and again while the service has fewer peers than it keeps
+# up; none is kept across a restart, so the caller adds them again.  An
+# added peer is subject to what the service refuses to connect to
+# (loopback and link-local addresses, say: the error Refused).  A
+# service at its limit of connections answers the first call of one it
+# refuses with the error Unavailable: ask again later.  A
+# client calls GetInfo on each connection and refuses a `proto` other
+# than its own (1).  Generated from the Rust types
+# (crates/proto/src/peers.rs) by the test
+# `peers::tests::the_interface_file_is_current`:
+# VELARX_WRITE_INTERFACES=1 cargo test -p velarx-proto --lib peers
 # writes it.
-# The socket is p2p-peers.sock, next to the control socket of the service.
 # Who may call: a peer of the same user or root (SO_PEERCRED); any
 # accepted peer may make every call.
 
 interface org.velarx.Peers
 
 # Who serves the interface and what it can do.  The limit `min_peers`
-# is the one of the settings: the connections the node keeps up (what
-# adds the peers of a cluster adds a few times as many, not all).
+# is the number of connections the service keeps up (what adds the
+# peers of a cluster adds a few times as many, not all).
 method GetInfo() -> (
 	name: string,
 	# The version of the package
@@ -34,38 +36,42 @@ method GetInfo() -> (
 	limits: [string]int
 )
 
-# Add the bootstrap peer at `address` (a multiaddress), until it is
-# removed or the service stops: it is dialed at once, and again while
-# the node has fewer than `min_peers` peers.  Adding one that is there
+# Add the peer at `address` (a multiaddress), until it is removed or
+# the service stops: the service connects to it at once, and again
+# while it has fewer peers than it keeps up.  Adding one that is there
 # already does nothing.
 method AddPeer(address: string) -> ()
 
-# Remove the bootstrap peer at `address`, written as AddPeer was given
-# it (with its `/p2p/ID` or without, the same): it is not dialed again,
+# Remove the peer at `address`, written as AddPeer was given it (with
+# the id of the peer or without, the same): it is not connected to again,
 # and a connection to it stays.  Removing one that is not there does
 # nothing.
 method RemovePeer(address: string) -> ()
 
-# The bootstrap peers that were added and not removed since (those of
-# the settings are not told: no call removes them).  What adds the
-# peers and started again asks, to remove those it added before and no
-# longer knows.
+# The peers that were added and not removed since (those of the
+# settings of the service are not told: no call removes them).  What
+# adds the peers and started again asks, to remove those it added
+# before and no longer knows.
 method ListPeers() -> (
-	# The bootstrap peers that were added and not removed since, as
-	# AddPeer was given them, in the order they were added
+	# The peers that were added and not removed since, as AddPeer was
+	# given them, in the order they were added
 	addresses: []string
 )
 
 # Not a multiaddress of an IP address, a TCP port and at most the
-# peer's id (`/ip4/192.0.2.7/tcp/4001`, `.../p2p/ID`)
+# peer's id (`/ip4/192.0.2.7/tcp/4001`, followed by the id of the peer
+# or not)
 error InvalidAddress (reason: string)
 
-# An address the dial filter refuses (loopback, link-local...);
-# `dial_allow` of the settings lets it through
+# An address the service refuses (loopback, link-local...)
 error Refused (reason: string)
 
-# A bootstrap peer of the settings: only the settings remove it
+# A peer of the settings of the service: only the settings remove it
 error Configured (reason: string)
 
-# The node is stopping
+# The service is stopping
 error Failed (reason: string)
+
+# The service is at its limit of connections and refuses this one, as
+# the answer to its first call: the caller asks again later
+error Unavailable (reason: string)
