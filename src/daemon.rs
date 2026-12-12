@@ -1106,6 +1106,25 @@ pub(crate) async fn build_services(
     Ok(state)
 }
 
+/// With SELinux, the directories of the store where the files of the images
+/// are made get the label the containers read them with.  Where that fails
+/// (the policy refuses it, say) a container of the default type may not read
+/// its image: the warning says so, and the next start labels again.
+fn label_image_files(dirs: &[PathBuf]) {
+    use container::selinux;
+    let label = selinux::Contexts::host().image_files_label();
+    for dir in dirs {
+        let labelled =
+            std::fs::create_dir_all(dir).and_then(|()| selinux::label_image_files(dir, &label));
+        if let Err(e) = labelled {
+            tracing::warn!(
+                "{} is not labelled {label}, the containers that SELinux confines may not read their images: {e}",
+                dir.display()
+            );
+        }
+    }
+}
+
 async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> anyhow::Result<Core> {
     let engine = matches!(role, Role::Engine { .. });
     // (the engine service holds a connection for each client, and the
@@ -1190,6 +1209,14 @@ async fn build_core(config: Arc<Config>, config_path: &Path, role: &Role) -> any
     )
     .await?;
     std::fs::create_dir_all(paths.staging())?;
+    if container::selinux::enabled() {
+        let mut dirs = vec![paths.staging()];
+        // (a store of another kind keeps its files in its own process)
+        if config.store_kind() == velarx_config::StoreKind::Composefs {
+            dirs.push(paths.store.join(velarx_fuse::composefs::DIR));
+        }
+        tokio::task::spawn_blocking(move || label_image_files(&dirs)).await?;
+    }
     // (before the services find out what the kernel does: the storage driver
     // asks it whether it mounts an EROFS image from a file)
     velarx_core::services::boot::forget_features_of_a_new_boot(&config.server.state_dir);

@@ -47,7 +47,13 @@ opens `/dev/stderr` again (nginx, httpd) is refused and exits at once.
 `velarx-cri` keeps the label it has: its unit sets `NoNewPrivileges=yes`,
 with which the policy refuses the transition to `container_runtime_t`, so
 that the service would stay in the domain of systemd, which may not connect
-to the socket of the engine.
+to the socket of the engine.  The files of the images need no label from the
+administrator: at its start the engine gives the directories of the store
+where they are made (`staging`, `composefs`) the type the policy has for the
+files the containers only read (`ro_file` of `lxc_contexts`,
+`container_ro_file_t`), and a file keeps the type of the directory it was
+made in.  A relabel of the file system by the policy (`restorecon`) takes it
+away until the engine starts again.
 
 ## Under systemd, with a kubelet
 

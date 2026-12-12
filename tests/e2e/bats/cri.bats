@@ -849,6 +849,21 @@ JSON
     cc rmp "$pod" > /dev/null
 }
 
+@test "the files of the images have the type the containers read" {
+    command -v selinuxenabled > /dev/null && selinuxenabled || skip "SELinux is not enabled"
+    local store=$XDG_DATA_HOME/velarx type d
+    # (the type of the policy for what the containers only read)
+    type=$(sed -n 's/^ro_file *= *"[^:]*:[^:]*:\([^:"]*\).*/\1/p' /etc/selinux/*/contexts/lxc_contexts | head -n 1)
+    type=${type:-container_ro_file_t}
+    cc pull "$IMAGE" > /dev/null
+    check "pull the image" 0 $?
+    for d in staging composefs; do
+        check "the type of $d" "$type" "$(stat -c %C "$store/$d" | cut -d: -f3)"
+    done
+    check "the store has the files of the image" yes "$(find "$store/composefs" -type f | head -n 1 | grep -q . && echo yes)"
+    check "no file of the images has another type" "" "$(find "$store/composefs" -type f ! -context "*:$type:*" | head -n 1)"
+}
+
 @test "a relabeled host mount: a file system below it is relabeled, a bind mount below it is not" {
     command -v selinuxenabled > /dev/null && selinuxenabled || skip "SELinux is not enabled"
     local h=$WORKDIR/rlhost src=$WORKDIR/rlsrc
