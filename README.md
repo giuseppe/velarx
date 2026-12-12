@@ -144,7 +144,7 @@ tier; `make srpm` and `make rpm` build RPM subpackages, see
 ## Configuration
 
 Velarx reads only its own configuration in `/etc/velarx` (system) or
-`~/.config/velarx` (user); it does not read `/etc/containers` or `containers.conf`:
+`~/.config/velarx` (user); it does not read the configuration of other tools:
 
 * `config.toml`: engine, storage, networking, pull/push, API, and external
   sources/drivers (see [config.toml.example](config.toml.example)).

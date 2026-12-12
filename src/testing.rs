@@ -1520,7 +1520,7 @@ mod tests {
     ];
 
     /// The lines that may name them (file, text of the line, why).
-    const MAY_NAME_PODMAN_PLACES: [(&str, &str, &str); 9] = [
+    const MAY_NAME_PODMAN_PLACES: [(&str, &str, &str); 7] = [
         (
             "tests/e2e/bats/podman-apiv2.bats",
             "for f in \"\\${CONTAINERS_CONF:-}\"",
@@ -1550,16 +1550,6 @@ mod tests {
             "tests/e2e/bats/flags.bats",
             "CONTAINERS_STORAGE_CONF=$WORKDIR/storage-typo.conf CONTAINERS_CONF=",
             "the test that velarx reads neither",
-        ),
-        (
-            "README.md",
-            "It never reads `/etc/containers`",
-            "the requirements say so",
-        ),
-        (
-            "README.md",
-            "mv /etc/containers/systemd",
-            "how to move podman's Quadlet files to velarx's directory",
         ),
         (
             "tests/e2e/bats/quadlet.bats",
