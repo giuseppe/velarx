@@ -5482,6 +5482,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "velarx-base",
  "velarx-lazy-policy-core",
  "velarx-limit-core",
  "velarx-nri-core",
