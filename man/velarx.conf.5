@@ -51,6 +51,21 @@ The engine service
 its socket and how long it stays with no client connected
 .RB ( idle_exit ).
 .TP
+.B kube
+What
+.BR velarx\-kube (1)
+reads of its own: the sockets of the services that offer the interface
+.B org.velarx.Peers
+.RB ( peers ),
+which
+.B "velarx\-kube peers"
+gives the nodes of its cluster as peers.  There is no default and no search.
+.B connect_timeout_secs
+(default 5) is how long such a socket has to take a connection, and
+.B answer_timeout_secs
+(default 10) how long its service has to answer the first call on it;
+neither is 0.
+.TP
 .B services
 The limits of each varlink service: the engine, the store, the fetchers
 and the services of external sources
