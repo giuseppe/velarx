@@ -197,7 +197,7 @@ pub fn pkcs8_of(key: &Keypair) -> io::Result<Vec<u8>> {
 }
 
 /// The raw ed25519 key of a SubjectPublicKeyInfo.
-fn raw_key(spki: &[u8]) -> Result<[u8; 32], Error> {
+pub(crate) fn raw_key(spki: &[u8]) -> Result<[u8; 32], Error> {
     if spki.len() != 44 || spki[..12] != ED25519_SPKI {
         return Err(Error::Malformed(
             "the key of the certificate is not an ed25519 key".into(),
@@ -216,7 +216,7 @@ pub fn peer_of(raw: &[u8; 32]) -> Result<PeerId, Error> {
 }
 
 /// One DER element: tag, content, rest.
-fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&tag, b) = b.split_first()?;
     let (&first, b) = b.split_first()?;
     let (len, b) = if first < 0x80 {
@@ -330,14 +330,19 @@ pub fn pem_certificates(text: &str) -> Result<Vec<CertificateDer<'static>>, Erro
 
 /// A certificate in PEM.
 pub fn pem_certificate(der: &[u8]) -> String {
+    pem("CERTIFICATE", der)
+}
+
+/// `der` as a PEM block with the label `label`.
+pub(crate) fn pem(label: &str, der: &[u8]) -> String {
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD.encode(der);
-    let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
+    let mut out = format!("-----BEGIN {label}-----\n");
     for chunk in b64.as_bytes().chunks(64) {
         out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
         out.push('\n');
     }
-    out.push_str("-----END CERTIFICATE-----\n");
+    out.push_str(&format!("-----END {label}-----\n"));
     out
 }
 
