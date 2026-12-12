@@ -39,11 +39,15 @@ The cgroup driver is the engine's (`[engine] cgroup_manager`, shown by
 runtime handlers are the default one and the runtimes of the engine's
 `[runtimes]`, which is what a Kubernetes RuntimeClass names.
 
-On a host with SELinux enforcing, label `velarx` (and `velarx-cri`)
+On a host with SELinux enforcing, label `velarx`
 `container_runtime_exec_t` and `velarx-monitor` `conmon_exec_t`
 (`semanage fcontext -a -t conmon_exec_t /usr/bin/velarx-monitor` and
 `restorecon`).  Otherwise a container that
 opens `/dev/stderr` again (nginx, httpd) is refused and exits at once.
+`velarx-cri` keeps the label it has: its unit sets `NoNewPrivileges=yes`,
+with which the policy refuses the transition to `container_runtime_t`, so
+that the service would stay in the domain of systemd, which may not connect
+to the socket of the engine.
 
 ## Under systemd, with a kubelet
 
