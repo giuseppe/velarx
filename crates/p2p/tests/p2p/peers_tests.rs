@@ -117,3 +117,26 @@ async fn an_address_the_filter_refuses_is_not_added_and_a_peer_of_the_settings_n
     let err = strict.remove_peer(at).await.unwrap_err();
     assert!(matches!(err, P2PError::Configured(_)), "{err}");
 }
+
+/// The peers that were added are listed in the order they came, without
+/// those of the settings, until they are removed.
+#[tokio::test]
+async fn the_added_peers_are_listed_until_they_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_configured, of_settings) = listener().await;
+    let node = node(&key(dir.path(), "swarm.key"), |c| {
+        c.bootstrap_peers = vec![of_settings.to_string()];
+    })
+    .await;
+    let (_first, first) = listener().await;
+    let (_second, second) = listener().await;
+    assert_eq!(node.added_peers().await.unwrap(), Vec::new());
+    node.add_peer(first.clone()).await.unwrap();
+    node.add_peer(second.clone()).await.unwrap();
+    node.add_peer(first.clone()).await.unwrap();
+    node.add_peer(of_settings).await.unwrap();
+    let added = node.added_peers().await.unwrap();
+    assert_eq!(added, [first.clone(), second.clone()]);
+    node.remove_peer(first).await.unwrap();
+    assert_eq!(node.added_peers().await.unwrap(), [second]);
+}

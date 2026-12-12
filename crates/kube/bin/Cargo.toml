@@ -36,6 +36,7 @@ libc.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "time", "sync"] }
 
 [lints]
 workspace = true

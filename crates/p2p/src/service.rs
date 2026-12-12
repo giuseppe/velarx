@@ -654,7 +654,7 @@ pub async fn run_with(
         peers_listener,
         "p2p-peers",
         limits,
-        crate::peers_service::Peers(Arc::clone(&node)),
+        crate::peers_service::Peers(Arc::clone(&node), p2p.min_peers as u64),
     )?;
 
     let svc = Arc::new(Service {

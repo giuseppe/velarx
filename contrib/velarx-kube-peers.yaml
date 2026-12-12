@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# The nodes of a Kubernetes cluster as the bootstrap peers of velarx-p2p:
+# `velarx-kube peers` on each node (velarx-kube(1)).  Each pod watches the pods
+# of this DaemonSet and gives the service of its node (org.velarx.Peers, on
+# p2p-peers.sock) the addresses of a few of the other nodes, twice its
+# `min_peers`; a node that joins the cluster joins the swarm, and one that
+# leaves is not dialed again.  The peers added to the service while it runs
+# are the command's (it removes one it did not choose); those of
+# `bootstrap_peers` in the settings stay.  This tells the nodes where the
+# others are, nothing else: a node is a member of the swarm by its swarm key
+# or its certificate, which this does not give it.
+#
+# Before it is applied:
+#   * velarx-p2p runs on each node (velarx-p2p.service), on the same port,
+#     with the address of the node in `listen_addresses`, the one the
+#     kubelet reports as the InternalIP of the node;
+#   * IMAGE below is an image with the binary velarx-kube (a base image of
+#     the distribution of the nodes with the package, or the binary, in it);
+#   * --port is the TCP port of `listen_addresses`, when it is not 4001, and
+#     the path of the host volume the directory of p2p-peers.sock, when the
+#     socket of the service is not at its default place.
+#
+# The pod runs as root in the user namespace of the host, with no capability:
+# the service takes the calls of its own user and of root.  Its SELinux type
+# is spc_t: a container of the default type is refused the socket.  It needs
+# no host network: it calls the API server and that socket, nothing else,
+# and confines itself to them (Landlock, seccomp).  It has no probe: it runs
+# only while it holds a connection to the service of its node, and fails, for
+# the kubelet to start it again, when the service ends that connection.  An
+# API server that fails does not end it: the server is asked again after a
+# wait, and the pod stays ready.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: velarx
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: velarx-kube-peers
+  namespace: velarx
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: velarx-kube-peers
+  namespace: velarx
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: velarx-kube-peers
+  namespace: velarx
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: velarx-kube-peers
+subjects:
+  - kind: ServiceAccount
+    name: velarx-kube-peers
+    namespace: velarx
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: velarx-kube-peers
+  namespace: velarx
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: velarx-kube-peers
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: velarx-kube-peers
+    spec:
+      serviceAccountName: velarx-kube-peers
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: peers
+          image: IMAGE
+          command: ["velarx-kube", "peers"]
+          args:
+            - --selector=app.kubernetes.io/name=velarx-kube-peers
+            - --address=$(HOST_IP)
+            - --port=4001
+            - --socket=/run/velarx/services/p2p-peers.sock
+          env:
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          securityContext:
+            runAsUser: 0
+            # (with SELinux enforcing a container of the default type may not
+            # connect to a socket of the host)
+            seLinuxOptions:
+              type: spc_t
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          volumeMounts:
+            - name: services
+              mountPath: /run/velarx/services
+              readOnly: true
+      volumes:
+        - name: services
+          hostPath:
+            path: /run/velarx/services
+            type: Directory

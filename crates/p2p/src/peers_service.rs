@@ -19,9 +19,20 @@ use zlink::introspect;
 /// The version of the protocol of `org.velarx.Peers`.
 const PROTO: u32 = 1;
 
+/// The limit of GetInfo that is `min_peers` of the settings.
+const MIN_PEERS: &str = "min_peers";
+
 /// What a call that returns nothing answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
 struct Ack {}
+
+/// What ListPeers answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, introspect::Type)]
+struct Listed {
+    /// The bootstrap peers that were added and not removed since, as
+    /// AddPeer was given them, in the order they were added
+    addresses: Vec<String>,
+}
 
 /// Why a call of `org.velarx.Peers` failed.
 #[derive(Debug, Clone, PartialEq, zlink::ReplyError, introspect::ReplyError)]
@@ -74,9 +85,10 @@ fn description() -> String {
     text.strip_suffix('\n').unwrap_or(text).to_string()
 }
 
-/// The calls of `org.velarx.Peers`.
+/// The calls of `org.velarx.Peers`, and the `min_peers` of the settings (the
+/// connections the node keeps up), which GetInfo tells as a limit.
 #[derive(Clone)]
-pub(crate) struct Peers(pub(crate) Arc<P2PNode>);
+pub(crate) struct Peers(pub(crate) Arc<P2PNode>, pub(crate) u64);
 
 #[zlink::service(
     interface = "org.velarx.Peers",
@@ -87,12 +99,15 @@ pub(crate) struct Peers(pub(crate) Arc<P2PNode>);
     url = env!("CARGO_PKG_REPOSITORY")
 )]
 impl Peers {
-    /// Who serves the interface and what it can do.
+    /// Who serves the interface and what it can do.  The limit `min_peers`
+    /// is the one of the settings: the connections the node keeps up (what
+    /// adds the peers of a cluster adds a few times as many, not all).
     async fn get_info(&self) -> Info {
         Info {
             name: "p2p".into(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             proto: PROTO,
+            limits: [(MIN_PEERS.to_string(), self.1)].into(),
             ..Info::default()
         }
     }
@@ -115,6 +130,17 @@ impl Peers {
         let address = self::address(&address)?;
         self.0.remove_peer(address).await.map_err(failed)?;
         Ok(Ack {})
+    }
+
+    /// The bootstrap peers that were added and not removed since (those of
+    /// the settings are not told: no call removes them).  What adds the
+    /// peers and started again asks, to remove those it added before and no
+    /// longer knows.
+    async fn list_peers(&self) -> Result<Listed, PeersError> {
+        let addresses = self.0.added_peers().await.map_err(failed)?;
+        Ok(Listed {
+            addresses: addresses.iter().map(ToString::to_string).collect(),
+        })
     }
 }
 
@@ -154,7 +180,7 @@ mod tests {
     fn the_interface_file_is_current() {
         let text = definition();
         velarx_base::testing::assert_interface_file("interfaces/org.velarx.Peers.varlink", &text);
-        for method in ["GetInfo", "AddPeer", "RemovePeer"] {
+        for method in ["GetInfo", "AddPeer", "RemovePeer", "ListPeers"] {
             assert!(text.contains(&format!("method {method}(")), "{method}");
         }
     }

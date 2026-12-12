@@ -201,6 +201,67 @@ fn text(pem: Vec<u8>) -> String {
     String::from_utf8_lossy(&pem).into_owned()
 }
 
+/// The API server of a cluster, and what the requests to it trust and who
+/// they are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Server {
+    /// Its URL, without a `/` at the end
+    pub url: String,
+    /// Its port: the one TCP port the process may connect to
+    pub port: u16,
+    /// Its certificate is not checked
+    pub insecure: bool,
+    pub secrets: Secrets,
+}
+
+/// The API server of the kubeconfig file `kubeconfig`, with what the
+/// kubeconfig and the files it names say to trust and who to be;
+/// `ca_cert_file` is a CA file over the kubeconfig's, or `insecure`.
+pub fn server(kubeconfig: &str, ca_cert_file: &str) -> Result<Server, String> {
+    let cluster = parse_kubeconfig(&String::from_utf8_lossy(&read(kubeconfig)?))?;
+    let server = url::Url::parse(&cluster.server)
+        .map_err(|e| format!("kubeconfig: the server {:?}: {e}", cluster.server))?;
+    if !matches!(server.scheme(), "https" | "http") || server.host_str().is_none() {
+        return Err(format!(
+            "kubeconfig: the server {:?} is not an http(s) URL",
+            cluster.server
+        ));
+    }
+    let port = server
+        .port_or_known_default()
+        .ok_or_else(|| format!("kubeconfig: the server {:?} has no port", cluster.server))?;
+    let insecure = ca_cert_file.eq_ignore_ascii_case("insecure");
+    let ca = match (insecure, ca_cert_file, &cluster.ca_file, &cluster.ca_data) {
+        (true, ..) => None,
+        (_, "", Some(f), _) => Some(read(f)?),
+        (_, "", None, Some(d)) => Some(d.clone()),
+        (_, "", None, None) => None,
+        (_, f, _, _) => Some(read(f)?),
+    };
+    let identity = match (
+        &cluster.cert_file,
+        &cluster.key_file,
+        &cluster.cert_data,
+        &cluster.key_data,
+    ) {
+        (Some(c), Some(k), _, _) => Some((read(c)?, read(k)?)),
+        (_, _, Some(c), Some(k)) => Some((c.clone(), k.clone())),
+        _ => None,
+    };
+    let (cert, key) = identity.map_or((None, None), |(c, k)| (Some(text(c)), Some(text(k))));
+    Ok(Server {
+        url: cluster.server,
+        port,
+        insecure,
+        secrets: Secrets {
+            ca: ca.map(text),
+            cert,
+            key,
+            token: cluster.token,
+        },
+    })
+}
+
 /// What `kube apply` sends, read and checked here: the documents of
 /// `body` and where each goes, the port of the API server, and what to
 /// trust and who to be, from the kubeconfig and the files it names (the
@@ -220,66 +281,28 @@ pub fn prepare(body: &str, opts: &ApplyOptions) -> Result<Request, String> {
     if kubeconfig.is_empty() {
         return Err("no kubeconfig: name one (--kubeconfig, KUBECONFIG)".into());
     }
-    let cluster = parse_kubeconfig(&String::from_utf8_lossy(&read(&kubeconfig)?))?;
-    let server = url::Url::parse(&cluster.server)
-        .map_err(|e| format!("kubeconfig: the server {:?}: {e}", cluster.server))?;
-    if !matches!(server.scheme(), "https" | "http") || server.host_str().is_none() {
-        return Err(format!(
-            "kubeconfig: the server {:?} is not an http(s) URL",
-            cluster.server
-        ));
-    }
-    let port = server
-        .port_or_known_default()
-        .ok_or_else(|| format!("kubeconfig: the server {:?} has no port", cluster.server))?;
+    let server = server(&kubeconfig, &opts.ca_cert_file)?;
     // every endpoint before the first request: an unknown kind sends nothing
     let documents = docs
         .into_iter()
         .map(|(kind, body)| {
             Ok(Document {
-                url: endpoint(&cluster.server, namespace, &kind)?,
+                url: endpoint(&server.url, namespace, &kind)?,
                 body,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let insecure = opts.ca_cert_file.eq_ignore_ascii_case("insecure");
-    let ca = match (
-        insecure,
-        opts.ca_cert_file.as_str(),
-        &cluster.ca_file,
-        &cluster.ca_data,
-    ) {
-        (true, ..) => None,
-        (_, "", Some(f), _) => Some(read(f)?),
-        (_, "", None, Some(d)) => Some(d.clone()),
-        (_, "", None, None) => None,
-        (_, f, _, _) => Some(read(f)?),
-    };
-    let identity = match (
-        &cluster.cert_file,
-        &cluster.key_file,
-        &cluster.cert_data,
-        &cluster.key_data,
-    ) {
-        (Some(c), Some(k), _, _) => Some((read(c)?, read(k)?)),
-        (_, _, Some(c), Some(k)) => Some((c.clone(), k.clone())),
-        _ => None,
-    };
-    let (cert, key) = identity.map_or((None, None), |(c, k)| (Some(text(c)), Some(text(k))));
     Ok(Request {
         documents,
-        port,
-        insecure,
-        secrets: Secrets {
-            ca: ca.map(text),
-            cert,
-            key,
-            token: cluster.token,
-        },
+        port: server.port,
+        insecure: server.insecure,
+        secrets: server.secrets,
     })
 }
 
-fn client(insecure: bool, secrets: &Secrets) -> Result<reqwest::Client, String> {
+/// The client of the requests to an API server.  No proxy and no redirect:
+/// the process connects to the server alone.
+pub(crate) fn client(insecure: bool, secrets: &Secrets) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
@@ -288,9 +311,18 @@ fn client(insecure: bool, secrets: &Secrets) -> Result<reqwest::Client, String> 
     if insecure {
         builder = builder.danger_accept_invalid_certs(true);
     } else if let Some(pem) = &secrets.ca {
-        let cert =
-            reqwest::Certificate::from_pem(pem.as_bytes()).map_err(|e| format!("the CA: {e}"))?;
-        builder = builder.add_root_certificate(cert);
+        // (the CA file of a pod's service account holds every authority of
+        // the cluster)
+        let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
+            .map_err(|e| format!("the CA: {e}"))?;
+        // (with none the server would be checked against the authorities
+        // of the system)
+        if certs.is_empty() {
+            return Err("the CA: no certificate in it".into());
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     if let (Some(cert), Some(key)) = (&secrets.cert, &secrets.key) {
         let id = reqwest::Identity::from_pkcs8_pem(cert.as_bytes(), key.as_bytes())
@@ -302,7 +334,7 @@ fn client(insecure: bool, secrets: &Secrets) -> Result<reqwest::Client, String> 
 
 /// The error for a refused request: the status and what the server said,
 /// at most `MAX_ERROR_BODY` bytes of it.
-async fn refusal(mut res: reqwest::Response, url: &str) -> String {
+pub(crate) async fn refusal(mut res: reqwest::Response, url: &str) -> String {
     let status = res.status().as_u16();
     let mut body = Vec::new();
     while body.len() < MAX_ERROR_BODY {
@@ -357,6 +389,20 @@ mod tests {
         assert_eq!(c.token.as_deref(), Some("t0k"));
         assert_eq!(c.cert_file.as_deref(), Some("/c.pem"));
         assert!(parse_kubeconfig("apiVersion: v1\n").is_err());
+    }
+
+    #[test]
+    fn a_ca_with_no_certificate_is_refused() {
+        for ca in ["", "not a certificate"] {
+            let secrets = Secrets {
+                ca: Some(ca.into()),
+                ..Default::default()
+            };
+            let refused = client(false, &secrets).unwrap_err();
+            assert!(refused.starts_with("the CA: "), "{refused}");
+            // (nobody checks the server: no CA is read)
+            assert!(client(true, &secrets).is_ok());
+        }
     }
 
     #[test]

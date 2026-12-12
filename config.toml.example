@@ -830,7 +830,9 @@ listen_addresses = ["/ip4/127.0.0.1/tcp/4001"]
 # Bootstrap peer addresses: "/ip4/192.0.2.7/tcp/4001", or with the peer id
 # (".../p2p/12D3KooW...") to take only that node at the address.  More are
 # added while the service runs, and removed, with `org.velarx.Peers` on
-# p2p-peers.sock (AddPeer, RemovePeer: what discovers the nodes of a cluster);
+# p2p-peers.sock (AddPeer, RemovePeer, ListPeers: what discovers the nodes of a
+# cluster; `velarx-kube peers` does for a Kubernetes cluster, in the DaemonSet
+# of contrib/velarx-kube-peers.yaml, with twice `min_peers` of the nodes);
 # they are dialed again like these, and forgotten when the service stops
 bootstrap_peers = []
 # The connections the node keeps up.  With fewer the bootstrap peers are dialed

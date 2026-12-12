@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `velarx-kube play|down|generate|apply`: Kubernetes YAML as pods and
+//! `velarx-kube play|down|generate|apply|peers`: Kubernetes YAML as pods and
 //! containers and back, a frontend of the engine service.
 //!
 //! The command reads what it needs (the YAML, the kubeconfig, the
@@ -7,6 +7,8 @@
 //! what to do (`velarx_kube::commands::prepare`), confines itself
 //! (`confine.rs`) and does it, all of it through the typed interface of the
 //! engine, and, for `apply`, the requests to the API server of a cluster.
+//! `peers` uses no engine: it gives the service of the peers of the node
+//! the nodes of a cluster (`velarx_kube::peers`).
 
 mod cli;
 mod confine;
@@ -19,7 +21,11 @@ use confine::Needs;
 use std::path::{Path, PathBuf};
 use velarx_kube::commands::{self, Access, PlayArgs};
 use velarx_kube::engine::Engine;
-use velarx_kube::{apply, describe, generate, play, yaml};
+use velarx_kube::{apply, describe, generate, peers, play, yaml};
+
+/// Where a pod finds its service account: the token, the authorities of the
+/// cluster and its namespace.
+const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 
 fn main() -> std::process::ExitCode {
     let startup = velarx_sys::fd::Startup::take().expect("main is the first to take it");
@@ -34,12 +40,19 @@ fn main() -> std::process::ExitCode {
         return std::process::ExitCode::SUCCESS;
     }
     let Some(command) = cli.command.clone() else {
-        eprintln!("velarx-kube: a command is needed (play, down, generate, apply); --help says");
+        eprintln!(
+            "velarx-kube: a command is needed (play, down, generate, apply, peers); --help says"
+        );
         return std::process::ExitCode::from(2);
     };
-    // The connections to the engine come through a process forked now (one
-    // thread): the confined process looks up no socket by name.
-    let socket = match engine_socket(&cli) {
+    // The connections to the engine (for `peers`, to the service of the
+    // peers) come through a process forked now (one thread): the confined
+    // process looks up no socket by name.
+    let socket = match &command {
+        Command::Peers { socket, .. } => std::path::absolute(socket).map_err(Into::into),
+        _ => engine_socket(&cli),
+    };
+    let socket = match socket {
         Ok(s) => s,
         Err(e) => {
             eprintln!("Error: {e:#}");
@@ -77,7 +90,7 @@ fn main() -> std::process::ExitCode {
 
 /// The socket of the engine service.
 fn engine_socket(cli: &Cli) -> anyhow::Result<PathBuf> {
-    velarx_kube::engine::socket(cli.engine_socket.as_deref(), &cli.config)
+    velarx_kube::engine::socket(cli.engine_socket.as_deref(), &cli.config())
         .map_err(|e| anyhow::anyhow!(e))
 }
 
@@ -100,7 +113,7 @@ async fn keep_engine(
         )?;
     let command = || {
         let mut cmd = std::process::Command::new(&exe);
-        cmd.arg("--config").arg(&cli.config);
+        cmd.arg("--config").arg(cli.config());
         cmd.args(["varlink", "--listen-fd", "3", "--time", "0"]);
         cmd
     };
@@ -206,6 +219,51 @@ async fn run(
         let results = confine::probes(&needs, &outside, &dial);
         println!("{}", serde_json::to_string(&results)?);
         return Ok(0);
+    }
+    if let Command::Peers {
+        kubeconfig,
+        ns,
+        selector,
+        address,
+        port,
+        socket: _,
+    } = &command
+    {
+        let cluster = match kubeconfig {
+            Some(k) => peers::Cluster::of_kubeconfig(&k.to_string_lossy(), ns.as_deref()),
+            None => peers::Cluster::of_pod(
+                Path::new(SERVICE_ACCOUNT),
+                &std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default(),
+                &std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_default(),
+                ns.as_deref(),
+            ),
+        }
+        .map_err(|e| anyhow::anyhow!(e))?;
+        let needs = Needs {
+            api_port: Some(cluster.server.port),
+            // (the token of the pod, which the kubelet replaces)
+            read: cluster
+                .token_file
+                .iter()
+                .filter_map(|t| t.parent())
+                .map(Path::to_path_buf)
+                .collect(),
+        };
+        let options = peers::Options {
+            selector: selector.clone(),
+            own: *address,
+            port: *port,
+        };
+        let mut signals = Signals::new()?;
+        confine::enter(&needs)?;
+        // (the service keeps the peers it was given: the next start of the
+        // command finds them)
+        return tokio::select! {
+            failed = peers::run(cluster, &dial, &options) => match failed {
+                Err(e) => Err(anyhow::anyhow!(e)),
+            },
+            () = signals.stop() => Ok(0),
+        };
     }
     let socket = engine_socket(cli)?;
     let _kept = keep_engine(cli, &socket).await?;
@@ -469,7 +527,7 @@ async fn run(
                 _ => std::io::stdout().write_all(yaml.as_bytes())?,
             }
         }
-        Command::SelfTest { .. } => unreachable!("handled above"),
+        Command::SelfTest { .. } | Command::Peers { .. } => unreachable!("handled above"),
     }
     Ok(0)
 }

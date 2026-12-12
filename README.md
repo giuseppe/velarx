@@ -143,7 +143,7 @@ only when `protoc` is installed):
 | `velarx-dir` | the confined helper for directory content sources and path or archive pulls and pushes, started by the engine |
 | `velarx-api` | the REST API as a frontend of the engine |
 | `velarx-p2p` | the peer-to-peer service |
-| `velarx-kube` | `play`, `down`, `generate` and `apply` of Kubernetes YAML |
+| `velarx-kube` | `play`, `down`, `generate` and `apply` of Kubernetes YAML; `peers`, the nodes of a cluster as the peers of `velarx-p2p` |
 | `velarx-quadlet` | the Quadlet generator, and `list`, `print`, `rm` and `install` of the Quadlet files |
 | `velarx-cri` | the Kubernetes CRI server |
 

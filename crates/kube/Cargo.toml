@@ -24,6 +24,8 @@ velarx-base = { path = "../base" }
 velarx-config = { path = "../config" }
 velarx-proto = { path = "../proto" }
 velarx-registry = { path = "../registry", default-features = false }
+velarx-sys = { path = "../sys" }
+serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
 base64.workspace = true
@@ -31,7 +33,7 @@ url.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 tar.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "io-util", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros"] }
 zlink = { workspace = true, features = ["tokio", "proxy", "tracing"] }
 # the requests to the API server of a cluster
 reqwest.workspace = true
@@ -43,7 +45,7 @@ yaml-rust2.workspace = true
 velarx-base = { path = "../base", features = ["fuzz-testing"] }
 rand.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "net", "io-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "sync"] }
 
 [lints]
 workspace = true
