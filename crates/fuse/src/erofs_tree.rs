@@ -734,9 +734,11 @@ impl Tree for Layers {
                 (layer_dir(n - 1) == name).then(|| Self::ino(n - 1, layer.root()))
             }
             DATA => {
+                // (the one name of the directory: `from_str_radix` reads
+                // `+f` and `0F` too)
                 let b = u8::from_str_radix(name, 16)
                     .ok()
-                    .filter(|_| name.len() == 2)?;
+                    .filter(|b| format!("{b:02x}") == name)?;
                 self.has_data_files(b)
                     .then_some(DATA_DIR_BASE + u64::from(b))
             }
@@ -1057,6 +1059,17 @@ mod tests {
                 .unwrap();
             assert_eq!(names, expected, "from {skip}");
         }
+    }
+
+    /// A directory of the data-only layer has one name, two hexadecimal
+    /// digits: a number with a sign is not a second one.
+    #[test]
+    fn a_directory_of_the_data_layer_has_one_name() {
+        let (_, index) = mapped(&[file("f", 0x0f, 5)]);
+        let tree = Layers::new(Vec::new(), Some(vec![index]), false, Stubs::Every);
+        assert!(tree.lookup(DATA, "0f").is_some());
+        assert_eq!(tree.lookup(DATA, "+f"), None);
+        assert_eq!(tree.lookup(DATA, "0F"), None);
     }
 
     /// A stub names the file of its redirect only when its metacopy states
