@@ -231,7 +231,7 @@ impl Database {
                     // (a row that names no object is a store of another
                     // velarx: its files are not taken for orphans)
                     let Some(o) = Object::new(&d, checked) else {
-                        return Err(tokio_rusqlite::Error::Other(
+                        return Err(velarx_types::SqlError::Other(
                             format!(
                                 "the store records the file `{d}`, which is no fs-verity digest of an object \
                                  (fsverity-sha256-12:HEX or fsverity-sha512-12:HEX): a store of another velarx \

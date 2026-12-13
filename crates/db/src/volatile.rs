@@ -90,8 +90,8 @@ pub fn durable_writes() -> bool {
 pub fn run<R>(
     conn: &mut Sqlite,
     volatile: bool,
-    f: impl FnOnce(&mut Sqlite) -> tokio_rusqlite::Result<R>,
-) -> tokio_rusqlite::Result<R> {
+    f: impl FnOnce(&mut Sqlite) -> velarx_types::SqlResult<R>,
+) -> velarx_types::SqlResult<R> {
     if !volatile || IN_SCOPE.with(Cell::get) {
         return f(conn);
     }
@@ -318,7 +318,7 @@ pub fn open(path: &Path) -> DbResult<Connection> {
     // (a store that is not there is made by the engine's code, with the
     // syncs of the engine's connection)
     schema::init(&mut conn)
-        .map_err(|e| DbError::Sqlite(tokio_rusqlite::Error::Other(Box::new(e))))?;
+        .map_err(|e| DbError::Sqlite(velarx_types::SqlError::Other(Box::new(e))))?;
     conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
         .map_err(sqlite)?;
     Ok(Connection(Some(conn)))
@@ -405,7 +405,7 @@ mod tests {
         })
         .unwrap();
         // (a failure is given back as it is)
-        let failed: tokio_rusqlite::Result<()> = run(&mut conn, true, |c| {
+        let failed: velarx_types::SqlResult<()> = run(&mut conn, true, |c| {
             c.execute("INSERT INTO nowhere VALUES (1)", [])?;
             Ok(())
         });

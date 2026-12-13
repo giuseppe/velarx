@@ -11,6 +11,8 @@ pub mod reference;
 pub mod transport;
 
 pub use db::{DbError, DbResult};
+#[cfg(feature = "sqlite")]
+pub use db::{SqlError, SqlResult};
 pub use error::{
     not_lazy_text, printable, HttpError, ImageError, ImageResult, NotLazyLayer, TlsError,
 };

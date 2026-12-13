@@ -68,7 +68,7 @@ impl Database {
                         .query_map([], |row| row.get::<_, String>(0))?
                         .collect::<Result<Vec<_>, _>>()?;
                     if used.iter().any(|u| taken(level, u)) {
-                        return Err(tokio_rusqlite::Error::Other(Box::new(LevelTaken(
+                        return Err(velarx_types::SqlError::Other(Box::new(LevelTaken(
                             level.clone(),
                         ))));
                     }
@@ -79,7 +79,7 @@ impl Database {
                             .prepare_cached("SELECT 1 FROM images WHERE id = ?1")?
                             .exists([image])?
                         {
-                            return Err(tokio_rusqlite::Error::Other(Box::new(MissingImage(
+                            return Err(velarx_types::SqlError::Other(Box::new(MissingImage(
                                 image.clone(),
                             ))));
                         }
@@ -128,7 +128,7 @@ impl Database {
             .call(move |conn| get_container(conn, &owned))
             .await
             .map_err(|e| match e {
-                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
                     DbError::NotFound(format!("container {}", id))
                 }
                 _ => DbError::Sqlite(e),
@@ -360,7 +360,7 @@ const GET_CONTAINER: &str =
 pub fn get_container(
     conn: &mut rusqlite::Connection,
     owned: &str,
-) -> Result<ContainerRecord, tokio_rusqlite::Error> {
+) -> Result<ContainerRecord, velarx_types::SqlError> {
     let mut stmt = conn.prepare(GET_CONTAINER)?;
     let name = owned.strip_prefix('/').unwrap_or(owned);
     let container = stmt.query_row([owned, name], ContainerRecord::from_row)?;
@@ -371,7 +371,7 @@ pub fn get_container(
 pub fn list_containers(
     conn: &mut rusqlite::Connection,
     all: bool,
-) -> Result<Vec<ContainerRecord>, tokio_rusqlite::Error> {
+) -> Result<Vec<ContainerRecord>, velarx_types::SqlError> {
     let sql = if all {
         "SELECT id, name, image_id, config, state, pid, created_at, started_at, finished_at, exit_code
              FROM containers ORDER BY created_at DESC"
@@ -390,7 +390,7 @@ pub fn list_containers(
 pub fn containers_using_image(
     conn: &mut rusqlite::Connection,
     image_id: &str,
-) -> Result<Vec<String>, tokio_rusqlite::Error> {
+) -> Result<Vec<String>, velarx_types::SqlError> {
     // Those of the image, and those that mount a directory of it.
     let mut stmt = conn.prepare(
         "SELECT id FROM containers WHERE image_id = ?1
@@ -409,7 +409,7 @@ pub fn containers_using_image(
 pub fn image_in_use(
     conn: &rusqlite::Connection,
     image_id: &str,
-) -> Result<bool, tokio_rusqlite::Error> {
+) -> Result<bool, velarx_types::SqlError> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM containers WHERE image_id = ?1)
@@ -428,7 +428,7 @@ pub fn update_container_state(
     started_at: Option<String>,
     finished_at: Option<String>,
     exit_code: Option<i32>,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let volatile = volatile::container(conn, id);
     volatile::run(conn, volatile, |conn| {
         update_container_state_in(conn, id, state, pid, started_at, finished_at, exit_code)
@@ -443,7 +443,7 @@ fn update_container_state_in(
     started_at: Option<String>,
     finished_at: Option<String>,
     exit_code: Option<i32>,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     conn.execute(
         "UPDATE containers SET state = ?2, pid = ?3, started_at = COALESCE(?4, started_at),
              finished_at = COALESCE(?5, finished_at), exit_code = COALESCE(?6, exit_code)
@@ -460,7 +460,7 @@ pub fn record_container_restarting(
     finished_at: &str,
     exit_code: i32,
     announce: Announce,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let volatile = volatile::container(conn, id);
     volatile::run(conn, volatile, |conn| {
         record_container_restarting_in(conn, id, finished_at, exit_code, announce)
@@ -473,7 +473,7 @@ fn record_container_restarting_in(
     finished_at: &str,
     exit_code: i32,
     announce: Announce,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE containers SET state = 'stopped', pid = NULL, finished_at = ?2,
@@ -489,7 +489,7 @@ fn record_container_restarting_in(
 pub fn delete_container(
     conn: &mut rusqlite::Connection,
     owned: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let volatile = volatile::container(conn, owned);
     volatile::run(conn, volatile, |conn| delete_container_in(conn, owned))
 }
@@ -497,7 +497,7 @@ pub fn delete_container(
 fn delete_container_in(
     conn: &mut rusqlite::Connection,
     owned: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let tx = crate::write_tx(conn)?;
     delete_container_rows(&tx, owned)?;
     tx.commit()?;
@@ -507,7 +507,7 @@ fn delete_container_in(
 fn delete_container_rows(
     conn: &rusqlite::Connection,
     owned: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     conn.execute(
         "DELETE FROM container_deps WHERE container_id IN
                  (SELECT id FROM containers WHERE id = ?1 OR name = ?1)",
@@ -532,7 +532,7 @@ pub fn delete_container_then<R>(
     conn: &mut rusqlite::Connection,
     owned: &str,
     then: impl FnOnce(&mut rusqlite::Connection) -> R,
-) -> Result<R, tokio_rusqlite::Error> {
+) -> Result<R, velarx_types::SqlError> {
     // (the rows of the container are as volatile as the container; what
     // `then` changes is not: a scope covers the rows only)
     let volatile = volatile::container(conn, owned);
@@ -562,7 +562,7 @@ pub fn container_dependents(
     conn: &mut rusqlite::Connection,
     id: &str,
     name: &str,
-) -> Result<Vec<String>, tokio_rusqlite::Error> {
+) -> Result<Vec<String>, velarx_types::SqlError> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT container_id FROM container_deps
              WHERE container_id != ?1
@@ -579,7 +579,7 @@ pub fn container_dependents(
 /// The SQL of [`Database::removals_pending`].
 pub fn removals_pending(
     conn: &mut rusqlite::Connection,
-) -> Result<Vec<String>, tokio_rusqlite::Error> {
+) -> Result<Vec<String>, velarx_types::SqlError> {
     let mut stmt = conn.prepare_cached("SELECT id FROM containers WHERE removing = 1")?;
     let ids = stmt
         .query_map([], |row| row.get(0))?
@@ -591,7 +591,7 @@ pub fn removals_pending(
 pub fn removal_pending(
     conn: &mut rusqlite::Connection,
     id: &str,
-) -> Result<bool, tokio_rusqlite::Error> {
+) -> Result<bool, velarx_types::SqlError> {
     Ok(conn
         .prepare_cached("SELECT removing FROM containers WHERE id = ?1")?
         .query_row([id], |row| row.get::<_, bool>(0))
@@ -604,7 +604,7 @@ pub fn removal_pending(
 pub fn clear_removal(
     conn: &mut rusqlite::Connection,
     id: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     conn.prepare_cached("UPDATE containers SET removing = 0 WHERE id = ?1 AND removing = 1")?
         .execute([id])?;
     Ok(())
@@ -619,7 +619,7 @@ pub fn record_container_exit_announcing(
     started_at: Option<&str>,
     removal: bool,
     announce: Announce,
-) -> Result<bool, tokio_rusqlite::Error> {
+) -> Result<bool, velarx_types::SqlError> {
     let volatile = volatile::container(conn, id);
     volatile::run(conn, volatile, |conn| {
         record_container_exit_announcing_in(
@@ -642,7 +642,7 @@ fn record_container_exit_announcing_in(
     started_at: Option<&str>,
     removal: bool,
     announce: Announce,
-) -> Result<bool, tokio_rusqlite::Error> {
+) -> Result<bool, velarx_types::SqlError> {
     let time = |s: &str| {
         chrono::DateTime::parse_from_rfc3339(s)
             .ok()

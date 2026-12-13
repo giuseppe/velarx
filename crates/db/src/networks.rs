@@ -101,7 +101,7 @@ impl Database {
             .call(move |conn| get_network(conn, &owned))
             .await
             .map_err(|e| match e {
-                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
                     DbError::NotFound(format!("network {}", id))
                 }
                 _ => DbError::Sqlite(e),
@@ -160,7 +160,7 @@ fn insert_network_in(conn: &rusqlite::Connection, network: &NetworkRecord) -> ru
 pub fn get_network(
     conn: &mut rusqlite::Connection,
     owned: &str,
-) -> Result<NetworkRecord, tokio_rusqlite::Error> {
+) -> Result<NetworkRecord, velarx_types::SqlError> {
     let mut stmt = conn.prepare(
         "SELECT id, name, driver, subnet, gateway, options, created_at, subnet6, gateway6
              FROM networks WHERE id = ?1 OR name = ?1",

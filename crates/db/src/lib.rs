@@ -66,7 +66,7 @@ use wal::apply_pragmas;
 
 /// A failure of the database that only has a message.
 fn other(msg: String) -> DbError {
-    DbError::Sqlite(tokio_rusqlite::Error::Other(msg.into()))
+    DbError::Sqlite(velarx_types::SqlError::Other(msg.into()))
 }
 
 fn io_error(path: &Path, e: std::io::Error) -> DbError {
@@ -157,8 +157,8 @@ impl std::fmt::Display for MissingImage {
 
 impl std::error::Error for MissingImage {}
 
-fn already_exists(why: String) -> tokio_rusqlite::Error {
-    tokio_rusqlite::Error::Other(Box::new(AlreadyExists(why)))
+fn already_exists(why: String) -> velarx_types::SqlError {
+    velarx_types::SqlError::Other(Box::new(AlreadyExists(why)))
 }
 
 /// The refusal of a write to a row that is not there.
@@ -173,14 +173,14 @@ impl std::fmt::Display for NoRow {
 
 impl std::error::Error for NoRow {}
 
-fn no_row() -> tokio_rusqlite::Error {
-    tokio_rusqlite::Error::Other(Box::new(NoRow))
+fn no_row() -> velarx_types::SqlError {
+    velarx_types::SqlError::Other(Box::new(NoRow))
 }
 
 /// The error of a call whose closure refused with [`no_row`] (`what` names
 /// what was not there) or [`already_exists`]; any other is of the database.
-fn refusal(e: tokio_rusqlite::Error, what: impl FnOnce() -> String) -> DbError {
-    if let tokio_rusqlite::Error::Other(inner) = &e {
+fn refusal(e: velarx_types::SqlError, what: impl FnOnce() -> String) -> DbError {
+    if let velarx_types::SqlError::Other(inner) = &e {
         if inner.is::<NoRow>() {
             return DbError::NotFound(what());
         }
@@ -195,7 +195,7 @@ fn refusal(e: tokio_rusqlite::Error, what: impl FnOnce() -> String) -> DbError {
         }
     }
     // (the unique index or the key that decides a race of two inserts)
-    if let tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(f, why)) = &e {
+    if let velarx_types::SqlError::Rusqlite(rusqlite::Error::SqliteFailure(f, why)) = &e {
         if matches!(
             f.extended_code,
             rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE | rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY
@@ -225,7 +225,7 @@ mod tests {
             assert!(matches!(e, DbError::NotFound(_)), "{e}");
         }
         let e = refusal(
-            tokio_rusqlite::Error::Other("the file was not found".into()),
+            velarx_types::SqlError::Other("the file was not found".into()),
             || "row".into(),
         );
         assert!(matches!(e, DbError::Sqlite(_)), "{e}");
