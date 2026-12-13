@@ -259,7 +259,7 @@ impl Rules {
 
 /// The dynamic loader an ELF program asks for (its `PT_INTERP`), as a real
 /// path; none for a program that has none or a file that is not ELF.
-fn interpreter(program: BorrowedFd<'_>) -> Option<std::path::PathBuf> {
+pub fn interpreter(program: BorrowedFd<'_>) -> Option<std::path::PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::FileExt;
     let f = crate::fd::reopen_read_only(&program).ok()?;

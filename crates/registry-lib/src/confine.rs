@@ -6,6 +6,7 @@
 //! `velarx_sandbox::fetch`, which the directory fetcher (`velarx-dir`) uses
 //! as well.
 
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use velarx_content::list::RegistrySettings;
 use velarx_sandbox::fetch::{runtime_files, Reach, LOADERS};
@@ -28,9 +29,9 @@ const REGISTRY_FILES: [&str; 4] = [
 
 /// What the process that starts the workers needs: what a worker reads
 /// (the runtime's files, the certificates a variable names) and the worker
-/// and the loader it executes.  Not the configuration of the registries,
-/// the auth files or the certificates of the hosts: the front reads those and
-/// hands a worker what it needs.
+/// and the loader it executes, the one its `PT_INTERP` names too.  Not the
+/// configuration of the registries, the auth files or the certificates of
+/// the hosts: the front reads those and hands a worker what it needs.
 pub fn spawner_reach(worker: &Path) -> Reach {
     let mut read = runtime_files();
     // (`/proc/self` of a worker is not this process' directory of /proc: all
@@ -38,10 +39,16 @@ pub fn spawner_reach(worker: &Path) -> Reach {
     // processes' memory and environment are not, Landlock refuses the access
     // to a process outside the domain)
     read.push("/proc".into());
+    read.push("/nix/store".into());
     for var in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
         read.extend(env_path(var));
     }
     let mut execute: Vec<PathBuf> = vec![worker.to_path_buf()];
+    execute.extend(
+        std::fs::File::open(worker)
+            .ok()
+            .and_then(|f| velarx_sys::ruleset::interpreter(f.as_fd())),
+    );
     execute.extend(LOADERS.iter().map(PathBuf::from));
     Reach {
         read,

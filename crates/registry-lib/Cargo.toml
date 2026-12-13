@@ -19,7 +19,7 @@ doctest = false
 velarx-content = { path = "../content" }
 velarx-proto = { path = "../proto", features = ["service"] }
 velarx-sandbox = { path = "../sandbox" }
-velarx-sys = { path = "../sys", features = ["tokio", "seccompiler"] }
+velarx-sys = { path = "../sys", features = ["tokio", "seccompiler", "landlock"] }
 velarx-base = { path = "../base" }
 velarx-types = { path = "../types" }
 velarx-toc-core = { path = "../toc-core" }
