@@ -856,8 +856,10 @@ pub const ENV_STORAGE_DRIVER: &str = "VELARX_STORAGE_DRIVER";
 pub const ENV_STORAGE_OPTS: &str = "VELARX_STORAGE_OPTS";
 
 /// podman's `--runtime`: a path, or a name looked up in PATH and where
-/// runtimes are installed; podman's words when there is none.
+/// runtimes are installed (the first executable file of the name); podman's
+/// words when there is none.
 pub fn find_runtime(name: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
     let wanted = PathBuf::from(name);
     if wanted.is_absolute() {
         return if wanted.is_file() {
@@ -872,7 +874,10 @@ pub fn find_runtime(name: &str) -> Result<PathBuf, String> {
     std::env::split_paths(&dirs)
         .chain(["/usr/bin", "/usr/local/bin", "/bin"].map(PathBuf::from))
         .map(|d| d.join(&wanted))
-        .find(|p| p.is_file())
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
         .ok_or_else(|| format!("default OCI runtime \"{name}\" not found: invalid argument"))
 }
 

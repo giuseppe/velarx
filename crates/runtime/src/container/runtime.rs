@@ -1494,18 +1494,12 @@ pub fn set_runtime_from_config(config: &velarx_config::Config) -> RuntimeResult<
 }
 
 /// The OCI runtime of the server: the one the configuration names, else
-/// crun where it is installed.
+/// crun of `PATH`, then of /usr/bin, /usr/local/bin or /bin.
 pub fn which_runtime() -> RuntimeResult<PathBuf> {
     if let Some(runtime) = RUNTIME.get() {
         return Ok(runtime.clone());
     }
-    for path in &["/usr/bin/crun", "/usr/local/bin/crun", "/bin/crun"] {
-        let p = PathBuf::from(path);
-        if p.exists() {
-            return Ok(p);
-        }
-    }
-    Err(RuntimeError::Runtime("crun not found".to_string()))
+    velarx_config::find_runtime("crun").map_err(RuntimeError::Runtime)
 }
 
 /// The name of the OCI runtime in messages: that of the configured one,
