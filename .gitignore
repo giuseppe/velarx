@@ -6,3 +6,7 @@
 /THIRD-PARTY-LICENSES
 __pycache__/
 /crates/*/fuzz/Cargo.lock
+result
+tools/verify/key
+tools/verify/passed
+tools/verify/stale

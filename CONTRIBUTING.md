@@ -33,6 +33,40 @@ by `make build-p2p`, `make build-api` and `make build-cri`.
 uses the `mold` linker when it is installed.  Builds go through the `kache`
 cache when it is installed.
 
+### With Nix
+
+`flake.nix` gives a development shell with what the build and the tests.
+
+```sh
+nix develop               # a shell with the tools; then make, cargo as above
+nix build .#passt         # pasta alone (./result/bin/pasta)
+nix flake update passt-src   # pasta from the latest commit of its repository
+nix fmt                   # format the .nix files
+```
+
+Rootless containers need the latest release of `pasta`, which is often newer
+than the one nixpkgs has, so the shell builds it from the tip of
+https://passt.top/passt.  `flake.lock` pins that commit (and nixpkgs): run
+`nix flake update passt-src` when a newer pasta is needed and commit the
+new `flake.lock`.  Its version is the date and the commit of the tip
+(`2026_12_10.f65ebe0`), as upstream names its releases, which is what
+velarx compares with the release it needs.
+
+`varlinkctl` is the one of systemd alone: the rest of systemd stays the
+system's, the version of the systemd that runs.  `newuidmap` and
+`newgidmap` are not in the shell: they need privileges (setuid root or file
+capabilities) that nothing of the Nix store has, so they are the system's
+(`/usr/bin`, or `/run/wrappers/bin` on NixOS), and the shell says so when
+there are none.  The `xz`, `bzip2` and `git` that `ADD` runs are the
+system's too (below `/usr`, `/bin` or `/run/current-system/sw/bin`, never
+`PATH`): those of the shell are for the tests and the work around them.
+
+The shell sets `TMPDIR` to `/dev/shm/velarx-$UID`, on tmpfs (`VELARX_TMPDIR`
+chooses another directory).  Some tests make thousands of files durable:
+where `/tmp` is on a disk each `fsync` reaches it, and they take minutes
+instead of a fraction of a second.  To run the tests of fs-verity on a file
+system that has it, give one in `VELARX_VERITY_DIR` (tmpfs has none).
+
 ## The test tiers
 
 | Command | What it runs | When |
