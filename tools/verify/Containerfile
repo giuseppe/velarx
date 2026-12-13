@@ -2,7 +2,8 @@
 # The toolchains of tools/verify/run: Charon (Rust to LLBC),
 # Aeneas (LLBC to Lean) and Lean.  Mathlib and the Lean library of
 # Aeneas are built in a cache the script mounts, not in the image.
-FROM registry.fedoraproject.org/fedora:43
+# Two stages, so that what only builds the tools is not in the image.
+FROM registry.fedoraproject.org/fedora:43 AS build
 
 RUN dnf -y install --setopt=install_weak_deps=False \
         gcc gcc-c++ make git curl patch unzip m4 diffutils which \
@@ -52,4 +53,19 @@ RUN curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init
         | sh -s -- -y --no-modify-path --default-toolchain none \
     && elan toolchain install $LEAN && elan default $LEAN
 
-ENV PATH=/opt/aeneas/bin:/opt/aeneas/charon/bin:$PATH
+# OCaml built Aeneas, and nothing runs it again, and the compiler libraries
+# of rustc were for building Charon.  The toolchain of Lean stays whole: the
+# run that builds the packages compiles and links Mathlib's `cache` with it.
+RUN rm -rf /opt/opam /opt/cargo/registry /opt/cargo/git /var/cache/* \
+        /usr/share/doc /usr/share/man \
+    && RUSTUP_PERMIT_COPY_RENAME=1 rustup component remove --toolchain $RUST \
+        rustc-dev llvm-tools \
+    && rm -rf /opt/rustup/toolchains/*/share
+
+FROM scratch
+COPY --from=build / /
+
+ARG RUST
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo ELAN_HOME=/opt/elan \
+    RUSTUP_TOOLCHAIN=$RUST
+ENV PATH=/opt/aeneas/bin:/opt/aeneas/charon/bin:/opt/cargo/bin:/opt/elan/bin:/usr/local/bin:/usr/bin

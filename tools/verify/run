@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Translates a crate to Lean (Charon, then Aeneas) and checks its proofs
-# in a container.  Opt-in: no build, test or CI job runs it by itself;
-# `make test-lean` does, and `make test-full LEAN=1` adds it.
+# in a container.  Opt-in locally: no build or test runs it by itself;
+# `make test-lean` does, and `make test-full LEAN=1` adds it.  On GitHub
+# .github/workflows/lean.yml runs it when what is proved changes.
 # Needs velarx (or podman, see RUNTIME) and the network (the first run
 # builds the image and downloads Mathlib, ~8 GB of cache in all).
 #
