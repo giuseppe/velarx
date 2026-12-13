@@ -2459,31 +2459,36 @@ pub async fn the_plan_of_a_create_is_the_plan_of_every_start(f: &Factory) {
         );
     }
     // a label asked: the answer says where it is, the same at create and start
-    let labelled = MountRequest {
-        label: Some("system_u:object_r:container_file_t:s0:c1,c2"),
-        ..ask.clone()
-    };
-    let w2 = Writable::new("labelled", s.dir.join("bundles/labelled"));
-    let labelled = MountRequest {
-        container: &w2,
-        ..labelled
-    };
-    let at_create = s
-        .driver
-        .writable_create(
-            &w2,
-            Some(ids()),
-            &WritableOptions::default(),
-            Some(&labelled),
-        )
-        .expect("writable_create with a label")
-        .expect("a plan");
-    assert_eq!(
-        plan_of(&s, &labelled)
-            .expect("the root at a start")
-            .planned(),
-        at_create
-    );
+    // (the engine asks one only where SELinux is enabled: the kernel refuses
+    // the mount option `context` of a label elsewhere)
+    if std::path::Path::new("/sys/fs/selinux/enforce").exists() {
+        let labelled = MountRequest {
+            label: Some("system_u:object_r:container_file_t:s0:c1,c2"),
+            ..ask.clone()
+        };
+        let w2 = Writable::new("labelled", s.dir.join("bundles/labelled"));
+        let labelled = MountRequest {
+            container: &w2,
+            ..labelled
+        };
+        let at_create = s
+            .driver
+            .writable_create(
+                &w2,
+                Some(ids()),
+                &WritableOptions::default(),
+                Some(&labelled),
+            )
+            .expect("writable_create with a label")
+            .expect("a plan");
+        assert_eq!(
+            plan_of(&s, &labelled)
+                .expect("the root at a start")
+                .planned(),
+            at_create
+        );
+        s.driver.writable_remove(&w2).unwrap();
+    }
     // no image: no plan
     let bare = Writable::new("bare", s.dir.join("bundles/bare"));
     assert_eq!(
@@ -2492,7 +2497,7 @@ pub async fn the_plan_of_a_create_is_the_plan_of_every_start(f: &Factory) {
             .expect("writable_create of no image"),
         None
     );
-    for w in [&w, &w2, &bare] {
+    for w in [&w, &bare] {
         s.driver.writable_remove(w).unwrap();
     }
 }
@@ -2574,8 +2579,14 @@ pub async fn rootfs_plan_verity_matches_the_capability(f: &Factory) {
     let base = store_layer(&s, base_layer()).await;
     let layers = records(&s, &[&base]).await;
     let img = image("img", &[&base]);
+    let accepted: Vec<Vec<String>> = layers
+        .iter()
+        .map(|l| l.erofs.iter().cloned().collect())
+        .collect();
     let enforced = MountRequest {
-        verity: VerityAsk::Enforce { accepted: &[] },
+        verity: VerityAsk::Enforce {
+            accepted: &accepted,
+        },
         ..request(&img, &layers)
     };
     let r = plan_of(&s, &enforced).map(|r| r.plan);

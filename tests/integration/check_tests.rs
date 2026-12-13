@@ -389,7 +389,17 @@ async fn a_repair_makes_the_composefs_image_again() {
     for damage in 0..3 {
         match damage {
             0 => std::fs::remove_file(&image).unwrap(),
-            1 => rewrite(&image, |d| vec![0; d.len()]),
+            // (replaced: with fs-verity the image cannot be written)
+            1 => {
+                let damaged = image.with_extension("damaged");
+                std::fs::write(&damaged, vec![0; original.len()]).unwrap();
+                std::fs::set_permissions(
+                    &damaged,
+                    std::fs::metadata(&image).unwrap().permissions(),
+                )
+                .unwrap();
+                std::fs::rename(&damaged, &image).unwrap();
+            }
             _ => std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o666)).unwrap(),
         }
         let r = check(&e, false, true).await;
@@ -1089,6 +1099,10 @@ async fn a_lost_composefs_image_of_a_layer_made_here_is_left_to_the_repair() {
 #[tokio::test]
 async fn objects_without_the_required_fs_verity_are_found() {
     let (e, id) = pulled().await;
+    // (a_repair_enables_the_required_fs_verity is the test of such a store)
+    if velarx_storage::probe(e._tmp.path()).is_ok() {
+        return eprintln!("skipped: the file system of the test has fs-verity");
+    }
     assert!(check(&e, false, false).await.ok());
     let r = requiring(&e).check(&request(false, false)).await.unwrap();
     assert!(!r.ok());
