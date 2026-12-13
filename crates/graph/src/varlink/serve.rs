@@ -702,10 +702,15 @@ mod service {
                                 .collect(),
                         })
                     })?;
-                    let root = roots
+                    let mut root = roots
                         .root
                         .or(roots.volumes.into_iter().next())
                         .ok_or_else(|| DriverError::storage(d.name(), "no mount in the answer"))?;
+                    // (a mount of the store's process has no monitor of this
+                    // side to serve it)
+                    if let crate::Root::Lowers(lowers) = &mut root {
+                        lowers.serve_alone(d.name())?;
+                    }
                     Mounted::of(root).map_err(|e| DriverError::io(d.name(), e))
                 })
                 .await,

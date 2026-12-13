@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The conformance suite (`velarx_graph::conformance`) for the composefs
-//! driver.  Its mounts are made by the kernel (as root) or by the image
-//! server, the monitor binary cargo built, so each case runs in a child of
+//! driver.  Its mounts are made by the kernel (as root) or by FUSE, served by
+//! the monitor binary cargo built, so each case runs in a child of
 //! the test binary in a user and mount namespace of its own, as the tests of
-//! the image server do (`image_server_tests`); where the kernel gives the
+//! the FUSE mounts do (`fuse_server_tests`); where the kernel gives the
 //! user none the case says so and stops.
 
 use crate::common::built_binary;
 use crate::monitor_common::namespace;
 use std::path::Path;
 use std::sync::Arc;
-use velarx_core::storage_driver::{ComposefsDriver, ComposefsOptions, ImageServer};
+use velarx_core::storage_driver::{ComposefsDriver, ComposefsOptions, FsServer};
 use velarx_db::Database;
 use velarx_fuse::composefs as cfs;
 use velarx_graph::conformance::{Factory, Subject};
@@ -39,8 +39,8 @@ macro_rules! in_namespace {
     };
 }
 
-fn server(dir: &Path) -> ImageServer {
-    ImageServer::new(
+fn server(dir: &Path) -> FsServer {
+    FsServer::new(
         built_binary("velarx-monitor")
             .expect("no velarx-monitor next to the tests: cargo build --bins"),
         dir.join("run"),
@@ -66,7 +66,7 @@ fn factory() -> Factory {
             let for_damage = store.clone();
             let for_state = store.clone();
             Subject {
-                // the driver not configured: the image server makes every mount
+                // the driver not configured: FUSE makes every mount
                 driver: make(ComposefsOptions::new(server(&dir))),
                 // the driver as configured (`[storage] composefs = auto`):
                 // the kernel mounts where this process may
@@ -83,7 +83,7 @@ fn factory() -> Factory {
                     std::fs::remove_file(cfs::layer_image_path(for_damage.root(), &key.file_stem()))
                         .is_ok()
                 }),
-                // the startup profile the image server records for a
+                // the startup profile the FUSE server records for a
                 // container of the image
                 image_state: Box::new(move |id| {
                     let p = cfs::profile_path(for_state.root(), id);

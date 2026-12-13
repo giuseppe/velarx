@@ -2,7 +2,7 @@
 # An image of the most layers the overlay takes, with the soft limit of open
 # files that a shell or a unit gives (1024): the engine raises its own limit
 # for the descriptors of the layers it mounts (a kernel mount of an eager
-# image: one for each layer; the image server of a lazy one: three), and the
+# image: one for each layer; the FUSE server of a lazy one: three), and the
 # containers keep the limits they would have had: the limit of their spec
 # (podman's default, or --ulimit) for the container and its exec, the one the
 # engine's user gave for the OCI runtime that starts them.  An image the
@@ -161,6 +161,21 @@ teardown () {
     check "the run" 0 $?
     check "the layers are there" "$(cat "$WORKDIR/extra-249")" "$(echo "$out" | wc -l)"
     check_match "and it is still a pull" "^queued$" "$(vx image pulls --format '{{.State}}' 2>&1)"
+}
+
+# (the descriptors of all of them and what the monitor is told are far more
+# than the soft limit, and than one message of its socket)
+@test "a container whose root and 15 image mounts are of 499 layers, their layers served by FUSE" {
+    local mounts=() n out status
+    for n in $(seq 15); do
+        mounts+=(--mount "type=image,source=$REPO:g499,destination=/img$n")
+    done
+    sed -i '1a storage.composefs = "off"' "$XDG_CONFIG_HOME/velarx/config.toml"
+    out=$(vx run --rm --network none "${mounts[@]}" "$REPO:g499" ls /img15/many 2>&1)
+    status=$?
+    sed -i '/^storage.composefs = "off"$/d' "$XDG_CONFIG_HOME/velarx/config.toml"
+    check "the run" 0 $status
+    check "the layers of the last mount are there" "$(cat "$WORKDIR/extra-499")" "$(echo "$out" | wc -l)"
 }
 
 @test "an image of 500 layers is refused when it is pulled, naming it and the limit" {

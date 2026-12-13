@@ -250,6 +250,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "erofs_stack"
+path = "fuzz_targets/erofs_stack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "storage"
 path = "fuzz_targets/storage.rs"
 test = false

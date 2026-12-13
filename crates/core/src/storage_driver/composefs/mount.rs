@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The mount of the layers of an image: by the kernel, or by the image server.
+//! The mount of the layers of an image: by the kernel, or by FUSE.
 
 use crate::storage_driver::composefs::plan::{fsverity_of, Enforced, LayerFiles, Layout, Prepared};
 use crate::storage_driver::composefs::{
-    missing_image, no_open_files, ComposefsDriver, ImageServer, NAME,
+    missing_image, no_open_files, ComposefsDriver, FsServer, NAME,
 };
 use crate::storage_driver::{
     DriverError, DriverErrorKind, DriverResult, Lower, Lowers, MountRequest, Purpose, Remedy, Root,
-    Unaccepted, VerityAsk,
+    Server, Unaccepted, VerityAsk,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,7 +19,20 @@ use velarx_fuse::erofs_tree::Stubs;
 use velarx_graph::objects::open_dir;
 use velarx_mount_core::driver::{self, Held, HeldRefusal};
 
-/// The descriptors the image server of an image that is being pulled is
+/// The error of a FUSE mount of the {what} of an image that cannot be served.
+fn serve_failed(image_id: &str, what: &str) -> String {
+    format!("image {image_id}: cannot serve the {what} by FUSE")
+}
+
+/// How an error names the mount of `purpose`.
+fn purpose_name(purpose: Purpose) -> String {
+    match purpose {
+        Purpose::Root => "root file system".to_string(),
+        Purpose::Volume { index } => format!("image mount {index}"),
+    }
+}
+
+/// The descriptors the server of an image that is being pulled is
 /// passed after the directories of the objects.
 #[derive(Default)]
 struct LazyFds {
@@ -29,7 +42,7 @@ struct LazyFds {
     profile_dir: Option<std::os::fd::OwnedFd>,
 }
 
-/// Why the image server's mount could not be made: the words, and whether
+/// Why the FUSE mount could not be made: the words, and whether
 /// the process had no descriptors left to open what the mount is made of.
 #[derive(Debug)]
 struct ServeFailure {
@@ -71,7 +84,7 @@ impl ComposefsDriver {
     /// The layers of the request at this start, for the engine to make the
     /// overlay of: the detached mounts of the EROFS images of the layers
     /// (idmapped for a container with a user namespace) and of the directories
-    /// of the objects, or the FUSE file system of the image server.
+    /// of the objects, or a FUSE file system.
     ///
     /// Each image is opened once, as a name that is no link, and measured on
     /// that descriptor, which is the one mounted or served.
@@ -85,9 +98,9 @@ impl ComposefsDriver {
     /// fs-verity, on a file system without it, passes unmeasured when the
     /// digests are not enforced).  The answer of an enforced mount says what
     /// the driver measured (`Rootfs::measured`).  A kernel mount that fails
-    /// after these checks is not tried again: the image server serves the
-    /// layers (a root engine's fallback), and a server that cannot start or
-    /// answer is an error with its reason.
+    /// after these checks is not tried again: FUSE serves the layers (a root
+    /// engine's fallback), and a server that cannot start or answer is an
+    /// error with its reason (when the mount is used).
     pub(super) fn mount(&self, req: &MountRequest<'_>) -> DriverResult<Root> {
         let prepared = self.mount_plan(req, true)?;
         let given = match req.verity {
@@ -123,7 +136,9 @@ impl ComposefsDriver {
         };
         // (the descriptors of the layers: the limit is raised before the first
         // is opened, or the mount is refused with nothing opened)
-        let needed = velarx_base::hardening::open_files_needed(req.layers.len());
+        // (with those of the other mounts that wait to be served)
+        let needed = velarx_base::hardening::open_files_needed(req.layers.len())
+            + velarx_wire::fsserve::waiting_descriptors();
         velarx_base::hardening::ensure_open_files(needed)
             .map_err(|_| no_open_files(&req.image.id, needed))?;
         // (the top layer first, as the overlay lists them)
@@ -144,22 +159,19 @@ impl ComposefsDriver {
             })
             .collect::<DriverResult<Vec<_>>>()?;
         let (images, digests): (Vec<_>, Vec<_>) = measured.into_iter().unzip();
-        let what = match req.purpose {
-            Purpose::Root => "root file system".to_string(),
-            Purpose::Volume { index } => format!("image mount {index}"),
-        };
+        let what = purpose_name(req.purpose);
         let mapped = req.mapping.is_some();
         let kernel = match prepared.kernel {
             true => match self.kernel_lowers(req, &prepared, &images) {
                 Ok(lowers) => Some(lowers),
-                // (the image server holds as many descriptors again: no
-                // other way to mount it)
+                // (the FUSE mount takes as many descriptors again: no other
+                // way to mount it)
                 Err(e) if velarx_runtime::imagemount::out_of_descriptors(&e) => {
                     return Err(no_open_files(&req.image.id, needed))
                 }
                 Err(e) => {
                     info!(
-                        "Image {}: the kernel mount of the {what} failed, the image server serves it: {e}",
+                        "Image {}: the kernel mount of the {what} failed, FUSE serves it: {e}",
                         req.image.id
                     );
                     None
@@ -177,10 +189,7 @@ impl ComposefsDriver {
                     }
                     DriverError::storage(
                         NAME,
-                        format!(
-                            "image {}: the image server cannot serve the {what}: {}",
-                            req.image.id, e.message
-                        ),
+                        format!("{}: {}", serve_failed(&req.image.id, &what), e.message),
                     )
                 })?,
         };
@@ -305,12 +314,11 @@ impl ComposefsDriver {
         })
     }
 
-    /// The layers served by the image server of `req`, started with the
-    /// measured `images` (the top layer first), the directories of the
-    /// objects and what the FUSE file system needs: a directory of its mount
-    /// for each layer, the data-only layers and the server's pidfd.  The
-    /// images are closed once the server has them (a descriptor is a scarce
-    /// thing with hundreds of layers).
+    /// The layers served by FUSE for `req`: the engine mounts the file system
+    /// and opens what the server reads, the measured `images` (the top layer
+    /// first) and what a lazy image needs, into a job ([`velarx_wire::fsserve::FsJob`]) that whoever makes the
+    /// overlay has served; a directory of the mount for each layer and the
+    /// data-only layers.
     fn served_lowers(
         &self,
         req: &MountRequest<'_>,
@@ -319,7 +327,7 @@ impl ComposefsDriver {
         mapped: bool,
     ) -> Result<Lowers, ServeFailure> {
         use std::os::fd::AsFd;
-        use velarx_composefs::imageserver;
+        use velarx_composefs::serve;
         let server = &self.options.server;
         let translate = req
             .translate
@@ -355,56 +363,41 @@ impl ComposefsDriver {
                 (Some(spec), fds)
             }
         };
-        let id = req.container.id();
-        let request = imageserver::Request {
-            name: format!(
-                "{} {}",
-                &id[..id.len().min(12)],
-                match req.purpose {
-                    Purpose::Root => "root".to_string(),
-                    Purpose::Volume { index } => format!("mount {index}"),
-                }
-            ),
+        let userxattr = velarx_base::ids::in_user_namespace().map_err(|e| e.to_string())?;
+        let stubs =
+            velarx_runtime::monitor::followed_stubs(userxattr, m.layers.len(), &server.run_root)
+                .map_err(ServeFailure::of_io)?;
+        let spec = serve::Spec {
             layers: m.layers.iter().map(|l| l.layer.clone()).collect(),
-            datas: data.len(),
             owners: m.owners.clone(),
             store: self.store.root().to_path_buf(),
             more_stores: self.store.additional().to_vec(),
             translate: translate.clone(),
-            userxattr: velarx_base::ids::in_user_namespace().map_err(|e| e.to_string())?,
+            userxattr,
             verity: m.verity.clone(),
             enforce: req.verity.enforced(),
-            run_root: server.run_root.clone(),
+            lowest_stubs: stubs == Stubs::Lowest,
             lazy,
-            debug: tracing::enabled!(tracing::Level::DEBUG),
-            scope: req
-                .container
-                .is_for_caller()
-                .then(|| format!("velarx-image-{id}")),
         };
-        // (the server takes the lowest layer first)
-        let lowest_first: Vec<_> = images.iter().rev().map(|f| f.as_fd()).collect();
-        let rest: Vec<_> = data
-            .iter()
-            .map(|d| d.as_fd())
-            .chain(lazy_fds.indexes.iter().map(|f| f.as_fd()))
-            .chain(lazy_fds.profile_dir.iter().map(|f| f.as_fd()))
-            .collect();
-        let log = req.container.bundle().join(imageserver::LOG_FILE);
-        let served = imageserver::start(&server.program, &request, &lowest_first, &rest, &log)?;
-        drop((lazy_fds, images));
-        let mount = Arc::new(served.mount);
+        let overlay = serve::overlay_plan(&spec, &data);
+        // (the mount is made here, and `/dev/fuse` goes to the server: every
+        // user may use it, the ids being the container's)
+        let (mount, device) = velarx_fuse::detached::fuse_mount("velarx", true)
+            .map_err(|e| ServeFailure::of_io_in("cannot mount the FUSE file system", e))?;
+        let mount = Arc::new(mount);
         let lower = |sub: String| Lower {
             mount: mount.clone(),
             sub,
             mapped,
         };
-        let datas = match served.reply.through_fuse {
+        let datas = match overlay.through_fuse {
             true => vec![lower(velarx_fuse::erofs_tree::DATA_DIR.to_string())],
             // (the directories of the objects are of this namespace: the
             // overlay takes them as mounts of their own)
+            // (each closed once it is cloned: the descriptors of a layer
+            // are counted, `open_files_needed`)
             false => data
-                .iter()
+                .into_iter()
                 .map(|d| {
                     Ok(Lower {
                         mount: Arc::new(velarx_runtime::imagemount::clone_fd(d.as_fd())?),
@@ -415,33 +408,57 @@ impl ComposefsDriver {
                 .collect::<std::io::Result<_>>()
                 .map_err(ServeFailure::of_io)?,
         };
+        // (the server takes `/dev/fuse`, then the images, the lowest first;
+        // it opens the files of the stores by their paths)
+        let fds: Vec<_> = std::iter::once(device)
+            .chain(images.into_iter().rev().map(Into::into))
+            .chain(lazy_fds.indexes)
+            .chain(lazy_fds.profile_dir)
+            .collect();
+        let id = req.container.id();
+        let what = match req.purpose {
+            Purpose::Root => "root".to_string(),
+            Purpose::Volume { index } => format!("mount {index}"),
+        };
+        let job = velarx_wire::fsserve::FsJob {
+            waiting: velarx_wire::fsserve::Waiting::of(&fds),
+            provider: serve::NAME.to_string(),
+            spec: serde_json::to_value(&spec).map_err(|e| e.to_string())?,
+            fds,
+            program: server.program.clone(),
+            log: req.container.bundle().join(serve::LOG_FILE),
+            title: format!("fuse {} {what}", &id[..id.len().min(12)]),
+            scope: req
+                .container
+                .is_for_caller()
+                .then(|| format!("velarx-image-{id}")),
+            debug: tracing::enabled!(tracing::Level::DEBUG) && req.verity.enforced(),
+            failure: serve_failed(&req.image.id, &purpose_name(req.purpose)),
+        };
         Ok(Lowers {
             lowers: (0..m.layers.len())
                 .rev()
                 .map(|i| lower(velarx_fuse::erofs_tree::layer_dir(i)))
                 .collect(),
             datas,
-            verity: served.reply.verity,
-            stubs: match served.reply.lowest_stubs {
-                true => Stubs::Lowest,
-                false => Stubs::Every,
-            },
+            verity: overlay.verity,
+            stubs,
             measured: None,
-            server: Some(served.server),
+            server: Some(Server::Waiting(Box::new(job))),
             lease: None,
         })
     }
 
-    /// What the image server asks for the files of an image that is being
+    /// What the server asks for the files of an image that is being
     /// pulled with: the staging area, the socket of the engine that holds
     /// the pull and the token of each staged layer, and the descriptors of
     /// the indexes of the layers and of the directory of the startup
     /// profile, which the server holds for as long as the container runs.
     fn lazy_spec(
         &self,
-        server: &ImageServer,
+        server: &FsServer,
         m: &Layout,
-    ) -> Result<(velarx_composefs::imageserver::LazySpec, LazyFds), ServeFailure> {
+    ) -> Result<(velarx_composefs::serve::LazySpec, LazyFds), ServeFailure> {
         let staging = m
             .staging
             .clone()
@@ -479,7 +496,7 @@ impl ComposefsDriver {
                 Some((l.layer.clone(), token))
             })
             .collect();
-        let spec = velarx_composefs::imageserver::LazySpec {
+        let spec = velarx_composefs::serve::LazySpec {
             image_id: m.image_id.clone(),
             staging,
             pull: config.pull.clone(),

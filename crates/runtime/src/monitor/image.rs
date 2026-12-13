@@ -4,7 +4,7 @@
 //! The mounts of a container's root file system and of its image mounts are
 //! the engine's: it makes the overlay of the layers the storage driver gives
 //! (the kernel's mounts of the EROFS images, or the FUSE file system of its
-//! image server, `velarx_composefs::imageserver`) and hands the monitor the
+//! FUSE server, `velarx_composefs::serve`) and hands the monitor the
 //! detached mounts as descriptors, which the monitor attaches
 //! (`RootfsPlan::MountFd`, `mount_fd`).  The monitor mounts nothing of the
 //! image itself, and reads no path of a store.
@@ -271,6 +271,7 @@ mod imp {
                 kernel_verity: enforced.kernel_verity,
                 on_open: enforced.on_open,
                 server: plan.server,
+                served: plan.served,
                 lease: plan.lease,
                 in_cgroup: cfg.servers_in_cgroup,
             };
@@ -342,6 +343,7 @@ mod imp {
             kernel_verity: enforced.kernel_verity,
             on_open: enforced.on_open,
             server: plan.server,
+            served: plan.served,
             lease: plan.lease,
             in_cgroup: cfg.servers_in_cgroup,
         };
@@ -1518,6 +1520,7 @@ mod imp {
                 plan,
                 RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                     server: false,
+                    served: false,
                     lease: false,
                     fd_index: 3,
                     idmap: false
@@ -1583,6 +1586,7 @@ mod imp {
         fn fd(i: u32) -> RootfsPlan {
             RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                 server: false,
+                served: false,
                 lease: false,
                 fd_index: i,
                 idmap: false,
@@ -1604,6 +1608,7 @@ mod imp {
         fn follow(i: u32, server: bool, lease: bool) -> RootfsPlan {
             RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                 server,
+                served: false,
                 lease,
                 fd_index: i,
                 idmap: false,
@@ -1715,6 +1720,12 @@ pub fn keep_mount_fds(fds: Vec<Option<std::os::fd::OwnedFd>>) {
 
 #[cfg(not(feature = "fuse"))]
 pub fn keep_mount_fds(_fds: Vec<Option<std::os::fd::OwnedFd>>) {}
+
+/// Close the mounts the engine passed that the monitor still holds.
+pub(super) fn drop_held_mounts() {
+    #[cfg(feature = "fuse")]
+    mount_fd::HELD.drop_all();
+}
 
 /// The root file system bound where the runtime can reach it from the user
 /// namespace of the container (see `userns::rootless::public_rootfs`),

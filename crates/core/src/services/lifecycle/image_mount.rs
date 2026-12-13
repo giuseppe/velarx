@@ -7,9 +7,9 @@
 //! container are: the digests are enforced and the answer of the storage
 //! driver is checked as a start does, and the overlay is stacked by the same
 //! function (`storage_driver::overlay`), over the layers of the driver, which
-//! are the kernel's mounts or the FUSE mount of an image server.  Nothing of
-//! it is tracked: the image server of a mount exits by itself when the
-//! kernel ends its session, and what the answer of the driver carries
+//! are the kernel's mounts or a FUSE mount that a process of its own serves
+//! (`velarx-monitor --fs-server`).  Nothing of it is tracked: that process
+//! exits by itself when the kernel ends its session, and what the answer of the driver carries
 //! besides the mount (the pidfd of the server, the lease of the layers) is
 //! not kept past the call.
 
@@ -23,8 +23,8 @@ use crate::storage_driver::overlay::Upper;
 use velarx_graph::{MountRequest, Purpose, VerityAsk};
 use velarx_types::digest::Digest;
 
-/// The directory of the engine that holds the logs of the image servers of
-/// the mounts made for callers (a mount has no bundle of a container).
+/// The directory of the engine that holds the logs of the file system servers
+/// of the mounts made for callers (a mount has no bundle of a container).
 const MOUNTS_DIR: &str = "image-mounts";
 
 /// Why the descriptor `fd` is not a directory the caller can pass as the
@@ -160,13 +160,13 @@ impl ContainerService {
     }
 }
 
-/// The most directories of logs of image servers that are kept.
+/// The most directories of logs of file system servers that are kept.
 const MOST_LOGS: usize = 32;
 
 /// Remove the directories of the logs of the servers of the oldest mounts
 /// but the newest `MOST_LOGS - 1`: each server has a directory of its own
 /// for its log, and nobody tells the engine when a mount ends.  The log of a
-/// server that is there is locked by it (`imageserver`), and its directory is
+/// server that is there is locked by it (`velarx_wire::fsserve`), and its directory is
 /// kept, as is one whose log is not made yet.
 fn forget_old_logs(dir: &Path) -> io::Result<()> {
     let mut logs = match std::fs::read_dir(dir) {
@@ -190,7 +190,7 @@ fn forget_old_logs(dir: &Path) -> io::Result<()> {
 /// Whether the server whose log is in `dir` has ended: its log is there
 /// and nobody holds the lock on it.
 fn server_ended(dir: &Path) -> bool {
-    let log = dir.join(velarx_composefs::imageserver::LOG_FILE);
+    let log = dir.join(velarx_composefs::serve::LOG_FILE);
     let Ok(file) = std::fs::File::open(log) else {
         return false;
     };
@@ -359,8 +359,7 @@ mod tests {
         for n in 0..MOST_LOGS + 5 {
             let m = d.path().join(format!("m{n}"));
             std::fs::create_dir(&m).unwrap();
-            let log =
-                std::fs::File::create(m.join(velarx_composefs::imageserver::LOG_FILE)).unwrap();
+            let log = std::fs::File::create(m.join(velarx_composefs::serve::LOG_FILE)).unwrap();
             if n == 0 {
                 rustix::fs::flock(&log, rustix::fs::FlockOperation::LockShared).unwrap();
                 live = Some(log);

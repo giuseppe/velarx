@@ -4,15 +4,16 @@ name = "velarx-composefs"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-description = "The composefs image server: the process that serves the layers of an image by FUSE, and the files it fetches of a lazy pull"
+description = "The composefs FUSE file system: it serves the layers of an image in the monitor, and fetches the files of a lazy pull"
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# What the composefs store runs in `velarx-monitor --image-server composefs`.
-# It is above velarx-runtime (the confinement of its threads, the stubs) and
-# is not linked by it: the binary of the monitor hands the monitor its entry.
+# What `velarx-monitor` runs to serve the layers of an image for the composefs
+# store.  It is above velarx-runtime (the confinement of its threads, the
+# stubs) and is not linked by it: the binary of the monitor hands the monitor
+# its entry.
 
 [lib]
 name = "velarx_composefs"
@@ -33,8 +34,6 @@ rustix = { workspace = true, features = ["fs", "net", "process"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tracing.workspace = true
-tracing-subscriber = { workspace = true, features = ["std", "fmt", "ansi", "json"] }
-libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

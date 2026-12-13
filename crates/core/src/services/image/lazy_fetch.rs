@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The funnel of the files of lazily pulled layers in this engine process:
-//! the misses of the image servers (`crate::image_fetch`), the copies of a
+//! the misses of the FUSE servers (`crate::image_fetch`), the copies of a
 //! lazy image and the completion of its pull all go through it.
 //!
 //! * A file is fetched once by the process: a second request for a file of

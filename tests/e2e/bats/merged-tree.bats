@@ -208,7 +208,7 @@ teardown_file () {
 # overlay, whose root is the merge of the roots of its layers: every view of
 # the image has the files of the layers below (the image has `a`, `b` and
 # `d/x`).  As root the composefs driver mounts the layers with the kernel,
-# rootless the image server serves them.
+# rootless the monitor serves them by FUSE.
 
 @test "an opaque root hides nothing: a container on composefs" {
     check "the files" abx "$(sh_ container run --rm --network none localhost/opaque-root cat /a /b /d/x)"

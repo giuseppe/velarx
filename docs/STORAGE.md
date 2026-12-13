@@ -30,8 +30,8 @@ complete.
 A root file system is an EROFS image of metadata (`<store>/composefs/`, the
 images of the layers, their indexes and the startup profiles of the images
 beside `objects`) whose regular files point to objects; the kernel
-(overlayfs with data-only layers) or a FUSE file system of the image server
-puts the objects behind it.
+(overlayfs with data-only layers) or a FUSE file system ("Who serves the FUSE
+file systems") puts the objects behind it.
 Per-file work (hashing, fs-verity, the EROFS images) is done when the pull
 ends, so that running an image costs the same however big it is. A lazy pull
 (zstd:chunked) fetches only the TOC to start a container; files come on
@@ -322,10 +322,41 @@ said) has what the store holds:
 The engine's root (`[storage] root`) has the engine's state: `db.sqlite` and
 its side files (the database reads the files of `layers/` in the store
 directory), `shared/` (the shared checkpoints), `build/` (the work of the
-builds) and `run/` (the image server of a store service).  The rest of the
+builds) and `run/` (what a store service learnt of the kernel).  The rest of the
 state of the engine (containers, volumes, secrets, the events log) is in
 `[server] root_dir`, and what lives only while the machine runs in `[server]
 state_dir`.
+
+### Who serves the FUSE file systems
+
+Where the kernel does not mount the EROFS images of the layers, the engine
+makes the FUSE mount (it opens `/dev/fuse` and mounts the file system,
+detached) and passes `/dev/fuse` to the process that serves it, with the layer
+images, the object directories and, for a lazy image, its indexes.  The engine
+keeps no descriptor of `/dev/fuse`: a server that dies fails the requests
+(`ENOTCONN`) and does not leave them waiting.
+
+* The root and the image mounts of a container are served by its monitor.  It
+  is started before the overlays are made, serves them, and only then reads
+  its configuration.  At its end it lets go of its mounts and its lock, and
+  exits when the last reference to the file systems is gone.  Its messages
+  about them are in `image-server.log` in the bundle directory of the
+  container, those of the monitor itself in `monitor.log`.
+* While something else holds a file or a mount of a container that ended, the
+  process serves it on as `velarx-files: ...` (`ps`): it holds no lock and is
+  no monitor any more, the container can be started again, and a start moves
+  it out of the container's systemd scope.  In a service unit (a main process
+  that told systemd, or a `--conmon-pidfile`) it ends with the container
+  instead, as everything left in the unit's cgroup does.
+* A mount with no monitor (the image volumes a command reads, a store
+  service's mounts, the mounts of `run --no-monitor`) is served by
+  `velarx-monitor --fs-server` (`velarx-files: ...` in `ps`), one process
+  that does nothing else and exits when the file system is unmounted.
+
+The files go with the process that serves them.  A monitor that is killed, or
+crashes, leaves the container's processes running and the engine follows them,
+but what they look up in the root fails (`ENOTCONN`) apart from what the
+kernel has cached: stop the container and start it again.
 
 ### Reset
 
@@ -429,7 +460,7 @@ and an extent is read back as a temporary copy of it, hashed against its
 digest as any object without fs-verity is.  A peer is served the same way:
 an extent is a range of the image, as a chunk is a range of an object.  At
 run time a held file is read from the image: by the overlay of the kernel as
-any lower file, by the image server with `pread` of the descriptor of the
+any lower file, by the FUSE server with `pread` of the descriptor of the
 image (an error of the file system under it is `EIO`).  Two layers that hold
 one file each have its bytes: that is what holding is.
 
@@ -703,7 +734,7 @@ object name.
   A container with an image mount holds the chain for all of its images or
   for none (the monitor enforces for the container).  Rootless, on a kernel
   without `redirect_dir=followdata`, the files of the layers above the lowest
-  are checked on open by the image server.  The files a layer holds in its
+  are checked on open by the FUSE server.  The files a layer holds in its
   image are covered by the digest of the image: the kernel checks the pages
   of the image as they are read, and the file-by-file digest of an object is
   not lost, since a held file is checked against its digest whenever it is
@@ -737,11 +768,11 @@ object name.
   the images of the layers redirect to them, and the merged EROFS digest
   is not what `cfsctl` computes.  Such a store also cannot share objects with
   a repository of composefs-rs.
-* **mmap and SIGBUS.**  The image server maps (never loads) its EROFS images and the index into
+* **mmap and SIGBUS.**  The FUSE server maps (never loads) its EROFS images and the index into
   memory for its lifetime.  They are read-only; with fs-verity they cannot be
   truncated.  Without it, a file truncated or lost under the mapping kills the
-  image server with `SIGBUS` (there is no handler); the container loses its root
-  file system.  The files served from `composefs/objects` and the files a layer holds in its
+  FUSE server with `SIGBUS` (there is no handler); the container loses its root
+  file system, and its monitor, which is that server, dies with it.  The files served from `composefs/objects` and the files a layer holds in its
   image are read with `pread`, not mapped, and a file that is shorter than the image says is an `EIO`.  This
   is not guarded on purpose: reading the image into memory instead would
   cost its size in resident memory per container and time at every start
@@ -752,7 +783,7 @@ object name.
 * **Kernel.**  The root file system needs `datadir+`/`lowerdir+` and
   statmount (Linux 6.8; Velarx as a whole needs 6.12) and, rootless, data-only
   layers in the overlay of a user namespace (6.16); EROFS images are mounted
-  from files where the kernel can (6.12), else the image server serves them;
+  from files where the kernel can (6.12), else the FUSE server serves them;
   the `volatile` option of the throw-away containers needs 5.10; fs-verity
   needs a file system that has it (ext4, f2fs, btrfs).
 * **Hashing cost.**  The fs-verity digest of a file on a file system without

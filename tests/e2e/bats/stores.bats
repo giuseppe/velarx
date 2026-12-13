@@ -257,13 +257,13 @@ db_side_files () { # store root
     skopeo delete --tls-verify=false "docker://$repo:pushed" > /dev/null 2>&1 || true
 }
 
-@test "a rootless container of the other store is served by the image server" {
+@test "a rootless container of the other store is served by its monitor" {
     [ "$(id -u)" != 0 ] || skip "rootless only"
     need_main
     sh_ container run -d --name c1 --network none "$IMAGE" sleep 300 > /dev/null 2>&1
     id=$(sh_ container inspect --format '{{.Id}}' c1)
     log=$(find "$WORKDIR/main-state" -path "*/${id:0:12}/*" -name monitor.log 2> /dev/null | head -1 | xargs -r cat)
-    check_match "its root is the image server's mount" "image server of the root file system: pid" "$log"
+    check_match "its root is served by the monitor" "FUSE file system of the root file system: served by the monitor" "$log"
     sh_ container rm -t 0 -f c1 > /dev/null 2>&1
 }
 

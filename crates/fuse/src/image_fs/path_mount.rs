@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The mounts of the tests of the FUSE file system at a path: a test reads
 //! the files it serves as a process that mounted it, without the privilege
-//! the detached mounts of the image server need.
+//! the detached mounts of the FUSE server need.
 
 use super::*;
 use velarx_base::sync::Locked;

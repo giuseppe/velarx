@@ -23,7 +23,7 @@ pub struct Attr {
 
 /// A time as seconds since the epoch (negative before it) and nanoseconds
 /// (0 to 999 999 999, after the seconds).
-pub(crate) fn unix_parts(t: SystemTime) -> (i64, u32) {
+pub fn unix_parts(t: SystemTime) -> (i64, u32) {
     match t.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
         Err(e) => {
@@ -52,6 +52,10 @@ pub struct FileRef {
     pub inline: bool,
 }
 
+/// What a listing gives an entry to: the offset to go on after it, the
+/// inode, the kind and the name; true says the reply is full.
+pub type Filler<'a> = dyn FnMut(u64, u64, FileType, &[u8]) -> bool + 'a;
+
 pub trait Tree: Send + Sync + 'static {
     /// The number of nodes, for `statfs`.
     fn nodes(&self) -> u64;
@@ -71,16 +75,11 @@ pub trait Tree: Send + Sync + 'static {
     /// itself; None when it holds no such file.
     fn read_held(&self, ino: u64, offset: u64, len: usize) -> Option<std::io::Result<Vec<u8>>>;
 
-    /// The entries of a directory but the first `skip`, in order, until `f`
-    /// (given the inode, the kind and the name) says the reply is full.  An
-    /// error if `ino` is not a directory or the image does not have its
-    /// entries whole.
-    fn readdir(
-        &self,
-        ino: u64,
-        skip: usize,
-        f: &mut dyn FnMut(u64, FileType, &[u8]) -> bool,
-    ) -> std::io::Result<()>;
+    /// The entries of a directory from `offset` on, in order, until `f` says
+    /// the reply is full.  `offset` is 0 for all of them, else one `f` was
+    /// given; what it counts is the tree's own.  An error if `ino` is not a
+    /// directory or the image does not have its entries whole.
+    fn readdir(&self, ino: u64, offset: u64, f: &mut Filler<'_>) -> std::io::Result<()>;
 
     /// The attributes that are shown, with their values.
     fn xattrs(&self, ino: u64) -> Option<Vec<(String, Vec<u8>)>>;

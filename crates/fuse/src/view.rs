@@ -216,9 +216,10 @@ impl ImageTree for ImageView {
             if layer.is_whiteout(c) {
                 break;
             }
-            // (a directory that is not under the one it is reached from: a
-            // corrupt image, whose directories would loop for the walkers)
-            if layer.is_dir(c) && (c == d || layer.parent(c) != Some(d)) {
+            // (a directory that is not under the one it is reached from, or
+            // the root, which is under none: a corrupt image, whose
+            // directories would loop for the walkers)
+            if layer.is_dir(c) && (c == d || c == layer.root() || layer.parent(c) != Some(d)) {
                 break;
             }
             if !layer.is_dir(c) {
@@ -261,7 +262,7 @@ impl ImageTree for ImageView {
             if !self.layers[i].is_dir(d) {
                 return Ok(Vec::new());
             }
-            self.layers[i].readdir(d, 0, &mut |_, _, name| {
+            self.layers[i].readdir(d, &mut |_, _, name| {
                 if let Ok(n) = std::str::from_utf8(name) {
                     names.insert(n.to_string());
                 }
@@ -612,6 +613,33 @@ mod tests {
         for p in ["a", "b", "d/x"] {
             assert!(v.resolve(p).is_some() && t.resolve(p).is_some(), "{p}");
         }
+    }
+
+    /// A directory that holds the root, and that the root says is its
+    /// parent (a corrupt image), is not under it: no path goes round.
+    #[test]
+    fn a_directory_does_not_hold_the_root() {
+        let built = layer_image(&[entry("usr", TocEntryType::Dir), file("usr/x", 1, 1)]).unwrap();
+        let mut image = built.image.clone();
+        let layer = Layer::open(Box::new(built.image)).unwrap();
+        let root = layer.root();
+        let usr = layer.lookup(root, b"usr").unwrap();
+        let x = layer.lookup(usr, b"x").unwrap();
+        // (an entry: the nid, then where the name is in the block, after
+        // three entries for `.`, one more byte for `..`)
+        let at = |image: &[u8], nid: u64, name: u16| {
+            let entry = [&nid.to_le_bytes()[..], &name.to_le_bytes()].concat();
+            image.windows(entry.len()).position(|w| w == entry).unwrap()
+        };
+        // `..` of the root, the entry after its `.`, names `usr`, and
+        // `usr/x` names the root
+        let dotdot = at(&image, root, 36) + 12;
+        image[dotdot..dotdot + 8].copy_from_slice(&usr.to_le_bytes());
+        let entry_x = at(&image, x, 39);
+        image[entry_x..entry_x + 8].copy_from_slice(&root.to_le_bytes());
+        let view = ImageView::new(vec![Layer::open(Box::new(image)).unwrap()]);
+        assert!(view.resolve("usr").is_some());
+        assert_eq!(view.resolve("usr/x"), None);
     }
 
     /// Random layers of whiteouts, opaque markers, directories a layer

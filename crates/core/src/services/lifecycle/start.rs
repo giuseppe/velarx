@@ -79,6 +79,39 @@ pub(super) struct PolicyRestart {
     pub count: u32,
 }
 
+/// What the start of a monitor is made of, beside its configuration.
+struct MonitorStart<'a> {
+    container: &'a ContainerRecord,
+    config: &'a ContainerConfig,
+    /// The run directory of the monitor.
+    dir: &'a Path,
+    netns: Option<&'a velarx_netkernel::netns::Netns>,
+    restore: Option<&'a velarx_wire::monitor::client::Restore>,
+    /// The monitor that serves the mounts, started before the overlays.
+    early: Option<EarlyMonitor>,
+}
+
+/// A monitor that was started to serve, and waits for its configuration.
+struct EarlyMonitor {
+    launched: Launched,
+    /// Closed: the monitor ends.
+    sock: OwnedFd,
+}
+
+/// A monitor that was started.
+struct Launched {
+    daemon_end: MonitorConn,
+    monitor_pid: Option<u32>,
+    /// A process of its own, not the one this engine split from.
+    own_monitor: bool,
+    /// The number the monitor has the network namespace at.
+    netns_number: i32,
+    moved: Option<tokio::task::JoinHandle<()>>,
+    scope_dirs: Option<crate::services::scope::Dirs>,
+    /// Where the log of the monitor was before it.
+    chain_from: Option<u64>,
+}
+
 /// The lock of the start of a container, until it is dropped.
 pub struct StartLock {
     _file: std::fs::File,
@@ -1253,26 +1286,40 @@ impl ContainerService {
         // the next monitor of the directory cannot take the lock until it
         // is gone; by its socket, one of another version, which takes none)
         let dir = dir.to_path_buf();
-        let monitor = tokio::task::spawn_blocking(move || match monitor_alive(&dir) {
-            Some(m) => Ok(m.pidfd),
-            None => client::monitor_pid(&dir).and_then(velarx_sys::pidfd::open),
+        let at = dir.clone();
+        let monitor = tokio::task::spawn_blocking(move || match monitor_alive(&at) {
+            Some(m) => Ok((m.pidfd, true)),
+            None => client::monitor_pid(&at)
+                .and_then(velarx_sys::pidfd::open)
+                .map(|pidfd| (pidfd, false)),
         })
         .await
         .map_err(|e| io_error(io::Error::other(e)))?;
         // (neither: no monitor)
-        let pidfd = match monitor {
-            Ok(pidfd) => pidfd,
+        let (pidfd, locked) = match monitor {
+            Ok(found) => found,
             Err(e) if no_monitor(&e) => return Ok(()),
             Err(e) => return Err(io_error(e)),
         };
-        tokio::time::timeout(Duration::from_secs(20), ended(pidfd))
+        let does_not_end = |_| {
+            io_error(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the monitor of the last run does not end",
+            ))
+        };
+        // Its process: of one that serves no file system, which ends once it
+        // let go of everything, its mounts and cgroups included.
+        if !locked || !dir.join(SERVES_FILE).exists() {
+            return tokio::time::timeout(Duration::from_secs(20), ended(pidfd))
+                .await
+                .map_err(does_not_end)?
+                .map_err(io_error);
+        }
+        // One that serves may go on to serve what something else holds: it
+        // lets go of the lock, and is no monitor any more.
+        tokio::time::timeout(Duration::from_secs(20), identity_released(&dir))
             .await
-            .map_err(|_| {
-                io_error(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the monitor of the last run does not end",
-                ))
-            })?
+            .map_err(does_not_end)?
             .map_err(io_error)
     }
 
@@ -1629,13 +1676,13 @@ impl ContainerService {
     /// `imagevol` is written again from the answer, so the monitor never reads
     /// one of an earlier start.
     async fn fresh_mounts(
-        &self,
-        container: &ContainerRecord,
-        config: &ContainerConfig,
+        self: &Arc<Self>,
+        start: &mut MonitorStart<'_>,
         judged: &[(String, velarx_db::ImageRecord)],
         monitor: &mut MonitorConfig,
     ) -> ContainerResult<Vec<Arc<OwnedFd>>> {
         use velarx_graph::Purpose;
+        let (container, config) = (start.container, start.config);
         let bundle = self.bundle_dir(&container.id);
         let image_mounts: Vec<_> = config
             .mounts
@@ -1727,14 +1774,36 @@ impl ContainerService {
             .zip(images)
             .map(|((n, _), (img, acc))| ask.mount(Purpose::Volume { index: *n as u32 }, img, acc))
             .collect();
-        let accepted = root_fd::start_mounts(
-            &**self.image_service.storage(),
-            &bundle,
-            &writable,
-            root.map(|r| (r, ask_root)),
-            volumes,
-            &chains,
-        )?;
+        let driver = self.image_service.storage();
+        let mut asked =
+            root_fd::ask_mounts(&**driver, root.map(|r| (r, ask_root)), volumes, &chains)?;
+        // (a command that is the monitor of its container, `run --no-monitor`,
+        // returns when the container ends: a process of its own serves each
+        // of its mounts, as every mount that has no monitor, which
+        // `Asked::stack` starts)
+        let is_monitor = config.no_monitor
+            && self
+                .supervision
+                .in_process
+                .as_ref()
+                .is_some_and(|h| h.waits());
+        let jobs = match is_monitor {
+            true => Vec::new(),
+            false => asked.take_waiting(),
+        };
+        if !jobs.is_empty() {
+            self.serve_mounts(start, monitor, jobs).await?;
+        }
+        let accepted = match asked.stack(&**driver, &bundle, &writable, &chains) {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                if let Some(EarlyMonitor { launched, sock }) = start.early.take() {
+                    drop(launched);
+                    self.gave_up(start.dir, sock).await;
+                }
+                return Err(e);
+            }
+        };
         if let Some(image) = monitor.image.as_mut() {
             say_enforced(image, &accepted, &mut chains.into_iter());
         }
@@ -1977,299 +2046,33 @@ impl ContainerService {
                 .await?;
             // the root file system and the image mounts: the driver's answer
             // for this start, and the descriptors of the mounts (the monitor
-            // uses each once)
-            let rootfs_fds = self
-                .fresh_mounts(container, config, &judged, &mut mc)
-                .await?;
-            let health_log_dir = open_health_log_dir(config).map(Arc::new);
-            // (a rootless engine: the namespace of the bridge networks, which
-            // the monitor holds; the published ports it holds)
-            let for_monitor = self.network.for_monitor(&container.id).await?;
-            let bridge_netns = for_monitor.bridge_netns.map(Arc::new);
-            mc.fds = velarx_base::spawn::InheritedFds::layout(
-                self.supervision.listen_fds.len(),
-                rootfs_fds.len(),
-                netns.is_some(),
-                health_log_dir.is_some(),
-                bridge_netns.is_some(),
-            );
-            // (where the monitor has the namespace: after the descriptors
-            // for the container and the mounts, from 4)
-            let netns_number = mc.fds.netns.unwrap_or_default();
-            mc.restart.count = self
-                .db
-                .get_container_ext(&container.id)
-                .await?
-                .restart_count;
-            mc.hold_ports = for_monitor.hold_ports;
-            if let Some(parent) = mc.log.path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            // (the monitor's lines of the chain follow those of the log of
-            // a start before this one)
-            let chain_from = (mc.image.as_ref().is_some_and(|i| i.debug && i.enforce))
-                .then(|| monitor_log_len(dir));
-            // The cgroups the monitor removes at its end: in its
-            // configuration, which it reads once (a container its monitor
-            // removes, `--rm`, has no engine that removes them after it).
-            let server_cgroup = self.server_monitor_cgroup(config);
-            if let (Some((cm, path)), Some(s)) = (&server_cgroup, mc.settle.as_mut()) {
-                s.cgroup = cm.plan_of(path);
-            }
-            let written = mc.write(dir);
-            say_unwritten(&mc, &written);
-            written?;
-            self.prepare_notify_dir(&container.id, config)?;
-
-            // The caller's cgroup is split just before the monitor starts in it
-            // (after the chain of trust and the mounts): a command that failed
-            // before moves nothing.
-            if let Some(split) = &self.supervision.split_cgroup {
-                split.perform().map_err(|e| {
-                    ContainerError::InvalidArgument(format!(
-                        "--cgroups=split: cannot split the cgroup: {e}"
-                    ))
-                })?;
-            }
-            // The monitor takes no service manager from the server, and the
-            // output of a container is the caller's only where there is one.
-            let opts = velarx_base::spawn::SpawnOptions {
-                notify_socket: self.supervision.notify_socket.clone(),
-                preserve_fds: self.supervision.listen_fds.clone(),
-                env: crate::userns::rootless::marker_env(),
-                rootfs_fds,
-                netns: netns.as_ref().map(|n| n.shared()),
-                health_log_dir,
-                bridge_netns,
-                stdio: if mc.log.driver == crate::monitor::config::LogDriver::Passthrough {
-                    warn_withheld_output(config);
-                    velarx_base::spawn::StdioPolicy::Inherit
-                } else {
-                    Default::default()
-                },
-                ..Default::default()
+            // uses each once).  Where the monitor serves a mount by FUSE, it is
+            // started before the overlays are made (they read the mounts).
+            let mut start = MonitorStart {
+                container,
+                config,
+                dir,
+                netns: netns.as_ref(),
+                restore: restore.as_ref(),
+                early: None,
             };
-            // A container of a pod with limits in a systemd slice: the slice
-            // is there with its limits before the runtime asks for the scope
-            // (the manager would make it without them).
-            if let Some(path) = config
-                .cgroups_path
-                .as_deref()
-                .filter(|p| crate::services::cgroups_mode::is_systemd_path(p))
-            {
-                let (slices, path) = (self.pod_slices.clone(), path.to_string());
-                tokio::task::spawn_blocking(move || slices.ensure(&path))
-                    .await
-                    .map_err(io::Error::other)
-                    .and_then(|r| r.map_err(io::Error::other))
-                    .map_err(io_error)?;
-            }
-            // The scope of a container with no limits (`services::scope`,
-            // the table of `cgroups_mode`): asked for by the command at its
-            // beginning, or now.  It is there before the runtime makes the
-            // container in it, and the holder it was made around ends when
-            // the container is made (`scope_dirs` is dropped).  Without it
-            // the start fails: the runtime would make the cgroup by hand in
-            // a slice of the manager.
-            let scope_dirs = match config
-                .cgroups_path
-                .as_deref()
-                .and_then(crate::services::cgroups_mode::engine_scope_dir)
-            {
-                Some(scope_dir) => {
-                    let id = container.id.clone();
-                    let leftover = std::path::Path::new(crate::services::cgroups_mode::CGROUP_FS)
-                        .join(scope_dir.trim_start_matches('/'));
-                    let made = tokio::task::spawn_blocking(move || {
-                        match super::super::scope::take(&id) {
-                            Some(p) => Ok(p),
-                            None => {
-                                super::super::scope::remove_leftovers(&leftover);
-                                super::super::scope::begin(&id)
-                            }
-                        }
-                        .and_then(super::super::scope::Pending::wait)
-                    })
-                    .await
-                    .map_err(io::Error::other)
-                    .and_then(|r| r)
-                    .map_err(|e| {
-                        io_error(io::Error::new(
-                            e.kind(),
-                            format!(
-                                "cannot make the systemd scope velarx-{}.scope of the container \
-                                 (--cgroups=disabled starts it without cgroups): {e}",
-                                container.id
-                            ),
-                        ))
-                    })?;
-                    Some(made)
-                }
-                None => None,
-            };
-            // `run --no-monitor`: the process this engine split from is the
-            // monitor of the container it runs (once).
-            let mut moved = None;
-            let handed = match (&self.supervision.in_process, config.no_monitor) {
-                (Some(handoff), true) => handoff.monitor(dir, &opts).map_err(io_error)?,
-                _ => None,
-            };
-            let monitor_pid: Option<u32>;
-            // (a monitor of its own has the descriptor at a number the
-            // engine knows; the one of the process that was split off has
-            // it where it received it)
-            let own_monitor: bool;
-            let daemon_end = match handed {
-                Some(daemon_end) => {
-                    let daemon_end =
-                        MonitorConn::boot(daemon_end, restore.as_ref()).map_err(io_error)?;
-                    let monitor =
-                        rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get());
-                    monitor_pid = Some(monitor as u32);
-                    own_monitor = false;
-                    if let Err(e) = std::fs::write(dir.join(MONITOR_PID_FILE), monitor.to_string())
-                    {
-                        debug!(
-                            "Cannot write the pid of the monitor of {}: {}",
-                            container.id, e
-                        );
-                    }
-                    daemon_end
-                }
+            let rootfs_fds = self.fresh_mounts(&mut start, &judged, &mut mc).await?;
+            let launched = match start.early.take() {
+                Some(early) => self.hand_over(&start, &mc, early, &rootfs_fds).await?,
                 None => {
-                    let (daemon_end, monitor_end) =
-                        std::os::unix::net::UnixStream::pair().map_err(io_error)?;
-                    // (its first call is there before the monitor starts)
-                    let daemon_end =
-                        MonitorConn::boot(daemon_end, restore.as_ref()).map_err(io_error)?;
-                    // The engine of a command is no server: the monitor of a
-                    // container it leaves running must not die with the
-                    // scope of its caller (podman's libpod-conmon scope): it
-                    // starts in `monitor` of the container's scope (`no-conmon`: it stays where it is).
-                    // The server's container has `monitor` next to its
-                    // `container` (`CgroupManager`); the file says which
-                    // cgroups go with the container's files.
-                    // (a systemd scope of `cgroup_manager = "systemd"` is the manager's)
-                    let server_monitor = match &server_cgroup {
-                        Some((cm, path)) => match cm.prepare_container(path) {
-                            Ok(monitor) => {
-                                if let Err(e) = std::fs::write(dir.join(CGROUP_FILE), path) {
-                                    warn!("The cgroup of {} was not recorded: {e}", container.id);
-                                }
-                                Some(monitor)
-                            }
-                            Err(e) => {
-                                warn!("No cgroup for the monitor of {}: {e}", container.id);
-                                None
-                            }
-                        },
-                        None => None,
-                    };
-                    let own_cgroup = scope_dirs
-                        .as_ref()
-                        .map(|d| d.monitor.clone())
-                        .or(server_monitor)
-                        .filter(|_| {
-                            matches!(
-                                config.cgroups,
-                                CgroupsMode::Unset | CgroupsMode::Enabled | CgroupsMode::Split
-                            )
-                        });
-                    let opts = velarx_base::spawn::SpawnOptions {
-                        // (the mode first: a container without a scope
-                        // does not ask the manager; the server's monitor of
-                        // `--cgroups=scope` leaves the server's unit too)
-                        scope: (crate::services::cgroups_mode::monitor_needs_scope(
-                            config.cgroups,
-                            config.cgroups_path.as_deref(),
-                        ) && if self.caller_supervised {
-                            self.supervision.systemd_cgroups.get()?
-                        } else {
-                            config.cgroup_mode == Some(velarx_wire::request::CgroupMode::Scope)
-                        } && crate::services::cgroups_mode::scope_manager_answers()?)
-                        .then(|| crate::services::cgroups_mode::monitor_scope(&container.id)),
-                        ..opts
-                    };
-                    let cmd = velarx_base::spawn::command(
-                        &velarx_base::spawn::binary(),
-                        dir,
-                        std::os::fd::AsFd::as_fd(&monitor_end),
-                        &opts,
-                    )
-                    .map_err(io_error)?;
-                    // A process that moves to a new cgroup afterwards waits
-                    // for a grace period of the kernel (5-10 ms of every
-                    // start), which one made in it does not: `Command`
-                    // cannot do that, so the monitor of a container with
-                    // cgroups of the engine starts through `clone3`.
-                    let into = own_cgroup.as_deref().and_then(|cg| {
-                        velarx_base::spawn::spawn_in_cgroup(
-                            &cmd,
-                            std::os::fd::AsFd::as_fd(&monitor_end),
-                            &opts,
-                            cg,
-                        )
-                        .map_err(|e| debug!("Cannot start the monitor in {}: {e}", cg.display()))
-                        .ok()
-                    });
-                    let (pid, child) = match into {
-                        Some(pid) => (Some(pid), None),
-                        None => {
-                            let c = tokio::process::Command::from(cmd)
-                                .spawn()
-                                .map_err(io_error)?;
-                            let pid = c.id();
-                            // (the kernel refused: into it afterwards, while
-                            // the container is made)
-                            if let (Some(pid), Some(cg)) = (pid, own_cgroup) {
-                                moved = Some(tokio::task::spawn_blocking(move || {
-                                    if let Err(e) =
-                                        std::fs::write(cg.join("cgroup.procs"), pid.to_string())
-                                    {
-                                        warn!(
-                                            "Cannot move the monitor {pid} to {}: {e}",
-                                            cg.display()
-                                        );
-                                    }
-                                }));
-                            }
-                            (pid, Some(c))
-                        }
-                    };
-                    drop(monitor_end);
-                    monitor_pid = pid;
-                    own_monitor = true;
-                    // What podman calls the ConmonPidFile
-                    if let Some(pid) = pid {
-                        // it outlives the engine that started it: the next
-                        // command joins the namespaces through it
-                        let _ = tokio::task::spawn_blocking(move || {
-                            velarx_nsid::tree::register_holder(pid, "monitor")
-                        })
-                        .await;
-                        if let Err(e) = std::fs::write(dir.join(MONITOR_PID_FILE), pid.to_string())
-                        {
-                            debug!(
-                                "Cannot write the pid of the monitor of {}: {}",
-                                container.id, e
-                            );
-                        }
-                    }
-                    tokio::spawn(async move {
-                        match child {
-                            Some(mut child) => {
-                                let _ = child.wait().await;
-                            }
-                            None => {
-                                if let Some(pid) = pid {
-                                    reap(pid).await;
-                                }
-                            }
-                        }
-                    });
-                    daemon_end
+                    self.launch_monitor(&start, &mut mc, rootfs_fds, None)
+                        .await?
                 }
             };
+            let Launched {
+                daemon_end,
+                monitor_pid,
+                own_monitor,
+                netns_number,
+                moved,
+                scope_dirs,
+                chain_from,
+            } = launched;
 
             // The monitor holds the namespace of the container: it is a
             // holder of it, and a pasta starts on the monitor's descriptor
@@ -2399,6 +2202,438 @@ impl ContainerService {
 
         shm.keep();
         Ok((events, pid))
+    }
+
+    /// Start the monitor of a start, with the mounts `rootfs_fds`; with
+    /// `fs_socket` it serves first what the engine asks on the other end, and
+    /// reads its configuration when it is written ([`Self::hand_over`]).
+    async fn launch_monitor(
+        self: &Arc<Self>,
+        start: &MonitorStart<'_>,
+        mc: &mut MonitorConfig,
+        rootfs_fds: Vec<Arc<OwnedFd>>,
+        fs_socket: Option<OwnedFd>,
+    ) -> ContainerResult<Launched> {
+        let &MonitorStart {
+            container,
+            config,
+            dir,
+            ..
+        } = start;
+        let health_log_dir = open_health_log_dir(config).map(Arc::new);
+        // (a rootless engine: the namespace of the bridge networks, which
+        // the monitor holds; the published ports it holds)
+        let for_monitor = self.network.for_monitor(&container.id).await?;
+        let bridge_netns = for_monitor.bridge_netns.map(Arc::new);
+        let netns = start.netns;
+        mc.fds = velarx_base::spawn::InheritedFds::layout(
+            self.supervision.listen_fds.len(),
+            rootfs_fds.len(),
+            netns.is_some(),
+            health_log_dir.is_some(),
+            bridge_netns.is_some(),
+        );
+        // (where the monitor has the namespace: after the descriptors
+        // for the container and the mounts, from 4)
+        let netns_number = mc.fds.netns.unwrap_or_default();
+        mc.restart.count = self
+            .db
+            .get_container_ext(&container.id)
+            .await?
+            .restart_count;
+        mc.hold_ports = for_monitor.hold_ports;
+        if let Some(parent) = mc.log.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // (the monitor's lines of the chain follow those of the log of
+        // a start before this one)
+        let chain_from =
+            (mc.image.as_ref().is_some_and(|i| i.debug && i.enforce)).then(|| monitor_log_len(dir));
+        // The cgroups the monitor removes at its end: in its
+        // configuration, which it reads once (a container its monitor
+        // removes, `--rm`, has no engine that removes them after it).
+        let server_cgroup = self.server_monitor_cgroup(config);
+        if let (Some((cm, path)), Some(s)) = (&server_cgroup, mc.settle.as_mut()) {
+            s.cgroup = cm.plan_of(path);
+        }
+        if fs_socket.is_none() {
+            self.write_monitor_config(start, mc)?;
+        }
+        // (what the next command waits for at its end: `wait_monitor_gone`)
+        match (fs_socket.is_some(), dir.join(SERVES_FILE)) {
+            (true, serves) => std::fs::write(serves, b"")?,
+            (false, serves) => match std::fs::remove_file(serves) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_error(e)),
+                _ => {}
+            },
+        }
+
+        // The caller's cgroup is split just before the monitor starts in it
+        // (after the chain of trust and the mounts): a command that failed
+        // before moves nothing.  A monitor that serves the mounts starts
+        // before they are made, and moves later (`hand_over`).
+        if fs_socket.is_none() {
+            self.split_callers_cgroup()?;
+        }
+        // The monitor takes no service manager from the server, and the
+        // output of a container is the caller's only where there is one.
+        let opts = velarx_base::spawn::SpawnOptions {
+            notify_socket: self.supervision.notify_socket.clone(),
+            preserve_fds: self.supervision.listen_fds.clone(),
+            env: crate::userns::rootless::marker_env(),
+            rootfs_fds,
+            netns: netns.map(|n| n.shared()),
+            fs_socket: fs_socket.map(Arc::new),
+            health_log_dir,
+            bridge_netns,
+            stdio: if mc.log.driver == crate::monitor::config::LogDriver::Passthrough {
+                warn_withheld_output(config);
+                velarx_base::spawn::StdioPolicy::Inherit
+            } else {
+                Default::default()
+            },
+            ..Default::default()
+        };
+        // A container of a pod with limits in a systemd slice: the slice
+        // is there with its limits before the runtime asks for the scope
+        // (the manager would make it without them).
+        if let Some(path) = config
+            .cgroups_path
+            .as_deref()
+            .filter(|p| crate::services::cgroups_mode::is_systemd_path(p))
+        {
+            let (slices, path) = (self.pod_slices.clone(), path.to_string());
+            tokio::task::spawn_blocking(move || slices.ensure(&path))
+                .await
+                .map_err(io::Error::other)
+                .and_then(|r| r.map_err(io::Error::other))
+                .map_err(io_error)?;
+        }
+        // The scope of a container with no limits (`services::scope`,
+        // the table of `cgroups_mode`): asked for by the command at its
+        // beginning, or now.  It is there before the runtime makes the
+        // container in it, and the holder it was made around ends when
+        // the container is made (`scope_dirs` is dropped).  Without it
+        // the start fails: the runtime would make the cgroup by hand in
+        // a slice of the manager.
+        let scope_dirs = match config
+            .cgroups_path
+            .as_deref()
+            .and_then(crate::services::cgroups_mode::engine_scope_dir)
+        {
+            Some(scope_dir) => {
+                let id = container.id.clone();
+                let leftover = std::path::Path::new(crate::services::cgroups_mode::CGROUP_FS)
+                    .join(scope_dir.trim_start_matches('/'));
+                let made = tokio::task::spawn_blocking(move || {
+                    match super::super::scope::take(&id) {
+                        Some(p) => Ok(p),
+                        None => {
+                            super::super::scope::remove_leftovers(&leftover);
+                            super::super::scope::begin(&id)
+                        }
+                    }
+                    .and_then(super::super::scope::Pending::wait)
+                })
+                .await
+                .map_err(io::Error::other)
+                .and_then(|r| r)
+                .map_err(|e| {
+                    io_error(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "cannot make the systemd scope velarx-{}.scope of the container \
+                                 (--cgroups=disabled starts it without cgroups): {e}",
+                            container.id
+                        ),
+                    ))
+                })?;
+                Some(made)
+            }
+            None => None,
+        };
+        // `run --no-monitor`: the process this engine split from is the
+        // monitor of the container it runs (once).
+        let mut moved = None;
+        let handed = match (&self.supervision.in_process, config.no_monitor) {
+            (Some(handoff), true) if opts.fs_socket.is_none() => {
+                handoff.monitor(dir, &opts).map_err(io_error)?
+            }
+            _ => None,
+        };
+        let monitor_pid: Option<u32>;
+        // (a monitor of its own has the descriptor at a number the
+        // engine knows; the one of the process that was split off has
+        // it where it received it)
+        let own_monitor: bool;
+        let daemon_end = match handed {
+            Some(daemon_end) => {
+                let daemon_end = MonitorConn::boot(daemon_end, start.restore).map_err(io_error)?;
+                let monitor = rustix::process::getppid().map_or(0, |p| p.as_raw_nonzero().get());
+                monitor_pid = Some(monitor as u32);
+                own_monitor = false;
+                if let Err(e) = std::fs::write(dir.join(MONITOR_PID_FILE), monitor.to_string()) {
+                    debug!(
+                        "Cannot write the pid of the monitor of {}: {}",
+                        container.id, e
+                    );
+                }
+                daemon_end
+            }
+            None => {
+                let (daemon_end, monitor_end) =
+                    std::os::unix::net::UnixStream::pair().map_err(io_error)?;
+                // (its first call is there before the monitor starts)
+                let daemon_end = MonitorConn::boot(daemon_end, start.restore).map_err(io_error)?;
+                // The engine of a command is no server: the monitor of a
+                // container it leaves running must not die with the
+                // scope of its caller (podman's libpod-conmon scope): it
+                // starts in `monitor` of the container's scope (`no-conmon`: it stays where it is).
+                // The server's container has `monitor` next to its
+                // `container` (`CgroupManager`); the file says which
+                // cgroups go with the container's files.
+                // (a systemd scope of `cgroup_manager = "systemd"` is the manager's)
+                let server_monitor = match &server_cgroup {
+                    Some((cm, path)) => match cm.prepare_container(path) {
+                        Ok(monitor) => {
+                            if let Err(e) = std::fs::write(dir.join(CGROUP_FILE), path) {
+                                warn!("The cgroup of {} was not recorded: {e}", container.id);
+                            }
+                            Some(monitor)
+                        }
+                        Err(e) => {
+                            warn!("No cgroup for the monitor of {}: {e}", container.id);
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let own_cgroup = scope_dirs
+                    .as_ref()
+                    .map(|d| d.monitor.clone())
+                    .or(server_monitor)
+                    .filter(|_| {
+                        matches!(
+                            config.cgroups,
+                            CgroupsMode::Unset | CgroupsMode::Enabled | CgroupsMode::Split
+                        )
+                    });
+                let opts = velarx_base::spawn::SpawnOptions {
+                    // (the mode first: a container without a scope
+                    // does not ask the manager; the server's monitor of
+                    // `--cgroups=scope` leaves the server's unit too)
+                    scope: (crate::services::cgroups_mode::monitor_needs_scope(
+                        config.cgroups,
+                        config.cgroups_path.as_deref(),
+                    ) && if self.caller_supervised {
+                        self.supervision.systemd_cgroups.get()?
+                    } else {
+                        config.cgroup_mode == Some(velarx_wire::request::CgroupMode::Scope)
+                    } && crate::services::cgroups_mode::scope_manager_answers()?)
+                    .then(|| crate::services::cgroups_mode::monitor_scope(&container.id)),
+                    ..opts
+                };
+                let cmd = velarx_base::spawn::command(
+                    &velarx_base::spawn::binary(),
+                    dir,
+                    std::os::fd::AsFd::as_fd(&monitor_end),
+                    &opts,
+                )
+                .map_err(io_error)?;
+                // A process that moves to a new cgroup afterwards waits
+                // for a grace period of the kernel (5-10 ms of every
+                // start), which one made in it does not: `Command`
+                // cannot do that, so the monitor of a container with
+                // cgroups of the engine starts through `clone3`.
+                let into = own_cgroup.as_deref().and_then(|cg| {
+                    velarx_base::spawn::spawn_in_cgroup(
+                        &cmd,
+                        std::os::fd::AsFd::as_fd(&monitor_end),
+                        &opts,
+                        cg,
+                    )
+                    .map_err(|e| debug!("Cannot start the monitor in {}: {e}", cg.display()))
+                    .ok()
+                });
+                let (pid, child) = match into {
+                    Some(pid) => (Some(pid), None),
+                    None => {
+                        let c = tokio::process::Command::from(cmd)
+                            .spawn()
+                            .map_err(io_error)?;
+                        let pid = c.id();
+                        // (the kernel refused: into it afterwards, while
+                        // the container is made)
+                        if let (Some(pid), Some(cg)) = (pid, own_cgroup) {
+                            moved = Some(tokio::task::spawn_blocking(move || {
+                                if let Err(e) =
+                                    std::fs::write(cg.join("cgroup.procs"), pid.to_string())
+                                {
+                                    warn!("Cannot move the monitor {pid} to {}: {e}", cg.display());
+                                }
+                            }));
+                        }
+                        (pid, Some(c))
+                    }
+                };
+                drop(monitor_end);
+                monitor_pid = pid;
+                own_monitor = true;
+                // What podman calls the ConmonPidFile
+                if let Some(pid) = pid {
+                    // it outlives the engine that started it: the next
+                    // command joins the namespaces through it
+                    let _ = tokio::task::spawn_blocking(move || {
+                        velarx_nsid::tree::register_holder(pid, "monitor")
+                    })
+                    .await;
+                    if let Err(e) = std::fs::write(dir.join(MONITOR_PID_FILE), pid.to_string()) {
+                        debug!(
+                            "Cannot write the pid of the monitor of {}: {}",
+                            container.id, e
+                        );
+                    }
+                }
+                tokio::spawn(async move {
+                    match child {
+                        Some(mut child) => {
+                            let _ = child.wait().await;
+                        }
+                        None => {
+                            if let Some(pid) = pid {
+                                reap(pid).await;
+                            }
+                        }
+                    }
+                });
+                daemon_end
+            }
+        };
+        Ok(Launched {
+            daemon_end,
+            monitor_pid,
+            own_monitor,
+            netns_number,
+            moved,
+            scope_dirs,
+            chain_from,
+        })
+    }
+
+    /// Write the configuration the monitor reads, and what it needs beside.
+    fn write_monitor_config(
+        &self,
+        start: &MonitorStart<'_>,
+        mc: &MonitorConfig,
+    ) -> ContainerResult<()> {
+        let written = mc.write(start.dir);
+        say_unwritten(mc, &written);
+        written?;
+        self.prepare_notify_dir(&start.container.id, start.config)?;
+        Ok(())
+    }
+
+    /// Have the file systems `jobs` served before the overlays are made over
+    /// them by the monitor, which is started for that (`start.early`).
+    async fn serve_mounts(
+        self: &Arc<Self>,
+        start: &mut MonitorStart<'_>,
+        mc: &mut MonitorConfig,
+        jobs: Vec<velarx_wire::fsserve::FsJob>,
+    ) -> ContainerResult<()> {
+        let (ours, theirs) = velarx_wire::fsserve::sockets().map_err(io_error)?;
+        let setup = velarx_wire::fsserve::MonitorSetup {
+            leave_parent: mc.leave_parent,
+            private_mounts: mc.private_mounts,
+            passthrough: mc.log.driver == crate::monitor::config::LogDriver::Passthrough,
+        };
+        let id = &start.container.id;
+        let title = format!(
+            "{} {} {}",
+            &id[..id.len().min(12)],
+            mc.log.name,
+            mc.log.image
+        );
+        let launched = self
+            .launch_monitor(start, mc, Vec::new(), Some(theirs))
+            .await?;
+        let title = title.trim_end().to_string();
+        // (the monitor is waited for: not on a thread of the runtime)
+        let (asked, sock) = tokio::task::spawn_blocking(move || {
+            let asked = velarx_wire::fsserve::ask_monitor(&ours, title, setup, jobs);
+            (asked, ours)
+        })
+        .await
+        .map_err(|e| io_error(io::Error::other(e)))?;
+        match asked {
+            Ok(()) => {
+                start.early = Some(EarlyMonitor { launched, sock });
+                Ok(())
+            }
+            Err(why) => {
+                drop(launched);
+                self.gave_up(start.dir, sock).await;
+                Err(
+                    velarx_types::ImageError::from(velarx_graph::DriverError::storage(
+                        self.image_service.storage().name(),
+                        why,
+                    ))
+                    .into(),
+                )
+            }
+        }
+    }
+
+    /// Give the monitor that serves its configuration and the mounts.
+    async fn hand_over(
+        &self,
+        start: &MonitorStart<'_>,
+        mc: &MonitorConfig,
+        early: EarlyMonitor,
+        rootfs_fds: &[Arc<OwnedFd>],
+    ) -> ContainerResult<Launched> {
+        use std::os::fd::AsFd;
+        let EarlyMonitor { launched, sock } = early;
+        let fds: Vec<_> = rootfs_fds.iter().map(|f| f.as_fd()).collect();
+        // (the overlays are made: the monitor, which started in the caller's
+        // cgroup, moves with what else is in it)
+        let sent = self
+            .split_callers_cgroup()
+            .and_then(|()| self.write_monitor_config(start, mc))
+            .and_then(|()| velarx_wire::fsserve::send_go(&sock, &fds).map_err(io_error));
+        match sent {
+            Ok(()) => Ok(launched),
+            Err(e) => {
+                drop(launched);
+                self.gave_up(start.dir, sock).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// The monitor that serves is not given its configuration and ends:
+    /// nothing of it is left when the command returns.
+    async fn gave_up(&self, dir: &Path, sock: OwnedFd) {
+        let ended = tokio::task::spawn_blocking(move || velarx_wire::fsserve::give_up(&sock))
+            .await
+            .unwrap_or_else(|e| Err(io::Error::other(e)));
+        if let Err(e) = ended {
+            warn!("The monitor of a start that failed has not ended: {e}");
+        }
+        let _ = std::fs::remove_file(dir.join(MONITOR_PID_FILE));
+    }
+
+    /// Move the processes of the caller's cgroup to its `runtime`
+    /// (`--cgroups=split`), once.
+    fn split_callers_cgroup(&self) -> ContainerResult<()> {
+        if let Some(split) = &self.supervision.split_cgroup {
+            split.perform().map_err(|e| {
+                ContainerError::InvalidArgument(format!(
+                    "--cgroups=split: cannot split the cgroup: {e}"
+                ))
+            })?;
+        }
+        Ok(())
     }
 
     /// Tell the monitor to start the container it created; `events` are

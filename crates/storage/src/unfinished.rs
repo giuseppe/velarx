@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Temporary files in the store whose writer does not hold the lock of the
-//! store (the image server fetching a file of a lazy image, the FUSE file system
+//! store (the FUSE server fetching a file of a lazy image, the FUSE file system
 //! writing a profile): each holds an exclusive `flock` on its temporary
 //! file from the moment it has one until the file has its name, and the
 //! collection removes a temporary file only when it can take that lock

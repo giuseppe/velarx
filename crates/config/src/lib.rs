@@ -1327,7 +1327,7 @@ pub enum ComposefsMode {
     /// The kernel mounts the images where it can
     #[default]
     Auto,
-    /// The image server serves every layer
+    /// The FUSE server serves every layer
     Off,
 }
 

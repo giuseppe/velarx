@@ -4808,13 +4808,11 @@ version = "0.1.0"
 name = "velarx-composefs"
 version = "0.1.0"
 dependencies = [
- "libc",
  "rustix",
  "serde",
  "serde_json",
  "tempfile",
  "tracing",
- "tracing-subscriber",
  "velarx-base",
  "velarx-config",
  "velarx-content",

@@ -50,7 +50,7 @@ mod pool;
 mod probe;
 mod staged;
 
-pub use options::{ComposefsOptions, ImageServer};
+pub use options::{ComposefsOptions, FsServer};
 
 /// The name of the driver.
 pub const NAME: &str = "composefs";
@@ -117,7 +117,7 @@ pub struct ComposefsDriver {
 
 /// The mount of an image needs more open files than the process may have
 /// ([`velarx_base::hardening::open_files_needed`]: descriptors for each of its
-/// layers, two while the kernel mounts them, three for the image server of a
+/// layers, two while the kernel mounts them, three for the FUSE server of a
 /// lazy image), which only a higher hard limit mends.  There is no other way
 /// to mount the image.
 fn no_open_files(image: &str, needed: u64) -> DriverError {

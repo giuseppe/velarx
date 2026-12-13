@@ -6,6 +6,7 @@ mod clients;
 pub mod config;
 pub(crate) mod confine;
 mod exec;
+pub mod fsserve;
 pub(crate) mod image;
 pub mod initrec;
 mod journal;
@@ -48,6 +49,24 @@ pub(crate) fn hold_identity(dir: std::os::fd::BorrowedFd<'_>) -> std::io::Result
     Ok(fd.into())
 }
 
+/// The file whose lock [`identity_held`] tells: it is closed for writing
+/// when a monitor lets go of it.
+pub fn identity_file(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join(IDENTITY_FILE)
+}
+
+/// Whether a process holds the lock of the monitor of `dir`.
+pub fn identity_held(dir: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::fd::AsFd;
+    let f = match std::fs::File::open(identity_file(dir)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // (an error is a holder this pid namespace has no pid for)
+    Ok(!matches!(velarx_sys::fs::lock_holder(f.as_fd()), Ok(None)))
+}
+
 /// A monitor that lives: its pid, and a pidfd of it.
 #[derive(Debug)]
 pub struct LiveMonitor {
@@ -85,4 +104,4 @@ pub fn live_monitor(dir: &std::path::Path) -> Option<LiveMonitor> {
 pub use confine::{fetch_thread, fuse_thread, Fetching};
 #[cfg(feature = "fuse")]
 pub use image::followed_stubs;
-pub use server::{main, run_in_process, ImageServer, Launch, IMAGE_SERVER_FLAG};
+pub use server::{main, run_in_process, Launch};

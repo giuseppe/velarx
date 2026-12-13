@@ -60,6 +60,9 @@ pub struct SpawnOptions {
     /// which the monitor holds for as long as it lives
     /// (`InheritedFds::bridge_netns`).
     pub bridge_netns: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// After all the others, the socket the engine asks the monitor to serve
+    /// FUSE mounts on (`--fs-fd`, `velarx_wire::fsserve`).
+    pub fs_socket: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 
 /// The descriptor of the first connection of a monitor (`--varlink-fd`).
@@ -160,7 +163,7 @@ pub fn binary() -> PathBuf {
 /// The most descriptors that `SpawnOptions::preserve_fds` passes on.
 pub const MAX_PRESERVED_FDS: usize = 64;
 
-/// The most descriptors of the fetchers a container's image server is
+/// The most descriptors of the fetchers a container's FUSE server is
 /// passed (`velarx_content::list::entries`).
 pub const MAX_FETCHER_FDS: usize = 16;
 
@@ -193,6 +196,7 @@ fn kept_fds(opts: &SpawnOptions) -> io::Result<Vec<i32>> {
         .chain(&opts.netns)
         .chain(&opts.health_log_dir)
         .chain(&opts.bridge_netns)
+        .chain(&opts.fs_socket)
         .map(|f| f.as_raw_fd())
         .collect())
 }
@@ -305,7 +309,7 @@ fn setup_child_fds(
     cgroup_procs: Option<&std::ffi::CStr>,
 ) -> io::Result<()> {
     // Out of the way of 3 first: systemd's start at 3.
-    let mut parked = [0i32; MAX_PRESERVED_FDS + MAX_FETCHER_FDS + MAX_ROOTFS_FDS];
+    let mut parked = [0i32; MAX_PRESERVED_FDS + MAX_FETCHER_FDS + MAX_ROOTFS_FDS + 1];
     let above = 4 + keep.len() as i32;
     for (i, &k) in keep.iter().enumerate() {
         parked[i] = child.dup_cloexec_from(k, above)?;
@@ -353,9 +357,13 @@ pub fn command(
         None => None,
     };
     let mut cmd = Command::new(binary);
-    cmd.arg("--varlink-fd")
-        .arg(VARLINK_FD.to_string())
-        .arg(run_dir);
+    cmd.arg("--varlink-fd").arg(VARLINK_FD.to_string());
+    if opts.fs_socket.is_some() {
+        // (the last of the descriptors kept, after the first connection)
+        let number = VARLINK_FD + kept_fds(opts)?.len() as i32;
+        cmd.arg("--fs-fd").arg(number.to_string());
+    }
+    cmd.arg(run_dir);
     cmd.stdin(Stdio::null());
     cmd.env_remove("NOTIFY_SOCKET");
     cmd.env_remove(SCOPE_ENV);

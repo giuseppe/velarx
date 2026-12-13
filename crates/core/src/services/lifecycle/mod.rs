@@ -261,6 +261,61 @@ async fn ended(fd: std::os::fd::OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
+/// A file of the run directory of a container whose monitor serves its file
+/// systems, and so may live on after it let go of its lock.
+const SERVES_FILE: &str = "monitor.serves";
+
+/// Wait until no monitor holds the lock of the run directory `dir`, by the
+/// events of its file: no thread waits, so a limit on the wait leaves nothing
+/// behind.
+async fn identity_released(dir: &Path) -> io::Result<()> {
+    use velarx_runtime::monitor::{identity_file, identity_held};
+    // (watched before it is looked at; a file that is gone is nobody's lock)
+    let watch = velarx_sys::watch::Watch::new().and_then(|watch| {
+        watch.add(
+            &identity_file(dir),
+            rustix::fs::inotify::WatchFlags::CLOSE_WRITE,
+        )?;
+        Ok(watch)
+    });
+    let watch = match watch {
+        Ok(watch) => watch,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // (no inotify instance or watch left: the user's limit)
+        Err(e) if e.kind() == io::ErrorKind::QuotaExceeded => return identity_locked(dir).await,
+        Err(e) => return Err(e),
+    };
+    let ready = velarx_sys::fd::register(watch.owned_fd()?, tokio::io::Interest::READABLE)?;
+    loop {
+        watch.clear();
+        if !identity_held(dir)? {
+            return Ok(());
+        }
+        ready.readable().await?.clear_ready();
+    }
+}
+
+/// [`identity_released`] with nothing to watch: by taking the lock, which a
+/// thread of its own waits for in the kernel.  It ends with the monitor's
+/// hold of the lock, whether or not its answer is still waited for.
+async fn identity_locked(dir: &Path) -> io::Result<()> {
+    let file = match std::fs::File::open(velarx_runtime::monitor::identity_file(dir)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let (done, locked) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("monitor-wait".into())
+        .spawn(move || {
+            // (a shared lock, let go of when the file is closed)
+            let taken = velarx_sys::fs::lock_file_for_process(file.as_fd(), false, true);
+            drop(file);
+            let _ = done.send(taken);
+        })?;
+    locked.await.map_err(io::Error::other)?
+}
+
 /// The monitor in the run directory `dir` of a container, if it lives:
 /// the monitor holds a lock on a file of the directory for its life, which
 /// the kernel drops when it ends however it ends (a pid from a file could
@@ -686,5 +741,49 @@ mod tests {
         assert_eq!(stop_settings(&c), (libc::SIGUSR1, 3));
         c.stop_signal = "bogus".into();
         assert_eq!(stop_settings(&c).0, libc::SIGTERM);
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::process::{Command, Stdio};
+
+    /// Another process holds the lock a monitor holds: both waits end when
+    /// it lets go, not before.
+    #[tokio::test]
+    async fn the_lock_of_a_monitor_is_waited_for_with_and_without_a_watch() {
+        use futures::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = velarx_runtime::monitor::identity_file(dir.path());
+        let mut holder = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import fcntl,sys; f=open(sys.argv[1],'w'); fcntl.lockf(f,fcntl.LOCK_EX); \
+                 print(flush=True); sys.stdin.read()",
+            ])
+            .arg(&file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(holder.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        let mut watched = Box::pin(identity_released(dir.path()));
+        let mut locked = Box::pin(identity_locked(dir.path()));
+        assert!((&mut watched).now_or_never().is_none());
+        assert!((&mut locked).now_or_never().is_none());
+        drop(holder.stdin.take());
+        watched.await.unwrap();
+        locked.await.unwrap();
+        holder.wait().unwrap();
+        // (no lock file: no monitor)
+        std::fs::remove_file(&file).unwrap();
+        identity_released(dir.path()).await.unwrap();
+        identity_locked(dir.path()).await.unwrap();
     }
 }

@@ -117,7 +117,7 @@ built_sums () { # image
     if [ "$(id -u)" = 0 ]; then
         check_match "as root, the kernel's overlay serves it" "root file system: mount descriptor 0 of the storage driver" "$(monitor_log c1)"
     else
-        check_match "rootless, the image server serves it" "image server of the root file system: pid" "$(monitor_log c1)"
+        check_match "rootless, the monitor serves it" "FUSE file system of the root file system: served by the monitor" "$(monitor_log c1)"
     fi
     sh_ container rm -t 0 -f c1 > /dev/null 2>&1
 }
@@ -543,7 +543,7 @@ $(sh_ container run --rm --pull=never --network none "$IMAGE" true 2>&1)"
 
 # --- memory -----------------------------------------------------------------------
 
-@test "a layer of hundreds of MiB is written by the engine and served by the image server with bounded memory" {
+@test "a layer of hundreds of MiB is written by the engine and served by the monitor with bounded memory" {
     local mb=${E2E_HUGE_MB:-512} dir=$WORKDIR/hugefs
     local avail
     avail=$(df -Pk /var/tmp | awk 'NR == 2 { print $4 }')
@@ -574,18 +574,19 @@ $(sh_ container run --rm --pull=never --network none "$IMAGE" true 2>&1)"
     check "a container runs" 0 $?
     local pid=
     if [ "$(id -u)" != 0 ]; then
-        pid=$(monitor_log c1 | server_pid)
-        [ -n "$pid" ] || e2e_die "no image server in the log of the monitor"
+        check_match "the monitor serves it" "FUSE file system of the root file system: served by the monitor" "$(monitor_log c1)"
+        pid=$(sh_ container inspect --format '{{.State.ConmonPid}}' c1)
+        [ -n "$pid" ] && [ "$pid" != 0 ] || e2e_die "no monitor"
         sh_ container exec c1 ls -l /data > /dev/null 2>&1
-        echo "# the image server's peak when the container started: $(rss_kb "$pid" VmHWM) kB" >&3
+        echo "# the monitor's peak when the container started: $(rss_kb "$pid" VmHWM) kB" >&3
         [ "$(rss_kb "$pid" VmHWM)" -lt $((mb * 1024 / 4)) ] ||
-            e2e_die "the image server's peak is $(rss_kb "$pid" VmHWM) kB for an image of $mb MiB: it holds the image in memory"
+            e2e_die "the monitor's peak is $(rss_kb "$pid" VmHWM) kB for an image of $mb MiB: it holds the image in memory"
     fi
     check "the container reads the whole file" "$huge_sum" "$(sh_ container exec c1 sha256sum /data/huge | cut -d' ' -f1)"
     if [ -n "$pid" ]; then
-        echo "# the image server's anonymous memory after the read: $(rss_kb "$pid" RssAnon) kB" >&3
+        echo "# the monitor's anonymous memory after the read: $(rss_kb "$pid" RssAnon) kB" >&3
         [ "$(rss_kb "$pid" RssAnon)" -lt $((mb * 1024 / 4)) ] ||
-            e2e_die "the image server holds $(rss_kb "$pid" RssAnon) kB of anonymous memory after a read of $mb MiB"
+            e2e_die "the monitor holds $(rss_kb "$pid" RssAnon) kB of anonymous memory after a read of $mb MiB"
     fi
     sh_ container rm -t 0 -f c1 > /dev/null 2>&1
 }

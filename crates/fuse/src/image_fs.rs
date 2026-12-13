@@ -868,12 +868,14 @@ impl Filesystem for ImageFs {
                 return reply.ok();
             }
         }
-        let skip = usize::try_from(offset.saturating_sub(index)).unwrap_or(0);
-        index += skip as i64;
-        let listed = self.tree.readdir(ino, skip, &mut |child, kind, name| {
-            index += 1;
-            reply.add(child, index, kind, OsStr::from_bytes(name))
-        });
+        // (after "." and "..", the offsets are the tree's, past those two)
+        let from = u64::try_from(offset.saturating_sub(index)).unwrap_or(0);
+        let listed = self
+            .tree
+            .readdir(ino, from, &mut |next, child, kind, name| {
+                let next = i64::try_from(next).map_or(i64::MAX, |n| n.saturating_add(index));
+                reply.add(child, next, kind, OsStr::from_bytes(name))
+            });
         match listed {
             Ok(()) => reply.ok(),
             Err(e) => {
@@ -930,7 +932,7 @@ pub struct ImageMounts {
     /// Where the files fetched for the mapped trees are.
     staging: Mutex<Option<Arc<FileStore>>>,
     /// The startup profile that the mapped trees note their lookups for.
-    recording: Mutex<Option<Arc<super::profile::Recording>>>,
+    recording: Arc<Mutex<Option<Arc<super::profile::Recording>>>>,
     /// What the thread of each session does before it serves
     confine: Mutex<Option<Confine>>,
     /// The sessions of the detached mounts (`mount_tree_detached`), which end
@@ -969,7 +971,7 @@ impl ImageMounts {
             fetcher: Mutex::new(None),
             verity: Mutex::new(Arc::default()),
             staging: Mutex::new(None),
-            recording: Mutex::new(None),
+            recording: Arc::default(),
             confine: Mutex::new(None),
             detached: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1059,13 +1061,14 @@ impl ImageMounts {
 
     /// The layers of a tree that is read where it is mapped
     /// (`erofs_tree::Layers`) served as a detached mount, for the kernel
-    /// overlay to read as its lower layers (`owners` are those of the files,
-    /// `layers` the digests of the layers for the fetch of what the store
-    /// lacks): no path names it, the descriptor is the only way to it, and
-    /// its session ends by itself when the last reference to the file system goes (the mount
-    /// descriptors, the mounts cloned from them, the processes in it).  The
-    /// mount is read only, `nodev` and `nosuid`.  Nobody unmounts it:
+    /// overlay to read as its lower layers: no path names it, the descriptor
+    /// is the only way to it, and its session ends by itself when the last
+    /// reference to the file system goes (the mount descriptors, the mounts
+    /// cloned from them, the processes in it).  The mount is read only,
+    /// `nodev` and `nosuid`.  Nobody unmounts it:
     /// [`wait_detached`](Self::wait_detached) returns when it has ended.
+    /// (The engine mounts and [`serve_detached`](Self::serve_detached) serves
+    /// in another process.)
     pub fn mount_tree_detached(
         &self,
         tree: Arc<dyn Tree>,
@@ -1073,10 +1076,26 @@ impl ImageMounts {
         owners: (Vec<u32>, Vec<u32>),
         translate: Option<&IdTranslate>,
     ) -> FuseResult<OwnedFd> {
-        let fs = self.tree_fs(tree, layers, owners, translate)?;
-        let shared = fs.shared.clone();
         let (mount, dev) = crate::detached::fuse_mount("velarx", translate.is_some())
             .map_err(|e| FuseError::Mount(format!("cannot mount the FUSE file system: {e}")))?;
+        self.serve_detached(dev, tree, layers, owners, translate)?;
+        Ok(mount)
+    }
+
+    /// Serve `tree` on `dev`, the `/dev/fuse` of a detached mount made with
+    /// the same `translate` (`detached::fuse_mount`): `owners` are those of
+    /// the files, `layers` the digests of the layers for the fetch of what
+    /// the store lacks.
+    pub fn serve_detached(
+        &self,
+        dev: OwnedFd,
+        tree: Arc<dyn Tree>,
+        layers: Vec<String>,
+        owners: (Vec<u32>, Vec<u32>),
+        translate: Option<&IdTranslate>,
+    ) -> FuseResult<()> {
+        let fs = self.tree_fs(tree, layers, owners, translate)?;
+        let shared = fs.shared.clone();
         let acl = match translate.is_some() {
             true => fuser::SessionACL::All,
             false => fuser::SessionACL::Owner,
@@ -1084,7 +1103,7 @@ impl ImageMounts {
         let session = fuser::Session::from_fd(fs, dev, acl);
         let thread = self.run_session(session, shared, "the image")?;
         self.detached.locked().push(thread);
-        Ok(mount)
+        Ok(())
     }
 
     /// Confine the calling thread as the thread of each session confines
@@ -1107,9 +1126,18 @@ impl ImageMounts {
         for t in threads {
             drop(t.join());
         }
-        let recording = self.recording.locked().take();
-        if let Some(recording) = recording {
-            recording.finish();
+        (self.profile_saver())();
+    }
+
+    /// What saves the startup profile, if one is noted, without waiting for
+    /// the sessions; it holds nothing of the file systems.
+    pub fn profile_saver(&self) -> impl FnOnce() + Send + 'static {
+        let recording = self.recording.clone();
+        move || {
+            let recording = recording.locked().take();
+            if let Some(recording) = recording {
+                recording.finish();
+            }
         }
     }
 

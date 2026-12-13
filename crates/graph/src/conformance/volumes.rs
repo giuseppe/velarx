@@ -140,6 +140,7 @@ impl VolumeFake {
         Ok(Rootfs {
             plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                 server: false,
+                served: false,
                 lease: false,
                 fd_index: 0,
                 idmap: idmap == IdmapDone::Mount,
@@ -158,6 +159,7 @@ impl VolumeFake {
         Ok(Rootfs {
             plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
                 server: false,
+                served: false,
                 lease: false,
                 fd_index: 0,
                 idmap: false,
@@ -201,7 +203,7 @@ forward_storage_driver! {
                 .map_err(|e| DriverError::io(self.name(), e))?;
             Ok(Planned {
                 plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
-                    server: false,
+                    server: false, served: false,
                     lease: false,
                     fd_index: 0,
                     idmap: idmap == IdmapDone::Mount,
@@ -248,7 +250,7 @@ forward_storage_driver! {
             // create says is that plan, as `root` answers it)
             Ok(base.map(|m| Planned {
                 plan: RootfsPlan::MountFd(velarx_fuse::plan::MountFd {
-                    server: false,
+                    server: false, served: false,
                     lease: false,
                     fd_index: 0,
                     idmap: false,

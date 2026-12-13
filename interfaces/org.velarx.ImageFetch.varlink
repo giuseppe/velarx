@@ -1,27 +1,27 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# What the image server of a container of a lazily pulled image asks the
+# What the FUSE server of a container of a lazily pulled image asks the
 # engine that holds the pull for.  Generated from the Rust types
 # (crates/content/src/imagefetch.rs and crates/core/src/image_fetch.rs) by the
 # test `image_fetch::tests::the_interface_file_is_current`:
 # VELARX_WRITE_INTERFACES=1 cargo test -p velarx-core --lib image_fetch writes it.
 #
-# ONE CONNECTION PER LAYER.  The image server knows no fetcher.  It scopes
+# ONE CONNECTION PER LAYER.  The FUSE server knows no fetcher.  It scopes
 # the connection to one layer with OpenLayer (the key and the token of the
 # layer), once.  For files that are in neither the store nor the staging of
 # the layer it asks Fetch, at most 16 of them, and holds the lookup
 # until the reply.  The engine brings the files through its own list of
 # fetchers, measures each one (its fs-verity digest, or the hash of the same
 # descriptor) and hands it over as a descriptor of the reply, one item for
-# each digest in the order asked.  The image server still takes the
+# each digest in the order asked.  The FUSE server still takes the
 # kernel's fs-verity measure of what it serves: nothing the engine says is
 # believed beyond a measure.
 #
 # THE SOCKET.  <services>/image-fetch/engine, ONE for the store, bound by the
 # engine service of the store (velarx varlink) while it runs, and bound again
-# by the next one: the image servers reach it by that name, so they
+# by the next one: the FUSE servers reach it by that name, so they
 # reconnect after a restart.  Client and server run as the same user.  The
-# token of a layer is handed to the image server at its start.  A profile is
+# token of a layer is handed to the FUSE server at its start.  A profile is
 # a sealed memory file of digests, one a line, which carries no length.  A
 # descriptor is a field of type `int` whose value is its position among the
 # descriptors of its message.
@@ -91,7 +91,7 @@ method GetInfo() -> (
 )
 
 # Scope the connection to the layer `layer` (its key), with the
-# token of the layer the image server was handed at its start.
+# token of the layer the FUSE server was handed at its start.
 # Once, before any other call but GetInfo; `Refused` for a wrong
 # token.
 method OpenLayer(layer: string, token: string) -> ()

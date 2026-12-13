@@ -66,7 +66,7 @@ impl ComposefsDriver {
     }
 
     /// The layers whose image is locked: mounted by the kernel, which holds
-    /// the lock, or served by an image server.
+    /// the lock, or served by a FUSE server.
     pub(super) fn lock_unused_layers(&self, layers: &[LayerKey]) -> DriverResult<UnusedLayers> {
         let objects = self.store.root();
         let mut out = UnusedLayers::default();

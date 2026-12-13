@@ -7,7 +7,7 @@
 # normal dependencies; the light registry package (without its `net` feature),
 # the sandbox and the directory fetcher are held to the same, and so are the
 # monitor, the thin client (`velarx-bin --no-default-features`), the FUSE
-# image server and the storage library.
+# file system and the storage library.
 #   tools/check-deps
 import os
 import subprocess

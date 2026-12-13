@@ -29,7 +29,7 @@ pub use image_fs::*;
 pub use merged::*;
 pub use merged_view::MergedView;
 pub use mounted::MountedImage;
-pub use tree::Tree;
+pub use tree::{unix_parts, Tree};
 
 use std::time::Duration;
 use thiserror::Error;
@@ -59,7 +59,7 @@ pub trait LazyFileFetcher: Send + Sync + 'static {
     }
 
     /// A thread that will fetch (a `fetch` worker of a mount) starts: what it
-    /// does first, before any fetch (the image server confines it).  An
+    /// does first, before any fetch (the FUSE server confines it).  An
     /// error ends the thread: it fetches nothing.
     fn thread_started(&self) -> Result<(), String> {
         Ok(())

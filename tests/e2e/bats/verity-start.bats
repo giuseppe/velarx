@@ -203,8 +203,8 @@ fcntl.ioctl(fd, 0x40806685, struct.pack("=IIIIQIIQ88x", 1, 1, 4096, 0, 0, 0, 0, 
 # One byte of an image changed, the size kept (an image with fs-verity cannot
 # be written: a copy changed and sealed again takes its place): the driver
 # measures each image on the descriptor it hands over, so the start is
-# refused before anything is mounted, and no image server is left to serve
-# it (rootless, the server is what would serve these layers).
+# refused before anything is mounted, and no monitor is left to serve it
+# (rootless, the monitor is what would serve these layers).
 @test "a layer image with one byte changed is refused at an enforced start, and nothing serves it" {
     need_verity
     store=$VS/onebyte
@@ -230,7 +230,7 @@ fcntl.ioctl(fd, 0x40806685, struct.pack("=IIIIQIIQ88x", 1, 1, 4096, 0, 0, 0, 0, 
     out=$(shs "$store" start -a onebyte 2>&1)
     check "not run" 1 "$([ "$out" != "${out#*Error}" ] && echo 1 || echo 0)"
     check_match "refused by its digest" "layer-(toc-)?sha256-[0-9a-f]{64}\\.v5\\.erofs has the fs-verity digest sha256:[0-9a-f]{64}, expected" "$out"
-    check "no image server serves it" "" "$(image_server_of "$id")"
+    check "no monitor serves it" "" "$(monitor_of_id "$id")"
     for f in "$store"/composefs/layer-*.v5.erofs; do
         rm -f "$f" && mv "$f.moved" "$f"
     done
@@ -332,9 +332,9 @@ fcntl.ioctl(fd, 0x40806685, struct.pack("=IIIIQIIQ88x", 1, 1, 4096, 0, 0, 0, 0, 
 
 # a file of a layer above the lowest that the FUSE file system refuses at an
 # open (its object was replaced by zeros with fs-verity) is EIO, and the line
-# that says which object is in the log of the image server, in the directory of
-# the container (the server's standard error: the engine opens it)
-@test "rootless: the image server logs the file its FUSE file system refuses" {
+# that says which object is in the log of the FUSE server, in the directory of
+# the container (image-server.log: the engine opens it)
+@test "rootless: the FUSE server logs the file its FUSE file system refuses" {
     skip_if_root
     need_verity
     command -v fsverity > /dev/null || skip "no fsverity"
@@ -358,7 +358,7 @@ fcntl.ioctl(fd, 0x40806685, struct.pack("=IIIIQIIQ88x", 1, 1, 4096, 0, 0, 0, 0, 
     out=$(shs "$store" --log-level=debug run --name brk --network none --security-opt verity=enforce localhost/verity-start-log:1 cat /second 2>&1)
     check_match "the open is refused" "I/O error|Input/output error" "$out"
     log=$(find "$store" -name image-server.log 2> /dev/null | head -1)
-    test -n "$log" || e2e_die "the image server kept no log"
+    test -n "$log" || e2e_die "the FUSE server kept no log"
     check_match "the log names the object and the digests" "verity chain: BROKEN fuse object $name expected [^ ]+:[0-9a-f]{64} found [^ ]+:[0-9a-f]{64}" "$(cat "$log")"
     check "the log is private" 600 "$(stat -c %a "$log")"
     shs "$store" rm -t 0 -f brk > /dev/null 2>&1
@@ -369,16 +369,16 @@ fcntl.ioctl(fd, 0x40806685, struct.pack("=IIIIQIIQ88x", 1, 1, 4096, 0, 0, 0, 0, 
 # threads, which it makes once confined, at the first time it is busy (none
 # when the requests come one at a time: the unit tests of image_fs make
 # them); what the kernel says of each task
-# the pid of the image server of the root of the container with this id
-image_server_of () {
+# the pid of the monitor of the container with this id (by its title)
+monitor_of_id () {
     local p
     for p in /proc/[0-9]*; do
         case $(tr '\0' ' ' < "$p/cmdline" 2> /dev/null) in
-        "velarx-monitor: image server ${1:0:12} root"*) echo "${p#/proc/}"; return ;;
+        "velarx-monitor: ${1:0:12}"*) echo "${p#/proc/}"; return ;;
         esac
     done
 }
-fuse_threads () { # pid of the process that serves the files (the image server): "name seccomp no_new_privs" per thread
+fuse_threads () { # pid of the monitor, which serves the files: "name seccomp no_new_privs" per thread
     local t
     for t in /proc/"$1"/task/*; do
         case $(cat "$t/comm") in
@@ -397,8 +397,8 @@ fuse_threads () { # pid of the process that serves the files (the image server):
         [ $how = plain ] || opts=(--security-opt verity=enforce)
         shs "$store" run -d --name "t-$how" --network none "${opts[@]}" "$SEALED" sleep 600 > /dev/null || exit 1
         id=$(shs "$store" inspect --format '{{.Id}}' "t-$how")
-        srv=$(image_server_of "$id")
-        test -n "$srv" || e2e_die "no image server for the root of t-$how"
+        srv=$(monitor_of_id "$id")
+        test -n "$srv" || e2e_die "no monitor of t-$how"
         threads=$(fuse_threads "$srv")
         shs "$store" rm -f "t-$how" > /dev/null 2>&1
         check_match "$how: the session's thread" "^fuse " "$threads"

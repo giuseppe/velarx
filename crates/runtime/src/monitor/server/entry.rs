@@ -4,59 +4,53 @@
 //! engine), the namespaces it enters and the setup that `run` does
 //! before the poll loop starts.
 
+use super::super::fsserve::{FsProvider, Serving};
 use super::*;
 
-/// The entry point of `velarx-monitor --varlink-fd N RUNDIR`, and of
-/// `velarx-monitor --image-server NAME` for a `NAME` among `servers`.
-pub fn main(startup: &velarx_sys::fd::Startup, servers: &[ImageServer]) -> i32 {
-    monitor_main(std::env::args_os().skip(1), startup, servers)
-}
-
-/// An image server a storage driver provides: the process that serves the
-/// layers of an image for the driver as `velarx-monitor --image-server
-/// name`.  The binary of the monitor lists the ones it links; the monitor
-/// knows no driver.
-pub struct ImageServer {
-    /// The driver's name, the argument after `--image-server`.
-    pub name: &'static str,
-    /// The process that serves, which returns its exit status.
-    pub main: fn(&velarx_sys::fd::Startup) -> i32,
+/// The entry point of `velarx-monitor --varlink-fd N [--fs-fd M] RUNDIR`, and of
+/// `velarx-monitor --fs-server` with the providers `providers`.
+pub fn main(startup: &velarx_sys::fd::Startup, providers: &[FsProvider]) -> i32 {
+    monitor_main(std::env::args_os().skip(1), startup, providers)
 }
 
 /// What the command line of `velarx-monitor` asks for.
-pub(super) enum Invocation<'a> {
-    /// `--image-server NAME`: the layers of an image for the driver.
-    ImageServer(&'a ImageServer),
-    /// `--varlink-fd N RUNDIR`: the monitor of the container of `RUNDIR`,
-    /// whose first connection is the descriptor `N`.
-    Monitor { varlink_fd: i32, dir: PathBuf },
+pub(super) enum Invocation {
+    /// `--fs-server`: serve the file system of the job on the standard input.
+    FsServer,
+    /// `--varlink-fd N [--fs-fd M] RUNDIR`: the monitor of the container of
+    /// `RUNDIR`, whose first connection is the descriptor `N`, and which
+    /// serves the file systems the engine asks on the socket `M` first.
+    Monitor {
+        varlink_fd: i32,
+        fs_fd: Option<i32>,
+        dir: PathBuf,
+    },
 }
 
-/// The argument that makes the binary an image server.
-pub const IMAGE_SERVER_FLAG: &str = "--image-server";
-
 const USAGE: &str =
-    "usage: velarx-monitor --varlink-fd N RUNDIR | velarx-monitor --image-server NAME";
+    "usage: velarx-monitor --varlink-fd N [--fs-fd M] RUNDIR | velarx-monitor --fs-server";
 
-fn parse_command<'a>(
-    args: impl IntoIterator<Item = std::ffi::OsString>,
-    servers: &'a [ImageServer],
-) -> Result<Invocation<'a>, String> {
+fn parse_command(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Invocation, String> {
     let args: Vec<_> = args.into_iter().collect();
+    let number = |flag: &str, n: &std::ffi::OsStr| {
+        n.to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+            .filter(|n| *n >= 3)
+            .ok_or_else(|| format!("{flag} takes a descriptor number, not {n:?}"))
+    };
     match args.as_slice() {
-        [flag, name] if flag == IMAGE_SERVER_FLAG => servers
-            .iter()
-            .find(|s| name == s.name)
-            .map(Invocation::ImageServer)
-            .ok_or_else(|| format!("velarx-monitor: no image server {name:?}")),
-        [flag, n, dir] if flag == "--varlink-fd" => {
-            let varlink_fd = n
-                .to_str()
-                .and_then(|n| n.parse::<i32>().ok())
-                .filter(|n| *n >= 3)
-                .ok_or_else(|| format!("--varlink-fd takes a descriptor number, not {n:?}"))?;
+        [flag] if flag == velarx_wire::fsserve::ALONE_FLAG => Ok(Invocation::FsServer),
+        [flag, n, dir] if flag == "--varlink-fd" => Ok(Invocation::Monitor {
+            varlink_fd: number("--varlink-fd", n)?,
+            fs_fd: None,
+            dir: PathBuf::from(dir),
+        }),
+        [flag, n, fs, m, dir]
+            if flag == "--varlink-fd" && fs == velarx_wire::fsserve::MONITOR_FD_FLAG =>
+        {
             Ok(Invocation::Monitor {
-                varlink_fd,
+                varlink_fd: number("--varlink-fd", n)?,
+                fs_fd: Some(number(velarx_wire::fsserve::MONITOR_FD_FLAG, m)?),
                 dir: PathBuf::from(dir),
             })
         }
@@ -72,12 +66,16 @@ fn parse_command<'a>(
 pub fn monitor_main(
     args: impl IntoIterator<Item = std::ffi::OsString>,
     startup: &velarx_sys::fd::Startup,
-    servers: &[ImageServer],
+    providers: &[FsProvider],
 ) -> i32 {
-    let (varlink_fd, dir) = match parse_command(args, servers) {
-        Ok(Invocation::Monitor { varlink_fd, dir }) => (varlink_fd, dir),
-        // (the same binary serves the layers of an image for the driver)
-        Ok(Invocation::ImageServer(server)) => return (server.main)(startup),
+    let (varlink_fd, fs_fd, dir) = match parse_command(args) {
+        Ok(Invocation::Monitor {
+            varlink_fd,
+            fs_fd,
+            dir,
+        }) => (varlink_fd, fs_fd, dir),
+        // (the same binary serves a mount that has no container)
+        Ok(Invocation::FsServer) => return super::super::fsserve::alone(startup, providers),
         Err(why) => {
             eprintln!("{why}");
             return 2;
@@ -92,6 +90,7 @@ pub fn monitor_main(
         Launch::Process {
             startup,
             varlink_fd,
+            fs: fs_fd.map(|fd| (fd, providers)),
         },
     ) {
         Ok(code) => code,
@@ -122,6 +121,9 @@ pub enum Launch<'a> {
     Process {
         startup: &'a velarx_sys::fd::Startup,
         varlink_fd: i32,
+        /// The socket of the file systems to serve before anything else
+        /// (`--fs-fd`), and who serves them.
+        fs: Option<(i32, &'a [FsProvider])>,
     },
     /// In the process that runs the container in the foreground (`run
     /// --no-monitor`), which keeps its session and its terminal, and whose
@@ -172,19 +174,141 @@ fn enter_scope() -> io::Result<()> {
     };
     let system = velarx_wire::sdbus::system_manager().map_err(io::Error::other)?;
     let pid = std::process::id();
-    if let Err(e) =
-        velarx_wire::sdbus::start_scope(system, unit, "velarx monitor", &[pid], false, None, true)
-    {
+    let start = |name: &str| {
+        velarx_wire::sdbus::start_scope(system, name, "velarx monitor", &[pid], false, None, true)
+    };
+    let mut made = start(unit);
+    // (the name is taken while the process of the files of the last run,
+    // which something holds, is still in that scope)
+    if made.as_ref().is_err_and(velarx_wire::sdbus::unit_exists) {
+        made = start(&format!("{unit}-{pid}"));
+    }
+    if let Err(e) = made {
         diag(&format!("no scope {unit}: {e}"));
     }
     velarx_base::trace::point("scope requested");
     Ok(())
 }
 
+/// What a monitor that serves the file systems of its container did before it
+/// read its configuration.
+struct Served {
+    serving: Vec<Box<dyn Serving>>,
+    /// The socket the engine hands the mounts over on.
+    sock: OwnedFd,
+    signals: sys::SignalGuard,
+    /// The mount namespace it started in, when it made one of its own.
+    outer_mnt: Option<OwnedFd>,
+}
+
+/// The file systems a monitor serves: a thread waits for the end of each.
+struct Sessions {
+    waits: Vec<std::thread::JoinHandle<()>>,
+    /// What saves the startup profile of each, for a monitor that does not
+    /// wait for the end.
+    savers: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+/// Wait for the end of each file system on a thread of its own, from the
+/// start: what a session holds, the locks of the layer images among it, is let
+/// go of as soon as the kernel ends it, whatever the monitor does then (the
+/// layers of a container that is gone are not in use).
+fn wait_each(serving: Vec<Box<dyn Serving>>) -> io::Result<Sessions> {
+    let mut sessions = Sessions {
+        waits: Vec::new(),
+        savers: Vec::new(),
+    };
+    for s in serving {
+        sessions.savers.push(s.saver());
+        let thread = std::thread::Builder::new()
+            .name("fs-wait".into())
+            .spawn(move || s.wait())?;
+        sessions.waits.push(thread);
+    }
+    Ok(sessions)
+}
+
+/// The signals a monitor of its own takes.
+const MONITOR_SIGNALS: [i32; 5] = [
+    libc::SIGCHLD,
+    libc::SIGTERM,
+    libc::SIGINT,
+    libc::SIGHUP,
+    libc::SIGUSR1,
+];
+
+/// Serve the file systems the engine asks for on the socket `fd`: what must be
+/// done while the monitor has one thread is done here, from the request, the
+/// configuration being written when the engine has made the mounts over them.
+/// Returns once the file systems are served.
+fn serve_first(
+    dir_path: &Path,
+    startup: &velarx_sys::fd::Startup,
+    fd: i32,
+    providers: &[FsProvider],
+) -> io::Result<Served> {
+    let sock = startup
+        .adopt(fd)
+        .ok_or_else(|| io::Error::other(format!("no socket of jobs at descriptor {fd}")))?;
+    rustix::io::fcntl_setfd(&sock, rustix::io::FdFlags::CLOEXEC)?;
+    let mut outer_mnt = None;
+    let mut signals = None;
+    let serving = super::super::fsserve::for_monitor(
+        dir_path,
+        &sock,
+        providers,
+        |request, setup| {
+            velarx_wire::proctitle::set_cmdline(&format!("velarx-monitor: {}", request.title));
+            if setup.leave_parent {
+                leave_parent()?;
+            }
+            if setup.private_mounts {
+                outer_mnt = Some(velarx_nsid::open_of("thread-self", velarx_nsid::Kind::Mnt)?);
+                super::super::image::private_mount_namespace()?;
+            }
+            let _ = rustix::process::setsid();
+            if !setup.passthrough {
+                redirect_stdio(dir_path)?;
+            }
+            Ok(())
+        },
+        // (every thread blocks the signals of the monitor, which reads them)
+        || {
+            signals = Some(sys::SignalGuard::new(&MONITOR_SIGNALS)?);
+            Ok(())
+        },
+    )?;
+    Ok(Served {
+        serving,
+        sock,
+        signals: signals.ok_or_else(|| io::Error::other("no signals"))?,
+        outer_mnt,
+    })
+}
+
 fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
     velarx_base::trace::point("monitor start");
     enter_scope()?;
     rustix::process::umask(Mode::from_raw_mode(0o077));
+    // (a monitor that serves the file systems of its container serves them
+    // first: the engine makes the mounts over them, and then writes the
+    // configuration)
+    let mut served = None;
+    let mut handed_rootfs = None;
+    if let Launch::Process {
+        startup,
+        fs: Some((fd, providers)),
+        ..
+    } = &launch
+    {
+        let first = serve_first(dir_path, startup, *fd, providers)?;
+        match velarx_wire::fsserve::receive_go(&first.sock, velarx_base::spawn::MAX_ROOTFS_FDS)? {
+            Some(fds) => handed_rootfs = Some(fds),
+            // (the engine gave the start up: it said why)
+            None => return Ok(1),
+        }
+        served = Some(first);
+    }
     let mut cfg = MonitorConfig::read(dir_path)?;
     let in_process = matches!(launch, Launch::InProcess { .. });
     // The mount namespace the monitor started in, where the mounts of the
@@ -201,10 +325,12 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
     let netns: Option<Arc<OwnedFd>>;
     let health_log_dir: Option<OwnedFd>;
     let bridge_netns: Option<OwnedFd>;
+    let mut serving = Vec::new();
     let (boot, preserved, signal_set) = match launch {
         Launch::Process {
             startup,
             varlink_fd,
+            fs: _,
         } => {
             velarx_wire::proctitle::set_cmdline(
                 format!(
@@ -215,40 +341,41 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
                 )
                 .trim_end(),
             );
-            if cfg.leave_parent {
+            if cfg.leave_parent && served.is_none() {
                 leave_parent()?;
             }
             netns = netns_fd(startup, &cfg)?;
             health_log_dir = health_log_dir_fd(startup, &cfg)?;
             bridge_netns = bridge_netns_fd(startup, &cfg)?;
             settler.set_netns(netns.clone());
-            if cfg.private_mounts {
-                // before any mount and any thread
-                settler.set_outer_mnt(Some(velarx_nsid::open_of(
-                    "thread-self",
-                    velarx_nsid::Kind::Mnt,
-                )?));
-                super::super::image::private_mount_namespace()?;
+            match &mut served {
+                Some(s) => settler.set_outer_mnt(s.outer_mnt.take()),
+                None => {
+                    if cfg.private_mounts {
+                        // before any mount and any thread
+                        settler.set_outer_mnt(Some(velarx_nsid::open_of(
+                            "thread-self",
+                            velarx_nsid::Kind::Mnt,
+                        )?));
+                        super::super::image::private_mount_namespace()?;
+                    }
+                    // A session of its own: the monitor outlives the daemon
+                    // and its terminal.
+                    let _ = rustix::process::setsid();
+                }
             }
-            // A session of its own: the monitor outlives the daemon and its
-            // terminal.
-            let _ = rustix::process::setsid();
             // The daemon's end of the first connection is a descriptor
             // handed down.
             let boot = boot_fd(startup, varlink_fd)?;
             let preserved = preserved_fds(startup, &cfg.fds.preserved);
-            super::super::image::keep_mount_fds(rootfs_fds(startup, &cfg.fds.rootfs));
-            if cfg.log.driver != LogDriver::Passthrough {
+            super::super::image::keep_mount_fds(match handed_rootfs.take() {
+                Some(fds) => fds.into_iter().map(Some).collect(),
+                None => rootfs_fds(startup, &cfg.fds.rootfs),
+            });
+            if served.is_none() && cfg.log.driver != LogDriver::Passthrough {
                 redirect_stdio(dir_path)?;
             }
-            let signals = vec![
-                libc::SIGCHLD,
-                libc::SIGTERM,
-                libc::SIGINT,
-                libc::SIGHUP,
-                libc::SIGUSR1,
-            ];
-            (boot, preserved, signals)
+            (boot, preserved, MONITOR_SIGNALS.to_vec())
         }
         Launch::InProcess {
             boot,
@@ -314,7 +441,15 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
         };
     }
 
-    let signals = sys::SignalGuard::new(&signal_set)?;
+    let signals = match served {
+        Some(s) => {
+            serving = s.serving;
+            s.signals
+        }
+        None => sys::SignalGuard::new(&signal_set)?,
+    };
+    // (made with the signals blocked, as the thread that takes them is)
+    let sessions = wait_each(serving)?;
     rustix::process::set_child_subreaper(Some(rustix::process::getpid()))?;
 
     let dir = rustix::fs::open(
@@ -460,11 +595,39 @@ fn run(dir_path: &Path, launch: Launch<'_>) -> io::Result<i32> {
     // status.
     // (a published --conmon-pidfile is a unit's PIDFile=)
     let unit = m.cfg.leave_parent || m.notify_target.is_some() || m.cfg.monitor_pid_file.is_some();
-    Ok(match &m.exit {
+    let status = match &m.exit {
         Some(_) if m.asked_to_stop && unit => 0,
         Some(e) => e.code & 0xff,
         None => 0,
-    })
+    };
+    if !sessions.waits.is_empty() {
+        // The monitor lets go of everything it holds: its clients, its
+        // mounts and the caller's streams, then its lock.
+        redirect_stdio_to_null()?;
+        let identity = std::mem::replace(&mut m._identity, File::open("/dev/null")?);
+        drop(m);
+        super::super::image::drop_held_mounts();
+        if unit {
+            // A service unit ends with its main process, and what it left
+            // in its cgroup with it: so do the files served.
+            for save in sessions.savers {
+                save();
+            }
+        } else {
+            // Whoever holds a file or a mount of the file systems is served
+            // on, by a process that is no monitor of the container from
+            // here: one that is gone for who asks about it, and lets the
+            // next start make another.
+            // (named before the lock goes: a start moves it out of the
+            // container's scope by its name)
+            velarx_wire::proctitle::rename("velarx-monitor:", "velarx-files:");
+            drop(identity);
+            for wait in sessions.waits {
+                drop(wait.join());
+            }
+        }
+    }
+    Ok(status)
 }
 
 /// Go on in a child of this process, which exits: the monitor is then a
@@ -487,29 +650,26 @@ mod tests {
 
     #[test]
     fn the_command_line_names_the_connection() {
-        let args = |a: &[&str]| a.iter().map(std::ffi::OsString::from).collect::<Vec<_>>();
-        let servers = [ImageServer {
-            name: "some",
-            main: |_| 7,
-        }];
-        let parse = |a: &[&str]| parse_command(args(a), &servers);
+        let parse = |a: &[&str]| parse_command(a.iter().map(std::ffi::OsString::from));
         assert!(matches!(
             parse(&["--varlink-fd", "3", "/run/x"]),
-            Ok(Invocation::Monitor { varlink_fd: 3, dir }) if dir == Path::new("/run/x")
+            Ok(Invocation::Monitor { varlink_fd: 3, fs_fd: None, dir }) if dir == Path::new("/run/x")
         ));
         assert!(matches!(
-            parse(&["--image-server", "some"]),
-            Ok(Invocation::ImageServer(s)) if s.name == "some"
+            parse(&["--varlink-fd", "3", "--fs-fd", "5", "/run/x"]),
+            Ok(Invocation::Monitor {
+                varlink_fd: 3,
+                fs_fd: Some(5),
+                ..
+            })
         ));
-        // (a server is asked for by name: none, or one that is not listed, is no server)
-        assert!(parse(&["--image-server"]).is_err());
-        assert!(parse(&["--image-server", "other"])
-            .err()
-            .is_some_and(|e| e.contains("\"other\"")));
+        assert!(matches!(parse(&["--fs-server"]), Ok(Invocation::FsServer)));
+        assert!(parse(&["--fs-server", "x"]).is_err());
         // (no implicit descriptor, and none of the standard ones)
         assert!(parse(&["/run/x"]).is_err());
         assert!(parse(&["--varlink-fd", "2", "/run/x"]).is_err());
         assert!(parse(&["--varlink-fd", "x", "/run/x"]).is_err());
+        assert!(parse(&["--varlink-fd", "3", "--fs-fd", "1", "/run/x"]).is_err());
         assert!(parse(&[]).is_err());
     }
 }

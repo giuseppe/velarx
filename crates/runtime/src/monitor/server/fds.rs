@@ -192,13 +192,23 @@ pub(super) fn boot_fd(startup: &velarx_sys::fd::Startup, raw: i32) -> io::Result
 }
 
 /// The monitor's own log in its directory.
-pub(super) fn open_monitor_log(dir: &Path) -> io::Result<File> {
+pub(in crate::monitor) fn open_monitor_log(dir: &Path) -> io::Result<File> {
     File::options()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(dir.join(proto::LOG_FILE))
+}
+
+/// The standard streams to /dev/null: a monitor that only serves from now on
+/// holds no pipe of its caller.
+pub(super) fn redirect_stdio_to_null() -> io::Result<()> {
+    let null = File::options().read(true).write(true).open("/dev/null")?;
+    rustix::stdio::dup2_stdin(&null)?;
+    rustix::stdio::dup2_stdout(&null)?;
+    rustix::stdio::dup2_stderr(&null)?;
+    Ok(())
 }
 
 /// stdin from /dev/null, stdout and stderr to `monitor.log`: the

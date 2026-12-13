@@ -105,7 +105,7 @@ pub(super) struct Prepared {
     /// The driver mounts it with the kernel: this process is root, the files
     /// of the image are all in the store, the kernel mounts an EROFS image
     /// from a file, the mapping of a user namespace covers its owners.  Else
-    /// the image server serves the layers.
+    /// the FUSE server serves the layers.
     pub(super) kernel: bool,
     /// The layers are mounted with the mapping of the container's user
     /// namespace (idmapped mounts): it maps every owner of the image.

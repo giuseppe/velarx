@@ -249,7 +249,11 @@ s.recv(4096)
 # that follows it takes the network down: its pasta goes, its record too
 @test "a killed monitor: the network namespace goes with the container" {
     port=$((PORT + 11))
-    sh_ container run -d --name mk -p "$port:80" "$IMG" nc -lk -p 80 -e echo from-mk > /dev/null
+    # (the monitor serves the files of the image by FUSE and they go with it:
+    # what listens and answers runs off a tmpfs of its own)
+    sh_ container run -d --name mk -p "$port:80" --tmpfs /t:exec "$IMG" sh -c '
+        cp /bin/busybox /t/busybox && cp /lib/ld-musl-*.so.1 /t/ld &&
+        exec /t/ld /t/busybox nc -lk -p 80 -e /t/ld /t/busybox echo from-mk' > /dev/null
     e2e_wait_listening mk
     id=$(sh_ container inspect --format '{{.Id}}' mk)
     pid=$(sh_ container inspect --format '{{.State.Pid}}' mk)

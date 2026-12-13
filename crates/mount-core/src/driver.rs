@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What the composefs driver makes of a request for a mount, before it
 //! opens a file: whether it refuses, whether the kernel mounts the layers
-//! or the image server serves them, whether the layers are idmapped, the
+//! or the FUSE server serves them, whether the layers are idmapped, the
 //! `verity=` of the overlay and which digests the images are held to.
 //! The driver (`velarx-core`, storage_driver/composefs) gathers the facts
 //! (it looks at the files and the options) and writes the words of the
@@ -98,7 +98,7 @@ pub enum Refusal {
 /// What the driver mounts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
-    /// The kernel mounts the layers (else the image server serves them).
+    /// The kernel mounts the layers (else the FUSE server serves them).
     pub kernel: bool,
     /// The layers are mounted with the mapping of the container.
     pub idmapped: bool,

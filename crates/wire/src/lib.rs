@@ -10,6 +10,7 @@ pub mod buildopts;
 pub mod chain;
 pub mod cp;
 pub mod events;
+pub mod fsserve;
 #[cfg(any(test, feature = "test-support"))]
 pub mod logcapture;
 pub mod logging;

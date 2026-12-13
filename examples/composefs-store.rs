@@ -27,7 +27,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use velarx_core::storage_driver::{self, ComposefsOptions, DriverParts, ImageServer, Pool};
+use velarx_core::storage_driver::{self, ComposefsOptions, DriverParts, FsServer, Pool};
 use velarx_graph::varlink::Tenancy;
 use velarx_graph::StorageDriver;
 
@@ -41,7 +41,7 @@ fn open(root: &std::path::Path) -> std::io::Result<(Arc<dyn StorageDriver>, Tena
         .block_on(velarx_db::Database::open(root.join("db.sqlite")))
         .map_err(std::io::Error::other)?;
     let pool = Pool::open(root, velarx_base::sync::SyncMode::default(), verity)?;
-    let server = ImageServer::new(
+    let server = FsServer::new(
         velarx_base::spawn::binary(),
         root.join("run"),
         Arc::new(velarx_config::Config::default()),

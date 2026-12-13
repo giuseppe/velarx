@@ -1161,7 +1161,7 @@ async fn test_a_miss_does_not_wait_for_the_batch_it_falls_into() {
     assert!(e.pooled().contains(&file));
 }
 
-/// The image servers of a layer ask the engine service of the store
+/// The FUSE servers of a layer ask the engine service of the store
 /// (`org.velarx.ImageFetch`, one socket for every layer): with the token of
 /// the layer and for its own files only; the fetches of one file, from any
 /// number of connections at once, are one fetch, and the engine hands the
@@ -1182,7 +1182,7 @@ async fn test_the_fetches_of_a_layer_are_one_fetch_through_the_engine() {
     let again = ProxyEndpoint::new((*e.service).clone(), tokio::runtime::Handle::current());
     assert!(Proxy::start(services.path(), again).is_err());
     let socket = velarx_content::imagefetch::socket(services.path());
-    // (the connections come through a connector, as in the image server)
+    // (the connections come through a connector, as in the FUSE server)
     let connector = std::sync::Arc::new(
         velarx_sys::connector::Connector::start_beside_idle_threads(&socket).unwrap(),
     );

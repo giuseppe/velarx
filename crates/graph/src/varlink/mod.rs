@@ -489,6 +489,7 @@ impl From<Plan> for RootfsPlan {
             fd_index: p.fd_index,
             idmap: p.idmap,
             server: p.server,
+            served: false,
             lease: p.lease,
         })
     }
@@ -671,7 +672,7 @@ impl Mounted {
                             Stubs::Lowest => Followed::Lowest,
                         },
                         measured: l.measured,
-                        server: out.put_opt(l.server),
+                        server: out.put_opt(l.server.and_then(crate::Server::into_pidfd)),
                         lease: out.put_opt(l.lease),
                     }),
                     tree: None,
@@ -686,7 +687,7 @@ impl Mounted {
                     label: r.label,
                     verity: r.verity.into(),
                     measured: r.measured,
-                    server: out.put_opt(r.server),
+                    server: out.put_opt(r.server.and_then(crate::Server::into_pidfd)),
                     lease: out.put_opt(r.lease),
                 }),
             },
@@ -721,7 +722,9 @@ impl Mounted {
                         Followed::Lowest => Stubs::Lowest,
                     },
                     measured: l.measured,
-                    server: fds.take_opt("the server", l.server)?,
+                    server: fds
+                        .take_opt("the server", l.server)?
+                        .map(crate::Server::Process),
                     lease: fds.take_opt("the lease", l.lease)?,
                 })
             }
@@ -732,7 +735,9 @@ impl Mounted {
                 label: t.label,
                 verity: t.verity.into(),
                 measured: t.measured,
-                server: fds.take_opt("the server", t.server)?,
+                server: fds
+                    .take_opt("the server", t.server)?
+                    .map(crate::Server::Process),
                 lease: fds.take_opt("the lease", t.lease)?,
             }),
             _ => return Err("a mount is either layers or a tree".into()),

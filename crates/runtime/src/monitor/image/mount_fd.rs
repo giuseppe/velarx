@@ -77,6 +77,13 @@ impl Held {
         self.leases.locked().push(lease);
     }
 
+    /// Close what was passed and not used, and the leases: the monitor holds
+    /// no mount from now on.
+    pub(super) fn drop_all(&self) {
+        self.slots.locked().clear();
+        self.leases.locked().clear();
+    }
+
     /// What the monitor found at the places the engine said it passed (a
     /// place that is not open is `None`).
     pub(super) fn keep(&self, fds: Vec<Option<OwnedFd>>) {
@@ -192,6 +199,8 @@ pub(super) struct Way<'a> {
     /// The pidfd of the process that serves the mount follows the mount's
     /// descriptor (`MountFd::server`).
     pub server: bool,
+    /// This process serves the mount (the plan says `served`).
+    pub served: bool,
     /// The lease on the images of the mount follows the mount's descriptor
     /// and its server's pidfd (`MountFd::lease`): the monitor keeps it.
     pub lease: bool,
@@ -208,7 +217,7 @@ pub(super) type Idmap<'a> = dyn Fn() -> io::Result<OwnedFd> + 'a;
 /// with the checks above; nothing is attached when one fails.
 pub(super) fn attach_held(held: &Held, index: u32, target: &Path, way: &Way) -> io::Result<()> {
     let under = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", way.what));
-    if velarx_answer_core::server_missing(way.on_open, way.server) {
+    if velarx_answer_core::server_missing(way.on_open, way.server || way.served) {
         return Err(under(io_err(
             "the digests are checked by the process that serves the mount, and the engine passed none",
         )));
@@ -246,6 +255,12 @@ pub(super) fn attach_held(held: &Held, index: u32, target: &Path, way: &Way) -> 
             format!("{}, mount descriptor {index}: {e}", way.what),
         )
     })?;
+    if way.served {
+        tracing::info!(
+            "FUSE file system of the {}: served by the monitor",
+            way.what
+        );
+    }
     let Some(server) = server else {
         return Ok(());
     };
@@ -292,23 +307,23 @@ impl Server {
         let Self { pidfd, pid } = self;
         let what = what.to_string();
         std::thread::Builder::new()
-            .name("image-server".into())
+            .name("server-watch".into())
             .spawn(move || {
                 match place(pid) {
                     Some(Ok(dir)) => tracing::info!(
-                        "image server of the {what}: pid {pid}, in the cgroup {}",
+                        "FUSE server of the {what}: pid {pid}, in the cgroup {}",
                         dir.display()
                     ),
                     Some(Err(why)) => tracing::warn!(
-                        "image server of the {what}: pid {pid}, not moved to the cgroup of the monitor: {why}"
+                        "FUSE server of the {what}: pid {pid}, not moved to the cgroup of the monitor: {why}"
                     ),
                     None => tracing::info!(
-                        "image server of the {what}: pid {pid}, the container has no cgroups"
+                        "FUSE server of the {what}: pid {pid}, the container has no cgroups"
                     ),
                 }
                 // (a process that ended, or a pidfd that cannot be waited for)
                 let _ = velarx_sys::pidfd::wait_ended(&pidfd);
-                tracing::info!("image server of the {what}: pid {pid} ended");
+                tracing::info!("FUSE server of the {what}: pid {pid} ended");
             })
             .map(|_| ())
             .map_err(|e| io_err(format!("cannot watch the server: {e}")))
@@ -598,6 +613,7 @@ mod tests {
         kernel_verity: false,
         on_open: false,
         server: false,
+        served: false,
         lease: false,
         in_cgroup: false,
     };
@@ -1250,6 +1266,7 @@ mod tests {
                 kernel_verity: false,
                 on_open: false,
                 server: false,
+                served: false,
                 lease: false,
                 in_cgroup: false,
             };
@@ -1419,6 +1436,7 @@ mod tests {
         kernel_verity: false,
         on_open: false,
         server: false,
+        served: false,
         lease: false,
         in_cgroup: false,
     };

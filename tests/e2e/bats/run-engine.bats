@@ -574,12 +574,7 @@ $(echo "$want" | sed -n 2p) unpacked/dir/data-hole
         scopecg=$("${sctl[@]}" show -P ControlGroup "velarx-$id.scope" 2> /dev/null)
         check "no server: only the monitor and the container are in the scope" 2 \
             "$(for p in $(find "/sys/fs/cgroup$scopecg" -name cgroup.procs -exec cat {} + 2> /dev/null); do
-                tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | grep -v ' cleanup \| image server ' ; done | wc -l)"
-        # (a rootless engine's image server serves the root: it is in the
-        # scope of the container too, and root's kernel mount has none)
-        check "no server: the image server of a rootless root is in the scope" "$(test "$(id -u)" = 0 && echo 0 || echo 1)" \
-            "$(for p in $(find "/sys/fs/cgroup$scopecg" -name cgroup.procs -exec cat {} + 2> /dev/null); do
-                tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | grep ' image server ' ; done | wc -l)"
+                tr '\0' ' ' < "/proc/$p/cmdline" 2> /dev/null | grep -v ' cleanup ' ; done | wc -l)"
         cgdir=/sys/fs/cgroup$(sed -n 's/^0:://p' "/proc/${mon:-0}/cgroup" 2> /dev/null | sed 's|/monitor$||')
         # a start asks the manager once, for the scope; --cgroups=disabled asks
         # nothing and makes no cgroup (the connections and the directories of
@@ -900,7 +895,7 @@ monitors_gone () {
 @test "no server: a container holds more files of its image open than the shell of the command may" {
     stop_daemon
     # (a file of a layer above the lowest one: where the kernel follows the
-    # stubs of the lowest layer only, the image server opens it for each open)
+    # stubs of the lowest layer only, the FUSE server opens it for each open)
     mkdir -p "$WORKDIR/held"
     head -c 65536 /dev/urandom > "$WORKDIR/held/held"
     printf 'FROM %s\nCOPY held /held\n' "$IMAGE" > "$WORKDIR/held/Containerfile"

@@ -9,7 +9,7 @@ use std::os::fd::AsFd;
 use velarx_fuse::erofs_tree::Stubs;
 use velarx_graph::{
     DriverError, DriverResult, Lower, Lowers, MountRequest, Mounts, MountsRequest, Planned,
-    Purpose, Root, Rootfs, StorageDriver, VerityDone,
+    Purpose, Root, Rootfs, Server, StorageDriver, VerityDone,
 };
 use velarx_mount_core::{self as mount_core, Decision, Verity};
 use velarx_runtime::imagemount::{
@@ -43,21 +43,61 @@ impl Upper<'_> {
 
 /// The mounts of a start: what the driver answers to `req`, stacked.
 pub fn mounts(driver: &dyn StorageDriver, req: &MountsRequest<'_>) -> DriverResult<Mounts> {
-    let roots = driver.roots(req)?;
-    Ok(Mounts {
-        root: req
-            .root
-            .as_ref()
-            .zip(roots.root)
-            .map(|(m, root)| rootfs(driver, m, root, Upper::of(m.purpose)))
-            .transpose()?,
-        volumes: req
-            .volumes
-            .iter()
-            .zip(roots.volumes)
-            .map(|(m, root)| rootfs(driver, m, root, Upper::of(m.purpose)))
-            .collect::<DriverResult<_>>()?,
-    })
+    ask(driver, req)?.stack(driver, req)
+}
+
+/// What the driver answered to a start, before the overlays are made.
+pub struct Asked(velarx_graph::Roots);
+
+/// Ask the driver for the mounts of `req`.
+pub fn ask(driver: &dyn StorageDriver, req: &MountsRequest<'_>) -> DriverResult<Asked> {
+    Ok(Asked(driver.roots(req)?))
+}
+
+impl Asked {
+    /// The file systems that nothing serves yet, for the monitor of the
+    /// container: the caller has them served before [`Asked::stack`] (which
+    /// would else start a process of its own for each).
+    pub fn take_waiting(&mut self) -> Vec<velarx_wire::fsserve::FsJob> {
+        let mut jobs = Vec::new();
+        let roots = &mut self.0;
+        for root in roots.root.iter_mut().chain(&mut roots.volumes) {
+            let Root::Lowers(lowers) = root else {
+                continue;
+            };
+            lowers.server = match lowers.server.take() {
+                Some(Server::Waiting(job)) => {
+                    jobs.push(*job);
+                    Some(Server::Monitor)
+                }
+                server => server,
+            };
+        }
+        jobs
+    }
+
+    /// The overlays of the mounts.
+    pub fn stack(
+        self,
+        driver: &dyn StorageDriver,
+        req: &MountsRequest<'_>,
+    ) -> DriverResult<Mounts> {
+        let roots = self.0;
+        Ok(Mounts {
+            root: req
+                .root
+                .as_ref()
+                .zip(roots.root)
+                .map(|(m, root)| rootfs(driver, m, root, Upper::of(m.purpose)))
+                .transpose()?,
+            volumes: req
+                .volumes
+                .iter()
+                .zip(roots.volumes)
+                .map(|(m, root)| rootfs(driver, m, root, Upper::of(m.purpose)))
+                .collect::<DriverResult<_>>()?,
+        })
+    }
 }
 
 /// The mount of an image for a caller (the first volume of a mount that has
@@ -91,10 +131,13 @@ fn rootfs(
     root: Root,
     upper: Upper<'_>,
 ) -> DriverResult<Rootfs> {
-    let lowers = match root {
+    let mut lowers = match root {
         Root::Lowers(lowers) => lowers,
         Root::Tree(rootfs) => return Ok(rootfs),
     };
+    // (the overlay reads the file system while it is made: it is served
+    // before)
+    lowers.serve_alone(driver.name())?;
     let decision = decide(&lowers).map_err(|e| DriverError::storage(driver.name(), e))?;
     let overlay = overlay(driver, req, &lowers, decision.require, upper)
         .map_err(|e| DriverError::io(driver.name(), e))?;
