@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # The checks of a pull request that a hosted runner can run: the lint tools
 # of `make ci`, clippy, the debug build and the unit tests (CONTRIBUTING.md,
-# "The checks before a pull request").  The bats files, `make test-full` and
-# the Lean proofs need root, fs-verity and a prepared host, and stay with the
-# contributor.  Every check of a pull request is a job of this workflow, and
-# total-success gathers their results: it is the one check to require.
+# "The checks before a pull request").  The bats files and `make test-full`
+# need root, fs-verity and a prepared host, and stay with the contributor.
+# The Lean proofs (lean.yml) run when what they prove changes.  Every check
+# of a pull request is a job of this workflow, and total-success gathers
+# their results: it is the one check to require.
 name: ci
 on:
   pull_request:
@@ -169,6 +170,35 @@ jobs:
           lima bash -lc 'cd /var/tmp/velarx && RUST_BACKTRACE=1
           make test-unit CARGOFLAGS="--locked --no-fail-fast"'
 
+  # whether what the Lean proofs prove, or what proves it, has changed
+  lean-changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: diff
+        env:
+          BASE_SHA: >-
+            ${{ github.event.pull_request.base.sha
+            || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          files=$(git diff --name-only "$BASE_SHA" HEAD -- \
+            ':(glob)crates/*-core/**' crates/tarsplit-header tools/verify \
+            Cargo.toml .github/workflows/lean.yml)
+          echo "$files"
+          echo "changed=${files:+true}" >> "$GITHUB_OUTPUT"
+
+  lean:
+    needs: lean-changes
+    if: ${{ needs.lean-changes.outputs.changed == 'true' }}
+    # ./ and not the newer $/, which actionlint does not read yet
+    uses: ./.github/workflows/lean.yml # zizmor: ignore[self-repository]
+
   zizmor:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -232,7 +262,7 @@ jobs:
   total-success:
     name: total-success
     if: ${{ always() }}
-    needs: [lint, clippy, rustdoc, fuzzing, test, zizmor, deny, dco, actionlint]
+    needs: [lint, clippy, rustdoc, fuzzing, test, lean-changes, lean, zizmor, deny, dco, actionlint]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

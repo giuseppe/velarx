@@ -1,0 +1,73 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: Apache-2.0
+# Deletes from the Lean packages of the verifier (PACKAGES, a packages-H of
+# $VERIFY_CACHE) what is built of the modules that neither Aeneas nor a
+# proof imports, directly or not: most of Mathlib.  For .github/workflows/
+# lean.yml, which caches the rest; a proof that imports another module needs
+# the packages built again.
+#
+#   tools/verify/prune PACKAGES
+#   tools/verify/prune --imports    what the proofs import of the packages
+import os
+import re
+import sys
+
+IMPORT = re.compile(
+    r'^\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?([\w.]+)', re.M)
+# the libraries of the packages: what else a proof imports is its own, or of
+# Lean itself
+LIBRARIES = {'Aeneas', 'AeneasMeta', 'Aesop', 'Batteries', 'Cli', 'ImportGraph',
+             'LeanSearchClient', 'Mathlib', 'Plausible', 'ProofWidgets', 'Qq'}
+
+
+def imports(path):
+    with open(path, encoding='utf-8') as f:
+        return IMPORT.findall(re.sub(r'/-.*?-/', '', f.read(), flags=re.S))
+
+
+def lean_files(top):
+    for d, dirs, files in os.walk(top):
+        dirs[:] = [x for x in dirs if not x.startswith('.')]
+        for f in files:
+            if f.endswith('.lean'):
+                yield os.path.join(d, f)
+
+
+wanted = sorted({m for f in lean_files(os.path.dirname(os.path.abspath(__file__)))
+                 for m in imports(f)})
+if sys.argv[1] == '--imports':
+    print('\n'.join(m for m in wanted if m.split('.')[0] in LIBRARIES))
+    sys.exit()
+packages = sys.argv[1]
+bases = [os.path.join(packages, p, 'backends/lean' if p == 'aeneas' else '')
+         for p in os.listdir(packages)]
+bases = [b for b in bases if os.path.isdir(b)]
+modules = {os.path.relpath(f, b)[:-5].replace('/', '.'): f
+           for b in bases for f in lean_files(b)}
+# all of Aeneas, whose lakefile also builds libraries nothing imports
+todo = [m for m, f in modules.items()
+        if os.path.relpath(f, packages).startswith('aeneas' + os.sep)]
+todo += wanted
+seen = set()
+while todo:
+    m = todo.pop()
+    if m in modules and m not in seen:
+        seen.add(m)
+        todo += imports(modules[m])
+if not any(m.startswith('Mathlib.') for m in seen):
+    sys.exit('prune: no module of Mathlib is imported: not pruning')
+
+gone = 0
+for base in bases:
+    for sub in ('lib/lean', 'ir'):
+        top = os.path.join(base, '.lake/build', sub)
+        for d, _, files in os.walk(top):
+            for f in files:
+                path = os.path.join(d, f)
+                m = os.path.relpath(os.path.join(d, f.split('.')[0]), top)
+                m = m.replace('/', '.')
+                if m in modules and m not in seen:
+                    gone += os.path.getsize(path)
+                    os.unlink(path)
+print(f'prune: {len(seen)} of {len(modules)} modules kept, '
+      f'{gone / 2**30:.1f} GiB deleted')
