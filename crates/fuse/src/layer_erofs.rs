@@ -550,6 +550,10 @@ impl Tree {
         if name.len() > 255 {
             return Err(format!("the name `{name}` is longer than 255 bytes"));
         }
+        // (the name of an entry ends at its first NUL for who reads it)
+        if name.contains('\0') {
+            return Err(format!("the name `{}` has a NUL", name.escape_debug()));
+        }
         let Kind::Dir(children) = &mut self.nodes[dir].kind else {
             return Err(format!("the parent of `{name}` is not a directory"));
         };
@@ -1363,6 +1367,15 @@ pub(crate) mod tests {
         }
         out.sort();
         out
+    }
+
+    /// A name with a NUL, which the image could not say, is refused.
+    #[test]
+    fn a_name_with_a_nul_is_refused() {
+        for name in ["a\0b", "d\0/f", "d/.wh.x\0"] {
+            let e = layer_image(&[file(name, 1, 3)]).err().unwrap();
+            assert!(e.contains("has a NUL"), "{e}");
+        }
     }
 
     /// The identity of a layer is what manifests state and what every store
