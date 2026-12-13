@@ -222,6 +222,14 @@ mod tests {
             std::env::set_var("PATH", format!("{}:/usr/bin:/bin", bin.display()));
             // child-only
             std::env::set_var("REGISTRY_AUTH_FILE", &config);
+            // (none of the user's auth files, which the confinement does not
+            // let it read)
+            // child-only
+            std::env::set_var("XDG_CONFIG_HOME", dir.path());
+            // child-only
+            std::env::set_var("DOCKER_CONFIG", dir.path());
+            // child-only
+            std::env::remove_var("XDG_RUNTIME_DIR");
             access.read.push(config);
             let runner = std::sync::Arc::new(HelperRunner::start().unwrap());
             enter(&access, Role::Front).expect("the front process confines itself");

@@ -767,10 +767,14 @@ mod tests {
         )
         .unwrap();
         let socket = dir.path().join("other.sock");
-        let me = std::env::current_exe().unwrap();
         // (the test needs a user namespace with the ids of /etc/subuid: a
-        // host without one fails it, as it fails the other confinement tests)
-        let mut child = std::process::Command::new("unshare")
+        // host without one fails it, as it fails the other confinement tests;
+        // the other user executes this binary by its descriptor, which needs
+        // no search of the directories above it)
+        let me = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut command = std::process::Command::new("unshare");
+        velarx_sys::spawn::pass_as_fd3(&mut command, std::os::fd::AsRawFd::as_raw_fd(&me));
+        let mut child = command
             .args([
                 "--user",
                 "--map-users=auto",
@@ -779,8 +783,8 @@ mod tests {
                 "1",
                 "--setgid",
                 "1",
+                "/proc/self/fd/3",
             ])
-            .arg(&me)
             .args([
                 "--exact",
                 "fetcher::fetch_client::tests::the_server_of_another_user_for_the_test_below",
@@ -791,6 +795,7 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .expect("unshare");
+        drop(me);
         let out = child.stdout.take().unwrap();
         let serving = tokio::task::spawn_blocking(move || {
             use std::io::BufRead;
@@ -805,9 +810,7 @@ mod tests {
         .unwrap();
         assert!(
             serving,
-            "no server of another user (a user namespace with the ids of /etc/subuid, \
-             which can search the directories above {})",
-            me.display()
+            "no server of another user (a user namespace with the ids of /etc/subuid)"
         );
         let err = FetchConn::connect_checked(&socket).await.err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
