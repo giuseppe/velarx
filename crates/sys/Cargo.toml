@@ -34,7 +34,7 @@ test-support = []
 [dependencies]
 velarx-bpf-core = { path = "../bpf-core" }
 velarx-landlock-core = { path = "../landlock-core" }
-tokio = { workspace = true, features = ["net"], optional = true }
+tokio = { workspace = true, features = ["net", "sync"], optional = true }
 libc.workspace = true
 seccompiler = { workspace = true, optional = true }
 landlock = { workspace = true, optional = true }

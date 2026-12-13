@@ -64,6 +64,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 flate2.workspace = true
 
 [dev-dependencies]
+# (the check that an interface file is what the types make)
+velarx-base = { path = "../base" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 

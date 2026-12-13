@@ -46,6 +46,8 @@ pub mod info;
 pub mod lazy;
 pub mod modes;
 pub mod nri;
+#[cfg(feature = "proxy")]
+pub mod peers;
 
 /// What a call that changes something is told while the engine restarts:
 /// ask again, the next connection is served by the engine that follows.

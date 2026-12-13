@@ -108,7 +108,7 @@ Velarx is split into small binaries that talk over typed Varlink interfaces
 | `velarx-dir` | Confined helper for local directory sources and archive transfers |
 | `velarx-api` | Docker and Podman compatible REST API frontend |
 | `velarx-cri` | Kubernetes CRI gRPC server (with NRI support) |
-| `velarx-kube` | Confined frontend for `play`, `down`, `generate`, and `apply` of Kubernetes YAML, and `peers` for discovering cluster nodes as `velarx-p2p` peers |
+| `velarx-kube` | Confined frontend for `play`, `down`, `generate`, and `apply` of Kubernetes YAML, and `peers` for giving the nodes of a cluster to the services listed in `[kube] peers` (`velarx-p2p`) as peers |
 | `velarx-quadlet` | Quadlet generator and unit manager (uses Podman's quadlet translator) |
 | `velarx-p2p` | Optional libp2p/QUIC peer-to-peer content source and overlay network driver |
 
