@@ -1,18 +1,24 @@
 -- SPDX-License-Identifier: Apache-2.0
--- What this file shows: what is proved of crates/erofs-core, the layout arithmetic of the EROFS
--- image of a layer (crates/fuse/src/layer_erofs.rs): how many blocks a size takes, whether the
--- data of an inode is inline or in blocks of its own, where each inode record goes, how the
--- entries of a directory are cut in blocks, how big the attributes of an inode are, where the
--- data begins and how big the image is.  The statements are in words and in Lean, with no
--- proof.  This file is what a reviewer reads; Lean checks the rest (the proofs are in Claims.lean,
--- which uses Sums.lean, Shapes.lean, Places.lean and Entries.lean).
+-- What this file shows: what is proved of crates/erofs-core: the layout arithmetic of the EROFS
+-- image of a layer (crates/fuse/src/layer_erofs.rs), and the reader of such an image (read.rs),
+-- which the FUSE file system serves it with.  Of the writer's arithmetic: how many blocks a size
+-- takes, whether the data of an inode is inline or in blocks of its own, where each inode record
+-- goes, how the entries of a directory are cut in blocks, how big the attributes of an inode are,
+-- where the data begins and how big the image is.  Of the reader: it returns for every image,
+-- whatever its bytes, and every place it answers lies inside the image.  The statements are in
+-- words and in Lean, with no proof.  This file is what a reviewer reads; Lean checks the rest (the
+-- proofs are in Claims.lean, which uses Sums.lean, Shapes.lean, Places.lean, Entries.lean and
+-- Reading.lean).
 --
 -- Why it is needed: the sizes come from the table of contents of a layer nobody vouched for: the
 -- length of a name, of an attribute and of its value, the number of entries of a directory, the
 -- size of a file.  The writer must not panic or wrap on any of them, and the numbers it writes
 -- into the image must be the ones it counted: an inode must lie inside its block, the data of
 -- an inode must be as many blocks as its size needs, the blocks of one inode must not run into
--- the next.  The unit tests of the crate check these on chosen numbers; each claim below is the
+-- the next.  The reader is given the bytes of a file of the store, which a store without
+-- fs-verity does not hold to what the writer made: it must not panic on any of them, and no place
+-- it answers may be outside the image, or the server would read what is not the layer's (or stop).
+-- The unit tests of the crate check these on chosen numbers; each claim below is the
 -- same rule for EVERY input.  A proof is worth what its statement says, so each claim has a
 -- comment of what it claims and what it does NOT.
 --
@@ -21,10 +27,13 @@
 -- stated.  No claim assumes anything of its input beyond the one it names.  The numbers 4096
 -- (the block), 32 (a slot, the unit of the nid), 64 (the inode record), 12 (a directory entry
 -- header and the header of the attributes) and 4 (an attribute header) are the constants of
--- lib.rs, written out.
+-- lib.rs, written out.  Of read.rs: 1024 and 128 (where the superblock is and its size), 2^30 =
+-- 1073741824 (the largest image), and the layouts 0 (in blocks), 2 (the last bytes after the
+-- inode) and 4 (a stub).
 --
--- Read before this file: lib.rs of crates/erofs-core and, of crates/fuse, `write_layer_image`
--- in src/layer_erofs.rs, which calls these functions.
+-- Read before this file: lib.rs and read.rs of crates/erofs-core and, of crates/fuse,
+-- `write_layer_image` in src/layer_erofs.rs, which calls the functions of lib.rs, and
+-- src/erofs_tree.rs and src/erofs_read.rs, which call those of read.rs.
 --
 -- Index.  What each claim is about, what is trusted and what is not claimed:
 --
@@ -50,11 +59,48 @@
 --     XattrIcountCountsTheArea         `xattr_icount`: the count the inode states covers the area
 --     DirBlockIsTheLongestRunThatFits  `dir_block`: the entries of a block, and its bytes
 --
+--   Claimed of the reader (read.rs), for EVERY image and every other argument (the function
+--   returns, and):
+--     SuperblockIsOneTheWriterMakes    `superblock`: answered only for an image of at most 1 GiB
+--                                      with the magic, blocks of 4096 bytes, metadata from block 0
+--     InodeLiesInTheImage              `inode`: an extended inode whose record, attributes and
+--                                      tail are in the image
+--     DataBlocksAreInTheImage          `data_blocks`: the blocks of an inode are in the image
+--     DirBlockCountReturns             `dir_block_count`: no more blocks than the image has, and
+--                                      the tail
+--     DirBlockLiesInTheImage           `dir_block_at`: the block is in the image
+--     EntryCountIsSmall                `entry_count`: between 1 and 5461 entries
+--     EntryLiesInItsBlock              `entry`: the name is in the block, which is in the image
+--     XattrLiesInItsArea               `xattr_at`: name and value are in the area, which is in
+--                                      the image, and the next position is further
+--     HeldLiesInTheImage               `held`: the content of a file is in the image
+--     ClipStaysInTheSpan               `clip`: a part of a span is inside it
+--     LinkTargetLiesInTheImage         `link_target`: the target of a link is in the image
+--     FindReturns                      `find`: it returns (no panic, both loops end)
+--
 --   Trusted: Charon and Aeneas (../../pins) and the models of the standard library Aeneas itself
 --   has (the integer operations and their overflow rule, the checked sums and product, slice
 --   indexing); no model is written by hand.  The machine is any with 32 or 64 bit `usize`.
 --
---   Not claimed:
+--   Not claimed of the reader:
+--     - anything of the shell, crates/fuse/src/erofs_tree.rs and erofs_read.rs: that it asks these
+--       functions with the image it then reads and uses the places they answer (it slices the
+--       image with them), its loop over the blocks and entries of a directory and the offsets of a
+--       listing, its loop over the attributes (each `next` is further, so it ends, but the loop is
+--       the shell's), the names of the prefixes of attributes, the digest a stub names, the tree
+--       of the layers, the numbering of the nodes, or that a directory does not hold itself;
+--     - the mapping of the image in memory (a file truncated or changed while it is mapped), the
+--       reads from the image file, and that two calls see the same bytes;
+--     - that what is read is what the writer wrote: `find` finds a name, `entry` the entries, the
+--       numbers of an inode are those of its record.  These are tested (the unit tests of
+--       read.rs, and the reader of composefs-rs as a second opinion in crates/fuse), not proved;
+--       in particular `FindReturns` says nothing of WHICH nid is answered;
+--     - that an image the writer did not make is refused: only the few checks named in
+--       `SuperblockIsOneTheWriterMakes` and `InodeLiesInTheImage` are claimed (shared attributes
+--       are refused by the code; that is tested, not stated), and two spans may overlap: the name
+--       of an entry may lie in the headers of its block, an attribute area over another inode.
+--
+--   Not claimed of the writer's arithmetic:
 --     - anything of the shell, crates/fuse/src/layer_erofs.rs: that it calls these functions with
 --       the lengths of the real names, attributes and files, that it writes the bytes where the
 --       numbers say, that the records of the inodes are the right ones, or the tree it builds;
@@ -69,9 +115,9 @@
 --       shell's), the order of the entries, or that the names are the names of the layer;
 --     - the choice of which files an image holds (crates/inline-core), the names of attributes
 --       and their prefixes, or the digests;
---     - what the writer did differently before: every sum of a size or an offset is a checked
---       one, and an overflow is `None`, which the writer reports as an error of the layer; it is
---       never a panic and never a wrapped number (the claims say when `None` is the answer, exactly).
+--     - what the writer did differently before: every sum of a size or an offset is a checked one,
+--       and an overflow is `None`, which the writer reports as an error of the layer; it is never a
+--       panic and never a wrapped number (the claims say when `None` is the answer, exactly).
 --
 --   To check that a claim is not trivial: (a) it is about every input, so there is no hypothesis
 --   to reach; (b) put in a bug the claim excludes, by hand in crates/erofs-core (let a record
@@ -97,6 +143,120 @@ def U64Limit : Nat := 2 ^ 64
 of each and the bytes of its name (`lens` is the length of each name). -/
 def entryBytes (lens : List Std.Usize) : Nat :=
   (lens.map (fun len => 12 + len.val)).sum
+
+/-- The `len` bytes at `off` that `s` names are all among the first `n` bytes: a slice of them
+does not go past the end of an image of `n` bytes. -/
+def LiesIn (s : read.Span) (n : Nat) : Prop := s.off.val + s.len.val ≤ n
+
+/-- Every byte of `inner` is a byte of `outer`. -/
+def Within (inner outer : read.Span) : Prop :=
+  outer.off.val ≤ inner.off.val ∧ inner.off.val + inner.len.val ≤ outer.off.val + outer.len.val
+
+/-- **`superblock` answers only for an image of the kind the writer makes.**  For every image it
+returns.  When it answers, the image has at most 2^30 bytes and at least the 1152 up to the end of
+the superblock, has the magic of EROFS (the bytes e2 e1 f5 e0) at 1024, blocks of 2^12 bytes
+(the byte 12 at 1036), and the eight bytes at 1064 (where the inodes and the shared attributes
+start) are 0.
+
+Not said: that an image with all this is answered, or what `root` and `inos` are. -/
+def SuperblockIsOneTheWriterMakes : Prop :=
+  ∀ img : Slice Std.U8, read.superblock img ⦃ r => r ≠ none →
+    1152 ≤ img.length ∧ img.length ≤ 1073741824 ∧
+    img.val[1024]!.val = 0xe2 ∧ img.val[1025]!.val = 0xe1 ∧ img.val[1026]!.val = 0xf5 ∧
+    img.val[1027]!.val = 0xe0 ∧ img.val[1036]!.val = 12 ∧
+    (∀ k, 1064 ≤ k → k < 1072 → img.val[k]!.val = 0) ⦄
+
+/-- **What `inode` answers lies in the image.**  For every image and every nid it returns.  When
+it answers, the 64 bytes of the record at `nid * 32` are in the image, its first byte is odd (an
+extended inode, not a compact one), the layout answered is the one of the record (bits 1 to 3 of
+its first byte) and one of the three the writer makes, and both the attributes and the tail are in
+the image.
+
+Not said: that the other numbers of the answer are those of the record. -/
+def InodeLiesInTheImage : Prop :=
+  ∀ (img : Slice Std.U8) (nid : Std.U64), read.inode img nid ⦃ r => ∀ i, r = some i →
+    nid.val * 32 + 64 ≤ img.length ∧ img.val[nid.val * 32]!.val % 2 = 1 ∧
+    i.layout.val = img.val[nid.val * 32]!.val / 2 % 8 ∧
+    (i.layout.val = 0 ∨ i.layout.val = 2 ∨ i.layout.val = 4) ∧
+    LiesIn i.xattrs img.length ∧ LiesIn i.tail img.length ⦄
+
+/-- **The blocks of an inode are in the image.**  For every inode, whatever its numbers, and every
+size of an image `len`, `data_blocks` returns; the blocks from `first` to `past` (not included) are
+in an order, and when there is one, the last ends inside the image. -/
+def DataBlocksAreInTheImage : Prop :=
+  ∀ (len : Std.Usize) (inode : read.Inode), read.data_blocks len inode ⦃ r =>
+    ∀ first past, r = some (first, past) →
+      first.val ≤ past.val ∧ (first.val < past.val → past.val * 4096 ≤ len.val) ⦄
+
+/-- **The count of the blocks of a directory.**  For every inode and size, `dir_block_count`
+returns, and it is at most the blocks of the image and one more (the tail), so the loop of a
+listing over them is as long as the image at most. -/
+def DirBlockCountReturns : Prop :=
+  ∀ (len : Std.Usize) (inode : read.Inode), read.dir_block_count len inode ⦃ r =>
+    ∀ n, r = some n → n.val ≤ len.val / 4096 + 1 ⦄
+
+/-- **A block of a directory is in the image.**  For every inode, size and number of a block
+(also past the last one), `dir_block_at` returns, and the span it answers lies in the image. -/
+def DirBlockLiesInTheImage : Prop :=
+  ∀ (len : Std.Usize) (inode : read.Inode) (b : Std.U64), read.dir_block_at len inode b ⦃ r =>
+    ∀ s, r = some s → LiesIn s len.val ⦄
+
+/-- **A block has few entries.**  For every image and span, `entry_count` returns; when it
+answers, the span lies in the image and the count is from 1 to 5461 (the offset of a listing has
+16 bits for the entry in its block, so it does not run into the block number). -/
+def EntryCountIsSmall : Prop :=
+  ∀ (img : Slice Std.U8) (block : read.Span), read.entry_count img block ⦃ r =>
+    ∀ n, r = some n → LiesIn block img.length ∧ 0 < n.val ∧ n.val ≤ 5461 ⦄
+
+/-- **The name of an entry is in its block.**  For every image, span, count and number of an
+entry (whether or not the count is the one of the block), `entry` returns; when it answers, the
+entry is one of the `count`, the block lies in the image and the name lies in the block (so in the
+image). -/
+def EntryLiesInItsBlock : Prop :=
+  ∀ (img : Slice Std.U8) (block : read.Span) (count i : Std.Usize),
+    read.entry img block count i ⦃ r => ∀ e, r = some e →
+      i.val < count.val ∧ LiesIn block img.length ∧ Within e.«name» block ∧
+      LiesIn e.«name» img.length ⦄
+
+/-- **An attribute is in its area.**  For every image, area and position, `xattr_at` returns; when
+it answers, the area lies in the image, the name and the value lie in the area, and the next
+position is after this one and not past the area: asking again and again from `next` ends. -/
+def XattrLiesInItsArea : Prop :=
+  ∀ (img : Slice Std.U8) (area : read.Span) (pos : Std.Usize),
+    read.xattr_at img area pos ⦃ r => ∀ x, r = some x →
+      LiesIn area img.length ∧ Within x.«name» area ∧ Within x.value area ∧
+      pos.val < x.next.val ∧ x.next.val ≤ area.len.val ⦄
+
+/-- **The content of a held file is in the image.**  For every inode and size, `held` returns, and
+the span it answers lies in the image. -/
+def HeldLiesInTheImage : Prop :=
+  ∀ (len : Std.Usize) (inode : read.Inode), read.held len inode ⦃ r =>
+    ∀ s, r = some s → LiesIn s len.val ⦄
+
+/-- **A part of a span stays in it.**  For every span, offset and length, `clip` returns a span of
+at most `len` bytes inside the one given.  When the end of the span given is a `usize` (it is, for
+a span that lies in an image), it begins `offset` bytes in (or at the end, if the offset is past
+it) and has `len` bytes or what is left, whichever is less. -/
+def ClipStaysInTheSpan : Prop :=
+  ∀ (span : read.Span) (offset : Std.U64) (len : Std.Usize), read.clip span offset len ⦃ r =>
+    Within r span ∧ r.len.val ≤ len.val ∧
+    (span.off.val + span.len.val ≤ Std.Usize.max →
+      r.off.val = span.off.val + min offset.val span.len.val ∧
+      r.len.val = min len.val (span.len.val - min offset.val span.len.val)) ⦄
+
+/-- **The target of a link is in the image.**  For every inode and size, `link_target` returns,
+and the span it answers lies in the image. -/
+def LinkTargetLiesInTheImage : Prop :=
+  ∀ (len : Std.Usize) (inode : read.Inode), read.link_target len inode ⦃ r =>
+    ∀ s, r = some s → LiesIn s len.val ⦄
+
+/-- **A lookup returns.**  For every image, inode and name, `find` returns: no panic, and the
+search over the blocks and the one over the entries of a block both end.
+
+Not said: which nid it answers, or whether it finds the name that is there. -/
+def FindReturns : Prop :=
+  ∀ (img : Slice Std.U8) (inode : read.Inode) (wanted : Slice Std.U8),
+    read.find img inode wanted ⦃ _ => True ⦄
 
 /-- **`align_up` is the least multiple.**  For a unit that is not 0 and a number `x`, the answer
 is a multiple of the unit, not below `x` and less than a unit above it (so the least such

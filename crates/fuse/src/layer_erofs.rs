@@ -550,6 +550,10 @@ impl Tree {
         if name.len() > 255 {
             return Err(format!("the name `{name}` is longer than 255 bytes"));
         }
+        // (the name of an entry ends at its first NUL for who reads it)
+        if name.contains('\0') {
+            return Err(format!("the name `{}` has a NUL", name.escape_debug()));
+        }
         let Kind::Dir(children) = &mut self.nodes[dir].kind else {
             return Err(format!("the parent of `{name}` is not a directory"));
         };
@@ -1332,17 +1336,67 @@ pub(crate) mod tests {
         out
     }
 
+    /// The attributes of an inode, as the reader of composefs-rs has them.
+    fn their_xattrs(inode: &composefs::erofs::reader::InodeType) -> Vec<(Vec<u8>, Vec<u8>)> {
+        use composefs::erofs::format::XATTR_PREFIXES;
+        use composefs::erofs::reader::InodeOps;
+        let mut out = Vec::new();
+        let Some(section) = inode.xattrs().unwrap() else {
+            return out;
+        };
+        assert!(section.shared().unwrap().is_empty(), "no shared attribute");
+        for x in section.local().unwrap() {
+            let x = x.unwrap();
+            let mut name = XATTR_PREFIXES[usize::from(x.header.name_index)].to_vec();
+            name.extend_from_slice(x.suffix().unwrap());
+            out.push((name, x.value().unwrap().to_vec()));
+        }
+        out
+    }
+
+    /// The entries (not `.` and `..`) of a directory, as the reader of
+    /// composefs-rs has them.
+    fn their_entries(
+        img: &composefs::erofs::reader::Image,
+        inode: &composefs::erofs::reader::InodeType,
+    ) -> Vec<(Vec<u8>, u64)> {
+        use composefs::erofs::reader::{DirectoryBlock, InodeOps};
+        use zerocopy::FromBytes as _;
+        let mut out = Vec::new();
+        let mut add = |block: &DirectoryBlock| {
+            for e in block.entries().unwrap() {
+                let e = e.unwrap();
+                if e.name != b"." && e.name != b".." {
+                    out.push((e.name.to_vec(), e.nid()));
+                }
+            }
+        };
+        // (the full blocks first, then the one after the inode: the order of
+        // the names)
+        for b in img.inode_blocks(inode).unwrap() {
+            add(img.directory_block(b).unwrap());
+        }
+        if let Some(inline) = inode.inline() {
+            add(DirectoryBlock::ref_from_bytes(inline).unwrap());
+        }
+        out
+    }
+
     /// Each node of an image read with the reader of composefs-rs: path,
     /// mode, owners, size, link, device, attributes.
     pub(crate) fn listing(image: &[u8]) -> Vec<String> {
-        use composefs::erofs::reader::{Image, InodeHeader};
+        use composefs::erofs::reader::{Image, InodeHeader, InodeType};
         let img = Image::open(image).unwrap();
         let mut out = Vec::new();
         let mut todo = vec![(img.sb.root_nid.get() as u64, String::new())];
         while let Some((nid, path)) = todo.pop() {
             let inode = img.inode(nid).unwrap();
-            let (uid, gid, mtime) = crate::erofs_read::owner_time(&img, &inode);
-            let mut xs: Vec<String> = crate::erofs_read::xattrs(&img, &inode)
+            let InodeType::Extended(i) = &inode else {
+                panic!("a compact inode");
+            };
+            let (uid, gid) = (i.header.uid.get(), i.header.gid.get());
+            let mtime = i.header.mtime.get();
+            let mut xs: Vec<String> = their_xattrs(&inode)
                 .into_iter()
                 .map(|(n, v)| format!("{}={}", n.escape_ascii(), v.escape_ascii()))
                 .collect();
@@ -1356,13 +1410,122 @@ pub(crate) mod tests {
                 xs
             ));
             if mode & 0o170000 == 0o040000 {
-                for (name, child) in crate::erofs_read::dir_entries(&img, &inode).unwrap() {
+                for (name, child) in their_entries(&img, &inode) {
                     todo.push((child, format!("{path}/{}", name.escape_ascii())));
                 }
             }
         }
         out.sort();
         out
+    }
+
+    /// Everything the tree the file system serves says of each node of
+    /// `image`, against the reader of composefs-rs.
+    fn assert_read_as_composefs_reads(image: &[u8]) {
+        use composefs::erofs::reader::{Image, InodeHeader, InodeOps, InodeType};
+        use std::time::{Duration, UNIX_EPOCH};
+        let img = Image::open(image).unwrap();
+        let layer = crate::erofs_tree::Layer::open(Box::new(image.to_vec())).unwrap();
+        assert_eq!(layer.root(), u64::from(img.sb.root_nid.get()));
+        let mut todo = vec![(layer.root(), String::new())];
+        while let Some((nid, path)) = todo.pop() {
+            let inode = img.inode(nid).unwrap();
+            let InodeType::Extended(i) = &inode else {
+                panic!("a compact inode");
+            };
+            let mode = inode.mode().0.get();
+            let kind = mode & 0o170000;
+            let a = layer.attr(nid).unwrap();
+            assert_eq!(layer.mode(nid), Some(mode), "{path}");
+            assert_eq!(
+                (a.uid, a.gid, a.size, a.nlink),
+                (
+                    i.header.uid.get(),
+                    i.header.gid.get(),
+                    inode.size(),
+                    inode.nlink()
+                ),
+                "{path}"
+            );
+            let mtime = UNIX_EPOCH + Duration::new(i.header.mtime.get(), i.header.mtime_nsec.get());
+            assert_eq!(a.mtime, mtime, "{path}");
+            let device = kind == 0o020000 || kind == 0o060000;
+            assert_eq!(a.rdev, if device { inode.u() } else { 0 }, "{path}");
+            assert!(layer.raw_xattrs(nid) == their_xattrs(&inode), "{path}");
+            // the data the image holds: the blocks, then what follows the inode
+            let data = || {
+                let mut data = Vec::new();
+                for b in img.inode_blocks(&inode).unwrap() {
+                    data.extend_from_slice(img.block(b).unwrap());
+                }
+                data.extend_from_slice(inode.inline().unwrap_or_default());
+                data.truncate(inode.size() as usize);
+                data
+            };
+            if kind == 0o120000 {
+                assert!(layer.readlink(nid).unwrap() == data(), "{path}");
+            }
+            if let Some(held) = layer.read_held(nid, 0, usize::MAX) {
+                assert!(held.unwrap() == data(), "{path}");
+            }
+            if kind == 0o040000 {
+                let mut names = Vec::new();
+                layer
+                    .readdir(nid, &mut |child, _, name| {
+                        names.push((name.to_vec(), child));
+                        false
+                    })
+                    .unwrap();
+                assert!(names == their_entries(&img, &inode), "{path}");
+                assert!(layer.parent(nid).is_some());
+                for (name, child) in names {
+                    assert_eq!(layer.lookup(nid, &name), Some(child));
+                    todo.push((child, format!("{path}/{}", name.escape_ascii())));
+                }
+            }
+        }
+    }
+
+    /// The reader of the tree the file system serves finds in an image what
+    /// the reader of composefs-rs finds there: in the image of a table, and
+    /// in one that holds its files, with the shapes at the edges.
+    #[test]
+    fn the_reader_reads_what_composefs_reads() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use composefs::erofs::reader::{Image, InodeOps};
+        assert_read_as_composefs_reads(&layer_image(&sample()).unwrap().image);
+
+        let mut contents = crate::inline_tests::Contents::new();
+        let (mut entries, _) = crate::inline_tests::layer_of(&mut contents);
+        // a target that does not fit after the inode: in a block of its own
+        let mut link = entry("plain-link", TocEntryType::Symlink);
+        link.link_name = Some("x".repeat(4033));
+        entries.push(link);
+        // the largest value of an attribute
+        let mut huge = entry("huge", TocEntryType::Reg);
+        huge.xattrs
+            .insert("user.huge".into(), STANDARD.encode(vec![b'h'; 65535]));
+        entries.push(huge);
+        // a directory whose one block does not fit after its inode
+        entries.extend((0..16).map(|i| entry(&format!("edge/{i:0240}"), TocEntryType::Reg)));
+        let (image, _) = crate::inline_tests::written(&entries, &contents, -1);
+        assert_read_as_composefs_reads(&image);
+
+        let layer = crate::erofs_tree::Layer::open(Box::new(image.clone())).unwrap();
+        let img = Image::open(&image).unwrap();
+        for name in ["plain-link", "edge"] {
+            let nid = layer.lookup(layer.root(), name.as_bytes()).unwrap();
+            assert!(img.inode(nid).unwrap().inline().is_none(), "{name}");
+        }
+    }
+
+    /// A name with a NUL, which the image could not say, is refused.
+    #[test]
+    fn a_name_with_a_nul_is_refused() {
+        for name in ["a\0b", "d\0/f", "d/.wh.x\0"] {
+            let e = layer_image(&[file(name, 1, 3)]).err().unwrap();
+            assert!(e.contains("has a NUL"), "{e}");
+        }
     }
 
     /// The identity of a layer is what manifests state and what every store
@@ -2057,10 +2220,30 @@ mod corrupt {
             });
             assert!(outcome.is_ok(), "round {round}");
         }
+        // what the writer does not make is refused: another magic or block
+        // size, inodes or shared attributes that do not start at block 0, a
+        // root that is a compact inode or has shared attributes
+        let sb = super::SUPERBLOCK_OFFSET;
+        let root = sb + super::SUPERBLOCK_SIZE;
+        for (at, byte) in [(sb, 0), (sb + 12, 9), (sb + 40, 1), (sb + 44, 1), (root, 4)] {
+            let mut bytes = good.clone();
+            assert_ne!(bytes[at], byte);
+            bytes[at] = byte;
+            assert!(Layer::open(Box::new(bytes)).is_err(), "byte {at}");
+        }
+        let mut entries = super::tests::sample();
+        let mut top = crate::dir_entry("./");
+        top.entry_type = velarx_storage::TocEntryType::Dir;
+        top.xattrs.insert("user.x".into(), "eQ==".into());
+        entries.push(top);
+        let mut shared = super::layer_image(&entries).unwrap().image;
+        assert!(Layer::open(Box::new(shared.clone())).is_ok());
+        // (the count of the shared attributes, after the name filter)
+        shared[root + 64 + 4] = 1;
+        assert!(Layer::open(Box::new(shared)).is_err());
         // a time past what the system can say, a directory that holds its
         // parent: what bytes changed by hand give
         let mut bytes = good.clone();
-        let root = super::SUPERBLOCK_OFFSET + super::SUPERBLOCK_SIZE;
         bytes[root + 32..root + 40].copy_from_slice(&u64::MAX.to_le_bytes());
         let tree = Layers::new(
             vec![Layer::open(Box::new(bytes)).unwrap()],

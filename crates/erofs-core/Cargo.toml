@@ -4,15 +4,15 @@ name = "velarx-erofs-core"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-description = "The layout arithmetic of the EROFS image of a layer: alignment, packing of directory entries, sizes of attributes, where inodes and data go"
+description = "The layout arithmetic of the EROFS image of a layer: alignment, packing of directory entries, sizes of attributes, where inodes and data go; and the reader of the image"
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# Plain functions on numbers: no dependency, no I/O.  The shell that builds
-# the tree of the layer and writes the bytes is `velarx-fuse`
-# (src/layer_erofs.rs).
+# Plain functions on numbers and bytes: no dependency, no I/O.  The shell
+# that builds the tree of the layer and writes the bytes is `velarx-fuse`
+# (src/layer_erofs.rs), which serves them with `read` (src/erofs_tree.rs).
 
 [lib]
 name = "velarx_erofs_core"

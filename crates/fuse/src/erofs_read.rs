@@ -1,56 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What the readers of the EROFS images of the layers (`layer_erofs`) share,
-//! with the reader of the `composefs` crate: the attributes of an inode, its
-//! owners, the entries of a directory.  A regular file is only its inode, with
-//! the redirect to the file of the store that gives its digest (`ab/cdef...`
-//! is `fsverity-sha256-12:abcdef...` with 62 digits after the directory,
+//! with `velarx_erofs_core::read`: the attributes of an inode, and the
+//! digest a stub names.  A regular file is only its inode, with the redirect
+//! to the file of the store that gives its digest (`ab/cdef...` is
+//! `fsverity-sha256-12:abcdef...` with 62 digits after the directory,
 //! `fsverity-sha512-12:abcdef...` with 126).
 
 use composefs::erofs::format::XATTR_PREFIXES;
-use composefs::erofs::reader::{Image, InodeOps, InodeType};
+use velarx_erofs_core::read;
 use velarx_storage::FsVerityHashAlgorithm;
 use velarx_types::digest::{Algorithm, Digest};
 
-pub(crate) fn full_name(x: &composefs::erofs::reader::XAttr) -> Vec<u8> {
-    let idx = x.header.name_index as usize;
-    let prefix = XATTR_PREFIXES.get(idx).copied().unwrap_or(b"");
-    let mut name = prefix.to_vec();
-    name.extend_from_slice(x.suffix().unwrap_or(b""));
-    name
-}
-
-/// The attributes of an inode, by full name.
-pub(crate) fn xattrs(img: &Image, inode: &InodeType) -> Vec<(Vec<u8>, Vec<u8>)> {
+/// The attributes of an inode of `image`, by full name.
+pub(crate) fn xattrs(image: &[u8], inode: &read::Inode) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let bytes = |s: read::Span| &image[s.off..s.off + s.len];
     let mut out = Vec::new();
-    let Some(section) = inode.xattrs().ok().flatten() else {
-        return out;
-    };
-    if let Ok(shared) = section.shared() {
-        for id in shared {
-            if let Ok(x) = img.shared_xattr(id.get()) {
-                out.push((full_name(x), x.value().unwrap_or(b"").to_vec()));
-            }
-        }
-    }
-    if let Ok(local) = section.local() {
-        for x in local.flatten() {
-            out.push((full_name(x), x.value().unwrap_or(b"").to_vec()));
-        }
+    let mut at = 0;
+    while let Some(x) = read::xattr_at(image, inode.xattrs, at) {
+        let prefix = XATTR_PREFIXES.get(usize::from(x.index)).copied();
+        let mut name = prefix.unwrap_or(b"").to_vec();
+        name.extend_from_slice(bytes(x.name));
+        out.push((name, bytes(x.value).to_vec()));
+        at = x.next;
     }
     out
-}
-
-/// The owner and the modification time (seconds) of an inode.
-#[cfg(test)]
-pub(crate) fn owner_time(img: &Image, inode: &InodeType) -> (u32, u32, u64) {
-    match inode {
-        InodeType::Extended(i) => (i.header.uid.get(), i.header.gid.get(), i.header.mtime.get()),
-        InodeType::Compact(i) => (
-            u32::from(i.header.uid.get()),
-            u32::from(i.header.gid.get()),
-            img.sb.build_time.get(),
-        ),
-    }
 }
 
 /// The digest of the file of the store a `redirect` says (`/ab/cdef...`):
@@ -95,31 +68,6 @@ pub(crate) fn metacopy_digest(value: &[u8]) -> Option<String> {
         .then(|| Digest::fsverity(alg, digest).ok())
         .flatten()
         .map(|d| d.to_string())
-}
-
-/// The directory entries (not `.` and `..`) of a directory inode.
-#[cfg(test)]
-pub(crate) fn dir_entries(img: &Image, inode: &InodeType) -> Result<Vec<(Vec<u8>, u64)>, String> {
-    use composefs::erofs::reader::DirectoryBlock;
-    use zerocopy::FromBytes as _;
-    let mut out = Vec::new();
-    let mut add = |block: &DirectoryBlock| -> Result<(), String> {
-        for e in block.entries().map_err(|e| e.to_string())?.flatten() {
-            if e.name != b"." && e.name != b".." {
-                out.push((e.name.to_vec(), e.nid()));
-            }
-        }
-        Ok(())
-    };
-    if let Some(inline) = inode.inline() {
-        if let Ok(block) = DirectoryBlock::ref_from_bytes(inline) {
-            add(block)?;
-        }
-    }
-    for b in img.inode_blocks(inode).map_err(|e| e.to_string())? {
-        add(img.directory_block(b).map_err(|e| e.to_string())?)?;
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

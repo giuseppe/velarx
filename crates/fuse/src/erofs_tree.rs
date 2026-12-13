@@ -2,11 +2,13 @@
 //! The tree the FUSE file system serves: the EROFS images of the layers of
 //! an image (`layer_erofs`), each read where it is mapped (the page cache's
 //! pages, nothing built at the start: the inodes, the directories and the
-//! attributes are found in the image when they are asked).  The root of the
-//! file system has a directory per layer, `layer1` the lowest, which the
-//! overlay of the container has as its lower layers; and, when the store
-//! lacks files of the image, the data-only layer `data`: the files of the
-//! layers by their digest, from the indexes of the layers (`Index`).
+//! attributes are found in the image when they are asked, by
+//! `velarx_erofs_core::read`, which reads them as bytes nobody vouched for).
+//! The root of the file system has a directory per layer, `layer1` the
+//! lowest, which the overlay of the container has as its lower layers; and,
+//! when the store lacks files of the image, the data-only layer `data`: the
+//! files of the layers by their digest, from the indexes of the layers
+//! (`Index`).
 //!
 //! The images are those the kernel mounts as root: an overlay mounted in a
 //! user namespace (`userxattr`) reads its attributes as `user.overlay.*`,
@@ -27,20 +29,19 @@
 
 use super::erofs_read::xattrs;
 use super::tree::{Attr, FileRef, Filler, Tree};
-use composefs::erofs::format::DataLayout;
 use composefs::erofs::format::{
-    FileType as ErofsFileType, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG,
-    S_IFSOCK,
+    FILE_TYPE_BLOCK_DEVICE, FILE_TYPE_CHARACTER_DEVICE, FILE_TYPE_DIRECTORY, FILE_TYPE_FIFO,
+    FILE_TYPE_REGULAR_FILE, FILE_TYPE_SOCKET, FILE_TYPE_SYMLINK, S_IFBLK, S_IFCHR, S_IFDIR,
+    S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
 };
-use composefs::erofs::reader::{DirectoryBlock, Image, InodeHeader, InodeOps, InodeType};
 use fuser::FileType;
 use std::io;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
+use velarx_erofs_core::read;
 use velarx_overlay_core::major_minor;
 use velarx_storage::FsVerityHashAlgorithm;
 use velarx_types::digest::{Algorithm, Digest};
-use zerocopy::FromBytes as _;
 
 const MAGIC: &[u8; 8] = b"SHIDX002";
 /// The magic and the byte of the fs-verity hash of the digests of the index:
@@ -238,61 +239,22 @@ pub struct Layer {
     inos: u64,
 }
 
-/// The blocks of entries of a directory: those in blocks, then the one
-/// after the inode.  Each is read when it is asked for: what a lookup or a
-/// part of a listing costs does not grow with the blocks it does not read.
-struct DirBlocks<'a> {
-    img: &'a Image<'a>,
-    /// Those in blocks of the image.
-    range: std::ops::Range<u64>,
-    tail: Option<&'a DirectoryBlock>,
-}
-
-impl<'a> DirBlocks<'a> {
-    fn new(img: &'a Image<'a>, inode: &'a InodeType) -> Option<Self> {
-        Some(Self {
-            img,
-            range: img.inode_blocks(inode).ok()?,
-            tail: inode
-                .inline()
-                .and_then(|i| DirectoryBlock::ref_from_bytes(i).ok()),
-        })
-    }
-
-    fn len(&self) -> u64 {
-        self.range.end.saturating_sub(self.range.start) + u64::from(self.tail.is_some())
-    }
-
-    /// The block `i`; None past the last one, and for one the image does
-    /// not have.
-    fn get(&self, i: u64) -> Option<&'a DirectoryBlock> {
-        match self.range.start.checked_add(i)? {
-            b if b < self.range.end => self.img.directory_block(b).ok(),
-            b if b == self.range.end => self.tail,
-            _ => None,
-        }
-    }
-}
-
 /// The bits of an offset of a listing that count the entries of a block
 /// (more than a block of 4096 bytes can have); those above count blocks.
 const ENTRY_BITS: u32 = 16;
 
 impl Layer {
     pub fn open(bytes: Bytes) -> Result<Self, String> {
-        let image = Image::open((*bytes).as_ref()).map_err(|e| e.to_string())?;
-        if image.sb.blkszbits != 12 {
-            return Err("not an image of 4096 bytes blocks".into());
-        }
-        let (root, inos) = (image.sb.root_nid.get() as u64, image.sb.inos.get());
-        image
-            .inode(root)
-            .map_err(|e| format!("the root of the image: {e}"))?;
+        let image = (*bytes).as_ref();
+        let sb = read::superblock(image).ok_or(
+            "not the image of a layer (an EROFS superblock of 4096 bytes blocks, 1 GiB at most)",
+        )?;
+        read::inode(image, sb.root).ok_or("the root of the image is not an inode")?;
         Ok(Self {
             bytes,
             file: None,
-            root,
-            inos,
+            root: sb.root,
+            inos: sb.inos,
         })
     }
 
@@ -331,9 +293,12 @@ impl Layer {
         })
     }
 
-    fn image(&self) -> Image<'_> {
-        // (checked when it was opened: a header is read, nothing more)
-        Image::open((*self.bytes).as_ref()).expect("an image that opened")
+    fn image(&self) -> &[u8] {
+        (*self.bytes).as_ref()
+    }
+
+    fn inode(&self, nid: u64) -> Option<read::Inode> {
+        read::inode(self.image(), nid)
     }
 
     pub fn root(&self) -> u64 {
@@ -346,9 +311,7 @@ impl Layer {
     }
 
     pub fn mode(&self, nid: u64) -> Option<u16> {
-        let img = self.image();
-        let inode = img.inode(nid).ok()?;
-        Some(inode.mode().0.get())
+        self.inode(nid).map(|i| i.mode)
     }
 
     pub fn is_dir(&self, nid: u64) -> bool {
@@ -357,9 +320,8 @@ impl Layer {
 
     /// A character device 0:0: what the overlay takes for a removed name.
     pub fn is_whiteout(&self, nid: u64) -> bool {
-        let img = self.image();
-        img.inode(nid)
-            .is_ok_and(|i| i.mode().0.get() & S_IFMT == S_IFCHR && i.u() == 0)
+        self.inode(nid)
+            .is_some_and(|i| i.mode & S_IFMT == S_IFCHR && i.u == 0)
     }
 
     /// A directory that hides those of the layers below.
@@ -386,71 +348,33 @@ impl Layer {
     }
 
     fn entry(&self, dir: u64, name: &[u8]) -> Option<u64> {
-        let img = self.image();
-        let dir = img.inode(dir).ok()?;
-        if dir.mode().0.get() & S_IFMT != S_IFDIR {
+        let dir = self.inode(dir)?;
+        if dir.mode & S_IFMT != S_IFDIR {
             return None;
         }
-        let blocks = DirBlocks::new(&img, &dir)?;
-        // the names are sorted: the block is the last that starts at or
-        // before the name
-        let first = |b: &DirectoryBlock| -> Option<Vec<u8>> {
-            Some(b.entries().ok()?.next()?.ok()?.name.to_vec())
-        };
-        let mut lo = 0;
-        let mut hi = blocks.len();
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            match blocks.get(mid).and_then(first) {
-                Some(f) if f.as_slice() <= name => lo = mid + 1,
-                _ => hi = mid,
-            }
-        }
-        let block = blocks.get(lo.checked_sub(1)?)?;
-        block
-            .entries()
-            .ok()?
-            .flatten()
-            .find(|e| e.name == name)
-            .map(|e| e.nid())
+        read::find(self.image(), &dir, name)
     }
 
     pub fn attr(&self, nid: u64) -> Option<Attr> {
-        let img = self.image();
-        let inode = img.inode(nid).ok()?;
-        let mode = inode.mode().0.get();
-        let (uid, gid, mtime, nsec) = match &inode {
-            InodeType::Extended(i) => (
-                i.header.uid.get(),
-                i.header.gid.get(),
-                i.header.mtime.get(),
-                i.header.mtime_nsec.get(),
-            ),
-            InodeType::Compact(i) => (
-                u32::from(i.header.uid.get()),
-                u32::from(i.header.gid.get()),
-                img.sb.build_time.get(),
-                0,
-            ),
-        };
+        let inode = self.inode(nid)?;
+        let mode = inode.mode;
         let kind = kind_of(mode)?;
-        // (a directory's is the size of its entries, as the kernel says)
-        let size = inode.size();
         let rdev = match kind {
             FileType::CharDevice | FileType::BlockDevice => {
-                let (major, minor) = major_minor(inode.u());
+                let (major, minor) = major_minor(inode.u);
                 libc::makedev(major, minor) as u32
             }
             _ => 0,
         };
-        let time = epoch(mtime, nsec);
+        let time = epoch(inode.mtime, inode.nsec);
         Some(Attr {
             kind,
             perm: mode & 0o7777,
-            nlink: inode.nlink(),
-            uid,
-            gid,
-            size,
+            nlink: inode.nlink,
+            uid: inode.uid,
+            gid: inode.gid,
+            // (a directory's is the size of its entries, as the kernel says)
+            size: inode.size,
             rdev,
             mtime: time,
             atime: time,
@@ -461,47 +385,21 @@ impl Layer {
     /// The target of the link `nid`; an error when the image does not have
     /// it whole.
     pub fn readlink(&self, nid: u64) -> io::Result<Vec<u8>> {
-        let img = self.image();
-        let inode = img.inode(nid).map_err(|e| damaged(&e.to_string()))?;
-        if inode.mode().0.get() & S_IFMT != S_IFLNK {
+        let inode = self.inode(nid).ok_or_else(|| damaged("an inode"))?;
+        if inode.mode & S_IFMT != S_IFLNK {
             return Err(io::Error::from_raw_os_error(libc::EINVAL));
         }
-        if let Some(inline) = inode.inline() {
-            return Ok(inline.to_vec());
-        }
-        // (a long target is in a block)
-        let first = img
-            .inode_blocks(&inode)
-            .map_err(|e| damaged(&e.to_string()))?
-            .next()
+        let image = self.image();
+        let target = read::link_target(image.len(), &inode)
             .ok_or_else(|| damaged("a link without a target"))?;
-        let block = img.block(first).map_err(|e| damaged(&e.to_string()))?;
-        Ok(block[..(inode.size() as usize).min(block.len())].to_vec())
+        Ok(image[range(target)].to_vec())
     }
 
-    /// The content of the regular file `nid` that the image holds itself:
-    /// its place in the image, in the block after its inode (a file under a
-    /// block) or in blocks of its own.  None for a stub, and for a file
-    /// that is not where its inode says it is.
-    fn held_range(&self, nid: u64) -> Option<std::ops::Range<usize>> {
-        let img = self.image();
-        let inode = img.inode(nid).ok()?;
-        if inode.mode().0.get() & S_IFMT != S_IFREG {
-            return None;
-        }
-        let size = usize::try_from(inode.size()).ok()?;
-        let start = match inode.data_layout().ok()? {
-            DataLayout::FlatPlain => {
-                usize::try_from(img.inode_blocks(&inode).ok()?.start).ok()? * img.block_size
-            }
-            DataLayout::FlatInline if size < img.block_size => {
-                let tail = inode.inline()?;
-                tail.as_ptr() as usize - img.image.as_ptr() as usize
-            }
-            _ => return None,
-        };
-        let end = start.checked_add(size)?;
-        (end <= img.image.len()).then_some(start..end)
+    /// Where the content of the regular file `nid` that the image holds
+    /// itself is in the image.  None for a stub, and for a file that is not
+    /// where its inode says it is.
+    fn held(&self, nid: u64) -> Option<read::Span> {
+        read::held(self.image().len(), &self.inode(nid)?)
     }
 
     /// At most `len` bytes from `offset` of the file `nid` the image holds
@@ -510,17 +408,14 @@ impl Layer {
     /// else from the bytes of the image.  None for a stub, and for a file
     /// that is not where its inode says it is.
     pub fn read_held(&self, nid: u64, offset: u64, len: usize) -> Option<io::Result<Vec<u8>>> {
-        let range = self.held_range(nid)?;
-        let skip = usize::try_from(offset).map_or(range.len(), |o| o.min(range.len()));
-        let start = range.start + skip;
-        let end = start + len.min(range.end - start);
+        let part = read::clip(self.held(nid)?, offset, len);
         Some(match &self.file {
             Some(file) => {
                 use std::os::unix::fs::FileExt;
-                let mut buf = vec![0; end - start];
-                file.read_exact_at(&mut buf, start as u64).map(|()| buf)
+                let mut buf = vec![0; part.len];
+                file.read_exact_at(&mut buf, part.off as u64).map(|()| buf)
             }
-            None => Ok((*self.bytes).as_ref()[start..end].to_vec()),
+            None => Ok(self.image()[range(part)].to_vec()),
         })
     }
 
@@ -530,17 +425,17 @@ impl Layer {
     /// image).  None for a stub, and for a file that is not where its inode
     /// says it is.
     pub fn open_held(&self, nid: u64) -> Option<io::Result<std::fs::File>> {
-        let range = self.held_range(nid)?;
+        let held = self.held(nid)?;
         let copy = || {
             use std::os::unix::fs::FileExt;
             let flags = rustix::fs::MemfdFlags::CLOEXEC;
             let copy = std::fs::File::from(rustix::fs::memfd_create("velarx-held", flags)?);
-            let len = range.len() as u64;
             match &self.file {
                 Some(file) => {
-                    velarx_storage::copy_region(file, range.start as u64, &copy, 0, len, || Ok(()))?
+                    let (at, len) = (held.off as u64, held.len as u64);
+                    velarx_storage::copy_region(file, at, &copy, 0, len, || Ok(()))?
                 }
-                None => copy.write_all_at(&(*self.bytes).as_ref()[range.clone()], 0)?,
+                None => copy.write_all_at(&self.image()[range(held)], 0)?,
             }
             Ok(copy)
         };
@@ -549,12 +444,11 @@ impl Layer {
 
     /// The digest of the file of the store a stub redirects to, and its size.
     pub fn content(&self, nid: u64) -> Option<(Option<String>, u64)> {
-        let img = self.image();
-        let inode = img.inode(nid).ok()?;
-        if inode.mode().0.get() & S_IFMT != S_IFREG {
+        let inode = self.inode(nid)?;
+        if inode.mode & S_IFMT != S_IFREG {
             return None;
         }
-        let attrs = xattrs(&img, &inode);
+        let attrs = xattrs(self.image(), &inode);
         let get = |name: &str| {
             attrs
                 .iter()
@@ -572,15 +466,14 @@ impl Layer {
                     .and_then(|v| super::erofs_read::metacopy_digest(v))
                     .is_some_and(|stated| stated == *named)
             });
-        Some((digest, inode.size()))
+        Some((digest, inode.size))
     }
 
     /// The attributes of a node as the image has them.
     pub fn raw_xattrs(&self, nid: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let img = self.image();
-        match img.inode(nid) {
-            Ok(inode) => xattrs(&img, &inode),
-            Err(_) => Vec::new(),
+        match self.inode(nid) {
+            Some(inode) => xattrs(self.image(), &inode),
+            None => Vec::new(),
         }
     }
 
@@ -600,41 +493,48 @@ impl Layer {
     /// was given with an entry, for those after that one.  `f` is given the
     /// offset first.  The blocks before the offset are not read.
     fn readdir_from(&self, nid: u64, offset: u64, f: &mut Filler<'_>) -> io::Result<()> {
-        let img = self.image();
-        let dir = img.inode(nid).map_err(|e| damaged(&e.to_string()))?;
-        if dir.mode().0.get() & S_IFMT != S_IFDIR {
+        let dir = self.inode(nid).ok_or_else(|| damaged("an inode"))?;
+        if dir.mode & S_IFMT != S_IFDIR {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
+        let image = self.image();
         let bad_block = || damaged("a directory block");
-        let blocks = DirBlocks::new(&img, &dir).ok_or_else(bad_block)?;
+        let blocks = read::dir_block_count(image.len(), &dir).ok_or_else(bad_block)?;
         let first = offset >> ENTRY_BITS;
         // (an offset can be any: `lseek` on a directory)
         let mut skip = (offset & ((1 << ENTRY_BITS) - 1)) as usize;
-        for b in first..blocks.len() {
-            let block = blocks.get(b).ok_or_else(bad_block)?;
-            let entries = block.entries().map_err(|e| damaged(&e.to_string()))?;
-            for (i, e) in entries.enumerate().skip(std::mem::take(&mut skip)) {
-                let e = e.map_err(|e| damaged(&e.to_string()))?;
-                if e.name == b"." || e.name == b".." {
+        for b in first..blocks {
+            let block = read::dir_block_at(image.len(), &dir, b).ok_or_else(bad_block)?;
+            let count = read::entry_count(image, block).ok_or_else(bad_block)?;
+            for i in std::mem::take(&mut skip)..count {
+                let e = read::entry(image, block, count, i)
+                    .ok_or_else(|| damaged("a directory entry"))?;
+                let name = &image[range(e.name)];
+                if name == b"." || name == b".." {
                     continue;
                 }
-                let kind = match ErofsFileType::from(e.header.file_type) {
-                    ErofsFileType::Directory => FileType::Directory,
-                    ErofsFileType::CharacterDevice => FileType::CharDevice,
-                    ErofsFileType::BlockDevice => FileType::BlockDevice,
-                    ErofsFileType::Fifo => FileType::NamedPipe,
-                    ErofsFileType::Socket => FileType::Socket,
-                    ErofsFileType::Symlink => FileType::Symlink,
-                    ErofsFileType::RegularFile => FileType::RegularFile,
-                    ErofsFileType::Unknown => return Err(damaged("an entry of unknown type")),
+                let kind = match e.kind {
+                    FILE_TYPE_DIRECTORY => FileType::Directory,
+                    FILE_TYPE_CHARACTER_DEVICE => FileType::CharDevice,
+                    FILE_TYPE_BLOCK_DEVICE => FileType::BlockDevice,
+                    FILE_TYPE_FIFO => FileType::NamedPipe,
+                    FILE_TYPE_SOCKET => FileType::Socket,
+                    FILE_TYPE_SYMLINK => FileType::Symlink,
+                    FILE_TYPE_REGULAR_FILE => FileType::RegularFile,
+                    _ => return Err(damaged("an entry of unknown type")),
                 };
-                if f(b << ENTRY_BITS | (i as u64 + 1), e.nid(), kind, e.name) {
+                if f(b << ENTRY_BITS | (i as u64 + 1), e.nid, kind, name) {
                     return Ok(());
                 }
             }
         }
         Ok(())
     }
+}
+
+/// The bytes of an image a span names.
+fn range(span: read::Span) -> std::ops::Range<usize> {
+    span.off..span.off + span.len
 }
 
 /// The inode of the root of the file system and of the directory of the
@@ -852,7 +752,7 @@ impl Tree for Layers {
             digest,
             size,
             layer: i,
-            inline: self.layers[i].held_range(nid).is_some(),
+            inline: self.layers[i].held(nid).is_some(),
         })
     }
 
