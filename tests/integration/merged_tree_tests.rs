@@ -364,7 +364,7 @@ fn layer_entries(layer: &Layer) -> Vec<TocEntry> {
     while let Some((dir, path)) = todo.pop() {
         let mut kids = Vec::new();
         layer
-            .readdir(dir, 0, &mut |nid, _, name| {
+            .readdir(dir, &mut |nid, _, name| {
                 kids.push((nid, String::from_utf8_lossy(name).into_owned()));
                 false
             })

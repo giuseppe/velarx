@@ -559,14 +559,13 @@ impl Layer {
         }
     }
 
-    /// The entries of a directory but the first `skip` (`.` and `..` are
-    /// not entries), in order, until `f` (the nid, the kind, the name) says
+    /// The entries of a directory (`.` and `..` are not entries), in order,
+    /// until `f` (the nid, the kind, the name) says
     /// it is enough.  An error when `nid` is not a directory or the image
     /// does not have its entries whole.
     pub fn readdir(
         &self,
         nid: u64,
-        skip: usize,
         f: &mut dyn FnMut(u64, FileType, &[u8]) -> bool,
     ) -> io::Result<()> {
         let img = self.image();
@@ -574,15 +573,10 @@ impl Layer {
         if dir.mode().0.get() & S_IFMT != S_IFDIR {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
-        let mut seen = 0;
         for block in dir_blocks(&img, &dir).ok_or_else(|| damaged("a directory block"))? {
             for e in block.entries().map_err(|e| damaged(&e.to_string()))? {
                 let e = e.map_err(|e| damaged(&e.to_string()))?;
                 if e.name == b"." || e.name == b".." {
-                    continue;
-                }
-                if seen < skip {
-                    seen += 1;
                     continue;
                 }
                 let kind = match ErofsFileType::from(e.header.file_type) {
@@ -879,8 +873,18 @@ impl Tree for Layers {
             f_ino if f_ino >= DATA_FILE_BASE => Err(not_a_directory()),
             _ => {
                 let (i, nid) = self.split(ino).ok_or_else(not_a_directory)?;
-                self.layers[i].readdir(nid, skip, &mut |child, kind, name| {
-                    Self::entry_ino(i, child).is_some_and(|ino| f(ino, kind, name))
+                // (an offset counts the entries given: not those that name
+                // no node)
+                let mut left = skip;
+                self.layers[i].readdir(nid, &mut |child, kind, name| {
+                    let Some(ino) = Self::entry_ino(i, child) else {
+                        return false;
+                    };
+                    if left > 0 {
+                        left -= 1;
+                        return false;
+                    }
+                    f(ino, kind, name)
                 })
             }
         }
@@ -1021,6 +1025,38 @@ mod tests {
             })
             .unwrap();
         assert_eq!(names, 0);
+    }
+
+    /// A directory read in several replies starts each at the count of the
+    /// entries already given: an entry that names nothing is not one.
+    #[test]
+    fn an_entry_that_names_nothing_is_not_counted_by_an_offset() {
+        let built = layer_image(&[file("a", 1, 1), file("b", 2, 1), file("c", 3, 1)]).unwrap();
+        let mut image = built.image.clone();
+        let layer = Layer::open(Box::new(built.image)).unwrap();
+        let nid = layer.lookup(layer.root(), b"a").unwrap();
+        // (the entry of `a`: its nid, then where its name is, after the five
+        // entries and the names `.` and `..`)
+        let entry = [&nid.to_le_bytes()[..], &63u16.to_le_bytes()].concat();
+        let at = image.windows(entry.len()).position(|w| w == entry).unwrap();
+        image[at + 7] = 0x40;
+        let layers = Layers::new(
+            vec![Layer::open(Box::new(image)).unwrap()],
+            None,
+            false,
+            Stubs::Every,
+        );
+        let root = layers.lookup(ROOT, "layer1").unwrap();
+        for (skip, expected) in [(0, &["b", "c"][..]), (1, &["c"]), (2, &[])] {
+            let mut names = Vec::new();
+            layers
+                .readdir(root, skip, &mut |_, _, n| {
+                    names.push(String::from_utf8_lossy(n).into_owned());
+                    false
+                })
+                .unwrap();
+            assert_eq!(names, expected, "from {skip}");
+        }
     }
 
     /// A stub names the file of its redirect only when its metacopy states

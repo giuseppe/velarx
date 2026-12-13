@@ -544,7 +544,7 @@ fn damage(image: &mut Vec<u8>, input: &mut Input) {
         nids.push(layer.root());
         let mut i = 0;
         while i < nids.len() && nids.len() < NAMES {
-            let _ = layer.readdir(nids[i], 0, &mut |child, _, _| {
+            let _ = layer.readdir(nids[i], &mut |child, _, _| {
                 if !nids.contains(&child) {
                     nids.push(child);
                 }

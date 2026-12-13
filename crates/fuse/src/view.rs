@@ -262,7 +262,7 @@ impl ImageTree for ImageView {
             if !self.layers[i].is_dir(d) {
                 return Ok(Vec::new());
             }
-            self.layers[i].readdir(d, 0, &mut |_, _, name| {
+            self.layers[i].readdir(d, &mut |_, _, name| {
                 if let Ok(n) = std::str::from_utf8(name) {
                     names.insert(n.to_string());
                 }
