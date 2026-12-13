@@ -1756,7 +1756,7 @@ mod tests {
             ),
             (
                 Compression::ZstdChunked,
-                "sha256:75157784b8201f0dd72d0500cc55ba29610f0824d2125029986a74853075e3b8",
+                "sha256:72d43a79937ea0f82f939ce379448bc05240866792aa78ddf65bf1da6e4a44ed",
             ),
         ];
         for (c, digest) in expected {
@@ -1810,7 +1810,7 @@ mod tests {
             ),
             (
                 Compression::ZstdChunked,
-                "sha256:b5e1ea901eac30f8a7bd8d82b824982ee1981a484a06b20e3ed5c22e1f68aff7",
+                "sha256:7dda203789f4d2ce0e60a73fb1b7f379ffa9803308fa154771d1f2d009c889bf",
             ),
         ];
         for (c, digest) in expected {

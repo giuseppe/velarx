@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Server-side git hook (pre-receive) that refuses a push of commits without a
 # Signed-off-by line.  Install it as the `pre-receive` hook of the bare

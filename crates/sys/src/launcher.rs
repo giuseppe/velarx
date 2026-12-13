@@ -374,9 +374,14 @@ mod tests {
     #[test]
     fn a_plugin_gets_a_socket_and_three_variables() {
         let d = dir();
+        // (the shell's own PATH, not exported: a shell given none may have
+        // no default one)
         write_script(
             &d.path().join("10-probe"),
-            "{ env; echo FDS=$(ls /proc/self/fd | tr '\\n' ' '); grep SigIgn /proc/self/status; read -r pid comm state ppid pgrp sid rest < /proc/$$/stat; echo SESSION=$sid PID=$$; } >&3\nexit 0",
+            &format!(
+                "PATH={}\n{{ env; echo FDS=$(ls /proc/self/fd | tr '\\n' ' '); grep SigIgn /proc/self/status; read -r pid comm state ppid pgrp sid rest < /proc/$$/stat; echo SESSION=$sid PID=$$; }} >&3\nexit 0",
+                velarx_base::testing::sh_quote(&std::env::var("PATH").unwrap_or_default())
+            ),
         );
         let programs = scan(d.path()).unwrap();
         // (the main thread of a test binary waits for the thread of the test)

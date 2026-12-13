@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # certificates.sh: a swarm admitted by certificates.  Nodes 0..3 and 4 are
 # signed by the swarm's CA, node 5 has the swarm key only, node 6 a

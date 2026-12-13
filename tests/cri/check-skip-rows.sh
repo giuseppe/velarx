@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # check-skip-rows.sh E2E_NODE_TEST [SKIPFILE...]: every row of the skip files of the node
 # e2e steps (tests/cri/node-e2e*-skip.txt) must match a spec of the suite, so that a row

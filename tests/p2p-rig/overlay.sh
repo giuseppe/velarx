@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # overlay.sh: two nodes, each with the content service (velarx-p2p)
 # and the overlay node (velarx-p2p overlay, root, a swarm of its own on port

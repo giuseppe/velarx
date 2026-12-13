@@ -119,7 +119,7 @@ setup_file () {
     export PODMAN=$WORKDIR/bin/podman
 
     cat > "$PODMAN" <<EOT
-#!/bin/bash
+#!/usr/bin/env bash
 # podman for test-apiv2: see $top_srcdir/tests/e2e/bats/podman-apiv2.bats
 if test "\${1:-}" = unshare; then
     shift

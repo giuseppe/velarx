@@ -55,6 +55,33 @@ fn profile_dir(exe: &Path) -> Option<&Path> {
     exe.ancestors().find(|d| d.join(".fingerprint").is_dir())
 }
 
+/// The program `name` of `PATH`, where the system has it: the first
+/// executable file of the name, as an absolute path (a relative directory of
+/// `PATH` is one of the working directory).  The path is not resolved: a
+/// link to a multi-call binary (coreutils) needs its name.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&dirs)
+        .map(|d| d.join(name))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })?;
+    std::path::absolute(&found).ok()
+}
+
+/// `text` as one word of a shell script: in single quotes, a quote of it
+/// written `'\''`.
+pub fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// `true` of `PATH`, else `/bin/true`: the program that exits with 0.
+pub fn true_program() -> PathBuf {
+    on_path("true").unwrap_or_else(|| PathBuf::from("/bin/true"))
+}
+
 /// The interface file `path` (of the source tree) is `text`, which the types
 /// make (`VELARX_WRITE_INTERFACES=1` writes it).
 pub fn assert_interface_file(path: &str, text: &str) {
@@ -306,17 +333,22 @@ pub fn wait_path(path: &Path, limit: Duration) -> bool {
 /// open for writing here would keep a descriptor of it open for writing
 /// until its exec, and the exec of the script would fail with ETXTBSY.
 /// A test that runs a script uses this and never writes the file itself
-/// (`std::fs::write` and a `chmod`), in a child (`in_child`) too:
+/// (`std::fs::write`), in a child (`in_child`) too:
 /// `no_test_writes_a_script_to_run_in_its_own_process` of the root package
 /// fails on a shebang in test code that is not marked `// not executed`.
+/// The shell writes it with a built-in (`printf`): the `PATH` of the test
+/// may have no other program; its mode is set here, which opens nothing.
 pub fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
     let made = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg("printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"")
+        .arg("printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\"")
         .args(["sh", &path.to_string_lossy(), body])
         .status()
         .unwrap();
     assert!(made.success(), "write {}", path.display());
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("chmod {}: {e}", path.display()));
 }
 
 /// A copy of the program `from` at `to`, made by a process of its own (`cp`)

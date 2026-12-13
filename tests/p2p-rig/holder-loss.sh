@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # holder-loss.sh: the only holder of an image dies (SIGKILL) or goes silent
 # (SIGSTOP) in the middle of a transfer to another node (its link is 200

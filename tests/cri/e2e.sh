@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The end to end tests CRI-O validates itself with, run against velarx-cri
 # (make cri-e2e).  As root, as the CRI is tested.  The steps:

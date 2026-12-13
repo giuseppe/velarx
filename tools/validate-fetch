@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # shellcheck disable=SC1090,SC2034,SC2046,SC2054
 # Validate the fetch path of velarx end to end, on this host (node A) and on a

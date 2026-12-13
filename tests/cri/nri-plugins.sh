@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The sample plugins of NRI (containerd/nri, plugins/), built once:
 #

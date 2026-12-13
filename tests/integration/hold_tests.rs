@@ -350,9 +350,14 @@ async fn a_check_of_another_process_leaves_a_pull_in_progress_alone() {
     let pull = pulling(&s.e);
     let blob = sha(&l.blob);
     poll_until("the pull fetches the layer, held", || async {
-        s.e.reg.hits.lock().unwrap().contains_key(&blob) && !s.holds().is_empty()
+        pull.is_finished()
+            || s.e.reg.hits.lock().unwrap().contains_key(&blob) && !s.holds().is_empty()
     })
     .await;
+    if pull.is_finished() {
+        let ended = pull.await.unwrap().map(|p| p.id);
+        panic!("the pull ended before it was held: {ended:?}");
+    }
     for _ in 0..3 {
         let check = s.other("check", None);
         assert_eq!(check.says().await, "");

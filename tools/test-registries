@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The two registries of the end to end tests (tests/e2e), made from nothing,
 # so a run of the tests is the same on every machine:
@@ -54,20 +54,26 @@ tlsport=${VELARX_TEST_TLS_PORT:-5001}
 # alpine:3.22, the index of every architecture
 alpine=${VELARX_TEST_ALPINE:-docker.io/library/alpine@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f}
 velarx=${VELARX_BINDIR:-${CARGO_TARGET_DIR:-$top_srcdir/target}/debug}/velarx
-registry=/usr/bin/registry
+registry=$(which registry)
 oci=application/vnd.oci.image.manifest.v1+json
 
-die () { echo "test-registries: $*" >&2; exit 1; }
+die() {
+  echo "test-registries: $*" >&2
+  exit 1
+}
 
-usage () {
+usage() {
   sed -n '3,9p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 2
 }
 
 # quiet COMMAND...: run it, and show what it printed only when it fails
-quiet () {
+quiet() {
   local out
-  out=$("$@" 2>&1) || { echo "$out" >&2; die "$1 failed"; }
+  out=$("$@" 2>&1) || {
+    echo "$out" >&2
+    die "$1 failed"
+  }
 }
 
 cmd=${1:-}
@@ -76,12 +82,12 @@ dir=${2:-${VELARX_TEST_REGISTRIES:-/var/tmp/velarx-test-registries}}
 case $dir in /*) ;; *) dir=$PWD/$dir ;; esac
 
 # url NAME: the base URL of the registry NAME (plain or tls)
-url () {
+url() {
   if [ "$1" = plain ]; then echo "http://localhost:$port"; else echo "https://localhost:$tlsport"; fi
 }
 
 # get NAME PATH [CURL OPTIONS...]: a GET of PATH that succeeds
-get () {
+get() {
   local name=$1 path=$2
   shift 2
   [ "$name" = plain ] || set -- --cacert "$dir/ca.crt" "$@"
@@ -90,23 +96,23 @@ get () {
 
 # running_pid NAME: the pid of the registry NAME if it runs, from its pid
 # file, and only when the command line is `registry serve DIR/NAME.yml`.
-running_pid () {
+running_pid() {
   local pid
-  pid=$(cat "$dir/$1.pid" 2> /dev/null) || return 1
-  [ "$(tr '\0' ' ' < "/proc/$pid/cmdline" 2> /dev/null)" = "$registry serve $dir/$1.yml " ] || return 1
+  pid=$(cat "$dir/$1.pid" 2>/dev/null) || return 1
+  [ "$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)" = "$registry serve $dir/$1.yml " ] || return 1
   echo "$pid"
 }
 
 # The CA, and the certificate of the TLS registry that it signs (P-256
 # keys, readable by the user only, ten years).
-make_certs () {
+make_certs() {
   [ -s "$dir/srv.crt" ] && [ -s "$dir/srv.key" ] && [ -s "$dir/ca.crt" ] && return 0
   (umask 077 && openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$dir/ca.key" &&
     openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$dir/srv.key") ||
     die "cannot make the keys"
   quiet openssl req -x509 -new -key "$dir/ca.key" -days 3650 -subj /CN=velarx-test-ca -out "$dir/ca.crt"
   quiet openssl req -new -key "$dir/srv.key" -subj /CN=localhost -out "$dir/srv.csr"
-  printf 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n' > "$dir/srv.ext"
+  printf 'subjectAltName=DNS:localhost,IP:127.0.0.1,IP:::1\n' >"$dir/srv.ext"
   quiet openssl x509 -req -in "$dir/srv.csr" -CA "$dir/ca.crt" -CAkey "$dir/ca.key" \
     -set_serial 1 -days 3650 -extfile "$dir/srv.ext" -out "$dir/srv.crt"
   rm -f "$dir/ca.key" "$dir/srv.csr" "$dir/srv.ext"
@@ -114,36 +120,39 @@ make_certs () {
 
 # start_one NAME PORT: write the configuration and start the registry,
 # unless one of ours runs already.
-start_one () {
+start_one() {
   local name=$1 addr=127.0.0.1:$2 tls=
-  running_pid "$name" > /dev/null && return 0
+  running_pid "$name" >/dev/null && return 0
   curl -s -k -m 2 -o /dev/null "$(url "$name")/v2/" &&
     die "something else answers on port $2: stop it, or choose other ports (VELARX_TEST_PORT, VELARX_TEST_TLS_PORT)"
   [ "$name" = tls ] && tls=", tls: {certificate: $dir/srv.crt, key: $dir/srv.key}"
   mkdir -p "$dir/$name"
-  cat > "$dir/$name.yml" << EOF
+  cat >"$dir/$name.yml" <<EOF
 version: 0.1
 log: {level: warn, accesslog: {disabled: true}}
 storage: {filesystem: {rootdirectory: $dir/$name}, delete: {enabled: true}}
 http: {addr: "$addr", secret: velarx-test$tls}
 EOF
   # (no traces sent to an OpenTelemetry collector)
-  OTEL_TRACES_EXPORTER=none setsid "$registry" serve "$dir/$name.yml" < /dev/null >> "$dir/$name.log" 2>&1 &
-  echo $! > "$dir/$name.pid"
+  OTEL_TRACES_EXPORTER=none setsid "$registry" serve "$dir/$name.yml" </dev/null >>"$dir/$name.log" 2>&1 &
+  echo $! >"$dir/$name.pid"
 }
 
 # wait_one NAME: until the registry answers, 10 s at most
-wait_one () {
+wait_one() {
   local _
   for _ in $(seq 100); do
     get "$1" /v2/ && return 0
-    running_pid "$1" > /dev/null || { tail "$dir/$1.log" >&2; die "the $1 registry exited (see $dir/$1.log)"; }
+    running_pid "$1" >/dev/null || {
+      tail "$dir/$1.log" >&2
+      die "the $1 registry exited (see $dir/$1.log)"
+    }
     sleep 0.1
   done
   die "the $1 registry does not answer on $(url "$1") after 10 s (see $dir/$1.log)"
 }
 
-populate () {
+populate() {
   local plain=localhost:$port
   get plain /v2/e2e/alpine/manifests/gzip -H "Accept: $oci" ||
     skopeo copy -q --format oci --dest-tls-verify=false \
@@ -171,7 +180,7 @@ populate () {
 case $cmd in
 start)
   for t in openssl curl skopeo; do
-    command -v $t > /dev/null || die "$t is needed"
+    command -v $t >/dev/null || die "$t is needed"
   done
   [ -x "$registry" ] || die "$registry (the distribution registry) is needed"
   mkdir -p "$dir/certs"
@@ -189,8 +198,11 @@ stop)
   for name in plain tls; do
     if pid=$(running_pid "$name"); then
       kill "$pid"
-      for _ in $(seq 100); do kill -0 "$pid" 2> /dev/null || break; sleep 0.1; done
-      kill -0 "$pid" 2> /dev/null && die "the $name registry (pid $pid) does not stop"
+      for _ in $(seq 100); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -0 "$pid" 2>/dev/null && die "the $name registry (pid $pid) does not stop"
       rm -f "$dir/$name.pid"
     else
       echo "the $name registry of $dir is not running"
@@ -201,7 +213,10 @@ status)
   rc=0
   for name in plain tls; do
     if pid=$(running_pid "$name"); then
-      if get "$name" /v2/; then echo "$name: running (pid $pid), answers"; else echo "$name: running (pid $pid), does not answer"; rc=1; fi
+      if get "$name" /v2/; then echo "$name: running (pid $pid), answers"; else
+        echo "$name: running (pid $pid), does not answer"
+        rc=1
+      fi
     else
       echo "$name: not running"
       rc=1

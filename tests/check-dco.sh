@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Check that every commit of a range carries a Developer Certificate of
 # Origin sign-off, `Signed-off-by: Name <email>` (git commit -s):

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # mute-member.sh [-m MB_LAYER1[,MB_LAYER2]]: the only peer of a puller is a
 # member whose store is stuck (it answers the handshakes and no request for

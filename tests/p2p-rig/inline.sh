@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # inline.sh: the inline threshold (`--storage-opt inline_threshold=N`: the files of
 # up to N bytes, -1: all of them, are held by the EROFS image of their layer)

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # critest (cri-tools, the CRI validation suite) against velarx-cri.
 #

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The rig of the peer-to-peer layer: real velarx engines and velarx-p2p
 # services, one network namespace per node, joined by a bridge in a hub

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # What the start of a lazily pulled image costs: the time to run `true` and
 # to read N files of the image on a cold store, through a registry with a

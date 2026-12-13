@@ -774,8 +774,16 @@ mod tests {
         };
         std::fs::create_dir_all(dir.join("state")).unwrap();
         access.read.push(read);
-        access.execute.push(PathBuf::from("/usr/bin/true"));
+        access.read.push("/nix/store".into());
+        access.execute.extend(loader_of_true());
+        access.execute.push(velarx_base::testing::true_program());
         access
+    }
+
+    /// The loader `true` asks for (`PT_INTERP`), a real path.
+    fn loader_of_true() -> Option<PathBuf> {
+        let program = std::fs::File::open(velarx_base::testing::true_program()).ok()?;
+        velarx_sys::ruleset::interpreter(program.as_fd())
     }
 
     /// What the confined spawner can and cannot do, tried in a child of the
@@ -803,7 +811,12 @@ mod tests {
                 "reads its configuration",
                 std::fs::read(dir.path().join("read/registries.conf")).is_ok(),
             );
-            check("reads the libraries", std::fs::read_dir("/usr/lib").is_ok());
+            // (a statically linked true has no loader, nor libraries to read)
+            check(
+                "reads the libraries",
+                loader_of_true()
+                    .is_none_or(|l| l.parent().is_some_and(|d| std::fs::read_dir(d).is_ok())),
+            );
             check("reads nothing else", std::fs::read("/etc/passwd").is_err());
             check(
                 "writes nothing",
@@ -812,13 +825,13 @@ mod tests {
             );
             check(
                 "executes the worker",
-                std::process::Command::new("/usr/bin/true")
+                std::process::Command::new(velarx_base::testing::true_program())
                     .status()
                     .is_ok_and(|s| s.success()),
             );
             check(
                 "executes nothing else",
-                std::process::Command::new("/usr/bin/id").status().is_err(),
+                std::process::Command::new("/bin/sh").status().is_err(),
             );
             // a child that unshares its namespaces and drops its user, as a
             // worker does, still can
