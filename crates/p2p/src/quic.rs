@@ -738,7 +738,7 @@ impl Quic {
     ) -> io::Result<Arc<Self>> {
         let auth = auth.into();
         let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(other)?;
@@ -1561,7 +1561,7 @@ impl Quic {
 /// checked (the digests and the proofs are).
 fn client_config(transport: TransportConfig, auth: &Auth) -> io::Result<ClientConfig> {
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(other)?
@@ -3533,7 +3533,7 @@ mod tests {
         let private =
             PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()));
         let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

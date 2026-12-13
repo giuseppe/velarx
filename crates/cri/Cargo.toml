@@ -54,8 +54,8 @@ velarx-registry = { path = "../registry", default-features = false }
 # the patterns of the pinned images
 velarx-wire = { path = "../wire" }
 # TLS of the streaming server
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 zeroize.workspace = true
 # the default directories of the engine
 velarx-base = { path = "../base" }

@@ -617,7 +617,7 @@ fn algorithms() -> &'static [&'static dyn rustls::pki_types::SignatureVerificati
 /// The signature algorithms the verifiers of certificates check the
 /// handshakes with: the ring provider's.
 pub(crate) fn ring() -> rustls::crypto::WebPkiSupportedAlgorithms {
-    rustls::crypto::ring::default_provider().signature_verification_algorithms
+    rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
 }
 
 impl Authority {
@@ -715,7 +715,7 @@ impl Authority {
         if who.peer_id != mine {
             return Err(Error::WrongPeer(Box::new((who.peer_id, mine))).into());
         }
-        let key = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+        let key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
             PrivatePkcs8KeyDer::from(pkcs8.to_vec()),
         ))?;
         Ok((Arc::new(CertifiedKey::new(vec![der], key)), who))
