@@ -591,7 +591,8 @@ mod tests {
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
         let path = std::env::var("PATH").unwrap_or_default();
-        velarx_base::testing::write_script(&p, &format!("PATH='{path}'\n{body}"));
+        let path = velarx_base::testing::sh_quote(&path);
+        velarx_base::testing::write_script(&p, &format!("PATH={path}\n{body}"));
         p
     }
 
@@ -823,7 +824,11 @@ mod tests {
         let p = script(
             d.path(),
             "xz",
-            &format!("exec {} {}", touch.display(), marker.display()),
+            &format!(
+                "exec {} {}",
+                velarx_base::testing::sh_quote(&touch.to_string_lossy()),
+                velarx_base::testing::sh_quote(&marker.to_string_lossy())
+            ),
         );
         let unconfined =
             Decompressors::direct(Programs::with(Some(p.clone()), None), false, vec![]);

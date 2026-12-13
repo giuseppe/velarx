@@ -56,17 +56,25 @@ fn profile_dir(exe: &Path) -> Option<&Path> {
 }
 
 /// The program `name` of `PATH`, where the system has it: the first
-/// executable file of the name.  The path is not resolved: a link to a
-/// multi-call binary (coreutils) needs its name.
+/// executable file of the name, as an absolute path (a relative directory of
+/// `PATH` is one of the working directory).  The path is not resolved: a
+/// link to a multi-call binary (coreutils) needs its name.
 pub fn on_path(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let dirs = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&dirs)
+    let found = std::env::split_paths(&dirs)
         .map(|d| d.join(name))
         .find(|p| {
             p.metadata()
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        })?;
+    std::path::absolute(&found).ok()
+}
+
+/// `text` as one word of a shell script: in single quotes, a quote of it
+/// written `'\''`.
+pub fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// `true` of `PATH`, else `/bin/true`: the program that exits with 0.

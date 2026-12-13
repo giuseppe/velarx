@@ -379,8 +379,8 @@ mod tests {
         write_script(
             &d.path().join("10-probe"),
             &format!(
-                "PATH='{}'\n{{ env; echo FDS=$(ls /proc/self/fd | tr '\\n' ' '); grep SigIgn /proc/self/status; read -r pid comm state ppid pgrp sid rest < /proc/$$/stat; echo SESSION=$sid PID=$$; }} >&3\nexit 0",
-                std::env::var("PATH").unwrap_or_default()
+                "PATH={}\n{{ env; echo FDS=$(ls /proc/self/fd | tr '\\n' ' '); grep SigIgn /proc/self/status; read -r pid comm state ppid pgrp sid rest < /proc/$$/stat; echo SESSION=$sid PID=$$; }} >&3\nexit 0",
+                velarx_base::testing::sh_quote(&std::env::var("PATH").unwrap_or_default())
             ),
         );
         let programs = scan(d.path()).unwrap();

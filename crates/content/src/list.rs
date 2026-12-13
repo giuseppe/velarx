@@ -794,8 +794,8 @@ mod tests {
         // (the shell's own PATH, not exported: a shell given none may have
         // no default one)
         let script = format!(
-            "PATH='{}'; cat <&3; touch \"$0\"",
-            std::env::var("PATH").unwrap_or_default()
+            "PATH={}; cat <&3; touch \"$0\"",
+            velarx_base::testing::sh_quote(&std::env::var("PATH").unwrap_or_default())
         );
         let private = private_command(&sh(&script, &done.to_string_lossy())).unwrap();
         let pid = private.child.id() as i32;

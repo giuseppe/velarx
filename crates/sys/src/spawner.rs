@@ -761,7 +761,10 @@ mod tests {
         let other = spawner
             .spawn(
                 0,
-                &["-c".into(), true_program.to_string_lossy().into_owned()],
+                &[
+                    "-c".into(),
+                    velarx_base::testing::sh_quote(&true_program.to_string_lossy()),
+                ],
                 &[],
                 &fds,
             )
