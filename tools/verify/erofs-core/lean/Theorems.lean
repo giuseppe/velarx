@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 -- What this file shows: the list of what is proved of crates/erofs-core.  The statements are in
 -- ErofsCore/Spec.lean, the proofs in ErofsCore/Claims.lean (which uses Sums.lean, Shapes.lean,
--- Places.lean and Entries.lean).
+-- Places.lean, Entries.lean and Reading.lean).
 -- ../../run ends on this file: it fails unless every line `#proved T` below
 -- prints "proved: T".
 --
@@ -45,6 +45,30 @@ example : ErofsCore.XattrIcountCountsTheArea :=
   ErofsCore.xattr_icount_counts_the_area
 example : ErofsCore.DirBlockIsTheLongestRunThatFits :=
   ErofsCore.dir_block_is_the_longest_run_that_fits
+example : ErofsCore.SuperblockIsOneTheWriterMakes :=
+  ErofsCore.superblock_is_one_the_writer_makes
+example : ErofsCore.InodeLiesInTheImage :=
+  ErofsCore.inode_lies_in_the_image
+example : ErofsCore.DataBlocksAreInTheImage :=
+  ErofsCore.data_blocks_are_in_the_image
+example : ErofsCore.DirBlockCountReturns :=
+  ErofsCore.dir_block_count_returns
+example : ErofsCore.DirBlockLiesInTheImage :=
+  ErofsCore.dir_block_lies_in_the_image
+example : ErofsCore.EntryCountIsSmall :=
+  ErofsCore.entry_count_is_small
+example : ErofsCore.EntryLiesInItsBlock :=
+  ErofsCore.entry_lies_in_its_block
+example : ErofsCore.XattrLiesInItsArea :=
+  ErofsCore.xattr_lies_in_its_area
+example : ErofsCore.HeldLiesInTheImage :=
+  ErofsCore.held_lies_in_the_image
+example : ErofsCore.ClipStaysInTheSpan :=
+  ErofsCore.clip_stays_in_the_span
+example : ErofsCore.LinkTargetLiesInTheImage :=
+  ErofsCore.link_target_lies_in_the_image
+example : ErofsCore.FindReturns :=
+  ErofsCore.find_returns
 
 #proved ErofsCore.align_up_is_the_least_multiple
 #proved ErofsCore.blocks_of_is_the_ceiling
@@ -60,3 +84,15 @@ example : ErofsCore.DirBlockIsTheLongestRunThatFits :=
 #proved ErofsCore.xattr_entry_len_is_padded
 #proved ErofsCore.xattr_icount_counts_the_area
 #proved ErofsCore.dir_block_is_the_longest_run_that_fits
+#proved ErofsCore.superblock_is_one_the_writer_makes
+#proved ErofsCore.inode_lies_in_the_image
+#proved ErofsCore.data_blocks_are_in_the_image
+#proved ErofsCore.dir_block_count_returns
+#proved ErofsCore.dir_block_lies_in_the_image
+#proved ErofsCore.entry_count_is_small
+#proved ErofsCore.entry_lies_in_its_block
+#proved ErofsCore.xattr_lies_in_its_area
+#proved ErofsCore.held_lies_in_the_image
+#proved ErofsCore.clip_stays_in_the_span
+#proved ErofsCore.link_target_lies_in_the_image
+#proved ErofsCore.find_returns
