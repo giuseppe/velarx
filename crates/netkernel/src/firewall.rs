@@ -1400,7 +1400,7 @@ mod tests {
     mod interval_set {
         use super::*;
         use rand::seq::SliceRandom;
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
 
         const SPACE: u8 = 48;
 
@@ -1419,16 +1419,16 @@ mod tests {
 
         fn layout(rng: &mut rand::rngs::StdRng, bridges: usize) -> Layout {
             let mut intervals = Vec::new();
-            let mut at = rng.gen_range(0..4);
+            let mut at = rng.random_range(0..4);
             while at < SPACE - 1 {
-                let hi = (at + rng.gen_range(1..8)).min(SPACE);
-                intervals.push((at, hi, rng.gen_range(0..bridges)));
+                let hi = (at + rng.random_range(1..8)).min(SPACE);
+                intervals.push((at, hi, rng.random_range(0..bridges)));
                 // adjacent to the next, or a gap
                 at = hi
-                    + if rng.gen_bool(0.4) {
+                    + if rng.random_bool(0.4) {
                         0
                     } else {
-                        rng.gen_range(1..5)
+                        rng.random_range(1..5)
                     };
             }
             let mut listing = Vec::new();
@@ -1456,7 +1456,7 @@ mod tests {
                 data: ElemData::None,
                 end: true,
             });
-            if rng.gen_bool(0.5) {
+            if rng.random_bool(0.5) {
                 listing.shuffle(rng);
             }
             Layout { intervals, listing }
@@ -1493,8 +1493,8 @@ mod tests {
         fn the_purge_never_deletes_a_live_interval() {
             let mut rng = rand::rngs::StdRng::seed_from_u64(0x6e66_7461);
             for round in 0..3000 {
-                let bridges = rng.gen_range(1..5);
-                let live_bridge: Vec<bool> = (0..bridges).map(|_| rng.gen_bool(0.5)).collect();
+                let bridges = rng.random_range(1..5);
+                let live_bridge: Vec<bool> = (0..bridges).map(|_| rng.random_bool(0.5)).collect();
                 let l = layout(&mut rng, bridges);
                 let mut dead = |c: &str| {
                     chain_bridge(c)

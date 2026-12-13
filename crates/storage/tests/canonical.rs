@@ -10,7 +10,7 @@
 //! by `VELARX_LAYER_TARS`, when it is set.
 
 use base64::Engine;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{rngs::StdRng, RngExt, SeedableRng};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 use std::path::Path;
@@ -714,11 +714,11 @@ fn random_name(rng: &mut StdRng) -> String {
         "a", "b", "ab", "a-c", "a.d", "é", "中", "z", ".h", "_", "0", "x y",
     ];
     let mut s = String::new();
-    for _ in 0..rng.gen_range(1..=3) {
-        s.push_str(PARTS[rng.gen_range(0..PARTS.len())]);
+    for _ in 0..rng.random_range(1..=3) {
+        s.push_str(PARTS[rng.random_range(0..PARTS.len())]);
     }
-    if rng.gen_ratio(1, 8) {
-        s.push_str(&"n".repeat(rng.gen_range(90..130)));
+    if rng.random_ratio(1, 8) {
+        s.push_str(&"n".repeat(rng.random_range(90..130)));
     }
     s
 }
@@ -726,10 +726,10 @@ fn random_name(rng: &mut StdRng) -> String {
 /// A random layer: the table and the contents.
 fn random_layer(rng: &mut StdRng) -> (Vec<TocEntry>, Contents) {
     let mut paths: BTreeMap<Vec<String>, TocEntry> = BTreeMap::new();
-    for _ in 0..rng.gen_range(0..40) {
-        let depth = rng.gen_range(1..=3);
+    for _ in 0..rng.random_range(0..40) {
+        let depth = rng.random_range(1..=3);
         let parts: Vec<String> = (0..depth).map(|_| random_name(rng)).collect();
-        let kind = match rng.gen_range(0..10) {
+        let kind = match rng.random_range(0..10) {
             0..=2 => TocEntryType::Dir,
             3..=5 => TocEntryType::Reg,
             6 => TocEntryType::Symlink,
@@ -739,9 +739,9 @@ fn random_layer(rng: &mut StdRng) -> (Vec<TocEntry>, Contents) {
         };
         let name = canonical_name(&parts, kind == TocEntryType::Dir);
         let mut e = blank(&name, kind);
-        e.mode = [0o644, 0o755, 0o4755, 0o1777, 0o7777, 0, 0o600][rng.gen_range(0..7)];
-        e.uid = [0, 1000, 2_097_151, 2_097_152, u32::MAX, 65534][rng.gen_range(0..6)];
-        e.gid = [0, 1000, 2_097_151, 2_097_152, u32::MAX, 65534][rng.gen_range(0..6)];
+        e.mode = [0o644, 0o755, 0o4755, 0o1777, 0o7777, 0, 0o600][rng.random_range(0..7)];
+        e.uid = [0, 1000, 2_097_151, 2_097_152, u32::MAX, 65534][rng.random_range(0..6)];
+        e.gid = [0, 1000, 2_097_151, 2_097_152, u32::MAX, 65534][rng.random_range(0..6)];
         let secs = [
             0i64,
             1,
@@ -751,36 +751,36 @@ fn random_layer(rng: &mut StdRng) -> (Vec<TocEntry>, Contents) {
             -1,
             -62_135_596_800,
             253_402_300_799,
-        ][rng.gen_range(0..8)];
-        let nanos = [0u32, 0, 5, 500_000_000, 999_999_999, 123_456_780][rng.gen_range(0..6)];
+        ][rng.random_range(0..8)];
+        let nanos = [0u32, 0, 5, 500_000_000, 999_999_999, 123_456_780][rng.random_range(0..6)];
         e.mod_time = rfc3339(secs, if secs == 253_402_300_799 { 0 } else { nanos });
         match kind {
             TocEntryType::Symlink => {
-                e.link_name = Some("t".repeat(rng.gen_range(1..130)));
+                e.link_name = Some("t".repeat(rng.random_range(1..130)));
                 e.mode = 0o777;
             }
             TocEntryType::Char => {
-                e.dev_major = Some(rng.gen_range(1..4096));
-                e.dev_minor = Some(rng.gen_range(0..1 << 20));
+                e.dev_major = Some(rng.random_range(1..4096));
+                e.dev_minor = Some(rng.random_range(0..1 << 20));
             }
             _ => {}
         }
         if kind == TocEntryType::Reg && !parts.last().unwrap().starts_with(".wh.") {
-            e.size = rng.gen_range(0..1500);
+            e.size = rng.random_range(0..1500);
         }
-        if kind != TocEntryType::Dir || rng.gen_bool(0.5) {
-            for _ in 0..rng.gen_range(0..3) {
-                let mut v = vec![0u8; rng.gen_range(0..40)];
+        if kind != TocEntryType::Dir || rng.random_bool(0.5) {
+            for _ in 0..rng.random_range(0..3) {
+                let mut v = vec![0u8; rng.random_range(0..40)];
                 rng.fill(&mut v[..]);
                 e.xattrs.insert(
-                    format!("user.k{}", rng.gen_range(0..5)),
+                    format!("user.k{}", rng.random_range(0..5)),
                     base64::engine::general_purpose::STANDARD.encode(&v),
                 );
             }
         }
         paths.insert(parts, e);
     }
-    if rng.gen_bool(0.5) {
+    if rng.random_bool(0.5) {
         paths.insert(vec![], {
             let mut r = blank("./", TocEntryType::Dir);
             r.mode = 0o755;
@@ -788,7 +788,7 @@ fn random_layer(rng: &mut StdRng) -> (Vec<TocEntry>, Contents) {
         });
     }
     // a whiteout or two
-    for _ in 0..rng.gen_range(0..3) {
+    for _ in 0..rng.random_range(0..3) {
         let parts = vec![format!(".wh.{}", random_name(rng))];
         let mut w = blank(&canonical_name(&parts, false), TocEntryType::Reg);
         w.mode = 0o644;
@@ -828,8 +828,8 @@ fn random_layer(rng: &mut StdRng) -> (Vec<TocEntry>, Contents) {
             e.entry_type,
             TocEntryType::Reg | TocEntryType::Symlink | TocEntryType::Fifo
         ) && !e.name.rsplit('/').next().unwrap().starts_with(".wh.");
-        if linkable && !files.is_empty() && rng.gen_ratio(1, 3) {
-            let target = &out[files[rng.gen_range(0..files.len())]];
+        if linkable && !files.is_empty() && rng.random_ratio(1, 3) {
+            let target = &out[files[rng.random_range(0..files.len())]];
             let link = TocEntry {
                 name: e.name,
                 entry_type: TocEntryType::Hardlink,
@@ -887,24 +887,24 @@ fn a_tar_is_canonical_exactly_when_it_is_what_the_generator_makes_of_it() {
         let tar = generate(&entries, &contents);
         for _ in 0..60 {
             let mut bad = tar.clone();
-            match rng.gen_range(0..6) {
+            match rng.random_range(0..6) {
                 0 => {
-                    let at = rng.gen_range(0..bad.len().max(1));
+                    let at = rng.random_range(0..bad.len().max(1));
                     if !bad.is_empty() {
-                        bad[at] ^= 1 << rng.gen_range(0..8);
+                        bad[at] ^= 1 << rng.random_range(0..8);
                     }
                 }
-                1 => bad.truncate(rng.gen_range(0..=bad.len())),
+                1 => bad.truncate(rng.random_range(0..=bad.len())),
                 2 => {
-                    let at = rng.gen_range(0..=bad.len());
-                    let n = rng.gen_range(1..40);
-                    bad.splice(at..at, (0..n).map(|_| rng.gen::<u8>()));
+                    let at = rng.random_range(0..=bad.len());
+                    let n = rng.random_range(1..40);
+                    bad.splice(at..at, (0..n).map(|_| rng.random::<u8>()));
                 }
                 3 => {
                     // a block removed or repeated
                     let blocks = bad.len() / 512;
-                    let b = rng.gen_range(0..blocks) * 512;
-                    if rng.gen_bool(0.5) {
+                    let b = rng.random_range(0..blocks) * 512;
+                    if rng.random_bool(0.5) {
                         bad.drain(b..b + 512);
                     } else {
                         let block = bad[b..b + 512].to_vec();
@@ -912,14 +912,14 @@ fn a_tar_is_canonical_exactly_when_it_is_what_the_generator_makes_of_it() {
                     }
                 }
                 4 => {
-                    let at = rng.gen_range(0..bad.len());
-                    bad[at] = [0, b' ', b'0', b'7', b'x', b'/', 0xff][rng.gen_range(0..7)];
+                    let at = rng.random_range(0..bad.len());
+                    bad[at] = [0, b' ', b'0', b'7', b'x', b'/', 0xff][rng.random_range(0..7)];
                 }
                 _ => {
                     let blocks = bad.len() / 512;
                     let (a, b) = (
-                        rng.gen_range(0..blocks) * 512,
-                        rng.gen_range(0..blocks) * 512,
+                        rng.random_range(0..blocks) * 512,
+                        rng.random_range(0..blocks) * 512,
                     );
                     for i in 0..512 {
                         bad.swap(a + i, b + i);
@@ -961,7 +961,7 @@ fn a_stream_that_ends_where_it_likes_is_an_error_and_never_a_panic() {
     assert!(validate_tar(Cut(tar, 0)).is_err());
     // random bytes and a header of random bytes
     for _ in 0..200 {
-        let mut junk = vec![0u8; rng.gen_range(0..4096)];
+        let mut junk = vec![0u8; rng.random_range(0..4096)];
         rng.fill(&mut junk[..]);
         assert!(validate_tar(&junk[..]).is_err());
     }

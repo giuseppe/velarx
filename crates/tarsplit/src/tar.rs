@@ -1044,22 +1044,22 @@ mod tests {
     /// Garbage never panics, whatever the bytes are.
     #[test]
     fn test_random_input_does_not_panic() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(42);
         let mut b = tar::Builder::new(Vec::new());
         entry(&mut b, "a/b", tar::EntryType::Regular, b"data");
         let valid = b.into_inner().unwrap();
         for _ in 0..2000 {
             let mut data = valid.clone();
-            for _ in 0..rng.gen_range(1..8) {
-                let i = rng.gen_range(0..data.len());
-                data[i] = rng.gen();
+            for _ in 0..rng.random_range(1..8) {
+                let i = rng.random_range(0..data.len());
+                data[i] = rng.random();
             }
             let _ = read_all(data);
         }
         for _ in 0..200 {
-            let len = rng.gen_range(0..4096);
-            let data: Vec<u8> = (0..len).map(|_| rng.gen()).collect();
+            let len = rng.random_range(0..4096);
+            let data: Vec<u8> = (0..len).map(|_| rng.random()).collect();
             let _ = read_all(data);
         }
     }

@@ -1922,7 +1922,7 @@ fn a_number_too_wide_for_its_field_is_an_error() {
 
 #[test]
 fn a_tar_with_bytes_changed_is_checked_without_a_panic() {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let mut l = TocEntry::new("./l", TocEntryType::Symlink);
     l.link_name = Some("a".repeat(120));
     let mut dev = TocEntry::new("./n", TocEntryType::Char);
@@ -1939,18 +1939,18 @@ fn a_tar_with_bytes_changed_is_checked_without_a_panic() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(0x7a_c0);
     for _ in 0..5_000 {
         let mut d = seed.clone();
-        for _ in 0..rng.gen_range(1..4) {
-            if rng.gen() {
+        for _ in 0..rng.random_range(1..4) {
+            if rng.random() {
                 // a number of a header of 8 digits
-                let block = rng.gen_range(0..d.len() / BLOCK) * BLOCK;
-                let at = block + [100, 108, 116, 329, 337][rng.gen_range(0..5)];
+                let block = rng.random_range(0..d.len() / BLOCK) * BLOCK;
+                let at = block + [100, 108, 116, 329, 337][rng.random_range(0..5)];
                 d[at..at + 8].fill(b'7');
             } else {
-                let at = rng.gen_range(0..d.len());
-                d[at] = if rng.gen() {
-                    rng.gen()
+                let at = rng.random_range(0..d.len());
+                d[at] = if rng.random() {
+                    rng.random()
                 } else {
-                    b'0' + rng.gen_range(0..8)
+                    b'0' + rng.random_range(0..8)
                 };
             }
         }

@@ -808,7 +808,7 @@ async fn test_pushes_are_made_by_workers() {
     )
     .await;
     let big: Vec<u8> = {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut data = vec![0u8; 3 * 1024 * 1024];
         rand::rngs::StdRng::seed_from_u64(7).fill(&mut data[..]);
         data
