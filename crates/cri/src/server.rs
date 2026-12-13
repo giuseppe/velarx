@@ -14,7 +14,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tonic::body::BoxBody;
+use tonic::body::Body;
 use tonic::codegen::Service;
 use tonic::service::Routes;
 use tonic::Status;
@@ -56,7 +56,7 @@ pub fn deadline(headers: &hyper::HeaderMap) -> Result<Option<Duration>, Status> 
 
 /// The gRPC code of an answer: the header of a call that failed before its
 /// body (a unary call has no other way to fail), else the call went well.
-fn code_of(answer: &Response<BoxBody>) -> tonic::Code {
+fn code_of(answer: &Response<Body>) -> tonic::Code {
     answer
         .headers()
         .get("grpc-status")
@@ -66,7 +66,7 @@ fn code_of(answer: &Response<BoxBody>) -> tonic::Code {
 }
 
 /// One call: `routes` answer it, or its deadline does; `observe` counts and traces it.
-async fn call(routes: Routes, observe: Observe, req: Request<Incoming>) -> Response<BoxBody> {
+async fn call(routes: Routes, observe: Observe, req: Request<Incoming>) -> Response<Body> {
     let started = Instant::now();
     let path = req.uri().path().to_string();
     let span = observe.tracer.as_ref().and_then(|t| t.begin(req.headers()));
@@ -82,12 +82,12 @@ async fn call(routes: Routes, observe: Observe, req: Request<Incoming>) -> Respo
 }
 
 /// One call: `routes` answer it, or its deadline does.
-async fn answer(mut routes: Routes, req: Request<Incoming>) -> Response<BoxBody> {
+async fn answer(mut routes: Routes, req: Request<Incoming>) -> Response<Body> {
     let limit = match deadline(req.headers()) {
         Ok(d) => d,
         Err(status) => return status.into_http(),
     };
-    let answer = routes.call(req.map(tonic::body::boxed));
+    let answer = routes.call(req.map(Body::new));
     let answer = match limit {
         Some(d) => match tokio::time::timeout(d, answer).await {
             Ok(a) => a,
@@ -97,7 +97,8 @@ async fn answer(mut routes: Routes, req: Request<Incoming>) -> Response<BoxBody>
         },
         None => answer.await,
     };
-    answer.unwrap_or_else(|e| Status::from_error(e).into_http())
+    let Ok(answer) = answer;
+    answer
 }
 
 /// Serve `routes` on the connections of `incoming` until `shutdown`; then no
@@ -174,7 +175,10 @@ mod tests {
 
     fn of(v: &str) -> Result<Option<Duration>, Status> {
         let mut h = hyper::HeaderMap::new();
-        h.insert("grpc-timeout", v.parse().unwrap());
+        h.insert(
+            "grpc-timeout",
+            hyper::header::HeaderValue::from_bytes(v.as_bytes()).unwrap(),
+        );
         deadline(&h)
     }
 

@@ -22,10 +22,10 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
-prost = "0.13"
+prost = "0.14"
 
 [build-dependencies]
-prost-build = "0.13"
+prost-build = "0.14"
 
 [lints]
 workspace = true
