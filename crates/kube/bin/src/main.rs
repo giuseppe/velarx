@@ -102,6 +102,33 @@ fn main() -> std::process::ExitCode {
     }
 }
 
+/// The cluster of `kubeconfig`, or else of the pod this process runs in.
+/// A command that asks for pods finds them in `ns` (default: the namespace
+/// of this pod; with a kubeconfig, `default`).
+fn cluster(kubeconfig: Option<&Path>, ns: Option<&str>) -> anyhow::Result<peers::Cluster> {
+    match kubeconfig {
+        Some(k) => peers::Cluster::of_kubeconfig(&k.to_string_lossy(), ns),
+        None => peers::Cluster::of_pod(
+            Path::new(SERVICE_ACCOUNT),
+            &std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default(),
+            &std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_default(),
+            ns,
+        ),
+    }
+    .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// What stays readable of the service account of a pod: the directory of
+/// its token, which the kubelet replaces.
+fn service_account(cluster: &peers::Cluster) -> Vec<PathBuf> {
+    cluster
+        .token_file
+        .iter()
+        .filter_map(|t| t.parent())
+        .map(Path::to_path_buf)
+        .collect()
+}
+
 /// The socket of the engine service.
 fn engine_socket(cli: &Cli) -> anyhow::Result<PathBuf> {
     velarx_kube::engine::socket(cli.engine_socket.as_deref(), &cli.config())
@@ -244,25 +271,10 @@ async fn run(
         peers_socket: _,
     } = &command
     {
-        let cluster = match kubeconfig {
-            Some(k) => peers::Cluster::of_kubeconfig(&k.to_string_lossy(), ns.as_deref()),
-            None => peers::Cluster::of_pod(
-                Path::new(SERVICE_ACCOUNT),
-                &std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default(),
-                &std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_default(),
-                ns.as_deref(),
-            ),
-        }
-        .map_err(|e| anyhow::anyhow!(e))?;
+        let cluster = cluster(kubeconfig.as_deref(), ns.as_deref())?;
         let needs = Needs {
             api_port: Some(cluster.server.port),
-            // (the token of the pod, which the kubelet replaces)
-            read: cluster
-                .token_file
-                .iter()
-                .filter_map(|t| t.parent())
-                .map(Path::to_path_buf)
-                .collect(),
+            read: service_account(&cluster),
         };
         let options = peers::Options {
             selector: selector.clone(),
