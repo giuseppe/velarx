@@ -506,12 +506,12 @@ pub(super) fn own_device_nodes(
 /// policy lets a container open the types of devices, not that of the
 /// directory of its bundle.  A host without labels has none to copy.
 fn copy_selinux_label(from: &Path, to: &Path) -> io::Result<()> {
-    use rustix::fs::{getxattr, setxattr, XattrFlags};
+    use rustix::fs::{getxattr, getxattr_query, setxattr, XattrFlags};
     use rustix::io::Errno;
     const LABEL: &str = "security.selinux";
     // (the size first; a label that grew meanwhile asks again)
     loop {
-        let size = match getxattr(from, LABEL, &mut [0u8; 0][..]) {
+        let size = match getxattr_query(from, LABEL) {
             Ok(size) => size,
             Err(Errno::NODATA | Errno::OPNOTSUPP) => return Ok(()),
             Err(e) => return Err(e.into()),
