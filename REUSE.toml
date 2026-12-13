@@ -88,6 +88,7 @@ path = [
     ".gitignore",
     "fuzz/.gitignore",
     "Cargo.lock",
+    "flake.lock",
     "NOTICE",
     "docs/velarx.svg",
     "docs/velarx-dark.svg",
