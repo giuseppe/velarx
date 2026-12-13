@@ -45,9 +45,6 @@ default = ["xattr"]
 name = "tar"
 path = "src/lib.rs"
 
-[dependencies.filetime]
-version = "0.2.8"
-
 [target."cfg(unix)".dependencies.libc]
 version = "0.2"
 
