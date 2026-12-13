@@ -367,6 +367,13 @@ mod tests {
         file
     }
 
+    /// The program `name` of the `PATH` of the test, quoted for a helper,
+    /// whose `PATH` [`world`] replaces.
+    fn program(name: &str) -> String {
+        let path = velarx_base::testing::on_path(name).unwrap_or_else(|| panic!("no {name}"));
+        velarx_base::testing::sh_quote(&path.to_string_lossy())
+    }
+
     const GOOD: &str = r#"read s; echo "{\"Username\":\"u\",\"Secret\":\"secret-of-$s\"}""#;
 
     /// Wait until `fd` is readable (a pidfd: the process ended).
@@ -498,6 +505,7 @@ mod tests {
         velarx_base::testing::in_child(|| {
             let dir = tempfile::tempdir().unwrap();
             let marker = dir.path().join("ran");
+            let touch = program("touch");
             let file = world(
                 dir.path(),
                 r#"{"credHelpers": {"a.io": "../x", "b.io": "a/b", "c.io": ".."}, "credsStore": "/bin/sh"}"#,
@@ -505,7 +513,7 @@ mod tests {
             );
             velarx_base::testing::write_script(
                 &dir.path().join("docker-credential-x"),
-                &format!("touch {}", marker.display()),
+                &format!("{touch} {}", marker.display()),
             );
             let runner = HelperRunner::start().unwrap();
             for registry in ["a.io", "b.io", "c.io", "d.io"] {
@@ -523,7 +531,7 @@ mod tests {
             let file = world(
                 dir.path(),
                 r#"{"credsStore": "big"}"#,
-                &[("big", "/usr/bin/head -c 100000 /dev/zero")],
+                &[("big", &format!("{} -c 100000 /dev/zero", program("head")))],
             );
             let runner = HelperRunner::start_with(HelperLimits {
                 max_output: 100,
@@ -542,7 +550,7 @@ mod tests {
             let file = world(
                 dir.path(),
                 r#"{"credsStore": "hang"}"#,
-                &[("hang", "exec /usr/bin/sleep 3600")],
+                &[("hang", &format!("exec {} 3600", program("sleep")))],
             );
             let runner = HelperRunner::start_with(HelperLimits {
                 timeout: Duration::from_millis(100),
@@ -609,7 +617,11 @@ mod tests {
                 r#"{"credsStore": "hang"}"#,
                 &[(
                     "hang",
-                    &format!("echo $$ > {}\nexec /usr/bin/sleep 3600", fifo.display()),
+                    &format!(
+                        "echo $$ > {}\nexec {} 3600",
+                        fifo.display(),
+                        program("sleep")
+                    ),
                 )],
             );
             let runner = std::sync::Arc::new(HelperRunner::start().unwrap());
@@ -730,7 +742,10 @@ mod tests {
                 r#"{"credsStore": "slow"}"#,
                 &[(
                     "slow",
-                    r#"read s; [ "$s" = slow.io ] && /usr/bin/sleep 1; echo "{\"Username\":\"u\",\"Secret\":\"secret-of-$s\"}""#,
+                    &format!(
+                        r#"read s; [ "$s" = slow.io ] && {} 1; echo "{{\"Username\":\"u\",\"Secret\":\"secret-of-$s\"}}""#,
+                        program("sleep")
+                    ),
                 )],
             );
             let runner = HelperRunner::start().unwrap();

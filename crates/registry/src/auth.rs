@@ -1682,7 +1682,14 @@ mod tests {
             "echo 'credentials not found in native keychain'; exit 1",
         );
         helper("fail", "echo boom >&2; exit 3");
-        helper("big", "/usr/bin/head -c 2000000 /dev/zero");
+        let head = velarx_base::testing::on_path("head").expect("head");
+        helper(
+            "big",
+            &format!(
+                "{} -c 2000000 /dev/zero",
+                velarx_base::testing::sh_quote(&head.to_string_lossy())
+            ),
+        );
         let run = |name: &str| {
             run_credential_helper_in(name, "r.io", Some(d.path()), HelperLimits::default())
                 .map(|a| a.credentials)
@@ -1712,14 +1719,19 @@ mod tests {
             velarx_base::testing::write_script(&p, body);
         };
         let pid_file = |name: &str| pid_of(name).display().to_string();
+        let program = |name: &str| {
+            let path = velarx_base::testing::on_path(name).unwrap_or_else(|| panic!("no {name}"));
+            velarx_base::testing::sh_quote(&path.to_string_lossy())
+        };
+        let (sleep, head) = (program("sleep"), program("head"));
         helper(
             "hang",
-            &format!("echo $$ > {}\nexec /usr/bin/sleep 3600", pid_file("hang")),
+            &format!("echo $$ > {}\nexec {sleep} 3600", pid_file("hang")),
         );
         helper(
             "closed",
             &format!(
-                "echo $$ > {}\nexec >&-\nexec /usr/bin/sleep 3600",
+                "echo $$ > {}\nexec >&-\nexec {sleep} 3600",
                 pid_file("closed")
             ),
         );
@@ -1727,11 +1739,11 @@ mod tests {
         helper(
             "child",
             &format!(
-                "/usr/bin/sleep 3600 &\necho $! > {}\necho '{{\"Username\":\"u\",\"Secret\":\"p\"}}'",
+                "{sleep} 3600 &\necho $! > {}\necho '{{\"Username\":\"u\",\"Secret\":\"p\"}}'",
                 pid_file("child")
             ),
         );
-        helper("huge", "/usr/bin/head -c 10485760 /dev/zero");
+        helper("huge", &format!("{head} -c 10485760 /dev/zero"));
         helper("partial", r#"printf '{"Username":"u","Sec'"#);
         helper("binary", r"printf '\377\376\375'");
         helper("refuses", r#"echo '{"Username":"u","Secret":"p"}'; exit 1"#);
