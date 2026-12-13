@@ -49,8 +49,8 @@ fn nonce(index: u64) -> [u8; 12] {
 }
 
 fn seal(key: &[u8; 32], index: u64, data: &[u8]) -> io::Result<Vec<u8>> {
-    ChaCha20Poly1305::new(Key::from_slice(key))
-        .encrypt(Nonce::from_slice(&nonce(index)), data)
+    ChaCha20Poly1305::new(&Key::from(*key))
+        .encrypt(&Nonce::from(nonce(index)), data)
         .map_err(|_| io::Error::other("a piece that does not seal"))
 }
 
@@ -58,8 +58,8 @@ fn open(key: &[u8; 32], index: u64, data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < TAG {
         return Err("a piece shorter than its tag".into());
     }
-    ChaCha20Poly1305::new(Key::from_slice(key))
-        .decrypt(Nonce::from_slice(&nonce(index)), data)
+    ChaCha20Poly1305::new(&Key::from(*key))
+        .decrypt(&Nonce::from(nonce(index)), data)
         .map_err(|_| "a piece that does not decrypt with the key of the reference".to_string())
 }
 
