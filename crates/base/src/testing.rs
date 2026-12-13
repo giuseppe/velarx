@@ -16,22 +16,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// A binary or example that cargo built, `NAME` in the profile directory of
-/// the test executable, or in its `examples/`.  The profile directory is the
-/// ancestor of the executable that holds `.fingerprint` (the executables are
-/// in `deps/` or, since cargo 1.100, in `build/PACKAGE/HASH/out/`), or
+/// the test executable, or in its `examples/`; else in
 /// `debug` and `release` of `CARGO_TARGET_DIR` when it is set.
 pub fn built_binary(name: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
-    let profiles = exe
-        .ancestors()
-        .filter(|d| d.join(".fingerprint").is_dir())
-        .map(Path::to_path_buf)
-        .chain(
-            target
-                .into_iter()
-                .flat_map(|t| [t.join("debug"), t.join("release")]),
-        );
+    built_binary_of(&exe, target.as_deref(), name)
+}
+
+fn built_binary_of(exe: &Path, target: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let profiles = profile_dir(exe).map(Path::to_path_buf).into_iter().chain(
+        target
+            .into_iter()
+            .flat_map(|t| [t.join("debug"), t.join("release")]),
+    );
     for dir in profiles {
         for path in [dir.join(name), dir.join("examples").join(name)] {
             if path.is_file() {
@@ -40,6 +38,21 @@ pub fn built_binary(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The profile directory of the test executable `exe`, which is
+/// `PROFILE/build/PACKAGE/HASH/out/EXE` (cargo 1.100, the fingerprint of the
+/// unit in `HASH/fingerprint`) or `PROFILE/deps/EXE` (before, the
+/// fingerprints in `PROFILE/.fingerprint`).  Only the one that holds the
+/// executable: a directory further up is another build's.
+fn profile_dir(exe: &Path) -> Option<&Path> {
+    let out = exe.parent()?;
+    let unit = out.parent()?;
+    let build = unit.parent()?.parent()?;
+    if out.ends_with("out") && build.ends_with("build") && unit.join("fingerprint").is_dir() {
+        return build.parent();
+    }
+    exe.ancestors().find(|d| d.join(".fingerprint").is_dir())
 }
 
 /// The interface file `path` (of the source tree) is `text`, which the types
@@ -458,6 +471,48 @@ pub fn find_nft() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// The binaries are those of the profile directory of the test
+    /// executable, in both layouts of cargo, and of no other build: not of
+    /// one further up, and of `CARGO_TARGET_DIR` only when the profile has
+    /// none.
+    #[test]
+    fn a_built_binary_is_the_one_of_the_profile_of_the_test() {
+        use std::path::Path;
+        for (exe, fingerprints) in [
+            (
+                "debug/build/pkg/0123/out/test-0123",
+                "debug/build/pkg/0123/fingerprint",
+            ),
+            ("debug/deps/test-0123", "debug/.fingerprint"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let put = |path: &str| {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"").unwrap();
+                path
+            };
+            // (the target directory is inside the profile of another build)
+            std::fs::create_dir_all(root.join(".fingerprint")).unwrap();
+            put("only-outside");
+            std::fs::create_dir_all(root.join("inner").join(fingerprints)).unwrap();
+            let exe = put(&format!("inner/{exe}"));
+            let program = put("inner/debug/program");
+            let example = put("inner/debug/examples/example");
+            put("other/release/program");
+            let elsewhere = put("other/release/elsewhere");
+            let other = root.join("other");
+            let find = |target: Option<&Path>, name| super::built_binary_of(&exe, target, name);
+            assert_eq!(find(None, "program"), Some(program.clone()), "{exe:?}");
+            assert_eq!(find(None, "example"), Some(example), "{exe:?}");
+            assert_eq!(find(None, "only-outside"), None, "{exe:?}");
+            assert_eq!(find(None, "elsewhere"), None, "{exe:?}");
+            assert_eq!(find(Some(&other), "program"), Some(program), "{exe:?}");
+            assert_eq!(find(Some(&other), "elsewhere"), Some(elsewhere), "{exe:?}");
+        }
+    }
+
     /// A thread blocked in `flock` on a file is seen as its waiter; a lock
     /// that is only held, or a waiter on another file, is not.
     #[test]
