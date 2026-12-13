@@ -756,6 +756,17 @@ mod tests {
 
     const GONE: std::time::Duration = std::time::Duration::from_secs(60);
 
+    /// A program that sleeps and says nothing: the sleep of the `PATH` of
+    /// the test, which the empty environment of the program does not have.
+    fn sleeping() -> Vec<String> {
+        let sleep = velarx_base::testing::on_path("sleep").expect("sleep");
+        let script = format!(
+            "exec {} 100000",
+            velarx_base::testing::sh_quote(&sleep.to_string_lossy())
+        );
+        sh(&script, "")
+    }
+
     /// The program gets the connection as its descriptor 3, the directory
     /// `/` and no environment, and what it writes there is what the
     /// engine reads until the program ends.
@@ -808,7 +819,7 @@ mod tests {
     /// ends with the silence, and the process is killed with the connection.
     #[tokio::test(start_paused = true)]
     async fn a_program_that_is_silent_is_killed() {
-        let private = private_command(&sh("exec sleep 100000", "")).unwrap();
+        let private = private_command(&sleeping()).unwrap();
         let pid = private.child.id() as i32;
         let mut conn = private.connect().unwrap();
         let idle = std::time::Duration::from_secs(5);
@@ -856,7 +867,7 @@ mod tests {
             crate::serve_fetch::serve_in_thread(listener, api, Default::default()).unwrap();
         // (the process is started for the connection, whose calls are
         // served here)
-        let started = private_command(&sh("exec sleep 100000", "")).unwrap();
+        let started = private_command(&sleeping()).unwrap();
         let pid = started.child.id() as i32;
         let private = Private {
             stream: std::os::unix::net::UnixStream::connect(&socket).unwrap(),
