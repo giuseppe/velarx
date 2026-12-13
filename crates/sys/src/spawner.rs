@@ -722,7 +722,7 @@ mod tests {
         // from this one while it held the file open for writing would keep
         // that descriptor, and the program could not be executed, ETXTBSY)
         assert!(std::process::Command::new("cp")
-            .arg("/bin/true")
+            .arg(velarx_base::testing::true_program())
             .arg(&copy)
             .status()
             .unwrap()
@@ -756,9 +756,15 @@ mod tests {
             .spawn(0, &["-c".into(), "exit 0".into()], &[], &fds)
             .unwrap();
         assert!(own.wait().unwrap().success());
-        // (126: the shell found /bin/true and could not execute it)
+        // (126: the shell found `true` and could not execute it)
+        let true_program = velarx_base::testing::true_program();
         let other = spawner
-            .spawn(0, &["-c".into(), "/bin/true".into()], &[], &fds)
+            .spawn(
+                0,
+                &["-c".into(), true_program.to_string_lossy().into_owned()],
+                &[],
+                &fds,
+            )
             .unwrap();
         assert_eq!(other.wait().unwrap().code(), Some(126));
     }

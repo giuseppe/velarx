@@ -55,6 +55,25 @@ fn profile_dir(exe: &Path) -> Option<&Path> {
     exe.ancestors().find(|d| d.join(".fingerprint").is_dir())
 }
 
+/// The program `name` of `PATH`, where the system has it: the first
+/// executable file of the name.  The path is not resolved: a link to a
+/// multi-call binary (coreutils) needs its name.
+pub fn on_path(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dirs = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&dirs)
+        .map(|d| d.join(name))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// `true` of `PATH`, else `/bin/true`: the program that exits with 0.
+pub fn true_program() -> PathBuf {
+    on_path("true").unwrap_or_else(|| PathBuf::from("/bin/true"))
+}
+
 /// The interface file `path` (of the source tree) is `text`, which the types
 /// make (`VELARX_WRITE_INTERFACES=1` writes it).
 pub fn assert_interface_file(path: &str, text: &str) {

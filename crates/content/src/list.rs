@@ -777,7 +777,8 @@ mod tests {
     async fn a_command_that_does_not_run_is_an_error() {
         assert!(private_command(&["/nonexistent/program".into()]).is_err());
         assert!(private_command(&[]).is_err());
-        let private = private_command(&["/bin/true".into()]).unwrap();
+        let true_program = velarx_base::testing::true_program();
+        let private = private_command(&[true_program.to_string_lossy().into_owned()]).unwrap();
         let pid = private.child.id() as i32;
         let mut conn = private.connect().unwrap();
         assert!(conn.get_info().await.is_err());
@@ -790,8 +791,13 @@ mod tests {
     async fn the_end_of_the_connection_ends_the_program() {
         let tmp = tempfile::tempdir().unwrap();
         let done = tmp.path().join("done");
-        let script = "cat <&3; touch \"$0\"";
-        let private = private_command(&sh(script, &done.to_string_lossy())).unwrap();
+        // (the shell's own PATH, not exported: a shell given none may have
+        // no default one)
+        let script = format!(
+            "PATH='{}'; cat <&3; touch \"$0\"",
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let private = private_command(&sh(&script, &done.to_string_lossy())).unwrap();
         let pid = private.child.id() as i32;
         drop(private.connect().unwrap());
         assert!(velarx_base::testing::wait_exit(pid, GONE));

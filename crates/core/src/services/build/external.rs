@@ -584,9 +584,14 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    /// A script that runs `body`; its commands are looked up in the `PATH`
+    /// of the test, a variable of its shell, not exported: the program is
+    /// run with an empty environment, and a shell given no `PATH` may have
+    /// no default one.
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let p = dir.join(name);
-        velarx_base::testing::write_script(&p, body);
+        let path = std::env::var("PATH").unwrap_or_default();
+        velarx_base::testing::write_script(&p, &format!("PATH='{path}'\n{body}"));
         p
     }
 
@@ -757,7 +762,7 @@ mod tests {
         let outside = d.path().join("secret");
         std::fs::write(&outside, "secret\n").unwrap();
         let probe = |action: &str, confined: bool| -> io::Result<Vec<u8>> {
-            let sh = Path::new("/usr/bin/sh").canonicalize().unwrap();
+            let sh = Path::new("/bin/sh").canonicalize().unwrap();
             let p = script(
                 d.path(),
                 "xz",
@@ -768,7 +773,7 @@ mod tests {
         };
         // (shell built-ins only: the program has no other to execute)
         assert_eq!(
-            probe("cat_in /usr/bin/sh && echo allowed", true).unwrap(),
+            probe("cat_in /usr/bin/env && echo allowed", true).unwrap(),
             b"allowed\n"
         );
         let probe_file = "/var/tmp/velarx-external-probe";
@@ -811,13 +816,14 @@ mod tests {
         }
         let d = tempfile::tempdir().unwrap();
         let marker = d.path().join("ran");
-        let sh = Path::new("/usr/bin/sh").canonicalize().unwrap();
-        // (/usr/bin/touch is readable, not executable by the program; the
-        // shell replaces itself, the filter refuses it a new process)
+        let sh = Path::new("/bin/sh").canonicalize().unwrap();
+        // (touch is readable, not executable by the program; the shell
+        // replaces itself, the filter refuses it a new process)
+        let touch = velarx_base::testing::on_path("touch").expect("touch");
         let p = script(
             d.path(),
             "xz",
-            &format!("exec /usr/bin/touch {}", marker.display()),
+            &format!("exec {} {}", touch.display(), marker.display()),
         );
         let unconfined =
             Decompressors::direct(Programs::with(Some(p.clone()), None), false, vec![]);

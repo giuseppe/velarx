@@ -691,6 +691,14 @@ mod tests {
         let (a, b) = (d.path().join("a"), d.path().join("b"));
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = |name: &str| {
+            let path = bin.join(name);
+            velarx_base::testing::write_script(&path, "exit 0");
+            path.to_string_lossy().into_owned()
+        };
+        let (no, yes, echo) = (program("false"), program("true"), program("echo"));
         let file = |dir: &Path, name: &str, path: &str, stages: &str| {
             std::fs::write(
                 dir.join(name),
@@ -698,33 +706,28 @@ mod tests {
             )
             .unwrap();
         };
-        file(&a, "20-b.json", "/bin/false", r#"["createContainer"]"#);
+        file(&a, "20-b.json", &no, r#"["createContainer"]"#);
         file(
             &a,
             "10-a.json",
-            "/bin/true",
+            &yes,
             r#"["prestart","createContainer","startContainer","poststart","poststop"]"#,
         );
-        file(
-            &b,
-            "20-b.json",
-            "/bin/echo",
-            r#"["createContainer","precreate"]"#,
-        );
+        file(&b, "20-b.json", &echo, r#"["createContainer","precreate"]"#);
         std::fs::write(a.join("README"), "not a hook").unwrap();
         let hooks = load(&[a.clone(), b.clone(), d.path().join("missing")]).unwrap();
         assert_eq!(hooks.len(), 2);
         let mut s = spec();
         let pre = inject(&mut s, &hooks, &Chooser::of(&spec(), false));
         assert_eq!(pre.len(), 1);
-        assert_eq!(pre[0].path, "/bin/echo");
-        assert_eq!(s["hooks"]["createRuntime"], json!([{"path": "/bin/true"}]));
+        assert_eq!(pre[0].path, echo);
+        assert_eq!(s["hooks"]["createRuntime"], json!([{"path": yes}]));
         assert_eq!(
             s["hooks"]["createContainer"],
-            json!([{"path": "/bin/true"}, {"path": "/bin/echo"}])
+            json!([{"path": yes}, {"path": echo}])
         );
         for st in ["startContainer", "poststart", "poststop"] {
-            assert_eq!(s["hooks"][st], json!([{"path": "/bin/true"}]), "{st}");
+            assert_eq!(s["hooks"][st], json!([{"path": yes}]), "{st}");
         }
         // a hook whose program is not there
         file(&a, "30-c.json", "/nonexistent/hook", r#"["prestart"]"#);
@@ -737,11 +740,14 @@ mod tests {
     #[test]
     fn the_hooks_are_chosen_by_the_chooser_it_is_given() {
         let d = tempfile::tempdir().unwrap();
+        let hook = d.path().join("hook");
+        velarx_base::testing::write_script(&hook, "exit 0");
+        let hook = hook.display();
         let file = |name: &str, when: &str| {
             std::fs::write(
                 d.path().join(name),
                 format!(
-                    r#"{{"version":"1.0.0","hook":{{"path":"/bin/true"}},
+                    r#"{{"version":"1.0.0","hook":{{"path":"{hook}"}},
                     "when":{when},"stages":["poststop"]}}"#
                 ),
             )
@@ -824,10 +830,15 @@ mod tests {
     #[test]
     fn plugins_cannot_change_what_a_hook_that_runs_reads_nor_silence_it() {
         let d = tempfile::tempdir().unwrap();
+        let hook = d.path().join("hook");
+        velarx_base::testing::write_script(&hook, "exit 0");
         std::fs::write(
             d.path().join("10-pod.json"),
-            r#"{"version":"1.0.0","hook":{"path":"/bin/true"},
-            "when":{"annotations":{"^io\\.example/trace$":"^on$"}},"stages":["poststop"]}"#,
+            format!(
+                r#"{{"version":"1.0.0","hook":{{"path":"{}"}},
+            "when":{{"annotations":{{"^io\\.example/trace$":"^on$"}}}},"stages":["poststop"]}}"#,
+                hook.display()
+            ),
         )
         .unwrap();
         let hooks = load(&[d.path().to_path_buf()]).unwrap();

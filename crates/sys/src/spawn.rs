@@ -417,10 +417,10 @@ mod tests {
 
     #[test]
     fn the_closure_runs_before_the_exec_and_can_fail_it() {
-        let mut ok = std::process::Command::new("/bin/true");
+        let mut ok = std::process::Command::new(velarx_base::testing::true_program());
         super::pre_exec(&mut ok, |_| Ok(()));
         assert!(ok.status().unwrap().success());
-        let mut bad = std::process::Command::new("/bin/true");
+        let mut bad = std::process::Command::new(velarx_base::testing::true_program());
         super::pre_exec(&mut bad, |_| {
             Err(std::io::Error::from_raw_os_error(libc::EPERM))
         });
