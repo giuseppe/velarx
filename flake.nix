@@ -81,6 +81,10 @@
             xz
             bzip2
             git
+            bc
+            # `registry`: the registries of the end to end tests
+            # (tools/test-registries)
+            distribution
           ]);
           # newuidmap and newgidmap work only with privileges (setuid root or
           # file capabilities), which nothing of the Nix store has: they are
