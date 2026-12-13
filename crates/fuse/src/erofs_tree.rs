@@ -26,7 +26,7 @@
 //! fault in the mapping would end the server.
 
 use super::erofs_read::xattrs;
-use super::tree::{Attr, FileRef, Tree};
+use super::tree::{Attr, FileRef, Filler, Tree};
 use composefs::erofs::format::DataLayout;
 use composefs::erofs::format::{
     FileType as ErofsFileType, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG,
@@ -239,19 +239,44 @@ pub struct Layer {
 }
 
 /// The blocks of entries of a directory: those in blocks, then the one
-/// after the inode.
-fn dir_blocks<'a>(img: &'a Image, inode: &'a InodeType) -> Option<Vec<&'a DirectoryBlock>> {
-    let mut out = Vec::new();
-    for b in img.inode_blocks(inode).ok()? {
-        out.push(img.directory_block(b).ok()?);
+/// after the inode.  Each is read when it is asked for: what a lookup or a
+/// part of a listing costs does not grow with the blocks it does not read.
+struct DirBlocks<'a> {
+    img: &'a Image<'a>,
+    /// Those in blocks of the image.
+    range: std::ops::Range<u64>,
+    tail: Option<&'a DirectoryBlock>,
+}
+
+impl<'a> DirBlocks<'a> {
+    fn new(img: &'a Image<'a>, inode: &'a InodeType) -> Option<Self> {
+        Some(Self {
+            img,
+            range: img.inode_blocks(inode).ok()?,
+            tail: inode
+                .inline()
+                .and_then(|i| DirectoryBlock::ref_from_bytes(i).ok()),
+        })
     }
-    if let Some(inline) = inode.inline() {
-        if let Ok(block) = DirectoryBlock::ref_from_bytes(inline) {
-            out.push(block);
+
+    fn len(&self) -> u64 {
+        self.range.end.saturating_sub(self.range.start) + u64::from(self.tail.is_some())
+    }
+
+    /// The block `i`; None past the last one, and for one the image does
+    /// not have.
+    fn get(&self, i: u64) -> Option<&'a DirectoryBlock> {
+        match self.range.start.checked_add(i)? {
+            b if b < self.range.end => self.img.directory_block(b).ok(),
+            b if b == self.range.end => self.tail,
+            _ => None,
         }
     }
-    Some(out)
 }
+
+/// The bits of an offset of a listing that count the entries of a block
+/// (more than a block of 4096 bytes can have); those above count blocks.
+const ENTRY_BITS: u32 = 16;
 
 impl Layer {
     pub fn open(bytes: Bytes) -> Result<Self, String> {
@@ -366,7 +391,7 @@ impl Layer {
         if dir.mode().0.get() & S_IFMT != S_IFDIR {
             return None;
         }
-        let blocks = dir_blocks(&img, &dir)?;
+        let blocks = DirBlocks::new(&img, &dir)?;
         // the names are sorted: the block is the last that starts at or
         // before the name
         let first = |b: &DirectoryBlock| -> Option<Vec<u8>> {
@@ -376,7 +401,7 @@ impl Layer {
         let mut hi = blocks.len();
         while lo < hi {
             let mid = (lo + hi) / 2;
-            match first(blocks[mid]) {
+            match blocks.get(mid).and_then(first) {
                 Some(f) if f.as_slice() <= name => lo = mid + 1,
                 _ => hi = mid,
             }
@@ -568,13 +593,27 @@ impl Layer {
         nid: u64,
         f: &mut dyn FnMut(u64, FileType, &[u8]) -> bool,
     ) -> io::Result<()> {
+        self.readdir_from(nid, 0, &mut |_, nid, kind, name| f(nid, kind, name))
+    }
+
+    /// The same from `offset` on: 0 for all of them, or an offset that `f`
+    /// was given with an entry, for those after that one.  `f` is given the
+    /// offset first.  The blocks before the offset are not read.
+    fn readdir_from(&self, nid: u64, offset: u64, f: &mut Filler<'_>) -> io::Result<()> {
         let img = self.image();
         let dir = img.inode(nid).map_err(|e| damaged(&e.to_string()))?;
         if dir.mode().0.get() & S_IFMT != S_IFDIR {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
         }
-        for block in dir_blocks(&img, &dir).ok_or_else(|| damaged("a directory block"))? {
-            for e in block.entries().map_err(|e| damaged(&e.to_string()))? {
+        let bad_block = || damaged("a directory block");
+        let blocks = DirBlocks::new(&img, &dir).ok_or_else(bad_block)?;
+        let first = offset >> ENTRY_BITS;
+        // (an offset can be any: `lseek` on a directory)
+        let mut skip = (offset & ((1 << ENTRY_BITS) - 1)) as usize;
+        for b in first..blocks.len() {
+            let block = blocks.get(b).ok_or_else(bad_block)?;
+            let entries = block.entries().map_err(|e| damaged(&e.to_string()))?;
+            for (i, e) in entries.enumerate().skip(std::mem::take(&mut skip)) {
                 let e = e.map_err(|e| damaged(&e.to_string()))?;
                 if e.name == b"." || e.name == b".." {
                     continue;
@@ -589,7 +628,7 @@ impl Layer {
                     ErofsFileType::RegularFile => FileType::RegularFile,
                     ErofsFileType::Unknown => return Err(damaged("an entry of unknown type")),
                 };
-                if f(e.nid(), kind, e.name) {
+                if f(b << ENTRY_BITS | (i as u64 + 1), e.nid(), kind, e.name) {
                     return Ok(());
                 }
             }
@@ -822,20 +861,19 @@ impl Tree for Layers {
         self.layers[i].read_held(nid, offset, len)
     }
 
-    fn readdir(
-        &self,
-        ino: u64,
-        skip: usize,
-        f: &mut dyn FnMut(u64, FileType, &[u8]) -> bool,
-    ) -> io::Result<()> {
+    fn readdir(&self, ino: u64, offset: u64, f: &mut Filler<'_>) -> io::Result<()> {
         let not_a_directory = || io::Error::from_raw_os_error(libc::ENOTDIR);
+        // (in the directories that are not an image's, an offset is the
+        // count of the entries before it)
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let after = |n: usize| (n as u64).saturating_add(1);
         match ino {
             ROOT => {
                 let names = (0..self.layers.len())
                     .map(|i| (layer_dir(i), Self::ino(i, self.layers[i].root())))
                     .chain(self.indexes.is_some().then(|| (DATA_DIR.to_string(), DATA)));
-                for (name, i) in names.skip(skip) {
-                    if f(i, FileType::Directory, name.as_bytes()) {
+                for (n, (name, i)) in names.enumerate().skip(skip) {
+                    if f(after(n), i, FileType::Directory, name.as_bytes()) {
                         break;
                     }
                 }
@@ -844,8 +882,9 @@ impl Tree for Layers {
             DATA => {
                 self.indexes.as_ref().ok_or_else(not_a_directory)?;
                 let present = (0..=255u8).filter(|b| !self.data_files(*b).is_empty());
-                for b in present.skip(skip) {
+                for (n, b) in present.enumerate().skip(skip) {
                     if f(
+                        after(n),
                         DATA_DIR_BASE + u64::from(b),
                         FileType::Directory,
                         format!("{b:02x}").as_bytes(),
@@ -856,13 +895,15 @@ impl Tree for Layers {
                 Ok(())
             }
             d if (DATA_DIR_BASE..DATA_FILE_BASE).contains(&d) => {
-                for (digest, l, i) in self
+                for (n, (digest, l, i)) in self
                     .data_files((d - DATA_DIR_BASE) as u8)
                     .into_iter()
+                    .enumerate()
                     .skip(skip)
                 {
                     let ino = DATA_FILE_BASE + ((l as u64) << LAYER_SHIFT) + i as u64;
                     if f(
+                        after(n),
                         ino,
                         FileType::RegularFile,
                         hex::encode(&digest.raw()[1..]).as_bytes(),
@@ -875,18 +916,8 @@ impl Tree for Layers {
             f_ino if f_ino >= DATA_FILE_BASE => Err(not_a_directory()),
             _ => {
                 let (i, nid) = self.split(ino).ok_or_else(not_a_directory)?;
-                // (an offset counts the entries given: not those that name
-                // no node)
-                let mut left = skip;
-                self.layers[i].readdir(nid, &mut |child, kind, name| {
-                    let Some(ino) = Self::entry_ino(i, child) else {
-                        return false;
-                    };
-                    if left > 0 {
-                        left -= 1;
-                        return false;
-                    }
-                    f(ino, kind, name)
+                self.layers[i].readdir_from(nid, offset, &mut |next, child, kind, name| {
+                    Self::entry_ino(i, child).is_some_and(|ino| f(next, ino, kind, name))
                 })
             }
         }
@@ -1021,7 +1052,7 @@ mod tests {
         assert_eq!(layers.lookup(root, "f"), None);
         let mut names = 0;
         layers
-            .readdir(root, 0, &mut |_, _, _| {
+            .readdir(root, 0, &mut |_, _, _, _| {
                 names += 1;
                 false
             })
@@ -1029,10 +1060,25 @@ mod tests {
         assert_eq!(names, 0);
     }
 
-    /// A directory read in several replies starts each at the count of the
-    /// entries already given: an entry that names nothing is not one.
+    /// The entries of `dir` from `offset`, at most `max`: each with the
+    /// offset to go on after it.
+    fn page(tree: &Layers, dir: u64, offset: u64, max: usize) -> Vec<(u64, String)> {
+        let mut out = Vec::new();
+        tree.readdir(dir, offset, &mut |next, _, _, n| {
+            if out.len() == max {
+                return true;
+            }
+            out.push((next, String::from_utf8_lossy(n).into_owned()));
+            false
+        })
+        .unwrap();
+        out
+    }
+
+    /// A directory read in several replies goes on after an entry that names
+    /// nothing as after any other.
     #[test]
-    fn an_entry_that_names_nothing_is_not_counted_by_an_offset() {
+    fn a_listing_goes_on_past_an_entry_that_names_nothing() {
         let built = layer_image(&[file("a", 1, 1), file("b", 2, 1), file("c", 3, 1)]).unwrap();
         let mut image = built.image.clone();
         let layer = Layer::open(Box::new(built.image)).unwrap();
@@ -1049,15 +1095,11 @@ mod tests {
             Stubs::Every,
         );
         let root = layers.lookup(ROOT, "layer1").unwrap();
-        for (skip, expected) in [(0, &["b", "c"][..]), (1, &["c"]), (2, &[])] {
-            let mut names = Vec::new();
-            layers
-                .readdir(root, skip, &mut |_, _, n| {
-                    names.push(String::from_utf8_lossy(n).into_owned());
-                    false
-                })
-                .unwrap();
-            assert_eq!(names, expected, "from {skip}");
+        let all = page(&layers, root, 0, 9);
+        let names: Vec<&str> = all.iter().map(|(_, n)| n.as_str()).collect();
+        assert_eq!(names, ["b", "c"]);
+        for (i, (next, _)) in all.iter().enumerate() {
+            assert_eq!(page(&layers, root, *next, 9), all[i + 1..]);
         }
     }
 
@@ -1187,7 +1229,7 @@ mod tests {
         // both are in the directory `ab` of the data, under their own names
         let ab = tree.lookup(DATA, "ab").unwrap();
         let mut names = Vec::new();
-        tree.readdir(ab, 0, &mut |_, _, n| {
+        tree.readdir(ab, 0, &mut |_, _, _, n| {
             names.push(String::from_utf8_lossy(n).into_owned());
             false
         })
@@ -1227,7 +1269,7 @@ mod tests {
         ]);
         let tree = Layers::new(vec![l0, l1], Some(vec![i0, i1]), true, Stubs::Every);
         let mut names = Vec::new();
-        tree.readdir(ROOT, 0, &mut |_, _, n| {
+        tree.readdir(ROOT, 0, &mut |_, _, _, n| {
             names.push(String::from_utf8_lossy(n).into_owned());
             false
         })
@@ -1276,7 +1318,7 @@ mod tests {
         assert_eq!(tree.file(tree.lookup(usr2, "i").unwrap()).unwrap().layer, 1);
         // the data-only layer: the files of both layers, each once
         let mut dirs = Vec::new();
-        tree.readdir(DATA, 0, &mut |_, _, n| {
+        tree.readdir(DATA, 0, &mut |_, _, _, n| {
             dirs.push(String::from_utf8_lossy(n).into_owned());
             false
         })
@@ -1288,7 +1330,7 @@ mod tests {
         assert_eq!((a.kind, a.size, a.perm), (FileType::RegularFile, 5, 0o444));
         assert_eq!(tree.file(g).unwrap().layer, 0);
         let mut files = Vec::new();
-        tree.readdir(ab, 0, &mut |_, _, n| {
+        tree.readdir(ab, 0, &mut |_, _, _, n| {
             files.push(n.len());
             false
         })
@@ -1324,14 +1366,24 @@ mod tests {
         let big = tree
             .lookup(tree.lookup(ROOT, "layer1").unwrap(), "big")
             .unwrap();
-        let mut names = Vec::new();
-        tree.readdir(big, 2990, &mut |_, _, n| {
-            names.push(String::from_utf8_lossy(n).into_owned());
-            false
-        })
-        .unwrap();
-        assert_eq!(names.len(), 10, "{names:?}");
-        assert!(names.windows(2).all(|w| w[0] < w[1]));
+        // (in replies, as the kernel reads it, over the blocks and the tail)
+        let all = page(&tree, big, 0, usize::MAX);
+        assert_eq!(all.len(), 3000);
+        assert!(all.windows(2).all(|w| w[0].1 < w[1].1 && w[0].0 < w[1].0));
+        let mut paged = Vec::new();
+        let mut offset = 0;
+        loop {
+            let part = page(&tree, big, offset, 7);
+            let Some((next, _)) = part.last() else {
+                break;
+            };
+            offset = *next;
+            paged.extend(part);
+        }
+        assert_eq!(paged, all);
+        // (an offset that was never given ends or goes on, it does no more)
+        assert!(page(&tree, big, u64::MAX, 9).is_empty());
+        let _ = page(&tree, big, 0xffff, 9);
         for i in [0, 1234, 2999] {
             let name = format!("file-with-a-long-name-{i:05}");
             let f = tree.lookup(big, &name).unwrap();

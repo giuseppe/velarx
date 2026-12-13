@@ -1916,7 +1916,7 @@ mod corrupt {
             let _ = tree.file(ino);
             let _ = tree.xattrs(ino);
             let mut names = Vec::new();
-            let _ = tree.readdir(ino, 0, &mut |child, _, name| {
+            let _ = tree.readdir(ino, 0, &mut |_, child, _, name| {
                 names.push(String::from_utf8_lossy(name).into_owned());
                 todo.push(child);
                 names.len() > 64

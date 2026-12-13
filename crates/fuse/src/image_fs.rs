@@ -868,12 +868,14 @@ impl Filesystem for ImageFs {
                 return reply.ok();
             }
         }
-        let skip = usize::try_from(offset.saturating_sub(index)).unwrap_or(0);
-        index += skip as i64;
-        let listed = self.tree.readdir(ino, skip, &mut |child, kind, name| {
-            index += 1;
-            reply.add(child, index, kind, OsStr::from_bytes(name))
-        });
+        // (after "." and "..", the offsets are the tree's, past those two)
+        let from = u64::try_from(offset.saturating_sub(index)).unwrap_or(0);
+        let listed = self
+            .tree
+            .readdir(ino, from, &mut |next, child, kind, name| {
+                let next = i64::try_from(next).map_or(i64::MAX, |n| n.saturating_add(index));
+                reply.add(child, next, kind, OsStr::from_bytes(name))
+            });
         match listed {
             Ok(()) => reply.ok(),
             Err(e) => {

@@ -33,14 +33,17 @@ struct Reads {
 /// the name.
 type Entries = Vec<(u64, String, Vec<u8>)>;
 
-/// The entries of `dir` after the first `skip`, at most [`NAMES`].
-fn list(tree: &Layers, dir: u64, skip: usize) -> (bool, Entries) {
+/// The entries of `dir` from `offset`, at most [`NAMES`], and the offset to
+/// go on after each.
+fn list(tree: &Layers, dir: u64, offset: u64) -> (bool, Entries, Vec<u64>) {
     let mut out = Vec::new();
-    let r = tree.readdir(dir, skip, &mut |ino, kind, name| {
+    let mut offsets = Vec::new();
+    let r = tree.readdir(dir, offset, &mut |next, ino, kind, name| {
         out.push((ino, format!("{kind:?}"), name.to_vec()));
+        offsets.push(next);
         out.len() >= NAMES
     });
-    (r.is_ok(), out)
+    (r.is_ok(), out, offsets)
 }
 
 /// The stub of `digest` followed to the data-only layer, as the overlay
@@ -98,15 +101,19 @@ fn walk_tree(tree: &Layers, reads: Reads, written: bool) {
                 assert_eq!(part, whole[from..][..len.min(whole.len() - from)]);
             }
         }
-        let (ok, entries) = list(tree, ino, 0);
-        let (ok_rest, rest) = list(tree, ino, reads.skip);
+        let (ok, entries, offsets) = list(tree, ino, 0);
         // (a directory read in several replies: the next starts at the
-        // count of the entries given)
-        if ok && entries.len() < NAMES {
+        // offset of the last entry given)
+        let skip = reads.skip.min(entries.len());
+        if ok && entries.len() < NAMES && skip > 0 {
+            let (ok_rest, rest, _) = list(tree, ino, offsets[skip - 1]);
             assert!(ok_rest);
-            assert_eq!(rest, entries[reads.skip.min(entries.len())..]);
+            assert_eq!(rest, entries[skip..]);
         }
-        let _ = tree.readdir(ino, usize::MAX, &mut |_, _, _| false);
+        // (and an offset that was never given)
+        for offset in [reads.offset, u64::MAX] {
+            let _ = list(tree, ino, offset);
+        }
         for (child, kind, name) in entries {
             todo.push(child);
             let found = tree.lookup(ino, &String::from_utf8_lossy(&name));
