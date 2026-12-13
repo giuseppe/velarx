@@ -29,7 +29,7 @@ pub use image_fs::*;
 pub use merged::*;
 pub use merged_view::MergedView;
 pub use mounted::MountedImage;
-pub use tree::Tree;
+pub use tree::{unix_parts, Tree};
 
 use std::time::Duration;
 use thiserror::Error;

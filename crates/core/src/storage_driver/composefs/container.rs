@@ -198,11 +198,12 @@ pub(super) fn set_root(
             }
         }
     }
+    // (not through a date: a damaged image has times that no date says)
     let at = |t: std::time::SystemTime| {
-        let t = chrono::DateTime::<chrono::Utc>::from(t);
+        let (tv_sec, nsec) = velarx_fuse::unix_parts(t);
         rustix::fs::Timespec {
-            tv_sec: t.timestamp(),
-            tv_nsec: t.timestamp_subsec_nanos().into(),
+            tv_sec,
+            tv_nsec: nsec.into(),
         }
     };
     futimens(

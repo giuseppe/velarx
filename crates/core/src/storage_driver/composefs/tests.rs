@@ -41,6 +41,25 @@ fn a_root_attribute_the_host_refuses_is_skipped() {
     assert_eq!(dir.path().metadata().unwrap().mode() & 0o7777, 0o750);
 }
 
+/// A root whose time is past what a date can say (a damaged image) does
+/// not end the engine.
+#[test]
+fn a_root_time_past_every_date_is_set_without_a_panic() {
+    let mut root = entry("./", TocEntryType::Dir);
+    (root.uid, root.gid) = (
+        rustix::process::getuid().as_raw(),
+        rustix::process::getgid().as_raw(),
+    );
+    let mut image = velarx_fuse::layer_erofs::layer_image(&[root])
+        .unwrap()
+        .image;
+    // (the seconds of the root inode, which follows the superblock)
+    image[1152 + 32..][..8].copy_from_slice(&i64::MAX.to_le_bytes());
+    let layer = velarx_fuse::erofs_tree::Layer::open(Box::new(image)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    container::set_root(dir.path(), &layer, None).unwrap();
+}
+
 /// The content of a file that is no object is its extent of the image of
 /// the layer that holds it: read back as an object by `open_object`, and
 /// not fetched again by a pull (`Session::have`, `holds`).

@@ -23,7 +23,7 @@ pub struct Attr {
 
 /// A time as seconds since the epoch (negative before it) and nanoseconds
 /// (0 to 999 999 999, after the seconds).
-pub(crate) fn unix_parts(t: SystemTime) -> (i64, u32) {
+pub fn unix_parts(t: SystemTime) -> (i64, u32) {
     match t.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
         Err(e) => {
