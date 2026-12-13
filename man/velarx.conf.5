@@ -65,6 +65,10 @@ gives the nodes of its cluster as peers.  There is no default and no search.
 .B answer_timeout_secs
 (default 10) how long its service has to answer the first call on it;
 neither is 0.
+.B certificate_min_life_secs
+(default 600, not 0) is the shortest life of a certificate that
+.B "velarx\-kube certificate"
+takes of a signer.
 .TP
 .B services
 The limits of each varlink service: the engine, the store, the fetchers

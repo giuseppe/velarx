@@ -200,6 +200,9 @@ pub struct KubeConfig {
     /// How long a service of the peers has to answer the first call on a
     /// connection.
     pub answer_timeout_secs: u64,
+    /// The shortest life of a certificate that `velarx-kube certificate`
+    /// takes of a signer.
+    pub certificate_min_life_secs: u64,
 }
 
 impl Default for KubeConfig {
@@ -208,16 +211,18 @@ impl Default for KubeConfig {
             peers: Vec::new(),
             connect_timeout_secs: 5,
             answer_timeout_secs: 10,
+            certificate_min_life_secs: 600,
         }
     }
 }
 
 impl KubeConfig {
-    /// The timeouts are not 0.
+    /// The timeouts and the shortest life of a certificate are not 0.
     pub fn validate_timeouts(&self) -> Result<(), ConfigError> {
         for (key, secs) in [
             ("connect_timeout_secs", self.connect_timeout_secs),
             ("answer_timeout_secs", self.answer_timeout_secs),
+            ("certificate_min_life_secs", self.certificate_min_life_secs),
         ] {
             if secs == 0 {
                 return Err(ConfigError::Invalid(format!("[kube] {key} must not be 0")));
@@ -2982,7 +2987,14 @@ mode = "ro"
         // (one that is set leaves the other at its default)
         let c = parse("[kube]\nanswer_timeout_secs = 30\n").unwrap();
         assert_eq!(c.kube.connect_timeout_secs, 5);
-        for key in ["connect_timeout_secs", "answer_timeout_secs"] {
+        assert_eq!(c.kube.certificate_min_life_secs, 600);
+        let c = parse("[kube]\ncertificate_min_life_secs = 60\n").unwrap();
+        assert_eq!(c.kube.certificate_min_life_secs, 60);
+        for key in [
+            "connect_timeout_secs",
+            "answer_timeout_secs",
+            "certificate_min_life_secs",
+        ] {
             let e = parse(&format!("[kube]\n{key} = 0\n"))
                 .unwrap_err()
                 .to_string();

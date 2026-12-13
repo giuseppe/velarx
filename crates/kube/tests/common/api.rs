@@ -14,8 +14,9 @@ pub enum Reply {
     Lines(mpsc::Receiver<String>),
 }
 
-/// An HTTP server on the loopback: each request (its first line and its
-/// token) is told, then answered with the next reply.  Each connection is
+/// An HTTP server on the loopback: each request (its first line, its token
+/// and what it sends, when it sends something) is told, then answered with
+/// the next reply.  Each connection is
 /// served on its own thread (a command with several services asks the pods
 /// once for each), and the replies are given to the requests in the order
 /// they are answered.
@@ -40,11 +41,22 @@ pub fn api(replies: mpsc::Receiver<Reply>) -> (u16, UnboundedReceiver<String>) {
                     .lines()
                     .find_map(|l| l.strip_prefix("authorization: Bearer "))
                     .unwrap_or("-");
+                // (what a request sends follows its token)
+                let length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .map_or(0, |l| l.parse().unwrap());
+                let mut sent = vec![0u8; length];
+                s.read_exact(&mut sent).unwrap();
+                let sent = match String::from_utf8(sent).unwrap() {
+                    sent if sent.is_empty() => sent,
+                    sent => format!(" {sent}"),
+                };
                 // (the request is told and its reply taken together: the replies
                 // go to the requests in the order they are told)
                 let reply = {
                     let replies = replies.lock().unwrap();
-                    if told.send(format!("{line} [{token}]")).is_err() {
+                    if told.send(format!("{line} [{token}]{sent}")).is_err() {
                         return;
                     }
                     replies.recv()

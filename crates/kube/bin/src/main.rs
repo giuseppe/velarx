@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `velarx-kube play|down|generate|apply|peers`: Kubernetes YAML as pods and
+//! `velarx-kube play|down|generate|apply|peers|certificate`: Kubernetes YAML as pods and
 //! containers and back, a frontend of the engine service.
 //!
 //! The command reads what it needs (the YAML, the kubeconfig, the
@@ -9,6 +9,8 @@
 //! engine, and, for `apply`, the requests to the API server of a cluster.
 //! `peers` uses no engine: it gives the services of the peers of the node
 //! (`[kube] peers`, or `--peers-socket`) the nodes of a cluster (`velarx_kube::peers`).
+//! Neither does `certificate`: it keeps the certificate of the node one a
+//! signer of a cluster gave (`velarx_kube::certificate`).
 
 mod cli;
 mod confine;
@@ -21,7 +23,7 @@ use confine::Needs;
 use std::path::{Path, PathBuf};
 use velarx_kube::commands::{self, Access, PlayArgs};
 use velarx_kube::engine::Engine;
-use velarx_kube::{apply, describe, generate, peers, play, yaml};
+use velarx_kube::{apply, certificate, describe, generate, peers, play, yaml};
 
 /// Where a pod finds its service account: the token, the authorities of the
 /// cluster and its namespace.
@@ -41,7 +43,7 @@ fn main() -> std::process::ExitCode {
     }
     let Some(command) = cli.command.clone() else {
         eprintln!(
-            "velarx-kube: a command is needed (play, down, generate, apply, peers); --help says"
+            "velarx-kube: a command is needed (play, down, generate, apply, peers, certificate); --help says"
         );
         return std::process::ExitCode::from(2);
     };
@@ -52,6 +54,8 @@ fn main() -> std::process::ExitCode {
         Command::Peers { peers_socket, .. } => peers::settings(peers_socket, || cli.config())
             .map(|s| (s.sockets, Some(s.connect), s.answer))
             .map_err(|e| anyhow::anyhow!(e)),
+        // (it calls the API server and nothing of this node)
+        Command::Certificate { .. } => Ok((Vec::new(), None, std::time::Duration::ZERO)),
         // (the engine's socket is waited for as long as it takes, and there is
         // no service of the peers to answer)
         _ => engine_socket(&cli).map(|s| (vec![s], None, std::time::Duration::ZERO)),
@@ -252,6 +256,7 @@ async fn run(
             api_port: connect_port,
             // (the probes read the status of every thread)
             read: vec![PathBuf::from("/proc/self")],
+            ..Needs::default()
         };
         // (a play calls the engine before it confines itself: so does the
         // test, and every thread that call made must be confined too, that
@@ -275,6 +280,7 @@ async fn run(
         let needs = Needs {
             api_port: Some(cluster.server.port),
             read: service_account(&cluster),
+            ..Needs::default()
         };
         let options = peers::Options {
             selector: selector.clone(),
@@ -288,6 +294,42 @@ async fn run(
         // command finds them)
         return tokio::select! {
             failed = peers::run(&cluster, &dials, &options) => match failed {
+                Err(e) => Err(anyhow::anyhow!(e)),
+            },
+            () = signals.stop() => Ok(0),
+        };
+    }
+    if let Command::Certificate {
+        kubeconfig,
+        signer,
+        request,
+        certificate: file,
+        authorities,
+        min_life,
+    } = &command
+    {
+        let cluster = cluster(kubeconfig.as_deref(), None)?;
+        let request = certificate::Request::read(request).map_err(|e| anyhow::anyhow!(e))?;
+        let files = certificate::Files::open(file, authorities.as_deref())
+            .map_err(|e| anyhow::anyhow!(e))?;
+        let needs = Needs {
+            api_port: Some(cluster.server.port),
+            read: service_account(&cluster),
+            replace: files.directories(),
+        };
+        let options = certificate::Options {
+            signer: signer.clone(),
+            kept: files.kept(&request),
+            min_life: certificate::min_life(*min_life, || cli.config())
+                .map_err(|e| anyhow::anyhow!(e))?,
+            request,
+            files,
+        };
+        let mut signals = Signals::new()?;
+        confine::enter(&needs)?;
+        // (the certificate stays: the next start of the command finds it)
+        return tokio::select! {
+            failed = certificate::run(&cluster, options) => match failed {
                 Err(e) => Err(anyhow::anyhow!(e)),
             },
             () = signals.stop() => Ok(0),
@@ -555,7 +597,9 @@ async fn run(
                 _ => std::io::stdout().write_all(yaml.as_bytes())?,
             }
         }
-        Command::SelfTest { .. } | Command::Peers { .. } => unreachable!("handled above"),
+        Command::SelfTest { .. } | Command::Peers { .. } | Command::Certificate { .. } => {
+            unreachable!("handled above")
+        }
     }
     Ok(0)
 }

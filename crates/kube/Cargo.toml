@@ -37,6 +37,8 @@ tokio = { workspace = true, features = ["rt", "net", "io-util", "time", "macros"
 zlink = { workspace = true, features = ["tokio", "proxy", "tracing"] }
 # the requests to the API server of a cluster
 reqwest.workspace = true
+# the request and the certificates of `certificate` (reqwest links it already)
+openssl.workspace = true
 # the YAML of Kubernetes, without the encodings (UTF-8 only)
 yaml-rust2.workspace = true
 
@@ -45,6 +47,7 @@ yaml-rust2.workspace = true
 velarx-base = { path = "../base", features = ["fuzz-testing"] }
 rand.workspace = true
 tempfile.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "sync"] }
 
 [lints]

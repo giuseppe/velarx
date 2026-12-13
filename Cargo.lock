@@ -5152,6 +5152,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "libc",
+ "openssl",
  "rand",
  "reqwest",
  "rustix",
@@ -5176,8 +5177,10 @@ name = "velarx-kube-bin"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "clap",
  "libc",
+ "openssl",
  "rustix",
  "serde_json",
  "tempfile",
