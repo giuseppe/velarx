@@ -169,11 +169,22 @@ fn memfd(bytes: &[u8]) -> std::io::Result<std::fs::File> {
 }
 
 fn layer(bytes: &[u8], file: bool) -> Option<Layer> {
-    if file {
+    let layer = if file {
         Layer::of_checked_file(memfd(bytes).ok()?, "fuzz".as_ref()).ok()
     } else {
         Layer::open(Box::new(bytes.to_vec())).ok()
-    }
+    }?;
+    assert_written_superblock(bytes);
+    Some(layer)
+}
+
+/// An image that opens has the superblock the writer makes: its magic,
+/// blocks of 4096 bytes, inodes and shared attributes from block 0.
+fn assert_written_superblock(image: &[u8]) {
+    let sb = &image[1024..1152];
+    assert_eq!(sb[..4], 0xE0F5_E1E2u32.to_le_bytes());
+    assert_eq!(sb[12], 12);
+    assert_eq!(sb[40..48], [0; 8]);
 }
 
 /// The layers of `images` served and read: with and without the indexes,
@@ -599,10 +610,13 @@ fn damage(image: &mut Vec<u8>, input: &mut Input) {
                 input.pick(&[(at, 8), (at + 8, 2), (at + 10, 1)])
             }
             _ => match input.byte() % 3 {
-                0 => (
-                    1024 + usize::from(input.byte()) % 128,
-                    input.pick(&[1, 2, 4, 8]),
-                ),
+                0 => {
+                    // (the fields a reader refuses, and any other)
+                    let field = input.pick(&[0, 12, 14, 40, 44]);
+                    let any = usize::from(input.byte()) % 128;
+                    let at = if input.byte() % 2 == 0 { field } else { any };
+                    (1024 + at, input.pick(&[1, 2, 4, 8]))
+                }
                 1 => (usize::from(input.word()) % image.len(), 1),
                 _ => {
                     image.truncate(usize::from(input.word()) % image.len());

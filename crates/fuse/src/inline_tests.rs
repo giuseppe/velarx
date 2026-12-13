@@ -85,7 +85,7 @@ impl Write for Hashing {
 /// The sizes at the edges of the inline rule, of the blocks, and a big one.
 const SIZES: [usize; 11] = [1, 63, 64, 65, 3000, 4000, 4095, 4096, 4097, 9000, 3 << 20];
 
-fn layer_of(contents: &mut Contents) -> (Vec<TocEntry>, Vec<(String, Vec<u8>)>) {
+pub(crate) fn layer_of(contents: &mut Contents) -> (Vec<TocEntry>, Vec<(String, Vec<u8>)>) {
     let mut entries = vec![dir("d")];
     let mut files = Vec::new();
     for (i, size) in SIZES.into_iter().enumerate() {
@@ -120,7 +120,11 @@ fn layer_of(contents: &mut Contents) -> (Vec<TocEntry>, Vec<(String, Vec<u8>)>) 
     (entries, files)
 }
 
-fn written(entries: &[TocEntry], contents: &Contents, threshold: i64) -> (Vec<u8>, Written) {
+pub(crate) fn written(
+    entries: &[TocEntry],
+    contents: &Contents,
+    threshold: i64,
+) -> (Vec<u8>, Written) {
     let mut image = Vec::new();
     let open = |d: &Digest| contents.open(d);
     let w = write_layer_image(

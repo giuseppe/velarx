@@ -8,8 +8,8 @@
 //! attributes are and where the data begins is decided here, on numbers,
 //! with every sum checked: an image that would not be addressable is
 //! refused, never wrapped.  Which files an image holds
-//! (`velarx-inline-core`), the bytes of the image and the tree stay in the
-//! shell.
+//! (`velarx-inline-core`), the writing of the bytes of the image and the
+//! tree stay in the shell.  The reading of an image is [`read`].
 //!
 //! Written to be translated (tools/verify): plain integers and slices,
 //! index loops, no closure, no iterator adapter, no return inside a loop.
@@ -19,6 +19,8 @@
 // The library calls these lints suggest (`Option::map` with a closure,
 // `is_multiple_of`) are ones the proofs would have to model.
 #![allow(clippy::manual_map, clippy::manual_is_multiple_of)]
+
+pub mod read;
 
 /// The size of a block of the image (`blkszbits` 12).
 pub const BLOCK: usize = 4096;

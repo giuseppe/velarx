@@ -29,7 +29,6 @@ velarx-proto = { path = "../proto", default-features = false }
 fuser = { version = "0.16", features = ["abi-7-40"] }
 composefs.workspace = true
 velarx-sys = { path = "../sys" }
-zerocopy = { version = "0.8", default-features = false, features = ["derive", "std"] }
 rustix = { workspace = true, features = ["fs", "process", "mount", "event"] }
 libc.workspace = true
 serde = { workspace = true, features = ["derive"] }
@@ -44,6 +43,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 tar.workspace = true
+zerocopy = { version = "0.8", default-features = false, features = ["derive", "std"] }
 
 [lints]
 workspace = true
