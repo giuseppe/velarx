@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The NRI test binary of CRI-O (test/nri of its tree, which test/nri.bats runs), built once:
 #

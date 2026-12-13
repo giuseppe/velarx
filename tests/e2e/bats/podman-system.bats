@@ -134,18 +134,18 @@ EOT
 
     local CLI_SOCK=$WORKDIR/cli.sock
     cat > "$WORKDIR/bin/podman-cli" <<EOT
-#!/bin/bash
+#!/usr/bin/env bash
 # velarx's command line as the suite's podman (E2E_MODE=cli): see
 # $top_srcdir/tests/e2e/bats/podman-system.bats
 exec "$CLI" --config "$CONFIG" "\$@"
 EOT
     cat > "$WORKDIR/bin/podman-remote" <<EOT
-#!/bin/bash
+#!/usr/bin/env bash
 # podman-remote for podman's system tests: see $top_srcdir/tests/e2e/bats/podman-system.bats
 exec $REMOTE_CLIENT "\$@"
 EOT
     cat > "$WORKDIR/bin/podman" <<EOT
-#!/bin/bash
+#!/usr/bin/env bash
 # podman for podman's system tests: see $top_srcdir/tests/e2e/bats/podman-system.bats
 if test "\${1:-} \${2:-}" = "system service"; then
     sock=
@@ -165,7 +165,7 @@ exec "$REAL_PODMAN" "\$@"
 EOT
     REAL_SKOPEO=$(command -v skopeo || echo skopeo)
     cat > "$WORKDIR/bin/skopeo" <<EOT
-#!/bin/bash
+#!/usr/bin/env bash
 # skopeo for podman's system tests: see $top_srcdir/tests/e2e/bats/podman-system.bats
 # The suite loads its cached images into the local store, which a remote
 # podman shares; velarx's store is its own: the image is pulled there.

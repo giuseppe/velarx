@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # A kubelet on velarx-cri: a node that runs static pods, with no API server.
 #

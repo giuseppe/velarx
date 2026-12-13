@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The two registries of the end to end tests (tests/e2e), made from nothing,
 # so a run of the tests is the same on every machine:

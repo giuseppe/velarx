@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Every test of the Kubernetes CRI frontend, in one command (make cri-tests).  The
 # steps run in this order, each one can be left out or run alone:

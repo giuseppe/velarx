@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The end to end (bats) files of one kind of run, through
 # tests/e2e/run-all.sh, which runs them side by side, prints a table of the

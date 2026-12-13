@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # A real single-node cluster on velarx-cri: etcd, kube-apiserver,
 # kube-controller-manager and kube-scheduler, and a kubelet that registers its node

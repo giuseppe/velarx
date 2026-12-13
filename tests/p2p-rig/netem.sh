@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # netem.sh [-m MB] [-r RUNS] [-t SECONDS] [-u MBIT] [-l SHAPE]...: three seeds
 # hold an image, a new puller pulls it from them (sources p2p, registry) over

@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
 # velarx-kubeadm: a single-node Kubernetes cluster (control plane and workloads

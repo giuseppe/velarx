@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # repull.sh [-m MB_LAYER1[,MB_LAYER2]] [-k PULLS]: one honest puller pulls an
 # image from a seed, removes it, prunes and pulls it again, PULLS times in a

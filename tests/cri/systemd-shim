@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # The node e2e suite (tests/cri/e2e.sh) starts the kubelet as a systemd unit when it
 # finds systemd-run, and the specs that change the kubelet's configuration restart it

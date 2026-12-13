@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # rollout.sh [-n PULLERS] [-m MB_LAYER1[,MB_LAYER2]] [-s NETEM]: a new image
 # lands on N nodes at once; node 0 has it (pulled from the registry), the

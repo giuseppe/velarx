@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # shellcheck disable=SC2034  # (D and BIN of a, b and c are host-node.sh's)
 # two-hosts.sh B_HOST [bench [N]]: velarx-p2p between two real hosts: node A here (as the
