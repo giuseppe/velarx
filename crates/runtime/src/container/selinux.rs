@@ -311,6 +311,15 @@ impl Contexts {
         static HOST: std::sync::OnceLock<Contexts> = std::sync::OnceLock::new();
         HOST.get_or_init(|| Contexts::load(Path::new("/")))
     }
+
+    /// The label of the files of the images, which every container reads
+    /// and none writes.
+    pub fn image_files_label(&self) -> String {
+        format!(
+            "{}:{}:{}:s0",
+            self.file_user, self.file_role, self.ro_file_type
+        )
+    }
 }
 
 /// The process and mount labels of a container (none when it is not
@@ -796,6 +805,46 @@ fn relabel_fd(fd: &OwnedFd, label: &str, engine_dirs: &[PathBuf]) -> std::io::Re
 /// directory is forbidden.
 pub fn relabel_root(fd: &OwnedFd, label: &str) -> std::io::Result<()> {
     relabel_fd(fd, label, &[])
+}
+
+/// Where [`label_image_files`] writes the label it gave to all of a
+/// directory, on the directory.
+const LABELLED: &str = "user.velarx.labelled";
+
+/// Label the directory `dir` of the store, where the files of the images
+/// are made, and what is below it: a file gets the type of the directory it
+/// is made in, and it keeps it where it is linked.  The policy gives the
+/// storage of podman that type by the name of its directories, which are
+/// not the names of this store.  The directory is labelled first, so that
+/// what is made meanwhile has the type.  What is below it is not walked
+/// again once all of it was labelled, which an attribute of the directory
+/// says (`user.velarx.labelled`): a walk that failed, or that did not end,
+/// leaves none, and the next call walks again.  So does every call where
+/// the file system keeps no such attribute.
+pub fn label_image_files(dir: &Path, label: &str) -> std::io::Result<()> {
+    use rustix::fs::{fgetxattr, fremovexattr, fsetxattr, open, Mode, OFlags, XattrFlags};
+    let fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| io_err("open", e))?;
+    let mut all = [0u8; 256];
+    let all = fgetxattr(&fd, LABELLED, &mut all).map(|n| all[..n].to_vec());
+    if fd_label(fd.as_fd()).as_deref() == Some(label) && all.as_deref() == Ok(label.as_bytes()) {
+        return Ok(());
+    }
+    match fremovexattr(&fd, LABELLED) {
+        Ok(()) => {}
+        Err(e) if unsupported(e) => {}
+        Err(e) => return Err(io_err("forget the label of the directory", e)),
+    }
+    relabel_root(&fd, label)?;
+    match fsetxattr(&fd, LABELLED, label.as_bytes(), XattrFlags::empty()) {
+        Ok(()) => Ok(()),
+        Err(e) if unsupported(e) => Ok(()),
+        Err(e) => Err(io_err("keep the label of the directory", e)),
+    }
 }
 
 /// Relabel `path` (a volume or a bind mount source) and what is below it.
@@ -1316,6 +1365,74 @@ mod tests {
         relabel_path(d.path(), &label, &[]).unwrap();
         let f = std::fs::File::open(d.path().join("sub/f")).unwrap();
         assert_eq!(fd_label(f.as_fd()).as_deref(), Some(label.as_str()));
+    }
+
+    /// The directory of the image files and what is in it get the label, a
+    /// file made there afterwards has its type, and a directory that was
+    /// labelled to the end is not walked again; one whose walk failed, or did
+    /// not end, is.  Where the policy does not let this user set the label
+    /// there is nothing to prove.
+    #[test]
+    fn the_directory_of_the_image_files_is_labelled_to_the_end_once() {
+        if !enabled() {
+            return;
+        }
+        let label_of = |p: &Path| {
+            std::fs::File::open(p)
+                .ok()
+                .and_then(|f| fd_label(f.as_fd()))
+        };
+        let d = tempfile::tempdir().unwrap();
+        let (sub, old, new) = (
+            d.path().join("sub"),
+            d.path().join("sub/old"),
+            d.path().join("sub/new"),
+        );
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&old, b"x").unwrap();
+        let Some(before) = label_of(&old) else {
+            return;
+        };
+        let host = Contexts::host();
+        let label = host.image_files_label();
+        assert_ne!(before, label);
+        // a directory that cannot be read: the walk fails, and the next call
+        // walks again (root reads it)
+        let closed = d.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("f"), b"x").unwrap();
+        let mode = |m| {
+            std::fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(m))
+                .unwrap()
+        };
+        if !rustix::process::geteuid().is_root() {
+            mode(0o000);
+            let refused = label_image_files(d.path(), &label);
+            mode(0o755);
+            assert!(refused.is_err());
+        }
+        if label_image_files(d.path(), &label).is_err() {
+            return;
+        }
+        for p in [d.path(), &sub, &old] {
+            assert_eq!(label_of(p).as_deref(), Some(label.as_str()), "{p:?}");
+        }
+        std::fs::write(&new, b"x").unwrap();
+        let made = label_of(&new).unwrap();
+        assert_eq!(split_context(&made).unwrap().2, host.ro_file_type);
+
+        let f = std::fs::File::open(&old).unwrap();
+        relabel_root(&f.into(), &before).unwrap();
+        let top = std::fs::File::open(d.path()).unwrap();
+        let kept = rustix::fs::fgetxattr(&top, LABELLED, &mut [0u8; 256]).is_ok();
+        label_image_files(d.path(), &label).unwrap();
+        if kept {
+            assert_eq!(label_of(&old), Some(before));
+            // a walk that did not end left the label on the directory alone
+            rustix::fs::fremovexattr(&top, LABELLED).unwrap();
+            label_image_files(d.path(), &label).unwrap();
+        }
+        assert_eq!(label_of(&old).as_deref(), Some(label.as_str()));
     }
 
     /// What a level given by a user or by the CRI may be, edge by edge.
