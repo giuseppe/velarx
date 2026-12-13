@@ -964,14 +964,14 @@ pub async fn start_registry() -> (String, Arc<Registry>) {
             get(|| async { r#"{"repositories":["test","other"]}"# }),
         )
         .route(
-            "/v2/:name/tags/list",
+            "/v2/{name}/tags/list",
             get(|axum::extract::Path(n): axum::extract::Path<String>| async move {
                 format!(r#"{{"name":"{n}","tags":["latest","v1"]}}"#)
             }),
         )
-        .route("/v2/:name/blobs/:digest", get(serve_blob))
+        .route("/v2/{name}/blobs/{digest}", get(serve_blob))
         .route(
-            "/v2/:name/manifests/:reference",
+            "/v2/{name}/manifests/{reference}",
             get(
                 |State(reg): State<Arc<Registry>>,
                  axum::extract::Path((_n, r)): axum::extract::Path<(String, String)>| async move {
@@ -999,10 +999,10 @@ pub async fn start_registry() -> (String, Arc<Registry>) {
             )
             .put(put_manifest),
         )
-        .route("/v2/:name/referrers/:digest", get(serve_referrers))
-        .route("/v2/:name/blobs/uploads/", post(start_upload))
+        .route("/v2/{name}/referrers/{digest}", get(serve_referrers))
+        .route("/v2/{name}/blobs/uploads/", post(start_upload))
         .route(
-            "/v2/:name/blobs/uploads/:id",
+            "/v2/{name}/blobs/uploads/{id}",
             patch(patch_upload).put(put_upload),
         )
         .layer(axum::extract::DefaultBodyLimit::disable())
