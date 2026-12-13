@@ -3,8 +3,9 @@
 //! programs (`xz -dc`, `bzip2 -dc`), not by a library the engine carries for
 //! a corner case.  gzip, zstd and plain tar are read in the process.
 //!
-//! The program is found once, at an absolute path below `/usr` or `/bin`
-//! (no `PATH`: the directories of the user are not searched), and run with
+//! The program is found once, at an absolute path below `/usr` or `/bin`,
+//! or in `/run/current-system/sw/bin` (links into `/nix/store`) (no `PATH`: the directories of the user are not
+//! searched), and run with
 //! an argument vector (no shell) and an empty environment (`LC_ALL=C`).  The
 //! archive is written to its standard input and the tar stream is read from
 //! its standard output, as the bytes come: nothing is kept in a file.
@@ -12,7 +13,8 @@
 //! program that fails.
 //!
 //! The decompressor is confined by Landlock: it reads below `/usr`, `/lib`,
-//! `/lib64` and `/bin` and the loader cache, executes the one program, and
+//! `/lib64`, `/bin` and `/nix/store` and the loader cache, executes the one
+//! program (and its loader), and
 //! can write nowhere, open no TCP connection or unix socket and signal
 //! nobody (the pipes it was given are all it has).  A seccomp filter refuses
 //! it a new process or namespace, sockets, ptrace, bpf, io_uring and the
@@ -37,9 +39,11 @@ use std::sync::OnceLock;
 use thiserror::Error;
 
 /// Where the programs are looked for, in this order.
-const PROGRAM_DIRS: [&str; 2] = ["/usr/bin", "/bin"];
+const PROGRAM_DIRS: [&str; 3] = ["/usr/bin", "/bin", "/run/current-system/sw/bin"];
+/// Where a program found there may really be, once the links are followed.
+const PROGRAM_ROOTS: [&str; 3] = ["/usr/", "/bin/", "/nix/store/"];
 /// What the decompressor reads below (not executes).
-const READ_DIRS: [&str; 4] = ["/usr", "/lib", "/lib64", "/bin"];
+const READ_DIRS: [&str; 5] = ["/usr", "/lib", "/lib64", "/bin", "/nix/store"];
 const LOADER_CACHE: &str = "/etc/ld.so.cache";
 /// The last bytes of the standard error that an error carries.
 const TAIL: usize = 2048;
@@ -49,7 +53,8 @@ const CHUNK: usize = 64 * 1024;
 #[derive(Debug, Error)]
 pub enum ExternalError {
     #[error(
-        "cannot extract the {format} archive: `{program}` is not installed in /usr/bin or /bin \
+        "cannot extract the {format} archive: `{program}` is not installed in /usr/bin, /bin or \
+         /run/current-system/sw/bin \
          (ADD extracts {format} archives with the system program; install the {package} package)"
     )]
     Missing {
@@ -102,7 +107,8 @@ pub struct Tool {
 pub struct Programs(Vec<Tool>);
 
 impl Programs {
-    /// Look for them below `/usr/bin` and `/bin`.
+    /// Look for them in `/usr/bin`, `/bin` and the system profile
+    /// `/run/current-system/sw/bin`.
     pub fn system() -> Self {
         Self::with(find("xz"), find("bzip2"))
     }
@@ -135,15 +141,15 @@ impl Programs {
 }
 
 /// The program `name` of the system: a regular file, executable, that nobody
-/// but the owner can write, that is below `/usr` or `/bin` once the links
-/// are followed.
+/// but the owner can write, that is below `/usr`, `/bin` or `/nix/store`
+/// once the links are followed.
 fn find(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     for dir in PROGRAM_DIRS {
         let Ok(real) = Path::new(dir).join(name).canonicalize() else {
             continue;
         };
-        if !(real.starts_with("/usr/") || real.starts_with("/bin/")) {
+        if !PROGRAM_ROOTS.iter().any(|r| real.starts_with(r)) {
             continue;
         }
         let Ok(meta) = std::fs::metadata(&real) else {

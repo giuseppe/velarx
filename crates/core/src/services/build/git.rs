@@ -4,7 +4,9 @@
 //! or `git@host:repo.git#ref:subdir` (Docker).  The repository is cloned by
 //! git in a confined helper (`velarx git-clone`): an unprivileged
 //! user (nobody when the daemon is root) in a mount namespace (and a user
-//! namespace when it is not root) of its own, whose root is a tmpfs with, read-only, `/usr` and the files of
+//! namespace when it is not root) of its own, whose root is a tmpfs with, read-only, `/usr` (and
+//! `/nix/store` with the link `/run/current-system`, where git and its
+//! libraries may be) and the files of
 //! `/etc` that name resolution, TLS and ssh need, a few device nodes, the
 //! empty destination (read-write) and nothing else of the host; no new
 //! privileges, files at most the size a copy may write, and git told not
@@ -28,6 +30,17 @@ const DEST_FD: i32 = 3;
 const MAX_REQUEST: u64 = 64 * 1024;
 /// The id the helper runs as when the daemon is root.
 const NOBODY: u32 = 65534;
+/// The system profile: a link into `/nix/store`.
+const SYSTEM_PROFILE: &str = "/run/current-system";
+/// git: the one of `/usr`, else the one of the system profile.
+const GIT: [&str; 2] = ["/usr/bin/git", "/run/current-system/sw/bin/git"];
+
+/// The git the helper runs, in the new root as on the host.
+fn git_program() -> &'static str {
+    GIT.into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or(GIT[0])
+}
 
 /// A git source of ADD.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +170,7 @@ fn probes() -> Vec<(&'static str, bool)> {
     let uid = rustix::process::geteuid().as_raw();
     let nnp = rustix::thread::no_new_privs().unwrap_or(false);
     vec![
-        ("git is there", exists("/usr/bin/git")),
+        ("git is there", exists(git_program())),
         ("no /proc", !exists("/proc/self")),
         ("no /etc/shadow", !exists("/etc/shadow")),
         ("no /root", !exists("/root")),
@@ -350,6 +363,12 @@ fn isolate(req: &Request, dest_given: OwnedFd) -> Result<(), String> {
         "mount the new root",
     )?;
     bind("/usr", &format!("{root}/usr"), false)?;
+    bind("/nix/store", &format!("{root}/nix/store"), false)?;
+    if let Ok(target) = std::fs::read_link(SYSTEM_PROFILE) {
+        std::fs::create_dir_all(format!("{root}/run")).map_err(|e| format!("mkdir /run: {e}"))?;
+        std::os::unix::fs::symlink(&target, format!("{root}{SYSTEM_PROFILE}"))
+            .map_err(|e| format!("link {SYSTEM_PROFILE}: {e}"))?;
+    }
     for d in ["bin", "sbin", "lib", "lib64", "lib32"] {
         let host = format!("/{d}");
         match std::fs::read_link(&host) {
@@ -460,7 +479,7 @@ fn isolate(req: &Request, dest_given: OwnedFd) -> Result<(), String> {
 
 /// git with `args` in /dest, confined as set up.
 fn command(req: &Request, args: &[&str]) -> std::process::Command {
-    let mut cmd = std::process::Command::new("/usr/bin/git");
+    let mut cmd = std::process::Command::new(git_program());
     cmd.args([
         "-c",
         "core.hooksPath=/dev/null",
@@ -482,7 +501,7 @@ fn command(req: &Request, args: &[&str]) -> std::process::Command {
     .args(args)
     .current_dir("/dest")
     .env_clear()
-    .env("PATH", "/usr/bin:/bin")
+    .env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin")
     .env("HOME", "/home")
     .env("LANG", "C")
     .env("GIT_CONFIG_NOSYSTEM", "1")
