@@ -353,7 +353,7 @@ pub fn measure_layer_image(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -434,7 +434,6 @@ mod tests {
     /// opened to be handed on is in use for as long as that copy lives.
     #[test]
     fn an_image_a_reader_let_go_is_unused_while_a_forked_process_has_its_descriptor() {
-        use std::io::{Read, Write};
         let d = tempfile::tempdir().unwrap();
         let image = |name: &str| {
             let image = d.path().join(name);
@@ -448,8 +447,36 @@ mod tests {
         let digests = ["sha256:00".to_string()];
         let checker = read_checked_layer_image(&checked, &digests, false).unwrap();
         let mount = open_layer_image(&handed).unwrap();
-        // a spawn whose child, forked with the images open, waits between
-        // its fork and its exec until it is told to go on
+        let while_forked = while_forked(move || {
+            drop((reader, checker, mount));
+            // (measured while the child has its copy: no file system of a
+            // test has fs-verity, which the strict check asks for)
+            let refused = checked_layer_image(failing, &failed, &digests, true).is_err();
+            let unused = |image: &Path| {
+                matches!(
+                    lock_unused_layer_image(image).unwrap(),
+                    LayerUse::Unused(Some(_))
+                )
+            };
+            (
+                unused(&read),
+                unused(&checked),
+                refused && unused(&failed),
+                unused(&handed),
+            )
+        });
+        assert_eq!(
+            while_forked,
+            (true, true, true, false),
+            "the image that was read, the one checked to be read, the one that failed \
+             its check, the one that is handed on"
+        );
+    }
+
+    /// What `then` gives while the child of a spawn, forked with what is
+    /// open now, waits between its fork and its exec.
+    pub(crate) fn while_forked<T>(then: impl FnOnce() -> T) -> T {
+        use std::io::{Read, Write};
         let (mut forked_r, forked_w) = std::io::pipe().unwrap();
         let (go_r, go_w) = std::io::pipe().unwrap();
         /// Tells the child to go on when it is dropped, also when the
@@ -473,30 +500,10 @@ mod tests {
         });
         let spawn = std::thread::spawn(move || cmd.status().unwrap());
         forked_r.read_exact(&mut [0u8; 1]).unwrap();
-        drop((reader, checker, mount));
-        // (measured while the child has its copy: no file system of a test
-        // has fs-verity, which the strict check asks for)
-        let refused = checked_layer_image(failing, &failed, &digests, true).is_err();
-        let unused = |image: &Path| {
-            matches!(
-                lock_unused_layer_image(image).unwrap(),
-                LayerUse::Unused(Some(_))
-            )
-        };
-        let while_forked = (
-            unused(&read),
-            unused(&checked),
-            refused && unused(&failed),
-            unused(&handed),
-        );
+        let got = then();
         drop(go);
         assert!(spawn.join().unwrap().success());
-        assert_eq!(
-            while_forked,
-            (true, true, true, false),
-            "the image that was read, the one checked to be read, the one that failed \
-             its check, the one that is handed on"
-        );
+        got
     }
 
     /// A process that dies (killed, nothing runs in it) holds no lock: the
