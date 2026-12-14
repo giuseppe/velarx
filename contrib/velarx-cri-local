@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Runs the engine and velarx-cri as transient systemd units, follows their
+# logs, and stops both on Ctrl-C or exit.
+#
+#   contrib/velarx-cri-local [--rm-pods] [--pod-network NET] [--sandbox-image IMAGE]
+#                            [--cgroup-manager MANAGER] [--bindir DIR]
+#
+# --rm-pods          remove every pod of the CRI (crictl rmp -fa) before stopping
+# --pod-network NET  passed to velarx-cri (default cni:)
+# --sandbox-image IMAGE  the pause image of the pods (default
+#                    registry.k8s.io/pause:3.10; empty: the engine's infra_image)
+# --cgroup-manager MANAGER  systemd (default) or cgroupfs: the kubelet's
+#                    cgroupDriver (CGROUP_DRIVER of local-up-cluster.sh)
+# --bindir DIR       where velarx, velarx-monitor and velarx-cri are (default:
+#                    the directory of velarx in PATH)
+set -euo pipefail
+
+ENGINE_UNIT=velarx-engine-local
+CRI_UNIT=velarx-cri-local
+ENGINE_SOCK=/run/velarx/engine/engine.sock
+CRI_SOCK=/run/velarx/cri.sock
+
+usage () { sed -n '3,16s/^# \{0,1\}//p' "$0"; exit "${1:-0}"; }
+
+RM_PODS=0
+POD_NETWORK=cni:
+SANDBOX_IMAGE=registry.k8s.io/pause:3.10
+CGROUP_MANAGER=systemd
+BINDIR=${BINDIR:-}
+while [ $# -gt 0 ]; do
+    case $1 in
+        --rm-pods) RM_PODS=1 ;;
+        --pod-network) POD_NETWORK=${2:?--pod-network needs a value}; shift ;;
+        --sandbox-image) SANDBOX_IMAGE=${2?--sandbox-image needs a value}; shift ;;
+        --cgroup-manager) CGROUP_MANAGER=${2:?--cgroup-manager needs a value}; shift ;;
+        --bindir) BINDIR=${2:?--bindir needs a value}; shift ;;
+        -h | --help) usage ;;
+        *) echo "unknown option: $1" >&2; usage 2 ;;
+    esac
+    shift
+done
+
+if [ -z "$BINDIR" ]; then
+    v=$(command -v velarx) || { echo "velarx is not in PATH: use --bindir" >&2; exit 1; }
+    BINDIR=$(dirname "$(realpath "$v")")
+fi
+BINDIR=$(realpath "$BINDIR")
+for b in velarx velarx-monitor velarx-cri; do
+    [ -x "$BINDIR/$b" ] || { echo "$BINDIR/$b is missing" >&2; exit 1; }
+done
+
+if [ "$(id -u)" != 0 ]; then
+    args=(--bindir "$BINDIR" --pod-network "$POD_NETWORK" --sandbox-image "$SANDBOX_IMAGE" --cgroup-manager "$CGROUP_MANAGER")
+    [ "$RM_PODS" = 1 ] && args+=(--rm-pods)
+    exec sudo env PATH="$PATH" ${SSL_CERT_FILE:+SSL_CERT_FILE="$SSL_CERT_FILE"} "$0" "${args[@]}"
+fi
+
+for u in velarx-engine.socket velarx-engine.service velarx-cri.socket velarx-cri.service; do
+    if systemctl is-active --quiet "$u"; then
+        echo "$u is active and owns the same sockets: systemctl stop $u" >&2
+        exit 1
+    fi
+done
+for s in "$ENGINE_SOCK" "$CRI_SOCK"; do
+    [ -S "$s" ] || continue
+    if [ -n "$(ss -xlnH src "$s")" ]; then
+        echo "$s is served by another process: $(ss -xlnpH src "$s")" >&2
+        exit 1
+    fi
+    echo "removing $s, which nothing listens on"
+    rm -f "$s"
+done
+
+cleanup () {
+    trap - EXIT INT TERM
+    [ -n "${JOURNAL:-}" ] && kill "$JOURNAL" 2> /dev/null
+    echo "--- stopping"
+    if [ "$RM_PODS" = 1 ] && command -v crictl > /dev/null && [ -S "$CRI_SOCK" ]; then
+        crictl --runtime-endpoint "unix://$CRI_SOCK" rmp -fa || true
+    fi
+    systemctl stop "$CRI_UNIT.socket" "$CRI_UNIT.service" "$ENGINE_UNIT.service" 2> /dev/null || true
+    systemctl reset-failed "$CRI_UNIT.socket" "$CRI_UNIT.service" "$ENGINE_UNIT.service" 2> /dev/null || true
+}
+trap cleanup EXIT INT TERM
+START=$(date '+%Y-%m-%d %H:%M:%S')
+
+# The PATH of the caller: the one systemd gives a service has no crun or CNI
+# tools on NixOS, and the OpenSSL of Nix finds no CA bundle without
+# SSL_CERT_FILE.  Type=notify: systemd-run returns once the engine has said
+# READY=1.
+UNIT_ENV=(--setenv=PATH="$PATH" --setenv=SSL_CERT_FILE="${SSL_CERT_FILE:-/etc/ssl/certs/ca-certificates.crt}")
+systemd-run --quiet --collect --unit="$ENGINE_UNIT" --service-type=notify "${UNIT_ENV[@]}" \
+    -- "$BINDIR/velarx" --cgroup-manager "$CGROUP_MANAGER" varlink --time 0
+
+# Socket activation: the socket exists now, the first connection starts
+# velarx-cri, and the socket starts it again if it ends.
+systemd-run --quiet --collect --unit="$CRI_UNIT" "${UNIT_ENV[@]}" \
+    --socket-property=ListenStream="$CRI_SOCK" \
+    --socket-property=SocketMode=0600 \
+    --socket-property=DirectoryMode=0700 \
+    -- "$BINDIR/velarx-cri" --pod-network "$POD_NETWORK" ${SANDBOX_IMAGE:+--sandbox-image "$SANDBOX_IMAGE"}
+
+cat << EOF
+engine: $ENGINE_SOCK ($ENGINE_UNIT.service)
+cri:    $CRI_SOCK ($CRI_UNIT.socket, $CRI_UNIT.service)
+  CONTAINER_RUNTIME_ENDPOINT=unix://$CRI_SOCK
+Ctrl-C stops both.
+EOF
+
+# In the background: bash runs a trap only once the foreground command ends,
+# and wait returns at the signal.
+journalctl --no-hostname -o short-precise --since "$START" -f -u "$ENGINE_UNIT" -u "$CRI_UNIT" &
+JOURNAL=$!
+wait "$JOURNAL" || true

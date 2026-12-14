@@ -275,6 +275,43 @@ another directory and on other ports (`VELARX_TEST_PORT`,
 "$(tools/test-registries env DIR)"`, with the same ports set, points the
 tests at it.
 
+## Running Upstream Kubernetes and Velarx-cri
+
+`contrib/velarx-cri-local` runs the engine and `velarx-cri` of a build for a
+kubelet you start yourself (Kubernetes' `hack/local-up-cluster.sh`), 
+and stops them when it ends:
+
+```sh
+make build build-cri
+contrib/velarx-cri-local --bindir target/release --rm-pods
+```
+
+It asks for root through `sudo`, starts both as transient units of the
+system manager (`velarx-engine-local.service`, and `velarx-cri-local.socket`
+on `/run/velarx/cri.sock`, which starts `velarx-cri` at the first
+connection) and follows their journal; Ctrl-C stops them, and
+`journalctl -u velarx-engine-local -u velarx-cri-local` keeps what they
+logged.  The units get the caller's `PATH` and `SSL_CERT_FILE` (default
+`/etc/ssl/certs/ca-certificates.crt`): the environment of a unit has
+neither `crun` nor a CA bundle for the OpenSSL of Nix.  `--rm-pods` removes
+every pod of the CRI before the stop (without it the containers go on
+under their monitors and the next engine follows them again);
+`--pod-network` (default `cni:`) and `--sandbox-image` (default
+`registry.k8s.io/pause:3.10`) are passed to `velarx-cri`, and
+`--cgroup-manager` (default `systemd`) to the engine.  It refuses to
+start while `velarx-engine` or `velarx-cri` units of an installation run.
+Then, in a checkout of Kubernetes:
+
+```sh
+sudo -E env PATH="$PATH" \
+  CONTAINER_RUNTIME_ENDPOINT=unix:///run/velarx/cri.sock \
+  IMAGE_SERVICE_ENDPOINT=unix:///run/velarx/cri.sock \
+  CGROUP_DRIVER=systemd \
+  hack/local-up-cluster.sh
+```
+
+`CGROUP_DRIVER` is the script's `--cgroup-manager`.
+
 ## Rules of the code
 
 * Every source file starts with
