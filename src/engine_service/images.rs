@@ -84,6 +84,12 @@ pub(super) async fn prune(
         {
             return Err(EngineError::invalid(format!("invalid filter {:?}", f.key)));
         }
+        if let Some(f) = filters.iter().find(|f| f.values.is_empty()) {
+            return Err(EngineError::invalid(format!(
+                "the filter {} has no value",
+                f.key
+            )));
+        }
         let filters = podman::call::filter_args(&filters_of(filters)?);
         engine
             .api(ErrorKind::Image, |state| async move {

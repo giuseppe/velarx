@@ -44,7 +44,7 @@ pub struct ManifestList {
 }
 
 impl ManifestList {
-    fn from_record(r: ManifestListRecord) -> ImageResult<Self> {
+    pub(super) fn from_record(r: ManifestListRecord) -> ImageResult<Self> {
         let mut index: Value = serde_json::from_str(&r.manifest)?;
         let sources = index
             .as_object_mut()

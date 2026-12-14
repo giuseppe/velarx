@@ -41,6 +41,13 @@ pub fn format_rfc3339(ns: i64, fraction: Fraction) -> String {
 /// RFC 3339 (any fraction of a second, `Z` or an offset, a comma or a dot
 /// before the fraction) as nanoseconds since the epoch.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
+    let (secs, nanos) = rfc3339_parts(s)?;
+    secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// [`parse_rfc3339`] as seconds since the epoch and nanoseconds: any year
+/// of four digits fits.
+fn rfc3339_parts(s: &str) -> Option<(i64, i64)> {
     let b = s.as_bytes();
     let num = |from: usize, to: usize| -> Option<i64> {
         let part = s.get(from..to)?;
@@ -58,7 +65,14 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     }
     let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (h, mi, sec) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match mo {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if !(1..=12).contains(&mo) || !(1..=days).contains(&d) || h > 23 || mi > 59 || sec > 60 {
         return None;
     }
     let mut pos = 19;
@@ -79,7 +93,11 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let offset = match b.get(pos)? {
         b'Z' | b'z' if pos + 1 == b.len() => 0,
         sign @ (b'+' | b'-') if pos + 6 == b.len() && b[pos + 3] == b':' => {
-            let secs = num(pos + 1, pos + 3)? * 3600 + num(pos + 4, pos + 6)? * 60;
+            let (h, m) = (num(pos + 1, pos + 3)?, num(pos + 4, pos + 6)?);
+            if h > 23 || m > 59 {
+                return None;
+            }
+            let secs = h * 3600 + m * 60;
             if *sign == b'+' {
                 secs
             } else {
@@ -88,11 +106,8 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
         }
         _ => return None,
     };
-    days_from_civil(y, mo as u32, d as u32)
-        .checked_mul(86_400)?
-        .checked_add(h * 3600 + mi * 60 + sec - offset)?
-        .checked_mul(1_000_000_000)?
-        .checked_add(nanos)
+    let secs = days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + sec;
+    Some((secs - offset, nanos))
 }
 
 /// Which way a duration in a time of a query goes from now.
@@ -118,23 +133,20 @@ pub fn parse_input_time(s: &str, now_ns: i64, toward: Toward, lenient: bool) -> 
     if s.is_empty() {
         return None;
     }
-    let at = |s: &str| {
-        parse_rfc3339(s)
-            .or_else(|| parse_rfc3339(&format!("{s}Z")))
-            .or_else(|| {
-                let (date, zone) = (s.get(..10)?, s.get(10..)?);
-                let zone = if zone.is_empty() { "Z" } else { zone };
-                parse_rfc3339(&format!("{date}T00:00:00{zone}"))
-            })
-    };
-    if let Some(ns) = at(s).or_else(|| {
+    let at = rfc3339_parts(s)
+        .or_else(|| rfc3339_parts(&format!("{s}Z")))
+        .or_else(|| {
+            let (date, zone) = (s.get(..10)?, s.get(10..)?);
+            let zone = if zone.is_empty() { "Z" } else { zone };
+            rfc3339_parts(&format!("{date}T00:00:00{zone}"))
+        });
+    if let Some((secs, nanos)) = at {
         // (a time long before the epoch, such as Go's zero time, does not
-        // fit a count of nanoseconds)
-        let year: i64 = s.get(..4)?.parse().ok()?;
-        (year < 1970).then_some(())?;
-        at(&format!("2000{}", s.get(4..)?)).map(|_| 0)
-    }) {
-        return Some(ns.max(0));
+        // fit a count of nanoseconds: it is 0 too)
+        let ns = secs
+            .checked_mul(1_000_000_000)
+            .and_then(|n| n.checked_add(nanos));
+        return ns.or((secs < 0).then_some(0)).map(|ns| ns.max(0));
     }
     if s.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
         // (exact: the seconds, and up to nine digits of fraction)
@@ -210,9 +222,81 @@ pub fn civil(days: i64) -> (i64, u32, u32) {
     (y, m, d)
 }
 
+/// The `until` of a filter (containers, pods, volumes, networks, images,
+/// prune), as Docker's `GetTimestamp` that podman uses for them reads it: a
+/// time (RFC 3339, a date, unix seconds with a fraction) or a Go duration
+/// before `now_ns`; empty is the epoch.  Unlike the times of the events,
+/// seconds have no sign and no exponent (`-5`, `1e3`: podman refuses them
+/// here).
+pub fn parse_filter_until(s: &str, now_ns: i64) -> Option<i64> {
+    if s.is_empty() {
+        return Some(0);
+    }
+    if s.parse::<f64>().is_ok() && !s.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+        return None;
+    }
+    parse_input_time(s, now_ns, Toward::Past, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A date that is not on the calendar is refused, not moved to the next
+    /// month: a typo in an `until` must not select what it did not mean.
+    #[test]
+    fn a_date_that_is_not_on_the_calendar_is_refused() {
+        const NOW: i64 = 1_800_000_000_000_000_000;
+        for bad in [
+            "2024-02-30T00:00:00Z",
+            "2024-02-31T00:00:00Z",
+            "2023-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2024-04-31T00:00:00Z",
+            "2024-13-01T00:00:00Z",
+            "2024-00-10T00:00:00Z",
+            "2024-01-00T00:00:00Z",
+            "2024-02-31",
+            "2024-02-31T10:00:00",
+            // before the epoch too, where the time is 0
+            "1969-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "0001-02-29T00:00:00Z",
+            "1969-02-31",
+            "1969-04-31T00:00:00Z",
+            // an offset off the clock, or not one
+            "2026-12-16T00:00:00-99:99",
+            "2026-12-16T00:00:00+24:00",
+            "2026-12-16T00:00:00+23:60",
+            "2026-12-16T00:00:00+9:99",
+            "2026-12-16T00:00:00+0900",
+            "2026-12-16T00:00:00Z+01:00",
+            "2026-12-16T00:00:00+01:00Z",
+            "2026-12-16+99:99",
+        ] {
+            assert_eq!(parse_filter_until(bad, NOW), None, "{bad}");
+        }
+        for good in [
+            "1968-02-29T00:00:00Z",
+            "1600-02-29",
+            "0000-02-29T00:00:00Z",
+            "0001-01-01T00:00:00Z",
+        ] {
+            assert_eq!(parse_filter_until(good, NOW), Some(0), "{good}");
+        }
+        for good in [
+            "2024-02-29T00:00:00Z",
+            "2000-02-29T00:00:00Z",
+            "2023-02-28T00:00:00Z",
+            "2024-04-30",
+            "2024-01-31T23:59:59+01:00",
+            "2024-01-31T23:59:59-23:59",
+            "2024-01-31t23:59:59z",
+            "2024-01-31 23:59:59+23:59",
+        ] {
+            assert!(parse_filter_until(good, NOW).is_some(), "{good}");
+        }
+    }
 
     #[test]
     fn the_time_of_a_query() {

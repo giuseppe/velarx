@@ -984,6 +984,11 @@ async fn prune_unused(
         return Err(ApiError::bad_request(format!("invalid filter {k:?}")));
     }
     check_prune_until(filters)?;
+    // (the image prune takes them too: it must not fail after the pods and
+    // the containers are removed)
+    let image_filters = filter_args(filters);
+    velarx_core::services::ImageService::check_prune_filters(&image_filters)
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
     // the pods none of whose containers runs, as `pod prune` removes them:
     // by what their containers are, under the operation lock of the pod
     // (not by the state a start recorded, which a start or stop running
@@ -1024,12 +1029,12 @@ async fn prune_unused(
         }
     }
 
-    let image_filters = filter_args(filters);
-    // (what each removal freed: its record and the layers it released)
-    for (id, freed) in state.image_service.prune(all, &image_filters).await? {
-        let freed = i64::try_from(freed).unwrap_or(i64::MAX);
+    // (what each removal freed: its record and the layers it released; the
+    // events of the removals as those of `image prune`)
+    for image in super::images::prune_of(state, all, &image_filters).await? {
+        let freed = i64::try_from(image.size).unwrap_or(i64::MAX);
         out.reclaimed = out.reclaimed.saturating_add(freed);
-        out.images.push((id, freed));
+        out.images.push((image.id, freed));
     }
     Ok(out)
 }

@@ -102,7 +102,7 @@ impl EventHub {
     }
 
     /// The history and a receiver of what follows it.
-    fn subscribe(&self) -> (Vec<Arc<Event>>, broadcast::Receiver<Arc<Event>>) {
+    pub(super) fn subscribe(&self) -> (Vec<Arc<Event>>, broadcast::Receiver<Arc<Event>>) {
         let g = self.inner.locked();
         (g.history.iter().cloned().collect(), self.tx.subscribe())
     }
@@ -142,19 +142,10 @@ fn from_stored(s: velarx_wire::events::log::Stored) -> Event {
     }
 }
 
-/// The `until` of a filter (containers, pods, volumes, networks, prune), as
-/// Docker's `GetTimestamp` that podman uses for them reads it: a time (RFC
-/// 3339, a date, unix seconds with a fraction) or a Go duration before now;
-/// empty is the epoch.  Unlike the times of the events, seconds have no sign
-/// and no exponent (`-5`, `1e3`: podman refuses them here).
+/// The `until` of a filter ([`velarx_proto::time::parse_filter_until`]) in
+/// nanoseconds since the epoch.
 pub fn parse_since(s: &str) -> Option<i64> {
-    if s.is_empty() {
-        return Some(0);
-    }
-    if s.parse::<f64>().is_ok() && !s.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
-        return None;
-    }
-    velarx_proto::time::parse_input_time(s, now_nanos(), velarx_proto::time::Toward::Past, false)
+    velarx_proto::time::parse_filter_until(s, now_nanos())
 }
 
 fn name_or_id_matches(value: &str, name: &str, id: &str) -> bool {

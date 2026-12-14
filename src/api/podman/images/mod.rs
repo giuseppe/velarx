@@ -1011,6 +1011,93 @@ mod tests {
         );
     }
 
+    /// A prune takes a manifest list only when its filters select it: a
+    /// list has a name and no labels.
+    #[tokio::test]
+    async fn a_prune_takes_the_manifest_lists_its_filters_select() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        state
+            .image_service
+            .manifest_create(
+                "localhost/list",
+                &[],
+                &Default::default(),
+                &Default::default(),
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        for (all, filter, taken) in [
+            (false, None, 0),
+            (true, Some("label=keep"), 0),
+            (true, Some("until=24h"), 0),
+            (true, Some("dangling=true"), 0),
+            (false, Some("dangling=false"), 1),
+        ] {
+            let filters: Vec<String> = filter.iter().map(|f| f.to_string()).collect();
+            let pruned = prune_of(&state, all, &filters).await.unwrap();
+            assert_eq!(pruned.len(), taken, "all={all} {filter:?}");
+        }
+    }
+
+    /// A manifest list that lost its last name (a tag moved to another list)
+    /// is dangling, as an image with no name is.
+    #[tokio::test]
+    async fn a_list_with_no_name_is_dangling() {
+        use crate::api::podman::test_store;
+        for (all, filter, taken) in [
+            (false, None, "unnamed"),
+            (true, None, "both"),
+            (false, Some("dangling=true"), "unnamed"),
+            (true, Some("dangling=true"), "unnamed"),
+            (false, Some("dangling=false"), "named"),
+            (true, Some("dangling=false"), "named"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_store::state_in(dir.path()).await;
+            let mut ids = Vec::new();
+            for name in ["localhost/a", "localhost/b"] {
+                let id = state
+                    .image_service
+                    .manifest_create(
+                        name,
+                        &[],
+                        &Default::default(),
+                        &Default::default(),
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                ids.push(id);
+            }
+            // a's name goes to b: a has none
+            state
+                .image_service
+                .manifest_tag(&ids[1], "localhost/a")
+                .await
+                .unwrap();
+            let filters: Vec<String> = filter.iter().map(|f| f.to_string()).collect();
+            let mut pruned: Vec<String> = prune_of(&state, all, &filters)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|p| p.id)
+                .collect();
+            pruned.sort();
+            let mut want: Vec<String> = match taken {
+                "unnamed" => vec![ids[0].clone()],
+                "named" => vec![ids[1].clone()],
+                _ => ids.clone(),
+            };
+            want.sort();
+            assert_eq!(pruned, want, "all={all} {filter:?}");
+        }
+    }
+
     /// When the containers that use an image cannot be listed (one's
     /// configuration is not JSON: the query fails), `image rm` and the list
     /// fail: neither goes on as if no container used the image.
@@ -1085,6 +1172,50 @@ mod tests {
         assert!(e.to_string().contains("no such table"), "{e}");
         test_store::alter(&state, "ALTER TABLE gone RENAME TO image_tags");
         assert!(state.db.get_image("img-a").await.is_ok());
+    }
+
+    /// A prune reads only the ids of the images it keeps, not all of each:
+    /// a table of their names that cannot be read does not fail it.
+    #[tokio::test]
+    async fn a_prune_reads_only_the_ids_of_the_images_it_keeps() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        test_store::image(&state, "img-a").await;
+        test_store::alter(&state, "ALTER TABLE image_name_history RENAME TO gone");
+        let filters = ["until=1".to_string()];
+        assert!(prune_of(&state, true, &filters).await.unwrap().is_empty());
+        test_store::alter(&state, "ALTER TABLE gone RENAME TO image_name_history");
+        assert!(state.db.get_image("img-a").await.is_ok());
+    }
+
+    /// A prune that fails after it removed an image tells the removal: its
+    /// event is emitted.
+    #[tokio::test]
+    async fn a_prune_that_fails_after_removals_emits_their_events() {
+        use crate::api::podman::test_store;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_store::state_in(dir.path()).await;
+        for id in ["abc123", "abd456"] {
+            test_store::image(&state, id).await;
+        }
+        // (a first; its removal spoils the names of b)
+        test_store::alter(
+            &state,
+            "DELETE FROM image_tags;
+             UPDATE images SET created_at = '2026-02-01T00:00:00Z' WHERE id = 'abc123';
+             UPDATE images SET created_at = '2026-01-01T00:00:00Z' WHERE id = 'abd456';
+             CREATE TRIGGER spoil AFTER DELETE ON images BEGIN
+                 INSERT INTO image_digest_names (repository, digest, image_id)
+                     VALUES ('r', 'bad', 'abd456');
+             END",
+        );
+        assert!(prune_of(&state, false, &[]).await.is_err());
+        let (events, _) = state.podman.events.subscribe();
+        let removed: Vec<_> = events.iter().filter(|e| e.action == "remove").collect();
+        assert_eq!(removed.len(), 1, "{events:?}");
+        assert!(state.db.get_image("abc123").await.is_err());
+        assert!(state.db.get_image("abd456").await.is_ok());
     }
 
     #[test]

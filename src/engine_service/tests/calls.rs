@@ -557,6 +557,10 @@ async fn the_service_answers_a_frontend_over_a_socket() {
                 ("dangling", vec!["x".into()]),
                 ("dangling", vec!["true".into(), "false".into()]),
                 ("until", vec!["x".into()]),
+                ("dangling", vec![]),
+                ("until", vec![]),
+                ("label", vec![]),
+                ("label!", vec![]),
             ] {
                 let nonsense = Filter {
                     key: key.into(),

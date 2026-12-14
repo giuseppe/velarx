@@ -580,8 +580,8 @@ pub(crate) async fn prune_build_cache_of(state: &Arc<AppState>) -> ApiResult<u64
 }
 
 /// Remove the unused images that `filters` (`key=value`) select, as
-/// `ImageService::prune`, and the manifest lists when it takes images that
-/// are not dangling: the id and the size of each.
+/// `ImageService::prune`, and the manifest lists they select too: the id and
+/// the size of each.
 pub(crate) async fn prune_of(
     state: &Arc<AppState>,
     all: bool,
@@ -589,39 +589,28 @@ pub(crate) async fn prune_of(
 ) -> ApiResult<Vec<velarx_proto::workload::PrunedImage>> {
     use velarx_proto::workload::PrunedImage;
     // (the store's ids are not podman's)
-    let mut known = std::collections::HashMap::new();
-    for rec in state.image_service.list().await? {
-        let id = rec.id.clone();
-        let Some(v) = View::load(state, rec).await? else {
-            continue;
-        };
-        known.insert(id, v.id);
-    }
+    let mut known: std::collections::HashMap<_, _> = state
+        .image_service
+        .list()
+        .await?
+        .into_iter()
+        .map(|rec| (rec.id.clone(), image_id(&rec)))
+        .collect();
     // (the size of each is what its removal freed, not what the image
     // weighed: podman reports the whole image, the layers other images
     // share and the containers hold included)
     // (what the filters say that cannot be is the caller's: a bad request)
-    let removed = state
+    let mut removed = Vec::new();
+    let result = state
         .image_service
-        .prune(all, filters)
+        .prune_into(all, filters, &mut removed)
         .await
         .map_err(|e| match e {
             velarx_types::ImageError::Invalid(why) => ApiError::bad_request(why),
             e => e.into(),
-        })?;
-    let mut pruned = Vec::new();
-    // unused images include the manifest lists, as for libimage
-    if velarx_core::services::ImageService::prune_takes_named(all, filters)? {
-        for l in state.image_service.manifest_lists().await? {
-            let (id, _) = state.image_service.manifest_delete(&l.id).await?;
-            state
-                .podman
-                .events
-                .emit(Event::new(EventKind::Image, "remove", &id, ""));
-            pruned.push(PrunedImage { id, size: 0 });
-        }
-    }
-    for (id, freed) in removed {
+        });
+    // (the events of the removals before a failure are emitted too)
+    let pruned = removed.into_iter().map(|(id, freed)| {
         let pid = known
             .remove(&id)
             .unwrap_or_else(|| convert::strip_sha256(&id).to_string());
@@ -629,10 +618,11 @@ pub(crate) async fn prune_of(
             .podman
             .events
             .emit(Event::new(EventKind::Image, "remove", &pid, ""));
-        pruned.push(PrunedImage {
+        PrunedImage {
             id: pid,
             size: freed,
-        });
-    }
-    Ok(pruned)
+        }
+    });
+    let pruned = pruned.collect();
+    result.map(|()| pruned)
 }

@@ -117,7 +117,8 @@ left () {
 @test "an invalid filter is refused and nothing is removed" {
     mk localhost/a:1
     mk
-    for f in dangling=x dangling=true,false bogus bogus= label2=x; do
+    for f in dangling=x dangling=true,false bogus bogus= until=x until=-5 \
+        until=2024-02-31T00:00:00Z; do
         out=$(sc image prune -f -a --filter "$f" 2>&1)
         check "$f fails" 125 $?
         check_match "$f is named" "invalid filter" "$out"
@@ -127,6 +128,75 @@ left () {
     check "both values fail" 125 $?
     check_match "both values: the reason" "both values" "$out"
     check "both values removed nothing" "<none>:<none> localhost/a:1" "$(left)"
+    out=$(sc image prune -f -a --filter until=2020-01-01 --filter until=1s 2>&1)
+    check "until twice fails" 125 $?
+    check_match "until twice: the reason" "given twice" "$out"
+    check "until twice removed nothing" "<none>:<none> localhost/a:1" "$(left)"
+}
+
+# a known filter with no value is refused, not dropped (it would select all)
+@test "a filter of a prune with no value is refused through the engine" {
+    command -v varlinkctl > /dev/null || skip "varlinkctl is missing"
+    mk localhost/a:1
+    for key in dangling until; do
+        out=$(varlinkctl --json=short --more call "unix:$ESOCK" org.velarx.Engine.ImagePrune \
+            "{\"all\":true,\"filters\":[{\"key\":\"$key\",\"values\":[]}]}" 2>&1)
+        check "$key with no value fails" 1 $?
+        check_match "$key with no value: the reason" "no value" "$out"
+        check "$key with no value removed nothing" "localhost/a:1" "$(left)"
+    done
+}
+
+# the times of `until` are those of the other commands (podman's)
+@test "until takes a date and seconds with a fraction, as podman does" {
+    mk localhost/a:1
+    sc image prune -f -a --filter until=2020-01-01 > /dev/null
+    check "a date long ago" "localhost/a:1" "$(left)"
+    sc image prune -f -a --filter until=1.5 > /dev/null
+    check "seconds with a fraction" "localhost/a:1" "$(left)"
+    sc image prune -f -a --filter until= > /dev/null
+    check "empty: the epoch" "localhost/a:1" "$(left)"
+    sc image prune -f -a --filter "until=$(date -d '+1 day' +%F)" > /dev/null
+    check "a date to come" "" "$(left)"
+}
+
+# `system prune` refuses what its image prune would refuse before it removes
+# anything, and takes the same times
+@test "system prune takes the times of until and fails before it removes anything" {
+    mk
+    sc pod create --infra=false --name prunepod > /dev/null
+    for u in x -5; do
+        out=$(sc system prune -f --filter "until=$u" 2>&1)
+        check "until=$u fails" 125 $?
+        check "until=$u removed no pod" 0 "$(sc pod exists prunepod; echo $?)"
+        check "until=$u removed no image" "<none>:<none>" "$(left)"
+    done
+    out=$(sc system prune -f --filter until=1.5 --filter until=2.5 2>&1)
+    check "until twice fails" 125 $?
+    check "until twice removed no pod" 0 "$(sc pod exists prunepod; echo $?)"
+    for u in 2020-01-01 1700000000.5 ""; do
+        sc system prune -f --filter "until=$u" > /dev/null 2>&1
+        check "until=$u is taken" 0 $?
+        check "until=$u removed no image: it is newer" "<none>:<none>" "$(left)"
+    done
+    sc system prune -f --filter "until=$(date -d '+1 day' +%F)" > /dev/null
+    check "a date to come takes the pod" 1 "$(sc pod exists prunepod; echo $?)"
+    check "and the image" "" "$(left)"
+}
+
+# the removals of an image prune and of a system prune are the same events
+@test "image prune and system prune emit the events of the images they remove" {
+    local id
+    for how in "image prune" "system prune"; do
+        mk
+        id=$(sc image list -q | head -1)
+        sc $how -f > /dev/null
+        check "$how removed it" "" "$(left)"
+        out=$(sc events --stream=false --since 1m --filter type=image --filter event=remove \
+            --format '{{.ID}}' 2>&1)
+        check_match "$how: the event of the removal" "${id:0:12}" "$out"
+        sc image prune -a -f > /dev/null
+    done
 }
 
 # The image of the first RUN step of a build has no name and the image built
@@ -152,4 +222,52 @@ left () {
     sc image rm localhost/built:1 > /dev/null
     sc image prune -f > /dev/null
     check "the intermediate image went" "localhost/e2e-base:1" "$(left)"
+}
+
+# lists: a manifest list with no name (its name went to another list, which
+# has it: `localhost/named:1`).  Sets $unnamed to its ID.
+lists () {
+    unnamed=$(sc manifest create localhost/gone:1)
+    local named
+    named=$(sc manifest create localhost/named:1)
+    sc image tag "$named" localhost/gone:1 > /dev/null
+    sc image tag "$named" localhost/named:2 > /dev/null
+}
+# has ID...: the lists of these IDs that are there, as `y` or `n`
+has () { local i; for i in "$@"; do sc manifest exists "$i" > /dev/null 2>&1 && printf y || printf n; done; }
+
+@test "the default prune takes a manifest list with no name and keeps a named one" {
+    lists
+    sc image prune -f > /dev/null
+    check "the list with no name is gone, the named one stays" "ny" "$(has "$unnamed" localhost/named:1)"
+}
+
+@test "dangling=false takes a named manifest list and keeps one with no name" {
+    lists
+    sc image prune -f --filter dangling=false > /dev/null
+    check "the named list is gone, the other stays" "yn" "$(has "$unnamed" localhost/named:1)"
+}
+
+@test "dangling=true takes a manifest list with no name, with -a too" {
+    for all in "" -a; do
+        lists
+        sc image prune -f $all --filter dangling=true > /dev/null
+        check "dangling=true ${all:-without -a}" "ny" "$(has "$unnamed" localhost/named:1)"
+        sc image prune -f -a > /dev/null
+    done
+}
+
+@test "a manifest list has no labels: label does not take it, label! does" {
+    lists
+    sc image prune -f -a --filter label=k > /dev/null
+    check "label=k takes no list" "yy" "$(has "$unnamed" localhost/named:1)"
+    sc image prune -f --filter 'label!=k' > /dev/null
+    check "label!=k takes the list with no name" "ny" "$(has "$unnamed" localhost/named:1)"
+}
+
+@test "a manifest list that was given a name is kept" {
+    lists
+    sc image tag "$unnamed" localhost/again:1 > /dev/null
+    sc image prune -f > /dev/null
+    check "the list is kept" "yy" "$(has "$unnamed" localhost/named:1)"
 }
