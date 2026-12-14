@@ -277,8 +277,8 @@ pub fn pull_showing_progress(
     ask: &client::PullOptions<'_>,
     quiet: bool,
 ) -> client::ClientResult<()> {
-    // (bars on a terminal; elsewhere and with -q only the warnings)
-    let mut shown = if quiet || !progress::on_terminal() {
+    // (bars where they can be drawn; elsewhere and with -q only the warnings)
+    let mut shown = if quiet || !progress::draws_bars() {
         Renderer::silent()
     } else {
         Renderer::new()
@@ -682,10 +682,8 @@ pub(super) fn run_image_command(cmd: ImageCommands, inv: &Invocation<'_>) -> any
                     println!("  Files will be fetched when accessed and never otherwise");
                 }
             } else {
-                // bars on a terminal, lines elsewhere
-                let terminal = progress::on_terminal();
                 eprintln!("Trying to pull {image}...");
-                let done = stream_pull(&client, &image, &ask, &mut Renderer::on(terminal))?;
+                let done = stream_pull(&client, &image, &ask, &mut Renderer::new())?;
                 let (id, stats) = (done.id, done.stats);
                 print_pull_stats(stats);
                 println!("{id}");
