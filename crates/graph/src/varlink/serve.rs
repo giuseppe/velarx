@@ -140,7 +140,7 @@ impl Served {
     /// Serve the connection `stream` on this thread's set of tasks, for the
     /// tenant `tenant` when a connection that claimed it made this one.
     fn admit(&self, stream: UnixStream, tenant: Option<String>) -> std::io::Result<()> {
-        let uid = rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw();
+        let uid = velarx_sys::peer::cred(&stream)?.uid;
         stream.set_nonblocking(true)?;
         let stream =
             zlink::tokio::unix::Stream::try_from(tokio::net::UnixStream::from_std(stream)?)

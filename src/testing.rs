@@ -639,6 +639,32 @@ mod tests {
         );
     }
 
+    /// The pid of a peer outside the pid namespace is 0, which the pid of
+    /// rustix's credentials cannot be: they are read by `velarx_sys::peer`.
+    #[test]
+    fn peer_credentials_are_not_read_with_rustix() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let word = ["socket_", "peercred"].concat();
+        let mut found = Vec::new();
+        for p in workspace_packages(root) {
+            let mut files = Vec::new();
+            sources(&p.join("src"), &mut files);
+            for f in files {
+                let rel = f.strip_prefix(root).unwrap().to_string_lossy().to_string();
+                for (n, l) in std::fs::read_to_string(&f).unwrap().lines().enumerate() {
+                    if l.contains(&word) {
+                        found.push(format!("{rel}:{}: {}", n + 1, l.trim()));
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "read the credentials of a peer with velarx_sys::peer::cred:\n{}",
+            found.join("\n")
+        );
+    }
+
     #[test]
     fn the_code_has_no_migration_or_compatibility_with_older_versions() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -340,7 +340,7 @@ pub fn request(socket: &Path, request: &str) -> anyhow::Result<String> {
     use std::io::{Read, Write};
     let mut stream = std::os::unix::net::UnixStream::connect(socket)
         .map_err(|e| anyhow::anyhow!("the service does not answer on {}: {e}", socket.display()))?;
-    let uid = rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw();
+    let uid = velarx_sys::peer::cred(&stream)?.uid;
     if !velarx_base::ipc::trusted_uid(uid) {
         anyhow::bail!("{} is served by uid {uid}", socket.display());
     }

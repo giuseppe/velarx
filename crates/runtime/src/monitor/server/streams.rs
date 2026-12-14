@@ -59,8 +59,7 @@ impl Monitor {
             };
             let ours = rustix::process::getuid().as_raw();
             // (a peer the kernel does not name is refused too)
-            let trusted = net::sockopt::socket_peercred(&fd)
-                .is_ok_and(|c| c.uid.as_raw() == ours || c.uid.as_raw() == 0);
+            let trusted = velarx_sys::peer::cred(&fd).is_ok_and(|c| c.uid == ours || c.uid == 0);
             if !velarx_monitor_core::accepts_client(self.clients.len(), MAX_CLIENTS, trusted) {
                 continue;
             }

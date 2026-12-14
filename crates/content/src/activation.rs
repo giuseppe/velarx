@@ -316,6 +316,35 @@ impl Drop for Keep {
 pub enum Client {
     /// The process at the other end of the connections a service accepted
     Process(i32),
+    /// A process the pid namespace of the service does not see, by the
+    /// inode of its pidfd, which no other process has
+    Unseen(u64),
+    /// A process of that user of which nothing else is known: all of them
+    /// count together
+    User(u32),
+}
+
+impl Client {
+    /// The process at the other end of `stream`.
+    pub(crate) fn of(stream: &tokio::net::UnixStream) -> io::Result<Self> {
+        let cred = velarx_sys::peer::cred(stream)?;
+        if let Some(pid) = cred.pid {
+            return Ok(Self::Process(pid));
+        }
+        let inode = velarx_sys::pidfd::of_peer(stream)
+            .and_then(|pidfd| Ok(rustix::fs::fstat(pidfd)?.st_ino));
+        Ok(inode.map_or(Self::User(cred.uid), Self::Unseen))
+    }
+}
+
+impl std::fmt::Display for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Process(pid) => write!(f, "process {pid}"),
+            Self::Unseen(_) => write!(f, "a process outside the pid namespace"),
+            Self::User(uid) => write!(f, "user {uid}"),
+        }
+    }
 }
 
 /// Held while a connection is served (or something else keeps the service
@@ -334,6 +363,11 @@ impl Busy {
             activity: activity.clone(),
             client: None,
         }
+    }
+
+    /// Whose connection this is, when it is one.
+    pub(crate) fn client(&self) -> Option<Client> {
+        self.client
     }
 
     /// A connection of `client`, unless the service or that client has as
@@ -462,15 +496,20 @@ pub async fn serve_loop_refusing(
                 warn!("{what}: {e}");
                 return Ok(());
             }
-            let pid = rustix::net::sockopt::socket_peercred(&stream)
-                .map_or(0, |c| c.pid.as_raw_nonzero().get());
-            match Busy::for_client(&activity, Client::Process(pid)) {
+            let client = match Client::of(&stream) {
+                Ok(client) => client,
+                Err(e) => {
+                    warn!("{what}: the client of a connection is unknown: {e}");
+                    return Ok(());
+                }
+            };
+            match Busy::for_client(&activity, client) {
                 Ok(busy) => {
                     bound_queued_replies(&stream);
                     admit(stream, busy);
                 }
                 Err(reason) => {
-                    warn!("{what}: a connection of process {pid} refused: {reason}");
+                    warn!("{what}: a connection of {client} refused: {reason}");
                     refusal(stream, reason);
                 }
             }
@@ -1395,6 +1434,115 @@ mod tests {
                 assert_eq!(activity.active(), PER_CLIENT);
             })
             .await;
+    }
+
+    /// A service in a pid namespace of its own serves a client outside it,
+    /// whose pid the kernel gives as 0, and counts each such process on its
+    /// own.
+    #[test]
+    fn a_client_outside_the_pid_namespace_is_served_and_counted_alone() {
+        use std::io::{BufRead, Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::process::{Command, Stdio};
+        const SERVE: &str = "VELARX_TEST_PEER_SERVE";
+        const CALL: &str = "VELARX_TEST_PEER_CALL";
+        const NAME: &str =
+            "activation::tests::a_client_outside_the_pid_namespace_is_served_and_counted_alone";
+        const READY: &str = "the service is ready";
+        // (a connection that is served is told `y`)
+        let call = |socket: &std::path::Path| {
+            let mut stream = UnixStream::connect(socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            let mut first = [0u8; 1];
+            stream.read_exact(&mut first).unwrap();
+            assert_eq!(&first, b"y");
+            stream
+        };
+        if let Some(socket) = std::env::var_os(CALL) {
+            call(std::path::Path::new(&socket));
+            return;
+        }
+        if let Some(socket) = std::env::var_os(SERVE) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            tokio::task::LocalSet::new().block_on(&runtime, async move {
+                let listener = tokio::net::UnixListener::bind(socket).unwrap();
+                let activity = Activity::new(Limits {
+                    per_client: 1,
+                    ..Limits::default()
+                });
+                println!("{READY}");
+                serve_loop(
+                    listener,
+                    None,
+                    |_| true,
+                    activity,
+                    "test",
+                    |mut stream, busy| {
+                        tokio::task::spawn_local(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            stream.write_all(b"y").await.unwrap();
+                            let _ = stream.read_to_end(&mut Vec::new()).await;
+                            drop(busy);
+                        });
+                    },
+                )
+                .await;
+            });
+            return;
+        }
+        let in_namespace = ["-Urpf", "--kill-child"];
+        if !Command::new("unshare")
+            .args(in_namespace)
+            .arg("true")
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            eprintln!("skipped: no user and pid namespace of its own");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s.sock");
+        let exe = std::env::current_exe().unwrap();
+        let args = [NAME, "--exact", "--nocapture"];
+        let mut service = Command::new("unshare")
+            .args(in_namespace)
+            .arg(&exe)
+            .args(args)
+            .env(SERVE, &socket)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = std::io::BufReader::new(service.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap().contains(READY));
+        assert!(ready, "the service did not start");
+
+        let held = call(&socket);
+        let mut over = UnixStream::connect(&socket).unwrap();
+        over.set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        over.write_all(b"{\"method\":\"org.example.Test.Ping\"}\0")
+            .unwrap();
+        let mut refusal = Vec::new();
+        over.read_to_end(&mut refusal).unwrap();
+        let refusal = String::from_utf8_lossy(&refusal);
+        assert!(refusal.contains("of this process"), "{refusal}");
+        let other = Command::new(&exe)
+            .args(args)
+            .env(CALL, &socket)
+            .output()
+            .unwrap();
+        assert!(other.status.success(), "{other:?}");
+
+        drop(held);
+        service.kill().unwrap();
+        service.wait().unwrap();
     }
 
     /// The limit of connections counts the connections only: the call

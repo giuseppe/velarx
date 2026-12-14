@@ -25,6 +25,7 @@ pub mod mount;
 pub mod namespace;
 pub mod ns;
 pub mod packet;
+pub mod peer;
 pub mod pidfd;
 pub mod pipe;
 pub mod probe;
