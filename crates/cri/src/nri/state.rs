@@ -101,7 +101,9 @@ impl Nri {
     pub async fn seed<E: Engine>(&self, engine: &E) -> Result<(), crate::engine::EngineError> {
         let mut state = Vec::new();
         for p in engine.pod_list().await? {
-            if meta::is_kind(&p.spec.labels, "sandbox") && !p.status.is_running() {
+            if meta::is_kind(&p.spec.labels, "sandbox")
+                && !crate::service::convert::sandbox_ready(&p)
+            {
                 state.push((true, p.id));
             }
         }

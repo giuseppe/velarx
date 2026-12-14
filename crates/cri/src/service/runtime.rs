@@ -420,7 +420,7 @@ impl<E: Engine> Cri<E> {
                 (f.id.is_empty() || p.id.starts_with(&f.id))
                     && f.state
                         .as_ref()
-                        .is_none_or(|s| sandbox_state(p.status.is_running()) as i32 == s.state)
+                        .is_none_or(|s| sandbox_state(sandbox_ready(&p)) as i32 == s.state)
                     && meta::matches_selector(&user, &f.label_selector)
             });
             if keep {
@@ -914,7 +914,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
         }
         let (pod, sm) = self.sandbox_meta(&r.pod_sandbox_id).await?;
         // (a sandbox that was stopped is never used again)
-        if !pod.status.is_running() {
+        if !sandbox_ready(&pod) {
             return Err(Status::failed_precondition(format!(
                 "the sandbox {} is not ready",
                 pod.id
@@ -1590,7 +1590,7 @@ impl<E: Engine> runtime_service_server::RuntimeService for Cri<E> {
             return Err(Status::invalid_argument("no container to checkpoint"));
         }
         let (pod, sm) = self.sandbox_meta(&r.pod_sandbox_id).await?;
-        if !pod.status.is_running() {
+        if !sandbox_ready(&pod) {
             return Err(Status::failed_precondition(format!(
                 "the sandbox {} is not ready",
                 pod.id

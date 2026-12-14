@@ -7,7 +7,7 @@ use velarx_proto::engine::{CniStatus, RuntimeInfo, StorageUsage, UpdateSpec};
 use velarx_proto::request::CreateContainerRequest;
 use velarx_proto::workload::{
     ContainerMetrics, ContainerMount, ContainerRecord, ImageRecord, MetricDescriptor, MetricSample,
-    MountKind, PodMetrics, PodRecord, PodStatus, Resources, RunState, StatsRecord,
+    MountKind, PodMember, PodMetrics, PodRecord, PodStatus, Resources, RunState, StatsRecord,
 };
 
 /// An error the engine answers, for the calls that are made to fail.
@@ -166,6 +166,16 @@ impl Mock {
     }
 }
 
+/// The infra container of the pod `pod`, as its record lists it.
+fn infra_member(pod: &str, state: RunState) -> PodMember {
+    PodMember {
+        id: format!("{pod}-infra"),
+        name: format!("{pod}-infra"),
+        state,
+        ..Default::default()
+    }
+}
+
 /// As the engine's store resolves a name (podman's rule): a name, else a
 /// digest (all of it or the start of its hex) of one artifact; two names of
 /// one manifest are two artifacts, and the digest is refused.
@@ -262,6 +272,9 @@ impl Engine for Mock {
         let done = match s.pods.iter_mut().find(|p| p.id == id) {
             Some(p) => {
                 p.status = PodStatus::Running;
+                if !p.infra_id.is_empty() {
+                    p.members = vec![infra_member(id, RunState::Running)];
+                }
                 Ok(())
             }
             None => nf("pod", id),
@@ -276,6 +289,9 @@ impl Engine for Mock {
         match s.pods.iter_mut().find(|p| p.id == id) {
             Some(p) => {
                 p.status = PodStatus::Exited;
+                if !p.infra_id.is_empty() {
+                    p.members = vec![infra_member(id, RunState::Exited)];
+                }
                 Ok(())
             }
             None => nf("pod", id),
