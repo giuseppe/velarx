@@ -53,14 +53,17 @@ use velarx_proto::connect::{self, Conn, Dial};
 use velarx_proto::peers::{PeersError, PeersProxy, INTERFACE, MIN_PEERS, PROTO};
 
 /// The pods of one answer of a list.
-const PAGE: usize = 500;
+pub(crate) const PAGE: usize = 500;
+/// Where a pod finds its service account: the token, the authorities of the
+/// cluster and its namespace.
+const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 /// The most bytes of one answer of a list.
-const MAX_PAGE: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PAGE: usize = 64 * 1024 * 1024;
 /// The most bytes of one event of a watch (an object is at most what etcd
 /// stores of it).
 pub(crate) const MAX_EVENT: usize = 4 * 1024 * 1024;
 /// How long one request of a list may take, answer included.
-const LIST_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const LIST_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long the API server keeps a watch at least, in seconds, and how much
 /// longer by the node (so that the nodes do not come back together).
 pub(crate) const WATCH_SECS: u64 = 300;
@@ -324,6 +327,31 @@ impl Cluster {
             token_file: Some(dir.join("token")),
             namespace,
         })
+    }
+
+    /// The cluster of `kubeconfig`, or else of the pod this process runs in.
+    /// A command that asks for pods finds them in `namespace` (default: the
+    /// namespace of this pod; with a kubeconfig, `default`).
+    pub fn of(kubeconfig: Option<&Path>, namespace: Option<&str>) -> Result<Self, String> {
+        match kubeconfig {
+            Some(k) => Self::of_kubeconfig(&k.to_string_lossy(), namespace),
+            None => Self::of_pod(
+                Path::new(SERVICE_ACCOUNT),
+                &std::env::var("KUBERNETES_SERVICE_HOST").unwrap_or_default(),
+                &std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_default(),
+                namespace,
+            ),
+        }
+    }
+
+    /// What stays readable of the service account of a pod: the directory
+    /// of its token, which the kubelet replaces.
+    pub fn service_account(&self) -> Vec<PathBuf> {
+        self.token_file
+            .iter()
+            .filter_map(|t| t.parent())
+            .map(Path::to_path_buf)
+            .collect()
     }
 
     pub(crate) fn token(&self) -> Result<Option<String>, String> {
