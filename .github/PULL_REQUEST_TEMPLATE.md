@@ -24,4 +24,4 @@ root-only file, a kernel feature your machine lacks).
 Every commit has a `Signed-off-by: Name <email>` line (`git commit -s`,
 the Developer Certificate of Origin; `make check-dco BASE=origin/main`).
 CI refuses a pull request with an unsigned commit.  See
-[CONTRIBUTING.md](https://github.com/giuseppe/velarx/blob/main/CONTRIBUTING.md).
+[CONTRIBUTING.md](https://github.com/velarx-project/velarx/blob/main/CONTRIBUTING.md).

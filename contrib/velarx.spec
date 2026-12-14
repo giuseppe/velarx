@@ -40,7 +40,7 @@ Summary:        A container engine for Linux that runs OCI images
 # licenses of the crates of THIRD-PARTY-LICENSES (a permissive option picked
 # for each: MIT, BSD-3-Clause, Zlib, ...).
 License:        Apache-2.0 AND BSD-3-Clause AND BSL-1.0 AND MIT AND Unicode-3.0 AND Zlib
-URL:            https://github.com/giuseppe/velarx
+URL:            https://github.com/velarx-project/velarx
 # The tarball of the release, made with `make dist` on the signed tag and
 # attached to it with its SHA256SUMS; the download location is not decided
 # yet, so the file name only.
