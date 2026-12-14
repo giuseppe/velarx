@@ -234,9 +234,27 @@ pub struct Layer {
     bytes: Bytes,
     /// The image file that is mapped, when it is one: the content of the
     /// files the image holds is read from it (`read_held`).
-    file: Option<std::fs::File>,
+    file: Option<Mapped>,
     root: u64,
     inos: u64,
+}
+
+/// The image file a layer is mapped from.
+enum Mapped {
+    /// One that is served, or that who gave it lets go
+    Handed(std::fs::File),
+    /// One that is only read here: let go with the layer, for a forked
+    /// copy of its descriptor too
+    Read(velarx_sys::flock::Held),
+}
+
+impl Mapped {
+    fn file(&self) -> &std::fs::File {
+        match self {
+            Self::Handed(file) => file,
+            Self::Read(held) => held.file(),
+        }
+    }
 }
 
 /// The bits of an offset of a listing that count the entries of a block
@@ -269,7 +287,7 @@ impl Layer {
             )
         })?;
         Ok(Self {
-            file: Some(file),
+            file: Some(Mapped::Handed(file)),
             ..layer
         })
     }
@@ -288,7 +306,24 @@ impl Layer {
             )
         })?;
         Ok(Self {
-            file: Some(file),
+            file: Some(Mapped::Handed(file)),
+            ..layer
+        })
+    }
+
+    /// The image `file`, as `of_checked_file` maps it, for a layer that is
+    /// only read here: the file is let go when the layer is dropped, and
+    /// when it is no image.
+    pub fn of_read_file(file: velarx_sys::flock::Held, path: &Path) -> io::Result<Self> {
+        let map = velarx_sys::mmap::map_file(file.file())?;
+        let layer = Self::open(Box::new(map)).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the EROFS image {}: {e}", path.display()),
+            )
+        })?;
+        Ok(Self {
+            file: Some(Mapped::Read(file)),
             ..layer
         })
     }
@@ -409,7 +444,7 @@ impl Layer {
     /// that is not where its inode says it is.
     pub fn read_held(&self, nid: u64, offset: u64, len: usize) -> Option<io::Result<Vec<u8>>> {
         let part = read::clip(self.held(nid)?, offset, len);
-        Some(match &self.file {
+        Some(match self.file.as_ref().map(Mapped::file) {
             Some(file) => {
                 use std::os::unix::fs::FileExt;
                 let mut buf = vec![0; part.len];
@@ -430,7 +465,7 @@ impl Layer {
             use std::os::unix::fs::FileExt;
             let flags = rustix::fs::MemfdFlags::CLOEXEC;
             let copy = std::fs::File::from(rustix::fs::memfd_create("velarx-held", flags)?);
-            match &self.file {
+            match self.file.as_ref().map(Mapped::file) {
                 Some(file) => {
                     let (at, len) = (held.off as u64, held.len as u64);
                     velarx_storage::copy_region(file, at, &copy, 0, len, || Ok(()))?

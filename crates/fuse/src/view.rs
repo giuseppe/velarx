@@ -83,14 +83,23 @@ impl ImageView {
         }
     }
 
-    /// The images of the layers, open (the lowest first), mapped.
+    /// The images of the layers, open (the lowest first), mapped.  They are
+    /// the view's alone, which only reads them: they are let go, for a
+    /// forked copy of their descriptors too, when the view is dropped, and
+    /// all of them when one is no image.
     pub fn from_files(files: Vec<std::fs::File>) -> std::io::Result<Self> {
         let verity = files
             .first()
             .is_some_and(|f| velarx_storage::canonical_algorithm(f).is_some());
+        // (each is held before the first is mapped: those after one that
+        // fails are let go as those before it)
+        let files: Vec<_> = files
+            .into_iter()
+            .map(velarx_sys::flock::Held::new)
+            .collect();
         let layers = files
             .into_iter()
-            .map(|f| Layer::of_checked_file(f, std::path::Path::new("a layer of the image")))
+            .map(|f| Layer::of_read_file(f, std::path::Path::new("a layer of the image")))
             .collect::<std::io::Result<Vec<_>>>()?;
         Ok(Self {
             verity,
@@ -380,6 +389,57 @@ mod tests {
                 .map(|l| Layer::open(Box::new(layer_image(l).unwrap().image)).unwrap())
                 .collect(),
         )
+    }
+
+    /// The images of a view that was dropped are unused at once, though a
+    /// process forked while it read them still has a copy of their
+    /// descriptors; so are all the files of a view that was not made, one
+    /// of them being no image: those before it, itself and those after.
+    #[test]
+    fn the_images_of_a_view_are_unused_after_it_while_a_forked_process_has_their_descriptors() {
+        use crate::composefs::{lock_unused_layer_image, open_layer_image, LayerUse};
+        let d = tempfile::tempdir().unwrap();
+        let written = |name: &str, content: &[u8]| {
+            let image = d.path().join(name);
+            std::fs::write(&image, content).unwrap();
+            image
+        };
+        let image = |name: &str, byte| {
+            let layer = [entry("usr", TocEntryType::Dir), file("usr/x", byte, 5)];
+            written(name, &layer_image(&layer).unwrap().image)
+        };
+        let opened = |images: &[std::path::PathBuf]| -> Vec<_> {
+            images
+                .iter()
+                .map(|i| open_layer_image(i).unwrap())
+                .collect()
+        };
+        let unused = |images: &[std::path::PathBuf]| -> Vec<_> {
+            let unused = |image| {
+                matches!(
+                    lock_unused_layer_image(image).unwrap(),
+                    LayerUse::Unused(Some(_))
+                )
+            };
+            images.iter().map(|i| unused(i)).collect()
+        };
+        let read = [image("lower", 1), image("upper", 2)];
+        let view = ImageView::from_files(opened(&read)).unwrap();
+        assert!(view.resolve("usr/x").is_some());
+        let refused = [
+            image("before", 3),
+            written("none", b"no image"),
+            image("after", 4),
+        ];
+        let files = opened(&refused);
+        let (made, after_read, after_refused) = crate::composefs::tests::while_forked(move || {
+            drop(view);
+            let made = ImageView::from_files(files).is_ok();
+            (made, unused(&read), unused(&refused))
+        });
+        assert!(!made);
+        assert_eq!(after_read, [true, true]);
+        assert_eq!(after_refused, [true, true, true]);
     }
 
     /// Everything below the root: path, kind, mode, owners, size, digest,

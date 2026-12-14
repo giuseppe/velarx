@@ -1457,7 +1457,9 @@ pub trait LayerStore: Send + Sync + 'static {
     /// The EROFS images of the layers of the image `image_id`, one for each
     /// of `layers` in the order given, open read-only: what the engine reads
     /// the root file system of the image from ([`LayerStore::image_view`]).
-    /// A layer that has none is `Missing` with its remedy.
+    /// A layer that has none is `Missing` with its remedy.  Each is opened
+    /// for this call alone: the view lets go the lock of each when it is
+    /// done, also for what else has a copy of the descriptor.
     fn image_files(
         &self,
         image_id: &str,
