@@ -17,7 +17,7 @@ publish = false
 license = "Apache-2.0"
 edition = "2021"
 authors = ["The Velarx Authors"]
-repository = "https://github.com/giuseppe/velarx"
+repository = "https://github.com/velarx-project/velarx"
 rust-version = "1.99"
 
 [package.metadata]

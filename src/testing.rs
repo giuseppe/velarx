@@ -1099,8 +1099,9 @@ mod tests {
         assert!(n > 20, "{n} Documentation= lines");
     }
 
-    /// The tracked files link no project page that is not the project's (a
-    /// GitHub account of that name belongs to someone else), and no workflow
+    /// The tracked files link no project page that is not the project's (the
+    /// GitHub account `velarx` belongs to someone else, the project's is the
+    /// organization `velarx-project`), and no workflow
     /// calls the API of the repository: the fuzz workflow opens no issue (a
     /// crashing input is kept as an artifact only).
     #[test]
@@ -1115,7 +1116,7 @@ mod tests {
             return;
         }
         // written in pieces: this file is scanned too
-        let forbidden = [["github.com/", "velarx"].concat()];
+        let taken = ["github.com/", "velarx"].concat();
         let mut bad = Vec::new();
         for f in String::from_utf8_lossy(&out.stdout).split('\0') {
             if f.is_empty() || f.starts_with("vendor/") || f.starts_with("fuzz/corpus/") {
@@ -1124,10 +1125,12 @@ mod tests {
             let Ok(text) = std::fs::read_to_string(root.join(f)) else {
                 continue;
             };
-            for w in &forbidden {
-                if text.contains(w.as_str()) {
-                    bad.push(format!("{f}: {w}"));
-                }
+            // the only link that may start like that is to the organization
+            if text
+                .match_indices(&taken)
+                .any(|(i, w)| !text[i + w.len()..].starts_with("-project/"))
+            {
+                bad.push(format!("{f}: {taken}"));
             }
             if f.starts_with(".github/workflows/") && text.contains(concat!("api/v1", "/repos")) {
                 bad.push(format!(
