@@ -452,9 +452,9 @@ mod tests {
         use velarx_types::DbError;
         let status = |e: ApiError| e.status.as_u16();
         assert_eq!(status(DbError::NotFound("container c".into()).into()), 404);
-        let no_rows = tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows);
+        let no_rows = velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows);
         assert_eq!(status(DbError::Sqlite(no_rows).into()), 404);
-        let other = || DbError::Sqlite(tokio_rusqlite::Error::Other("a file not found".into()));
+        let other = || DbError::Sqlite(velarx_types::SqlError::Other("a file not found".into()));
         assert_eq!(status(other().into()), 500);
         assert_eq!(status(ContainerError::Database(other()).into()), 500);
         let gone = || DbError::NotFound("container c".into());

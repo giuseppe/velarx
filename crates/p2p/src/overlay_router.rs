@@ -679,8 +679,8 @@ mod tests {
     /// adds up to the routes.
     #[tokio::test]
     async fn the_routes_are_the_same_on_every_node_in_any_order() {
-        use rand::seq::SliceRandom;
-        use rand::{Rng, SeedableRng};
+        use rand::seq::IndexedRandom;
+        use rand::{RngExt, SeedableRng};
         let seed: u64 = rand::random();
         let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
         // a /16 of 256 subnets and 4 attempts each: collisions are many
@@ -697,10 +697,10 @@ mod tests {
             let mut lines: Vec<Vec<Event>> = peers
                 .iter()
                 .map(|p| {
-                    let mut line: Vec<Event> = (0..rng.gen_range(1..4))
-                        .map(|_| Event::Claim(*p, rng.gen_range(0..4)))
+                    let mut line: Vec<Event> = (0..rng.random_range(1..4))
+                        .map(|_| Event::Claim(*p, rng.random_range(0..4)))
                         .collect();
-                    if rng.gen_bool(0.2) {
+                    if rng.random_bool(0.2) {
                         line.push(Event::Gone(*p));
                     }
                     line

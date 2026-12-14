@@ -6,7 +6,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use velarx_nri_core::fuzzing::{apply_checked, merge};
 use velarx_nri_core::policy::{check, kept};
 use velarx_nri_core::*;
@@ -183,59 +183,59 @@ fn two_plugins_conflict_exactly_when_both_set_one_key() {
 fn disjoint(p: usize, g: &mut rand::rngs::StdRng) -> Adjustment {
     let name = |what: &str, n: u32| format!("{what}{p}-{n}");
     let mut a = Adjustment::default();
-    for n in 0..g.gen_range(0..3) {
+    for n in 0..g.random_range(0..3) {
         a.annotations.push(set(&name("a", n), "1"));
     }
-    for n in 0..g.gen_range(0..3) {
-        a.env.push(if g.gen() {
+    for n in 0..g.random_range(0..3) {
+        a.env.push(if g.random() {
             set(&name("E", n), "1")
         } else {
             gone(&name("E", n))
         });
     }
-    for n in 0..g.gen_range(0..3) {
+    for n in 0..g.random_range(0..3) {
         a.mounts.push(Edit::Set(mount(&format!("/m{p}/{n}"))));
     }
-    for n in 0..g.gen_range(0..2) {
+    for n in 0..g.random_range(0..2) {
         a.devices
             .push(Edit::Set(dev(&format!("/dev/d{p}{n}"), "c")));
     }
-    for n in 0..g.gen_range(0..2) {
+    for n in 0..g.random_range(0..2) {
         a.sysctl.push(set(&name("s", n), "1"));
     }
-    if g.gen() {
+    if g.random() {
         a.rlimits.push(Rlimit {
             kind: ["core", "nofile"][p].into(),
             hard: 1,
             soft: 1,
         });
     }
-    if g.gen() {
+    if g.random() {
         a.cdi_devices.push(format!("v/c=d{p}"));
     }
-    if g.gen() {
+    if g.random() {
         a.resources.unified.insert(format!("cpu.f{p}"), "1".into());
     }
-    if g.gen() {
+    if g.random() {
         a.resources.hugepage_limits.push(Hugepage {
             page_size: ["2MB", "1GB"][p].into(),
             limit: 1,
         });
     }
-    if g.gen() {
+    if g.random() {
         if p == 0 {
             a.resources.memory.limit = Some(1);
         } else {
             a.resources.cpu.shares = Some(1);
         }
     }
-    if g.gen() {
+    if g.random() {
         a.net_devices.push(Edit::Set(NetDevice {
             host: format!("eth{p}"),
             name: "n".into(),
         }));
     }
-    if g.gen() {
+    if g.random() {
         a.namespaces.push(gone(["pid", "network"][p]));
     }
     a
@@ -296,8 +296,8 @@ fn the_hooks_of_two_plugins_are_in_the_order_of_the_plugins() {
 fn random_bytes(seed: u64, n: usize, max: usize) -> impl Iterator<Item = Vec<u8>> {
     let mut g = rand::rngs::StdRng::seed_from_u64(seed);
     (0..n).map(move |_| {
-        let len = g.gen_range(0..max);
-        (0..len).map(|_| g.gen()).collect()
+        let len = g.random_range(0..max);
+        (0..len).map(|_| g.random()).collect()
     })
 }
 
@@ -394,9 +394,9 @@ fn a_path_with_a_dot_or_dot_dot_component_is_never_where_a_plugin_may_put_someth
     let pol = Policy::default();
     let mut dotted = 0;
     for _ in 0..20_000 {
-        let n = g.gen_range(1..6);
+        let n = g.random_range(1..6);
         let path: String = (0..n)
-            .map(|_| format!("/{}", NAMES[g.gen_range(0..NAMES.len())]))
+            .map(|_| format!("/{}", NAMES[g.random_range(0..NAMES.len())]))
             .collect();
         let dots = path.split('/').any(|c| c == "." || c == "..");
         dotted += usize::from(dots);

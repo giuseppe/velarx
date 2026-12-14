@@ -327,7 +327,7 @@ fn a_server_that_cannot_start_is_a_start_error_with_the_reason() {
             let (e, id) = pulled().await;
             let a = Ask::new(&e, &id).await;
             let missing = e._tmp.path().join("no-such-program");
-            let ends_at_once = PathBuf::from("/bin/true");
+            let ends_at_once = velarx_base::testing::true_program();
             // (a server that ends at once is seen as the end of its stream or
             // as a request nobody reads)
             for (program, reason) in [(missing, "cannot run"), (ends_at_once, "the server")] {

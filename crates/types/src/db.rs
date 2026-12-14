@@ -1,14 +1,84 @@
 // SPDX-License-Identifier: Apache-2.0
 use thiserror::Error;
 
+/// The error of a function run on the connection of a store: what SQLite
+/// said, or what the function refused for a reason of its own.
+#[cfg(feature = "sqlite")]
+#[derive(Debug)]
+pub enum SqlError {
+    /// The connection was closed and takes no more calls.
+    ConnectionClosed,
+    /// SQLite could not close the connection.
+    Close(rusqlite::Error),
+    Rusqlite(rusqlite::Error),
+    Other(Box<dyn std::error::Error + Send + Sync + 'static>),
+}
+
+#[cfg(feature = "sqlite")]
+pub type SqlResult<T> = Result<T, SqlError>;
+
+#[cfg(feature = "sqlite")]
+impl std::fmt::Display for SqlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectionClosed => write!(f, "ConnectionClosed"),
+            Self::Close(e) => write!(f, "Close(\"{e}\")"),
+            Self::Rusqlite(e) => write!(f, "Rusqlite(\"{e}\")"),
+            Self::Other(e) => write!(f, "Other(\"{e}\")"),
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl std::error::Error for SqlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ConnectionClosed => None,
+            Self::Close(e) | Self::Rusqlite(e) => Some(e),
+            Self::Other(e) => Some(&**e),
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl From<rusqlite::Error> for SqlError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Rusqlite(e)
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl From<tokio_rusqlite::Error<SqlError>> for SqlError {
+    fn from(e: tokio_rusqlite::Error<SqlError>) -> Self {
+        match e {
+            tokio_rusqlite::Error::ConnectionClosed => Self::ConnectionClosed,
+            tokio_rusqlite::Error::Close((_, e)) => Self::Close(e),
+            tokio_rusqlite::Error::Error(e) => e,
+            e => Self::Other(e.to_string().into()),
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl From<tokio_rusqlite::Error> for SqlError {
+    fn from(e: tokio_rusqlite::Error) -> Self {
+        match e {
+            tokio_rusqlite::Error::ConnectionClosed => Self::ConnectionClosed,
+            tokio_rusqlite::Error::Close((_, e)) => Self::Close(e),
+            tokio_rusqlite::Error::Error(e) => Self::Rusqlite(e),
+            e => Self::Other(e.to_string().into()),
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum DbError {
     /// Said with the words of SQLite or of the check that refused the
-    /// database (not tokio_rusqlite's `Rusqlite("...")`), and with no source:
+    /// database (not the `Rusqlite("...")` of [`SqlError`]), and with no source:
     /// the text already has it, and a chain would say it again.
     #[cfg(feature = "sqlite")]
     #[error("database error: {}", inner(.0))]
-    Sqlite(tokio_rusqlite::Error),
+    Sqlite(SqlError),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("already exists: {0}")]
@@ -26,9 +96,7 @@ impl DbError {
         match self {
             Self::NotFound(_) => true,
             #[cfg(feature = "sqlite")]
-            Self::Sqlite(tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows)) => {
-                true
-            }
+            Self::Sqlite(SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows)) => true,
             _ => false,
         }
     }
@@ -41,10 +109,10 @@ impl DbError {
     /// read, here and nowhere else.
     pub fn is_other_build(&self) -> bool {
         #[cfg(feature = "sqlite")]
-        if let Self::Sqlite(tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(
-            _,
-            Some(message),
-        ))) = self
+        if let Self::Sqlite(SqlError::Rusqlite(
+            rusqlite::Error::SqliteFailure(_, Some(message))
+            | rusqlite::Error::SqlInputError { msg: message, .. },
+        )) = self
         {
             // (an INSERT or UPDATE says it as "table t has no column named c")
             return message.starts_with("no such column")
@@ -56,22 +124,43 @@ impl DbError {
 }
 
 #[cfg(feature = "sqlite")]
-impl From<tokio_rusqlite::Error> for DbError {
-    fn from(e: tokio_rusqlite::Error) -> Self {
+impl From<SqlError> for DbError {
+    fn from(e: SqlError) -> Self {
         Self::Sqlite(e)
     }
 }
 
 #[cfg(feature = "sqlite")]
-fn inner(e: &tokio_rusqlite::Error) -> String {
+impl From<rusqlite::Error> for DbError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e.into())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl From<tokio_rusqlite::Error<SqlError>> for DbError {
+    fn from(e: tokio_rusqlite::Error<SqlError>) -> Self {
+        Self::Sqlite(e.into())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+impl From<tokio_rusqlite::Error> for DbError {
+    fn from(e: tokio_rusqlite::Error) -> Self {
+        Self::Sqlite(e.into())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn inner(e: &SqlError) -> String {
     match e {
-        tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(f, _))
+        SqlError::Rusqlite(rusqlite::Error::SqliteFailure(f, _))
             if f.code == rusqlite::ErrorCode::DatabaseBusy =>
         {
             "the store is locked by another command that did not finish its change in time".into()
         }
-        tokio_rusqlite::Error::Rusqlite(e) => e.to_string(),
-        tokio_rusqlite::Error::Other(e) => e.to_string(),
+        SqlError::Rusqlite(e) => e.to_string(),
+        SqlError::Other(e) => e.to_string(),
         e => e.to_string(),
     }
 }
@@ -90,7 +179,7 @@ mod tests {
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
             Some("database is locked".into()),
         );
-        let text = DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(busy)).to_string();
+        let text = DbError::Sqlite(SqlError::Rusqlite(busy)).to_string();
         assert!(!text.contains("database is locked"), "{text}");
         assert!(text.contains("locked by another command"), "{text}");
     }
@@ -101,11 +190,7 @@ mod tests {
     fn a_missing_column_or_table_is_another_build() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
         db.execute("CREATE TABLE t (a INTEGER)", []).unwrap();
-        let err = |sql: &str| {
-            DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(
-                db.execute(sql, []).unwrap_err(),
-            ))
-        };
+        let err = |sql: &str| DbError::Sqlite(SqlError::Rusqlite(db.execute(sql, []).unwrap_err()));
         assert!(err("SELECT b FROM t").is_other_build());
         assert!(err("SELECT a FROM u").is_other_build());
         assert!(err("INSERT INTO t (zz) VALUES (1)").is_other_build());
@@ -115,6 +200,6 @@ mod tests {
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
             Some("database is locked".into()),
         );
-        assert!(!DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(busy)).is_other_build());
+        assert!(!DbError::Sqlite(SqlError::Rusqlite(busy)).is_other_build());
     }
 }

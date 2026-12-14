@@ -39,8 +39,8 @@ fn uri_path(path: &Path) -> String {
 /// an error that is said again inside another one.
 fn bare(e: &DbError) -> String {
     match e {
-        DbError::Sqlite(tokio_rusqlite::Error::Other(m)) => m.to_string(),
-        DbError::Sqlite(tokio_rusqlite::Error::Rusqlite(r)) => r.to_string(),
+        DbError::Sqlite(velarx_types::SqlError::Other(m)) => m.to_string(),
+        DbError::Sqlite(velarx_types::SqlError::Rusqlite(r)) => r.to_string(),
         DbError::NotFound(m) => m.clone(),
         e => e.to_string(),
     }
@@ -106,13 +106,10 @@ impl Database {
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let uri = format!("file:{}?immutable=1", uri_path(path));
-        let conn = Connection::open_with_flags(&uri, flags)
-            .await
-            .map_err(DbError::Sqlite)?;
+        let conn = Connection::open_with_flags(&uri, flags).await?;
         let version = conn
-            .call(|conn| Ok(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?))
-            .await
-            .map_err(DbError::Sqlite)?;
+            .call(|conn| conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)))
+            .await?;
         if version != SCHEMA_VERSION {
             return Err(other(format!(
                 "{}: the store has schema version {version}, this velarx uses \
@@ -469,8 +466,7 @@ impl Database {
                     quote(table),
                     quote(column)
                 ))?;
-                let names: Vec<String> =
-                    stmt.column_names().iter().map(|n| n.to_string()).collect();
+                let names: Vec<String> = stmt.column_names().map(str::to_string).collect();
                 let n = names.len();
                 let rows = stmt
                     .query_map([key], |row| {

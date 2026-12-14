@@ -265,15 +265,15 @@ fn pick_ip6(
     Ok(ip)
 }
 
-fn conflict(msg: String) -> tokio_rusqlite::Error {
-    tokio_rusqlite::Error::Other(Box::new(std::io::Error::new(
+fn conflict(msg: String) -> velarx_types::SqlError {
+    velarx_types::SqlError::Other(Box::new(std::io::Error::new(
         std::io::ErrorKind::AlreadyExists,
         msg,
     )))
 }
 
-fn map_err(e: tokio_rusqlite::Error) -> DbError {
-    if let tokio_rusqlite::Error::Other(ref inner) = e {
+fn map_err(e: velarx_types::SqlError) -> DbError {
+    if let velarx_types::SqlError::Other(ref inner) = e {
         if let Some(io) = inner.downcast_ref::<std::io::Error>() {
             if io.kind() == std::io::ErrorKind::AlreadyExists {
                 return DbError::AlreadyExists(io.to_string());
@@ -316,7 +316,7 @@ impl Database {
         let (container_id, network_id) = (container_id.to_string(), network_id.to_string());
         let remote = remote.map(String::from);
         let aliases = serde_json::to_string(aliases)
-            .map_err(|e| DbError::Sqlite(tokio_rusqlite::Error::Other(Box::new(e))))?;
+            .map_err(|e| DbError::Sqlite(velarx_types::SqlError::Other(Box::new(e))))?;
         self.conn
             .call(move |conn| {
                 let volatile = volatile::container(conn, &container_id);
@@ -331,7 +331,7 @@ impl Database {
                         )
                         .optional()?;
                     if there.is_none() {
-                        return Err(tokio_rusqlite::Error::Other(Box::new(
+                        return Err(velarx_types::SqlError::Other(Box::new(
                             std::io::Error::new(
                                 std::io::ErrorKind::NotFound,
                                 format!("network {network_id} was removed"),
@@ -633,7 +633,7 @@ impl Database {
 pub fn net_attachments_of_container(
     conn: &mut rusqlite::Connection,
     id: &str,
-) -> Result<Vec<AttachmentRow>, tokio_rusqlite::Error> {
+) -> Result<Vec<AttachmentRow>, velarx_types::SqlError> {
     let mut stmt = conn.prepare(&format!(
         "SELECT {ATTACHMENT_COLUMNS} FROM network_attachments WHERE container_id = ?1 ORDER BY idx"
     ))?;
@@ -647,7 +647,7 @@ pub fn net_attachments_of_container(
 pub fn net_container_spec(
     conn: &mut rusqlite::Connection,
     c: &str,
-) -> Result<Option<String>, tokio_rusqlite::Error> {
+) -> Result<Option<String>, velarx_types::SqlError> {
     Ok(conn
         .query_row(
             "SELECT spec FROM network_containers WHERE container_id = ?1",
@@ -662,7 +662,7 @@ pub fn netns_pool_put(
     conn: &mut rusqlite::Connection,
     slot: &str,
     c: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let n = tx.execute(
         "INSERT INTO netns_pool (slot, network_id, idx, ip)
@@ -685,7 +685,7 @@ pub fn netns_pool_put(
 pub fn netns_pool_remove(
     conn: &mut rusqlite::Connection,
     slot: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     conn.execute("DELETE FROM netns_pool WHERE slot = ?1", [slot])?;
     Ok(())
 }
@@ -694,7 +694,7 @@ pub fn netns_pool_remove(
 pub fn netns_pool_slots(
     conn: &mut rusqlite::Connection,
     n: Option<&str>,
-) -> Result<Vec<String>, tokio_rusqlite::Error> {
+) -> Result<Vec<String>, velarx_types::SqlError> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT slot FROM netns_pool WHERE ?1 IS NULL OR network_id = ?1 ORDER BY slot",
     )?;

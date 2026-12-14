@@ -204,6 +204,51 @@ fn the_removal_of_a_mount_of_the_image_is_refused() {
     }
 }
 
+/// A mount that goes cannot have a mount or a device of the adjustment
+/// under it, unless the adjustment puts a mount at its place again.
+#[test]
+fn a_removed_mount_has_nothing_of_the_adjustment_under_it() {
+    let under = |placed: Adjustment| {
+        let mut a = placed;
+        a.mounts.insert(0, gone("/data"));
+        a
+    };
+    assert_eq!(
+        refused(under(mounts(vec![Edit::Set(mount("/data/s"))]))),
+        Rule::MountRemovedUnder
+    );
+    assert_eq!(
+        refused(under(mounts(vec![Edit::Set(mount("/data//a/b"))]))),
+        Rule::MountRemovedUnder
+    );
+    assert_eq!(
+        refused(under(Adjustment {
+            devices: vec![Edit::Set(dev("/data/dev0", "c"))],
+            ..Default::default()
+        })),
+        Rule::MountRemovedUnder
+    );
+    allowed(under(mounts(vec![Edit::Set(mount("/data"))])));
+    allowed(under(mounts(vec![
+        Edit::Set(mount("/data")),
+        Edit::Set(mount("/data/s")),
+    ])));
+    allowed(under(mounts(vec![Edit::Set(mount("/database"))])));
+    allowed(under(Adjustment {
+        devices: vec![gone("/data/dev0")],
+        ..Default::default()
+    }));
+    allowed(mounts(vec![gone("/data"), gone("/data/s")]));
+    let text = verdict(
+        Policy::default(),
+        &facts(),
+        under(mounts(vec![Edit::Set(mount("/data/s"))])),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(text.contains("/data"), "{text}");
+}
+
 #[test]
 fn a_mount_at_or_under_proc_or_sys_needs_a_privileged_container() {
     for d in [

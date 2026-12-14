@@ -808,7 +808,7 @@ async fn test_pushes_are_made_by_workers() {
     )
     .await;
     let big: Vec<u8> = {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut data = vec![0u8; 3 * 1024 * 1024];
         rand::rngs::StdRng::seed_from_u64(7).fill(&mut data[..]);
         data
@@ -947,7 +947,7 @@ async fn token_registry() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
     let app = axum::Router::new()
         .route("/v2/", get(move || async move { challenge() }))
         .route(
-            "/v2/:a/:b/manifests/:r",
+            "/v2/{a}/{b}/manifests/{r}",
             get(move |headers: HeaderMap| async move {
                 let ok = headers.get("authorization").and_then(|v| v.to_str().ok())
                     == Some("Bearer alice-token");
@@ -1094,7 +1094,7 @@ async fn anonymous_registry(asks: Asks) -> Anonymous {
             }),
         )
         .route(
-            "/v2/:a/:b/manifests/:r",
+            "/v2/{a}/{b}/manifests/{r}",
             get(move |headers: HeaderMap| async move {
                 seen_m.lock().unwrap().push("GET manifest".into());
                 let ok = !asks.repository
@@ -1346,7 +1346,7 @@ async fn test_workers_connect_to_the_cdn_before_the_first_range() {
     let app = axum::Router::new()
         .route("/v2/", get(|| async { StatusCode::OK }))
         .route(
-            "/v2/r/blobs/:digest",
+            "/v2/r/blobs/{digest}",
             get(move || {
                 let location = location.clone();
                 async move { (StatusCode::FOUND, [(header::LOCATION, location)]) }

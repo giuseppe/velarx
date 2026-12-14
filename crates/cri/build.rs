@@ -18,12 +18,12 @@ fn main() {
     if std::fs::read_to_string(&copy).ok().as_deref() != Some(text.as_str()) {
         std::fs::write(&copy, text).expect("writing the CRI proto");
     }
-    tonic_build::configure()
+    tonic_prost_build::configure()
         .build_client(true)
         .build_server(true)
         .compile_protos(
             &[out.join("api.proto")],
-            &[out.parent().unwrap().parent().unwrap()],
+            &[out.parent().unwrap().parent().unwrap().to_path_buf()],
         )
         .expect("compiling the CRI proto needs protoc (protobuf-compiler)");
 }

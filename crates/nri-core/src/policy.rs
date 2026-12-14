@@ -61,9 +61,10 @@
 //!   ancestor of) a mount of an image, and none at or under `/proc` or
 //!   `/sys` unless the container is privileged; the removal of a mount is
 //!   refused under the same conditions, and when a mount or a device of the
-//!   container is under it (what is under it would be made in the directory
-//!   of the image: [`kept`]); a mount at the destination of another replaces
-//!   it;
+//!   adjustment is under it and no mount of the adjustment replaces it (what
+//!   is under it would be made in the directory of the image; [`kept`] also
+//!   judges those of the container); a mount at the destination of another
+//!   replaces it;
 //! - an adjustment has at most [`MAX_PLACED`] mounts and devices together,
 //!   and every rule that looks at them is linear in their number;
 //! - OCI hooks: only when the policy allows them; their paths are absolute;
@@ -111,7 +112,7 @@
 //!   what they add (mounts, devices, hooks, an RDT group) is held to the
 //!   rules above by [`kept`], like what the plugin adds itself.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use crate::field::Field;
@@ -212,6 +213,7 @@ pub enum Rule {
     MountDestination,
     MountOverImage,
     MountSystem,
+    MountRemovedUnder,
     TooMany,
     TooManyFlags,
     HooksDenied,
@@ -247,6 +249,7 @@ impl Rule {
             Rule::MountDestination => "a mount needs an absolute destination other than / with no NUL byte and no . or .. in it",
             Rule::MountOverImage => "mounts of the image cannot be mounted over, under or removed",
             Rule::MountSystem => "mounts at or under /proc and /sys need a privileged container",
+            Rule::MountRemovedUnder => "a mount cannot be removed when the adjustment puts a mount or a device under it",
             Rule::TooMany => "an adjustment has at most 4096 mounts and devices together",
             Rule::TooManyFlags => "the flags of a scheduler or of a memory policy are at most 16",
             Rule::HooksDenied => "OCI hooks are not allowed (nri.allow_hooks)",
@@ -555,6 +558,56 @@ impl Checker<'_> {
                         );
                     }
                 }
+            }
+        }
+        self.nothing_under_removed(a)
+    }
+
+    /// A mount that goes, and that no mount of the adjustment replaces, has
+    /// none of the adjustment's mounts or devices under it: they would be
+    /// made in the directory of the image there ([`kept`]).
+    fn nothing_under_removed(&self, a: &Adjustment) -> Verdict {
+        let set: HashSet<String> = a
+            .mounts
+            .iter()
+            .filter_map(|e| match e {
+                Edit::Set(m) => Some(clean(&m.destination)),
+                Edit::Remove(_) => None,
+            })
+            .collect();
+        let gone: HashMap<String, &str> = a
+            .mounts
+            .iter()
+            .filter_map(|e| match e {
+                Edit::Remove(d) => Some((clean(d), d.as_str())),
+                Edit::Set(_) => None,
+            })
+            .filter(|(d, _)| !set.contains(d))
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        let placed = a
+            .mounts
+            .iter()
+            .filter_map(|e| match e {
+                Edit::Set(m) => Some(m.destination.as_str()),
+                Edit::Remove(_) => None,
+            })
+            .chain(a.devices.iter().filter_map(|e| match e {
+                Edit::Set(d) => Some(d.path.as_str()),
+                Edit::Remove(_) => None,
+            }));
+        for p in placed {
+            let p = clean(p);
+            let dest = parents(&p).find_map(|q| gone.get(q).copied());
+            if let Some(dest) = dest {
+                return self.refuse(
+                    Rule::MountRemovedUnder,
+                    Field::Mounts,
+                    Some(dest),
+                    Some(dest),
+                );
             }
         }
         Ok(())

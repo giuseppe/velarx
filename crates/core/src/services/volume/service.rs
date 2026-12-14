@@ -388,7 +388,7 @@ impl VolumeService {
             .await
             .map(Volume::from)
             .map_err(|e| match e {
-                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
                     VolumeError::NotFound(name.to_string())
                 }
                 // (a database that cannot be read, or a row that cannot be

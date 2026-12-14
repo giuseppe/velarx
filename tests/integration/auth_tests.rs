@@ -93,7 +93,7 @@ async fn start() -> (String, Arc<Tokens>) {
     let app = Router::new()
         .route("/v2/", get(move || async move { challenge() }))
         .route(
-            "/v2/:a/:b/manifests/:r",
+            "/v2/{a}/{b}/manifests/{r}",
             get(move |headers: HeaderMap| async move {
                 let ok = headers
                     .get("authorization")

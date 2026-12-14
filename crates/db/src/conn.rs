@@ -24,7 +24,7 @@ impl Database {
         trace_open();
         velarx_base::ipc::make_private_file(&path).map_err(|e| io_error(&path, e))?;
         let changes =
-            changes::open(&path).map_err(|e| tokio_rusqlite::Error::Other(Box::new(e)))?;
+            changes::open(&path).map_err(|e| velarx_types::SqlError::Other(Box::new(e)))?;
         let conn = Connection::open(&path).await?;
         KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let conn = Arc::new(Conn::new(conn, true, Some(changes::Changes::new(changes))));
@@ -69,7 +69,7 @@ impl Database {
 
     async fn init_schema(&self) -> DbResult<()> {
         self.conn
-            .call(|conn| schema::init(conn).map_err(|e| tokio_rusqlite::Error::Other(Box::new(e))))
+            .call(|conn| schema::init(conn).map_err(|e| velarx_types::SqlError::Other(Box::new(e))))
             .await?;
         Ok(())
     }
@@ -78,7 +78,7 @@ impl Database {
     /// [`DbError`].
     pub async fn call<F, R>(&self, function: F) -> DbResult<R>
     where
-        F: FnOnce(&mut rusqlite::Connection) -> tokio_rusqlite::Result<R> + Send + 'static,
+        F: FnOnce(&mut rusqlite::Connection) -> velarx_types::SqlResult<R> + Send + 'static,
         R: Send + 'static,
     {
         Ok(self.conn.call(function).await?)
@@ -218,9 +218,9 @@ impl Conn {
     ///
     /// Rows changed in a transaction that the call leaves open are told by
     /// the call that ends it, never before its commit.
-    pub async fn call<F, R>(&self, function: F) -> tokio_rusqlite::Result<R>
+    pub async fn call<F, R>(&self, function: F) -> velarx_types::SqlResult<R>
     where
-        F: FnOnce(&mut rusqlite::Connection) -> tokio_rusqlite::Result<R> + Send + 'static,
+        F: FnOnce(&mut rusqlite::Connection) -> velarx_types::SqlResult<R> + Send + 'static,
         R: Send + 'static,
     {
         let connection = self.raw();
@@ -231,16 +231,17 @@ impl Conn {
             return connection
                 .call(move |conn| {
                     if closed.load(std::sync::atomic::Ordering::Acquire) {
-                        return Err(tokio_rusqlite::Error::ConnectionClosed);
+                        return Err(velarx_types::SqlError::ConnectionClosed);
                     }
                     function(conn)
                 })
-                .await;
+                .await
+                .map_err(Into::into);
         };
         connection
             .call(move |conn| {
                 if closed.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err(tokio_rusqlite::Error::ConnectionClosed);
+                    return Err(velarx_types::SqlError::ConnectionClosed);
                 }
                 let before = conn.total_changes();
                 volatile::call_begins();
@@ -251,6 +252,7 @@ impl Conn {
                 result
             })
             .await
+            .map_err(Into::into)
     }
 
     /// The connection itself, which tells nobody: for this module only
@@ -283,14 +285,14 @@ fn block_on<F: std::future::Future>(future: F) -> Option<F::Output> {
 }
 
 /// Close `conn` (see `Database::close`).
-async fn close_connection(conn: &Conn) -> tokio_rusqlite::Result<()> {
+async fn close_connection(conn: &Conn) -> velarx_types::SqlResult<()> {
     conn.closed
         .store(true, std::sync::atomic::Ordering::Release);
     close_raw(conn.raw()).await
 }
 
-async fn close_raw(conn: &Connection) -> tokio_rusqlite::Result<()> {
-    conn.call(|conn| {
+async fn close_raw(conn: &Connection) -> velarx_types::SqlResult<()> {
+    conn.call(|conn| -> velarx_types::SqlResult<()> {
         // (in memory: nothing to write back, and nothing left behind)
         if conn.path().is_none_or(str::is_empty) {
             return Ok(());
@@ -307,6 +309,7 @@ async fn close_raw(conn: &Connection) -> tokio_rusqlite::Result<()> {
         Ok(())
     })
     .await
+    .map_err(Into::into)
 }
 
 extern "C" fn close_at_exit() {

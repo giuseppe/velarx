@@ -629,7 +629,7 @@ mod tests {
     /// Random and mutated queries: no panic, replies within bounds.
     #[test]
     fn fuzz_queries() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x5ea);
         let z = zone();
         let seeds = [
@@ -640,23 +640,23 @@ mod tests {
         ];
         for i in 0..200_000 {
             let mut q = if i % 4 == 0 {
-                let n = rng.gen_range(0..80);
-                (0..n).map(|_| rng.gen()).collect::<Vec<u8>>()
+                let n = rng.random_range(0..80);
+                (0..n).map(|_| rng.random()).collect::<Vec<u8>>()
             } else {
                 seeds[i % seeds.len()].clone()
             };
-            for _ in 0..rng.gen_range(0..4) {
+            for _ in 0..rng.random_range(0..4) {
                 if q.is_empty() {
                     break;
                 }
-                let at = rng.gen_range(0..q.len());
-                match rng.gen_range(0..3) {
-                    0 => q[at] = rng.gen(),
+                let at = rng.random_range(0..q.len());
+                match rng.random_range(0..3) {
+                    0 => q[at] = rng.random(),
                     1 => q.truncate(at),
-                    _ => q.insert(at, rng.gen()),
+                    _ => q.insert(at, rng.random()),
                 }
             }
-            let size = rng.gen_range(0..600);
+            let size = rng.random_range(0..600);
             if let Answer::Reply(r) = answer(&z, &q, size) {
                 assert!(r.len() <= size.max(HEADER), "{q:?}");
                 assert!(r.len() >= HEADER);

@@ -470,7 +470,7 @@ impl SecretStore {
             // decided it)
             let lost = matches!(
                 &e,
-                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(f, _))
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::SqliteFailure(f, _))
                     if f.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
             );
             return Err(if lost {

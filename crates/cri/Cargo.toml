@@ -22,7 +22,8 @@ path = "tests/cri/main.rs"
 
 [dependencies]
 tonic.workspace = true
-prost = "0.13"
+prost = "0.14"
+tonic-prost = "0.14"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
 futures.workspace = true
@@ -54,14 +55,14 @@ velarx-registry = { path = "../registry", default-features = false }
 # the patterns of the pinned images
 velarx-wire = { path = "../wire" }
 # TLS of the streaming server
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 zeroize.workspace = true
 # the default directories of the engine
 velarx-base = { path = "../base" }
 
 [build-dependencies]
-tonic-build = { version = "0.12", default-features = false, features = ["prost"] }
+tonic-prost-build = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 # (the corpus tests of the fuzz targets)

@@ -647,7 +647,7 @@ async fn the_streaming_server_speaks_tls() {
     }
     let (mock, cri) = Mock::cri();
     drop(cri);
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let connect = |config: rustls::ClientConfig| async move {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

@@ -222,7 +222,7 @@ async fn test_a_sha512_mount_a_registry_answers_but_did_not_make_is_not_linked()
             post(|| async { StatusCode::CREATED }),
         )
         .route(
-            "/v2/r/blobs/:digest",
+            "/v2/r/blobs/{digest}",
             head(|| async { StatusCode::NOT_FOUND }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

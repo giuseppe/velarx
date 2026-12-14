@@ -31,8 +31,8 @@ pub enum GcError {
     Driver(#[from] velarx_graph::DriverError),
 }
 
-impl From<tokio_rusqlite::Error> for GcError {
-    fn from(e: tokio_rusqlite::Error) -> Self {
+impl From<velarx_types::SqlError> for GcError {
+    fn from(e: velarx_types::SqlError) -> Self {
         GcError::Database(velarx_types::DbError::Sqlite(e))
     }
 }
@@ -155,8 +155,8 @@ pub struct GcService {
 /// snapshot).
 fn durably<T>(
     conn: &mut rusqlite::Connection,
-    f: impl FnOnce(&mut rusqlite::Connection) -> tokio_rusqlite::Result<T>,
-) -> tokio_rusqlite::Result<T> {
+    f: impl FnOnce(&mut rusqlite::Connection) -> velarx_types::SqlResult<T>,
+) -> velarx_types::SqlResult<T> {
     conn.pragma_update(None, "synchronous", "FULL")?;
     let r = f(conn);
     conn.pragma_update(None, "synchronous", "NORMAL")?;

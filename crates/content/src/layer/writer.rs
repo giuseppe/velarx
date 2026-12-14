@@ -1049,7 +1049,7 @@ fn write_layer_with<R: Read, W: Write>(
 mod tests {
     use super::*;
     use crate::pull::tarsplit::{decoder, Entries, Item};
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use velarx_storage::Toc;
 
     fn sample_tar() -> Vec<u8> {
@@ -1711,8 +1711,8 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(5);
         for n in [0u64, 1, 63, 64, 65, 1000, 12_345] {
             let mut slow = Rollsum::new();
-            for _ in 0..rng.gen_range(0..300) {
-                slow.roll(rng.gen());
+            for _ in 0..rng.random_range(0..300) {
+                slow.roll(rng.random());
             }
             let mut fast = Rollsum {
                 window: slow.window,

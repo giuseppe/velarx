@@ -8,7 +8,6 @@ use std::io::{self, Error, ErrorKind, SeekFrom};
 use std::marker;
 use std::path::{Component, Path, PathBuf};
 
-use filetime::{self, FileTime};
 
 use crate::archive::ArchiveInner;
 use crate::error::TarError;
@@ -510,8 +509,8 @@ impl<'a> EntryFields<'a> {
             Ok(())
         }
 
-        fn get_mtime(header: &Header) -> Option<FileTime> {
-            header.mtime().ok().map(|mtime| {
+        fn get_mtime(header: &Header) -> Option<std::fs::FileTimes> {
+            header.mtime().ok().and_then(|mtime| {
                 // For some more information on this see the comments in
                 // `Header::fill_platform_from`, but the general idea is that
                 // we're trying to avoid 0-mtime files coming out of archives
@@ -519,7 +518,13 @@ impl<'a> EntryFields<'a> {
                 // when Cargo stops working with 0-mtime archives we can remove
                 // this.
                 let mtime = if mtime == 0 { 1 } else { mtime };
-                FileTime::from_unix_time(mtime as i64, 0)
+                let mtime = std::time::SystemTime::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_secs(mtime))?;
+                Some(
+                    std::fs::FileTimes::new()
+                        .set_accessed(mtime)
+                        .set_modified(mtime),
+                )
             })
         }
 
@@ -614,7 +619,7 @@ impl<'a> EntryFields<'a> {
                 }
                 if self.preserve_mtime {
                     if let Some(mtime) = get_mtime(&self.header) {
-                        filetime::set_symlink_file_times(dst, mtime, mtime).map_err(|e| {
+                        std::fs::set_times_nofollow(dst, mtime).map_err(|e| {
                             TarError::new(format!("failed to set mtime for `{}`", dst.display()), e)
                         })?;
                     }
@@ -721,7 +726,7 @@ impl<'a> EntryFields<'a> {
 
         if self.preserve_mtime {
             if let Some(mtime) = get_mtime(&self.header) {
-                filetime::set_file_handle_times(&f, Some(mtime), Some(mtime)).map_err(|e| {
+                f.set_times(mtime).map_err(|e| {
                     TarError::new(format!("failed to set mtime for `{}`", dst.display()), e)
                 })?;
             }

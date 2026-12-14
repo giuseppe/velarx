@@ -3357,7 +3357,7 @@ mod tests {
     /// header `Docker-Content-Digest` says if `stated` is some.
     async fn manifest_registry(body: &'static [u8], stated: Option<String>) -> String {
         let app = Router::new().route(
-            "/v2/r/manifests/:reference",
+            "/v2/r/manifests/{reference}",
             get(move || {
                 let stated = stated.clone();
                 async move {
@@ -3381,7 +3381,7 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let noted = asked.clone();
         let app = Router::new().route(
-            "/v2/r/manifests/:reference",
+            "/v2/r/manifests/{reference}",
             get(move |axum::extract::Path(r): axum::extract::Path<String>| {
                 noted.lock().unwrap().push(r);
                 async { MANIFEST }
@@ -3444,7 +3444,7 @@ mod tests {
     #[tokio::test]
     async fn test_an_error_body_is_shown_without_its_line_end() {
         let app = Router::new().route(
-            "/v2/r/manifests/:reference",
+            "/v2/r/manifests/{reference}",
             get(|| async {
                 (
                     StatusCode::NOT_FOUND,
@@ -4150,7 +4150,7 @@ mod tests {
         let app = Router::new()
             .route("/v2/", get(|| async { AxStatus::OK }))
             .route(
-                "/v2/r/referrers/:digest",
+                "/v2/r/referrers/{digest}",
                 get(move |RawQuery(q): RawQuery| {
                     count.fetch_add(1, Ordering::SeqCst);
                     let page = page.clone();
@@ -4294,7 +4294,7 @@ mod tests {
                 }),
             )
             .route(
-                "/v2/r/referrers/:digest",
+                "/v2/r/referrers/{digest}",
                 get(|h: AxHeaders| async move {
                     if h.get(header::AUTHORIZATION).map(|v| v.as_bytes()) == Some(b"Bearer secret")
                     {
@@ -4575,7 +4575,7 @@ mod tests {
             let app = Router::new()
                 .route("/v2/", get(|| async { AxStatus::OK }))
                 .route(
-                    "/v2/r/manifests/:reference",
+                    "/v2/r/manifests/{reference}",
                     axum::routing::put(move || async move {
                         let mut resp = AxStatus::CREATED.into_response();
                         if let Some(sent) = sent {

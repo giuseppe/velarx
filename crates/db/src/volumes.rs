@@ -52,13 +52,13 @@ impl VolumeRow {
 pub fn get(
     conn: &mut rusqlite::Connection,
     name: &str,
-) -> Result<VolumeRow, tokio_rusqlite::Error> {
+) -> Result<VolumeRow, velarx_types::SqlError> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM volumes WHERE name = ?1"))?;
     Ok(stmt.query_row([name], VolumeRow::from_row)?)
 }
 
 /// Every volume.
-pub fn list(conn: &mut rusqlite::Connection) -> Result<Vec<VolumeRow>, tokio_rusqlite::Error> {
+pub fn list(conn: &mut rusqlite::Connection) -> Result<Vec<VolumeRow>, velarx_types::SqlError> {
     let mut stmt = conn.prepare(&format!("SELECT {COLUMNS} FROM volumes"))?;
     let rows = stmt
         .query_map([], VolumeRow::from_row)?
@@ -67,7 +67,7 @@ pub fn list(conn: &mut rusqlite::Connection) -> Result<Vec<VolumeRow>, tokio_rus
 }
 
 /// Forget the volume `name` (its data is not touched).
-pub fn delete(conn: &mut rusqlite::Connection, name: &str) -> Result<(), tokio_rusqlite::Error> {
+pub fn delete(conn: &mut rusqlite::Connection, name: &str) -> Result<(), velarx_types::SqlError> {
     conn.execute("DELETE FROM volumes WHERE name = ?1", [name])?;
     Ok(())
 }
@@ -88,7 +88,7 @@ pub fn take_away(
     name: &str,
     dir: Option<&std::path::Path>,
     parent: &std::path::Path,
-) -> Result<Option<std::path::PathBuf>, tokio_rusqlite::Error> {
+) -> Result<Option<std::path::PathBuf>, velarx_types::SqlError> {
     let dead = match dir {
         Some(dir) => {
             let dead = parent.join(format!(
@@ -99,7 +99,7 @@ pub fn take_away(
             match std::fs::rename(dir, &dead) {
                 Ok(()) => Some(dead),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(tokio_rusqlite::Error::Other(Box::new(e))),
+                Err(e) => return Err(velarx_types::SqlError::Other(Box::new(e))),
             }
         }
         None => None,
@@ -115,7 +115,7 @@ pub fn take_away(
 }
 
 /// Write the row of a volume, replacing the one of its name.
-pub fn upsert(conn: &rusqlite::Connection, row: &VolumeRow) -> Result<(), tokio_rusqlite::Error> {
+pub fn upsert(conn: &rusqlite::Connection, row: &VolumeRow) -> Result<(), velarx_types::SqlError> {
     conn.execute(
         &format!(
             "INSERT OR REPLACE INTO volumes ({COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
@@ -140,7 +140,7 @@ pub fn rename(
     conn: &mut rusqlite::Connection,
     from: &str,
     row: &VolumeRow,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let tx = crate::write_tx(conn)?;
     tx.execute("DELETE FROM volumes WHERE name = ?1", [from])?;
     upsert(&tx, row)?;

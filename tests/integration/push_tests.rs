@@ -13,7 +13,7 @@ const ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 const GZIP: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 
 fn random_file(name: &'static str, len: usize) -> Item {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     let mut rng = rand::rngs::StdRng::seed_from_u64(len as u64);
     let mut data = vec![0u8; len];
     rng.fill(&mut data[..]);

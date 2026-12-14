@@ -834,7 +834,7 @@ mod tests {
     /// emitted parses back.
     #[test]
     fn fuzz_documents() {
-        use rand::{Rng, SeedableRng};
+        use rand::{RngExt, SeedableRng};
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x7a31);
         let seeds = [
             "apiVersion: v1\nkind: Pod\nmetadata:\n  name: p\nspec:\n  containers:\n  - name: c\n    image: alpine\n    command: [sh, -c, 'x']\n",
@@ -845,22 +845,22 @@ mod tests {
         let alphabet: &[u8] = b" \n\t:-[]{},&*!|>'\"#%?@`abcxyz019.~\\";
         for i in 0..40_000 {
             let mut s: Vec<u8> = if i % 5 == 0 {
-                let n = rng.gen_range(0..120);
+                let n = rng.random_range(0..120);
                 (0..n)
-                    .map(|_| alphabet[rng.gen_range(0..alphabet.len())])
+                    .map(|_| alphabet[rng.random_range(0..alphabet.len())])
                     .collect()
             } else {
                 seeds[i % seeds.len()].as_bytes().to_vec()
             };
-            for _ in 0..rng.gen_range(0..6) {
+            for _ in 0..rng.random_range(0..6) {
                 if s.is_empty() {
                     break;
                 }
-                let at = rng.gen_range(0..s.len());
-                match rng.gen_range(0..4) {
-                    0 => s[at] = alphabet[rng.gen_range(0..alphabet.len())],
+                let at = rng.random_range(0..s.len());
+                match rng.random_range(0..4) {
+                    0 => s[at] = alphabet[rng.random_range(0..alphabet.len())],
                     1 => s.truncate(at),
-                    2 => s.insert(at, alphabet[rng.gen_range(0..alphabet.len())]),
+                    2 => s.insert(at, alphabet[rng.random_range(0..alphabet.len())]),
                     _ => {
                         let piece = s[at..].to_vec();
                         s.extend_from_slice(&piece);

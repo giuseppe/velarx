@@ -41,7 +41,7 @@ impl Database {
             })
             .await
             .map_err(|e| match e {
-                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
                     DbError::NotFound(format!("image {}", id))
                 }
                 _ => DbError::Sqlite(e),
@@ -76,7 +76,7 @@ impl Database {
             })
             .await
             .map_err(|e| match e {
-                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
                     DbError::NotFound(format!("image with digest {digest}"))
                 }
                 _ => DbError::Sqlite(e),
@@ -201,7 +201,7 @@ impl Database {
             })
             .await
             .map_err(|e| match e {
-                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
                     DbError::NotFound(format!("image {repository}:{tag}"))
                 }
                 _ => DbError::Sqlite(e),
@@ -425,7 +425,7 @@ impl Database {
             })
             .await
             .map_err(|e| match e {
-                tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
+                velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows) => {
                     DbError::NotFound(what)
                 }
                 _ => DbError::Sqlite(e),
@@ -470,7 +470,7 @@ const IMAGES_BY_PREFIX: &str =
 pub fn delete_image(
     conn: &mut rusqlite::Connection,
     owned: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     delete_image_rows(&tx, owned)?;
     tx.commit()?;
@@ -481,7 +481,7 @@ pub fn delete_image(
 pub fn delete_image_rows(
     tx: &rusqlite::Connection,
     owned: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     // a container needs its image, and the image it mounts (it has no
     // foreign key: the image of a container may be one that is being
     // pulled)
@@ -511,7 +511,7 @@ pub fn delete_image_tag(
     c: &mut rusqlite::Connection,
     repository: &str,
     tag: &str,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     c.execute(
         "DELETE FROM image_tags WHERE repository = ?1 AND tag = ?2",
         rusqlite::params![repository, tag],
@@ -520,7 +520,7 @@ pub fn delete_image_tag(
 }
 
 /// The SQL of `Database::gc_pending`, for a connection of any kind.
-pub fn gc_pending(conn: &mut rusqlite::Connection) -> Result<bool, tokio_rusqlite::Error> {
+pub fn gc_pending(conn: &mut rusqlite::Connection) -> Result<bool, velarx_types::SqlError> {
     Ok(conn
         .prepare_cached("SELECT 1 FROM store_settings WHERE key = 'gc_pending'")?
         .exists([])?)
@@ -530,7 +530,7 @@ pub fn gc_pending(conn: &mut rusqlite::Connection) -> Result<bool, tokio_rusqlit
 pub fn set_gc_pending(
     conn: &mut rusqlite::Connection,
     pending: bool,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     if pending {
         conn.execute(
             "INSERT OR IGNORE INTO store_settings (key, value) VALUES ('gc_pending', '1')",
@@ -547,7 +547,7 @@ pub fn store_setting(
     conn: &mut rusqlite::Connection,
     key: &str,
     value: &str,
-) -> Result<String, tokio_rusqlite::Error> {
+) -> Result<String, velarx_types::SqlError> {
     conn.execute(
         "INSERT OR IGNORE INTO store_settings (key, value) VALUES (?1, ?2)",
         rusqlite::params![key, value],
@@ -563,7 +563,7 @@ pub fn store_setting(
 pub fn get_digest_names_for_image(
     c: &mut rusqlite::Connection,
     image_id: &str,
-) -> Result<Vec<(String, Digest)>, tokio_rusqlite::Error> {
+) -> Result<Vec<(String, Digest)>, velarx_types::SqlError> {
     let mut stmt = c.prepare(
         "SELECT repository, digest FROM image_digest_names
              WHERE image_id = ?1 ORDER BY rowid DESC",
@@ -579,7 +579,7 @@ pub fn delete_image_digest_name(
     c: &mut rusqlite::Connection,
     repository: &str,
     digest: &Digest,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     c.execute(
         "DELETE FROM image_digest_names WHERE repository = ?1 AND digest = ?2",
         rusqlite::params![repository, digest],
@@ -592,7 +592,7 @@ pub fn delete_image_digest_name(
 pub fn image_tags(
     conn: &mut rusqlite::Connection,
     image_id: &str,
-) -> Result<Vec<ImageTag>, tokio_rusqlite::Error> {
+) -> Result<Vec<ImageTag>, velarx_types::SqlError> {
     let mut stmt = conn.prepare(
         "SELECT repository, tag, image_id FROM image_tags WHERE image_id = ?1
          ORDER BY rowid DESC",

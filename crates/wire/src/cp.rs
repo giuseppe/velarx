@@ -473,7 +473,7 @@ fn copy_xattrs(from: &OwnedFd, to: &OwnedFd) {
         velarx_sys::fd::proc_path(from),
         velarx_sys::fd::proc_path(to),
     );
-    let Ok(len) = rustix::fs::listxattr(&src, &mut [0u8; 0][..]) else {
+    let Ok(len) = rustix::fs::listxattr_query(&src) else {
         return;
     };
     let mut names = vec![0u8; len];
@@ -485,7 +485,7 @@ fn copy_xattrs(from: &OwnedFd, to: &OwnedFd) {
             continue;
         }
         let name = OsStr::from_bytes(name);
-        let Ok(size) = rustix::fs::getxattr(&src, name, &mut [0u8; 0][..]) else {
+        let Ok(size) = rustix::fs::getxattr_query(&src, name) else {
             continue;
         };
         let mut value = vec![0u8; size];

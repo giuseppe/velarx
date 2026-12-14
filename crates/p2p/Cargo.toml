@@ -53,9 +53,9 @@ velarx-recv-core = { path = "../recv-core" }
 velarx-request-core = { path = "../request-core" }
 
 # chunk transfer between peers over QUIC (quic.rs)
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 bytes.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 time = { version = "0.3", default-features = false }
 libp2p = { version = "0.57", features = [

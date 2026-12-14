@@ -283,7 +283,7 @@ fn read_store_seen(conn: &rusqlite::Connection) -> rusqlite::Result<Option<Store
 fn record_store_seen(
     tx: &rusqlite::Transaction<'_>,
     seen: &StoreSeen,
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let recorded = read_store_seen(tx)?;
     let generation = velarx_reconcile_core::record(
         recorded.as_ref().map_or(0, |r| r.generation),

@@ -532,7 +532,7 @@ async fn manifest_registry(
     let app = Router::new()
         .route("/v2/", get(|| async { "{}" }))
         .route(
-            "/v2/r/manifests/:reference",
+            "/v2/r/manifests/{reference}",
             axum::routing::put(
                 move |State(puts): State<Arc<Mutex<Vec<String>>>>,
                       Path(reference): Path<String>,

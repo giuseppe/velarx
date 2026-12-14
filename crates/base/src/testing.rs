@@ -596,7 +596,7 @@ mod tests {
 /// not one of the targets.
 #[cfg(feature = "fuzz-testing")]
 pub mod fuzz {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};
 
@@ -691,37 +691,37 @@ pub mod fuzz {
             let rounds = if how.slow.contains(t) { n / 10 } else { n };
             for i in 0..rounds {
                 let mut d = seeds[i % seeds.len()].clone();
-                for _ in 0..rng.gen_range(1..6) {
+                for _ in 0..rng.random_range(1..6) {
                     let len = d.len();
-                    match rng.gen_range(0..if how.splice_seeds { 6 } else { 5 }) {
+                    match rng.random_range(0..if how.splice_seeds { 6 } else { 5 }) {
                         0 if len > 0 => {
-                            let at = rng.gen_range(0..len);
-                            d[at] = rng.gen();
+                            let at = rng.random_range(0..len);
+                            d[at] = rng.random();
                         }
-                        1 if len > 0 => d.truncate(rng.gen_range(0..len)),
+                        1 if len > 0 => d.truncate(rng.random_range(0..len)),
                         2 => {
-                            let at = rng.gen_range(0..=len);
-                            d.insert(at, rng.gen());
+                            let at = rng.random_range(0..=len);
+                            d.insert(at, rng.random());
                         }
                         3 if len > 0 => {
-                            let at = rng.gen_range(0..len);
+                            let at = rng.random_range(0..len);
                             d[at] = *how
                                 .interesting
-                                .get(rng.gen_range(0..how.interesting.len()))
+                                .get(rng.random_range(0..how.interesting.len()))
                                 .unwrap_or(&0);
                         }
                         4 if len > 1 => {
-                            let a = rng.gen_range(0..len);
-                            let b = rng.gen_range(a..len.min(a + 64) + 1);
+                            let a = rng.random_range(0..len);
+                            let b = rng.random_range(a..len.min(a + 64) + 1);
                             let piece = d[a..b.min(len)].to_vec();
-                            let at = rng.gen_range(0..=d.len());
+                            let at = rng.random_range(0..=d.len());
                             d.splice(at..at, piece);
                         }
                         _ if how.splice_seeds => {
-                            let other = &seeds[rng.gen_range(0..seeds.len())];
+                            let other = &seeds[rng.random_range(0..seeds.len())];
                             if !other.is_empty() {
-                                let a = rng.gen_range(0..other.len());
-                                let at = rng.gen_range(0..=d.len());
+                                let a = rng.random_range(0..other.len());
+                                let at = rng.random_range(0..=d.len());
                                 d.splice(at..at, other[a..].iter().take(128).copied());
                             }
                         }

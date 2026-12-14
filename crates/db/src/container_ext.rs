@@ -177,7 +177,7 @@ pub fn update_container_ext(
     conn: &mut rusqlite::Connection,
     id: &str,
     f: impl FnOnce(&mut ContainerExt),
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let volatile = volatile::container(conn, id);
     volatile::run(conn, volatile, |conn| update_container_ext_in(conn, id, f))
 }
@@ -186,7 +186,7 @@ fn update_container_ext_in(
     conn: &mut rusqlite::Connection,
     id: &str,
     f: impl FnOnce(&mut ContainerExt),
-) -> Result<(), tokio_rusqlite::Error> {
+) -> Result<(), velarx_types::SqlError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let mut ext = {
         let mut stmt = tx.prepare(
@@ -232,7 +232,7 @@ fn update_container_ext_in(
 pub fn get_container_ext(
     conn: &mut rusqlite::Connection,
     id: &str,
-) -> Result<ContainerExt, tokio_rusqlite::Error> {
+) -> Result<ContainerExt, velarx_types::SqlError> {
     let mut rows = get_container_exts(conn, &[id.to_string()])?;
     Ok(rows.remove(id).unwrap_or_default())
 }
@@ -241,7 +241,7 @@ pub fn get_container_ext(
 pub fn get_container_exts(
     conn: &mut rusqlite::Connection,
     ids: &[String],
-) -> Result<std::collections::HashMap<String, ContainerExt>, tokio_rusqlite::Error> {
+) -> Result<std::collections::HashMap<String, ContainerExt>, velarx_types::SqlError> {
     let rows = crate::query_in(
         conn,
         "SELECT container_id, oom_killed, restart_count, health, timed_out, \

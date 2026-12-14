@@ -738,7 +738,7 @@ impl Quic {
     ) -> io::Result<Arc<Self>> {
         let auth = auth.into();
         let builder = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(other)?;
@@ -1561,7 +1561,7 @@ impl Quic {
 /// checked (the digests and the proofs are).
 fn client_config(transport: TransportConfig, auth: &Auth) -> io::Result<ClientConfig> {
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_protocol_versions(&[&rustls::version::TLS13])
     .map_err(other)?
@@ -3533,7 +3533,7 @@ mod tests {
         let private =
             PrivateKeyDer::from(PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()));
         let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -3763,7 +3763,7 @@ mod tests {
     /// `jitter`, as a path with a little jitter does: neighbours swap places.
     /// Returns the address to dial.
     async fn jittery_relay(to: SocketAddr, jitter: Duration) -> SocketAddr {
-        use rand::Rng;
+        use rand::RngExt;
         let front = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let back = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = front.local_addr().unwrap();
@@ -3775,7 +3775,7 @@ mod tests {
                 let (n, from) = f.recv_from(&mut buf).await.unwrap();
                 *c.lock().unwrap() = Some(from);
                 let (b, data) = (b.clone(), buf[..n].to_vec());
-                let wait = rand::thread_rng().gen_range(Duration::ZERO..jitter);
+                let wait = rand::rng().random_range(Duration::ZERO..jitter);
                 tokio::spawn(async move {
                     tokio::time::sleep(wait).await;
                     let _ = b.send_to(&data, to).await;
@@ -3788,7 +3788,7 @@ mod tests {
                 let (n, _) = back.recv_from(&mut buf).await.unwrap();
                 let (front, data) = (front.clone(), buf[..n].to_vec());
                 let to = client.lock().unwrap().unwrap();
-                let wait = rand::thread_rng().gen_range(Duration::ZERO..jitter);
+                let wait = rand::rng().random_range(Duration::ZERO..jitter);
                 tokio::spawn(async move {
                     tokio::time::sleep(wait).await;
                     let _ = front.send_to(&data, to).await;

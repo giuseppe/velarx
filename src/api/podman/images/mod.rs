@@ -1053,7 +1053,7 @@ mod tests {
     fn database_errors_say_what_failed() {
         let gone = ApiError::db("op", velarx_types::DbError::NotFound("x".into()));
         assert_eq!(gone.status, 404);
-        let busy = tokio_rusqlite::Error::Rusqlite(rusqlite::Error::SqliteFailure(
+        let busy = velarx_types::SqlError::Rusqlite(rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
             Some("database is locked".into()),
         ));

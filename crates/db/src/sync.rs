@@ -24,20 +24,20 @@ const CACHE_KIB: u32 = 2000;
 pub trait Access {
     fn call<R: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut Connection) -> tokio_rusqlite::Result<R> + Send + 'static,
+        f: impl FnOnce(&mut Connection) -> velarx_types::SqlResult<R> + Send + 'static,
     ) -> DbResult<R>;
 }
 
 /// What a row call that refused says, as the methods of [`Database`] do.
-fn refused(e: tokio_rusqlite::Error) -> DbError {
+fn refused(e: velarx_types::SqlError) -> DbError {
     // (a `query_row` that found nothing: the row is not there)
     if matches!(
         e,
-        tokio_rusqlite::Error::Rusqlite(rusqlite::Error::QueryReturnedNoRows)
+        velarx_types::SqlError::Rusqlite(rusqlite::Error::QueryReturnedNoRows)
     ) {
         return DbError::NotFound("row".into());
     }
-    if let tokio_rusqlite::Error::Other(inner) = &e {
+    if let velarx_types::SqlError::Other(inner) = &e {
         if inner.is::<crate::NoRow>() {
             return DbError::NotFound("row".into());
         }
@@ -81,12 +81,12 @@ impl Store {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(|e| DbError::Sqlite(e.into()))?;
         if found != schema::SCHEMA_VERSION {
-            return Err(DbError::Sqlite(tokio_rusqlite::Error::Other(Box::new(
+            return Err(DbError::Sqlite(velarx_types::SqlError::Other(Box::new(
                 schema::SchemaError::Version { found },
             ))));
         }
         let file = changes::open(path)
-            .map_err(|e| DbError::Sqlite(tokio_rusqlite::Error::Other(Box::new(e))))?;
+            .map_err(|e| DbError::Sqlite(velarx_types::SqlError::Other(Box::new(e))))?;
         KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(Self {
             conn: std::cell::RefCell::new(conn),
@@ -138,7 +138,7 @@ impl Drop for Store {
 impl Access for Store {
     fn call<R: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut Connection) -> tokio_rusqlite::Result<R> + Send + 'static,
+        f: impl FnOnce(&mut Connection) -> velarx_types::SqlResult<R> + Send + 'static,
     ) -> DbResult<R> {
         let mut conn = self.conn.borrow_mut();
         let before = conn.total_changes();
@@ -171,7 +171,7 @@ impl<'a> BlockingDb<'a> {
 impl Access for BlockingDb<'_> {
     fn call<R: Send + 'static>(
         &self,
-        f: impl FnOnce(&mut Connection) -> tokio_rusqlite::Result<R> + Send + 'static,
+        f: impl FnOnce(&mut Connection) -> velarx_types::SqlResult<R> + Send + 'static,
     ) -> DbResult<R> {
         debug_assert!(
             tokio::runtime::Handle::try_current().is_ok(),
