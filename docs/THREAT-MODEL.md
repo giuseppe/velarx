@@ -291,8 +291,12 @@ member:
     as kubeadm sets them).  The process
     that holds the key and reads the requests confines itself (it reads
     the directory of the authority and its token, writes nothing, and
-    connects to the API server only).  A node that leaves the cluster is
-    not revoked: its certificate lasts until it ends, or until `ca revoke`.
+    its TCP connections are to the port of the API server only; the host is
+    not narrowed, nor the UDP of the resolver, so a signer that is taken
+    over is kept from other hosts by its network alone).  A node that
+    leaves the cluster is not revoked: its certificate lasts until it ends,
+    or until `ca revoke` and the list reaches the nodes (`revocation_path`),
+    which the cluster does not carry.
   * **Revocation** is by peer id: `ca revoke` signs a list of every peer
     revoked so far, with a number that only grows.  A node reads
     `revocation_path` when it changes, and two admitted nodes hand each other
