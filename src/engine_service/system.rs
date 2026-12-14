@@ -72,7 +72,7 @@ pub(super) async fn event_list(
             message: "cannot read events with the \"none\" backend".into(),
         });
     }
-    let filters = match filters_of(filters) {
+    let filters = match filters_as_given(filters) {
         Ok(f) => f,
         Err(e) => return failed(e),
     };

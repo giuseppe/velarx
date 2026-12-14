@@ -278,6 +278,7 @@ async fn the_service_answers_a_frontend_over_a_socket() {
                         vec![Filter {
                             key: "nonsense".into(),
                             values: vec!["x".into()],
+                            empty_value_only: None,
                         }],
                         false,
                         true,
@@ -521,6 +522,7 @@ async fn the_service_answers_a_frontend_over_a_socket() {
             let nonsense = Filter {
                 key: "nonsense".into(),
                 values: vec![],
+                empty_value_only: None,
             };
             let listed = connect::records(
                 conn.event_list(vec![nonsense], None, None, false)

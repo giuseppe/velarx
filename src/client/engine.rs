@@ -865,7 +865,11 @@ where
 fn filters_of(filters: &[String]) -> Vec<Filter> {
     filter_map(filters)
         .into_iter()
-        .map(|(key, values)| Filter { key, values })
+        .map(|(key, values)| Filter {
+            key,
+            values,
+            empty_value_only: None,
+        })
         .collect()
 }
 

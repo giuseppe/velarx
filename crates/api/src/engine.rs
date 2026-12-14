@@ -263,6 +263,9 @@ pub struct Engine {
     /// it back when the engine has answered it in full.
     idle: connect::Idle,
     deadline: std::time::Duration,
+    /// The calls are those of a Docker route: a label filter `KEY=` is the
+    /// empty value only.
+    pub empty_label_value_only: bool,
 }
 
 /// A connection to the engine, counted in [`MAX_CALLS`] or [`MAX_WAITS`]
@@ -330,13 +333,18 @@ pub(crate) fn protocol(e: zlink::Error) -> ApiError {
     ApiError::internal(format!("the engine: {e}"))
 }
 
-fn filters_of(filters: &Filters) -> Vec<Filter> {
+/// The filters of a call: those of a Docker route say that a label filter
+/// `KEY=` is the empty value only.
+fn filters_of(filters: &Filters, empty_label_value_only: bool) -> Vec<Filter> {
     filters
         .0
         .iter()
         .map(|(key, values)| Filter {
             key: key.clone(),
             values: values.clone(),
+            empty_value_only: (empty_label_value_only
+                && matches!(key.as_str(), "label" | "label!"))
+            .then_some(true),
         })
         .collect()
 }
@@ -380,6 +388,7 @@ impl Engine {
             waits: Arc::new(tokio::sync::Semaphore::new(waits)),
             idle: connect::Idle::default(),
             deadline,
+            empty_label_value_only: false,
         }
     }
 
@@ -527,7 +536,7 @@ impl Engine {
 
     /// Remove the unused images the filters select: what was removed.
     pub async fn image_prune(&self, all: bool, filters: &Filters) -> ApiResult<Vec<PrunedImage>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         list_call!(
             self,
             image_prune(all, filters),
@@ -537,7 +546,7 @@ impl Engine {
     }
 
     pub async fn network_list(&self, filters: &Filters) -> ApiResult<Vec<NetworkRecord>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         list_call!(
             self,
             network_list(filters),
@@ -547,7 +556,7 @@ impl Engine {
     }
 
     pub async fn network_prune(&self, filters: &Filters) -> ApiResult<Vec<String>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         check_args("network_prune", &filters)?;
         let mut conn = self.conn().await?;
         let reply = conn.network_prune(filters).await.map_err(protocol)?;
@@ -579,7 +588,7 @@ impl Engine {
         build: bool,
         filters: &Filters,
     ) -> ApiResult<SystemPruneReport> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         check_args("system_prune", &(&all, &volumes, &build, &filters))?;
         let mut conn = self.conn().await?;
         let reply = conn
@@ -641,7 +650,7 @@ impl Engine {
         until_ns: Option<i64>,
         follow: bool,
     ) -> ApiResult<tokio::sync::mpsc::Receiver<ApiResult<EventListed>>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         replies_call!(
             self,
             event_list(filters, since_ns, until_ns, follow),
@@ -812,7 +821,7 @@ impl Engine {
     }
 
     pub async fn volume_list(&self, filters: &Filters) -> ApiResult<Vec<VolumeRecord>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         list_call!(
             self,
             volume_list(filters),
@@ -826,7 +835,7 @@ impl Engine {
         filters: &Filters,
         dry_run: bool,
     ) -> ApiResult<Vec<PrunedVolume>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         check_args("volume_prune", &(&filters, &dry_run))?;
         let mut conn = self.conn().await?;
         Ok(conn
@@ -874,7 +883,7 @@ impl Engine {
 
     /// Remove the containers that do not run and the filters select.
     pub async fn container_prune(&self, filters: &Filters) -> ApiResult<ContainersPruned> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         check_args("container_prune", &(&filters,))?;
         let mut conn = self.conn().await?;
         conn.container_prune(filters)
@@ -1442,7 +1451,7 @@ impl Engine {
     }
 
     pub async fn secret_list(&self, filters: &Filters) -> ApiResult<Vec<SecretRecord>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         list_call!(
             self,
             secret_list(filters),
@@ -1479,7 +1488,7 @@ impl Engine {
 
     /// The pods `filters` select.
     pub async fn pod_list(&self, filters: &Filters) -> ApiResult<Vec<PodRecord>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         // (podman's pod list says 400 for a filter it does not take)
         list_call!(self, pod_list(filters), |r: PodListed| r.pod, failed)
     }
@@ -1529,7 +1538,7 @@ impl Engine {
         namespace: bool,
         limit: i64,
     ) -> ApiResult<Vec<ContainerRecord>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         list_call!(
             self,
             container_list(filters, all, size, namespace, limit),
@@ -1546,7 +1555,7 @@ impl Engine {
         all: bool,
         manifest_lists: bool,
     ) -> ApiResult<Vec<ImageRecord>> {
-        let filters = filters_of(filters);
+        let filters = filters_of(filters, self.empty_label_value_only);
         list_call!(
             self,
             image_list(filters, all, manifest_lists),

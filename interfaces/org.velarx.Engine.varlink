@@ -39,7 +39,13 @@
 interface org.velarx.Engine
 
 # A filter of a list: the key and its values (`label`: `["a=b"]`).
-type Filter (key: string, values: []string)
+type Filter (
+	key: string,
+	values: []string,
+	# `label` and `label!`: a value `KEY=` is the empty value only, as
+	# Docker's; absent, any value, as podman's.
+	empty_value_only: ?bool
+)
 
 # A container `ContainerRemove` removed, with what named it in the call.
 type RemovedContainer (

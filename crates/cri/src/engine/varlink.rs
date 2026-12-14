@@ -633,6 +633,7 @@ impl Engine for Varlink {
                 vec![wire::Filter {
                     key: "pod".into(),
                     values: vec![pod_id.into()],
+                    empty_value_only: None,
                 }],
                 true,
                 false,
@@ -805,6 +806,7 @@ impl Engine for Varlink {
         let lazy = || wire::Filter {
             key: "lazy".into(),
             values: vec!["true".into()],
+            empty_value_only: None,
         };
         let listed: Vec<ImageRecord> = list_call!(
             self.image_list(vec![lazy()], false, false),
@@ -890,6 +892,7 @@ impl Engine for Varlink {
         let filters = vec![wire::Filter {
             key: "type".into(),
             values: vec!["container".into(), "pod".into()],
+            empty_value_only: None,
         }];
         let mut conn = self.conn().await?;
         let (tx, mut rx) = tokio::sync::mpsc::channel::<records::EventListed>(64);

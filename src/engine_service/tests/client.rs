@@ -142,6 +142,7 @@ async fn the_blocking_client_uses_the_engine() {
                     vec![velarx_proto::engine::Filter {
                         key: "all".into(),
                         values: vec!["true".into()],
+                        empty_value_only: None,
                     }],
                     true,
                 )

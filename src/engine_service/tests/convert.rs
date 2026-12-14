@@ -60,7 +60,62 @@ fn filters_are_bounded() {
     let ok = filters_of(vec![Filter {
         key: "label".into(),
         values: vec!["a".into()],
+        empty_value_only: None,
     }])
     .unwrap();
     assert_eq!(ok.get("label"), ["a".to_string()]);
+}
+
+/// An annotation filter value is read as given too, and is never the empty
+/// value only: `KEY=NUL` is the value NUL, `KEY=` any value.
+#[test]
+fn an_annotation_filter_value_is_read_as_given() {
+    use velarx_proto::godecode::label_matches;
+    let (nul, empty, other) = ([("k", "\0")], [("k", "")], [("k", "v")]);
+    for key in ["annotation", "annotation!"] {
+        let spec = |value: &str| {
+            let f = filters_of(vec![Filter {
+                key: key.into(),
+                values: vec![value.into()],
+                empty_value_only: Some(true),
+            }])
+            .unwrap();
+            f.get(key)[0].clone()
+        };
+        let literal = spec("k=\0");
+        assert!(label_matches(nul, &literal), "{key}");
+        assert!(!label_matches(empty, &literal), "{key}");
+        let any = spec("k=");
+        assert!(
+            label_matches(empty, &any) && label_matches(other, &any),
+            "{key}"
+        );
+    }
+}
+
+/// A label filter value of a typed call is read as given: `KEY=` is any
+/// value and `KEY=NUL` the value NUL; only the typed flag makes `KEY=` the
+/// empty value only.
+#[test]
+fn a_label_filter_value_selects_no_mode() {
+    use velarx_proto::godecode::label_matches;
+    let spec = |value: &str, empty_value_only| {
+        let f = filters_of(vec![Filter {
+            key: "label".into(),
+            values: vec![value.into()],
+            empty_value_only,
+        }])
+        .unwrap();
+        f.get("label")[0].clone()
+    };
+    let (nul, empty, other) = ([("k", "\0")], [("k", "")], [("k", "v")]);
+    let literal = spec("k=\0", None);
+    assert!(label_matches(nul, &literal) && !label_matches(empty, &literal));
+    let any = spec("k=", None);
+    assert!(label_matches(empty, &any) && label_matches(other, &any));
+    let exact = spec("k=", Some(true));
+    assert!(label_matches(empty, &exact) && !label_matches(other, &exact));
+    assert!(!label_matches(nul, &exact));
+    let literal = spec("k=\0", Some(true));
+    assert!(label_matches(nul, &literal) && !label_matches(empty, &literal));
 }

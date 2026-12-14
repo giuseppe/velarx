@@ -28,6 +28,36 @@ pub fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
+/// podman's label match (MatchLabelFilters) of a label filter as the
+/// engine keeps it ([`engine_label_spec`]): `KEY` is a label that is there,
+/// `KEY=VALUE` one with that value; an empty VALUE is any value, a NUL alone
+/// the empty one.
+pub fn label_matches<K: AsRef<str>, V: AsRef<str>>(
+    labels: impl IntoIterator<Item = (K, V)>,
+    spec: &str,
+) -> bool {
+    let (k, v) = spec.split_once('=').unwrap_or((spec, ""));
+    let any = v.is_empty();
+    let v = v.strip_prefix('\0').unwrap_or(v);
+    labels
+        .into_iter()
+        .any(|(lk, lv)| lk.as_ref() == k && (any || v == lv.as_ref()))
+}
+
+/// The label filter `spec` of a call as the engine keeps it: a VALUE of
+/// `KEY=VALUE` that starts with a NUL gets one more, and an empty one is a
+/// NUL alone when it is the empty value only (`empty_value_only`).  So no
+/// value a call gives is read as the empty value only.
+pub fn engine_label_spec(mut spec: String, empty_value_only: bool) -> String {
+    if let Some(eq) = spec.find('=') {
+        let value = &spec[eq + 1..];
+        if value.starts_with('\0') || (value.is_empty() && empty_value_only) {
+            spec.insert(eq + 1, '\0');
+        }
+    }
+    spec
+}
+
 /// Query filters: key to values.
 #[derive(Debug, Default, Clone)]
 pub struct Filters(pub Vec<(String, Vec<String>)>);
@@ -275,6 +305,52 @@ mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    /// podman's label match, whatever map the labels are in: `KEY` is a
+    /// label that is there (any value, the empty one too), `KEY=VALUE` one
+    /// with that value, `KEY=` one with any; a value may hold `=`.
+    #[test]
+    fn a_label_matches_by_key_or_by_key_and_value() {
+        let labels: std::collections::BTreeMap<String, String> =
+            [("a", "1"), ("e", ""), ("x", "y=z")]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+        for (spec, want) in [
+            ("a", true),
+            ("a=1", true),
+            ("a=2", false),
+            ("a=", true),
+            ("e", true),
+            ("e=", true),
+            ("x=y=z", true),
+            ("x=y", false),
+            ("b", false),
+            ("1", false),
+        ] {
+            assert_eq!(label_matches(&labels, spec), want, "{spec}");
+        }
+    }
+
+    /// A NUL that starts a value is kept as an escape, and a NUL alone is
+    /// the empty value only: no value a call gives is.
+    #[test]
+    fn a_label_spec_of_the_engine_reads_a_nul_as_given() {
+        let (nul, empty, other) = ([("k", "\0")], [("k", "")], [("k", "v")]);
+        for (spec, exact, want) in [
+            ("k=", false, [true, true, true]),
+            ("k=", true, [false, true, false]),
+            ("k=\0", false, [true, false, false]),
+            ("k=\0", true, [true, false, false]),
+            ("k=\0v", false, [false, false, false]),
+            ("k=v", true, [false, false, true]),
+            ("k", true, [true, true, true]),
+        ] {
+            let spec = engine_label_spec(spec.to_string(), exact);
+            let got = [nul, empty, other].map(|l| label_matches(l, &spec));
+            assert_eq!(got, want, "{spec:?} {exact}");
+        }
+    }
 
     #[test]
     fn filters_shapes() {

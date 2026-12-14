@@ -344,6 +344,8 @@ impl Call {
         self.kind = kind;
         self.libpod = libpod;
         self.version = version;
+        // (Docker's label filter KEY= is the empty value only)
+        self.engine.empty_label_value_only = !libpod;
     }
 }
 
