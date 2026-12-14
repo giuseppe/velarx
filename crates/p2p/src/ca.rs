@@ -7,22 +7,24 @@
 //! * `ca init DIR`: the key (`ca.key`, 0600) and the certificate (`ca.crt`);
 //!   the certificate goes to the nodes (`ca_path` of its settings).
 //! * `ca request`, on a node: its public key and a proof that it holds the
-//!   private key (the key itself does not leave the node).
+//!   private key (the key itself does not leave the node), in the form of
+//!   this tool or as a PKCS#10 request (`--pkcs10`).
 //! * `ca sign`: the certificate of a node from its request.
 //! * `ca revoke`: the revocation list (`revoked` in the directory of the
 //!   authority), which holds every peer revoked so far.
 //! * `ca show`: what a certificate or a list says.
 
 use crate::authority::{
-    peer_of, pem_certificate, pem_certificates, pkcs8_of, read_certificate, Admitted,
-    RevocationList, Role,
+    peer_of, pem, pem_certificate, pem_certificates, pkcs8_of, raw_key, read_certificate, tlv,
+    Admitted, RevocationList, Role,
 };
 use libp2p::identity::{self, Keypair, PeerId};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, PublicKeyData, SanType, SerialNumber, PKCS_ED25519,
 };
-use rustls::pki_types::PrivatePkcs8KeyDer;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateSigningRequestDer, PrivatePkcs8KeyDer};
 use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,6 +36,8 @@ const LISTS: &str = "revoked";
 /// nodes differ.
 const BACKDATE: i64 = 300;
 const REQUEST_HEADER: &str = "velarx-enrolment/1";
+/// The label of a PKCS#10 request in PEM.
+const PKCS10: &str = "CERTIFICATE REQUEST";
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
@@ -139,8 +143,105 @@ pub fn request(identity: &Keypair) -> String {
     )
 }
 
-/// The peer and the raw key of a request whose proof is good.
+/// The request of [`request`] as a PKCS#10 certification request (PEM), for
+/// what carries a request in that form only (a CertificateSigningRequest of
+/// Kubernetes): the key, and the signature by it that proves the node holds
+/// it.  Its subject names the peer; the authority reads the key and nothing
+/// else of it.
+pub fn request_pkcs10(identity: &Keypair) -> io::Result<String> {
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(
+        DnType::CommonName,
+        identity.public().to_peer_id().to_string(),
+    );
+    params.distinguished_name = dn;
+    let request = params
+        .serialize_request(&signing_key(identity)?)
+        .map_err(other)?;
+    Ok(pem(PKCS10, request.der()))
+}
+
+/// The content of the AlgorithmIdentifier of an ed25519 signature: the
+/// object identifier 1.3.101.112 and no parameters.
+const ED25519_ALGORITHM: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
+
+/// The peer and the raw key of a PKCS#10 request whose signature is good
+/// and is said to be an ed25519 signature.
+fn read_pkcs10(text: &str) -> io::Result<(PeerId, [u8; 32])> {
+    let der = CertificateSigningRequestDer::from_pem_slice(text.as_bytes())
+        .map_err(|e| invalid(format!("the request: {e}")))?;
+    let parts =
+        pkcs10_parts(&der).ok_or_else(|| invalid("the request is not a PKCS#10 request"))?;
+    let raw =
+        raw_key(parts.key).map_err(|_| invalid("the key of the node is not an ed25519 key"))?;
+    if parts.algorithm != ED25519_ALGORITHM {
+        return Err(invalid(
+            "the signature of the request is not said to be an ed25519 signature",
+        ));
+    }
+    let public = identity::ed25519::PublicKey::try_from_bytes(&raw)
+        .map_err(|e| invalid(format!("the key of the request: {e}")))?;
+    if !public.verify(parts.signed, parts.signature) {
+        return Err(invalid("the proof of the request is wrong"));
+    }
+    let peer = peer_of(&raw).map_err(other)?;
+    Ok((peer, raw))
+}
+
+/// The parts of a PKCS#10 request (DER).
+struct Pkcs10<'a> {
+    /// What the signature is over: the CertificationRequestInfo as it is
+    /// written.
+    signed: &'a [u8],
+    /// The SubjectPublicKeyInfo in it.
+    key: &'a [u8],
+    /// The algorithm the signature is said to be of (the content of its
+    /// AlgorithmIdentifier).  It is not part of what is signed: whoever
+    /// carries the request can change it.
+    algorithm: &'a [u8],
+    signature: &'a [u8],
+}
+
+fn pkcs10_parts(der: &[u8]) -> Option<Pkcs10<'_>> {
+    let (0x30, request, []) = tlv(der)? else {
+        return None;
+    };
+    let (0x30, info, after) = tlv(request)? else {
+        return None;
+    };
+    let signed = &request[..request.len() - after.len()];
+    let (0x30, algorithm, after) = tlv(after)? else {
+        return None;
+    };
+    // (a BIT STRING with no unused bits)
+    let (0x03, [0, signature @ ..], []) = tlv(after)? else {
+        return None;
+    };
+    // version, subject, then the key
+    let (0x02, _, after) = tlv(info)? else {
+        return None;
+    };
+    let (0x30, _, after) = tlv(after)? else {
+        return None;
+    };
+    let (0x30, _, rest) = tlv(after)? else {
+        return None;
+    };
+    Some(Pkcs10 {
+        signed,
+        key: &after[..after.len() - rest.len()],
+        algorithm,
+        signature,
+    })
+}
+
+/// The peer and the raw key of a request whose proof is good, in the form
+/// of [`request`] or of [`request_pkcs10`].
 fn read_request(text: &str) -> io::Result<(PeerId, [u8; 32])> {
+    if text.contains(&format!("-----BEGIN {PKCS10}-----")) {
+        return read_pkcs10(text);
+    }
     let mut lines = text.lines();
     if lines.next() != Some(REQUEST_HEADER) {
         return Err(invalid("not a request of this version"));
@@ -319,5 +420,121 @@ mod tests {
             std::fs::read_to_string(dir.path().join(LISTS)).unwrap(),
             list.text()
         );
+    }
+
+    /// The certificate signed from the PKCS#10 request of a node is for
+    /// the key of the node, as the one signed from the other form is.
+    #[test]
+    fn a_pkcs10_request_is_signed_for_the_key_of_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), 30).unwrap();
+        let node = Keypair::generate_ed25519();
+        let peer = node.public().to_peer_id();
+        let text = request_pkcs10(&node).unwrap();
+        assert!(text.starts_with("-----BEGIN CERTIFICATE REQUEST-----\n"));
+        let (pem, who) = sign(dir.path(), &text, "node-a", None, Role::Both, 30).unwrap();
+        assert_eq!((who.peer_id, who.name.as_str()), (peer, "node-a"));
+        let der = pem_certificates(&pem).unwrap().remove(0);
+        let (raw, admitted) = read_certificate(&der).unwrap();
+        assert_eq!(peer_of(&raw).unwrap(), peer);
+        assert_eq!(admitted.unwrap().name, "node-a");
+        // (the other form of the same node gives a certificate of the same peer)
+        let (_, other) = sign(dir.path(), &request(&node), "node-a", None, Role::Both, 30).unwrap();
+        assert_eq!(other.peer_id, peer);
+    }
+
+    /// A request another program made (`openssl req -new`, with a subject
+    /// and an extension asked for) is signed for its key, and the certificate
+    /// has the name the authority gives, not what the request asks for.
+    #[test]
+    fn a_pkcs10_request_of_another_program_is_signed_for_its_key() {
+        const OPENSSL: &str = "-----BEGIN CERTIFICATE REQUEST-----\n\
+            MIHNMIGAAgEAMCMxEDAOBgNVBAoMB2V4YW1wbGUxDzANBgNVBAMMBmEgbm9kZTAq\n\
+            MAUGAytlcAMhAD7d9qkTTmhBqBBLVGG5VHbT9kmoLEihTPG5Qto/aJHMoCowKAYJ\n\
+            KoZIhvcNAQkOMRswGTAXBgNVHREEEDAOggxub2RlLmV4YW1wbGUwBQYDK2VwA0EA\n\
+            WnABjFhzM96Dr4zaUkPawIZSYVmEuBH+rInicblSELQlscU+1t6GnpOA8sVrbyiU\n\
+            zxOGv6nbCFF/1qtd7RI1Dg==\n\
+            -----END CERTIFICATE REQUEST-----\n";
+        const KEY: &str = "3eddf6a9134e6841a8104b5461b95476d3f649a82c48a14cf1b942da3f6891cc";
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), 30).unwrap();
+        let (pem, who) = sign(dir.path(), OPENSSL, "node-a", None, Role::Both, 30).unwrap();
+        let key: [u8; 32] = hex::decode(KEY).unwrap().try_into().unwrap();
+        assert_eq!(who.peer_id, peer_of(&key).unwrap());
+        let der = pem_certificates(&pem).unwrap().remove(0);
+        let (raw, admitted) = read_certificate(&der).unwrap();
+        assert_eq!(raw, key);
+        assert_eq!(admitted.unwrap().name, "node-a");
+    }
+
+    /// A PKCS#10 request that was changed after it was signed, or that is
+    /// for a key of another kind, is refused.
+    #[test]
+    fn a_pkcs10_request_without_the_proof_or_of_another_key_is_refused() {
+        use base64::Engine;
+        let dir = tempfile::tempdir().unwrap();
+        init(dir.path(), 30).unwrap();
+        let refused = |text: &str| {
+            sign(dir.path(), text, "node-a", None, Role::Both, 30)
+                .unwrap_err()
+                .to_string()
+        };
+        // the key of another node is put in the place of the one that signed
+        let node = Keypair::generate_ed25519();
+        let text = request_pkcs10(&node).unwrap();
+        let der = CertificateSigningRequestDer::from_pem_slice(text.as_bytes()).unwrap();
+        let raw = |key: &Keypair| key.public().try_into_ed25519().unwrap().to_bytes();
+        let at = der.windows(32).position(|w| w == raw(&node)).unwrap();
+        let mut changed = der.to_vec();
+        changed[at..at + 32].copy_from_slice(&raw(&Keypair::generate_ed25519()));
+        let e = refused(&pem(PKCS10, &changed));
+        assert!(e.contains("the proof of the request is wrong"), "{e}");
+        // one byte of what is signed is changed (the name in the subject)
+        let name = node.public().to_peer_id().to_string();
+        let at = der
+            .windows(name.len())
+            .position(|w| w == name.as_bytes())
+            .unwrap();
+        let mut changed = der.to_vec();
+        changed[at] ^= 1;
+        let e = refused(&pem(PKCS10, &changed));
+        assert!(e.contains("the proof of the request is wrong"), "{e}");
+        // what follows the request is not ignored
+        let mut longer = der.to_vec();
+        longer.push(0);
+        let e = refused(&pem(PKCS10, &longer));
+        assert!(e.contains("not a PKCS#10 request"), "{e}");
+        // a signature that is not a whole number of bytes
+        let mut bits = der.to_vec();
+        let at = bits.len() - 65;
+        assert_eq!(bits[at], 0);
+        bits[at] = 1;
+        let e = refused(&pem(PKCS10, &bits));
+        assert!(e.contains("not a PKCS#10 request"), "{e}");
+        // a good signature that is said to be of another algorithm (the
+        // name of the algorithm is not signed), or of none
+        let mut named = der.to_vec();
+        let at = named.len() - 68;
+        assert_eq!(named[at - 4..=at], ED25519_ALGORITHM);
+        named[at] = 0x71;
+        let e = refused(&pem(PKCS10, &named));
+        assert!(e.contains("not said to be an ed25519 signature"), "{e}");
+        let mut none = der.to_vec();
+        none[at - 4] = 0x05;
+        let e = refused(&pem(PKCS10, &none));
+        assert!(e.contains("not said to be an ed25519 signature"), "{e}");
+        // a request of a key that is not ed25519
+        let other = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ecdsa = CertificateParams::default()
+            .serialize_request(&other)
+            .unwrap();
+        let e = refused(&pem(PKCS10, ecdsa.der()));
+        assert!(e.contains("not an ed25519 key"), "{e}");
+        // what is not a request at all
+        let junk = base64::engine::general_purpose::STANDARD.encode(b"junk");
+        let e = refused(&format!(
+            "-----BEGIN {PKCS10}-----\n{junk}\n-----END {PKCS10}-----\n"
+        ));
+        assert!(e.contains("not a PKCS#10 request"), "{e}");
     }
 }

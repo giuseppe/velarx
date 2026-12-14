@@ -58,7 +58,7 @@ fn run_ca(command: &CaCommand, args: &Args) -> anyhow::Result<()> {
             ca::init(dir, *days)?;
             println!("Made the authority in {}", dir.display());
         }
-        CaCommand::Request { identity } => {
+        CaCommand::Request { identity, pkcs10 } => {
             let file = match identity {
                 Some(file) => file.clone(),
                 None => {
@@ -68,7 +68,11 @@ fn run_ca(command: &CaCommand, args: &Args) -> anyhow::Result<()> {
             };
             let key = velarx_p2p::identity::load_or_create(&file)
                 .map_err(|e| anyhow::anyhow!("the identity of the node: {e}"))?;
-            print!("{}", ca::request(&key));
+            if *pkcs10 {
+                print!("{}", ca::request_pkcs10(&key)?);
+            } else {
+                print!("{}", ca::request(&key));
+            }
         }
         CaCommand::Sign {
             ca: dir,
