@@ -286,6 +286,31 @@ teardown_file () {
     check "and nothing the second time" "0" "$out"
 }
 
+# Docker's label=KEY= is a label with the empty value, podman's any value
+@test "label=KEY= is the empty value on Docker's routes, any value on libpod's" {
+    d=$WORKDIR/emptylbl
+    mkdir -p "$d" && echo x > "$d/f" && tar -C "$d" -cf "$d.tar" f
+    pm import --change 'LABEL emptylbl=v' "$d.tar" localhost/emptylbl:1 > /dev/null
+    pm import --change 'LABEL emptylbl=""' "$d.tar" localhost/emptylbl:2 > /dev/null
+    uri () { printf '%s' "$1" | jq -sRr @uri; }
+    names () { jq -r '[.[] | (.RepoTags // [])[]] | sort | join(" ")'; }
+    q=$(uri '{"label":["emptylbl="]}')
+    check "Docker list" "localhost/emptylbl:2" "$(api "http://d/v1.41/images/json?filters=$q" | names)"
+    check "libpod list" "localhost/emptylbl:1 localhost/emptylbl:2" \
+          "$(api "http://d/v5.0.0/libpod/images/json?filters=$q" | names)"
+    # (a NUL is a value as any other: no label has it)
+    check "libpod list of a NUL value" "" \
+          "$(api "http://d/v5.0.0/libpod/images/json?filters=$(uri '{"label":["emptylbl=\u0000"]}')" | names)"
+    api -X POST "http://d/v1.41/images/prune?filters=$(uri '{"label":["emptylbl="],"dangling":["false"]}')" > /dev/null
+    pm image exists localhost/emptylbl:2
+    check "Docker prune takes the empty value" 1 $?
+    pm image exists localhost/emptylbl:1
+    check "Docker prune keeps the other" 0 $?
+    api -X POST "http://d/v5.0.0/libpod/images/prune?all=true&filters=$q" > /dev/null
+    pm image exists localhost/emptylbl:1
+    check "libpod prune takes it" 1 $?
+}
+
 @test "image prune, resolve, search" {
     pm rmi localhost/nosuch:x > /dev/null 2>&1
     check "rmi of a missing image" 1 $?

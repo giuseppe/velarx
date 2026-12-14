@@ -127,6 +127,20 @@ that is not loopback.  The podman client:
 .B podman \-\-url tcp://HOST:PORT \-\-tls\-ca CA \-\-tls\-cert CERT \-\-tls\-key KEY
 (it speaks https when a TLS option is given).  The unix socket is not
 affected.
+.SH DIFFERENCES FROM PODMAN
+.TP
+.B POST /images/prune
+of the Docker routes with
+.I dangling=false
+removes every unused image, the dangling ones too, as Docker does;
+podman's compatibility handler removes only those that are not dangling.
+.TP
+.BI label= KEY =
+on the Docker routes (lists and prunes) selects what has the label
+.I KEY
+with the empty value, as Docker does; podman's compatibility handlers,
+and the libpod routes, take any value of
+.IR KEY .
 .SH ENVIRONMENT
 .TP
 .I LISTEN_FDS

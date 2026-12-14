@@ -1191,7 +1191,7 @@ impl ImageService {
     /// image weighs.
     pub async fn remove(&self, reference: &str, force: bool) -> ImageResult<u64> {
         Ok(self
-            .remove_checked(reference, force, false)
+            .remove_checked(reference, force, false, None)
             .await?
             .unwrap_or(0))
     }
@@ -1201,7 +1201,7 @@ impl ImageService {
     /// removed under: a build that pins an image holds the lock shared while
     /// it pins it and looks that it is still there.  None: it is pinned.
     pub async fn remove_unless_pinned(&self, reference: &str) -> ImageResult<Option<u64>> {
-        self.remove_checked(reference, true, true).await
+        self.remove_checked(reference, true, true, None).await
     }
 
     async fn remove_checked(
@@ -1209,6 +1209,7 @@ impl ImageService {
         reference: &str,
         force: bool,
         unless_pinned: bool,
+        unchanged: Option<(bool, bool)>,
     ) -> ImageResult<Option<u64>> {
         let image = self.get(reference).await?;
         if let Some(store) = self.db.read_only_store_of(&image.id).await {
@@ -1267,10 +1268,21 @@ impl ImageService {
         }
         // (a removal that had the lock first may have removed it: then it
         // is not there, as for a removal that comes after)
-        self.db.delete_image(&image.id).await.map_err(|e| match e {
+        let deleted = match unchanged {
+            Some((named, childless)) => {
+                self.db
+                    .delete_image_if_named(&image.id, named, childless)
+                    .await
+            }
+            None => self.db.delete_image(&image.id).await.map(|()| true),
+        }
+        .map_err(|e| match e {
             e if e.is_not_found() => ImageError::NotFound(reference.to_string()),
             e => e.into(),
         })?;
+        if !deleted {
+            return Ok(None);
+        }
         velarx_lock_core::traced!(did_store(velarx_lock_core::store::Op::DeleteImage));
         // (what the driver keeps of the image is forgotten; one it cannot
         // remove now goes with the next collection, which keeps only what the
@@ -1479,9 +1491,11 @@ impl ImageService {
         Ok(())
     }
 
-    /// Prune unused images: those no container uses (the untagged ones, or
+    /// Prune unused images: those no container uses (the dangling ones, or
     /// all of them with `all`) that `filters` select: `label=KEY[=VALUE]`,
-    /// `label!=KEY[=VALUE]`, `until=TIMESTAMP|DURATION` (created before).
+    /// `label!=KEY[=VALUE]`, `until=TIMESTAMP|DURATION` (created before),
+    /// `dangling=BOOL` (only the dangling ones, or only the others, whatever
+    /// `all` says).
     /// Returns the id and the freed space ([`Self::remove`]) of each image
     /// removed: a layer two of them had is counted for the one whose removal
     /// released it, so the sum is what the prune freed.
@@ -1500,6 +1514,14 @@ impl ImageService {
         Ok(deleted)
     }
 
+    /// Whether such a prune takes images that are not dangling, and with
+    /// them the manifest lists, which have names.
+    pub fn prune_takes_named(all: bool, filters: &[String]) -> ImageResult<bool> {
+        Ok(PruneFilters::parse(filters)?
+            .dangling
+            .map_or(all, |dangling| !dangling))
+    }
+
     async fn prune_once(
         &self,
         all: bool,
@@ -1509,7 +1531,7 @@ impl ImageService {
         let images = self.list().await?;
         // (read once for the pass; asked again before each removal)
         let pinned = velarx_content::pull::holds::pinned(&self.staging_dir)?.images;
-        let intermediate = if all {
+        let intermediate = if all && filters.dangling.is_none() {
             Default::default()
         } else {
             self.intermediate_images().await?
@@ -1518,7 +1540,7 @@ impl ImageService {
         // checks again, in its transaction)
         let users = self.db.container_counts_by_image().await?;
         for image in images {
-            if intermediate.contains(&image.id) || !filters.select(&image) {
+            if !filters.select(&image) {
                 continue;
             }
             // the images of the read-only stores stay
@@ -1537,43 +1559,70 @@ impl ImageService {
                 continue;
             }
 
-            let named = self.db.image_is_named(&image.id).await.unwrap_or(true);
+            let named = self.db.image_is_named(&image.id).await?;
 
-            if !named || all {
-                match self.remove_unless_pinned(&image.id).await {
+            let dangling = !named && !intermediate.contains(&image.id);
+            if filters
+                .dangling
+                .map_or(all || dangling, |want| dangling == want)
+            {
+                match self
+                    .remove_selected(&image.id, named, dangling, all, filters)
+                    .await
+                {
                     Ok(Some(freed)) => deleted.push((image.id.clone(), freed)),
-                    Ok(None) => debug!("Skipping image {}: a build pinned it", image.id),
+                    Ok(None) => debug!("Skipping image {}: pinned or changed", image.id),
                     Err(e) => warn!("The image {} was not removed: {e}", image.id),
                 }
             }
         }
         Ok(())
     }
+
+    /// Remove an image a prune selected, unless a build pinned it.  When
+    /// the selection depends on the names (not `--all` alone), the
+    /// transaction of the removal asks again: an image that had a name
+    /// (`named`) or had none stays if that changed since.  One selected as
+    /// `dangling` (no name, and no image built on it) stays too if an image
+    /// was built on it since; an unnamed intermediate image that
+    /// `dangling=false` selected goes when the images built on it do.
+    async fn remove_selected(
+        &self,
+        id: &str,
+        named: bool,
+        dangling: bool,
+        all: bool,
+        filters: &PruneFilters,
+    ) -> ImageResult<Option<u64>> {
+        if all && filters.dangling.is_none() {
+            self.remove_unless_pinned(id).await
+        } else {
+            self.remove_checked(id, true, true, Some((named, dangling)))
+                .await
+        }
+    }
 }
 
 /// The filters of an image prune.
 #[derive(Debug, Default)]
 struct PruneFilters {
-    /// (key, value, must have it)
-    labels: Vec<(String, Option<String>, bool)>,
+    /// (`KEY[=VALUE]`, must have it)
+    labels: Vec<(String, bool)>,
     /// Created before this time.
     until: Option<chrono::DateTime<chrono::Utc>>,
+    dangling: Option<bool>,
 }
 
 impl PruneFilters {
     fn parse(filters: &[String]) -> ImageResult<Self> {
         let invalid =
-            |f: &str, why: &str| ImageError::Storage(format!("invalid filter {f:?}: {why}"));
+            |f: &str, why: &str| ImageError::Invalid(format!("invalid filter {f:?}: {why}"));
         let mut out = Self::default();
         for f in filters {
             if let Some(v) = f.strip_prefix("label!=") {
-                let (k, v) = v.split_once('=').map_or((v, None), |(k, v)| (k, Some(v)));
-                out.labels
-                    .push((k.to_string(), v.map(str::to_string), false));
+                out.labels.push((v.to_string(), false));
             } else if let Some(v) = f.strip_prefix("label=") {
-                let (k, v) = v.split_once('=').map_or((v, None), |(k, v)| (k, Some(v)));
-                out.labels
-                    .push((k.to_string(), v.map(str::to_string), true));
+                out.labels.push((v.to_string(), true));
             } else if let Some(v) = f.strip_prefix("until=") {
                 let now = chrono::Utc::now();
                 let when = if let Ok(secs) = v.parse::<i64>() {
@@ -1585,10 +1634,16 @@ impl PruneFilters {
                         .map(|ns| now - chrono::Duration::nanoseconds(ns))
                 };
                 out.until = Some(when.ok_or_else(|| invalid(f, "not a timestamp or a duration"))?);
+            } else if let Some(v) = f.strip_prefix("dangling=") {
+                let want = velarx_proto::godecode::parse_bool(v)
+                    .ok_or_else(|| invalid(f, "not a boolean"))?;
+                if out.dangling.replace(want).is_some_and(|d| d != want) {
+                    return Err(invalid(f, "dangling is given with both values"));
+                }
             } else {
                 return Err(invalid(
                     f,
-                    "label, label! and until are the filters of a prune",
+                    "label, label!, until and dangling are the filters of a prune",
                 ));
             }
         }
@@ -1618,12 +1673,10 @@ impl PruneFilters {
             return true;
         }
         let labels = config.pointer("/config/Labels").and_then(|l| l.as_object());
-        self.labels.iter().all(|(k, v, want)| {
-            let has = labels.and_then(|l| l.get(k)).is_some_and(|actual| {
-                v.as_ref()
-                    .is_none_or(|v| actual.as_str() == Some(v.as_str()))
-            });
-            has == *want
+        self.labels.iter().all(|(spec, want)| {
+            let labels = labels.into_iter().flatten();
+            let labels = labels.filter_map(|(k, v)| Some((k, v.as_str()?)));
+            velarx_proto::godecode::label_matches(labels, spec) == *want
         })
     }
 }
@@ -1686,6 +1739,9 @@ mod tests {
         assert!(f(&["label=keep"]).select(&old) && !f(&["label=keep"]).select(&new));
         assert!(f(&["label=env=ci"]).select(&old) && !f(&["label=env=prod"]).select(&old));
         assert!(!f(&["label!=keep"]).select(&old) && f(&["label!=keep"]).select(&new));
+        // an empty value is any value (podman's)
+        assert!(f(&["label=keep="]).select(&old) && !f(&["label=keep="]).select(&new));
+        assert!(!f(&["label!=keep="]).select(&old) && f(&["label!=keep="]).select(&new));
         assert!(f(&["label=keep", "label=env=ci"]).select(&old));
         assert!(!f(&["label=keep", "label=env=prod"]).select(&old));
         assert!(f(&["until=24h"]).select(&old) && !f(&["until=24h"]).select(&new));
@@ -1696,8 +1752,128 @@ mod tests {
         let mut pulled = record(&chrono::Utc::now().to_rfc3339(), "{}");
         pulled.config = r#"{"created":"2020-01-01T00:00:00Z","config":{}}"#.into();
         assert!(f(&["until=24h"]).select(&pulled));
-        for bad in ["dangling=true", "until=yesterday"] {
-            assert!(PruneFilters::parse(&[bad.to_string()]).is_err(), "{bad}");
+        for (filters, want) in [
+            (&[][..], None),
+            (&["dangling=true"], Some(true)),
+            (&["dangling=0", "dangling=false"], Some(false)),
+        ] {
+            assert_eq!(f(filters).dangling, want, "{filters:?}");
+        }
+        for bad in [
+            &["dangling=x"][..],
+            &["dangling=true", "dangling=false"],
+            &["until=yesterday"],
+            &["bogus=1"],
+        ] {
+            let bad: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(PruneFilters::parse(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dangling_chooses_the_images_of_a_prune_whatever_all_says() {
+        for (all, filter, removed) in [
+            (false, "dangling=true", ["untagged"]),
+            (true, "dangling=true", ["untagged"]),
+            (false, "dangling=false", ["tagged"]),
+            (true, "dangling=false", ["tagged"]),
+        ] {
+            let (_tmp, svc) = service_with(&[("localhost/a", "1")], &[]).await;
+            let untagged = ImageRecord {
+                id: "b".repeat(64),
+                manifest_digest: sha_of("other"),
+                ..record("2020-01-01T00:00:00Z", "{}")
+            };
+            svc.db.insert_image(&untagged).await.unwrap();
+            let gone: Vec<&str> = svc
+                .prune(all, &[filter.to_string()])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| {
+                    if id == untagged.id {
+                        "untagged"
+                    } else {
+                        "tagged"
+                    }
+                })
+                .collect();
+            assert_eq!(gone, removed, "all={all} {filter}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prune_removes_only_an_image_whose_names_are_as_it_read_them() {
+        let (_tmp, svc) = service_with(&[("localhost/a", "1")], &[]).await;
+        let id = svc.list().await.unwrap()[0].id.clone();
+        let (all, dangling) = (false, PruneFilters::default());
+        // selected as dangling, named since it was read
+        assert_eq!(
+            svc.remove_selected(&id, false, true, all, &dangling)
+                .await
+                .unwrap(),
+            None
+        );
+        svc.untag(&id, &[]).await.unwrap();
+        // selected by dangling=false, unnamed since it was read
+        let not = PruneFilters {
+            dangling: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.remove_selected(&id, true, false, all, &not)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(svc.get(&id).await.is_ok());
+        // selected as dangling, built on since it was read
+        let child = ImageRecord {
+            id: "c".repeat(64),
+            manifest_digest: sha_of("child"),
+            ..record("2020-01-01T00:00:00Z", "{}")
+        };
+        svc.db.insert_image(&child).await.unwrap();
+        svc.db.build_cache_put(&id, "k", &child.id).await.unwrap();
+        assert_eq!(
+            svc.remove_selected(&id, false, true, all, &dangling)
+                .await
+                .unwrap(),
+            None
+        );
+        // (selected as an intermediate by dangling=false: it goes)
+        assert!(svc
+            .remove_selected(&id, false, false, all, &not)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    /// dangling=false takes the unnamed parent of a named image too, whatever
+    /// the order: the image built on it goes first and the parent still goes.
+    #[tokio::test]
+    async fn dangling_false_takes_the_unnamed_parent_of_a_named_image() {
+        for all in [false, true] {
+            let (_tmp, svc) = service_with(&[("localhost/a", "1")], &[]).await;
+            let child = svc.list().await.unwrap()[0].id.clone();
+            let parent = ImageRecord {
+                id: "b".repeat(64),
+                manifest_digest: sha_of("other"),
+                ..record("2019-01-01T00:00:00Z", "{}")
+            };
+            svc.db.insert_image(&parent).await.unwrap();
+            svc.db
+                .build_cache_put(&parent.id, "k", &child)
+                .await
+                .unwrap();
+            let gone: Vec<String> = svc
+                .prune(all, &["dangling=false".to_string()])
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(gone, [child, parent.id], "all={all}");
         }
     }
 
